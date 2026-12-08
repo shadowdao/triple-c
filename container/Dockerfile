@@ -344,7 +344,11 @@ RUN curl -fsSL https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key \
 # on a platform Playwright's table does not cover, `install-deps` prints a
 # warning and returns having installed **nothing, with exit status 0**. Without
 # this check that failure mode would ship an image whose build log looked clean.
-# `--dry-run` exits non-zero if any required package is still missing.
+# `--dry-run` exits non-zero if any required package is still missing, and its
+# output is also checked for Playwright's unsupported-platform messages, in case
+# a dry run on a platform missing from its table exits 0 the same way. That is
+# the risk with each new base: Playwright only learned `ubuntu26.04-*` in a
+# release later than the one this layer was first written against.
 RUN npx --yes playwright@latest --version \
     && ok=0 \
     && for i in 1 2 3 4 5; do \
@@ -354,7 +358,11 @@ RUN npx --yes playwright@latest --version \
         sleep 10; \
     done \
     && [ "$ok" = 1 ] \
-    && npx --yes playwright@latest install-deps --dry-run chromium \
+    && dry=$(npx --yes playwright@latest install-deps --dry-run chromium 2>&1) \
+    && printf '%s\n' "$dry" \
+    && if printf '%s' "$dry" | grep -qiE 'Cannot install dependencies|not officially supported'; then \
+           echo "playwright install-deps does not support this base image" >&2; exit 1; \
+       fi \
     && rm -rf /var/lib/apt/lists/* /root/.npm
 
 # ── Python 3 + pip + uv + ruff (and tmux) ───────────────────────────────────
