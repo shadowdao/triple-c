@@ -26,7 +26,14 @@ RUN case "$TARGETARCH" in \
        cargo build --release --locked --target "$target" \
     && install -D -m 0755 "target/$target/release/triple-c-agent" /out/triple-c-agent
 
-FROM ubuntu:24.04
+# ── Base: Ubuntu 26.04 LTS (resolute), for post-quantum key exchange ─────────
+# 24.04 shipped OpenSSH 9.6 and OpenSSL 3.0.13: SSH's only PQ hybrid was
+# sntrup761x25519, and TLS had no ML-KEM at all, so git/curl/pip over HTTPS and
+# git over SSH to a server that requires ML-KEM could not connect. Measured on
+# 2026-12-08, 26.04.1 ships OpenSSH 10.2p1 (mlkem768x25519-sha256, its default
+# KEX) and OpenSSL 3.5.5 (X25519MLKEM768 and friends as TLS groups), which
+# curl 8.18, git 2.53 and Python's ssl module all link against.
+FROM ubuntu:26.04
 
 # ── Provenance labels ────────────────────────────────────────────────────────
 # Without these the base image carries no labels at all, and
@@ -58,8 +65,8 @@ ENV DEBIAN_FRONTEND=noninteractive
 # forces a fresh fetch.
 #
 # `apt-get upgrade` is what picks up security fixes for packages the
-# `ubuntu:24.04` image already ships. `install` below never touches those, so
-# without it a fix that lands in noble-security between two refreshes of the
+# `ubuntu:26.04` image already ships. `install` below never touches those, so
+# without it a fix that lands in resolute-security between two refreshes of the
 # base tag stays out of this image until the next refresh. Packages the later
 # layers install come straight from the archive, so this one upgrade is enough.
 #
@@ -83,12 +90,19 @@ RUN echo "apt refresh: ${APT_REFRESH:-unset}" \
         sleep 10; \
     done \
     && apt-get -o Acquire::Retries=3 upgrade -y \
+    && apt-get install -y --no-install-recommends --allow-remove-essential \
+       coreutils-from-gnu coreutils-from-uutils- \
     && apt-get install -y --no-install-recommends \
     git \
     curl \
     wget \
     openssh-client \
-    build-essential \
+    gcc \
+    g++ \
+    make \
+    dpkg-dev \
+    libc6-dev \
+    libcrypt-dev \
     ripgrep \
     jq \
     sudo \
@@ -106,6 +120,26 @@ RUN echo "apt refresh: ${APT_REFRESH:-unset}" \
     wireguard-tools \
     iptables \
     && rm -rf /var/lib/apt/lists/*
+
+# `coreutils-from-gnu` above puts GNU coreutils back at /usr/bin. 26.04 defaults
+# to uutils (the Rust rewrite, 0.10 at release), and the app and these scripts
+# hand coreutils GNU-specific argv: `timeout -k` for the WIP push
+# (commands/stop_guard.rs), `stat` formats for the file tree, `sort`/`date`
+# flags in the shims. uutils aims for compatibility but is not there yet, and
+# a near-miss there fails quietly rather than at build time. Revisit once
+# uutils is the tested default upstream.
+#
+# It is its own `apt-get install`, with the uutils provider named for removal
+# (the trailing `-`) and `--allow-remove-essential`: both providers satisfy the
+# Essential `coreutils` Pre-Depends, and in one transaction with the list below
+# apt keeps the installed one selected and fails with "two conflicting
+# assignments". /usr/bin/timeout then resolves to GNU's (`gnutimeout`).
+#
+# `build-essential` is spelled out (gcc, g++, make, dpkg-dev, libc6-dev,
+# libcrypt-dev) instead of installed: on 26.04 it Depends on
+# `coreutils-from-uutils` by name, so installing it quietly swaps uutils back
+# in. The same holds at runtime: `sudo apt install build-essential` inside a
+# container returns it to uutils.
 
 # `libnss3-tools` above provides `certutil`. Chrome/Chromium read neither
 # /etc/ssl/certs nor $SSL_CERT_FILE — they have their own NSS database at
@@ -126,6 +160,7 @@ RUN echo "apt refresh: ${APT_REFRESH:-unset}" \
 # — silently, since a VPN that fails to come up looks exactly like one that was
 # never started.
 #
+# (Sizes measured on the 24.04 base, before the move to 26.04.)
 # Measured against the *current base image*, since a bare ubuntu:24.04 also
 # pulls libelf1t64 and netbase, which this base already has, and so over-reports
 # by ~258 kB: **+12 packages, 7,203 kB on amd64**. The same set on arm64 is
@@ -186,7 +221,7 @@ RUN echo "apt refresh: ${APT_REFRESH:-unset}" \
 #     /usr/bin/wg-quick: line 32: resolvconf: command not found
 #
 # Deliberately not fixed here: `openresolv` has no installation candidate on
-# noble, and `resolvconf` resolves only by pulling in systemd-resolved — a
+# noble or resolute, and `resolvconf` resolves only by pulling in systemd-resolved — a
 # resolver daemon and systemd units, into a container with no systemd. Strip the
 # `DNS =` line and set the resolver another way. Documented in HOW-TO-USE.md.
 
@@ -274,8 +309,8 @@ RUN curl -fsSL https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key \
 #
 # ## What it costs
 #
-# Measured with this layer applied on top of an otherwise identical image
-# (linux/amd64, playwright 1.62.1): **+99 packages, +334 MiB unpacked, +119 MiB
+# Measured on the 24.04 base with this layer applied on top of an otherwise
+# identical image (linux/amd64, playwright 1.62.1): **+99 packages, +334 MiB unpacked, +119 MiB
 # compressed** — the image goes 2950 → 3284 MiB unpacked, 759 → 878 MiB
 # compressed. (`docker history` calls the layer 361 MB, i.e. 344 MiB; the
 # difference is tar metadata `du` doesn't count.)
@@ -309,7 +344,11 @@ RUN curl -fsSL https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key \
 # on a platform Playwright's table does not cover, `install-deps` prints a
 # warning and returns having installed **nothing, with exit status 0**. Without
 # this check that failure mode would ship an image whose build log looked clean.
-# `--dry-run` exits non-zero if any required package is still missing.
+# `--dry-run` exits non-zero if any required package is still missing, and its
+# output is also checked for Playwright's unsupported-platform messages, in case
+# a dry run on a platform missing from its table exits 0 the same way. That is
+# the risk with each new base: Playwright only learned `ubuntu26.04-*` in a
+# release later than the one this layer was first written against.
 RUN npx --yes playwright@latest --version \
     && ok=0 \
     && for i in 1 2 3 4 5; do \
@@ -319,7 +358,11 @@ RUN npx --yes playwright@latest --version \
         sleep 10; \
     done \
     && [ "$ok" = 1 ] \
-    && npx --yes playwright@latest install-deps --dry-run chromium \
+    && dry=$(npx --yes playwright@latest install-deps --dry-run chromium 2>&1) \
+    && printf '%s\n' "$dry" \
+    && if printf '%s' "$dry" | grep -qiE 'Cannot install dependencies|not officially supported'; then \
+           echo "playwright install-deps does not support this base image" >&2; exit 1; \
+       fi \
     && rm -rf /var/lib/apt/lists/* /root/.npm
 
 # ── Python 3 + pip + uv + ruff (and tmux) ───────────────────────────────────
@@ -358,6 +401,13 @@ RUN install -m 0755 -d /etc/apt/keyrings \
     done \
     && apt-get install -y docker-ce-cli \
     && rm -rf /var/lib/apt/lists/*
+
+# Build-time assertion, after the last apt layer: GNU coreutils survived every
+# install above. Anything that Depends on `coreutils-from-uutils` (as 26.04's
+# `build-essential` does) swaps the provider back without an error, and the
+# first sign would otherwise be a GNU-only flag failing in a user's container.
+RUN timeout --version | head -n1 | grep -q 'GNU coreutils' \
+    || { echo "coreutils is not GNU: $(timeout --version | head -n1)" >&2; exit 1; }
 
 # ── AWS CLI v2 ───────────────────────────────────────────────────────────────
 RUN ARCH=$(uname -m) && \
@@ -419,7 +469,7 @@ RUN chmod +x /usr/local/bin/audio-shim \
 # Triple-C's terminal front-end intercepts and turns into a host-browser open.
 # Installed under every name a CLI conventionally consults, plus $BROWSER.
 #
-# What Ubuntu 24.04's base actually ships (verified, not assumed):
+# What Ubuntu's base actually ships (verified on 24.04, not assumed):
 #   sensible-browser  PRESENT  (/usr/bin/sensible-browser, from sensible-utils)
 #   xdg-open          absent   (xdg-utils is not installed)
 #   www-browser       absent   (no update-alternatives entry)

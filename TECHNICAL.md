@@ -87,14 +87,16 @@ Implementation gotchas for the terminal view and its global controls (merged in 
 - **Simple API** — `Entry::new("triple-c", "anthropic-api-key")?.set_password(key)?` is the entire storage operation. No encryption key management needed.
 - **Cross-platform** — One crate handles all three OS credential stores with feature flags (`apple-native`, `windows-native`, `linux-native`).
 
-### Ubuntu 24.04 (Container Base Image)
+### Ubuntu 26.04 LTS (Container Base Image)
 
 **Chosen over:** Alpine, Debian, Fedora, distroless
 
 - **Claude Code compatibility** — Claude Code's installer (`curl -fsSL https://claude.ai/install.sh | bash`) targets glibc-based systems. Alpine's musl libc causes compatibility issues with Node.js native modules and some Claude Code dependencies.
-- **Package availability** — Ubuntu 24.04 has up-to-date packages for all pre-installed tools (Python 3.12, Git 2.43, etc.) without requiring third-party repositories for most things.
+- **Package availability** — Ubuntu 26.04 has up-to-date packages for all pre-installed tools (Python 3.14, Git 2.53, etc.) without requiring third-party repositories for most things.
 - **Developer familiarity** — Claude Code will run `apt install` to add tools at runtime. Ubuntu/Debian's package manager is the most widely documented, so Claude's suggestions will work correctly.
-- **LTS support** — Ubuntu 24.04 is supported until 2029, providing a stable base that won't require frequent image rebuilds.
+- **LTS support** — Ubuntu 26.04 is supported until 2031, providing a stable base that won't require frequent image rebuilds.
+- **Post-quantum key exchange** — moved from 24.04 for this. 26.04 ships OpenSSH 10.2 (`mlkem768x25519-sha256`, the default KEX) and OpenSSL 3.5 (`X25519MLKEM768` for TLS); 24.04's OpenSSL 3.0 had no ML-KEM at all.
+- **GNU coreutils, not uutils** — 26.04 defaults to the Rust coreutils; the image installs `coreutils-from-gnu` because the app hands coreutils GNU-specific argv.
 
 ---
 
@@ -400,7 +402,7 @@ triple-c/
 ├── ROADMAP.md                     # Planned work
 │
 ├── container/                     # Sandbox image
-│   ├── Dockerfile                 # Ubuntu 24.04 + all dev tools + Claude Code
+│   ├── Dockerfile                 # Ubuntu 26.04 + all dev tools + Claude Code
 │   ├── entrypoint.sh              # UID/GID remap, SSH setup, git config, settings injection,
 │   │                              # scheduler env snapshot + crontab rebuild
 │   ├── osc52-clipboard            # Clipboard shim (xclip/xsel/pbcopy via OSC 52)
@@ -611,7 +613,7 @@ triple-c/
 | git + gh (GitHub CLI) | Version control and GitHub integration |
 | AWS CLI v2 | AWS Bedrock authentication and management |
 | ripgrep | Fast code search (used by Claude Code internally) |
-| build-essential | C/C++ compilation (required by many native dependencies) |
+| gcc, g++, make, dpkg-dev | C/C++ compilation (required by many native dependencies). `build-essential`'s contents, not the meta-package, which on 26.04 depends on uutils coreutils |
 | openssh-client | Git SSH authentication |
 
 ---

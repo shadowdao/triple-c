@@ -610,7 +610,7 @@ Triple-C includes optional speech-to-text powered by [Faster Whisper](https://gi
 
 | File | Purpose |
 |---|---|
-| `container/Dockerfile` | Ubuntu 24.04 sandbox image with Claude Code + dev tools + clipboard/audio shims + browser runtime libraries |
+| `container/Dockerfile` | Ubuntu 26.04 sandbox image with Claude Code + dev tools + clipboard/audio shims + browser runtime libraries |
 | `container/entrypoint.sh` | UID/GID remap, SSH setup, CA installation, Docker group config, Claude Code settings injection, Mission Control setup |
 | `container/osc52-clipboard` | Clipboard shim (xclip/xsel/pbcopy via OSC 52) |
 | `container/triple-c-open` | URL relay shim (xdg-open/`$BROWSER`/sensible-browser via OSC 7777); prints the URL when no terminal is attached |
@@ -632,9 +632,9 @@ Triple-C includes optional speech-to-text powered by [Faster Whisper](https://gi
 
 ## Container Image
 
-**Base**: Ubuntu 24.04
+**Base**: Ubuntu 26.04 LTS (post-quantum key exchange: OpenSSH 10.2 `mlkem768x25519-sha256`, OpenSSL 3.5 `X25519MLKEM768`; GNU coreutils kept via `coreutils-from-gnu`)
 
-**Pre-installed tools**: Claude Code, Node.js 22 LTS + pnpm, Python 3.12 + uv + ruff, Rust (stable), Docker CLI, git + gh, AWS CLI v2, ripgrep, openssh-client, build-essential, `libnss3-tools` (for `certutil`, used to seed Chromium's CA store)
+**Pre-installed tools**: Claude Code, Node.js 22 LTS + pnpm, Python 3.14 + uv + ruff, Rust (stable), Docker CLI, git + gh, AWS CLI v2, ripgrep, openssh-client, gcc/g++/make (build-essential's contents), `libnss3-tools` (for `certutil`, used to seed Chromium's CA store)
 
 **Shims**: `xclip`/`xsel`/`pbcopy` (OSC 52 clipboard forwarding), `xdg-open`/`sensible-browser`/`www-browser`/`x-www-browser`/`$BROWSER` (OSC 7777 URL relay to the host browser), `rec`/`arecord` (audio FIFO for voice mode)
 
