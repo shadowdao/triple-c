@@ -37,6 +37,7 @@
 //!   check is the outer gate.
 
 use aws_config::SdkConfig;
+use crate::aws::ssm_api::{ssm_endpoint, SsmClient};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -193,7 +194,7 @@ fn last_arn_segment<'a>(s: &'a str, marker: &str) -> &'a str {
 /// An SDK error with its cause chain (the bare `Display` is often just
 /// "service error").
 fn sdk_error(e: &(dyn std::error::Error + 'static)) -> String {
-    format!("{}", aws_sdk_ssm::error::DisplayErrorContext(e))
+    format!("{}", aws_sdk_sts::error::DisplayErrorContext(e))
 }
 
 // ── The plugin ───────────────────────────────────────────────────────────────
@@ -459,8 +460,8 @@ struct SsmOpener {
     /// expiry. Each fetch from the provider can be a `credential_process`
     /// (an MFA or biometric prompt), an STS call or an SSO call, and the
     /// provider in `SdkConfig` is not the SDK's cached one.
-    plugin_creds: tokio::sync::Mutex<Option<aws_sdk_ssm::config::Credentials>>,
-    ssm: aws_sdk_ssm::Client,
+    plugin_creds: tokio::sync::Mutex<Option<aws_credential_types::Credentials>>,
+    ssm: SsmClient,
     region: String,
     plugin: PathBuf,
     target: String,
@@ -471,15 +472,17 @@ impl SessionOpener for SsmOpener {
     async fn open(&self, local_port: u16) -> Result<Running, String> {
         let out = self
             .ssm
-            .start_session()
-            .target(&self.target)
-            .document_name(PORT_FORWARD_DOCUMENT)
-            .parameters("portNumber", vec![self.remote_port.to_string()])
-            .parameters("localPortNumber", vec![local_port.to_string()])
-            .send()
+            .start_session(
+                &self.target,
+                PORT_FORWARD_DOCUMENT,
+                &[
+                    ("portNumber", vec![self.remote_port.to_string()]),
+                    ("localPortNumber", vec![local_port.to_string()]),
+                ],
+            )
             .await
             .map_err(|e| format!("Could not start the SSM session: {}", sdk_error(&e)))?;
-        let session_id = out.session_id().unwrap_or_default().to_string();
+        let session_id = out.session_id.clone();
         // From here the session exists on AWS's side. If this future is
         // dropped before it returns — a close or drop racing a reconnect, a
         // caller timing out the first open — the guard ends the session.
@@ -490,8 +493,8 @@ impl SessionOpener for SsmOpener {
         let response = Zeroizing::new(
             serde_json::json!({
                 "SessionId": session_id,
-                "StreamUrl": out.stream_url().unwrap_or_default(),
-                "TokenValue": out.token_value().unwrap_or_default(),
+                "StreamUrl": out.stream_url,
+                "TokenValue": out.token_value,
             })
             .to_string(),
         );
@@ -545,11 +548,11 @@ impl SessionOpener for SsmOpener {
     }
 }
 
-async fn terminate_session(ssm: &aws_sdk_ssm::Client, session_id: String) {
+async fn terminate_session(ssm: &SsmClient, session_id: String) {
     if session_id.is_empty() {
         return;
     }
-    let call = ssm.terminate_session().session_id(&session_id).send();
+    let call = ssm.terminate_session(&session_id);
     match tokio::time::timeout(TERMINATE_TIMEOUT, call).await {
         Ok(Ok(_)) => {}
         Ok(Err(e)) => log::warn!("TerminateSession {session_id}: {}", sdk_error(&e)),
@@ -560,7 +563,7 @@ async fn terminate_session(ssm: &aws_sdk_ssm::Client, session_id: String) {
 /// Ends a started session unless disarmed: on an error path explicitly, and
 /// on drop (a cancelled open) from a spawned task.
 struct SessionGuard {
-    ssm: aws_sdk_ssm::Client,
+    ssm: SsmClient,
     session_id: Option<String>,
 }
 
@@ -596,9 +599,9 @@ impl SsmOpener {
     /// `ResumeSession` calls. Without them a resume fails and the
     /// supervisor's full reconnect takes over, so a failure here is not fatal.
     async fn plugin_credentials(&self) -> Vec<(String, Zeroizing<String>)> {
-        use aws_sdk_ssm::config::ProvideCredentials;
+        use aws_credential_types::provider::ProvideCredentials;
         let mut cached = self.plugin_creds.lock().await;
-        let fresh = |c: &aws_sdk_ssm::config::Credentials| match c.expiry() {
+        let fresh = |c: &aws_credential_types::Credentials| match c.expiry() {
             None => true,
             Some(exp) => exp
                 .duration_since(std::time::SystemTime::now())
@@ -631,10 +634,6 @@ impl SsmOpener {
     }
 }
 
-fn ssm_endpoint(region: &str) -> String {
-    let suffix = if region.starts_with("cn-") { "amazonaws.com.cn" } else { "amazonaws.com" };
-    format!("https://ssm.{region}.{suffix}")
-}
 
 /// A free loopback port, for the plugin to bind. The plugin binds it a moment
 /// later, so another process can take it in between; the first connection
@@ -696,7 +695,7 @@ impl PortForward {
         let opener = SsmOpener {
             sdk: sdk.clone(),
             plugin_creds: Default::default(),
-            ssm: aws_sdk_ssm::Client::new(sdk),
+            ssm: SsmClient::new(sdk),
             region,
             plugin: find_plugin()?,
             target: task.ssm_target(),

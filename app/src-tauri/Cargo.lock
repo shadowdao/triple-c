@@ -599,29 +599,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "aws-sdk-ssm"
-version = "1.137.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "db5dffb9ec07fac5dbbf475396fbe1a4a319ee46528b7054662c518f18d00421"
-dependencies = [
- "arc-swap",
- "aws-credential-types",
- "aws-runtime",
- "aws-smithy-async",
- "aws-smithy-http",
- "aws-smithy-json",
- "aws-smithy-observability",
- "aws-smithy-runtime",
- "aws-smithy-runtime-api",
- "aws-smithy-schema",
- "aws-smithy-types",
- "aws-types",
- "fastrand",
- "regex-lite",
- "tracing",
-]
-
-[[package]]
 name = "aws-sdk-sso"
 version = "1.121.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5834,6 +5811,7 @@ dependencies = [
  "pin-project-lite",
  "quinn",
  "rustls",
+ "rustls-native-certs",
  "rustls-pki-types",
  "serde",
  "serde_json",
@@ -7501,8 +7479,8 @@ dependencies = [
  "aws-sdk-pricing",
  "aws-sdk-s3",
  "aws-sdk-secretsmanager",
- "aws-sdk-ssm",
  "aws-sdk-sts",
+ "aws-sigv4",
  "aws-smithy-async",
  "axum",
  "base64 0.22.1",
