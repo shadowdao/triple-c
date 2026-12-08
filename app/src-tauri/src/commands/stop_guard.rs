@@ -381,9 +381,11 @@ pub(crate) mod tests {
         let dry = wip_command(vec!["--dry-run".into()], DRY_RUN_TIMEOUT);
         assert_eq!(&dry[3..], &["20", WIP_PUSH, "--dry-run"]);
         assert_eq!(wip_command(Vec::new(), Duration::from_secs(3))[3], "1", "never 0 (no limit)");
-        // The image has coreutils' timeout where the argv says.
+        // The image has GNU coreutils' timeout where the argv says. 26.04
+        // defaults to uutils, so the Dockerfile has to ask for GNU explicitly.
         let df = include_str!("../../../../container/Dockerfile");
-        assert!(df.contains("ubuntu:24.04") || df.contains("ubuntu:noble"), "coreutils at /usr/bin");
+        assert!(df.contains("FROM ubuntu:"), "an Ubuntu base: coreutils at /usr/bin");
+        assert!(df.contains("coreutils-from-gnu"), "GNU timeout, which `-k` is written for");
     }
 
     #[test]

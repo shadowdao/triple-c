@@ -1503,14 +1503,14 @@ Everything else goes straight through to the program running in the container.
 
 ## What's Inside the Container
 
-The sandbox container (Ubuntu 24.04) comes pre-installed with:
+The sandbox container (Ubuntu 26.04 LTS) comes pre-installed with:
 
 | Tool | Version | Purpose |
 |------|---------|---------|
 | Claude Code | Latest | AI coding assistant (the tool being sandboxed) |
 | Node.js | 22 LTS | JavaScript/TypeScript development |
 | pnpm | Latest | Fast Node.js package manager |
-| Python | 3.12 | Python development |
+| Python | 3.14 | Python development |
 | uv | Latest | Fast Python package manager |
 | ruff | Latest | Python linter/formatter |
 | Rust | Stable | Rust development (via rustup) |
@@ -1520,7 +1520,7 @@ The sandbox container (Ubuntu 24.04) comes pre-installed with:
 | GitHub CLI (gh) | Latest | GitHub integration |
 | AWS CLI | v2 | AWS services and Bedrock |
 | ripgrep | Latest | Fast code search |
-| build-essential | — | C/C++ compiler toolchain |
+| gcc, g++, make | — | C/C++ compiler toolchain (build-essential's contents; the meta-package itself is left out because on 26.04 it swaps in uutils coreutils) |
 | openssh-client | — | SSH for git and remote access |
 
 The container also includes **clipboard shims** (`xclip`, `xsel`, `pbcopy`) that forward copy operations to the host via OSC 52, a **browser shim** (`triple-c-open`, installed as `xdg-open`, `sensible-browser`, `www-browser`, `x-www-browser` and `$BROWSER`) that relays URLs to your host browser — see [Opening URLs in Your Browser](#opening-urls-in-your-browser-url-relay) — and an **audio shim** (`rec`, `arecord`) for future voice mode support.
