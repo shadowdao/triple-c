@@ -391,6 +391,7 @@ mod tests {
             "ExpiredToken",
             "InvalidClientTokenId",
             "SignatureDoesNotMatch",
+            "InvalidSignatureException",
         ] {
             let text: &'static str =
                 Box::leak(format!("service error: unhandled error ({code})").into_boxed_str());
