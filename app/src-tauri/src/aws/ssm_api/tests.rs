@@ -6,16 +6,24 @@ use tokio::sync::mpsc;
 /// A server answering each request with the next canned response (status,
 /// body), and reporting every raw request it saw.
 async fn server(responses: Vec<(u16, &'static str)>) -> (String, mpsc::UnboundedReceiver<String>) {
+    server_dated(responses.into_iter().map(|(s, b)| (s, b, None)).collect()).await
+}
+
+/// [`server`], with a `Date` header on the answers that name one.
+async fn server_dated(
+    responses: Vec<(u16, &'static str, Option<String>)>,
+) -> (String, mpsc::UnboundedReceiver<String>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let (tx, rx) = mpsc::unbounded_channel();
     tokio::spawn(async move {
-        for (status, body) in responses {
+        for (status, body, date) in responses {
             let (mut sock, _) = listener.accept().await.unwrap();
             let req = read_request(&mut sock).await;
             let _ = tx.send(req);
+            let date = date.map(|d| format!("Date: {d}\r\n")).unwrap_or_default();
             let resp = format!(
-                "HTTP/1.1 {status} X\r\nContent-Type: application/x-amz-json-1.1\r\nx-amzn-RequestId: req-1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                "HTTP/1.1 {status} X\r\nContent-Type: application/x-amz-json-1.1\r\nx-amzn-RequestId: req-1\r\n{date}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
             );
             sock.write_all(resp.as_bytes()).await.unwrap();
@@ -195,8 +203,11 @@ fn error_codes_are_taken_from_any_of_the_protocol_s_spellings() {
     assert_eq!(sanitize_code("ThrottlingException:http://internal.amazon.com/"), "ThrottlingException");
     assert_eq!(sanitize_code("AccessDeniedException"), "AccessDeniedException");
     // No body at all: the header carries it; neither: the status names it.
-    assert_eq!(service_error(400, Some("InvalidParameters:x"), None, b"").code(), Some("InvalidParameters"));
-    assert_eq!(service_error(502, None, None, b"<html>").code(), Some("HTTP502"));
+    assert_eq!(service_error(400, Some("InvalidParameters:x"), None, b"", false).code(), Some("InvalidParameters"));
+    // Neither: no code at all, as with the SDK, so lookups go by status.
+    let e = service_error(502, None, None, b"<html>", false);
+    assert_eq!((e.code(), e.status()), (None, Some(502)));
+    assert_eq!(e.to_string(), "service error (HTTP 502)");
 }
 
 /// The provider runs once for many calls (a `credential_process` can be an
@@ -243,4 +254,67 @@ async fn no_provider_is_a_credentials_error_not_a_panic() {
 fn the_endpoint_is_the_real_regional_one() {
     assert_eq!(ssm_endpoint("eu-west-1"), "https://ssm.eu-west-1.amazonaws.com");
     assert_eq!(ssm_endpoint("cn-north-1"), "https://ssm.cn-north-1.amazonaws.com.cn");
+}
+
+/// A bare 403 / 404 (a gateway or WAF in front, no JSON) has no code, and the
+/// Parameter Store lookup reads it by status, exactly as it read the SDK's.
+#[tokio::test]
+async fn a_body_less_refusal_is_read_by_its_status() {
+    use crate::aws::environments::{get_parameter, Param};
+    let (url, _seen) = server(vec![(403, ""), (404, "")]).await;
+    let c = SsmClient::for_test(url, creds());
+    assert!(matches!(get_parameter(&c, "/a").await, Ok(Param::Denied)));
+    assert!(matches!(get_parameter(&c, "/a").await, Ok(Param::Missing)));
+}
+
+fn http_date(t: chrono::DateTime<chrono::Utc>) -> String {
+    t.format("%a, %d %b %Y %H:%M:%S GMT").to_string()
+}
+
+/// The SDK's clock-skew correction: an answer's `Date` shows our clock is off,
+/// the refused signature is retried, and the retry is signed on the server's time.
+#[tokio::test]
+async fn a_signature_refused_for_a_skewed_clock_is_retried_on_the_servers_time() {
+    let server_time = chrono::Utc::now() + chrono::Duration::minutes(20);
+    let (url, mut seen) = server_dated(vec![
+        (400, r#"{"__type":"InvalidSignatureException","message":"Signature expired"}"#, Some(http_date(server_time))),
+        (200, r#"{"Parameter":{"Value":"v"}}"#, Some(http_date(server_time))),
+    ])
+    .await;
+    let c = SsmClient::for_test(url, creds());
+    assert_eq!(c.get_parameter("/a").await.unwrap().unwrap().value.as_deref(), Some("v"));
+    seen.recv().await.unwrap();
+    let retry = seen.recv().await.unwrap();
+    let stamp = retry
+        .lines()
+        .find_map(|l| l.to_ascii_lowercase().strip_prefix("x-amz-date: ").map(str::to_string))
+        .expect("signed");
+    let signed = chrono::NaiveDateTime::parse_from_str(&stamp.to_uppercase(), "%Y%m%dT%H%M%SZ").unwrap().and_utc();
+    assert!((signed - server_time).num_seconds().abs() < 5, "signed at {signed}, server at {server_time}");
+}
+
+/// With the clocks in step, a refused signature is a wrong key: one request,
+/// no retries, so the user hears about it at once.
+#[tokio::test]
+async fn a_refused_signature_with_the_clocks_in_step_is_not_retried() {
+    let (url, mut seen) = server_dated(vec![
+        (400, r#"{"__type":"InvalidSignatureException","message":"bad"}"#, Some(http_date(chrono::Utc::now()))),
+        (200, "{}", None),
+    ])
+    .await;
+    let e = SsmClient::for_test(url, creds()).get_parameter("/a").await.unwrap_err();
+    assert_eq!(e.code(), Some("InvalidSignatureException"));
+    seen.recv().await.unwrap();
+    assert!(seen.try_recv().is_err(), "a second request was sent");
+}
+
+/// Credentials with no expiry are reloaded after 15 minutes, as the SDK's
+/// identity cache does, so a key rotated in the profile is picked up.
+#[test]
+fn credentials_without_an_expiry_are_reloaded_after_fifteen_minutes() {
+    let c = Credentials::new("AKIDTEST", "secret", None, None, "static");
+    let now = std::time::Instant::now();
+    assert!(fresh(&c, now, CREDENTIALS_BUFFER));
+    let old = now.checked_sub(Duration::from_secs(16 * 60)).expect("an instant 16 minutes ago");
+    assert!(!fresh(&c, old, CREDENTIALS_BUFFER));
 }

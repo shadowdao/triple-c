@@ -17,7 +17,9 @@
 //! - **Standard retries and the connection's timeouts**: 3 attempts with
 //!   jittered exponential backoff, on throttling, transient codes, 5xx and
 //!   transport failures; [`ATTEMPT_TIMEOUT`] per try, [`OPERATION_TIMEOUT`]
-//!   overall.
+//!   overall. Like the SDK, the server's `Date` on every answer corrects the
+//!   signing clock, and a signature refused while the clock was measurably
+//!   off is retried with the correction.
 //! - **Errors that classify the same.** A service error carries an
 //!   [`ErrorMetadata`] in its source chain and its code in its `Display`, so
 //!   `classify_sdk_error` finds the service's message and the
@@ -50,6 +52,12 @@ const BACKOFF_CAP: Duration = Duration::from_secs(20);
 /// Refresh cached credentials this long before they expire (the SDK's
 /// identity cache uses the same buffer).
 const CREDENTIALS_BUFFER: Duration = Duration::from_secs(5 * 60);
+/// Credentials with no expiry are reloaded after this long, as the SDK's
+/// identity cache does: a rotated key in a profile is picked up.
+const NO_EXPIRY_LIFETIME: Duration = Duration::from_secs(15 * 60);
+/// A signature refused while the server's clock differed from ours by more
+/// than this is a clock problem, worth one retry with the correction.
+const SKEW_WORTH_RETRYING: Duration = Duration::from_secs(60);
 /// Every answer here is small; a body past this is not SSM's.
 const MAX_BODY: usize = 1024 * 1024;
 
@@ -74,6 +82,15 @@ const RETRYABLE_CODES: &[&str] = &[
     "IDPCommunicationError",
 ];
 const RETRYABLE_STATUS: &[u16] = &[500, 502, 503, 504];
+/// What a request signed with a wrong clock is refused with.
+const CLOCK_SKEW_CODES: &[&str] = &[
+    "InvalidSignatureException",
+    "SignatureDoesNotMatch",
+    "RequestExpired",
+    "RequestTimeTooSkewed",
+    "RequestInTheFuture",
+    "AuthFailure",
+];
 
 /// The regional SSM endpoint: the one the session-manager plugin is also
 /// given, so the two can never disagree.
@@ -87,9 +104,13 @@ pub fn ssm_endpoint(region: &str) -> String {
 pub enum SsmError {
     /// The service answered with an error.
     Service {
-        code: String,
+        /// `None` when the answer named none (an empty or non-JSON body):
+        /// the lookups then go by `status` alone, as with the SDK.
+        code: Option<String>,
         status: u16,
         meta: ErrorMetadata,
+        /// The answer showed our clock off by more than [`SKEW_WORTH_RETRYING`].
+        clock_skewed: bool,
     },
     /// No credentials: the provider's own error is the source.
     Credentials(CredentialsError),
@@ -103,7 +124,7 @@ impl SsmError {
     /// The service's error code (`ParameterNotFound`, `AccessDeniedException`, ...).
     pub fn code(&self) -> Option<&str> {
         match self {
-            SsmError::Service { code, .. } => Some(code),
+            SsmError::Service { code, .. } => code.as_deref(),
             _ => None,
         }
     }
@@ -122,8 +143,11 @@ impl SsmError {
 
     fn retryable(&self) -> bool {
         match self {
-            SsmError::Service { code, status, .. } => {
-                RETRYABLE_CODES.contains(&code.as_str()) || RETRYABLE_STATUS.contains(status)
+            SsmError::Service { code, status, clock_skewed, .. } => {
+                let code = code.as_deref().unwrap_or_default();
+                RETRYABLE_CODES.contains(&code)
+                    || RETRYABLE_STATUS.contains(status)
+                    || (*clock_skewed && CLOCK_SKEW_CODES.contains(&code))
             }
             SsmError::Transport(_) => true,
             SsmError::Credentials(_) | SsmError::Build(_) => false,
@@ -135,7 +159,8 @@ impl std::fmt::Display for SsmError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             // The code is in the text: `classify_sdk_error` matches on it.
-            SsmError::Service { code, status, .. } => write!(f, "service error {code} (HTTP {status})"),
+            SsmError::Service { code: Some(code), status, .. } => write!(f, "service error {code} (HTTP {status})"),
+            SsmError::Service { code: None, status, .. } => write!(f, "service error (HTTP {status})"),
             SsmError::Credentials(_) => write!(f, "failed to load credentials"),
             SsmError::Transport(m) => write!(f, "no response from SSM: {m}"),
             SsmError::Build(m) => write!(f, "could not build the SSM request: {m}"),
@@ -201,11 +226,15 @@ pub struct SsmClient {
 }
 
 struct Inner {
-    http: reqwest::Client,
+    /// `Err` if the locked-down client could not be built: every call then
+    /// fails, rather than falling back to one that honours a proxy.
+    http: Result<reqwest::Client, String>,
     endpoint: String,
     region: Option<String>,
     provider: Option<SharedCredentialsProvider>,
-    cached: tokio::sync::Mutex<Option<Credentials>>,
+    cached: tokio::sync::Mutex<Option<(Credentials, std::time::Instant)>>,
+    /// Server time minus ours, in milliseconds, from the last answer's `Date`.
+    skew_ms: std::sync::atomic::AtomicI64,
     backoff_base: Duration,
 }
 
@@ -230,7 +259,7 @@ impl SsmClient {
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(ATTEMPT_TIMEOUT)
             .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+            .map_err(|e| e.to_string());
         SsmClient {
             inner: Arc::new(Inner {
                 http,
@@ -238,6 +267,7 @@ impl SsmClient {
                 region,
                 provider,
                 cached: Default::default(),
+                skew_ms: Default::default(),
                 backoff_base,
             }),
         }
@@ -264,7 +294,7 @@ impl SsmClient {
     /// than [`CREDENTIALS_BUFFER`] left.
     pub async fn credentials(&self) -> Result<Credentials, SsmError> {
         let mut cached = self.inner.cached.lock().await;
-        if let Some(c) = cached.as_ref().filter(|c| fresh(c, CREDENTIALS_BUFFER)) {
+        if let Some((c, _)) = cached.as_ref().filter(|(c, at)| fresh(c, *at, CREDENTIALS_BUFFER)) {
             return Ok(c.clone());
         }
         let provider = self.inner.provider.as_ref().ok_or_else(|| {
@@ -273,7 +303,7 @@ impl SsmClient {
             ))
         })?;
         let c = provider.provide_credentials().await.map_err(SsmError::Credentials)?;
-        *cached = Some(c.clone());
+        *cached = Some((c.clone(), std::time::Instant::now()));
         Ok(c)
     }
 
@@ -381,7 +411,7 @@ impl SsmClient {
             .identity(&identity)
             .region(region)
             .name(SIGNING_NAME)
-            .time(SystemTime::now())
+            .time(self.now())
             .settings(SigningSettings::default())
             .build()
             .map_err(|e| SsmError::Build(e.to_string()))?
@@ -392,7 +422,8 @@ impl SsmClient {
             .map_err(|e| SsmError::Build(e.to_string()))?
             .into_parts();
 
-        let mut req = self.inner.http.post(&url).body(body.to_vec());
+        let http = self.inner.http.as_ref().map_err(|e| SsmError::Build(format!("HTTP client: {e}")))?;
+        let mut req = http.post(&url).body(body.to_vec());
         for (k, v) in unsigned.iter().filter(|(k, _)| *k != "host") {
             req = req.header(*k, *v);
         }
@@ -406,6 +437,7 @@ impl SsmClient {
             .get("x-amzn-errortype")
             .and_then(|v| v.to_str().ok())
             .map(str::to_string);
+        let clock_skewed = self.record_skew(resp.headers().get("date").and_then(|v| v.to_str().ok()));
         let request_id = resp
             .headers()
             .get("x-amzn-requestid")
@@ -415,14 +447,36 @@ impl SsmClient {
         if (200..300).contains(&status) {
             return Ok(bytes);
         }
-        Err(service_error(status, header_type.as_deref(), request_id.as_deref(), &bytes))
+        Err(service_error(status, header_type.as_deref(), request_id.as_deref(), &bytes, clock_skewed))
+    }
+
+    /// Our clock, corrected by the last measured skew.
+    fn now(&self) -> SystemTime {
+        let ms = self.inner.skew_ms.load(std::sync::atomic::Ordering::Relaxed);
+        let now = SystemTime::now();
+        if ms >= 0 {
+            now + Duration::from_millis(ms as u64)
+        } else {
+            now - Duration::from_millis(ms.unsigned_abs())
+        }
+    }
+
+    /// Records the skew an answer's `Date` header shows; whether it is large.
+    fn record_skew(&self, date: Option<&str>) -> bool {
+        let Some(server) = date.and_then(|d| chrono::DateTime::parse_from_rfc2822(d).ok()) else {
+            return false;
+        };
+        let ms = server.timestamp_millis() - chrono::Utc::now().timestamp_millis();
+        self.inner.skew_ms.store(ms, std::sync::atomic::Ordering::Relaxed);
+        ms.unsigned_abs() > SKEW_WORTH_RETRYING.as_millis() as u64
     }
 }
 
-/// Whether `c` has more than `buffer` left (or no expiry at all).
-fn fresh(c: &Credentials, buffer: Duration) -> bool {
+/// Whether `c` (loaded at `loaded`) has more than `buffer` left. Credentials
+/// with no expiry count as [`NO_EXPIRY_LIFETIME`] from when they were loaded.
+fn fresh(c: &Credentials, loaded: std::time::Instant, buffer: Duration) -> bool {
     match c.expiry() {
-        None => true,
+        None => loaded.elapsed() + buffer < NO_EXPIRY_LIFETIME,
         Some(exp) => exp
             .duration_since(SystemTime::now())
             .map(|left| left > buffer)
@@ -449,7 +503,13 @@ async fn read_capped(mut resp: reqwest::Response) -> Result<Vec<u8>, SsmError> {
 
 /// A JSON-protocol error: the code from `__type` (or the `x-amzn-ErrorType`
 /// header), the message from `message` / `Message`.
-fn service_error(status: u16, header_type: Option<&str>, request_id: Option<&str>, body: &[u8]) -> SsmError {
+fn service_error(
+    status: u16,
+    header_type: Option<&str>,
+    request_id: Option<&str>,
+    body: &[u8],
+    clock_skewed: bool,
+) -> SsmError {
     let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
     let raw = v
         .get("__type")
@@ -458,20 +518,23 @@ fn service_error(status: u16, header_type: Option<&str>, request_id: Option<&str
         .or(header_type)
         .unwrap_or("");
     let code = sanitize_code(raw);
-    let code = if code.is_empty() { format!("HTTP{status}") } else { code };
+    let code = (!code.is_empty()).then_some(code);
     let message = v
         .get("message")
         .or(v.get("Message"))
         .and_then(Value::as_str)
         .map(str::to_string);
-    let mut meta = ErrorMetadata::builder().code(code.clone());
+    let mut meta = ErrorMetadata::builder();
+    if let Some(c) = &code {
+        meta = meta.code(c.clone());
+    }
     if let Some(m) = message {
         meta = meta.message(m);
     }
     if let Some(id) = request_id {
         meta = meta.custom("request_id", id.to_string());
     }
-    SsmError::Service { code, status, meta: meta.build() }
+    SsmError::Service { code, status, meta: meta.build(), clock_skewed }
 }
 
 /// `com.amazonaws.ssm#ParameterNotFound:http://...` → `ParameterNotFound`.
