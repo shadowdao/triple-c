@@ -179,10 +179,10 @@ pub struct SandboxSweepReport {
     pub failed: Vec<(String, String)>,
 }
 
-/// List, decide, remove. Never fails the caller.
-pub async fn sweep_old_sandbox_tags(configured_image: &str) -> Result<SandboxSweepReport, String> {
+/// List and decide, removing nothing: the tags a sweep would remove now.
+pub async fn plan_sandbox_sweep(configured_image: &str) -> Result<Vec<String>, String> {
     use bollard::container::ListContainersOptions;
-    use bollard::image::{ListImagesOptions, RemoveImageOptions};
+    use bollard::image::ListImagesOptions;
 
     let docker = super::super::client::get_docker()?;
     let images: Vec<ImageFacts> = docker
@@ -218,8 +218,17 @@ pub async fn sweep_old_sandbox_tags(configured_image: &str) -> Result<SandboxSwe
         })
         .collect();
 
+    Ok(sandbox_tags_to_sweep(&images, &containers, configured_image))
+}
+
+/// Plan, then remove. Never fails the caller.
+pub async fn sweep_old_sandbox_tags(configured_image: &str) -> Result<SandboxSweepReport, String> {
+    use bollard::image::RemoveImageOptions;
+
+    let tags = plan_sandbox_sweep(configured_image).await?;
+    let docker = super::super::client::get_docker()?;
     let mut report = SandboxSweepReport::default();
-    for tag in sandbox_tags_to_sweep(&images, &containers, configured_image) {
+    for tag in tags {
         // By tag, never by id; and never forced.
         match docker
             .remove_image(
@@ -399,6 +408,18 @@ mod tests {
         snap.labels.insert(LABEL_IMAGE.to_string(), String::new());
         let images = [snap, image("", &[&format!("{GHCR}:aaa")])];
         assert_eq!(sandbox_tags_to_sweep(&images, &[], CONFIGURED), vec![format!("{GHCR}:aaa")]);
+    }
+
+    /// Read-only against a real daemon: prints what a sweep would remove and
+    /// removes nothing. `cargo test --lib plan_against_the_daemon -- --ignored --nocapture`
+    #[tokio::test]
+    #[ignore = "needs a Docker daemon; read-only"]
+    async fn plan_against_the_daemon() {
+        let plan = plan_sandbox_sweep(CONFIGURED).await.expect("daemon reachable");
+        println!("would remove: {:?}", plan);
+        for tag in &plan {
+            assert!(is_sweepable_sandbox_tag(tag), "{}", tag);
+        }
     }
 
     #[test]
