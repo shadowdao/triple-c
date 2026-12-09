@@ -1,5 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
-import type { Project, ProjectPath, NewProjectHost, RemoveProjectOptions, WipChoice, UnsavedWork, WorkspaceStatus, ProjectRemovalReport, ProjectResetOutcome, ContainerInfo, AppSettings, SettingsImportPreview, SettingsImportOutcome, UpdateInfo, ImageUpdateInfo, FileEntry, FileContents, WebTerminalInfo, SttStatus, GatewayStatus, InstallOptions, DockerStatus, ClaudeSession, ContainerCapabilities, ScheduledTask, ScheduledTaskInput, SchedulerNotification, AuthBridgeStatus, BrowserViewStatus, BrowserViewPopoutState, BrowserPageState, PlaywrightDetection, BrowserSetupOutcome, BrowserInstallTarget, ContainerStaleness, MigrationOptions, MigrationReport, MigrationState, ClearTokenOutcome, CaCertInfo, UploadOutcome, Note, ViewerFile, ViewerPoll, ViewerSaved, ViewerState, FileDiff, InstallScope, ItemUpdate, Marketplace, MarketplaceAccount, MarketplaceItemRef, MarketplaceSnapshot, ProjectSyncResult, SyncReport, HostConnection, CallerIdentity, PermissionReport, PolicyFile, HourlyEstimate, AwsWorkspaceConfig, Tier, EnvironmentScan, NetworkChoice, ModuleKind, Ec2Choice, Ec2Compute, Ec2InstanceTable, Ec2Capacity, SavedBundle, OpenedTerminal, WorkspaceTerminal, ReattachOutcome } from "./types";
+import type { Project, ProjectPath, NewProjectHost, RemoveProjectOptions, WipChoice, UnsavedWork, WorkspaceStatus, ProjectRemovalReport, ProjectResetOutcome, ContainerInfo, AppSettings, SettingsImportPreview, SettingsImportOutcome, UpdateInfo, ImageUpdateInfo, FileEntry, FileContents, WebTerminalInfo, SttStatus, GatewayStatus, InstallOptions, DockerStatus, ClaudeSession, ContainerCapabilities, ScheduledTask, ScheduledTaskInput, SchedulerNotification, AuthBridgeStatus, BrowserViewStatus, BrowserViewPopoutState, BrowserPageState, PlaywrightDetection, BrowserSetupOutcome, BrowserInstallTarget, ContainerStaleness, MigrationOptions, MigrationReport, MigrationState, ClearTokenOutcome, CaCertInfo, UploadOutcome, Note, ViewerFile, ViewerPoll, ViewerSaved, ViewerState, FileDiff, InstallScope, ItemUpdate, Marketplace, MarketplaceAccount, MarketplaceItemRef, MarketplaceSnapshot, ProjectSyncResult, SyncReport, HostConnection, CallerIdentity, PermissionReport, PolicyFile, HourlyEstimate, AwsWorkspaceConfig, Tier, EnvironmentScan, NetworkChoice, ModuleKind, Ec2Choice, Ec2Compute, Ec2InstanceTable, Ec2Capacity, SavedBundle, OpenedTerminal, WorkspaceTerminal, ReattachOutcome, OrphanVolumeReport, VolumeSizes, ProjectDiskUsage, CacheClearReport } from "./types";
 
 // Docker
 export const checkDocker = () => invoke<boolean>("check_docker");
@@ -664,3 +664,18 @@ export const testMarketplaceAccount = (accountId: string) =>
 export const removeMarketplaceAccount = (accountId: string) =>
   invoke<AppSettings>("remove_marketplace_account", { accountId });
 export const marketplaceGhHostAvailable = () => invoke<boolean>("marketplace_gh_host_available");
+
+// Disk (triple-c#89). Sizes come from one shared, cached `docker system df`
+// that can take minutes on a big host; a call answers `pending` after a
+// bounded wait and the measurement carries on.
+export const listOrphanVolumes = () => invoke<OrphanVolumeReport>("list_orphan_volumes");
+/** `confirmation` must be the volume's name; the backend re-checks it and
+ *  re-runs orphan detection before deleting. */
+export const deleteOrphanVolume = (name: string, confirmation: string) =>
+  invoke<void>("delete_orphan_volume", { name, confirmation });
+export const getVolumeSizes = (refresh = false) =>
+  invoke<VolumeSizes>("get_volume_sizes", { refresh });
+export const getProjectDiskUsage = (projectId: string, refresh = false) =>
+  invoke<ProjectDiskUsage>("get_project_disk_usage", { projectId, refresh });
+export const clearProjectCaches = (projectId: string) =>
+  invoke<CacheClearReport>("clear_project_caches", { projectId });
