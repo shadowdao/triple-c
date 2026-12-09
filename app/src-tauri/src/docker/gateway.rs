@@ -29,13 +29,13 @@ use bollard::models::{HostConfig, Mount, MountTypeEnum, PortBinding};
 use bollard::network::InspectNetworkOptions;
 use bollard::Docker;
 use futures_util::StreamExt;
-use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::sync::OnceLock;
 use tokio::sync::{Mutex, OnceCell};
 
 use super::client::get_docker;
+use super::service_image::{self, sha256_hex, ChosenImage, PresentImages};
 use crate::models::gateway_settings::{GatewaySettings, GatewayStatus};
 use crate::storage::secure;
 
@@ -87,82 +87,85 @@ pub(crate) fn sidecar_config(settings: &GatewaySettings) -> String {
 /// build made by an app version with a different pin *or* a different
 /// Dockerfile/config then simply doesn't match, instead of quietly winning
 /// over the current image the way the old `triple-c-gateway:latest` tag did.
-/// Builds tagged `latest` by earlier app versions are no longer used.
+///
+/// Builds tagged `latest` by earlier app versions are not reused, even when
+/// they were built from this same pin (v0.4.43–v0.4.45 were): nothing in such
+/// an image records the build context it came from. Its inherited upstream
+/// labels identify the LiteLLM base, but not the `config.yaml` and `CMD`
+/// layered on top, and a build from an unmerged branch at the same pin looks
+/// identical. Proving it equivalent would mean per-architecture layer chain
+/// ids plus reading files back out of the image — for a case one Pull or
+/// Build resolves. They are swept instead (see [`is_stale_local_tag`]).
 const GATEWAY_LOCAL_REPO: &str = "triple-c-gateway";
-
-/// The LiteLLM release this app is pinned to — the tag of
-/// [`GATEWAY_REGISTRY_REPO`]:[`GATEWAY_LITELLM_VERSION`], e.g. `v1.106.6`.
-fn pinned_litellm_version() -> &'static str {
-    GATEWAY_LITELLM_VERSION
-}
 
 fn local_image_ref() -> String {
     static REF: OnceLock<String> = OnceLock::new();
     REF.get_or_init(|| {
-        // config.yaml is hashed whole: a `#` line can sit inside a block
-        // scalar there, and it is rarely edited.
-        let context = sha256_hex(&format!(
-            "{}\0{}",
-            significant_lines(GATEWAY_DOCKERFILE),
-            GATEWAY_DEFAULT_CONFIG
-        ));
         format!(
             "{}:{}-{}",
             GATEWAY_LOCAL_REPO,
-            pinned_litellm_version(),
-            &context[..8]
+            GATEWAY_LITELLM_VERSION,
+            service_image::build_context_hash(GATEWAY_DOCKERFILE, &[GATEWAY_DEFAULT_CONFIG])
         )
     })
     .clone()
 }
 
-/// The Dockerfile minus full-line comments and blank lines, so rewording a
-/// comment in a later release doesn't make every local build look outdated.
-/// Parser directives (`# syntax=`, `# escape=`, `# check=`) look like comments
-/// but change the build, so they are kept.
-fn significant_lines(text: &str) -> String {
-    text.lines()
-        .map(str::trim_end)
-        .filter(|l| {
-            let t = l.trim_start();
-            if t.is_empty() {
-                return false;
-            }
-            match t.strip_prefix('#') {
-                None => true,
-                Some(rest) => rest
-                    .split_once('=')
-                    .map(|(key, _)| key.trim())
-                    .is_some_and(|key| matches!(key, "syntax" | "escape" | "check")),
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
+/// Ids of the locally present images that carry the current pin. An error
+/// only when the answer is unknown (see [`service_image::present_images`]).
+async fn pinned_images() -> Result<PresentImages, String> {
+    service_image::present_images(&local_image_ref(), &registry_image_ref()).await
 }
 
-/// The image the gateway container should run, and its content id. The id goes
-/// into the container fingerprint so that a newly pulled or rebuilt image
-/// recreates the container instead of leaving the old one running.
-#[derive(Debug, Clone, PartialEq)]
-struct ChosenImage {
-    reference: String,
-    id: String,
+/// The image to run among the pinned ones: the local build, then the registry
+/// image. Both references name the pin, so either is current.
+fn chosen_pinned(pinned: &PresentImages) -> Option<ChosenImage> {
+    service_image::chosen_image(pinned, &local_image_ref(), &registry_image_ref())
 }
 
-/// Local build first (same precedence as the STT container), then the pinned
-/// upstream image. Both references name the pin, so either is current.
-fn choose_gateway_image(local_id: Option<String>, registry_id: Option<String>) -> Option<ChosenImage> {
-    local_id
-        .map(|id| ChosenImage {
-            reference: local_image_ref(),
-            id,
-        })
-        .or_else(|| {
-            registry_id.map(|id| ChosenImage {
-                reference: registry_image_ref(),
-                id,
-            })
-        })
+/// Whether a `triple-c-gateway` tag may be swept once the gateway runs on the
+/// current pin: a legacy `latest`, or a `<pin>-<hash>` build for a pin
+/// **strictly older** than `pin`.
+///
+/// Not "every tag but the current one": a dev build and a release can share a
+/// daemon, and a build for the *same* pin with another context hash — or for a
+/// newer pin — is most likely the other install's current image. An older pin
+/// is one no newer app version will run again, and the other install's own
+/// container (running or stopped) still protects it while it is in use. A
+/// pin that doesn't order plainly (`v1.80.0-stable`) or a tag of any other
+/// shape is kept.
+fn is_stale_local_tag(tag: &str, pin: &str) -> bool {
+    if tag == "latest" {
+        return true;
+    }
+    let Some((tag_pin, hash)) = tag.rsplit_once('-') else {
+        return false;
+    };
+    if hash.len() != 8 || !hash.chars().all(|c| c.is_ascii_hexdigit()) {
+        return false;
+    }
+    match (service_image::parse_release(tag_pin), service_image::parse_release(pin)) {
+        (Some(old), Some(current)) => old < current,
+        _ => false,
+    }
+}
+
+/// Best-effort, detached: removes stale local gateway builds (see
+/// [`is_stale_local_tag`]) after the gateway is running on `current`.
+fn spawn_local_image_sweep(current: &ChosenImage, pinned: &PresentImages) {
+    let mut keep: HashSet<String> = [pinned.local.clone(), pinned.registry.clone()]
+        .into_iter()
+        .flatten()
+        .collect();
+    keep.insert(current.id.clone());
+    tokio::spawn(async move {
+        service_image::sweep_stale_tags(
+            GATEWAY_LOCAL_REPO,
+            |tag| is_stale_local_tag(tag, GATEWAY_LITELLM_VERSION),
+            keep,
+        )
+        .await;
+    });
 }
 
 /// The existing gateway container, as far as `ensure` and status need it.
@@ -175,58 +178,12 @@ struct GatewayContainer {
     image_id: Option<String>,
 }
 
-/// Ids of the locally present images that carry the current pin.
-#[derive(Debug, Clone, Default, PartialEq)]
-struct PinnedImages {
-    local: Option<String>,
-    registry: Option<String>,
-}
-
-impl PinnedImages {
-    fn chosen(&self) -> Option<ChosenImage> {
-        choose_gateway_image(self.local.clone(), self.registry.clone())
-    }
-}
-
-/// A failed lookup of one image doesn't hide the other. An error is returned
-/// only when it leaves the answer unknown — so "Docker is unreachable" is not
-/// mistaken for "image missing".
-async fn pinned_images() -> Result<PinnedImages, String> {
-    let (local_ref, registry_ref) = (local_image_ref(), registry_image_ref());
-    let (local, registry) = tokio::join!(
-        super::migration::image_id(&local_ref),
-        super::migration::image_id(&registry_ref)
-    );
-    match (local, registry) {
-        (Ok(local), Ok(registry)) => Ok(PinnedImages { local, registry }),
-        // The local build is preferred, so it alone decides when present.
-        (Ok(Some(local)), Err(e)) => {
-            log::warn!("{}", e);
-            Ok(PinnedImages {
-                local: Some(local),
-                registry: None,
-            })
-        }
-        // But a failed lookup of the preferred local build leaves the answer
-        // unknown even when the registry image is there: choosing the
-        // registry image would swap a working local-build gateway over.
-        (Err(e), _) | (_, Err(e)) => Err(e),
-    }
-}
-
-/// Whether the container should be moved onto `pinned` — the image half of
-/// [`needs_recreate`]. A container whose image id is unknown counts as not on
-/// it, in both places.
-fn image_switch_pending(existing_image_id: Option<&str>, pinned: &ChosenImage) -> bool {
-    existing_image_id != Some(pinned.id.as_str())
-}
-
 /// Status's `image_outdated`: the container exists and isn't on a pinned
-/// image. With a pinned image present this is exactly [`image_switch_pending`]
-/// — what the next start or settings save acts on. With none (`Some(None)`) it
-/// is outdated, but `ensure` keeps it as is until one is pulled or built.
-/// `None` means the image check failed: unknown is reported as not outdated
-/// rather than guessed.
+/// image. With a pinned image present this is exactly
+/// [`service_image::image_switch_pending`] — what the next start or settings
+/// save acts on. With none (`Some(None)`) it is outdated, but `ensure` keeps
+/// it as is until one is pulled or built. `None` means the image check
+/// failed: unknown is reported as not outdated rather than guessed.
 fn container_image_outdated(
     container_exists: bool,
     container_image_id: Option<&str>,
@@ -234,7 +191,7 @@ fn container_image_outdated(
 ) -> bool {
     match chosen {
         _ if !container_exists => false,
-        Some(Some(pinned)) => image_switch_pending(container_image_id, pinned),
+        Some(Some(pinned)) => service_image::image_switch_pending(container_image_id, pinned),
         Some(None) => true,
         None => false,
     }
@@ -406,20 +363,13 @@ fn needs_recreate(
     existing_image_id: Option<&str>,
     pinned: Option<&ChosenImage>,
 ) -> bool {
-    existing_fingerprint != fingerprint
-        || pinned.is_some_and(|p| image_switch_pending(existing_image_id, p))
-}
-
-fn sha256_hex(input: &str) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(input.as_bytes());
-    format!("{:x}", hasher.finalize())
+    service_image::needs_recreate(existing_fingerprint != fingerprint, existing_image_id, pinned)
 }
 
 pub async fn get_gateway_status(settings: &GatewaySettings) -> Result<GatewayStatus, String> {
     let (pinned, container) = tokio::join!(pinned_images(), find_gateway_container());
     let chosen = match pinned {
-        Ok(p) => Some(p.chosen()),
+        Ok(p) => Some(chosen_pinned(&p)),
         Err(e) => {
             log::warn!("Gateway image check failed: {}", e);
             None
@@ -791,46 +741,22 @@ async fn ensure_gateway_running_locked(
     let secret_version = secure::get_gateway_secret_version()?.unwrap_or_default();
     let (existing, pinned) = tokio::join!(find_gateway_container(), pinned_images());
     let existing = existing?;
-    // A failed image lookup must not fail a gateway that's fine as it is: it
-    // takes the same path as "no pinned image" and keeps the current image.
-    let mut lookup_error = None;
-    let chosen = match pinned {
-        Ok(pinned) => pinned.chosen(),
-        Err(e) => {
-            log::warn!("Gateway image check failed: {}", e);
-            lookup_error = Some(e);
-            None
-        }
-    };
-    let on_pin = chosen.is_some();
-    let image = match chosen {
-        Some(image) => image,
-        // No pinned image yet (after an app update moved the pin, until the
-        // user pulls or builds). Never tear down a working gateway over that:
-        // keep it on the image it already runs — recreated with the new
-        // config if that changed — and let status report it as outdated.
-        None => match existing.as_ref().and_then(|c| c.image_id.clone()) {
-            Some(id) => {
-                log::warn!(
-                    "Gateway image for LiteLLM {} not present; keeping the gateway on its current image {}",
-                    pinned_litellm_version(),
-                    id
-                );
-                ChosenImage {
-                    reference: id.clone(),
-                    id,
-                }
-            }
-            None => {
-                return Err(match lookup_error {
-                    Some(e) => e,
-                    None => format!(
-                        "Gateway image for LiteLLM {} not found. Please pull or build the image first.",
-                        pinned_litellm_version()
-                    ),
-                })
-            }
+    let (image, on_pin) = service_image::image_to_run(
+        "Gateway",
+        pinned.as_ref().map(chosen_pinned).map_err(Clone::clone),
+        existing.as_ref().and_then(|c| c.image_id.as_deref()),
+        || {
+            format!(
+                "Gateway image for LiteLLM {} not found. Please pull or build the image first.",
+                GATEWAY_LITELLM_VERSION
+            )
         },
+    )?;
+    // Moved onto (or already on) the pinned image: older local builds can go.
+    let sweep_after = |image: &ChosenImage| {
+        if let (true, Ok(pinned)) = (on_pin, &pinned) {
+            spawn_local_image_sweep(image, pinned);
+        }
     };
 
     let fingerprint = gateway_fingerprint(&config_shape(settings, &binding), &secret_version);
@@ -849,13 +775,13 @@ async fn ensure_gateway_running_locked(
             existing_image_id.as_deref(),
             pinned,
         ) {
-            if state == "running" {
-                return get_gateway_status(settings).await;
+            if state != "running" {
+                docker
+                    .start_container(&id, None::<StartContainerOptions<String>>)
+                    .await
+                    .map_err(|e| format!("Failed to start gateway container: {}", e))?;
             }
-            docker
-                .start_container(&id, None::<StartContainerOptions<String>>)
-                .await
-                .map_err(|e| format!("Failed to start gateway container: {}", e))?;
+            sweep_after(&image);
             return get_gateway_status(settings).await;
         }
 
@@ -889,6 +815,7 @@ async fn ensure_gateway_running_locked(
         settings.valid_models().len(),
         image.reference
     );
+    sweep_after(&image);
     get_gateway_status(settings).await
 }
 
@@ -1071,7 +998,7 @@ mod tests {
 
     #[test]
     fn local_builds_are_tagged_with_the_pin_and_context() {
-        let v = pinned_litellm_version();
+        let v = GATEWAY_LITELLM_VERSION;
         assert!(v.starts_with('v') && !v.contains(['/', '@', ':']), "bad pin tag {v:?}");
         let tag = local_image_ref();
         let suffix = tag
@@ -1079,6 +1006,40 @@ mod tests {
             .expect("tag is repo:pin-hash");
         assert_eq!(suffix.len(), 8);
         assert!(suffix.chars().all(|c| c.is_ascii_hexdigit()));
+    }
+
+    #[test]
+    fn the_local_build_tag_is_unchanged_by_the_shared_helper() {
+        // What builds since #69 were tagged with; a different hash would make
+        // every one of them look outdated.
+        let context = sha256_hex(&format!(
+            "{}\0{}",
+            service_image::significant_lines(GATEWAY_DOCKERFILE),
+            GATEWAY_DEFAULT_CONFIG
+        ));
+        assert_eq!(
+            local_image_ref(),
+            format!("triple-c-gateway:{}-{}", GATEWAY_LITELLM_VERSION, &context[..8])
+        );
+    }
+
+    #[test]
+    fn only_legacy_and_older_pin_builds_are_stale() {
+        let pin = "v1.106.6";
+        assert!(is_stale_local_tag("latest", pin));
+        assert!(is_stale_local_tag("v1.96.0-1a2b3c4d", pin));
+        assert!(is_stale_local_tag("v1.106.5-1a2b3c4d", pin));
+        // The current pin, at any build hash: possibly another install's.
+        assert!(!is_stale_local_tag("v1.106.6-1a2b3c4d", pin));
+        assert!(!is_stale_local_tag(local_image_ref().split_once(':').unwrap().1, GATEWAY_LITELLM_VERSION));
+        // A newer pin: a newer install's.
+        assert!(!is_stale_local_tag("v1.200.0-1a2b3c4d", pin));
+        // Anything not plainly ours, or not orderable.
+        assert!(!is_stale_local_tag("mine", pin));
+        assert!(!is_stale_local_tag("v1.96.0", pin));
+        assert!(!is_stale_local_tag("v1.96.0-xyz", pin));
+        assert!(!is_stale_local_tag("v1.80.0-stable-1a2b3c4d", pin));
+        assert!(!is_stale_local_tag("v1.96.0-1a2b3c4d", "v1.200.0-stable"));
     }
 
     #[test]
@@ -1106,15 +1067,19 @@ mod tests {
 
     #[test]
     fn local_build_wins_then_registry_then_nothing() {
+        let present = |local: Option<&str>, registry: Option<&str>| PresentImages {
+            local: local.map(str::to_string),
+            registry: registry.map(str::to_string),
+        };
         assert_eq!(
-            choose_gateway_image(Some("sha256:local".into()), Some("sha256:reg".into())),
+            chosen_pinned(&present(Some("sha256:local"), Some("sha256:reg"))),
             Some(chosen(&local_image_ref(), "sha256:local"))
         );
         assert_eq!(
-            choose_gateway_image(None, Some("sha256:reg".into())),
+            chosen_pinned(&present(None, Some("sha256:reg"))),
             Some(chosen(&registry_image_ref(), "sha256:reg"))
         );
-        assert_eq!(choose_gateway_image(None, None), None);
+        assert_eq!(chosen_pinned(&present(None, None)), None);
     }
 
     #[test]
@@ -1131,19 +1096,6 @@ mod tests {
         // that it isn't on the pinned image.
         assert!(container_image_outdated(true, None, Some(Some(&pinned))));
         assert!(needs_recreate("fp", "fp", None, Some(&pinned)));
-    }
-
-    #[test]
-    fn comment_edits_dont_change_the_local_build_tag() {
-        let a = "# about\nFROM x\n\n  # indented note\nRUN y\n";
-        let b = "# reworded\nFROM x\nRUN y\n# trailing\n";
-        assert_eq!(significant_lines(a), significant_lines(b));
-        assert_ne!(significant_lines(a), significant_lines("FROM x\nRUN z\n"));
-        // A parser directive changes the build.
-        assert_ne!(
-            significant_lines(b),
-            significant_lines(&format!("# syntax=docker/dockerfile:1.7\n{b}"))
-        );
     }
 
     #[test]
