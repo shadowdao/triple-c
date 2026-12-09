@@ -11,6 +11,7 @@ import {
   uploadHostFileToTerminal,
   openUrlExternal,
   openFileViewer,
+  awsSsoRefresh,
 } from "../../lib/tauri-commands";
 import {
   chooseSignInTarget,
@@ -2160,6 +2161,7 @@ describe("persistent AWS terminals", () => {
 
   beforeEach(() => {
     reattachTerminalSession.mockReset();
+    vi.mocked(awsSsoRefresh).mockClear();
   });
 
   it("a reopened tab attaches only once its listeners are up, replaying history", async () => {
@@ -2240,6 +2242,64 @@ describe("persistent AWS terminals", () => {
     });
     await settle();
     expect(document.querySelector(URL_TOAST_SELECTOR)).not.toBeNull();
+  });
+
+  it("a retry after a failed attach does not replay the history a second time", async () => {
+    // The backend emits the replay before it attaches; this attach then fails
+    // (the tunnel dropped), so the tab retries.
+    const emitReplay = () =>
+      ptyOutput.listeners.get("terminal-output-s1")!({
+        payload: Array.from(new TextEncoder().encode("old history ###TRIPLE_C_SSO_REFRESH###\r\n")),
+      });
+    reattachTerminalSession
+      .mockImplementationOnce(async (_p: string, _s: string, rows: number | null) => {
+        if (rows !== null) emitReplay();
+        throw new Error("not connected");
+      })
+      .mockImplementation(async (_p: string, _s: string, rows: number | null) => {
+        if (rows !== null) emitReplay();
+        return { outcome: "reattached", kind: "claude", name: null };
+      });
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    mountPersistent(true);
+    await settle();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(3100);
+    });
+    await settle();
+    vi.useRealTimers();
+    expect(reattachTerminalSession).toHaveBeenCalledTimes(2);
+    expect(reattachTerminalSession.mock.calls[1][2]).toBeNull();
+    expect(screenText().split("old history").length - 1).toBe(1);
+    // The old SSO marker in the history is not acted on again as if it were live.
+    expect(awsSsoRefresh).not.toHaveBeenCalled();
+  });
+
+  it("a retry still asks for the replay when the failed attempt never sent it", async () => {
+    reattachTerminalSession
+      .mockImplementationOnce(async () => {
+        throw new Error("not connected");
+      })
+      .mockImplementation(async (_p: string, _s: string, rows: number | null) => {
+        if (rows !== null) {
+          ptyOutput.listeners.get("terminal-output-s1")!({
+            payload: Array.from(new TextEncoder().encode("old history ###TRIPLE_C_SSO_REFRESH###\r\n")),
+          });
+        }
+        return { outcome: "reattached", kind: "claude", name: null };
+      });
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    mountPersistent(true);
+    await settle();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(3100);
+    });
+    await settle();
+    vi.useRealTimers();
+    expect(reattachTerminalSession).toHaveBeenCalledTimes(2);
+    expect(typeof reattachTerminalSession.mock.calls[1][2]).toBe("number");
+    expect(screenText()).toContain("old history");
+    expect(awsSsoRefresh).not.toHaveBeenCalled();
   });
 
   it("an ordinary tab's exit just ends it", async () => {
