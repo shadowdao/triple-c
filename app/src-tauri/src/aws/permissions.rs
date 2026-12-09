@@ -137,7 +137,7 @@ pub trait PermissionApi: Send + Sync {
 pub struct SdkPermissionApi {
     iam: aws_sdk_iam::Client,
     ecs: aws_sdk_ecs::Client,
-    ssm: aws_sdk_ssm::Client,
+    ssm: crate::aws::ssm_api::SsmClient,
     secrets: aws_sdk_secretsmanager::Client,
 }
 
@@ -158,7 +158,7 @@ impl SdkPermissionApi {
         SdkPermissionApi {
             iam: aws_sdk_iam::Client::from_conf(iam),
             ecs: aws_sdk_ecs::Client::new(cfg),
-            ssm: aws_sdk_ssm::Client::new(cfg),
+            ssm: crate::aws::ssm_api::SsmClient::new(cfg),
             secrets: aws_sdk_secretsmanager::Client::new(cfg),
         }
     }
@@ -230,10 +230,7 @@ impl PermissionApi for SdkPermissionApi {
                 .map_err(|e| classify(&e)),
             Probe::SsmGetParametersByPath => self
                 .ssm
-                .get_parameters_by_path()
-                .path("/triple-c/environments")
-                .max_results(1)
-                .send()
+                .get_parameters_by_path("/triple-c/environments", false, Some(1), None)
                 .await
                 .map(drop)
                 .map_err(|e| classify(&e)),

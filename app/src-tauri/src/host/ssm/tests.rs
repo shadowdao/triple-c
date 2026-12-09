@@ -362,14 +362,11 @@ async fn a_dropped_open_still_ends_its_session() {
         }
     });
 
-    let conf = aws_sdk_ssm::Config::builder()
-        .behavior_version(aws_sdk_ssm::config::BehaviorVersion::latest())
-        .region(aws_sdk_ssm::config::Region::new("us-west-2"))
-        .credentials_provider(aws_sdk_ssm::config::Credentials::new("AKIDTEST", "secret", None, None, "test"))
-        .endpoint_url(format!("http://127.0.0.1:{port}"))
-        .build();
     let guard = SessionGuard {
-        ssm: aws_sdk_ssm::Client::from_conf(conf),
+        ssm: crate::aws::ssm_api::SsmClient::for_test(
+            format!("http://127.0.0.1:{port}"),
+            aws_credential_types::Credentials::new("AKIDTEST", "secret", None, None, "test"),
+        ),
         session_id: Some("s-dropped".into()),
     };
     drop(guard);

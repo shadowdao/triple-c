@@ -2109,9 +2109,9 @@ mod environment {
             }
         }
         if let Some(okey) = okey {
-            let ssm = aws_sdk_ssm::Client::new(&e.cfg);
+            let ssm = crate::aws::ssm_api::SsmClient::new(&e.cfg);
             let param = crate::aws::tofu_modules::user_record_parameter_name(env, okey);
-            if ssm.delete_parameter().name(&param).send().await.is_ok() {
+            if ssm.delete_parameter(&param).await.is_ok() {
                 eprintln!("cleanup: deleted {param}");
             }
             let role = crate::aws::tofu_modules::user_instance_role_name(env, okey);
@@ -3761,5 +3761,93 @@ log_stream_prefix, project_secret_name, task_family};
             }
         })
         .await;
+    }
+}
+
+/// `aws::ssm_api` against the real service: every operation the app makes,
+/// signed by the hand-written client, through a connection built the way the
+/// app builds one. Creates nothing: every name is a made-up one, so each call
+/// either reads nothing or is refused for a missing target. A signature AWS
+/// rejected would come back as `SignatureDoesNotMatch` / an invalid client
+/// token instead, which is what the wrong-secret control proves.
+///
+/// TRIPLEC_AWS_E2E_PROFILE=… TRIPLEC_AWS_E2E_REGION=us-west-2 \
+///   cargo test aws::live_tests::ssm_api -- --ignored
+mod ssm_api {
+    use super::*;
+    use crate::aws::error::{classify_sdk_error, AwsError};
+    use crate::aws::ssm_api::{ssm_endpoint, SsmClient, SsmError};
+
+    fn not_a_credential_problem(op: &str, e: &SsmError) {
+        assert!(matches!(e, SsmError::Service { .. }), "{op}: {e:?}");
+        match classify_sdk_error(op, e) {
+            AwsError::InvalidCredentials { .. } | AwsError::SsoExpired { .. } => panic!("{op}: {e:?}"),
+            _ => {}
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "needs AWS credentials (TRIPLEC_AWS_E2E_PROFILE)"]
+    async fn every_operation_is_signed_and_parsed_as_the_service_expects() {
+        let region = var("TRIPLEC_AWS_E2E_REGION");
+        let conn = HostConnection {
+            id: "e2e".into(),
+            name: "e2e".into(),
+            kind: HostKind::Aws {
+                auth: AwsAuth::Profile { name: var("TRIPLEC_AWS_E2E_PROFILE") },
+                default_region: region.clone(),
+            },
+        };
+        let cfg = sdk_config(&conn, &region).await.expect("sdk config");
+        let ssm = SsmClient::new(&cfg);
+        let probe = format!("/triple-c-e2e-{}/absent", &uuid::Uuid::new_v4().simple().to_string()[..12]);
+
+        let page = ssm
+            .get_parameters_by_path(&probe, false, Some(1), None)
+            .await
+            .expect("GetParametersByPath on an empty path");
+        assert!(page.parameters.is_empty() && page.next_token.is_none(), "{page:?}");
+
+        let e = ssm.get_parameter(&probe).await.expect_err("no such parameter");
+        assert!(e.is_parameter_not_found(), "GetParameter: {e:?}");
+        let e = ssm.delete_parameter(&probe).await.expect_err("no such parameter");
+        assert!(e.is_parameter_not_found(), "DeleteParameter: {e:?}");
+
+        let e = ssm
+            .start_session(
+                "i-00000000000000000",
+                "AWS-StartPortForwardingSession",
+                &[("portNumber", vec!["7681".into()]), ("localPortNumber", vec!["1".into()])],
+            )
+            .await
+            .expect_err("no such target");
+        not_a_credential_problem("ssm:StartSession", &e);
+        eprintln!("StartSession on a missing target: {e}");
+
+        match ssm.terminate_session("triple-c-e2e-absent-session").await {
+            Ok(()) => eprintln!("TerminateSession on a missing session: accepted"),
+            Err(e) => {
+                not_a_credential_problem("ssm:TerminateSession", &e);
+                eprintln!("TerminateSession on a missing session: {e}");
+            }
+        }
+
+        // The control: the same key with a wrong secret must be refused as a
+        // bad credential, so the passes above are the signature's doing.
+        let real = ssm.credentials().await.unwrap();
+        let wrong = aws_credential_types::Credentials::new(
+            real.access_key_id(),
+            "0000000000000000000000000000000000000000",
+            real.session_token().map(str::to_string),
+            None,
+            "wrong-secret",
+        );
+        let bad = SsmClient::with_credentials(ssm_endpoint(&region), &region, wrong);
+        let e = bad.get_parameter(&probe).await.expect_err("a wrong secret");
+        assert!(
+            matches!(classify_sdk_error("ssm:GetParameter", &e), AwsError::InvalidCredentials { .. }),
+            "{e:?}"
+        );
+        eprintln!("wrong secret: {e}");
     }
 }

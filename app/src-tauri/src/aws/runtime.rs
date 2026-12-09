@@ -19,6 +19,7 @@ use super::environments::{
     Param, UserRecord,
 };
 use super::error::{classify_sdk_error, AwsError};
+use super::ssm_api::SsmClient;
 use super::tasks::{find_project_task, TaskApi, STOP_REASON};
 use super::tofu_modules::{
     access_point_root, workspace_access_point_root, environment_cluster_name, environment_parameter_name, project_secret_name, task_family,
@@ -419,7 +420,7 @@ pub async fn remove_workspace_resources<T: TaskApi, W: WorkspaceApi, R: RuntimeA
 // ---------------------------------------------------------------- real API
 
 pub struct SdkRuntimeApi {
-    ssm: aws_sdk_ssm::Client,
+    ssm: SsmClient,
     iam: aws_sdk_iam::Client,
     secrets: aws_sdk_secretsmanager::Client,
     efs: aws_sdk_efs::Client,
@@ -428,7 +429,7 @@ pub struct SdkRuntimeApi {
 impl SdkRuntimeApi {
     pub fn new(cfg: &SdkConfig) -> Self {
         SdkRuntimeApi {
-            ssm: aws_sdk_ssm::Client::new(cfg),
+            ssm: SsmClient::new(cfg),
             iam: aws_sdk_iam::Client::new(cfg),
             secrets: aws_sdk_secretsmanager::Client::new(cfg),
             efs: aws_sdk_efs::Client::new(cfg),
@@ -439,21 +440,9 @@ impl SdkRuntimeApi {
 impl RuntimeApi for SdkRuntimeApi {
     async fn environment_record(&self, env: &str) -> Result<Option<String>, AwsError> {
         const ACTION: &str = "ssm:GetParameter";
-        match self
-            .ssm
-            .get_parameter()
-            .name(environment_parameter_name(env))
-            .with_decryption(false)
-            .send()
-            .await
-        {
-            Ok(out) => Ok(out.parameter().and_then(|p| p.value()).map(str::to_string)),
-            Err(e)
-                if e.as_service_error()
-                    .is_some_and(|s| s.is_parameter_not_found()) =>
-            {
-                Ok(None)
-            }
+        match self.ssm.get_parameter(&environment_parameter_name(env)).await {
+            Ok(out) => Ok(out.and_then(|p| p.value)),
+            Err(e) if e.is_parameter_not_found() => Ok(None),
             Err(e) => Err(classify_sdk_error(ACTION, &e)),
         }
     }

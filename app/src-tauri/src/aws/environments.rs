@@ -27,6 +27,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
 use super::error::{classify_sdk_error, AwsError};
+use super::ssm_api::SsmClient;
 use super::identity::CallerIdentity;
 use super::tofu_modules::{
     environment_parameter_name, owner_key, state_bucket_name, state_key, user_ec2_stem,
@@ -938,24 +939,14 @@ pub async fn ec2_name_holders<A: OnboardApi>(
 }
 
 /// `ssm:GetParameter` as a [`Param`].
-pub(crate) async fn get_parameter(ssm: &aws_sdk_ssm::Client, name: &str) -> Result<Param, AwsError> {
-    let res = ssm
-        .get_parameter()
-        .name(name)
-        .with_decryption(false)
-        .send()
-        .await;
-    match res {
+pub(crate) async fn get_parameter(ssm: &SsmClient, name: &str) -> Result<Param, AwsError> {
+    match ssm.get_parameter(name).await {
         Ok(out) => Ok(out
-            .parameter()
-            .and_then(|p| p.value())
-            .map_or(Param::Missing, |v| Param::Value(v.to_string()))),
-        Err(e) if e.as_service_error().is_some_and(|s| s.is_parameter_not_found()) => {
-            Ok(Param::Missing)
-        }
+            .and_then(|p| p.value)
+            .map_or(Param::Missing, Param::Value)),
+        Err(e) if e.is_parameter_not_found() => Ok(Param::Missing),
         Err(e) => {
-            let (code, status) = error_parts(&e);
-            match lookup_outcome(code.as_deref(), status) {
+            match lookup_outcome(e.code(), e.status()) {
                 Lookup::Missing => Ok(Param::Missing),
                 Lookup::Denied => Ok(Param::Denied),
                 Lookup::Error => Err(classify_sdk_error("ssm:GetParameter", &e)),
@@ -966,7 +957,7 @@ pub(crate) async fn get_parameter(ssm: &aws_sdk_ssm::Client, name: &str) -> Resu
 
 /// The real [`OnboardApi`], from a connection's `SdkConfig`.
 pub struct SdkOnboardApi {
-    ssm: aws_sdk_ssm::Client,
+    ssm: SsmClient,
     ecs: aws_sdk_ecs::Client,
     autoscaling: aws_sdk_autoscaling::Client,
 }
@@ -974,7 +965,7 @@ pub struct SdkOnboardApi {
 impl SdkOnboardApi {
     pub fn new(cfg: &SdkConfig) -> Self {
         SdkOnboardApi {
-            ssm: aws_sdk_ssm::Client::new(cfg),
+            ssm: SsmClient::new(cfg),
             ecs: aws_sdk_ecs::Client::new(cfg),
             autoscaling: aws_sdk_autoscaling::Client::new(cfg),
         }
@@ -1125,7 +1116,7 @@ where
 
 /// The real thing, from a connection's `SdkConfig`.
 pub struct SdkDetectApi {
-    ssm: aws_sdk_ssm::Client,
+    ssm: SsmClient,
     s3: aws_sdk_s3::Client,
     iam: aws_sdk_iam::Client,
     /// `expected_bucket_owner` on every S3 call.
@@ -1135,7 +1126,7 @@ pub struct SdkDetectApi {
 impl SdkDetectApi {
     pub fn new(cfg: &SdkConfig, account: &str) -> Self {
         SdkDetectApi {
-            ssm: aws_sdk_ssm::Client::new(cfg),
+            ssm: SsmClient::new(cfg),
             s3: aws_sdk_s3::Client::new(cfg),
             iam: aws_sdk_iam::Client::new(cfg),
             account: account.to_string(),
@@ -1258,25 +1249,20 @@ impl DetectApi for SdkDetectApi {
         loop {
             let page = self
                 .ssm
-                .get_parameters_by_path()
-                .path(path.trim_end_matches('/'))
-                .recursive(false)
-                .with_decryption(false)
-                .set_next_token(token.take())
-                .send()
+                .get_parameters_by_path(path.trim_end_matches('/'), false, None, token.take().as_deref())
                 .await
                 .map_err(|e| classify_sdk_error(ACTION, &e))?;
-            for p in page.parameters() {
-                if let (Some(name), Some(value)) = (p.name(), p.value()) {
-                    out.push((name.to_string(), value.to_string()));
+            for p in page.parameters {
+                if let (Some(name), Some(value)) = (p.name, p.value) {
+                    out.push((name, value));
                 }
             }
             if out.len() >= MAX_RECORDS {
                 log::warn!("More than {MAX_RECORDS} environment records; ignoring the rest");
                 break;
             }
-            match page.next_token() {
-                Some(t) => token = Some(t.to_string()),
+            match page.next_token {
+                Some(t) => token = Some(t),
                 None => break,
             }
         }

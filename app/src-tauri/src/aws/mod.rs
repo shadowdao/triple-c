@@ -15,6 +15,7 @@ pub mod pricing;
 #[cfg(test)]
 mod policy_eval;
 pub mod runtime;
+pub mod ssm_api;
 pub mod tasks;
 pub mod tofu;
 pub mod tofu_modules;

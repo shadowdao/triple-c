@@ -115,6 +115,10 @@ const BAD_CREDENTIAL_CODES: &[&str] = &[
     "ExpiredToken",
     "InvalidClientTokenId",
     "SignatureDoesNotMatch",
+    // The JSON-protocol services' spelling of the same refusal (SSM, ECS,
+    // Secrets Manager, ...). Measured against SSM with a wrong secret: without
+    // it a bad key read as a generic error instead of "check your credentials".
+    "InvalidSignatureException",
     "UnrecognizedClientException",
 ];
 

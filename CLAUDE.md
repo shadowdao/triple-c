@@ -392,7 +392,14 @@ docker exec stdout → tokio task → emit("terminal-output-{sessionId}") → li
   endpoint/service settings can't redirect or re-credential a connection's signed requests.
   `identity.rs` is `GetCallerIdentity` and the principal to simulate (an assumed role's ARN is
   recovered with `iam:GetRole`, because SSO roles have an `/aws-reserved/…` path the session ARN
-  lacks); `error.rs` classifies SDK errors (SSO expired, access denied naming the action, …);
+  lacks); `error.rs` classifies SDK errors (SSO expired, access denied naming the action, …); **SSM goes through `ssm_api.rs`, not `aws-sdk-ssm`** — a
+  signed client for the only five operations the app makes (StartSession, TerminateSession,
+  GetParameter, GetParametersByPath, DeleteParameter). The generated SDK alone took ~2.7 GB of
+  memory to compile, whatever the debug info, and got CI's 3.9 GB runner OOM-killed. It keeps the
+  SDK clients' behaviour: the real regional endpoint only, no proxy, the connection's provider
+  behind a cache (refresh 5 min before expiry), standard retries and the 30 s / 10 s timeouts,
+  and errors whose source chain holds an `ErrorMetadata` so `classify_sdk_error` works unchanged.
+  A new SSM operation is a new method there, not the SDK back;
   `policies.rs` embeds `aws/policies/*.json` (the tier policies — both tiers span several
   files, `policy_files` lists them — and the permissions boundary) and the table of checks the
   simulator is asked; `permissions.rs` runs it
