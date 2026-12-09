@@ -90,11 +90,23 @@ function PermissionReportView({ report }: { report: PermissionReport }) {
     !!workspaceTier &&
     !workspaceTier.results.some((r) => r.verdict === "denied") &&
     workspaceTier.results.some((r) => r.note);
+  // Workspace user only because some admin-tier checks couldn't complete
+  // (none denied): an environment admin whose admin rows were throttled out
+  // must not read as plainly "Workspace user".
+  const adminTier = report.tiers.find((t) => t.tier === "environment_admin");
+  const adminIncomplete =
+    report.summary === "workspace_user" &&
+    !probed &&
+    !!adminTier &&
+    !adminTier.results.some((r) => r.verdict === "denied") &&
+    adminTier.results.some((r) => r.note);
   const badge = incomplete
     ? "Incomplete — check again"
-    : report.summary === "workspace_user" && probed
-      ? "Workspace user (unverified)"
-      : SUMMARY_LABEL[report.summary];
+    : adminIncomplete
+      ? "Workspace user (admin checks incomplete)"
+      : report.summary === "workspace_user" && probed
+        ? "Workspace user (unverified)"
+        : SUMMARY_LABEL[report.summary];
   const badgeStyle = incomplete
     ? "text-[var(--text-secondary)] border-[var(--border-color)]"
     : SUMMARY_STYLE[report.summary];
@@ -128,6 +140,13 @@ function PermissionReportView({ report }: { report: PermissionReport }) {
           {report.identity.arn} · {report.region}
         </span>
       </div>
+      {adminIncomplete && (
+        <p className="text-xs text-[var(--text-secondary)] leading-snug">
+          Some environment-admin checks couldn't complete (for example because AWS throttled the
+          requests), so whether these credentials can deploy environments is not known yet. Check
+          again in a moment.
+        </p>
+      )}
       {incomplete && (
         <p className="text-xs text-[var(--text-secondary)] leading-snug">
           Some checks couldn't complete (for example because AWS throttled the requests), so the

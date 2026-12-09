@@ -365,10 +365,10 @@ account-wide:
   nothing else (`${*}` is IAM's escaped `*`). Destroying the NAT gateway's address disassociates
   it first; by then the NAT gateway and its association are gone and EC2 authorizes the call
   against `*/*` (verified live: denied without this, then `InvalidAssociationID.NotFound`, which
-  the provider ignores). **Expected, not live-verified:** a live association should be
-  authorized against its address and interface ARNs, which `${*}/${*}` does not match, so no real
-  address should be disassociable through this statement. Only the gone-association case was
-  observed; the probe that would settle it is listed under "Still open" below.
+  the provider ignores). A **live** association is authorized against its address and interface
+  ARNs, which `${*}/${*}` does not match: verified live (2026-12-09) — the environment admin is
+  refused `DisassociateAddress` on a live association of an address that is not Triple-C's, while
+  the same session may describe it (see "Pre-release checks" below).
 - `ec2:AuthorizeSecurityGroupIngress`/`Egress` on `security-group-rule/*`: authorizing names the
   new, untagged rule as well as the group, and the group must still be tagged.
 - `ec2:CreateNetworkInterface` and `ec2:DeleteNetworkInterface` on `*`, but only when EFS makes
@@ -559,11 +559,11 @@ aws iam attach-user-policy --user-name <user> \
 - **Per-user execution roles.** A workspace user can pass only roles tagged with their own owner
   ID, so each user's onboarding module creates their execution role as well as their task role
   (done: `terraform/user-onboard/iam.tf`).
-- **The admin's deploy permissions are verified for `public` and `private-nat`, not `existing`.**
-  A live apply, update and destroy of every module as a role holding only the admin files passed
-  (see "Live verification"). The `existing` network mode (a user's own, untagged VPC and subnets)
-  was not deployed live; its extra grants (`CreateSecurityGroup` in any VPC, mount-target
-  interfaces in untagged subnets) are the same statements the other modes exercised. Which
+- **The admin's deploy permissions are verified for all three network modes.** A live apply,
+  update and destroy of every module as a role holding only the admin files passed (see "Live
+  verification"); the `existing` mode (a user's own, untagged VPC and subnets) followed on
+  2026-12-09, with a user's onboarding into it — EFS mount targets in the untagged subnets —
+  applied from an admin bundle (see "Pre-release checks"). Which
   tag-on-create actions are strictly *needed* was not tested one by one: the listed ones are
   sufficient, and only `s3:TagResource` turned out missing. A trust-policy change on a role
   (`iam:UpdateAssumeRolePolicy`) is never allowed, so a module version that changes a role's trust
@@ -763,13 +763,9 @@ boundary is the ceiling for the task and execution roles the modules create, not
 allows only what a task does, so an admin under it could administer nothing). The test instead
 asserts that every role the admin creates carries the boundary.
 
-Still open:
-
-- the `existing` network mode against a user's own VPC, and an onboarding by a workspace user
-  from an admin bundle (the same module, applied with admin credentials);
-- `DisassociateGoneAddresses` cannot touch a **live** association. Probe: allocate an untagged
-  Elastic IP, associate it with a test ENI, and call `ec2:DisassociateAddress` on that association
-  as the environment admin; it must be denied (then release both).
+Both points left open here (the `existing` network mode with a bundle onboarding, and
+`DisassociateGoneAddresses` against a live association) were settled on 2026-12-09: see
+"Pre-release checks" below.
 
 ### Phase 5: a Fargate workspace (2026-11-15)
 
@@ -901,3 +897,30 @@ the guard runs.
 | Re-apply without EC2, instance still up | ✓ `prepare_onboarding(…, None)` then the apply as the environment admin, 79 s: "0 added, 0 changed, 9 destroyed". The provider drained the group (the instance was InService, scale-in protected) and deleted it; after the apply no group, no live instance, capacity provider INACTIVE, cluster INACTIVE, launch template gone, instance profile and role gone, the user record Absent (as the workspace user). No denied action |
 | Offboard and destroy | ✓ as the environment admin: onboarding destroy (9) and environment destroy (15) with no denied action; the account admin's boundary destroy after |
 | Runs and cleanup | Five runs. Run 1: the `InstanceTypes` denial. Run 2: ECS Exec off on the cold start. Run 3: inspection over SSM (Session Manager core attached by hand to the instance role, boundary removed, both undone before the teardown), the ECS Exec diagnosis and the in-task checks. Run 4: everything to the scale-in, which the guard could not finish because the credentials expired. Run 5, `TRIPLEC_E2E_PHASE7_SHORT=1` (life cycle only): passed in 577 s. Run 6 (short, after the review fixes: the rerun's launch through `find_or_run`, exactly one live task after the cold start, `sandbox.enabled = false` in the task's settings): passed in 583 s, with a cold start of 222 s and a warm one of 19 s. Run 7 (short, after the final review's log scoping: no log rights on the instance role, `PutLogEvents` only into `<owner_key>/*` for the task and execution roles): passed in 527 s, cold start 182 s, warm 19 s, and task 1's awslogs stream had its lines (written with the execution role). Every run's guard, or by hand with tofu destroy from the run's work folders once the credentials were renewed, left nothing: the final inventory of us-west-2 has no instance, group, launch template, Triple-C capacity provider, cluster, `triple-c*` role, policy or instance profile, `/triple-c` parameter, log group, ECR repository, file system, secret, task definition, VPC, state bucket or boundary. The environments' KMS keys are pending deletion (7 days). Spend: about 1.5 m7i.large instance-hours plus minutes of EFS and public IPv4, under $0.30 |
+
+### Pre-release checks (2026-12-09)
+
+The points the phase 4–7 runs left open, in the disposable test account (us-west-2, plus
+us-east-1 for the bucket), as a role holding only the admin files unless said otherwise. The
+account also held a real environment (`triple-c-main`), its state bucket and the boundary; the
+tests use their own `…-e2e<random>` state bucket and never write the real one.
+
+```sh
+cd app/src-tauri && cargo build
+TRIPLEC_AWS_E2E_PROFILE=<admin profile> TRIPLEC_AWS_E2E_REGION=us-west-2 \
+  cargo test aws::live_tests::<test> -- --ignored --test-threads=1 --nocapture
+```
+
+| Test | Result |
+|---|---|
+| `environment::the_state_bucket_is_created_with_its_tag_in_us_east_1` | ✓ `ensure_state_bucket` in us-east-1 (no `LocationConstraint`; the component tag on the create) as the environment admin, twice (us-east-1 answers a second create of an owned bucket with success); tagged, versioned; deleted after (27 s) |
+| `environment::the_environment_admin_cannot_disassociate_a_live_address` | ✓ an Elastic IP associated with a network interface in a VPC Triple-C didn't make: the environment admin's `DisassociateAddress` is refused (`UnauthorizedOperation`) while the same session's `DescribeAddresses` of it succeeds (the control: the role's policies were live); still associated after |
+| `environment::the_existing_network_mode_deploys_and_a_bundle_onboards_into_it` | ✓ an untagged VPC with an internet gateway and two public subnets made by the account admin; `network_mode = existing` deployed (7 added), re-applied with the network read back from the record and the VPC id from the state as the app does (0 added, 0 changed, 0 destroyed), destroyed (7) — the VPC left in place; in between a workspace user onboarded **from an admin bundle**: `write_bundle`'s folder, `tofu init -backend-config=backend.hcl` / `apply` / `destroy` run by hand with the environment admin's keys (9 added incl. the EFS mount targets in the untagged subnets, 9 destroyed), no denied action. 230 s |
+| `the_e2e_profile_checks_as_environment_admin` | ✗→fixed: every check reported `ecs:PutClusterCapacityProviders` **Denied**, even for AdministratorAccess, so a real environment admin was summarised as a workspace user. The phase 7 row simulated it against a capacity-provider ARN; IAM authorizes the action only on the cluster and the simulator answers `implicitDeny` for any other resource. The row is gone (the cluster row covers the action); after: all 178 rows allowed, Environment admin, 110 s |
+| `concurrent_permission_checks_ride_out_throttling` | four full checks at once. Before: 150–540 s each, no wrong Denied, but in two of them 1–4 rows ran past the 120 s per-simulation limit (adaptive retries and all) and the report was Incomplete. Fixed: failed rows get one more simulation each, one at a time, after the burst; and Settings → Hosts says "admin checks incomplete" when only admin-tier rows failed (it already said "Incomplete" for the workspace tier). After: all four Environment admin, 0 denied, 0 unverified (184–532 s; four at once take about 9 min, so a single check, 110 s, is the normal case) |
+
+Not done: creating the Auto Scaling and ECS service-linked roles as the admin (the account has
+both, and deleting account-wide roles to test it was ruled out), and the detached tofu runner on
+Windows and macOS (needs those machines). Nothing was left behind: the account's inventory after
+the runs matched the one before, apart from the two test environments' ECS clusters, which
+ECS lists as INACTIVE for a while after deletion, and their KMS keys, pending deletion (7 days).

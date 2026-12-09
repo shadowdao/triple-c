@@ -40,6 +40,8 @@ struct FakeApi {
     resolve_error: Option<AwsError>,
     /// Returned by `simulate` for the named action.
     simulate_errors: Vec<(&'static str, AwsError)>,
+    /// Returned by `simulate` for the named action the first time only.
+    transient_errors: Mutex<Vec<(&'static str, AwsError)>>,
     probes_ok: HashSet<Probe>,
     /// Returned by every probe not in `probes_ok` (default: AccessDenied).
     probe_error: Option<AwsError>,
@@ -59,6 +61,7 @@ impl FakeApi {
             get_role_denied: false,
             resolve_error: None,
             simulate_errors: Vec::new(),
+            transient_errors: Mutex::new(Vec::new()),
             probes_ok: ALL_PROBES.into_iter().collect(),
             probe_error: None,
             simulated: Mutex::new(Vec::new()),
@@ -100,6 +103,12 @@ impl PermissionApi for FakeApi {
                 action: "iam:SimulatePrincipalPolicy".into(),
                 message: "not authorized to perform: iam:SimulatePrincipalPolicy".into(),
             });
+        }
+        {
+            let mut transient = self.transient_errors.lock().unwrap();
+            if let Some(i) = transient.iter().position(|(a, _)| *a == request.action) {
+                return Err(transient.remove(i).1);
+            }
         }
         if let Some((_, e)) = self
             .simulate_errors
@@ -519,6 +528,32 @@ fn throttled_simulations_block_the_tier_and_carry_notes() {
     assert!(row(&report, Tier::WorkspaceUser, "ecs:RunTask")
         .note
         .is_some());
+}
+
+#[test]
+fn a_row_that_failed_once_is_asked_again_before_it_counts() {
+    let mut api = FakeApi::allowing(&[Tier::WorkspaceUser, Tier::EnvironmentAdmin]);
+    api.transient_errors = Mutex::new(vec![("ecs:RunTask", throttled()), ("ec2:CreateVpc", throttled())]);
+    let report = run(&api);
+    assert_eq!(report.summary, Summary::EnvironmentAdmin);
+    assert_eq!(row(&report, Tier::WorkspaceUser, "ecs:RunTask").note, None);
+    assert_eq!(verdict(&report, Tier::WorkspaceUser, "ecs:RunTask"), Verdict::Allowed);
+    // Asked twice each: the failure, then the retry.
+    let runs = api.simulated().iter().filter(|s| s.action == "ecs:RunTask").count();
+    let first_pass = checks(Tier::WorkspaceUser).iter().filter(|c| c.action == "ecs:RunTask").count()
+        + checks(Tier::EnvironmentAdmin).iter().filter(|c| c.action == "ecs:RunTask").count();
+    assert_eq!(runs, first_pass + 1);
+}
+
+#[test]
+fn an_expired_session_during_the_retry_pass_is_an_error() {
+    let mut api = FakeApi::allowing(&[Tier::WorkspaceUser, Tier::EnvironmentAdmin]);
+    // The first call throttles; the next (another row of the same action,
+    // or the retry) finds the session expired: an error, never a note.
+    api.transient_errors = Mutex::new(vec![("ecs:RunTask", throttled())]);
+    let sso = AwsError::SsoExpired { profile: "dev".into() };
+    api.simulate_errors = vec![("ecs:RunTask", sso.clone())];
+    assert_eq!(try_run(&api, &identity()).unwrap_err(), sso);
 }
 
 #[test]

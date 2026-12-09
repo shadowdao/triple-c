@@ -214,6 +214,28 @@ describe("HostsSettings", () => {
     expect(screen.getByText(/Some checks couldn't complete/)).toBeInTheDocument();
   });
 
+  it("says so when only admin-tier checks couldn't complete", async () => {
+    invoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "list_aws_profiles") return [];
+      if (cmd === "check_aws_permissions")
+        return report({
+          summary: "workspace_user",
+          tiers: [
+            { tier: "workspace_user", results: [] },
+            {
+              tier: "environment_admin",
+              results: [{ action: "iam:PassRole", verdict: "unverified", note: "request has timed out" }],
+            },
+          ],
+        });
+      throw new Error(`unexpected ${cmd}`);
+    });
+    render(<HostsSettings />);
+    fireEvent.click(screen.getByRole("button", { name: "Check Prod" }));
+    expect(await screen.findByText("Workspace user (admin checks incomplete)")).toBeInTheDocument();
+    expect(screen.getByText(/Some environment-admin checks couldn't complete/)).toBeInTheDocument();
+  });
+
   it("explains denied own-principal checks as the first thing to ask an admin for", async () => {
     invoke.mockImplementation(async (cmd: string) => {
       if (cmd === "list_aws_profiles") return [];

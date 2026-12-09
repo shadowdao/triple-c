@@ -889,11 +889,11 @@ const ENVIRONMENT_ADMIN_CHECKS: &[Check] = &[
     ),
     write("ecs:UpdateCapacityProvider", PROBE_CAPACITY_PROVIDER, &[]),
     write("ecs:DeleteCapacityProvider", PROBE_CAPACITY_PROVIDER, &[]),
-    write(
-        "ecs:PutClusterCapacityProviders",
-        PROBE_CAPACITY_PROVIDER,
-        &[],
-    ),
+    // No `ecs:PutClusterCapacityProviders` row here: IAM authorizes it only
+    // on the *cluster* (checked above), and the simulator answers
+    // implicitDeny for a capacity-provider ARN even to AdministratorAccess —
+    // so a row here read Denied for every caller and summarised a real
+    // environment admin as a workspace user (found live, 2026-12-09).
     write("ecs:UntagResource", PROBE_CAPACITY_PROVIDER, &[]),
     read("ecs:ListTagsForResource", PROBE_CAPACITY_PROVIDER, &[]),
     read("ecs:DescribeCapacityProviders", "*", &[]),
