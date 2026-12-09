@@ -531,7 +531,6 @@ fn item(kind: ItemKind, key: &str, path: String) -> CatalogItem {
         invalid: None,
         hook_commands: Vec::new(),
         preview: String::new(),
-        plugin_components: Vec::new(),
     }
 }
 
@@ -795,6 +794,18 @@ fn plugin_components(
     Ok(out)
 }
 
+/// What plugin `key` brings that can run, as the install confirm lists it;
+/// `Err` when the plugin is not (uniquely) in the catalog or could not be
+/// reviewed, i.e. whenever its catalog item is invalid for that reason.
+pub fn plugin_components_of(tree: &dyn TreeView, key: &str) -> Result<Vec<PluginComponent>, String> {
+    if !is_valid_item_key(key) {
+        return Err(invalid_name_reason(key));
+    }
+    let entry = plugin_catalog_entry(tree, key)?;
+    let path = plugin_source_path(entry.get("source").unwrap_or(&serde_json::Value::Null))?;
+    plugin_components(tree, &entry, &path)
+}
+
 fn parse_plugins(tree: &dyn TreeView, out: &mut Vec<CatalogItem>) {
     let entries = match read_plugin_catalog(tree) {
         Ok(Some(entries)) => entries,
@@ -850,9 +861,11 @@ fn parse_plugins(tree: &dyn TreeView, out: &mut Vec<CatalogItem>) {
                         .collect::<Vec<_>>()
                         .join("\n");
                 }
-                match plugin_components(tree, &entry, &path) {
-                    Ok(components) => it.plugin_components = components,
-                    Err(e) => it.invalid = Some(e),
+                // Read here only to validate: a plugin that cannot be shown
+                // whole cannot be installed. The contents are not kept — the
+                // install confirm asks for them ([`plugin_components_of`]).
+                if let Err(e) = plugin_components(tree, &entry, &path) {
+                    it.invalid = Some(e);
                 }
             }
             Err(e) => it.invalid = Some(e),
@@ -1268,8 +1281,8 @@ mod tests {
         let items = parse_catalog(&t);
         let p = items.iter().find(|i| i.key == "p").unwrap();
         assert_eq!(p.invalid, None);
-        let labels: Vec<&str> = p
-            .plugin_components
+        let components = plugin_components_of(&t, "p").unwrap();
+        let labels: Vec<&str> = components
             .iter()
             .map(|c| c.label.as_str())
             .collect();
@@ -1284,8 +1297,7 @@ mod tests {
                 "commands/",
             ]
         );
-        let all: String = p
-            .plugin_components
+        let all: String = components
             .iter()
             .map(|c| c.content.as_str())
             .collect();
@@ -1300,13 +1312,35 @@ mod tests {
             assert!(all.contains(needle), "{needle} missing from {all}");
         }
 
-        let plain = parse_catalog(&full_repo());
-        let plain = plain.iter().find(|i| i.kind == ItemKind::Plugin).unwrap();
-        assert!(
-            plain.plugin_components.is_empty(),
-            "{:?}",
-            plain.plugin_components
-        );
+        let plain = plugin_components_of(&full_repo(), "example-plugin").unwrap();
+        assert!(plain.is_empty(), "{plain:?}");
+    }
+
+    /// The catalog (and so every snapshot held in memory and sent to the
+    /// frontend) carries no component contents: the install confirm reads
+    /// them on demand, at the commit it is confirming.
+    #[test]
+    fn the_catalog_does_not_carry_plugin_component_contents() {
+        let t = plugin_repo("", r#"{"name":"p","mcpServers":{"x":{"command":"mcp-cmd"}}}"#)
+            .file("plugins/p/hooks/hooks.json", r#"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"hook-cmd"}]}]}}"#);
+        let items = parse_catalog(&t);
+        assert_eq!(plugin(&t).invalid, None);
+        let json = serde_json::to_string(&items).unwrap();
+        assert!(!json.contains("mcp-cmd") && !json.contains("hook-cmd"), "{json}");
+        let shown: String = plugin_components_of(&t, "p")
+            .unwrap()
+            .iter()
+            .map(|c| c.content.clone())
+            .collect();
+        assert!(shown.contains("mcp-cmd") && shown.contains("hook-cmd"), "{shown}");
+    }
+
+    #[test]
+    fn components_of_an_invalid_or_unknown_plugin_are_refused() {
+        let t = plugin_repo("", r#"{"name":"p","hooks":"./nope.json"}"#);
+        assert!(plugin_components_of(&t, "p").unwrap_err().contains("not in the plugin"));
+        assert!(plugin_components_of(&t, "missing").is_err());
+        assert!(plugin_components_of(&duplicate_plugin_repo(), "dup").is_err());
     }
 
     fn plugin_repo(entry_extra: &str, plugin_json: &str) -> MemTree {
@@ -1339,13 +1373,13 @@ mod tests {
         .file("plugins/p/mcp/a.json", r#"{"a":{"command":"mcp-a-cmd"}}"#)
         .file("plugins/p/mcp/b.json", r#"{"b":{"command":"mcp-b-cmd"}}"#)
         .file("plugins/p/lsp.json", r#"{"l":{"command":"lsp-cmd"}}"#);
-        let p = plugin(&t);
-        assert_eq!(p.invalid, None);
+        assert_eq!(plugin(&t).invalid, None);
+        let components = plugin_components_of(&t, "p").unwrap();
         let find = |label: &str| {
-            p.plugin_components
+            components
                 .iter()
                 .find(|c| c.label == label)
-                .unwrap_or_else(|| panic!("{label} missing: {:?}", p.plugin_components))
+                .unwrap_or_else(|| panic!("{label} missing: {components:?}"))
                 .content
                 .clone()
         };
@@ -1377,9 +1411,8 @@ mod tests {
     fn a_plugin_lsp_json_is_listed() {
         let t = plugin_repo("", r#"{"name":"p"}"#)
             .file("plugins/p/.lsp.json", r#"{"go":{"command":"gopls-cmd"}}"#);
-        let p = plugin(&t);
-        let lsp = p
-            .plugin_components
+        let components = plugin_components_of(&t, "p").unwrap();
+        let lsp = components
             .iter()
             .find(|c| c.label == ".lsp.json")
             .unwrap();
@@ -1395,10 +1428,9 @@ mod tests {
             "x".repeat(200 * 1024)
         );
         let t = plugin_repo("", r#"{"name":"p"}"#).file("plugins/p/hooks/hooks.json", &padded);
-        let p = plugin(&t);
-        assert_eq!(p.invalid, None);
-        let hooks = p
-            .plugin_components
+        assert_eq!(plugin(&t).invalid, None);
+        let components = plugin_components_of(&t, "p").unwrap();
+        let hooks = components
             .iter()
             .find(|c| c.label == "hooks/hooks.json")
             .unwrap();

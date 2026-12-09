@@ -230,6 +230,17 @@ fn parse_at(repo: &Path, commit: &str) -> Result<Vec<CatalogItem>, String> {
     Ok(parse_catalog(&tree))
 }
 
+/// Plugin `key`'s components at `commit`, from the cache (see
+/// [`catalog::plugin_components_of`]).
+pub fn plugin_components_at(
+    repo: &Path,
+    commit: &str,
+    key: &str,
+) -> Result<Vec<crate::models::marketplace::PluginComponent>, String> {
+    let tree = GitTree::open(repo, commit)?;
+    catalog::plugin_components_of(&tree, key)
+}
+
 /// Snapshot from the cache alone (no network): startup, and after an install
 /// when nothing is in memory. `fetched_at` stays `None`.
 pub fn load_cached_snapshot(
@@ -1002,6 +1013,29 @@ mod tests {
         }
         let mgr = MarketplaceManager::new(data.path().to_path_buf());
         check(compute_updates(&mgr, &settings, &[]));
+    }
+
+    /// The install confirm reads a plugin's components from the cache at the
+    /// commit it is confirming, not from the snapshot.
+    #[tokio::test]
+    async fn plugin_components_are_read_from_the_cache_at_a_commit() {
+        let Some(fx) = GitFixture::new() else { return };
+        let c1 = fx.with_all_kinds();
+        fx.write(
+            "plugins/example-plugin/.mcp.json",
+            r#"{"mcpServers":{"y":{"command":"npx y"}}}"#,
+        );
+        let c2 = fx.commit("add an MCP server");
+        let data = tempfile::tempdir().unwrap();
+        let mgr = MarketplaceManager::new(data.path().to_path_buf());
+        refresh_marketplace(&mgr, &|| settings_with(&fx.url()), "m1").await;
+        let repo = git::cache_path(mgr.data_root(), "m1");
+
+        assert!(plugin_components_at(&repo, &c1, "example-plugin").unwrap().is_empty());
+        let at_c2 = plugin_components_at(&repo, &c2, "example-plugin").unwrap();
+        assert_eq!(at_c2.len(), 1, "{at_c2:?}");
+        assert!(at_c2[0].content.contains("npx y"));
+        assert!(plugin_components_at(&repo, &c2, "nope").is_err());
     }
 
     fn check_reasons(updates: &[ItemUpdate], head: &str) {

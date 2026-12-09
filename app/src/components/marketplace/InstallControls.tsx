@@ -131,14 +131,17 @@ export default function InstallControls({ mp, item, marketplaceId, headCommit }:
             setPending(null);
             void run(() => mp.install(ref, scope, reviewed));
           };
-          const Confirm = pending.item.kind === "plugin" ? PluginConfirmModal : HookConfirmModal;
-          return (
-            <Confirm
+          const cancel = () => setPending(null);
+          return pending.item.kind === "plugin" ? (
+            <PluginConfirmModal
               item={pending.item}
+              itemRef={ref}
               commit={pending.commit}
-              onCancel={() => setPending(null)}
+              onCancel={cancel}
               onConfirm={confirm}
             />
+          ) : (
+            <HookConfirmModal item={pending.item} commit={pending.commit} onCancel={cancel} onConfirm={confirm} />
           );
         })()}
     </div>

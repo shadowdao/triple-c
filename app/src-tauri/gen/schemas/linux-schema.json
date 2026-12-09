@@ -933,6 +933,12 @@
           "markdownDescription": "Enables the marketplace_item_diff command without any pre-configured scope."
         },
         {
+          "description": "Enables the marketplace_plugin_components command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-marketplace-plugin-components",
+          "markdownDescription": "Enables the marketplace_plugin_components command without any pre-configured scope."
+        },
+        {
           "description": "Enables the migrate_project_to_base command without any pre-configured scope.",
           "type": "string",
           "const": "allow-migrate-project-to-base",
@@ -1975,6 +1981,12 @@
           "type": "string",
           "const": "deny-marketplace-item-diff",
           "markdownDescription": "Denies the marketplace_item_diff command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the marketplace_plugin_components command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-marketplace-plugin-components",
+          "markdownDescription": "Denies the marketplace_plugin_components command without any pre-configured scope."
         },
         {
           "description": "Denies the migrate_project_to_base command without any pre-configured scope.",

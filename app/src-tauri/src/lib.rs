@@ -631,6 +631,7 @@ pub fn run() {
             commands::marketplace_commands::forget_marketplace_installs,
             commands::marketplace_commands::list_marketplace_updates,
             commands::marketplace_commands::marketplace_item_diff,
+            commands::marketplace_commands::marketplace_plugin_components,
             commands::marketplace_commands::update_marketplace_item,
             commands::marketplace_commands::apply_marketplace_now,
             commands::marketplace_commands::get_marketplace_sync_report,
