@@ -14,6 +14,11 @@
 //!   measurement is still running, while the measurement itself carries on in
 //!   the background and fills the cache for the next ask. Abandoning it would
 //!   not stop the daemon's walk anyway; it would only throw the answer away.
+//!   The `df` request itself gets [`DF_TIMEOUT`] rather than bollard's shared
+//!   120 s, which a big host never finishes inside;
+//! * **failures are remembered** for [`FAILURE_TTL`], refresh or not, so
+//!   "Check again" after a failure does not start another whole-host walk at
+//!   once.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -38,6 +43,13 @@ pub const USAGE_CACHE_TTL: Duration = Duration::from_secs(10 * 60);
 /// How long a command waits for a measurement before answering "still
 /// measuring". The measurement is not cancelled.
 pub const USAGE_WAIT: Duration = Duration::from_secs(90);
+
+/// How long the `system df` request may take. A bound against a wedged
+/// daemon, not a slow one: the walk in #89 was a terabyte.
+pub const DF_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+
+/// How long a failed measurement is reported instead of starting another.
+pub const FAILURE_TTL: Duration = Duration::from_secs(2 * 60);
 
 /// One whole-host measurement.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -119,6 +131,7 @@ type SharedMeasure<T> = Shared<Pin<Box<dyn Future<Output = Measured<T>> + Send>>
 
 struct FlightState<T> {
     cached: Option<(Instant, Arc<T>)>,
+    failed: Option<(Instant, String)>,
     in_flight: Option<SharedMeasure<T>>,
 }
 
@@ -128,16 +141,19 @@ struct FlightState<T> {
 pub struct SingleFlight<T> {
     state: Arc<Mutex<FlightState<T>>>,
     ttl: Duration,
+    failure_ttl: Duration,
 }
 
 impl<T: Send + Sync + 'static> SingleFlight<T> {
-    pub fn new(ttl: Duration) -> Self {
+    pub fn new(ttl: Duration, failure_ttl: Duration) -> Self {
         Self {
             state: Arc::new(Mutex::new(FlightState {
                 cached: None,
+                failed: None,
                 in_flight: None,
             })),
             ttl,
+            failure_ttl,
         }
     }
 
@@ -158,6 +174,15 @@ impl<T: Send + Sync + 'static> SingleFlight<T> {
                     }
                 }
             }
+            // A recent failure answers even a refresh: retrying at once would
+            // start another whole-host walk that most likely fails the same way.
+            if s.in_flight.is_none() {
+                if let Some((at, why)) = &s.failed {
+                    if at.elapsed() < self.failure_ttl {
+                        return Err(UsageError::Failed(why.clone()));
+                    }
+                }
+            }
             match &s.in_flight {
                 Some(f) => f.clone(),
                 None => {
@@ -169,8 +194,12 @@ impl<T: Send + Sync + 'static> SingleFlight<T> {
                         let result = fut.await.map(Arc::new);
                         let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
                         s.in_flight = None;
-                        if let Ok(value) = &result {
-                            s.cached = Some((Instant::now(), value.clone()));
+                        match &result {
+                            Ok(value) => {
+                                s.cached = Some((Instant::now(), value.clone()));
+                                s.failed = None;
+                            }
+                            Err(why) => s.failed = Some((Instant::now(), why.clone())),
                         }
                         result
                     });
@@ -196,16 +225,19 @@ impl<T: Send + Sync + 'static> SingleFlight<T> {
 static USAGE: std::sync::OnceLock<SingleFlight<UsageSnapshot>> = std::sync::OnceLock::new();
 
 fn usage_flight() -> &'static SingleFlight<UsageSnapshot> {
-    USAGE.get_or_init(|| SingleFlight::new(USAGE_CACHE_TTL))
+    USAGE.get_or_init(|| SingleFlight::new(USAGE_CACHE_TTL, FAILURE_TTL))
 }
 
 /// Ask the daemon. The expensive call; reached only through [`usage_snapshot`].
 async fn measure_with_daemon() -> Result<UsageSnapshot, String> {
-    let docker = super::super::client::get_docker()?;
-    let df = docker
-        .df()
-        .await
-        .map_err(|e| format!("Docker could not report disk usage: {}", e))?;
+    let docker = super::super::client::get_docker_with_timeout(DF_TIMEOUT)?;
+    let df = docker.df().await.map_err(|e| match e {
+        bollard::errors::Error::RequestTimeoutError => format!(
+            "Docker did not finish measuring disk usage within {} minutes.",
+            DF_TIMEOUT.as_secs() / 60
+        ),
+        e => format!("Docker could not report disk usage: {}", e),
+    })?;
     let mut snapshot = UsageSnapshot {
         measured_at: chrono::Utc::now().to_rfc3339(),
         ..Default::default()
@@ -271,7 +303,14 @@ pub fn describe(e: UsageError) -> (String, bool) {
                 .to_string(),
             true,
         ),
-        UsageError::Failed(e) => (e, false),
+        UsageError::Failed(e) => (
+            format!(
+                "Measuring failed: {} Triple-C waits {} minutes before measuring again.",
+                e.trim_end_matches('.').to_string() + ".",
+                FAILURE_TTL.as_secs() / 60
+            ),
+            false,
+        ),
     }
 }
 
@@ -316,7 +355,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn concurrent_callers_share_one_measurement_and_the_result_is_cached() {
-        let flight: SingleFlight<u32> = SingleFlight::new(Duration::from_secs(600));
+        let flight: SingleFlight<u32> = SingleFlight::new(Duration::from_secs(600), Duration::from_secs(120));
         let runs = Arc::new(AtomicUsize::new(0));
         let measure = |runs: Arc<AtomicUsize>| {
             move || async move {
@@ -346,7 +385,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_slow_measurement_times_the_caller_out_but_finishes_into_the_cache() {
-        let flight: SingleFlight<u32> = SingleFlight::new(Duration::from_secs(600));
+        let flight: SingleFlight<u32> = SingleFlight::new(Duration::from_secs(600), Duration::from_secs(120));
         let runs = Arc::new(AtomicUsize::new(0));
         let r = runs.clone();
         let first = flight
@@ -374,18 +413,38 @@ mod tests {
         assert_eq!(*third.unwrap(), 42);
     }
 
-    #[tokio::test]
-    async fn a_failure_is_reported_and_not_cached() {
-        let flight: SingleFlight<u32> = SingleFlight::new(Duration::from_secs(600));
-        let e = flight
-            .get(false, Duration::from_secs(5), || async { Err::<u32, String>("daemon down".into()) })
-            .await
-            .unwrap_err();
+    #[tokio::test(start_paused = true)]
+    async fn a_failure_is_remembered_briefly_even_against_a_refresh() {
+        let flight: SingleFlight<u32> = SingleFlight::new(Duration::from_secs(600), Duration::from_secs(120));
+        let runs = Arc::new(AtomicUsize::new(0));
+        let failing = |runs: Arc<AtomicUsize>| {
+            move || async move {
+                runs.fetch_add(1, Ordering::SeqCst);
+                Err::<u32, String>("daemon down".into())
+            }
+        };
+        let e = flight.get(false, Duration::from_secs(5), failing(runs.clone())).await.unwrap_err();
         assert_eq!(e, UsageError::Failed("daemon down".into()));
+        // "Check again" straight away: answered from the failure, no new walk.
+        let e = flight.get(true, Duration::from_secs(5), failing(runs.clone())).await.unwrap_err();
+        assert_eq!(e, UsageError::Failed("daemon down".into()));
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+        // After the failure TTL it measures again, and success clears it.
+        tokio::time::advance(Duration::from_secs(121)).await;
         let ok = flight
-            .get(false, Duration::from_secs(5), || async { Ok::<u32, String>(1) })
+            .get(true, Duration::from_secs(5), || async { Ok::<u32, String>(1) })
             .await
             .unwrap();
         assert_eq!(*ok, 1);
+    }
+
+    #[test]
+    fn a_failure_is_described_as_one() {
+        let (text, pending) = describe(UsageError::Failed("Docker did not finish measuring disk usage within 30 minutes.".into()));
+        assert!(!pending);
+        assert!(text.starts_with("Measuring failed: Docker did not finish"), "{}", text);
+        assert!(text.contains("2 minutes"), "{}", text);
+        assert!(!text.contains(".."), "{}", text);
+        assert!(describe(UsageError::Pending).1);
     }
 }
