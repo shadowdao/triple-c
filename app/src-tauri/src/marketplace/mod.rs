@@ -1015,6 +1015,39 @@ mod tests {
         check(compute_updates(&mgr, &settings, &[]));
     }
 
+    /// Review of #95: a plugin installed at a commit where its name was
+    /// duplicated, then dropped at head, is still an update row saying it is
+    /// gone — a duplicate is not "absent".
+    #[tokio::test]
+    async fn a_plugin_duplicated_at_its_pin_and_gone_at_head_is_still_listed() {
+        let Some(fx) = GitFixture::new() else { return };
+        fx.with_all_kinds();
+        fx.write(
+            "plugins/.claude-plugin/marketplace.json",
+            r#"{"name":"upstream","owner":{"name":"Test"},"plugins":[
+                {"name":"example-plugin","source":"./example-plugin"},
+                {"name":"example-plugin","source":"./example-plugin"}]}"#,
+        );
+        let pinned = fx.commit("duplicate the plugin");
+        fx.write(
+            "plugins/.claude-plugin/marketplace.json",
+            r#"{"name":"upstream","owner":{"name":"Test"},"plugins":[]}"#,
+        );
+        let head = fx.commit("drop the plugin");
+        let data = tempfile::tempdir().unwrap();
+        let mgr = MarketplaceManager::new(data.path().to_path_buf());
+        let mut settings = settings_with(&fx.url());
+        settings.global_marketplace_installs =
+            vec![install(ItemKind::Plugin, "example-plugin", &pinned)];
+        refresh_marketplace(&mgr, &|| settings.clone(), "m1").await;
+
+        let updates = compute_updates(&mgr, &settings, &[]);
+        assert_eq!(updates.len(), 1, "{updates:?}");
+        assert_eq!(updates[0].head, head);
+        let why = updates[0].invalid_at_head.clone().unwrap_or_default();
+        assert!(why.contains("no longer in"), "{why}");
+    }
+
     /// The install confirm reads a plugin's components from the cache at the
     /// commit it is confirming, not from the snapshot.
     #[tokio::test]

@@ -404,15 +404,32 @@ pub fn item_files(tree: &dyn TreeView, kind: ItemKind, key: &str) -> Result<Vec<
 
 /// Content fingerprint for update detection: changes iff the item's files or,
 /// for plugins, its catalog entry change. `Ok(None)` when the item is absent.
+///
+/// A plugin name listed more than once is present, not absent: it gets a
+/// fingerprint of all its entries, so a later commit that drops the plugin,
+/// or fixes or edits the duplicates, still reads as a change.
 pub fn item_fingerprint(
     tree: &dyn TreeView,
     kind: ItemKind,
     key: &str,
 ) -> Result<Option<String>, String> {
     if kind == ItemKind::Plugin {
-        let entry = match plugin_catalog_entry(tree, key) {
-            Ok(entry) => entry,
-            Err(_) => return Ok(None),
+        let Ok(Some(entries)) = read_plugin_catalog(tree) else {
+            return Ok(None);
+        };
+        let mut matching: Vec<serde_json::Value> =
+            entries.into_iter().filter(|e| entry_name(e) == key).collect();
+        if matching.len() > 1 {
+            let mut hasher = Sha256::new();
+            hasher.update(b"duplicate\0");
+            for entry in &matching {
+                hasher.update(entry.to_string().as_bytes());
+                hasher.update([0]);
+            }
+            return Ok(Some(hex(&hasher.finalize())));
+        }
+        let Some(entry) = matching.pop() else {
+            return Ok(None);
         };
         let path = match plugin_source_path(entry.get("source").unwrap_or(&serde_json::Value::Null))
         {
@@ -1481,8 +1498,28 @@ mod tests {
         let err = plugin_catalog_entry(&t, "dup").unwrap_err();
         assert!(err.contains("listed 2 times"), "{err}");
         assert!(item_files(&t, ItemKind::Plugin, "dup").is_err());
-        assert_eq!(item_fingerprint(&t, ItemKind::Plugin, "dup").unwrap(), None);
         assert!(item_fingerprint(&t, ItemKind::Plugin, "other").unwrap().is_some());
+    }
+
+    /// A duplicated name is present, not absent: it has a fingerprint of its
+    /// own, so a later commit that drops the plugin (no fingerprint) or
+    /// changes either entry still reads as a change.
+    #[test]
+    fn a_duplicated_plugin_is_fingerprinted_as_present() {
+        let t = duplicate_plugin_repo();
+        let dup = item_fingerprint(&t, ItemKind::Plugin, "dup").unwrap();
+        assert!(dup.is_some());
+        let single = full_repo();
+        assert_eq!(item_fingerprint(&single, ItemKind::Plugin, "dup").unwrap(), None);
+        let edited = duplicate_plugin_repo().file(
+            "plugins/.claude-plugin/marketplace.json",
+            r#"{"plugins":[
+                {"name":"dup","source":"./dup-a","description":"first, edited"},
+                {"name":"other","source":"./other"},
+                {"name":"dup","source":"./dup-b","description":"second"}
+            ]}"#,
+        );
+        assert_ne!(item_fingerprint(&edited, ItemKind::Plugin, "dup").unwrap(), dup);
     }
 
     #[test]
