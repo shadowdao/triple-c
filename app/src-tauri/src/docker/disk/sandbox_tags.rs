@@ -13,11 +13,17 @@
 //! * not the image of any container, running or stopped, ours or not;
 //! * not the base of any snapshot or rollback pin a project still has.
 //!
-//! The last one costs nothing to honour. A snapshot is a child of its base, so
-//! untagging the base frees no bytes while the snapshot exists — and Docker
-//! refuses (409) to delete the last tag of an image with a dependent child or a
-//! stopped container when `force` is off, which it is. That refusal is the
-//! daemon's own safety net under ours.
+//! The last one costs nothing to honour: a snapshot is a child of its base, so
+//! untagging the base frees no bytes while the snapshot exists.
+//!
+//! **The daemon is not a safety net here, and nothing below relies on it.**
+//! Removing the last tag of an image that has dependent child images does not
+//! fail: Docker untags it and keeps the layers for the child, so a snapshot's
+//! base would quietly lose its name. That is why bases and parents are
+//! excluded *here*, from the snapshot images' own lineage labels and parent
+//! ids, and why every container's image is excluded by id and by name rather
+//! than trusting the 409 a stopped container would produce. `force` stays off
+//! regardless.
 //!
 //! **Removed by tag, never by image id** (CLAUDE.md, the probe-image lesson): a
 //! removal by id untags an image everywhere, so an id that carries another name
@@ -58,26 +64,59 @@ pub struct ContainerFacts {
     pub labels: HashMap<String, String>,
 }
 
-/// Normalise a reference the way `docker images` prints it: no `docker.io/`
-/// or `library/` prefix, and an implicit `:latest` made explicit. A digest
-/// reference is returned unchanged.
-pub fn normalize_reference(reference: &str) -> String {
-    let r = reference.trim();
-    let r = r
-        .strip_prefix("docker.io/library/")
+fn strip_default_registry(r: &str) -> &str {
+    r.strip_prefix("docker.io/library/")
         .or_else(|| r.strip_prefix("docker.io/"))
         .or_else(|| r.strip_prefix("index.docker.io/library/"))
         .or_else(|| r.strip_prefix("index.docker.io/"))
-        .unwrap_or(r);
-    if r.contains('@') {
-        return r.to_string();
-    }
-    let last_segment = r.rsplit('/').next().unwrap_or(r);
-    if last_segment.contains(':') {
-        r.to_string()
+        .unwrap_or(r)
+}
+
+/// A reference in its two comparable forms.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedReference {
+    /// `repo:tag`, as `docker images` prints tags. `None` for a bare
+    /// `repo@digest`, which names no tag.
+    pub tagged: Option<String>,
+    /// `repo@sha256:…`, as `RepoDigests` lists it, when the reference has a
+    /// digest.
+    pub digested: Option<String>,
+}
+
+/// Parse `repo`, `repo:tag`, `repo@digest` or `repo:tag@digest`, normalised the
+/// way `docker images` prints them: no `docker.io/` or `library/` prefix, and
+/// an implicit `:latest` made explicit only when there is no digest.
+pub fn parse_reference(reference: &str) -> ParsedReference {
+    let r = strip_default_registry(reference.trim());
+    let (name, digest) = match r.split_once('@') {
+        Some((name, digest)) => (name, Some(digest)),
+        None => (r, None),
+    };
+    let last_segment = name.rsplit('/').next().unwrap_or(name);
+    let has_tag = last_segment.contains(':');
+    let repo = if has_tag {
+        &name[..name.rfind(':').unwrap_or(name.len())]
     } else {
-        format!("{}:latest", r)
+        name
+    };
+    let tagged = if has_tag {
+        Some(name.to_string())
+    } else if digest.is_none() {
+        Some(format!("{}:latest", name))
+    } else {
+        None
+    };
+    ParsedReference {
+        tagged,
+        digested: digest.map(|d| format!("{}@{}", repo, d)),
     }
+}
+
+/// The `repo:tag` form of a tag reference (see [`parse_reference`]); a
+/// reference with no tag but a digest comes back in its digest form.
+pub fn normalize_reference(reference: &str) -> String {
+    let p = parse_reference(reference);
+    p.tagged.or(p.digested).unwrap_or_default()
 }
 
 /// `(repository, tag)` of a normalised `repo:tag` reference.
@@ -105,22 +144,32 @@ pub fn sandbox_tags_to_sweep(
     containers: &[ContainerFacts],
     configured_image: &str,
 ) -> Vec<String> {
-    let configured = normalize_reference(configured_image);
-
-    // Names that must keep their tag.
-    let mut kept_names: HashSet<String> = HashSet::from([configured.clone()]);
+    // Names that must keep their tag, and digests whose image keeps all of its.
+    let mut kept_names: HashSet<String> = HashSet::new();
+    let mut kept_digests: HashSet<String> = HashSet::new();
     // Image ids none of whose tags may go.
     let mut kept_ids: HashSet<String> = HashSet::new();
 
+    // Every reference is kept in both its forms, so `repo:tag@sha256:…` (how a
+    // pinned custom image is often written) protects the tag *and* the image
+    // the digest names.
+    let keep_reference = |reference: &str, kept_names: &mut HashSet<String>, kept_digests: &mut HashSet<String>| {
+        let parsed = parse_reference(reference);
+        kept_names.extend(parsed.tagged);
+        kept_digests.extend(parsed.digested);
+    };
+    keep_reference(configured_image, &mut kept_names, &mut kept_digests);
+
     let keep_labels = |labels: &HashMap<String, String>,
-                           kept_ids: &mut HashSet<String>,
-                           kept_names: &mut HashSet<String>| {
+                       kept_ids: &mut HashSet<String>,
+                       kept_names: &mut HashSet<String>,
+                       kept_digests: &mut HashSet<String>| {
         if let Some(id) = labels.get(LABEL_BASE_IMAGE_ID).filter(|v| !v.is_empty()) {
             kept_ids.insert(id.clone());
         }
         for key in [LABEL_IMAGE, LABEL_CREATE_IMAGE] {
             if let Some(name) = labels.get(key).filter(|v| !v.is_empty()) {
-                kept_names.insert(normalize_reference(name));
+                keep_reference(name, kept_names, kept_digests);
             }
         }
     };
@@ -133,10 +182,10 @@ pub fn sandbox_tags_to_sweep(
             if c.image.starts_with("sha256:") {
                 kept_ids.insert(c.image.clone());
             } else {
-                kept_names.insert(normalize_reference(&c.image));
+                keep_reference(&c.image, &mut kept_names, &mut kept_digests);
             }
         }
-        keep_labels(&c.labels, &mut kept_ids, &mut kept_names);
+        keep_labels(&c.labels, &mut kept_ids, &mut kept_names, &mut kept_digests);
     }
 
     for image in images {
@@ -147,10 +196,16 @@ pub fn sandbox_tags_to_sweep(
             if !image.parent_id.is_empty() {
                 kept_ids.insert(image.parent_id.clone());
             }
-            keep_labels(&image.labels, &mut kept_ids, &mut kept_names);
+            keep_labels(&image.labels, &mut kept_ids, &mut kept_names, &mut kept_digests);
         }
-        // The configured image may be pinned by digest.
-        if configured.contains('@') && image.repo_digests.iter().any(|d| normalize_reference(d) == configured) {
+    }
+    // Any image a kept digest names keeps every tag.
+    for image in images {
+        if image
+            .repo_digests
+            .iter()
+            .any(|d| parse_reference(d).digested.is_some_and(|d| kept_digests.contains(&d)))
+        {
             kept_ids.insert(image.id.clone());
         }
     }
@@ -348,6 +403,51 @@ mod tests {
         assert!(sandbox_tags_to_sweep(&images, &[], &format!("{GHCR}:edge")).is_empty());
         let images = [image("sha256:dev", &["triple-c-sandbox:dev"])];
         assert!(sandbox_tags_to_sweep(&images, &[], "docker.io/library/triple-c-sandbox:dev").is_empty());
+    }
+
+    #[test]
+    fn references_parse_into_tag_and_digest_forms() {
+        assert_eq!(
+            parse_reference(&format!("{GHCR}:edge@sha256:feed")),
+            ParsedReference {
+                tagged: Some(format!("{GHCR}:edge")),
+                digested: Some(format!("{GHCR}@sha256:feed")),
+            }
+        );
+        assert_eq!(
+            parse_reference(&format!("{GHCR}@sha256:feed")),
+            ParsedReference { tagged: None, digested: Some(format!("{GHCR}@sha256:feed")) }
+        );
+        assert_eq!(
+            parse_reference("localhost:5000/triple-c-sandbox@sha256:ab"),
+            ParsedReference { tagged: None, digested: Some("localhost:5000/triple-c-sandbox@sha256:ab".into()) }
+        );
+        assert_eq!(
+            parse_reference("docker.io/library/triple-c-sandbox:dev@sha256:ab").tagged.as_deref(),
+            Some("triple-c-sandbox:dev")
+        );
+    }
+
+    #[test]
+    fn a_configured_tag_and_digest_reference_protects_both_forms() {
+        // `repo:tag@digest`: the tag is protected even if it now points at
+        // another image, and the image the digest names keeps all its tags.
+        let edge = image("sha256:edge-now", &[&format!("{GHCR}:edge")]);
+        let mut pinned = image("sha256:pinned", &[&format!("{GHCR}:1a2b3c4")]);
+        pinned.repo_digests = vec![format!("{GHCR}@sha256:feed")];
+        let other = image("sha256:other", &[&format!("{GHCR}:9z9z9z9")]);
+        assert_eq!(
+            sandbox_tags_to_sweep(&[edge, pinned, other], &[], &format!("{GHCR}:edge@sha256:feed")),
+            vec![format!("{GHCR}:9z9z9z9")]
+        );
+    }
+
+    #[test]
+    fn a_container_created_from_a_digest_reference_keeps_that_image() {
+        let mut pinned = image("sha256:pinned", &[&format!("{GHCR}:1a2b3c4")]);
+        pinned.repo_digests = vec![format!("{GHCR}@sha256:feed")];
+        let c = container("", &format!("{GHCR}:edge@sha256:feed"));
+        assert!(sandbox_tags_to_sweep(&[pinned], &[c], CONFIGURED).is_empty());
     }
 
     #[test]
