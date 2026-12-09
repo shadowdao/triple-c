@@ -1360,6 +1360,8 @@ export default function TerminalView({ sessionId, active }: Props) {
     // While a reattach replays a session's history, its old URLs and markers
     // must not pop toasts or trigger an SSO refresh again.
     let replaying = false;
+    /** Set when the chunk `replaying` waited for arrives. */
+    let onReplayed: (() => void) | null = null;
 
     const outputPromise = onOutput(sessionId, (data) => {
       if (aborted) return;
@@ -1367,6 +1369,7 @@ export default function TerminalView({ sessionId, active }: Props) {
         // The backend sends a replay as exactly one chunk (empty when there
         // is no history) before attaching: everything after it is live.
         replaying = false;
+        onReplayed?.();
         term.write(data, syncMouseCapture);
         return;
       }
@@ -1408,10 +1411,21 @@ export default function TerminalView({ sessionId, active }: Props) {
       const pid = projectIdRef.current;
       if (reconnecting || !pid) return;
       reconnecting = true;
-      replaying = rows !== null;
+      // The backend emits the replay before it attaches, so an attempt that
+      // fails after that has already put the history on screen. Each attempt
+      // re-arms `replaying`, and only until a replay has arrived: a retry
+      // then just attaches (tmux redraws the screen), rather than replaying
+      // the history a second time or having it handled as live output.
+      let replayed = rows === null;
+      onReplayed = () => {
+        replayed = true;
+      };
       let said = false;
       const result = await reattachWithRetry({
-        reattach: () => reattachTerminalSession(pid, sessionId, rows),
+        reattach: () => {
+          replaying = !replayed;
+          return reattachTerminalSession(pid, sessionId, replayed ? null : rows);
+        },
         stillWanted: () => {
           const st = useAppState.getState();
           return (
@@ -1427,6 +1441,7 @@ export default function TerminalView({ sessionId, active }: Props) {
         },
       });
       replaying = false;
+      onReplayed = null;
       reconnecting = false;
       pendingReattachRef.current = false;
       if (aborted) return;

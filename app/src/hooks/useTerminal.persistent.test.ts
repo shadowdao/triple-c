@@ -4,7 +4,7 @@ const openTerminalSession = vi.fn();
 const closeTerminalSession = vi.fn();
 vi.mock("../lib/tauri-commands", () => ({
   openTerminalSession: (...a: unknown[]) => openTerminalSession(...a),
-  closeTerminalSession: (id: string) => closeTerminalSession(id),
+  closeTerminalSession: (...a: unknown[]) => closeTerminalSession(...a),
   terminalInput: vi.fn(),
   terminalResize: vi.fn(),
   pasteImageToTerminal: vi.fn(),
@@ -52,5 +52,21 @@ describe("useTerminal and persistent AWS terminals", () => {
     await result.current.close(id);
     expect(persistentWhenClosed).toBe(false);
     expect(useAppState.getState().sessions).toHaveLength(0);
+  });
+
+  it("a persistent tab's close names its project, so its workspace session is ended even unattached", async () => {
+    const { result } = renderHook(() => useTerminal());
+    // A tab opened from Project Home → Sessions, closed before any attach.
+    useAppState.getState().addSession({
+      id: "ws-1", projectId: "p1", projectName: "api", sessionType: "claude", sessionName: null,
+      persistent: true, pendingReattach: true,
+    });
+    useAppState.getState().addSession({
+      id: "dk-1", projectId: "p2", projectName: "local", sessionType: "bash", sessionName: null,
+    });
+    await result.current.close("ws-1");
+    await result.current.close("dk-1");
+    expect(closeTerminalSession).toHaveBeenCalledWith("ws-1", "p1");
+    expect(closeTerminalSession).toHaveBeenCalledWith("dk-1", null);
   });
 });

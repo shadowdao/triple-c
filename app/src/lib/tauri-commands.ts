@@ -240,8 +240,11 @@ export const terminalInput = (sessionId: string, data: number[]) =>
   invoke<void>("terminal_input", { sessionId, data });
 export const terminalResize = (sessionId: string, cols: number, rows: number) =>
   invoke<void>("terminal_resize", { sessionId, cols, rows });
-export const closeTerminalSession = (sessionId: string) =>
-  invoke<void>("close_terminal_session", { sessionId });
+/** Close a tab. `workspaceProject`: a persistent (AWS) tab's project, so its
+ *  workspace session is ended even when the backend has not remembered it
+ *  yet (a tab from Project Home → Sessions before its attach succeeded). */
+export const closeTerminalSession = (sessionId: string, workspaceProject: string | null = null) =>
+  invoke<void>("close_terminal_session", { sessionId, workspaceProject });
 /** AWS: the terminals running in the workspace (empty elsewhere). */
 export const listWorkspaceTerminals = (projectId: string) =>
   invoke<WorkspaceTerminal[]>("list_workspace_terminals", { projectId });

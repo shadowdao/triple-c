@@ -376,9 +376,19 @@ docker exec stdout → tokio task → emit("terminal-output-{sessionId}") → li
     whose Claude still runs. Nothing is pruned or ended on an `Err`; the frontend asks again.
     Every tmux exec except the attach goes through `exec_oneshot_background` (never idle-stop
     activity). `TMUX`/`TMUX_TMPDIR` are dropped from the client env and reserved custom names.
-  - **A tab closed while disconnected** is queued (`terminal_store` `pending_end`) and ended at the
-    next connect (`list_workspace_terminals` runs it first); a reattach of a closed or queued id
-    is `Ended`, and a reattach that finishes after its tab closed does not remember it again.
+  - **A tab closed while disconnected** is queued (`terminal_store` `pending_end`) and ended as soon
+    as the workspace answers: the close starts one background retry per project
+    (`spawn_pending_end_retry`, every 10 s while something is queued and the project is a running
+    AWS workspace, at most 60 attempts since the last end was queued — each new one restarts the
+    budget; whether it goes on is decided under the lock a close takes, so an end queued as it
+    finishes starts a new one), because an SSM tunnel that comes back on the same port is no new
+    connection and nothing else would list it; the next connect's `list_workspace_terminals` still
+    runs the queue first, and Stop's `end_all` + `clear` cover the rest. **A close ends the session
+    at any point of the tab's life**: the frontend sends a persistent tab's project with the close
+    (`workspace_project`), because a tab opened from Project Home → Sessions is remembered only once
+    an attach succeeds. A reattach of a closed or queued id is `Ended`, and a tab closed while its
+    attach is under way is never remembered (`AttachTracker`: the close and the attach's remember
+    decide under one lock).
   - **The web terminal's exec ids are `web-<tmux key>`**, never the bare key the desktop uses:
     sharing one `ExecSessionManager` id would let either front end's attach supersede the
     other's exec (no exit callback, a frozen tab) or its close/disconnect end the other's.
