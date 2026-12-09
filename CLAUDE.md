@@ -1373,8 +1373,14 @@ unit-tested (`host/ssm/tests.rs`, `plugin_resolution`).
 - **Licence:** `app/src-tauri/THIRD_PARTY_NOTICES` (bundled as a resource; `usr/lib/Triple-C/` in
   the AppImage, asserted by `finalize-appimage.sh`) carries the plugin's Apache-2.0 LICENSE and
   NOTICE, the commit we build, the repo's own `THIRD-PARTY` file verbatim, the licence of every
-  vendored module linked in (`go list -deps` for linux/darwin/windows) and Go's own. Note that the
-  repo's `THIRD-PARTY` file opens with the same "AWS Content" sentence as the binary packages.
+  vendored module linked in (`go list -deps` for linux/darwin/windows — including the
+  `internal/sync/singleflight` forks in aws-sdk-go-v2 and smithy-go, which carry their own BSD
+  licence) and Go's own. The repo's `THIRD-PARTY` file opens with the same "AWS Content" sentence
+  as the binary packages; we keep it verbatim and redistribute under Apache-2.0, relying on the
+  AWS IP License's "separate license will prevail" clause (TECHNICAL.md, "Bundled Binary"). That
+  is a working position, not a legal opinion. The notices must not say the source is
+  "unmodified" without the version-stamp caveat: the build rewrites `VERSION` and the generated
+  `version.go`.
 
 ### Windows code signing
 
