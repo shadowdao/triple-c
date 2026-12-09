@@ -26,6 +26,17 @@
 //!   re-runs the whole detection and refuses a name that is not an orphan *now*,
 //!   and refuses a confirmation that is not the volume's name. Without that the
 //!   command is an arbitrary volume-delete primitive.
+//! * **Another install's volumes are not ours to judge.** One daemon can serve
+//!   several Triple-C installs (Windows and WSL, two users, a development build
+//!   inside a Triple-C container on the host socket), each with its own
+//!   `projects.json`. Two defences: a volume labelled with a different
+//!   [`LABEL_INSTALL_ID`] is never listed, and a project id that still has a
+//!   `triple-c-snapshot-<id>` image is treated as live unless this install
+//!   holds a pending-cleanup record for it — `remove_project` deletes the
+//!   snapshot, so a surviving one is either a removal that failed here (which
+//!   leaves that record) or a project someone else owns. Volumes created before
+//!   the label existed and with no snapshot can still be another install's, and
+//!   the Settings copy says so.
 //! * **Never inspect a volume by mounting it.** `docker run -v name:/x` creates
 //!   the volume when it does not exist. Everything shown here comes from the
 //!   daemon's metadata and from images and records the app already has.
@@ -35,6 +46,12 @@ use std::collections::{HashMap, HashSet};
 use serde::{Deserialize, Serialize};
 
 use crate::docker::container::{CONFIG_VOLUME_PREFIX, HOME_VOLUME_PREFIX};
+
+/// Label on a home/config volume naming the install that created it — see
+/// `storage::install_id`. Written by [`ensure_project_volumes`].
+pub const LABEL_INSTALL_ID: &str = "triple-c.install-id";
+/// Label on a home/config volume naming its project.
+pub const LABEL_VOLUME_PROJECT: &str = "triple-c.project-id";
 
 /// Which of a project's two volumes this is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -80,6 +97,23 @@ pub struct OrphanVolumeReport {
 pub struct VolumeFacts {
     pub name: String,
     pub created_at: Option<String>,
+    pub labels: HashMap<String, String>,
+}
+
+/// Everything besides the volume list that decides what is an orphan.
+#[derive(Debug, Clone, Default)]
+pub struct OrphanContext {
+    /// Live project ids from [`trusted_project_ids`].
+    pub known: HashSet<String>,
+    /// Volume names any container mounts.
+    pub mounted: HashSet<String>,
+    /// Project ids that have a `triple-c-snapshot-<id>` image of any tag.
+    pub snapshot_ids: HashSet<String>,
+    /// Project ids this install has a pending-cleanup record for.
+    pub pending_ids: HashSet<String>,
+    /// This install's id, when it has one.
+    pub this_install: Option<String>,
+    pub hints: HashMap<String, ProjectHint>,
 }
 
 /// What the app still knows about a project id from elsewhere — a snapshot
@@ -95,14 +129,28 @@ pub struct ProjectHint {
 /// `triple-c-claude-config-` is checked first. `triple-c-home-` does not prefix
 /// it today, but a future prefix that nests would mis-attribute silently if the
 /// order were reversed.
+///
+/// The id must be a hyphenated UUID, which is what `Project::new` mints. A
+/// user's own `triple-c-home-foo-backup` is not a project volume and is never
+/// listed, let alone offered for deletion.
 pub fn parse_project_volume_name(name: &str) -> Option<(&str, VolumeRole)> {
-    if let Some(id) = name.strip_prefix(CONFIG_VOLUME_PREFIX) {
-        return (!id.is_empty()).then_some((id, VolumeRole::Config));
-    }
-    if let Some(id) = name.strip_prefix(HOME_VOLUME_PREFIX) {
-        return (!id.is_empty()).then_some((id, VolumeRole::Home));
-    }
-    None
+    let (id, role) = name
+        .strip_prefix(CONFIG_VOLUME_PREFIX)
+        .map(|id| (id, VolumeRole::Config))
+        .or_else(|| name.strip_prefix(HOME_VOLUME_PREFIX).map(|id| (id, VolumeRole::Home)))?;
+    is_project_id(id).then_some((id, role))
+}
+
+/// A canonical hyphenated UUID (36 characters).
+fn is_project_id(id: &str) -> bool {
+    id.len() == 36 && uuid::Uuid::parse_str(id).is_ok()
+}
+
+/// Project ids that must be treated as live although this install's store
+/// does not know them: a snapshot image survives, and this install has no
+/// record of a failed removal that would explain it.
+pub fn owned_elsewhere(snapshot_ids: &HashSet<String>, pending_ids: &HashSet<String>) -> HashSet<String> {
+    snapshot_ids.difference(pending_ids).cloned().collect()
 }
 
 /// The set of project ids that count as live, or why there is no such set.
@@ -159,28 +207,33 @@ pub fn trusted_project_ids(
     Ok(known)
 }
 
-/// The orphans among `volumes`: a project volume whose id is not in `known`
-/// **and** that no container — running or stopped, ours or not — mounts.
+/// The orphans among `volumes`. A project volume is one only when **all** hold:
 ///
-/// `mounted` is the set of volume names any container references. A volume a
-/// container mounts belongs to something whatever the store says, and Docker
-/// would refuse to delete it anyway.
+/// * its id is not in `ctx.known` (this install's projects, memory and disk);
+/// * no container — running or stopped, ours or not — mounts it (Docker would
+///   refuse the delete anyway);
+/// * it is not labelled as another install's;
+/// * its project has no surviving snapshot image, unless this install has a
+///   pending-cleanup record for it ([`owned_elsewhere`]).
 ///
 /// Sorted by project id then role, so a project's two volumes sit together.
-pub fn find_orphans(
-    volumes: &[VolumeFacts],
-    known: &HashSet<String>,
-    mounted: &HashSet<String>,
-    hints: &HashMap<String, ProjectHint>,
-) -> Vec<OrphanVolume> {
+pub fn find_orphans(volumes: &[VolumeFacts], ctx: &OrphanContext) -> Vec<OrphanVolume> {
+    let elsewhere = owned_elsewhere(&ctx.snapshot_ids, &ctx.pending_ids);
     let mut out: Vec<OrphanVolume> = volumes
         .iter()
         .filter_map(|v| {
             let (id, role) = parse_project_volume_name(&v.name)?;
-            if known.contains(id) || mounted.contains(&v.name) {
+            if ctx.known.contains(id) || ctx.mounted.contains(&v.name) || elsewhere.contains(id) {
                 return None;
             }
-            let hint = hints.get(id).cloned().unwrap_or_default();
+            if let Some(owner) = v.labels.get(LABEL_INSTALL_ID).filter(|o| !o.is_empty()) {
+                // Labelled by an install: listed only if it is this one. With
+                // no id of our own we cannot tell, so it is not listed.
+                if ctx.this_install.as_deref() != Some(owner.as_str()) {
+                    return None;
+                }
+            }
+            let hint = ctx.hints.get(id).cloned().unwrap_or_default();
             Some(OrphanVolume {
                 name: v.name.clone(),
                 project_id: id.to_string(),
@@ -237,8 +290,8 @@ pub fn add_hint(
 
 use super::super::client::get_docker;
 
-/// Everything detection needs from the daemon, read once.
-async fn daemon_facts() -> Result<(Vec<VolumeFacts>, HashSet<String>, HashMap<String, ProjectHint>), String> {
+/// Everything detection needs from the daemon and this install, read once.
+async fn gather(known: HashSet<String>) -> Result<(Vec<VolumeFacts>, OrphanContext), String> {
     use bollard::container::ListContainersOptions;
     use bollard::image::ListImagesOptions;
     use bollard::volume::ListVolumesOptions;
@@ -255,6 +308,7 @@ async fn daemon_facts() -> Result<(Vec<VolumeFacts>, HashSet<String>, HashMap<St
         .map(|v| VolumeFacts {
             name: v.name,
             created_at: v.created_at,
+            labels: v.labels,
         })
         .collect::<Vec<_>>();
 
@@ -273,41 +327,53 @@ async fn daemon_facts() -> Result<(Vec<VolumeFacts>, HashSet<String>, HashMap<St
         .filter_map(|m| m.name.clone())
         .collect();
 
-    // Names are best effort: a failed image list just means fewer names.
-    let mut hints = HashMap::new();
+    // Snapshot images are evidence of ownership as well as of names, so a
+    // failed list is a refusal too.
     let filters = HashMap::from([(
         "reference".to_string(),
         vec!["triple-c-snapshot-*".to_string()],
     )]);
-    if let Ok(images) = docker
+    let images = docker
         .list_images(Some(ListImagesOptions {
             all: false,
             filters,
             ..Default::default()
         }))
         .await
-    {
-        for image in images {
-            // `docker commit` copies the container's labels, so a snapshot
-            // carries the project's id and name from its last recreation.
-            let Some(id) = image.labels.get("triple-c.project-id").cloned().or_else(|| {
-                image.repo_tags.iter().find_map(|t| {
-                    t.strip_prefix("triple-c-snapshot-")
-                        .and_then(|rest| rest.split(':').next())
-                        .map(str::to_string)
-                })
-            }) else {
-                continue;
-            };
-            let created = chrono::DateTime::from_timestamp(image.created, 0).map(|t| t.to_rfc3339());
+        .map_err(|e| format!("Could not list snapshot images: {}", e))?;
+
+    let mut hints = HashMap::new();
+    let mut snapshot_ids = HashSet::new();
+    for image in images {
+        let mut ids: HashSet<String> = image
+            .repo_tags
+            .iter()
+            .filter_map(|t| {
+                t.strip_prefix("triple-c-snapshot-")
+                    .and_then(|rest| rest.split(':').next())
+                    .map(str::to_string)
+            })
+            .collect();
+        // `docker commit` copies the container's labels, so a snapshot carries
+        // the project's id and name from its last recreation.
+        if let Some(id) = image.labels.get("triple-c.project-id") {
+            if ids.is_empty() {
+                ids.insert(id.clone());
+            }
+        }
+        let created = chrono::DateTime::from_timestamp(image.created, 0).map(|t| t.to_rfc3339());
+        for id in ids {
             add_hint(
                 &mut hints,
                 &id,
                 image.labels.get("triple-c.project-name").cloned(),
-                created,
+                created.clone(),
             );
+            snapshot_ids.insert(id);
         }
     }
+
+    let mut pending_ids = HashSet::new();
     for record in tokio::task::spawn_blocking(crate::storage::pending_cleanup::list)
         .await
         .unwrap_or_default()
@@ -318,9 +384,66 @@ async fn daemon_facts() -> Result<(Vec<VolumeFacts>, HashSet<String>, HashMap<St
             Some(record.project_name.clone()),
             Some(record.recorded_at.clone()),
         );
+        pending_ids.insert(record.project_id);
     }
 
-    Ok((volumes, mounted, hints))
+    let this_install = tokio::task::spawn_blocking(crate::storage::install_id::get)
+        .await
+        .unwrap_or(None);
+
+    Ok((
+        volumes,
+        OrphanContext {
+            known,
+            mounted,
+            snapshot_ids,
+            pending_ids,
+            this_install,
+            hints,
+        },
+    ))
+}
+
+/// Create a project's home and config volumes, labelled with this install's id,
+/// if they do not exist yet. Called before the container is created; Docker
+/// would otherwise create them unlabelled on first mount.
+///
+/// An existing volume is left exactly as it is — inspected first, never
+/// re-created. Failure is logged and ignored: the container create still
+/// works, the volume is simply unlabelled, which the orphan rules handle.
+pub async fn ensure_project_volumes(docker: &bollard::Docker, project_id: &str) {
+    use bollard::volume::CreateVolumeOptions;
+
+    let install = tokio::task::spawn_blocking(crate::storage::install_id::get)
+        .await
+        .unwrap_or(None);
+    for name in [
+        crate::docker::container::home_volume_name(project_id),
+        crate::docker::container::config_volume_name(project_id),
+    ] {
+        match docker.inspect_volume(&name).await {
+            Ok(_) => continue,
+            Err(bollard::errors::Error::DockerResponseServerError { status_code: 404, .. }) => {}
+            Err(e) => {
+                log::warn!("Could not inspect volume {}: {}", name, e);
+                continue;
+            }
+        }
+        let mut labels = HashMap::from([(LABEL_VOLUME_PROJECT.to_string(), project_id.to_string())]);
+        if let Some(id) = &install {
+            labels.insert(LABEL_INSTALL_ID.to_string(), id.clone());
+        }
+        if let Err(e) = docker
+            .create_volume(CreateVolumeOptions {
+                name: name.clone(),
+                labels,
+                ..Default::default()
+            })
+            .await
+        {
+            log::warn!("Could not create labelled volume {}: {}", name, e);
+        }
+    }
 }
 
 /// List orphaned volumes. `known` is the result of [`trusted_project_ids`].
@@ -334,9 +457,9 @@ pub async fn list_orphan_volumes(known: Result<HashSet<String>, String>) -> Orph
             }
         }
     };
-    match daemon_facts().await {
-        Ok((volumes, mounted, hints)) => OrphanVolumeReport {
-            volumes: find_orphans(&volumes, &known, &mounted, &hints),
+    match gather(known).await {
+        Ok((volumes, ctx)) => OrphanVolumeReport {
+            volumes: find_orphans(&volumes, &ctx),
             unavailable: None,
         },
         Err(e) => OrphanVolumeReport {
@@ -393,15 +516,44 @@ pub async fn delete_orphan_volume(
 mod tests {
     use super::*;
 
+    const LIVE: &str = "11111111-1111-4111-8111-111111111111";
+    const GONE: &str = "22222222-2222-4222-8222-222222222222";
+    const OTHER: &str = "33333333-3333-4333-8333-333333333333";
+    const ME: &str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    const THEM: &str = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+
+    fn home(id: &str) -> String {
+        format!("triple-c-home-{id}")
+    }
+    fn config(id: &str) -> String {
+        format!("triple-c-claude-config-{id}")
+    }
+
     fn vol(name: &str) -> VolumeFacts {
         VolumeFacts {
             name: name.to_string(),
             created_at: Some("2026-01-01T00:00:00Z".to_string()),
+            labels: HashMap::new(),
         }
+    }
+
+    fn labelled(name: &str, install: &str) -> VolumeFacts {
+        let mut v = vol(name);
+        v.labels.insert(LABEL_INSTALL_ID.to_string(), install.to_string());
+        v
     }
 
     fn set(items: &[&str]) -> HashSet<String> {
         items.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// This install knows only LIVE, and has its own id.
+    fn ctx() -> OrphanContext {
+        OrphanContext {
+            known: set(&[LIVE]),
+            this_install: Some(ME.to_string()),
+            ..Default::default()
+        }
     }
 
     fn names(found: &[OrphanVolume]) -> Vec<&str> {
@@ -410,42 +562,44 @@ mod tests {
 
     #[test]
     fn volume_names_parse_to_id_and_role() {
-        assert_eq!(
-            parse_project_volume_name("triple-c-home-abc"),
-            Some(("abc", VolumeRole::Home))
-        );
-        assert_eq!(
-            parse_project_volume_name("triple-c-claude-config-abc"),
-            Some(("abc", VolumeRole::Config))
-        );
+        assert_eq!(parse_project_volume_name(&home(GONE)), Some((GONE, VolumeRole::Home)));
+        assert_eq!(parse_project_volume_name(&config(GONE)), Some((GONE, VolumeRole::Config)));
         assert_eq!(parse_project_volume_name("triple-c-home-"), None);
         assert_eq!(parse_project_volume_name("triple-c-claude-config-"), None);
         assert_eq!(parse_project_volume_name("postgres-data"), None);
-        assert_eq!(parse_project_volume_name("my-triple-c-home-abc"), None);
+        assert_eq!(parse_project_volume_name(&format!("my-triple-c-home-{GONE}")), None);
+    }
+
+    #[test]
+    fn a_suffix_that_is_not_a_project_uuid_is_not_a_project_volume() {
+        // The user's own volumes that merely share the prefix.
+        for name in [
+            "triple-c-home-foo-backup",
+            "triple-c-home-abc",
+            &format!("triple-c-home-{GONE}-backup"),
+            &format!("triple-c-claude-config-{}", GONE.replace('-', "")),
+            &format!("triple-c-home-{{{GONE}}}"),
+        ] {
+            assert_eq!(parse_project_volume_name(name), None, "{}", name);
+        }
+        let found = find_orphans(&[vol("triple-c-home-foo-backup")], &ctx());
+        assert!(found.is_empty(), "{:?}", found);
     }
 
     #[test]
     fn a_volume_of_an_existing_project_is_never_an_orphan_even_with_no_container() {
         // The resting state of an idle project: volumes, no container, nothing
         // running. That is the case the old heuristic got wrong on real data.
-        let volumes = [vol("triple-c-home-live"), vol("triple-c-claude-config-live")];
-        let found = find_orphans(&volumes, &set(&["live"]), &HashSet::new(), &HashMap::new());
-        assert!(found.is_empty(), "{:?}", found);
+        let volumes = [vol(&home(LIVE)), vol(&config(LIVE))];
+        assert!(find_orphans(&volumes, &ctx()).is_empty());
     }
 
     #[test]
     fn a_volume_whose_project_is_gone_and_unmounted_is_an_orphan() {
-        let volumes = [
-            vol("triple-c-home-gone"),
-            vol("triple-c-claude-config-gone"),
-            vol("triple-c-home-live"),
-        ];
-        let found = find_orphans(&volumes, &set(&["live"]), &HashSet::new(), &HashMap::new());
-        assert_eq!(
-            names(&found),
-            vec!["triple-c-home-gone", "triple-c-claude-config-gone"]
-        );
-        assert_eq!(found[0].project_id, "gone");
+        let volumes = [vol(&home(GONE)), vol(&config(GONE)), vol(&home(LIVE))];
+        let found = find_orphans(&volumes, &ctx());
+        assert_eq!(names(&found), vec![home(GONE), config(GONE)]);
+        assert_eq!(found[0].project_id, GONE);
         assert_eq!(found[0].role, VolumeRole::Home);
         assert_eq!(found[1].role, VolumeRole::Config);
         assert_eq!(found[0].created_at.as_deref(), Some("2026-01-01T00:00:00Z"));
@@ -453,30 +607,66 @@ mod tests {
 
     #[test]
     fn a_volume_any_container_mounts_is_not_an_orphan_whatever_the_store_says() {
-        let volumes = [vol("triple-c-home-gone"), vol("triple-c-claude-config-gone")];
-        let found = find_orphans(
-            &volumes,
-            &set(&["live"]),
-            &set(&["triple-c-home-gone"]),
-            &HashMap::new(),
-        );
-        assert_eq!(names(&found), vec!["triple-c-claude-config-gone"]);
+        let mut c = ctx();
+        c.mounted = set(&[&home(GONE)]);
+        let found = find_orphans(&[vol(&home(GONE)), vol(&config(GONE))], &c);
+        assert_eq!(names(&found), vec![config(GONE)]);
+    }
+
+    #[test]
+    fn a_surviving_snapshot_marks_the_project_as_someone_elses() {
+        // Install A's idle project: no container right now, but its snapshot
+        // image is on the shared daemon. Install B must not list it.
+        let mut c = ctx();
+        c.snapshot_ids = set(&[OTHER]);
+        let found = find_orphans(&[vol(&home(OTHER)), vol(&config(OTHER))], &c);
+        assert!(found.is_empty(), "{:?}", found);
+    }
+
+    #[test]
+    fn a_snapshot_left_by_a_failed_removal_here_does_not_hide_the_orphan() {
+        // `remove_project` deletes the snapshot; when it could not, it wrote a
+        // pending-cleanup record, which is how this install knows it was ours.
+        let mut c = ctx();
+        c.snapshot_ids = set(&[GONE, OTHER]);
+        c.pending_ids = set(&[GONE]);
+        assert_eq!(owned_elsewhere(&c.snapshot_ids, &c.pending_ids), set(&[OTHER]));
+        let found = find_orphans(&[vol(&home(GONE)), vol(&home(OTHER))], &c);
+        assert_eq!(names(&found), vec![home(GONE)]);
+    }
+
+    #[test]
+    fn a_volume_labelled_by_another_install_is_never_listed() {
+        let volumes = [
+            labelled(&home(OTHER), THEM),
+            labelled(&home(GONE), ME),
+            vol(&config(GONE)), // unlabelled: predates the label, other rules apply
+        ];
+        let found = find_orphans(&volumes, &ctx());
+        assert_eq!(names(&found), vec![home(GONE), config(GONE)]);
+    }
+
+    #[test]
+    fn without_an_install_id_of_our_own_no_labelled_volume_is_listed() {
+        let mut c = ctx();
+        c.this_install = None;
+        let found = find_orphans(&[labelled(&home(GONE), ME), vol(&config(GONE))], &c);
+        assert_eq!(names(&found), vec![config(GONE)]);
     }
 
     #[test]
     fn other_volumes_on_the_daemon_are_never_listed() {
         let volumes = [vol("postgres-data"), vol("triple-c-gateway-cache"), vol("triple-c-home-")];
-        let found = find_orphans(&volumes, &set(&["live"]), &HashSet::new(), &HashMap::new());
-        assert!(found.is_empty(), "{:?}", found);
+        assert!(find_orphans(&volumes, &ctx()).is_empty());
     }
 
     #[test]
     fn hints_supply_the_name_and_the_latest_use() {
-        let mut hints = HashMap::new();
-        add_hint(&mut hints, "gone", Some("whp".into()), Some("2026-03-01T00:00:00Z".into()));
-        add_hint(&mut hints, "gone", Some("ignored".into()), Some("2026-05-01T00:00:00+00:00".into()));
-        add_hint(&mut hints, "gone", None, Some("not a date".into()));
-        let found = find_orphans(&[vol("triple-c-home-gone")], &set(&["live"]), &HashSet::new(), &hints);
+        let mut c = ctx();
+        add_hint(&mut c.hints, GONE, Some("whp".into()), Some("2026-03-01T00:00:00Z".into()));
+        add_hint(&mut c.hints, GONE, Some("ignored".into()), Some("2026-05-01T00:00:00+00:00".into()));
+        add_hint(&mut c.hints, GONE, None, Some("not a date".into()));
+        let found = find_orphans(&[vol(&home(GONE))], &c);
         assert_eq!(found[0].project_name.as_deref(), Some("whp"));
         assert_eq!(found[0].last_used_at.as_deref(), Some("2026-05-01T00:00:00+00:00"));
     }
@@ -534,24 +724,16 @@ mod tests {
     fn delete_refuses_a_wrong_confirmation_before_touching_anything() {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let err = rt
-            .block_on(delete_orphan_volume(
-                "triple-c-home-gone",
-                "triple-c-home-gon",
-                Ok(set(&["live"])),
-            ))
+            .block_on(delete_orphan_volume(&home(GONE), &home(GONE)[..20], Ok(set(&[LIVE]))))
             .unwrap_err();
         assert!(err.contains("does not match"), "{}", err);
         let err = rt
-            .block_on(delete_orphan_volume("postgres-data", "postgres-data", Ok(set(&["live"]))))
+            .block_on(delete_orphan_volume("triple-c-home-foo-backup", "triple-c-home-foo-backup", Ok(set(&[LIVE]))))
             .unwrap_err();
         assert!(err.contains("not a Triple-C project volume"), "{}", err);
         // A refused store refuses the delete too, even with a matching name.
         let err = rt
-            .block_on(delete_orphan_volume(
-                "triple-c-home-gone",
-                "triple-c-home-gone",
-                Err("store untrusted".into()),
-            ))
+            .block_on(delete_orphan_volume(&home(GONE), &home(GONE), Err("store untrusted".into())))
             .unwrap_err();
         assert_eq!(err, "store untrusted");
     }

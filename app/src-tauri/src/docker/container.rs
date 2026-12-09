@@ -1293,6 +1293,12 @@ pub async fn create_container(
     let docker = get_docker()?;
     let container_name = project.container_name();
 
+    // Create the two named volumes ourselves when they are new, labelled with
+    // this install's id, rather than letting the mount create them unlabelled:
+    // that label is what stops another Triple-C install on the same daemon
+    // from listing them as orphans (`docker::disk::orphans`).
+    super::disk::orphans::ensure_project_volumes(&docker, &project.id).await;
+
     let mut env_vars: Vec<String> = Vec::new();
 
     // Tell CLI tools the terminal supports 24-bit RGB color
