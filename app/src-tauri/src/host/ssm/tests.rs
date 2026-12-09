@@ -140,6 +140,8 @@ mod with_a_fake_plugin {
         /// Connections made to the local port (the fake plugin listens on
         /// nothing, so the opener stands in for its listener).
         connections: Arc<AtomicU32>,
+        /// Local ports that listener is already on (a reconnect reuses one).
+        listening: Mutex<Vec<u16>>,
     }
 
     impl FakeOpener {
@@ -151,18 +153,35 @@ mod with_a_fake_plugin {
                 opened: Default::default(),
                 fail: vec![],
                 connections: Default::default(),
+                listening: Default::default(),
             }
         }
     }
 
     impl SessionOpener for FakeOpener {
         async fn open(&self, local_port: u16) -> Result<Running, String> {
+            // Another socket can take the port after `free_local_port` let
+            // it go (a parallel test's connection, say). The real plugin then
+            // fails with "address already in use" and `open_with` tries
+            // another port; so does this, before the open is counted, so the
+            // scripted `fail` numbers stay what the test wrote. Ignoring the
+            // error left nothing listening and no keepalive arriving.
+            let listener = if self.listening.lock().unwrap().contains(&local_port) {
+                None
+            } else {
+                Some(
+                    tokio::net::TcpListener::bind(("127.0.0.1", local_port))
+                        .await
+                        .map_err(|e| e.to_string())?,
+                )
+            };
             let n = self.opened.fetch_add(1, Ordering::SeqCst) + 1;
             self.ports.lock().unwrap().push(local_port);
             if let Some((_, msg)) = self.fail.iter().find(|(i, _)| *i == n) {
                 return Err(msg.to_string());
             }
-            if let Ok(listener) = tokio::net::TcpListener::bind(("127.0.0.1", local_port)).await {
+            if let Some(listener) = listener {
+                self.listening.lock().unwrap().push(local_port);
                 let count = self.connections.clone();
                 tokio::spawn(async move {
                     while let Ok((sock, _)) = listener.accept().await {
@@ -236,10 +255,20 @@ mod with_a_fake_plugin {
         let p = script(dir.path(), "plugin", &format!("{READY}; exec sleep 30"));
         let opener = FakeOpener::new(p);
         let connections = opener.connections.clone();
+        let started = tokio::time::Instant::now();
         let pf = PortForward::open_with(opener).await.expect("open");
-        tokio::time::sleep(KEEPALIVE_INTERVAL * 5 + KEEPALIVE_INTERVAL / 2).await;
-        let n = connections.load(Ordering::SeqCst);
-        assert!((3..=6).contains(&n), "{n} keepalives in 5.5 intervals");
+        // Not a count in a fixed window: a stall (a loaded CI runner) delays
+        // every later tick, by design, so fewer fit. Keepalives keep coming,
+        // and never faster than one an interval.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while connections.load(Ordering::SeqCst) < 3 {
+                tokio::time::sleep(KEEPALIVE_INTERVAL / 10).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{} keepalives in 10 s", connections.load(Ordering::SeqCst)));
+        let took = started.elapsed();
+        assert!(took >= KEEPALIVE_INTERVAL * 3, "3 keepalives in {took:?}");
         pf.close().await;
     }
 
@@ -283,6 +312,20 @@ mod with_a_fake_plugin {
         let pf = PortForward::open_with(opener).await.expect("second port works");
         assert_eq!(opened.load(Ordering::SeqCst), 2);
         pf.close().await;
+    }
+
+    /// The fake fails a taken port as the plugin does, so `open_with` moves
+    /// on rather than running a tunnel nothing listens behind.
+    #[tokio::test]
+    async fn the_fake_reports_a_taken_port_like_the_plugin() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = script(dir.path(), "plugin", &format!("{READY}; exec sleep 30"));
+        let opener = FakeOpener::new(p);
+        let taken = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = taken.local_addr().unwrap().port();
+        let err = opener.open(port).await.err().expect("a taken port must fail");
+        assert!(is_port_in_use(&err), "{err}");
+        assert_eq!(opener.opened.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]
