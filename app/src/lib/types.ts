@@ -1233,6 +1233,11 @@ export interface MigrationState {
   staging_path: string | null;
   options: MigrationOptions;
   plan: MigrationPlan | null;
+  /** The post-swap step last started, so an interrupted run can say where it
+   *  stopped. Absent on records written by older builds. */
+  last_step?: string | null;
+  /** RFC 3339; when `last_step` began. */
+  last_step_at?: string | null;
 }
 
 // ---- Terminal file viewer (commands/file_viewer_commands.rs) ----

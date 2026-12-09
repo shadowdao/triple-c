@@ -11,6 +11,19 @@ interface Props {
   onRollback: () => void;
 }
 
+/** "9 Dec, 14:02" — the step's start, to the minute, in local time. */
+function formatStepTime(iso: string | null | undefined): string | null {
+  if (!iso) return null;
+  const ms = Date.parse(iso);
+  if (Number.isNaN(ms)) return null;
+  return new Date(ms).toLocaleString(undefined, {
+    day: "numeric",
+    month: "short",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+}
+
 /**
  * A migration that got past the container swap and stopped there.
  *
@@ -33,6 +46,7 @@ export default function MigrationInterruptedCard({
   onRollback,
 }: Props) {
   const started = formatSnapshotDate(record.started_at);
+  const stepStarted = formatStepTime(record.last_step_at);
 
   return (
     <div className="space-y-2">
@@ -48,6 +62,13 @@ export default function MigrationInterruptedCard({
         {started ? `. The update started ${started}` : ""}. Resuming replays the
         same plan it was given — it is the only way to finish it.
       </p>
+
+      {record.last_step && (
+        <p className="text-xs text-[var(--text-secondary)] leading-snug">
+          It stopped during: <span className="font-medium">{record.last_step}</span>
+          {stepStarted ? ` (that step began ${stepStarted})` : ""}.
+        </p>
+      )}
 
       {record.report?.message && (
         <p className="text-xs text-[var(--text-secondary)] leading-snug select-text">

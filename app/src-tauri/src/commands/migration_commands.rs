@@ -914,8 +914,14 @@ async fn fresh_migration(
         .update_status(&project_id, ProjectStatus::Stopping);
     let _ = docker::stop_container(&container_id).await;
 
-    emit_progress(&app_handle, &project_id, "Saving the current image...");
-    if let Err(e) = docker::commit_container_snapshot(&container_id, &project).await {
+    let saved = timed_step(
+        &app_handle,
+        &project_id,
+        "Saving the current image...",
+        docker::commit_container_snapshot(&container_id, &project),
+    )
+    .await;
+    if let Err(e) = saved {
         // The container is stopped but intact and `:latest` is untouched, so
         // the only repair needed is to stop claiming a migration is in flight.
         abandon_before_swap(&project_id, &state, None).await;
@@ -1121,32 +1127,48 @@ async fn finish_migration(
         packages_requested.extend(plan.npm_packages.iter().cloned());
 
         if !plan.apt_packages.is_empty() {
+            record_step(&mut mstate, &project_id, "Reinstalling apt packages");
+            // No heartbeat here: every command inside has its own, and two
+            // interleaved would defeat the dialog's collapsing of them.
             emit_progress(
                 &app_handle,
                 &project_id,
                 &format!("Reinstalling {} apt package(s)...", plan.apt_packages.len()),
             );
-            let (ok, failed) = replay_apt(&container_id, &plan.apt_packages).await;
+            let (ok, failed) =
+                replay_apt(&container_id, &plan.apt_packages, &app_handle, &project_id).await;
             packages_installed.extend(ok);
             packages_failed.extend(failed);
         }
         if !plan.npm_packages.is_empty() {
+            record_step(&mut mstate, &project_id, "Reinstalling global npm packages");
+            // No heartbeat here: every command inside has its own, and two
+            // interleaved would defeat the dialog's collapsing of them.
             emit_progress(
                 &app_handle,
                 &project_id,
                 &format!("Reinstalling {} global npm package(s)...", plan.npm_packages.len()),
             );
-            let (ok, failed) = replay_npm(&container_id, &plan.npm_packages).await;
+            let (ok, failed) =
+                replay_npm(&container_id, &plan.npm_packages, &app_handle, &project_id).await;
             packages_installed.extend(ok);
             packages_failed.extend(failed);
         }
     }
 
     if options.copy_paths {
-        if let Some(ref staging) = mstate.staging_path {
+        if let Some(staging) = mstate.staging_path.clone() {
+            let staging = staging.as_str();
             if std::path::Path::new(staging).exists() {
-                emit_progress(&app_handle, &project_id, "Restoring saved files...");
-                match restore_payload(&container_id, staging).await {
+                record_step(&mut mstate, &project_id, "Restoring saved files");
+                let restored = timed_step(
+                    &app_handle,
+                    &project_id,
+                    "Restoring saved files...",
+                    restore_payload(&container_id, staging),
+                )
+                .await;
+                match restored {
                     Ok(()) => paths_copied = plan.verbatim_paths.clone(),
                     Err(e) => notes.push(format!("Some files could not be restored: {}", e)),
                 }
@@ -1156,9 +1178,16 @@ async fn finish_migration(
 
     // Probe the new container so the report states what it *actually* gained,
     // rather than what the base was expected to provide.
-    emit_progress(&app_handle, &project_id, "Verifying the new container...");
+    record_step(&mut mstate, &project_id, "Verifying the new container");
     let mut features_restored: Vec<String> = Vec::new();
-    match mig::manifest_from_container(&container_id).await {
+    let after = timed_step(
+        &app_handle,
+        &project_id,
+        "Verifying the new container...",
+        mig::manifest_from_container(&container_id),
+    )
+    .await;
+    match after {
         Ok(after) => {
             for path in &plan.missing_paths {
                 if after.features.contains(path) {
@@ -1173,8 +1202,15 @@ async fn finish_migration(
         Err(e) => notes.push(format!("Could not verify the new container: {}", e)),
     }
 
-    emit_progress(&app_handle, &project_id, "Saving the migrated image...");
-    if let Err(e) = docker::commit_container_snapshot(&container_id, &project).await {
+    record_step(&mut mstate, &project_id, "Saving the migrated image");
+    let saved = timed_step(
+        &app_handle,
+        &project_id,
+        "Saving the migrated image...",
+        docker::commit_container_snapshot(&container_id, &project),
+    )
+    .await;
+    if let Err(e) = saved {
         // `:latest` still points at the old lineage, so an ordinary start would
         // quietly undo the migration. Leave the record in place and let the
         // user decide.
@@ -2059,11 +2095,22 @@ async fn restore_payload(container_id: &str, host_path: &str) -> Result<(), Stri
 /// A single unavailable package must never cost the whole migration, which is
 /// why the bulk failure falls through to a loop instead of aborting. Replaying
 /// eight packages onto the current base was measured at 69.8 s, exit 0.
-async fn replay_apt(container_id: &str, packages: &[String]) -> (Vec<String>, Vec<PackageFailure>) {
+async fn replay_apt(
+    container_id: &str,
+    packages: &[String],
+    app_handle: &tauri::AppHandle,
+    project_id: &str,
+) -> (Vec<String>, Vec<PackageFailure>) {
     let update = format!(
         "DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 update"
     );
-    let _ = run_root(container_id, &update).await;
+    let _ = timed_step(
+        app_handle,
+        project_id,
+        "Refreshing the apt package lists...",
+        run_root(container_id, &update),
+    )
+    .await;
 
     let bulk = format!(
         "DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends {}",
@@ -2073,7 +2120,8 @@ async fn replay_apt(container_id: &str, packages: &[String]) -> (Vec<String>, Ve
             .collect::<Vec<_>>()
             .join(" ")
     );
-    match run_root(container_id, &bulk).await {
+    let bulk_step = format!("Installing all {} apt package(s) together...", packages.len());
+    match timed_step(app_handle, project_id, &bulk_step, run_root(container_id, &bulk)).await {
         Ok((_, 0)) => return (packages.to_vec(), Vec::new()),
         Ok((out, code)) => log::warn!(
             "Bulk apt replay failed (exit {}), falling back to one package at a time: {}",
@@ -2082,15 +2130,17 @@ async fn replay_apt(container_id: &str, packages: &[String]) -> (Vec<String>, Ve
         ),
         Err(e) => log::warn!("Bulk apt replay could not run ({}), falling back", e),
     }
+    emit_progress(app_handle, project_id, &one_at_a_time_notice("apt", packages.len()));
 
     let mut ok = Vec::new();
     let mut failed = Vec::new();
-    for pkg in packages {
+    for (i, pkg) in packages.iter().enumerate() {
         let cmd = format!(
             "DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends {}",
             shell_quote(pkg)
         );
-        match run_root(container_id, &cmd).await {
+        let step = package_step("apt", i, packages.len(), pkg);
+        match timed_step(app_handle, project_id, &step, run_root(container_id, &cmd)).await {
             Ok((_, 0)) => ok.push(pkg.clone()),
             Ok((out, code)) => failed.push(PackageFailure {
                 name: pkg.clone(),
@@ -2107,7 +2157,12 @@ async fn replay_apt(container_id: &str, packages: &[String]) -> (Vec<String>, Ve
 
 /// Replay global npm packages. npm's prefix in this image is `/usr`, so these
 /// live in the container's writable layer and really are lost on an image swap.
-async fn replay_npm(container_id: &str, packages: &[String]) -> (Vec<String>, Vec<PackageFailure>) {
+async fn replay_npm(
+    container_id: &str,
+    packages: &[String],
+    app_handle: &tauri::AppHandle,
+    project_id: &str,
+) -> (Vec<String>, Vec<PackageFailure>) {
     let bulk = format!(
         "npm install -g --no-fund --no-audit {}",
         packages
@@ -2116,7 +2171,8 @@ async fn replay_npm(container_id: &str, packages: &[String]) -> (Vec<String>, Ve
             .collect::<Vec<_>>()
             .join(" ")
     );
-    match run_root(container_id, &bulk).await {
+    let bulk_step = format!("Installing all {} npm package(s) together...", packages.len());
+    match timed_step(app_handle, project_id, &bulk_step, run_root(container_id, &bulk)).await {
         Ok((_, 0)) => return (packages.to_vec(), Vec::new()),
         Ok((out, code)) => log::warn!(
             "Bulk npm replay failed (exit {}), falling back to one package at a time: {}",
@@ -2125,12 +2181,14 @@ async fn replay_npm(container_id: &str, packages: &[String]) -> (Vec<String>, Ve
         ),
         Err(e) => log::warn!("Bulk npm replay could not run ({}), falling back", e),
     }
+    emit_progress(app_handle, project_id, &one_at_a_time_notice("npm", packages.len()));
 
     let mut ok = Vec::new();
     let mut failed = Vec::new();
-    for pkg in packages {
+    for (i, pkg) in packages.iter().enumerate() {
         let cmd = format!("npm install -g --no-fund --no-audit {}", shell_quote(pkg));
-        match run_root(container_id, &cmd).await {
+        let step = package_step("npm", i, packages.len(), pkg);
+        match timed_step(app_handle, project_id, &step, run_root(container_id, &cmd)).await {
             Ok((_, 0)) => ok.push(pkg.clone()),
             Ok((out, code)) => failed.push(PackageFailure {
                 name: pkg.clone(),
@@ -2143,6 +2201,97 @@ async fn replay_npm(container_id: &str, packages: &[String]) -> (Vec<String>, Ve
         }
     }
     (ok, failed)
+}
+
+/// How often a slow step says it is still going.
+const HEARTBEAT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Past this, the heartbeat adds a word about why it is slow.
+const SLOW_STEP_HINT_AFTER: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Separates a step from its elapsed time in a heartbeat line. The migration
+/// dialog's log replaces the previous line when only this suffix differs
+/// (`collapseProgress` in `useContainerMigration.ts`), so keep them in step.
+const ELAPSED_SEPARATOR: &str = " · ";
+
+/// `"45s"`, `"2m 05s"`, `"1h 03m"`.
+fn format_elapsed(d: std::time::Duration) -> String {
+    let secs = d.as_secs();
+    if secs < 60 {
+        format!("{}s", secs)
+    } else if secs < 3600 {
+        format!("{}m {:02}s", secs / 60, secs % 60)
+    } else {
+        format!("{}h {:02}m", secs / 3600, (secs % 3600) / 60)
+    }
+}
+
+/// One heartbeat: the step, how long it has run, and after a minute a hint.
+fn heartbeat_line(step: &str, elapsed: std::time::Duration) -> String {
+    let step = step.trim_end_matches("...").trim_end_matches('…');
+    let hint = if elapsed >= SLOW_STEP_HINT_AFTER {
+        " — still working; large containers can take several minutes, keep Triple-C open"
+    } else {
+        ""
+    };
+    format!("{}…{}{} elapsed{}", step, ELAPSED_SEPARATOR, format_elapsed(elapsed), hint)
+}
+
+/// `"Reinstalling apt package 3 of 48: libfoo..."`.
+fn package_step(kind: &str, index: usize, total: usize, name: &str) -> String {
+    format!("Reinstalling {} package {} of {}: {}...", kind, index + 1, total, name)
+}
+
+/// Said once when a bulk install fails and the replay goes package by package.
+fn one_at_a_time_notice(kind: &str, total: usize) -> String {
+    format!(
+        "Installing all {} {} package(s) together failed (usually a package the new base no longer has), so each is now installed on its own — this is slower.",
+        total, kind
+    )
+}
+
+/// Run one step of a migration, saying how long it has been going every
+/// [`HEARTBEAT`] so a multi-minute step never looks hung, and logging how long
+/// it took. The step's own future is untouched: no timeout is added here.
+async fn timed_step<F: std::future::Future>(
+    app_handle: &tauri::AppHandle,
+    project_id: &str,
+    step: &str,
+    fut: F,
+) -> F::Output {
+    emit_progress(app_handle, project_id, step);
+    let started = std::time::Instant::now();
+    let mut fut = std::pin::pin!(fut);
+    let mut ticker =
+        tokio::time::interval_at(tokio::time::Instant::now() + HEARTBEAT, HEARTBEAT);
+    let out = loop {
+        tokio::select! {
+            out = &mut fut => break out,
+            _ = ticker.tick() => emit_progress(
+                app_handle,
+                project_id,
+                &heartbeat_line(step, started.elapsed()),
+            ),
+        }
+    };
+    log::info!(
+        "Migration of {}: '{}' took {}",
+        project_id,
+        step,
+        format_elapsed(started.elapsed())
+    );
+    out
+}
+
+/// Note in the persisted record which post-swap step is running, so a run the
+/// app did not live to finish can say where it stopped. Best effort: the step
+/// is information, and failing to save it must not stop the migration.
+fn record_step(mstate: &mut MigrationState, project_id: &str, step: &str) {
+    mstate.last_step = Some(step.to_string());
+    mstate.last_step_at = Some(chrono::Utc::now().to_rfc3339());
+    if let Err(e) = migration_store::save(project_id, mstate) {
+        log::warn!("Could not record migration step '{}' for {}: {}", step, project_id, e);
+    }
 }
 
 async fn run_root(container_id: &str, script: &str) -> Result<(String, i64), String> {
@@ -2347,6 +2496,45 @@ fn summarize(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ── Progress wording ────────────────────────────────────────────────────
+
+    #[test]
+    fn elapsed_time_reads_naturally() {
+        use std::time::Duration;
+        assert_eq!(format_elapsed(Duration::from_secs(0)), "0s");
+        assert_eq!(format_elapsed(Duration::from_secs(45)), "45s");
+        assert_eq!(format_elapsed(Duration::from_secs(125)), "2m 05s");
+        assert_eq!(format_elapsed(Duration::from_secs(3 * 3600 + 7 * 60 + 9)), "3h 07m");
+    }
+
+    #[test]
+    fn a_heartbeat_names_its_step_and_hints_once_slow() {
+        use std::time::Duration;
+        let quick = heartbeat_line("Saving the migrated image...", Duration::from_secs(20));
+        assert_eq!(quick, "Saving the migrated image… · 20s elapsed");
+        let slow = heartbeat_line("Saving the migrated image...", Duration::from_secs(150));
+        assert!(slow.starts_with("Saving the migrated image… · 2m 30s elapsed"), "{slow}");
+        assert!(slow.contains("keep Triple-C open"), "{slow}");
+        // The frontend collapses heartbeats by what comes before the separator.
+        assert_eq!(slow.split(ELAPSED_SEPARATOR).next(), Some("Saving the migrated image…"));
+    }
+
+    #[test]
+    fn a_package_step_counts_from_one() {
+        assert_eq!(
+            package_step("apt", 0, 48, "libfoo"),
+            "Reinstalling apt package 1 of 48: libfoo..."
+        );
+    }
+
+    #[test]
+    fn a_record_from_an_older_build_has_no_step() {
+        let json = r#"{"phase":"interrupted","from_image_id":null,"to_base_id":null,"started_at":"2026-12-09T00:00:00Z"}"#;
+        let m: MigrationState = serde_json::from_str(json).unwrap();
+        assert_eq!(m.last_step, None);
+        assert_eq!(m.last_step_at, None);
+    }
 
     #[test]
     fn an_empty_lineage_label_is_absence_and_falls_through_to_the_snapshot() {

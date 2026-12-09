@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { act, renderHook, waitFor } from "@testing-library/react";
-import { useContainerMigration } from "./useContainerMigration";
+import { collapseProgress, useContainerMigration } from "./useContainerMigration";
 import type {
   ContainerStaleness,
   MigrationReport,
@@ -352,5 +352,29 @@ describe("useContainerMigration", () => {
       expect(result.current.interrupted).toBeNull();
       expect(result.current.report).toBeNull();
     });
+  });
+});
+
+describe("collapseProgress", () => {
+  it("replaces a heartbeat for the same step instead of stacking it", () => {
+    let log: string[] = [];
+    log = collapseProgress(log, "Saving the migrated image...");
+    log = collapseProgress(log, "Saving the migrated image… · 10s elapsed");
+    log = collapseProgress(log, "Saving the migrated image… · 20s elapsed");
+    expect(log).toEqual(["Saving the migrated image… · 20s elapsed"]);
+  });
+
+  it("keeps distinct steps and drops exact repeats", () => {
+    let log: string[] = [];
+    log = collapseProgress(log, "Reinstalling apt package 1 of 2: a...");
+    log = collapseProgress(log, "Reinstalling apt package 1 of 2: a...");
+    log = collapseProgress(log, "Reinstalling apt package 2 of 2: b...");
+    log = collapseProgress(log, "Reinstalling apt package 2 of 2: b...");
+    expect(log).toHaveLength(2);
+  });
+
+  it("never folds a plain line into the one before it", () => {
+    const log = collapseProgress(["Restoring saved files..."], "Restoring saved files…");
+    expect(log).toHaveLength(2);
   });
 });

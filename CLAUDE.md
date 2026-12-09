@@ -928,6 +928,13 @@ security update. Migration is the non-destructive way out; Reset is the destruct
   for the same reason a running container already outranked it. Assuming a snapshot existed is what
   made a stopped, never-recreated project report "no container or snapshot image yet" with its
   container sitting right there, and left Update disabled on the projects furthest behind.
+- **Every `docker commit` goes through `client::get_docker_for_commit()` (60-minute timeout).**
+  The daemon answers a commit only when the layer is written, and the shared client's 120 s
+  timeout covers that wait: the first Ubuntu 26.04 migrations failed at "Saving the migrated
+  image" with a bare "Timeout error", and only a lucky resume got through. Post-swap steps run
+  under `timed_step` (a `… · 2m 05s elapsed` heartbeat every 10 s, which the dialog's log
+  collapses by the text before ` · `) and `record_step` (the record's `last_step`, which the
+  Resume card shows). Neither adds a timeout.
 - **`bollard` never gives you the image id back from a commit.** Its `Commit` response model
   deserialises `"ID"`; the daemon sends `"Id"`, so `commit_container` returns `id: None` every time
   (verified: bollard 0.18.1, Engine 29.6). Neither long-standing commit site notices because both

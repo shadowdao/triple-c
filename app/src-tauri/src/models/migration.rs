@@ -262,6 +262,14 @@ pub struct MigrationState {
     /// The frozen pre-flight plan. See [`MigrationPlan`].
     #[serde(default)]
     pub plan: Option<MigrationPlan>,
+    /// The post-swap step last started ("Saving the migrated image"), so an
+    /// interrupted run can say where it stopped. Information only: a resume
+    /// always replays every step from the swap onward.
+    #[serde(default)]
+    pub last_step: Option<String>,
+    /// RFC 3339; when [`Self::last_step`] began.
+    #[serde(default)]
+    pub last_step_at: Option<String>,
 }
 
 /// A migration is running in this process right now.
@@ -287,6 +295,8 @@ impl MigrationState {
             staging_path: None,
             options,
             plan: None,
+            last_step: None,
+            last_step_at: None,
         }
     }
 }
