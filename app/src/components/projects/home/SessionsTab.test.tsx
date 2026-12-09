@@ -4,12 +4,12 @@ import type { Project, WorkspaceTerminal } from "../../../lib/types";
 
 const listWorkspaceTerminals = vi.fn();
 const endWorkspaceTerminal = vi.fn(async () => {});
-const closeTerminalSession = vi.fn(async () => {});
+const closeTerminalSession = vi.fn(async (..._a: unknown[]) => {});
 vi.mock("../../../lib/tauri-commands", () => ({
   listClaudeSessions: vi.fn(async () => []),
   listWorkspaceTerminals: (id: string) => listWorkspaceTerminals(id),
   endWorkspaceTerminal: (p: string, s: string) => endWorkspaceTerminal(p, s),
-  closeTerminalSession: (s: string) => closeTerminalSession(s),
+  closeTerminalSession: (...a: unknown[]) => closeTerminalSession(...a),
   updateProject: vi.fn(),
 }));
 vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn() }));
@@ -74,7 +74,7 @@ describe("SessionsTab — terminals in an AWS workspace", () => {
 
     fireEvent.click(screen.getAllByRole("button", { name: "End" })[0]);
     fireEvent.click(screen.getByRole("button", { name: "Confirm end" }));
-    await waitFor(() => expect(closeTerminalSession).toHaveBeenCalledWith("open-1"));
+    await waitFor(() => expect(closeTerminalSession).toHaveBeenCalledWith("open-1", "p1"));
     expect(useAppState.getState().sessions.find((s) => s.id === "open-1")).toBeUndefined();
   });
 

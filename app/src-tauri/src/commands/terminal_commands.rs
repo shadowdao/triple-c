@@ -265,6 +265,7 @@ pub async fn terminal_resize(
 #[tauri::command]
 pub async fn close_terminal_session(
     session_id: String,
+    workspace_project: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
     // Close audio bridge if it exists
@@ -274,18 +275,24 @@ pub async fn close_terminal_session(
     // Close terminal session
     state.exec_manager.close_session(&session_id).await;
 
-    // Whose persistent session this is: remembered, or (a tab opened from
-    // Project Home → Sessions) not yet, while its attach is under way. Marked
-    // closed in the same step, so that attach cannot remember it afterwards.
+    // Whose persistent session this is: the store's record, or the AWS
+    // project the tab says it belongs to (`workspace_project`, sent for a
+    // persistent tab): a tab opened from Project Home → Sessions is
+    // remembered only once an attach succeeds, and may close before one has
+    // (before its first attempt, or between retries). Marked closed in the
+    // same step, so an attach still under way cannot remember it afterwards.
+    let hint = workspace_project.filter(|p| state.projects_store.get(p).is_some_and(|p| p.is_aws()));
     let owner = {
         let mut t = attaches();
-        let remembered = terminal_store::find(&session_id).map(|(p, _)| p);
-        t.close(&session_id, remembered)
+        match terminal_store::data_dir() {
+            Ok(dir) => claim_close_in(&dir, &mut t, &session_id, hint),
+            Err(e) => {
+                log::warn!("Could not read the remembered terminals: {e}");
+                t.close(&session_id, None, hint)
+            }
+        }
     };
     if let Some(project_id) = owner {
-        if let Err(e) = terminal_store::remove(&session_id) {
-            log::warn!("Could not forget terminal {session_id}: {e}");
-        }
         // The project's current tunnel first: the session's own endpoint is
         // stale after a re-attach on a new port.
         let target = state
@@ -312,51 +319,27 @@ pub async fn close_terminal_session(
     Ok(())
 }
 
-/// Persistent tabs being attached (`reattach_terminal_session`) and tabs
-/// closed in this run of the app, under one lock: a close and the end of an
-/// attach each decide in a single step, so a tab closed while its attach is
-/// under way is never remembered, whether or not it was before.
+/// Persistent tabs closed in this run of the app. A close and an attach's
+/// remember each decide under this one lock, so a tab closed while its
+/// attach is under way is never remembered, whether or not it was before.
 #[derive(Default)]
 pub(crate) struct AttachTracker {
-    /// Session id → project, while its attach runs.
-    attaching: std::collections::HashMap<String, String>,
     closed: std::collections::HashSet<String>,
 }
 
 impl AttachTracker {
-    /// An attach of `session_id` begins; `false` when its tab was closed.
-    pub(crate) fn begin(&mut self, session_id: &str, project_id: &str) -> bool {
-        if self.closed.contains(session_id) {
-            return false;
-        }
-        self.attaching.insert(session_id.to_string(), project_id.to_string());
-        true
-    }
-
     /// The tab of `session_id` closes. `remembered` is the project the store
-    /// has it under. Returns the project whose session this close ends (and
-    /// marks it closed), or `None` for a tab that is not persistent.
-    pub(crate) fn close(&mut self, session_id: &str, remembered: Option<String>) -> Option<String> {
-        let owner = remembered.or_else(|| self.attaching.get(session_id).cloned())?;
+    /// has it under, `hint` the one the tab says it belongs to. Returns the
+    /// project whose session this close ends (and marks it closed), or
+    /// `None` for a tab that is not persistent.
+    pub(crate) fn close(&mut self, session_id: &str, remembered: Option<String>, hint: Option<String>) -> Option<String> {
+        let owner = remembered.or(hint)?;
         self.closed.insert(session_id.to_string());
         Some(owner)
     }
 
-    /// The attach of `session_id` succeeded: `remember` runs, under the same
-    /// lock as [`close`](Self::close), unless its tab closed meanwhile
-    /// (`false`).
-    pub(crate) fn finish(&mut self, session_id: &str, remember: impl FnOnce()) -> bool {
-        self.attaching.remove(session_id);
-        if self.closed.contains(session_id) {
-            return false;
-        }
-        remember();
-        true
-    }
-
-    /// The attach ended without attaching.
-    pub(crate) fn abandon(&mut self, session_id: &str) {
-        self.attaching.remove(session_id);
+    pub(crate) fn is_closed(&self, session_id: &str) -> bool {
+        self.closed.contains(session_id)
     }
 }
 
@@ -365,73 +348,122 @@ fn attaches() -> std::sync::MutexGuard<'static, AttachTracker> {
     A.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Ends an attach that did not get as far as [`AttachTracker::finish`]
-/// (an error, a session found gone).
-struct Attaching(String);
-
-impl Drop for Attaching {
-    fn drop(&mut self) {
-        attaches().abandon(&self.0);
+/// A close's lookup: the project whose session it ends (see
+/// [`AttachTracker::close`]), forgotten by the store in the same step.
+pub(crate) fn claim_close_in(
+    dir: &std::path::Path,
+    tracker: &mut AttachTracker,
+    session_id: &str,
+    hint: Option<String>,
+) -> Option<String> {
+    let remembered = terminal_store::find_in(dir, session_id).map(|(p, _)| p);
+    let owner = tracker.close(session_id, remembered, hint)?;
+    if let Err(e) = terminal_store::remove_in(dir, session_id) {
+        log::warn!("Could not forget terminal {session_id}: {e}");
     }
+    Some(owner)
 }
 
-/// How often, and for how long, a queued end is retried after its tab closed.
+/// An attach succeeded: remember the tab, unless it closed meanwhile
+/// (`false`).
+pub(crate) fn finish_attach_in(
+    dir: &std::path::Path,
+    tracker: &AttachTracker,
+    project_id: &str,
+    entry: PersistedTerminal,
+) -> bool {
+    if tracker.is_closed(&entry.id) {
+        return false;
+    }
+    let id = entry.id.clone();
+    if let Err(e) = terminal_store::add_in(dir, project_id, entry) {
+        log::warn!("Could not remember terminal {id}: {e}");
+    }
+    true
+}
+
+/// How often a queued end is retried after its tab closed, and how many
+/// times: each newly queued end gives the project's retry this budget again.
 const PENDING_END_RETRY: std::time::Duration = std::time::Duration::from_secs(10);
 const PENDING_END_ATTEMPTS: u32 = 60;
 
-/// Projects with a [`spawn_pending_end_retry`] running.
-fn retrying() -> &'static std::sync::Mutex<std::collections::HashSet<String>> {
-    static R: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
-        std::sync::OnceLock::new();
-    R.get_or_init(Default::default)
+/// The projects with a [`spawn_pending_end_retry`] running, and the
+/// attempts it has left.
+#[derive(Default)]
+pub(crate) struct PendingRetries {
+    left: std::collections::HashMap<String, u32>,
 }
 
-/// `attempt` until it says done, at most `attempts` times, `delay` apart.
-pub(crate) async fn retry_until<F, Fut>(attempts: u32, delay: std::time::Duration, mut attempt: F) -> bool
-where
-    F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = bool>,
-{
-    for i in 0..attempts {
-        if attempt().await {
-            return true;
-        }
-        if i + 1 < attempts {
-            tokio::time::sleep(delay).await;
-        }
+impl PendingRetries {
+    /// A close queued an end: `true` when a retry has to be started. One
+    /// already running gets the full budget again.
+    pub(crate) fn request(&mut self, project_id: &str, attempts: u32) -> bool {
+        self.left.insert(project_id.to_string(), attempts).is_none()
     }
-    false
+
+    /// After an attempt: whether the retry goes on. `wanted` must be decided
+    /// under this same lock ([`wants_pending_end`] on the queue as it is
+    /// then), so an end queued while the retry finishes either keeps it
+    /// going or finds it gone and starts a new one.
+    pub(crate) fn next(&mut self, project_id: &str, wanted: bool) -> bool {
+        if wanted {
+            if let Some(n) = self.left.get_mut(project_id) {
+                *n = n.saturating_sub(1);
+                if *n > 0 {
+                    return true;
+                }
+            }
+        }
+        self.left.remove(project_id);
+        false
+    }
+}
+
+fn pending_retries() -> std::sync::MutexGuard<'static, PendingRetries> {
+    static R: std::sync::OnceLock<std::sync::Mutex<PendingRetries>> = std::sync::OnceLock::new();
+    R.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Whether a queued end is still worth retrying: something is queued, and
+/// the project is still a running AWS workspace (Stop ends every session
+/// and empties the queue; a project removed or moved off AWS took them).
+pub(crate) fn wants_pending_end(queued: &[String], project: Option<&Project>) -> bool {
+    !queued.is_empty() && project.is_some_and(|p| p.is_aws() && p.status == ProjectStatus::Running)
 }
 
 /// End the project's queued sessions (tabs closed while it could not be
 /// reached) as soon as the workspace answers again, rather than at the next
 /// listing: a tunnel that comes back on the same port is no new connection,
 /// so nothing would list it until Project Home → Sessions was opened, and a
-/// leftover Claude keeps a billed workspace up. One retry per project; it
-/// stops when the queue is empty (Stop and a listing empty it too), when the
-/// project is no longer a running AWS workspace, or after
-/// [`PENDING_END_ATTEMPTS`] (the next connect's listing still ends them).
+/// leftover Claude keeps a billed workspace up. One retry per project, every
+/// [`PENDING_END_RETRY`] while [`wants_pending_end`], for at most
+/// [`PENDING_END_ATTEMPTS`] attempts since the last end was queued (after
+/// that, the next connect's listing still ends them).
 fn spawn_pending_end_retry(project_id: String, store: std::sync::Arc<crate::storage::projects_store::ProjectsStore>) {
-    if !retrying().lock().unwrap_or_else(|e| e.into_inner()).insert(project_id.clone()) {
+    if !pending_retries().request(&project_id, PENDING_END_ATTEMPTS) {
         return;
     }
     tauri::async_runtime::spawn(async move {
-        retry_until(PENDING_END_ATTEMPTS, PENDING_END_RETRY, || async {
-            if terminal_store::pending_end(&project_id).is_empty() {
-                return true;
+        loop {
+            let project = store
+                .get(&project_id)
+                .filter(|p| wants_pending_end(&terminal_store::pending_end(&project_id), Some(p)));
+            if let Some(target) = project.as_ref().and_then(ContainerTarget::for_project) {
+                // Unanswered: nothing is ended or forgotten on it (see `list`).
+                if let Ok(running) = persistent::list(&target).await {
+                    end_pending(&project_id, &target, &running).await;
+                }
             }
-            let Some(project) = store.get(&project_id) else { return true };
-            if !project.is_aws() || project.status != ProjectStatus::Running {
-                return true;
+            let go_on = {
+                let mut r = pending_retries();
+                let wanted = wants_pending_end(&terminal_store::pending_end(&project_id), store.get(&project_id).as_ref());
+                r.next(&project_id, wanted)
+            };
+            if !go_on {
+                break;
             }
-            let Some(target) = ContainerTarget::for_project(&project) else { return false };
-            // Unanswered: nothing is ended or forgotten on it (see `list`).
-            let Ok(running) = persistent::list(&target).await else { return false };
-            end_pending(&project_id, &target, &running).await;
-            terminal_store::pending_end(&project_id).is_empty()
-        })
-        .await;
-        retrying().lock().unwrap_or_else(|e| e.into_inner()).remove(&project_id);
+            tokio::time::sleep(PENDING_END_RETRY).await;
+        }
     });
 }
 
@@ -546,10 +578,9 @@ pub async fn reattach_terminal_session(
         .projects_store
         .get(&project_id)
         .ok_or_else(|| format!("Project {} not found", project_id))?;
-    if !attaches().begin(&session_id, &project_id) {
+    if attaches().is_closed(&session_id) {
         return Ok(ReattachOutcome::Ended);
     }
-    let _attaching = Attaching(session_id.clone());
     let target = aws_target(&project).await?;
     // Unanswered → `Err` (the tab retries); only a real "no tmux" ends it.
     if !persistent::supported(&target).await? {
@@ -607,11 +638,16 @@ pub async fn reattach_terminal_session(
     // queued the end of) the session; don't remember it, whether or not it
     // was remembered before.
     let entry = PersistedTerminal { id: session_id.clone(), kind, name: name.clone() };
-    let remembered = attaches().finish(&session_id, || {
-        if let Err(e) = terminal_store::add(&project_id, entry) {
-            log::warn!("Could not remember terminal {session_id}: {e}");
+    let remembered = {
+        let t = attaches();
+        match terminal_store::data_dir() {
+            Ok(dir) => finish_attach_in(&dir, &t, &project_id, entry),
+            Err(e) => {
+                log::warn!("Could not remember terminal {session_id}: {e}");
+                !t.is_closed(&session_id)
+            }
         }
-    });
+    };
     if !remembered {
         state.exec_manager.close_session(&session_id).await;
         return Ok(ReattachOutcome::Ended);
@@ -1024,76 +1060,88 @@ mod tests {
             "the name becomes a tar entry, a container path and an argv element"
         );
     }
+
+    fn workspace_tab(id: &str) -> crate::storage::terminal_store::PersistedTerminal {
+        crate::storage::terminal_store::PersistedTerminal {
+            id: id.into(),
+            kind: crate::host::persistent::TerminalKind::Claude,
+            name: None,
+        }
+    }
+
     /// Bug from #87's review: a tab opened from Project Home → Sessions is
-    /// not remembered until its attach finishes, so a close during the
-    /// attach found nothing to mark and the attach then remembered it.
+    /// remembered only once an attach succeeds. A close before that (before
+    /// its first attempt, between retries, or mid-attach) must still end the
+    /// session, and the attach must not remember it afterwards.
     #[test]
-    fn a_tab_closed_while_its_attach_is_under_way_is_never_remembered() {
-        use super::AttachTracker;
-        use crate::host::persistent::TerminalKind;
-        use crate::storage::terminal_store::{self, PersistedTerminal};
-        let d = std::env::temp_dir().join(format!("tc-attach-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&d).unwrap();
-        let entry = || PersistedTerminal { id: "s-1".into(), kind: TerminalKind::Claude, name: None };
-
+    fn a_workspace_tab_closed_at_any_point_of_its_attach_is_ended_and_never_remembered() {
+        use super::{claim_close_in, finish_attach_in, AttachTracker};
+        use crate::storage::terminal_store;
+        let d = tempfile::tempdir().unwrap();
         let mut t = AttachTracker::default();
-        assert!(t.begin("s-1", "p"));
-        // Closed mid-attach, before anything remembered it: the close still
-        // knows whose session it ends.
-        assert_eq!(t.close("s-1", None).as_deref(), Some("p"));
-        let remembered = t.finish("s-1", || terminal_store::add_in(&d, "p", entry()).unwrap());
-        assert!(!remembered);
-        assert!(terminal_store::list_in(&d, "p").is_empty(), "not remembered at all");
-        assert!(!t.begin("s-1", "p"), "a later reattach of it is Ended");
 
-        // Not closed: the attach remembers it, and a close after that goes
-        // by what is remembered.
-        assert!(t.begin("s-2", "p"));
-        assert!(t.finish("s-2", || {}));
-        assert_eq!(t.close("s-2", Some("p".into())).as_deref(), Some("p"));
-        assert!(!t.begin("s-2", "p"));
+        // Not remembered, no attach registered (closed before the first
+        // attempt, or between attempts): the tab's own project says whose.
+        assert_eq!(claim_close_in(d.path(), &mut t, "s-1", Some("p".into())).as_deref(), Some("p"));
+        assert!(t.is_closed("s-1"), "a later attempt is Ended");
+        // An attempt already past that check finishes: not remembered.
+        assert!(!finish_attach_in(d.path(), &t, "p", workspace_tab("s-1")));
+        assert!(terminal_store::list_in(d.path(), "p").is_empty());
+
+        // Attached first: remembered, and a close goes by the store's record
+        // (whatever the tab says) and forgets it.
+        assert!(finish_attach_in(d.path(), &t, "p", workspace_tab("s-2")));
+        assert_eq!(terminal_store::list_in(d.path(), "p").len(), 1);
+        assert_eq!(claim_close_in(d.path(), &mut t, "s-2", None).as_deref(), Some("p"));
+        assert!(terminal_store::list_in(d.path(), "p").is_empty());
+        assert!(t.is_closed("s-2"));
     }
 
     #[test]
     fn closing_an_ordinary_tab_marks_nothing() {
+        let d = tempfile::tempdir().unwrap();
         let mut t = super::AttachTracker::default();
-        assert_eq!(t.close("docker-tab", None), None);
-        assert!(t.begin("docker-tab", "p"), "not marked closed");
-        // An attach that failed (`?`) leaves nothing behind once dropped.
-        t.abandon("docker-tab");
-        assert_eq!(t.close("docker-tab", None), None);
+        assert_eq!(super::claim_close_in(d.path(), &mut t, "docker-tab", None), None);
+        assert!(!t.is_closed("docker-tab"));
     }
 
-    /// A tab closed while the tunnel was down is queued; the tunnel comes
-    /// back on the same port (no new connection, so no listing), and the
-    /// queued end must still run without anyone opening Sessions.
-    #[tokio::test]
-    async fn a_queued_end_is_retried_until_it_is_done_and_no_longer() {
-        use std::sync::atomic::{AtomicU32, Ordering};
-        let tries = AtomicU32::new(0);
-        let done = super::retry_until(10, std::time::Duration::ZERO, || async {
-            tries.fetch_add(1, Ordering::SeqCst) + 1 == 3
-        })
-        .await;
-        assert!(done);
-        assert_eq!(tries.load(Ordering::SeqCst), 3, "stops once done");
-        let tries = AtomicU32::new(0);
-        let done = super::retry_until(4, std::time::Duration::ZERO, || async {
-            tries.fetch_add(1, Ordering::SeqCst);
-            false
-        })
-        .await;
-        assert!(!done);
-        assert_eq!(tries.load(Ordering::SeqCst), 4, "bounded");
+    fn aws_project(status: &str) -> Project {
+        let mut p = project("anthropic", serde_json::Value::Null);
+        p.host_id = Some("h1".into());
+        p.status = serde_json::from_value(serde_json::json!(status)).unwrap();
+        p
+    }
+
+    /// A queued end is retried only while there is something queued and the
+    /// project is still a running AWS workspace.
+    #[test]
+    fn a_queued_end_is_retried_only_while_it_can_still_be_done() {
+        use super::wants_pending_end;
+        let q = vec!["s-1".to_string()];
+        assert!(wants_pending_end(&q, Some(&aws_project("running"))));
+        assert!(!wants_pending_end(&[], Some(&aws_project("running"))), "queue empty");
+        assert!(!wants_pending_end(&q, None), "project gone");
+        assert!(!wants_pending_end(&q, Some(&aws_project("stopped"))), "not running");
+        assert!(!wants_pending_end(&q, Some(&aws_project("error"))), "not running");
+        assert!(!wants_pending_end(&q, Some(&project("anthropic", serde_json::Value::Null))), "moved off AWS");
     }
 
     #[test]
-    fn a_close_that_has_to_queue_its_end_keeps_trying_in_the_background() {
-        let src = include_str!("terminal_commands.rs");
-        let close = &src[src.find("pub async fn close_terminal_session").unwrap()..];
-        let close = &close[..close.find("\n}\n").unwrap()];
-        let queued = close.find("terminal_store::add_pending_end(").unwrap();
-        let retry = close.find("spawn_pending_end_retry(").expect("the close retries a queued end");
-        assert!(queued < retry);
+    fn one_retry_per_project_and_each_queued_end_restarts_its_budget() {
+        let mut r = super::PendingRetries::default();
+        assert!(r.request("p", 3), "the first queued end starts a retry");
+        assert!(!r.request("p", 3), "a second one does not start another");
+        assert!(r.request("q", 3), "per project");
+        assert!(r.next("p", true));
+        assert!(r.next("p", true));
+        // A new queued end gives it the full budget again.
+        assert!(!r.request("p", 3));
+        assert!(r.next("p", true) && r.next("p", true));
+        assert!(!r.next("p", true), "budget spent");
+        assert!(r.request("p", 3), "and gone: the next queued end starts a new one");
+        // Nothing left to do: it ends, and an end queued after that starts
+        // a new retry rather than being left without one.
+        assert!(!r.next("p", false));
+        assert!(r.request("p", 3));
     }
 }

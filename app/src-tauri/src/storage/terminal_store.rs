@@ -54,7 +54,8 @@ fn lock() -> &'static Mutex<()> {
     L.get_or_init(|| Mutex::new(()))
 }
 
-fn data_dir() -> Result<PathBuf, String> {
+/// `<data_dir>/triple-c`, where the file lives.
+pub(crate) fn data_dir() -> Result<PathBuf, String> {
     let dir = dirs::data_dir()
         .ok_or_else(|| "Could not determine data directory".to_string())?
         .join("triple-c");

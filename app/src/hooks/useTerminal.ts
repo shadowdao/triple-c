@@ -149,11 +149,16 @@ export function useTerminal() {
       const session = currentSessions.find((s) => s.id === sessionId);
       const project = session ? projects.find((p) => p.id === session.projectId) : undefined;
 
+      // Taken before the flag is cleared below: a persistent tab's project
+      // lets the backend end its workspace session at any point of the
+      // tab's life, attached yet or not.
+      const workspaceProject = session?.persistent ? session.projectId : null;
+
       discardInputQueue(sessionId);
       // A closed tab ends its session: the exit this causes must not read
       // as a dropped connection to reattach.
       useAppState.getState().updateSession(sessionId, { persistent: false, pendingReattach: false });
-      await commands.closeTerminalSession(sessionId);
+      await commands.closeTerminalSession(sessionId, workspaceProject);
       removeSession(sessionId);
 
       // Drop any persisted custom name for this session.
