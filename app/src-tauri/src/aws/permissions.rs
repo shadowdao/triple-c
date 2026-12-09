@@ -501,29 +501,39 @@ async fn simulate_all<A: PermissionApi>(
         account: &identity.account,
         principal: &principal,
     };
-    let mut requests = TIERS
+    let requests = TIERS
         .into_iter()
         .flat_map(|t| checks(t).iter())
         .map(|c| simulation_request(c, &p, &identity.user_id))
-        .collect::<Vec<_>>()
-        .into_iter();
-    let Some(first) = requests.next() else {
+        .collect::<Vec<_>>();
+    let Some(first) = requests.first() else {
         return Ok(Simulation::Done([Vec::new(), Vec::new()]));
     };
     // The first simulation alone: if the caller may not simulate at all,
     // that's the moment to fall back, before spending the rest.
-    let first = match api.simulate(&first).await {
+    let first = match api.simulate(first).await {
         Err(e @ AwsError::AccessDenied { .. }) => return Ok(Simulation::fallback(e)),
         r => simulated_outcome(r)?,
     };
     // Owned requests: a closure over borrowed ones makes the future's
     // `Send` unprovable (rustc's higher-ranked closure limitation).
-    let rest: Vec<Outcome> = stream::iter(requests)
+    let rest: Vec<Outcome> = stream::iter(requests[1..].to_vec())
         .map(|r| async move { simulated_outcome(api.simulate(&r).await) })
         .buffered(CONCURRENCY)
         .try_collect()
         .await?;
-    let mut all = std::iter::once(first).chain(rest);
+    let mut outcomes: Vec<Outcome> = std::iter::once(first).chain(rest).collect();
+    // One more pass for the rows that failed (throttling, a call that ran
+    // out of time), one at a time, after the burst has passed. Under
+    // contention — several checks against one account at once — a few rows
+    // exhaust their retries and would otherwise turn the report Incomplete
+    // (measured live: 1–3 rows of 178 in two of four concurrent checks).
+    for (outcome, request) in outcomes.iter_mut().zip(&requests) {
+        if matches!(outcome, Outcome::Failed(_)) {
+            *outcome = simulated_outcome(api.simulate(request).await)?;
+        }
+    }
+    let mut all = outcomes.into_iter();
     Ok(Simulation::Done(
         TIERS.map(|t| all.by_ref().take(checks(t).len()).collect()),
     ))

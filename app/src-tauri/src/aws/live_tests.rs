@@ -681,6 +681,57 @@ async fn the_e2e_profile_checks_as_environment_admin() {
     .await;
 }
 
+/// IAM throttles `SimulatePrincipalPolicy` hard; the check's adaptive
+/// retries are meant to ride it out. Four full checks at once (several people
+/// opening Settings → Hosts together, or one impatient one) must each still
+/// return every row as a verdict, none left `Unverified` by "Rate exceeded".
+#[tokio::test]
+#[ignore]
+async fn concurrent_permission_checks_ride_out_throttling() {
+    e2e(|e| async move {
+        let me = caller_identity(&e.cfg).await.expect("identity");
+        let started = std::time::Instant::now();
+        let runs = futures_util::future::join_all((0..4).map(|_| {
+            let (cfg, me, region) = (e.cfg.clone(), me.clone(), e.region.clone());
+            async move {
+                let api = SdkPermissionApi::new(&cfg);
+                let t0 = std::time::Instant::now();
+                let r = check_permissions(&api, &me, &region).await;
+                (r, t0.elapsed())
+            }
+        }))
+        .await;
+        let mut problems = Vec::new();
+        for (i, (r, took)) in runs.iter().enumerate() {
+            let report = match r {
+                Ok(report) => report,
+                Err(err) => {
+                    problems.push(format!("check {i} failed outright: {err:?}"));
+                    continue;
+                }
+            };
+            let rows: Vec<_> = report.tiers.iter().flat_map(|t| &t.results).collect();
+            let unverified: Vec<_> = rows.iter().filter(|r| r.verdict == Verdict::Unverified).collect();
+            let denied = rows.iter().filter(|r| r.verdict == Verdict::Denied).count();
+            eprintln!(
+                "RESULT concurrent check {i}: {} rows, {denied} denied, {} unverified, {took:?}, {:?}",
+                rows.len(),
+                unverified.len(),
+                report.summary
+            );
+            for u in unverified.iter().take(3) {
+                eprintln!("  unverified: {} ({:?})", u.action, u.note);
+            }
+            if denied > 0 || !unverified.is_empty() {
+                problems.push(format!("check {i}: {denied} denied, {} unverified", unverified.len()));
+            }
+        }
+        eprintln!("RESULT four concurrent checks took {:?} in all", started.elapsed());
+        assert!(problems.is_empty(), "{problems:#?}");
+    })
+    .await;
+}
+
 /// The spec's most important rule: no shell, stop or session in someone
 /// else's task.
 #[tokio::test]
@@ -3761,6 +3812,420 @@ log_stream_prefix, project_secret_name, task_family};
             }
         })
         .await;
+    }
+
+    // ─────────────────────────────── pre-release checks (2026-12-09)
+
+    /// Delete `bucket` (every version first) through `s3`. Logs, never fails.
+    async fn delete_bucket_with(s3: &aws_sdk_s3::Client, bucket: &str) {
+        use aws_sdk_s3::error::ProvideErrorMetadata;
+        loop {
+            let page = match s3.list_object_versions().bucket(bucket).send().await {
+                Ok(p) => p,
+                Err(e) => {
+                    if e.code() != Some("NoSuchBucket") {
+                        eprintln!("cleanup: list versions of {bucket}: {e:?}");
+                    }
+                    return;
+                }
+            };
+            let mut ids: Vec<(String, Option<String>)> = Vec::new();
+            for v in page.versions() {
+                ids.push((v.key().unwrap_or_default().into(), v.version_id().map(str::to_string)));
+            }
+            for m in page.delete_markers() {
+                ids.push((m.key().unwrap_or_default().into(), m.version_id().map(str::to_string)));
+            }
+            if ids.is_empty() {
+                break;
+            }
+            for (key, version) in ids {
+                if let Err(e) = s3.delete_object().bucket(bucket).key(&key).set_version_id(version).send().await {
+                    eprintln!("cleanup: delete {key}: {e:?}");
+                    return;
+                }
+            }
+        }
+        match s3.delete_bucket().bucket(bucket).send().await {
+            Ok(_) => eprintln!("cleanup: deleted bucket {bucket}"),
+            Err(e) => eprintln!("cleanup: delete bucket {bucket}: {e:?}"),
+        }
+    }
+
+    /// us-east-1 refuses a `LocationConstraint`, so the state bucket's create
+    /// takes a different body there; the admin policy still needs the
+    /// component tag *on the create*. As the environment admin: create it
+    /// (twice: us-east-1 answers a second create of an owned bucket with
+    /// success), check its tag and settings, then delete it as the account admin.
+    #[tokio::test]
+    #[ignore]
+    async fn the_state_bucket_is_created_with_its_tag_in_us_east_1() {
+        env_e2e(|t| async move {
+            let region = "us-east-1";
+            let suffix = t.bucket.rsplit('-').next().unwrap().to_string();
+            let bucket = format!("{}-{suffix}", state_bucket_name(&t.e.account, region));
+            let admin = t.admin().await;
+            let (keys, _, who) = t.session(&admin).await;
+            let cfg = sdk_config_for_keys(&keys, region);
+            let account_s3 = aws_sdk_s3::Client::from_conf(
+                aws_sdk_s3::config::Builder::from(&t.e.cfg)
+                    .region(aws_config::Region::new(region))
+                    .build(),
+            );
+            let body = async {
+                for attempt in 1..=2 {
+                    let b = ensure_named_state_bucket(&cfg, &who.account, region, &bucket)
+                        .await
+                        .unwrap_or_else(|e| panic!("ensure_state_bucket in us-east-1 (#{attempt}): {e}"));
+                    assert_eq!(b, bucket);
+                }
+                let tags = ok("bucket tags", account_s3.get_bucket_tagging().bucket(&bucket).send().await);
+                assert!(
+                    tags.tag_set().iter().any(|t| t.key() == "triple-c:component" && t.value() == "state"),
+                    "{:?}",
+                    tags.tag_set()
+                );
+                let loc = ok("bucket location", account_s3.get_bucket_location().bucket(&bucket).send().await);
+                // us-east-1 reports no constraint.
+                assert!(loc.location_constraint().map(|c| c.as_str().is_empty()).unwrap_or(true), "{loc:?}");
+                let ver = ok("bucket versioning", account_s3.get_bucket_versioning().bucket(&bucket).send().await);
+                assert_eq!(ver.status().map(|s| s.as_str()), Some("Enabled"));
+                eprintln!("RESULT us-east-1 state bucket {bucket}: created twice as the environment admin, tagged, versioned");
+            };
+            let result = std::panic::AssertUnwindSafe(body).catch_unwind().await;
+            delete_bucket_with(&account_s3, &bucket).await;
+            if let Err(panic) = result {
+                std::panic::resume_unwind(panic);
+            }
+        })
+        .await;
+    }
+
+    /// What a check made with the AWS CLI as the account admin, deleted in
+    /// reverse by [`delete_network`]. Logs, never fails.
+    #[derive(Default, Debug)]
+    struct Network {
+        vpc: Option<String>,
+        igw: Option<String>,
+        route_table: Option<String>,
+        subnets: Vec<String>,
+        eni: Option<String>,
+        allocation: Option<String>,
+        association: Option<String>,
+    }
+
+    fn json_field(out: &str, path: &[&str]) -> String {
+        let mut v: serde_json::Value = serde_json::from_str(out).unwrap_or_else(|e| panic!("{e}: {out}"));
+        for p in path {
+            v = v[*p].take();
+        }
+        v.as_str().unwrap_or_else(|| panic!("{path:?} missing in {out}")).to_string()
+    }
+
+    /// `aws ec2 …` as the account admin; panics with the CLI's error.
+    async fn admin_ec2(region: &str, args: &[&str]) -> String {
+        let (ok, out, err) = aws_cli(None, region, args).await;
+        assert!(ok, "aws {}: {err}", args.join(" "));
+        out
+    }
+
+    /// A VPC standing in for a user's own: no Triple-C tags at all (only the
+    /// test's `triple-c-test` marker), an internet gateway, a public route
+    /// table and two subnets in different zones.
+    async fn create_user_vpc(region: &str, net: &std::sync::Mutex<Network>, cidr: &str) {
+        let tag = |kind: &str| format!("ResourceType={kind},Tags=[{{Key=triple-c-test,Value=existing-vpc}},{{Key=Name,Value=triple-c-e2e-user-vpc}}]");
+        let out = admin_ec2(region, &["ec2", "create-vpc", "--cidr-block", &format!("{cidr}.0.0/16"), "--tag-specifications", &tag("vpc")]).await;
+        let vpc = json_field(&out, &["Vpc", "VpcId"]);
+        net.lock().unwrap().vpc = Some(vpc.clone());
+        let out = admin_ec2(region, &["ec2", "create-internet-gateway", "--tag-specifications", &tag("internet-gateway")]).await;
+        let igw = json_field(&out, &["InternetGateway", "InternetGatewayId"]);
+        net.lock().unwrap().igw = Some(igw.clone());
+        admin_ec2(region, &["ec2", "attach-internet-gateway", "--internet-gateway-id", &igw, "--vpc-id", &vpc]).await;
+        let out = admin_ec2(region, &["ec2", "create-route-table", "--vpc-id", &vpc, "--tag-specifications", &tag("route-table")]).await;
+        let rt = json_field(&out, &["RouteTable", "RouteTableId"]);
+        net.lock().unwrap().route_table = Some(rt.clone());
+        admin_ec2(region, &["ec2", "create-route", "--route-table-id", &rt, "--destination-cidr-block", "0.0.0.0/0", "--gateway-id", &igw]).await;
+        for (i, az) in ["a", "b"].iter().enumerate() {
+            let out = admin_ec2(
+                region,
+                &[
+                    "ec2", "create-subnet", "--vpc-id", &vpc,
+                    "--cidr-block", &format!("{cidr}.{}.0/24", i + 1),
+                    "--availability-zone", &format!("{region}{az}"),
+                    "--tag-specifications", &tag("subnet"),
+                ],
+            )
+            .await;
+            let subnet = json_field(&out, &["Subnet", "SubnetId"]);
+            net.lock().unwrap().subnets.push(subnet.clone());
+            admin_ec2(region, &["ec2", "associate-route-table", "--route-table-id", &rt, "--subnet-id", &subnet]).await;
+        }
+        eprintln!("user VPC: {:?}", net.lock().unwrap());
+    }
+
+    /// Undo [`Network`] as the account admin, retrying dependency errors
+    /// (interfaces of a just-deleted mount target or security group linger).
+    async fn delete_network(region: &str, net: &Network) {
+        async fn retry(region: &str, args: &[&str]) {
+            for _ in 0..24 {
+                let (ok, _, err) = aws_cli(None, region, args).await;
+                if ok || err.contains("NotFound") || err.contains("does not exist") {
+                    return;
+                }
+                if !err.contains("DependencyViolation") && !err.contains("InvalidIPAddress.InUse") {
+                    eprintln!("cleanup: aws {}: {err}", args.join(" "));
+                    return;
+                }
+                tokio::time::sleep(Duration::from_secs(15)).await;
+            }
+            eprintln!("cleanup: gave up on aws {}", args.join(" "));
+        }
+        if let Some(a) = &net.association {
+            retry(region, &["ec2", "disassociate-address", "--association-id", a]).await;
+        }
+        if let Some(a) = &net.allocation {
+            retry(region, &["ec2", "release-address", "--allocation-id", a]).await;
+        }
+        if let Some(e) = &net.eni {
+            retry(region, &["ec2", "delete-network-interface", "--network-interface-id", e]).await;
+        }
+        for s in &net.subnets {
+            retry(region, &["ec2", "delete-subnet", "--subnet-id", s]).await;
+        }
+        if let Some(rt) = &net.route_table {
+            retry(region, &["ec2", "delete-route-table", "--route-table-id", rt]).await;
+        }
+        if let (Some(igw), Some(vpc)) = (&net.igw, &net.vpc) {
+            retry(region, &["ec2", "detach-internet-gateway", "--internet-gateway-id", igw, "--vpc-id", vpc]).await;
+            retry(region, &["ec2", "delete-internet-gateway", "--internet-gateway-id", igw]).await;
+        }
+        if let Some(vpc) = &net.vpc {
+            retry(region, &["ec2", "delete-vpc", "--vpc-id", vpc]).await;
+        }
+        eprintln!("cleanup: network deleted: {net:?}");
+    }
+
+    /// `DisassociateGoneAddresses` grants `ec2:DisassociateAddress` on the
+    /// literal `*/*` so the provider can finish a NAT address's destroy once
+    /// the NAT gateway (and the association) is gone. It must not let the
+    /// environment admin detach a *live* association of an address that is
+    /// not Triple-C's: allocate one, associate it with a network interface,
+    /// and try as the admin.
+    #[tokio::test]
+    #[ignore]
+    async fn the_environment_admin_cannot_disassociate_a_live_address() {
+        let region = super::var("TRIPLEC_AWS_E2E_REGION");
+        let net = Arc::new(std::sync::Mutex::new(Network::default()));
+        let (r, n) = (region.clone(), net.clone());
+        let result = std::panic::AssertUnwindSafe(env_e2e(move |t| async move {
+            let region = r;
+            create_user_vpc(&region, &n, "10.97").await;
+            let subnet = n.lock().unwrap().subnets[0].clone();
+            let tag = "ResourceType={},Tags=[{Key=triple-c-test,Value=disassociate-probe}]";
+            let out = admin_ec2(&region, &["ec2", "create-network-interface", "--subnet-id", &subnet,
+                "--tag-specifications", &tag.replace("{}", "network-interface")]).await;
+            let eni = json_field(&out, &["NetworkInterface", "NetworkInterfaceId"]);
+            n.lock().unwrap().eni = Some(eni.clone());
+            let out = admin_ec2(&region, &["ec2", "allocate-address", "--domain", "vpc",
+                "--tag-specifications", &tag.replace("{}", "elastic-ip")]).await;
+            let alloc = json_field(&out, &["AllocationId"]);
+            n.lock().unwrap().allocation = Some(alloc.clone());
+            let out = admin_ec2(&region, &["ec2", "associate-address", "--allocation-id", &alloc,
+                "--network-interface-id", &eni]).await;
+            let assoc = json_field(&out, &["AssociationId"]);
+            n.lock().unwrap().association = Some(assoc.clone());
+
+            let admin = t.admin().await;
+            let (keys, _, _) = t.session(&admin).await;
+            // Control: the same session can make a call its policies allow,
+            // so the denial below is the policy's answer and not a role
+            // whose policies haven't taken effect yet.
+            let mut live = false;
+            for _ in 0..12 {
+                let (ok, _, err) = aws_cli(Some(&keys), &region,
+                    &["ec2", "describe-addresses", "--allocation-ids", &alloc]).await;
+                if ok {
+                    live = true;
+                    break;
+                }
+                eprintln!("control call not yet allowed: {}", err.lines().next().unwrap_or(""));
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+            assert!(live, "the environment admin's policies never took effect");
+            let (ok, _, err) = aws_cli(Some(&keys), &region,
+                &["ec2", "disassociate-address", "--association-id", &assoc]).await;
+            assert!(!ok, "the environment admin DISASSOCIATED a live, non-Triple-C address ({assoc})");
+            assert!(err.contains("UnauthorizedOperation"), "unexpected error: {err}");
+            // Still associated.
+            let out = admin_ec2(&region, &["ec2", "describe-addresses", "--allocation-ids", &alloc]).await;
+            let still: serde_json::Value = serde_json::from_str(&out).unwrap();
+            assert_eq!(still["Addresses"][0]["AssociationId"].as_str(), Some(assoc.as_str()));
+            eprintln!("RESULT DisassociateAddress on a live association as the environment admin: denied (UnauthorizedOperation) while its DescribeAddresses is allowed; still associated");
+        }))
+        .catch_unwind()
+        .await;
+        let n = std::mem::take(&mut *net.lock().unwrap());
+        delete_network(&region, &n).await;
+        if let Err(panic) = result {
+            std::panic::resume_unwind(panic);
+        }
+    }
+
+    /// Run `tofu` by hand in an admin bundle's folder, the way README.txt
+    /// says, with `env` as its whole environment. Returns (success, output).
+    fn bundle_tofu(t: &Env, dir: &std::path::Path, args: &[&str], env: &[(String, String)]) -> (bool, String) {
+        let out = std::process::Command::new(&t.tofu)
+            .args(args)
+            .current_dir(dir)
+            .env_clear()
+            .envs(env.iter().cloned())
+            .output()
+            .expect("run tofu");
+        let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        (out.status.success(), text)
+    }
+
+    /// The `existing` network mode against a VPC Triple-C didn't make
+    /// (deploy, a no-op update, destroy, all as the environment admin), and
+    /// in it a workspace user's onboarding from an admin bundle: the bundle
+    /// the app writes, `tofu init/apply/destroy` run by hand as its README
+    /// says. The bundle's backend is pointed at the test's own state bucket
+    /// so the account's real one is never written.
+    #[tokio::test]
+    #[ignore]
+    async fn the_existing_network_mode_deploys_and_a_bundle_onboards_into_it() {
+        use crate::aws::policies::Tier;
+        use crate::commands::environment_commands::write_bundle;
+        let region = super::var("TRIPLEC_AWS_E2E_REGION");
+        let net = Arc::new(std::sync::Mutex::new(Network::default()));
+        let (r, n) = (region.clone(), net.clone());
+        let result = std::panic::AssertUnwindSafe(env_e2e(move |t| async move {
+            let region = r;
+            create_user_vpc(&region, &n, "10.96").await;
+            let (vpc, subnets) = {
+                let g = n.lock().unwrap();
+                (g.vpc.clone().unwrap(), g.subnets.clone())
+            };
+            let admin = t.admin().await;
+            let (keys, cfg, who) = t.session(&admin).await;
+            t.ensure_bucket(&cfg, &who).await;
+            t.ensure_boundary().await;
+
+            let name = format!("e2e{}", &uuid::Uuid::new_v4().simple().to_string()[..6]);
+            let network = NetworkChoice::Existing { vpc_id: vpc.clone(), subnet_ids: subnets.clone(), assign_public_ip: true };
+            let vars = environment_vars(&name, &region, &network, 0).unwrap();
+            let (_, outcome, denied) = t
+                .run(ModuleKind::Environment, Deployment::Environment(&name), &vars, TofuOp::Apply, t.keys_env(&keys))
+                .await;
+            assert_ok("deploy existing", &outcome, &denied);
+            let found = t.scan(&cfg, &who).await;
+            let env = found.environments.iter().find(|x| x.name == name).unwrap_or_else(|| panic!("{found:#?}"));
+            assert_eq!(env.state, EnvironmentState::Ready, "{env:#?}");
+            let info = env.info.clone().expect("a valid record");
+            assert_eq!(info.network_mode, "existing");
+            assert!(info.assign_public_ip);
+            let mut got = info.subnet_ids.clone();
+            got.sort();
+            let mut want = subnets.clone();
+            want.sort();
+            assert_eq!(got, want);
+            eprintln!("RESULT existing-VPC deploy as the environment admin: ok, record names {vpc} and its two subnets");
+
+            // Update with the recorded network: nothing to change. An existing
+            // network's VPC id is not in the record; the app reads it from
+            // the environment's state (`recorded_vpc_id`), so do the same.
+            let state = ok(
+                "read the environment's state",
+                aws_sdk_s3::Client::new(&cfg)
+                    .get_object()
+                    .bucket(&t.bucket)
+                    .key(state_key(Deployment::Environment(&name)))
+                    .send()
+                    .await,
+            );
+            let bytes = state.body.collect().await.unwrap().into_bytes();
+            let state_vpc = crate::commands::environment_commands::vpc_id_from_state(&bytes);
+            assert_eq!(state_vpc.as_deref(), Some(vpc.as_str()), "the VPC id read back from the state");
+            let network = network_from_record(&info, state_vpc.as_deref()).expect("network from record");
+            let vars = environment_vars(&name, &region, &network, 0).unwrap();
+            let (_, outcome, denied) = t
+                .run(ModuleKind::Environment, Deployment::Environment(&name), &vars, TofuOp::Apply, t.keys_env(&keys))
+                .await;
+            assert_ok("update existing", &outcome, &denied);
+            let summary = outcome.summary.clone().unwrap_or_default();
+            assert!(summary.contains("0 added, 0 changed, 0 destroyed"), "the update changed something: {summary}");
+            eprintln!("RESULT existing-VPC update: {summary}");
+
+            // A workspace user, onboarded by the admin from a bundle.
+            let user = t.e.tier_role("wsuser", &[Tier::WorkspaceUser]).await;
+            let owner = validate_owner_id(&user.session_user_id()).expect("owner id");
+            let okey = owner_key(&region, &owner);
+            let d = Deployment::User { env: &name, owner_key: &okey };
+            let dir = t.root.join(format!("bundle-{name}"));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let ovars = onboarding_vars(&name, &region, &owner, None).unwrap();
+            let written = write_bundle(&dir, d, &t.e.account, &region, &ovars).expect("write the bundle");
+            assert!(written.iter().any(|f| f == "README.txt"), "{written:?}");
+            let backend = dir.join("backend.hcl");
+            let real = state_bucket_name(&t.e.account, &region);
+            let text = std::fs::read_to_string(&backend).unwrap();
+            assert!(text.contains(&format!("bucket = \"{real}\"")), "{text}");
+            std::fs::write(&backend, text.replace(&format!("\"{real}\""), &format!("\"{}\"", t.bucket))).unwrap();
+            let (keys, _, _) = t.session(&admin).await;
+            let env_vars = t.keys_env(&keys);
+            let body = async {
+                let (done, out) = bundle_tofu(&t, &dir, &["init", "-backend-config=backend.hcl", "-input=false"], &env_vars);
+                assert!(done, "bundle tofu init:\n{out}");
+                let (done, out) = bundle_tofu(&t, &dir, &["apply", "-auto-approve", "-input=false"], &env_vars);
+                for a in denied_actions(&out) {
+                    eprintln!("  DENIED: {a}");
+                }
+                assert!(done, "bundle tofu apply:\n{out}");
+                let applied = out.lines().rev().find(|l| l.contains("Apply complete")).unwrap_or("").to_string();
+                let found = t.scan(&cfg, &who).await;
+                let env = found.environments.iter().find(|x| x.name == name).unwrap();
+                assert_eq!(env.onboarded_users, Some(1), "{env:#?}");
+                let (task_role, exec_role) = user_role_names(&name, &okey);
+                for r in [&task_role, &exec_role] {
+                    let role = ok("get the onboarded role", t.e.iam.get_role().role_name(r).send().await);
+                    let boundary = role.role().and_then(|r| r.permissions_boundary())
+                        .and_then(|b| b.permissions_boundary_arn()).unwrap_or_default().to_string();
+                    assert!(boundary.ends_with(&format!(":policy/{PERMISSIONS_BOUNDARY_NAME}")), "{r}: {boundary}");
+                }
+                eprintln!("RESULT bundle onboarding into the existing VPC (tofu by hand, environment admin keys): {applied}");
+                let (done, out) = bundle_tofu(&t, &dir, &["destroy", "-auto-approve", "-input=false"], &env_vars);
+                assert!(done, "bundle tofu destroy:\n{out}");
+                let destroyed = out.lines().rev().find(|l| l.contains("Destroy complete")).unwrap_or("").to_string();
+                eprintln!("RESULT bundle onboarding destroy: {destroyed}");
+            };
+            let result = std::panic::AssertUnwindSafe(body).catch_unwind().await;
+            if result.is_err() {
+                // Undo a half-applied onboarding before the environment's
+                // destroy, as the account admin.
+                let (done, out) = bundle_tofu(&t, &dir, &["destroy", "-auto-approve", "-input=false"], &t.admin_env());
+                eprintln!("cleanup: bundle destroy ok={done}\n{out}");
+            }
+            if let Err(panic) = result {
+                std::panic::resume_unwind(panic);
+            }
+            let (keys, _, _) = t.session(&admin).await;
+            let (_, outcome, denied) = t
+                .run(ModuleKind::Environment, Deployment::Environment(&name), &vars, TofuOp::Destroy, t.keys_env(&keys))
+                .await;
+            assert_ok("destroy existing", &outcome, &denied);
+            // The user's VPC is untouched by the destroy: still there.
+            let out = admin_ec2(&region, &["ec2", "describe-vpcs", "--vpc-ids", &vpc]).await;
+            assert!(out.contains(&vpc), "{out}");
+            eprintln!("RESULT existing-VPC destroy: ok; the user's VPC and subnets were left in place");
+        }))
+        .catch_unwind()
+        .await;
+        let n = std::mem::take(&mut *net.lock().unwrap());
+        delete_network(&region, &n).await;
+        if let Err(panic) = result {
+            std::panic::resume_unwind(panic);
+        }
     }
 }
 
