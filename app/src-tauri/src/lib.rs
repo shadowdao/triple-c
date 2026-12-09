@@ -299,6 +299,7 @@ pub fn run() {
             // second so the images they were holding are dangling by the time
             // the sweep lists them; the sweep runs last and collects both.
             let projects_store_for_cleanup = projects_store_setup.clone();
+            let settings_store_for_cleanup = settings_store_setup.clone();
             tauri::async_runtime::spawn(async move {
                 crate::docker::reap_probe_containers().await;
                 // Probe *images* too, and for a sharper reason: a probe
@@ -311,6 +312,16 @@ pub fn run() {
                 if reaped > 0 {
                     log::info!("Startup housekeeping dropped {} stale rollback pin(s)", reaped);
                 }
+                // Old *tagged* sandbox images (triple-c#89): untagging one
+                // that is the last name of its image removes it; one still
+                // pinned by a container or a snapshot is kept. By tag, never
+                // by id — see `docker::disk::sandbox_tags`.
+                let settings = settings_store_for_cleanup.get();
+                let configured = crate::models::container_config::resolve_image_name(
+                    &settings.image_source,
+                    &settings.custom_image_name,
+                );
+                crate::docker::disk::sandbox_tags::sweep_old_sandbox_tags_logged(&configured).await;
                 crate::docker::sweep_orphaned_snapshots_logged("startup").await;
                 // A container/image/volume `remove_project` could not delete
                 // is recorded rather than lost — see triple-c#31 — and this is
@@ -540,6 +551,12 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            // Disk (triple-c#89)
+            commands::disk_commands::list_orphan_volumes,
+            commands::disk_commands::delete_orphan_volume,
+            commands::disk_commands::get_volume_sizes,
+            commands::disk_commands::get_project_disk_usage,
+            commands::disk_commands::clear_project_caches,
             // Docker
             commands::docker_commands::check_docker,
             commands::docker_commands::check_docker_status,

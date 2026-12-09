@@ -561,6 +561,12 @@
           "markdownDescription": "Enables the clear_gateway_api_key command without any pre-configured scope."
         },
         {
+          "description": "Enables the clear_project_caches command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-clear-project-caches",
+          "markdownDescription": "Enables the clear_project_caches command without any pre-configured scope."
+        },
+        {
           "description": "Enables the clear_scheduler_notifications command without any pre-configured scope.",
           "type": "string",
           "const": "allow-clear-scheduler-notifications",
@@ -601,6 +607,12 @@
           "type": "string",
           "const": "allow-delete-note",
           "markdownDescription": "Enables the delete_note command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the delete_orphan_volume command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-delete-orphan-volume",
+          "markdownDescription": "Enables the delete_orphan_volume command without any pre-configured scope."
         },
         {
           "description": "Enables the deploy_aws_environment command without any pre-configured scope.",
@@ -765,6 +777,12 @@
           "markdownDescription": "Enables the get_migration_state command without any pre-configured scope."
         },
         {
+          "description": "Enables the get_project_disk_usage command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-get-project-disk-usage",
+          "markdownDescription": "Enables the get_project_disk_usage command without any pre-configured scope."
+        },
+        {
           "description": "Enables the get_scheduled_task_log command without any pre-configured scope.",
           "type": "string",
           "const": "allow-get-scheduled-task-log",
@@ -787,6 +805,12 @@
           "type": "string",
           "const": "allow-get-stt-status",
           "markdownDescription": "Enables the get_stt_status command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the get_volume_sizes command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-get-volume-sizes",
+          "markdownDescription": "Enables the get_volume_sizes command without any pre-configured scope."
         },
         {
           "description": "Enables the get_web_terminal_status command without any pre-configured scope.",
@@ -871,6 +895,12 @@
           "type": "string",
           "const": "allow-list-notes",
           "markdownDescription": "Enables the list_notes command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the list_orphan_volumes command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-list-orphan-volumes",
+          "markdownDescription": "Enables the list_orphan_volumes command without any pre-configured scope."
         },
         {
           "description": "Enables the list_projects command without any pre-configured scope.",
@@ -1575,6 +1605,12 @@
           "markdownDescription": "Denies the clear_gateway_api_key command without any pre-configured scope."
         },
         {
+          "description": "Denies the clear_project_caches command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-clear-project-caches",
+          "markdownDescription": "Denies the clear_project_caches command without any pre-configured scope."
+        },
+        {
           "description": "Denies the clear_scheduler_notifications command without any pre-configured scope.",
           "type": "string",
           "const": "deny-clear-scheduler-notifications",
@@ -1615,6 +1651,12 @@
           "type": "string",
           "const": "deny-delete-note",
           "markdownDescription": "Denies the delete_note command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the delete_orphan_volume command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-delete-orphan-volume",
+          "markdownDescription": "Denies the delete_orphan_volume command without any pre-configured scope."
         },
         {
           "description": "Denies the deploy_aws_environment command without any pre-configured scope.",
@@ -1779,6 +1821,12 @@
           "markdownDescription": "Denies the get_migration_state command without any pre-configured scope."
         },
         {
+          "description": "Denies the get_project_disk_usage command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-get-project-disk-usage",
+          "markdownDescription": "Denies the get_project_disk_usage command without any pre-configured scope."
+        },
+        {
           "description": "Denies the get_scheduled_task_log command without any pre-configured scope.",
           "type": "string",
           "const": "deny-get-scheduled-task-log",
@@ -1801,6 +1849,12 @@
           "type": "string",
           "const": "deny-get-stt-status",
           "markdownDescription": "Denies the get_stt_status command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the get_volume_sizes command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-get-volume-sizes",
+          "markdownDescription": "Denies the get_volume_sizes command without any pre-configured scope."
         },
         {
           "description": "Denies the get_web_terminal_status command without any pre-configured scope.",
@@ -1885,6 +1939,12 @@
           "type": "string",
           "const": "deny-list-notes",
           "markdownDescription": "Denies the list_notes command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the list_orphan_volumes command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-list-orphan-volumes",
+          "markdownDescription": "Denies the list_orphan_volumes command without any pre-configured scope."
         },
         {
           "description": "Denies the list_projects command without any pre-configured scope.",

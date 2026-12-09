@@ -499,6 +499,43 @@ impl ProjectsStore {
             Err(format!("Project {} not found", project_id))
         }
     }
+
+    /// When this data directory first loaded a `projects.json` it could not
+    /// parse, from the sticky marker [`record_corrupt_load`] writes. `None`
+    /// when it never has (or the marker was deleted to accept the loss).
+    ///
+    /// Read by orphan-volume detection (`docker::disk::orphans`): after a
+    /// corrupt load the in-memory list is known to be incomplete, and the
+    /// symptom erases itself on the next save, so the marker is the only
+    /// evidence left.
+    pub fn corrupt_since(&self) -> Option<String> {
+        fs::read_to_string(corrupt_marker_for(&self.file_path))
+            .ok()
+            .map(|s| s.trim().to_string())
+    }
+
+    /// The project ids in `projects.json` **as it is on disk now**, re-read.
+    ///
+    /// `Ok(None)` when there is no file; `Err` when it exists but cannot be
+    /// read or parsed — which must never be collapsed into "holds no
+    /// projects". The in-memory list cannot answer this: a second copy of the
+    /// app writing the same file has projects this process never loaded.
+    /// An entry without a string `id` is skipped rather than failing the read.
+    pub fn ids_on_disk(&self) -> Result<Option<Vec<String>>, String> {
+        if !self.file_path.exists() {
+            return Ok(None);
+        }
+        let data = fs::read_to_string(&self.file_path)
+            .map_err(|e| format!("projects.json could not be read: {}", e))?;
+        let entries: Vec<serde_json::Value> = serde_json::from_str(&data)
+            .map_err(|e| format!("projects.json could not be parsed: {}", e))?;
+        Ok(Some(
+            entries
+                .iter()
+                .filter_map(|entry| entry.get("id")?.as_str().map(str::to_string))
+                .collect(),
+        ))
+    }
 }
 
 #[cfg(test)]
@@ -513,6 +550,24 @@ mod tests {
         ));
         fs::create_dir_all(&dir).expect("temp dir");
         dir
+    }
+
+    #[test]
+    fn ids_on_disk_tells_no_file_from_an_unreadable_one_from_a_list() {
+        // Orphan-volume detection (`docker::disk::orphans`) keys on this, and
+        // "could not read" must never collapse into "holds no projects".
+        let dir = temp_dir("ids");
+        let file = dir.join("projects.json");
+        let store = ProjectsStore::over_file_for_test(file.clone(), Vec::new());
+        assert_eq!(store.ids_on_disk(), Ok(None));
+        fs::write(&file, r#"[{"id":"a"},{"id":7},{"name":"no id"},{"id":"b"}]"#).unwrap();
+        assert_eq!(store.ids_on_disk(), Ok(Some(vec!["a".to_string(), "b".to_string()])));
+        fs::write(&file, "{ not json").unwrap();
+        assert!(store.ids_on_disk().is_err());
+        assert_eq!(store.corrupt_since(), None);
+        record_corrupt_load(&file, &chrono::Utc::now());
+        assert!(store.corrupt_since().is_some());
+        fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

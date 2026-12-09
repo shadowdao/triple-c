@@ -96,15 +96,12 @@ pub enum ProjectOp {
     Recreate,
     /// `rebuild_project_container` — deletes both volumes and the snapshot.
     Reset,
-    /// `disk::destroy` — a volume, a snapshot image, or a rollback pin.
+    /// `remove_project`, and `docker::disk::orphans::delete_orphan_volume`
+    /// (keyed on the id parsed out of the volume name).
     Destroy,
-    /// `disk::clear_caches` — an exec into the live container. It does not
-    /// write `:latest`, but it must not run while the container is being
-    /// removed out from under it.
-    ///
-    /// Not constructed on this branch, for the same reason as
-    /// [`ProjectOp::Compaction`].
-    #[allow(dead_code)]
+    /// `commands::disk_commands::clear_project_caches` — an exec into the live
+    /// container. It does not write `:latest`, but it must not run while the
+    /// container is being removed out from under it.
     CacheClear,
     /// `container::scrub_secrets_from_snapshots` — the third writer of
     /// `triple-c-snapshot-{id}:latest`, reached from `clear_claude_token`. It
