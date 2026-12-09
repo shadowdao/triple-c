@@ -477,9 +477,11 @@ export interface CatalogItem {
   invalid: string | null;
   hook_commands: string[];
   preview: string;
-  /** Plugins only: what the plugin brings that runs or adds commands (entry + folder). */
-  plugin_components: PluginComponent[];
 }
+/**
+ * Plugins only: one thing the plugin brings that runs or adds commands (entry + folder).
+ * Not part of `CatalogItem`: read on demand with `marketplacePluginComponents`.
+ */
 export interface PluginComponent {
   /** Where it comes from, e.g. "marketplace.json entry: mcpServers". */
   label: string;

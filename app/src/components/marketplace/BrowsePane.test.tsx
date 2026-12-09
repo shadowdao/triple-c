@@ -23,7 +23,6 @@ const it_ = (kind: CatalogItem["kind"], key: string, patch: Partial<CatalogItem>
   path: key,
   invalid: null,
   hook_commands: [],
-  plugin_components: [],
   preview: `${key} preview body`,
   ...patch,
 });

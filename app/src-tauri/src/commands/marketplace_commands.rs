@@ -11,8 +11,8 @@ use crate::host::ContainerTarget;
 use crate::marketplace::{self as mk, auth, diff, gh_login, git, MarketplaceManager};
 use crate::models::marketplace::{
     is_valid_commit, is_valid_item_key, AccountMethod, FileDiff, InstallScope, ItemUpdate,
-    Marketplace, MarketplaceAccount, MarketplaceInstall, MarketplaceItemRef, MarketplaceSnapshot,
-    ProjectSyncResult, SyncReport,
+    ItemKind, Marketplace, MarketplaceAccount, MarketplaceInstall, MarketplaceItemRef,
+    MarketplaceSnapshot, PluginComponent, ProjectSyncResult, SyncReport,
 };
 use crate::models::{AppSettings, Project};
 use crate::storage::secure;
@@ -878,6 +878,30 @@ pub async fn marketplace_item_diff(
     })
     .await
     .map_err(|e| format!("Computing the diff failed: {e}"))?
+}
+
+/// What a plugin brings that can run, read at `commit` (the head the install
+/// confirm is about to pin) from the host cache. Kept out of the snapshots,
+/// which would otherwise hold and send every plugin's manifests in full.
+#[tauri::command]
+pub async fn marketplace_plugin_components(
+    item: MarketplaceItemRef,
+    commit: String,
+    state: State<'_, AppState>,
+) -> Result<Vec<PluginComponent>, String> {
+    validate_item(&item)?;
+    if item.kind != ItemKind::Plugin {
+        return Err("Only plugins have components.".to_string());
+    }
+    if !is_valid_commit(&commit) {
+        return Err("Invalid commit id.".to_string());
+    }
+    let settings = state.settings_store.get();
+    let m = find_marketplace(&settings, &item.marketplace_id)?;
+    let repo = git::cache_path(state.marketplace.data_root(), &m.id);
+    tokio::task::spawn_blocking(move || mk::plugin_components_at(&repo, &commit, &item.key))
+        .await
+        .map_err(|e| format!("Reading the plugin failed: {e}"))?
 }
 
 /// Moves one install's pin to `expected_commit`, the head whose diff the

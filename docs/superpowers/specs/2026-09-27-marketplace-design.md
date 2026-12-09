@@ -92,7 +92,9 @@ Every folder is optional; a repo with only `plugins/` is valid.
   copied; files keep their executable bit from the git tree mode.
 - **Plugin** — entries of `plugins/.claude-plugin/marketplace.json`; each `source` must be a
   relative path inside `plugins/` (remote sources are listed as invalid: they would fetch from
-  inside the container, bypassing pinning and host-side auth).
+  inside the container, bypassing pinning and host-side auth). Plugin names must be unique within
+  the file: a name listed more than once is shown once, as invalid, and no reader (install,
+  payload, update check) picks one of its entries.
 
 Item identity: `(marketplace_id, kind, key)` where `key` is the file stem / folder name / plugin
 name. Keys must match `^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`.

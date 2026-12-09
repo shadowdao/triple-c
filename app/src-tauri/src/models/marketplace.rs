@@ -170,15 +170,14 @@ pub struct CatalogItem {
     /// plugins: a component listing.
     #[serde(default)]
     pub preview: String,
-    /// Plugins only: what the plugin brings that runs or adds commands —
-    /// inline in its catalog entry and in its folder — shown before an
-    /// install is confirmed (PR review #4).
-    #[serde(default)]
-    pub plugin_components: Vec<PluginComponent>,
 }
 
 /// One part of a plugin that can run something: e.g. its catalog entry's
-/// `mcpServers`, or its folder's `hooks/hooks.json`.
+/// `mcpServers`, or its folder's `hooks/hooks.json` — what the install
+/// confirm lists (PR review #4). Not part of [`CatalogItem`]: the files can
+/// run to 1 MiB each, so they are read on demand
+/// (`marketplace_plugin_components`) rather than held in every snapshot and
+/// sent with every catalog listing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PluginComponent {
     /// Where it comes from, e.g. `"marketplace.json entry: mcpServers"`.

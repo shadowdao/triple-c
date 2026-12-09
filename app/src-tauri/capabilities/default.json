@@ -167,6 +167,7 @@
     "allow-forget-marketplace-installs",
     "allow-list-marketplace-updates",
     "allow-marketplace-item-diff",
+    "allow-marketplace-plugin-components",
     "allow-update-marketplace-item",
     "allow-apply-marketplace-now",
     "allow-get-marketplace-sync-report",

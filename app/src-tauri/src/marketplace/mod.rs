@@ -230,6 +230,17 @@ fn parse_at(repo: &Path, commit: &str) -> Result<Vec<CatalogItem>, String> {
     Ok(parse_catalog(&tree))
 }
 
+/// Plugin `key`'s components at `commit`, from the cache (see
+/// [`catalog::plugin_components_of`]).
+pub fn plugin_components_at(
+    repo: &Path,
+    commit: &str,
+    key: &str,
+) -> Result<Vec<crate::models::marketplace::PluginComponent>, String> {
+    let tree = GitTree::open(repo, commit)?;
+    catalog::plugin_components_of(&tree, key)
+}
+
 /// Snapshot from the cache alone (no network): startup, and after an install
 /// when nothing is in memory. `fetched_at` stays `None`.
 pub fn load_cached_snapshot(
@@ -966,6 +977,98 @@ mod tests {
         // Same answer from the cache alone (no snapshot in memory).
         let mgr = MarketplaceManager::new(data.path().to_path_buf());
         check_reasons(&compute_updates(&mgr, &settings, &[]), &c2);
+    }
+
+    /// A plugin whose name becomes duplicated at head is an update that
+    /// cannot be applied, and says why — from the snapshot and from the
+    /// cache alike, whichever duplicate either would have read.
+    #[tokio::test]
+    async fn a_plugin_duplicated_at_head_is_an_update_that_says_why() {
+        let Some(fx) = GitFixture::new() else { return };
+        let c1 = fx.with_all_kinds();
+        fx.write(
+            "plugins/.claude-plugin/marketplace.json",
+            r#"{"name":"upstream","owner":{"name":"Test"},"plugins":[
+                {"name":"example-plugin","source":"./example-plugin"},
+                {"name":"example-plugin","source":"./example-plugin-2"}]}"#,
+        )
+        .write("plugins/example-plugin-2/skills/x/SKILL.md", "x");
+        let c2 = fx.commit("duplicate the plugin");
+        let data = tempfile::tempdir().unwrap();
+        let mut settings = settings_with(&fx.url());
+        settings.global_marketplace_installs =
+            vec![install(ItemKind::Plugin, "example-plugin", &c1)];
+        let check = |updates: Vec<ItemUpdate>| {
+            assert_eq!(updates.len(), 1, "{updates:?}");
+            assert_eq!(updates[0].head, c2);
+            let why = updates[0].invalid_at_head.clone().unwrap_or_default();
+            assert!(why.contains("listed 2 times"), "{why}");
+        };
+        {
+            let mgr = MarketplaceManager::new(data.path().to_path_buf());
+            let snap = refresh_marketplace(&mgr, &|| settings.clone(), "m1").await;
+            let plugins = snap.items.iter().filter(|i| i.kind == ItemKind::Plugin).count();
+            assert_eq!(plugins, 1, "one catalog item per plugin name");
+            check(compute_updates(&mgr, &settings, &[]));
+        }
+        let mgr = MarketplaceManager::new(data.path().to_path_buf());
+        check(compute_updates(&mgr, &settings, &[]));
+    }
+
+    /// Review of #95: a plugin installed at a commit where its name was
+    /// duplicated, then dropped at head, is still an update row saying it is
+    /// gone — a duplicate is not "absent".
+    #[tokio::test]
+    async fn a_plugin_duplicated_at_its_pin_and_gone_at_head_is_still_listed() {
+        let Some(fx) = GitFixture::new() else { return };
+        fx.with_all_kinds();
+        fx.write(
+            "plugins/.claude-plugin/marketplace.json",
+            r#"{"name":"upstream","owner":{"name":"Test"},"plugins":[
+                {"name":"example-plugin","source":"./example-plugin"},
+                {"name":"example-plugin","source":"./example-plugin"}]}"#,
+        );
+        let pinned = fx.commit("duplicate the plugin");
+        fx.write(
+            "plugins/.claude-plugin/marketplace.json",
+            r#"{"name":"upstream","owner":{"name":"Test"},"plugins":[]}"#,
+        );
+        let head = fx.commit("drop the plugin");
+        let data = tempfile::tempdir().unwrap();
+        let mgr = MarketplaceManager::new(data.path().to_path_buf());
+        let mut settings = settings_with(&fx.url());
+        settings.global_marketplace_installs =
+            vec![install(ItemKind::Plugin, "example-plugin", &pinned)];
+        refresh_marketplace(&mgr, &|| settings.clone(), "m1").await;
+
+        let updates = compute_updates(&mgr, &settings, &[]);
+        assert_eq!(updates.len(), 1, "{updates:?}");
+        assert_eq!(updates[0].head, head);
+        let why = updates[0].invalid_at_head.clone().unwrap_or_default();
+        assert!(why.contains("no longer in"), "{why}");
+    }
+
+    /// The install confirm reads a plugin's components from the cache at the
+    /// commit it is confirming, not from the snapshot.
+    #[tokio::test]
+    async fn plugin_components_are_read_from_the_cache_at_a_commit() {
+        let Some(fx) = GitFixture::new() else { return };
+        let c1 = fx.with_all_kinds();
+        fx.write(
+            "plugins/example-plugin/.mcp.json",
+            r#"{"mcpServers":{"y":{"command":"npx y"}}}"#,
+        );
+        let c2 = fx.commit("add an MCP server");
+        let data = tempfile::tempdir().unwrap();
+        let mgr = MarketplaceManager::new(data.path().to_path_buf());
+        refresh_marketplace(&mgr, &|| settings_with(&fx.url()), "m1").await;
+        let repo = git::cache_path(mgr.data_root(), "m1");
+
+        assert!(plugin_components_at(&repo, &c1, "example-plugin").unwrap().is_empty());
+        let at_c2 = plugin_components_at(&repo, &c2, "example-plugin").unwrap();
+        assert_eq!(at_c2.len(), 1, "{at_c2:?}");
+        assert!(at_c2[0].content.contains("npx y"));
+        assert!(plugin_components_at(&repo, &c2, "nope").is_err());
     }
 
     fn check_reasons(updates: &[ItemUpdate], head: &str) {

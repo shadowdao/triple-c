@@ -8,6 +8,8 @@
 //! have to distrust. A broken item is listed with its reason; it never stops
 //! the rest of the repo from loading.
 
+use std::collections::{HashMap, HashSet};
+
 use sha2::{Digest, Sha256};
 
 use crate::marketplace::tree::{describe_size, hex, EntryKind, ReadError, TreeView};
@@ -200,14 +202,33 @@ fn read_plugin_catalog(tree: &dyn TreeView) -> Result<Option<Vec<serde_json::Val
     Ok(Some(plugins.clone()))
 }
 
+fn entry_name(entry: &serde_json::Value) -> &str {
+    entry.get("name").and_then(|n| n.as_str()).unwrap_or("")
+}
+
+/// Why a plugin name that appears `count` times cannot be used.
+fn duplicate_reason(key: &str, count: usize) -> String {
+    format!(
+        "plugin {:?} is listed {} times in {} — plugin names must be unique",
+        key, count, PLUGIN_CATALOG_PATH
+    )
+}
+
 /// Plugins only: the plugin's entry from `plugins/.claude-plugin/marketplace.json`.
+///
+/// A name listed more than once has no entry: which one an install, the
+/// payload and the update check would each read is ambiguous (they used to
+/// disagree), so every reader refuses it the same way.
 pub fn plugin_catalog_entry(tree: &dyn TreeView, key: &str) -> Result<serde_json::Value, String> {
     let entries =
         read_plugin_catalog(tree)?.ok_or_else(|| format!("{} is missing", PLUGIN_CATALOG_PATH))?;
-    entries
-        .into_iter()
-        .find(|e| e.get("name").and_then(|n| n.as_str()) == Some(key))
-        .ok_or_else(|| format!("plugin {} is not in {}", key, PLUGIN_CATALOG_PATH))
+    let mut matching: Vec<serde_json::Value> =
+        entries.into_iter().filter(|e| entry_name(e) == key).collect();
+    match matching.len() {
+        0 => Err(format!("plugin {} is not in {}", key, PLUGIN_CATALOG_PATH)),
+        1 => Ok(matching.remove(0)),
+        n => Err(duplicate_reason(key, n)),
+    }
 }
 
 /// Repo path of an item: a file for agents/commands, a folder otherwise.
@@ -383,15 +404,32 @@ pub fn item_files(tree: &dyn TreeView, kind: ItemKind, key: &str) -> Result<Vec<
 
 /// Content fingerprint for update detection: changes iff the item's files or,
 /// for plugins, its catalog entry change. `Ok(None)` when the item is absent.
+///
+/// A plugin name listed more than once is present, not absent: it gets a
+/// fingerprint of all its entries, so a later commit that drops the plugin,
+/// or fixes or edits the duplicates, still reads as a change.
 pub fn item_fingerprint(
     tree: &dyn TreeView,
     kind: ItemKind,
     key: &str,
 ) -> Result<Option<String>, String> {
     if kind == ItemKind::Plugin {
-        let entry = match plugin_catalog_entry(tree, key) {
-            Ok(entry) => entry,
-            Err(_) => return Ok(None),
+        let Ok(Some(entries)) = read_plugin_catalog(tree) else {
+            return Ok(None);
+        };
+        let mut matching: Vec<serde_json::Value> =
+            entries.into_iter().filter(|e| entry_name(e) == key).collect();
+        if matching.len() > 1 {
+            let mut hasher = Sha256::new();
+            hasher.update(b"duplicate\0");
+            for entry in &matching {
+                hasher.update(entry.to_string().as_bytes());
+                hasher.update([0]);
+            }
+            return Ok(Some(hex(&hasher.finalize())));
+        }
+        let Some(entry) = matching.pop() else {
+            return Ok(None);
         };
         let path = match plugin_source_path(entry.get("source").unwrap_or(&serde_json::Value::Null))
         {
@@ -510,7 +548,6 @@ fn item(kind: ItemKind, key: &str, path: String) -> CatalogItem {
         invalid: None,
         hook_commands: Vec::new(),
         preview: String::new(),
-        plugin_components: Vec::new(),
     }
 }
 
@@ -774,6 +811,18 @@ fn plugin_components(
     Ok(out)
 }
 
+/// What plugin `key` brings that can run, as the install confirm lists it;
+/// `Err` when the plugin is not (uniquely) in the catalog or could not be
+/// reviewed, i.e. whenever its catalog item is invalid for that reason.
+pub fn plugin_components_of(tree: &dyn TreeView, key: &str) -> Result<Vec<PluginComponent>, String> {
+    if !is_valid_item_key(key) {
+        return Err(invalid_name_reason(key));
+    }
+    let entry = plugin_catalog_entry(tree, key)?;
+    let path = plugin_source_path(entry.get("source").unwrap_or(&serde_json::Value::Null))?;
+    plugin_components(tree, &entry, &path)
+}
+
 fn parse_plugins(tree: &dyn TreeView, out: &mut Vec<CatalogItem>) {
     let entries = match read_plugin_catalog(tree) {
         Ok(Some(entries)) => entries,
@@ -786,21 +835,33 @@ fn parse_plugins(tree: &dyn TreeView, out: &mut Vec<CatalogItem>) {
             return;
         }
     };
-    for entry in entries {
-        let key = entry
-            .get("name")
-            .and_then(|n| n.as_str())
-            .unwrap_or("")
-            .to_string();
-        let mut it = item(ItemKind::Plugin, &key, PLUGIN_CATALOG_PATH.to_string());
+    let mut counts: HashMap<&str, usize> = HashMap::new();
+    for entry in &entries {
+        *counts.entry(entry_name(entry)).or_default() += 1;
+    }
+    let mut listed: HashSet<&str> = HashSet::new();
+    for entry in &entries {
+        let key = entry_name(entry);
+        // One item per name, at its first entry, so a name is never two
+        // catalog items with the same (kind, key).
+        if !listed.insert(key) {
+            continue;
+        }
+        let mut it = item(ItemKind::Plugin, key, PLUGIN_CATALOG_PATH.to_string());
         if let Some(desc) = entry.get("description").and_then(|d| d.as_str()) {
             it.description = desc.to_string();
         }
-        if !is_valid_item_key(&key) {
+        if !is_valid_item_key(key) {
             it.invalid = Some(format!("plugin name {:?} is not a valid name", key));
             out.push(it);
             continue;
         }
+        if counts[key] > 1 {
+            it.invalid = Some(duplicate_reason(key, counts[key]));
+            out.push(it);
+            continue;
+        }
+        let entry = entry.clone();
         match plugin_source_path(entry.get("source").unwrap_or(&serde_json::Value::Null)) {
             Ok(path) => {
                 it.path = path.clone();
@@ -817,9 +878,11 @@ fn parse_plugins(tree: &dyn TreeView, out: &mut Vec<CatalogItem>) {
                         .collect::<Vec<_>>()
                         .join("\n");
                 }
-                match plugin_components(tree, &entry, &path) {
-                    Ok(components) => it.plugin_components = components,
-                    Err(e) => it.invalid = Some(e),
+                // Read here only to validate: a plugin that cannot be shown
+                // whole cannot be installed. The contents are not kept — the
+                // install confirm asks for them ([`plugin_components_of`]).
+                if let Err(e) = plugin_components(tree, &entry, &path) {
+                    it.invalid = Some(e);
                 }
             }
             Err(e) => it.invalid = Some(e),
@@ -1235,8 +1298,8 @@ mod tests {
         let items = parse_catalog(&t);
         let p = items.iter().find(|i| i.key == "p").unwrap();
         assert_eq!(p.invalid, None);
-        let labels: Vec<&str> = p
-            .plugin_components
+        let components = plugin_components_of(&t, "p").unwrap();
+        let labels: Vec<&str> = components
             .iter()
             .map(|c| c.label.as_str())
             .collect();
@@ -1251,8 +1314,7 @@ mod tests {
                 "commands/",
             ]
         );
-        let all: String = p
-            .plugin_components
+        let all: String = components
             .iter()
             .map(|c| c.content.as_str())
             .collect();
@@ -1267,13 +1329,35 @@ mod tests {
             assert!(all.contains(needle), "{needle} missing from {all}");
         }
 
-        let plain = parse_catalog(&full_repo());
-        let plain = plain.iter().find(|i| i.kind == ItemKind::Plugin).unwrap();
-        assert!(
-            plain.plugin_components.is_empty(),
-            "{:?}",
-            plain.plugin_components
-        );
+        let plain = plugin_components_of(&full_repo(), "example-plugin").unwrap();
+        assert!(plain.is_empty(), "{plain:?}");
+    }
+
+    /// The catalog (and so every snapshot held in memory and sent to the
+    /// frontend) carries no component contents: the install confirm reads
+    /// them on demand, at the commit it is confirming.
+    #[test]
+    fn the_catalog_does_not_carry_plugin_component_contents() {
+        let t = plugin_repo("", r#"{"name":"p","mcpServers":{"x":{"command":"mcp-cmd"}}}"#)
+            .file("plugins/p/hooks/hooks.json", r#"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"hook-cmd"}]}]}}"#);
+        let items = parse_catalog(&t);
+        assert_eq!(plugin(&t).invalid, None);
+        let json = serde_json::to_string(&items).unwrap();
+        assert!(!json.contains("mcp-cmd") && !json.contains("hook-cmd"), "{json}");
+        let shown: String = plugin_components_of(&t, "p")
+            .unwrap()
+            .iter()
+            .map(|c| c.content.clone())
+            .collect();
+        assert!(shown.contains("mcp-cmd") && shown.contains("hook-cmd"), "{shown}");
+    }
+
+    #[test]
+    fn components_of_an_invalid_or_unknown_plugin_are_refused() {
+        let t = plugin_repo("", r#"{"name":"p","hooks":"./nope.json"}"#);
+        assert!(plugin_components_of(&t, "p").unwrap_err().contains("not in the plugin"));
+        assert!(plugin_components_of(&t, "missing").is_err());
+        assert!(plugin_components_of(&duplicate_plugin_repo(), "dup").is_err());
     }
 
     fn plugin_repo(entry_extra: &str, plugin_json: &str) -> MemTree {
@@ -1306,13 +1390,13 @@ mod tests {
         .file("plugins/p/mcp/a.json", r#"{"a":{"command":"mcp-a-cmd"}}"#)
         .file("plugins/p/mcp/b.json", r#"{"b":{"command":"mcp-b-cmd"}}"#)
         .file("plugins/p/lsp.json", r#"{"l":{"command":"lsp-cmd"}}"#);
-        let p = plugin(&t);
-        assert_eq!(p.invalid, None);
+        assert_eq!(plugin(&t).invalid, None);
+        let components = plugin_components_of(&t, "p").unwrap();
         let find = |label: &str| {
-            p.plugin_components
+            components
                 .iter()
                 .find(|c| c.label == label)
-                .unwrap_or_else(|| panic!("{label} missing: {:?}", p.plugin_components))
+                .unwrap_or_else(|| panic!("{label} missing: {components:?}"))
                 .content
                 .clone()
         };
@@ -1344,9 +1428,8 @@ mod tests {
     fn a_plugin_lsp_json_is_listed() {
         let t = plugin_repo("", r#"{"name":"p"}"#)
             .file("plugins/p/.lsp.json", r#"{"go":{"command":"gopls-cmd"}}"#);
-        let p = plugin(&t);
-        let lsp = p
-            .plugin_components
+        let components = plugin_components_of(&t, "p").unwrap();
+        let lsp = components
             .iter()
             .find(|c| c.label == ".lsp.json")
             .unwrap();
@@ -1362,10 +1445,9 @@ mod tests {
             "x".repeat(200 * 1024)
         );
         let t = plugin_repo("", r#"{"name":"p"}"#).file("plugins/p/hooks/hooks.json", &padded);
-        let p = plugin(&t);
-        assert_eq!(p.invalid, None);
-        let hooks = p
-            .plugin_components
+        assert_eq!(plugin(&t).invalid, None);
+        let components = plugin_components_of(&t, "p").unwrap();
+        let hooks = components
             .iter()
             .find(|c| c.label == "hooks/hooks.json")
             .unwrap();
@@ -1380,6 +1462,64 @@ mod tests {
         let t = plugin_repo("", "{ not json");
         let why = plugin(&t).invalid.unwrap_or_default();
         assert!(why.contains("plugin.json is not valid JSON"), "{why}");
+    }
+
+    /// Two `marketplace.json` entries with one name: which one an install,
+    /// a payload or an update check would read is ambiguous, so the name is
+    /// listed once and cannot be installed, and no entry is read for it.
+    fn duplicate_plugin_repo() -> MemTree {
+        MemTree::new()
+            .file(
+                "plugins/.claude-plugin/marketplace.json",
+                r#"{"plugins":[
+                    {"name":"dup","source":"./dup-a","description":"first"},
+                    {"name":"other","source":"./other"},
+                    {"name":"dup","source":"./dup-b","description":"second"}
+                ]}"#,
+            )
+            .file("plugins/dup-a/skills/s/SKILL.md", "a")
+            .file("plugins/dup-b/skills/s/SKILL.md", "b")
+            .file("plugins/other/skills/s/SKILL.md", "o")
+    }
+
+    #[test]
+    fn a_duplicated_plugin_name_is_listed_once_and_refused() {
+        let items = parse_catalog(&duplicate_plugin_repo());
+        let keys: Vec<&str> = items.iter().map(|i| i.key.as_str()).collect();
+        assert_eq!(keys, vec!["dup", "other"]);
+        let why = items[0].invalid.as_deref().unwrap_or_default();
+        assert!(why.contains("listed 2 times"), "{why}");
+        assert!(items[1].invalid.is_none(), "{:?}", items[1].invalid);
+    }
+
+    #[test]
+    fn a_duplicated_plugin_has_no_entry_files_or_fingerprint() {
+        let t = duplicate_plugin_repo();
+        let err = plugin_catalog_entry(&t, "dup").unwrap_err();
+        assert!(err.contains("listed 2 times"), "{err}");
+        assert!(item_files(&t, ItemKind::Plugin, "dup").is_err());
+        assert!(item_fingerprint(&t, ItemKind::Plugin, "other").unwrap().is_some());
+    }
+
+    /// A duplicated name is present, not absent: it has a fingerprint of its
+    /// own, so a later commit that drops the plugin (no fingerprint) or
+    /// changes either entry still reads as a change.
+    #[test]
+    fn a_duplicated_plugin_is_fingerprinted_as_present() {
+        let t = duplicate_plugin_repo();
+        let dup = item_fingerprint(&t, ItemKind::Plugin, "dup").unwrap();
+        assert!(dup.is_some());
+        let single = full_repo();
+        assert_eq!(item_fingerprint(&single, ItemKind::Plugin, "dup").unwrap(), None);
+        let edited = duplicate_plugin_repo().file(
+            "plugins/.claude-plugin/marketplace.json",
+            r#"{"plugins":[
+                {"name":"dup","source":"./dup-a","description":"first, edited"},
+                {"name":"other","source":"./other"},
+                {"name":"dup","source":"./dup-b","description":"second"}
+            ]}"#,
+        );
+        assert_ne!(item_fingerprint(&edited, ItemKind::Plugin, "dup").unwrap(), dup);
     }
 
     #[test]
