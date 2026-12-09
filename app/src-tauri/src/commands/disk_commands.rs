@@ -100,10 +100,20 @@ pub async fn clear_project_caches(
     if project.is_aws() {
         return Err("Clear caches is available for local Docker projects only.".to_string());
     }
-    // Not while the container is being recreated, reset or migrated out from
-    // under the exec.
-    let _guard =
-        crate::project_lock::try_acquire(&project_id, crate::project_lock::ProjectOp::CacheClear)?;
+    // Refuse to *start* while a recreate, reset, migration or removal holds the
+    // project — but do not hold the claim for the exec. The clear can run for
+    // many minutes; holding the exclusive claim that long would refuse Stop,
+    // Remove, Reset and Migrate, and would be released at the timeout while
+    // the script carried on anyway. Not holding it is safe because the exec
+    // lives inside the container: whatever stops or removes the container ends
+    // the exec with it, and the report then says it did not finish. The only
+    // overlap this has to prevent is a second clear of the same project, which
+    // `caches::claim` does without blocking anything else.
+    drop(crate::project_lock::try_acquire(
+        &project_id,
+        crate::project_lock::ProjectOp::CacheClear,
+    )?);
+    let _clearing = caches::claim(&project_id)?;
     let target = ContainerTarget::for_project(&project).ok_or_else(|| {
         "The container is not running. Start the project to clear its caches.".to_string()
     })?;

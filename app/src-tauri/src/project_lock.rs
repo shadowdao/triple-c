@@ -99,9 +99,11 @@ pub enum ProjectOp {
     /// `remove_project`, and `docker::disk::orphans::delete_orphan_volume`
     /// (keyed on the id parsed out of the volume name).
     Destroy,
-    /// `commands::disk_commands::clear_project_caches` — an exec into the live
-    /// container. It does not write `:latest`, but it must not run while the
-    /// container is being removed out from under it.
+    /// `commands::disk_commands::clear_project_caches`. Claimed only for the
+    /// instant before the exec starts, so a clear never *begins* during a
+    /// recreate, reset or migration; it is not held for the exec, so Stop and
+    /// friends are never refused while one runs (they simply end it with the
+    /// container). See the comment at the call site.
     CacheClear,
     /// `container::scrub_secrets_from_snapshots` — the third writer of
     /// `triple-c-snapshot-{id}:latest`, reached from `clear_claude_token`. It
