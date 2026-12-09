@@ -77,7 +77,9 @@ fn strip_ansi(s: &str) -> String {
 ///   URL or "Press Enter to open <host> in your browser";
 /// * gh 2.101 (the image's): `! One-time code (XXXX-XXXX) copied to
 ///   clipboard`, then "Press Enter to open https://<host>/login/device in your
-///   browser...".
+///   browser...". gh 2.106.1 (re-verified against the image on 2026-12-08)
+///   prints the same two lines after a "Did you know … --expiring? Read more
+///   at https://gh.io/…" hint, whose URL is not a device URL.
 ///
 /// The URL is the first `https://…/login/device` word, else
 /// `https://<host>/login/device`.
@@ -356,6 +358,29 @@ mod tests {
                 "4F2A-9C1B".to_string(),
                 "https://github.com/login/device".to_string()
             ))
+        );
+    }
+
+    /// gh 2.106.1's output for the app's script, as captured from the real
+    /// gh in the sandbox image (2026-12-08) with the device code (and its
+    /// OSC 52 clipboard copy) replaced by a fake one.
+    const GH_2_106_RAW: &str = "\u{1b}]11;?\u{1b}\\\u{1b}[6n\u{1b}[0;33m!\u{1b}[0m Did you know that expiring tokens can be requested with \u{1b}[0;1;39m--expiring\u{1b}[0m? Read more at https://gh.io/gh-expiring-tokens\r\n\r\n\u{1b}]52;c;NEYyQS05QzFC\u{7}\u{1b}[0;33m!\u{1b}[0m One-time code (\u{1b}[0;1;39m4F2A-9C1B\u{1b}[0m) copied to clipboard\r\n\u{1b}[0;1;39mPress Enter\u{1b}[0m to open https://github.com/login/device in your browser... \r\n";
+
+    #[test]
+    fn the_gh_2_106_wording_is_read_past_its_expiring_token_hint() {
+        let text = strip_ansi(GH_2_106_RAW);
+        assert!(text.contains("https://gh.io/gh-expiring-tokens"), "{text}");
+        assert_eq!(
+            parse_device_prompt(&text, "github.com"),
+            Some((
+                "4F2A-9C1B".to_string(),
+                "https://github.com/login/device".to_string()
+            ))
+        );
+        // A GHE host: the URL gh prints still wins over the default.
+        assert_eq!(
+            parse_device_prompt(&text, "ghe.example.com").map(|(_, url)| url),
+            Some("https://github.com/login/device".to_string())
         );
     }
 
@@ -638,6 +663,33 @@ mod tests {
                     "url": "https://github.com/login/device"
                 })
             )));
+        }
+
+        /// The raw bytes gh 2.106.1 (the sandbox image's on 2026-12-08)
+        /// printed for the app's own script under a tty, captured against
+        /// the real gh with only the device code replaced: it now opens with
+        /// a "Did you know … --expiring" hint carrying a URL of its own, and
+        /// after Enter prints only a line break while it polls.
+        #[tokio::test(start_paused = true)]
+        async fn gh_2_106_gets_its_code_event_and_its_enter() {
+            let keys = Keys::default();
+            let (_tx, mut cancel) = oneshot::channel();
+            let frames = stream::iter(vec![out(super::GH_2_106_RAW), out("\r\n")]);
+            let (r, events) = drive(frames, keys.clone(), &mut cancel, far()).await;
+            assert!(r.is_ok());
+            assert_eq!(*keys.writes.lock().unwrap(), vec![b"\r".to_vec()]);
+            let codes: Vec<_> = events.iter().filter(|(e, _)| *e == CODE_EVENT).collect();
+            assert_eq!(
+                codes,
+                vec![&(
+                    CODE_EVENT,
+                    serde_json::json!({
+                        "account_id": "acct-1",
+                        "code": "4F2A-9C1B",
+                        "url": "https://github.com/login/device"
+                    })
+                )]
+            );
         }
 
         #[tokio::test]
