@@ -44,7 +44,9 @@ name: Build App (Preview)
 #
 # But that cleanup is a manual, dry-run-by-default action, and one prerelease per
 # pushed commit accumulates faster than anyone runs it. So the last job here
-# prunes previous previews itself, keeping the newest few. Bundles are ~130 MB a
+# prunes previous previews itself, keeping the newest few and anything younger than
+# PREVIEW_GRACE_HOURS (with several PRs building at once, "the newest two" otherwise
+# deletes releases other runs are still uploading into). Bundles are ~130 MB a
 # release; the point of a preview is the build you are testing now.
 #
 # A preview release is not meant to reach GitHub. `build-app.yml`'s inline
@@ -79,6 +81,8 @@ env:
   # How many preview releases survive a run, newest first — including the one
   # just published.
   KEEP_PREVIEWS: "2"
+  # Never prune a preview younger than this: its run may still be uploading.
+  PREVIEW_GRACE_HOURS: "6"
 
 on:
   # Every push to an open PR: this *is* the branch's build check — it compiles
@@ -844,14 +848,22 @@ jobs:
 
           # Newest first by creation time, `preview-` only, and never the one
           # this run just published — a clock skew must not delete it.
-          DOOMED=$(python3 - "${KEEP_PREVIEWS}" "${KEEP_TAG}" <<'PY'
+          DOOMED=$(python3 - "${KEEP_PREVIEWS}" "${KEEP_TAG}" "${PREVIEW_GRACE_HOURS}" <<'PY'
           import json, sys
+          from datetime import datetime, timedelta, timezone
           keep, keep_tag = int(sys.argv[1]), sys.argv[2]
+          # Another PR's run may still be uploading into a preview it created
+          # minutes ago; deleting it fails that run at its upload step. A full
+          # preview run takes well under the grace period, so only previews
+          # older than it are ever pruned, however many are newer.
+          cutoff = datetime.now(timezone.utc) - timedelta(hours=int(sys.argv[3]))
+          def created(r):
+              return datetime.fromisoformat(r["created_at"].replace("Z", "+00:00"))
           previews = [r for r in json.load(open("releases.json"))
                       if r["tag_name"].startswith("preview-")]
           previews.sort(key=lambda r: r["created_at"], reverse=True)
           for r in previews[keep:]:
-              if r["tag_name"] != keep_tag:
+              if r["tag_name"] != keep_tag and created(r) < cutoff:
                   print(r["id"], r["tag_name"])
           PY
           )
