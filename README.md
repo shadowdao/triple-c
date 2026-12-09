@@ -155,6 +155,11 @@ are **both** untagged *and* labelled `triple-c.managed=true`, so a live snapshot
 migration's `pre-migration-*` rollback pin are structurally out of reach, and removal is unforced so
 Docker itself refuses while any container — including a stopped project's — is still built from the
 image.
+
+Older sandbox images that still carry a tag are not dangling, so that sweep never sees them. A
+separate startup sweep (`docker/disk/sandbox_tags.rs`) removes `triple-c-sandbox` tags — registry
+and local — that are not `:latest`, not the configured image, not used by any container and not
+the base or parent of any snapshot. It removes **by tag**, unforced, and never by image id.
 7. **Reset**: Container, snapshot image **and both named volumes** all removed, then recreated from the clean base image. `remove_project_volumes` deletes `triple-c-home-{projectId}` and `triple-c-claude-config-{projectId}`, so `~/.claude`, `~/.claude.json`, the OAuth login, installed skills, session transcripts and the scheduler's tasks are all lost.
 
 ### Base-Image Migration
@@ -203,7 +208,10 @@ way out; Reset is the destructive one. `docker/migration.rs` owns it.
 | `/var/run/docker.sock` | Host Docker socket | Bind | If "Allow container spawning" is ON |
 
 These two named volumes are the only ones a project owns. Both are removed by Reset and by project
-removal, and by nothing else.
+removal. The only other path is Settings → Disk, which lists volumes whose project id is in no
+project list (in memory or on disk) and that no container mounts, and deletes one only against its
+typed name after re-running that check (`docker/disk/orphans.rs`). Nothing deletes them
+automatically.
 
 ### Corporate CA Certificates
 
@@ -587,6 +595,7 @@ Triple-C includes optional speech-to-text powered by [Faster Whisper](https://gi
 | `app/src-tauri/src/docker/ca_certs.rs` | CA certificate discovery, `.crt` renaming, fingerprinting |
 | `app/src-tauri/src/docker/gateway.rs` | LiteLLM sibling container: binding detection, config rendering, lifecycle |
 | `app/src-tauri/src/docker/stt.rs` | Speech-to-text container lifecycle |
+| `app/src-tauri/src/docker/disk/` | Disk housekeeping (triple-c#89): orphaned-volume detection, the cached `system df` measurement, Clear caches, the old sandbox tag sweep |
 | `app/src-tauri/src/docker/legacy_cleanup.rs` | One-release migration shim removing leftovers from the deleted MCP feature |
 | `app/src-tauri/src/auth_bridge/` | Loopback callback bridge (`mod.rs`, `proc_net.rs`, `tunnel.rs`) |
 | `app/src-tauri/src/browser_view/` | Browser view: `detect.rs`, `install.rs`, `page.rs`, `popout.rs`, `proxy.rs`, `commands.rs` |
