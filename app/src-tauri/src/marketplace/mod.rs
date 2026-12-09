@@ -968,6 +968,42 @@ mod tests {
         check_reasons(&compute_updates(&mgr, &settings, &[]), &c2);
     }
 
+    /// A plugin whose name becomes duplicated at head is an update that
+    /// cannot be applied, and says why — from the snapshot and from the
+    /// cache alike, whichever duplicate either would have read.
+    #[tokio::test]
+    async fn a_plugin_duplicated_at_head_is_an_update_that_says_why() {
+        let Some(fx) = GitFixture::new() else { return };
+        let c1 = fx.with_all_kinds();
+        fx.write(
+            "plugins/.claude-plugin/marketplace.json",
+            r#"{"name":"upstream","owner":{"name":"Test"},"plugins":[
+                {"name":"example-plugin","source":"./example-plugin"},
+                {"name":"example-plugin","source":"./example-plugin-2"}]}"#,
+        )
+        .write("plugins/example-plugin-2/skills/x/SKILL.md", "x");
+        let c2 = fx.commit("duplicate the plugin");
+        let data = tempfile::tempdir().unwrap();
+        let mut settings = settings_with(&fx.url());
+        settings.global_marketplace_installs =
+            vec![install(ItemKind::Plugin, "example-plugin", &c1)];
+        let check = |updates: Vec<ItemUpdate>| {
+            assert_eq!(updates.len(), 1, "{updates:?}");
+            assert_eq!(updates[0].head, c2);
+            let why = updates[0].invalid_at_head.clone().unwrap_or_default();
+            assert!(why.contains("listed 2 times"), "{why}");
+        };
+        {
+            let mgr = MarketplaceManager::new(data.path().to_path_buf());
+            let snap = refresh_marketplace(&mgr, &|| settings.clone(), "m1").await;
+            let plugins = snap.items.iter().filter(|i| i.kind == ItemKind::Plugin).count();
+            assert_eq!(plugins, 1, "one catalog item per plugin name");
+            check(compute_updates(&mgr, &settings, &[]));
+        }
+        let mgr = MarketplaceManager::new(data.path().to_path_buf());
+        check(compute_updates(&mgr, &settings, &[]));
+    }
+
     fn check_reasons(updates: &[ItemUpdate], head: &str) {
         let reason = |key: &str| {
             let u = updates.iter().find(|u| u.item.key == key).unwrap();

@@ -8,6 +8,8 @@
 //! have to distrust. A broken item is listed with its reason; it never stops
 //! the rest of the repo from loading.
 
+use std::collections::{HashMap, HashSet};
+
 use sha2::{Digest, Sha256};
 
 use crate::marketplace::tree::{describe_size, hex, EntryKind, ReadError, TreeView};
@@ -200,14 +202,33 @@ fn read_plugin_catalog(tree: &dyn TreeView) -> Result<Option<Vec<serde_json::Val
     Ok(Some(plugins.clone()))
 }
 
+fn entry_name(entry: &serde_json::Value) -> &str {
+    entry.get("name").and_then(|n| n.as_str()).unwrap_or("")
+}
+
+/// Why a plugin name that appears `count` times cannot be used.
+fn duplicate_reason(key: &str, count: usize) -> String {
+    format!(
+        "plugin {:?} is listed {} times in {} — plugin names must be unique",
+        key, count, PLUGIN_CATALOG_PATH
+    )
+}
+
 /// Plugins only: the plugin's entry from `plugins/.claude-plugin/marketplace.json`.
+///
+/// A name listed more than once has no entry: which one an install, the
+/// payload and the update check would each read is ambiguous (they used to
+/// disagree), so every reader refuses it the same way.
 pub fn plugin_catalog_entry(tree: &dyn TreeView, key: &str) -> Result<serde_json::Value, String> {
     let entries =
         read_plugin_catalog(tree)?.ok_or_else(|| format!("{} is missing", PLUGIN_CATALOG_PATH))?;
-    entries
-        .into_iter()
-        .find(|e| e.get("name").and_then(|n| n.as_str()) == Some(key))
-        .ok_or_else(|| format!("plugin {} is not in {}", key, PLUGIN_CATALOG_PATH))
+    let mut matching: Vec<serde_json::Value> =
+        entries.into_iter().filter(|e| entry_name(e) == key).collect();
+    match matching.len() {
+        0 => Err(format!("plugin {} is not in {}", key, PLUGIN_CATALOG_PATH)),
+        1 => Ok(matching.remove(0)),
+        n => Err(duplicate_reason(key, n)),
+    }
 }
 
 /// Repo path of an item: a file for agents/commands, a folder otherwise.
@@ -786,21 +807,33 @@ fn parse_plugins(tree: &dyn TreeView, out: &mut Vec<CatalogItem>) {
             return;
         }
     };
-    for entry in entries {
-        let key = entry
-            .get("name")
-            .and_then(|n| n.as_str())
-            .unwrap_or("")
-            .to_string();
-        let mut it = item(ItemKind::Plugin, &key, PLUGIN_CATALOG_PATH.to_string());
+    let mut counts: HashMap<&str, usize> = HashMap::new();
+    for entry in &entries {
+        *counts.entry(entry_name(entry)).or_default() += 1;
+    }
+    let mut listed: HashSet<&str> = HashSet::new();
+    for entry in &entries {
+        let key = entry_name(entry);
+        // One item per name, at its first entry, so a name is never two
+        // catalog items with the same (kind, key).
+        if !listed.insert(key) {
+            continue;
+        }
+        let mut it = item(ItemKind::Plugin, key, PLUGIN_CATALOG_PATH.to_string());
         if let Some(desc) = entry.get("description").and_then(|d| d.as_str()) {
             it.description = desc.to_string();
         }
-        if !is_valid_item_key(&key) {
+        if !is_valid_item_key(key) {
             it.invalid = Some(format!("plugin name {:?} is not a valid name", key));
             out.push(it);
             continue;
         }
+        if counts[key] > 1 {
+            it.invalid = Some(duplicate_reason(key, counts[key]));
+            out.push(it);
+            continue;
+        }
+        let entry = entry.clone();
         match plugin_source_path(entry.get("source").unwrap_or(&serde_json::Value::Null)) {
             Ok(path) => {
                 it.path = path.clone();
@@ -1380,6 +1413,44 @@ mod tests {
         let t = plugin_repo("", "{ not json");
         let why = plugin(&t).invalid.unwrap_or_default();
         assert!(why.contains("plugin.json is not valid JSON"), "{why}");
+    }
+
+    /// Two `marketplace.json` entries with one name: which one an install,
+    /// a payload or an update check would read is ambiguous, so the name is
+    /// listed once and cannot be installed, and no entry is read for it.
+    fn duplicate_plugin_repo() -> MemTree {
+        MemTree::new()
+            .file(
+                "plugins/.claude-plugin/marketplace.json",
+                r#"{"plugins":[
+                    {"name":"dup","source":"./dup-a","description":"first"},
+                    {"name":"other","source":"./other"},
+                    {"name":"dup","source":"./dup-b","description":"second"}
+                ]}"#,
+            )
+            .file("plugins/dup-a/skills/s/SKILL.md", "a")
+            .file("plugins/dup-b/skills/s/SKILL.md", "b")
+            .file("plugins/other/skills/s/SKILL.md", "o")
+    }
+
+    #[test]
+    fn a_duplicated_plugin_name_is_listed_once_and_refused() {
+        let items = parse_catalog(&duplicate_plugin_repo());
+        let keys: Vec<&str> = items.iter().map(|i| i.key.as_str()).collect();
+        assert_eq!(keys, vec!["dup", "other"]);
+        let why = items[0].invalid.as_deref().unwrap_or_default();
+        assert!(why.contains("listed 2 times"), "{why}");
+        assert!(items[1].invalid.is_none(), "{:?}", items[1].invalid);
+    }
+
+    #[test]
+    fn a_duplicated_plugin_has_no_entry_files_or_fingerprint() {
+        let t = duplicate_plugin_repo();
+        let err = plugin_catalog_entry(&t, "dup").unwrap_err();
+        assert!(err.contains("listed 2 times"), "{err}");
+        assert!(item_files(&t, ItemKind::Plugin, "dup").is_err());
+        assert_eq!(item_fingerprint(&t, ItemKind::Plugin, "dup").unwrap(), None);
+        assert!(item_fingerprint(&t, ItemKind::Plugin, "other").unwrap().is_some());
     }
 
     #[test]
