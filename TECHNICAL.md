@@ -616,6 +616,38 @@ triple-c/
 | gcc, g++, make, dpkg-dev | C/C++ compilation (required by many native dependencies). `build-essential`'s contents, not the meta-package, which on 26.04 depends on uutils coreutils |
 | openssh-client | Git SSH authentication |
 
+### Bundled Binary: AWS Session Manager Plugin
+
+The desktop installers ship one third-party program beside the app: AWS's `session-manager-plugin`
+(tag `1.2.896.0`, commit `6430675a`), which AWS workspaces connect through. Triple-C builds it from
+AWS's source with `scripts/build-ssm-plugin.sh` / `.ps1` and never redistributes AWS's prebuilt
+binaries. The build patches no source file; its only change to the tagged tree is the version
+stamp that AWS's own makefile also applies (`VERSION` and the generated `src/version/version.go`
+say `1.2.896.0` instead of the repository default `1.3.0.0`).
+
+**Licensing.** The source repository's `LICENSE` is Apache-2.0, its README says "The
+session-manager-plugin is licensed under the Apache 2.0 License.", and its source files carry
+Apache-2.0 headers. Its `THIRD-PARTY` file opens differently: "The Amazon Session Manager Plugin
+constitutes AWS Content as defined in the AWS Customer Agreement or your relevant customer
+agreement with AWS, and is licensed to you under that agreement." The AWS Intellectual Property
+License, which governs AWS Content, says that "Some AWS Content and Third-Party Content may be
+provided to you under a separate license, such as the Apache License, Version 2.0" and that "the
+separate license will prevail" in a conflict. On that reading Triple-C redistributes its own build
+under Apache-2.0, and the AWS Content sentence is kept verbatim in the notices rather than
+reinterpreted. That is the project's working position, not legal advice; it has not been
+confirmed with AWS or a lawyer.
+
+**What ships.** `app/src-tauri/THIRD_PARTY_NOTICES` is a Tauri `bundle.resources` entry, so every
+installer carries it (`usr/lib/Triple-C/` in the AppImage, `Contents/Resources/` on macOS, the
+install directory on Windows; CI checks all three). It holds what Apache-2.0 §4 asks for: the
+licence text, the upstream `NOTICE`, a statement of what was changed (the version stamp above),
+plus the upstream `THIRD-PARTY` file verbatim, the licence and `NOTICE` files of every vendored Go
+module linked into the binary (`go list -deps` for linux, darwin and windows: aws-sdk-go-v2 and
+smithy-go including their forked `internal/sync/singleflight`, seelog, go-spew, fsnotify, gorilla
+websocket, go-difflib, objx, testify, twinj/uuid, smux, golang.org/x/crypto, sync, sys and term,
+and yaml.v3) and the Go standard library's licence. The installers show no licence screen; the
+notices file is the only place these appear.
+
 ---
 
 ## Cross-Platform Considerations
