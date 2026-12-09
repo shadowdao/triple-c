@@ -46,16 +46,11 @@ fn env() -> Option<Env> {
     }
     let log = root.path().join("claude.log");
     let stub = stub_dir.join("claude");
-    fs::write(
-        &stub,
-        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$CLAUDE_LOG\"\nexit 0\n",
-    )
-    .unwrap();
+    let stub_body = "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$CLAUDE_LOG\"\nexit 0\n";
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    crate::test_scripts::write_executable(&stub, stub_body);
+    #[cfg(not(unix))]
+    fs::write(&stub, stub_body).unwrap();
     let script = root.path().join("sync.sh");
     fs::write(&script, SYNC_SCRIPT).unwrap();
     let lock = root.path().join("lock");
@@ -817,16 +812,13 @@ fn sync_reports_when_mktemp_fails() {
 #[cfg(unix)]
 #[test]
 fn sync_settings_move_failure_is_reported_and_not_recorded() {
-    use std::os::unix::fs::PermissionsExt;
     let Some(env) = env() else { return };
     // An `mv` that refuses to replace settings.json and delegates otherwise.
     let mv = env.stub_dir.join("mv");
-    fs::write(
+    crate::test_scripts::write_executable(
         &mv,
         "#!/bin/sh\nfor a; do last=$a; done\ncase \"$last\" in */settings.json) exit 1 ;; esac\nexec /bin/mv \"$@\"\n",
-    )
-    .unwrap();
-    fs::set_permissions(&mv, fs::Permissions::from_mode(0o755)).unwrap();
+    );
     let (files, manifest) = all_kinds(C1);
     payload(&env, &files, manifest);
 

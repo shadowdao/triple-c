@@ -611,8 +611,7 @@ fn clone_repos_with_malformed_json_reports_and_returns_zero() {
 
 fn write_script(dir: &Path, name: &str, body: &str) -> std::path::PathBuf {
     let p = dir.join(name);
-    fs::write(&p, body).unwrap();
-    fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+    crate::test_scripts::write_executable(&p, body);
     p
 }
 
@@ -1199,8 +1198,9 @@ fn idle_watch_goes_back_to_watching_when_someone_comes_back_during_the_push() {
     let busy_name = format!("tcbusy{}", std::process::id() % 100_000);
     let sleep = Command::new("sh").arg("-c").arg("command -v sleep").output().unwrap();
     let sleep = String::from_utf8_lossy(&sleep.stdout).trim().to_string();
-    fs::copy(&sleep, d.join(&busy_name)).unwrap();
-    fs::set_permissions(d.join(&busy_name), fs::Permissions::from_mode(0o755)).unwrap();
+    // `cp`, not `fs::copy`: see `write_executable` on why this process must
+    // never hold a write fd on something about to be exec'd.
+    assert!(Command::new("cp").arg(&sleep).arg(d.join(&busy_name)).status().unwrap().success());
     write_script(
         d,
         "triple-c-wip-push",

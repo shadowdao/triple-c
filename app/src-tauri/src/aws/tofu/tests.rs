@@ -636,10 +636,8 @@ const INIT_DIAGNOSTIC: &str = r#"{"@level":"error","@message":"Error: Unsupporte
 
 #[cfg(unix)]
 fn fake_tofu(dir: &std::path::Path, script: &str) -> std::path::PathBuf {
-    use std::os::unix::fs::PermissionsExt;
     let path = dir.join("fake-tofu");
-    std::fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    crate::test_scripts::write_executable(&path, &format!("#!/bin/sh\n{script}\n"));
     path
 }
 
@@ -891,11 +889,9 @@ fn a_start_already_under_way_makes_a_second_one_fail_fast() {
 
 #[cfg(target_os = "linux")]
 fn fake_runner(dir: &std::path::Path, body: &str) -> std::path::PathBuf {
-    use std::os::unix::fs::PermissionsExt;
     // Invoked as: <program> --tofu-runner <workdir> <op>
     let path = dir.join("fake-runner");
-    std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    crate::test_scripts::write_executable(&path, &format!("#!/bin/sh\n{body}\n"));
     path
 }
 

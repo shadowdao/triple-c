@@ -144,13 +144,11 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn on_the_host_a_file_deleted_mid_poll_reads_as_gone() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = test_dir("race");
         let bin = dir.join("bin");
         std::fs::create_dir_all(&bin).unwrap();
         let shim = bin.join("sha256sum");
-        std::fs::write(&shim, "#!/bin/sh\nrm -f -- \"$2\"\necho 'sha256sum: No such file or directory' >&2\nexit 1\n").unwrap();
-        std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_scripts::write_executable(&shim, "#!/bin/sh\nrm -f -- \"$2\"\necho 'sha256sum: No such file or directory' >&2\nexit 1\n");
         let target = dir.join("t.txt");
         std::fs::write(&target, b"x").unwrap();
         let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
@@ -167,13 +165,11 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn on_the_host_a_hash_failure_on_a_present_file_is_an_error() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = test_dir("fail");
         let bin = dir.join("bin");
         std::fs::create_dir_all(&bin).unwrap();
         let shim = bin.join("sha256sum");
-        std::fs::write(&shim, "#!/bin/sh\necho 'sha256sum: Permission denied' >&2\nexit 1\n").unwrap();
-        std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_scripts::write_executable(&shim, "#!/bin/sh\necho 'sha256sum: Permission denied' >&2\nexit 1\n");
         let target = dir.join("t.txt");
         std::fs::write(&target, b"x").unwrap();
         let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());

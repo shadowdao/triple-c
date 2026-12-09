@@ -682,7 +682,6 @@ mod tests {
     #[cfg(unix)]
     mod script {
         use super::super::*;
-        use std::os::unix::fs::PermissionsExt;
         use std::path::{Path, PathBuf};
         use std::process::{Command, Stdio};
 
@@ -692,9 +691,9 @@ mod tests {
             let bin = dir.join("bin");
             std::fs::create_dir_all(&bin).unwrap();
             let gh = bin.join("gh");
-            std::fs::write(
+            crate::test_scripts::write_executable(
                 &gh,
-                format!(
+                &format!(
                     "#!/bin/sh\n\
                      log='{log}'\n\
                      case \"$1 $2\" in\n\
@@ -712,9 +711,7 @@ mod tests {
                     log = log_dir.display(),
                     login = login_body,
                 ),
-            )
-            .unwrap();
-            std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+            );
             bin
         }
 
