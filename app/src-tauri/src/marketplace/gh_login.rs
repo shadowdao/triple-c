@@ -24,36 +24,72 @@ const TOKEN_MARKER: &str = "__TRIPLEC_TOKEN";
 const MAX_TRANSCRIPT: usize = 64 * 1024;
 const MAX_PENDING_LINE: usize = 4096;
 
-/// Pre-flight N9: on cancel or timeout the attach is dropped, but `gh auth
-/// login` would keep polling in the container. This matches both it and the
-/// script around it (whose text contains the same words); errors are ignored.
-const CANCEL_PKILL: [&str; 3] = ["pkill", "-f", "gh auth login --hostname"];
-
-/// Constant script; the host is `$1` (argv, never interpolated); the attached
-/// exec is opened with no extra env.
+/// Constant script; the host is `$1` and the login id `$2` (argv, never
+/// interpolated); the attached exec is opened with no extra env.
 ///
+/// * The script records its pid in `$TMPDIR/triple-c-gh-login-<id>.pid`
+///   before gh starts, so [`GH_CANCEL_SCRIPT`] can stop this login and no
+///   other; the `EXIT` trap removes the file.
 /// * `GH_CONFIG_DIR` / `GIT_CONFIG_GLOBAL` live in a temp dir removed on exit,
 ///   so the container is never left logged in. The `HUP INT TERM` trap turns a
-///   signal (the pty closing, or the cancel `pkill`) into a normal exit so the
-///   `EXIT` trap still runs — `sh` skips it when killed outright.
+///   signal (the pty closing, or the cancel) into a normal exit so the `EXIT`
+///   trap still runs — `sh` skips it when killed outright.
 /// * `--git-protocol ssh --skip-ssh-key` avoids gh's "Authenticate Git with
 ///   your GitHub credentials?" prompt, which `https` triggers and which would
 ///   write a credential helper into the git config.
 /// * `BROWSER=true` makes gh's "open the browser" step a no-op.
 const GH_LOGIN_SCRIPT: &str = r#"set -eu
 host="$1"
+id="$2"
 case "$host" in
   '' | -* | *[!A-Za-z0-9.-]*) echo "invalid host" >&2; exit 2 ;;
 esac
+case "$id" in
+  '' | *[!0-9a-f]*) echo "invalid login id" >&2; exit 2 ;;
+esac
 export HOME=/home/claude
-d=$(mktemp -d)
-trap 'rm -rf "$d"' EXIT
+pidf="${TMPDIR:-/tmp}/triple-c-gh-login-$id.pid"
+d=
+trap 'rm -rf "$pidf" ${d:+"$d"}' EXIT
 trap 'exit 130' HUP INT TERM
+echo "$$" > "$pidf"
+d=$(mktemp -d)
 export GH_CONFIG_DIR="$d" GIT_CONFIG_GLOBAL="$d/gitconfig" BROWSER=true
 gh auth login --hostname "$host" --web --git-protocol ssh --skip-ssh-key --scopes repo
 t=$(gh auth token --hostname "$host")
 printf '\n%s%s%s\n' __TRIPLEC_TOKEN_BEGIN__ "$t" __TRIPLEC_TOKEN_END__
 "#;
+
+/// Pre-flight N9: on cancel or timeout the attach is dropped, but `gh auth
+/// login` would keep polling in the container. This stops the one login
+/// whose id is `$1`, and nothing else (it used to be `pkill -f 'gh auth login
+/// --hostname'`, which also killed any sign-in someone ran in a terminal):
+/// the pid file names the script, which is signalled only if its own argv
+/// carries the id, and then its children (`gh`). The script's `TERM` trap
+/// then removes the temp config and the pid file. Nothing to stop — no pid
+/// file, a pid that is gone or is not this login — exits 0. A cancel that
+/// lands before the script has written its pid file (the first instants of
+/// the exec) finds nothing; the login then ends at gh's own device-code
+/// expiry, as before this script existed.
+const GH_CANCEL_SCRIPT: &str = r#"set -u
+id="$1"
+case "$id" in
+  '' | *[!0-9a-f]*) exit 2 ;;
+esac
+pid=$(cat "${TMPDIR:-/tmp}/triple-c-gh-login-$id.pid" 2>/dev/null) || exit 0
+case "$pid" in
+  '' | *[!0-9]*) exit 0 ;;
+esac
+grep -qzxF -e "$id" "/proc/$pid/cmdline" 2>/dev/null || exit 0
+kill -TERM "$pid" 2>/dev/null
+pkill -TERM -P "$pid" 2>/dev/null
+exit 0
+"#;
+
+/// A fresh id for one login: 32 lowercase hex characters.
+fn new_login_id() -> String {
+    uuid::Uuid::new_v4().simple().to_string()
+}
 
 /// Pre-flight F13: the shared host rule, minus ports — `gh auth login
 /// --hostname` takes a bare name.
@@ -149,8 +185,14 @@ fn failure_tail(transcript: &str) -> String {
 
 /// Pre-flight N9 / review fix 1: stop the in-container login after any
 /// failed attempt.
-async fn kill_container_login(target: &ContainerTarget) {
-    let cmd = CANCEL_PKILL.iter().map(|s| s.to_string()).collect();
+async fn kill_container_login(target: &ContainerTarget, login_id: &str) {
+    let cmd = vec![
+        "sh".to_string(),
+        "-c".to_string(),
+        GH_CANCEL_SCRIPT.to_string(),
+        "triple-c-gh-login-cancel".to_string(),
+        login_id.to_string(),
+    ];
     let _ = target.exec_oneshot_as("claude", cmd, vec![]).await;
 }
 
@@ -268,6 +310,7 @@ pub async fn run_gh_container_login(
     if !valid_host(host) {
         return Err(format!("{host:?} is not a valid host name."));
     }
+    let login_id = new_login_id();
     let AttachedExec {
         exec_id,
         output,
@@ -280,6 +323,7 @@ pub async fn run_gh_container_login(
                 GH_LOGIN_SCRIPT.to_string(),
                 "triple-c-gh-login".to_string(),
                 host.to_string(),
+                login_id.clone(),
             ])
             .tty(true)
             .user("claude")
@@ -314,7 +358,7 @@ pub async fn run_gh_container_login(
         ))
     }
     .await;
-    cleanup_on_error(result, || kill_container_login(target)).await
+    cleanup_on_error(result, || kill_container_login(target, &login_id)).await
 }
 
 #[cfg(test)]
@@ -505,13 +549,12 @@ mod tests {
         assert!(tail.contains("error: something odd"));
     }
 
-    /// Pre-flight N9: the cancel/timeout `pkill -f` pattern has to match the
-    /// `gh` command line the script runs.
     #[test]
-    fn the_cancel_pattern_matches_the_script() {
-        assert_eq!(CANCEL_PKILL[0], "pkill");
-        assert_eq!(CANCEL_PKILL[1], "-f");
-        assert!(GH_LOGIN_SCRIPT.contains(CANCEL_PKILL[2]));
+    fn login_ids_are_fresh_lowercase_hex() {
+        let (a, b) = (new_login_id(), new_login_id());
+        assert_ne!(a, b);
+        assert_eq!(a.len(), 32);
+        assert!(a.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)), "{a}");
     }
 
     /// Review fix 1: every failed login tears the container side down, and a
@@ -767,12 +810,19 @@ mod tests {
             bin
         }
 
+        const LOGIN_ID: &str = "0123456789abcdef0123456789abcdef";
+
         fn script_command(bin: &Path, tmp: &Path, host: &str) -> Command {
+            login_command(bin, tmp, host, LOGIN_ID)
+        }
+
+        fn login_command(bin: &Path, tmp: &Path, host: &str, login_id: &str) -> Command {
             let mut cmd = Command::new("sh");
             cmd.arg("-c")
                 .arg(GH_LOGIN_SCRIPT)
                 .arg("triple-c-gh-login")
                 .arg(host)
+                .arg(login_id)
                 .env(
                     "PATH",
                     format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()),
@@ -838,55 +888,151 @@ mod tests {
                 assert_eq!(out.status.code(), Some(2), "{bad:?}");
                 assert!(!log.join("args").exists(), "gh ran for {bad:?}");
             }
+            for bad in ["", "ABC", "a/b", "../x", "$(id)"] {
+                let out = login_command(&bin, root.path(), "github.com", bad)
+                    .output()
+                    .unwrap();
+                assert_eq!(out.status.code(), Some(2), "{bad:?}");
+                assert!(!log.join("args").exists(), "gh ran for {bad:?}");
+            }
         }
 
-        /// Pre-flight N9: a cancel `pkill`s the login; the temp config must
-        /// still be removed when the script dies by signal.
-        #[test]
-        fn a_killed_login_still_removes_the_temp_config() {
-            use std::os::unix::process::CommandExt;
+        fn wait_for(path: &Path) {
+            for _ in 0..200 {
+                if path.exists() {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            panic!("{} never appeared", path.display());
+        }
 
-            let root = tempfile::tempdir().unwrap();
-            let log = root.path().join("log");
-            let tmp = root.path().join("tmp");
+        fn alive(pid: u32) -> bool {
+            // A zombie still has a /proc entry; its state is `Z`.
+            std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                .map(|stat| {
+                    let state = stat.rsplit(')').next().unwrap_or("").trim_start();
+                    !state.starts_with('Z')
+                })
+                .unwrap_or(false)
+        }
+
+        fn cancel(tmp: &Path, login_id: &str) -> std::process::ExitStatus {
+            Command::new("sh")
+                .arg("-c")
+                .arg(GH_CANCEL_SCRIPT)
+                .arg("triple-c-gh-login-cancel")
+                .arg(login_id)
+                .env("TMPDIR", tmp)
+                .status()
+                .unwrap()
+        }
+
+        /// A login whose fake `gh` writes `<log>/gh_pid` and then becomes a
+        /// long `sleep`, so it is still polling when the test cancels it.
+        struct RunningLogin {
+            child: std::process::Child,
+            config_dir: String,
+            gh_pid: u32,
+        }
+
+        fn start_login(root: &Path, tmp: &Path, login_id: &str) -> RunningLogin {
+            let log = root.join(format!("log-{login_id}"));
             std::fs::create_dir_all(&log).unwrap();
-            std::fs::create_dir_all(&tmp).unwrap();
-            let bin = fake_gh(root.path(), &log, "touch \"$log/started\"; sleep 30");
-
-            let mut child = script_command(&bin, &tmp, "github.com")
+            let bin = fake_gh(
+                &root.join(format!("bin-{login_id}")),
+                &log,
+                "echo $$ > \"$log/gh_pid.tmp\"; mv \"$log/gh_pid.tmp\" \"$log/gh_pid\"; exec sleep 30",
+            );
+            let child = login_command(&bin, tmp, "github.com", login_id)
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
-                .process_group(0)
                 .spawn()
                 .unwrap();
-            let started = log.join("started");
+            wait_for(&log.join("gh_pid"));
+            RunningLogin {
+                child,
+                config_dir: read(log.join("config_dir")),
+                gh_pid: read(log.join("gh_pid")).parse().unwrap(),
+            }
+        }
+
+        /// Pre-flight N9, narrowed: a cancel stops exactly the login it
+        /// started — the script and its `gh` — and the temp config and the
+        /// pid file go with it, while another login (another id) and any
+        /// other `gh auth login --hostname` in the container are untouched.
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn a_cancel_stops_only_its_own_login_and_cleans_up() {
+            let root = tempfile::tempdir().unwrap();
+            let tmp = root.path().join("tmp");
+            std::fs::create_dir_all(&tmp).unwrap();
+            let mine = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+            let other = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+            let mut a = start_login(root.path(), &tmp, mine);
+            let mut b = start_login(root.path(), &tmp, other);
+            // Someone's own sign-in in a terminal, which the old
+            // `pkill -f 'gh auth login --hostname'` would have killed.
+            let mut bystander = Command::new("sh")
+                .args(["-c", "sleep 30; :", "gh auth login --hostname github.com"])
+                .spawn()
+                .unwrap();
+            let pid_file = tmp.join(format!("triple-c-gh-login-{mine}.pid"));
+            assert!(pid_file.exists());
+            assert!(Path::new(&a.config_dir).exists());
+
+            let sent = std::time::Instant::now();
+            assert!(cancel(&tmp, mine).success());
+            a.child.wait().unwrap();
+            assert!(
+                sent.elapsed() < std::time::Duration::from_secs(10),
+                "the script outlived the cancel"
+            );
             for _ in 0..200 {
-                if started.exists() {
+                if !alive(a.gh_pid) {
                     break;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(25));
             }
-            assert!(started.exists(), "fake gh never started");
-            let config_dir = read(log.join("config_dir"));
-            assert!(Path::new(&config_dir).exists());
+            assert!(!alive(a.gh_pid), "its gh is still polling");
+            assert!(!Path::new(&a.config_dir).exists(), "temp GH_CONFIG_DIR left behind");
+            assert!(!pid_file.exists(), "pid file left behind");
 
-            // Like `pkill -f`, which matches both the script and gh.
-            let pgid = child.id().to_string();
-            let killed = Command::new("kill")
-                .args(["-s", "TERM", "--", &format!("-{pgid}")])
-                .status()
-                .unwrap();
-            assert!(killed.success(), "kill failed");
-            let sent = std::time::Instant::now();
-            child.wait().unwrap();
-            assert!(
-                sent.elapsed() < std::time::Duration::from_secs(10),
-                "the script outlived the signal"
-            );
-            assert!(
-                !Path::new(&config_dir).exists(),
-                "temp GH_CONFIG_DIR left behind"
-            );
+            assert!(b.child.try_wait().unwrap().is_none(), "another login was stopped");
+            assert!(alive(b.gh_pid), "another login's gh was stopped");
+            assert!(bystander.try_wait().unwrap().is_none(), "a bystander was stopped");
+
+            // A second cancel of the finished login is a harmless no-op.
+            assert!(cancel(&tmp, mine).success());
+
+            assert!(cancel(&tmp, other).success());
+            b.child.wait().unwrap();
+            assert!(!Path::new(&b.config_dir).exists());
+            let _ = bystander.kill();
+            let _ = bystander.wait();
+        }
+
+        /// The pid file is only a hint: a pid in it whose command line does
+        /// not carry this login's id is never signalled.
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn a_pid_file_naming_another_process_kills_nothing() {
+            let root = tempfile::tempdir().unwrap();
+            let id = "cccccccccccccccccccccccccccccccc";
+            let mut victim = Command::new("sleep").arg("30").spawn().unwrap();
+            std::fs::write(
+                root.path().join(format!("triple-c-gh-login-{id}.pid")),
+                format!("{}\n", victim.id()),
+            )
+            .unwrap();
+            assert!(cancel(root.path(), id).success());
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            assert!(victim.try_wait().unwrap().is_none(), "an unrelated process was killed");
+            let _ = victim.kill();
+            let _ = victim.wait();
+            // No pid file at all, or a bad id: nothing to do, still success.
+            assert!(cancel(root.path(), "dddddddddddddddddddddddddddddddd").success());
+            assert_eq!(cancel(root.path(), "../x").code(), Some(2));
         }
     }
 }
