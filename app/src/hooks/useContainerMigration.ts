@@ -199,9 +199,7 @@ export function useContainerMigration(project: Project): ContainerMigration {
   // The store collapses repeats, so identical consecutive apt lines appear once.
   useEffect(() => {
     if (!running || !progress) return;
-    setLog((prev) =>
-      prev[prev.length - 1] === progress ? prev : [...prev, progress],
-    );
+    setLog((prev) => collapseProgress(prev, progress));
   }, [progress, running]);
 
   /**
@@ -352,4 +350,29 @@ export function useContainerMigration(project: Project): ContainerMigration {
     dismiss,
     refresh,
   };
+}
+
+/**
+ * Separates a step from its elapsed time in a heartbeat line
+ * (`ELAPSED_SEPARATOR` in `migration_commands.rs`).
+ */
+const ELAPSED_SEPARATOR = " · ";
+
+function stepOf(line: string): string {
+  const i = line.indexOf(ELAPSED_SEPARATOR);
+  return (i === -1 ? line : line.slice(0, i)).replace(/(\.\.\.|…)$/, "");
+}
+
+/**
+ * Append a progress line to the log. A heartbeat ("Saving the migrated image… ·
+ * 2m 10s elapsed") replaces the line for the same step instead of stacking a
+ * new one every ten seconds; repeats are dropped.
+ */
+export function collapseProgress(log: string[], line: string): string[] {
+  const last = log[log.length - 1];
+  if (last === line) return log;
+  if (last !== undefined && line.includes(ELAPSED_SEPARATOR) && stepOf(last) === stepOf(line)) {
+    return [...log.slice(0, -1), line];
+  }
+  return [...log, line];
 }

@@ -2805,7 +2805,7 @@ pub async fn scrub_writable_layer(container_id: &str) -> ScrubOutcome {
 /// path scrubs it itself while it is still running and stops it before getting
 /// here — and it can never fail this function; see [`scrub_writable_layer`].
 pub async fn commit_container_snapshot(container_id: &str, project: &Project) -> Result<(), String> {
-    let docker = get_docker()?;
+    let docker = super::client::get_docker_for_commit()?;
     let image_name = get_snapshot_image_name(project);
 
     // Drop the throwaway files *before* the commit captures them. A commit
@@ -2836,7 +2836,12 @@ pub async fn commit_container_snapshot(container_id: &str, project: &Project) ->
     docker
         .commit_container(options, config)
         .await
-        .map_err(|e| format!("Failed to commit container snapshot: {}", e))?;
+        .map_err(|e| {
+            format!(
+                "Failed to commit container snapshot: {}",
+                super::client::describe_commit_error(&e)
+            )
+        })?;
 
     log::info!(
         "Committed container {} as snapshot {}:{}{}",
@@ -2942,7 +2947,7 @@ pub fn get_probe_image_name(container_id: &str) -> String {
 /// argument depends on the reaping actually happening; treat
 /// [`crate::docker::migration::reap_probe_images`] as load-bearing, not tidying.
 pub async fn commit_container_for_probe(container_id: &str) -> Result<String, String> {
-    let docker = get_docker()?;
+    let docker = super::client::get_docker_for_commit()?;
     let image_name = get_probe_image_name(container_id);
     let (repo, tag) = image_name
         .rsplit_once(':')
@@ -2964,7 +2969,13 @@ pub async fn commit_container_for_probe(container_id: &str) -> Result<String, St
             },
         )
         .await
-        .map_err(|e| format!("Failed to commit stopped container {}: {}", container_id, e))?;
+        .map_err(|e| {
+            format!(
+                "Failed to commit stopped container {}: {}",
+                container_id,
+                super::client::describe_commit_error(&e)
+            )
+        })?;
 
     Ok(image_name)
 }

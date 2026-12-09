@@ -14,11 +14,40 @@ pub fn get_docker() -> Result<Docker, String> {
     Ok(docker)
 }
 
-/// [`get_docker`] with a different request timeout, for the one call that
-/// legitimately outlasts bollard's default 120 s: `system df` on a big host
-/// (`docker::disk::usage`). The shared client is untouched.
+/// [`get_docker`] with a different request timeout, for the calls that
+/// legitimately outlast bollard's default 120 s: `system df` on a big host
+/// (`docker::disk::usage`) and `docker commit` ([`get_docker_for_commit`]).
+/// The shared client is untouched.
 pub fn get_docker_with_timeout(timeout: std::time::Duration) -> Result<Docker, String> {
     Ok(get_docker()?.with_timeout(timeout))
+}
+
+/// How long a `docker commit` may take before the app gives up on it.
+///
+/// The daemon answers a commit only once the whole layer is written, and the
+/// shared client's 120 s request timeout covers waiting for that answer. A
+/// container moved onto a new base with its packages replayed is a fresh,
+/// multi-gigabyte layer — the first Ubuntu 26.04 migrations timed out at the
+/// final save and could only be finished by resuming until one commit happened
+/// to fit in two minutes. An hour is far past any commit measured here; it is a
+/// backstop against a hung daemon, not a budget.
+pub const IMAGE_COMMIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+
+/// The client every `docker commit` goes through. See [`IMAGE_COMMIT_TIMEOUT`].
+pub fn get_docker_for_commit() -> Result<Docker, String> {
+    get_docker_with_timeout(IMAGE_COMMIT_TIMEOUT)
+}
+
+/// The error text for a failed commit. A timeout says what happened in words
+/// rather than bollard's "Timeout error", and that Docker may still be writing.
+pub fn describe_commit_error(e: &bollard::errors::Error) -> String {
+    match e {
+        bollard::errors::Error::RequestTimeoutError => format!(
+            "Docker did not finish saving the image within {} minutes (it may still be writing it in the background)",
+            IMAGE_COMMIT_TIMEOUT.as_secs() / 60
+        ),
+        other => other.to_string(),
+    }
 }
 
 pub async fn check_docker_available() -> Result<bool, String> {
@@ -60,5 +89,26 @@ pub fn default_docker_socket() -> String {
         "//./pipe/docker_engine".to_string()
     } else {
         "/var/run/docker.sock".to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_commit_timeout_is_explained_in_words() {
+        let msg = describe_commit_error(&bollard::errors::Error::RequestTimeoutError);
+        assert!(msg.contains("did not finish saving the image within 60 minutes"), "{msg}");
+    }
+
+    #[test]
+    fn the_commit_client_outlasts_the_default() {
+        assert!(IMAGE_COMMIT_TIMEOUT > std::time::Duration::from_secs(120));
+        let docker = get_docker_with_timeout(IMAGE_COMMIT_TIMEOUT);
+        // No daemon is needed to build a client; the timeout is what matters.
+        if let Ok(d) = docker {
+            assert_eq!(d.timeout(), IMAGE_COMMIT_TIMEOUT);
+        }
     }
 }
