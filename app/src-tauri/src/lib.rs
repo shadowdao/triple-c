@@ -19,6 +19,7 @@ mod sidecar_placeholder;
 mod storage;
 #[cfg(all(test, unix))]
 mod test_scripts;
+mod util;
 pub mod url_open;
 pub mod web_terminal;
 
