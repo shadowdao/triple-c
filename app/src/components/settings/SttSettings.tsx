@@ -11,6 +11,7 @@ import Toggle from "../ui/Toggle";
 function sttStatusLabel(status: SttStatus | null): string {
   if (status?.running) return `Running (port ${status.port}, model: ${status.model})`;
   if (status?.container_exists) return "Stopped";
+  if (status?.image_exists === null) return "Image status unknown";
   return status?.image_exists ? "Image ready" : "No image";
 }
 
@@ -200,7 +201,7 @@ export default function SttSettings() {
                 <span className="text-xs text-[var(--text-secondary)]">
                   {sttStatusLabel(status)}
                 </span>
-                {(status?.image_exists || status?.container_exists) && (
+                {(status?.image_exists !== false || status?.container_exists) && status && (
                   <button
                     onClick={handleStartStop}
                     disabled={loading}

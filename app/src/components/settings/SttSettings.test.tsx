@@ -50,6 +50,16 @@ describe("SttSettings", () => {
     expect(screen.getByRole("button", { name: "Start" })).toBeInTheDocument();
   });
 
+  it("reports a failed image lookup as unknown, not as no image", async () => {
+    getSttStatus.mockResolvedValue(
+      status({ container_exists: false, running: false, image_exists: null }),
+    );
+    render(<SttSettings />);
+    expect(await screen.findByText("Image status unknown")).toBeInTheDocument();
+    // Start stays available: the backend decides, and says why if it can't.
+    expect(screen.getByRole("button", { name: "Start" })).toBeInTheDocument();
+  });
+
   it("says No image and offers no Start with neither an image nor a container", async () => {
     getSttStatus.mockResolvedValue(
       status({ container_exists: false, running: false, image_exists: false }),

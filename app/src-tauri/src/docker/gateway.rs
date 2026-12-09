@@ -129,11 +129,17 @@ fn chosen_pinned(pinned: &PresentImages) -> Option<ChosenImage> {
 ///
 /// Not "every tag but the current one": a dev build and a release can share a
 /// daemon, and a build for the *same* pin with another context hash — or for a
-/// newer pin — is most likely the other install's current image. An older pin
-/// is one no newer app version will run again, and the other install's own
-/// container (running or stopped) still protects it while it is in use. A
-/// pin that doesn't order plainly (`v1.80.0-stable`) or a tag of any other
-/// shape is kept.
+/// newer pin — is most likely the other install's current image. A pin that
+/// doesn't order plainly (`v1.80.0-stable`) or a tag of any other shape is
+/// kept.
+///
+/// The trade-off this accepts: both installs share the one fixed-name
+/// `triple-c-gateway` container, so the container check does **not** protect
+/// the other install's build. When the newer install recreates that container
+/// onto its pin, the older install's build is unused and is swept; the older
+/// install then needs a Pull or Build again. The reverse never happens — the
+/// older install never sweeps a newer pin — so the two can't delete each
+/// other's builds back and forth.
 fn is_stale_local_tag(tag: &str, pin: &str) -> bool {
     if tag == "latest" {
         return true;
@@ -151,14 +157,23 @@ fn is_stale_local_tag(tag: &str, pin: &str) -> bool {
 }
 
 /// Best-effort, detached: removes stale local gateway builds (see
-/// [`is_stale_local_tag`]) after the gateway is running on `current`.
-fn spawn_local_image_sweep(current: &ChosenImage, pinned: &PresentImages) {
-    let mut keep: HashSet<String> = [pinned.local.clone(), pinned.registry.clone()]
-        .into_iter()
-        .flatten()
-        .collect();
-    keep.insert(current.id.clone());
+/// [`is_stale_local_tag`]). Takes the gateway lock and looks the pinned
+/// images up again under it, so it can't remove an image between another
+/// `ensure`'s choice and its create.
+fn spawn_local_image_sweep() {
     tokio::spawn(async move {
+        let _guard = gateway_lock().lock().await;
+        let pinned = match pinned_images().await {
+            Ok(p) => p,
+            Err(e) => {
+                log::debug!("Skipping the gateway image sweep: {}", e);
+                return;
+            }
+        };
+        let keep: HashSet<String> = [pinned.local, pinned.registry].into_iter().flatten().collect();
+        if keep.is_empty() {
+            return;
+        }
         service_image::sweep_stale_tags(
             GATEWAY_LOCAL_REPO,
             |tag| is_stale_local_tag(tag, GATEWAY_LITELLM_VERSION),
@@ -753,9 +768,9 @@ async fn ensure_gateway_running_locked(
         },
     )?;
     // Moved onto (or already on) the pinned image: older local builds can go.
-    let sweep_after = |image: &ChosenImage| {
-        if let (true, Ok(pinned)) = (on_pin, &pinned) {
-            spawn_local_image_sweep(image, pinned);
+    let sweep_after = || {
+        if on_pin {
+            spawn_local_image_sweep();
         }
     };
 
@@ -781,7 +796,7 @@ async fn ensure_gateway_running_locked(
                     .await
                     .map_err(|e| format!("Failed to start gateway container: {}", e))?;
             }
-            sweep_after(&image);
+            sweep_after();
             return get_gateway_status(settings).await;
         }
 
@@ -815,7 +830,7 @@ async fn ensure_gateway_running_locked(
         settings.valid_models().len(),
         image.reference
     );
-    sweep_after(&image);
+    sweep_after();
     get_gateway_status(settings).await
 }
 

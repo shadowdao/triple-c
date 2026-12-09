@@ -628,7 +628,8 @@ export interface SttStatus {
   running: boolean;
   port: number;
   model: string;
-  image_exists: boolean;
+  /** `null` when the image lookup failed: unknown, not "no image". */
+  image_exists: boolean | null;
 }
 
 /** One entry of the gateway's LiteLLM `model_list`. */

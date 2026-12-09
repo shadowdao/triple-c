@@ -209,7 +209,8 @@ pub struct SttStatus {
     pub running: bool,
     pub port: u16,
     pub model: String,
-    pub image_exists: bool,
+    /// `None` when the image lookup failed: unknown, not "no image".
+    pub image_exists: Option<bool>,
 }
 
 fn default_web_terminal_port() -> u16 {

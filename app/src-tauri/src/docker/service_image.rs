@@ -21,6 +21,7 @@
 
 use bollard::container::ListContainersOptions;
 use bollard::image::{ListImagesOptions, RemoveImageOptions};
+use chrono::{DateTime, Utc};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 
@@ -85,6 +86,43 @@ pub(crate) async fn present_images(
     }
 }
 
+/// An image's id and `Created` time, for images that have no pin to order
+/// them by (STT's floating registry tag, legacy `latest` builds).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ImageInfo {
+    pub id: String,
+    pub created: Option<DateTime<Utc>>,
+}
+
+impl ImageInfo {
+    /// Not older than `other`: the same image, or both ages known and this
+    /// one's no earlier. An unknown age is never "not older" — callers use
+    /// this to permit a move or a removal, so unknown means no.
+    pub fn not_older_than(&self, other: &ImageInfo) -> bool {
+        self.id == other.id
+            || matches!((self.created, other.created), (Some(a), Some(b)) if a >= b)
+    }
+}
+
+/// `reference`'s id and creation time, `None` when it doesn't exist.
+pub(crate) async fn image_info(reference: &str) -> Result<Option<ImageInfo>, String> {
+    let docker = get_docker()?;
+    match docker.inspect_image(reference).await {
+        Ok(info) => Ok(info.id.filter(|s| !s.is_empty()).map(|id| ImageInfo {
+            id,
+            created: info
+                .created
+                .as_deref()
+                .and_then(|c| DateTime::parse_from_rfc3339(c).ok())
+                .map(|c| c.with_timezone(&Utc)),
+        })),
+        Err(bollard::errors::Error::DockerResponseServerError {
+            status_code: 404, ..
+        }) => Ok(None),
+        Err(e) => Err(format!("Failed to inspect image {}: {}", reference, e)),
+    }
+}
+
 /// Whether the container should be moved onto `chosen` — the image half of
 /// [`needs_recreate`]. A container whose image id is unknown counts as not on
 /// it.
@@ -130,7 +168,7 @@ pub(crate) fn image_to_run(
         // changed.
         Some(id) => {
             log::warn!(
-                "{} image for this app version not present; keeping the container on its current image {}",
+                "{}: no current image to move to; keeping the container on its image {}",
                 service,
                 id
             );
@@ -234,7 +272,14 @@ pub(crate) fn stale_tags(
 /// (`v1.80.0-stable`, `main`) is `None`: not orderable, so never stale.
 pub(crate) fn parse_release(version: &str) -> Option<(u64, u64, u64)> {
     let mut parts = version.strip_prefix('v')?.split('.');
-    let mut next = || parts.next()?.parse::<u64>().ok();
+    // Digits only: `u64::from_str` alone also takes a leading `+`.
+    let mut next = || {
+        let part = parts.next()?;
+        if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        part.parse::<u64>().ok()
+    };
     let release = (next()?, next()?, next()?);
     parts.next().is_none().then_some(release)
 }
@@ -245,7 +290,11 @@ pub(crate) fn parse_release(version: &str) -> Option<(u64, u64, u64)> {
 /// What may go is decided per service by `is_stale`, and it is deliberately
 /// narrower than "every tag of ours no container uses": two app versions can
 /// share one Docker daemon (a release and a dev build), and each one's current
-/// tag is a tag the other doesn't recognise. The guards that hold for every
+/// tag is a tag the other doesn't recognise. They also share the one
+/// fixed-name container per service, so whichever install started it last
+/// owns it and the other's build is, by then, unused — the container check
+/// does not protect the other install. Only the narrow `is_stale` rule keeps
+/// the two from deleting each other's builds. The guards that hold for every
 /// service:
 ///
 /// * **Exact repository name only** (`triple-c-gateway`, `triple-c-stt`) —
@@ -481,6 +530,21 @@ mod tests {
     }
 
     #[test]
+    fn an_image_is_not_older_only_when_both_ages_say_so() {
+        let at = |id: &str, secs: Option<i64>| ImageInfo {
+            id: id.to_string(),
+            created: secs.map(|s| DateTime::from_timestamp(s, 0).unwrap()),
+        };
+        assert!(at("a", Some(2)).not_older_than(&at("b", Some(1))));
+        assert!(at("a", Some(1)).not_older_than(&at("b", Some(1))));
+        assert!(!at("a", Some(1)).not_older_than(&at("b", Some(2))));
+        assert!(!at("a", None).not_older_than(&at("b", Some(1))));
+        assert!(!at("a", Some(2)).not_older_than(&at("b", None)));
+        // The same image is never older than itself, age or no age.
+        assert!(at("a", None).not_older_than(&at("a", None)));
+    }
+
+    #[test]
     fn releases_parse_only_when_plainly_orderable() {
         assert_eq!(parse_release("v1.106.6"), Some((1, 106, 6)));
         assert!(parse_release("v1.96.0") < parse_release("v1.106.6"));
@@ -489,6 +553,9 @@ mod tests {
         assert_eq!(parse_release("v1.106.6.1"), None);
         assert_eq!(parse_release("v1.80.0-stable"), None);
         assert_eq!(parse_release("latest"), None);
+        assert_eq!(parse_release("v+1.106.6"), None);
+        assert_eq!(parse_release("v1.+106.6"), None);
+        assert_eq!(parse_release("v1..6"), None);
     }
 
     /// Against the real daemon (`cargo test --lib live_sweep -- --ignored`):
