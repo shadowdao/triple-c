@@ -30,6 +30,7 @@ interface Props {
 interface PendingConfirm {
   scope: InstallScope;
   item: CatalogItem;
+  itemRef: MarketplaceItemRef;
   commit: string;
 }
 
@@ -62,7 +63,7 @@ export default function InstallControls({ mp, item, marketplaceId, headCommit }:
   /** Every install goes through here so a hook or plugin is always confirmed first. */
   const install = (scope: InstallScope) => {
     if (item.kind === "hook" || item.kind === "plugin") {
-      setPending({ scope, item, commit });
+      setPending({ scope, item, itemRef: ref, commit });
       return;
     }
     void run(() => mp.install(ref, scope, commit));
@@ -127,15 +128,17 @@ export default function InstallControls({ mp, item, marketplaceId, headCommit }:
       {pending &&
         (() => {
           const confirm = () => {
-            const { scope, commit: reviewed } = pending;
+            // The frozen item, not the one on screen now: what was shown is what installs.
+            const { scope, itemRef, commit: reviewed } = pending;
             setPending(null);
-            void run(() => mp.install(ref, scope, reviewed));
+            void run(() => mp.install(itemRef, scope, reviewed));
           };
           const cancel = () => setPending(null);
           return pending.item.kind === "plugin" ? (
             <PluginConfirmModal
+              key={`${pending.itemRef.marketplace_id}/${pending.itemRef.key}@${pending.commit}`}
               item={pending.item}
-              itemRef={ref}
+              itemRef={pending.itemRef}
               commit={pending.commit}
               onCancel={cancel}
               onConfirm={confirm}

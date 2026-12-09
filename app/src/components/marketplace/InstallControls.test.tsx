@@ -158,6 +158,22 @@ describe("InstallControls", () => {
     await waitFor(() => expect(screen.getByRole("button", { name: "Install plugin" })).toBeEnabled());
   });
 
+  it("the confirm lists the plugin it is titled with, even if the item on screen changes", async () => {
+    components.mockResolvedValue([]);
+    const mp = api();
+    const first = item("plugin", { key: "first", name: "First plugin" });
+    const { rerender } = render(<InstallControls mp={mp} item={first} marketplaceId="m1" headCommit={H} />);
+    fireEvent.click(screen.getByRole("switch", { name: "All projects" }));
+    const second = item("plugin", { key: "second", name: "Second plugin" });
+    rerender(<InstallControls mp={mp} item={second} marketplaceId="m1" headCommit={C} />);
+    expect(await screen.findByText(/declares no hooks/)).toBeInTheDocument();
+    expect(screen.getByText(/Install plugin “First plugin”/)).toBeInTheDocument();
+    expect(components).toHaveBeenCalledTimes(1);
+    expect(components).toHaveBeenCalledWith({ marketplace_id: "m1", kind: "plugin", key: "first" }, H);
+    fireEvent.click(screen.getByRole("button", { name: "Install plugin" }));
+    expect(mp.install).toHaveBeenCalledWith({ marketplace_id: "m1", kind: "plugin", key: "first" }, { type: "global" }, H);
+  });
+
   it("a plugin whose components cannot be read cannot be confirmed", async () => {
     components.mockRejectedValue("plugin.json is not valid JSON");
     const mp = api();
