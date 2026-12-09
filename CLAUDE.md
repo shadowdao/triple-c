@@ -149,13 +149,15 @@ docker exec stdout → tokio task → emit("terminal-output-{sessionId}") → li
     directory is a host-temp disk leak with a gesture attached unless its exit-clear and
     startup-reap come back with it.
 - **`components/settings/`** — Host-level settings: Docker, AWS, Web Terminal, STT, shared auth.
-  There is deliberately **no Disk panel** here. The disk survey and its reclaim / destroy /
-  compaction surface were held back for separate hardening and live on `hold/disk-and-dragout`;
-  one of their IPC commands was a verified arbitrary-DELETE primitive, so if that work returns it
-  returns whole, `generate_handler!` entries and typed confirmations included. The *prevention*
-  half stayed and is not disk-panel code: the pre-commit scrub in `docker/container.rs`, capped
-  container logs, the `triple-c.base` / `triple-c.managed` labels, `sweep_orphaned_snapshots` and
-  the startup housekeeping in `lib.rs`, the migration reapers, and `project_lock.rs`.
+  The **Disk** section (`OrphanVolumesSettings`) is deliberately narrow: it lists orphaned
+  home/config volumes and deletes one at a time behind `TypedConfirmModal` (the typed string is the
+  **volume name**). The full disk survey and its reclaim / compaction surface are still held back
+  on `hold/disk-and-dragout`; one of its IPC commands was a verified arbitrary-DELETE primitive,
+  which is why `delete_orphan_volume` re-runs detection server-side and refuses any name that is
+  not an orphan *now* — never make it trust the name the webview sends. The *prevention* half is
+  not disk-panel code: the pre-commit scrub in `docker/container.rs`, capped container logs, the
+  `triple-c.base` / `triple-c.managed` labels, `sweep_orphaned_snapshots` and the startup
+  housekeeping in `lib.rs`, the migration reapers, and `project_lock.rs`.
 - **`components/ui/`** — Shared primitives. **Use these; do not hand-roll replacements.**
   `Modal` (the only correct way to build a dialog — it supplies `role="dialog"`, `aria-modal`,
   focus trap and restore), `Button`, `Toggle`, `Field`, `SegmentedControl`, `StatusIndicator`,
@@ -280,6 +282,28 @@ docker exec stdout → tokio task → emit("terminal-output-{sessionId}") → li
   - `migration.rs` — Base-image migration: manifest capture via throwaway containers, the pure
     delta computation (dpkg-ownership filter, bind-mount exclusion, verbatim-copy set), and the
     crash-recovery state machine. See "Base-image migration" below.
+  - `disk/` — triple-c#89. `orphans.rs`: a volume is an orphan only if its name ends in a
+    project **UUID**, the id is in **neither** the in-memory nor the on-disk `projects.json`, no
+    container (any state) mounts it, it is not labelled `triple-c.install-id` by another install
+    (`storage/install_id.rs`; `ensure_project_volumes` labels new volumes before each create),
+    and no `triple-c-snapshot-<id>` image survives without a pending-cleanup record here. The last
+    two exist because one daemon can serve several installs (Windows + WSL, a dev build inside a
+    Triple-C container on the host socket) whose projects this install cannot see. A
+    corrupt-load marker, an unreadable file or an empty list refuses to list anything (each
+    one makes every live project's volumes look unclaimed). Never size or inspect a volume by
+    mounting it — that creates it. `usage.rs`: sizes come only from one single-flight, cached,
+    time-bounded `system df` (bollard 0.18 cannot ask for volumes alone, so it walks the whole
+    host) on its own 30-minute bollard client (the shared one times out at 120 s); a caller that
+    outwaits it gets `pending` and the measurement still fills the cache, and a failure is
+    remembered for 2 minutes even against a refresh. `caches.rs`: Clear caches, which must never
+    touch `~/.npm/_npx` (MCP installs), `~/.cargo/bin` or `~/.rustup` (the image installs them
+    into the home volume). It does **not** hold `project_lock` during the exec — Stop/Reset/
+    Remove/Migrate must stay possible and simply end it — only a per-project `caches::claim`.
+    `sandbox_tags.rs`: the startup sweep of old *tagged* `triple-c-sandbox` images — by tag,
+    unforced, keeping `:latest`, the configured image (in both `repo:tag` and `repo@digest`
+    forms), any container's image and any snapshot's base/parent. Docker untags a parent that
+    has children instead of refusing, so those exclusions are the only guard. Gateway and STT
+    images are not its business.
   - `legacy_cleanup.rs` — One-release migration shim removing leftovers from the deleted MCP
     feature (containers labelled `triple-c.mcp-server`, `triple-c-net-*` networks). Deletable once
     users have migrated.

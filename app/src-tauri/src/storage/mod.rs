@@ -1,3 +1,4 @@
+pub mod install_id;
 pub mod migration_store;
 pub mod notes_store;
 pub mod pending_cleanup;

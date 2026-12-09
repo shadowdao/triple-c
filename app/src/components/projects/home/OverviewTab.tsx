@@ -14,6 +14,7 @@ import CapabilityTiles from "./CapabilityTiles";
 import ContainerMigrationBanner from "./ContainerMigrationBanner";
 import AwsWorkspaceStatusCard from "./AwsWorkspaceStatusCard";
 import AwsCostEstimate from "./AwsCostEstimate";
+import ProjectDiskCard from "./ProjectDiskCard";
 import { isAwsProject } from "../../../lib/awsWorkspace";
 import { useEc2Capacity } from "../../../lib/ec2Capacity";
 import type { ContainerMigration } from "../../../hooks/useContainerMigration";
@@ -175,6 +176,9 @@ export default function OverviewTab({
         project={project}
         onManageInTerminal={(command) => actions.openTerminalWithCommand(command)}
       />
+
+      {/* Local Docker only: an AWS workspace has no volumes on this machine. */}
+      {!isAwsProject(project) && <ProjectDiskCard project={project} />}
 
       <div className="grid gap-6 md:grid-cols-2">
         {/* Recent sessions */}

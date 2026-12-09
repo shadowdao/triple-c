@@ -1525,3 +1525,59 @@ export interface DeployProgress {
   cancellable: boolean;
   result?: TofuOutcome;
 }
+
+// ── Disk (triple-c#89) — mirror `docker/disk/*.rs` ──────────────────────────
+
+/** `docker::disk::orphans::VolumeRole`. */
+export type VolumeRole = "home" | "config";
+
+/** `docker::disk::orphans::OrphanVolume`. */
+export interface OrphanVolume {
+  name: string;
+  project_id: string;
+  role: VolumeRole;
+  project_name: string | null;
+  created_at: string | null;
+  last_used_at: string | null;
+}
+
+/** `docker::disk::orphans::OrphanVolumeReport`. */
+export interface OrphanVolumeReport {
+  volumes: OrphanVolume[];
+  /** Why nothing could be listed (an untrusted project list, Docker down). */
+  unavailable: string | null;
+}
+
+/** `docker::disk::usage::VolumeSizes`. */
+export interface VolumeSizes {
+  sizes: Record<string, number>;
+  measured_at: string | null;
+  error: string | null;
+  /** Still measuring past the wait — not a failure. */
+  pending: boolean;
+}
+
+/** `docker::disk::usage::ProjectDiskUsage`. */
+export interface ProjectDiskUsage {
+  home_volume_bytes: number | null;
+  config_volume_bytes: number | null;
+  container_bytes: number | null;
+  measured_at: string | null;
+  /** `HOME_VOLUME_WARN_BYTES` in Rust — the one source of the threshold. */
+  home_warn_bytes: number;
+  error: string | null;
+  pending: boolean;
+}
+
+/** `docker::disk::caches::CacheClearItem`. */
+export interface CacheClearItem {
+  name: string;
+  status: "cleared" | "absent" | "failed";
+  freed_bytes: number;
+}
+
+/** `docker::disk::caches::CacheClearReport`. */
+export interface CacheClearReport {
+  items: CacheClearItem[];
+  freed_bytes: number;
+}

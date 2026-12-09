@@ -3,6 +3,7 @@ pub mod client;
 pub mod status;
 pub mod events;
 pub mod container;
+pub mod disk;
 pub mod workspace_env;
 pub mod image;
 pub mod exec;

@@ -23,6 +23,7 @@ import SharedAuthSettings from "./SharedAuthSettings";
 import MarketplaceSettings from "./MarketplaceSettings";
 import HostsSettings from "./HostsSettings";
 import CertificateSettings from "./CertificateSettings";
+import OrphanVolumesSettings from "./OrphanVolumesSettings";
 import ExportSettingsModal from "./ExportSettingsModal";
 import ImportSettingsModal from "./ImportSettingsModal";
 
@@ -195,6 +196,12 @@ export default function SettingsPanel() {
 
       <AccordionSection id="container" title="Container" defaultOpen={false}>
         <DockerSettings />
+      </AccordionSection>
+
+      {/* Mounted only while open, so the volume listing (and the slow size
+          measurement after it) runs when someone looks. */}
+      <AccordionSection id="disk" title="Disk" defaultOpen={false}>
+        <OrphanVolumesSettings />
       </AccordionSection>
 
       <AccordionSection id="certificates" title="Certificates" defaultOpen={false}>

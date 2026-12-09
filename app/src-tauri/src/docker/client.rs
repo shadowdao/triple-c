@@ -14,6 +14,13 @@ pub fn get_docker() -> Result<Docker, String> {
     Ok(docker)
 }
 
+/// [`get_docker`] with a different request timeout, for the one call that
+/// legitimately outlasts bollard's default 120 s: `system df` on a big host
+/// (`docker::disk::usage`). The shared client is untouched.
+pub fn get_docker_with_timeout(timeout: std::time::Duration) -> Result<Docker, String> {
+    Ok(get_docker()?.with_timeout(timeout))
+}
+
 pub async fn check_docker_available() -> Result<bool, String> {
     Ok(docker_status().await.state == super::status::DockerState::Running)
 }

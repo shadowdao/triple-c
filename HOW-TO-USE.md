@@ -285,7 +285,7 @@ buttons. Below that are six tabs:
 
 | Tab | What it's for |
 |---|---|
-| **Overview** | The permission mode control, a summary of the backend and sandbox settings, capability tiles, recent sessions and scheduled tasks |
+| **Overview** | The permission mode control, a summary of the backend and sandbox settings, capability tiles, [disk usage](#disk-usage), recent sessions and scheduled tasks |
 | **Sessions** | Past Claude Code conversations stored on this project's config volume, each with a **Resume** button |
 | **Automation** | The scheduled tasks running inside this container — see [Automation & Scheduled Tasks](#automation--scheduled-tasks) |
 | **Config** | All per-project configuration — see [Project Configuration](#project-configuration) |
@@ -327,6 +327,41 @@ included, and each tile opens a list of what it found.
 > `/plugins`, `/mcp` and friends directly.
 
 The counts are only available while the container is running.
+
+### Disk Usage
+
+For a local Docker project the Overview tab shows how much disk the project takes:
+
+- **Home volume** — everything under `/home/claude`: dotfiles, installed tools, package caches,
+  Playwright browsers. It is flagged with a warning once it passes 20 GB.
+- **Claude config** — `~/.claude`: the login, plugins and session transcripts.
+- **Container layer** — what the container has written outside its volumes (packages installed with
+  `apt`, files under `/tmp` and `/var`).
+
+The sizes come from Docker's own disk report, which measures every volume and container on the
+machine at once. On a large disk that can take minutes, so the tab never waits for it: the figures
+fill in when they arrive, the result is reused for ten minutes, and if Docker is still measuring
+you are told so and can **Check again**. **Measure again** asks for a fresh measurement.
+
+**Clear caches** removes the package caches that grow without limit in a home volume and refill
+themselves when needed: the Go build cache (`go clean -cache`), npm's download cache
+(`npm cache clean --force`), the pip, uv and yarn caches, older Playwright browser revisions (the
+newest of each browser is kept) and Cargo's registry downloads. It runs as `claude` inside the
+container, so it needs the container **running**; a tool that is not installed is simply skipped.
+It reports how much each cache freed. It does not touch anything else in the home directory: not
+`~/.npm/_npx` (where `npx`-installed MCP servers live), not `~/.cargo/bin` or `~/.rustup`, and not
+your files. Best run while nothing is building.
+
+Two costs to know about. Each cache is refilled by downloading or rebuilding, so the next build is
+slower (and Cargo needs network access to re-fetch its sources). And only the **newest** revision of
+each Playwright browser is kept: a project pinned to an older Playwright version uses an older
+revision, and its browser will not launch until you run `npx playwright install` again.
+
+Clear caches does not block anything else: you can stop, reset or remove the project while it runs,
+which simply ends the cleanup part way.
+
+If a measurement fails or Docker does not finish within 30 minutes, the card says so, and Triple-C
+waits two minutes before trying another one.
 
 ### The Browser Tab
 
@@ -445,7 +480,9 @@ configuration in Triple-C, and anything stored in your OS keychain — including
 authentication token. If the project uses that shared token, it re-authenticates by itself after a
 Reset; if it relies on `claude login`, you will need to log in again.
 
-Apart from **Remove project…**, Reset is the only action that deletes the volumes. Stopping and
+Apart from **Remove project…**, Reset is the only action that deletes a project's volumes.
+(Settings → **Disk** can delete a volume too, but it only ever lists volumes whose project no
+longer exists — see [Disk](#disk).) Stopping and
 starting preserves them, and so does the automatic container recreation that happens when you
 change a setting that affects the container — in both cases your Claude Code configuration
 survives.
@@ -1095,8 +1132,8 @@ Notes:
 ## Settings
 
 Access global settings via the **Settings** tab in the sidebar. The panel is a set of collapsible
-sections: **General**, **Claude Authentication**, **Backends**, **Container**, **Certificates**,
-**Git / SSH**, **Tools** and **Updates**.
+sections: **General**, **Claude Authentication**, **Backends**, **Container**, **Disk**,
+**Certificates**, **Git / SSH**, **Tools** and **Updates**.
 
 ### Claude Authentication
 
@@ -1109,6 +1146,33 @@ Acquire or revoke the shared Claude authentication token — see
 - **Image Source** — Where to get the sandbox container image (Registry, Local Build, or Custom).
 - **Pull / Build Image** — Download or build the image. Progress streams in real time.
 - **Refresh** — Re-check Docker and image status.
+
+### Disk
+
+Lists **orphaned volumes**: `triple-c-home-*` and `triple-c-claude-config-*` volumes that belong
+to no project in this Triple-C and that no container uses — typically left behind by a project
+removal that could not finish, or by an older version. Each row shows the project's name when it
+can still be recovered, which of the two volumes it is, its size, when it was created and when the
+project was last used, as far as Triple-C can tell.
+
+A volume belonging to any of this install's projects, running or stopped, is never listed. If
+Triple-C's project list cannot be trusted — it was once found corrupt, cannot be read, or is empty —
+nothing is listed at all, and the section says why.
+
+**Several Triple-C installs on one Docker.** A Windows and a WSL copy, two users, or a development
+build running inside a Triple-C container can all share one Docker, and each has its own project
+list. Volumes are labelled with the install that created them, and a volume another install
+labelled, or whose project still has a saved snapshot image, is never listed. Volumes created by
+older versions carry no label, though, so another install's idle project can still appear here.
+Check the name and dates before deleting.
+
+Nothing is deleted automatically. **Delete…** asks you to type the volume's full name; a config
+volume holds that project's Claude login and every session transcript, and there is no other copy.
+
+At startup Triple-C also removes older **tagged** sandbox images (for example
+`ghcr.io/shadowdao/triple-c-sandbox:<commit>` or `:edge`, or a locally built
+`triple-c-sandbox:<tag>`) that are not `:latest`, not your configured image, not used by any
+container and not the base of any project's saved snapshot. What it removed is written to the log.
 
 ### Container Timezone
 
