@@ -277,6 +277,17 @@ docker exec stdout → tokio task → emit("terminal-output-{sessionId}") → li
     cannot drift. A wildcard bind would be LAN-reachable — Docker's rules precede host firewalls —
     in front of a container config holding a billed provider key. It also **always** sets a
     LiteLLM `master_key`, since LiteLLM without one accepts any key.
+  - `service_image.rs` — Image choice and housekeeping shared by `gateway.rs` and `stt.rs`. Local
+    builds are tagged with a build-context hash (`triple-c-gateway:<pin>-<hash>`,
+    `triple-c-stt:ctx-<hash>`), **never a floating `latest`** — that tag let an old build win over
+    the shipped image forever. Legacy `latest` builds are not reused: nothing in them records what
+    they were built from. A container is moved onto a present current image on its next start;
+    with none it keeps its image. After a start on a current image a detached sweep removes stale
+    tags of **exactly** that repo, by tag without `force`, never an image any container uses.
+    "Stale" is deliberately narrow — the gateway's `latest` and *strictly older* pins, STT's
+    `latest` only — because two app installs can share a daemon, and a same-pin build with
+    another hash, or a newer pin, is probably the other install's current image. Never sweep the
+    registry repos: the user may pull those for their own use.
   - `migration.rs` — Base-image migration: manifest capture via throwaway containers, the pure
     delta computation (dpkg-ownership filter, bind-mount exclusion, verbatim-copy set), and the
     crash-recovery state machine. See "Base-image migration" below.

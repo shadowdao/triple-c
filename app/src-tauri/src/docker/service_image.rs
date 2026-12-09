@@ -490,4 +490,48 @@ mod tests {
         assert_eq!(parse_release("v1.80.0-stable"), None);
         assert_eq!(parse_release("latest"), None);
     }
+
+    /// Against the real daemon (`cargo test --lib live_sweep -- --ignored`):
+    /// builds three tiny `FROM scratch` images under a `tctest-` repository,
+    /// so nothing of the user's is ever tagged or removed, and cleans up.
+    #[tokio::test]
+    #[ignore]
+    async fn live_sweep_removes_only_unused_stale_tags() {
+        use std::process::Command;
+        let repo = format!("tctest-svc-{}", std::process::id());
+        let docker = |args: &[&str]| {
+            let out = Command::new("docker").args(args).output().expect("docker CLI");
+            assert!(out.status.success(), "docker {:?}: {}", args, String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        let dir = std::env::temp_dir().join(&repo);
+        std::fs::create_dir_all(&dir).unwrap();
+        let build = |name: &str| {
+            std::fs::write(dir.join("f"), name).unwrap();
+            std::fs::write(dir.join("Dockerfile"), "FROM scratch\nCOPY f /f\nCMD [\"/f\"]\n").unwrap();
+            docker(&["build", "-q", "-t", &format!("{repo}:{name}"), dir.to_str().unwrap()]);
+            docker(&["image", "inspect", "-f", "{{.Id}}", &format!("{repo}:{name}")])
+        };
+        let current = build("v2.0.0-aaaaaaaa");
+        let _stale = build("latest");
+        build("v1.0.0-bbbbbbbb");
+        // A second tag on the current image, and a stopped container on another.
+        docker(&["tag", &format!("{repo}:v2.0.0-aaaaaaaa"), &format!("{repo}:v0.1.0-cccccccc")]);
+        let container = docker(&["create", "--name", &format!("{repo}-c"), &format!("{repo}:v1.0.0-bbbbbbbb")]);
+
+        let is_stale = |tag: &str| tag != "v2.0.0-aaaaaaaa";
+        let removed = sweep_stale_tags(&repo, is_stale, HashSet::from([current.clone()])).await;
+
+        let left = docker(&["images", "--format", "{{.Tag}}", &repo]);
+        docker(&["rm", "-f", &container]);
+        for tag in left.lines() {
+            docker(&["rmi", &format!("{repo}:{tag}")]);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        assert_eq!(removed, vec![format!("{repo}:latest")]);
+        let mut left: Vec<&str> = left.lines().collect();
+        left.sort();
+        assert_eq!(left, vec!["v0.1.0-cccccccc", "v1.0.0-bbbbbbbb", "v2.0.0-aaaaaaaa"]);
+    }
 }
