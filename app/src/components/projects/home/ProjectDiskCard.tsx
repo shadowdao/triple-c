@@ -12,7 +12,7 @@ const CACHES_CLEARED = [
   "Go build cache (go clean -cache)",
   "npm download cache (npm cache clean --force)",
   "pip, uv and yarn caches",
-  "older Playwright browser revisions (the newest of each is kept)",
+  "older Playwright browser revisions (the newest of each is kept; a project pinned to an older Playwright will need npx playwright install again)",
   "Cargo registry downloads and extracted sources",
 ];
 
@@ -43,13 +43,21 @@ export default function ProjectDiskCard({ project }: Props) {
   const [usage, setUsage] = useState<ProjectDiskUsage | null>(null);
   const [loading, setLoading] = useState(false);
   const [confirmOpen, setConfirmOpen] = useState(false);
-  const [clearing, setClearing] = useState(false);
-  const [clearResult, setClearResult] = useState<CacheClearReport | null>(null);
-  const [clearError, setClearError] = useState<string | null>(null);
+  // Every piece of clear state names the project it belongs to. The card is
+  // reused when the user switches projects, and a clear can run for minutes:
+  // without the id, project B would show A's "Clearing…" or A's result.
+  const [clearingIds, setClearingIds] = useState<ReadonlySet<string>>(new Set());
+  const [clearOutcome, setClearOutcome] = useState<
+    { projectId: string; report: CacheClearReport | null; error: string | null } | null
+  >(null);
   const running = project.status === "running";
   // Drop answers for a project this card no longer shows.
   const currentId = useRef(project.id);
   currentId.current = project.id;
+  const clearing = clearingIds.has(project.id);
+  const outcome = clearOutcome?.projectId === project.id ? clearOutcome : null;
+  const clearResult = outcome?.report ?? null;
+  const clearError = outcome?.error ?? null;
 
   const load = useCallback(
     async (refresh: boolean) => {
@@ -78,23 +86,27 @@ export default function ProjectDiskCard({ project }: Props) {
 
   useEffect(() => {
     setUsage(null);
-    setClearResult(null);
-    setClearError(null);
+    setConfirmOpen(false);
     void load(false);
   }, [load]);
 
   const handleClear = async () => {
+    const id = project.id;
     setConfirmOpen(false);
-    setClearing(true);
-    setClearError(null);
-    setClearResult(null);
+    setClearOutcome(null);
+    setClearingIds((s) => new Set(s).add(id));
     try {
-      setClearResult(await clearProjectCaches(project.id));
-      void load(true);
+      const report = await clearProjectCaches(id);
+      setClearOutcome({ projectId: id, report, error: null });
+      if (currentId.current === id) void load(true);
     } catch (e) {
-      setClearError(String(e));
+      setClearOutcome({ projectId: id, report: null, error: String(e) });
     } finally {
-      setClearing(false);
+      setClearingIds((s) => {
+        const next = new Set(s);
+        next.delete(id);
+        return next;
+      });
     }
   };
 
@@ -153,7 +165,12 @@ export default function ProjectDiskCard({ project }: Props) {
       )}
 
       {usage?.error && (
-        <p className="text-xs text-[var(--text-secondary)]" role={usage.pending ? "status" : "alert"}>
+        // Pending is progress, not a fault; a failure or timeout says so, and
+        // the backend will not start another walk for a couple of minutes.
+        <p
+          className={`text-xs ${usage.pending ? "text-[var(--text-secondary)]" : "text-[var(--error)]"}`}
+          role={usage.pending ? "status" : "alert"}
+        >
           {usage.error}
         </p>
       )}

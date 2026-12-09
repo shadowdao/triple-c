@@ -209,9 +209,10 @@ way out; Reset is the destructive one. `docker/migration.rs` owns it.
 
 These two named volumes are the only ones a project owns. Both are removed by Reset and by project
 removal. The only other path is Settings → Disk, which lists volumes whose project id is in no
-project list (in memory or on disk) and that no container mounts, and deletes one only against its
-typed name after re-running that check (`docker/disk/orphans.rs`). Nothing deletes them
-automatically.
+project list (in memory or on disk), that no container mounts, that no other install labelled
+(`triple-c.install-id`, written when Triple-C creates the volumes) and whose project has no
+surviving snapshot image, and deletes one only against its typed name after re-running that check
+(`docker/disk/orphans.rs`). Nothing deletes them automatically.
 
 ### Corporate CA Certificates
 

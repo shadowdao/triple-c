@@ -99,9 +99,15 @@ export default function OrphanVolumesSettings() {
       <div>
         <h3 className="text-sm font-medium">Orphaned volumes</h3>
         <p className="text-xs text-[var(--text-secondary)] leading-snug mt-0.5">
-          Home and Claude config volumes whose project no longer exists and that no container
-          uses. Volumes of every existing project, running or stopped, are never listed.
-          Nothing here is deleted unless you delete it.
+          Home and Claude config volumes that belong to no project in this Triple-C and that no
+          container uses. Nothing here is deleted unless you delete it.
+        </p>
+        <p className="text-xs text-[var(--text-secondary)] leading-snug mt-1">
+          <span aria-hidden="true">⚠ </span>
+          Another Triple-C install using this same Docker (for example a Windows and a WSL copy,
+          another user, or a development build) keeps its own project list. Its volumes are
+          recognised when it labelled them or still has a saved snapshot, but older ones may
+          not be — check the name and dates before deleting.
         </p>
       </div>
 

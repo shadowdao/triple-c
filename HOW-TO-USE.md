@@ -352,6 +352,17 @@ It reports how much each cache freed. It does not touch anything else in the hom
 `~/.npm/_npx` (where `npx`-installed MCP servers live), not `~/.cargo/bin` or `~/.rustup`, and not
 your files. Best run while nothing is building.
 
+Two costs to know about. Each cache is refilled by downloading or rebuilding, so the next build is
+slower (and Cargo needs network access to re-fetch its sources). And only the **newest** revision of
+each Playwright browser is kept: a project pinned to an older Playwright version uses an older
+revision, and its browser will not launch until you run `npx playwright install` again.
+
+Clear caches does not block anything else: you can stop, reset or remove the project while it runs,
+which simply ends the cleanup part way.
+
+If a measurement fails or Docker does not finish within 30 minutes, the card says so, and Triple-C
+waits two minutes before trying another one.
+
 ### The Browser Tab
 
 When Claude drives a browser with Playwright inside the container, the **Browser** tab shows you
@@ -1138,15 +1149,22 @@ Acquire or revoke the shared Claude authentication token — see
 
 ### Disk
 
-Lists **orphaned volumes**: `triple-c-home-*` and `triple-c-claude-config-*` volumes whose project
-no longer exists in Triple-C and that no container uses — typically left behind by a project
+Lists **orphaned volumes**: `triple-c-home-*` and `triple-c-claude-config-*` volumes that belong
+to no project in this Triple-C and that no container uses — typically left behind by a project
 removal that could not finish, or by an older version. Each row shows the project's name when it
 can still be recovered, which of the two volumes it is, its size, when it was created and when the
 project was last used, as far as Triple-C can tell.
 
-A volume belonging to any existing project, running or stopped, is never listed. If Triple-C's
-project list cannot be trusted — it was once found corrupt, cannot be read, or is empty — nothing is
-listed at all, and the section says why.
+A volume belonging to any of this install's projects, running or stopped, is never listed. If
+Triple-C's project list cannot be trusted — it was once found corrupt, cannot be read, or is empty —
+nothing is listed at all, and the section says why.
+
+**Several Triple-C installs on one Docker.** A Windows and a WSL copy, two users, or a development
+build running inside a Triple-C container can all share one Docker, and each has its own project
+list. Volumes are labelled with the install that created them, and a volume another install
+labelled, or whose project still has a saved snapshot image, is never listed. Volumes created by
+older versions carry no label, though, so another install's idle project can still appear here.
+Check the name and dates before deleting.
 
 Nothing is deleted automatically. **Delete…** asks you to type the volume's full name; a config
 volume holds that project's Claude login and every session transcript, and there is no other copy.

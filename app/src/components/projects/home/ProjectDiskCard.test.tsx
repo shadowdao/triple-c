@@ -26,8 +26,8 @@ function usage(over: Partial<ProjectDiskUsage> = {}): ProjectDiskUsage {
   };
 }
 
-function project(status: Project["status"]): Project {
-  return { id: "p1", name: "whp", status } as unknown as Project;
+function project(status: Project["status"], id = "p1", name = "whp"): Project {
+  return { id, name, status } as unknown as Project;
 }
 
 beforeEach(() => {
@@ -117,5 +117,50 @@ describe("ProjectDiskCard", () => {
     fireEvent.click(screen.getByRole("button", { name: "Clear caches" }));
     fireEvent.click(screen.getAllByRole("button", { name: "Clear caches" }).at(-1)!);
     expect(await screen.findByRole("alert")).toHaveTextContent("The container is not running.");
+  });
+
+  it("keeps a running clear and its result with the project it was started for", async () => {
+    let finish: (r: CacheClearReport) => void = () => {};
+    clearProjectCaches.mockImplementation(
+      () => new Promise<CacheClearReport>((resolve) => (finish = resolve)),
+    );
+    const { rerender } = render(<ProjectDiskCard project={project("running", "p1", "alpha")} />);
+    await screen.findByText("3.2 GB");
+    fireEvent.click(screen.getByRole("button", { name: "Clear caches" }));
+    fireEvent.click(screen.getAllByRole("button", { name: "Clear caches" }).at(-1)!);
+    expect(await screen.findByRole("button", { name: "Clearing caches…" })).toBeInTheDocument();
+
+    // Switch to another project while alpha's clear is still running.
+    rerender(<ProjectDiskCard project={project("running", "p2", "beta")} />);
+    const betaButton = screen.getByRole("button", { name: "Clear caches" });
+    expect(betaButton).not.toHaveAttribute("aria-disabled", "true");
+
+    // Alpha's clear finishes while beta is shown: beta shows nothing of it.
+    finish({ freed_bytes: 5_000_000_000, items: [{ name: "go", status: "cleared", freed_bytes: 5_000_000_000 }] });
+    await waitFor(() => expect(clearProjectCaches).toHaveBeenCalledTimes(1));
+    await new Promise((r) => setTimeout(r, 0));
+    expect(screen.queryByText(/Freed/)).not.toBeInTheDocument();
+    // Alpha's usage is not re-measured into beta's card.
+    expect(getProjectDiskUsage).not.toHaveBeenCalledWith("p1", true);
+
+    // Back on alpha, its result is there.
+    rerender(<ProjectDiskCard project={project("running", "p1", "alpha")} />);
+    expect(await screen.findByText("Freed 5.0 GB.")).toBeInTheDocument();
+  });
+
+  it("calls a failed measurement a failure", async () => {
+    getProjectDiskUsage.mockResolvedValue(
+      usage({
+        home_volume_bytes: null,
+        config_volume_bytes: null,
+        container_bytes: null,
+        measured_at: null,
+        error: "Measuring failed: Docker did not finish measuring disk usage within 30 minutes.",
+        pending: false,
+      }),
+    );
+    render(<ProjectDiskCard project={project("running")} />);
+    expect(await screen.findByRole("alert")).toHaveTextContent("Measuring failed");
+    expect(screen.getByRole("button", { name: "Measure again" })).toBeInTheDocument();
   });
 });
