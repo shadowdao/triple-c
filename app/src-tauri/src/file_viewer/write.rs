@@ -414,7 +414,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn on_the_host_a_write_that_lands_after_ours_is_reported_not_adopted() {
-        use std::os::unix::fs::PermissionsExt;
         let real = std::process::Command::new("sh")
             .args(["-c", "command -v sha256sum"])
             .output()
@@ -427,16 +426,14 @@ mod tests {
         std::fs::create_dir_all(&bin).unwrap();
         let mark = dir.join("called-once");
         let shim = bin.join("sha256sum");
-        std::fs::write(
+        crate::test_scripts::write_executable(
             &shim,
-            format!(
+            &format!(
                 "#!/bin/sh\nif [ -e '{mark}' ]; then printf 'theirs\\n' > \"$2\"; fi\n: > '{mark}'\nexec '{real}' \"$@\"\n",
                 mark = mark.display(),
                 real = real
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
 
         let target = dir.join("t.txt");
         let tmp = dir.join("payload");

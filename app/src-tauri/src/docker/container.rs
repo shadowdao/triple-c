@@ -5113,26 +5113,16 @@ mod tests {
         // from its parent's. This says exactly that, for one name, and
         // otherwise answers honestly.
         fs::remove_file(root.join("usr/bin/stat")).expect("drop the symlink to the real stat");
-        fs::write(
-            root.join("usr/bin/stat"),
+        crate::test_scripts::write_executable(
+            &root.join("usr/bin/stat"),
             "#!/bin/sh\nfor a in \"$@\"; do case \"$a\" in claude-mounted|*/claude-mounted) echo 999999; exit 0 ;; esac; done\nexec /usr/bin/stat \"$@\"\n",
-        )
-        .expect("overwrite the stat symlink with a stub");
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(root.join("usr/bin/stat"), fs::Permissions::from_mode(0o755))
-                .unwrap();
-        }
+        );
 
         // A shim of the shape an agent can plant in its own home volume, first
         // on `PATH`: one constant device makes every comparison agree.
         let hostile = root.join("hostile");
         fs::create_dir_all(&hostile).expect("mkdir");
-        fs::write(hostile.join("stat"), "#!/bin/sh\necho 1\n").unwrap();
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(hostile.join("stat"), fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        crate::test_scripts::write_executable(&hostile.join("stat"), "#!/bin/sh\necho 1\n");
         // The shim first, then the test root's own tool directory: without the
         // reset the script finds the shim, with it the script finds neither
         // this `PATH` nor the shim.
@@ -5234,7 +5224,6 @@ mod tests {
     #[test]
     fn an_rm_without_the_cross_filesystem_guard_stops_the_scrub() {
         use std::fs;
-        use std::os::unix::fs::PermissionsExt;
         use std::process::Command;
 
         let base = fs::canonicalize(std::env::temp_dir()).expect("a real temp dir");
@@ -5248,17 +5237,15 @@ mod tests {
             .expect("an rm on this host")
             .to_string();
         fs::remove_file(root.join("usr/bin/rm")).expect("drop the symlink to the real rm");
-        fs::write(
-            root.join("usr/bin/rm"),
-            format!(
+        crate::test_scripts::write_executable(
+            &root.join("usr/bin/rm"),
+            &format!(
                 "#!/bin/sh\nfor a in \"$@\"; do case \"$a\" in --one-file-system) echo \"rm: \
                  unrecognized option '--one-file-system'\" >&2; exit 1 ;; esac; done\nexec {rm} \
                  \"$@\"\n",
                 rm = real_rm
             ),
-        )
-        .expect("plant a busybox-shaped rm");
-        fs::set_permissions(root.join("usr/bin/rm"), fs::Permissions::from_mode(0o755)).unwrap();
+        );
 
         let seed = || {
             fs::remove_dir_all(root.join("tmp")).ok();
@@ -5344,7 +5331,6 @@ mod tests {
     #[test]
     fn every_delete_reaches_rm_with_the_cross_filesystem_guard_attached() {
         use std::fs;
-        use std::os::unix::fs::PermissionsExt;
         use std::process::Command;
 
         let base = fs::canonicalize(std::env::temp_dir()).expect("a real temp dir");
@@ -5359,16 +5345,14 @@ mod tests {
             .to_string();
         let argv_log = root.join("argv");
         fs::remove_file(root.join("usr/bin/rm")).expect("drop the symlink to the real rm");
-        fs::write(
-            root.join("usr/bin/rm"),
-            format!(
+        crate::test_scripts::write_executable(
+            &root.join("usr/bin/rm"),
+            &format!(
                 "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {log}\nexec {rm} \"$@\"\n",
                 log = argv_log.display(),
                 rm = real_rm
             ),
-        )
-        .expect("plant an argv-recording rm");
-        fs::set_permissions(root.join("usr/bin/rm"), fs::Permissions::from_mode(0o755)).unwrap();
+        );
 
         // Two matches of the same pattern, so "the flag is on the first one"
         // cannot pass for "the flag is on every one".
@@ -5460,7 +5444,6 @@ mod tests {
     #[test]
     fn a_planted_shell_function_cannot_answer_the_containment_checks() {
         use std::fs;
-        use std::os::unix::fs::PermissionsExt;
         use std::process::Command;
 
         let bash = ["/usr/bin/bash", "/bin/bash"]
@@ -5479,12 +5462,10 @@ mod tests {
         // reports a foreign device for one name is what the kernel reports for
         // a mount point, and no test process can make a real one.
         fs::remove_file(root.join("usr/bin/stat")).expect("drop the symlink to the real stat");
-        fs::write(
-            root.join("usr/bin/stat"),
+        crate::test_scripts::write_executable(
+            &root.join("usr/bin/stat"),
             "#!/bin/sh\nfor a in \"$@\"; do case \"$a\" in claude-mounted|*/claude-mounted) echo 999999; exit 0 ;; esac; done\nexec /usr/bin/stat \"$@\"\n",
-        )
-        .expect("overwrite the stat symlink with a stub");
-        fs::set_permissions(root.join("usr/bin/stat"), fs::Permissions::from_mode(0o755)).unwrap();
+        );
 
         let seed = || {
             fs::remove_dir_all(root.join("tmp/claude-mounted")).ok();
@@ -5788,7 +5769,6 @@ mod tests {
     #[test]
     fn the_byte_total_counts_what_a_partly_failed_rm_removed() {
         use std::fs;
-        use std::os::unix::fs::PermissionsExt;
         use std::process::Command;
 
         let base = fs::canonicalize(std::env::temp_dir()).expect("a real temp dir");
@@ -5805,16 +5785,14 @@ mod tests {
             .expect("an rm on this host")
             .to_string();
         fs::remove_file(root.join("usr/bin/rm")).expect("drop the symlink to the real rm");
-        fs::write(
-            root.join("usr/bin/rm"),
-            format!(
+        crate::test_scripts::write_executable(
+            &root.join("usr/bin/rm"),
+            &format!(
                 "#!/bin/sh\nfor a in \"$@\"; do case \"$a\" in claude-partial) {rm} -rf -- \
                  ./claude-partial/gone; exit 1 ;; esac; done\nexec {rm} \"$@\"\n",
                 rm = real_rm
             ),
-        )
-        .expect("plant a partly-failing rm");
-        fs::set_permissions(root.join("usr/bin/rm"), fs::Permissions::from_mode(0o755)).unwrap();
+        );
 
         let script = snapshot_scrub_script_under(&root_str);
         let out = Command::new("/bin/sh")
