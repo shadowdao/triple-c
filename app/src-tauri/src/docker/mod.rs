@@ -10,6 +10,7 @@ pub mod exec;
 pub mod gateway;
 pub mod legacy_cleanup;
 pub mod migration;
+pub mod service_image;
 pub mod stt;
 #[cfg(all(test, unix))]
 mod aws_mode_tests;

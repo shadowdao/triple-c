@@ -279,6 +279,24 @@ docker exec stdout → tokio task → emit("terminal-output-{sessionId}") → li
     cannot drift. A wildcard bind would be LAN-reachable — Docker's rules precede host firewalls —
     in front of a container config holding a billed provider key. It also **always** sets a
     LiteLLM `master_key`, since LiteLLM without one accepts any key.
+  - `service_image.rs` — Image choice and housekeeping shared by `gateway.rs` and `stt.rs`. Local
+    builds are tagged with a build-context hash (`triple-c-gateway:<pin>-<hash>`,
+    `triple-c-stt:ctx-<hash>`), **never a floating `latest`** — that tag let an old build win over
+    the shipped image forever. Legacy `latest` builds are not reused: nothing in them records what
+    they were built from. A container is moved onto a present current image on its next start;
+    with none it keeps its image. After a start on a current image a sweep (under the service's
+    lock, re-checking first) removes stale tags of **exactly** that repo, by tag without `force`,
+    never an image any container uses. "Stale" is deliberately narrow — the gateway's `latest` and
+    *strictly older* pins, STT's `latest` only — because two app installs can share a daemon. They
+    also share the one fixed-name container per service, so the in-use check protects only
+    whichever install started it last: a newer install recreating the gateway onto its pin leaves
+    the older install's build unused, and it is swept (that install must Pull or Build again). The
+    narrow rule is what stops the reverse, so the two never delete each other's builds back and
+    forth. **STT has no pin, so it orders by image `Created`:** a floating registry pull older
+    than a legacy local build is not current, a container is never moved onto an older image, and
+    a legacy build newer than what runs is never swept (unknown ages count as "no"). The gateway's
+    digest pin is authoritative instead — an old-pin local build can be newer than the pinned
+    upstream image. Never sweep the registry repos: the user may pull those for their own use.
   - `migration.rs` — Base-image migration: manifest capture via throwaway containers, the pure
     delta computation (dpkg-ownership filter, bind-mount exclusion, verbatim-copy set), and the
     crash-recovery state machine. See "Base-image migration" below.

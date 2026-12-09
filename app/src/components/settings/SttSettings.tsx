@@ -6,6 +6,15 @@ import type { SttStatus } from "../../lib/types";
 import Tooltip from "../ui/Tooltip";
 import Toggle from "../ui/Toggle";
 
+/** A container is reported as it is even when the app no longer counts its
+ *  image as current (a legacy `triple-c-stt:latest` build): it still runs. */
+function sttStatusLabel(status: SttStatus | null): string {
+  if (status?.running) return `Running (port ${status.port}, model: ${status.model})`;
+  if (status?.container_exists) return "Stopped";
+  if (status?.image_exists === null) return "Image status unknown";
+  return status?.image_exists ? "Image ready" : "No image";
+}
+
 export default function SttSettings() {
   const { appSettings, saveSettings } = useSettings();
   const [status, setStatus] = useState<SttStatus | null>(null);
@@ -190,15 +199,9 @@ export default function SttSettings() {
               <label className="block text-xs text-[var(--text-secondary)] mb-1">STT Container</label>
               <div className="flex items-center gap-2 flex-wrap">
                 <span className="text-xs text-[var(--text-secondary)]">
-                  {status?.image_exists
-                    ? status.running
-                      ? `Running (port ${status.port}, model: ${status.model})`
-                      : status.container_exists
-                        ? "Stopped"
-                        : "Image ready"
-                    : "No image"}
+                  {sttStatusLabel(status)}
                 </span>
-                {status?.image_exists && (
+                {(status?.image_exists !== false || status?.container_exists) && status && (
                   <button
                     onClick={handleStartStop}
                     disabled={loading}
