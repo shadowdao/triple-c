@@ -1135,19 +1135,21 @@ pub struct OllamaConfig {
 /// (`ollama.com` / `www.ollama.com`), so a self-hosted server whose name merely
 /// contains "ollama" is not mistaken for the cloud.
 pub fn is_ollama_cloud_url(base_url: &str) -> bool {
-    let lowered = base_url.trim().to_ascii_lowercase();
-    // Any scheme, as `hostOf` in `lib/localModelHints.ts` strips it.
-    let rest = match lowered.split_once("://") {
-        Some((scheme, rest)) if !scheme.is_empty() && !scheme.contains('/') => rest,
-        _ => lowered.as_str(),
+    // Parsed with the WHATWG rules (the `url` crate) because that is how
+    // Claude Code, a Node program, will read ANTHROPIC_BASE_URL. A hand-rolled
+    // split would disagree on inputs like `https://evil.example\@ollama.com`,
+    // which Node sends to evil.example, and the API key would follow. Only
+    // https with no userinfo counts: the key must not cross plain http.
+    let Ok(url) = url::Url::parse(base_url.trim()) else {
+        return false;
     };
-    let host = rest
-        .split(|c| c == '/' || c == '?' || c == '#')
-        .next()
-        .unwrap_or("");
-    let host = host.rsplit('@').next().unwrap_or(host);
-    let host = host.split(':').next().unwrap_or(host);
-    // One trailing dot (the DNS root), as the TS twin does.
+    if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
+        return false;
+    }
+    let Some(url::Host::Domain(host)) = url.host() else {
+        return false;
+    };
+    // One trailing dot (the DNS root) names the same host.
     let host = host.strip_suffix('.').unwrap_or(host);
     host == "ollama.com" || host == "www.ollama.com"
 }
@@ -1869,11 +1871,17 @@ mod tests {
             "https://ollama.com:443/v1",
             "HTTPS://ollama.com",
             "https://ollama.com./",
-            "ollama.com",
         ] {
             assert!(is_ollama_cloud_url(url), "{url}");
         }
         for url in [
+            // Node reads the backslash as a path separator: the request
+            // would go to evil.example, so the key must not be sent.
+            "https://evil.example\\@ollama.com",
+            "https://user:pass@ollama.com",
+            "http://ollama.com",
+            "ollama.com",
+            "https://ollama.com\u{0}.evil.example",
             "http://host.docker.internal:11434",
             "http://my-ollama.com.internal:11434",
             "https://notollama.com",

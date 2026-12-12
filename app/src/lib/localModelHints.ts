@@ -33,12 +33,22 @@ function hostOf(url: string): string {
 }
 
 /**
- * Mirrors `is_ollama_cloud_url` in `models/project.rs`: the host must be
- * exactly ollama.com (or www.), so a self-hosted name that merely contains
- * "ollama" is not taken for the cloud.
+ * Mirrors `is_ollama_cloud_url` in `models/project.rs`: an https URL whose
+ * host is exactly ollama.com (or www.), so a self-hosted name that merely
+ * contains "ollama" is not taken for the cloud.
  */
 export function isOllamaCloudUrl(url: string): boolean {
-  const host = hostOf(url);
+  // WHATWG parsing, as Claude Code (Node) will read the URL — a hand split
+  // would take `https://evil.example\@ollama.com` for ollama.com while Node
+  // sends it to evil.example. https only, and no userinfo.
+  let parsed: URL;
+  try {
+    parsed = new URL(url.trim());
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== "https:" || parsed.username || parsed.password) return false;
+  const host = parsed.hostname.replace(/\.$/, "");
   return host === "ollama.com" || host === "www.ollama.com";
 }
 

@@ -15,11 +15,14 @@ describe("isOllamaCloudUrl", () => {
     "https://ollama.com:443/v1",
     "HTTPS://ollama.com",
     "https://ollama.com./",
-    "ollama.com",
   ])("recognises %s", (url) => expect(isOllamaCloudUrl(url)).toBe(true));
 
   // Kept in step with `ollama_cloud_is_recognised_by_host_only` in Rust.
   it.each([
+    "https://evil.example\\@ollama.com",
+    "https://user:pass@ollama.com",
+    "http://ollama.com",
+    "ollama.com",
     "http://host.docker.internal:11434",
     "http://my-ollama.com.internal:11434",
     "https://notollama.com",
