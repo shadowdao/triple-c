@@ -26,6 +26,15 @@ import {
   localEndpointProblem,
 } from "../../../../lib/awsWorkspace";
 import { useAppState } from "../../../../store/appState";
+import { isLinuxWebview } from "../../../../lib/terminalRenderer";
+import {
+  LOOPBACK_IN_CONTAINER,
+  OLLAMA_CLOUD_BASE_URL,
+  OLLAMA_LOCAL_BASE_URL,
+  isContainerLoopback,
+  isOllamaCloudUrl,
+  linuxListenHint,
+} from "../../../../lib/localModelHints";
 
 /** P6: an AWS workspace can reach a local model only over the network. */
 const LOCAL_MODEL_ON_AWS =
@@ -45,6 +54,9 @@ const BEDROCK_SECRET_KEYS = [
 /** The same, for the OpenAI-compatible backend. */
 const OPENAI_SECRET_KEYS = ["api_key"] as const;
 
+/** The same, for Ollama (the Ollama Cloud API key). */
+const OLLAMA_SECRET_KEYS = ["api_key"] as const;
+
 export const DEFAULT_BEDROCK_CONFIG: BedrockConfig = {
   auth_method: "static_credentials",
   aws_region: "us-east-1",
@@ -59,9 +71,10 @@ export const DEFAULT_BEDROCK_CONFIG: BedrockConfig = {
 };
 
 export const DEFAULT_OLLAMA_CONFIG: OllamaConfig = {
-  base_url: "http://host.docker.internal:11434",
+  base_url: OLLAMA_LOCAL_BASE_URL,
   model_id: null,
   haiku_model_id: null,
+  api_key: null,
 };
 
 /** `llama-server` listens on port 8080 unless `--port` says otherwise. */
@@ -112,6 +125,7 @@ export default function ModelSection({ project, save, disabled }: Props) {
   const [ollamaHaikuModelId, setOllamaHaikuModelId] = useState(
     project.ollama_config?.haiku_model_id ?? "",
   );
+  const ollamaApiKey = useSecretField(project.id);
 
   const [llamaCppBaseUrl, setLlamaCppBaseUrl] = useState(
     project.llamacpp_config?.base_url ?? DEFAULT_LLAMACPP_CONFIG.base_url,
@@ -171,7 +185,11 @@ export default function ModelSection({ project, save, disabled }: Props) {
 
   const saveOllama = (patch: Partial<OllamaConfig>) =>
     save({
-      ollama_config: { ...(project.ollama_config ?? DEFAULT_OLLAMA_CONFIG), ...patch },
+      ollama_config: withoutUntouchedSecrets(
+        { ...(project.ollama_config ?? DEFAULT_OLLAMA_CONFIG), ...patch },
+        patch,
+        OLLAMA_SECRET_KEYS,
+      ),
     });
 
   const saveLlamaCpp = (patch: Partial<LlamaCppConfig>) =>
@@ -199,6 +217,28 @@ export default function ModelSection({ project, save, disabled }: Props) {
   const useSharedToken = project.use_shared_auth_token !== false;
 
   const aws = isAwsProject(project);
+  // Derived from the URL rather than stored: the URL is what decides where
+  // requests go, so the two can never disagree. A blank project URL falls
+  // back to the global default — the same resolution the start check and the
+  // container env use — so a cloud global default still shows the key field.
+  const globalOllamaUrl = useAppState((s) => s.appSettings?.global_ollama?.base_url ?? null);
+  const effectiveOllamaUrl = ollamaBaseUrl.trim() || (globalOllamaUrl ?? "").trim();
+  const ollamaCloud = isOllamaCloudUrl(effectiveOllamaUrl);
+  const setOllamaConnection = (cloud: boolean) => {
+    if (cloud === ollamaCloud) return;
+    const base_url = cloud ? OLLAMA_CLOUD_BASE_URL : OLLAMA_LOCAL_BASE_URL;
+    setOllamaBaseUrl(base_url);
+    // Leaving the cloud clears the key, so an Ollama account key is never
+    // sent as a bearer token to whatever server the URL is changed to next.
+    if (!cloud) ollamaApiKey.reset();
+    saveOllama(cloud ? { base_url } : { base_url, api_key: null });
+  };
+  // The listen-address advice is for Docker Engine on Linux; AWS projects
+  // get their own (stronger) warning above instead.
+  const onLinux =
+    typeof navigator !== "undefined" && isLinuxWebview(navigator.userAgent);
+  const ollamaLinuxHint = aws ? null : linuxListenHint("ollama", ollamaBaseUrl, onLinux);
+  const llamaCppLinuxHint = aws ? null : linuxListenHint("llama_cpp", llamaCppBaseUrl, onLinux);
   const gateway = useAppState((s) => s.appSettings?.gateway ?? null);
   const savedBaseUrl =
     project.backend === "ollama"
@@ -488,24 +528,91 @@ export default function ModelSection({ project, save, disabled }: Props) {
       {project.backend === "ollama" && (
         <div className="space-y-4 pt-2 border-t border-[var(--border-color)]">
           <Field
-            label="Base URL"
-            hint="Use host.docker.internal to reach the host machine, or an IP/hostname for a remote server."
+            label="Connection"
+            hint="Ollama Cloud runs models on ollama.com with your account's API key — nothing to install or pull. Local server is an Ollama you run yourself, on this machine or elsewhere."
           >
             {(id) => (
-              <input
+              <select
                 id={id}
-                value={ollamaBaseUrl}
-                onChange={(e) => setOllamaBaseUrl(e.target.value)}
-                onBlur={() => saveOllama({ base_url: ollamaBaseUrl })}
-                placeholder="http://host.docker.internal:11434"
+                value={ollamaCloud ? "cloud" : "local"}
+                onChange={(e) => setOllamaConnection(e.target.value === "cloud")}
                 disabled={disabled}
-                className={monoInputClass}
-              />
+                className={selectClass}
+              >
+                <option value="local">Local server</option>
+                <option value="cloud">Ollama Cloud</option>
+              </select>
             )}
           </Field>
+          {ollamaCloud ? (
+            <Field
+              label="API key"
+              hint={
+                <>
+                  Required. Create one at{" "}
+                  <span className="font-mono">ollama.com/settings/keys</span>. Stored in
+                  your OS keychain; the field stays blank once saved — type a new key to
+                  replace it.
+                </>
+              }
+            >
+              {(id) => (
+                <input
+                  id={id}
+                  type="password"
+                  value={ollamaApiKey.value}
+                  onChange={(e) => ollamaApiKey.setValue(e.target.value)}
+                  onBlur={() => saveOllama(ollamaApiKey.patch("api_key"))}
+                  placeholder="Paste your Ollama API key"
+                  disabled={disabled}
+                  autoComplete="off"
+                  className={monoInputClass}
+                />
+              )}
+            </Field>
+          ) : (
+            <Field
+              label="Base URL"
+              hint="Use host.docker.internal to reach Ollama on this machine, or an IP/hostname for a remote server."
+            >
+              {(id) => (
+                <input
+                  id={id}
+                  value={ollamaBaseUrl}
+                  onChange={(e) => {
+                    const next = e.target.value;
+                    setOllamaBaseUrl(next);
+                    // Typing or pasting the cloud URL swaps this field for the
+                    // key field, which unmounts it before its blur can save.
+                    // Save now, so a key entered next is stored beside the
+                    // cloud URL and not beside the old local one.
+                    if (isOllamaCloudUrl(next)) saveOllama({ base_url: next });
+                  }}
+                  onBlur={() => saveOllama({ base_url: ollamaBaseUrl })}
+                  placeholder={OLLAMA_LOCAL_BASE_URL}
+                  disabled={disabled}
+                  className={monoInputClass}
+                />
+              )}
+            </Field>
+          )}
+          {!ollamaCloud && isContainerLoopback(ollamaBaseUrl) && (
+            <p role="alert" className="text-xs text-[var(--warning)]">
+              {LOOPBACK_IN_CONTAINER}
+            </p>
+          )}
+          {!ollamaCloud && ollamaLinuxHint && (
+            <p className="text-xs text-[var(--text-secondary)] leading-snug">
+              {ollamaLinuxHint}
+            </p>
+          )}
           <Field
             label="Model"
-            hint="Required. The model must already be pulled in Ollama before the container starts."
+            hint={
+              ollamaCloud
+                ? "Required. A model from Ollama's cloud library (ollama.com/search?c=cloud), named as the library lists it, e.g. gemma4:31b."
+                : "Required. The model must already be pulled in Ollama before the container starts."
+            }
           >
             {(id) => (
               <input
@@ -513,7 +620,7 @@ export default function ModelSection({ project, save, disabled }: Props) {
                 value={ollamaModelId}
                 onChange={(e) => setOllamaModelId(e.target.value)}
                 onBlur={() => saveOllama({ model_id: ollamaModelId || null })}
-                placeholder="qwen3.5:27b"
+                placeholder={ollamaCloud ? "gemma4:31b" : "qwen3.5:27b"}
                 disabled={disabled}
                 className={monoInputClass}
               />
@@ -555,6 +662,16 @@ export default function ModelSection({ project, save, disabled }: Props) {
               />
             )}
           </Field>
+          {isContainerLoopback(llamaCppBaseUrl) && (
+            <p role="alert" className="text-xs text-[var(--warning)]">
+              {LOOPBACK_IN_CONTAINER}
+            </p>
+          )}
+          {llamaCppLinuxHint && (
+            <p className="text-xs text-[var(--text-secondary)] leading-snug">
+              {llamaCppLinuxHint}
+            </p>
+          )}
           <Field
             label="Model"
             hint="The model llama-server was started with. llama-server serves one model, so this is mainly what Claude Code reports — but it is also what the model aliases are pinned to."

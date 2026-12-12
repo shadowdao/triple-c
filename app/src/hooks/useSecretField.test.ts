@@ -75,3 +75,14 @@ describe("withoutUntouchedSecrets", () => {
     expect(out).toEqual({ aws_region: "eu-west-1", aws_access_key_id: null });
   });
 });
+
+describe("useSecretField reset", () => {
+  it("empties the input and makes the patch speak about nothing again", () => {
+    const { result } = renderHook(() => useSecretField("p1"));
+    act(() => result.current.setValue("typed"));
+    expect(result.current.patch("k")).toEqual({ k: "typed" });
+    act(() => result.current.reset());
+    expect(result.current.value).toBe("");
+    expect(result.current.patch("k")).toEqual({});
+  });
+});

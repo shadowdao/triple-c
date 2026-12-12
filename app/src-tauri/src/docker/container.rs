@@ -591,7 +591,14 @@ fn compute_ollama_fingerprint(project: &Project, global_ollama: &GlobalOllamaSet
                 global_ollama.default_haiku_model_id.as_deref(),
             ),
         );
-        let parts = vec![effective_url, effective_model, aliases];
+        let mut parts = vec![effective_url, effective_model, aliases];
+        // The key is appended only when set, so every existing local-Ollama
+        // container keeps its hash and is not recreated by this field's
+        // arrival. It is hashed in with the rest, as the OpenAI Compatible
+        // key is, so a rotated key reaches the container's env.
+        if let Some(key) = ollama.api_key.as_deref().map(str::trim).filter(|k| !k.is_empty()) {
+            parts.push(key.to_string());
+        }
         sha256_hex(&parts.join("|"))
     } else {
         String::new()
@@ -1651,6 +1658,7 @@ pub async fn create_container(
         cap_add,
         devices,
         sysctls,
+        extra_hosts: host_alias_extra_hosts(engine_needs_host_alias().await),
         ..Default::default()
     };
 
@@ -1683,6 +1691,95 @@ pub async fn create_container(
         .map_err(|e| explain_container_failure("create", &e.to_string()))?;
 
     Ok(response.id)
+}
+
+/// The `/etc/hosts` alias that makes `host.docker.internal` mean "the host"
+/// on an engine that does not provide it. `host-gateway` is resolved by the
+/// daemon to the default bridge's gateway (normally `172.17.0.1`).
+const HOST_ALIAS_ENTRY: &str = "host.docker.internal:host-gateway";
+
+/// Whether this daemon needs [`HOST_ALIAS_ENTRY`]: see [`host_alias_needed`].
+/// Asks the daemon each time (one `info` call per create / recreation check)
+/// rather than caching, so an engine switched under a running app is seen.
+/// An unreachable daemon answers "no", which changes nothing.
+async fn engine_needs_host_alias() -> bool {
+    let Ok(docker) = get_docker() else { return false };
+    match docker.info().await {
+        Ok(info) => host_alias_needed(
+            cfg!(target_os = "linux"),
+            info.operating_system.as_deref().unwrap_or(""),
+        ),
+        Err(_) => false,
+    }
+}
+
+/// The decision behind [`engine_needs_host_alias`], pure so it is testable.
+///
+/// Only Docker Engine running directly on the Linux machine the app runs on
+/// lacks `host.docker.internal`. Every VM-based engine — Docker Desktop (on
+/// any OS, Linux included), Rancher Desktop, OrbStack, Colima on macOS —
+/// resolves the name itself to the *real* host, and an explicit
+/// `host-gateway` entry would override that with the VM's own bridge, cutting
+/// containers off from a model server on the user's machine. Hence: the app
+/// must be on Linux (so a macOS/Windows VM engine is never touched, whatever
+/// its distro reports), and the engine must not be one of the VM products that
+/// also ship for Linux.
+fn host_alias_needed(app_on_linux: bool, engine_os: &str) -> bool {
+    let os = engine_os.to_ascii_lowercase();
+    app_on_linux
+        && !["docker desktop", "rancher desktop", "orbstack"]
+            .iter()
+            .any(|vm| os.contains(vm))
+}
+
+/// `HostConfig.ExtraHosts` for a project container.
+fn host_alias_extra_hosts(needed: bool) -> Option<Vec<String>> {
+    needed.then(|| vec![HOST_ALIAS_ENTRY.to_string()])
+}
+
+/// True when the container's `ExtraHosts` already maps `host.docker.internal`.
+fn has_host_alias(extra_hosts: Option<&Vec<String>>) -> bool {
+    extra_hosts.is_some_and(|hosts| {
+        hosts
+            .iter()
+            .any(|h| h.trim().to_ascii_lowercase().starts_with("host.docker.internal:"))
+    })
+}
+
+/// Whether anything this project hands the container dials
+/// `host.docker.internal`: the effective base URL of a custom-endpoint backend,
+/// or a custom environment variable (an MCP server URL, say).
+///
+/// This gates recreating an *existing* container that predates the alias. A
+/// recreation costs a `docker commit` — a permanent snapshot layer — so it is
+/// spent only on projects the missing alias actually breaks; every other
+/// container picks the alias up on its next natural recreation.
+fn project_dials_host_alias(
+    project: &Project,
+    global_ollama: &GlobalOllamaSettings,
+    global_llamacpp: &GlobalLlamaCppSettings,
+    global_openai_compatible: &GlobalOpenAiCompatibleSettings,
+    global_custom_env_vars: &[EnvVar],
+) -> bool {
+    let mentions = |s: &str| s.to_ascii_lowercase().contains("host.docker.internal");
+    let base_url = match project.backend {
+        Backend::Ollama => project.ollama_config.as_ref().and_then(|c| {
+            resolve_with_global(Some(&c.base_url), global_ollama.base_url.as_deref())
+        }),
+        Backend::LlamaCpp => project.llamacpp_config.as_ref().and_then(|c| {
+            resolve_with_global(Some(&c.base_url), global_llamacpp.base_url.as_deref())
+        }),
+        Backend::OpenAiCompatible => project.openai_compatible_config.as_ref().and_then(|c| {
+            resolve_with_global(Some(&c.base_url), global_openai_compatible.base_url.as_deref())
+        }),
+        _ => None,
+    };
+    base_url.is_some_and(mentions)
+        || project
+            .custom_env_vars
+            .iter()
+            .chain(global_custom_env_vars.iter())
+            .any(|v| mentions(&v.value))
 }
 
 /// The rotation policy every Triple-C container is created with.
@@ -3629,6 +3726,27 @@ pub async fn container_needs_recreation(
     if container_ports_fp != expected_ports_fp {
         log::info!("Port mappings fingerprint mismatch (container={:?}, expected={:?})", container_ports_fp, expected_ports_fp);
         return Ok(true);
+    }
+
+    // ── host.docker.internal alias ───────────────────────────────────────
+    // Read from the container's real HostConfig rather than a label: it is
+    // not something `docker commit` can carry into a snapshot, so there is no
+    // inherited-label trap to defend against. Only a container that lacks
+    // the alias *and* needs it is recreated — see `project_dials_host_alias`.
+    if engine_needs_host_alias().await {
+        let extra_hosts = info.host_config.as_ref().and_then(|hc| hc.extra_hosts.as_ref());
+        if !has_host_alias(extra_hosts)
+            && project_dials_host_alias(
+                project,
+                global_ollama,
+                global_llamacpp,
+                global_openai_compatible,
+                global_custom_env_vars,
+            )
+        {
+            log::info!("Container lacks the host.docker.internal alias this project dials; recreating");
+            return Ok(true);
+        }
     }
 
     // ── Bedrock config fingerprint ───────────────────────────────────────
@@ -6248,5 +6366,85 @@ mod tests {
         };
         assert!(claude_code_env_vars(Some(&classic))
             .contains(&"CLAUDE_CODE_NO_FLICKER=0".to_string()));
+    }
+
+    #[test]
+    fn only_docker_engine_on_a_linux_host_gets_the_alias() {
+        assert!(host_alias_needed(true, "CachyOS"));
+        assert!(host_alias_needed(true, "Ubuntu 26.04 LTS"));
+        assert!(!host_alias_needed(true, "Docker Desktop"));
+        assert!(!host_alias_needed(true, "Rancher Desktop WSL Distribution"));
+        assert!(!host_alias_needed(true, "OrbStack"));
+        // A VM engine on macOS/Windows reports its guest distro; never touch it.
+        assert!(!host_alias_needed(false, "Alpine Linux v3.20"));
+        assert!(!host_alias_needed(false, "Ubuntu 24.04.1 LTS"));
+    }
+
+    #[test]
+    fn the_host_alias_is_added_only_when_the_engine_needs_it() {
+        assert_eq!(
+            host_alias_extra_hosts(true),
+            Some(vec!["host.docker.internal:host-gateway".to_string()])
+        );
+        assert_eq!(host_alias_extra_hosts(false), None);
+    }
+
+    #[test]
+    fn an_existing_host_alias_is_recognised_whatever_it_maps_to() {
+        assert!(!has_host_alias(None));
+        assert!(!has_host_alias(Some(&vec![])));
+        assert!(!has_host_alias(Some(&vec!["db:10.0.0.2".to_string()])));
+        assert!(has_host_alias(Some(&vec!["host.docker.internal:host-gateway".to_string()])));
+        assert!(has_host_alias(Some(&vec!["HOST.docker.internal:172.17.0.1".to_string()])));
+    }
+
+    #[test]
+    fn only_projects_that_dial_the_host_alias_are_recreated_for_it() {
+        let go = GlobalOllamaSettings::default();
+        let gl = GlobalLlamaCppSettings::default();
+        let gx = GlobalOpenAiCompatibleSettings::default();
+        let dials = |p: &Project, go: &GlobalOllamaSettings, env: &[EnvVar]| {
+            project_dials_host_alias(p, go, &gl, &gx, env)
+        };
+
+        // Anthropic with nothing pointing at the host: never recreated.
+        let plain = Project::new("t".to_string(), Vec::new());
+        assert!(!dials(&plain, &go, &[]));
+
+        // Local Ollama on the default URL: recreated.
+        let mut local = Project::new("t".to_string(), Vec::new());
+        local.backend = Backend::Ollama;
+        local.ollama_config = Some(crate::models::OllamaConfig {
+            base_url: "http://host.docker.internal:11434".into(),
+            model_id: None,
+            haiku_model_id: None,
+            api_key: None,
+        });
+        assert!(dials(&local, &go, &[]));
+
+        // Ollama Cloud: no host involved.
+        let mut cloud = local.clone();
+        cloud.ollama_config.as_mut().unwrap().base_url = "https://ollama.com".into();
+        assert!(!dials(&cloud, &go, &[]));
+
+        // A blank per-project URL falls back to the global default.
+        let mut blank = local.clone();
+        blank.ollama_config.as_mut().unwrap().base_url = String::new();
+        let mut go_host = GlobalOllamaSettings::default();
+        go_host.base_url = Some("http://host.docker.internal:11434".into());
+        assert!(dials(&blank, &go_host, &[]));
+        assert!(!dials(&blank, &go, &[]));
+
+        // The URL only counts for the backend in use.
+        let mut switched = local.clone();
+        switched.backend = Backend::Anthropic;
+        assert!(!dials(&switched, &go, &[]));
+
+        // A custom env var (project or global) pointing at the host counts.
+        let env = [EnvVar { key: "MCP_URL".into(), value: "http://host.docker.internal:9000".into() }];
+        assert!(dials(&plain, &go, &env));
+        let mut with_env = plain.clone();
+        with_env.custom_env_vars = env.to_vec();
+        assert!(dials(&with_env, &go, &[]));
     }
 }

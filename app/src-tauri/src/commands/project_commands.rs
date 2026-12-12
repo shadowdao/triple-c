@@ -33,6 +33,7 @@ const PROJECT_SECRET_FIELDS: &[(&str, &str)] = &[
     ("/bedrock_config/aws_session_token", "aws-session-token"),
     ("/bedrock_config/aws_bearer_token", "aws-bearer-token"),
     ("/openai_compatible_config/api_key", "openai-compatible-api-key"),
+    ("/ollama_config/api_key", "ollama-api-key"),
 ];
 
 /// The keychain keys the caller sent an explicit `null` for.
@@ -108,6 +109,14 @@ fn store_secrets_for_project(project: &Project, explicitly_cleared: &[&str]) -> 
             explicitly_cleared,
         )?;
     }
+    if let Some(ref ollama) = project.ollama_config {
+        save_secret(
+            &project.id,
+            "ollama-api-key",
+            ollama.api_key.as_deref(),
+            explicitly_cleared,
+        )?;
+    }
     if let Some(ref oai_config) = project.openai_compatible_config {
         save_secret(
             &project.id,
@@ -131,6 +140,10 @@ pub(crate) fn load_secrets_for_project(project: &mut Project) {
         bedrock.aws_session_token = secure::get_project_secret(&project.id, "aws-session-token")
             .unwrap_or(None);
         bedrock.aws_bearer_token = secure::get_project_secret(&project.id, "aws-bearer-token")
+            .unwrap_or(None);
+    }
+    if let Some(ref mut ollama) = project.ollama_config {
+        ollama.api_key = secure::get_project_secret(&project.id, "ollama-api-key")
             .unwrap_or(None);
     }
     if let Some(ref mut oai_config) = project.openai_compatible_config {
@@ -1373,6 +1386,17 @@ async fn start_project_container_locked(
             && settings.global_ollama.base_url.as_deref().map(str::trim).unwrap_or("").is_empty()
         {
             return Err("Ollama base URL is required. Set it per-project or in global Ollama settings.".to_string());
+        }
+        // Per-project URL, falling back to the global default — the same
+        // resolution `workspace_env` uses for ANTHROPIC_BASE_URL.
+        let effective_url = Some(ollama.base_url.trim())
+            .filter(|u| !u.is_empty())
+            .or_else(|| settings.global_ollama.base_url.as_deref().map(str::trim))
+            .unwrap_or("");
+        if crate::models::is_ollama_cloud_url(effective_url)
+            && ollama.api_key.as_deref().map(str::trim).unwrap_or("").is_empty()
+        {
+            return Err("Ollama Cloud needs an API key. Create one at https://ollama.com/settings/keys and paste it into the project's Config → Model → API key.".to_string());
         }
     }
 

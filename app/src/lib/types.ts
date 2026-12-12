@@ -269,6 +269,9 @@ export interface OllamaConfig {
   /** Optional override for the model the `haiku` alias resolves to (the alias
    *  Claude Code uses for background work). Blank falls back to `model_id`. */
   haiku_model_id: string | null;
+  /** Ollama Cloud API key, sent as the bearer token. **Write-only** — see
+   *  `OpenAiCompatibleConfig.api_key` for why it is optional. */
+  api_key?: string | null;
 }
 
 /** llama.cpp (`llama-server`) — it natively implements the Anthropic Messages

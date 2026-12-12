@@ -206,8 +206,10 @@ Anthropic-backend project uses that token without its own login. See
 
 1. Stop the container first (most settings can only be changed while stopped).
 2. Open the project's **Config** tab and, under **Model**, set **Backend** to **Ollama**.
-3. Set the base URL of your Ollama server (defaults to `http://host.docker.internal:11434` for a local instance). Set the **Model** to the model you want to use (required).
-4. Make sure the model has been pulled in Ollama (e.g., `ollama pull qwen3.5:27b`) or used via Ollama cloud before starting.
+3. Choose a **Connection**:
+   - **Ollama Cloud** — paste your API key from [ollama.com/settings/keys](https://ollama.com/settings/keys). No Ollama install needed.
+   - **Local server** — set the base URL of your Ollama server (defaults to `http://host.docker.internal:11434` for one on this machine). Pull the model first (e.g., `ollama pull qwen3.5:27b`). On Linux, see [Reaching Ollama on Linux](#reaching-ollama-on-linux).
+4. Set the **Model** to the model you want to use (required).
 5. Start the container again.
 
 **llama.cpp:**
@@ -1009,23 +1011,44 @@ Per-project settings always override these global defaults.
 
 ## Ollama Configuration
 
-To use Claude Code with a local or remote Ollama server, set **Backend** to **Ollama** under **Config → Model**.
+To use Claude Code with Ollama Cloud, or with a local or remote Ollama server, set **Backend** to **Ollama** under **Config → Model**.
 
 ### Settings
 
-- **Base URL** — The URL of your Ollama server. Defaults to `http://host.docker.internal:11434`, which reaches a locally running Ollama instance from inside the container. For a remote server, use its IP or hostname (e.g., `http://192.168.1.100:11434`).
-- **Model ID** — **Required.** The model to use (e.g., `qwen3.5:27b`). The model must be pulled in Ollama before use — run `ollama pull <model>` or use it via Ollama cloud so it is available when the container starts.
+- **Connection** — **Ollama Cloud** or **Local server**. Cloud sets the base URL to `https://ollama.com`. Switching back to a local server deletes the stored API key, so your Ollama account key is never sent to another server.
+- **API key** (Ollama Cloud only) — **Required** for the cloud. Create one at [ollama.com/settings/keys](https://ollama.com/settings/keys). It is stored in your OS keychain, never in `projects.json`, and the field shows blank once saved; type a new key to replace it. Starting a cloud project without a key stops with an error saying so.
+- **Base URL** (Local server only) — The URL of your Ollama server. Defaults to `http://host.docker.internal:11434`, which reaches a locally running Ollama instance from inside the container. For a remote server, use its IP or hostname (e.g., `http://192.168.1.100:11434`). Do not use `localhost`: inside the container that is the container itself.
+- **Model ID** — **Required.** The model to use. For the cloud, a model from [Ollama's cloud library](https://ollama.com/search?c=cloud), named as the library lists it (e.g., `gemma4:31b`). For a local server, the model must be pulled first (`ollama pull <model>`).
 - **Background model** — Optional. See [Model Aliases and Background Calls](#model-aliases-and-background-calls). Leave blank to reuse the Model ID above.
 
 Global defaults for all three live under **Settings → Backends → Ollama Configuration** and are used whenever the matching per-project field is blank.
 
 ### How It Works
 
-Ollama natively implements the Anthropic Messages API at `POST /v1/messages`, which is the only thing Claude Code ever sends. Triple-C sets `ANTHROPIC_BASE_URL` to point Claude Code at your Ollama server instead of Anthropic's API. The `ANTHROPIC_AUTH_TOKEN` is set to `ollama` (required by Claude Code but not used for actual authentication). The `ANTHROPIC_DEFAULT_*_MODEL` aliases are pinned to your model — see [Model Aliases and Background Calls](#model-aliases-and-background-calls).
+Ollama natively implements the Anthropic Messages API at `POST /v1/messages`, which is the only thing Claude Code ever sends. Triple-C sets `ANTHROPIC_BASE_URL` to point Claude Code at your Ollama server (or `https://ollama.com`) instead of Anthropic's API. `ANTHROPIC_AUTH_TOKEN` carries your API key as a bearer token, which is how Ollama Cloud authenticates; with no key it is set to the placeholder `ollama`, which Claude Code requires and a local server ignores. The `ANTHROPIC_DEFAULT_*_MODEL` aliases are pinned to your model — see [Model Aliases and Background Calls](#model-aliases-and-background-calls).
 
 > **Note:** Ollama support is best-effort. Claude Code is designed for Anthropic models, so some features (tool use, extended thinking, prompt caching, etc.) may not work as expected with non-Anthropic models.
 
-> **Important:** The model must already be available in Ollama before starting the container. If using a local Ollama instance, pull the model first with `ollama pull <model-name>`. If using Ollama's cloud service, ensure the model has been used at least once so it is cached.
+> **Important:** With a local server, the model must already be available before starting the container: pull it first with `ollama pull <model-name>`. A local server signed in to Ollama (`ollama signin`) can also serve `:cloud` models; the **Ollama Cloud** connection needs neither.
+
+### Reaching Ollama on Linux
+
+With Docker Engine on Linux (not Docker Desktop, Rancher Desktop or OrbStack, which provide it themselves), containers do not get `host.docker.internal` automatically. Triple-C adds it to every project container, mapped to the Docker bridge gateway (normally `172.17.0.1`). A container that predates this is recreated on its next start if its model URL or a custom environment variable uses `host.docker.internal`.
+
+Two things on the host can still block the connection, and the Config tab shows this hint on Linux:
+
+1. **Ollama listens on `127.0.0.1` only by default**, which a container cannot reach. Make it listen on all interfaces:
+   ```bash
+   sudo systemctl edit ollama
+   # add:
+   # [Service]
+   # Environment="OLLAMA_HOST=0.0.0.0"
+   sudo systemctl restart ollama
+   ```
+   `0.0.0.0` also exposes Ollama to your network unless a firewall blocks port 11434.
+2. **A host firewall may drop traffic from containers.** Allow port 11434 in on the `docker0` interface, e.g. with ufw: `sudo ufw allow in on docker0 to any port 11434`.
+
+To check it from inside a running container: `curl http://host.docker.internal:11434/api/version`.
 
 ---
 

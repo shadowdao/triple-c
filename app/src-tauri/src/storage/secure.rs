@@ -48,6 +48,7 @@ pub const PROJECT_SECRET_KEYS: &[&str] = &[
     "aws-session-token",
     "aws-bearer-token",
     "openai-compatible-api-key",
+    "ollama-api-key",
 ];
 
 /// The keychain entry for one per-project secret, rejecting any key name not in

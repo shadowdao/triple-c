@@ -38,6 +38,10 @@ export interface SecretField {
    * Empty when untouched, so the key is absent and the stored secret stands.
    */
   patch: <K extends string>(key: K) => Partial<Record<K, string | null>>;
+  /** Empty the input and mark it untouched — for when the stored secret was
+   *  cleared some other way and a value typed earlier must not linger in the
+   *  hidden input, ready to be re-saved by a stray blur. */
+  reset: () => void;
 }
 
 export function useSecretField(projectId: string): SecretField {
@@ -66,7 +70,12 @@ export function useSecretField(projectId: string): SecretField {
     [edited, value],
   );
 
-  return { value, edited, setValue, patch };
+  const reset = useCallback(() => {
+    setValueRaw("");
+    setEdited(false);
+  }, []);
+
+  return { value, edited, setValue, patch, reset };
 }
 
 /**
