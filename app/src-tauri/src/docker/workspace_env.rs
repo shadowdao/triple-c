@@ -159,13 +159,29 @@ pub(crate) fn workspace_env(
     // Ollama configuration
     if project.backend == Backend::Ollama {
         if let Some(ref ollama) = project.ollama_config {
-            if let Some(url) = resolve_with_global(
+            let url = resolve_with_global(
                 Some(&ollama.base_url),
                 global_ollama.base_url.as_deref(),
-            ) {
+            );
+            if let Some(url) = url {
                 env.push(("ANTHROPIC_BASE_URL".to_string(), url.to_string()));
             }
-            env.push(("ANTHROPIC_AUTH_TOKEN".to_string(), "ollama".to_string()));
+            // Ollama Cloud authenticates with the API key as a bearer token,
+            // which is what ANTHROPIC_AUTH_TOKEN sends. A local server ignores
+            // the header, but Claude Code refuses a custom base URL with no
+            // credential at all, so blank sends Ollama's documented
+            // placeholder instead. The key goes only to ollama.com: if the
+            // effective URL has moved elsewhere (say the global default
+            // changed under a blank project URL), an Ollama account key must
+            // not be handed to that server.
+            let to_cloud = url.is_some_and(crate::models::is_ollama_cloud_url);
+            let token = ollama
+                .api_key
+                .as_deref()
+                .map(str::trim)
+                .filter(|k| to_cloud && !k.is_empty())
+                .unwrap_or("ollama");
+            env.push(("ANTHROPIC_AUTH_TOKEN".to_string(), token.to_string()));
             if let Some(model) = resolve_with_global(
                 ollama.model_id.as_deref(),
                 global_ollama.default_model_id.as_deref(),
@@ -581,10 +597,35 @@ mod tests {
             base_url: "http://ollama.local:11434".into(),
             model_id: Some("qwen3".into()),
             haiku_model_id: None,
+            api_key: None,
         });
         let mut c = case("ollama", p);
         c.global_ollama.default_haiku_model_id = Some("tiny".into());
         v.push(c);
+
+        // A key left beside a non-cloud URL is not sent: the env must match
+        // the keyless `ollama` case exactly, placeholder token included.
+        let mut p = proj(Backend::Ollama);
+        p.ollama_config = Some(OllamaConfig {
+            base_url: "http://ollama.local:11434".into(),
+            model_id: Some("qwen3".into()),
+            haiku_model_id: None,
+            api_key: Some("fake-ollama-cloud-key".into()),
+        });
+        let mut c = case("ollama_key_not_sent_locally", p);
+        c.global_ollama.default_haiku_model_id = Some("tiny".into());
+        v.push(c);
+
+        // Ollama Cloud: the key replaces the `ollama` placeholder as the
+        // bearer token. The fixture is obviously fake (see "Secrets").
+        let mut p = proj(Backend::Ollama);
+        p.ollama_config = Some(OllamaConfig {
+            base_url: "https://ollama.com".into(),
+            model_id: Some("gemma4:31b".into()),
+            haiku_model_id: None,
+            api_key: Some("  fake-ollama-cloud-key  ".into()),
+        });
+        v.push(case("ollama_cloud", p));
 
         let mut p = proj(Backend::LlamaCpp);
         p.llamacpp_config = Some(LlamaCppConfig {

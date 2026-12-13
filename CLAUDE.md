@@ -896,6 +896,22 @@ deliberately untouched. On AWS that whole command (not a copy of it) becomes the
 reattach; tmux reads an argument that *ends* in `;` as a command separator, so the scripts keep
 ending in a newline (`new_session_cmd` refuses otherwise).
 
+### `host.docker.internal` on native engines
+
+Docker Desktop resolves `host.docker.internal` itself; Docker Engine on Linux does not, so every
+default model URL (`http://host.docker.internal:11434`, `:8080`, `:4000`) failed DNS there.
+`create_container` adds `ExtraHosts: host.docker.internal:host-gateway` only when the **app runs on
+Linux** and the engine is not a VM product (Docker Desktop, Rancher Desktop, OrbStack) —
+`host_alias_needed`. VM engines resolve the name to the real host themselves; an explicit
+`host-gateway` would override that with the VM's bridge and cut containers off from the user's machine.
+`container_needs_recreation` reads the real `HostConfig.ExtraHosts` (no label: `docker commit` does not
+carry host config) and recreates a container lacking the alias **only** if the project dials it — the
+effective custom-endpoint base URL or a custom env var mentions `host.docker.internal`
+(`project_dials_host_alias`). Everyone else picks it up on the next natural recreation, because a
+recreation costs a snapshot commit. The alias reaches the bridge gateway, not host loopback, so the
+server must listen there: the Model section shows a Linux-only hint (`linuxListenHint`) for
+`OLLAMA_HOST=0.0.0.0` / `llama-server --host 0.0.0.0` and the `docker0` firewall rule.
+
 ### Container Lifecycle
 
 Containers use a **stop/start** model (not create/destroy). Installed packages persist across stops. The `.claude` config dir uses a named Docker volume (`triple-c-claude-config-{projectId}`), nested inside the home volume (`triple-c-home-{projectId}`), so OAuth tokens and Claude Code config survive container stop/start *and* container recreation.
@@ -1039,7 +1055,7 @@ security update. Migration is the non-destructive way out; Reset is the destruct
 Per-project, independently configured:
 - **Anthropic (OAuth)** — `claude login` in terminal, token persists in config volume
 - **AWS Bedrock** — Static keys, profile, or bearer token injected as env vars
-- **Ollama** — Connect to a local or remote Ollama server via `ANTHROPIC_BASE_URL` (e.g., `http://host.docker.internal:11434`)
+- **Ollama** — Connect to a local or remote Ollama server via `ANTHROPIC_BASE_URL` (e.g., `http://host.docker.internal:11434`), or to Ollama Cloud (`https://ollama.com`). The optional per-project API key (keychain `ollama-api-key`) becomes `ANTHROPIC_AUTH_TOKEN` (bearer); without one the placeholder `ollama` is sent. `is_ollama_cloud_url` (Rust) and `isOllamaCloudUrl` (`lib/localModelHints.ts`) must agree — both match the host exactly, and starting a cloud project with no key is refused. The UI's Local/Cloud switch is derived from the URL, not stored; leaving the cloud clears the key.
 - **llama.cpp** — Connect to a local or remote `llama-server` via `ANTHROPIC_BASE_URL` (e.g., `http://host.docker.internal:8080`, its default port)
 - **OpenAI Compatible** — Connect through a gateway implementing the **Anthropic Messages API** (LiteLLM) via `ANTHROPIC_BASE_URL` + `ANTHROPIC_AUTH_TOKEN`
 

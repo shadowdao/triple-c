@@ -1121,6 +1121,37 @@ pub struct OllamaConfig {
     /// Blank falls back to `model_id`. See [`Backend::uses_custom_endpoint`].
     #[serde(default)]
     pub haiku_model_id: Option<String>,
+    /// API key, sent as the bearer token (`ANTHROPIC_AUTH_TOKEN`). Required
+    /// for Ollama Cloud (`https://ollama.com`); a local server ignores it, so
+    /// blank sends the placeholder `ollama` instead. Lives in the OS keychain
+    /// as `ollama-api-key`, never in `projects.json`.
+    #[serde(skip_serializing, default)]
+    pub api_key: Option<String>,
+}
+
+/// True when `base_url` points at Ollama Cloud (`https://ollama.com`; Claude
+/// Code appends `/v1/messages` itself) rather than a self-hosted
+/// server — the case where an API key is required. Matches the host exactly
+/// (`ollama.com` / `www.ollama.com`), so a self-hosted server whose name merely
+/// contains "ollama" is not mistaken for the cloud.
+pub fn is_ollama_cloud_url(base_url: &str) -> bool {
+    // Parsed with the WHATWG rules (the `url` crate) because that is how
+    // Claude Code, a Node program, will read ANTHROPIC_BASE_URL. A hand-rolled
+    // split would disagree on inputs like `https://evil.example\@ollama.com`,
+    // which Node sends to evil.example, and the API key would follow. Only
+    // https with no userinfo counts: the key must not cross plain http.
+    let Ok(url) = url::Url::parse(base_url.trim()) else {
+        return false;
+    };
+    if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
+        return false;
+    }
+    let Some(url::Host::Domain(host)) = url.host() else {
+        return false;
+    };
+    // One trailing dot (the DNS root) names the same host.
+    let host = host.strip_suffix('.').unwrap_or(host);
+    host == "ollama.com" || host == "www.ollama.com"
 }
 
 /// llama.cpp (`llama-server`) configuration for a project.
@@ -1828,5 +1859,53 @@ mod tests {
         let mk = |n: usize| with_repos((0..n).map(|i| repo("https://h/r", None, &format!("r{i}"))).collect());
         assert!(validate_aws_workspace(&mk(20)).is_ok());
         assert!(validate_aws_workspace(&mk(21)).is_err());
+    }
+
+    #[test]
+    fn ollama_cloud_is_recognised_by_host_only() {
+        for url in [
+            "https://ollama.com",
+            "https://ollama.com/",
+            " https://OLLAMA.com ",
+            "https://www.ollama.com",
+            "https://ollama.com:443/v1",
+            "HTTPS://ollama.com",
+            "https://ollama.com./",
+        ] {
+            assert!(is_ollama_cloud_url(url), "{url}");
+        }
+        for url in [
+            // Node reads the backslash as a path separator: the request
+            // would go to evil.example, so the key must not be sent.
+            "https://evil.example\\@ollama.com",
+            "https://user:pass@ollama.com",
+            "http://ollama.com",
+            "ollama.com",
+            "https://ollama.com\u{0}.evil.example",
+            "http://host.docker.internal:11434",
+            "http://my-ollama.com.internal:11434",
+            "https://notollama.com",
+            "https://ollama.com.evil.example",
+            "http://192.168.1.10:11434/ollama.com",
+            "",
+        ] {
+            assert!(!is_ollama_cloud_url(url), "{url}");
+        }
+    }
+
+    #[test]
+    fn the_ollama_api_key_is_never_serialized() {
+        let cfg = OllamaConfig {
+            base_url: "https://ollama.com".into(),
+            model_id: None,
+            haiku_model_id: None,
+            api_key: Some("fake-key".into()),
+        };
+        let json = serde_json::to_string(&cfg).unwrap();
+        assert!(!json.contains("fake-key"), "{json}");
+        // Existing projects.json entries carry no key and must still load.
+        let old: OllamaConfig =
+            serde_json::from_str(r#"{"base_url":"http://x:11434","model_id":null}"#).unwrap();
+        assert!(old.api_key.is_none());
     }
 }

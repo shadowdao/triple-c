@@ -6,7 +6,8 @@ import ModelSection, {
   DEFAULT_OLLAMA_CONFIG,
 } from "./ModelSection";
 import { CUSTOM_ENDPOINT_BACKENDS } from "../../../../lib/types";
-import type { Backend, Project } from "../../../../lib/types";
+import type { AppSettings, Backend, Project } from "../../../../lib/types";
+import { useAppState } from "../../../../store/appState";
 
 const baseProject: Project = {
   id: "p1",
@@ -188,18 +189,21 @@ describe("ModelSection — background (haiku) model override", () => {
 
   it("saves a trimmed override, and clears it back to null when blanked", () => {
     renderSection({ backend: "ollama" });
+    // The default spells the key out as null; an untouched secret is dropped
+    // from the patch rather than sent as null (which would delete it).
+    const { api_key: _untouched, ...OLLAMA_DEFAULT_SAVED } = DEFAULT_OLLAMA_CONFIG;
     const field = screen.getByLabelText("Background model");
 
     fireEvent.change(field, { target: { value: "  qwen3.5:3b  " } });
     fireEvent.blur(field);
     expect(save).toHaveBeenCalledWith({
-      ollama_config: { ...DEFAULT_OLLAMA_CONFIG, haiku_model_id: "qwen3.5:3b" },
+      ollama_config: { ...OLLAMA_DEFAULT_SAVED, haiku_model_id: "qwen3.5:3b" },
     });
 
     fireEvent.change(field, { target: { value: "   " } });
     fireEvent.blur(field);
     expect(save).toHaveBeenCalledWith({
-      ollama_config: { ...DEFAULT_OLLAMA_CONFIG, haiku_model_id: null },
+      ollama_config: { ...OLLAMA_DEFAULT_SAVED, haiku_model_id: null },
     });
   });
 
@@ -245,5 +249,131 @@ describe("ModelSection — Bedrock on AWS", () => {
     unmount();
     renderSection({ ...bedrock("static_credentials"), host_id: "c1" } as Partial<Project>);
     expect(screen.queryByText(BEDROCK_PROFILE_ON_AWS)).toBeNull();
+  });
+});
+
+describe("ModelSection — Ollama Cloud", () => {
+  beforeEach(() => vi.clearAllMocks());
+
+  const ollama = (base_url: string) => ({
+    backend: "ollama" as const,
+    // As Rust sends it: the write-only key is absent, not null.
+    ollama_config: { base_url, model_id: "m", haiku_model_id: null },
+  });
+
+  it("switching to the cloud sets ollama.com and offers an API key field", () => {
+    renderSection(ollama("http://host.docker.internal:11434"));
+    expect(screen.queryByLabelText("API key")).not.toBeInTheDocument();
+
+    fireEvent.change(screen.getByLabelText("Connection"), { target: { value: "cloud" } });
+    // No key in the patch: switching must not touch a stored secret.
+    expect(save).toHaveBeenCalledWith({
+      ollama_config: { base_url: "https://ollama.com", model_id: "m", haiku_model_id: null },
+    });
+    expect(screen.getByLabelText("API key")).toBeInTheDocument();
+    expect(screen.queryByLabelText("Base URL")).not.toBeInTheDocument();
+  });
+
+  it("saves a typed key, and leaves the stored one alone on a bare blur", () => {
+    renderSection(ollama("https://ollama.com"));
+    const key = screen.getByLabelText("API key");
+
+    fireEvent.blur(key);
+    expect(save).toHaveBeenLastCalledWith({
+      ollama_config: { base_url: "https://ollama.com", model_id: "m", haiku_model_id: null },
+    });
+
+    fireEvent.change(key, { target: { value: "fake-key" } });
+    fireEvent.blur(key);
+    expect(save).toHaveBeenLastCalledWith({
+      ollama_config: {
+        base_url: "https://ollama.com",
+        model_id: "m",
+        haiku_model_id: null,
+        api_key: "fake-key",
+      },
+    });
+  });
+
+  it("typing the cloud URL into Base URL saves it before the key field replaces it", () => {
+    renderSection(ollama("http://host.docker.internal:11434"));
+    fireEvent.change(screen.getByLabelText("Base URL"), {
+      target: { value: "https://ollama.com" },
+    });
+    // The field is gone, so its blur never fires: the URL must already be saved.
+    expect(save).toHaveBeenCalledWith({
+      ollama_config: { base_url: "https://ollama.com", model_id: "m", haiku_model_id: null },
+    });
+    expect(screen.queryByLabelText("Base URL")).not.toBeInTheDocument();
+    expect(screen.getByLabelText("API key")).toBeInTheDocument();
+  });
+
+  it("switching back to a local server clears the key", () => {
+    renderSection(ollama("https://ollama.com"));
+    fireEvent.change(screen.getByLabelText("Connection"), { target: { value: "local" } });
+    expect(save).toHaveBeenCalledWith({
+      ollama_config: {
+        base_url: DEFAULT_OLLAMA_CONFIG.base_url,
+        model_id: "m",
+        haiku_model_id: null,
+        api_key: null,
+      },
+    });
+  });
+
+  it("warns that localhost is the container itself", () => {
+    renderSection(ollama("http://localhost:11434"));
+    expect(screen.getByRole("alert")).toHaveTextContent("localhost is the container itself");
+  });
+
+  it("gives the Linux listen-address hint only on Linux", () => {
+    renderSection(ollama("http://host.docker.internal:11434"));
+    expect(screen.queryByText(/OLLAMA_HOST=0\.0\.0\.0/)).not.toBeInTheDocument();
+
+    const ua = vi
+      .spyOn(navigator, "userAgent", "get")
+      .mockReturnValue("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/605.1.15");
+    try {
+      renderSection(ollama("http://host.docker.internal:11434"));
+      expect(screen.getByText(/OLLAMA_HOST=0\.0\.0\.0/)).toBeInTheDocument();
+    } finally {
+      ua.mockRestore();
+    }
+  });
+
+  it("a typed key does not reappear after Cloud → Local → Cloud", () => {
+    const { rerender } = renderSection(ollama("https://ollama.com"));
+    fireEvent.change(screen.getByLabelText("API key"), { target: { value: "fake-key" } });
+    fireEvent.change(screen.getByLabelText("Connection"), { target: { value: "local" } });
+    fireEvent.change(screen.getByLabelText("Connection"), { target: { value: "cloud" } });
+    rerender(
+      <ModelSection
+        project={{ ...baseProject, ...ollama("https://ollama.com") }}
+        save={save}
+        disabled={false}
+      />,
+    );
+    expect(screen.getByLabelText("API key")).toHaveValue("");
+  });
+
+  it("treats a cloud global default as cloud when the project URL is blank", () => {
+    const before = useAppState.getState().appSettings;
+    useAppState.setState({
+      appSettings: {
+        ...(before ?? {}),
+        global_ollama: {
+          base_url: "https://ollama.com",
+          default_model_id: null,
+          default_haiku_model_id: null,
+        },
+      } as AppSettings,
+    });
+    try {
+      renderSection(ollama(""));
+      expect(screen.getByLabelText("Connection")).toHaveValue("cloud");
+      expect(screen.getByLabelText("API key")).toBeInTheDocument();
+    } finally {
+      useAppState.setState({ appSettings: before });
+    }
   });
 });

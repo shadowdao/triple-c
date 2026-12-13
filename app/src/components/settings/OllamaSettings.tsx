@@ -31,7 +31,7 @@ export default function OllamaSettings() {
         </p>
 
         <div>
-          <span className="text-[var(--text-secondary)] text-xs block mb-1">Default Base URL<Tooltip text="URL of your Ollama server. Used when a per-project Ollama base URL is blank." /></span>
+          <span className="text-[var(--text-secondary)] text-xs block mb-1">Default Base URL<Tooltip text="URL of your Ollama server, or https://ollama.com for Ollama Cloud. Used when a per-project Ollama base URL is blank. The Ollama Cloud API key is set per project, under Config → Model." /></span>
           <input
             type="text"
             value={globalOllama.base_url ?? ""}
