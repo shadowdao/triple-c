@@ -28,7 +28,8 @@ const HEALTH_TIMEOUT: Duration = Duration::from_secs(3);
 pub struct Peer(pub SocketAddr);
 
 /// Serves `router` until `stop` completes. Then no new connection is taken,
-/// and the running requests have `grace` to finish.
+/// `closing` is run, and the running requests have `grace` to finish.
+/// WebSockets are not among those: `closing` must end them.
 ///
 /// A connection is closed if the headers of a request have not arrived within
 /// `header_timeout`, counted from its start or from the answer to the request
@@ -37,6 +38,7 @@ pub async fn serve(
     mut listener: TcpListener,
     router: Router,
     stop: impl Future<Output = ()>,
+    closing: impl Future<Output = ()>,
     header_timeout: Duration,
     grace: Duration,
 ) {
@@ -57,6 +59,7 @@ pub async fn serve(
     }
     drop(listener);
     drop(stopping);
+    closing.await;
     let finished = async { while connections.join_next().await.is_some() {} };
     let _ = tokio::time::timeout(grace, finished).await;
 }
@@ -70,6 +73,8 @@ async fn connection(
     header_timeout: Duration,
     mut stopping: watch::Receiver<()>,
 ) {
+    // What is typed in a terminal goes out at once. An error matters to nobody.
+    let _ = stream.set_nodelay(true);
     let router = TowerToHyperService::new(router);
     let service = service_fn(move |mut request: Request<Incoming>| {
         request.extensions_mut().insert(peer);

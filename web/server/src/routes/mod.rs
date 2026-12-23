@@ -11,6 +11,7 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{delete, get, post, put, MethodRouter};
 use axum::{Json, Router};
+use sqlx::{Postgres, Transaction};
 
 use crate::auth::session::is_secure;
 use crate::auth::{guard, Access, Rule};
@@ -32,7 +33,7 @@ mod systems;
 mod teams;
 mod users;
 
-pub use connect::report_refused as report_refused_connections;
+pub use connect::{report_refused as report_refused_connections, ConnectTiming};
 pub use limit::{ConnectLimit, SignInLimit};
 pub use sign_in::{prune as prune_sign_ins, report_turned_away};
 
@@ -328,6 +329,22 @@ async fn report(count: Arc<AtomicU64>, period: Duration, what: &str) {
             tracing::info!("{what} in the last {seconds} seconds: {count}");
         }
     }
+}
+
+/// Commits `tx` and then calls `then`, which tells the hub what has changed.
+/// That happens even if the client hangs up meanwhile, and after an error too:
+/// the change may have been saved, and a machine that is still welcome calls
+/// again.
+async fn commit_then(
+    tx: Transaction<'static, Postgres>,
+    then: impl FnOnce() + Send + 'static,
+) -> anyhow::Result<()> {
+    let committed = tokio::spawn(async move {
+        let committed = tx.commit().await;
+        then();
+        committed
+    });
+    committed.await?.map_err(Into::into)
 }
 
 async fn healthz() -> Json<serde_json::Value> {

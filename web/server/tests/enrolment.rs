@@ -859,6 +859,7 @@ async fn served(state: AppState) -> (SocketAddr, JoinHandle<()>) {
         listener,
         router(state),
         std::future::pending(),
+        std::future::ready(()),
         Duration::from_secs(60),
         Duration::ZERO,
     ));
@@ -876,17 +877,6 @@ async fn call(service: SocketAddr, from: &str, authorization: &str) -> TcpStream
     );
     stream.write_all(request.as_bytes()).await.unwrap();
     stream
-}
-
-/// Everything the service answers until it closes the connection.
-async fn answer(mut stream: TcpStream) -> Vec<u8> {
-    let mut answer = Vec::new();
-    let read = stream.read_to_end(&mut answer);
-    tokio::time::timeout(Duration::from_secs(5), read)
-        .await
-        .expect("the connection was not closed")
-        .unwrap();
-    answer
 }
 
 /// The status of the answer.
@@ -996,7 +986,6 @@ async fn hanging_up_early_is_no_failure_of_a_good_machine() {
     common::drop_test_db(pool).await;
 }
 
-/// Until the service keeps connections, it closes them.
 #[tokio::test]
 async fn a_machine_gets_a_websocket() {
     let pool = common::test_db().await;
@@ -1006,12 +995,9 @@ async fn a_machine_gets_a_websocket() {
     let (service, server) = served(common::state(pool.clone())).await;
 
     // The proxy is not trusted here.
-    let answer = answer(call(service, HOME, &authorization).await).await;
+    let status = status_of(call(service, HOME, &authorization).await).await;
 
-    let text = String::from_utf8_lossy(&answer);
-    assert!(text.starts_with("HTTP/1.1 101 "), "{text}");
-    // An empty close message.
-    assert!(answer.ends_with(b"\r\n\r\n\x88\x00"), "{answer:?}");
+    assert_eq!(status, "HTTP/1.1 101");
     assert_eq!(states(&pool, system).await, ["active"]);
     let entries = entries(&pool).await;
     assert_eq!(entries[0].address.as_deref(), Some("127.0.0.1"));

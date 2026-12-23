@@ -19,6 +19,19 @@ async fn listener() -> (TcpListener, SocketAddr) {
     (listener, address)
 }
 
+/// Waits until nobody can connect. A process that another test here is starting
+/// has a copy of the listener for a moment.
+async fn refuses(address: SocketAddr) {
+    let refused = async {
+        while TcpStream::connect(address).await.is_ok() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), refused)
+        .await
+        .expect("it still takes connections");
+}
+
 /// Sends a GET and returns everything that comes back.
 async fn request(address: SocketAddr, path: &str) -> String {
     let mut stream = TcpStream::connect(address).await.unwrap();
@@ -55,7 +68,14 @@ async fn slow_server(
     let stopped = async move {
         let _ = stopped.await;
     };
-    let server = tokio::spawn(serve(listener, router, stopped, HEADER_TIMEOUT, grace));
+    let server = tokio::spawn(serve(
+        listener,
+        router,
+        stopped,
+        std::future::ready(()),
+        HEADER_TIMEOUT,
+        grace,
+    ));
     (address, arrivals, stop, server)
 }
 
@@ -68,10 +88,56 @@ async fn stopping_finishes_the_running_request_and_takes_no_new_one() {
     stop.send(()).unwrap();
     tokio::time::sleep(Duration::from_millis(100)).await;
 
-    assert!(TcpStream::connect(address).await.is_err());
+    refuses(address).await;
     assert!(!server.is_finished());
     assert!(running.await.unwrap().ends_with("finished"));
     server.await.unwrap();
+}
+
+/// The time for the running requests starts after what closes the WebSockets,
+/// and nobody gets a new one meanwhile.
+#[tokio::test]
+async fn closing_comes_before_the_grace_period() {
+    let (listener, address) = listener().await;
+    let grace = Duration::from_millis(200);
+    let (closing, was_closing) = oneshot::channel();
+    let (go_on, may_go_on) = oneshot::channel::<()>();
+    let closing = async move {
+        closing.send(()).unwrap();
+        let _ = may_go_on.await;
+    };
+    let (arrived, mut arrivals) = mpsc::unbounded_channel();
+    let slow = get(async move || {
+        arrived.send(()).unwrap();
+        std::future::pending::<()>().await
+    });
+    let (stop, stopped) = oneshot::channel::<()>();
+    let stopped = async move {
+        let _ = stopped.await;
+    };
+    let router = Router::new().route("/slow", slow);
+    let server = tokio::spawn(serve(
+        listener,
+        router,
+        stopped,
+        closing,
+        HEADER_TIMEOUT,
+        grace,
+    ));
+    let running = tokio::spawn(request(address, "/slow"));
+    arrivals.recv().await.unwrap();
+
+    stop.send(()).unwrap();
+    was_closing.await.unwrap();
+    refuses(address).await;
+    tokio::time::sleep(grace * 2).await;
+    assert!(!server.is_finished());
+
+    let start = Instant::now();
+    go_on.send(()).unwrap();
+    server.await.unwrap();
+    assert!(start.elapsed() >= grace);
+    running.abort();
 }
 
 #[tokio::test]
@@ -105,6 +171,7 @@ async fn a_client_must_send_its_headers_in_time() {
         listener,
         router,
         std::future::pending(),
+        std::future::ready(()),
         header_timeout,
         Duration::ZERO,
     ));
@@ -139,6 +206,7 @@ async fn a_client_that_trickles_its_headers_is_cut_off() {
         listener,
         Router::new(),
         std::future::pending(),
+        std::future::ready(()),
         header_timeout,
         Duration::ZERO,
     ));
@@ -163,6 +231,7 @@ async fn the_health_check_asks_a_running_service() {
         listener,
         router,
         std::future::pending(),
+        std::future::ready(()),
         HEADER_TIMEOUT,
         Duration::ZERO,
     ));
@@ -183,6 +252,7 @@ async fn the_health_check_refuses_another_answer() {
         listener,
         Router::new(),
         std::future::pending(),
+        std::future::ready(()),
         HEADER_TIMEOUT,
         Duration::ZERO,
     ));

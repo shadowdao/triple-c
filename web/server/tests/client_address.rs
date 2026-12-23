@@ -284,6 +284,7 @@ async fn activity_records_the_address() {
             listener,
             service,
             std::future::pending(),
+            std::future::ready(()),
             Duration::from_secs(60),
             Duration::ZERO,
         ));

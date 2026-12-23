@@ -1,8 +1,9 @@
 name: Web Service
 
-# Format, lint and test the web service (web/server) and the crate it shares
-# with the connector (web/mux), and build the service's image (web/Dockerfile),
-# which is not published. The service's tests run against a real
+# Format, lint and test the web service (web/server), the crate it shares with
+# the connector (web/mux) and the tests with the real in-container agent
+# (web/e2e), and build the service's image (web/Dockerfile), which is not
+# published. The service's tests run against a real
 # PostgreSQL, started here as a throwaway container. The test that needs a real
 # Authentik is ignored here.
 
@@ -11,6 +12,8 @@ on:
     branches: [main]
     paths:
       - "web/**"
+      # web/e2e tests the service with it.
+      - "container/triple-c-agent/**"
       - ".gitea/workflows/web.yml"
   workflow_dispatch:
 
@@ -94,6 +97,16 @@ jobs:
           export PATH="$HOME/.cargo/bin:$PATH"
           cargo test --locked
 
+      # A crate of its own, because the service's image is built without the
+      # agent. It needs no database.
+      - name: Test with the real agent
+        working-directory: ./web/e2e
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo fmt --check
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked
+
       # Known vulnerabilities in the locked dependencies, and those nobody
       # maintains. The exceptions are in web/server/.cargo/audit.toml. Does
       # nothing if the runner has this version already.
@@ -103,6 +116,8 @@ jobs:
           export PATH="$HOME/.cargo/bin:$PATH"
           cargo install cargo-audit --version 0.22.2 --locked
           cargo audit --deny warnings
+          # With the same exceptions: it has the same dependencies.
+          cargo audit --deny warnings --file ../e2e/Cargo.lock
 
       - name: Audit the shared crate
         working-directory: ./web/mux

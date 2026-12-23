@@ -7,14 +7,18 @@ use std::time::Duration;
 use anyhow::Result;
 use axum::Router;
 use sqlx::PgPool;
+use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
 
 pub mod activity;
+pub mod agent;
 pub mod auth;
 pub mod client_address;
 pub mod config;
 pub mod crypto;
 pub mod db;
 pub mod error;
+pub mod hub;
 pub mod log;
 pub mod routes;
 pub mod secrets;
@@ -45,6 +49,14 @@ pub struct AppState {
     pub refused_connections: Arc<AtomicU64>,
     /// [`BODY_TIMEOUT`], except in tests.
     pub body_timeout: Duration,
+    pub hub: hub::Hub,
+    /// The defaults, except in tests.
+    pub connect_timing: routes::ConnectTiming,
+    /// Cancelled when the service stops. Every WebSocket must then close with
+    /// 1001.
+    pub stopping: CancellationToken,
+    /// Has a token of every WebSocket until it is closed.
+    pub sockets: TaskTracker,
 }
 
 impl AppState {
@@ -60,7 +72,20 @@ impl AppState {
             connect_limit: Arc::default(),
             refused_connections: Arc::default(),
             body_timeout: BODY_TIMEOUT,
+            hub: hub::Hub::default(),
+            connect_timing: routes::ConnectTiming::default(),
+            stopping: CancellationToken::new(),
+            sockets: TaskTracker::new(),
         })
+    }
+
+    /// Tells every WebSocket that the service stops, and waits until each has
+    /// told its client, or for a little longer than that may take.
+    pub async fn close_sockets(&self) {
+        self.stopping.cancel();
+        self.sockets.close();
+        let limit = self.connect_timing.goodbye + Duration::from_secs(1);
+        let _ = tokio::time::timeout(limit, self.sockets.wait()).await;
     }
 }
 

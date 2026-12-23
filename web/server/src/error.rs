@@ -21,6 +21,8 @@ pub enum ApiError {
     Timeout,
     /// Over a limit that has room again after this long.
     TooMany(Duration),
+    /// A system cannot do its part now. Never what the system itself said.
+    Unavailable(&'static str),
     Internal(anyhow::Error),
 }
 
@@ -69,6 +71,7 @@ impl IntoResponse for ApiError {
                 StatusCode::TOO_MANY_REQUESTS,
                 "too many attempts; try again later".into(),
             ),
+            ApiError::Unavailable(message) => (StatusCode::SERVICE_UNAVAILABLE, message.into()),
             ApiError::Internal(cause) => {
                 tracing::error!("internal error: {cause:#}");
                 (StatusCode::INTERNAL_SERVER_ERROR, "internal error".into())
@@ -132,6 +135,11 @@ mod tests {
                 ApiError::TooMany(Duration::from_secs(1)),
                 StatusCode::TOO_MANY_REQUESTS,
                 "too many attempts; try again later",
+            ),
+            (
+                ApiError::Unavailable("the system is not connected"),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "the system is not connected",
             ),
         ] {
             let expected = serde_json::json!({ "error": message });

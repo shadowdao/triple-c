@@ -65,6 +65,16 @@ pub enum State {
     Active,
 }
 
+/// A machine that proved to be a system, and whose the system is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::FromRow)]
+pub struct Caller {
+    pub owner: Uuid,
+    pub system: SystemId,
+    pub credential: CredentialId,
+    /// As it was then.
+    pub state: State,
+}
+
 /// Lets one machine become a system, once.
 pub struct EnrolmentToken(String);
 
@@ -219,16 +229,16 @@ pub async fn new_enrolment(
 /// owner is not blocked. The first use of a token enrols the machine, which is
 /// recorded with the `address` it came from.
 ///
-/// The credential may be revoked as soon as this returns.
+/// The credential may be revoked as soon as this returns: see [`standing`].
 pub async fn authenticate(
     pool: &PgPool,
     presented: Presented,
     address: Option<IpAddr>,
     now: DateTime<Utc>,
-) -> Result<Option<(SystemId, CredentialId, State)>> {
-    let found = match presented {
+) -> Result<Option<Caller>> {
+    let found: Option<Caller> = match presented {
         Presented::Credential(credential) => sqlx::query_as(
-            "SELECT s.id, c.id, c.state
+            "SELECT s.owner_id AS owner, s.id AS system, c.id AS credential, c.state
              FROM credentials c
              JOIN systems s ON s.id = c.system_id
              JOIN users u ON u.id = s.owner_id
@@ -242,13 +252,35 @@ pub async fn authenticate(
             enrol(pool, &token, &credential, address, now).await?
         }
     };
-    if let Some((_, credential, _)) = found {
-        note_use(pool, credential, now).await?;
+    if let Some(caller) = found {
+        note_use(pool, caller.credential, now).await?;
     }
     Ok(found)
 }
 
-async fn note_use(pool: &PgPool, credential: CredentialId, now: DateTime<Utc>) -> Result<()> {
+/// What a credential is good for now, or `None` if it is revoked or the owner
+/// of its system is blocked.
+pub(crate) async fn standing(pool: &PgPool, credential: CredentialId) -> Result<Option<State>> {
+    sqlx::query_scalar(
+        "SELECT c.state
+         FROM credentials c
+         JOIN systems s ON s.id = c.system_id
+         JOIN users u ON u.id = s.owner_id
+         WHERE c.id = $1 AND c.state <> 'revoked' AND NOT u.blocked",
+    )
+    .bind(credential)
+    .fetch_optional(pool)
+    .await
+    .context("cannot look up a credential")
+}
+
+/// Notes that a machine uses the credential, if that was not done in the last
+/// minute.
+pub(crate) async fn note_use(
+    pool: &PgPool,
+    credential: CredentialId,
+    now: DateTime<Utc>,
+) -> Result<()> {
     sqlx::query(
         "UPDATE credentials SET last_seen_at = $2
          WHERE id = $1 AND (last_seen_at IS NULL OR last_seen_at <= $3)",
@@ -268,7 +300,7 @@ async fn enrol(
     credential: &Credential,
     address: Option<IpAddr>,
     now: DateTime<Utc>,
-) -> Result<Option<(SystemId, CredentialId, State)>> {
+) -> Result<Option<Caller>> {
     let (token, credential) = (hash(&token.0), hash(&credential.0));
     let mut tx = pool.begin().await.context("cannot enrol a machine")?;
     // Only to know what to lock. A made-up or expired token locks nothing.
@@ -284,6 +316,12 @@ async fn enrol(
     .context("cannot look up an enrolment")?;
     let Some(system) = system else {
         return Ok(None);
+    };
+    let caller = |credential, state| Caller {
+        owner: system.owner_id,
+        system: system.id,
+        credential,
+        state,
     };
     let owner = users::lock_rows(&mut tx, &[system.owner_id]).await?;
     if owner.iter().all(|owner| owner.blocked) {
@@ -323,7 +361,7 @@ async fn enrol(
                 None
             }
         };
-        return Ok(state.map(|state| (system.id, id, state)));
+        return Ok(state.map(|state| caller(id, state)));
     }
 
     let has_active: bool = sqlx::query_scalar(
@@ -375,7 +413,7 @@ async fn enrol(
     };
     activity::record(&mut tx, entry).await?;
     tx.commit().await.context("cannot enrol a machine")?;
-    Ok(Some((system.id, id, state)))
+    Ok(Some(caller(id, state)))
 }
 
 /// Makes a pending credential the system's active one. Every other credential

@@ -6,6 +6,7 @@ use axum::http::StatusCode;
 use axum::Json;
 use serde_json::{json, Value};
 
+use super::commit_then;
 use super::extract::Id;
 use crate::activity::{self, Entry, Outcome};
 use crate::auth::{authorize_change, Access, CurrentUser};
@@ -24,8 +25,7 @@ pub async fn list(
             json!({
                 "id": system.id.0,
                 "name": system.name,
-                // No connection is kept yet.
-                "connected": false,
+                "connected": state.hub.is_connected(system.id),
                 "last_seen": system.last_seen.map(|at| at.to_rfc3339()),
             })
         })
@@ -52,6 +52,9 @@ pub async fn disconnect(
         detail: json!({ "revoked": revoked }),
     };
     activity::record(&mut tx, entry).await?;
-    tx.commit().await.context("cannot disconnect a system")?;
+    let hub = state.hub.clone();
+    commit_then(tx, move || hub.disconnect_system(system.id))
+        .await
+        .context("cannot disconnect a system")?;
     Ok(StatusCode::NO_CONTENT)
 }

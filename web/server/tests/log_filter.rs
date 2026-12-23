@@ -1,4 +1,4 @@
-//! That no setting makes the service log what terminals carry. In a test binary
+//! That no setting makes the service log what connections to systems carry. In a test binary
 //! of its own, because the `log` crate has one logger for the whole process.
 
 use log::Level;
@@ -24,7 +24,7 @@ fn shown(setting: Option<&str>, target: &str) -> Vec<Level> {
 }
 
 #[test]
-fn no_setting_raises_yamux_above_warn() {
+fn no_setting_raises_what_carries_connections_above_warn() {
     let all: Vec<Level> = Level::iter().collect();
     let warn = [Level::Error, Level::Warn];
     for setting in [
@@ -43,6 +43,16 @@ fn no_setting_raises_yamux_above_warn() {
             "yamux::frame::io",
         ] {
             assert_eq!(shown(setting, target), warn, "{setting:?} {target}");
+        }
+    }
+    // They log the token of a system's agent.
+    for target in ["tungstenite", "tokio_tungstenite"] {
+        let module = format!("{target}::handshake");
+        let settings = ["trace", "TARGET=trace", "TARGET::handshake=trace,info"];
+        for setting in settings.map(|setting| setting.replace("TARGET", target)) {
+            for target in [target, &module] {
+                assert_eq!(shown(Some(&setting), target), warn, "{setting} {target}");
+            }
         }
     }
     // It is capped, not set: less can be asked for.

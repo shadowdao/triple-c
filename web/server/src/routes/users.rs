@@ -9,6 +9,7 @@ use axum::Json;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+use super::commit_then;
 use super::extract::{ApiJson, Id};
 use crate::activity::{self, Entry, Outcome, Target};
 use crate::auth::{authorize_change, session, Access, CurrentUser};
@@ -84,7 +85,15 @@ pub async fn set_blocked(
         "unblock"
     };
     activity::record(&mut tx, entry(admin, action, &user, json!({}))).await?;
-    tx.commit().await.context("cannot block a user")?;
+    let hub = state.hub.clone();
+    let disconnect = move || {
+        if blocked {
+            hub.disconnect_user(id);
+        }
+    };
+    commit_then(tx, disconnect)
+        .await
+        .context("cannot block a user")?;
     Ok(StatusCode::NO_CONTENT)
 }
 

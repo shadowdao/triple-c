@@ -19,6 +19,7 @@ use uuid::Uuid;
 
 pub mod enrol;
 pub mod log;
+pub mod machine;
 pub mod provider;
 pub mod sign_in;
 

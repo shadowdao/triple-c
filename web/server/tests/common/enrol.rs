@@ -51,9 +51,9 @@ pub type Found = Option<(SystemId, CredentialId, State)>;
 /// What the service makes of this `Authorization` header at `now`.
 pub async fn authenticate_at(pool: &PgPool, authorization: &str, now: DateTime<Utc>) -> Found {
     let presented = Presented::parse(authorization).expect("not in the right form");
-    systems::authenticate(pool, presented, None, now)
-        .await
-        .unwrap()
+    let caller = systems::authenticate(pool, presented, None, now).await;
+    let caller = caller.unwrap();
+    caller.map(|caller| (caller.system, caller.credential, caller.state))
 }
 
 pub async fn authenticate(pool: &PgPool, authorization: &str) -> Found {

@@ -63,8 +63,9 @@ async fn run() -> Result<(), String> {
         state.refused_connections.clone(),
         REPORT_EVERY,
     ));
-    let app = triple_c_web::app(state);
-    serve::serve(listener, app, stop, HEADER_TIMEOUT, GRACE).await;
+    let app = triple_c_web::app(state.clone());
+    let closing = state.close_sockets();
+    serve::serve(listener, app, stop, closing, HEADER_TIMEOUT, GRACE).await;
     Ok(())
 }
 

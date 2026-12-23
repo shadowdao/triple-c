@@ -281,7 +281,8 @@ tcw() {    # The cookie goes through a pipe, so that other users of this machine
 tcw "$TCW_URL/api/users"
 ```
 
-End the user's sessions, or block them, which also ends their sessions:
+End the user's sessions, or block them, which also ends their sessions and the connections of
+their systems (these come back by themselves once the user is unblocked):
 
 ```sh
 TCW_USER=00000000-0000-0000-0000-000000000000    # the id from the list
