@@ -72,8 +72,9 @@ pub struct SecretView {
     /// Raised with every new value.
     pub version: i32,
     pub updated_at: DateTime<Utc>,
-    /// The label of whoever changed it last, as it was then.
-    pub changed_by: Option<String>,
+    /// The label of whoever set the value, as it was then. A new name or
+    /// `required` does not change it.
+    pub value_set_by: Option<String>,
     pub can_manage: bool,
 }
 
@@ -81,7 +82,7 @@ pub struct SecretView {
 macro_rules! columns {
     () => {
         "s.id, s.team_id, s.user_id, s.kind, s.name, s.meta, s.required, s.version, s.updated_at, \
-         s.changed_by"
+         s.value_set_by"
     };
 }
 
@@ -96,7 +97,7 @@ struct Row {
     required: bool,
     version: i32,
     updated_at: DateTime<Utc>,
-    changed_by: Option<String>,
+    value_set_by: Option<String>,
 }
 
 impl Row {
@@ -119,7 +120,7 @@ impl Row {
             required: self.required,
             version: self.version,
             updated_at: self.updated_at,
-            changed_by: self.changed_by,
+            value_set_by: self.value_set_by,
             can_manage,
         }
     }
@@ -358,7 +359,7 @@ pub async fn insert(
     // The store fills in what is sealed, in this transaction.
     let row: Row = sqlx::query_as(concat!(
         "INSERT INTO secrets AS s
-             (id, scope, team_id, user_id, kind, name, meta, required, changed_by,
+             (id, scope, team_id, user_id, kind, name, meta, required, value_set_by,
               updated_at, sealed)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, clock_timestamp(), '')
          RETURNING ",
@@ -393,7 +394,8 @@ pub async fn update(
 ) -> Result<(), ApiError> {
     sqlx::query(
         "UPDATE secrets SET name = $2, required = $3, meta = coalesce($4, meta),
-             version = version + $5, changed_by = $6, updated_at = clock_timestamp()
+             version = version + $5, value_set_by = coalesce($6, value_set_by),
+             updated_at = clock_timestamp()
          WHERE id = $1",
     )
     .bind(secret.id)
@@ -401,7 +403,7 @@ pub async fn update(
     .bind(required)
     .bind(value.map(SecretValue::meta))
     .bind(i32::from(value.is_some()))
-    .bind(&actor.label)
+    .bind(value.map(|_| &actor.label))
     .execute(&mut **tx)
     .await
     .map_err(|error| refused(error, "cannot change a secret"))?;

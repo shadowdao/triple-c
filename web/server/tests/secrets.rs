@@ -844,27 +844,32 @@ async fn a_manager_cannot_set_a_variable_that_runs_code() {
 }
 
 #[tokio::test]
-async fn usable_secrets_say_who_changed_them_last() {
+async fn usable_secrets_say_who_set_the_value() {
     let setup = setup().await;
     let team = setup.team("team").await;
     setup.own(setup.member, "own").await;
     setup.own(setup.admin, "other").await;
-    let changed_by = async || -> Vec<(String, Option<String>)> {
+    let value_set_by = async || -> Vec<(String, Option<String>)> {
         let usable = secrets::usable_by(&setup.pool, setup.member, Utc::now()).await;
         let usable = usable.unwrap().into_iter();
-        usable.map(|view| (view.name, view.changed_by)).collect()
+        usable.map(|view| (view.name, view.value_set_by)).collect()
     };
     let by = |name: &str, label: &str| (name.to_owned(), Some(format!("{label}@example.com")));
 
-    assert_eq!(changed_by().await, [by("own", "max"), by("team", "lea")]);
+    assert_eq!(value_set_by().await, [by("own", "max"), by("team", "lea")]);
+    // An admin's other changes do not hide that a manager set the value.
+    for change in [
+        json!({ "name": "team-2" }),
+        json!({ "name": "team-2", "required": true }),
+    ] {
+        let reply = setup.put(setup.admin, team, change).await;
+        assert_eq!(reply.status, StatusCode::NO_CONTENT);
+        let expected = [by("own", "max"), by("team-2", "lea")];
+        assert_eq!(value_set_by().await, expected);
+    }
     let change = json!({ "name": "team", "value": env("other") });
     setup.put(setup.admin, team, change).await;
-    assert_eq!(changed_by().await, [by("own", "max"), by("team", "root")]);
-    // Not a change.
-    setup
-        .put(setup.manager, team, json!({ "name": "team" }))
-        .await;
-    assert_eq!(changed_by().await, [by("own", "max"), by("team", "root")]);
+    assert_eq!(value_set_by().await, [by("own", "max"), by("team", "root")]);
 
     setup.done().await;
 }
