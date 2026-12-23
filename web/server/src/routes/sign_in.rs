@@ -304,14 +304,10 @@ fn stale(reason: &'static str) -> Refusal {
 }
 
 /// A page for the visitor. The message is one of ours, so there is nothing to
-/// escape, and the page has no script or style, which the policy forbids.
+/// escape. The page has no script, and nothing inline, which the policy forbids.
 fn page(refusal: &Refusal) -> Response {
-    let html = format!(
-        "<!doctype html>\n<html lang=\"en\">\n<head><meta charset=\"utf-8\">\
-         <title>Sign-in failed</title></head>\n<body>\n<h1>Sign-in failed</h1>\n<p>{}</p>\n\
-         <p><a href=\"/auth/sign-in\">Try again</a></p>\n</body>\n</html>\n",
-        refusal.message
-    );
+    let html = include_str!("../../static/sign-in-failed.html");
+    let html = html.replace("{message}", refusal.message);
     (refusal.status, Html(html)).into_response()
 }
 

@@ -1,0 +1,791 @@
+/* The look of every page. The names of the colours are those of the desktop app
+   (app/src/index.css), and so are the dark values. Colours, sizes and spaces
+   come only from the properties below. */
+
+:root {
+  color-scheme: light dark;
+
+  --bg-primary: #e8edf4;
+  --bg-secondary: #f8fafc;
+  --bg-tertiary: #d9e1eb;
+  --bg-overlay: #ffffff;
+  --shadow-overlay: 0 12px 32px rgba(20, 40, 70, 0.22);
+  --border-color: #c3cdd9;
+  /* For what can be used, which must be seen by its border. */
+  --border-control: #707c8c;
+  --text-primary: #101822;
+  --text-secondary: #475364;
+  --text-disabled: #6b7685;
+  /* `accent` is for text, `accent-emphasis` for behind white text. */
+  --accent: #0b57c4;
+  --accent-emphasis: #1a66dd;
+  --accent-emphasis-hover: #0f52bd;
+  --success: #146c2e;
+  --warning: #7d4e00;
+  --error: #b42318;
+  --focus-ring: #0b57c4;
+
+  /* The logo: its open frame and its prompt. */
+  --logo-frame: #3d8df5;
+  --logo-prompt: #f0821e;
+
+  /* The terminal is dark in both, as programs in it expect. The same values
+     are in terminal.js. */
+  --terminal-bg: #0d1117;
+
+  --radius-control: 6px;
+  --radius-panel: 10px;
+
+  --space-1: 0.25rem;
+  --space-2: 0.5rem;
+  --space-3: 0.75rem;
+  --space-4: 1rem;
+  --space-6: 1.5rem;
+  --space-8: 2.5rem;
+
+  --text-small: 0.875rem;
+  --text-body: 1rem;
+  --text-large: 1.25rem;
+  --text-title: 1.75rem;
+  --text-display: clamp(2.5rem, 9vw, 3.5rem);
+  --font: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
+
+  --top-height: 3.25rem;
+  --bar-height: 2.75rem;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg-primary: #0d1117;
+    --bg-secondary: #161b22;
+    --bg-tertiary: #21262d;
+    --bg-overlay: #1c2128;
+    --shadow-overlay: 0 16px 48px rgba(1, 4, 9, 0.85);
+    --border-color: #30363d;
+    --border-control: #6e7681;
+    --text-primary: #e6edf3;
+    --text-secondary: #9aa4af;
+    --text-disabled: #7d8590;
+    --accent: #58a6ff;
+    --accent-emphasis: #1f6feb;
+    --accent-emphasis-hover: #1a5fcc;
+    --success: #3fb950;
+    --warning: #d29922;
+    --error: #ff7b72;
+    --focus-ring: #58a6ff;
+    --logo-frame: #58a6ff;
+  }
+}
+
+/* Every page */
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+[hidden] {
+  display: none !important;
+}
+
+body {
+  margin: 0;
+  background: var(--bg-primary);
+  color: var(--text-primary);
+  font: var(--text-body) / 1.5 var(--font);
+}
+
+h1,
+h2,
+p,
+dl,
+dd,
+ul,
+fieldset {
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+button,
+.button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 2.25rem;
+  padding: 0 var(--space-3);
+  border: 1px solid var(--border-control);
+  border-radius: var(--radius-control);
+  background: var(--bg-secondary);
+  color: var(--text-primary);
+  font: 500 var(--text-small) / 1.2 var(--font);
+  text-decoration: none;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+button:hover,
+.button:hover {
+  background: var(--bg-tertiary);
+}
+
+button:disabled {
+  border-color: var(--border-color);
+  color: var(--text-disabled);
+  cursor: default;
+}
+
+.primary {
+  border-color: transparent;
+  background: var(--accent-emphasis);
+  color: #fff;
+}
+
+.primary:hover {
+  background: var(--accent-emphasis-hover);
+}
+
+.primary:disabled {
+  background: var(--bg-tertiary);
+}
+
+/* Signing in: the logo, with the page's words in its frame and the button where
+   its cursor is. */
+
+.sign-in-page {
+  display: grid;
+  min-height: 100vh;
+  min-height: 100dvh;
+  padding: var(--space-4);
+  place-items: center;
+}
+
+.frame {
+  --stroke: 0.875rem;
+  --half: calc(var(--stroke) / 2);
+  position: relative;
+  width: min(100%, 29rem);
+  padding: clamp(1.75rem, 8vw, 3.25rem) clamp(1.5rem, 8vw, 3.25rem);
+  border: var(--stroke) solid var(--logo-frame);
+  border-radius: 4.25rem;
+}
+
+/* The gap in the frame, with the round ends of its line. */
+.frame::after {
+  content: "";
+  position: absolute;
+  top: 38%;
+  right: calc(-1 * var(--stroke) - 1px);
+  width: calc(var(--stroke) + 2px);
+  height: 26%;
+  background:
+    radial-gradient(circle at 50% 0, var(--logo-frame) calc(var(--half) - 0.5px), transparent var(--half)),
+    radial-gradient(circle at 50% 100%, var(--logo-frame) calc(var(--half) - 0.5px), transparent var(--half)),
+    var(--bg-primary);
+}
+
+.frame h1 {
+  margin-bottom: var(--space-3);
+  font-size: var(--text-display);
+  font-weight: 700;
+  letter-spacing: -0.035em;
+  line-height: 1.05;
+}
+
+.frame p {
+  max-width: 34ch;
+  text-wrap: pretty;
+}
+
+/* Some of the reasons for a failure begin with a small letter. */
+.frame p::first-letter {
+  text-transform: uppercase;
+}
+
+.frame .message:not(:empty) {
+  margin-top: var(--space-4);
+  color: var(--text-secondary);
+}
+
+.frame .prompt {
+  display: flex;
+  align-items: center;
+  gap: var(--space-4);
+  margin-top: var(--space-6);
+}
+
+/* The logo's chevron. */
+.prompt::before {
+  content: "";
+  width: 1.25rem;
+  height: 1.25rem;
+  margin-right: -0.125rem;
+  border: solid var(--logo-prompt);
+  border-width: 0.375rem 0.375rem 0 0;
+  border-radius: 0.125rem;
+  transform: translateX(-0.25rem) rotate(45deg);
+}
+
+.prompt .button {
+  min-width: 9rem;
+  min-height: 3rem;
+  font-size: var(--text-body);
+  font-weight: 600;
+}
+
+/* The top of the pages for signed-in users */
+
+.app-page {
+  display: flex;
+  flex-direction: column;
+  height: 100vh;
+  height: 100dvh;
+}
+
+.top {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: var(--space-4);
+  height: var(--top-height);
+  padding: 0 var(--space-4);
+  border-bottom: 1px solid var(--border-color);
+  background: var(--bg-secondary);
+}
+
+.brand {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: var(--space-2);
+  color: inherit;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+  text-decoration: none;
+}
+
+.brand img {
+  display: block;
+}
+
+.top nav {
+  display: flex;
+  flex: 1;
+  align-self: stretch;
+  gap: var(--space-1);
+  min-width: 0;
+  overflow-x: auto;
+}
+
+.top nav a {
+  display: flex;
+  align-items: center;
+  padding: 0 var(--space-3);
+  /* Both, so that the words stay in the middle. */
+  border: solid transparent;
+  border-width: 3px 0;
+  color: var(--text-secondary);
+  font-size: var(--text-small);
+  font-weight: 500;
+  text-decoration: none;
+}
+
+.top nav a:hover {
+  color: var(--text-primary);
+}
+
+.top nav a[aria-current] {
+  border-bottom-color: var(--accent);
+  color: var(--text-primary);
+}
+
+.top nav a:focus-visible {
+  outline-offset: -4px;
+}
+
+#account {
+  position: relative;
+  flex: 0 1 auto;
+  min-width: 0;
+  font-size: var(--text-small);
+}
+
+#account summary {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-height: 2.25rem;
+  padding: 0 var(--space-2);
+  border-radius: var(--radius-control);
+  list-style: none;
+  cursor: pointer;
+}
+
+#account summary::-webkit-details-marker {
+  display: none;
+}
+
+#account summary::after {
+  content: "";
+  flex: none;
+  width: 0.45rem;
+  height: 0.45rem;
+  margin-top: -0.25rem;
+  border: solid var(--text-secondary);
+  border-width: 0 2px 2px 0;
+  transform: rotate(45deg);
+}
+
+#account summary:hover,
+#account[open] summary {
+  background: var(--bg-tertiary);
+}
+
+#who {
+  overflow: hidden;
+  max-width: 16rem;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.menu {
+  position: absolute;
+  z-index: 20;
+  top: calc(100% + var(--space-2));
+  right: 0;
+  width: min(22rem, calc(100vw - 2 * var(--space-4)));
+  max-height: calc(100dvh - var(--top-height) - var(--space-4));
+  padding: var(--space-4);
+  overflow-y: auto;
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-panel);
+  background: var(--bg-overlay);
+  box-shadow: var(--shadow-overlay);
+}
+
+.menu dl {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: var(--space-2) var(--space-4);
+  margin-bottom: var(--space-4);
+}
+
+.menu dl:empty {
+  display: none;
+}
+
+.menu dt {
+  color: var(--text-secondary);
+}
+
+.menu dd {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.menu button {
+  width: 100%;
+}
+
+#sign-out-status:not(:empty) {
+  margin-top: var(--space-3);
+  color: var(--error);
+}
+
+/* The systems */
+
+.app-page main {
+  position: relative;
+  flex: 1;
+  width: 100%;
+  min-height: 0;
+  padding: var(--space-8) max(var(--space-4), calc((100% - 60rem) / 2));
+  overflow-y: auto;
+}
+
+.bar {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+}
+
+.bar h1 {
+  flex: 1;
+  min-width: 0;
+  font-size: var(--text-title);
+  letter-spacing: -0.02em;
+  line-height: 1.2;
+}
+
+.bar #list {
+  order: 1;
+}
+
+#notice {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2) var(--space-4);
+}
+
+#notice:not(:has(#status:empty)) {
+  margin-top: var(--space-6);
+}
+
+/* A shape for each, so that the colour is not all that tells them apart. */
+#notice #status:not(:empty)::before {
+  content: "";
+  display: inline-block;
+  width: 0.625rem;
+  height: 0.625rem;
+  margin-right: var(--space-2);
+  border: 2px solid var(--tone);
+}
+
+#notice {
+  --tone: var(--text-secondary);
+}
+
+#notice[data-tone="ok"] {
+  --tone: var(--success);
+}
+
+#notice[data-tone="wait"] {
+  --tone: var(--warning);
+}
+
+#notice[data-tone="stop"] {
+  --tone: var(--error);
+}
+
+#notice[data-tone="busy"] #status::before,
+#notice[data-tone="wait"] #status::before {
+  border-radius: 50%;
+}
+
+#notice[data-tone="ok"] #status::before {
+  border-radius: 50%;
+  background: var(--tone);
+}
+
+#notice[data-tone="stop"] #status::before {
+  background: var(--tone);
+}
+
+.system,
+.no-systems {
+  margin-top: var(--space-6);
+  padding-top: var(--space-6);
+  border-top: 1px solid var(--border-color);
+}
+
+.system {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 2fr);
+  gap: var(--space-4) var(--space-8);
+}
+
+.system h2,
+.no-systems h2 {
+  font-size: var(--text-large);
+  line-height: 1.3;
+  overflow-wrap: anywhere;
+}
+
+.state,
+.seen,
+.system .none {
+  color: var(--text-secondary);
+  font-size: var(--text-small);
+}
+
+.state::before {
+  content: "";
+  display: inline-block;
+  width: 0.625rem;
+  height: 0.625rem;
+  margin-right: var(--space-2);
+  border: 2px solid var(--text-secondary);
+  border-radius: 50%;
+}
+
+.state.online {
+  color: var(--success);
+}
+
+.state.online::before {
+  border-color: var(--success);
+  background: var(--success);
+}
+
+.no-systems p {
+  max-width: 60ch;
+  margin-top: var(--space-2);
+  color: var(--text-secondary);
+}
+
+.terminals {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--space-2);
+}
+
+.terminals .problem {
+  color: var(--error);
+}
+
+.terminal-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto 6.5rem;
+  gap: var(--space-4);
+  width: 100%;
+  min-height: 3rem;
+  border-color: var(--border-color);
+  text-align: left;
+}
+
+.terminal-row:hover {
+  border-color: var(--accent);
+  background: var(--bg-overlay);
+}
+
+.terminal-row .name {
+  overflow: hidden;
+  font-size: var(--text-body);
+  font-weight: 600;
+  text-overflow: ellipsis;
+}
+
+.terminal-row .kind,
+.terminal-row .attached {
+  color: var(--text-secondary);
+  font-weight: 400;
+}
+
+.terminal-row .kind {
+  grid-column: 3;
+}
+
+.terminal-row .attached {
+  grid-row: 1;
+  grid-column: 2;
+}
+
+.new-terminal {
+  display: grid;
+  gap: var(--space-4);
+  width: 100%;
+  padding: var(--space-4);
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-panel);
+  background: var(--bg-secondary);
+  font-size: var(--text-small);
+}
+
+.new-terminal .kinds {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2) var(--space-6);
+}
+
+.new-terminal legend,
+.new-terminal .name span {
+  display: block;
+  margin-bottom: var(--space-1);
+  padding: 0;
+  font-weight: 600;
+}
+
+.new-terminal .kinds label {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-height: 1.75rem;
+}
+
+.new-terminal input[type="radio"] {
+  width: 1.125rem;
+  height: 1.125rem;
+  margin: 0;
+  accent-color: var(--accent-emphasis);
+}
+
+.new-terminal .name input {
+  width: 100%;
+  min-height: 2.5rem;
+  padding: 0 var(--space-3);
+  border: 1px solid var(--border-control);
+  border-radius: var(--radius-control);
+  background: var(--bg-overlay);
+  color: inherit;
+  /* iOS zooms in on anything smaller. */
+  font: var(--text-body) var(--font);
+}
+
+.new-terminal .actions {
+  display: flex;
+  gap: var(--space-2);
+}
+
+.new-terminal .problem:empty {
+  display: none;
+}
+
+/* A terminal. It has all the room below the bar. Whatever is said is laid over
+   it, because another size would be another size for the programs in it. */
+
+.app-page main:has(#terminal:not([hidden])) {
+  display: flex;
+  flex-direction: column;
+  padding: 0;
+  overflow: hidden;
+}
+
+main:has(#terminal:not([hidden])) .bar {
+  flex: none;
+  height: var(--bar-height);
+  /* The room for "Attached". */
+  padding: 0 8rem 0 var(--space-4);
+}
+
+main:has(#terminal:not([hidden])) .bar h1 {
+  flex: 0 1 auto;
+  overflow: hidden;
+  font-size: var(--text-body);
+  letter-spacing: 0;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+main:has(#terminal:not([hidden])) #list {
+  order: 0;
+  min-height: 2rem;
+}
+
+#place {
+  flex: 0 2 auto;
+  overflow: hidden;
+  color: var(--text-secondary);
+  font-size: var(--text-small);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+main:has(#terminal:not([hidden])) #notice {
+  position: absolute;
+  z-index: 10;
+  top: var(--bar-height);
+  right: 0;
+  left: 0;
+  min-height: 3.25rem;
+  margin: 0;
+  padding: var(--space-2) var(--space-4);
+  border-bottom: 1px solid var(--border-color);
+  background: var(--bg-overlay);
+  box-shadow: var(--shadow-overlay);
+}
+
+main:has(#terminal:not([hidden])) #notice:is([data-tone="ok"], [data-tone="busy"]) {
+  top: 0;
+  left: auto;
+  height: var(--bar-height);
+  min-height: 0;
+  border: 0;
+  background: none;
+  box-shadow: none;
+  font-size: var(--text-small);
+}
+
+/* How much is left of the wait. */
+#wait span {
+  position: absolute;
+  bottom: -1px;
+  left: 0;
+  width: 100%;
+  height: 3px;
+  background: var(--logo-prompt);
+  transform-origin: left;
+  animation: wait linear both;
+}
+
+@keyframes wait {
+  to {
+    transform: scaleX(0);
+  }
+}
+
+#terminal {
+  flex: 1;
+  min-height: 0;
+  border-top: 2px solid var(--border-color);
+  background: var(--terminal-bg);
+}
+
+#terminal:focus-within {
+  border-top-color: var(--focus-ring);
+}
+
+/* On this one, because the fit addon takes it into account. */
+#terminal .xterm {
+  height: 100%;
+  padding: var(--space-2) 0 var(--space-1) var(--space-3);
+}
+
+/* Otherwise black, and seen around the text. */
+#terminal .xterm-viewport {
+  background-color: var(--terminal-bg);
+}
+
+@media (max-width: 40rem) {
+  /* The navigation needs its room more. */
+  #who {
+    max-width: 9.5rem;
+  }
+
+  .top {
+    gap: var(--space-2);
+    padding: 0 var(--space-3);
+  }
+
+  .brand span,
+  main:has(#terminal:not([hidden])) #place {
+    display: none;
+  }
+
+  .app-page main {
+    padding: var(--space-6) var(--space-4);
+  }
+
+  .system {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .terminal-row {
+    grid-template-columns: minmax(0, 1fr) auto auto;
+  }
+
+  main:has(#terminal:not([hidden])) .bar {
+    padding: 0 6.75rem 0 var(--space-3);
+  }
+
+  main:has(#terminal:not([hidden])) #notice {
+    padding: var(--space-2) var(--space-3);
+  }
+
+  #terminal .xterm {
+    padding-left: var(--space-2);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  #wait {
+    display: none;
+  }
+}

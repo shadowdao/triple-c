@@ -1,7 +1,7 @@
 "use strict";
 
-// Lists the user's terminals and attaches to one. A page for trying them out.
-// Names, and all else that comes from the service or a system, are put into the
+// Lists the user's systems with their terminals, and creates and attaches to
+// one. Names, and all else that comes from the service or a system, are put into the
 // page as text only, never as HTML.
 
 // The service takes no larger message.
@@ -20,6 +20,39 @@ const SETTLED = 10 * 1000;
 // How often in a row attaching may fail before the page guesses why.
 const MANY_FAILURES = 3;
 
+const KINDS = new Map([
+  ["claude", "Claude Code"],
+  ["bash", "Shell"],
+]);
+// The longest name of a terminal that the service takes.
+const MAX_NAME = 80;
+
+// The colours of the desktop app's terminals.
+const THEME = {
+  background: "#0d1117",
+  foreground: "#e6edf3",
+  cursor: "#58a6ff",
+  selectionBackground: "#264f78",
+  black: "#484f58",
+  red: "#ff7b72",
+  green: "#3fb950",
+  yellow: "#d29922",
+  blue: "#58a6ff",
+  magenta: "#bc8cff",
+  cyan: "#39d353",
+  white: "#b1bac4",
+  brightBlack: "#6e7681",
+  brightRed: "#ffa198",
+  brightGreen: "#56d364",
+  brightYellow: "#e3b341",
+  brightBlue: "#79c0ff",
+  brightMagenta: "#d2a8ff",
+  brightCyan: "#56d364",
+  brightWhite: "#f0f6fc",
+};
+const FONT = "'JetBrains Mono', 'Fira Code', 'Cascadia Code', Menlo, Monaco, monospace";
+const isNarrow = matchMedia("(max-width: 40rem)");
+
 const element = (id) => document.getElementById(id);
 const box = element("terminal");
 const encoder = new TextEncoder();
@@ -31,8 +64,12 @@ let shown = null;
 // The list that is being made, if there is one. An older one is dropped.
 let listing = null;
 
-function say(text) {
+// `tone` is how it looks: "ok", "busy", "wait" (it goes on by itself) or "stop"
+// (it does not).
+function say(text, tone = "") {
   element("status").textContent = text;
+  element("notice").dataset.tone = tone;
+  element("wait").replaceChildren();
 }
 
 function isOpen(socket) {
@@ -63,7 +100,12 @@ function noteUse(event) {
 // Each opened terminal has its own: what waits to be drawn, the modes and the
 // answers of one can then not get into another.
 function newTerminal(path) {
-  const term = new Terminal({ scrollback: 10000 });
+  const term = new Terminal({
+    scrollback: 10000,
+    theme: THEME,
+    fontFamily: FONT,
+    fontSize: isNarrow.matches ? 12 : 14,
+  });
   const fit = new FitAddon.FitAddon();
   const mine = { path, term, fit, tries: 0, failures: 0, works: false };
   term.loadAddon(fit);
@@ -119,7 +161,7 @@ function connect(mine) {
     if (!mine.works) {
       mine.works = true;
       mine.failures = 0;
-      say("Attached.");
+      say("Attached.", "ok");
     }
     draw(new Uint8Array(data));
   };
@@ -141,10 +183,11 @@ function afterClose(mine, code) {
         mine.exitCode === undefined
           ? "The terminal is gone."
           : `The terminal has ended with code ${mine.exitCode}.`,
+        "stop",
       );
       break;
     case 4410:
-      say("Detached. The terminal goes on.");
+      say("Detached. The terminal goes on.", "stop");
       element("again").hidden = false;
       break;
     case 1001:
@@ -162,7 +205,7 @@ function afterClose(mine, code) {
 async function checkSession(mine) {
   let text = "The connection is lost.";
   // First, since the answer may take long.
-  say(text);
+  say(text, "wait");
   try {
     const signal = AbortSignal.timeout(LONGEST_CHECK);
     const response = await fetch("/api/me", { cache: "no-store", signal });
@@ -183,7 +226,8 @@ function attachLater(mine, why) {
   const longest = Math.min(LONGEST_WAIT, FIRST_WAIT * 2 ** mine.tries);
   const wait = longest * (0.5 + Math.random());
   mine.tries += 1;
-  say(`${why} Attaching again in ${Math.ceil(wait / 1000)} s.`);
+  say(`${why} Attaching again in ${Math.ceil(wait / 1000)} s.`, "wait");
+  added(element("wait"), "span", "").style.animationDuration = `${wait}ms`;
   mine.timer = setTimeout(() => attach(mine), wait);
 }
 
@@ -198,85 +242,204 @@ function leave() {
 }
 
 function signedOut() {
-  say("You are not signed in.");
+  say("You are not signed in.", "stop");
   element("sign-in").hidden = false;
 }
 
-function openTerminal(path, name) {
+function openTerminal(path, name, place = "") {
   leave();
   listing = null;
   element("title").textContent = name;
+  element("place").textContent = place;
+  element("list").textContent = "All systems";
+  document.title = `${name} - Triple-C`;
   element("systems").replaceChildren();
   box.hidden = false;
-  say("Attaching.");
+  say("Attaching.", "busy");
   shown = newTerminal(path);
   attach(shown);
   shown.term.focus();
 }
 
-async function ask(path) {
-  const response = await fetch(path, { cache: "no-store" });
+async function ask(path, options = {}) {
+  const response = await fetch(path, { cache: "no-store", ...options }).catch(() => {
+    throw new Error("the service cannot be reached");
+  });
   if (response.status === 401) {
     signedOut();
     return null;
   }
-  const answer = await response.json();
-  if (!response.ok) throw new Error(answer.error ?? `status ${response.status}`);
+  // A proxy in between answers with something else.
+  const answer = await response.json().catch(() => null);
+  if (!response.ok || answer === null) {
+    throw new Error(answer?.error ?? `the service answered ${response.status}`);
+  }
   return answer;
 }
 
-function added(parent, tag, text) {
+function added(parent, tag, text, className = "") {
   const child = document.createElement(tag);
   child.textContent = text;
+  child.className = className;
   parent.append(child);
   return child;
 }
 
+function addedButton(parent, text, className, onClick) {
+  const button = added(parent, "button", text, className);
+  button.type = "button";
+  button.addEventListener("click", onClick);
+  return button;
+}
+
 async function listTerminals(system, place) {
   const path = `/api/systems/${encodeURIComponent(system.id)}/terminals`;
+  const open = (id, kind, name) =>
+    openTerminal(
+      `${path}/${encodeURIComponent(id)}`,
+      name ?? "Unnamed",
+      `${KINDS.get(kind) ?? kind} on ${system.name}`,
+    );
+  const loading = added(place, "p", "Loading terminals.", "none");
   try {
     const terminals = await ask(path);
-    if (terminals?.length === 0) added(place, "p", "No terminals.");
+    if (terminals?.length === 0) added(place, "p", "No terminals.", "none");
     for (const { id, kind, name, attached } of terminals ?? []) {
-      const title = `${name ?? "Unnamed"} (${kind})`;
-      const line = added(place, "p", "");
-      const button = added(line, "button", title);
-      button.type = "button";
-      button.addEventListener("click", () => openTerminal(`${path}/${encodeURIComponent(id)}`, title));
-      if (attached) added(line, "span", " attached");
+      const row = addedButton(place, "", "terminal-row", () => open(id, kind, name));
+      added(row, "span", name ?? "Unnamed", "name");
+      // The spaces are for those who hear it.
+      row.append(" ");
+      added(row, "span", KINDS.get(kind) ?? kind, "kind");
+      row.append(" ");
+      if (attached) added(row, "span", "Attached", "attached");
     }
+    if (terminals) addCreation(place, path, open);
   } catch (error) {
-    added(place, "p", `The terminals cannot be listed: ${error.message}`);
+    added(place, "p", `The terminals cannot be listed: ${error.message}.`, "problem");
+  } finally {
+    loading.remove();
   }
+}
+
+// A button, and the form it opens.
+function addCreation(place, path, open) {
+  const form = document.createElement("form");
+  const show = (isShown) => {
+    form.hidden = !isShown;
+    button.hidden = isShown;
+    (isShown ? input : button).focus();
+  };
+  const button = addedButton(place, "New terminal", "", () => show(true));
+  form.className = "new-terminal";
+  form.hidden = true;
+
+  const kinds = added(form, "fieldset", "");
+  added(kinds, "legend", "What it runs");
+  const choices = added(kinds, "div", "", "kinds");
+  for (const [kind, title] of KINDS) {
+    const label = added(choices, "label", "");
+    const radio = added(label, "input", "");
+    radio.type = "radio";
+    radio.name = "kind";
+    radio.value = kind;
+    radio.defaultChecked = kind === "claude";
+    label.append(title);
+  }
+  const label = added(form, "label", "", "name");
+  added(label, "span", "Name");
+  const input = added(label, "input", "");
+  input.name = "name";
+  input.maxLength = MAX_NAME;
+  input.required = true;
+  input.autocomplete = "off";
+  const problem = added(form, "p", "", "problem");
+  problem.role = "alert";
+  const actions = added(form, "div", "", "actions");
+  const submit = added(actions, "button", "Create terminal", "primary");
+  addedButton(actions, "Cancel", "", () => show(false));
+
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const mine = listing;
+    const { kind, name } = Object.fromEntries(new FormData(form));
+    problem.textContent = "";
+    submit.disabled = true;
+    submit.textContent = "Creating";
+    try {
+      const created = await ask(path, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ kind, name }),
+      });
+      // Not if the user has gone somewhere else meanwhile.
+      if (created && listing === mine) open(created.id, kind, name);
+    } catch (error) {
+      problem.textContent = `The terminal was not created: ${error.message}.`;
+    } finally {
+      submit.disabled = false;
+      submit.textContent = "Create terminal";
+    }
+  });
+  place.append(form);
+}
+
+function addSystem(place, system) {
+  const section = added(place, "section", "", "system");
+  const about = added(section, "div", "");
+  added(about, "h2", system.name);
+  added(about, "p", system.connected ? "Online" : "Offline", system.connected ? "state online" : "state");
+  const terminals = added(section, "div", "", "terminals");
+  if (system.connected) {
+    listTerminals(system, terminals);
+    return;
+  }
+  const seen = system.last_seen && new Date(system.last_seen);
+  const when = seen && seen.toLocaleString([], { dateStyle: "medium", timeStyle: "short" });
+  added(about, "p", when ? `Last online ${when}` : "Has never been online", "seen");
+  added(terminals, "p", "Its terminals are shown when it is online.", "none");
+}
+
+function addNoSystems(place) {
+  const section = added(place, "section", "", "no-systems");
+  added(section, "h2", "You have no systems yet");
+  added(
+    section,
+    "p",
+    "A system is a machine of yours that runs Claude Code and shell terminals. Machines cannot be added from here yet. One that is connected to your account appears here.",
+  );
 }
 
 async function showList() {
   leave();
   const mine = {};
   listing = mine;
-  element("title").textContent = "Terminals";
+  element("title").textContent = "Systems";
+  element("place").textContent = "";
+  element("list").textContent = "Refresh";
+  document.title = "Systems - Triple-C";
   element("sign-in").hidden = true;
-  say("");
+  say("Loading your systems.", "busy");
   const place = element("systems");
   place.replaceChildren();
   try {
     const systems = await ask("/api/systems");
-    if (listing !== mine) return;
-    if (systems?.length === 0) say("You have no systems.");
-    for (const system of systems ?? []) {
-      const section = added(place, "section", "");
-      added(section, "h2", system.name);
-      if (system.connected) listTerminals(system, section);
-      else added(section, "p", "Not connected.");
-    }
+    if (listing !== mine || !systems) return;
+    say("");
+    if (systems.length === 0) addNoSystems(place);
+    for (const system of systems) addSystem(place, system);
   } catch (error) {
-    if (listing === mine) say(`The systems cannot be listed: ${error.message}`);
+    if (listing === mine) say(`The systems cannot be listed: ${error.message}.`, "stop");
   }
 }
 
 // Ctrl+C copies what is selected, and otherwise goes to the terminal. Ctrl+V
 // pastes. The browser does both, if xterm.js leaves the key alone.
+// Ctrl+Shift+Up leaves the terminal, which takes every other key, Tab too.
 function isForTerminal(term, event) {
+  if (event.key === "ArrowUp" && event.ctrlKey && event.shiftKey && !event.altKey && !event.metaKey) {
+    if (event.type === "keydown") element("list").focus();
+    return false;
+  }
   const isControl = event.ctrlKey && !event.altKey && !event.metaKey && !event.shiftKey;
   if (event.type !== "keydown" || !isControl) return true;
   if (event.key === "c" && term.hasSelection()) {
@@ -293,7 +456,7 @@ for (const kind of ["keydown", "paste", "compositionend", "pointerdown", "wheel"
 }
 element("list").addEventListener("click", showList);
 element("again").addEventListener("click", () => {
-  say("Attaching.");
+  say("Attaching.", "busy");
   attach(shown);
   shown.term.focus();
 });
