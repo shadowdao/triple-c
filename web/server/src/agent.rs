@@ -115,8 +115,9 @@ impl From<AgentError> for ApiError {
     }
 }
 
-/// A command to run on a system.
-#[derive(Debug, Clone)]
+/// A command to run on a system. Both it and its environment can hold what is
+/// in no log, such as a terminal's name or a credential.
+#[derive(Clone)]
 pub struct ExecSpec {
     pub cmd: Vec<String>,
     pub user: String,
@@ -124,6 +125,13 @@ pub struct ExecSpec {
     pub working_dir: Option<String>,
     /// `NAME=value`, on top of the agent's own.
     pub env: Vec<String>,
+}
+
+impl fmt::Debug for ExecSpec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut spec = f.debug_struct("ExecSpec");
+        spec.field("user", &self.user).finish_non_exhaustive()
+    }
 }
 
 impl ExecSpec {

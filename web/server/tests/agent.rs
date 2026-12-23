@@ -405,3 +405,19 @@ fn a_token_that_fits_no_header_is_refused() {
         assert!(AgentToken::new(token).is_none(), "{token:?}");
     }
 }
+
+/// It can hold a terminal's name, and will hold credentials.
+#[test]
+fn a_command_does_not_show_what_is_in_it() {
+    let spec = ExecSpec {
+        cmd: vec!["s3cret-program".into(), "s3cret name".into()],
+        user: "claude".into(),
+        working_dir: Some("/s3cret".into()),
+        env: vec!["TOKEN=s3cret".into()],
+    };
+    let shown = format!("{spec:?} {spec:#?}");
+    assert!(
+        shown.contains("claude") && !shown.contains("s3cret"),
+        "{shown}"
+    );
+}
