@@ -1,0 +1,71 @@
+# The web service and its database. See README.md: copy this file to
+# compose.yml, put the settings in .env and the secrets in secrets/.
+
+name: triple-c-web
+
+services:
+  db:
+    image: postgres:18-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: tcw
+      POSTGRES_DB: tcw
+      POSTGRES_PASSWORD_FILE: /run/secrets/db_password
+    secrets:
+      - db_password
+    volumes:
+      - db:/var/lib/postgresql
+    healthcheck:
+      # Over TCP: while the database is being set up, a temporary server
+      # listens on the Unix socket only.
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "tcw", "-d", "tcw"]
+      interval: 5s
+      retries: 30
+    # No ports: only the service reaches the database.
+
+  web:
+    build: .
+    image: triple-c-web:local
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    # Running requests get 10 seconds to finish.
+    stop_grace_period: 15s
+    # For a reverse proxy on this machine. The service itself has no TLS.
+    ports:
+      - "127.0.0.1:8080:8080"
+    environment:
+      TCW_PUBLIC_URL: ${TCW_PUBLIC_URL:?set TCW_PUBLIC_URL in .env}
+      TCW_DATABASE_URL_FILE: /run/secrets/database_url
+      TCW_OIDC_ISSUER: ${TCW_OIDC_ISSUER:?set TCW_OIDC_ISSUER in .env}
+      TCW_OIDC_CLIENT_ID: ${TCW_OIDC_CLIENT_ID:?set TCW_OIDC_CLIENT_ID in .env}
+      TCW_OIDC_CLIENT_SECRET_FILE: /run/secrets/oidc_client_secret
+      TCW_MASTER_KEY_FILE: /run/secrets/master_key
+      # An empty value is the same as an unset one.
+      TCW_OIDC_GROUPS_CLAIM: ${TCW_OIDC_GROUPS_CLAIM:-}
+      TCW_ALLOWED_GROUP: ${TCW_ALLOWED_GROUP:-}
+      TCW_ADMIN_GROUP: ${TCW_ADMIN_GROUP:-}
+      TCW_ADMIN_SUBJECT: ${TCW_ADMIN_SUBJECT:-}
+      TCW_ALLOW_ALL_USERS: ${TCW_ALLOW_ALL_USERS:-}
+      TCW_TRUSTED_PROXIES: ${TCW_TRUSTED_PROXIES:-}
+    secrets:
+      - database_url
+      - oidc_client_secret
+      - master_key
+
+secrets:
+  db_password:
+    file: ./secrets/db_password
+  database_url:
+    file: ./secrets/database_url
+  oidc_client_secret:
+    file: ./secrets/oidc_client_secret
+  master_key:
+    file: ./secrets/master_key
+
+volumes:
+  db:

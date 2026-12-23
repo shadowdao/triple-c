@@ -1,7 +1,9 @@
 name: Web Service
 
-# Format, lint and test the web service (web/server). Its tests run against a
-# real PostgreSQL, started here as a throwaway container.
+# Format, lint and test the web service (web/server), and build its image
+# (web/Dockerfile), which is not published. Its tests run against a real
+# PostgreSQL, started here as a throwaway container. The test that needs a real
+# Authentik is ignored here.
 
 on:
   pull_request:
@@ -88,4 +90,28 @@ jobs:
         run: |
           if [ -n "$PG_NAME" ]; then
             docker rm -f -v "$PG_NAME"
+          fi
+
+  image:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # The runners are shared and host-mode: the tag is unique to this run and
+      # the last step removes the image.
+      - name: Build the image
+        working-directory: ./web
+        run: |
+          IMAGE="tcw-ci-web:${{ gitea.run_id }}-$(od -An -N4 -tx4 /dev/urandom | tr -d ' ')"
+          echo "IMAGE=$IMAGE" >> "$GITHUB_ENV"
+          docker build -t "$IMAGE" .
+          # It starts, and is the service: without settings it names the first.
+          docker run --rm "$IMAGE" 2>&1 | grep -q TCW_PUBLIC_URL
+
+      - name: Remove the image
+        if: always()
+        run: |
+          if [ -n "$IMAGE" ]; then
+            docker rmi -f "$IMAGE" || true
           fi

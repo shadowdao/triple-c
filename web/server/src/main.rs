@@ -3,28 +3,58 @@ use std::time::Duration;
 
 use chrono::Utc;
 use sqlx::PgPool;
+use tokio::net::TcpListener;
 use triple_c_web::auth::session;
-use triple_c_web::config::Config;
+use triple_c_web::config::{self, Config};
 use triple_c_web::crypto::{self, Sealer};
-use triple_c_web::{activity, db, AppState};
+use triple_c_web::{activity, db, serve, AppState};
 
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+/// How long running requests have to finish when the service is stopped.
+const GRACE: Duration = Duration::from_secs(10);
 /// How long activity entries are kept.
 const ACTIVITY_KEPT: Duration = Duration::from_secs(365 * 24 * 60 * 60);
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    tracing_subscriber::fmt::init();
-    match run().await {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(e) => {
-            tracing::error!("{e}");
-            ExitCode::FAILURE
+    let mut arguments = std::env::args_os().skip(1);
+    let result = match (arguments.next(), arguments.next()) {
+        (None, _) => {
+            tracing_subscriber::fmt::init();
+            run().await.inspect_err(|e| tracing::error!("{e}"))
         }
+        (Some(argument), None) if argument == "--health" => {
+            check_health().await.inspect_err(|e| eprintln!("{e}"))
+        }
+        _ => Err("usage: triple-c-web [--health]".to_string()).inspect_err(|e| eprintln!("{e}")),
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(_) => ExitCode::FAILURE,
     }
 }
 
+/// What the container's `HEALTHCHECK` runs.
+async fn check_health() -> Result<(), String> {
+    let listen = config::listen_address(|name| std::env::var(name).ok())?;
+    serve::health(listen).await
+}
+
 async fn run() -> Result<(), String> {
+    // Before anything that can take long: as a container's first process,
+    // this one would otherwise ignore `docker stop` until it is killed.
+    let signal = || serve::stop_signal().map_err(|e| format!("cannot handle signals: {e}"));
+    let (stop, stop_while_starting) = (signal()?, signal()?);
+    let (listener, state) = tokio::select! {
+        started = start() => started?,
+        () = stop_while_starting => return Ok(()),
+    };
+    serve::serve(listener, triple_c_web::app(state), stop, GRACE)
+        .await
+        .map_err(|e| format!("server stopped: {e}"))
+}
+
+async fn start() -> Result<(TcpListener, AppState), String> {
     let config = Config::from_os_vars(|name| std::env::var_os(name))?;
     let pool = db::connect(&config.database_url)
         .await
@@ -35,13 +65,11 @@ async fn run() -> Result<(), String> {
     tokio::spawn(prune_daily(pool.clone()));
     let listen = config.listen;
     let state = AppState::new(pool, config).map_err(|e| format!("{e:#}"))?;
-    let listener = tokio::net::TcpListener::bind(listen)
+    let listener = TcpListener::bind(listen)
         .await
         .map_err(|e| format!("cannot listen on {listen}: {e}"))?;
     tracing::info!("listening on {listen}");
-    axum::serve(listener, triple_c_web::app(state))
-        .await
-        .map_err(|e| format!("server stopped: {e}"))
+    Ok((listener, state))
 }
 
 /// Prunes the activity log and expired sessions at start, then once a day.

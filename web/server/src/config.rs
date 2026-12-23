@@ -94,11 +94,7 @@ impl Config {
 
         let (_, public_url) = vars.secure_url("TCW_PUBLIC_URL")?;
 
-        let listen = vars
-            .optional("TCW_LISTEN")?
-            .unwrap_or_else(|| "0.0.0.0:8080".into())
-            .parse()
-            .map_err(|_| "TCW_LISTEN must be an IP address and port")?;
+        let listen = vars.listen()?;
 
         let master_key = master_key(&Zeroizing::new(vars.required("TCW_MASTER_KEY")?))?;
 
@@ -115,8 +111,9 @@ impl Config {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(|s| {
+                // Not quoted: it may be a secret put in the wrong variable.
                 s.parse()
-                    .map_err(|_| format!("TCW_TRUSTED_PROXIES: {s:?} is not a CIDR"))
+                    .map_err(|_| "TCW_TRUSTED_PROXIES must be a list of CIDRs".to_string())
             })
             .collect::<Result<_, String>>()?;
 
@@ -149,6 +146,11 @@ impl Config {
     }
 }
 
+/// `TCW_LISTEN` alone, for the health check, which needs nothing else.
+pub fn listen_address(get: impl Fn(&str) -> Option<String>) -> Result<SocketAddr, String> {
+    Vars(get).listen()
+}
+
 /// The variable lookup, with `<NAME>_FILE` support.
 struct Vars<F>(F);
 
@@ -169,6 +171,13 @@ impl<F: Fn(&str) -> Option<String>> Vars<F> {
                 Ok((!value.is_empty()).then(|| value.to_string()))
             }
         }
+    }
+
+    fn listen(&self) -> Result<SocketAddr, String> {
+        self.optional("TCW_LISTEN")?
+            .unwrap_or_else(|| "0.0.0.0:8080".into())
+            .parse()
+            .map_err(|_| "TCW_LISTEN must be an IP address and port".into())
     }
 
     fn required(&self, name: &str) -> Result<String, String> {
@@ -401,6 +410,34 @@ mod tests {
         assert!(!out.contains(DB_PASSWORD), "{out}");
         assert!(!out.contains("7, 7, 7"), "{out}");
         assert!(out.contains("triple-c"), "{out}");
+    }
+
+    #[test]
+    fn a_bad_trusted_proxy_is_not_quoted() {
+        // It may be a secret put in the wrong variable.
+        let e = error(&with(
+            "TCW_TRUSTED_PROXIES",
+            &format!("10.0.0.0/8,{CLIENT_SECRET}"),
+        ));
+        assert!(e.contains("TCW_TRUSTED_PROXIES"), "{e}");
+        assert!(!e.contains(CLIENT_SECRET), "{e}");
+    }
+
+    #[test]
+    fn the_listen_address_can_be_read_alone() {
+        let listen = |vars: &[(&str, &str)]| {
+            listen_address(|name| {
+                let found = vars.iter().find(|(key, _)| *key == name)?;
+                Some(found.1.into())
+            })
+        };
+        assert_eq!(listen(&[]).unwrap(), "0.0.0.0:8080".parse().unwrap());
+        assert_eq!(
+            listen(&[("TCW_LISTEN", "[::]:9000")]).unwrap(),
+            "[::]:9000".parse().unwrap()
+        );
+        let e = listen(&[("TCW_LISTEN", "8080")]).unwrap_err();
+        assert!(e.contains("TCW_LISTEN"), "{e}");
     }
 
     #[test]

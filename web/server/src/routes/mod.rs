@@ -16,6 +16,7 @@ use crate::AppState;
 mod activity;
 mod extract;
 mod me;
+mod page;
 mod receive;
 mod secrets;
 mod sign_in;
@@ -56,6 +57,8 @@ pub fn table() -> Vec<Route> {
     };
     vec![
         route(Method::GET, "/healthz", Access::Public, get(healthz)),
+        route(Method::GET, "/", Access::Public, get(page::index)),
+        route(Method::GET, "/app.js", Access::Public, get(page::script)),
         route(Method::GET, "/api/me", Access::SignedIn, get(me::show)),
         route(
             Method::POST,

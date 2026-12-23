@@ -622,7 +622,8 @@ async fn every_response_carries_the_security_headers() {
         (Method::GET, "/api/%6de", 404),
         (Method::GET, "/api/x/../me", 404),
         (Method::GET, "/api", 404),
-        (Method::GET, "/", 404),
+        (Method::GET, "/", 200),
+        (Method::GET, "/nowhere", 404),
         (Method::POST, "/nowhere", 404),
         // Not a UUID.
         (Method::GET, "/api/test/objects/x", 400),

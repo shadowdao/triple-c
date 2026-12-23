@@ -15,6 +15,7 @@ pub mod db;
 pub mod error;
 pub mod routes;
 pub mod secrets;
+pub mod serve;
 pub mod teams;
 pub mod users;
 

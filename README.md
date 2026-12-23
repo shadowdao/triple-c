@@ -9,6 +9,8 @@ Triple-C is a cross-platform desktop application that sandboxes Claude Code insi
 
 This file is the architectural tour: what each subsystem is and why it works the way it does.
 
+There is also an early [multi-user web service](web/README.md), built and deployed separately from the desktop app.
+
 | Document | For |
 |---|---|
 | [HOW-TO-USE.md](HOW-TO-USE.md) | Using the app — first launch, projects, settings, troubleshooting |
