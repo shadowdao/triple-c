@@ -110,13 +110,26 @@ fn service(pool: &PgPool, peer: &str, public_url: &str) -> Router {
 }
 
 async fn plain(router: &Router, method: Method, path: &str, token: Option<&str>) -> Reply {
+    forwarded_as(&["http"], router, method, path, token).await
+}
+
+/// A request with these `X-Forwarded-Proto` headers.
+async fn forwarded_as(
+    protos: &[&str],
+    router: &Router,
+    method: Method,
+    path: &str,
+    token: Option<&str>,
+) -> Reply {
     let mut request = Request::builder()
         .method(method)
         .uri(path)
         .header(header::HOST, "evil.example")
         .header(header::ORIGIN, ORIGIN)
-        .header("x-forwarded-proto", "http")
         .header(header::CONTENT_TYPE, "application/json");
+    for proto in protos {
+        request = request.header("x-forwarded-proto", *proto);
+    }
     if let Some(token) = token {
         request = request.header(header::COOKIE, format!("{COOKIE}={token}"));
     }
@@ -181,6 +194,37 @@ async fn plain_http_post_is_refused() {
     assert_eq!(count(&pool, "teams").await, 0);
     assert_eq!(count(&pool, "activity").await, 0);
     assert_eq!(count(&pool, "sessions").await, 1);
+
+    common::drop_test_db(pool).await;
+}
+
+/// A client's own header must not outweigh the proxy's, whichever comes first.
+#[tokio::test]
+async fn any_forwarded_http_counts_as_plain_http() {
+    let pool = common::test_db().await;
+    let admin = common::add_user(&pool, "root", true, &[]).await;
+    let service = service(&pool, PROXY, ORIGIN);
+    let client = Client::signed_in(&service, &pool, admin).await;
+    let token = client.token.as_deref();
+
+    let plain: [&[&str]; 5] = [
+        &["https", "http"],
+        &["http", "https"],
+        &["https, http"],
+        &["http,https"],
+        &["HTTP"],
+    ];
+    for protos in plain {
+        let reply = forwarded_as(protos, &service, Method::GET, "/", None).await;
+        assert_eq!(reply.status, StatusCode::PERMANENT_REDIRECT, "{protos:?}");
+        let reply = forwarded_as(protos, &service, Method::POST, "/api/teams", token).await;
+        assert_eq!(reply.status, StatusCode::FORBIDDEN, "{protos:?}");
+    }
+    assert_eq!(count(&pool, "teams").await, 0);
+
+    let protos = ["https", "HTTPS, https"];
+    let reply = forwarded_as(&protos, &service, Method::GET, "/", None).await;
+    assert_eq!(reply.status, StatusCode::OK);
 
     common::drop_test_db(pool).await;
 }
@@ -287,8 +331,13 @@ async fn sign_ins_and_sign_outs_record_the_address() {
     provider.claim("groups", json!(["others"]));
     let reply = Browser::new(&service).sign_in(&provider).await;
     assert_eq!(reply.status, StatusCode::FORBIDDEN);
+    // Refused, with a token that cannot be believed: it names nobody.
+    provider.behaviour().alg = "none";
+    let reply = Browser::new(&service).sign_in(&provider).await;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST);
 
     let entries = entries(&pool).await;
+    assert_eq!(entries.last().unwrap().actor_label, "unknown");
     let seen: Vec<_> = entries
         .iter()
         .map(|entry| (entry.action.as_str(), entry.address.as_deref()))
@@ -299,6 +348,7 @@ async fn sign_ins_and_sign_outs_record_the_address() {
         [
             ("sign_in", address),
             ("sign_out", address),
+            ("sign_in", address),
             ("sign_in", address)
         ]
     );

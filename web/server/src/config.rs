@@ -99,6 +99,20 @@ impl Config {
         let vars = Vars(get);
 
         let (_, public_url) = vars.secure_url("TCW_PUBLIC_URL")?;
+        // Only the origin is ever used, so the rest would be dropped unnoticed.
+        // Not quoted: it may hold a password.
+        if public_url.path() != "/"
+            || public_url.query().is_some()
+            || public_url.fragment().is_some()
+            || !public_url.username().is_empty()
+            || public_url.password().is_some()
+        {
+            return Err(
+                "TCW_PUBLIC_URL must be only a scheme, a host and perhaps a port, such as \
+                 https://triple-c.example.com"
+                    .into(),
+            );
+        }
 
         let listen = vars.listen()?;
 
@@ -129,9 +143,11 @@ impl Config {
             .map(|s| {
                 // Not quoted: it may be a secret put in the wrong variable.
                 s.parse()
-                    .map_err(|_| "TCW_TRUSTED_PROXIES must be a list of CIDRs".to_string())
+                    .ok()
+                    .and_then(canonical)
+                    .ok_or("TCW_TRUSTED_PROXIES must be a list of CIDRs")
             })
-            .collect::<Result<_, String>>()?;
+            .collect::<Result<_, _>>()?;
 
         let admin_group = vars.optional("TCW_ADMIN_GROUP")?;
         let admin_subject = vars.optional("TCW_ADMIN_SUBJECT")?;
@@ -215,6 +231,19 @@ impl<F: Fn(&str) -> Option<String>> Vars<F> {
             ));
         }
         Ok((value, url))
+    }
+}
+
+/// An IPv4-mapped network as the IPv4 network it stands for, since addresses
+/// are compared in that form. `None` if it is wider than the mapped addresses,
+/// as when an IPv4 prefix length is put on one: it would match none of them.
+fn canonical(net: IpNet) -> Option<IpNet> {
+    let IpNet::V6(v6) = net else {
+        return Some(net);
+    };
+    match v6.addr().to_ipv4_mapped() {
+        Some(v4) => IpNet::new(v4.into(), v6.prefix_len().checked_sub(96)?).ok(),
+        None => Some(net),
     }
 }
 
@@ -378,6 +407,50 @@ mod tests {
         for url in ["http://localhost:8080", "http://127.0.0.1:8080"] {
             assert!(load(&with("TCW_PUBLIC_URL", url)).is_ok(), "{url}");
         }
+    }
+
+    #[test]
+    fn the_public_url_is_only_an_origin() {
+        for url in [
+            "https://tcw.example.com/triple-c",
+            "https://tcw.example.com/?a=1",
+            "https://tcw.example.com?",
+            "https://tcw.example.com/#top",
+            "https://s3cret-user@tcw.example.com",
+            "https://:s3cret-password@tcw.example.com",
+        ] {
+            let e = error(&with("TCW_PUBLIC_URL", url));
+            assert!(e.contains("TCW_PUBLIC_URL"), "{url}: {e}");
+            assert!(e.contains("such as https://"), "{url}: {e}");
+            assert!(!e.contains("s3cret"), "{e}");
+        }
+        for url in [
+            "https://tcw.example.com/",
+            "https://tcw.example.com:8443",
+            "https://[2001:db8::1]/",
+        ] {
+            assert!(load(&with("TCW_PUBLIC_URL", url)).is_ok(), "{url}");
+        }
+    }
+
+    #[test]
+    fn ipv4_mapped_proxies_are_ipv4_proxies() {
+        // Addresses are compared as IPv4, so an entry kept as it is would
+        // never match.
+        for (given, meant) in [
+            ("::ffff:10.0.0.0/104", "10.0.0.0/8"),
+            ("::ffff:192.0.2.10/128", "192.0.2.10/32"),
+            ("::ffff:0:0/96", "0.0.0.0/0"),
+            ("fd00::/8", "fd00::/8"),
+            ("::/0", "::/0"),
+        ] {
+            let c = load(&with("TCW_TRUSTED_PROXIES", given)).unwrap();
+            assert_eq!(c.trusted_proxies, [meant.parse::<IpNet>().unwrap()]);
+        }
+        // An IPv4 length on an IPv6 address: a mistake that would not match
+        // either.
+        let e = error(&with("TCW_TRUSTED_PROXIES", "::ffff:10.0.0.0/8"));
+        assert!(e.contains("TCW_TRUSTED_PROXIES"), "{e}");
     }
 
     #[test]

@@ -109,7 +109,7 @@ Setting both is an error, and an empty value counts as unset.
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `TCW_PUBLIC_URL` | required | The address people use. `https`, except on `localhost` and `127.0.0.1`. |
+| `TCW_PUBLIC_URL` | required | The address people use: scheme, host and perhaps port, with nothing after them. `https`, except on `localhost` and `127.0.0.1`. |
 | `TCW_DATABASE_URL` | required | PostgreSQL URL. Percent-encode special characters in the password. |
 | `TCW_OIDC_ISSUER` | required | The provider's issuer, exactly as it names itself. Same `https` rule. |
 | `TCW_OIDC_CLIENT_ID` | required | The client ID. |
