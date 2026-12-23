@@ -85,6 +85,16 @@ jobs:
           export PATH="$HOME/.cargo/bin:$PATH"
           cargo test --locked
 
+      # Known vulnerabilities in the locked dependencies, and those nobody
+      # maintains. The exceptions are in web/server/.cargo/audit.toml. Does
+      # nothing if the runner has this version already.
+      - name: Audit
+        working-directory: ./web/server
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo install cargo-audit --version 0.22.2 --locked
+          cargo audit --deny warnings
+
       - name: Remove PostgreSQL
         if: always()
         run: |
@@ -98,20 +108,29 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      # The runners are shared and host-mode: the tag is unique to this run and
-      # the last step removes the image.
+      # The runners are shared and host-mode: the names are unique to this run,
+      # and the last step removes the image and the builder. The build cache is
+      # the builder's own and goes with it; Docker's would grow with every run,
+      # and pruning it would take other jobs' too.
       - name: Build the image
         working-directory: ./web
         run: |
-          IMAGE="tcw-ci-web:${{ gitea.run_id }}-$(od -An -N4 -tx4 /dev/urandom | tr -d ' ')"
+          RUN="${{ gitea.run_id }}-$(od -An -N4 -tx4 /dev/urandom | tr -d ' ')"
+          IMAGE="tcw-ci-web:$RUN"
+          BUILDER="tcw-ci-builder-$RUN"
           echo "IMAGE=$IMAGE" >> "$GITHUB_ENV"
-          docker build -t "$IMAGE" .
+          echo "BUILDER=$BUILDER" >> "$GITHUB_ENV"
+          docker buildx create --name "$BUILDER" --driver docker-container
+          docker buildx build --builder "$BUILDER" --load -t "$IMAGE" .
           # It starts, and is the service: without settings it names the first.
           docker run --rm "$IMAGE" 2>&1 | grep -q TCW_PUBLIC_URL
 
-      - name: Remove the image
+      - name: Remove the image and the builder
         if: always()
         run: |
+          if [ -n "$BUILDER" ]; then
+            docker buildx rm "$BUILDER" || true
+          fi
           if [ -n "$IMAGE" ]; then
             docker rmi -f "$IMAGE" || true
           fi

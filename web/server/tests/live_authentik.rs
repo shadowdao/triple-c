@@ -9,6 +9,14 @@
 //! The containers are on Docker's default bridge and are reached by their
 //! addresses, so the test must run on Linux, on the Docker host or in a
 //! container of its default bridge.
+//!
+//! A run that is killed leaves its containers behind. List them, and remove
+//! those that no other run is using, by name, with their volumes:
+//!
+//! ```sh
+//! docker ps -a --filter name=tcw-test-authentik- --format '{{.Names}}  {{.Status}}'
+//! docker rm -f -v tcw-test-authentik-<process id>-{server,worker,db}
+//! ```
 
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -37,6 +45,9 @@ const MEMBER: &str = "tcw-member";
 const OUTSIDER: &str = "tcw-outsider";
 /// The first start of Authentik sets up its whole database.
 const STARTS_WITHIN: Duration = Duration::from_secs(10 * 60);
+
+/// How long one request to Authentik may take. It is slow while it starts.
+const ANSWERS_WITHIN: Duration = Duration::from_secs(60);
 
 /// The test's containers, removed when this is dropped, also by a panic.
 struct Containers {
@@ -287,7 +298,11 @@ async fn forward(to: SocketAddr) -> u16 {
 
 /// Waits until the application's discovery document and keys are served.
 async fn wait_for(issuer: &str) {
-    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let http = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(ANSWERS_WITHIN)
+        .build()
+        .unwrap();
     let json = async |url: String| -> Option<Value> {
         let answer = http.get(url).send().await.ok()?;
         if !answer.status().is_success() {
@@ -321,6 +336,7 @@ impl AtAuthentik {
         AtAuthentik {
             http: reqwest::Client::builder()
                 .no_proxy()
+                .timeout(ANSWERS_WITHIN)
                 .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .unwrap(),
