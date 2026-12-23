@@ -1,5 +1,7 @@
 //! Service configuration, read from `TCW_*` variables.
 
+use std::cell::RefCell;
+use std::ffi::OsString;
 use std::fmt;
 use std::net::SocketAddr;
 
@@ -20,7 +22,9 @@ pub struct Config {
 }
 
 pub struct OidcConfig {
-    pub issuer: Url,
+    /// Kept exactly as configured: it must match the provider's `iss` to the
+    /// byte, and `Url` would add a slash to a bare host.
+    pub issuer: String,
     pub client_id: String,
     pub client_secret: String,
     pub groups_claim: String,
@@ -47,7 +51,7 @@ impl fmt::Debug for Config {
 impl fmt::Debug for OidcConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("OidcConfig")
-            .field("issuer", &self.issuer.as_str())
+            .field("issuer", &self.issuer)
             .field("client_id", &self.client_id)
             .field("client_secret", &REDACTED)
             .field("groups_claim", &self.groups_claim)
@@ -60,6 +64,26 @@ impl fmt::Debug for OidcConfig {
 }
 
 impl Config {
+    /// As [`Config::from_vars`], for a lookup such as `std::env::var_os`. A
+    /// value that is not UTF-8 is refused, not treated as unset: an access
+    /// setting must not silently vanish.
+    pub fn from_os_vars(get: impl Fn(&str) -> Option<OsString>) -> Result<Config, String> {
+        let not_utf8 = RefCell::new(None);
+        let result = Config::from_vars(|name| {
+            get(name)?
+                .into_string()
+                .map_err(|_| {
+                    not_utf8.borrow_mut().get_or_insert_with(|| name.to_owned());
+                })
+                .ok()
+        });
+        // A successful load has looked up every variable, so none is missed.
+        match not_utf8.into_inner() {
+            Some(name) => Err(format!("{name} is not valid UTF-8")),
+            None => result,
+        }
+    }
+
     /// Builds the configuration from `get`, which looks up one variable.
     ///
     /// Any variable may instead be named by `<NAME>_FILE`, the path of a file
@@ -68,14 +92,7 @@ impl Config {
     pub fn from_vars(get: impl Fn(&str) -> Option<String>) -> Result<Config, String> {
         let vars = Vars(get);
 
-        let public_url = vars.url("TCW_PUBLIC_URL")?;
-        let local_http = public_url.scheme() == "http"
-            && matches!(public_url.host_str(), Some("localhost" | "127.0.0.1"));
-        if public_url.scheme() != "https" && !local_http {
-            return Err("TCW_PUBLIC_URL must use https (http is allowed only on \
-                        localhost and 127.0.0.1)"
-                .into());
-        }
+        let (_, public_url) = vars.secure_url("TCW_PUBLIC_URL")?;
 
         let listen = vars
             .optional("TCW_LISTEN")?
@@ -114,7 +131,8 @@ impl Config {
             listen,
             database_url: vars.required("TCW_DATABASE_URL")?,
             oidc: OidcConfig {
-                issuer: vars.url("TCW_OIDC_ISSUER")?,
+                // The client secret is sent to the issuer.
+                issuer: vars.secure_url("TCW_OIDC_ISSUER")?.0,
                 client_id: vars.required("TCW_OIDC_CLIENT_ID")?,
                 client_secret: vars.required("TCW_OIDC_CLIENT_SECRET")?,
                 groups_claim: vars
@@ -142,8 +160,10 @@ impl<F: Fn(&str) -> Option<String>> Vars<F> {
             (Some(_), Some(_)) => Err(format!("set only one of {name} and {file_name}")),
             (value, None) => Ok(value),
             (None, Some(path)) => {
-                let contents = std::fs::read_to_string(&path)
-                    .map_err(|e| format!("{file_name}: cannot read {path}: {e}"))?;
+                // The path is not reported: it may be the secret itself, put
+                // in the wrong variable.
+                let contents = std::fs::read_to_string(path)
+                    .map_err(|e| format!("{file_name}: cannot read the file: {e}"))?;
                 let value = Zeroizing::new(contents);
                 let value = value.trim();
                 Ok((!value.is_empty()).then(|| value.to_string()))
@@ -156,8 +176,19 @@ impl<F: Fn(&str) -> Option<String>> Vars<F> {
             .ok_or_else(|| format!("{name} is required"))
     }
 
-    fn url(&self, name: &str) -> Result<Url, String> {
-        Url::parse(&self.required(name)?).map_err(|e| format!("{name} is not a valid URL: {e}"))
+    /// A required URL that secrets may travel to: HTTPS, or HTTP on this
+    /// machine. Returns the value as given, and parsed.
+    fn secure_url(&self, name: &str) -> Result<(String, Url), String> {
+        let value = self.required(name)?;
+        let url = Url::parse(&value).map_err(|e| format!("{name} is not a valid URL: {e}"))?;
+        let local_http =
+            url.scheme() == "http" && matches!(url.host_str(), Some("localhost" | "127.0.0.1"));
+        if url.scheme() != "https" && !local_http {
+            return Err(format!(
+                "{name} must use https (http is allowed only on localhost and 127.0.0.1)"
+            ));
+        }
+        Ok((value, url))
     }
 }
 
@@ -370,5 +401,71 @@ mod tests {
         assert!(!out.contains(DB_PASSWORD), "{out}");
         assert!(!out.contains("7, 7, 7"), "{out}");
         assert!(out.contains("triple-c"), "{out}");
+    }
+
+    #[test]
+    fn file_errors_do_not_quote_the_value() {
+        // An operator may put the secret itself where its path belongs.
+        for name in [
+            "TCW_MASTER_KEY",
+            "TCW_OIDC_CLIENT_SECRET",
+            "TCW_DATABASE_URL",
+        ] {
+            let mut v = vars();
+            v.remove(name);
+            v.insert(format!("{name}_FILE"), CLIENT_SECRET.into());
+            let e = error(&v);
+            assert!(e.contains(&format!("{name}_FILE")), "{e}");
+            assert!(!e.contains(CLIENT_SECRET), "{e}");
+        }
+    }
+
+    #[test]
+    fn oidc_issuer_must_be_https_or_local() {
+        for url in ["http://id.example.com", "ftp://localhost"] {
+            let e = error(&with("TCW_OIDC_ISSUER", url));
+            assert!(e.contains("TCW_OIDC_ISSUER"), "{e}");
+            assert!(e.contains("https"), "{e}");
+        }
+        for url in ["http://localhost:9000/o/x/", "http://127.0.0.1:9000"] {
+            assert!(load(&with("TCW_OIDC_ISSUER", url)).is_ok(), "{url}");
+        }
+    }
+
+    #[test]
+    fn oidc_issuer_is_kept_exactly_as_given() {
+        for url in [
+            "https://auth.example.com/application/o/triple-c/",
+            "https://login.microsoftonline.com/tenant-id/v2.0",
+            "https://accounts.example.com",
+        ] {
+            let config = load(&with("TCW_OIDC_ISSUER", url)).unwrap();
+            assert_eq!(config.oidc.issuer.as_str(), url);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_values_are_refused_by_name() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let load = |bad: &str| {
+            let v = vars();
+            Config::from_os_vars(|name| {
+                if name == bad {
+                    Some(OsString::from_vec(b"hidden\xff".to_vec()))
+                } else {
+                    v.get(name).map(OsString::from)
+                }
+            })
+        };
+        assert!(load("").is_ok());
+        // Optional and required variables alike.
+        for name in ["TCW_ALLOWED_GROUP", "TCW_ADMIN_SUBJECT", "TCW_DATABASE_URL"] {
+            let e = load(name).expect_err("a non-UTF-8 value should be refused");
+            assert!(e.contains(name), "{e}");
+            assert!(e.contains("UTF-8"), "{e}");
+            assert!(!e.contains("hidden"), "{e}");
+        }
     }
 }
