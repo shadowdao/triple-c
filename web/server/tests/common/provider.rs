@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 
 use axum::body::to_bytes;
@@ -94,6 +95,8 @@ struct Shared {
     /// Codes not used yet.
     grants: Mutex<HashMap<String, Grant>>,
     access_tokens: Mutex<Vec<String>>,
+    /// How often the discovery document was asked for.
+    discoveries: AtomicUsize,
     /// Everything secret that was seen or made.
     secrets: Mutex<Vec<String>>,
 }
@@ -126,6 +129,7 @@ impl Provider {
                 behaviour: Mutex::new(behaviour),
                 grants: Mutex::default(),
                 access_tokens: Mutex::default(),
+                discoveries: AtomicUsize::new(0),
                 secrets: Mutex::new(vec![
                     CLIENT_SECRET.into(),
                     form_encoded(CLIENT_SECRET),
@@ -200,6 +204,11 @@ impl Provider {
     /// Sets one ID token claim; `null` removes it.
     pub fn claim(&self, name: &str, value: Value) {
         self.behaviour().claims[name] = value;
+    }
+
+    /// How often the service has asked for the discovery document.
+    pub fn discoveries(&self) -> usize {
+        self.shared.discoveries.load(Ordering::SeqCst)
     }
 
     /// Everything that must not leak.
@@ -381,6 +390,9 @@ async fn answer(State(shared): State<Arc<Shared>>, request: Request) -> Response
     let Some(endpoint) = endpoint else {
         return StatusCode::NOT_FOUND.into_response();
     };
+    if endpoint.ends_with("openid-configuration") {
+        shared.discoveries.fetch_add(1, Ordering::SeqCst);
+    }
     let behaviour = shared.behaviour.lock().unwrap().clone();
     if let Some((_, fault)) = behaviour
         .fault

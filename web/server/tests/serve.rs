@@ -10,6 +10,9 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot};
 use triple_c_web::serve::{health, serve};
 
+/// Longer than any test here takes.
+const HEADER_TIMEOUT: Duration = Duration::from_secs(60);
+
 async fn listener() -> (TcpListener, SocketAddr) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
@@ -36,7 +39,7 @@ async fn slow_server(
     SocketAddr,
     mpsc::UnboundedReceiver<()>,
     oneshot::Sender<()>,
-    tokio::task::JoinHandle<std::io::Result<()>>,
+    tokio::task::JoinHandle<()>,
 ) {
     let (arrived, arrivals) = mpsc::unbounded_channel();
     let router = Router::new().route(
@@ -52,7 +55,7 @@ async fn slow_server(
     let stopped = async move {
         let _ = stopped.await;
     };
-    let server = tokio::spawn(serve(listener, router, stopped, grace));
+    let server = tokio::spawn(serve(listener, router, stopped, HEADER_TIMEOUT, grace));
     (address, arrivals, stop, server)
 }
 
@@ -68,7 +71,7 @@ async fn stopping_finishes_the_running_request_and_takes_no_new_one() {
     assert!(TcpStream::connect(address).await.is_err());
     assert!(!server.is_finished());
     assert!(running.await.unwrap().ends_with("finished"));
-    server.await.unwrap().unwrap();
+    server.await.unwrap();
 }
 
 #[tokio::test]
@@ -80,10 +83,76 @@ async fn stopping_waits_only_so_long() {
     let start = Instant::now();
     stop.send(()).unwrap();
 
-    server.await.unwrap().unwrap();
+    server.await.unwrap();
     assert!(start.elapsed() >= grace);
     assert!(start.elapsed() < Duration::from_secs(10));
     running.abort();
+}
+
+#[tokio::test]
+async fn a_client_must_send_its_headers_in_time() {
+    let header_timeout = Duration::from_millis(300);
+    // The answer may take longer than that.
+    let router = Router::new().route(
+        "/",
+        get(async move || {
+            tokio::time::sleep(header_timeout * 2).await;
+            "answered"
+        }),
+    );
+    let (listener, address) = listener().await;
+    let server = tokio::spawn(serve(
+        listener,
+        router,
+        std::future::pending(),
+        header_timeout,
+        Duration::ZERO,
+    ));
+    let whole = "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n";
+
+    for (sent, answers) in [
+        ("", 0),
+        ("GET / HTTP/1.1\r\nHost: local", 0),
+        // One request is answered, and then no other comes, or half of one.
+        (whole, 1),
+        (&format!("{whole}GET / HT"), 1),
+    ] {
+        let mut stream = TcpStream::connect(address).await.unwrap();
+        let start = Instant::now();
+        stream.write_all(sent.as_bytes()).await.unwrap();
+        let mut answer = String::new();
+        // To the end, which comes when the server closes the connection.
+        let closed = stream.read_to_string(&mut answer);
+        let closed = tokio::time::timeout(Duration::from_secs(5), closed).await;
+        assert!(closed.is_ok(), "{sent:?} is still connected");
+        assert!(start.elapsed() >= header_timeout, "{sent:?}");
+        assert_eq!(answer.matches("answered").count(), answers, "{sent:?}");
+    }
+    server.abort();
+}
+
+#[tokio::test]
+async fn a_client_that_trickles_its_headers_is_cut_off() {
+    let header_timeout = Duration::from_millis(300);
+    let (listener, address) = listener().await;
+    let server = tokio::spawn(serve(
+        listener,
+        Router::new(),
+        std::future::pending(),
+        header_timeout,
+        Duration::ZERO,
+    ));
+    let mut stream = TcpStream::connect(address).await.unwrap();
+    stream.write_all(b"GET / HTTP/1.1\r\n").await.unwrap();
+    let trickle = async {
+        // Fails once the server has closed the connection.
+        while stream.write_all(b"X-More: 1\r\n").await.is_ok() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    let cut_off = tokio::time::timeout(Duration::from_secs(5), trickle).await;
+    assert!(cut_off.is_ok(), "still connected");
+    server.abort();
 }
 
 #[tokio::test]
@@ -94,6 +163,7 @@ async fn the_health_check_asks_a_running_service() {
         listener,
         router,
         std::future::pending(),
+        HEADER_TIMEOUT,
         Duration::ZERO,
     ));
     // As the container has it: listening everywhere, asked on this machine.
@@ -113,6 +183,7 @@ async fn the_health_check_refuses_another_answer() {
         listener,
         Router::new(),
         std::future::pending(),
+        HEADER_TIMEOUT,
         Duration::ZERO,
     ));
     let error = health(address).await.unwrap_err();
@@ -179,16 +250,76 @@ mod binary {
         listener().await.1
     }
 
-    #[tokio::test]
-    async fn a_signal_stops_the_service_with_success() {
-        let pool = common::test_db().await;
+    /// The URL that leads to the schema of `pool`.
+    async fn url_of(pool: &sqlx::PgPool) -> url::Url {
         let schema: String = sqlx::query_scalar("SELECT current_schema()::text")
-            .fetch_one(&pool)
+            .fetch_one(pool)
             .await
             .unwrap();
         let mut url = url::Url::parse(&common::database_url()).unwrap();
         url.query_pairs_mut()
             .append_pair("options[search_path]", &schema);
+        url
+    }
+
+    #[tokio::test]
+    async fn what_has_expired_is_removed_at_start() {
+        let pool = common::test_db().await;
+        let user = common::add_user(&pool, "ann", false, &[]).await;
+        for (minutes, kept) in [(9, "new"), (11, "old")] {
+            sqlx::query(
+                "INSERT INTO sign_in_attempts
+                     (state_hash, nonce, pkce_verifier, return_to, browser_hash, created_at)
+                 VALUES (convert_to($1, 'UTF8'), $1, '', '/', '', now() - make_interval(mins => $2))",
+            )
+            .bind(kept)
+            .bind(minutes)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        // In use, but 25 hours old, which is over the default maximum.
+        for hours in [23, 25] {
+            sqlx::query(
+                "INSERT INTO sessions (token_hash, user_id, created_at)
+                 VALUES (int4send($2), $1, now() - make_interval(hours => $2))",
+            )
+            .bind(user)
+            .bind(hours)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+
+        let address = free_address().await;
+        let url = url_of(&pool).await;
+        let service = Service(command(address, url.as_str()).spawn().unwrap());
+
+        let pruned = async {
+            loop {
+                let attempts: Vec<String> =
+                    sqlx::query_scalar("SELECT nonce FROM sign_in_attempts")
+                        .fetch_all(&pool)
+                        .await
+                        .unwrap();
+                let sessions = common::sign_in::count(&pool, "sessions").await;
+                if attempts == ["new"] && sessions == 1 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(20), pruned)
+            .await
+            .expect("not everything that has expired was removed");
+        service.stop("-TERM").await;
+        common::drop_test_db(pool).await;
+    }
+
+    #[tokio::test]
+    async fn a_signal_stops_the_service_with_success() {
+        let pool = common::test_db().await;
+        let url = url_of(&pool).await;
 
         for signal in ["-TERM", "-INT"] {
             let address = free_address().await;

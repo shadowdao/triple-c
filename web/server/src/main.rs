@@ -1,17 +1,21 @@
 use std::process::ExitCode;
 use std::time::Duration;
 
-use chrono::Utc;
+use chrono::{TimeDelta, Utc};
 use sqlx::PgPool;
 use tokio::net::TcpListener;
 use triple_c_web::auth::session;
 use triple_c_web::config::{self, Config};
 use triple_c_web::crypto::{self, Sealer};
-use triple_c_web::{activity, db, serve, AppState};
+use triple_c_web::{activity, db, routes, serve, AppState};
 
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 /// How long running requests have to finish when the service is stopped.
 const GRACE: Duration = Duration::from_secs(10);
+/// How long a client has to send the headers of a request.
+const HEADER_TIMEOUT: Duration = Duration::from_secs(10);
+/// How often the log says how many sign-ins were turned away.
+const REPORT_EVERY: Duration = Duration::from_secs(60);
 /// How long activity entries are kept.
 const ACTIVITY_KEPT: Duration = Duration::from_secs(365 * 24 * 60 * 60);
 
@@ -49,9 +53,13 @@ async fn run() -> Result<(), String> {
         started = start() => started?,
         () = stop_while_starting => return Ok(()),
     };
-    serve::serve(listener, triple_c_web::app(state), stop, GRACE)
-        .await
-        .map_err(|e| format!("server stopped: {e}"))
+    tokio::spawn(routes::report_turned_away(
+        state.turned_away.clone(),
+        REPORT_EVERY,
+    ));
+    let app = triple_c_web::app(state);
+    serve::serve(listener, app, stop, HEADER_TIMEOUT, GRACE).await;
+    Ok(())
 }
 
 async fn start() -> Result<(TcpListener, AppState), String> {
@@ -62,7 +70,7 @@ async fn start() -> Result<(TcpListener, AppState), String> {
     crypto::check_key(&pool, &Sealer::new(&config.master_key))
         .await
         .map_err(|e| format!("{e:#}"))?;
-    tokio::spawn(prune_daily(pool.clone()));
+    tokio::spawn(prune_daily(pool.clone(), config.session_max_age));
     let listen = config.listen;
     let state = AppState::new(pool, config).map_err(|e| format!("{e:#}"))?;
     let listener = TcpListener::bind(listen)
@@ -72,9 +80,9 @@ async fn start() -> Result<(TcpListener, AppState), String> {
     Ok((listener, state))
 }
 
-/// Prunes the activity log and expired sessions at start, then once a day.
-/// A failure is logged and tried again the next day.
-async fn prune_daily(pool: PgPool) {
+/// Prunes the activity log, expired sessions and unfinished sign-ins at start,
+/// then once a day. A failure is logged and tried again the next day.
+async fn prune_daily(pool: PgPool, session_max_age: TimeDelta) {
     let mut every_day = tokio::time::interval(DAY);
     loop {
         every_day.tick().await;
@@ -83,9 +91,14 @@ async fn prune_daily(pool: PgPool) {
             Ok(removed) => tracing::info!("removed {removed} old activity entries"),
             Err(e) => tracing::error!("{e:#}"),
         }
-        match session::prune(&pool, Utc::now()).await {
+        match session::prune(&pool, session_max_age, Utc::now()).await {
             Ok(0) => {}
             Ok(removed) => tracing::info!("removed {removed} expired sessions"),
+            Err(e) => tracing::error!("{e:#}"),
+        }
+        match routes::prune_sign_ins(&pool, Utc::now()).await {
+            Ok(0) => {}
+            Ok(removed) => tracing::info!("removed {removed} unfinished sign-ins"),
             Err(e) => tracing::error!("{e:#}"),
         }
     }

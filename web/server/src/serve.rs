@@ -1,40 +1,78 @@
 //! Running the server, stopping it, and asking whether one is up.
 
-use std::future::{Future, IntoFuture};
+use std::future::Future;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::pin::pin;
 use std::time::Duration;
 
+use axum::serve::Listener;
 use axum::Router;
+use hyper::server::conn::http1;
+use hyper_util::rt::{TokioIo, TokioTimer};
+use hyper_util::service::TowerToHyperService;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::oneshot;
+use tokio::sync::watch;
+use tokio::task::JoinSet;
 
 /// How long [`health`] waits.
 const HEALTH_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Serves `router` until `stop` completes. Then no new connection is taken,
 /// and the running requests have `grace` to finish.
+///
+/// A connection is closed if the headers of a request have not arrived within
+/// `header_timeout`, counted from its start or from the answer to the request
+/// before. `axum::serve` has no such limit, and is otherwise the same.
 pub async fn serve(
-    listener: TcpListener,
+    mut listener: TcpListener,
     router: Router,
-    stop: impl Future<Output = ()> + Send + 'static,
+    stop: impl Future<Output = ()>,
+    header_timeout: Duration,
     grace: Duration,
-) -> io::Result<()> {
-    let (stopping, stopped) = oneshot::channel();
-    let server = axum::serve(listener, router).with_graceful_shutdown(async move {
-        stop.await;
-        let _ = stopping.send(());
-    });
-    tokio::select! {
-        result = server.into_future() => result,
-        () = async {
-            // An error means the server is gone, and the other branch has it.
-            if stopped.await.is_ok() {
-                tokio::time::sleep(grace).await;
+) {
+    let mut stop = pin!(stop);
+    let (stopping, _) = watch::channel(());
+    let mut connections = JoinSet::new();
+    loop {
+        tokio::select! {
+            // axum's, which waits and tries again after an error.
+            (stream, _) = Listener::accept(&mut listener) => {
+                let router = router.clone();
+                connections.spawn(connection(stream, router, header_timeout, stopping.subscribe()));
             }
-        } => Ok(()),
+            // Those that have ended need no more memory.
+            Some(_) = connections.join_next() => {}
+            () = &mut stop => break,
+        }
     }
+    drop(listener);
+    drop(stopping);
+    let finished = async { while connections.join_next().await.is_some() {} };
+    let _ = tokio::time::timeout(grace, finished).await;
+}
+
+/// Serves one connection. When `stopping` closes, it ends after the request
+/// that is running.
+async fn connection(
+    stream: TcpStream,
+    router: Router,
+    header_timeout: Duration,
+    mut stopping: watch::Receiver<()>,
+) {
+    let mut connection = pin!(http1::Builder::new()
+        .timer(TokioTimer::new())
+        .header_read_timeout(header_timeout)
+        .serve_connection(TokioIo::new(stream), TowerToHyperService::new(router))
+        .with_upgrades());
+    // An error is the client's doing, and there is nobody to tell.
+    tokio::select! {
+        _ = &mut connection => return,
+        _ = stopping.changed() => {}
+    }
+    connection.as_mut().graceful_shutdown();
+    let _ = connection.await;
 }
 
 /// Completes on SIGTERM or SIGINT. The handlers are in place as soon as this

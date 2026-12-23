@@ -1,7 +1,9 @@
 //! Sessions: a random token in a cookie, and its hash in the database.
 //!
 //! The functions take the current time, and any executor, so that a change
-//! can share a transaction with its activity entry.
+//! can share a transaction with its activity entry. `max_age` is
+//! [`crate::config::Config::session_max_age`]: a session older than that has
+//! expired, however much it is used, also one from before it was shortened.
 
 use std::fmt;
 
@@ -19,8 +21,6 @@ use crate::users;
 
 /// A session not used for this long has expired.
 const MAX_IDLE: TimeDelta = TimeDelta::hours(12);
-/// A session this old has expired, however much it is used.
-const MAX_AGE: TimeDelta = TimeDelta::days(7);
 /// Use of a session is noted at most this often.
 const SEEN_EVERY: TimeDelta = TimeDelta::minutes(1);
 const COOKIE: &str = "tcw";
@@ -40,13 +40,17 @@ impl SessionToken {
     }
 }
 
-/// What the database knows a session by.
+/// A session that [`lookup`] found, for [`hold`] to find again.
 #[derive(Clone)]
-pub(crate) struct SessionHash(Vec<u8>);
+pub(crate) struct FoundSession {
+    /// What the database knows it by.
+    hash: Vec<u8>,
+    max_age: TimeDelta,
+}
 
-impl fmt::Debug for SessionHash {
+impl fmt::Debug for FoundSession {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("SessionHash(<redacted>)")
+        f.write_str("FoundSession(<redacted>)")
     }
 }
 
@@ -103,6 +107,7 @@ struct Found {
 pub async fn lookup(
     pool: &PgPool,
     token: &SessionToken,
+    max_age: TimeDelta,
     now: DateTime<Utc>,
 ) -> Result<Option<CurrentUser>> {
     let hash = token.hash();
@@ -114,7 +119,7 @@ pub async fn lookup(
     )
     .bind(&hash)
     .bind(now - MAX_IDLE)
-    .bind(now - MAX_AGE)
+    .bind(now - max_age)
     .fetch_optional(pool)
     .await
     .context("cannot look up a session")?;
@@ -138,7 +143,7 @@ pub async fn lookup(
         is_admin: found.is_admin,
         groups: found.groups,
         label: users::label(found.email, found.display_name, found.subject),
-        session: SessionHash(hash),
+        session: FoundSession { hash, max_age },
     }))
 }
 
@@ -146,7 +151,7 @@ pub async fn lookup(
 /// cannot be ended until `tx` ends.
 pub(crate) async fn hold(
     tx: &mut Transaction<'_, Postgres>,
-    session: &SessionHash,
+    session: &FoundSession,
     user_id: Uuid,
     now: DateTime<Utc>,
 ) -> Result<bool> {
@@ -155,10 +160,10 @@ pub(crate) async fn hold(
          WHERE token_hash = $1 AND user_id = $2 AND last_seen_at > $3 AND created_at > $4
          FOR SHARE",
     )
-    .bind(&session.0)
+    .bind(&session.hash)
     .bind(user_id)
     .bind(now - MAX_IDLE)
-    .bind(now - MAX_AGE)
+    .bind(now - session.max_age)
     .fetch_optional(&mut **tx)
     .await
     .context("cannot check a session")?;
@@ -186,10 +191,10 @@ pub async fn end_all(db: impl PgExecutor<'_>, user_id: Uuid) -> Result<u64> {
 }
 
 /// Removes expired sessions, and says how many there were.
-pub async fn prune(pool: &PgPool, now: DateTime<Utc>) -> Result<u64> {
+pub async fn prune(pool: &PgPool, max_age: TimeDelta, now: DateTime<Utc>) -> Result<u64> {
     let done = sqlx::query("DELETE FROM sessions WHERE last_seen_at <= $1 OR created_at <= $2")
         .bind(now - MAX_IDLE)
-        .bind(now - MAX_AGE)
+        .bind(now - max_age)
         .execute(pool)
         .await
         .context("cannot prune sessions")?;
@@ -198,7 +203,7 @@ pub async fn prune(pool: &PgPool, now: DateTime<Utc>) -> Result<u64> {
 
 /// Whether cookies can be `Secure`. The configuration allows plain HTTP only
 /// on this machine.
-fn is_secure(public_url: &Url) -> bool {
+pub(crate) fn is_secure(public_url: &Url) -> bool {
     public_url.scheme() == "https"
 }
 
@@ -233,8 +238,8 @@ pub(crate) fn read_cookie(name: &str, headers: &HeaderMap, public_url: &Url) -> 
 }
 
 /// The `Set-Cookie` value that signs a browser in.
-pub fn set_cookie(token: &SessionToken, public_url: &Url) -> HeaderValue {
-    cookie(COOKIE, token.expose(), MAX_AGE, public_url)
+pub fn set_cookie(token: &SessionToken, max_age: TimeDelta, public_url: &Url) -> HeaderValue {
+    cookie(COOKIE, token.expose(), max_age, public_url)
 }
 
 /// The `Set-Cookie` value that removes the session cookie.
@@ -272,21 +277,23 @@ mod tests {
         for (url, expected) in [
             (
                 "https://tcw.example.com",
-                "__Host-tcw=s3cret-token; Path=/; HttpOnly; SameSite=Lax; Max-Age=604800; Secure",
+                "__Host-tcw=s3cret-token; Path=/; HttpOnly; SameSite=Lax; Max-Age=7200; Secure",
             ),
             (
                 "http://localhost:8080",
-                "tcw=s3cret-token; Path=/; HttpOnly; SameSite=Lax; Max-Age=604800",
+                "tcw=s3cret-token; Path=/; HttpOnly; SameSite=Lax; Max-Age=7200",
             ),
         ] {
-            assert_eq!(set_cookie(&token(), &Url::parse(url).unwrap()), expected);
+            let url = Url::parse(url).unwrap();
+            assert_eq!(set_cookie(&token(), TimeDelta::hours(2), &url), expected);
         }
     }
 
     #[test]
     fn debug_output_hides_the_token() {
         let url = Url::parse("https://tcw.example.com").unwrap();
-        let shown = format!("{:?} {:?}", token(), set_cookie(&token(), &url));
+        let cookie = set_cookie(&token(), TimeDelta::hours(2), &url);
+        let shown = format!("{:?} {cookie:?}", token());
         assert!(!shown.contains("s3cret"), "{shown}");
     }
 
@@ -297,10 +304,13 @@ mod tests {
             is_admin: false,
             groups: Vec::new(),
             label: "ann".into(),
-            session: SessionHash(vec![171; 32]),
+            session: FoundSession {
+                hash: vec![171; 32],
+                max_age: TimeDelta::hours(2),
+            },
         };
         let shown = format!("{user:?}");
-        assert!(shown.contains("SessionHash(<redacted>)"), "{shown}");
+        assert!(shown.contains("FoundSession(<redacted>)"), "{shown}");
         assert!(!shown.contains("171"), "{shown}");
     }
 }

@@ -9,7 +9,7 @@ use std::future::Future;
 use std::io;
 use std::ops::Deref;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -43,6 +43,8 @@ pub const CALLBACK: &str = "/auth/callback";
 const TIMEOUT: Duration = Duration::from_secs(10);
 /// How long the provider's endpoints and keys are remembered.
 const REMEMBERED: Duration = Duration::from_secs(60 * 60);
+/// How long a failure to get them is remembered.
+const FAILURE_REMEMBERED: Duration = Duration::from_secs(5);
 /// The most bytes read of one answer from the provider.
 const MAX_ANSWER: usize = 1024 * 1024;
 
@@ -176,10 +178,17 @@ pub enum Groups {
     Unknown(Refusal),
 }
 
+/// The provider's endpoints and keys, or why there are none.
+type Discovered = Result<Arc<CoreProviderMetadata>, Refusal>;
+
 pub struct Provider {
     http: Http,
     needs_https: bool,
-    remembered: Mutex<Option<(Instant, Arc<CoreProviderMetadata>)>>,
+    failure_remembered: Duration,
+    /// Held by the one request that asks the provider for its endpoints.
+    discovering: tokio::sync::Mutex<()>,
+    /// The last answer, and when it came.
+    remembered: Mutex<Option<(Instant, Discovered)>>,
 }
 
 impl Provider {
@@ -203,8 +212,18 @@ impl Provider {
         Ok(Provider {
             http: Http(http),
             needs_https,
+            failure_remembered: FAILURE_REMEMBERED,
+            discovering: tokio::sync::Mutex::new(()),
             remembered: Mutex::new(None),
         })
+    }
+
+    /// Remembers for `duration` that the provider could not be asked.
+    pub fn remembering_failures_for(self, duration: Duration) -> Provider {
+        Provider {
+            failure_remembered: duration,
+            ..self
+        }
     }
 
     /// Prepares a sign-in.
@@ -380,18 +399,36 @@ impl Provider {
         }
     }
 
-    /// The provider's endpoints and keys. A failure is not remembered.
-    async fn metadata(&self, cfg: &OidcConfig) -> Result<Arc<CoreProviderMetadata>, Refusal> {
-        let recent = match &*self.remembered() {
-            Some((since, metadata)) if since.elapsed() < REMEMBERED => Some(metadata.clone()),
-            _ => None,
+    /// The provider's endpoints and keys. Anyone can cause this to be called,
+    /// so the provider is asked by one request at a time, and the others take
+    /// its answer, a failure too.
+    async fn metadata(&self, cfg: &OidcConfig) -> Discovered {
+        if let Some(recent) = self.recent() {
+            return recent;
+        }
+        let _turn = self.discovering.lock().await;
+        // Another request may have asked while this one waited.
+        if let Some(recent) = self.recent() {
+            return recent;
+        }
+        let discovered = self.discover(cfg).await;
+        let discovered = discovered.and_then(|metadata| self.check_endpoints(metadata));
+        *self.remembered() = Some((Instant::now(), discovered.clone()));
+        discovered
+    }
+
+    fn recent(&self) -> Option<Discovered> {
+        let remembered = self.remembered();
+        let (since, discovered) = remembered.as_ref()?;
+        let kept = match discovered {
+            Ok(_) => REMEMBERED,
+            Err(_) => self.failure_remembered,
         };
-        let metadata = match recent {
-            Some(metadata) => metadata,
-            None => self.discover(cfg).await?,
-        };
+        (since.elapsed() < kept).then(|| discovered.clone())
+    }
+
+    fn check_endpoints(&self, metadata: Arc<CoreProviderMetadata>) -> Discovered {
         if self.needs_https && !is_all_https(&metadata) {
-            self.forget();
             return Err(Refusal::unreachable(
                 "the provider names an endpoint without https (behind a proxy, check that it \
                  knows its public address)",
@@ -400,9 +437,7 @@ impl Provider {
         Ok(metadata)
     }
 
-    async fn discover(&self, cfg: &OidcConfig) -> Result<Arc<CoreProviderMetadata>, Refusal> {
-        // Not locked meanwhile: sign-ins that wait for a provider that is
-        // down must not also wait for each other.
+    async fn discover(&self, cfg: &OidcConfig) -> Discovered {
         let issuer = IssuerUrl::new(cfg.issuer.clone())
             .map_err(|_| Refusal::unreachable("the issuer is not a URL"))?;
         let metadata = CoreProviderMetadata::discover_async(issuer, &self.http)
@@ -420,14 +455,10 @@ impl Provider {
                     }
                 })
             })?;
-        let metadata = Arc::new(metadata);
-        *self.remembered() = Some((Instant::now(), metadata.clone()));
-        Ok(metadata)
+        Ok(Arc::new(metadata))
     }
 
-    fn remembered(
-        &self,
-    ) -> std::sync::MutexGuard<'_, Option<(Instant, Arc<CoreProviderMetadata>)>> {
+    fn remembered(&self) -> MutexGuard<'_, Option<(Instant, Discovered)>> {
         self.remembered
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -631,9 +662,8 @@ mod tests {
         .unwrap()
     }
 
-    /// A provider whose discovery document has just been read, with
-    /// `endpoint` at `url`.
-    fn discovered(config: &Config, endpoint: &str, url: &str) -> Provider {
+    /// A discovery document with `endpoint` at `url`.
+    fn metadata(endpoint: &str, url: &str) -> Arc<CoreProviderMetadata> {
         let mut document = serde_json::json!({
             "issuer": ISSUER,
             "authorization_endpoint": format!("{ISSUER}/authorize"),
@@ -645,31 +675,25 @@ mod tests {
             "id_token_signing_alg_values_supported": ["RS256"],
         });
         document[endpoint] = url.into();
-        let provider = Provider::new(&config.oidc).unwrap();
-        let metadata = Arc::new(serde_json::from_value(document).unwrap());
-        *provider.remembered() = Some((Instant::now(), metadata));
-        provider
+        Arc::new(serde_json::from_value(document).unwrap())
     }
 
-    #[tokio::test]
-    async fn an_https_issuer_cannot_name_an_http_endpoint() {
-        let config = config();
-        let good = format!("{ISSUER}/token");
-        let provider = discovered(&config, "token_endpoint", &good);
-        assert!(provider.start(&config).await.unwrap().is_ok());
+    #[test]
+    fn an_https_issuer_cannot_name_an_http_endpoint() {
+        let provider = Provider::new(&config().oidc).unwrap();
+        let good = metadata("token_endpoint", &format!("{ISSUER}/token"));
+        assert!(provider.check_endpoints(good).is_ok());
 
         for endpoint in [
             "authorization_endpoint",
             "token_endpoint",
             "userinfo_endpoint",
         ] {
-            let provider = discovered(&config, endpoint, "http://id.example.com/x");
-            let refusal = provider.start(&config).await.unwrap().err();
+            let bad = metadata(endpoint, "http://id.example.com/x");
+            let refusal = provider.check_endpoints(bad).err();
             let refusal = refusal.unwrap_or_else(|| panic!("{endpoint} was accepted"));
             assert_eq!(refusal.status, StatusCode::SERVICE_UNAVAILABLE);
             assert!(refusal.reason.contains("https"), "{}", refusal.reason);
-            // Not kept: the provider may be put right.
-            assert!(provider.remembered().is_none());
         }
     }
 

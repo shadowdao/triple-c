@@ -9,7 +9,7 @@ use std::time::Duration;
 use axum::body::{Body, Bytes};
 use axum::http::{header, Method, Request, StatusCode};
 use axum::Router;
-use chrono::Utc;
+use chrono::{TimeDelta, Utc};
 use http_body::Frame;
 use serde_json::json;
 use sqlx::PgPool;
@@ -107,7 +107,7 @@ const LOSSES: [(&str, StatusCode); 5] = [
         StatusCode::UNAUTHORIZED,
     ),
     (
-        "UPDATE sessions SET created_at = now() - interval '8 days' WHERE user_id = $1",
+        "UPDATE sessions SET created_at = now() - interval '25 hours' WHERE user_id = $1",
         StatusCode::UNAUTHORIZED,
     ),
 ];
@@ -366,7 +366,7 @@ async fn authority_is_read_afresh() {
     let pool = common::test_db().await;
     let id = add_user(&pool, "ann", false, &["staff"]).await;
     let token = session::create(&pool, id, Utc::now()).await.unwrap();
-    let before = session::lookup(&pool, &token, Utc::now())
+    let before = session::lookup(&pool, &token, TimeDelta::hours(24), Utc::now())
         .await
         .unwrap()
         .unwrap();

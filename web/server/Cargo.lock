@@ -3135,6 +3135,8 @@ dependencies = [
  "chrono",
  "getrandom 0.4.4",
  "http-body",
+ "hyper",
+ "hyper-util",
  "ipnet",
  "openidconnect",
  "rand 0.8.8",

@@ -1,5 +1,9 @@
 //! Signing in through the provider: the way out and the way back.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
 use anyhow::{Context, Result};
 use axum::extract::{RawQuery, State};
 use axum::http::{header, HeaderMap, StatusCode};
@@ -20,7 +24,7 @@ use crate::{users, AppState};
 const VALID: TimeDelta = TimeDelta::minutes(10);
 /// Ties attempts to the browser that made them.
 const COOKIE: &str = "tcw-sign-in";
-const MAX_RETURN_TO: usize = 2048;
+const MAX_RETURN_TO: usize = 512;
 
 /// Sends the browser to the provider.
 pub async fn start(
@@ -64,25 +68,28 @@ pub async fn finish(
         None => None,
     };
     let Some(attempt) = attempt else {
-        return Ok(turn_away(stale("no such sign-in is under way")));
+        return Ok(turn_away(&state, stale("no such sign-in is under way")));
     };
     if let Some(error) = parameters.get("error") {
         // Only what is known is repeated: anyone can write this parameter.
-        return Ok(turn_away(Refusal::invalid(match error.as_str() {
-            "access_denied" => "the provider answered access_denied",
-            _ => "the provider answered with an error",
-        })));
+        return Ok(turn_away(
+            &state,
+            Refusal::invalid(match error.as_str() {
+                "access_denied" => "the provider answered access_denied",
+                _ => "the provider answered with an error",
+            }),
+        ));
     }
 
     let browser = session::read_cookie(COOKIE, &headers, &state.config.public_url);
     if attempt.created_at <= Utc::now() - VALID {
-        return Ok(turn_away(stale("it took too long")));
+        return Ok(turn_away(&state, stale("it took too long")));
     }
     if browser.map(|browser| session::hash(&browser)) != Some(attempt.browser_hash) {
-        return Ok(turn_away(stale("another browser started it")));
+        return Ok(turn_away(&state, stale("another browser started it")));
     }
     let Some(code) = parameters.remove("code") else {
-        return Ok(turn_away(Refusal::invalid("there is no code")));
+        return Ok(turn_away(&state, Refusal::invalid("there is no code")));
     };
 
     let person = state
@@ -98,7 +105,7 @@ pub async fn finish(
             };
             refuse(&state, unknown, None, refusal).await
         }
-        Err(Denied::BadCode(refusal)) => Ok(turn_away(refusal)),
+        Err(Denied::BadCode(refusal)) => Ok(turn_away(&state, refusal)),
         Err(Denied::WithoutToken(refusal)) => {
             // A warning: a wrong client secret ends up here.
             tracing::warn!("sign-in refused: {}", refusal.reason);
@@ -190,7 +197,8 @@ async fn admit(state: &AppState, person: Person, return_to: &str) -> Result<Resp
     };
     activity::record(&mut tx, entry).await?;
     tx.commit().await.context("cannot sign in")?;
-    let cookie = session::set_cookie(&token, &state.config.public_url);
+    let config = &state.config;
+    let cookie = session::set_cookie(&token, config.session_max_age, &config.public_url);
     Ok((
         AppendHeaders([(header::SET_COOKIE, cookie)]),
         Redirect::to(return_to),
@@ -198,11 +206,41 @@ async fn admit(state: &AppState, person: Person, return_to: &str) -> Result<Resp
         .into_response())
 }
 
-/// Refuses a callback for which the provider returned no token. The server log
-/// has it, but not the activity log: anyone can do this.
-fn turn_away(refusal: Refusal) -> Response {
-    tracing::info!("sign-in refused: {}", refusal.reason);
+/// Refuses a callback for which the provider returned no token. Anyone can do
+/// this, so the activity log does not have it, and the server log has only
+/// what [`report_turned_away`] says, except at the debug level.
+fn turn_away(state: &AppState, refusal: Refusal) -> Response {
+    tracing::debug!("sign-in refused: {}", refusal.reason);
+    state.turned_away.fetch_add(1, Ordering::Relaxed);
     page(&refusal)
+}
+
+/// Logs, once in every `period`, how many callbacks were turned away in it, if
+/// there were any. `count` is [`AppState::turned_away`]. Never returns.
+pub async fn report_turned_away(count: Arc<AtomicU64>, period: Duration) {
+    let mut periods = tokio::time::interval(period);
+    loop {
+        periods.tick().await;
+        let count = count.swap(0, Ordering::Relaxed);
+        if count > 0 {
+            tracing::info!(
+                "sign-in callbacks refused in the last {} seconds: {count}",
+                period.as_secs()
+            );
+        }
+    }
+}
+
+/// The answer to a sign-in for which [`super::limit`] has no room.
+pub(super) fn busy() -> Response {
+    let refusal = Refusal {
+        status: StatusCode::TOO_MANY_REQUESTS,
+        message: "Too many sign-ins are under way. Wait a few seconds, then reload this page.",
+        reason: "too many sign-ins at once",
+        outcome: Outcome::Refused,
+    };
+    tracing::debug!("sign-in refused: {}", refusal.reason);
+    ([(header::RETRY_AFTER, "1")], page(&refusal)).into_response()
 }
 
 /// Refuses a sign-in, and changes nothing else.
@@ -314,11 +352,7 @@ async fn save_attempt(
     browser: &str,
     now: DateTime<Utc>,
 ) -> Result<()> {
-    sqlx::query("DELETE FROM sign_in_attempts WHERE created_at <= $1")
-        .bind(now - VALID)
-        .execute(pool)
-        .await
-        .context("cannot remove old sign-ins")?;
+    prune(pool, now).await?;
     sqlx::query(
         "INSERT INTO sign_in_attempts
              (state_hash, nonce, pkce_verifier, return_to, browser_hash, created_at)
@@ -334,6 +368,17 @@ async fn save_attempt(
     .await
     .context("cannot save a sign-in")?;
     Ok(())
+}
+
+/// Removes the sign-ins that are too old to finish, and says how many there
+/// were.
+pub async fn prune(pool: &PgPool, now: DateTime<Utc>) -> Result<u64> {
+    let done = sqlx::query("DELETE FROM sign_in_attempts WHERE created_at <= $1")
+        .bind(now - VALID)
+        .execute(pool)
+        .await
+        .context("cannot remove old sign-ins")?;
+    Ok(done.rows_affected())
 }
 
 /// Takes the attempt with this state, which nobody can take again.

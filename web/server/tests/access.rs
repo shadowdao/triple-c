@@ -46,6 +46,7 @@ fn routes() -> Vec<Route> {
         access: Access::Admin,
         object: false,
         body_limit: NO_BODY,
+        sign_in_limit: false,
         handler: get(|| async { StatusCode::OK }),
     });
     routes.push(Route {
@@ -54,6 +55,7 @@ fn routes() -> Vec<Route> {
         access: Access::SignedIn,
         object: true,
         body_limit: NO_BODY,
+        sign_in_limit: false,
         handler: get(object),
     });
     routes
@@ -192,6 +194,7 @@ async fn methods_on_one_path_keep_their_own_access() {
         access,
         object: false,
         body_limit: NO_BODY,
+        sign_in_limit: false,
         handler,
     };
     let ok = || async { StatusCode::OK };
@@ -232,7 +235,18 @@ async fn methods_on_one_path_keep_their_own_access() {
 
 /// Whether the session is valid at `at`. Asking counts as using it.
 async fn valid(pool: &PgPool, token: &session::SessionToken, at: DateTime<Utc>) -> bool {
-    session::lookup(pool, token, at).await.unwrap().is_some()
+    valid_for(pool, token, TimeDelta::days(7), at).await
+}
+
+/// As [`valid`], with sessions that last `max_age`.
+async fn valid_for(
+    pool: &PgPool,
+    token: &session::SessionToken,
+    max_age: TimeDelta,
+    at: DateTime<Utc>,
+) -> bool {
+    let found = session::lookup(pool, token, max_age, at).await.unwrap();
+    found.is_some()
 }
 
 #[tokio::test]
@@ -255,20 +269,60 @@ async fn session_expires_after_12_hours_idle() {
 }
 
 #[tokio::test]
-async fn session_expires_after_7_days_even_if_active() {
+async fn session_expires_at_its_maximum_age_even_if_active() {
     let pool = common::test_db().await;
     let user = add_user(&pool, "user", false, &[]).await;
     let start = Utc::now();
-    let end = start + TimeDelta::days(7);
 
-    let token = session::create(&pool, user, start).await.unwrap();
-    let mut at = start;
-    while at < end {
-        assert!(valid(&pool, &token, at).await, "{at}");
-        at += TimeDelta::hours(6);
+    for hours in [2, 24, 168] {
+        let max_age = TimeDelta::hours(hours);
+        let end = start + max_age;
+        let token = session::create(&pool, user, start).await.unwrap();
+        let mut at = start;
+        while at < end {
+            assert!(valid_for(&pool, &token, max_age, at).await, "{at}");
+            at += TimeDelta::hours(1);
+        }
+        let last = end - TimeDelta::milliseconds(1);
+        assert!(valid_for(&pool, &token, max_age, last).await);
+        assert!(!valid_for(&pool, &token, max_age, end).await);
     }
-    assert!(valid(&pool, &token, end - TimeDelta::milliseconds(1)).await);
-    assert!(!valid(&pool, &token, end).await);
+
+    common::drop_test_db(pool).await;
+}
+
+#[tokio::test]
+async fn the_setting_applies_to_sessions_that_are_already_open() {
+    let pool = common::test_db().await;
+    let user = add_user(&pool, "user", false, &[]).await;
+    let service = |hours| {
+        let settings = [("TCW_SESSION_MAX_HOURS", hours)];
+        router(common::state_with(pool.clone(), &settings))
+    };
+    let client = Client::signed_in(&service("24"), &pool, user).await;
+    let cookie = format!("{COOKIE}={}", client.token.unwrap());
+    let headers = [("cookie", &*cookie), ("origin", ORIGIN)];
+    let status = async |hours, method, path| {
+        let reply = send(&service(hours), request(method, path, &headers)).await;
+        reply.status
+    };
+    sqlx::query("UPDATE sessions SET created_at = created_at - interval '3 hours'")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    assert_eq!(status("4", Method::GET, "/api/me").await, StatusCode::OK);
+    let refused = status("3", Method::GET, "/api/me").await;
+    assert_eq!(refused, StatusCode::UNAUTHORIZED);
+    // Without the setting it is a day.
+    assert_eq!(status("", Method::GET, "/api/me").await, StatusCode::OK);
+    sqlx::query("UPDATE sessions SET created_at = created_at - interval '21 hours'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let refused = status("", Method::GET, "/api/me").await;
+    assert_eq!(refused, StatusCode::UNAUTHORIZED);
+    assert_eq!(status("25", Method::GET, "/api/me").await, StatusCode::OK);
 
     common::drop_test_db(pool).await;
 }
@@ -306,17 +360,18 @@ async fn pruning_removes_only_expired_sessions() {
     session::create(&pool, user, now - TimeDelta::hours(12))
         .await
         .unwrap();
-    let old = session::create(&pool, user, now - TimeDelta::days(7))
-        .await
-        .unwrap();
+    let max_age = TimeDelta::hours(48);
+    let old = session::create(&pool, user, now - max_age).await.unwrap();
     sqlx::query("UPDATE sessions SET last_seen_at = $1 WHERE created_at < $1 - interval '1 day'")
         .bind(now)
         .execute(&pool)
         .await
         .unwrap();
-    assert!(!valid(&pool, &old, now).await);
+    assert!(!valid_for(&pool, &old, max_age, now).await);
 
-    assert_eq!(session::prune(&pool, now).await.unwrap(), 2);
+    let longer = max_age + TimeDelta::hours(1);
+    assert_eq!(session::prune(&pool, longer, now).await.unwrap(), 1);
+    assert_eq!(session::prune(&pool, max_age, now).await.unwrap(), 1);
     assert!(valid(&pool, &live, now).await);
 
     common::drop_test_db(pool).await;
@@ -571,10 +626,12 @@ fn assert_security_headers(headers: &HeaderMap, case: &str) {
     for (name, value) in [
         (
             "content-security-policy",
-            "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; object-src 'none'",
+            "default-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'; \
+             object-src 'none'",
         ),
         ("x-content-type-options", "nosniff"),
         ("referrer-policy", "same-origin"),
+        ("strict-transport-security", "max-age=31536000"),
     ] {
         let found = headers.get(name).map(|v| v.to_str().unwrap());
         assert_eq!(found, Some(value), "{case}: {name}");
@@ -591,6 +648,7 @@ async fn every_response_carries_the_security_headers() {
         access: Access::Public,
         object: false,
         body_limit: NO_BODY,
+        sign_in_limit: false,
         handler: get(|| async { axum::response::Redirect::to("/") }),
     });
     routes.push(Route {
@@ -599,6 +657,7 @@ async fn every_response_carries_the_security_headers() {
         access: Access::Public,
         object: false,
         body_limit: NO_BODY,
+        sign_in_limit: false,
         handler: get(|_: CurrentUser| async { StatusCode::OK }),
     });
     let router = router_from(common::state(pool.clone()), routes);
@@ -650,6 +709,19 @@ async fn every_response_carries_the_security_headers() {
     }
 
     common::drop_test_db(pool).await;
+}
+
+/// Browsers would then refuse plain HTTP on the address, for a year.
+#[tokio::test]
+async fn a_service_without_https_does_not_ask_for_it() {
+    let pool = PgPool::connect_lazy("postgres://127.0.0.1/none").unwrap();
+    let router = router(common::state_at(pool, "http://localhost:8080"));
+
+    let reply = Client::anonymous(&router).get("/healthz").await;
+
+    assert_eq!(reply.status, StatusCode::OK);
+    let header = header::STRICT_TRANSPORT_SECURITY;
+    assert!(!reply.headers.contains_key(header));
 }
 
 /// Needs no database, which is the point.

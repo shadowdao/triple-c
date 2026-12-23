@@ -2,7 +2,7 @@
 
 use axum::http::{Method, StatusCode};
 use axum::Router;
-use chrono::Utc;
+use chrono::{TimeDelta, Utc};
 use serde_json::{json, Value};
 use sqlx::PgPool;
 use triple_c_web::auth::{session, CurrentUser};
@@ -50,7 +50,7 @@ impl Setup {
     /// `id` as a handler would get them.
     async fn current(&self, id: Uuid) -> CurrentUser {
         let token = session::create(&self.pool, id, Utc::now()).await.unwrap();
-        session::lookup(&self.pool, &token, Utc::now())
+        session::lookup(&self.pool, &token, TimeDelta::hours(24), Utc::now())
             .await
             .unwrap()
             .unwrap()

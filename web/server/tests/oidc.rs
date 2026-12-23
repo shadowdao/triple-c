@@ -5,12 +5,13 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::http::{header, StatusCode};
-use chrono::Utc;
+use axum::Router;
+use chrono::{TimeDelta, Utc};
 use serde_json::{json, Value};
 use sqlx::PgPool;
 use tokio::time::timeout;
 use triple_c_web::auth::oidc;
-use triple_c_web::routes::router;
+use triple_c_web::routes::{prune_sign_ins, router};
 
 mod common;
 
@@ -240,6 +241,14 @@ async fn attempt_expires_after_10_minutes() {
     browser.start(&provider, "/auth/sign-in").await;
     assert_eq!(count(&pool, "sign_in_attempts").await, 2);
 
+    // So does the daily pruning.
+    age_attempts(&pool, 9).await;
+    browser.start(&provider, "/auth/sign-in").await;
+    let in_a_minute = Utc::now() + TimeDelta::minutes(1);
+    assert_eq!(prune_sign_ins(&pool, Utc::now()).await.unwrap(), 0);
+    assert_eq!(prune_sign_ins(&pool, in_a_minute).await.unwrap(), 2);
+    assert_eq!(count(&pool, "sign_in_attempts").await, 1);
+
     common::drop_test_db(pool).await;
 }
 
@@ -248,7 +257,8 @@ async fn return_to_must_be_local() {
     let pool = common::test_db().await;
     let provider = Provider::authentik().await;
     let mut browser = Browser::new(&service(&pool, &provider, &[]));
-    let long = format!("/{}", "a".repeat(5000));
+    let longest = format!("/{}", "a".repeat(511));
+    let too_long = format!("/{}", "a".repeat(512));
 
     for (return_to, expected) in [
         ("https://evil.test", "/"),
@@ -260,7 +270,8 @@ async fn return_to_must_be_local() {
         ("javascript:alert(1)", "/"),
         ("evil.test", "/"),
         ("", "/"),
-        (&long, "/"),
+        (&longest, &longest),
+        (&too_long, "/"),
         ("/systems/1?tab=files#top", "/systems/1?tab=files#top"),
     ] {
         let value: String = url::form_urlencoded::byte_serialize(return_to.as_bytes()).collect();
@@ -344,10 +355,33 @@ async fn the_browser_cookie_follows_the_session_cookie() {
 }
 
 #[tokio::test]
+async fn the_session_cookie_lasts_as_long_as_the_session() {
+    let pool = common::test_db().await;
+    let provider = Provider::authentik().await;
+    for (hours, seconds) in [("", 86400), ("2", 7200)] {
+        let router = service(&pool, &provider, &[("TCW_SESSION_MAX_HOURS", hours)]);
+        let reply = Browser::new(&router).sign_in(&provider).await;
+        assert_eq!(reply.status, StatusCode::SEE_OTHER);
+        let cookie = reply.headers[header::SET_COOKIE].to_str().unwrap();
+        assert!(cookie.starts_with(&format!("{COOKIE}=")));
+        assert!(cookie.contains(&format!("; Max-Age={seconds};")), "{hours}");
+    }
+
+    common::drop_test_db(pool).await;
+}
+
+#[tokio::test]
 async fn provider_down_at_start_then_recovers() {
     let pool = common::test_db().await;
     let provider = Provider::authentik_closed();
-    let mut browser = Browser::new(&service(&pool, &provider, &[]));
+    let remembered = Duration::from_secs(1);
+    let mut state = state(&pool, &provider, &[]);
+    state.provider = Arc::new(
+        oidc::Provider::new(&state.config.oidc)
+            .unwrap()
+            .remembering_failures_for(remembered),
+    );
+    let mut browser = Browser::new(&router(state));
 
     assert_eq!(browser.get("/healthz").await.status, StatusCode::OK);
     let reply = browser.get("/auth/sign-in").await;
@@ -355,8 +389,41 @@ async fn provider_down_at_start_then_recovers() {
     assert!(reply.text().contains("sign-in provider unreachable"));
 
     provider.open();
+    tokio::time::sleep(remembered).await;
     let reply = browser.get("/auth/sign-in").await;
     assert_eq!(reply.status, StatusCode::SEE_OTHER);
+
+    common::drop_test_db(pool).await;
+}
+
+#[tokio::test]
+async fn many_sign_ins_ask_the_provider_once() {
+    let pool = common::test_db().await;
+    let provider = Provider::authentik().await;
+    // Starts ten sign-ins together, which all get `status`.
+    let start_ten = async |router: &Router, status: StatusCode| {
+        let mut started = tokio::task::JoinSet::new();
+        for _ in 0..10 {
+            let mut browser = Browser::new(router);
+            started.spawn(async move { browser.get("/auth/sign-in").await.status });
+        }
+        let statuses = started.join_all().await;
+        assert!(statuses.iter().all(|s| *s == status), "{statuses:?}");
+    };
+
+    start_ten(&service(&pool, &provider, &[]), StatusCode::SEE_OTHER).await;
+    assert_eq!(provider.discoveries(), 1);
+
+    // A failure is remembered too, by default for 5 seconds.
+    let router = service(&pool, &provider, &[]);
+    provider.behaviour().fault = Some(("openid-configuration", Fault::Error));
+    start_ten(&router, StatusCode::SERVICE_UNAVAILABLE).await;
+    provider.behaviour().fault = None;
+    start_ten(&router, StatusCode::SERVICE_UNAVAILABLE).await;
+    assert_eq!(provider.discoveries(), 2);
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    start_ten(&router, StatusCode::SEE_OTHER).await;
+    assert_eq!(provider.discoveries(), 3);
 
     common::drop_test_db(pool).await;
 }

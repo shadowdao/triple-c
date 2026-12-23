@@ -6,11 +6,14 @@ use std::fmt;
 use std::net::SocketAddr;
 
 use base64::{engine::general_purpose::STANDARD, Engine};
+use chrono::TimeDelta;
 use ipnet::IpNet;
 use url::Url;
 use zeroize::Zeroizing;
 
 const REDACTED: &str = "<redacted>";
+/// How long a session lasts unless `TCW_SESSION_MAX_HOURS` says otherwise.
+const SESSION_HOURS: u32 = 24;
 
 pub struct Config {
     pub public_url: Url,
@@ -18,6 +21,8 @@ pub struct Config {
     pub database_url: String,
     pub oidc: OidcConfig,
     pub master_key: Zeroizing<[u8; 32]>,
+    /// A session this old has expired, however much it is used.
+    pub session_max_age: TimeDelta,
     pub trusted_proxies: Vec<IpNet>,
 }
 
@@ -43,6 +48,7 @@ impl fmt::Debug for Config {
             .field("database_url", &REDACTED)
             .field("oidc", &self.oidc)
             .field("master_key", &REDACTED)
+            .field("session_max_age", &self.session_max_age)
             .field("trusted_proxies", &self.trusted_proxies)
             .finish()
     }
@@ -104,6 +110,16 @@ impl Config {
             Some(_) => return Err("TCW_ALLOW_ALL_USERS must be true or false".into()),
         };
 
+        // Not quoted, as below.
+        let session_hours = match vars.optional("TCW_SESSION_MAX_HOURS")? {
+            None => SESSION_HOURS,
+            Some(hours) => hours
+                .parse()
+                .ok()
+                .filter(|hours| (1..=168).contains(hours))
+                .ok_or("TCW_SESSION_MAX_HOURS must be a whole number of hours from 1 to 168")?,
+        };
+
         let trusted_proxies = vars
             .optional("TCW_TRUSTED_PROXIES")?
             .unwrap_or_default()
@@ -141,6 +157,7 @@ impl Config {
                 allow_all_users,
             },
             master_key,
+            session_max_age: TimeDelta::hours(session_hours.into()),
             trusted_proxies,
         })
     }
@@ -268,6 +285,7 @@ mod tests {
         assert_eq!(c.oidc.admin_subject, None);
         assert!(!c.oidc.allow_all_users);
         assert!(c.trusted_proxies.is_empty());
+        assert_eq!(c.session_max_age, TimeDelta::hours(24));
         assert_eq!(*c.master_key, [7u8; 32]);
     }
 
@@ -305,10 +323,26 @@ mod tests {
             ("TCW_ALLOW_ALL_USERS", "yes"),
             ("TCW_TRUSTED_PROXIES", "10.0.0.1"),
             ("TCW_MASTER_KEY", "!!!"),
+            ("TCW_SESSION_MAX_HOURS", "0"),
+            ("TCW_SESSION_MAX_HOURS", "169"),
+            ("TCW_SESSION_MAX_HOURS", "-1"),
+            ("TCW_SESSION_MAX_HOURS", "1.5"),
+            ("TCW_SESSION_MAX_HOURS", "7d"),
         ] {
             let e = error(&with(name, value));
             assert!(e.contains(name), "{name}: {e}");
         }
+    }
+
+    #[test]
+    fn sessions_last_1_to_168_hours() {
+        for hours in [1, 168] {
+            let c = load(&with("TCW_SESSION_MAX_HOURS", &hours.to_string())).unwrap();
+            assert_eq!(c.session_max_age, TimeDelta::hours(hours));
+        }
+        // It may be a secret put in the wrong variable.
+        let e = error(&with("TCW_SESSION_MAX_HOURS", CLIENT_SECRET));
+        assert!(!e.contains(CLIENT_SECRET), "{e}");
     }
 
     #[test]

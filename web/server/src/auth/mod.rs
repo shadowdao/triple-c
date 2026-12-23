@@ -24,7 +24,7 @@ pub mod policy;
 pub mod session;
 
 pub use authority::authorize_change;
-use session::{SessionHash, SessionToken};
+use session::{FoundSession, SessionToken};
 
 /// Who may use a route.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,7 +43,7 @@ pub struct CurrentUser {
     pub groups: Vec<String>,
     pub label: String,
     /// Of the session the request came with.
-    pub(crate) session: SessionHash,
+    pub(crate) session: FoundSession,
 }
 
 impl From<CurrentUser> for Actor {
@@ -95,7 +95,8 @@ pub(crate) async fn guard(
     if rule.access != Access::Public {
         let token = session::from_headers(request.headers(), &rule.state.config.public_url)
             .ok_or(ApiError::Unauthenticated)?;
-        let user = session::lookup(&rule.state.pool, &token, Utc::now())
+        let max_age = rule.state.config.session_max_age;
+        let user = session::lookup(&rule.state.pool, &token, max_age, Utc::now())
             .await?
             .ok_or(ApiError::Unauthenticated)?;
         if rule.access == Access::Admin && !user.is_admin {

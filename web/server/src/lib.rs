@@ -1,5 +1,6 @@
 //! The Triple-C multi-user web service.
 
+use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -29,6 +30,10 @@ pub struct AppState {
     pub config: Arc<config::Config>,
     pub provider: Arc<auth::oidc::Provider>,
     pub secrets: secrets::DbSecretStore,
+    pub sign_in_limit: Arc<routes::SignInLimit>,
+    /// Sign-in callbacks refused since [`routes::report_turned_away`] last
+    /// looked.
+    pub turned_away: Arc<AtomicU64>,
     /// [`BODY_TIMEOUT`], except in tests.
     pub body_timeout: Duration,
 }
@@ -41,6 +46,8 @@ impl AppState {
             pool,
             provider: Arc::new(auth::oidc::Provider::new(&config.oidc)?),
             config: Arc::new(config),
+            sign_in_limit: Arc::default(),
+            turned_away: Arc::default(),
             body_timeout: BODY_TIMEOUT,
         })
     }

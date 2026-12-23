@@ -2,19 +2,21 @@
 
 use std::convert::Infallible;
 
-use axum::extract::{DefaultBodyLimit, Request};
+use axum::extract::{DefaultBodyLimit, Request, State};
 use axum::http::{header, HeaderName, HeaderValue, Method};
 use axum::middleware::{self, Next};
 use axum::response::Response;
 use axum::routing::{delete, get, post, put, MethodRouter};
 use axum::{Json, Router};
 
+use crate::auth::session::is_secure;
 use crate::auth::{guard, Access, Rule};
 use crate::error::ApiError;
 use crate::AppState;
 
 mod activity;
 mod extract;
+mod limit;
 mod me;
 mod page;
 mod receive;
@@ -22,6 +24,9 @@ mod secrets;
 mod sign_in;
 mod teams;
 mod users;
+
+pub use limit::SignInLimit;
+pub use sign_in::{prune as prune_sign_ins, report_turned_away};
 
 /// The body limit of a route that takes no body: enough for what a client may
 /// send anyway, such as `{}`.
@@ -43,6 +48,10 @@ pub struct Route {
     /// The most bytes of a request's body that are taken; a longer one is
     /// refused. [`NO_BODY`] unless the handler reads one.
     pub body_limit: usize,
+    /// Whether requests count towards [`SignInLimit`] and are refused when
+    /// there are too many: for what anybody can call and costs work in the
+    /// database or at the provider.
+    pub sign_in_limit: bool,
     pub handler: MethodRouter<AppState>,
 }
 
@@ -53,6 +62,7 @@ pub fn table() -> Vec<Route> {
         access,
         object: false,
         body_limit: NO_BODY,
+        sign_in_limit: false,
         handler,
     };
     vec![
@@ -66,18 +76,24 @@ pub fn table() -> Vec<Route> {
             Access::SignedIn,
             post(me::sign_out),
         ),
-        route(
-            Method::GET,
-            "/auth/sign-in",
-            Access::Public,
-            get(sign_in::start),
-        ),
-        route(
-            Method::GET,
-            "/auth/callback",
-            Access::Public,
-            get(sign_in::finish),
-        ),
+        Route {
+            sign_in_limit: true,
+            ..route(
+                Method::GET,
+                "/auth/sign-in",
+                Access::Public,
+                get(sign_in::start),
+            )
+        },
+        Route {
+            sign_in_limit: true,
+            ..route(
+                Method::GET,
+                "/auth/callback",
+                Access::Public,
+                get(sign_in::finish),
+            )
+        },
         route(Method::GET, "/api/users", Access::Admin, get(users::list)),
         route(
             Method::POST,
@@ -172,8 +188,8 @@ pub fn router(state: AppState) -> Router {
     router_from(state, table())
 }
 
-/// A router of `routes`, with the access check, the time limit for a request's
-/// body and the security headers.
+/// A router of `routes`, with the access check, the limits on a request's body
+/// and on sign-ins, and the security headers.
 /// Public so that tests can add routes of their own.
 pub fn router_from(state: AppState, routes: Vec<Route>) -> Router {
     let mut router = Router::new();
@@ -183,12 +199,20 @@ pub fn router_from(state: AppState, routes: Vec<Route>) -> Router {
             method: route.method,
             access: route.access,
         };
+        let mut handler = route.handler;
+        if route.sign_in_limit {
+            // Inside the others: a body that is slow to arrive must not take
+            // up one of the few places.
+            handler = handler.layer::<_, Infallible>(middleware::from_fn_with_state(
+                state.sign_in_limit.clone(),
+                limit::sign_ins,
+            ));
+        }
         // `layer`, unlike `route_layer`, also covers a handler's fallback.
         // The last one added runs first: a body is read only after the access
         // check. That lets anybody through on a public route, so each route
         // also says how much of a body it takes.
-        let handler = route
-            .handler
+        let handler = handler
             .layer::<_, Infallible>(middleware::from_fn_with_state(
                 state.body_timeout,
                 receive::body,
@@ -197,14 +221,15 @@ pub fn router_from(state: AppState, routes: Vec<Route>) -> Router {
             .layer(middleware::from_fn_with_state(rule, guard));
         router = router.route(route.path, handler);
     }
+    let is_https = is_secure(&state.config.public_url);
     router
         .fallback(|| async { ApiError::NotFound })
         // Last, so that it covers the fallback and refused requests too.
-        .layer(middleware::from_fn(security_headers))
+        .layer(middleware::from_fn_with_state(is_https, security_headers))
         .with_state(state)
 }
 
-async fn security_headers(request: Request, next: Next) -> Response {
+async fn security_headers(State(is_https): State<bool>, request: Request, next: Next) -> Response {
     let path = request.uri().path();
     let is_private = path == "/api" || path.starts_with("/api/") || path.starts_with("/auth/");
     let mut response = next.run(request).await;
@@ -215,10 +240,14 @@ async fn security_headers(request: Request, next: Next) -> Response {
     };
     set(
         header::CONTENT_SECURITY_POLICY,
-        "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; object-src 'none'",
+        "default-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'; \
+         object-src 'none'",
     );
     set(header::X_CONTENT_TYPE_OPTIONS, "nosniff");
     set(header::REFERRER_POLICY, "same-origin");
+    if is_https {
+        set(header::STRICT_TRANSPORT_SECURITY, "max-age=31536000");
+    }
     if is_private {
         set(header::CACHE_CONTROL, "no-store");
     }
