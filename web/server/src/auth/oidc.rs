@@ -102,11 +102,31 @@ impl Refusal {
     }
 }
 
+/// Why a callback did not give a person.
+pub enum Denied {
+    /// The provider returned no token, so anyone could have caused this.
+    WithoutToken(Refusal),
+    /// The provider had accepted the code.
+    WithToken(Refusal),
+}
+
 /// Every claim the library has no type for, among them the groups.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 struct Claims(Map<String, Value>);
 
 impl AdditionalClaims for Claims {}
+
+/// The token endpoint's answer to a code.
+type Tokens = StandardTokenResponse<
+    IdTokenFields<
+        Claims,
+        EmptyExtraTokenFields,
+        CoreGenderClaim,
+        CoreJweContentEncryptionAlgorithm,
+        CoreJwsSigningAlgorithm,
+    >,
+    CoreTokenType,
+>;
 
 type Client = openidconnect::Client<
     Claims,
@@ -116,16 +136,7 @@ type Client = openidconnect::Client<
     CoreJsonWebKey,
     CoreAuthPrompt,
     StandardErrorResponse<CoreErrorResponseType>,
-    StandardTokenResponse<
-        IdTokenFields<
-            Claims,
-            EmptyExtraTokenFields,
-            CoreGenderClaim,
-            CoreJweContentEncryptionAlgorithm,
-            CoreJwsSigningAlgorithm,
-        >,
-        CoreTokenType,
-    >,
+    Tokens,
     CoreTokenIntrospectionResponse,
     CoreRevocableToken,
     CoreRevocationErrorResponse,
@@ -228,23 +239,58 @@ impl Provider {
         code: String,
         nonce: String,
         pkce_verifier: String,
-    ) -> Result<Person, Refusal> {
-        let metadata = self.metadata(&config.oidc).await?;
+    ) -> Result<Person, Denied> {
+        let metadata = self
+            .metadata(&config.oidc)
+            .await
+            .map_err(Denied::WithoutToken)?;
         let client = client(config, &metadata);
-        let answer = client
+        let answer = self.redeem(&client, code, pkce_verifier).await?;
+        self.person(config, &metadata, &client, answer, nonce)
+            .await
+            .map_err(Denied::WithToken)
+    }
+
+    async fn redeem(
+        &self,
+        client: &Client,
+        code: String,
+        pkce_verifier: String,
+    ) -> Result<Tokens, Denied> {
+        let without = Denied::WithoutToken;
+        client
             .exchange_code(AuthorizationCode::new(code))
-            .map_err(|_| Refusal::unreachable("the provider names no token endpoint"))?
+            .map_err(|_| without(Refusal::unreachable("the provider names no token endpoint")))?
             .set_pkce_verifier(PkceCodeVerifier::new(pkce_verifier))
             .request_async(&self.http)
             .await
             .map_err(|error| match error {
-                RequestTokenError::Request(_) => {
-                    Refusal::unreachable("the provider's token endpoint cannot be reached")
+                RequestTokenError::Request(_) => without(Refusal::unreachable(
+                    "the provider's token endpoint cannot be reached",
+                )),
+                RequestTokenError::ServerResponse(answer) => without(refused_code(answer.error())),
+                error => {
+                    let refusal = Refusal::invalid("the provider's token response cannot be read");
+                    match error {
+                        // For instance a token whose claims cannot be read.
+                        RequestTokenError::Parse(_, body) if holds_token(&body) => {
+                            Denied::WithToken(refusal)
+                        }
+                        _ => without(refusal),
+                    }
                 }
-                RequestTokenError::ServerResponse(answer) => refused_code(answer.error()),
-                _ => Refusal::invalid("the provider's token response cannot be read"),
-            })?;
+            })
+    }
 
+    /// Who the provider says the tokens of a code are for.
+    async fn person(
+        &self,
+        config: &Config,
+        metadata: &CoreProviderMetadata,
+        client: &Client,
+        answer: Tokens,
+        nonce: String,
+    ) -> Result<Person, Refusal> {
         let id_token = answer
             .extra_fields()
             .id_token()
@@ -280,7 +326,7 @@ impl Provider {
         let groups = match groups(claims.additional_claims(), claim) {
             Some(groups) => groups,
             None => match self
-                .user_info(&client, answer.access_token().clone(), subject)
+                .user_info(client, answer.access_token().clone(), subject)
                 .await
             {
                 Ok(None) => Groups::Known(Vec::new()),
@@ -426,6 +472,15 @@ impl Http {
         }
         Ok(answer)
     }
+}
+
+/// Whether a token endpoint's answer, however odd, hands out a token.
+fn holds_token(body: &[u8]) -> bool {
+    serde_json::from_slice::<Value>(body).is_ok_and(|answer| {
+        ["access_token", "id_token"]
+            .iter()
+            .any(|name| answer[name].is_string())
+    })
 }
 
 fn client(config: &Config, metadata: &CoreProviderMetadata) -> Client {

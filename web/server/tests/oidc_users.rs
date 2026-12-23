@@ -1,9 +1,11 @@
 //! Who gets in through the provider, as what, and what a refusal takes away.
 
+use std::time::Duration;
+
 use axum::http::StatusCode;
 use axum::Router;
 use serde_json::{json, Value};
-use sqlx::PgPool;
+use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
 mod common;
@@ -524,6 +526,120 @@ async fn malformed_claims_and_outages_take_nothing_away() {
         *provider.behaviour() = good.clone();
     }
     assert_eq!(standing(&pool).await, (true, vec!["admins".to_owned()]));
+
+    common::drop_test_db(pool).await;
+}
+
+/// Waits until `count` connections wait, directly or not, for the connection
+/// with process id `holder`.
+async fn wait_for_blocked(pool: &PgPool, holder: i32, count: i64) {
+    let waiting = async {
+        loop {
+            let blocked: i64 = sqlx::query_scalar(
+                "WITH RECURSIVE held(pid) AS (
+                     SELECT $1::int
+                     UNION
+                     SELECT a.pid FROM pg_stat_activity a, held
+                     WHERE held.pid = ANY(pg_blocking_pids(a.pid))
+                 )
+                 SELECT count(*) - 1 FROM held",
+            )
+            .bind(holder)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+            if blocked == count {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), waiting)
+        .await
+        .expect("the sign-ins did not get stuck as expected");
+}
+
+async fn process_id(connection: &mut PgConnection) -> i32 {
+    sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(connection)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn first_sign_ins_of_one_person_take_turns() {
+    let pool = common::test_db().await;
+    let provider = Provider::authentik().await;
+    let router = service(&pool, &provider, &[]);
+    let (mut admitted, mut refused) = (Browser::new(&router), Browser::new(&router));
+    let first = admitted.start(&provider, "/auth/sign-in").await;
+    let second = refused.start(&provider, "/auth/sign-in").await;
+    // Holds back the entry, which is the last thing a sign-in writes.
+    let mut hold = pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE activity IN EXCLUSIVE MODE")
+        .execute(&mut *hold)
+        .await
+        .unwrap();
+    let holder = process_id(&mut hold).await;
+
+    let admit = tokio::spawn(async move {
+        let reply = admitted.get(&first).await;
+        (admitted, reply)
+    });
+    wait_for_blocked(&pool, holder, 1).await;
+    // The provider puts the second sign-in's groups in its own token.
+    provider.claim("groups", json!(["family"]));
+    let refuse = tokio::spawn(async move { refused.get(&second).await });
+    wait_for_blocked(&pool, holder, 2).await;
+    hold.commit().await.unwrap();
+
+    let (mut admitted, reply) = admit.await.unwrap();
+    assert_eq!(reply.status, StatusCode::SEE_OTHER);
+    assert_eq!(refuse.await.unwrap().status, StatusCode::FORBIDDEN);
+    // The refusal saw the user the other one made, and took their session.
+    assert_eq!(
+        admitted.get("/api/me").await.status,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(count(&pool, "sessions").await, 0);
+
+    common::drop_test_db(pool).await;
+}
+
+#[tokio::test]
+async fn a_user_blocked_while_being_added_is_refused() {
+    let pool = common::test_db().await;
+    let provider = Provider::authentik().await;
+    let router = service(&pool, &provider, &[]);
+    let subject = provider.behaviour().claims["sub"].clone();
+    let mut browser = Browser::new(&router);
+    let callback = browser.start(&provider, "/auth/sign-in").await;
+    // The sign-in cannot see this row, only run into it.
+    let mut hold = pool.begin().await.unwrap();
+    let id = Uuid::new_v4();
+    sqlx::query("INSERT INTO users (id, issuer, subject, blocked) VALUES ($1, $2, $3, true)")
+        .bind(id)
+        .bind(provider.issuer())
+        .bind(subject.as_str().unwrap())
+        .execute(&mut *hold)
+        .await
+        .unwrap();
+    let holder = process_id(&mut hold).await;
+
+    let sign_in = tokio::spawn(async move {
+        let reply = browser.get(&callback).await;
+        (browser, reply)
+    });
+    wait_for_blocked(&pool, holder, 1).await;
+    hold.commit().await.unwrap();
+
+    let (browser, reply) = sign_in.await.unwrap();
+    assert_eq!(reply.status, StatusCode::FORBIDDEN);
+    assert!(reply.text().contains("blocked"), "{}", reply.text());
+    assert!(!browser.cookies.contains_key(COOKIE));
+    assert_eq!(count(&pool, "sessions").await, 0);
+    let entry = entries(&pool).await.pop().unwrap();
+    assert_eq!((entry.actor_id, &*entry.result), (Some(id), "refused"));
 
     common::drop_test_db(pool).await;
 }

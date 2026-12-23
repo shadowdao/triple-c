@@ -150,6 +150,8 @@ async fn callback_state_works_once() {
     assert_eq!(browser.get(&callback).await.status, StatusCode::SEE_OTHER);
     assert_eq!(browser.get(&callback).await.status, StatusCode::BAD_REQUEST);
     assert_eq!(count(&pool, "sessions").await, 1);
+    // The replay left no entry: only the sign-in has one.
+    assert_eq!(count(&pool, "activity").await, 1);
 
     // Used up by a failure too: the code would have been good.
     let callback = browser.start(&provider, "/auth/sign-in").await;
@@ -158,6 +160,7 @@ async fn callback_state_works_once() {
     assert_eq!(failed.status, StatusCode::BAD_REQUEST);
     assert_eq!(browser.get(&callback).await.status, StatusCode::BAD_REQUEST);
     assert_eq!(count(&pool, "sessions").await, 1);
+    assert_eq!(count(&pool, "activity").await, 1);
 
     common::drop_test_db(pool).await;
 }
@@ -178,12 +181,29 @@ async fn callback_from_another_browser_is_refused() {
         let reply = victim.get(&callback).await;
         assert_eq!(reply.status, StatusCode::BAD_REQUEST);
         assert!(!victim.cookies.contains_key(COOKIE));
-        let entries = entries(&pool).await;
-        let entry = entries.last().unwrap();
-        assert_eq!(entry.result, "refused");
-        assert_eq!(entry.detail["reason"], "another browser started it");
+        assert!(reply.text().contains("another browser"), "{}", reply.text());
     }
     assert_eq!(count(&pool, "sessions").await, 0);
+    assert_eq!(count(&pool, "activity").await, 0);
+
+    common::drop_test_db(pool).await;
+}
+
+#[tokio::test]
+async fn a_rejected_code_leaves_no_entry() {
+    let pool = common::test_db().await;
+    let provider = Provider::authentik().await;
+    let mut browser = Browser::new(&service(&pool, &provider, &[]));
+
+    let callback = browser.start(&provider, "/auth/sign-in").await;
+    let (_, state) = callback.split_once('&').unwrap();
+    let reply = browser
+        .get(&format!("/auth/callback?code=made-up&{state}"))
+        .await;
+
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST);
+    assert!(reply.text().contains("could not be completed"));
+    assert_eq!(count(&pool, "activity").await, 0);
 
     common::drop_test_db(pool).await;
 }
@@ -211,6 +231,7 @@ async fn attempt_expires_after_10_minutes() {
     age_attempts(&pool, 10).await;
     assert_eq!(browser.get(&callback).await.status, StatusCode::BAD_REQUEST);
     assert_eq!(count(&pool, "sessions").await, 1);
+    assert_eq!(count(&pool, "activity").await, 1);
 
     // A new attempt clears away the old ones, and only those.
     browser.start(&provider, "/auth/sign-in").await;
@@ -290,6 +311,12 @@ async fn simultaneous_callbacks_sign_in_once() {
         statuses.sort();
         assert_eq!(statuses, [StatusCode::SEE_OTHER, StatusCode::BAD_REQUEST]);
         // The loser found no attempt, rather than failing at the provider.
+        let loser = if a.status == StatusCode::SEE_OTHER {
+            b
+        } else {
+            a
+        };
+        assert!(loser.text().contains("already used"), "{}", loser.text());
         assert_eq!(count(&pool, "activity").await, entries + 1);
     }
 
@@ -357,13 +384,20 @@ async fn an_outage_during_a_sign_in_is_not_a_refusal() {
     let provider = Provider::authentik().await;
     provider.claim("groups", Value::Null);
     let good = provider.behaviour().clone();
+    // Recorded only once the provider has returned a token.
     let check = async |what: &str| {
+        let before = count(&pool, "activity").await;
         // A new service: it remembers the provider's endpoints.
         let mut browser = Browser::new(&service(&pool, &provider, &[]));
         let reply = browser.sign_in(&provider).await;
         assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE, "{what}");
         assert!(reply.text().contains("sign-in provider unreachable"));
-        assert_eq!(entries(&pool).await.last().unwrap().result, "failed");
+        let entries = entries(&pool).await;
+        let expected = i64::from(what == "userinfo");
+        assert_eq!(entries.len() as i64, before + expected, "{what}");
+        if what == "userinfo" {
+            assert_eq!(entries.last().unwrap().result, "failed");
+        }
         *provider.behaviour() = good.clone();
     };
 
@@ -381,7 +415,10 @@ async fn an_outage_during_a_sign_in_is_not_a_refusal() {
     // A redirect is an answer, though not one to follow.
     provider.behaviour().fault = Some(("token", Fault::Redirect));
     let router = service(&pool, &provider, &[]);
-    refused(&pool, &router, &provider, StatusCode::BAD_REQUEST).await;
+    let before = count(&pool, "activity").await;
+    let reply = Browser::new(&router).sign_in(&provider).await;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST);
+    assert_eq!(count(&pool, "activity").await, before);
     assert_eq!(count(&pool, "sessions").await, 0);
 
     common::drop_test_db(pool).await;
@@ -414,8 +451,11 @@ async fn a_silent_provider_is_given_up_on() {
         let mut browser = impatient();
         let reply = timeout(patience, browser.sign_in(&provider)).await.unwrap();
         assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE, "{endpoint}");
-        assert_eq!(entries(&pool).await.last().unwrap().result, "failed");
     }
+    // Only the userinfo outage came after a token.
+    let entries = entries(&pool).await;
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].result, "failed");
 
     common::drop_test_db(pool).await;
 }
@@ -558,7 +598,7 @@ async fn secrets_stay_out_of_pages_and_logs() {
     shown += browser.sign_in(&provider).await.text();
 
     let refused = entries(&pool).await;
-    assert_eq!(refused.len(), 12);
+    assert_eq!(refused.len(), 9);
     shown += &format!("{refused:?}");
     let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
     assert!(log.contains("invalid_grant"), "the log was not captured");

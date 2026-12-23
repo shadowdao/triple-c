@@ -11,7 +11,7 @@ use serde_json::json;
 use sqlx::{PgPool, Postgres, Transaction};
 
 use crate::activity::{self, Actor, Entry, Outcome};
-use crate::auth::oidc::{Groups, Person, Refusal, Started};
+use crate::auth::oidc::{Denied, Groups, Person, Refusal, Started};
 use crate::auth::policy::{self, Decision};
 use crate::auth::session;
 use crate::error::ApiError;
@@ -77,13 +77,13 @@ pub async fn finish(
 
     let browser = session::read_cookie(COOKIE, &headers, &state.config.public_url);
     if attempt.created_at <= Utc::now() - VALID {
-        return refuse_unknown(&state, stale("it took too long")).await;
+        return Ok(turn_away(stale("it took too long")));
     }
     if browser.map(|browser| session::hash(&browser)) != Some(attempt.browser_hash) {
-        return refuse_unknown(&state, stale("another browser started it")).await;
+        return Ok(turn_away(stale("another browser started it")));
     }
     let Some(code) = parameters.remove("code") else {
-        return refuse_unknown(&state, Refusal::invalid("there is no code")).await;
+        return Ok(turn_away(Refusal::invalid("there is no code")));
     };
 
     let person = state
@@ -92,7 +92,18 @@ pub async fn finish(
         .await;
     match person {
         Ok(person) => admit(&state, person, &attempt.return_to).await,
-        Err(refusal) => refuse_unknown(&state, refusal).await,
+        Err(Denied::WithToken(refusal)) => {
+            let unknown = Actor {
+                id: None,
+                label: "unknown".into(),
+            };
+            refuse(&state, unknown, None, refusal).await
+        }
+        Err(Denied::WithoutToken(refusal)) => {
+            // A warning: a wrong client secret ends up here.
+            tracing::warn!("sign-in refused: {}", refusal.reason);
+            Ok(page(&refusal))
+        }
     }
 }
 
@@ -139,19 +150,27 @@ async fn admit(state: &AppState, person: Person, return_to: &str) -> Result<Resp
     };
 
     let mut tx = state.pool.begin().await.context("cannot sign in")?;
-    let known = users::lock(&mut tx, &identity.issuer, &subject).await?;
-    let decision = match &known {
-        Some(user) if user.blocked => Err(forbidden(
-            "Your account is blocked. Ask the administrator of this service.",
-            "the user is blocked",
-        )),
-        _ => decision,
+    let mut known = users::lock(&mut tx, &identity.issuer, &subject).await?;
+    let groups = identity.groups.clone();
+    let admitted = match decision {
+        _ if known.as_ref().is_some_and(|user| user.blocked) => Err(blocked()),
+        Err(refusal) => Err(refusal),
+        Ok(is_admin) => {
+            let user = users::upsert(&mut tx, identity, is_admin).await?;
+            // The row may be one that `lock` did not see.
+            let admitted = match user.blocked {
+                true => Err(blocked()),
+                false => Ok(user.id),
+            };
+            known = Some(user);
+            admitted
+        }
     };
-    let is_admin = match decision {
-        Ok(is_admin) => is_admin,
+    let user_id = match admitted {
+        Ok(id) => id,
         Err(refusal) => {
             if let Some(user) = known {
-                users::withdraw(&mut tx, user.id, &identity.groups).await?;
+                users::withdraw(&mut tx, user.id, &groups).await?;
                 actor.id = Some(user.id);
             }
             record_refusal(&mut tx, actor, Some(&subject), &refusal).await?;
@@ -160,9 +179,8 @@ async fn admit(state: &AppState, person: Person, return_to: &str) -> Result<Resp
         }
     };
 
-    let user = users::upsert(&mut tx, identity, is_admin).await?;
-    actor.id = Some(user.id);
-    let token = session::create(&mut *tx, user.id, Utc::now()).await?;
+    actor.id = Some(user_id);
+    let token = session::create(&mut *tx, user_id, Utc::now()).await?;
     let entry = Entry {
         actor,
         action: "sign_in",
@@ -180,20 +198,11 @@ async fn admit(state: &AppState, person: Person, return_to: &str) -> Result<Resp
         .into_response())
 }
 
-/// Refuses a callback that no known person is behind. The server log has it,
-/// but not the activity log: this needs no identity, so anyone can do it.
+/// Refuses a callback for which the provider returned no token. The server log
+/// has it, but not the activity log: anyone can do this.
 fn turn_away(refusal: Refusal) -> Response {
     tracing::info!("sign-in refused: {}", refusal.reason);
     page(&refusal)
-}
-
-/// Refuses a sign-in before it is known whose it is.
-async fn refuse_unknown(state: &AppState, refusal: Refusal) -> Result<Response, ApiError> {
-    let unknown = Actor {
-        id: None,
-        label: "unknown".into(),
-    };
-    refuse(state, unknown, None, refusal).await
 }
 
 /// Refuses a sign-in, and changes nothing else.
@@ -239,6 +248,13 @@ fn forbidden(message: &'static str, reason: &'static str) -> Refusal {
         reason,
         outcome: Outcome::Refused,
     }
+}
+
+fn blocked() -> Refusal {
+    forbidden(
+        "Your account is blocked. Ask the administrator of this service.",
+        "the user is blocked",
+    )
 }
 
 fn stale(reason: &'static str) -> Refusal {

@@ -54,13 +54,25 @@ pub async fn upsert(
     Ok(User { id, blocked })
 }
 
-/// The user with this identity, if they have signed in before. The row stays
-/// locked until `tx` ends, so that sign-ins of one person take turns.
+/// The user with this identity, if they have signed in before. Until `tx`
+/// ends, the identity and its row stay locked, so that sign-ins of one person
+/// take turns, their first one too.
 pub async fn lock(
     tx: &mut Transaction<'_, Postgres>,
     issuer: &str,
     subject: &str,
 ) -> Result<Option<User>> {
+    // A row that does not exist yet cannot be locked. The JSON array keeps
+    // the two parts apart.
+    sqlx::query(
+        "SELECT pg_advisory_xact_lock(
+             hashtextextended(jsonb_build_array($1::text, $2::text)::text, 0))",
+    )
+    .bind(issuer)
+    .bind(subject)
+    .execute(&mut **tx)
+    .await
+    .context("cannot lock an identity")?;
     let found: Option<(Uuid, bool)> = sqlx::query_as(
         "SELECT id, blocked FROM users WHERE issuer = $1 AND subject = $2 FOR UPDATE",
     )
