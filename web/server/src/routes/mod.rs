@@ -63,6 +63,9 @@ pub struct Route {
     /// there are too many: for what anybody can call and costs work in the
     /// database or at the provider.
     pub sign_in_limit: bool,
+    /// Whether a request is a use of the session, which keeps it from running
+    /// out. Not so for what the page sends by itself, with nobody there.
+    pub is_use: bool,
     pub handler: MethodRouter<AppState>,
 }
 
@@ -74,6 +77,7 @@ pub fn table() -> Vec<Route> {
         object: false,
         body_limit: NO_BODY,
         sign_in_limit: false,
+        is_use: true,
         handler,
     };
     vec![
@@ -202,6 +206,7 @@ pub fn table() -> Vec<Route> {
         },
         Route {
             object: true,
+            is_use: false,
             ..route(
                 Method::GET,
                 "/api/systems/{id}/terminals",
@@ -230,6 +235,7 @@ pub fn table() -> Vec<Route> {
         },
         Route {
             object: true,
+            is_use: false,
             ..route(
                 Method::GET,
                 "/api/systems/{id}/terminals/{terminal}/attach",
@@ -267,6 +273,7 @@ pub fn router_from(state: AppState, routes: Vec<Route>) -> Router {
             state: state.clone(),
             method: route.method,
             access: route.access,
+            is_use: route.is_use,
         };
         let mut handler = route.handler;
         if route.sign_in_limit {

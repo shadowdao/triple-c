@@ -118,6 +118,33 @@ pub async fn lookup(
     max_age: TimeDelta,
     now: DateTime<Utc>,
 ) -> Result<Option<CurrentUser>> {
+    let Some((user, last_seen_at)) = find(pool, token, max_age, now).await? else {
+        return Ok(None);
+    };
+    if last_seen_at <= now - SEEN_EVERY {
+        touch(pool, &user.session, now).await?;
+    }
+    Ok(Some(user))
+}
+
+/// The user of a valid session. Asking does not count as using it.
+pub(crate) async fn peek(
+    pool: &PgPool,
+    token: &SessionToken,
+    max_age: TimeDelta,
+    now: DateTime<Utc>,
+) -> Result<Option<CurrentUser>> {
+    let found = find(pool, token, max_age, now).await?;
+    Ok(found.map(|(user, _)| user))
+}
+
+/// The user of a valid session, and when it was last used.
+async fn find(
+    pool: &PgPool,
+    token: &SessionToken,
+    max_age: TimeDelta,
+    now: DateTime<Utc>,
+) -> Result<Option<(CurrentUser, DateTime<Utc>)>> {
     let hash = token.hash();
     let found: Option<Found> = sqlx::query_as(
         "SELECT u.id, u.is_admin, u.groups, u.email, u.display_name, u.subject, s.last_seen_at
@@ -134,19 +161,16 @@ pub async fn lookup(
     let Some(found) = found else {
         return Ok(None);
     };
-    let session = FoundSession { hash, max_age };
-    if found.last_seen_at <= now - SEEN_EVERY {
-        touch(pool, &session, now).await?;
-    }
-    Ok(Some(CurrentUser {
+    let user = CurrentUser {
         id: found.id,
         is_admin: found.is_admin,
         groups: found.groups,
         label: users::label(found.email, found.display_name, found.subject),
         // The guard's to fill in, which has the request.
         address: None,
-        session,
-    }))
+        session: FoundSession { hash, max_age },
+    };
+    Ok(Some((user, found.last_seen_at)))
 }
 
 /// Notes that the session was used at `at`, unless that was done in the minute

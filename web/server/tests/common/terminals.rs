@@ -54,7 +54,7 @@ pub struct Session {
 #[derive(Clone)]
 enum Shown {
     Output(Bytes),
-    /// The terminal ended.
+    /// The terminal ended, or somebody detached all its clients.
     Exit,
 }
 
@@ -71,6 +71,8 @@ pub struct Tmux {
     pub listing: Option<String>,
     /// Commands with this word fail.
     pub broken: Option<&'static str>,
+    /// Commands with this word are run, but their answer makes no sense.
+    pub lost: Option<&'static str>,
     /// The answer to the next command says that it is there, and waits.
     held: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
 }
@@ -130,6 +132,13 @@ impl Fake {
         let tmux = self.tmux();
         let session = tmux.sessions.get(&terminal.to_string());
         session.is_some_and(|session| session.shown.send(shown).is_ok())
+    }
+
+    /// As `tmux detach`, typed in the terminal: it ends for everybody attached,
+    /// and is still there.
+    pub fn detach(&self, terminal: Uuid) {
+        let tmux = self.tmux();
+        let _ = tmux.sessions[&terminal.to_string()].shown.send(Shown::Exit);
     }
 
     /// Holds the answer to the next command up. The first completes when it is
@@ -201,18 +210,27 @@ impl Fake {
     }
 }
 
-async fn exec(State(fake): State<Fake>, Json(spec): Json<Value>) -> Json<Value> {
+async fn exec(
+    State(fake): State<Fake>,
+    Json(spec): Json<Value>,
+) -> Result<Json<Value>, StatusCode> {
     let command: Vec<String> = serde_json::from_value(spec["cmd"].clone()).unwrap();
     let user = spec["user"].as_str().unwrap().to_owned();
     let (output, code) = fake.run(&command);
+    let lost = fake.tmux().lost;
+    let is_lost = lost.is_some_and(|lost| command.iter().any(|word| word == lost));
     fake.tmux().commands.push((user, command));
     let held = fake.tmux().held.take();
     if let Some((asked, may_go_on)) = held {
         let _ = asked.send(());
         let _ = may_go_on.await;
     }
+    if is_lost {
+        return Err(StatusCode::INTERNAL_SERVER_ERROR);
+    }
     let output = STANDARD.encode(output);
-    Json(json!({ "chunks": [{ "s": "out", "d": output }], "exit_code": code }))
+    let answer = json!({ "chunks": [{ "s": "out", "d": output }], "exit_code": code });
+    Ok(Json(answer))
 }
 
 async fn resize(

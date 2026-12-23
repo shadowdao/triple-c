@@ -687,6 +687,43 @@ async fn ending_a_terminal_tells_who_is_attached() {
     setup.finish().await;
 }
 
+/// `tmux detach` in the shell ends the attachment as the end of the terminal
+/// does, but the browser may attach again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_terminal_that_was_only_detached_has_not_ended() {
+    let setup = Setup::new().await;
+    let terminal = setup.terminal().await;
+    let output = "0123456789".repeat(15 * KIB);
+    let detached = (4503, "detached from the terminal".to_owned());
+    let lost = (4503, "the system is not connected".to_owned());
+    // The second time nobody can say whether it is still there.
+    for (question, end) in [(None, detached), (Some("display-message"), lost)] {
+        let mut browser = setup.attached(terminal).await;
+        assert!(setup.fake.show(terminal, output.clone()));
+        setup.fake.tmux().lost = question;
+
+        setup.fake.detach(terminal);
+
+        // All of this still waited in the service.
+        until(|| setup.fake.clients(terminal) == Some(0)).await;
+        let (shown, said, closed) = browser.rest().await;
+        assert!(shown == output.as_bytes(), "{} bytes", shown.len());
+        assert_eq!((said, closed), (vec![], Some(end)));
+        setup.fake.tmux().lost = None;
+    }
+
+    // Nor does it hide that the session is over.
+    let mut browser = setup.attached(terminal).await;
+    setup.fake.tmux().lost = Some("display-message");
+    sqlx::query("DELETE FROM sessions")
+        .execute(&setup.pool)
+        .await
+        .unwrap();
+    setup.fake.detach(terminal);
+    assert_eq!(browser.closed().await, 4401);
+    setup.finish().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_system_that_goes_away_closes_with_4503() {
     let mut setup = Setup::new().await;
@@ -818,6 +855,31 @@ async fn a_terminal_that_cannot_be_made_is_recorded_as_failed() {
     };
     assert_eq!((&**action, &**result), ("create_terminal", "failed"));
     assert_eq!(detail["kind"], "bash");
+    setup.finish().await;
+}
+
+/// It may run all the same, though the log says that it failed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_terminal_whose_start_is_uncertain_is_ended() {
+    let setup = Setup::new().await;
+    let ann = setup.ann().await;
+    setup.fake.tmux().lost = Some("new-session");
+    let body = json!({ "kind": "bash", "name": "x" });
+
+    let reply = ann.send(Method::POST, &setup.path(), Some(body)).await;
+
+    assert!(reply.status.is_server_error());
+    {
+        let tmux = setup.fake.tmux();
+        let made = |(_, command): &(_, Vec<String>)| command.iter().any(|w| w == "new-session");
+        assert!(tmux.commands.iter().any(made));
+        assert_eq!(tmux.sessions.len(), 0);
+    }
+    let activity = setup.activity().await;
+    let [(action, result, _)] = &activity[..] else {
+        panic!("{activity:?}")
+    };
+    assert_eq!((&**action, &**result), ("create_terminal", "failed"));
     setup.finish().await;
 }
 

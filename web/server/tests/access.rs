@@ -3,7 +3,7 @@
 use axum::body::Body;
 use axum::extract::{Path, State};
 use axum::http::{header, HeaderMap, Method, Request, StatusCode};
-use axum::routing::{delete, get, post};
+use axum::routing::{delete, get, on, post};
 use axum::Router;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use chrono::{DateTime, TimeDelta, Utc};
@@ -55,6 +55,7 @@ fn routes() -> Vec<Route> {
         object: false,
         body_limit: NO_BODY,
         sign_in_limit: false,
+        is_use: true,
         handler: get(|| async { StatusCode::OK }),
     });
     routes.push(Route {
@@ -64,6 +65,7 @@ fn routes() -> Vec<Route> {
         object: true,
         body_limit: NO_BODY,
         sign_in_limit: false,
+        is_use: true,
         handler: get(object),
     });
     routes
@@ -254,6 +256,7 @@ async fn methods_on_one_path_keep_their_own_access() {
         object: false,
         body_limit: NO_BODY,
         sign_in_limit: false,
+        is_use: true,
         handler,
     };
     let ok = || async { StatusCode::OK };
@@ -306,6 +309,51 @@ async fn valid_for(
 ) -> bool {
     let found = session::lookup(pool, token, max_age, at).await.unwrap();
     found.is_some()
+}
+
+/// What the page does by itself keeps nobody signed in. Everything else does.
+#[tokio::test]
+async fn exactly_these_routes_are_no_use_of_a_session() {
+    let pool = common::test_db().await;
+    let root = add_user(&pool, "root", true, &[]).await;
+    let mut routes = table();
+    routes.retain(|route| matches!(route.access, Access::SignedIn | Access::Admin));
+    let named: Vec<_> = routes
+        .iter()
+        .map(|route| (route.method.clone(), route.path))
+        .collect();
+    for route in &mut routes {
+        // Only what is done around the handler is of interest.
+        let method = route.method.clone().try_into().unwrap();
+        route.handler = on(method, || async { StatusCode::OK });
+    }
+    let router = router_from(common::state(pool.clone()), routes);
+    let client = Client::signed_in(&router, &pool, root).await;
+
+    let mut no_use = Vec::new();
+    for (method, path) in named {
+        sqlx::query("UPDATE sessions SET last_seen_at = now() - interval '1 hour'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let reply = client.send(method.clone(), &any_url(path), None).await;
+        assert_eq!(reply.status, StatusCode::OK, "{method} {path}");
+        let is_use: bool =
+            sqlx::query_scalar("SELECT last_seen_at > now() - interval '1 minute' FROM sessions")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        if !is_use {
+            no_use.push(format!("{method} {path}"));
+        }
+    }
+
+    let expected = [
+        "GET /api/systems/{id}/terminals",
+        "GET /api/systems/{id}/terminals/{terminal}/attach",
+    ];
+    assert_eq!(no_use, expected);
+    common::drop_test_db(pool).await;
 }
 
 #[tokio::test]
@@ -708,6 +756,7 @@ async fn every_response_carries_the_security_headers() {
         object: false,
         body_limit: NO_BODY,
         sign_in_limit: false,
+        is_use: true,
         handler: get(|| async { axum::response::Redirect::to("/") }),
     });
     routes.push(Route {
@@ -717,6 +766,7 @@ async fn every_response_carries_the_security_headers() {
         object: false,
         body_limit: NO_BODY,
         sign_in_limit: false,
+        is_use: true,
         handler: get(|_: CurrentUser| async { StatusCode::OK }),
     });
     let router = router_from(common::state(pool.clone()), routes);

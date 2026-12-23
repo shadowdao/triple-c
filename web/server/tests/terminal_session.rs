@@ -14,7 +14,7 @@ use uuid::Uuid;
 mod common;
 
 use common::machine::until;
-use common::terminals::{Browser, Setup};
+use common::terminals::Setup;
 use common::{add_user, Client};
 
 /// Ten seconds in earnest.
@@ -141,8 +141,10 @@ async fn idle(pool: &PgPool) -> TimeDelta {
     Utc::now() - seen
 }
 
+/// Not even what is typed does: a browser's terminal also answers by itself,
+/// and attaches again by itself.
 #[tokio::test(flavor = "multi_thread")]
-async fn watching_does_not_extend_a_session_typing_does() {
+async fn only_what_a_person_does_extends_a_session() {
     let check = Duration::from_millis(50);
     let setup = Setup::with(TerminalTiming {
         check_every: check,
@@ -150,7 +152,7 @@ async fn watching_does_not_extend_a_session_typing_does() {
     })
     .await;
     let terminal = setup.terminal().await;
-    let mut browser = setup.attached(terminal).await;
+    let ann = setup.ann().await;
     let hour = TimeDelta::hours(1);
     run(
         &setup.pool,
@@ -158,21 +160,27 @@ async fn watching_does_not_extend_a_session_typing_does() {
     )
     .await;
 
+    let reply = ann.get(&setup.path()).await;
+    assert_eq!(reply.status, StatusCode::OK);
+    let mut browser = setup.attached_as(&ann, terminal).await;
     for _ in 0..20 {
         assert!(setup.fake.show(terminal, "tick"));
         browser.shows("tick").await;
         let resize = json!({ "type": "resize", "cols": 90, "rows": 30 });
         browser.says(resize).await;
+        browser.says(json!({ "type": "using" })).await;
         browser.types("").await;
+        browser.types("x").await;
+        browser.shows("x").await;
+        // Not what it looks like, but typed.
+        browser.types(r#"{"type":"used"}"#).await;
+        browser.shows(r#"{"type":"used"}"#).await;
         tokio::time::sleep(check / 2).await;
     }
     assert!(idle(&setup.pool).await >= hour);
 
-    let typed = async |browser: &mut Browser| {
-        browser.types("x").await;
-        browser.shows("x").await;
-    };
-    typed(&mut browser).await;
+    let used = json!({ "type": "used" });
+    browser.says(used.clone()).await;
     let seen = async || idle(&setup.pool).await < TimeDelta::minutes(1);
     common::machine::soon(async {
         while !seen().await {
@@ -187,15 +195,15 @@ async fn watching_does_not_extend_a_session_typing_does() {
         "UPDATE sessions SET last_seen_at = now() - interval '50 seconds'",
     )
     .await;
-    typed(&mut browser).await;
+    browser.says(used).await;
     tokio::time::sleep(4 * check).await;
     assert!(idle(&setup.pool).await >= TimeDelta::seconds(50));
     setup.finish().await;
 }
 
-/// Typing just before the check must not bring back what was over.
+/// Use just before the check must not bring back what was over.
 #[tokio::test(flavor = "multi_thread")]
-async fn typing_does_not_revive_an_expired_session() {
+async fn use_does_not_revive_an_expired_session() {
     let setup = Setup::with(quick()).await;
     let terminal = setup.terminal().await;
     let mut browser = setup.attached(terminal).await;
@@ -205,10 +213,34 @@ async fn typing_does_not_revive_an_expired_session() {
     )
     .await;
 
-    browser.types("x").await;
+    browser.says(json!({ "type": "used" })).await;
 
     assert_eq!(browser.closed().await, 4401);
     assert!(idle(&setup.pool).await >= TimeDelta::hours(12));
+    setup.finish().await;
+}
+
+/// That cuts the system off, which must not hide the reason here either.
+#[tokio::test(flavor = "multi_thread")]
+async fn closes_when_blocked_while_attaching() {
+    let setup = Setup::new().await;
+    let terminal = setup.terminal().await;
+    let ann = setup.ann().await;
+    let root = add_user(&setup.pool, "root", true, &[]).await;
+    let root = setup.client(root).await;
+    let (asked, _go_on) = setup.fake.hold();
+    let mut browser = setup
+        .open(&ann, &setup.attach_path(terminal))
+        .await
+        .unwrap();
+    common::machine::soon(asked).await.unwrap();
+
+    let path = format!("/api/users/{}/blocked", setup.ann);
+    let body = json!({ "blocked": true });
+    let reply = root.send(Method::PUT, &path, Some(body)).await;
+
+    assert_eq!(reply.status, StatusCode::NO_CONTENT);
+    assert_eq!(browser.closed().await, 4401);
     setup.finish().await;
 }
 

@@ -40,7 +40,29 @@ async fn nothing_of_a_terminal_is_in_the_log() {
     let body = json!({ "kind": "bash", "name": "s3cret-other" });
     ann.send(Method::POST, &setup.path(), Some(body)).await;
 
+    setup.fake.tmux().broken = None;
+    // What was done and could not be recorded is told by its id.
+    let left = Uuid::new_v4();
+    setup.fake.add(left);
+    sqlx::query("ALTER TABLE activity ADD CHECK (action NOT LIKE '%_terminal') NOT VALID")
+        .execute(&setup.pool)
+        .await
+        .unwrap();
+    let body = json!({ "kind": "bash", "name": "s3cret-third" });
+    ann.send(Method::POST, &setup.path(), Some(body)).await;
+    let path = format!("{}/{left}", setup.path());
+    ann.send(Method::DELETE, &path, None).await;
+    let commands = setup.fake.tmux().commands.clone();
+    let made = |(_, command): &&(_, Vec<String>)| command.iter().any(|w| w == "new-session");
+    let made = &commands.iter().rfind(made).unwrap().1[2];
+    let made = made.strip_prefix("triple-c-").unwrap();
+
     let text = log.take();
+    for (what, id) in [("creation", made), ("end", &left.to_string())] {
+        let expected = format!("the {what} of terminal {id} is not recorded");
+        let line = text.lines().find(|line| line.contains(&expected));
+        assert!(line.is_some_and(|line| line.contains("ERROR")), "{what}");
+    }
     assert!(text.contains("DEBUG") && text.contains("TRACE"));
     let token = ann.token.as_deref().unwrap();
     for secret in ["s3cret", "it is broken", token] {

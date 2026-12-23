@@ -83,6 +83,7 @@ pub(crate) struct Rule {
     pub state: AppState,
     pub method: Method,
     pub access: Access,
+    pub is_use: bool,
 }
 
 /// Lets a request through to its handler only if it follows the route's
@@ -120,9 +121,12 @@ pub(crate) async fn guard(
         let token = session::from_headers(request.headers(), &rule.state.config.public_url)
             .ok_or(ApiError::Unauthenticated)?;
         let max_age = rule.state.config.session_max_age;
-        let mut user = session::lookup(&rule.state.pool, &token, max_age, Utc::now())
-            .await?
-            .ok_or(ApiError::Unauthenticated)?;
+        let (pool, now) = (&rule.state.pool, Utc::now());
+        let user = match rule.is_use {
+            true => session::lookup(pool, &token, max_age, now).await?,
+            false => session::peek(pool, &token, max_age, now).await?,
+        };
+        let mut user = user.ok_or(ApiError::Unauthenticated)?;
         if rule.access == Access::Admin && !user.is_admin {
             return Err(ApiError::Forbidden);
         }
