@@ -3,8 +3,8 @@
 A multi-user version of Triple-C that runs in a browser. It is being built in stages. So far there
 is sign-in through your identity provider, users, teams, stored secrets, an activity log, and
 terminals on systems that connect to the service with the [connector](connector/README.md). It does
-not create systems yet. Its page shows a sign-in link and who is signed in, and `/terminal` is a
-page for trying your terminals; everything else is in the JSON API under `/api/`.
+not create systems yet, and machines cannot be added from its pages. `/` is the sign-in page, and
+`/terminal` has your systems and their terminals; everything else is in the JSON API under `/api/`.
 
 It is one container (`triple-c-web`) with a PostgreSQL database, behind your reverse proxy. It has
 no TLS of its own and writes no files.
@@ -308,8 +308,9 @@ are refused as `forbidden`. At the end, `unset TCW_COOKIE` and sign out on the p
 
 ## Terminals
 
-`/terminal` lists your terminals and attaches to them. A terminal runs on its system and goes on
-when nobody is attached.
+`/terminal` lists your systems with their terminals, attaches to them and creates new ones, with
+Claude Code or a shell. A terminal runs on its system and goes on when nobody is attached. While you
+use one it takes every key; `Ctrl+Shift+Up` moves to the button that leads back to the list.
 
 - **What scrolled away while you were not attached is not shown.** Attaching, also after a lost
   connection, shows what is on the terminal's screen at that moment, and what is printed from then
@@ -598,3 +599,7 @@ some minutes:
 
 To run the service on your machine, use `TCW_PUBLIC_URL=http://localhost:8080`; the provider then
 needs `http://localhost:8080/auth/callback` as a redirect URI.
+
+The pages are plain files in `server/static/`, with no build step. `app.css` has the look of all of
+them, as custom properties that share their names with the desktop app's. `shell.js` is for the top of
+every page for signed-in users; a new part of the service gets a link in that page's `<nav>`.
