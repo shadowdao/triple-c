@@ -18,10 +18,11 @@
 //!
 //! ```sh
 //! docker ps -a --filter name=tcw-test-connector- --format '{{.Names}}  {{.Status}}'
-//! docker rm -f -v tcw-test-connector-<process id>-{connector,workspace,proxy}
-//! docker network rm tcw-test-connector-<process id>-network
+//! docker rm -f -v tcw-test-connector-<run>-{connector,workspace,proxy}
+//! docker network rm tcw-test-connector-<run>-network
 //! ```
 
+use std::cell::RefCell;
 use std::net::{IpAddr, SocketAddr, TcpListener, UdpSocket};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -69,40 +70,63 @@ const PATIENCE: Duration = Duration::from_secs(90);
 /// stay.
 const WHOLE: Duration = Duration::from_secs(12 * 60);
 
-/// The test's containers and network, removed when this is dropped, also by a
-/// panic.
+/// The names of the test's containers and network. Those that this run made
+/// are removed when this is dropped, also by a panic.
 struct Containers {
     connector: String,
     workspace: String,
     proxy: String,
     network: String,
+    /// The names of those there are, each with the id Docker gave it. Only by
+    /// that are they removed: others may use the same Docker.
+    made: RefCell<Vec<(String, String)>>,
 }
 
 impl Containers {
     fn new() -> Containers {
-        let name = |part| format!("tcw-test-connector-{}-{part}", std::process::id());
+        // Not the process id, which is the same in another container.
+        let run = Uuid::new_v4().simple().to_string();
+        let name = |part| format!("tcw-test-connector-{}-{part}", &run[..12]);
         Containers {
             connector: name("connector"),
             workspace: name("workspace"),
             proxy: name("proxy"),
             network: name("network"),
+            made: RefCell::default(),
         }
+    }
+
+    fn make_network(&self) {
+        let id = docker(&["network", "create", &self.network]);
+        self.made.borrow_mut().push((self.network.clone(), id));
+    }
+
+    /// Makes a container, without starting it, with `memory` and no more.
+    fn make(&self, name: &str, memory: &str, options: &[&str], image: &str, command: &[&str]) {
+        let mut args = vec!["create", "--name", name];
+        args.extend(["--memory", memory, "--memory-swap", memory]);
+        args.extend(["--pids-limit", "1024"]);
+        args.extend(options);
+        args.push(image);
+        args.extend(command);
+        let id = docker(&args);
+        self.made.borrow_mut().push((name.into(), id));
     }
 }
 
 impl Drop for Containers {
     fn drop(&mut self) {
-        let names = [&self.connector, &self.workspace, &self.proxy];
-        if std::thread::panicking() {
-            for name in names {
-                eprintln!("--- {name}\n{}", logs(name, "40"));
+        // The last one first: the network, which is the first, is in use.
+        for (name, id) in self.made.get_mut().iter().rev() {
+            if *name == self.network {
+                remove(&["network", "rm", id]);
+                continue;
             }
+            if std::thread::panicking() {
+                eprintln!("--- {name}\n{}", logs(id, "40"));
+            }
+            remove(&["rm", "-f", "-v", id]);
         }
-        // One at a time: one that was never made must not keep the others.
-        for name in names {
-            remove(&["rm", "-f", "-v", name]);
-        }
-        remove(&["network", "rm", &self.network]);
     }
 }
 
@@ -134,17 +158,6 @@ fn docker(args: &[&str]) -> String {
         String::from_utf8_lossy(&done.stderr)
     );
     String::from_utf8(done.stdout).unwrap().trim().to_owned()
-}
-
-/// Makes a container, without starting it, with `memory` and no more.
-fn create(name: &str, memory: &str, options: &[&str], image: &str, command: &[&str]) {
-    let mut args = vec!["create", "--name", name];
-    args.extend(["--memory", memory, "--memory-swap", memory]);
-    args.extend(["--pids-limit", "1024"]);
-    args.extend(options);
-    args.push(image);
-    args.extend(command);
-    docker(&args);
 }
 
 /// Puts files into a container, by their paths in it. Not mounted: Docker may
@@ -340,11 +353,12 @@ impl Setup {
             workspace,
             proxy,
             network,
+            ..
         } = &containers;
         let (certificate, authority) = certificates();
 
-        docker(&["network", "create", network]);
-        create(proxy, "256m", &[], PROXY_IMAGE, &[]);
+        containers.make_network();
+        containers.make(proxy, "256m", &[], PROXY_IMAGE, &[]);
         let config = proxy_config(service.listen);
         put(
             proxy,
@@ -366,12 +380,12 @@ impl Setup {
         let agent_token = agent_token.concat();
         let given = format!("TRIPLEC_AGENT_TOKEN={agent_token}");
         let options = ["--network", network, "--env", &given];
-        create(workspace, "2g", &options, WORKSPACE_IMAGE, &[]);
+        containers.make(workspace, "2g", &options, WORKSPACE_IMAGE, &[]);
         docker(&["start", workspace]);
 
         let beside = format!("container:{workspace}");
         let program = "/usr/local/bin/triple-c-connector";
-        create(
+        containers.make(
             outside,
             "128m",
             &["--network", &beside],
@@ -486,7 +500,7 @@ impl Setup {
             client_async(request, stream).await.ok()
         };
         let (socket, _) = timeout(Duration::from_secs(10), open).await.ok()??;
-        Some(Browser { socket })
+        Some(Browser { socket, shown: 0 })
     }
 
     /// Opens a terminal again as often as it takes to get to `shell`, as the
@@ -524,6 +538,8 @@ impl Setup {
 /// A browser's end of an attached terminal.
 struct Browser {
     socket: WebSocketStream<TlsStream<TcpStream>>,
+    /// How much output it has read.
+    shown: usize,
 }
 
 /// The code a connection was closed with, if there was one.
@@ -540,7 +556,11 @@ impl Browser {
         loop {
             match self.socket.next().await {
                 Some(Ok(Message::Binary(bytes))) => {
-                    return Ok(String::from_utf8_lossy(&bytes).into_owned())
+                    self.shown += bytes.len();
+                    // As the page: without it, no more comes after 256 KiB.
+                    let shown = json!({ "type": "shown", "bytes": self.shown });
+                    let _ = self.socket.send(Message::text(shown.to_string())).await;
+                    return Ok(String::from_utf8_lossy(&bytes).into_owned());
                 }
                 Some(Ok(Message::Close(frame))) => return Err(frame.map(|f| f.code.into())),
                 Some(Ok(_)) => {}

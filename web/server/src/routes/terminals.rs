@@ -13,13 +13,15 @@
 //! message from one side, what is in the pipe between them, and a piece on its
 //! way to the other side.
 //!
-//! As much again can be on its way to the browser. The buffers of the kernel
-//! and of a proxy would take megabytes, which on a slow link means minutes: so
-//! what has arrived is counted, by the answers to pings that say how much was
-//! sent before them.
+//! As much again can be on its way to the browser, until its page says that it
+//! has shown it. The buffers of the kernel and of a proxy would take megabytes,
+//! which on a slow link means minutes, and so would the page's own, if it draws
+//! more slowly than it receives. The answers to pings do not count for that:
+//! the browser gives them, whatever its page does.
 
 use std::convert::Infallible;
 use std::future::{pending, Future};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use anyhow::Context;
@@ -58,10 +60,9 @@ const MAX_MESSAGE: usize = 64 * 1024;
 const PIECE: usize = 16 * 1024;
 /// What waits in the pipe, in each direction.
 const PIPE: usize = 256 * 1024 - MAX_PIECE - PIECE;
-/// The most that is on its way to a browser.
+/// The most that was sent to a browser and that its page has not shown. The
+/// page says so at least after every 32 KiB.
 const ON_THE_WAY: u64 = 256 * 1024;
-/// After how much output there is a ping, besides those from time to time.
-const PING_AFTER: u64 = 64 * 1024;
 /// The most columns or rows.
 const MAX_SIZE: u16 = 1000;
 
@@ -84,7 +85,7 @@ pub struct TerminalTiming {
     pub unchecked: Duration,
     /// How long it is from one ping to the browser to the next.
     pub ping_every: Duration,
-    /// How long a browser may leave pings unanswered.
+    /// How long nothing may come from a browser, not even answers to pings.
     pub silent: Duration,
     /// How long a browser may take nothing of what is sent to it.
     pub stuck: Duration,
@@ -287,6 +288,11 @@ enum Control {
     Resize(Size),
     /// A person did something. The page says so at most once a minute.
     Used,
+    /// How much of the output the page has shown since it was attached, all
+    /// together.
+    Shown {
+        bytes: u64,
+    },
 }
 
 /// Attaches a browser to a terminal.
@@ -448,8 +454,9 @@ impl Wanted<'_> {
         let (size, sizes) = watch::channel(self.size);
         let (heard, answers) = watch::channel(Heard {
             at: Instant::now(),
-            arrived: 0,
+            shown: 0,
         });
+        let sent = AtomicU64::new(0);
         let (exited, exit) = oneshot::channel();
         let on_system = async {
             let Ok(code) = run(&agent, attached, far, sizes).await else {
@@ -472,8 +479,8 @@ impl Wanted<'_> {
         // half-way in sending something and then started again.
         tokio::select! {
             close = on_system => Some(close),
-            close = show(sink, shown, exit, answers.clone(), timing) => close,
-            () = receive(stream, typing, size, heard, used) => None,
+            close = show(sink, shown, &sent, exit, answers.clone(), timing) => close,
+            () = receive(stream, typing, size, &sent, heard, used) => None,
             () = silence(answers, timing.silent) => None,
         }
     }
@@ -549,19 +556,22 @@ async fn print(
     }
 }
 
-/// The browser's last answer to a ping.
+/// What came from the browser.
 struct Heard {
+    /// When anything last did.
     at: Instant,
-    /// How much output the browser had by then.
-    arrived: u64,
+    /// How much output its page has shown. Never more than was sent.
+    shown: u64,
 }
 
 /// Sends the browser what the terminal shows, and pings. Returns when the
-/// browser has everything and is to be closed, or takes nothing more. `exit`
-/// says with what code the terminal ended, or how to close if it did not.
+/// browser has everything and is to be closed, or takes nothing more. `sent`
+/// is how much output there was. `exit` says with what code the terminal ended,
+/// or how to close if it did not.
 async fn show(
     sink: &mut SplitSink<WebSocket, Message>,
     mut pipe: ReadHalf<DuplexStream>,
+    sent: &AtomicU64,
     exit: oneshot::Receiver<Result<i64, Close>>,
     mut answers: watch::Receiver<Heard>,
     timing: TerminalTiming,
@@ -572,27 +582,23 @@ async fn show(
         let sent = timeout(timing.stuck, sink.send(message)).await;
         sent.ok()?.ok()
     };
-    let ping = |sent: u64| Message::Ping(Bytes::copy_from_slice(&sent.to_be_bytes()));
     let mut piece = vec![0; PIECE];
-    let (mut sent, mut pinged) = (0, 0);
     loop {
-        let has_room = sent - answers.borrow_and_update().arrived.min(sent) < ON_THE_WAY;
+        let on_the_way = sent.load(Ordering::Relaxed) - answers.borrow_and_update().shown;
+        let room = PIECE.min((ON_THE_WAY - on_the_way) as usize);
         tokio::select! {
             biased;
-            _ = pings.tick() => send(ping(sent)).await?,
-            read = pipe.read(&mut piece), if has_room => match read {
+            _ = pings.tick() => send(Message::Ping(Bytes::new())).await?,
+            read = pipe.read(&mut piece[..room]), if room > 0 => match read {
                 Ok(count @ 1..) => {
+                    // First, or the page could have shown more than was sent.
+                    sent.fetch_add(count as u64, Ordering::Relaxed);
                     let data = Bytes::copy_from_slice(&piece[..count]);
                     send(Message::Binary(data)).await?;
-                    sent += count as u64;
-                    if sent - pinged >= PING_AFTER {
-                        pinged = sent;
-                        send(ping(sent)).await?;
-                    }
                 }
                 _ => break,
             },
-            changed = answers.changed(), if !has_room => changed.ok()?,
+            changed = answers.changed(), if room == 0 => changed.ok()?,
         }
     }
     let code = match exit.await.ok()? {
@@ -609,11 +615,14 @@ async fn receive(
     stream: &mut SplitStream<WebSocket>,
     mut pipe: WriteHalf<DuplexStream>,
     size: watch::Sender<Size>,
+    sent: &AtomicU64,
     heard: watch::Sender<Heard>,
     used: &watch::Sender<Option<DateTime<Utc>>>,
 ) {
     // After a close this goes on, which sends the answer to it.
     while let Some(Ok(message)) = stream.next().await {
+        // Not only the answers to pings: they wait behind what is pasted.
+        heard.send_modify(|heard| heard.at = Instant::now());
         match message {
             Message::Binary(data) => {
                 // The terminal may have ended. The browser is about to hear.
@@ -628,17 +637,14 @@ async fn receive(
                 Ok(Control::Used) => {
                     used.send_replace(Some(Utc::now()));
                 }
+                Ok(Control::Shown { bytes }) => {
+                    // Whatever it claims, it cannot make room for what is not
+                    // sent yet, nor take any back.
+                    let shown = bytes.min(sent.load(Ordering::Relaxed));
+                    heard.send_modify(|heard| heard.shown = heard.shown.max(shown));
+                }
                 Err(_) => {}
             },
-            Message::Pong(sent) => {
-                // Anything else is no answer to a ping of ours, but a sign of
-                // life all the same.
-                let sent = sent[..].try_into().map_or(0, u64::from_be_bytes);
-                heard.send_modify(|heard| {
-                    heard.at = Instant::now();
-                    heard.arrived = heard.arrived.max(sent);
-                });
-            }
             _ => {}
         }
         // Many small messages can come out of one read from the network.
@@ -646,7 +652,7 @@ async fn receive(
     }
 }
 
-/// Completes when there has been no answer to a ping for `limit`.
+/// Completes when nothing has come from the browser for `limit`.
 async fn silence(mut answers: watch::Receiver<Heard>, limit: Duration) {
     loop {
         let last = answers.borrow_and_update().at;

@@ -500,8 +500,6 @@ async fn little_is_on_its_way_to_a_browser_however_much_a_proxy_takes() {
     // Everything so far has arrived.
     browser.types("x").await;
     browser.shows("x").await;
-    // An answer to no ping of the service's says nothing about that.
-    browser.send(Message::Pong(Bytes::from("hello"))).await;
     proxy.passes.send_replace(false);
 
     browser.types("flood").await;
@@ -509,7 +507,7 @@ async fn little_is_on_its_way_to_a_browser_however_much_a_proxy_takes() {
     let held = || proxy.held.load(Ordering::SeqCst);
     until(|| held() >= 256 * KIB).await;
     tokio::time::sleep(Duration::from_millis(500)).await;
-    // With the headers of the messages, and pings.
+    // With the headers of the messages.
     assert!(held() <= 260 * KIB, "{}", held());
 
     // It goes on as fast as the browser gets it.
@@ -520,6 +518,54 @@ async fn little_is_on_its_way_to_a_browser_however_much_a_proxy_takes() {
             panic!("it ended after {read}")
         };
         read += bytes.len();
+    }
+    setup.finish().await;
+}
+
+/// The browser has received it and answers pings, but its page may be slow to
+/// draw it, as in a tab that is not shown. What it says is not to be trusted.
+#[tokio::test(flavor = "multi_thread")]
+async fn output_waits_until_the_page_says_it_has_shown_enough() {
+    const WINDOW: usize = 256 * KIB;
+    let silent = Duration::from_millis(500);
+    let setup = Setup::with(TerminalTiming {
+        ping_every: Duration::from_millis(50),
+        silent,
+        ..TerminalTiming::default()
+    })
+    .await;
+    let terminal = setup.terminal().await;
+    let mut browser = setup.attached(terminal).await;
+    browser.confirms = false;
+    let says = |bytes: Value| json!({ "type": "shown", "bytes": bytes });
+
+    browser.types("flood").await;
+
+    assert_eq!(browser.takes_all().await, WINDOW);
+    // None of these is a count, or says anything new.
+    browser.says(json!({ "type": "shown" })).await;
+    for bytes in [json!(-1), json!(1.5), json!("65536"), Value::Null, json!(0)] {
+        browser.says(says(bytes)).await;
+    }
+    browser.says(says(json!(1e30))).await;
+    let count = Bytes::copy_from_slice(&u64::MAX.to_be_bytes());
+    browser.send(Message::Pong(count)).await;
+    assert_eq!(browser.takes_all().await, 0);
+
+    // Exactly as much more as it has shown, and an old count changes nothing.
+    browser.says(says(json!(100_000))).await;
+    browser.says(says(json!(1))).await;
+    assert_eq!(browser.takes_all().await, 100_000);
+    // More than was sent counts as what was sent, and not for what follows.
+    browser.says(says(json!(u64::MAX))).await;
+    assert_eq!(browser.takes_all().await, WINDOW);
+    assert_eq!(browser.takes_all().await, 0);
+    // It was not let go meanwhile, and goes on.
+    browser.confirms = true;
+    browser.says(says(json!(browser.shown))).await;
+    let before = browser.shown;
+    while browser.shown - before < 4 * WINDOW as u64 {
+        assert!(browser.next().await.is_some_and(|next| next.is_binary()));
     }
     setup.finish().await;
 }
@@ -568,7 +614,7 @@ async fn a_browser_that_takes_nothing_is_let_go() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_browser_that_answers_no_ping_is_let_go() {
+async fn a_browser_from_which_nothing_comes_is_let_go() {
     let silent = Duration::from_millis(500);
     let setup = Setup::with(TerminalTiming {
         ping_every: Duration::from_millis(100),
@@ -578,14 +624,16 @@ async fn a_browser_that_answers_no_ping_is_let_go() {
     .await;
     let terminal = setup.terminal().await;
     let mut answering = setup.attached(terminal).await;
+    // Neither reads, and so neither answers. But one sends something, as when
+    // its answers wait behind what was pasted.
+    let mut pasting = setup.attached(terminal).await;
     let start = Instant::now();
-    // It answers only while it reads. What it sends is no answer.
-    let mut deaf = setup.attached(terminal).await;
+    let _deaf = setup.attached(terminal).await;
 
     let mut pings = 0;
-    while setup.fake.clients(terminal) == Some(2) {
+    while setup.fake.clients(terminal) == Some(3) {
         assert!(start.elapsed() < Duration::from_secs(5));
-        let _ = deaf.socket.send(Message::binary("x")).await;
+        pasting.types("x").await;
         let next = futures_util::StreamExt::next(&mut answering.socket);
         if let Some(Ok(Message::Ping(_))) = soon(next).await {
             pings += 1;
@@ -594,10 +642,14 @@ async fn a_browser_that_answers_no_ping_is_let_go() {
 
     assert!(start.elapsed() >= silent);
     assert!(pings >= 3, "{pings}");
-    let read = async { while answering.next().await.is_some() {} };
-    let read = tokio::time::timeout(2 * silent, read).await;
-    assert!(read.is_err(), "the other one was let go too");
-    assert_eq!(setup.fake.clients(terminal), Some(1));
+    let start = Instant::now();
+    while start.elapsed() < 2 * silent {
+        // Which this one is shown, too.
+        pasting.types("x").await;
+        answering.shows("x").await;
+        tokio::time::sleep(silent / 20).await;
+    }
+    assert_eq!(setup.fake.clients(terminal), Some(2));
     setup.finish().await;
 }
 

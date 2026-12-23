@@ -7,6 +7,11 @@
 // The service takes no larger message.
 const MAX_MESSAGE = 64 * 1024;
 const USED_EVERY = 60 * 1000;
+// After how much more output that was drawn the service hears of it. It sends
+// only 256 KiB beyond what it has heard of, so that none piles up here.
+const CONFIRM_EVERY = 32 * 1024;
+// How long the page waits to hear whether the session is over.
+const LONGEST_CHECK = 10 * 1000;
 // Waits before attaching again: doubling between these, and spread by half.
 const FIRST_WAIT = 1000;
 const LONGEST_WAIT = 30 * 1000;
@@ -16,33 +21,33 @@ const SETTLED = 10 * 1000;
 const MANY_FAILURES = 3;
 
 const element = (id) => document.getElementById(id);
+const box = element("terminal");
 const encoder = new TextEncoder();
-const term = new Terminal({ scrollback: 10000 });
-const fit = new FitAddon.FitAddon();
 
-// The terminal that is shown: its path, and how attaching to it goes.
+// The terminal that is shown: its path, its own xterm.js, and how attaching to
+// it goes. What belongs to one never uses this to find its connection: it may
+// be about another by then.
 let shown = null;
 // The list that is being made, if there is one. An older one is dropped.
 let listing = null;
-let lastUsed = -Infinity;
 
 function say(text) {
   element("status").textContent = text;
 }
 
-function isOpen() {
-  return shown?.socket?.readyState === WebSocket.OPEN;
+function isOpen(socket) {
+  return socket?.readyState === WebSocket.OPEN;
 }
 
-function sendSize() {
+function sendSize({ term, socket }) {
   const { cols, rows } = term;
-  if (isOpen()) shown.socket.send(JSON.stringify({ type: "resize", cols, rows }));
+  if (isOpen(socket)) socket.send(JSON.stringify({ type: "resize", cols, rows }));
 }
 
-function sendTyped(bytes) {
+function sendTyped({ socket }, bytes) {
   // Cut between any two bytes: the terminal gets them as one stream.
-  for (let at = 0; at < bytes.length && isOpen(); at += MAX_MESSAGE) {
-    shown.socket.send(bytes.subarray(at, at + MAX_MESSAGE));
+  for (let at = 0; at < bytes.length && isOpen(socket); at += MAX_MESSAGE) {
+    socket.send(bytes.subarray(at, at + MAX_MESSAGE));
   }
 }
 
@@ -50,24 +55,60 @@ function sendTyped(bytes) {
 // answers of its own as if they were typed.
 function noteUse(event) {
   const now = performance.now();
-  if (!event.isTrusted || !isOpen() || now - lastUsed < USED_EVERY) return;
-  lastUsed = now;
+  if (!event.isTrusted || !isOpen(shown?.socket) || now - shown.lastUsed < USED_EVERY) return;
+  shown.lastUsed = now;
   shown.socket.send(JSON.stringify({ type: "used" }));
 }
 
-function attach() {
-  const mine = shown;
+// Each opened terminal has its own: what waits to be drawn, the modes and the
+// answers of one can then not get into another.
+function newTerminal(path) {
+  const term = new Terminal({ scrollback: 10000 });
+  const fit = new FitAddon.FitAddon();
+  const mine = { path, term, fit, tries: 0, failures: 0, works: false };
+  term.loadAddon(fit);
+  term.open(box);
+  term.attachCustomKeyEventHandler((event) => isForTerminal(term, event));
+  term.onData((text) => sendTyped(mine, encoder.encode(text)));
+  term.onBinary((text) => sendTyped(mine, Uint8Array.from(text, (c) => c.charCodeAt(0))));
+  term.onResize(() => sendSize(mine));
+  return mine;
+}
+
+function attach(mine) {
   element("again").hidden = true;
-  fit.fit();
-  const { cols, rows } = term;
+  // Once everything of the last connection is drawn: xterm.js may answer it,
+  // and that must not get into the new one.
+  mine.term.write("", () => shown === mine && connect(mine));
+}
+
+function connect(mine) {
+  mine.fit.fit();
+  const { cols, rows } = mine.term;
   const url = new URL(`${mine.path}/attach?cols=${cols}&rows=${rows}`, location.href);
   url.protocol = url.protocol.replace("http", "ws");
   const socket = new WebSocket(url);
   socket.binaryType = "arraybuffer";
   mine.socket = socket;
+  // The service may not have noted the last one before the connection ended.
+  mine.lastUsed = -Infinity;
   const began = performance.now();
+  // Bytes of this connection: not drawn yet, drawn, and confirmed.
+  let waiting = 0;
+  let drawn = 0;
+  let confirmed = 0;
+  const draw = (output) => {
+    waiting += output.length;
+    mine.term.write(output, () => {
+      waiting -= output.length;
+      drawn += output.length;
+      if (waiting > 0 && drawn - confirmed < CONFIRM_EVERY) return;
+      confirmed = drawn;
+      if (isOpen(socket)) socket.send(JSON.stringify({ type: "shown", bytes: drawn }));
+    });
+  };
   // The window may have changed meanwhile.
-  socket.onopen = () => shown === mine && sendSize();
+  socket.onopen = () => shown === mine && sendSize(mine);
   socket.onmessage = ({ data }) => {
     if (shown !== mine) return;
     if (typeof data === "string") {
@@ -80,7 +121,7 @@ function attach() {
       mine.failures = 0;
       say("Attached.");
     }
-    term.write(new Uint8Array(data));
+    draw(new Uint8Array(data));
   };
   socket.onclose = ({ code }) => {
     if (shown !== mine) return;
@@ -120,8 +161,11 @@ function afterClose(mine, code) {
 
 async function checkSession(mine) {
   let text = "The connection is lost.";
+  // First, since the answer may take long.
+  say(text);
   try {
-    const response = await fetch("/api/me", { cache: "no-store" });
+    const signal = AbortSignal.timeout(LONGEST_CHECK);
+    const response = await fetch("/api/me", { cache: "no-store", signal });
     if (shown !== mine) return;
     if (response.status === 401) return signedOut();
     if (response.ok) mine.failures += 1;
@@ -140,7 +184,7 @@ function attachLater(mine, why) {
   const wait = longest * (0.5 + Math.random());
   mine.tries += 1;
   say(`${why} Attaching again in ${Math.ceil(wait / 1000)} s.`);
-  mine.timer = setTimeout(attach, wait);
+  mine.timer = setTimeout(() => attach(mine), wait);
 }
 
 function leave() {
@@ -148,8 +192,9 @@ function leave() {
   shown = null;
   clearTimeout(left?.timer);
   left?.socket?.close();
+  left?.term.dispose();
   element("again").hidden = true;
-  element("terminal").hidden = true;
+  box.hidden = true;
 }
 
 function signedOut() {
@@ -162,12 +207,11 @@ function openTerminal(path, name) {
   listing = null;
   element("title").textContent = name;
   element("systems").replaceChildren();
-  element("terminal").hidden = false;
+  box.hidden = false;
   say("Attaching.");
-  term.reset();
-  shown = { path, tries: 0, failures: 0, works: false };
-  attach();
-  term.focus();
+  shown = newTerminal(path);
+  attach(shown);
+  shown.term.focus();
 }
 
 async function ask(path) {
@@ -232,7 +276,7 @@ async function showList() {
 
 // Ctrl+C copies what is selected, and otherwise goes to the terminal. Ctrl+V
 // pastes. The browser does both, if xterm.js leaves the key alone.
-function isForTerminal(event) {
+function isForTerminal(term, event) {
   const isControl = event.ctrlKey && !event.altKey && !event.metaKey && !event.shiftKey;
   if (event.type !== "keydown" || !isControl) return true;
   if (event.key === "c" && term.hasSelection()) {
@@ -243,21 +287,14 @@ function isForTerminal(event) {
   return event.key !== "v";
 }
 
-const box = element("terminal");
-term.loadAddon(fit);
-term.open(box);
-term.attachCustomKeyEventHandler(isForTerminal);
-term.onData((text) => sendTyped(encoder.encode(text)));
-term.onBinary((text) => sendTyped(Uint8Array.from(text, (c) => c.charCodeAt(0))));
-term.onResize(sendSize);
-new ResizeObserver(() => box.hidden || fit.fit()).observe(box);
+new ResizeObserver(() => box.hidden || shown?.fit.fit()).observe(box);
 for (const kind of ["keydown", "paste", "compositionend", "pointerdown", "wheel"]) {
   box.addEventListener(kind, noteUse, { capture: true, passive: true });
 }
 element("list").addEventListener("click", showList);
 element("again").addEventListener("click", () => {
   say("Attaching.");
-  attach();
-  term.focus();
+  attach(shown);
+  shown.term.focus();
 });
 showList();

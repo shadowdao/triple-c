@@ -475,7 +475,11 @@ impl Setup {
             headers.insert(header::COOKIE, cookie);
         }
         match soon(client_async(request, stream)).await {
-            Ok((socket, _)) => Ok(Browser { socket }),
+            Ok((socket, _)) => Ok(Browser {
+                socket,
+                shown: 0,
+                confirms: true,
+            }),
             Err(Error::Http(reply)) => Err(reply.status().as_u16()),
             Err(error) => panic!("{error}"),
         }
@@ -507,6 +511,10 @@ impl Setup {
 /// A browser's end of an attached terminal.
 pub struct Browser {
     pub socket: Socket,
+    /// How much output it has read.
+    pub shown: u64,
+    /// Whether it says so, as the page does.
+    pub confirms: bool,
 }
 
 /// How the service closed a connection, if it said so.
@@ -531,11 +539,30 @@ impl Browser {
             loop {
                 match self.socket.next().await?.ok()? {
                     Message::Ping(_) | Message::Pong(_) => {}
+                    Message::Binary(bytes) => {
+                        self.shown += bytes.len() as u64;
+                        if self.confirms {
+                            let shown = json!({ "type": "shown", "bytes": self.shown });
+                            // The service may just have closed.
+                            let _ = self.socket.send(Message::text(shown.to_string())).await;
+                        }
+                        return Some(Message::Binary(bytes));
+                    }
                     message => return Some(message),
                 }
             }
         })
         .await
+    }
+
+    /// Reads for as long as output comes, and returns how much that was.
+    pub async fn takes_all(&mut self) -> usize {
+        let quiet = Duration::from_millis(300);
+        let before = self.shown;
+        while let Ok(next) = tokio::time::timeout(quiet, self.next()).await {
+            assert!(matches!(next, Some(Message::Binary(_))), "{next:?}");
+        }
+        (self.shown - before) as usize
     }
 
     /// Reads until exactly this has been shown.
