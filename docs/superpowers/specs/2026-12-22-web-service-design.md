@@ -97,6 +97,14 @@ speech-to-text, the loopback auth bridge) have no direct equivalent.
 - **EC2:** an instance per system, built like the Proxmox VM: Docker runs the workspace image.
 - **ECS Fargate:** ECS runs the image directly, as the desktop app does today.
 
+### Tools in the home folder
+
+The image installs Claude Code, Rust and other tools under `/home/claude`, which is kept, so image
+updates never reach them in an existing system. **(proposed)** Move the image's own tools to
+`/opt/triple-c`, except Claude Code, which updates itself. This changes the desktop's image too, so
+it is a separate PR that must keep existing desktop projects working. A new home is filled in a
+staging folder and renamed, because an interrupted fill otherwise stays incomplete for good.
+
 ### What is kept (proposed)
 
 One promise on every platform: **`/home/claude` and `/workspace` survive stop, start and update.
@@ -107,27 +115,35 @@ started by the system's owner, never automatically.
 
 ### How the service reaches a system: the agent dials out
 
-The desktop reaches AWS workspaces over SSM. Proxmox has no equivalent: its API cannot run a
-command or push a file into a container. So `triple-c-agent` gains a **connect mode**:
+The desktop reaches AWS workspaces over SSM. Proxmox has no good equivalent: it has no API for
+running a command or copying a file into a container, only a console. So a small **connector** runs
+in each system, makes one outbound connection, and carries the service's requests to the unmodified
+`triple-c-agent` beside it.
+
+**Where it runs:** on a VM or EC2 instance, on the machine itself, outside the workspace container.
+It pulls images, replaces the container, reports progress and keeps the connection during updates,
+none of which something inside the container could do safely. In a Proxmox container or on Fargate
+it runs inside, next to the agent.
+
 
 1. At creation the service makes a one-time enrolment token, stored hashed, bound to one system
    and expiring after 30 minutes.
-2. The agent opens a WebSocket over TLS to the service's **agent URL** and swaps the token for a
-   per-system credential. **Workspace code can read that credential**, because the `claude` user has
-   passwordless sudo, so its narrow scope is the protection, not file permissions. On a VM or EC2
-   instance it is kept on the outer OS disk and handed to the container at start. On Fargate no
-   credential is stored: each start enrols again. The Proxmox container's location is settled by
-   spike (a). Today's rule that the token never reaches a persistent disk (`entrypoint.sh:256`)
-   continues to hold for the desktop.
-3. The connection carries multiplexed streams of the existing agent HTTP protocol. The agent
-   accepts no inbound network connections.
-4. It reconnects with backoff. Reconnecting never disturbs tmux sessions.
+2. The connector opens a WebSocket over TLS to the service's **agent URL** and swaps the token for a
+   per-system credential. **Workspace code can read that credential**: `claude` has passwordless
+   sudo, and on a VM the Docker socket gives it the whole machine. Its narrow scope is the
+   protection, not where it is kept. On a VM or EC2 instance it is on the OS disk; on Fargate each
+   start enrols again.
+3. The connection is **yamux inside one WebSocket**. The service opens each stream, which becomes a
+   plain connection to the agent on loopback, so existing agent client code works as is. Bulk
+   transfers slow terminals sharing the connection (median 104 ms in the spike), so they are
+   throttled or use a second connection. Nothing in the system listens on the network.
+4. The connector reconnects with backoff. Reconnecting never disturbs tmux sessions.
 5. Rebuilding a system issues a new token. The old credential is revoked only once the new
    container is verified, so a failed rebuild can fall back. Only one connection per system is
    active, and the service picks which.
 
 A credential identifies its system and nothing else. The service never acts on another system
-because of something an agent sent. The agent refuses plain HTTP and validates the certificate;
+because of something a connector sent. The connector refuses plain HTTP and validates the certificate;
 an admin can supply a private CA.
 
 **Consequence:** every system must be able to reach the agent URL. A service at home managing
@@ -238,12 +254,17 @@ Adding a platform runs a check and lists each missing permission.
 
 **VM (default for long-running work):**
 
-- Cloned from a template the admin prepares once with a supplied script: cloud image, Docker,
-  QEMU guest agent, and a small bootstrap unit.
-- The enrolment token is delivered with the guest agent's `file-write`. Cloud-init snippets cannot
-  be uploaded through the Proxmox API.
-- Two disks: a disposable OS disk, and a data disk holding `/home/claude` and `/workspace`.
-- Updating replaces only the Docker container inside the VM; the disks stay.
+- Linked clone of a template the admin builds once per node with a supplied script, run as root on
+  the node with stock tools only: verified Ubuntu cloud image, Docker, QEMU guest agent, connector.
+  SSH is disabled. The template sets `net.ifnames=0` (without it the first boot stalls for about two
+  minutes) and `ciupgrade=0`.
+- The enrolment token is delivered with the guest agent's `file-write`, into a root-only directory
+  on tmpfs, because the file itself arrives world-readable. Reading retries until it is complete.
+- Two disks: a disposable OS disk, and a data disk holding `/home/claude` and `/workspace`. The data
+  disk is found by its slot. **It is formatted only when the service says it is new** and it also
+  looks blank: looking blank alone destroyed data in the spike.
+- Updating replaces only the Docker container; the disks stay. The old container is kept until the
+  new one is healthy, and is restored if it is not.
 - The system may use Docker freely: it is the VM's own Docker, not the host's.
 
 **Container:**
@@ -251,14 +272,23 @@ Adding a platform runs a check and lists each missing permission.
 - Unprivileged, imported from the workspace image. Requires Proxmox VE 9.1 or later, where OCI
   import is a **technology preview**, so it is off until an admin enables it and is labelled
   "preview".
-- The enrolment token is passed in the container's environment, which Proxmox stores in readable
-  configuration. That is why it is single-use and short-lived.
+- The enrolment token is passed in the container's environment, which anyone with audit rights on the
+  guest can read. That is why it is single-use and short-lived. `env` is ignored at creation, so it
+  is set afterwards and must be merged with the image's own list.
+- The Proxmox token has root in every container it manages, through the console. Its pool must hold
+  nothing else.
 - **No Docker inside.** The `keyctl` flag it needs can be set only by `root@pam`.
 - Weaker isolation than a VM, because it shares the host's kernel. The UI says so.
 - Updating means a new container. **Deleting a Proxmox guest deletes every disk attached to it**,
-  so the order is: create the new container, stop the old, move the data volume across, start and
-  verify the new one, then delete the old. Any failure before the last step leaves the old
-  container and its data recoverable.
+  so the order is: create the new container without data volumes, stop the old, move both volumes
+  across, start and verify the new one, then delete the old. Each move is a recorded job step, and a
+  half-moved container is never started. Any failure before the last step moves the volumes back.
+- On first creation both volumes are part of the create call, which fills them from the image.
+  Attached later, an empty volume hides the image's home folder.
+- The service restarts a container whose entrypoint exits, and forces a stop that times out.
+- Each image version is a separate download (about 1.2 GB). Deleting old ones needs
+  `Datastore.Allocate`, so images get their own storage where the token may hold it; otherwise the
+  UI lists them for the admin to remove.
 
 ### AWS
 
@@ -316,20 +346,23 @@ limit and role changes. Never terminal contents or secrets. Kept 1 year (propose
 - Strict Content-Security-Policy, no third-party scripts.
 - The service expects a TLS-terminating proxy, trusts forwarded headers only from configured
   addresses, and refuses a non-HTTPS public URL except on localhost.
-- Guests should not reach the Proxmox API or each other. The setup guide gives firewall rules; the
-  service reports this as advice because it cannot fully verify it.
+- **Guests can reach the Proxmox API by default** (confirmed on the test cluster). The setup guide
+  gives firewall rules blocking it and guest-to-guest traffic. The connector tests whether the
+  Proxmox address answers and the admin page warns if it does.
 
 ## Build order
 
 Each phase is its own plan and PRs, and is usable at the end.
 
-0. **Spikes, throwaway.** (a) The workspace image as a Proxmox OCI container: startup, zombie
-   processes, networking, restart. (b) VM template, clone and token delivery. (c) The agent's
-   outbound connection carrying a terminal.
-1. **Base.** Service, database, OIDC, roles, secrets, Proxmox platform, **VM systems**, agent
-create/start/stop/delete/update, private git, setup scripts, user/team/global secrets, terminals, activity log, limits.
-   *First release for home.*
-2. **Proxmox containers**, if spike (a) holds up.
+0. **Spikes.** Done 2026-12-22; see [Spike results](#spike-results).
+1. **Base**, the first release for home, as four plans:
+   - **1a. Service foundation:** crate, container, database, OIDC, sessions, roles, teams, encrypted
+     secrets, activity log, the ownership test.
+   - **1b. Connector:** enrolment, credential, multiplexed connection, terminals through it.
+   - **1c. Proxmox VMs:** platform setup and check, template script, jobs, create, start, stop,
+     delete, update, private git, setup scripts, limits.
+   - **1d. Web interface** for all of it, sharing the desktop's components.
+2. **Proxmox containers.**
 3. **AWS.** Service role and module, EC2 (reusing the VM path), then Fargate, idle stop.
 4. **Screens carried from the desktop**, in an order the user picks: files, scheduled tasks,
    notes, capabilities, marketplace, port previews.
@@ -364,9 +397,29 @@ spikes use one node, a dedicated pool, and an expiring token limited to that poo
 Table layout, crate names, the multiplexing library, API shapes and visual details that follow the
 existing desktop design.
 
+## Spike results
+
+On Proxmox VE 9.3.1, 2026-12-22, with a pool-scoped token. All test guests were removed.
+
+| | VM | Container |
+|---|---|---|
+| Verdict | Works | Works, unmodified image |
+| First start | about 2 minutes (67 s pull, 30 s filling the home folder) | 66 s download once, then about 40 s |
+| Start again | 18 s | about 2 s |
+| Files survive update | yes | yes, also after three forced failures |
+| Docker inside | yes | no; `keyctl` refused to the token |
+
+Image fixes needed: `entrypoint.sh` must trap TERM first thing, since a stop right after start hangs,
+and Ctrl-C in the Proxmox console must not stop the container. The `ring` TLS library did not build
+for the static targets, so the connector's TLS library must be chosen deliberately.
+
+Still unproven: a first boot with the connector already in the template, an update started through
+the connection, updating to a genuinely different image version, a reverse proxy in front of the
+service, long idle connections, and guest firewalling.
+
 ## Proxmox facts relied on
 
-Researched 2026-12-22 from Proxmox documentation and source; **not tested on a live node**.
+Researched 2026-12-22 from Proxmox documentation and source, and partly confirmed by the spikes.
 [Containers](https://pve.proxmox.com/wiki/Linux_Container) ·
 [API](https://pve.proxmox.com/pve-docs/api-viewer/) ·
 [Release notes](https://pve.proxmox.com/wiki/Roadmap) ·
