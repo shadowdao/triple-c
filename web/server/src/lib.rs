@@ -15,6 +15,7 @@ pub mod config;
 pub mod crypto;
 pub mod db;
 pub mod error;
+pub mod log;
 pub mod routes;
 pub mod secrets;
 pub mod serve;

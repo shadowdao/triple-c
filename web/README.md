@@ -100,7 +100,9 @@ steps there instead. Sessions survive a restart. When the service is stopped, ru
 
 The log is in `docker compose logs web`, and Docker keeps at most 50 MB of it for each container.
 Sign-in callbacks that anybody could have made up are only counted there, once a minute. To see why
-each was refused, set `RUST_LOG=triple_c_web=debug` in `.env` and run `docker compose up -d`.
+each was refused, set `RUST_LOG=triple_c_web=debug` in `.env` and run `docker compose up -d`. No
+setting makes the log show more than warnings from `yamux`, the library that carries terminals,
+because it would write down what is in them.
 
 ## Settings
 

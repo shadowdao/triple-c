@@ -4,10 +4,11 @@ use std::time::Duration;
 use chrono::{TimeDelta, Utc};
 use sqlx::PgPool;
 use tokio::net::TcpListener;
+use tracing_subscriber::util::SubscriberInitExt;
 use triple_c_web::auth::session;
 use triple_c_web::config::{self, Config};
 use triple_c_web::crypto::{self, Sealer};
-use triple_c_web::{activity, db, routes, serve, AppState};
+use triple_c_web::{activity, db, log, routes, serve, AppState};
 
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 /// How long running requests have to finish when the service is stopped.
@@ -24,7 +25,8 @@ async fn main() -> ExitCode {
     let mut arguments = std::env::args_os().skip(1);
     let result = match (arguments.next(), arguments.next()) {
         (None, _) => {
-            tracing_subscriber::fmt::init();
+            let setting = std::env::var("RUST_LOG").ok();
+            log::subscriber(setting.as_deref(), std::io::stdout).init();
             run().await.inspect_err(|e| tracing::error!("{e}"))
         }
         (Some(argument), None) if argument == "--health" => {

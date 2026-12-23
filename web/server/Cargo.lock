@@ -3138,6 +3138,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "ipnet",
+ "log",
  "openidconnect",
  "rand 0.8.8",
  "reqwest",

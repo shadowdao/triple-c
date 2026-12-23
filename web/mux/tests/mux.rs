@@ -3,11 +3,15 @@
 
 use std::future::Future;
 use std::io;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::Arc;
+use std::task::{Context, Poll, Wake, Waker};
 use std::time::Duration;
 
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout, Instant};
@@ -188,7 +192,7 @@ async fn silence_ends_the_connection_on_both_sides() {
     sleep(Duration::from_secs(600)).await;
     echoes(&mut near, &mut far).await;
 
-    silent.store(true, std::sync::atomic::Ordering::Relaxed);
+    silent.store(true, Relaxed);
     let start = Instant::now();
     let service = pair.service.await.unwrap();
     let service_took = start.elapsed();
@@ -350,6 +354,167 @@ fn debug_hides_the_agent_token() {
         let error = Hello::decode(&text).unwrap_err();
         assert!(!format!("{error} {error:?}").contains(TOKEN), "{error:?}");
     }
+}
+
+/// Counts how often it is woken.
+#[derive(Default)]
+struct Bell(AtomicUsize);
+
+impl Wake for Bell {
+    fn wake(self: Arc<Self>) {
+        self.0.fetch_add(1, Relaxed);
+    }
+}
+
+impl Bell {
+    fn rings(&self) -> usize {
+        self.0.load(Relaxed)
+    }
+}
+
+/// Writes until the stream takes no more; `cx` is then waiting to write.
+fn write_all_it_takes(stream: &mut MuxStream, cx: &mut Context<'_>) {
+    while let Poll::Ready(written) = Pin::new(&mut *stream).poll_write(cx, &[0; 1000]) {
+        written.unwrap();
+    }
+}
+
+/// Reads until nothing is left; `cx` is then waiting to read.
+fn read_all_there_is(stream: &mut MuxStream, cx: &mut Context<'_>) -> usize {
+    let mut buffer = [0; 16_384];
+    let mut total = 0;
+    loop {
+        let mut buffer = ReadBuf::new(&mut buffer);
+        match Pin::new(&mut *stream).poll_read(cx, &mut buffer) {
+            Poll::Ready(read) => read.unwrap(),
+            Poll::Pending => return total,
+        }
+        total += buffer.filled().len();
+    }
+}
+
+/// yamux remembers only one of the two tasks that may wait for its queue to
+/// have room: here one that writes, and one that reads and has to widen the
+/// window so that more can come.
+#[tokio::test]
+async fn a_reader_and_a_writer_in_two_tasks_are_both_woken() {
+    for reader_waits_last in [false, true] {
+        let (_opener, _driver, mut stream, mut raw, id) = hostile().await;
+        let (reading, writing) = (Arc::<Bell>::default(), Arc::<Bell>::default());
+        let wakers = [&reading, &writing].map(|bell| Waker::from(bell.clone()));
+        let [mut reader, mut writer] = [0, 1].map(|i| Context::from_waker(&wakers[i]));
+
+        // The whole window is used, so nothing more comes until it is widened.
+        for _ in 0..16 {
+            raw.frame(DATA, 0, id, &[0; 16_384]).await;
+        }
+        sleep(Duration::from_millis(50)).await;
+        // The queue is full, and the connection too.
+        for _ in 0..3 {
+            write_all_it_takes(&mut stream, &mut writer);
+            sleep(Duration::from_millis(5)).await;
+        }
+        write_all_it_takes(&mut stream, &mut writer);
+        assert_eq!(read_all_there_is(&mut stream, &mut reader), 1 << 18);
+        if !reader_waits_last {
+            write_all_it_takes(&mut stream, &mut writer);
+        }
+        let before = [reading.rings(), writing.rings()];
+
+        // Now the other side takes everything.
+        let (mut to_service, mut from_service) = raw.split();
+        let window = tokio::spawn(async move {
+            while let Some(frame) = read_frame(&mut from_service).await {
+                if (frame.tag, frame.id) == (WINDOW_UPDATE, id) {
+                    break;
+                }
+            }
+            from_service
+        });
+        sleep(Duration::from_millis(50)).await;
+        let rings = [reading.rings(), writing.rings()];
+        assert!(rings[0] > before[0], "the reader is not woken");
+        assert!(rings[1] > before[1], "the writer is not woken");
+
+        // The reader, now that it can, asks for more.
+        assert_eq!(read_all_there_is(&mut stream, &mut reader), 0);
+        let from_service = soon(window).await.unwrap();
+        let rings = reading.rings();
+        to_service.frame(DATA, 0, id, b"more").await;
+        sleep(Duration::from_millis(20)).await;
+        assert!(reading.rings() > rings);
+        assert_eq!(read_all_there_is(&mut stream, &mut reader), 4);
+
+        // Nobody is woken again and again.
+        let rings = [reading.rings(), writing.rings()];
+        sleep(Duration::from_millis(50)).await;
+        assert_eq!([reading.rings(), writing.rings()], rings);
+        assert!(rings.iter().sum::<usize>() < 20, "{rings:?}");
+        drop(from_service);
+    }
+}
+
+#[tokio::test]
+async fn a_dropped_stream_lets_go_of_its_tasks() {
+    let (_opener, _driver, mut stream, raw, _) = hostile().await;
+    let (_to_service, mut from_service) = raw.split();
+    tokio::spawn(async move { while read_frame(&mut from_service).await.is_some() {} });
+    let bell = Arc::<Bell>::default();
+    let waker = Waker::from(bell.clone());
+    // Until the window is used up, which is what a writer waits for longest.
+    let mut rings = usize::MAX;
+    while bell.rings() != rings {
+        rings = bell.rings();
+        write_all_it_takes(&mut stream, &mut Context::from_waker(&waker));
+        sleep(Duration::from_millis(20)).await;
+    }
+    read_all_there_is(&mut stream, &mut Context::from_waker(&waker));
+    assert!(Arc::strong_count(&bell) > 2);
+    drop(stream);
+    // Only the two here are left, though yamux has not run since.
+    assert_eq!(Arc::strong_count(&bell), 2);
+}
+
+/// One end writes in one task and reads in another, as fast as it can.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_split_stream_does_not_stall() {
+    const TOTAL: usize = 32 << 20;
+    let transfers = (0..16).map(|_| async {
+        let mut pair = connect(pipe());
+        let (near, far) = pair.stream().await;
+        let (mut read, mut write) = tokio::io::split(near);
+        tokio::spawn(async move {
+            let data = vec![1; 1 << 16];
+            for _ in 0..TOTAL / data.len() {
+                write.write_all(&data).await.unwrap();
+            }
+            write.shutdown().await.unwrap();
+        });
+        let reader = tokio::spawn(async move {
+            let mut answers = Vec::new();
+            read.read_to_end(&mut answers).await.unwrap();
+            answers.len()
+        });
+        // The far end answers now and then.
+        let (mut read, mut write) = tokio::io::split(far);
+        let (mut received, mut answered) = (0, 0);
+        let mut buffer = vec![0; 1 << 16];
+        loop {
+            let n = read.read(&mut buffer).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            received += n;
+            while answered < received / 20_000 {
+                write.write_all(b"answer").await.unwrap();
+                answered += 1;
+            }
+        }
+        write.shutdown().await.unwrap();
+        assert_eq!(received, TOTAL);
+        assert_eq!(reader.await.unwrap(), 6 * answered);
+    });
+    soon(futures_util::future::join_all(transfers)).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -559,4 +724,18 @@ async fn a_connector_that_never_reads_cannot_hang_the_opener() {
     assert!(opened > 50, "{opened}");
     soon(driver).await.unwrap();
     drop(far);
+}
+
+/// Streams that nobody has let go of yet do not hide that they are dead.
+#[tokio::test]
+async fn an_ended_connection_is_not_a_full_one() {
+    let mut pair = connect(pipe());
+    let mut open = Vec::new();
+    for _ in 0..MAX_STREAMS {
+        open.push(pair.stream().await);
+    }
+    pair.connector.abort();
+    soon(pair.service).await.unwrap();
+    let error = pair.opener.open(Kind::Agent).await.unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::NotConnected);
 }
