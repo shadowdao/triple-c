@@ -3,6 +3,7 @@ use std::time::Duration;
 
 use sqlx::PgPool;
 use triple_c_web::config::Config;
+use triple_c_web::crypto::{self, Sealer};
 use triple_c_web::{activity, db};
 
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
@@ -24,6 +25,9 @@ async fn main() -> ExitCode {
 async fn run() -> Result<(), String> {
     let config = Config::from_os_vars(|name| std::env::var_os(name))?;
     let pool = db::connect(&config.database_url)
+        .await
+        .map_err(|e| format!("{e:#}"))?;
+    crypto::check_key(&pool, &Sealer::new(&config.master_key))
         .await
         .map_err(|e| format!("{e:#}"))?;
     tokio::spawn(prune_daily(pool));

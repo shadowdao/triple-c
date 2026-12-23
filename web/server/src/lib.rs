@@ -5,6 +5,7 @@ use axum::{Json, Router};
 
 pub mod activity;
 pub mod config;
+pub mod crypto;
 pub mod db;
 pub mod error;
 
