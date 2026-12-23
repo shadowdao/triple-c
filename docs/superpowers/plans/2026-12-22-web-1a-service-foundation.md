@@ -168,6 +168,12 @@ Every response carries `Content-Security-Policy: default-src 'self'; frame-ances
 
 Each attempt is its own row in `sign_in_attempts(state_hash, nonce, pkce_verifier, return_to, browser_hash, created_at)`, valid 10 minutes, used once, and tied to a random browser cookie shared by concurrent attempts. Groups come from the ID token, or from userinfo if absent there; a string counts as a one-item list. The configured admin subject and members of the admin group are admitted even when not in the allowed group.
 
+**Providers in use (user): Authentik at home, Microsoft Entra ID at work.** The fake provider gets a preset for each. Check these against the vendors' current documentation before relying on them:
+- **Authentik:** group *names* in `groups`; the issuer is per application and ends in `/`, which must be kept exactly.
+- **Entra:** group *object IDs* (GUIDs) in `groups`, and only if the app registration is set to send them; or app roles in `roles`, through `TCW_OIDC_GROUPS_CLAIM=roles`. Past about 200 groups the token carries `_claim_names`/`_claim_sources` instead of the list. `email` may be missing, so the label falls back to `name`, then `preferred_username`, then the subject.
+
+An overage is **not** "no groups": refuse sign-in with `your provider sent too many groups to list; ask your admin to limit the groups sent to this application or use app roles`. Triple-C does not call Microsoft Graph.
+
 - [ ] **Step 1: Write failing policy tests:** `no_allowed_group_refuses_everyone`; `allow_all_admits_as_ordinary_user`; `member_is_admitted`; `non_member_is_refused`; `admin_group_admits_and_makes_admin`; `admin_subject_works_without_groups`; `group_match_is_exact` (`Admins` does not match `admins`).
 - [ ] **Step 2: Write failing flow tests**
   - `signs_in_and_returns_to_path`; `second_sign_in_updates_email_and_groups_not_identity`; `same_email_different_subject_is_a_different_user`.
@@ -175,6 +181,9 @@ Each attempt is its own row in `sign_in_attempts(state_hash, nonce, pkce_verifie
   - `callback_state_works_once`; `callback_from_another_browser_is_refused`; `attempt_expires_after_10_minutes`.
   - `return_to_must_be_local`: `https://evil.test`, `//evil.test`, `/\evil.test` all become `/`.
   - `two_tabs_both_complete`; `groups_as_a_single_string`; `groups_only_in_userinfo`.
+  - `authentik_preset_signs_in` (issuer with trailing slash, names); `entra_preset_signs_in_with_group_ids`; `entra_app_roles_through_the_roles_claim`.
+  - `entra_group_overage_is_refused_with_its_own_message`: also refused for the configured admin group, but not for `TCW_ADMIN_SUBJECT`.
+  - `missing_email_falls_back_for_the_label`.
   - `provider_down_at_start_then_recovers`: `/healthz` 200, sign-in 503 with `sign-in provider unreachable`, then 303 once it is up.
   - `losing_the_admin_group_takes_effect_at_next_sign_in`.
 - [ ] **Step 3: Run** `cargo test policy && cargo test --test oidc` — expect failure.
@@ -245,14 +254,14 @@ Validation: `variable` matches `^[A-Za-z_][A-Za-z0-9_]*$`, and is not `PATH`, `H
 
 ### Task 9: Container, deployment and a real provider
 
-**Files:** Create `web/Dockerfile`, `web/.dockerignore`, `web/compose.example.yml`, `web/README.md`, `web/server/static/index.html`, `web/server/tests/live_keycloak.rs`. Modify `.gitea/workflows/web.yml`, `README.md` (one linking line), `CLAUDE.md` (a short `web/` section: the route table rule, 404 rule, test database).
+**Files:** Create `web/Dockerfile`, `web/.dockerignore`, `web/compose.example.yml`, `web/README.md`, `web/server/static/index.html`, `web/server/tests/live_authentik.rs`. Modify `.gitea/workflows/web.yml`, `README.md` (one linking line), `CLAUDE.md` (a short `web/` section: the route table rule, 404 rule, test database).
 
 - **Image:** multi-stage; runs as a non-root user, needs no writable filesystem, answers a `HEALTHCHECK` through `triple-c-web --health`. CI builds it and does not publish it.
 - **Compose:** service and `postgres:18-alpine`, a volume for the database, the master key and client secret as compose secrets, no published database port.
 - **Page:** static, no inline script. Signed out it has a sign-in link; signed in it shows `/api/me`.
-- **README:** variables; creating the OIDC client (redirect `<public URL>/auth/callback`); how providers send groups; `openssl rand -base64 32`; reverse proxy with WebSockets; backing up the database and the master key **separately**; losing the key loses every stored secret.
+- **README:** variables; creating the OIDC client (redirect `<public URL>/auth/callback`); step-by-step setup for **Authentik** and **Entra ID** (group IDs or app roles, avoiding the group limit, and that Entra teams are mapped by object ID); that changing Authentik's subject mode or recreating the Entra app gives everyone a new identity; `openssl rand -base64 32`; reverse proxy with WebSockets; backing up the database and the master key **separately**; losing the key loses every stored secret.
 
-- [ ] **Step 1: Write the test** `signs_in_through_keycloak` (`#[ignore]`): starts Keycloak in a container named `tcw-test-keycloak-<pid>` with an imported realm, one user in `triple-c-users` and one in no group. The first signs in and `/api/me` shows the group; the second is refused. The container is removed even when the test fails.
+- [ ] **Step 1: Write the test** `signs_in_through_authentik` (`#[ignore]`): starts Authentik and what it needs in containers named `tcw-test-authentik-<pid>-*`, memory-capped, configured by a blueprint with one user in `triple-c-users` and one in no group. The first signs in and `/api/me` shows the group; the second is refused. The containers are removed even when the test fails.
 - [ ] **Step 2: Build** the image and run the compose file. Expect `/healthz` 200, and a restart to keep an existing session signed in.
 - [ ] **Step 3: Check** the container runs read-only (`--read-only`) as a non-root user, and that starting with a different master key exits with Task 3's message.
 - [ ] **Step 4: Run** `cargo test --locked -- --include-ignored` — expect all pass.

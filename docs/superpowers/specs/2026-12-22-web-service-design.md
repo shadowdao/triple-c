@@ -152,6 +152,9 @@ AWS systems therefore needs an address reachable from AWS.
 ## Sign-in and users
 
 - OIDC authorization code flow with PKCE, state and nonce. One provider per deployment.
+- Providers in use (user): **Authentik** at home, **Microsoft Entra ID** at work. Entra sends group
+  IDs rather than names, and no list at all for people in very many groups; that case is refused
+  with an explanation, never treated as "no groups".
 - Identity is the pair `(issuer, subject)`. Email is for display only, because it can change or be
   reassigned.
 - Configurable groups claim, an **allowed** group and an **admin** group. If the admin group is
