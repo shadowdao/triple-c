@@ -15,7 +15,7 @@ team at work (user).
 
 1. Sign in with an OIDC provider. Triple-C stores no passwords.
 2. Each user has their own systems: containers or VMs on Proxmox, ECS or EC2 on AWS (user).
-3. An admin sets the platform credentials. Users never authenticate to Proxmox or AWS (user).
+3. An admin sets the platform credentials. Users never need a Proxmox or AWS login (user).
 4. Deployed in AWS, the service uses its attached role to create instances and ECS tasks (user).
 5. Users choose how Claude signs in **per system**: Enterprise, personal subscription, Bedrock or
    API key (user).
@@ -77,9 +77,11 @@ browser ──HTTPS/WSS──► reverse proxy ──► triple-c-web (container
 - **PostgreSQL (proposed).** Shipped in the example compose file; RDS or similar on AWS. Chosen
   over SQLite because a container on ECS has no safe local disk for it.
 - **Shared Rust crates.** Extracted from `app/src-tauri/src` as each phase needs them, not all at
-  once: the agent client and exec types from `host/`, then the AWS code. `aws/` and `host/` use
-  the desktop framework in only a few places, mostly to spawn tasks. Each extraction is its own
-  PR that changes no desktop behaviour and passes the desktop tests.
+  once: the agent client and exec types from `host/`, then the AWS code. Direct Tauri use there is
+  small, but `host/` also depends on the desktop's commands, keychain, settings and project stores
+  and Docker module (e.g. `host/aws_host.rs:58,291,999,1086`, `host/agent.rs:37`), so those need
+  interfaces first. Each extraction is its own PR that changes no desktop behaviour and passes the
+  desktop tests.
 - **Shared React UI.** Nearly all backend calls go through `app/src/lib/tauri-commands.ts`; about
   17 event subscriptions and a few dialogs do not. A transport interface gets a desktop and a web
   implementation. Screens are then carried across individually.
@@ -92,7 +94,16 @@ speech-to-text, the loopback auth bridge) have no direct equivalent.
 
 - **Proxmox VM:** a small VM runs Docker, and Docker runs the workspace image.
 - **Proxmox container:** the image is imported as an OCI container.
-- **ECS and EC2:** ECS runs the image, as the desktop app does today.
+- **EC2:** an instance per system, built like the Proxmox VM: Docker runs the workspace image.
+- **ECS Fargate:** ECS runs the image directly, as the desktop app does today.
+
+### What is kept (proposed)
+
+One promise on every platform: **`/home/claude` and `/workspace` survive stop, start and update.
+Everything else may not.** Packages installed with `apt` and running processes are lost at an
+update, and on Fargate at every stop. Each system can have a **setup script** that runs again
+whenever that part is recreated. The UI says this at creation and before an update. Updates are
+started by the system's owner, never automatically.
 
 ### How the service reaches a system: the agent dials out
 
@@ -102,11 +113,18 @@ command or push a file into a container. So `triple-c-agent` gains a **connect m
 1. At creation the service makes a one-time enrolment token, stored hashed, bound to one system
    and expiring after 30 minutes.
 2. The agent opens a WebSocket over TLS to the service's **agent URL** and swaps the token for a
-   per-system credential, kept root-only on the system's persistent disk.
+   per-system credential. **Workspace code can read that credential**, because the `claude` user has
+   passwordless sudo, so its narrow scope is the protection, not file permissions. On a VM or EC2
+   instance it is kept on the outer OS disk and handed to the container at start. On Fargate no
+   credential is stored: each start enrols again. The Proxmox container's location is settled by
+   spike (a). Today's rule that the token never reaches a persistent disk (`entrypoint.sh:256`)
+   continues to hold for the desktop.
 3. The connection carries multiplexed streams of the existing agent HTTP protocol. The agent
    accepts no inbound network connections.
 4. It reconnects with backoff. Reconnecting never disturbs tmux sessions.
-5. Rebuilding a system revokes its credential and issues a new token.
+5. Rebuilding a system issues a new token. The old credential is revoked only once the new
+   container is verified, so a failed rebuild can fall back. Only one connection per system is
+   active, and the service picks which.
 
 A credential identifies its system and nothing else. The service never acts on another system
 because of something an agent sent. The agent refuses plain HTTP and validates the certificate;
@@ -160,11 +178,19 @@ route as a second user and expect 404; a route missing from that test fails the 
 |---|---|
 | Enterprise or personal subscription | The user runs `claude login` in the system's terminal and pastes the code. The login stays on that system's disk |
 | API key | The user enters a key; it is delivered over the agent connection |
-| Bedrock | On AWS, the system's own task role, limited to model invocation. On Proxmox, credentials the user supplies |
+| Bedrock | On AWS, the system's own role, limited to model invocation. On Proxmox, the user's own credentials, or a shared one the admin supplies (below) |
 
-The admin can restrict which choices are offered. Credentials belong to one user and are never
-offered to another. The desktop's loopback auth bridge cannot work here, because the browser is
+The admin can restrict which choices are offered. A user's credentials are never offered to another
+user. The one shared credential is an **admin-supplied Bedrock credential** (proposed), so that work
+users need no AWS keys. Workspace code can read it, so it must allow model invocation and nothing
+else; the service delivers short-lived session credentials from it, never the original. The desktop's loopback auth bridge cannot work here, because the browser is
 not on the machine running the service, so sign-in uses the pasted code.
+
+## Git access (proposed)
+
+Private repositories work in the first release. A user stores git credentials (host, username, token)
+once and chooses which of them each system gets. They are encrypted like other secrets and delivered
+over the agent connection before cloning.
 
 ## Admin: platforms
 
@@ -185,8 +211,7 @@ Adding a platform runs a check and lists each missing permission.
   QEMU guest agent, and a small bootstrap unit.
 - The enrolment token is delivered with the guest agent's `file-write`. Cloud-init snippets cannot
   be uploaded through the Proxmox API.
-- Two disks: a disposable OS disk, and a data disk holding `/home/claude`, `/workspace` and the
-  agent credential.
+- Two disks: a disposable OS disk, and a data disk holding `/home/claude` and `/workspace`.
 - Updating replaces only the Docker container inside the VM; the disks stay.
 - The system may use Docker freely: it is the VM's own Docker, not the host's.
 
@@ -213,10 +238,16 @@ Adding a platform runs a check and lists each missing permission.
 - **Isolation moves into the service.** Today AWS separates users by `aws:userid`; with one shared
   role it sees one caller. Ownership checks are the boundary, and tags record the owner for
   audit. New policies and a new OpenTofu module are needed; the desktop's are left alone.
-- **A workspace never gets the service role.** It gets a minimal task role, or none. EC2 blocks
-  task access to instance metadata, and one user's tasks never share an instance with another's.
-- Storage: one EFS access point per system, reachable only by that system's role. Because the
-  same service creates both, it can bind them, which the desktop could not.
+- **A workspace never gets the service role**, and access to instance metadata is blocked.
+- **EC2 systems (proposed)** are one instance per system with an EBS data disk, sharing the bootstrap
+  and update path of the Proxmox VM. This replaces the desktop's per-user ECS clusters, scaling
+  groups and OpenTofu onboarding. An instance has no role unless it uses Bedrock.
+- **Fargate systems** keep both kept folders on EFS, which is noticeably slower for git and builds; the
+  UI says so and suggests EC2 for heavy work. Each has its own access point and its own task role,
+  which is the only role allowed to use that access point.
+- **IAM (proposed).** Per-system roles mean the service creates roles at runtime: only under one IAM
+  path, only with the permissions boundary attached. Where an organisation forbids that, the admin
+  leaves it off, and Fargate and role-based Bedrock are unavailable while EC2 still works.
 
 ## Using a system
 
@@ -236,9 +267,11 @@ Adding a platform runs a check and lists each missing permission.
 - Per-user limits with a default: number of systems, allowed sizes, total running CPU and memory.
 - Optional idle stop per platform, using the agent's activity record. Off for Proxmox and four
   hours on AWS by default (proposed). A user may turn it off for a system if the admin allows.
-- **Work running in tmux with no terminal attached must count as activity.** Today's agent ages a
-  silent session like no session, which would stop a long unattended run. This has to be settled
-  before idle stop ships.
+- **What counts as busy (proposed):** a running `claude` process or scheduled job, as the desktop's
+  idle watcher already does, plus any other command still running in a tmux window, such as a build.
+  An idle shell does not count. The cost: a forgotten Claude session keeps a system up. An admin can
+  therefore set a **maximum run time** per platform; the owner is warned first, and can extend it if
+  the admin allows.
 
 ### Activity log
 
@@ -263,9 +296,10 @@ Each phase is its own plan and PRs, and is usable at the end.
    processes, networking, restart. (b) VM template, clone and token delivery. (c) The agent's
    outbound connection carrying a terminal.
 1. **Base.** Service, database, OIDC, roles, secrets, Proxmox platform, **VM systems**, agent
-   connect mode, create/start/stop/delete, terminals, activity log, limits. *First release for home.*
+create/start/stop/delete/update, private git, setup scripts, terminals, activity log, limits.
+   *First release for home.*
 2. **Proxmox containers**, if spike (a) holds up.
-3. **AWS.** Service role, module, Fargate, then EC2, idle stop.
+3. **AWS.** Service role and module, EC2 (reusing the VM path), then Fargate, idle stop.
 4. **Screens carried from the desktop**, in an order the user picks: files, scheduled tasks,
    notes, capabilities, marketplace, port previews.
 
@@ -287,6 +321,11 @@ Each phase is its own plan and PRs, and is usable at the end.
 - **Two front ends can drift.** Shared components and one transport interface reduce this.
 - **Losing the encryption key** makes stored secrets unrecoverable. Backup docs must cover the
   database and the key, kept apart.
+
+## Open
+
+- **The Proxmox test target**: version, number of nodes, storage type, and a dedicated pool and
+  token for the spikes. Phase 0 cannot start without it.
 
 ## Left to the builder
 
