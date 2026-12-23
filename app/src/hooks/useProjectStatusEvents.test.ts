@@ -4,9 +4,11 @@ import { useAppState } from "../store/appState";
 import type { Project } from "../lib/types";
 
 let handler: ((e: { payload: unknown }) => void) | null = null;
+let oomHandler: ((e: { payload: unknown }) => void) | null = null;
 const unlisten = vi.fn();
 const listen = vi.fn(async (name: string, cb: (e: { payload: unknown }) => void) => {
   if (name === "project-container-exited") handler = cb;
+  if (name === "project-oom-notice") oomHandler = cb;
   return unlisten;
 });
 vi.mock("@tauri-apps/api/event", () => ({
@@ -21,6 +23,7 @@ const project = (over: Partial<Project>): Project =>
 describe("useProjectStatusEvents", () => {
   beforeEach(() => {
     handler = null;
+    oomHandler = null;
     unlisten.mockClear();
     listen.mockClear();
     useAppState.setState({ projects: [project({}), project({ id: "p2", name: "other" })], toasts: [] });
@@ -115,11 +118,51 @@ describe("useProjectStatusEvents", () => {
     expect(fire({ kind: "oom_earlier", message: "8 GiB" }, "found_stopped")).toHaveLength(0);
   });
 
+  it("says a process was killed while the project keeps running", async () => {
+    renderHook(() => useProjectStatusEvents());
+    await vi.waitFor(() => expect(oomHandler).not.toBeNull());
+
+    oomHandler!({ payload: { project_id: "p1", limit: "8 GiB" } });
+    let { projects, toasts } = useAppState.getState();
+    expect(projects.find((p) => p.id === "p1")?.status).toBe("running");
+    expect(toasts).toHaveLength(1);
+    expect(toasts[0].kind).toBe("warning");
+    expect(toasts[0].message).toBe(
+      "“demo”: a process was killed for running out of memory. The project is still running.",
+    );
+    expect(toasts[0].detail).toContain("limit is 8 GiB");
+    expect(toasts[0].detail).toContain("Config → Resource limits");
+
+    oomHandler!({ payload: { project_id: "p1", limit: null } });
+    ({ toasts } = useAppState.getState());
+    expect(toasts).toHaveLength(1);
+    expect(toasts[0].detail).toContain("no memory limit");
+
+    oomHandler!({ payload: { project_id: "gone", limit: null } });
+    expect(useAppState.getState().toasts).toHaveLength(1);
+  });
+
+  it("leaves only the exit message when the container stops after all", async () => {
+    renderHook(() => useProjectStatusEvents());
+    await vi.waitFor(() => expect(oomHandler).not.toBeNull());
+    oomHandler!({ payload: { project_id: "p1", limit: "8 GiB" } });
+    handler!({
+      payload: {
+        project: project({ status: "stopped" }),
+        reason: "exited",
+        stop: { kind: "oom", message: "8 GiB" },
+      },
+    });
+    const { toasts } = useAppState.getState();
+    expect(toasts).toHaveLength(1);
+    expect(toasts[0].message).toContain("stopped after running out of memory");
+  });
+
   it("stops listening on unmount", async () => {
     const { unmount } = renderHook(() => useProjectStatusEvents());
     await vi.waitFor(() => expect(handler).not.toBeNull());
     unmount();
-    expect(unlisten).toHaveBeenCalled();
+    expect(unlisten).toHaveBeenCalledTimes(2);
   });
 
   it("survives listen() rejecting (no unhandled rejection)", async () => {

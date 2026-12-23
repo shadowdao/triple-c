@@ -5,6 +5,7 @@ mod browser_view;
 mod command_census;
 mod commands;
 mod container_watch;
+mod oom_notice;
 #[cfg(target_os = "linux")]
 mod linux_media;
 mod docker;

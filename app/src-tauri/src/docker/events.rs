@@ -1,5 +1,5 @@
 //! The Docker half of `container_watch`: reachability, the daemon's container
-//! `die` event stream, and the "has it positively exited" check. Everything
+//! `die` and `oom` event stream, and the "has it positively exited" check. Everything
 //! about *what to do* with a death (confirm, compare-and-set the store, tell
 //! the frontend, back off) is host-neutral and stays in `container_watch.rs`,
 //! which reaches these through `host::watch`.
@@ -30,18 +30,40 @@ pub(crate) fn died_container(msg: &EventMessage) -> Option<&str> {
     msg.actor.as_ref()?.id.as_deref().filter(|id| !id.is_empty())
 }
 
-fn die_filter() -> HashMap<String, Vec<String>> {
+/// What the watcher subscribes to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ContainerEvent {
+    Died(String),
+    /// The kernel killed a process in the container for lack of memory. Docker
+    /// names neither the process nor whether the container survived. Sent for
+    /// `docker exec` processes too, and before the `die` when there is one.
+    OutOfMemory { id: String, at_ns: i64 },
+}
+
+pub(crate) fn container_event(msg: &EventMessage) -> Option<ContainerEvent> {
+    if let Some(id) = died_container(msg) {
+        return Some(ContainerEvent::Died(id.to_string()));
+    }
+    if msg.typ != Some(EventMessageTypeEnum::CONTAINER) || msg.action.as_deref() != Some("oom") {
+        return None;
+    }
+    let id = msg.actor.as_ref()?.id.clone().filter(|id| !id.is_empty())?;
+    let at_ns = msg.time_nano.or(msg.time.map(|s| s * 1_000_000_000))?;
+    Some(ContainerEvent::OutOfMemory { id, at_ns })
+}
+
+fn event_filter() -> HashMap<String, Vec<String>> {
     HashMap::from([
         ("type".to_string(), vec!["container".to_string()]),
-        ("event".to_string(), vec!["die".to_string()]),
+        ("event".to_string(), vec!["die".to_string(), "oom".to_string()]),
     ])
 }
 
-/// Container ids as Docker reports them dying, replayed from `since` (unix
-/// seconds). Filtered daemon-side to container `die` events, so an idle daemon
+/// Container deaths and out-of-memory kills as Docker reports them, replayed
+/// from `since` (unix seconds). Filtered daemon-side to those events, so an idle daemon
 /// costs nothing. Anything else that comes through is dropped here. An `Err`
 /// item, or the stream ending, means the connection is gone.
-pub fn container_deaths(since: i64) -> Pin<Box<dyn Stream<Item = Result<String, String>> + Send>> {
+pub fn container_events(since: i64) -> Pin<Box<dyn Stream<Item = Result<ContainerEvent, String>> + Send>> {
     let docker = match get_docker() {
         Ok(d) => d,
         Err(e) => return Box::pin(futures_util::stream::once(async move { Err(e) })),
@@ -49,11 +71,11 @@ pub fn container_deaths(since: i64) -> Pin<Box<dyn Stream<Item = Result<String, 
     let events = docker.events(Some(EventsOptions::<String> {
         since: Some(since.to_string()),
         until: None,
-        filters: die_filter(),
+        filters: event_filter(),
     }));
     Box::pin(events.filter_map(|item| async move {
         match item {
-            Ok(msg) => died_container(&msg).map(|id| Ok(id.to_string())),
+            Ok(msg) => container_event(&msg).map(Ok),
             Err(e) => Some(Err(e.to_string())),
         }
     }))
@@ -71,6 +93,16 @@ pub struct ExitFacts {
     pub oom_killed: bool,
     /// The memory limit in bytes, when there was one.
     pub memory_limit: Option<i64>,
+}
+
+/// A running container that lost a process for lack of memory since it started:
+/// `Some` with its memory limit, if any. `None` for one that is not running,
+/// was restarted since, or could not be asked about.
+pub async fn survived_oom(container_id: &str) -> Option<Option<i64>> {
+    let info = get_docker().ok()?.inspect_container(container_id, None).await.ok()?;
+    let state = info.state?;
+    (state.running == Some(true) && state.oom_killed == Some(true))
+        .then(|| info.host_config.and_then(|h| super::limits::memory_limit_of(&h)))
 }
 
 /// `Some` only when Docker positively says the container is not running: it
@@ -129,10 +161,30 @@ mod tests {
     }
 
     #[test]
-    fn the_subscription_is_filtered_to_container_deaths_daemon_side() {
-        let f = die_filter();
+    fn an_oom_event_carries_dockers_own_timestamp() {
+        let stamped = |action, id, time, time_nano| EventMessage {
+            time,
+            time_nano,
+            ..event(EventMessageTypeEnum::CONTAINER, action, id)
+        };
+        let oom = |at_ns| Some(ContainerEvent::OutOfMemory { id: "abc".into(), at_ns });
+        assert_eq!(container_event(&stamped("oom", Some("abc"), Some(7), Some(7_000_000_123))), oom(7_000_000_123));
+        assert_eq!(container_event(&stamped("oom", Some("abc"), Some(7), None)), oom(7_000_000_000));
+        // Without a time a replay could not be told apart, so it is dropped.
+        assert_eq!(container_event(&stamped("oom", Some("abc"), None, None)), None);
+        assert_eq!(container_event(&stamped("oom", Some(""), Some(7), None)), None);
+        assert_eq!(
+            container_event(&stamped("die", Some("abc"), None, None)),
+            Some(ContainerEvent::Died("abc".into()))
+        );
+        assert_eq!(container_event(&stamped("start", Some("abc"), Some(7), None)), None);
+    }
+
+    #[test]
+    fn the_subscription_is_filtered_daemon_side() {
+        let f = event_filter();
         assert_eq!(f.get("type"), Some(&vec!["container".to_string()]));
-        assert_eq!(f.get("event"), Some(&vec!["die".to_string()]));
+        assert_eq!(f.get("event"), Some(&vec!["die".to_string(), "oom".to_string()]));
         assert_eq!(f.len(), 2);
     }
 }

@@ -687,7 +687,8 @@ Each one can be left on **Default**, set to **Custom**, or turned off with **Unl
   its own, usually smaller, amount; the default is half of that. The Config tab shows the figure.
 - **At the memory limit, Linux kills a process in the container**, often the biggest one. Usually
   the container keeps running and only that program ends (`Killed` in the terminal, or exit code
-  137). If the container itself goes down, Triple-C says it stopped after running out of memory.
+  137). Triple-C shows a notice that a process was killed and the project is still running. If the
+  container itself goes down, it says the project stopped after running out of memory instead.
 - **No swap is added on top of the memory limit**, so a runaway is stopped at the number you see
   rather than slowing the whole machine down first.
 - **At the process limit, starting another process or thread fails**, typically with `Resource
@@ -1696,7 +1697,11 @@ needs it, stop the project, raise **Config → Resource limits → Memory limit*
 On Docker Desktop, also check how much memory its virtual machine has (Docker Desktop → Settings →
 Resources). If the notice says the container had no limit, Docker as a whole probably ran out.
 
-A notice that says a process was killed for lack of memory *earlier* means just that: Docker
+While the project keeps running, the notice says only that *a* process was killed: Docker does not
+report which one. Look for `Killed` or exit code 137 in your terminals. Repeated kills count as one
+notice until five minutes pass without another, or the project is restarted.
+
+A message that says a process was killed for lack of memory *earlier* means just that: Docker
 records that it happened, not whether it is why the container stopped later.
 
 If commands fail with `Resource temporarily unavailable` or `fork: retry`, the project is at its

@@ -944,7 +944,13 @@ default pids is 8192 (threads count). Docker projects only: ECS sizes AWS tasks.
   OOM-killed since its last start, is set while the container still runs, and stays set through a
   later `docker stop` or `docker kill`. So `StopNote::of_docker` says `oom` only with exit code 137
   and `oom_earlier` (hedged) otherwise, and the toast states the order of events, not a proven cause.
-  A child killed at the limit in a container that keeps running is not reported at all.
+- **A kill the container survives is a notice** (`oom_notice.rs`, event `project-oom-notice`), from
+  Docker's `oom` events on `container_watch`'s one subscription (Docker only; `docker exec`
+  processes count, so terminals are covered). Measured: `oom` always precedes `die`, by 70-125 ms
+  when the container is dying of it. So a notice waits 3 s, a `die` cancels it, and an inspect must
+  still say running and `OOMKilled`. Both toasts share a `dedupeKey`, so a later exit replaces the
+  notice. One per burst: a burst ends after 5 minutes without a kill, or when the container dies.
+  The state outlives reconnects and compares Docker's own timestamps, so a replay is not news.
 
 ### Base-image migration (`docker/migration.rs`, `commands/migration_commands.rs`)
 

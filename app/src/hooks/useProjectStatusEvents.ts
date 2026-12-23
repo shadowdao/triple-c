@@ -16,6 +16,17 @@ export interface ContainerExitedEvent {
   stop?: StopNote | null;
 }
 
+/** `container_watch.rs`'s `OomNotice`: a process in a project's container was
+ *  killed for lack of memory, and the container is still running. */
+export interface OomNoticeEvent {
+  project_id: string;
+  /** The container's memory limit ("8 GiB"), or null when it has none. */
+  limit: string | null;
+}
+
+/** One key for both, so a container that stops after all replaces its notice. */
+const toastKey = (projectId: string) => `container-exited-${projectId}`;
+
 /** `container_watch.rs`'s `StopNote`. */
 export interface StopNote {
   /** `user`: someone stopped it (console, CLI, another machine) — no toast. */
@@ -95,6 +106,20 @@ export function exitToast(
   }
 }
 
+/** The toast for a project that lost a process to memory and kept running.
+ *  Docker does not say which process, so neither does this. */
+export function oomToast(name: string, limit: string | null) {
+  return {
+    kind: "warning" as const,
+    message: `“${name}”: a process was killed for running out of memory. The project is still running.`,
+    detail: limit
+      ? `Its memory limit is ${limit}. If the work needs more, stop the project and raise it in Config → Resource limits. ` +
+        "More kills in the next few minutes are not announced separately."
+      : "It has no memory limit, so the whole Docker engine was probably out of memory. " +
+        "You can set one in Config → Resource limits while the project is stopped.",
+  };
+}
+
 /**
  * App-wide: apply `project-container-exited` — `container_watch.rs` marking a
  * project Stopped because its container exited without the app asking. Before
@@ -104,23 +129,30 @@ export function exitToast(
 export function useProjectStatusEvents() {
   useEffect(() => {
     let cancelled = false;
-    let unlisten: UnlistenFn | null = null;
+    const unlisten: UnlistenFn[] = [];
+    const keep = (fn: UnlistenFn) => (cancelled ? fn() : void unlisten.push(fn));
     listen<ContainerExitedEvent>("project-container-exited", (event) => {
       const { project, reason, stop } = event.payload;
       const state = useAppState.getState();
       state.updateProjectInList(project);
       const toast = exitToast(project.name, reason, stop);
       if (!toast) return;
-      state.pushToast({ ...toast, dedupeKey: `container-exited-${project.id}` });
+      state.pushToast({ ...toast, dedupeKey: toastKey(project.id) });
     })
-      .then((fn) => {
-        if (cancelled) fn();
-        else unlisten = fn;
-      })
+      .then(keep)
       .catch((e) => console.error("Failed to listen for container exits:", e));
+    listen<OomNoticeEvent>("project-oom-notice", (event) => {
+      const { project_id, limit } = event.payload;
+      const state = useAppState.getState();
+      const project = state.projects.find((p) => p.id === project_id);
+      if (!project) return;
+      state.pushToast({ ...oomToast(project.name, limit), dedupeKey: toastKey(project_id) });
+    })
+      .then(keep)
+      .catch((e) => console.error("Failed to listen for out-of-memory notices:", e));
     return () => {
       cancelled = true;
-      unlisten?.();
+      unlisten.forEach((fn) => fn());
     };
   }, []);
 }

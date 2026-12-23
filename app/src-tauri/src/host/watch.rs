@@ -4,7 +4,7 @@
 //! used to confirm each report before anything changes.
 //!
 //! Docker pushes `die` events. AWS has no push stream from the app's point of
-//! view; its [`ExitSource::deaths`] is a `DescribeTasks` poll (every 15 s) over
+//! view; its [`ExitSource::events`] is a `DescribeTasks` poll (every 15 s) over
 //! the tasks of Running AWS projects that yields the stopped ones, which
 //! `container_watch` handles the same way because every report is confirmed
 //! with [`ContainerTarget::has_exited`] anyway.
@@ -19,10 +19,19 @@ use std::pin::Pin;
 
 use super::ContainerTarget;
 use crate::docker;
-use crate::docker::events::ExitFacts;
+use crate::docker::events::{ContainerEvent, ExitFacts};
 
 /// How often the AWS watch asks ECS (spec, "Lifecycle and status").
 pub const AWS_POLL_INTERVAL: Duration = Duration::from_secs(15);
+
+/// What a host reports about a container.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostEvent {
+    Died(ContainerTarget),
+    /// Docker only. A process in the container was killed for lack of memory;
+    /// `at_ns` is Docker's timestamp.
+    OutOfMemory { container: ContainerTarget, at_ns: i64 },
+}
 
 /// Which host's deaths to watch.
 #[derive(Clone)]
@@ -125,13 +134,13 @@ pub async fn poll_stopped(lookup: &dyn AwsTaskLookup) -> Vec<ContainerTarget> {
 
 /// Polls forever, `interval` apart (the first after one interval: the
 /// watcher sweeps on connect), yielding each stopped task's target.
-fn aws_deaths(watch: AwsWatch) -> DeathStream {
+fn aws_events(watch: AwsWatch) -> EventStream {
     Box::pin(futures_util::stream::unfold(
         (watch, VecDeque::new()),
         |(watch, mut queue)| async move {
             loop {
                 if let Some(t) = queue.pop_front() {
-                    return Some((Ok(t), (watch, queue)));
+                    return Some((Ok(HostEvent::Died(t)), (watch, queue)));
                 }
                 tokio::time::sleep(watch.interval).await;
                 queue.extend(poll_stopped(&*watch.lookup).await);
@@ -140,7 +149,7 @@ fn aws_deaths(watch: AwsWatch) -> DeathStream {
     ))
 }
 
-pub type DeathStream = Pin<Box<dyn Stream<Item = Result<ContainerTarget, String>> + Send>>;
+pub type EventStream = Pin<Box<dyn Stream<Item = Result<HostEvent, String>> + Send>>;
 
 impl ExitSource {
     /// Whether the host answers at all. A `false` here is a failed connection
@@ -154,16 +163,22 @@ impl ExitSource {
         }
     }
 
-    /// Containers reported dead, replayed from `since` (unix seconds). An `Err`
-    /// item, or the stream ending, means the connection is gone.
-    pub fn deaths(&self, since: i64) -> DeathStream {
+    /// Containers reported dead (and, on Docker, out-of-memory kills), replayed
+    /// from `since` (unix seconds). An `Err` item, or the stream ending, means
+    /// the connection is gone.
+    pub fn events(&self, since: i64) -> EventStream {
         match self {
-            ExitSource::Docker => Box::pin(
-                docker::events::container_deaths(since).map(|r| r.map(ContainerTarget::docker)),
-            ),
+            ExitSource::Docker => Box::pin(docker::events::container_events(since).map(|r| {
+                r.map(|e| match e {
+                    ContainerEvent::Died(id) => HostEvent::Died(ContainerTarget::docker(id)),
+                    ContainerEvent::OutOfMemory { id, at_ns } => {
+                        HostEvent::OutOfMemory { container: ContainerTarget::docker(id), at_ns }
+                    }
+                })
+            })),
             // ECS has no replay: a task that stopped while the stream was
             // down is still STOPPED (or gone) on the next poll.
-            ExitSource::Aws(watch) => aws_deaths(watch.clone()),
+            ExitSource::Aws(watch) => aws_events(watch.clone()),
         }
     }
 }
@@ -175,6 +190,15 @@ impl ContainerTarget {
     /// "not running".
     pub async fn has_exited(&self) -> bool {
         self.exit_facts().await.is_some()
+    }
+
+    /// Whether the container is still up after losing a process for lack of
+    /// memory: `Some` with its memory limit, if any. Never for AWS.
+    pub async fn survived_oom(&self) -> Option<Option<i64>> {
+        match self {
+            ContainerTarget::Docker { container_id } => docker::events::survived_oom(container_id).await,
+            ContainerTarget::Agent(_) => None,
+        }
     }
 
     /// [`Self::has_exited`], with what the host recorded about the exit. Read
@@ -308,15 +332,18 @@ mod tests {
         ));
         let source = ExitSource::Aws(AwsWatch::new(lookup.clone()));
         assert!(source.reachable().await);
-        let mut deaths = source.deaths(0);
+        let mut deaths = source.events(0);
         let t0 = tokio::time::Instant::now();
         let first = deaths.next().await.unwrap().unwrap();
         assert_eq!(t0.elapsed(), AWS_POLL_INTERVAL, "the first poll waits one interval");
         let second = deaths.next().await.unwrap().unwrap();
         assert_eq!(t0.elapsed(), AWS_POLL_INTERVAL, "one poll, both reported");
-        let mut got = vec![first, second];
+        let mut got = [first, second].map(|e| match e {
+            HostEvent::Died(t) => t,
+            other => panic!("{other:?}"),
+        });
         got.sort_by(|x, y| x.id().cmp(y.id()));
-        assert_eq!(got, vec![tasks[0].target.clone(), tasks[1].target.clone()]);
+        assert_eq!(got, [tasks[0].target.clone(), tasks[1].target.clone()]);
         assert_eq!(*lookup.polls.lock().unwrap(), 1);
 
         // Once the projects are no longer Running, polls go on and report nothing.
