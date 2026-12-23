@@ -15,6 +15,7 @@ pub async fn connect(url: &str) -> Result<PgPool> {
     // An unencoded `/`, `?` or `#` in a password ends the host part early, and
     // the rest of the password would then be quoted as a database name, or
     // logged by sqlx as an unknown parameter.
+    // This also refuses a legitimate `@` in a query value, on purpose: write it as `%40`.
     let after_scheme = url.split_once("://").map_or(url, |(_, rest)| rest);
     if let Some(end) = after_scheme.find(['/', '?', '#']) {
         if after_scheme[end..].contains('@') {

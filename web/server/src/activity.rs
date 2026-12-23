@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
-use sqlx::{PgConnection, PgPool};
+use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
 /// The most rows one call to [`list`] returns.
@@ -73,7 +73,7 @@ pub struct Row {
 
 /// Adds an entry. Pass the transaction that makes the change being recorded,
 /// so that neither can be saved without the other.
-pub async fn record(tx: &mut PgConnection, entry: Entry) -> Result<()> {
+pub async fn record(tx: &mut Transaction<'_, Postgres>, entry: Entry) -> Result<()> {
     let (kind, id, label) = match entry.target {
         Some(target) => (Some(target.kind), target.id, Some(target.label)),
         None => (None, None, None),
@@ -91,7 +91,7 @@ pub async fn record(tx: &mut PgConnection, entry: Entry) -> Result<()> {
     .bind(label)
     .bind(entry.result.as_str())
     .bind(entry.detail)
-    .execute(tx)
+    .execute(&mut **tx)
     .await
     .context("cannot record activity")?;
     Ok(())
