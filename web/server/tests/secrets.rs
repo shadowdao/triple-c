@@ -1224,6 +1224,96 @@ async fn simultaneous_changes_each_raise_the_version() {
     setup.done().await;
 }
 
+/// Two creations that arrive together must not both take the last place.
+#[tokio::test]
+async fn there_is_a_most_that_each_place_can_hold() {
+    let setup = setup().await;
+    let second_admin = add_user(&setup.pool, "other", true, &[]).await;
+    let team = Some(setup.team);
+    let own = Some(setup.member);
+
+    for (scope, team_id, user_id, by, max, message) in [
+        (
+            "global",
+            None,
+            None,
+            [setup.admin, second_admin],
+            500,
+            "there are already 500 global secrets, the most there can be; delete one first",
+        ),
+        (
+            "team",
+            team,
+            None,
+            [setup.admin, setup.manager],
+            500,
+            "the team already has 500 secrets, the most there can be; delete one first",
+        ),
+        (
+            "user",
+            None,
+            own,
+            [setup.member, setup.member],
+            200,
+            "you already have 200 secrets of your own, the most there can be; delete one first",
+        ),
+    ] {
+        let add = "INSERT INTO secrets (id, scope, team_id, user_id, kind, name, sealed)
+             SELECT gen_random_uuid(), $1, $2, $3, 'env', n, '\\x01' FROM unnest($4::text[]) n";
+        let names = |names: Vec<String>| {
+            let query = sqlx::query(add).bind(scope).bind(team_id).bind(user_id);
+            query.bind(names)
+        };
+        // One place is left.
+        let filling = (1..max).map(|n| format!("filler-{n}")).collect();
+        names(filling).execute(&setup.pool).await.unwrap();
+        // Holds the first back at its name, after it has counted.
+        let mut hold = setup.pool.begin().await.unwrap();
+        names(vec!["new-0".into()])
+            .execute(&mut *hold)
+            .await
+            .unwrap();
+        let holder = process_id(&mut hold).await;
+        let body = |index| {
+            json!({
+                "scope": scope, "team_id": team_id, "name": format!("new-{index}"),
+                "value": env(MARKER),
+            })
+        };
+
+        let mut creations = Vec::new();
+        for (index, user) in by.into_iter().enumerate() {
+            let (client, body) = (setup.client(user).await, body(index));
+            creations.push(tokio::spawn(async move {
+                client.send(Method::POST, "/api/secrets", Some(body)).await
+            }));
+            wait_for_blocked(&setup.pool, holder, index as i64 + 1).await;
+        }
+        hold.rollback().await.unwrap();
+
+        let [first, second] = &mut creations[..] else {
+            unreachable!()
+        };
+        let reply = first.await.unwrap();
+        assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.text());
+        let id: Uuid = reply.json()["id"].as_str().unwrap().parse().unwrap();
+        let reply = second.await.unwrap();
+        assert_eq!(reply.status, StatusCode::CONFLICT, "{scope}");
+        assert_eq!(self::message(&reply), message);
+        // A full place can still be changed, and has room after a deletion.
+        let renamed = setup.put(by[0], id, json!({ "name": "renamed" })).await;
+        assert_eq!(renamed.status, StatusCode::NO_CONTENT, "{scope}");
+        let deleted = setup.delete(by[0], id).await;
+        assert_eq!(deleted.status, StatusCode::NO_CONTENT, "{scope}");
+        let reply = setup.post(by[1], body(1)).await;
+        assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.text());
+    }
+    // Others have places of their own.
+    setup.own(setup.outsider, "one").await;
+
+    setup.done().await;
+}
+
 /// A deletion of the team must wait for a secret being added to it, and then
 /// find it. The team is locked before the secret.
 #[tokio::test]

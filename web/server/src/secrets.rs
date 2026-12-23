@@ -25,6 +25,11 @@ pub use variable::{variable_rule, VariableRule, CREDENTIAL_ENDINGS};
 /// read at sign-in alone, so they may have left since.
 const SHARED_FOR: TimeDelta = TimeDelta::days(7);
 
+/// The most secrets a user may have of their own.
+pub const MAX_OWN: i64 = 200;
+/// The most secrets a team may have, and the most global ones.
+pub const MAX_SHARED: i64 = 500;
+
 /// Whose secret it is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Scope {
@@ -345,8 +350,46 @@ async fn find(
     row.ok_or(ApiError::NotFound)
 }
 
+/// Fails as a conflict if there is no room for another secret there. Until
+/// `tx` ends, nobody else can add one: the team is locked only against
+/// changes to it, and for global secrets there is no row to lock.
+async fn require_room(tx: &mut Transaction<'_, Postgres>, scope: Scope) -> Result<(), ApiError> {
+    let owner = scope.team_id().or(scope.user_id());
+    sqlx::query(
+        "SELECT pg_advisory_xact_lock(
+             hashtextextended(jsonb_build_array('secrets', $1::text, $2::uuid)::text, 0))",
+    )
+    .bind(scope.name())
+    .bind(owner)
+    .execute(&mut **tx)
+    .await
+    .context("cannot lock a place for secrets")?;
+    // A statement of its own, to see what was added while this one waited.
+    let count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM secrets
+         WHERE scope = $1 AND team_id IS NOT DISTINCT FROM $2 AND user_id IS NOT DISTINCT FROM $3",
+    )
+    .bind(scope.name())
+    .bind(scope.team_id())
+    .bind(scope.user_id())
+    .fetch_one(&mut **tx)
+    .await
+    .context("cannot count secrets")?;
+    let (max, there_are, secrets) = match scope {
+        Scope::Global => (MAX_SHARED, "there are already", "global secrets"),
+        Scope::Team(_) => (MAX_SHARED, "the team already has", "secrets"),
+        Scope::User(_) => (MAX_OWN, "you already have", "secrets of your own"),
+    };
+    if count >= max {
+        return Err(ApiError::Conflict(format!(
+            "{there_are} {max} {secrets}, the most there can be; delete one first"
+        )));
+    }
+    Ok(())
+}
+
 /// Adds a secret, for a caller whom [`require_writer`] let through. Fails as
-/// a conflict if its owner has one with this name.
+/// a conflict if its owner has one with this name, or as many as there can be.
 pub async fn insert(
     tx: &mut Transaction<'_, Postgres>,
     store: &impl SecretStore,
@@ -356,6 +399,7 @@ pub async fn insert(
     value: &SecretValue,
     actor: &CurrentUser,
 ) -> Result<SecretView, ApiError> {
+    require_room(tx, scope).await?;
     // The store fills in what is sealed, in this transaction.
     let row: Row = sqlx::query_as(concat!(
         "INSERT INTO secrets AS s
@@ -382,7 +426,8 @@ pub async fn insert(
 }
 
 /// Changes the secret [`find_for_change`] found, and its value if there is a
-/// new one, which must be of the same kind. Fails as [`insert`] does.
+/// new one, which must be of the same kind. Fails as a conflict if its owner
+/// has another with this name.
 pub async fn update(
     tx: &mut Transaction<'_, Postgres>,
     store: &impl SecretStore,
