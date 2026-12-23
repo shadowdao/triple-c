@@ -1,8 +1,8 @@
 # Triple-C web service — design
 
 Date: 2026-12-22
-Status: **draft for review**. Items marked **(user)** are the user's decisions. Items marked
-**(proposed)** are the author's calls and can be overruled. Nothing is built until this is approved.
+Status: **direction approved by the user 2026-12-22**, with shared secrets added at their request. Items marked **(user)** are the user's decisions. Items marked
+**(proposed)** are the author's calls and can be overruled.
 
 ## Intent
 
@@ -153,7 +153,7 @@ AWS systems therefore needs an address reachable from AWS.
 | Own systems: create, start, stop, delete, terminal, files | yes | yes |
 | Other users' systems: list, stop, delete | no | yes |
 | Other users' terminals, files, secrets | no | **no** (proposed) |
-| Platforms, sizes, limits, activity log | no | yes |
+| Platforms, sizes, limits, global and team secrets, activity log | no (team managers: their team's secrets) | yes |
 
 The UI and API give an admin no way into another user's terminal. Anyone administering Proxmox or
 AWS itself can still reach the disks, and the UI must not claim otherwise.
@@ -178,19 +178,50 @@ route as a second user and expect 404; a route missing from that test fails the 
 |---|---|
 | Enterprise or personal subscription | The user runs `claude login` in the system's terminal and pastes the code. The login stays on that system's disk |
 | API key | The user enters a key; it is delivered over the agent connection |
-| Bedrock | On AWS, the system's own role, limited to model invocation. On Proxmox, the user's own credentials, or a shared one the admin supplies (below) |
+| Bedrock | On AWS, the system's own role, limited to model invocation. On Proxmox, the user's own credentials, or a shared one |
 
-The admin can restrict which choices are offered. A user's credentials are never offered to another
-user. The one shared credential is an **admin-supplied Bedrock credential** (proposed), so that work
-users need no AWS keys. Workspace code can read it, so it must allow model invocation and nothing
-else; the service delivers short-lived session credentials from it, never the original. The desktop's loopback auth bridge cannot work here, because the browser is
+The admin can restrict which choices are offered. API keys and Bedrock credentials may be shared
+(see [Shared secrets](#shared-secrets)); a subscription login never is, because it belongs to one
+person.
+
+The desktop's loopback auth bridge cannot work here, because the browser is
 not on the machine running the service, so sign-in uses the pasted code.
+
+## Shared secrets
+
+Secrets can be managed globally or per team, with teams based on OIDC groups (user). The rest of
+this section is proposed.
+
+| Scope | Set by | Available to |
+|---|---|---|
+| Global | Admin | Every user |
+| Team | Admin, or members of that team's optional manager group | Users whose OIDC groups include the team's group |
+| User | The user | That user |
+
+- A **team** is a name the admin maps to one OIDC group. Triple-C keeps no membership lists.
+- A secret has a type: Claude API key, Bedrock credential, git credential, or environment variable.
+- **The user picks** which available secrets each system gets. Nothing is attached silently, except
+  secrets the admin marks *required*. If two chosen secrets set the same variable, the UI asks which
+  wins rather than applying a hidden order.
+- Values are write-only for everyone, including the admin and the managers who set them.
+- **Anyone who can use a secret can read it**, because their own code runs where it is delivered. The
+  UI says this when a secret is shared, and recommends narrow, revocable credentials. A shared
+  Bedrock credential must allow model invocation only; systems get short-lived session credentials
+  made from it, never the original.
+- **Leaving a team:** groups are re-read at sign-in. The secret is then withheld from the user's
+  systems at once where it can be withdrawn, otherwise at next start. A start also fails to receive
+  shared secrets if the owner has not signed in for 7 days. None of this un-reads a value, so
+  the UI tells managers to rotate it.
+- Changing a secret marks the systems using it; most need a restart to pick it up.
+- The activity log records who set, changed, removed or attached a secret, never its value.
+- Secrets sit behind a small interface, so an external store such as OpenBao or Infisical can be
+  added later. v1 uses the built-in encrypted store.
 
 ## Git access (proposed)
 
 Private repositories work in the first release. A user stores git credentials (host, username, token)
-once and chooses which of them each system gets. They are encrypted like other secrets and delivered
-over the agent connection before cloning.
+once, or uses a shared one, and chooses which each system gets. They are encrypted like other
+secrets and delivered over the agent connection before cloning.
 
 ## Admin: platforms
 
@@ -296,7 +327,7 @@ Each phase is its own plan and PRs, and is usable at the end.
    processes, networking, restart. (b) VM template, clone and token delivery. (c) The agent's
    outbound connection carrying a terminal.
 1. **Base.** Service, database, OIDC, roles, secrets, Proxmox platform, **VM systems**, agent
-create/start/stop/delete/update, private git, setup scripts, terminals, activity log, limits.
+create/start/stop/delete/update, private git, setup scripts, user/team/global secrets, terminals, activity log, limits.
    *First release for home.*
 2. **Proxmox containers**, if spike (a) holds up.
 3. **AWS.** Service role and module, EC2 (reusing the VM path), then Fargate, idle stop.
@@ -322,10 +353,11 @@ create/start/stop/delete/update, private git, setup scripts, terminals, activity
 - **Losing the encryption key** makes stored secrets unrecoverable. Backup docs must cover the
   database and the key, kept apart.
 
-## Open
+## Test target
 
-- **The Proxmox test target**: version, number of nodes, storage type, and a dedicated pool and
-  token for the spikes. Phase 0 cannot start without it.
+The user's homelab cluster: three nodes, all Proxmox VE 9.3.1. Guest disks are on node-local ZFS
+(`local-zfs`), so linked clones stay on their template's node and a template is needed per node. The
+spikes use one node, a dedicated pool, and an expiring token limited to that pool.
 
 ## Left to the builder
 
