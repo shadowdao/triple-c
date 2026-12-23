@@ -14,6 +14,7 @@ pub mod crypto;
 pub mod db;
 pub mod error;
 pub mod routes;
+pub mod teams;
 pub mod users;
 
 /// How long a request's body may take to arrive.

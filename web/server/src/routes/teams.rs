@@ -1,0 +1,163 @@
+//! Teams: listing them, and what an admin does with them. Each change and its
+//! activity entry share a transaction.
+
+use anyhow::Context;
+use axum::extract::State;
+use axum::http::StatusCode;
+use axum::Json;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use uuid::Uuid;
+
+use super::extract::{ApiJson, Id};
+use crate::activity::{self, Entry, Outcome, Target};
+use crate::auth::{authorize_change, Access, CurrentUser};
+use crate::error::ApiError;
+use crate::teams::{self, Team};
+use crate::AppState;
+
+const MAX_NAME: usize = 100;
+const MAX_GROUP: usize = 256;
+
+pub async fn list(
+    State(state): State<AppState>,
+    user: CurrentUser,
+) -> Result<Json<Value>, ApiError> {
+    let teams = teams::for_user(&state.pool, &user).await?;
+    let teams: Vec<Value> = teams
+        .into_iter()
+        .map(|view| shown(&view.team, view.can_manage, user.is_admin))
+        .collect();
+    Ok(Json(teams.into()))
+}
+
+#[derive(Deserialize)]
+pub struct Fields {
+    name: String,
+    oidc_group: String,
+    manager_group: Option<String>,
+}
+
+impl Fields {
+    /// The team with these fields, if they will do. They are kept exactly as
+    /// given: groups are matched as the provider writes them.
+    fn into_team(self, id: Uuid) -> Result<Team, ApiError> {
+        check("name", &self.name, MAX_NAME)?;
+        check("oidc_group", &self.oidc_group, MAX_GROUP)?;
+        if let Some(group) = &self.manager_group {
+            check("manager_group", group, MAX_GROUP)?;
+        }
+        Ok(Team {
+            id,
+            name: self.name,
+            oidc_group: self.oidc_group,
+            manager_group: self.manager_group,
+        })
+    }
+}
+
+fn check(field: &str, value: &str, max: usize) -> Result<(), ApiError> {
+    let blank = value.trim().is_empty();
+    if blank || value.chars().any(char::is_control) || value.chars().count() > max {
+        return Err(ApiError::Invalid(format!(
+            "{field} must be 1 to {max} characters, not blank and without control characters"
+        )));
+    }
+    Ok(())
+}
+
+pub async fn create(
+    State(state): State<AppState>,
+    admin: CurrentUser,
+    ApiJson(fields): ApiJson<Fields>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let team = fields.into_team(Uuid::new_v4())?;
+    let mut tx = state.pool.begin().await.context("cannot create a team")?;
+    let admin = authorize_change(&mut tx, &admin, Access::Admin, None).await?;
+    teams::insert(&mut tx, &team).await?;
+    let entry = entry(admin, "create_team", &team, values(&team));
+    activity::record(&mut tx, entry).await?;
+    tx.commit().await.context("cannot create a team")?;
+    Ok((StatusCode::CREATED, Json(shown(&team, true, true))))
+}
+
+pub async fn update(
+    State(state): State<AppState>,
+    admin: CurrentUser,
+    Id(id): Id,
+    ApiJson(fields): ApiJson<Fields>,
+) -> Result<StatusCode, ApiError> {
+    let team = fields.into_team(id)?;
+    let mut tx = state.pool.begin().await.context("cannot change a team")?;
+    let admin = authorize_change(&mut tx, &admin, Access::Admin, None).await?;
+    let old = teams::find_for_update(&mut tx, id)
+        .await?
+        .ok_or(ApiError::NotFound)?;
+    if old == team {
+        return Ok(StatusCode::NO_CONTENT);
+    }
+    teams::update(&mut tx, &team).await?;
+    let detail = json!({ "old": values(&old), "new": values(&team) });
+    activity::record(&mut tx, entry(admin, "update_team", &team, detail)).await?;
+    tx.commit().await.context("cannot change a team")?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub async fn delete(
+    State(state): State<AppState>,
+    admin: CurrentUser,
+    Id(id): Id,
+) -> Result<StatusCode, ApiError> {
+    let mut tx = state.pool.begin().await.context("cannot delete a team")?;
+    let admin = authorize_change(&mut tx, &admin, Access::Admin, None).await?;
+    // Locked before the count, so that the count stays true.
+    let team = teams::find_for_update(&mut tx, id)
+        .await?
+        .ok_or(ApiError::NotFound)?;
+    let secrets = teams::secrets(&mut tx, id).await?;
+    if secrets > 0 {
+        let plural = if secrets == 1 { "" } else { "s" };
+        return Err(ApiError::Conflict(format!(
+            "this team still has {secrets} secret{plural}"
+        )));
+    }
+    teams::delete(&mut tx, id).await?;
+    let entry = entry(admin, "delete_team", &team, values(&team));
+    activity::record(&mut tx, entry).await?;
+    tx.commit().await.context("cannot delete a team")?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// A team in a response. The provider's group names are for admins alone.
+fn shown(team: &Team, can_manage: bool, to_admin: bool) -> Value {
+    let mut shown = json!({ "id": team.id, "name": team.name, "can_manage": can_manage });
+    if to_admin {
+        shown["oidc_group"] = json!(team.oidc_group);
+        shown["manager_group"] = json!(team.manager_group);
+    }
+    shown
+}
+
+/// What an activity entry says a team was.
+fn values(team: &Team) -> Value {
+    json!({
+        "name": team.name,
+        "oidc_group": team.oidc_group,
+        "manager_group": team.manager_group,
+    })
+}
+
+/// The entry for something `admin` did to `team`.
+fn entry(admin: CurrentUser, action: &'static str, team: &Team, detail: Value) -> Entry {
+    Entry {
+        actor: admin.into(),
+        action,
+        target: Some(Target {
+            kind: "team",
+            id: Some(team.id),
+            label: team.name.clone(),
+        }),
+        result: Outcome::Ok,
+        detail,
+    }
+}

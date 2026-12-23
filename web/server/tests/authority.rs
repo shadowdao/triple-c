@@ -112,8 +112,9 @@ const LOSSES: [(&str, StatusCode); 5] = [
     ),
 ];
 
-/// Every state-changing admin route, on `admin` themselves or on `user`.
-fn changes(admin: Uuid, user: Uuid) -> [(Method, String, &'static str); 5] {
+/// Every state-changing admin route, on `admin` themselves, on `user` or on
+/// `team`.
+fn changes(admin: Uuid, user: Uuid, team: Uuid) -> [(Method, String, &'static str); 8] {
     let blocked = |id| format!("/api/users/{id}/blocked");
     let end = |id| format!("/api/users/{id}/end-sessions");
     [
@@ -123,20 +124,37 @@ fn changes(admin: Uuid, user: Uuid) -> [(Method, String, &'static str); 5] {
         (Method::PUT, blocked(admin), r#"{"blocked": true}"#),
         (Method::POST, end(user), ""),
         (Method::POST, end(admin), ""),
+        (
+            Method::POST,
+            "/api/teams".into(),
+            r#"{"name": "New", "oidc_group": "new"}"#,
+        ),
+        (
+            Method::PUT,
+            format!("/api/teams/{team}"),
+            r#"{"name": "New", "oidc_group": "new"}"#,
+        ),
+        (Method::DELETE, format!("/api/teams/{team}"), ""),
     ]
 }
 
 #[tokio::test]
 async fn a_change_needs_authority_when_it_is_made() {
     for (lose, status) in LOSSES {
-        for index in 0..5 {
+        for index in 0..8 {
             let pool = common::test_db().await;
             let router = router(common::state(pool.clone()));
             let admin = add_user(&pool, "root", true, &["admins"]).await;
             let user = add_user(&pool, "ann", false, &["staff"]).await;
             let by_admin = Client::signed_in(&router, &pool, admin).await;
             Client::signed_in(&router, &pool, user).await;
-            let (method, path, body) = changes(admin, user)[index].clone();
+            let team = Uuid::new_v4();
+            sqlx::query("INSERT INTO teams (id, name, oidc_group) VALUES ($1, 'Dev', 'dev')")
+                .bind(team)
+                .execute(&pool)
+                .await
+                .unwrap();
+            let (method, path, body) = changes(admin, user, team)[index].clone();
             let what = format!("{lose}: {method} {path} {body}");
 
             let pending = Pending::start(&router, &by_admin, method, path).await;
@@ -154,6 +172,11 @@ async fn a_change_needs_authority_when_it_is_made() {
             assert_eq!(self::flags(&pool).await, flags, "{what}");
             assert_eq!(count(&pool, "sessions").await, sessions, "{what}");
             assert_eq!(count(&pool, "activity").await, 0, "{what}");
+            let teams: Vec<String> = sqlx::query_scalar("SELECT name FROM teams")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+            assert_eq!(teams, ["Dev"], "{what}");
 
             common::drop_test_db(pool).await;
         }

@@ -18,7 +18,11 @@ mod common;
 use common::{add_user, send, Client, COOKIE, ORIGIN};
 
 /// The routes that take a body, each of which says so in the table.
-const WITH_A_BODY: [(Method, &str); 1] = [(Method::PUT, "/api/users/{id}/blocked")];
+const WITH_A_BODY: [(Method, &str); 3] = [
+    (Method::PUT, "/api/users/{id}/blocked"),
+    (Method::POST, "/api/teams"),
+    (Method::PUT, "/api/teams/{id}"),
+];
 
 /// A body of ten chunks that counts how many were asked for.
 struct Chunks(Arc<AtomicUsize>);

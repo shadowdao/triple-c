@@ -6,7 +6,7 @@ use axum::extract::{DefaultBodyLimit, Request};
 use axum::http::{header, HeaderName, HeaderValue, Method};
 use axum::middleware::{self, Next};
 use axum::response::Response;
-use axum::routing::{get, post, put, MethodRouter};
+use axum::routing::{delete, get, post, put, MethodRouter};
 use axum::{Json, Router};
 
 use crate::auth::{guard, Access, Rule};
@@ -18,6 +18,7 @@ mod extract;
 mod me;
 mod receive;
 mod sign_in;
+mod teams;
 mod users;
 
 /// The body limit of a route that takes no body: enough for what a client may
@@ -89,6 +90,36 @@ pub fn table() -> Vec<Route> {
                 put(users::set_blocked),
             )
         },
+        route(
+            Method::GET,
+            "/api/teams",
+            Access::SignedIn,
+            get(teams::list),
+        ),
+        Route {
+            body_limit: JSON_BODY,
+            ..route(
+                Method::POST,
+                "/api/teams",
+                Access::Admin,
+                post(teams::create),
+            )
+        },
+        Route {
+            body_limit: JSON_BODY,
+            ..route(
+                Method::PUT,
+                "/api/teams/{id}",
+                Access::Admin,
+                put(teams::update),
+            )
+        },
+        route(
+            Method::DELETE,
+            "/api/teams/{id}",
+            Access::Admin,
+            delete(teams::delete),
+        ),
         route(
             Method::GET,
             "/api/activity",
