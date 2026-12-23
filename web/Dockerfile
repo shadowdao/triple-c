@@ -3,7 +3,10 @@
 FROM rust:1.98.1-slim-trixie AS build
 # How many crates are compiled at once. Each one can take a lot of memory.
 ARG BUILD_JOBS=4
-WORKDIR /src
+# The service's own directory, next to the crate it shares with the connector.
+WORKDIR /src/server
+COPY mux/Cargo.toml ../mux/
+COPY mux/src ../mux/src
 COPY server/Cargo.toml server/Cargo.lock server/build.rs ./
 COPY server/src ./src
 COPY server/migrations ./migrations
@@ -16,7 +19,7 @@ FROM debian:trixie-20261218-slim
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates \
     && rm -rf /var/lib/apt/lists/*
-COPY --from=build /src/target/release/triple-c-web /usr/local/bin/triple-c-web
+COPY --from=build /src/server/target/release/triple-c-web /usr/local/bin/triple-c-web
 # A user by number, with no home and nothing it owns: the service writes no
 # files, so the container can run read-only.
 USER 10001:10001

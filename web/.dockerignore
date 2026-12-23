@@ -1,6 +1,8 @@
 # Only what the Dockerfile copies is sent to the builder, so that a secret kept
 # next to it cannot get into an image.
 *
+!mux/Cargo.toml
+!mux/src
 !server/Cargo.toml
 !server/Cargo.lock
 !server/build.rs

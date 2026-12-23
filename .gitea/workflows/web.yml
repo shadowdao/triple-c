@@ -1,7 +1,8 @@
 name: Web Service
 
-# Format, lint and test the web service (web/server), and build its image
-# (web/Dockerfile), which is not published. Its tests run against a real
+# Format, lint and test the web service (web/server) and the crate it shares
+# with the connector (web/mux), and build the service's image (web/Dockerfile),
+# which is not published. The service's tests run against a real
 # PostgreSQL, started here as a throwaway container. The test that needs a real
 # Authentik is ignored here.
 
@@ -46,6 +47,14 @@ jobs:
           rustup component add rustfmt clippy
           rustc --version
           cargo --version
+
+      - name: Check the shared crate
+        working-directory: ./web/mux
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo fmt --check
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked
 
       # The runners are shared and host-mode: the name is unique to this run,
       # the port is picked by Docker and bound to loopback only, and the last
@@ -93,6 +102,12 @@ jobs:
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"
           cargo install cargo-audit --version 0.22.2 --locked
+          cargo audit --deny warnings
+
+      - name: Audit the shared crate
+        working-directory: ./web/mux
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
           cargo audit --deny warnings
 
       - name: Remove PostgreSQL
