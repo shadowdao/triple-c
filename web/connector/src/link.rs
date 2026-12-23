@@ -78,7 +78,7 @@ pub async fn run(config: Config, store: Store, timing: Timing) -> Infallible {
         let mut connected = None;
         let End(ended, why) = connector.connect(&mut connected).await;
         let connected = connected.map_or(Duration::ZERO, |since: Instant| since.elapsed());
-        let wait = jittered(backoff.after(ended, connected));
+        let wait = jittered(backoff.after(ended, connected), ended);
         tracing::warn!("{why}; trying again in {:.1} s", wait.as_secs_f64());
         sleep(wait).await;
     }
@@ -297,7 +297,8 @@ fn refusal<T>(answer: &Response<T>) -> End {
     match status {
         StatusCode::UNAUTHORIZED => End(
             Ended::Refused,
-            "refused (401): the credential is not good, or a proxy does not pass on WebSockets"
+            "refused (401): the token or credential is not good, or a proxy does not pass on \
+             WebSockets"
                 .into(),
         ),
         StatusCode::TOO_MANY_REQUESTS => End(

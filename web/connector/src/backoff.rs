@@ -84,10 +84,15 @@ fn step(next: &mut Duration, most: Duration) -> Duration {
 }
 
 /// `wait`, give or take up to half of it, so that systems which lost the
-/// service together do not come back together.
-pub fn jittered(wait: Duration) -> Duration {
+/// service together do not come back together. What the service asked for only
+/// gets longer: before that it is sure to refuse again.
+pub fn jittered(wait: Duration, ended: Ended) -> Duration {
     // Without random numbers it is just not spread.
-    spread(wait, getrandom::u32().unwrap_or(u32::MAX / 2))
+    let random = getrandom::u32().unwrap_or(u32::MAX / 2);
+    match ended {
+        Ended::TooMany(Some(_)) => wait + (spread(wait, random) - wait / 2) / 2,
+        _ => spread(wait, random),
+    }
 }
 
 fn spread(wait: Duration, random: u32) -> Duration {
@@ -161,8 +166,19 @@ mod tests {
         let wait = Duration::from_secs(10);
         assert_eq!(spread(wait, 0), Duration::from_secs(5));
         assert_eq!(spread(wait, u32::MAX), Duration::from_secs(15));
-        let waits: Vec<_> = (0..100).map(|_| jittered(wait)).collect();
+        let waits: Vec<_> = (0..100).map(|_| jittered(wait, Ended::Lost)).collect();
         assert!(waits.iter().any(|wait| wait.as_secs() < 8));
+        assert!(waits.iter().any(|wait| wait.as_secs() >= 12));
+    }
+
+    #[test]
+    fn nobody_comes_back_before_the_service_said() {
+        let wait = Duration::from_secs(10);
+        let asked = Ended::TooMany(Some(wait));
+        let waits: Vec<_> = (0..100).map(|_| jittered(wait, asked)).collect();
+        assert!(waits
+            .iter()
+            .all(|w| (10.0..=15.0).contains(&w.as_secs_f64())));
         assert!(waits.iter().any(|wait| wait.as_secs() >= 12));
     }
 }

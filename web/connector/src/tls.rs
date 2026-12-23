@@ -6,10 +6,9 @@ use std::sync::Arc;
 use rustls::pki_types::CertificateDer;
 use rustls::{ClientConfig, RootCertStore};
 
-/// It is deprecated for its lack of post-quantum key exchange, and nothing else.
-#[allow(deprecated)]
+/// The one the service uses. Unlike `ring` it has post-quantum key exchange.
 fn provider() -> rustls::crypto::CryptoProvider {
-    rustls::crypto::ring::default_provider()
+    rustls::crypto::aws_lc_rs::default_provider()
 }
 
 /// Trusts what the system trusts, and `ca`. The system's certificates are read
@@ -42,6 +41,12 @@ fn roots(ca: &[CertificateDer<'static>]) -> RootCertStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn post_quantum_key_exchange_is_offered_first() {
+        let first = provider().kx_groups[0].name();
+        assert_eq!(first, rustls::NamedGroup::X25519MLKEM768);
+    }
 
     #[test]
     fn a_private_ca_is_added_to_the_systems() {

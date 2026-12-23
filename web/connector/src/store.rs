@@ -47,13 +47,20 @@ impl Store {
     /// The credential, with the enrolment token if there is one and `enrol` is
     /// set. Without a credential, but with a token, makes one. It is on the disk
     /// before anybody sees it: if the answer to an enrolment is lost, the
-    /// service already knows it.
+    /// service already knows it. A token that cannot be used does not keep a
+    /// system out that has a credential.
     pub fn proof(&self, enrol: bool) -> io::Result<Proof> {
         let path = self.credential();
         let saved = secret(&path)?;
         let is_new = saved.is_none();
         let token = match enrol || is_new {
-            true => secret(&self.token())?,
+            true => match secret(&self.token()) {
+                Err(error) if !is_new => {
+                    tracing::warn!("{error}; trying the credential without it");
+                    None
+                }
+                token => token?,
+            },
             false => None,
         };
         let credential = match (saved, &token) {
@@ -232,6 +239,22 @@ mod tests {
         fs::write(store.token(), "s3cret").unwrap();
         let error = store.proof(true).err().unwrap().to_string();
         assert!(!error.contains("s3cret"), "{error}");
+    }
+
+    #[test]
+    fn a_bad_token_does_not_keep_the_credential_back() {
+        let (_directory, store) = store();
+        fs::write(store.credential(), TOKEN).unwrap();
+        for text in ["", "s3cret"] {
+            fs::write(store.token(), text).unwrap();
+            let proof = store.proof(true).unwrap();
+            assert_eq!(shown(&proof), format!("Triple-C {TOKEN}"));
+            assert!(!proof.with_token && !proof.is_new);
+        }
+        // One that cannot be read.
+        fs::remove_file(store.token()).unwrap();
+        fs::create_dir(store.token()).unwrap();
+        assert!(!store.proof(true).unwrap().with_token);
     }
 
     #[test]

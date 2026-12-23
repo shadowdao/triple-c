@@ -225,8 +225,25 @@ async fn waits_as_long_as_a_429_says() {
     s.relay.answer(429, "Retry-After: 2\r\n");
     let _connector = s.machine.start(quick());
     s.relay.attempts(2).await;
-    assert!(s.relay.gaps()[0] >= millis(1000), "{:?}", s.relay.gaps());
+    assert!(s.relay.gaps()[0] >= millis(2000), "{:?}", s.relay.gaps());
     s.relay.set(Mode::Pass);
+    s.service.connected().await;
+    s.service.remove().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_token_file_left_empty_does_not_lock_the_system_out() {
+    let s = setup().await;
+    let first = s.machine.start(quick());
+    s.service.connected().await;
+    until(|| !s.machine.token().exists()).await;
+    drop(first);
+    s.relay.cut();
+    until(|| !s.service.is_connected()).await;
+    std::fs::write(s.machine.token(), "").unwrap();
+
+    let _again = s.machine.start(quick());
+
     s.service.connected().await;
     s.service.remove().await;
 }

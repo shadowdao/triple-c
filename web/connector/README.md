@@ -33,14 +33,14 @@ under the agent, so they go on while there is no connection.
 
 If the configuration can never work, the connector ends with exit code 2.
 
-**To enrol a system again** after it was disconnected in the service, remove `credential`, put a new
-token in place and restart the connector. A token does not work with a credential that the service
+**To enrol a system again** after it was disconnected in the service, remove `credential` and put a new
+token in place. A token does not work with a credential that the service
 has seen before.
 
 ## When there is no connection
 
 The log (standard error) says why, and when the next attempt is. Every wait is up to half shorter or
-longer than this:
+longer than this, but never shorter than the service says:
 
 | | Wait |
 |---|---|
@@ -50,7 +50,7 @@ longer than this:
 | The service is restarting | 1 second |
 | The connector must be updated | 5 minutes |
 
-401 means that the credential is not good, **or** that a proxy in front of the service does not pass
+401 means that the token or credential is not good, **or** that a proxy in front of the service does not pass
 on WebSockets. The credential is therefore never removed because of it.
 
 `RUST_LOG` can be one level, such as `debug`, which also shows when the agent cannot be reached.

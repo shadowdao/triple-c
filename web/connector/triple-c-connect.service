@@ -19,7 +19,9 @@ RuntimeDirectoryPreserve=yes
 UMask=0077
 # Nothing here needs a mount namespace: in a container without nesting systemd
 # cannot make one, and the connector would not start.
-CapabilityBoundingSet=
+# But for one: its files may belong to another user, whom root without this
+# is not allowed to read.
+CapabilityBoundingSet=CAP_DAC_OVERRIDE
 NoNewPrivileges=yes
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
 
