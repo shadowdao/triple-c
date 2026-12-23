@@ -160,9 +160,13 @@ AWS systems therefore needs an address reachable from AWS.
 - Configurable groups claim, an **allowed** group and an **admin** group. If the admin group is
   unset, a configured subject is the admin. **If no allowed group is set, sign-in is refused**
   unless the operator explicitly opts to admit everyone the provider authenticates.
-- Server-side sessions in a `Secure`, `HttpOnly`, `SameSite=Lax` cookie: 12 hours idle, 7 days
-  maximum (proposed). Groups are re-read at each sign-in, so removal at the provider takes effect
-  at the latest when the session ends; an admin can end sessions immediately.
+- Server-side sessions in a `Secure`, `HttpOnly`, `SameSite=Lax` cookie: 12 hours idle, and
+  a configurable maximum of 1 to 168 hours, 24 by default (`TCW_SESSION_MAX_HOURS`). Groups are
+  re-read at each sign-in, so removal at the provider takes effect at the latest when the session
+  ends; an admin can end sessions immediately. A provider that refuses somebody itself never tells
+  the service, so removing access means blocking the user or ending their sessions here.
+- Starting and finishing sign-ins is limited in the service for everybody together; the reverse
+  proxy limits each address.
 - State-changing requests and WebSocket upgrades check the origin.
 
 ### Roles

@@ -21,6 +21,10 @@ services:
       test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "tcw", "-d", "tcw"]
       interval: 5s
       retries: 30
+    # Without a limit, logs grow until the disk is full.
+    logging:
+      driver: json-file
+      options: {max-size: "10m", max-file: "5"}
     # No ports: only the service reaches the database.
 
   web:
@@ -35,9 +39,14 @@ services:
     security_opt: ["no-new-privileges:true"]
     # Running requests get 10 seconds to finish.
     stop_grace_period: 15s
-    # For a reverse proxy on this machine. The service itself has no TLS.
+    logging:
+      driver: json-file
+      options: {max-size: "10m", max-file: "5"}
+    # For a reverse proxy on this machine. The service itself has no TLS. For a
+    # proxy on another machine, first read "A proxy on another machine" in
+    # README.md: Docker's published ports bypass ufw.
     ports:
-      - "127.0.0.1:8080:8080"
+      - "${TCW_BIND_ADDRESS:-127.0.0.1}:8080:8080"
     environment:
       TCW_PUBLIC_URL: ${TCW_PUBLIC_URL:?set TCW_PUBLIC_URL in .env}
       TCW_DATABASE_URL_FILE: /run/secrets/database_url
@@ -52,6 +61,8 @@ services:
       TCW_ADMIN_SUBJECT: ${TCW_ADMIN_SUBJECT:-}
       TCW_ALLOW_ALL_USERS: ${TCW_ALLOW_ALL_USERS:-}
       TCW_TRUSTED_PROXIES: ${TCW_TRUSTED_PROXIES:-}
+      TCW_SESSION_MAX_HOURS: ${TCW_SESSION_MAX_HOURS:-}
+      RUST_LOG: ${RUST_LOG:-info}
     secrets:
       - database_url
       - oidc_client_secret
