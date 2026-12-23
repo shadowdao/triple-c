@@ -62,8 +62,9 @@ const OVER: Close = (4401, "the session is over");
 const GONE: Close = (4404, "the terminal is gone");
 /// It may try again.
 const LOST: Close = (4503, "the system is not connected");
-/// The same. The terminal is still there.
-const DETACHED: Close = (4503, "detached from the terminal");
+/// Somebody detached it, as with `tmux detach`. The terminal is still there,
+/// but attaching again by itself would undo what was asked for.
+const DETACHED: Close = (4410, "detached from the terminal");
 
 /// How long the parts of an attached terminal may take.
 #[derive(Debug, Clone, Copy)]

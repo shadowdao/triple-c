@@ -84,7 +84,11 @@ pub fn table() -> Vec<Route> {
         route(Method::GET, "/healthz", Access::Public, get(healthz)),
         route(Method::GET, "/", Access::Public, get(page::index)),
         route(Method::GET, "/app.js", Access::Public, get(page::script)),
-        route(Method::GET, "/api/me", Access::SignedIn, get(me::show)),
+        // The page asks this by itself when a terminal's connection is lost.
+        Route {
+            is_use: false,
+            ..route(Method::GET, "/api/me", Access::SignedIn, get(me::show))
+        },
         route(
             Method::POST,
             "/api/sign-out",

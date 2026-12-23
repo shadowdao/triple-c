@@ -694,7 +694,7 @@ async fn a_terminal_that_was_only_detached_has_not_ended() {
     let setup = Setup::new().await;
     let terminal = setup.terminal().await;
     let output = "0123456789".repeat(15 * KIB);
-    let detached = (4503, "detached from the terminal".to_owned());
+    let detached = (4410, "detached from the terminal".to_owned());
     let lost = (4503, "the system is not connected".to_owned());
     // The second time nobody can say whether it is still there.
     for (question, end) in [(None, detached), (Some("display-message"), lost)] {

@@ -349,6 +349,7 @@ async fn exactly_these_routes_are_no_use_of_a_session() {
     }
 
     let expected = [
+        "GET /api/me",
         "GET /api/systems/{id}/terminals",
         "GET /api/systems/{id}/terminals/{terminal}/attach",
     ];
