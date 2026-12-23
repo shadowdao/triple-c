@@ -103,7 +103,10 @@ pub async fn check_key(pool: &PgPool, sealer: &Sealer) -> Result<()> {
         .await
         .context("cannot read the key check")?;
     let Some(stored) = stored else {
-        bail!("the database has secrets but no key check");
+        bail!(
+            "the database has secrets but no key check, so TCW_MASTER_KEY cannot be verified; \
+             restore the key_check row from a backup"
+        );
     };
     match sealer.open(CHECK_CONTEXT, &stored) {
         Ok(_) => Ok(()),
@@ -114,6 +117,8 @@ pub async fn check_key(pool: &PgPool, sealer: &Sealer) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+
     use super::*;
 
     const PLAIN: &[u8] = b"sk-ant-s3cret-value";
@@ -183,5 +188,19 @@ mod tests {
         sealed[0] = 2;
         let error = sealer().open("secret:a", &sealed).unwrap_err();
         assert_eq!(error, OpenError::UnknownVersion);
+    }
+
+    /// Values already in databases must keep opening. This one was not made
+    /// by this crate but by Node 22's `crypto.createCipheriv("aes-256-gcm")`:
+    /// key bytes 00..1f, nonce a0..ab, additional data `secret:a`, then
+    /// base64 of 01, nonce, ciphertext, tag.
+    #[test]
+    fn opens_a_value_sealed_by_another_implementation() {
+        let key = std::array::from_fn(|i| i as u8);
+        let sealed = STANDARD
+            .decode("AaChoqOkpaanqKmqq5V9HUEgryLaDhbipG8fsrsBk4q4bxyNHwPuRfTBBjwC")
+            .unwrap();
+        let plain = Sealer::new(&key).open("secret:a", &sealed).unwrap();
+        assert_eq!(*plain, b"sealed elsewhere");
     }
 }

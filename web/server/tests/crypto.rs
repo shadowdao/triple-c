@@ -79,10 +79,13 @@ async fn check_key_refuses_secrets_without_a_key_check() {
 
     let error = refusal(&pool, &Sealer::new(&[7; 32])).await;
 
-    assert!(
-        error.contains("the database has secrets but no key check"),
-        "{error}"
-    );
+    for part in [
+        "the database has secrets but no key check",
+        "TCW_MASTER_KEY cannot be verified",
+        "restore the key_check row from a backup",
+    ] {
+        assert!(error.contains(part), "{error}");
+    }
     assert_eq!(stored_check(&pool).await, None);
 
     common::drop_test_db(pool).await;
@@ -117,7 +120,8 @@ async fn the_service_refuses_another_key_before_listening() {
         .output()
         .expect("cannot run the service");
 
-    let log = String::from_utf8_lossy(&output.stdout);
+    let log = [output.stdout, output.stderr].concat();
+    let log = String::from_utf8_lossy(&log);
     assert!(!output.status.success(), "{log}");
     assert!(log.contains(MISMATCH), "{log}");
     assert!(!log.contains(&other_key), "{log}");
