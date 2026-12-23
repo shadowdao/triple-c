@@ -1,0 +1,305 @@
+# Triple-C web service — design
+
+Date: 2026-12-22
+Status: **draft for review**. Items marked **(user)** are the user's decisions. Items marked
+**(proposed)** are the author's calls and can be overruled. Nothing is built until this is approved.
+
+## Intent
+
+Triple-C today is a desktop app for one person at one machine. The user wants to run it as a
+**web service**: open a browser, sign in through OIDC, and create, use and manage systems running
+Claude Code on Proxmox or AWS. It runs at the user's home first and may then be adopted by their
+team at work (user).
+
+## Goals
+
+1. Sign in with an OIDC provider. Triple-C stores no passwords.
+2. Each user has their own systems: containers or VMs on Proxmox, ECS or EC2 on AWS (user).
+3. An admin sets the platform credentials. Users never authenticate to Proxmox or AWS (user).
+4. Deployed in AWS, the service uses its attached role to create instances and ECS tasks (user).
+5. Users choose how Claude signs in **per system**: Enterprise, personal subscription, Bedrock or
+   API key (user).
+6. The service ships as its own container (user).
+7. Terminals and running work survive closing the browser and restarting the service.
+8. Once the base works, desktop screens are carried across to the web (user).
+
+## Non-goals (v1)
+
+- Sharing a system between users, or live collaboration.
+- Replacing the desktop app, or sharing projects between it and the web service.
+- Mounting folders from the user's PC. A system starts empty or from git repositories.
+- Kubernetes, other clouds, or plain remote Docker hosts.
+- More than one running copy of the service (no high availability).
+- Hosting mutually hostile customers. Users are a household or one organisation's staff.
+
+## Failure even if it works
+
+- One user can reach another user's system, secrets or terminal.
+- Code in a workspace can obtain the service's platform credentials.
+- The desktop app regresses because code was shared with it.
+- A user's data is lost by an update or rebuild they were told was safe.
+
+## Terms
+
+| Term | Meaning |
+|---|---|
+| **Platform** | A configured place to run systems: one Proxmox cluster, or one AWS account and region |
+| **System** | One user's workspace, of a kind: Proxmox VM, Proxmox container, ECS Fargate, or EC2 |
+| **Size** | An admin-defined choice of CPU, memory and disk, offered per platform and kind |
+| **Workspace image** | The existing `triple-c-sandbox` image, containing Claude Code and `triple-c-agent` |
+
+## Approaches considered
+
+- **A. Run the desktop backend headless and serve its UI.** Every feature eventually, but
+  single-user assumptions (one project list, one settings file, desktop keychain) run throughout,
+  and a missed one leaks data between users.
+- **B. A new multi-user service in the same repo that shares code with the desktop app.**
+  Multi-user from the start; fewer features at first and two front ends to maintain.
+- **C. One headless instance per user behind a sign-in proxy.** Strong separation, but needs most
+  of A plus an instance to run and update for each user.
+
+**Chosen: B (user).**
+
+## Architecture
+
+```
+browser ──HTTPS/WSS──► reverse proxy ──► triple-c-web (container) ──► PostgreSQL
+                                          │   ▲
+                      Proxmox / AWS APIs ◄┘   │ WSS, dialled out by the agent
+                                              │
+                                   system: workspace image + triple-c-agent
+```
+
+### Components
+
+- **`triple-c-web`**: Rust (axum, already used by the desktop app). Serves the React UI, a JSON
+  API, and WebSockets for terminals and events.
+- **PostgreSQL (proposed).** Shipped in the example compose file; RDS or similar on AWS. Chosen
+  over SQLite because a container on ECS has no safe local disk for it.
+- **Shared Rust crates.** Extracted from `app/src-tauri/src` as each phase needs them, not all at
+  once: the agent client and exec types from `host/`, then the AWS code. `aws/` and `host/` use
+  the desktop framework in only a few places, mostly to spawn tasks. Each extraction is its own
+  PR that changes no desktop behaviour and passes the desktop tests.
+- **Shared React UI.** Nearly all backend calls go through `app/src/lib/tauri-commands.ts`; about
+  17 event subscriptions and a few dialogs do not. A transport interface gets a desktop and a web
+  implementation. Screens are then carried across individually.
+
+"Translation" holds for screens. Each command behind them still needs a web implementation that
+knows who is asking. Desktop-only features (host folder mounts, local Docker cleanup, local
+speech-to-text, the loopback auth bridge) have no direct equivalent.
+
+### One workspace image on every platform
+
+- **Proxmox VM:** a small VM runs Docker, and Docker runs the workspace image.
+- **Proxmox container:** the image is imported as an OCI container.
+- **ECS and EC2:** ECS runs the image, as the desktop app does today.
+
+### How the service reaches a system: the agent dials out
+
+The desktop reaches AWS workspaces over SSM. Proxmox has no equivalent: its API cannot run a
+command or push a file into a container. So `triple-c-agent` gains a **connect mode**:
+
+1. At creation the service makes a one-time enrolment token, stored hashed, bound to one system
+   and expiring after 30 minutes.
+2. The agent opens a WebSocket over TLS to the service's **agent URL** and swaps the token for a
+   per-system credential, kept root-only on the system's persistent disk.
+3. The connection carries multiplexed streams of the existing agent HTTP protocol. The agent
+   accepts no inbound network connections.
+4. It reconnects with backoff. Reconnecting never disturbs tmux sessions.
+5. Rebuilding a system revokes its credential and issues a new token.
+
+A credential identifies its system and nothing else. The service never acts on another system
+because of something an agent sent. The agent refuses plain HTTP and validates the certificate;
+an admin can supply a private CA.
+
+**Consequence:** every system must be able to reach the agent URL. A service at home managing
+AWS systems therefore needs an address reachable from AWS.
+
+## Sign-in and users
+
+- OIDC authorization code flow with PKCE, state and nonce. One provider per deployment.
+- Identity is the pair `(issuer, subject)`. Email is for display only, because it can change or be
+  reassigned.
+- Configurable groups claim, an **allowed** group and an **admin** group. If the admin group is
+  unset, a configured subject is the admin. **If no allowed group is set, sign-in is refused**
+  unless the operator explicitly opts to admit everyone the provider authenticates.
+- Server-side sessions in a `Secure`, `HttpOnly`, `SameSite=Lax` cookie: 12 hours idle, 7 days
+  maximum (proposed). Groups are re-read at each sign-in, so removal at the provider takes effect
+  at the latest when the session ends; an admin can end sessions immediately.
+- State-changing requests and WebSocket upgrades check the origin.
+
+### Roles
+
+| | User | Admin |
+|---|---|---|
+| Own systems: create, start, stop, delete, terminal, files | yes | yes |
+| Other users' systems: list, stop, delete | no | yes |
+| Other users' terminals, files, secrets | no | **no** (proposed) |
+| Platforms, sizes, limits, activity log | no | yes |
+
+The UI and API give an admin no way into another user's terminal. Anyone administering Proxmox or
+AWS itself can still reach the disks, and the UI must not claim otherwise.
+
+### Ownership checks
+
+All system data is loaded through one function that takes the signed-in user and returns "not
+found" for anything they do not own. Handlers cannot query by system id alone. Tests run every
+route as a second user and expect 404; a route missing from that test fails the build.
+
+## Secrets
+
+- Platform credentials and Claude credentials are encrypted in the database with AES-256-GCM. The
+  key comes from a file or environment variable, never the database, and the service refuses to
+  start without it. Ciphertext is bound to its row so it cannot be moved to another record.
+- Secrets are write-only in the API: the UI shows that one is set, never its value.
+- They never appear in logs, the activity log, platform tags or VM descriptions.
+
+## Claude sign-in, per system
+
+| Choice | How it works |
+|---|---|
+| Enterprise or personal subscription | The user runs `claude login` in the system's terminal and pastes the code. The login stays on that system's disk |
+| API key | The user enters a key; it is delivered over the agent connection |
+| Bedrock | On AWS, the system's own task role, limited to model invocation. On Proxmox, credentials the user supplies |
+
+The admin can restrict which choices are offered. Credentials belong to one user and are never
+offered to another. The desktop's loopback auth bridge cannot work here, because the browser is
+not on the machine running the service, so sign-in uses the pasted code.
+
+## Admin: platforms
+
+Adding a platform runs a check and lists each missing permission.
+
+### Proxmox
+
+- Inputs: API URL, API token, CA certificate or fingerprint, resource pool, node(s), storage,
+  bridge or VNet. Certificate verification cannot be turned off.
+- The token uses privilege separation and is scoped to a dedicated pool, plus the chosen storage
+  and network. Setup documentation gives the exact role commands.
+- The service acts only on guests that are in its database **and** in the pool **and** carry its
+  tag.
+
+**VM (default for long-running work):**
+
+- Cloned from a template the admin prepares once with a supplied script: cloud image, Docker,
+  QEMU guest agent, and a small bootstrap unit.
+- The enrolment token is delivered with the guest agent's `file-write`. Cloud-init snippets cannot
+  be uploaded through the Proxmox API.
+- Two disks: a disposable OS disk, and a data disk holding `/home/claude`, `/workspace` and the
+  agent credential.
+- Updating replaces only the Docker container inside the VM; the disks stay.
+- The system may use Docker freely: it is the VM's own Docker, not the host's.
+
+**Container:**
+
+- Unprivileged, imported from the workspace image. Requires Proxmox VE 9.1 or later, where OCI
+  import is a **technology preview**, so it is off until an admin enables it and is labelled
+  "preview".
+- The enrolment token is passed in the container's environment, which Proxmox stores in readable
+  configuration. That is why it is single-use and short-lived.
+- **No Docker inside.** The `keyctl` flag it needs can be set only by `root@pam`.
+- Weaker isolation than a VM, because it shares the host's kernel. The UI says so.
+- Updating means a new container. **Deleting a Proxmox guest deletes every disk attached to it**,
+  so the order is: create the new container, stop the old, move the data volume across, start and
+  verify the new one, then delete the old. Any failure before the last step leaves the old
+  container and its data recoverable.
+
+### AWS
+
+- **In AWS:** the default credential chain finds the service's attached role. No stored keys.
+- **Elsewhere:** the admin enters credentials, ideally ones that can only assume that same role.
+- The service role can manage only `triple-c-*` resources it has tagged, and can pass only
+  workspace roles carrying the existing permissions boundary.
+- **Isolation moves into the service.** Today AWS separates users by `aws:userid`; with one shared
+  role it sees one caller. Ownership checks are the boundary, and tags record the owner for
+  audit. New policies and a new OpenTofu module are needed; the desktop's are left alone.
+- **A workspace never gets the service role.** It gets a minimal task role, or none. EC2 blocks
+  task access to instance metadata, and one user's tasks never share an instance with another's.
+- Storage: one EFS access point per system, reachable only by that system's role. Because the
+  same service creates both, it can bind them, which the desktop could not.
+
+## Using a system
+
+- **Create:** platform, kind, size, name, optional git repositories, Claude sign-in.
+- **States:** creating, starting, running, unreachable (platform says running, agent not
+  connected), stopping, stopped, failed. The platform is the source of truth and is reconciled
+  every minute and at service start.
+- **Long operations** are database jobs with recorded steps, so a restart resumes or cleans up
+  rather than leaving orphans. Resources are tagged before they are used, and anything tagged but
+  unknown is listed for the admin, never deleted automatically.
+- **Terminals:** tmux sessions inside the system, several per system, reattachable from any
+  device. Two browsers may attach to the same session.
+- **Delete** asks for the system's name and states that its data is destroyed.
+
+### Limits and cost
+
+- Per-user limits with a default: number of systems, allowed sizes, total running CPU and memory.
+- Optional idle stop per platform, using the agent's activity record. Off for Proxmox and four
+  hours on AWS by default (proposed). A user may turn it off for a system if the admin allows.
+- **Work running in tmux with no terminal attached must count as activity.** Today's agent ages a
+  silent session like no session, which would stop a long unattended run. This has to be settled
+  before idle stop ships.
+
+### Activity log
+
+Append-only: who, what, which system, when, result. Covers sign-ins, system lifecycle, platform,
+limit and role changes. Never terminal contents or secrets. Kept 1 year (proposed).
+
+## Web security
+
+- Terminal output and files are untrusted. File previews are sandboxed. Port previews (a later
+  phase) are served from a separate domain, never the UI's origin.
+- Strict Content-Security-Policy, no third-party scripts.
+- The service expects a TLS-terminating proxy, trusts forwarded headers only from configured
+  addresses, and refuses a non-HTTPS public URL except on localhost.
+- Guests should not reach the Proxmox API or each other. The setup guide gives firewall rules; the
+  service reports this as advice because it cannot fully verify it.
+
+## Build order
+
+Each phase is its own plan and PRs, and is usable at the end.
+
+0. **Spikes, throwaway.** (a) The workspace image as a Proxmox OCI container: startup, zombie
+   processes, networking, restart. (b) VM template, clone and token delivery. (c) The agent's
+   outbound connection carrying a terminal.
+1. **Base.** Service, database, OIDC, roles, secrets, Proxmox platform, **VM systems**, agent
+   connect mode, create/start/stop/delete, terminals, activity log, limits. *First release for home.*
+2. **Proxmox containers**, if spike (a) holds up.
+3. **AWS.** Service role, module, Fargate, then EC2, idle stop.
+4. **Screens carried from the desktop**, in an order the user picks: files, scheduled tasks,
+   notes, capabilities, marketplace, port previews.
+
+## Testing
+
+- Ownership matrix over every route and WebSocket, as described above.
+- OIDC against a real provider in a container, including wrong issuer, audience, nonce, replayed
+  state and missing groups.
+- Proxmox and AWS behind interfaces with fakes for failures at every job step, plus opt-in live
+  tests confined to a dedicated pool or account that remove what they create.
+- Rebuild tests that write data, fail at each step, and check the data survives.
+
+## Risks
+
+- **OCI containers on Proxmox are a preview** and may change or not suit this image. VMs do not
+  depend on them.
+- **The service holds powerful credentials.** Scoped tokens and roles limit the damage of a
+  compromise but do not remove it.
+- **Two front ends can drift.** Shared components and one transport interface reduce this.
+- **Losing the encryption key** makes stored secrets unrecoverable. Backup docs must cover the
+  database and the key, kept apart.
+
+## Left to the builder
+
+Table layout, crate names, the multiplexing library, API shapes and visual details that follow the
+existing desktop design.
+
+## Proxmox facts relied on
+
+Researched 2026-12-22 from Proxmox documentation and source; **not tested on a live node**.
+[Containers](https://pve.proxmox.com/wiki/Linux_Container) ·
+[API](https://pve.proxmox.com/pve-docs/api-viewer/) ·
+[Release notes](https://pve.proxmox.com/wiki/Roadmap) ·
+[Permissions](https://pve.proxmox.com/pve-docs/chapter-pveum.html) ·
+[Snippet upload request](https://bugzilla.proxmox.com/show_bug.cgi?id=2208) ·
+[Exec into containers](https://forum.proxmox.com/posts/858813/) ·
+[Data disk deletion](https://forum.proxmox.com/goto/post?id=866132)
