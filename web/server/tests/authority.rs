@@ -266,7 +266,7 @@ async fn a_change_to_a_secret_needs_authority_when_it_is_made() {
                 true => add_secret(&pool, Some(team), None).await,
                 false => add_secret(&pool, None, Some(lea)).await,
             };
-            let value = json!({ "env": { "variable": "A", "value": "a" } });
+            let value = json!({ "env": { "variable": "A_TOKEN", "value": "a" } });
             let (path, body) = match (&method, is_team) {
                 (&Method::POST, true) => (
                     "/api/secrets".into(),

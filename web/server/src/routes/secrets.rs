@@ -15,7 +15,9 @@ use super::extract::{name, ApiJson, Id};
 use crate::activity::{self, Entry, Outcome, Target};
 use crate::auth::{authorize_change, Access, CurrentUser};
 use crate::error::ApiError;
-use crate::secrets::{self, variable_rule, Scope, SecretValue, SecretView, VariableRule};
+use crate::secrets::{
+    self, variable_rule, Scope, SecretValue, SecretView, VariableRule, CREDENTIAL_ENDINGS,
+};
 use crate::AppState;
 
 pub async fn list(
@@ -194,7 +196,8 @@ fn may_set_required(actor: &CurrentUser, scope: Scope) -> Result<(), ApiError> {
 
 /// Whether `actor` may give a secret there a value with this metadata, or
 /// replace one, given that they may change it. A shared variable that makes
-/// programs run code would let a team's manager into its members' systems.
+/// programs run code would let a team's manager into its members' systems, so
+/// a manager sets only those known to be harmless.
 fn may_set_variable(actor: &CurrentUser, scope: Scope, meta: &Value) -> Result<(), ApiError> {
     let Some(variable) = meta["variable"].as_str() else {
         return Ok(());
@@ -204,7 +207,9 @@ fn may_set_variable(actor: &CurrentUser, scope: Scope, meta: &Value) -> Result<(
         return Ok(());
     }
     Err(ApiError::Refused(format!(
-        "an admin must set the variable {variable}"
+        "an admin must set the variable {variable}: a team's manager may set only names that end \
+         in {}, and none that a known tool acts on; an admin can set any other name",
+        CREDENTIAL_ENDINGS.join(", ")
     )))
 }
 

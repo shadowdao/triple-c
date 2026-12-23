@@ -19,7 +19,7 @@ mod value;
 mod variable;
 
 pub use value::SecretValue;
-pub use variable::{variable_rule, VariableRule};
+pub use variable::{variable_rule, VariableRule, CREDENTIAL_ENDINGS};
 
 /// How long after signing in a user may use shared secrets: their groups are
 /// read at sign-in alone, so they may have left since.

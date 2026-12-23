@@ -144,7 +144,7 @@ impl Setup {
 }
 
 fn env(value: &str) -> Value {
-    json!({ "env": { "variable": "NAME", "value": value } })
+    json!({ "env": { "variable": "APP_TOKEN", "value": value } })
 }
 
 fn own_body(name: &str) -> Value {
@@ -173,7 +173,7 @@ fn each_kind(secret: &str) -> [(&'static str, Value, Value); 4] {
             } }),
             json!({ "host": "git.example.com:3000", "username": "bot" }),
         ),
-        ("env", env(secret), json!({ "variable": "NAME" })),
+        ("env", env(secret), json!({ "variable": "APP_TOKEN" })),
     ]
 }
 
@@ -738,6 +738,17 @@ async fn bad_requests_are_refused_without_quoting_them() {
     setup.done().await;
 }
 
+/// Of the variables a team's manager may set.
+const ENDINGS: [&str; 7] = [
+    "_TOKEN",
+    "_KEY",
+    "_SECRET",
+    "_PASSWORD",
+    "_PASSPHRASE",
+    "_USERNAME",
+    "_USER",
+];
+
 fn variable(name: &str, value: &str) -> Value {
     json!({ "env": { "variable": name, "value": value } })
 }
@@ -780,11 +791,22 @@ async fn reserved_variables_are_refused() {
 }
 
 #[tokio::test]
-async fn a_manager_cannot_set_a_variable_that_runs_code() {
+async fn a_manager_sets_only_variables_known_to_be_harmless() {
     let setup = setup().await;
     let id = setup.team("plain").await;
 
-    for name in ["NODE_OPTIONS", "bash_env", "Https_Proxy"] {
+    for name in [
+        "NODE_OPTIONS",
+        "bash_env",
+        "Https_Proxy",
+        // On no list.
+        "SOME_NEW_TOOL_OPTS",
+        "DATABASE_URL",
+        // The right ending, and still not theirs.
+        "AWS_SECRET_ACCESS_KEY",
+        "node_auth_token",
+        "_TOKEN",
+    ] {
         let value = variable(name, "s3cret");
         let mut body = setup.team_body(name);
         body["value"] = value.clone();
@@ -796,8 +818,13 @@ async fn a_manager_cannot_set_a_variable_that_runs_code() {
             setup.put(setup.manager, id, change.clone()).await,
         ] {
             assert_eq!(reply.status, StatusCode::FORBIDDEN, "{name}");
-            let expected = format!("an admin must set the variable {name}");
-            assert_eq!(message(&reply), expected);
+            let message = message(&reply);
+            let start = format!("an admin must set the variable {name}: ");
+            assert!(message.starts_with(&start), "{message}");
+            for ending in ENDINGS {
+                assert!(message.contains(ending), "{message}");
+            }
+            assert!(!message.contains("s3cret"), "{message}");
         }
         // An outsider learns nothing, and a member no more than before.
         for (user, status) in [
@@ -838,6 +865,28 @@ async fn a_manager_cannot_set_a_variable_that_runs_code() {
         let change = json!({ "name": name, "value": variable(name, "b") });
         let reply = setup.put(setup.manager, own, change).await;
         assert_eq!(reply.status, StatusCode::NO_CONTENT);
+    }
+
+    setup.done().await;
+}
+
+#[tokio::test]
+async fn a_manager_sets_variables_with_the_allowed_endings() {
+    let setup = setup().await;
+
+    for ending in ENDINGS {
+        for name in [
+            format!("MY_APP{ending}"),
+            format!("x{ending}").to_lowercase(),
+        ] {
+            let mut body = setup.team_body(&name);
+            body["value"] = variable(&name, "one");
+            let id = setup.create(setup.manager, body).await;
+            let change = json!({ "name": name, "value": variable(&name, "two") });
+            let reply = setup.put(setup.manager, id, change).await;
+            assert_eq!(reply.status, StatusCode::NO_CONTENT, "{name}");
+            assert_eq!(setup.value(id).await, "two");
+        }
     }
 
     setup.done().await;
@@ -989,7 +1038,7 @@ async fn a_deadlock_asks_to_try_again() {
 async fn changes_to_shared_secrets_are_recorded_with_name_and_scope() {
     let setup = setup().await;
     let id = setup.team("one").await;
-    let change = json!({ "name": "two", "value": variable("OTHER", "other") });
+    let change = json!({ "name": "two", "value": variable("OTHER_TOKEN", "other") });
     setup.put(setup.manager, id, change).await;
     setup.delete(setup.admin, id).await;
     let global = setup.global("three").await;
@@ -1020,7 +1069,7 @@ async fn changes_to_shared_secrets_are_recorded_with_name_and_scope() {
     let of_all = |required| {
         json!({
             "scope": "global", "team_id": null, "kind": "env",
-            "name": "three", "required": required, "meta": { "variable": "NAME" },
+            "name": "three", "required": required, "meta": { "variable": "APP_TOKEN" },
         })
     };
     let changed = |old, new, value| json!({ "old": old, "new": new, "value_changed": value });
@@ -1030,21 +1079,25 @@ async fn changes_to_shared_secrets_are_recorded_with_name_and_scope() {
             "create_secret",
             id,
             "one",
-            of_team("one", "NAME"),
+            of_team("one", "APP_TOKEN"),
         ),
         (
             setup.manager,
             "update_secret",
             id,
             "two",
-            changed(of_team("one", "NAME"), of_team("two", "OTHER"), true),
+            changed(
+                of_team("one", "APP_TOKEN"),
+                of_team("two", "OTHER_TOKEN"),
+                true,
+            ),
         ),
         (
             setup.admin,
             "delete_secret",
             id,
             "two",
-            of_team("two", "OTHER"),
+            of_team("two", "OTHER_TOKEN"),
         ),
         (setup.admin, "create_secret", global, "three", of_all(false)),
         (
