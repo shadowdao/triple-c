@@ -1,0 +1,91 @@
+name: Web Service
+
+# Format, lint and test the web service (web/server). Its tests run against a
+# real PostgreSQL, started here as a throwaway container.
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - "web/**"
+      - ".gitea/workflows/web.yml"
+  workflow_dispatch:
+
+env:
+  # The ephemeral Proxmox runners (eph-pve3-*) ship needrestart, which after
+  # any apt-get install stops at an interactive prompt and hangs the job. See
+  # build-app-preview.yml for why it is suspended rather than set to restart.
+  NEEDRESTART_SUSPEND: "1"
+  NEEDRESTART_MODE: l
+  DEBIAN_FRONTEND: noninteractive
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install system dependencies
+        run: |
+          sudo env NEEDRESTART_SUSPEND=1 NEEDRESTART_MODE=l DEBIAN_FRONTEND=noninteractive apt-get update
+          sudo env NEEDRESTART_SUSPEND=1 NEEDRESTART_MODE=l DEBIAN_FRONTEND=noninteractive apt-get install -y \
+            build-essential pkg-config curl
+
+      - name: Install Rust stable
+        run: |
+          if command -v rustup >/dev/null 2>&1; then
+            rustup update stable
+            rustup default stable
+          else
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable
+          fi
+          export PATH="$HOME/.cargo/bin:$PATH"
+          rustup component add rustfmt clippy
+          rustc --version
+          cargo --version
+
+      # The runners are shared and host-mode: the name is unique to this run,
+      # the port is picked by Docker and bound to loopback only, and the last
+      # step removes the container and its volume whatever happened.
+      - name: Start PostgreSQL
+        run: |
+          PG_NAME="tcw-ci-pg-${{ gitea.run_id }}-$(od -An -N4 -tx4 /dev/urandom | tr -d ' ')"
+          echo "PG_NAME=$PG_NAME" >> "$GITHUB_ENV"
+          docker run -d --name "$PG_NAME" \
+            -e POSTGRES_USER=tcw -e POSTGRES_PASSWORD=tcw -e POSTGRES_DB=tcw \
+            -p 127.0.0.1::5432 postgres:18-alpine
+          # Over TCP: the temporary server that runs while the database is
+          # being initialised listens on the Unix socket only.
+          for _ in $(seq 60); do
+            docker exec "$PG_NAME" pg_isready -q -h 127.0.0.1 -U tcw && break
+            sleep 1
+          done
+          docker exec "$PG_NAME" pg_isready -h 127.0.0.1 -U tcw
+          PORT=$(docker port "$PG_NAME" 5432/tcp | head -n1 | sed 's/.*://')
+          echo "TCW_TEST_DATABASE_URL=postgres://tcw:tcw@127.0.0.1:$PORT/tcw" >> "$GITHUB_ENV"
+
+      - name: Format
+        working-directory: ./web/server
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo fmt --check
+
+      - name: Lint
+        working-directory: ./web/server
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo clippy --locked -- -D warnings
+
+      - name: Test
+        working-directory: ./web/server
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo test --locked
+
+      - name: Remove PostgreSQL
+        if: always()
+        run: |
+          if [ -n "$PG_NAME" ]; then
+            docker rm -f -v "$PG_NAME"
+          fi
