@@ -1,0 +1,126 @@
+//! The activity log: who did what, to what, and how it went.
+//!
+//! Append-only: entries are never changed, and are removed only by [`prune`].
+
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use chrono::{DateTime, Utc};
+use sqlx::{PgConnection, PgPool};
+use uuid::Uuid;
+
+/// The most rows one call to [`list`] returns.
+const MAX_PAGE: u32 = 200;
+
+/// Who acted. `id` is `None` when no known user did.
+#[derive(Debug, Clone)]
+pub struct Actor {
+    pub id: Option<Uuid>,
+    pub label: String,
+}
+
+/// What was acted on.
+#[derive(Debug, Clone)]
+pub struct Target {
+    pub kind: &'static str,
+    pub id: Option<Uuid>,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum Outcome {
+    Ok,
+    Refused,
+    Failed,
+}
+
+impl Outcome {
+    fn as_str(self) -> &'static str {
+        match self {
+            Outcome::Ok => "ok",
+            Outcome::Refused => "refused",
+            Outcome::Failed => "failed",
+        }
+    }
+}
+
+/// One thing that happened.
+#[derive(Debug, Clone)]
+pub struct Entry {
+    pub actor: Actor,
+    pub action: &'static str,
+    pub target: Option<Target>,
+    pub result: Outcome,
+    /// Free-form context, stored and shown as it is. It must never hold a
+    /// secret value, and neither may any other field of an entry.
+    pub detail: serde_json::Value,
+}
+
+/// A stored entry.
+#[derive(Debug, sqlx::FromRow)]
+pub struct Row {
+    pub id: i64,
+    pub at: DateTime<Utc>,
+    pub actor_id: Option<Uuid>,
+    pub actor_label: String,
+    pub action: String,
+    pub target_kind: Option<String>,
+    pub target_id: Option<Uuid>,
+    pub target_label: Option<String>,
+    pub result: String,
+    pub detail: serde_json::Value,
+}
+
+/// Adds an entry. Pass the transaction that makes the change being recorded,
+/// so that neither can be saved without the other.
+pub async fn record(tx: &mut PgConnection, entry: Entry) -> Result<()> {
+    let (kind, id, label) = match entry.target {
+        Some(target) => (Some(target.kind), target.id, Some(target.label)),
+        None => (None, None, None),
+    };
+    sqlx::query(
+        "INSERT INTO activity
+             (actor_id, actor_label, action, target_kind, target_id, target_label, result, detail)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+    )
+    .bind(entry.actor.id)
+    .bind(entry.actor.label)
+    .bind(entry.action)
+    .bind(kind)
+    .bind(id)
+    .bind(label)
+    .bind(entry.result.as_str())
+    .bind(entry.detail)
+    .execute(tx)
+    .await
+    .context("cannot record activity")?;
+    Ok(())
+}
+
+/// Entries newest first, at most 200. `before` is the last id of the page
+/// already seen.
+pub async fn list(pool: &PgPool, before: Option<i64>, limit: u32) -> Result<Vec<Row>> {
+    sqlx::query_as(
+        "SELECT id, at, actor_id, actor_label, action, target_kind, target_id, target_label,
+                result, detail
+         FROM activity
+         WHERE $1::bigint IS NULL OR id < $1
+         ORDER BY id DESC
+         LIMIT $2",
+    )
+    .bind(before)
+    .bind(i64::from(limit.min(MAX_PAGE)))
+    .fetch_all(pool)
+    .await
+    .context("cannot list activity")
+}
+
+/// Removes entries older than `older_than`, and says how many there were.
+pub async fn prune(pool: &PgPool, older_than: Duration) -> Result<u64> {
+    let done = sqlx::query("DELETE FROM activity WHERE at < now() - make_interval(secs => $1)")
+        .bind(older_than.as_secs_f64())
+        .execute(pool)
+        .await
+        .context("cannot prune activity")?;
+    Ok(done.rows_affected())
+}

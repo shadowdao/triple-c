@@ -3,7 +3,9 @@
 use axum::routing::get;
 use axum::{Json, Router};
 
+pub mod activity;
 pub mod config;
+pub mod db;
 pub mod error;
 
 /// The application: every route the service answers.
