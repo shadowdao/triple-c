@@ -10,6 +10,8 @@ use axum::Json;
 pub enum ApiError {
     NotFound,
     Forbidden,
+    /// With a reason, for someone who may know that what they asked for exists.
+    Refused(String),
     Unauthenticated,
     Invalid(String),
     Conflict(String),
@@ -20,8 +22,22 @@ pub enum ApiError {
 
 impl From<anyhow::Error> for ApiError {
     fn from(cause: anyhow::Error) -> ApiError {
+        if is_deadlock(&cause) {
+            tracing::warn!("a change was given up: {cause:#}");
+            return ApiError::Conflict("another change got in the way; try again".into());
+        }
         ApiError::Internal(cause)
     }
+}
+
+/// Whether the database ended the transaction because it and another waited
+/// for each other. Nothing of it was saved.
+fn is_deadlock(cause: &anyhow::Error) -> bool {
+    cause
+        .chain()
+        .filter_map(|cause| cause.downcast_ref::<sqlx::Error>())
+        .filter_map(sqlx::Error::as_database_error)
+        .any(|error| error.code().as_deref() == Some("40P01"))
 }
 
 impl IntoResponse for ApiError {
@@ -29,6 +45,7 @@ impl IntoResponse for ApiError {
         let (status, message) = match self {
             ApiError::NotFound => (StatusCode::NOT_FOUND, "not found".into()),
             ApiError::Forbidden => (StatusCode::FORBIDDEN, "forbidden".into()),
+            ApiError::Refused(message) => (StatusCode::FORBIDDEN, message),
             ApiError::Unauthenticated => (StatusCode::UNAUTHORIZED, "not signed in".into()),
             ApiError::Invalid(message) => (StatusCode::BAD_REQUEST, message),
             ApiError::Conflict(message) => (StatusCode::CONFLICT, message),
@@ -68,6 +85,11 @@ mod tests {
         for (error, status, message) in [
             (ApiError::NotFound, StatusCode::NOT_FOUND, "not found"),
             (ApiError::Forbidden, StatusCode::FORBIDDEN, "forbidden"),
+            (
+                ApiError::Refused("ask an admin".into()),
+                StatusCode::FORBIDDEN,
+                "ask an admin",
+            ),
             (
                 ApiError::Unauthenticated,
                 StatusCode::UNAUTHORIZED,

@@ -288,8 +288,11 @@ async fn database_and_activity_log_hold_no_value() {
     let setup = setup().await;
     let mut created = 0;
     for (kind, value, _) in each_kind(MARKER) {
-        for scope in ["global", "user"] {
-            let body = json!({ "scope": scope, "name": kind, "value": value });
+        for scope in ["global", "team", "user"] {
+            let mut body = json!({ "scope": scope, "name": kind, "value": value });
+            if scope == "team" {
+                body["team_id"] = json!(setup.team);
+            }
             let id = setup.create(setup.admin, body).await;
             let change = json!({ "name": format!("{kind}-2"), "value": value });
             let reply = setup.put(setup.admin, id, change).await;
@@ -735,26 +738,244 @@ async fn bad_requests_are_refused_without_quoting_them() {
     setup.done().await;
 }
 
+fn variable(name: &str, value: &str) -> Value {
+    json!({ "env": { "variable": name, "value": value } })
+}
+
 #[tokio::test]
 async fn reserved_variables_are_refused() {
     let setup = setup().await;
+    let global = setup.global("global").await;
+    let own = setup.own(setup.admin, "own").await;
 
-    for (variable, named) in [
-        ("PATH", "PATH"),
-        ("HOME", "HOME"),
-        ("LD_PRELOAD", "LD_PRELOAD"),
-        ("LD_LIBRARY_PATH", "LD_LIBRARY_PATH"),
-        ("TRIPLEC_TOKEN", "TRIPLEC_"),
+    for name in [
+        "PATH",
+        "HOME",
+        "LD_PRELOAD",
+        "LD_LIBRARY_PATH",
+        "LD_AUDIT",
+        "TRIPLEC_TOKEN",
+        "TRIPLE_C_TOKEN",
     ] {
-        let mut body = own_body("a");
-        body["value"]["env"]["variable"] = variable.into();
-        let reply = setup.post(setup.member, body).await;
-        assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{variable}");
-        let message = message(&reply);
-        let mut words = message.split([' ', ',']);
-        assert!(words.any(|word| word == named), "{message}");
+        for name in [name.to_owned(), name.to_lowercase()] {
+            let value = variable(&name, "s3cret");
+            for (scope, id) in [("global", global), ("user", own)] {
+                let body = json!({ "scope": scope, "name": "a", "value": value });
+                let change = json!({ "name": "a", "value": value });
+                for reply in [
+                    setup.post(setup.admin, body).await,
+                    setup.put(setup.admin, id, change).await,
+                ] {
+                    assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{name}");
+                    let message = message(&reply);
+                    assert!(message.split(' ').any(|word| word == name), "{message}");
+                    assert!(!message.contains("s3cret"), "{message}");
+                }
+            }
+        }
     }
-    assert_eq!(count(&setup.pool, "secrets").await, 0);
+    assert_eq!(count(&setup.pool, "secrets").await, 2);
+
+    setup.done().await;
+}
+
+#[tokio::test]
+async fn a_manager_cannot_set_a_variable_that_runs_code() {
+    let setup = setup().await;
+    let id = setup.team("plain").await;
+
+    for name in ["NODE_OPTIONS", "bash_env", "Https_Proxy"] {
+        let value = variable(name, "s3cret");
+        let mut body = setup.team_body(name);
+        body["value"] = value.clone();
+        let change = json!({ "name": "plain", "value": value });
+
+        // To a variable of this sort.
+        for reply in [
+            setup.post(setup.manager, body.clone()).await,
+            setup.put(setup.manager, id, change.clone()).await,
+        ] {
+            assert_eq!(reply.status, StatusCode::FORBIDDEN, "{name}");
+            let expected = format!("an admin must set the variable {name}");
+            assert_eq!(message(&reply), expected);
+        }
+        // An outsider learns nothing, and a member no more than before.
+        for (user, status) in [
+            (setup.outsider, StatusCode::NOT_FOUND),
+            (setup.member, StatusCode::FORBIDDEN),
+        ] {
+            for reply in [
+                setup.post(user, body.clone()).await,
+                setup.put(user, id, change.clone()).await,
+            ] {
+                assert_eq!(reply.status, status, "{name}");
+                assert!(!reply.text().contains(name), "{}", reply.text());
+            }
+        }
+        assert_eq!(setup.value(id).await, MARKER);
+
+        let set = setup.create(setup.admin, body).await;
+        // From one: neither its value nor its variable, but all the rest.
+        for value in [variable(name, "other"), env("other")] {
+            let change = json!({ "name": name, "value": value });
+            let reply = setup.put(setup.manager, set, change).await;
+            assert_eq!(reply.status, StatusCode::FORBIDDEN, "{name}");
+            assert_eq!(setup.value(set).await, "s3cret");
+        }
+        let renamed = json!({ "name": format!("{name}-2") });
+        let reply = setup.put(setup.manager, set, renamed).await;
+        assert_eq!(reply.status, StatusCode::NO_CONTENT);
+        let change = json!({ "name": name, "value": variable(name, "other") });
+        let reply = setup.put(setup.admin, set, change).await;
+        assert_eq!(reply.status, StatusCode::NO_CONTENT);
+        assert_eq!(setup.value(set).await, "other");
+        let reply = setup.delete(setup.manager, set).await;
+        assert_eq!(reply.status, StatusCode::NO_CONTENT);
+
+        // Their own reach nobody else.
+        let body = json!({ "scope": "user", "name": name, "value": variable(name, "a") });
+        let own = setup.create(setup.manager, body).await;
+        let change = json!({ "name": name, "value": variable(name, "b") });
+        let reply = setup.put(setup.manager, own, change).await;
+        assert_eq!(reply.status, StatusCode::NO_CONTENT);
+    }
+
+    setup.done().await;
+}
+
+#[tokio::test]
+async fn usable_secrets_say_who_changed_them_last() {
+    let setup = setup().await;
+    let team = setup.team("team").await;
+    setup.own(setup.member, "own").await;
+    setup.own(setup.admin, "other").await;
+    let changed_by = async || -> Vec<(String, Option<String>)> {
+        let usable = secrets::usable_by(&setup.pool, setup.member, Utc::now()).await;
+        let usable = usable.unwrap().into_iter();
+        usable.map(|view| (view.name, view.changed_by)).collect()
+    };
+    let by = |name: &str, label: &str| (name.to_owned(), Some(format!("{label}@example.com")));
+
+    assert_eq!(changed_by().await, [by("own", "max"), by("team", "lea")]);
+    let change = json!({ "name": "team", "value": env("other") });
+    setup.put(setup.admin, team, change).await;
+    assert_eq!(changed_by().await, [by("own", "max"), by("team", "root")]);
+    // Not a change.
+    setup
+        .put(setup.manager, team, json!({ "name": "team" }))
+        .await;
+    assert_eq!(changed_by().await, [by("own", "max"), by("team", "root")]);
+
+    setup.done().await;
+}
+
+#[tokio::test]
+async fn names_are_trimmed() {
+    let setup = setup().await;
+    let id = setup.global("  deploy\u{a0}").await;
+    assert_eq!(setup.shown(id).await["name"], "deploy");
+    let other = setup.global("other").await;
+
+    let body = json!({ "scope": "global", "name": "deploy ", "value": env("a") });
+    for reply in [
+        setup.post(setup.admin, body).await,
+        setup
+            .put(setup.admin, other, json!({ "name": " deploy" }))
+            .await,
+    ] {
+        assert_eq!(reply.status, StatusCode::CONFLICT);
+    }
+    // The same name, so nothing to record.
+    let reply = setup
+        .put(setup.admin, id, json!({ "name": " deploy " }))
+        .await;
+    assert_eq!(reply.status, StatusCode::NO_CONTENT);
+    assert_eq!(count(&setup.pool, "activity").await, 2);
+    // The limit is on what is kept.
+    setup.global(&format!(" {} ", "a".repeat(100))).await;
+
+    setup.done().await;
+}
+
+/// The database's own time.
+async fn clock(pool: &PgPool) -> DateTime<Utc> {
+    sqlx::query_scalar("SELECT clock_timestamp()")
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn the_time_of_a_change_is_when_it_was_made() {
+    let setup = setup().await;
+    let id = setup.own(setup.member, "one").await;
+
+    for (method, path) in [
+        (Method::POST, "/api/secrets".to_owned()),
+        (Method::PUT, format!("/api/secrets/{id}")),
+    ] {
+        // Its transaction starts, and then has to wait for the user's row.
+        let client = setup.client(setup.member).await;
+        let mut hold = setup.pool.begin().await.unwrap();
+        sqlx::query("SELECT 1 FROM users FOR UPDATE")
+            .execute(&mut *hold)
+            .await
+            .unwrap();
+        let holder = process_id(&mut hold).await;
+        let body = match method == Method::POST {
+            true => own_body("two"),
+            false => json!({ "name": "three" }),
+        };
+        let change = tokio::spawn(async move { client.send(method, &path, Some(body)).await });
+        wait_for_blocked(&setup.pool, holder, 1).await;
+        let released = clock(&setup.pool).await;
+        hold.commit().await.unwrap();
+        assert!(change.await.unwrap().status.is_success());
+
+        let latest: DateTime<Utc> = sqlx::query_scalar("SELECT max(updated_at) FROM secrets")
+            .fetch_one(&setup.pool)
+            .await
+            .unwrap();
+        assert!(latest > released, "{latest} {released}");
+    }
+
+    setup.done().await;
+}
+
+#[tokio::test]
+async fn a_deadlock_asks_to_try_again() {
+    let setup = setup().await;
+    let one = setup.global("one").await;
+    let two = setup.global("two").await;
+    let mut hold = setup.pool.begin().await.unwrap();
+    sqlx::query("UPDATE secrets SET name = 'free' WHERE id = $1")
+        .bind(two)
+        .execute(&mut *hold)
+        .await
+        .unwrap();
+    let holder = process_id(&mut hold).await;
+    // Has the first row, and waits to hear whether the name is free.
+    let client = setup.client(setup.admin).await;
+    let change = tokio::spawn(async move {
+        let path = format!("/api/secrets/{one}");
+        let body = json!({ "name": "two" });
+        client.send(Method::PUT, &path, Some(body)).await
+    });
+    wait_for_blocked(&setup.pool, holder, 1).await;
+
+    // Now each waits for the other. The one that waited first notices first.
+    sqlx::query("SELECT 1 FROM secrets WHERE id = $1 FOR UPDATE")
+        .bind(one)
+        .execute(&mut *hold)
+        .await
+        .unwrap();
+    hold.rollback().await.unwrap();
+
+    let reply = change.await.unwrap();
+    assert_eq!(reply.status, StatusCode::CONFLICT, "{}", reply.text());
+    let expected = "another change got in the way; try again";
+    assert_eq!(message(&reply), expected);
+    assert_eq!(count(&setup.pool, "activity").await, 2);
 
     setup.done().await;
 }
@@ -763,7 +984,7 @@ async fn reserved_variables_are_refused() {
 async fn changes_to_shared_secrets_are_recorded_with_name_and_scope() {
     let setup = setup().await;
     let id = setup.team("one").await;
-    let change = json!({ "name": "two", "value": env("other") });
+    let change = json!({ "name": "two", "value": variable("OTHER", "other") });
     setup.put(setup.manager, id, change).await;
     setup.delete(setup.admin, id).await;
     let global = setup.global("three").await;
@@ -785,16 +1006,16 @@ async fn changes_to_shared_secrets_are_recorded_with_name_and_scope() {
             )
         })
         .collect();
-    let of_team = |name, required| {
+    let of_team = |name, variable| {
         json!({
             "scope": "team", "team_id": setup.team, "kind": "env",
-            "name": name, "required": required,
+            "name": name, "required": false, "meta": { "variable": variable },
         })
     };
     let of_all = |required| {
         json!({
             "scope": "global", "team_id": null, "kind": "env",
-            "name": "three", "required": required,
+            "name": "three", "required": required, "meta": { "variable": "NAME" },
         })
     };
     let changed = |old, new, value| json!({ "old": old, "new": new, "value_changed": value });
@@ -804,21 +1025,21 @@ async fn changes_to_shared_secrets_are_recorded_with_name_and_scope() {
             "create_secret",
             id,
             "one",
-            of_team("one", false),
+            of_team("one", "NAME"),
         ),
         (
             setup.manager,
             "update_secret",
             id,
             "two",
-            changed(of_team("one", false), of_team("two", false), true),
+            changed(of_team("one", "NAME"), of_team("two", "OTHER"), true),
         ),
         (
             setup.admin,
             "delete_secret",
             id,
             "two",
-            of_team("two", false),
+            of_team("two", "OTHER"),
         ),
         (setup.admin, "create_secret", global, "three", of_all(false)),
         (

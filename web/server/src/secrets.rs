@@ -16,8 +16,10 @@ use crate::error::ApiError;
 use crate::teams;
 
 mod value;
+mod variable;
 
 pub use value::SecretValue;
+pub use variable::{variable_rule, VariableRule};
 
 /// How long after signing in a user may use shared secrets: their groups are
 /// read at sign-in alone, so they may have left since.
@@ -70,13 +72,16 @@ pub struct SecretView {
     /// Raised with every new value.
     pub version: i32,
     pub updated_at: DateTime<Utc>,
+    /// The label of whoever changed it last, as it was then.
+    pub changed_by: Option<String>,
     pub can_manage: bool,
 }
 
 /// The columns of a [`Row`], from `secrets s`.
 macro_rules! columns {
     () => {
-        "s.id, s.team_id, s.user_id, s.kind, s.name, s.meta, s.required, s.version, s.updated_at"
+        "s.id, s.team_id, s.user_id, s.kind, s.name, s.meta, s.required, s.version, s.updated_at, \
+         s.changed_by"
     };
 }
 
@@ -91,6 +96,7 @@ struct Row {
     required: bool,
     version: i32,
     updated_at: DateTime<Utc>,
+    changed_by: Option<String>,
 }
 
 impl Row {
@@ -113,6 +119,7 @@ impl Row {
             required: self.required,
             version: self.version,
             updated_at: self.updated_at,
+            changed_by: self.changed_by,
             can_manage,
         }
     }
@@ -346,12 +353,14 @@ pub async fn insert(
     name: &str,
     required: bool,
     value: &SecretValue,
+    actor: &CurrentUser,
 ) -> Result<SecretView, ApiError> {
     // The store fills in what is sealed, in this transaction.
     let row: Row = sqlx::query_as(concat!(
         "INSERT INTO secrets AS s
-             (id, scope, team_id, user_id, kind, name, meta, required, sealed)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, '')
+             (id, scope, team_id, user_id, kind, name, meta, required, changed_by,
+              updated_at, sealed)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, clock_timestamp(), '')
          RETURNING ",
         columns!()
     ))
@@ -363,6 +372,7 @@ pub async fn insert(
     .bind(name)
     .bind(value.meta())
     .bind(required)
+    .bind(&actor.label)
     .fetch_one(&mut **tx)
     .await
     .map_err(|error| refused(error, "cannot create a secret"))?;
@@ -379,10 +389,11 @@ pub async fn update(
     name: &str,
     required: bool,
     value: Option<&SecretValue>,
+    actor: &CurrentUser,
 ) -> Result<(), ApiError> {
     sqlx::query(
         "UPDATE secrets SET name = $2, required = $3, meta = coalesce($4, meta),
-             version = version + $5, updated_at = now()
+             version = version + $5, changed_by = $6, updated_at = clock_timestamp()
          WHERE id = $1",
     )
     .bind(secret.id)
@@ -390,6 +401,7 @@ pub async fn update(
     .bind(required)
     .bind(value.map(SecretValue::meta))
     .bind(i32::from(value.is_some()))
+    .bind(&actor.label)
     .execute(&mut **tx)
     .await
     .map_err(|error| refused(error, "cannot change a secret"))?;
@@ -416,6 +428,6 @@ fn refused(error: sqlx::Error, context: &'static str) -> ApiError {
         Some("secrets_name_per_owner") => {
             ApiError::Conflict("there is already a secret with this name".into())
         }
-        _ => ApiError::Internal(anyhow::Error::new(error).context(context)),
+        _ => anyhow::Error::new(error).context(context).into(),
     }
 }

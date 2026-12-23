@@ -8,11 +8,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use zeroize::Zeroizing;
 
+use super::variable::{variable_rule, VariableRule};
 use crate::error::ApiError;
 
 const MAX_BYTES: usize = 64 * 1024;
-const RESERVED: [&str; 4] = ["PATH", "HOME", "LD_PRELOAD", "LD_LIBRARY_PATH"];
-const RESERVED_PREFIX: &str = "TRIPLEC_";
+const MAX_USERNAME: usize = 256;
+const MAX_VARIABLE: usize = 128;
 
 /// A secret's value. In JSON, both in requests and sealed, it is
 /// `{"<kind>": {<fields>}}`.
@@ -94,7 +95,8 @@ impl SecretValue {
     }
 
     /// Whether every field will do. An error names the field and does not
-    /// quote it.
+    /// quote it, except for a reserved variable's name. Whether a variable is
+    /// for admins depends on more than the value, and is not checked here.
     pub fn check(&self) -> Result<(), ApiError> {
         match self {
             SecretValue::AnthropicApiKey { key } => check_word("key", key),
@@ -116,6 +118,11 @@ impl SecretValue {
                     return invalid("host must be a host name or address, with or without a port");
                 }
                 check_word("username", username)?;
+                if username.chars().count() > MAX_USERNAME {
+                    return invalid(format!(
+                        "username must be at most {MAX_USERNAME} characters"
+                    ));
+                }
                 check_word("token", token)
             }
             SecretValue::Env { variable, value } => {
@@ -204,18 +211,18 @@ fn check_region(region: &str) -> Result<(), ApiError> {
 }
 
 fn check_variable(variable: &str) -> Result<(), ApiError> {
-    check_size("variable", variable)?;
     let known = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_';
-    if variable.as_bytes()[0].is_ascii_digit() || !variable.bytes().all(known) {
-        return invalid(
-            "variable must be letters, digits and underscores, and not start with a digit",
-        );
-    }
-    if RESERVED.contains(&variable) || variable.starts_with(RESERVED_PREFIX) {
+    if !(1..=MAX_VARIABLE).contains(&variable.len())
+        || variable.starts_with(|c: char| c.is_ascii_digit())
+        || !variable.bytes().all(known)
+    {
         return invalid(format!(
-            "variable must not be {} or start with {RESERVED_PREFIX}",
-            RESERVED.join(", ")
+            "variable must be 1 to {MAX_VARIABLE} letters, digits and underscores, \
+             and not start with a digit"
         ));
+    }
+    if variable_rule(variable) == VariableRule::Nobody {
+        return invalid(format!("variable {variable} is reserved"));
     }
     Ok(())
 }
@@ -367,7 +374,15 @@ mod tests {
 
     #[test]
     fn git_usernames_are_words() {
-        for (username, good) in [("bot", true), ("a@b.c", true), ("", false), ("a b", false)] {
+        let (longest, too_long) = ("é".repeat(256), "é".repeat(257));
+        for (username, good) in [
+            ("bot", true),
+            ("a@b.c", true),
+            (&*longest, true),
+            ("", false),
+            ("a b", false),
+            (&*too_long, false),
+        ] {
             let value = SecretValue::Git {
                 host: "git.example.com".into(),
                 username: username.into(),
@@ -389,10 +404,11 @@ mod tests {
 
     #[test]
     fn variables() {
-        for good in ["A", "_", "a1", "PATHS", "MY_PATH", "path", "TRIPLEC"] {
+        let (longest, too_long) = ("A".repeat(128), "A".repeat(129));
+        for good in ["A", "_", "a1", "PATHS", "MY_PATH", "TRIPLEC", &longest] {
             assert!(check_variable(good).is_ok(), "{good}");
         }
-        for bad in ["", "1A", "A-B", "A B", "A=B", "A\n", "É", "A\0"] {
+        for bad in ["", "1A", "A-B", "A B", "A=B", "A\n", "É", "A\0", &too_long] {
             assert!(check_variable(bad).is_err(), "{bad:?}");
         }
     }

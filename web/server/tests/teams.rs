@@ -408,10 +408,26 @@ async fn names_and_groups_are_checked() {
     let long_name = "é".repeat(100);
     let long_group = "é".repeat(256);
     let dev = setup.team(&long_name, &long_group, Some("a")).await;
-    // Any other character will do, and nothing is trimmed away.
-    setup
-        .team(" Dev & Ops ", "CN=a b,OU=c/d", Some(&long_group))
+    // Any other character will do. Only the name is trimmed: groups are
+    // matched as they are.
+    let other = setup
+        .team(" Dev & Ops ", " CN=a b,OU=c/d ", Some(&long_group))
         .await;
+    let listed = setup.admin.get("/api/teams").await.json();
+    assert_eq!(listed[0]["name"], "Dev & Ops");
+    assert_eq!(listed[0]["oidc_group"], " CN=a b,OU=c/d ");
+    let same_name = json!({ "name": "Dev & Ops ", "oidc_group": "new" });
+    for reply in [
+        setup.create(same_name.clone()).await,
+        setup.update(dev, same_name.clone()).await,
+    ] {
+        assert_eq!(reply.status, StatusCode::CONFLICT);
+    }
+    let unchanged = json!({
+        "name": "Dev & Ops  ", "oidc_group": " CN=a b,OU=c/d ", "manager_group": long_group,
+    });
+    let reply = setup.update(other, unchanged).await;
+    assert_eq!(reply.status, StatusCode::NO_CONTENT);
 
     let valid = json!({ "name": "n", "oidc_group": "g", "manager_group": "m" });
     for (field, limit) in [("name", 100), ("oidc_group", 256), ("manager_group", 256)] {

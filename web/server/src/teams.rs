@@ -150,7 +150,7 @@ fn refused(error: sqlx::Error, context: &'static str) -> ApiError {
     let taken = match constraint {
         Some("teams_name_key") => "name",
         Some("teams_oidc_group_key") => "OIDC group",
-        _ => return ApiError::Internal(anyhow::Error::new(error).context(context)),
+        _ => return anyhow::Error::new(error).context(context).into(),
     };
     ApiError::Conflict(format!("there is already a team with this {taken}"))
 }

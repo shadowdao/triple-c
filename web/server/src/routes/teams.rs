@@ -9,14 +9,13 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use uuid::Uuid;
 
-use super::extract::{check_text, ApiJson, Id};
+use super::extract::{check_text, name, ApiJson, Id};
 use crate::activity::{self, Entry, Outcome, Target};
 use crate::auth::{authorize_change, Access, CurrentUser};
 use crate::error::ApiError;
 use crate::teams::{self, Team};
 use crate::AppState;
 
-const MAX_NAME: usize = 100;
 const MAX_GROUP: usize = 256;
 
 pub async fn list(
@@ -42,17 +41,17 @@ pub struct Fields {
 }
 
 impl Fields {
-    /// The team with these fields, if they will do. They are kept exactly as
-    /// given: groups are matched as the provider writes them.
+    /// The team with these fields, if they will do. Groups are kept exactly as
+    /// given: they are matched as the provider writes them.
     fn into_team(self, id: Uuid) -> Result<Team, ApiError> {
-        check_text("name", &self.name, MAX_NAME)?;
+        let name = name(&self.name)?;
         check_text("oidc_group", &self.oidc_group, MAX_GROUP)?;
         if let Some(group) = &self.manager_group {
             check_text("manager_group", group, MAX_GROUP)?;
         }
         Ok(Team {
             id,
-            name: self.name,
+            name,
             oidc_group: self.oidc_group,
             manager_group: self.manager_group,
         })

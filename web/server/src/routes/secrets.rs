@@ -11,14 +11,12 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use uuid::Uuid;
 
-use super::extract::{check_text, ApiJson, Id};
+use super::extract::{name, ApiJson, Id};
 use crate::activity::{self, Entry, Outcome, Target};
 use crate::auth::{authorize_change, Access, CurrentUser};
 use crate::error::ApiError;
-use crate::secrets::{self, Scope, SecretValue, SecretView};
+use crate::secrets::{self, variable_rule, Scope, SecretValue, SecretView, VariableRule};
 use crate::AppState;
-
-const MAX_NAME: usize = 100;
 
 pub async fn list(
     State(state): State<AppState>,
@@ -66,7 +64,7 @@ pub async fn create(
     ApiJson(new): ApiJson<New>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     let scope = scope(new.scope, new.team_id, user.id)?;
-    check_text("name", &new.name, MAX_NAME)?;
+    let name = name(&new.name)?;
     new.value.check()?;
     let mut tx = state.pool.begin().await.context("cannot create a secret")?;
     let actor = authorize_change(&mut tx, &user, Access::SignedIn, None).await?;
@@ -74,13 +72,15 @@ pub async fn create(
     if new.required {
         may_set_required(&actor, scope)?;
     }
+    may_set_variable(&actor, scope, &new.value.meta())?;
     let secret = secrets::insert(
         &mut tx,
         &state.secrets,
         scope,
-        &new.name,
+        &name,
         new.required,
         &new.value,
+        &actor,
     )
     .await?;
     let detail = values(&secret);
@@ -109,9 +109,9 @@ pub async fn update(
 ) -> Result<StatusCode, ApiError> {
     let scope_name = change.scope.or(change.team_id.map(|_| ScopeName::Team));
     let scope = scope_name
-        .map(|name| scope(name, change.team_id, user.id))
+        .map(|scope_name| scope(scope_name, change.team_id, user.id))
         .transpose()?;
-    check_text("name", &change.name, MAX_NAME)?;
+    let name = name(&change.name)?;
     if let Some(value) = &change.value {
         value.check()?;
     }
@@ -128,14 +128,29 @@ pub async fn update(
     if required != old.required {
         may_set_required(&actor, old.scope)?;
     }
-    if change.value.is_none() && change.name == old.name && required == old.required {
+    let value = change.value.as_ref();
+    let meta = value.map_or_else(|| old.meta.clone(), SecretValue::meta);
+    if value.is_some() {
+        may_set_variable(&actor, old.scope, &old.meta)?;
+        may_set_variable(&actor, old.scope, &meta)?;
+    }
+    if value.is_none() && name == old.name && required == old.required {
         return Ok(StatusCode::NO_CONTENT);
     }
-    let value = change.value.as_ref();
-    secrets::update(&mut tx, &state.secrets, &old, &change.name, required, value).await?;
-    let new = SecretView {
-        name: change.name,
+    secrets::update(
+        &mut tx,
+        &state.secrets,
+        &old,
+        &name,
         required,
+        value,
+        &actor,
+    )
+    .await?;
+    let new = SecretView {
+        name,
+        required,
+        meta,
         ..old.clone()
     };
     let detail = json!({
@@ -177,6 +192,22 @@ fn may_set_required(actor: &CurrentUser, scope: Scope) -> Result<(), ApiError> {
     Ok(())
 }
 
+/// Whether `actor` may give a secret there a value with this metadata, or
+/// replace one, given that they may change it. A shared variable that makes
+/// programs run code would let a team's manager into its members' systems.
+fn may_set_variable(actor: &CurrentUser, scope: Scope, meta: &Value) -> Result<(), ApiError> {
+    let Some(variable) = meta["variable"].as_str() else {
+        return Ok(());
+    };
+    let is_own = matches!(scope, Scope::User(_));
+    if is_own || actor.is_admin || variable_rule(variable) == VariableRule::Anyone {
+        return Ok(());
+    }
+    Err(ApiError::Refused(format!(
+        "an admin must set the variable {variable}"
+    )))
+}
+
 fn shown(secret: &SecretView) -> Value {
     json!({
         "id": secret.id,
@@ -199,6 +230,7 @@ fn values(secret: &SecretView) -> Value {
         "team_id": secret.scope.team_id(),
         "kind": secret.kind,
         "name": secret.name,
+        "meta": secret.meta,
         "required": secret.required,
     })
 }

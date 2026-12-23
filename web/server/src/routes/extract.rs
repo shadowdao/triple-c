@@ -61,7 +61,18 @@ pub fn parameters(query: Option<String>) -> HashMap<String, String> {
         .collect()
 }
 
-/// Whether a name of any sort will do. The error names the field and does not
+const MAX_NAME: usize = 100;
+
+/// The name of a team or a secret, without the spaces around it, so that two
+/// names that look the same are the same.
+pub fn name(given: &str) -> Result<String, ApiError> {
+    // Control characters stay, to be refused.
+    let name = given.trim_matches(|c: char| c.is_whitespace() && !c.is_control());
+    check_text("name", name, MAX_NAME)?;
+    Ok(name.to_owned())
+}
+
+/// Whether a text of any sort will do. The error names the field and does not
 /// quote the value.
 pub fn check_text(field: &str, value: &str, max: usize) -> Result<(), ApiError> {
     let blank = value.trim().is_empty();
