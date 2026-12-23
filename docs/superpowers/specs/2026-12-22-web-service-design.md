@@ -65,9 +65,9 @@ team at work (user).
 ```
 browser ──HTTPS/WSS──► reverse proxy ──► triple-c-web (container) ──► PostgreSQL
                                           │   ▲
-                      Proxmox / AWS APIs ◄┘   │ WSS, dialled out by the agent
+                      Proxmox / AWS APIs ◄┘   │ WSS, dialled out by the connector
                                               │
-                                   system: workspace image + triple-c-agent
+                                   system: connector + workspace image
 ```
 
 ### Components
