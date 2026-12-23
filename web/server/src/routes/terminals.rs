@@ -12,6 +12,11 @@
 //! One task sees to each. At most 256 KiB wait in it in either direction: a
 //! message from one side, what is in the pipe between them, and a piece on its
 //! way to the other side.
+//!
+//! As much again can be on its way to the browser. The buffers of the kernel
+//! and of a proxy would take megabytes, which on a slow link means minutes: so
+//! what has arrived is counted, by the answers to pings that say how much was
+//! sent before them.
 
 use std::convert::Infallible;
 use std::future::{pending, Future};
@@ -53,6 +58,10 @@ const MAX_MESSAGE: usize = 64 * 1024;
 const PIECE: usize = 16 * 1024;
 /// What waits in the pipe, in each direction.
 const PIPE: usize = 256 * 1024 - MAX_PIECE - PIECE;
+/// The most that is on its way to a browser.
+const ON_THE_WAY: u64 = 256 * 1024;
+/// After how much output there is a ping, besides those from time to time.
+const PING_AFTER: u64 = 64 * 1024;
 /// The most columns or rows.
 const MAX_SIZE: u16 = 1000;
 
@@ -437,7 +446,10 @@ impl Wanted<'_> {
         let (near, far) = tokio::io::duplex(PIPE);
         let (shown, typing) = split(near);
         let (size, sizes) = watch::channel(self.size);
-        let (heard, answers) = watch::channel(Instant::now());
+        let (heard, answers) = watch::channel(Heard {
+            at: Instant::now(),
+            arrived: 0,
+        });
         let (exited, exit) = oneshot::channel();
         let on_system = async {
             let Ok(code) = run(&agent, attached, far, sizes).await else {
@@ -460,7 +472,7 @@ impl Wanted<'_> {
         // half-way in sending something and then started again.
         tokio::select! {
             close = on_system => Some(close),
-            close = show(sink, shown, exit, timing) => close,
+            close = show(sink, shown, exit, answers.clone(), timing) => close,
             () = receive(stream, typing, size, heard, used) => None,
             () = silence(answers, timing.silent) => None,
         }
@@ -537,6 +549,13 @@ async fn print(
     }
 }
 
+/// The browser's last answer to a ping.
+struct Heard {
+    at: Instant,
+    /// How much output the browser had by then.
+    arrived: u64,
+}
+
 /// Sends the browser what the terminal shows, and pings. Returns when the
 /// browser has everything and is to be closed, or takes nothing more. `exit`
 /// says with what code the terminal ended, or how to close if it did not.
@@ -544,6 +563,7 @@ async fn show(
     sink: &mut SplitSink<WebSocket, Message>,
     mut pipe: ReadHalf<DuplexStream>,
     exit: oneshot::Receiver<Result<i64, Close>>,
+    mut answers: watch::Receiver<Heard>,
     timing: TerminalTiming,
 ) -> Option<Close> {
     let mut pings = interval_at(Instant::now() + timing.ping_every, timing.ping_every);
@@ -552,18 +572,27 @@ async fn show(
         let sent = timeout(timing.stuck, sink.send(message)).await;
         sent.ok()?.ok()
     };
+    let ping = |sent: u64| Message::Ping(Bytes::copy_from_slice(&sent.to_be_bytes()));
     let mut piece = vec![0; PIECE];
+    let (mut sent, mut pinged) = (0, 0);
     loop {
+        let has_room = sent - answers.borrow_and_update().arrived.min(sent) < ON_THE_WAY;
         tokio::select! {
             biased;
-            _ = pings.tick() => send(Message::Ping(Bytes::new())).await?,
-            read = pipe.read(&mut piece) => match read {
+            _ = pings.tick() => send(ping(sent)).await?,
+            read = pipe.read(&mut piece), if has_room => match read {
                 Ok(count @ 1..) => {
                     let data = Bytes::copy_from_slice(&piece[..count]);
                     send(Message::Binary(data)).await?;
+                    sent += count as u64;
+                    if sent - pinged >= PING_AFTER {
+                        pinged = sent;
+                        send(ping(sent)).await?;
+                    }
                 }
                 _ => break,
             },
+            changed = answers.changed(), if !has_room => changed.ok()?,
         }
     }
     let code = match exit.await.ok()? {
@@ -580,7 +609,7 @@ async fn receive(
     stream: &mut SplitStream<WebSocket>,
     mut pipe: WriteHalf<DuplexStream>,
     size: watch::Sender<Size>,
-    heard: watch::Sender<Instant>,
+    heard: watch::Sender<Heard>,
     used: &watch::Sender<Option<DateTime<Utc>>>,
 ) {
     // After a close this goes on, which sends the answer to it.
@@ -601,8 +630,14 @@ async fn receive(
                 }
                 Err(_) => {}
             },
-            Message::Pong(_) => {
-                heard.send_replace(Instant::now());
+            Message::Pong(sent) => {
+                // Anything else is no answer to a ping of ours, but a sign of
+                // life all the same.
+                let sent = sent[..].try_into().map_or(0, u64::from_be_bytes);
+                heard.send_modify(|heard| {
+                    heard.at = Instant::now();
+                    heard.arrived = heard.arrived.max(sent);
+                });
             }
             _ => {}
         }
@@ -612,9 +647,9 @@ async fn receive(
 }
 
 /// Completes when there has been no answer to a ping for `limit`.
-async fn silence(mut answers: watch::Receiver<Instant>, limit: Duration) {
+async fn silence(mut answers: watch::Receiver<Heard>, limit: Duration) {
     loop {
-        let last = *answers.borrow_and_update();
+        let last = answers.borrow_and_update().at;
         match timeout_at(last + limit, answers.changed()).await {
             Ok(Ok(())) => {}
             // Nobody listens any more.

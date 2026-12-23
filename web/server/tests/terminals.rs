@@ -1,12 +1,17 @@
 //! Terminals on a system, through the service, as a browser uses them.
 
-use std::sync::atomic::Ordering;
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::http::{Method, StatusCode};
 use bytes::Bytes;
 use futures_util::SinkExt;
 use serde_json::{json, Value};
+use tokio::io::{copy, AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{mpsc, watch};
 use tokio_tungstenite::tungstenite::Message;
 use triple_c_web::routes::TerminalTiming;
 use uuid::Uuid;
@@ -433,6 +438,87 @@ async fn a_browser_that_stops_reading_uses_bounded_memory_and_blocks_nobody() {
     assert!(taken() > settled && taken() < FLOOD);
     drop(stuck);
     until(|| setup.fake.clients(flooded) == Some(0)).await;
+    setup.finish().await;
+}
+
+/// What a proxy with large buffers does on a slow link: it takes all there is
+/// at once, and passes it on later. `held` is what it has.
+struct Hoarder {
+    address: SocketAddr,
+    held: Arc<AtomicUsize>,
+    /// Whether it passes anything on.
+    passes: watch::Sender<bool>,
+}
+
+impl Hoarder {
+    async fn start(service: SocketAddr) -> Hoarder {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let held = Arc::new(AtomicUsize::new(0));
+        let (passes, mut may_pass) = watch::channel(true);
+        let count = held.clone();
+        tokio::spawn(async move {
+            let (browser, _) = listener.accept().await.unwrap();
+            let service = TcpStream::connect(service).await.unwrap();
+            let (mut from_browser, mut to_browser) = browser.into_split();
+            let (mut from_service, mut to_service) = service.into_split();
+            tokio::spawn(async move { copy(&mut from_browser, &mut to_service).await });
+            let (keep, mut kept) = mpsc::unbounded_channel();
+            tokio::spawn(async move {
+                let mut piece = vec![0; 64 * KIB];
+                while let Ok(length @ 1..) = from_service.read(&mut piece).await {
+                    count.fetch_add(length, Ordering::SeqCst);
+                    // The browser may be gone.
+                    let _ = keep.send((piece[..length].to_vec(), count.clone()));
+                }
+            });
+            while let Some((piece, count)) = kept.recv().await {
+                may_pass.wait_for(|passes| *passes).await.unwrap();
+                if to_browser.write_all(&piece).await.is_err() {
+                    break;
+                }
+                count.fetch_sub(piece.len(), Ordering::SeqCst);
+            }
+        });
+        Hoarder {
+            address,
+            held,
+            passes,
+        }
+    }
+}
+
+/// Otherwise the answers to pings take longer and longer on a slow link, until
+/// the browser is let go, and Ctrl+C shows only when all of it has arrived.
+#[tokio::test(flavor = "multi_thread")]
+async fn little_is_on_its_way_to_a_browser_however_much_a_proxy_takes() {
+    let mut setup = Setup::new().await;
+    let terminal = setup.terminal().await;
+    let proxy = Hoarder::start(setup.address).await;
+    setup.address = proxy.address;
+    let mut browser = setup.attached(terminal).await;
+    // Everything so far has arrived.
+    browser.types("x").await;
+    browser.shows("x").await;
+    proxy.passes.send_replace(false);
+
+    browser.types("flood").await;
+
+    let held = || proxy.held.load(Ordering::SeqCst);
+    until(|| held() >= 256 * KIB).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    // With the headers of the messages, and pings.
+    assert!(held() <= 260 * KIB, "{}", held());
+
+    // It goes on as fast as the browser gets it.
+    proxy.passes.send_replace(true);
+    let mut read = 0;
+    while read < 4 * 1024 * KIB {
+        let Some(Message::Binary(bytes)) = browser.next().await else {
+            panic!("it ended after {read}")
+        };
+        read += bytes.len();
+    }
     setup.finish().await;
 }
 
