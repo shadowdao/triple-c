@@ -14,6 +14,7 @@ use crate::AppState;
 mod activity;
 mod extract;
 mod me;
+mod receive;
 mod sign_in;
 mod users;
 
@@ -86,7 +87,8 @@ pub fn router(state: AppState) -> Router {
     router_from(state, table())
 }
 
-/// A router of `routes`, with the access check and the security headers.
+/// A router of `routes`, with the access check, the time limit for a request's
+/// body and the security headers.
 /// Public so that tests can add routes of their own.
 pub fn router_from(state: AppState, routes: Vec<Route>) -> Router {
     let mut router = Router::new();
@@ -97,8 +99,14 @@ pub fn router_from(state: AppState, routes: Vec<Route>) -> Router {
             access: route.access,
         };
         // `layer`, unlike `route_layer`, also covers a handler's fallback.
+        // The last one added runs first: nobody's body is read before they
+        // are known to be allowed to send one.
         let handler = route
             .handler
+            .layer(middleware::from_fn_with_state(
+                state.body_timeout,
+                receive::body,
+            ))
             .layer(middleware::from_fn_with_state(rule, guard));
         router = router.route(route.path, handler);
     }

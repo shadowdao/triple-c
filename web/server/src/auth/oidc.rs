@@ -104,6 +104,8 @@ impl Refusal {
 
 /// Why a callback did not give a person.
 pub enum Denied {
+    /// The provider refused the code, which anyone can make up.
+    BadCode(Refusal),
     /// The provider returned no token, so anyone could have caused this.
     WithoutToken(Refusal),
     /// The provider had accepted the code.
@@ -268,7 +270,13 @@ impl Provider {
                 RequestTokenError::Request(_) => without(Refusal::unreachable(
                     "the provider's token endpoint cannot be reached",
                 )),
-                RequestTokenError::ServerResponse(answer) => without(refused_code(answer.error())),
+                RequestTokenError::ServerResponse(answer) => {
+                    let refusal = refused_code(answer.error());
+                    match answer.error() {
+                        CoreErrorResponseType::InvalidGrant => Denied::BadCode(refusal),
+                        _ => without(refusal),
+                    }
+                }
                 error => {
                     let refusal = Refusal::invalid("the provider's token response cannot be read");
                     match error {

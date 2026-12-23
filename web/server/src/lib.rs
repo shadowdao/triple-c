@@ -1,6 +1,7 @@
 //! The Triple-C multi-user web service.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::Result;
 use axum::Router;
@@ -15,12 +16,17 @@ pub mod error;
 pub mod routes;
 pub mod users;
 
+/// How long a request's body may take to arrive.
+const BODY_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// What every handler can reach.
 #[derive(Clone)]
 pub struct AppState {
     pub pool: PgPool,
     pub config: Arc<config::Config>,
     pub provider: Arc<auth::oidc::Provider>,
+    /// [`BODY_TIMEOUT`], except in tests.
+    pub body_timeout: Duration,
 }
 
 impl AppState {
@@ -29,6 +35,7 @@ impl AppState {
             pool,
             provider: Arc::new(auth::oidc::Provider::new(&config.oidc)?),
             config: Arc::new(config),
+            body_timeout: BODY_TIMEOUT,
         })
     }
 }

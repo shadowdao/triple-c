@@ -18,11 +18,13 @@ use crate::activity::Actor;
 use crate::error::ApiError;
 use crate::AppState;
 
+mod authority;
 pub mod oidc;
 pub mod policy;
 pub mod session;
 
-use session::SessionToken;
+pub use authority::authorize_change;
+use session::{SessionHash, SessionToken};
 
 /// Who may use a route.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,6 +42,8 @@ pub struct CurrentUser {
     pub is_admin: bool,
     pub groups: Vec<String>,
     pub label: String,
+    /// Of the session the request came with.
+    pub(crate) session: SessionHash,
 }
 
 impl From<CurrentUser> for Actor {

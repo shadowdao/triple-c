@@ -1,6 +1,6 @@
 //! What an admin does with users. Each change and its activity entry share a
-//! transaction, in which the user's row is locked, so that no sign-in can
-//! slip in between.
+//! transaction, in which [`authorize_change`] locks the rows of the admin and
+//! the user, so that no sign-in can slip in between.
 
 use anyhow::Context;
 use axum::extract::State;
@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 
 use super::extract::{ApiJson, Id};
 use crate::activity::{self, Entry, Outcome, Target};
-use crate::auth::{session, CurrentUser};
+use crate::auth::{authorize_change, session, Access, CurrentUser};
 use crate::error::ApiError;
 use crate::users::{self, Account};
 use crate::AppState;
@@ -41,6 +41,7 @@ pub async fn end_sessions(
     Id(id): Id,
 ) -> Result<Json<Value>, ApiError> {
     let mut tx = state.pool.begin().await.context("cannot end sessions")?;
+    let admin = authorize_change(&mut tx, &admin, Access::Admin, Some(id)).await?;
     let user = users::find_for_update(&mut tx, id)
         .await?
         .ok_or(ApiError::NotFound)?;
@@ -62,10 +63,11 @@ pub async fn set_blocked(
     Id(id): Id,
     ApiJson(Blocked { blocked }): ApiJson<Blocked>,
 ) -> Result<StatusCode, ApiError> {
+    let mut tx = state.pool.begin().await.context("cannot block a user")?;
+    let admin = authorize_change(&mut tx, &admin, Access::Admin, Some(id)).await?;
     if blocked && id == admin.id {
         return Err(ApiError::Conflict("you cannot block yourself".into()));
     }
-    let mut tx = state.pool.begin().await.context("cannot block a user")?;
     let user = users::find_for_update(&mut tx, id)
         .await?
         .ok_or(ApiError::NotFound)?;

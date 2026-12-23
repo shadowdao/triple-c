@@ -1,18 +1,16 @@
 //! Who gets in through the provider, as what, and what a refusal takes away.
 
-use std::time::Duration;
-
 use axum::http::StatusCode;
 use axum::Router;
 use serde_json::{json, Value};
-use sqlx::{PgConnection, PgPool};
+use sqlx::PgPool;
 use uuid::Uuid;
 
 mod common;
 
 use common::provider::{Fault, Provider, ADMINS_ID, STAFF_ID};
 use common::sign_in::{count, entries, refused, service, Browser};
-use common::COOKIE;
+use common::{process_id, wait_for_blocked, COOKIE};
 
 const OVERAGE: &str = "your provider sent too many groups to list; ask your admin to limit the \
                        groups sent to this application or use app roles";
@@ -528,42 +526,6 @@ async fn malformed_claims_and_outages_take_nothing_away() {
     assert_eq!(standing(&pool).await, (true, vec!["admins".to_owned()]));
 
     common::drop_test_db(pool).await;
-}
-
-/// Waits until `count` connections wait, directly or not, for the connection
-/// with process id `holder`.
-async fn wait_for_blocked(pool: &PgPool, holder: i32, count: i64) {
-    let waiting = async {
-        loop {
-            let blocked: i64 = sqlx::query_scalar(
-                "WITH RECURSIVE held(pid) AS (
-                     SELECT $1::int
-                     UNION
-                     SELECT a.pid FROM pg_stat_activity a, held
-                     WHERE held.pid = ANY(pg_blocking_pids(a.pid))
-                 )
-                 SELECT count(*) - 1 FROM held",
-            )
-            .bind(holder)
-            .fetch_one(pool)
-            .await
-            .unwrap();
-            if blocked == count {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    };
-    tokio::time::timeout(Duration::from_secs(10), waiting)
-        .await
-        .expect("the sign-ins did not get stuck as expected");
-}
-
-async fn process_id(connection: &mut PgConnection) -> i32 {
-    sqlx::query_scalar("SELECT pg_backend_pid()")
-        .fetch_one(connection)
-        .await
-        .unwrap()
 }
 
 #[tokio::test]

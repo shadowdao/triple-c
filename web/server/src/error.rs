@@ -14,6 +14,7 @@ pub enum ApiError {
     Invalid(String),
     Conflict(String),
     TooLarge,
+    Timeout,
     Internal(anyhow::Error),
 }
 
@@ -34,6 +35,10 @@ impl IntoResponse for ApiError {
             ApiError::TooLarge => (
                 StatusCode::PAYLOAD_TOO_LARGE,
                 "the request is too large".into(),
+            ),
+            ApiError::Timeout => (
+                StatusCode::REQUEST_TIMEOUT,
+                "the request took too long".into(),
             ),
             ApiError::Internal(cause) => {
                 tracing::error!("internal error: {cause:#}");
@@ -82,6 +87,11 @@ mod tests {
                 ApiError::TooLarge,
                 StatusCode::PAYLOAD_TOO_LARGE,
                 "the request is too large",
+            ),
+            (
+                ApiError::Timeout,
+                StatusCode::REQUEST_TIMEOUT,
+                "the request took too long",
             ),
         ] {
             let expected = serde_json::json!({ "error": message });

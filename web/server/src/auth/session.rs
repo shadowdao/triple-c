@@ -10,7 +10,7 @@ use axum::http::{header, HeaderMap, HeaderValue};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use chrono::{DateTime, TimeDelta, Utc};
 use sha2::{Digest, Sha256};
-use sqlx::{PgExecutor, PgPool};
+use sqlx::{PgExecutor, PgPool, Postgres, Transaction};
 use url::Url;
 use uuid::Uuid;
 
@@ -37,6 +37,16 @@ impl SessionToken {
 
     fn hash(&self) -> Vec<u8> {
         hash(&self.0)
+    }
+}
+
+/// What the database knows a session by.
+#[derive(Clone)]
+pub(crate) struct SessionHash(Vec<u8>);
+
+impl fmt::Debug for SessionHash {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("SessionHash(<redacted>)")
     }
 }
 
@@ -128,7 +138,31 @@ pub async fn lookup(
         is_admin: found.is_admin,
         groups: found.groups,
         label: users::label(found.email, found.display_name, found.subject),
+        session: SessionHash(hash),
     }))
+}
+
+/// Whether the session of `user_id` is still there and unexpired. If so, it
+/// cannot be ended until `tx` ends.
+pub(crate) async fn hold(
+    tx: &mut Transaction<'_, Postgres>,
+    session: &SessionHash,
+    user_id: Uuid,
+    now: DateTime<Utc>,
+) -> Result<bool> {
+    let found: Option<i32> = sqlx::query_scalar(
+        "SELECT 1 FROM sessions
+         WHERE token_hash = $1 AND user_id = $2 AND last_seen_at > $3 AND created_at > $4
+         FOR SHARE",
+    )
+    .bind(&session.0)
+    .bind(user_id)
+    .bind(now - MAX_IDLE)
+    .bind(now - MAX_AGE)
+    .fetch_optional(&mut **tx)
+    .await
+    .context("cannot check a session")?;
+    Ok(found.is_some())
 }
 
 /// Ends one session, and says whether it was still there.
@@ -254,5 +288,19 @@ mod tests {
         let url = Url::parse("https://tcw.example.com").unwrap();
         let shown = format!("{:?} {:?}", token(), set_cookie(&token(), &url));
         assert!(!shown.contains("s3cret"), "{shown}");
+    }
+
+    #[test]
+    fn debug_output_of_a_user_hides_the_session() {
+        let user = CurrentUser {
+            id: Uuid::nil(),
+            is_admin: false,
+            groups: Vec::new(),
+            label: "ann".into(),
+            session: SessionHash(vec![171; 32]),
+        };
+        let shown = format!("{user:?}");
+        assert!(shown.contains("SessionHash(<redacted>)"), "{shown}");
+        assert!(!shown.contains("171"), "{shown}");
     }
 }

@@ -13,7 +13,7 @@ mod common;
 
 use common::provider::Provider;
 use common::sign_in::{count, entries, refused, service, Browser};
-use common::{add_user, send, Client, Reply, COOKIE, ORIGIN};
+use common::{add_user, process_id, send, wait_for_blocked, Client, Reply, COOKIE, ORIGIN};
 
 /// The service with an admin signed in, and another user.
 struct Setup {
@@ -126,6 +126,55 @@ async fn blocking_ends_sessions_and_prevents_sign_in() {
     browser.me().await;
 
     common::drop_test_db(pool).await;
+}
+
+/// A returning user is signing in, held just before the commit, when an admin
+/// calls `action` on them. Whatever that does must reach the new session.
+async fn during_a_sign_in(method: Method, action: &str, body: Option<Value>) {
+    let pool = common::test_db().await;
+    let provider = Provider::authentik().await;
+    let router = service(&pool, &provider, &[]);
+    let mut browser = Browser::new(&router);
+    browser.sign_in(&provider).await;
+    let id: Uuid = browser.me().await["id"].as_str().unwrap().parse().unwrap();
+    let admin = add_user(&pool, "root", true, &[]).await;
+    let admin = Client::signed_in(&router, &pool, admin).await;
+    let callback = browser.start(&provider, "/auth/sign-in").await;
+    let mut hold = pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE activity IN EXCLUSIVE MODE")
+        .execute(&mut *hold)
+        .await
+        .unwrap();
+    let holder = process_id(&mut hold).await;
+
+    let sign_in = tokio::spawn(async move { browser.get(&callback).await });
+    wait_for_blocked(&pool, holder, 1).await;
+    let path = format!("/api/users/{id}/{action}");
+    let act = tokio::spawn(async move { admin.send(method, &path, body).await });
+    wait_for_blocked(&pool, holder, 2).await;
+    hold.commit().await.unwrap();
+
+    assert_eq!(sign_in.await.unwrap().status, StatusCode::SEE_OTHER);
+    assert!(act.await.unwrap().status.is_success());
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM sessions WHERE user_id = $1")
+        .bind(id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(left, 0);
+
+    common::drop_test_db(pool).await;
+}
+
+#[tokio::test]
+async fn blocking_during_a_sign_in_leaves_no_session() {
+    let body = Some(json!({ "blocked": true }));
+    during_a_sign_in(Method::PUT, "blocked", body).await;
+}
+
+#[tokio::test]
+async fn ending_sessions_during_a_sign_in_leaves_none() {
+    during_a_sign_in(Method::POST, "end-sessions", None).await;
 }
 
 #[tokio::test]

@@ -3,6 +3,8 @@
 // Each test binary compiles its own copy and uses only some of it.
 #![allow(dead_code)]
 
+use std::time::Duration;
+
 use axum::body::{to_bytes, Body};
 use axum::http::{header, HeaderMap, Method, Request, StatusCode};
 use axum::Router;
@@ -119,6 +121,42 @@ pub async fn add_user(pool: &PgPool, name: &str, is_admin: bool, groups: &[&str]
     .await
     .expect("cannot add a user");
     id
+}
+
+/// Waits until `count` connections wait, directly or not, for the connection
+/// with process id `holder`.
+pub async fn wait_for_blocked(pool: &PgPool, holder: i32, count: i64) {
+    let waiting = async {
+        loop {
+            let blocked: i64 = sqlx::query_scalar(
+                "WITH RECURSIVE held(pid) AS (
+                     SELECT $1::int
+                     UNION
+                     SELECT a.pid FROM pg_stat_activity a, held
+                     WHERE held.pid = ANY(pg_blocking_pids(a.pid))
+                 )
+                 SELECT count(*) - 1 FROM held",
+            )
+            .bind(holder)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+            if blocked == count {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), waiting)
+        .await
+        .expect("the sign-ins did not get stuck as expected");
+}
+
+pub async fn process_id(connection: &mut PgConnection) -> i32 {
+    sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(connection)
+        .await
+        .unwrap()
 }
 
 pub struct Reply {

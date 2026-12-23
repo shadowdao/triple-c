@@ -60,6 +60,30 @@ pub async fn list(pool: &PgPool) -> Result<Vec<Account>> {
     Ok(users)
 }
 
+/// What a change to state looks at in the row of whoever makes it.
+#[derive(sqlx::FromRow)]
+pub(crate) struct Standing {
+    pub id: Uuid,
+    pub is_admin: bool,
+    pub groups: Vec<String>,
+    pub blocked: bool,
+}
+
+/// Locks the rows of these users until `tx` ends, in the order of their IDs.
+pub(crate) async fn lock_rows(
+    tx: &mut Transaction<'_, Postgres>,
+    ids: &[Uuid],
+) -> Result<Vec<Standing>> {
+    sqlx::query_as(
+        "SELECT id, is_admin, groups, blocked FROM users
+         WHERE id = ANY($1) ORDER BY id FOR UPDATE",
+    )
+    .bind(ids)
+    .fetch_all(&mut **tx)
+    .await
+    .context("cannot lock users")
+}
+
 /// The user with this id, whose row stays locked until `tx` ends.
 pub async fn find_for_update(
     tx: &mut Transaction<'_, Postgres>,

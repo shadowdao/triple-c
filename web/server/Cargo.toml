@@ -49,6 +49,8 @@ uuid = { version = "1", features = ["serde", "v4"] }
 zeroize = "1"
 
 [dev-dependencies]
+# For a request body that a test sends when it likes.
+http-body = "1"
 # The versions openidconnect uses, for the test provider's signing keys.
 rand = "0.8"
 rsa = "0.9"

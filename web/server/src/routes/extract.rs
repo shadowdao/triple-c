@@ -5,7 +5,6 @@ use std::collections::HashMap;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{FromRequest, FromRequestParts, Path, Request};
 use axum::http::request::Parts;
-use axum::http::StatusCode;
 use axum::Json;
 use serde::de::DeserializeOwned;
 use uuid::Uuid;
@@ -42,9 +41,6 @@ impl<S: Send + Sync, T: DeserializeOwned> FromRequest<S> for ApiJson<T> {
 }
 
 fn refused(rejection: &JsonRejection) -> ApiError {
-    if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
-        return ApiError::TooLarge;
-    }
     ApiError::Invalid(
         match rejection {
             JsonRejection::MissingJsonContentType(_) => "the content type is not application/json",

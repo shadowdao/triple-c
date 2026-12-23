@@ -98,6 +98,7 @@ pub async fn finish(
             };
             refuse(&state, unknown, None, refusal).await
         }
+        Err(Denied::BadCode(refusal)) => Ok(turn_away(refusal)),
         Err(Denied::WithoutToken(refusal)) => {
             // A warning: a wrong client secret ends up here.
             tracing::warn!("sign-in refused: {}", refusal.reason);
