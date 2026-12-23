@@ -60,16 +60,21 @@ jobs:
           cargo clippy --locked --all-targets -- -D warnings
           cargo test --locked
 
-      # The runners are shared and host-mode: the name is unique to this run,
-      # the port is picked by Docker and bound to loopback only, and the last
-      # step removes the container and its volume whatever happened.
+      # The runners are shared: the name is unique to this run, no port is
+      # published, and the last step removes the container and its volume
+      # whatever happened. Some runners run a job in a container and others on
+      # the machine itself. In a container only its own network is reachable,
+      # so the database joins that; on the machine, Docker's default one is.
       - name: Start PostgreSQL
         run: |
           PG_NAME="tcw-ci-pg-${{ gitea.run_id }}-$(od -An -N4 -tx4 /dev/urandom | tr -d ' ')"
           echo "PG_NAME=$PG_NAME" >> "$GITHUB_ENV"
-          docker run -d --name "$PG_NAME" \
+          NETWORK=$(docker inspect --type container "$(hostname)" --format \
+            '{{range $name, $_ := .NetworkSettings.Networks}}{{println $name}}{{end}}' \
+            2>/dev/null | head -n1 || true)
+          docker run -d --name "$PG_NAME" --network "${NETWORK:-bridge}" \
             -e POSTGRES_USER=tcw -e POSTGRES_PASSWORD=tcw -e POSTGRES_DB=tcw \
-            -p 127.0.0.1::5432 postgres:18-alpine
+            postgres:18-alpine
           # Over TCP: the temporary server that runs while the database is
           # being initialised listens on the Unix socket only.
           for _ in $(seq 60); do
@@ -77,8 +82,10 @@ jobs:
             sleep 1
           done
           docker exec "$PG_NAME" pg_isready -h 127.0.0.1 -U tcw
-          PORT=$(docker port "$PG_NAME" 5432/tcp | head -n1 | sed 's/.*://')
-          echo "TCW_TEST_DATABASE_URL=postgres://tcw:tcw@127.0.0.1:$PORT/tcw" >> "$GITHUB_ENV"
+          ADDRESS=$(docker inspect "$PG_NAME" --format \
+            '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}')
+          test -n "$ADDRESS"
+          echo "TCW_TEST_DATABASE_URL=postgres://tcw:tcw@$ADDRESS:5432/tcw" >> "$GITHUB_ENV"
 
       - name: Format
         working-directory: ./web/server
@@ -157,7 +164,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      # The runners are shared and host-mode: the names are unique to this run,
+      # The runners are shared: the names are unique to this run,
       # and the last step removes the image and the builder. The build cache is
       # the builder's own and goes with it; Docker's would grow with every run,
       # and pruning it would take other jobs' too.
@@ -171,8 +178,11 @@ jobs:
           echo "BUILDER=$BUILDER" >> "$GITHUB_ENV"
           docker buildx create --name "$BUILDER" --driver docker-container
           docker buildx build --builder "$BUILDER" --load -t "$IMAGE" .
-          # It starts, and is the service: without settings it names the first.
-          docker run --rm "$IMAGE" 2>&1 | grep -q TCW_PUBLIC_URL
+          # It starts, and is the service: without settings it names the first,
+          # and fails.
+          OUTPUT=$(docker run --rm "$IMAGE" 2>&1 || true)
+          echo "$OUTPUT"
+          grep -q TCW_PUBLIC_URL <<< "$OUTPUT"
 
       # In the same builder, which goes with the last step.
       - name: Build the connector
