@@ -2,6 +2,7 @@ node_modules/
 app/dist/
 app/src-tauri/target/
 container/triple-c-agent/target/
+web/connector/target/
 web/e2e/target/
 web/mux/target/
 web/server/target/

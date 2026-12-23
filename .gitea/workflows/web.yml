@@ -1,9 +1,10 @@
 name: Web Service
 
-# Format, lint and test the web service (web/server), the crate it shares with
-# the connector (web/mux) and the tests with the real in-container agent
-# (web/e2e), and build the service's image (web/Dockerfile), which is not
-# published. The service's tests run against a real
+# Format, lint and test the web service (web/server), the connector
+# (web/connector), the crate they share (web/mux) and the tests with the real
+# in-container agent (web/e2e), and build the service's image (web/Dockerfile)
+# and the connector's static binary (web/connector/Dockerfile). Neither is
+# published. The tests run against a real
 # PostgreSQL, started here as a throwaway container. The test that needs a real
 # Authentik is ignored here.
 
@@ -107,6 +108,18 @@ jobs:
           cargo clippy --locked --all-targets -- -D warnings
           cargo test --locked
 
+      # Against the service itself, so it needs the database too. The second run
+      # is of what only builds for tests can do.
+      - name: Check the connector
+        working-directory: ./web/connector
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo fmt --check
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked
+          cargo clippy --locked --all-targets --features insecure-test -- -D warnings
+          cargo test --locked --features insecure-test
+
       # Known vulnerabilities in the locked dependencies, and those nobody
       # maintains. The exceptions are in web/server/.cargo/audit.toml. Does
       # nothing if the runner has this version already.
@@ -118,6 +131,12 @@ jobs:
           cargo audit --deny warnings
           # With the same exceptions: it has the same dependencies.
           cargo audit --deny warnings --file ../e2e/Cargo.lock
+          # The exceptions are for the service, which its tests use. They must
+          # not hide anything that gets into the connector.
+          cargo audit --deny warnings --file ../connector/Cargo.lock
+          CRATES=$(cargo tree --locked --manifest-path ../connector/Cargo.toml \
+            --edges normal,build --prefix none)
+          if echo "$CRATES" | grep -E '^(rsa|chrono) '; then exit 1; fi
 
       - name: Audit the shared crate
         working-directory: ./web/mux
@@ -154,6 +173,16 @@ jobs:
           docker buildx build --builder "$BUILDER" --load -t "$IMAGE" .
           # It starts, and is the service: without settings it names the first.
           docker run --rm "$IMAGE" 2>&1 | grep -q TCW_PUBLIC_URL
+
+      # In the same builder, which goes with the last step.
+      - name: Build the connector
+        working-directory: ./web
+        run: |
+          docker buildx build --builder "$BUILDER" -f connector/Dockerfile \
+            --output connector/dist .
+          connector/dist/triple-c-connector --version
+          ls -l connector/dist
+          ldd connector/dist/triple-c-connector | grep 'statically linked'
 
       - name: Remove the image and the builder
         if: always()

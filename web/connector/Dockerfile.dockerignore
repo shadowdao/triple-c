@@ -1,0 +1,8 @@
+# Only what the Dockerfile copies is sent to the builder.
+*
+!mux/Cargo.toml
+!mux/src
+!server/Cargo.toml
+!connector/Cargo.toml
+!connector/Cargo.lock
+!connector/src
