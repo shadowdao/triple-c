@@ -23,7 +23,7 @@ aes-gcm = { version = "0.11", features = ["zeroize"] }
 anyhow = "1"
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
 base64 = "0.22"
-chrono = { version = "0.4", default-features = false, features = ["now", "std"] }
+chrono = { version = "0.4", default-features = false, features = ["now", "serde", "std"] }
 getrandom = "0.4"
 ipnet = "2"
 openidconnect = { version = "4.1", default-features = false }

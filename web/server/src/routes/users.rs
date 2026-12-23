@@ -1,0 +1,101 @@
+//! What an admin does with users. Each change and its activity entry share a
+//! transaction, in which the user's row is locked, so that no sign-in can
+//! slip in between.
+
+use anyhow::Context;
+use axum::extract::State;
+use axum::http::StatusCode;
+use axum::Json;
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+use super::extract::{ApiJson, Id};
+use crate::activity::{self, Entry, Outcome, Target};
+use crate::auth::{session, CurrentUser};
+use crate::error::ApiError;
+use crate::users::{self, Account};
+use crate::AppState;
+
+pub async fn list(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
+    let users = users::list(&state.pool).await?;
+    let users: Vec<Value> = users
+        .into_iter()
+        .map(|user| {
+            json!({
+                "id": user.id,
+                "label": user.label(),
+                "email": user.email,
+                "is_admin": user.is_admin,
+                "groups": user.groups,
+                "blocked": user.blocked,
+                "last_sign_in": user.last_sign_in.to_rfc3339(),
+            })
+        })
+        .collect();
+    Ok(Json(users.into()))
+}
+
+pub async fn end_sessions(
+    State(state): State<AppState>,
+    admin: CurrentUser,
+    Id(id): Id,
+) -> Result<Json<Value>, ApiError> {
+    let mut tx = state.pool.begin().await.context("cannot end sessions")?;
+    let user = users::find_for_update(&mut tx, id)
+        .await?
+        .ok_or(ApiError::NotFound)?;
+    let ended = session::end_all(&mut *tx, id).await?;
+    let entry = entry(admin, "end_sessions", &user, json!({ "ended": ended }));
+    activity::record(&mut tx, entry).await?;
+    tx.commit().await.context("cannot end sessions")?;
+    Ok(Json(json!({ "ended": ended })))
+}
+
+#[derive(Deserialize)]
+pub struct Blocked {
+    blocked: bool,
+}
+
+pub async fn set_blocked(
+    State(state): State<AppState>,
+    admin: CurrentUser,
+    Id(id): Id,
+    ApiJson(Blocked { blocked }): ApiJson<Blocked>,
+) -> Result<StatusCode, ApiError> {
+    if blocked && id == admin.id {
+        return Err(ApiError::Conflict("you cannot block yourself".into()));
+    }
+    let mut tx = state.pool.begin().await.context("cannot block a user")?;
+    let user = users::find_for_update(&mut tx, id)
+        .await?
+        .ok_or(ApiError::NotFound)?;
+    if user.blocked == blocked {
+        return Ok(StatusCode::NO_CONTENT);
+    }
+    users::set_blocked(&mut tx, id, blocked).await?;
+    let action = if blocked {
+        // Ended, not only refused: unblocking must not bring them back.
+        session::end_all(&mut *tx, id).await?;
+        "block"
+    } else {
+        "unblock"
+    };
+    activity::record(&mut tx, entry(admin, action, &user, json!({}))).await?;
+    tx.commit().await.context("cannot block a user")?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// The entry for something `admin` did to `user`.
+fn entry(admin: CurrentUser, action: &'static str, user: &Account, detail: Value) -> Entry {
+    Entry {
+        actor: admin.into(),
+        action,
+        target: Some(Target {
+            kind: "user",
+            id: Some(user.id),
+            label: user.label(),
+        }),
+        result: Outcome::Ok,
+        detail,
+    }
+}

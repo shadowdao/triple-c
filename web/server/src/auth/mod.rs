@@ -14,6 +14,7 @@ use chrono::Utc;
 use url::Url;
 use uuid::Uuid;
 
+use crate::activity::Actor;
 use crate::error::ApiError;
 use crate::AppState;
 
@@ -39,6 +40,15 @@ pub struct CurrentUser {
     pub is_admin: bool,
     pub groups: Vec<String>,
     pub label: String,
+}
+
+impl From<CurrentUser> for Actor {
+    fn from(user: CurrentUser) -> Actor {
+        Actor {
+            id: Some(user.id),
+            label: user.label,
+        }
+    }
 }
 
 impl<S: Sync> FromRequestParts<S> for CurrentUser {

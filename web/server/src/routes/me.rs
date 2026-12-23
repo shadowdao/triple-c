@@ -7,7 +7,7 @@ use axum::response::{AppendHeaders, IntoResponse};
 use axum::{Extension, Json};
 use serde_json::json;
 
-use crate::activity::{self, Actor, Entry, Outcome};
+use crate::activity::{self, Entry, Outcome};
 use crate::auth::session::{self, SessionToken};
 use crate::auth::CurrentUser;
 use crate::error::ApiError;
@@ -36,10 +36,7 @@ pub async fn sign_out(
     // Another request may have ended it since the check, and recorded that.
     if session::end(&mut *tx, &token).await? {
         let entry = Entry {
-            actor: Actor {
-                id: Some(user.id),
-                label: user.label,
-            },
+            actor: user.into(),
             action: "sign_out",
             target: None,
             result: Outcome::Ok,

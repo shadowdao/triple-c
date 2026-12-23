@@ -1,0 +1,66 @@
+//! What handlers read from a request. Every rejection is an [`ApiError`].
+
+use std::collections::HashMap;
+
+use axum::extract::rejection::JsonRejection;
+use axum::extract::{FromRequest, FromRequestParts, Path, Request};
+use axum::http::request::Parts;
+use axum::http::StatusCode;
+use axum::Json;
+use serde::de::DeserializeOwned;
+use uuid::Uuid;
+
+use crate::error::ApiError;
+
+/// The `{id}` of the path. One that is not an id names nothing.
+pub struct Id(pub Uuid);
+
+impl<S: Send + Sync> FromRequestParts<S> for Id {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, ApiError> {
+        let Path(id) = Path::<String>::from_request_parts(parts, state)
+            .await
+            .map_err(|_| ApiError::NotFound)?;
+        Uuid::parse_str(&id).map(Id).map_err(|_| ApiError::NotFound)
+    }
+}
+
+/// A JSON body. Why it was refused is not passed on: that can quote the body,
+/// and a body can hold a secret.
+pub struct ApiJson<T>(pub T);
+
+impl<S: Send + Sync, T: DeserializeOwned> FromRequest<S> for ApiJson<T> {
+    type Rejection = ApiError;
+
+    async fn from_request(request: Request, state: &S) -> Result<Self, ApiError> {
+        match Json::<T>::from_request(request, state).await {
+            Ok(Json(body)) => Ok(ApiJson(body)),
+            Err(rejection) => Err(refused(&rejection)),
+        }
+    }
+}
+
+fn refused(rejection: &JsonRejection) -> ApiError {
+    if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
+        return ApiError::TooLarge;
+    }
+    ApiError::Invalid(
+        match rejection {
+            JsonRejection::MissingJsonContentType(_) => "the content type is not application/json",
+            JsonRejection::JsonSyntaxError(_) => "the body is not JSON",
+            JsonRejection::JsonDataError(_) => {
+                "a field of the body is missing or of the wrong type"
+            }
+            _ => "the body cannot be read",
+        }
+        .into(),
+    )
+}
+
+/// The parameters of a query string. Of two with one name, the last counts.
+pub fn parameters(query: Option<String>) -> HashMap<String, String> {
+    url::form_urlencoded::parse(query.unwrap_or_default().as_bytes())
+        .into_owned()
+        .collect()
+}

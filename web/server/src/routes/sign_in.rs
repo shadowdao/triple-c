@@ -1,7 +1,5 @@
 //! Signing in through the provider: the way out and the way back.
 
-use std::collections::HashMap;
-
 use anyhow::{Context, Result};
 use axum::extract::{RawQuery, State};
 use axum::http::{header, HeaderMap, StatusCode};
@@ -10,6 +8,7 @@ use chrono::{DateTime, TimeDelta, Utc};
 use serde_json::json;
 use sqlx::{PgPool, Postgres, Transaction};
 
+use super::extract::parameters;
 use crate::activity::{self, Actor, Entry, Outcome};
 use crate::auth::oidc::{Denied, Groups, Person, Refusal, Started};
 use crate::auth::policy::{self, Decision};
@@ -274,12 +273,6 @@ fn page(refusal: &Refusal) -> Response {
         refusal.message
     );
     (refusal.status, Html(html)).into_response()
-}
-
-fn parameters(query: Option<String>) -> HashMap<String, String> {
-    url::form_urlencoded::parse(query.unwrap_or_default().as_bytes())
-        .into_owned()
-        .collect()
 }
 
 /// Whether `to` is a path on this service, whatever a browser makes of it:

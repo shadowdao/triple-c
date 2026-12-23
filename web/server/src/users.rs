@@ -2,6 +2,7 @@
 //! address is only ever shown.
 
 use anyhow::{Context, Result};
+use chrono::{DateTime, Utc};
 use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
@@ -21,6 +22,72 @@ pub struct Identity {
 pub struct User {
     pub id: Uuid,
     pub blocked: bool,
+}
+
+/// A user as an admin sees one.
+#[derive(Debug, sqlx::FromRow)]
+pub struct Account {
+    pub id: Uuid,
+    pub subject: String,
+    pub email: Option<String>,
+    pub display_name: Option<String>,
+    pub is_admin: bool,
+    pub groups: Vec<String>,
+    pub blocked: bool,
+    pub last_sign_in: DateTime<Utc>,
+}
+
+impl Account {
+    pub fn label(&self) -> String {
+        label(
+            self.email.clone(),
+            self.display_name.clone(),
+            self.subject.clone(),
+        )
+    }
+}
+
+/// Every user, by label.
+pub async fn list(pool: &PgPool) -> Result<Vec<Account>> {
+    let mut users: Vec<Account> = sqlx::query_as(
+        "SELECT id, subject, email, display_name, is_admin, groups, blocked, last_sign_in
+         FROM users",
+    )
+    .fetch_all(pool)
+    .await
+    .context("cannot list users")?;
+    users.sort_by_cached_key(|user| (user.label(), user.id));
+    Ok(users)
+}
+
+/// The user with this id, whose row stays locked until `tx` ends.
+pub async fn find_for_update(
+    tx: &mut Transaction<'_, Postgres>,
+    id: Uuid,
+) -> Result<Option<Account>> {
+    sqlx::query_as(
+        "SELECT id, subject, email, display_name, is_admin, groups, blocked, last_sign_in
+         FROM users WHERE id = $1 FOR UPDATE",
+    )
+    .bind(id)
+    .fetch_optional(&mut **tx)
+    .await
+    .context("cannot look up a user")
+}
+
+/// Sets the flag alone: the sessions are the caller's to end.
+pub async fn set_blocked(
+    tx: &mut Transaction<'_, Postgres>,
+    id: Uuid,
+    blocked: bool,
+) -> Result<()> {
+    sqlx::query("UPDATE users SET blocked = $2 WHERE id = $1")
+        .bind(id)
+        .bind(blocked)
+        .execute(&mut **tx)
+        .await
+        .context("cannot block a user")?;
+    Ok(())
 }
 
 /// Notes a sign-in: adds the user, or brings what the provider says about

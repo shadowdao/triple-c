@@ -13,6 +13,7 @@ pub enum ApiError {
     Unauthenticated,
     Invalid(String),
     Conflict(String),
+    TooLarge,
     Internal(anyhow::Error),
 }
 
@@ -30,6 +31,10 @@ impl IntoResponse for ApiError {
             ApiError::Unauthenticated => (StatusCode::UNAUTHORIZED, "not signed in".into()),
             ApiError::Invalid(message) => (StatusCode::BAD_REQUEST, message),
             ApiError::Conflict(message) => (StatusCode::CONFLICT, message),
+            ApiError::TooLarge => (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "the request is too large".into(),
+            ),
             ApiError::Internal(cause) => {
                 tracing::error!("internal error: {cause:#}");
                 (StatusCode::INTERNAL_SERVER_ERROR, "internal error".into())
@@ -72,6 +77,11 @@ mod tests {
                 ApiError::Conflict("name taken".into()),
                 StatusCode::CONFLICT,
                 "name taken",
+            ),
+            (
+                ApiError::TooLarge,
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "the request is too large",
             ),
         ] {
             let expected = serde_json::json!({ "error": message });

@@ -4,15 +4,18 @@ use axum::extract::Request;
 use axum::http::{header, HeaderName, HeaderValue, Method};
 use axum::middleware::{self, Next};
 use axum::response::Response;
-use axum::routing::{get, post, MethodRouter};
+use axum::routing::{get, post, put, MethodRouter};
 use axum::{Json, Router};
 
 use crate::auth::{guard, Access, Rule};
 use crate::error::ApiError;
 use crate::AppState;
 
+mod activity;
+mod extract;
 mod me;
 mod sign_in;
+mod users;
 
 /// One method on one path.
 pub struct Route {
@@ -55,6 +58,25 @@ pub fn table() -> Vec<Route> {
             "/auth/callback",
             Access::Public,
             get(sign_in::finish),
+        ),
+        route(Method::GET, "/api/users", Access::Admin, get(users::list)),
+        route(
+            Method::POST,
+            "/api/users/{id}/end-sessions",
+            Access::Admin,
+            post(users::end_sessions),
+        ),
+        route(
+            Method::PUT,
+            "/api/users/{id}/blocked",
+            Access::Admin,
+            put(users::set_blocked),
+        ),
+        route(
+            Method::GET,
+            "/api/activity",
+            Access::Admin,
+            get(activity::list),
         ),
     ]
 }
