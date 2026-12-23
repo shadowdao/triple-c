@@ -108,25 +108,33 @@ async fn every_route_enforces_its_access() {
                 .await;
             reply.status
         };
-        let refused = [StatusCode::UNAUTHORIZED, StatusCode::FORBIDDEN];
+        // Reached its handler, and that worked: a broken route proves nothing.
+        let served = |status: StatusCode| {
+            let refused = [
+                StatusCode::UNAUTHORIZED,
+                StatusCode::FORBIDDEN,
+                StatusCode::METHOD_NOT_ALLOWED,
+            ];
+            !refused.contains(&status) && !status.is_server_error()
+        };
 
         let anonymous = status(Client::anonymous(&router)).await;
         let user = status(by_user).await;
         match route.access {
             Access::Public => {
-                assert!(!refused.contains(&anonymous), "{name}: {anonymous}");
+                assert!(served(anonymous), "{name}: {anonymous}");
                 public += 1;
             }
             Access::SignedIn => {
                 assert_eq!(anonymous, StatusCode::UNAUTHORIZED, "{name}");
-                assert!(!refused.contains(&user), "{name}: {user}");
+                assert!(served(user), "{name}: {user}");
                 signed_in += 1;
             }
             Access::Admin => {
                 assert_eq!(anonymous, StatusCode::UNAUTHORIZED, "{name}");
                 assert_eq!(user, StatusCode::FORBIDDEN, "{name}");
                 let admin = status(by_admin).await;
-                assert!(!refused.contains(&admin), "{name}: {admin}");
+                assert!(served(admin), "{name}: {admin}");
                 admins += 1;
             }
         }

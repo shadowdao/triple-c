@@ -47,8 +47,8 @@ async fn run() -> Result<(), String> {
         .map_err(|e| format!("server stopped: {e}"))
 }
 
-/// Prunes the activity log and expired sessions now and then once a day. A failure is logged and
-/// tried again the next day.
+/// Prunes the activity log and expired sessions at start, then once a day.
+/// A failure is logged and tried again the next day.
 async fn prune_daily(pool: PgPool) {
     let mut every_day = tokio::time::interval(DAY);
     loop {
