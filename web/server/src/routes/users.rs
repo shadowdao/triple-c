@@ -53,6 +53,7 @@ pub async fn end_sessions(
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Blocked {
     blocked: bool,
 }

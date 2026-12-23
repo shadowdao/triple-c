@@ -10,7 +10,7 @@ use axum::body::{Body, Bytes};
 use axum::http::{header, Method, Request, StatusCode};
 use http_body::Frame;
 use serde_json::json;
-use triple_c_web::routes::{router, table};
+use triple_c_web::routes::{router, table, JSON_BODY, NO_BODY};
 use uuid::Uuid;
 
 mod common;
@@ -23,6 +23,19 @@ const WITH_A_BODY: [(Method, &str); 3] = [
     (Method::POST, "/api/teams"),
     (Method::PUT, "/api/teams/{id}"),
 ];
+
+#[test]
+fn only_the_routes_that_take_a_body_have_room_for_one() {
+    let mut listed = 0;
+    for route in table() {
+        let takes_one = WITH_A_BODY.contains(&(route.method.clone(), route.path));
+        let expected = if takes_one { JSON_BODY } else { NO_BODY };
+        let name = format!("{} {}", route.method, route.path);
+        assert_eq!(route.body_limit, expected, "{name}");
+        listed += usize::from(takes_one);
+    }
+    assert_eq!(listed, WITH_A_BODY.len(), "a listed route does not exist");
+}
 
 /// A body of ten chunks that counts how many were asked for.
 struct Chunks(Arc<AtomicUsize>);

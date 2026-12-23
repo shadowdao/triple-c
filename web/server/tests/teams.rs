@@ -56,6 +56,12 @@ impl Setup {
             .unwrap()
     }
 
+    /// In a transaction of its own, which ends with the answer.
+    async fn require_manager(&self, user: &CurrentUser, id: Uuid) -> Result<Team, ApiError> {
+        let mut tx = self.pool.begin().await.unwrap();
+        teams::require_manager(&mut tx, user, id).await
+    }
+
     async fn create(&self, body: Value) -> Reply {
         self.admin
             .send(Method::POST, "/api/teams", Some(body))
@@ -146,7 +152,7 @@ async fn manager_flag_follows_manager_group() {
     let seen = teams::for_user(&setup.pool, &max).await.unwrap();
     assert_eq!(flags(seen), [(dev, false)]);
     for id in [dev, ops] {
-        let team = teams::require_manager(&setup.pool, &lea, id).await;
+        let team = setup.require_manager(&lea, id).await;
         assert_eq!(team.unwrap().id, id);
     }
 
@@ -161,12 +167,10 @@ async fn without_manager_group_only_admins_manage() {
     let ann = setup.current(ann).await;
     let admin = setup.current(setup.admin_id).await;
 
-    let refused = teams::require_manager(&setup.pool, &ann, ops).await;
+    let refused = setup.require_manager(&ann, ops).await;
 
     assert!(matches!(refused, Err(ApiError::Forbidden)), "{refused:?}");
-    let team = teams::require_manager(&setup.pool, &admin, ops)
-        .await
-        .unwrap();
+    let team = setup.require_manager(&admin, ops).await.unwrap();
     let expected = Team {
         id: ops,
         name: "Ops".into(),
@@ -188,12 +192,12 @@ async fn outsider_gets_404_member_gets_403() {
     let outsider = setup.current(outsider).await;
     let admin = setup.current(setup.admin_id).await;
 
-    let found = teams::require_manager(&setup.pool, &member, dev).await;
+    let found = setup.require_manager(&member, dev).await;
     assert!(matches!(found, Err(ApiError::Forbidden)), "{found:?}");
-    let found = teams::require_manager(&setup.pool, &outsider, dev).await;
+    let found = setup.require_manager(&outsider, dev).await;
     assert!(matches!(found, Err(ApiError::NotFound)), "{found:?}");
     for user in [&member, &admin] {
-        let found = teams::require_manager(&setup.pool, user, Uuid::new_v4()).await;
+        let found = setup.require_manager(user, Uuid::new_v4()).await;
         assert!(matches!(found, Err(ApiError::NotFound)), "{found:?}");
     }
 
@@ -207,7 +211,7 @@ async fn a_team_in_use_by_a_change_stays_until_it_ends() {
     let lea = setup.member("lea", &["leads"]).await;
     let lea = setup.current(lea).await;
     let mut tx = setup.pool.begin().await.unwrap();
-    teams::require_manager(&mut *tx, &lea, dev).await.unwrap();
+    teams::require_manager(&mut tx, &lea, dev).await.unwrap();
     let holder = process_id(&mut tx).await;
     let admin = Client::signed_in(&setup.router, &setup.pool, setup.admin_id).await;
 
@@ -424,9 +428,18 @@ async fn names_and_groups_are_checked() {
             }
         }
     }
-    for body in [json!({ "name": "n" }), json!({ "oidc_group": "g" })] {
-        let reply = setup.create(body.clone()).await;
-        assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{body}");
+    for body in [
+        json!({ "name": "n" }),
+        json!({ "oidc_group": "g" }),
+        // Misspelled: taking it would remove the team's managers.
+        json!({ "name": "n", "oidc_group": "g", "manager_groups": "m" }),
+    ] {
+        for reply in [
+            setup.create(body.clone()).await,
+            setup.update(dev, body.clone()).await,
+        ] {
+            assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{body}");
+        }
     }
     assert_eq!(count(&setup.pool, "teams").await, 2);
     assert_eq!(count(&setup.pool, "activity").await, 2);

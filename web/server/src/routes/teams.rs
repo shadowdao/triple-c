@@ -31,7 +31,10 @@ pub async fn list(
     Ok(Json(teams.into()))
 }
 
+/// Unknown fields are refused: a misspelled `manager_group` would otherwise
+/// remove the team's managers.
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Fields {
     name: String,
     oidc_group: String,

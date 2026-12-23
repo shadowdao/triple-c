@@ -46,7 +46,7 @@ fn refused(rejection: &JsonRejection) -> ApiError {
             JsonRejection::MissingJsonContentType(_) => "the content type is not application/json",
             JsonRejection::JsonSyntaxError(_) => "the body is not JSON",
             JsonRejection::JsonDataError(_) => {
-                "a field of the body is missing or of the wrong type"
+                "a field of the body is missing, unknown or of the wrong type"
             }
             _ => "the body cannot be read",
         }

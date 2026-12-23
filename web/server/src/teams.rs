@@ -3,7 +3,7 @@
 //! user signed in with.
 
 use anyhow::{Context, Result};
-use sqlx::{PgExecutor, PgPool, Postgres, Transaction};
+use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
 use crate::auth::CurrentUser;
@@ -62,8 +62,8 @@ pub async fn for_user(pool: &PgPool, user: &CurrentUser) -> Result<Vec<TeamView>
 /// Pass the transaction of the change this allows, after
 /// [`crate::auth::authorize_change`] and with the user it returned: the team
 /// can then be neither deleted nor given other groups until the change ends.
-pub async fn require_manager<'e>(
-    executor: impl PgExecutor<'e>,
+pub async fn require_manager(
+    tx: &mut Transaction<'_, Postgres>,
     user: &CurrentUser,
     team_id: Uuid,
 ) -> Result<Team, ApiError> {
@@ -71,7 +71,7 @@ pub async fn require_manager<'e>(
         "SELECT id, name, oidc_group, manager_group FROM teams WHERE id = $1 FOR SHARE",
     )
     .bind(team_id)
-    .fetch_optional(executor)
+    .fetch_optional(&mut **tx)
     .await
     .context("cannot look up a team")?;
     let team = team

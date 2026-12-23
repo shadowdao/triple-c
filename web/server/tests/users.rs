@@ -334,6 +334,11 @@ async fn a_bad_body_is_answered_in_json_without_quoting_it() {
     for (content_type, body, status) in [
         (json, r#"{"blocked": "s3cret"}"#, StatusCode::BAD_REQUEST),
         (json, "{}", StatusCode::BAD_REQUEST),
+        (
+            json,
+            r#"{"blocked": true, "s3cret": 1}"#,
+            StatusCode::BAD_REQUEST,
+        ),
         (json, "s3cret", StatusCode::BAD_REQUEST),
         (None, r#"{"blocked": true}"#, StatusCode::BAD_REQUEST),
         (json, &long, StatusCode::PAYLOAD_TOO_LARGE),
