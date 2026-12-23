@@ -11,8 +11,8 @@ use axum::response::Response;
 
 use crate::error::ApiError;
 
-/// Receives the whole body within `limit`. It is at most as long as axum's
-/// default body limit allows.
+/// Receives the whole body within `limit`. It is at most as long as the
+/// route's [`super::Route::body_limit`], and no more than that is buffered.
 pub async fn body(
     State(limit): State<Duration>,
     request: Request,

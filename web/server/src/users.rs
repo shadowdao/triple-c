@@ -64,6 +64,9 @@ pub async fn list(pool: &PgPool) -> Result<Vec<Account>> {
 #[derive(sqlx::FromRow)]
 pub(crate) struct Standing {
     pub id: Uuid,
+    pub subject: String,
+    pub email: Option<String>,
+    pub display_name: Option<String>,
     pub is_admin: bool,
     pub groups: Vec<String>,
     pub blocked: bool,
@@ -75,7 +78,7 @@ pub(crate) async fn lock_rows(
     ids: &[Uuid],
 ) -> Result<Vec<Standing>> {
     sqlx::query_as(
-        "SELECT id, is_admin, groups, blocked FROM users
+        "SELECT id, subject, email, display_name, is_admin, groups, blocked FROM users
          WHERE id = ANY($1) ORDER BY id FOR UPDATE",
     )
     .bind(ids)

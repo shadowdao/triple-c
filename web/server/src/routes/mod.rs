@@ -1,6 +1,8 @@
 //! Every route the service answers, in one table with who may use it.
 
-use axum::extract::Request;
+use std::convert::Infallible;
+
+use axum::extract::{DefaultBodyLimit, Request};
 use axum::http::{header, HeaderName, HeaderValue, Method};
 use axum::middleware::{self, Next};
 use axum::response::Response;
@@ -18,6 +20,13 @@ mod receive;
 mod sign_in;
 mod users;
 
+/// The body limit of a route that takes no body: enough for what a client may
+/// send anyway, such as `{}`.
+pub const NO_BODY: usize = 1024;
+
+/// The body limit of a route that reads JSON.
+pub const JSON_BODY: usize = 2 * 1024 * 1024;
+
 /// One method on one path.
 pub struct Route {
     /// The only method served, whatever else `handler` answers. GET includes
@@ -28,6 +37,9 @@ pub struct Route {
     /// Whether the path names an object someone can own. `tests/access.rs`
     /// checks that such a route hides it from everybody else.
     pub object: bool,
+    /// The most bytes of a request's body that are taken; a longer one is
+    /// refused. [`NO_BODY`] unless the handler reads one.
+    pub body_limit: usize,
     pub handler: MethodRouter<AppState>,
 }
 
@@ -37,6 +49,7 @@ pub fn table() -> Vec<Route> {
         path,
         access,
         object: false,
+        body_limit: NO_BODY,
         handler,
     };
     vec![
@@ -67,12 +80,15 @@ pub fn table() -> Vec<Route> {
             Access::Admin,
             post(users::end_sessions),
         ),
-        route(
-            Method::PUT,
-            "/api/users/{id}/blocked",
-            Access::Admin,
-            put(users::set_blocked),
-        ),
+        Route {
+            body_limit: JSON_BODY,
+            ..route(
+                Method::PUT,
+                "/api/users/{id}/blocked",
+                Access::Admin,
+                put(users::set_blocked),
+            )
+        },
         route(
             Method::GET,
             "/api/activity",
@@ -99,14 +115,16 @@ pub fn router_from(state: AppState, routes: Vec<Route>) -> Router {
             access: route.access,
         };
         // `layer`, unlike `route_layer`, also covers a handler's fallback.
-        // The last one added runs first: nobody's body is read before they
-        // are known to be allowed to send one.
+        // The last one added runs first: a body is read only after the access
+        // check. That lets anybody through on a public route, so each route
+        // also says how much of a body it takes.
         let handler = route
             .handler
-            .layer(middleware::from_fn_with_state(
+            .layer::<_, Infallible>(middleware::from_fn_with_state(
                 state.body_timeout,
                 receive::body,
             ))
+            .layer::<_, Infallible>(DefaultBodyLimit::max(route.body_limit))
             .layer(middleware::from_fn_with_state(rule, guard));
         router = router.route(route.path, handler);
     }

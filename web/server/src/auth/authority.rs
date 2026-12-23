@@ -42,8 +42,10 @@ pub async fn authorize_change(
         return Err(ApiError::Forbidden);
     }
     Ok(CurrentUser {
+        id: now.id,
         is_admin: now.is_admin,
         groups: now.groups,
-        ..actor.clone()
+        label: users::label(now.email, now.display_name, now.subject),
+        session: actor.session.clone(),
     })
 }

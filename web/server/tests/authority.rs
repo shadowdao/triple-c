@@ -233,7 +233,7 @@ async fn authority_is_read_afresh() {
         .await
         .unwrap()
         .unwrap();
-    sqlx::query("UPDATE users SET is_admin = true, groups = '{ops}'")
+    sqlx::query("UPDATE users SET is_admin = true, groups = '{ops}', email = 'new@example.com'")
         .execute(&pool)
         .await
         .unwrap();
@@ -245,6 +245,7 @@ async fn authority_is_read_afresh() {
 
     assert!(now.is_admin);
     assert_eq!(now.groups, ["ops"]);
+    assert_eq!(now.label, "new@example.com");
     // A target that names nobody is for the caller to find out about.
     let missing = Some(Uuid::new_v4());
     let found = authorize_change(&mut tx, &now, Access::SignedIn, missing).await;

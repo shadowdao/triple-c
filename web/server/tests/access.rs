@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 use sqlx::PgPool;
 use triple_c_web::auth::{session, Access, CurrentUser};
 use triple_c_web::error::ApiError;
-use triple_c_web::routes::{router, router_from, table, Route};
+use triple_c_web::routes::{router, router_from, table, Route, NO_BODY};
 use triple_c_web::AppState;
 use uuid::Uuid;
 
@@ -45,6 +45,7 @@ fn routes() -> Vec<Route> {
         path: "/api/test/admin",
         access: Access::Admin,
         object: false,
+        body_limit: NO_BODY,
         handler: get(|| async { StatusCode::OK }),
     });
     routes.push(Route {
@@ -52,6 +53,7 @@ fn routes() -> Vec<Route> {
         path: TEST_OBJECT,
         access: Access::SignedIn,
         object: true,
+        body_limit: NO_BODY,
         handler: get(object),
     });
     routes
@@ -188,6 +190,7 @@ async fn methods_on_one_path_keep_their_own_access() {
         path: "/api/things",
         access,
         object: false,
+        body_limit: NO_BODY,
         handler,
     };
     let ok = || async { StatusCode::OK };
@@ -586,6 +589,7 @@ async fn every_response_carries_the_security_headers() {
         path: "/test/redirect",
         access: Access::Public,
         object: false,
+        body_limit: NO_BODY,
         handler: get(|| async { axum::response::Redirect::to("/") }),
     });
     routes.push(Route {
@@ -593,6 +597,7 @@ async fn every_response_carries_the_security_headers() {
         path: "/test/public-with-user",
         access: Access::Public,
         object: false,
+        body_limit: NO_BODY,
         handler: get(|_: CurrentUser| async { StatusCode::OK }),
     });
     let router = router_from(common::state(pool.clone()), routes);
