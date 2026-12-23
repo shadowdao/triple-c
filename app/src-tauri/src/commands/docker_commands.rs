@@ -15,6 +15,13 @@ pub async fn check_docker_status() -> Result<docker::status::DockerStatus, Strin
     Ok(docker::client::docker_status().await)
 }
 
+/// What "Default" means for a project's memory and process limits on this
+/// Docker engine. Never an error: an unread engine is a missing number.
+#[tauri::command]
+pub async fn get_resource_limit_defaults() -> Result<docker::limits::LimitDefaults, String> {
+    Ok(docker::limits::defaults().await)
+}
+
 #[tauri::command]
 pub async fn check_image_exists(state: State<'_, AppState>) -> Result<bool, String> {
     let settings = state.settings_store.get();

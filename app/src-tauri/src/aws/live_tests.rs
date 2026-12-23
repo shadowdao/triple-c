@@ -2462,7 +2462,7 @@ log_stream_prefix, project_secret_name, task_family};
 
                 // ── start 1 ──
                 let t0 = std::time::Instant::now();
-                let target = host.ensure_started(&current(&store), &settings, &store, &progress).await.expect("start 1");
+                let target = host.ensure_started(&current(&store), &settings, &store, &progress, &|w: &str| println!("{w}")).await.expect("start 1");
                 let first_start = t0.elapsed();
                 let p = current(&store);
                 let aws = p.aws.clone().unwrap();
@@ -2639,11 +2639,11 @@ log_stream_prefix, project_secret_name, task_family};
                 // With the tunnel up it is reused outright; with it closed the
                 // start finds the live task and reads the token back (own
                 // GetSecretValue).
-                let again = host.ensure_started(&current(&store), &settings, &store, &progress).await.expect("start while running (tunnel up)");
+                let again = host.ensure_started(&current(&store), &settings, &store, &progress, &|w: &str| println!("{w}")).await.expect("start while running (tunnel up)");
                 assert_eq!(again.id(), target.id());
                 tunnels::close(&id).await;
                 let t1 = std::time::Instant::now();
-                let attached = host.ensure_started(&current(&store), &settings, &store, &progress).await.expect("attach");
+                let attached = host.ensure_started(&current(&store), &settings, &store, &progress, &|w: &str| println!("{w}")).await.expect("attach");
                 eprintln!("RESULT attach to the running task (find, GetSecretValue own secret, tunnel): {:?}", t1.elapsed());
                 assert_eq!(current(&store).aws.unwrap().task_arn.as_deref(), Some(task1.as_str()));
                 let live = api.list_project_tasks(&env.cluster_arn, &family).await.unwrap();
@@ -2671,7 +2671,7 @@ log_stream_prefix, project_secret_name, task_family};
 
                 // ── start 2, unchanged; idle stop is at its minimum ──
                 let t3 = std::time::Instant::now();
-                let target2 = host.ensure_started(&current(&store), &settings, &store, &progress).await.expect("start 2");
+                let target2 = host.ensure_started(&current(&store), &settings, &store, &progress, &|w: &str| println!("{w}")).await.expect("start 2");
                 let aws2 = current(&store).aws.unwrap();
                 let task2 = aws2.task_arn.clone().unwrap();
                 eprintln!("RESULT start 2 (same revision): {:?}; task {task2}", t3.elapsed());
@@ -3558,7 +3558,7 @@ log_stream_prefix, project_secret_name, task_family};
                     steps.lock().unwrap().push((at, m.to_string()));
                 };
 
-                let started = host.ensure_started(&current(&store), &settings, &store, &progress).await;
+                let started = host.ensure_started(&current(&store), &settings, &store, &progress, &|w: &str| println!("{w}")).await;
                 if let Err(err) = &started {
                     // Debugging aid: hold the workspace for an admin to look
                     // at before the guard tears it down.
@@ -3716,7 +3716,7 @@ log_stream_prefix, project_secret_name, task_family};
 
                 // ── start 2 ──
                 *t0.lock().unwrap() = std::time::Instant::now();
-                let target2 = host.ensure_started(&current(&store), &settings, &store, &progress).await.expect("EC2 start 2");
+                let target2 = host.ensure_started(&current(&store), &settings, &store, &progress, &|w: &str| println!("{w}")).await.expect("EC2 start 2");
                 let second_start = t0.lock().unwrap().elapsed();
                 let s2: Vec<(Duration, String)> = std::mem::take(&mut *steps.lock().unwrap());
                 eprintln!("RESULT EC2 start 2 ({}): {second_start:?}; steps {s2:?}", if quick { "warm: right after stop 1" } else { "after scale-in" });

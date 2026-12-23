@@ -87,6 +87,34 @@ describe("useProjectStatusEvents", () => {
     expect(t[0].detail).toContain("OutOfMemoryError");
   });
 
+  it("says a container ran out of memory only as firmly as Docker's record allows", async () => {
+    renderHook(() => useProjectStatusEvents());
+    await vi.waitFor(() => expect(handler).not.toBeNull());
+    const fire = (stop: unknown, reason = "exited") => {
+      useAppState.setState({ toasts: [] });
+      handler!({ payload: { project: project({ status: "stopped" }), reason, stop } });
+      return useAppState.getState().toasts;
+    };
+
+    let t = fire({ kind: "oom", message: "8 GiB" });
+    expect(t[0].kind).toBe("error");
+    expect(t[0].message).toContain("stopped after running out of memory");
+    expect(t[0].detail).toContain("limit is 8 GiB");
+    expect(t[0].detail).toContain("Resource limits");
+
+    t = fire({ kind: "oom", message: null });
+    expect(t[0].detail).toContain("no memory limit");
+
+    // Killed while the app was closed: nobody has been told yet.
+    expect(fire({ kind: "oom", message: "8 GiB" }, "found_stopped")).toHaveLength(1);
+
+    // A child was killed some time before the container ended another way.
+    t = fire({ kind: "oom_earlier", message: "8 GiB" });
+    expect(t[0].message).not.toContain("memory");
+    expect(t[0].detail).toContain("may or may not be why");
+    expect(fire({ kind: "oom_earlier", message: "8 GiB" }, "found_stopped")).toHaveLength(0);
+  });
+
   it("stops listening on unmount", async () => {
     const { unmount } = renderHook(() => useProjectStatusEvents());
     await vi.waitFor(() => expect(handler).not.toBeNull());

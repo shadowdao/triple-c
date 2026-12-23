@@ -563,6 +563,7 @@ pub fn run() {
             // Docker
             commands::docker_commands::check_docker,
             commands::docker_commands::check_docker_status,
+            commands::docker_commands::get_resource_limit_defaults,
             commands::docker_commands::check_image_exists,
             commands::docker_commands::build_image,
             commands::docker_commands::get_container_info,

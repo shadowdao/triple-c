@@ -462,8 +462,29 @@ pub struct Project {
     pub aws_placement: Option<AwsPlacement>,
     #[serde(default)]
     pub aws: Option<AwsWorkspaceConfig>,
+    /// Memory limit of the project's Docker container, in MiB. Applied by
+    /// `docker::limits` at creation and, without recreating, on every start.
+    /// Ignored on AWS, which has its own sizing (`AwsWorkspaceConfig`).
+    #[serde(default)]
+    pub memory_limit: ResourceLimit,
+    /// Process (and thread) limit of the project's Docker container. Same
+    /// rules as `memory_limit`.
+    #[serde(default)]
+    pub pids_limit: ResourceLimit,
     pub created_at: String,
     pub updated_at: String,
+}
+
+/// One resource limit of a project's container. "Use the default" and "no
+/// limit" are different choices, so neither is spelled as a missing number.
+/// JSON: `{"mode":"default"}`, `{"mode":"unlimited"}`, `{"mode":"custom","value":4096}`.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(tag = "mode", content = "value", rename_all = "snake_case")]
+pub enum ResourceLimit {
+    #[default]
+    Default,
+    Unlimited,
+    Custom(u32),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -1235,6 +1256,8 @@ impl Project {
             host_id: None,
             aws_placement: None,
             aws: None,
+            memory_limit: ResourceLimit::Default,
+            pids_limit: ResourceLimit::Default,
             created_at: now.clone(),
             updated_at: now,
         }

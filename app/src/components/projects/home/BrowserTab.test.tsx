@@ -127,6 +127,8 @@ const project: Project = {
   renamed_session_names: {},
   marketplace_installs: [],
   marketplace_disabled: [],
+  memory_limit: { mode: "default" },
+  pids_limit: { mode: "default" },
   created_at: "2026-01-01T00:00:00Z",
   updated_at: "2026-01-01T00:00:00Z",
 } as unknown as Project;

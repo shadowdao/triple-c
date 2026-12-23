@@ -19,6 +19,7 @@ use std::pin::Pin;
 
 use super::ContainerTarget;
 use crate::docker;
+use crate::docker::events::ExitFacts;
 
 /// How often the AWS watch asks ECS (spec, "Lifecycle and status").
 pub const AWS_POLL_INTERVAL: Duration = Duration::from_secs(15);
@@ -173,14 +174,23 @@ impl ContainerTarget {
     /// [`ContainerTarget::is_running`], whose callers want errors to read as
     /// "not running".
     pub async fn has_exited(&self) -> bool {
+        self.exit_facts().await.is_some()
+    }
+
+    /// [`Self::has_exited`], with what the host recorded about the exit. Read
+    /// in the same call that confirms it, before a restart can reset it.
+    pub async fn exit_facts(&self) -> Option<ExitFacts> {
         match self {
-            ContainerTarget::Docker { container_id } => docker::events::has_exited(container_id).await,
+            ContainerTarget::Docker { container_id } => docker::events::exit_facts(container_id).await,
             // The agent can only say "I answer" or "I don't"; silence is not a
             // positive exit (an SSM blip looks the same). Only the host that
             // runs the container can confirm a death: the AWS watch records
             // the targets whose task ECS reports STOPPED in the tunnel
-            // registry (R3), and nothing else ever confirms one.
-            ContainerTarget::Agent(ep) => super::tunnels::is_stopped(ep.base_url.as_str()),
+            // registry (R3), and nothing else ever confirms one. Why it stopped
+            // is in the registry too (`tunnels::stop_kind`).
+            ContainerTarget::Agent(ep) => {
+                super::tunnels::is_stopped(ep.base_url.as_str()).then(ExitFacts::default)
+            }
         }
     }
 }

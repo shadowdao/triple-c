@@ -35,6 +35,8 @@ export function localProject(over: Partial<Project> = {}): Project {
     renamed_session_names: {},
     marketplace_installs: [],
     marketplace_disabled: [],
+    memory_limit: { mode: "default" },
+    pids_limit: { mode: "default" },
     host_id: null,
     aws_placement: null,
     aws: null,

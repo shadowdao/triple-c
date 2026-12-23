@@ -59,17 +59,41 @@ pub fn container_deaths(since: i64) -> Pin<Box<dyn Stream<Item = Result<String, 
     }))
 }
 
-/// `true` only when Docker positively says the container is not running: it
-/// inspects as stopped, or it no longer exists. Any other failure is "don't
-/// know" — `is_container_running` maps every error to `false`, which is right
-/// for its callers and wrong for the watcher, where it would mark every project
-/// Stopped the moment the daemon hiccups.
-pub async fn has_exited(container_id: &str) -> bool {
-    let Ok(docker) = get_docker() else { return false };
+/// What Docker recorded about a container that is not running.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ExitFacts {
+    pub exit_code: Option<i64>,
+    /// Docker's `State.OOMKilled`. Measured on Engine 29 with cgroup v2: the
+    /// kernel's out-of-memory killer killed **some** process in the container
+    /// since it last started. It is set while the container is still running
+    /// when only a child was killed, and stays set whatever ends the container
+    /// later, so on its own it does not say why the container exited.
+    pub oom_killed: bool,
+    /// The memory limit in bytes, when there was one.
+    pub memory_limit: Option<i64>,
+}
+
+/// `Some` only when Docker positively says the container is not running: it
+/// inspects as stopped, or it no longer exists (no facts then). Any other
+/// failure is `None`, "don't know": `is_container_running` maps every error to
+/// `false`, which is right for its callers and wrong for the watcher, where it
+/// would mark every project Stopped the moment the daemon hiccups.
+pub async fn exit_facts(container_id: &str) -> Option<ExitFacts> {
+    let docker = get_docker().ok()?;
     match docker.inspect_container(container_id, None).await {
-        Ok(info) => !info.state.and_then(|s| s.running).unwrap_or(false),
-        Err(DockerError::DockerResponseServerError { status_code: 404, .. }) => true,
-        Err(_) => false,
+        Ok(info) => {
+            let state = info.state.unwrap_or_default();
+            if state.running.unwrap_or(false) {
+                return None;
+            }
+            Some(ExitFacts {
+                exit_code: state.exit_code,
+                oom_killed: state.oom_killed.unwrap_or(false),
+                memory_limit: info.host_config.and_then(|h| super::limits::memory_limit_of(&h)),
+            })
+        }
+        Err(DockerError::DockerResponseServerError { status_code: 404, .. }) => Some(ExitFacts::default()),
+        Err(_) => None,
     }
 }
 

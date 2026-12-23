@@ -33,6 +33,7 @@ use tauri::{AppHandle, Emitter};
 use tokio::sync::watch;
 
 use crate::aws::tasks::StopKind;
+use crate::docker::events::ExitFacts;
 use crate::host::watch::ExitSource;
 use crate::host::ContainerTarget;
 use crate::models::{Project, ProjectStatus};
@@ -69,18 +70,21 @@ pub enum ExitReason {
 pub struct ContainerExited<'a> {
     pub project: &'a Project,
     pub reason: ExitReason,
-    /// AWS: why ECS says the task stopped (P8). `None` on Docker, or when
-    /// the watch has no reason on record.
+    /// Why it stopped. AWS: what ECS says (P8). Docker: only when memory ran
+    /// out while it was up ([`StopNote::of_docker`]). `None` when there is
+    /// nothing on record.
     pub stop: Option<StopNote>,
 }
 
-/// Why an AWS task stopped, for the UI's toast.
+/// Why a container or AWS task stopped, for the UI's toast.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct StopNote {
     /// `spot`, `idle`, `lifetime`, `failed` (the project goes to Error), `user` (someone
-    /// stopped it: no toast) or `exited` (on its own).
+    /// stopped it: no toast) or `exited` (on its own). Docker: `oom` or
+    /// `oom_earlier`.
     pub kind: &'static str,
-    /// ECS's stopped reason, or a fixed text.
+    /// ECS's stopped reason, or a fixed text. For the two `oom` kinds, the
+    /// container's memory limit ("8 GiB"), or `None` when it had none.
     pub message: Option<String>,
 }
 
@@ -96,6 +100,33 @@ impl StopNote {
         };
         StopNote { kind, message }
     }
+
+    /// What Docker's record supports saying about memory, if anything.
+    ///
+    /// `OOMKilled` only means that some process in the container was killed for
+    /// memory since it started (see [`ExitFacts::oom_killed`]). With exit code
+    /// 137 (killed by SIGKILL, which is how that killer kills) it is reported as
+    /// the cause; with any other code the container outlived it, so it is only
+    /// mentioned. A 137 without the flag is a plain exit: `docker kill` gives
+    /// the same code.
+    pub fn of_docker(facts: &ExitFacts) -> Option<StopNote> {
+        if !facts.oom_killed {
+            return None;
+        }
+        Some(StopNote {
+            kind: if facts.exit_code == Some(137) { "oom" } else { "oom_earlier" },
+            message: facts.memory_limit.map(memory_text),
+        })
+    }
+}
+
+/// A memory limit for people: "512 MiB", "8 GiB", "30.2 GiB".
+fn memory_text(bytes: i64) -> String {
+    if bytes < 1 << 30 {
+        return format!("{} MiB", bytes >> 20);
+    }
+    let text = format!("{:.1}", bytes as f64 / (1u64 << 30) as f64);
+    format!("{} GiB", text.strip_suffix(".0").unwrap_or(&text))
 }
 
 fn project_busy(project_id: &str) -> bool {
@@ -104,7 +135,7 @@ fn project_busy(project_id: &str) -> bool {
 
 /// Confirm `container` really stopped and, if a project was Running on it,
 /// flip that project. Returns what changed.
-async fn settle(store: &ProjectsStore, container: &ContainerTarget) -> Option<Project> {
+async fn settle(store: &ProjectsStore, container: &ContainerTarget) -> Option<(Project, ExitFacts)> {
     let container_id = container.id();
     for _ in 0..SETTLE_ATTEMPTS {
         // Cheap and allocation-free: most containers that die are not ours
@@ -113,9 +144,7 @@ async fn settle(store: &ProjectsStore, container: &ContainerTarget) -> Option<Pr
         let seen = store.running_on(container_id)?;
         // Positive exit only: a host that can't answer must not mark every
         // project Stopped.
-        if !container.has_exited().await {
-            return None;
-        }
+        let facts = container.exit_facts().await?;
         match store.mark_exited(container_id, &seen, project_busy) {
             ExitMark::Flipped(p) => {
                 // An AWS task that stopped by itself (idle, lifetime cap,
@@ -123,7 +152,7 @@ async fn settle(store: &ProjectsStore, container: &ContainerTarget) -> Option<Pr
                 if p.is_aws() {
                     crate::storage::terminal_store::clear(&p.id);
                 }
-                return Some(*p);
+                return Some((*p, facts));
             }
             ExitMark::NotApplicable => return None,
             // The store moved while the host was answering — possibly a stop and
@@ -135,7 +164,7 @@ async fn settle(store: &ProjectsStore, container: &ContainerTarget) -> Option<Pr
 }
 
 /// Re-check every Running project once. Used on each (re)subscription.
-async fn sweep(store: &ProjectsStore) -> Vec<Project> {
+async fn sweep(store: &ProjectsStore) -> Vec<(Project, ExitFacts)> {
     let mut changed = Vec::new();
     for p in store.list() {
         if p.status != ProjectStatus::Running {
@@ -181,7 +210,7 @@ async fn watch_once(
     source: &ExitSource,
     cancel: &mut watch::Receiver<bool>,
     sweep_reason: ExitReason,
-    on_change: &impl Fn(&Project, ExitReason),
+    on_change: &impl Fn(&Project, ExitReason, &ExitFacts),
 ) -> Option<bool> {
     if !unless_cancelled(cancel, source.reachable()).await? {
         return Some(false);
@@ -190,8 +219,8 @@ async fn watch_once(
     // the sweep below is still delivered. Duplicates are harmless — `settle`
     // confirms with an inspect every time.
     let since = chrono::Utc::now().timestamp() - 1;
-    for p in unless_cancelled(cancel, sweep(store)).await? {
-        on_change(&p, sweep_reason);
+    for (p, facts) in unless_cancelled(cancel, sweep(store)).await? {
+        on_change(&p, sweep_reason, &facts);
     }
     let mut deaths = source.deaths(since);
     let connected = Instant::now();
@@ -200,8 +229,8 @@ async fn watch_once(
         match unless_cancelled(cancel, deaths.next()).await? {
             Some(Ok(container)) => {
                 delivered = true;
-                if let Some(p) = unless_cancelled(cancel, settle(store, &container)).await? {
-                    on_change(&p, ExitReason::Exited);
+                if let Some((p, facts)) = unless_cancelled(cancel, settle(store, &container)).await? {
+                    on_change(&p, ExitReason::Exited, &facts);
                 }
             }
             Some(Err(e)) => {
@@ -224,7 +253,7 @@ pub(crate) async fn run(
     store: Arc<ProjectsStore>,
     source: ExitSource,
     mut cancel: watch::Receiver<bool>,
-    on_change: impl Fn(&Project, ExitReason),
+    on_change: impl Fn(&Project, ExitReason, &ExitFacts),
 ) {
     // Only the first look of the run finds containers that stopped while the
     // app was closed. A sweep after a reconnect finds ones that died while we
@@ -255,12 +284,13 @@ pub fn spawn(
 ) -> tauri::async_runtime::JoinHandle<()> {
     tauri::async_runtime::spawn(async move {
         let store_for_aws = store.clone();
-        run(store, source, cancel, move |p, reason| {
+        run(store, source, cancel, move |p, reason, facts| {
             log::warn!(
-                "Project '{}' ({}): its container stopped without the app asking ({:?}) — marking Stopped",
+                "Project '{}' ({}): its container stopped without the app asking ({:?}, {:?}) — marking Stopped",
                 p.name,
                 p.id,
-                reason
+                reason,
+                facts
             );
             // Why ECS stopped it, read before the tunnel (and with it the
             // registry's record) goes.
@@ -297,7 +327,7 @@ pub fn spawn(
             if let Some(store_p) = store_for_aws.get(&p.id) {
                 shown = store_p;
             }
-            let stop = kind.as_ref().map(StopNote::of);
+            let stop = kind.as_ref().map(StopNote::of).or_else(|| StopNote::of_docker(facts));
             let _ = app.emit(CONTAINER_EXITED_EVENT, ContainerExited { project: &shown, reason, stop });
         })
         .await;
@@ -352,6 +382,23 @@ mod tests {
         }
     }
 
+    #[test]
+    fn memory_is_named_as_the_cause_only_when_the_exit_code_agrees() {
+        let facts = |exit_code, oom_killed, memory_limit| ExitFacts { exit_code, oom_killed, memory_limit };
+        let note = |f| StopNote::of_docker(&f).map(|n| (n.kind, n.message));
+        let limit = Some(8 << 30);
+        assert_eq!(note(facts(Some(137), true, limit)), Some(("oom", Some("8 GiB".to_string()))));
+        assert_eq!(note(facts(Some(137), true, None)), Some(("oom", None)));
+        // The container outlived the kill: `docker stop` hours later, or a clean exit.
+        for code in [Some(0), Some(1), Some(143), None] {
+            assert_eq!(note(facts(code, true, limit)).unwrap().0, "oom_earlier", "{code:?}");
+        }
+        // `docker kill` is a 137 as well.
+        assert_eq!(note(facts(Some(137), false, limit)), None);
+        assert_eq!(memory_text(32_439_795_712), "30.2 GiB");
+        assert_eq!(memory_text(512 << 20), "512 MiB");
+    }
+
     /// The shutdown path: a host call that never answers (a wedged daemon)
     /// must give way to cancellation at once, not hold teardown.
     #[tokio::test]
@@ -400,7 +447,7 @@ mod tests {
         let lookup = Arc::new(Lookup(AtomicUsize::new(0)));
         let source = ExitSource::Aws(AwsWatch::every(lookup.clone(), Duration::from_secs(15)));
         let (cancel_tx, cancel_rx) = watch::channel(false);
-        let watcher = tokio::spawn(run(store, source, cancel_rx, |_, _| panic!("nothing stopped")));
+        let watcher = tokio::spawn(run(store, source, cancel_rx, |_, _, _| panic!("nothing stopped")));
         tokio::time::sleep(Duration::from_secs(46)).await;
         assert_eq!(lookup.0.load(Ordering::SeqCst), 3);
         let _ = cancel_tx.send(true);
@@ -443,7 +490,7 @@ mod tests {
 
         let (cancel_tx, cancel_rx) = watch::channel(false);
         let (seen_tx, mut seen_rx) = tokio::sync::mpsc::unbounded_channel::<(String, ExitReason)>();
-        let watcher = tokio::spawn(run(store.clone(), ExitSource::Docker, cancel_rx, move |p, why| {
+        let watcher = tokio::spawn(run(store.clone(), ExitSource::Docker, cancel_rx, move |p, why, _| {
             let _ = seen_tx.send((p.id.clone(), why));
         }));
         let first = tokio::time::timeout(Duration::from_secs(10), seen_rx.recv()).await;
@@ -465,5 +512,64 @@ mod tests {
         assert_eq!(second.expect("die within 15s"), Some((a_id, ExitReason::Exited)));
         assert_eq!(statuses, vec![ProjectStatus::Stopped, ProjectStatus::Running, ProjectStatus::Stopped]);
         assert!(shutdown < Duration::from_secs(1), "stopped watching in {shutdown:?}");
+    }
+
+    /// Against a real daemon: a container whose main process runs out of its
+    /// 64 MiB is reported as `oom`, and one that lost only a child to it and
+    /// then exited normally as `oom_earlier`.
+    #[tokio::test]
+    #[ignore = "needs a Docker daemon and TRIPLEC_LIMITS_TEST_IMAGE (default alpine:3); creates and removes throwaway containers"]
+    async fn a_container_that_ran_out_of_memory_is_reported_as_such() {
+        use std::process::Command;
+        let image = std::env::var("TRIPLEC_LIMITS_TEST_IMAGE").unwrap_or("alpine:3".into());
+        let tag = uuid::Uuid::new_v4().simple().to_string();
+        // `tail` buffers an endless line; the limits below stop it.
+        let start = |n: &str, script: &str| {
+            let name = format!("tc-limits-test-{n}-{tag}");
+            let out = Command::new("docker")
+                .args(["run", "-d", "--init", "--network", "none", "--name", &name])
+                .args(["--memory", "64m", "--memory-swap", "64m", "--pids-limit", "64"])
+                .args(["--entrypoint", "sh", &image, "-c", script])
+                .output()
+                .expect("docker cli");
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        let main = start("main", "sleep 4; exec tail /dev/zero");
+        let child = start("child", "sleep 4; tail /dev/zero; sleep 1; exit 0");
+
+        let dir = tempfile::tempdir().unwrap();
+        let projects = [("main", &main), ("child", &child)].map(|(name, cid)| {
+            let mut p = Project::new(name.to_string(), Vec::new());
+            p.container_id = Some(cid.to_string());
+            p.status = ProjectStatus::Running;
+            p
+        });
+        let store = ProjectsStore::over_file_for_test(dir.path().join("projects.json"), projects.to_vec());
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let watcher = tokio::spawn(run(Arc::new(store), ExitSource::Docker, cancel_rx, move |p, why, facts| {
+            let _ = tx.send((p.name.clone(), why, StopNote::of_docker(facts).map(|n| (n.kind, n.message))));
+        }));
+        let mut seen = Vec::new();
+        while seen.len() < 2 {
+            match tokio::time::timeout(Duration::from_secs(30), rx.recv()).await {
+                Ok(Some(e)) => seen.push(e),
+                _ => break,
+            }
+        }
+        let _ = cancel_tx.send(true);
+        let _ = watcher.await;
+        let _ = Command::new("docker").args(["rm", "-f", &main, &child]).output();
+
+        seen.sort_by(|a, b| a.0.cmp(&b.0));
+        let limit = Some("64 MiB".to_string());
+        assert_eq!(
+            seen,
+            vec![
+                ("child".to_string(), ExitReason::Exited, Some(("oom_earlier", limit.clone()))),
+                ("main".to_string(), ExitReason::Exited, Some(("oom", limit))),
+            ]
+        );
     }
 }

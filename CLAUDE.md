@@ -922,6 +922,30 @@ Containers use a **stop/start** model (not create/destroy). Installed packages p
 intentional (Reset exists to get back to a clean base image), but do not describe Reset as
 preserving credentials.
 
+### Memory and process limits (`docker/limits.rs`)
+
+`Project::memory_limit` (MiB) and `pids_limit` are each `default | unlimited | custom`. Default memory
+is half the **engine's** `MemTotal` (Docker Desktop's VM, not the machine), worked out at each start;
+default pids is 8192 (threads count). Docker projects only: ECS sizes AWS tasks.
+
+- **Never a recreation trigger, so no label.** `create_container` sets them, and
+  `limits::apply_before_start` compares the real `HostConfig` before every start and fixes a
+  difference with `docker update`, which costs no snapshot layer. A running container is skipped:
+  lowering memory under its usage would kill work.
+- **Docker cannot remove a memory limit** (measured on Engine 29: update to 0 is ignored, -1 is
+  refused), so "unlimited" on a container that has one is 1 PiB with swap -1. That pair is only sent
+  to a stopped container; runc refused a huge limit with swap -1 on a running one. Always send
+  memory and swap together: Docker refuses memory above the stored memory+swap.
+- `MemorySwap` equals `Memory`, i.e. no swap. Unset, Docker allows as much swap again.
+- **A limit that can't be applied never fails the start.** It is a `workspace-warning` (topic
+  `limits`). The container is re-inspected after an update, because a daemon without the kernel
+  support answers 200 and drops the limit.
+- **`State.OOMKilled` is not "died of OOM".** Measured: it means some process in the container was
+  OOM-killed since its last start, is set while the container still runs, and stays set through a
+  later `docker stop` or `docker kill`. So `StopNote::of_docker` says `oom` only with exit code 137
+  and `oom_earlier` (hedged) otherwise, and the toast states the order of events, not a proven cause.
+  A child killed at the limit in a container that keeps running is not reported at all.
+
 ### Base-image migration (`docker/migration.rs`, `commands/migration_commands.rs`)
 
 A container is created from `triple-c-snapshot-{projectId}:latest` whenever that image exists, and

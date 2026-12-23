@@ -72,8 +72,25 @@ export interface Project {
   host_id: string | null;
   aws_placement: AwsPlacement | null;
   aws: AwsWorkspaceConfig | null;
+  /** Docker container limits: memory in MiB, and processes plus threads.
+   *  Applied on the next start without recreating. Unused on AWS. */
+  memory_limit: ResourceLimit;
+  pids_limit: ResourceLimit;
   created_at: string;
   updated_at: string;
+}
+
+/** Mirrors Rust `ResourceLimit` (models/project.rs). */
+export type ResourceLimit =
+  | { mode: "default" }
+  | { mode: "unlimited" }
+  | { mode: "custom"; value: number };
+
+/** Mirrors Rust `docker::limits::LimitDefaults`; null = Docker did not say. */
+export interface ResourceLimitDefaults {
+  engine_memory_mib: number | null;
+  memory_mib: number | null;
+  pids: number;
 }
 
 export interface AwsPlacement {

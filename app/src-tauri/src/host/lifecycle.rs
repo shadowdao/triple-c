@@ -57,6 +57,8 @@ impl ProjectHost {
     ///
     /// `progress` receives the same human-readable steps the start view has
     /// always shown. Failure leaves the caller to reset the project status.
+    /// `warn` receives what went wrong without stopping the start (Docker: the
+    /// memory and process limits could not be applied).
     /// `store`: the AWS host records a task's ARN in it as soon as the task
     /// exists, so a crash during the long wait leaves it findable.
     pub async fn ensure_started(
@@ -65,9 +67,10 @@ impl ProjectHost {
         settings: &AppSettings,
         store: &ProjectsStore,
         progress: &(dyn Fn(&str) + Send + Sync),
+        warn: &(dyn Fn(&str) + Send + Sync),
     ) -> Result<ContainerTarget, String> {
         match self {
-            ProjectHost::Docker => docker_ensure_started(project, settings, progress)
+            ProjectHost::Docker => docker_ensure_started(project, settings, progress, warn)
                 .await
                 .map(ContainerTarget::docker),
             ProjectHost::Aws => super::aws_host::ensure_started(project, settings, store, progress).await,
@@ -178,12 +181,12 @@ impl ProjectHost {
     }
 }
 
-/// The Docker start sequence, moved here verbatim from
-/// `start_project_container_locked`. Returns the running container's id.
+/// The Docker start sequence. Returns the running container's id.
 async fn docker_ensure_started(
     project: &Project,
     settings: &AppSettings,
     progress: &(dyn Fn(&str) + Send + Sync),
+    warn: &(dyn Fn(&str) + Send + Sync),
 ) -> Result<String, String> {
     let image_name =
         container_config::resolve_image_name(&settings.image_source, &settings.custom_image_name);
@@ -274,7 +277,7 @@ async fn docker_ensure_started(
                 docker::CreateExtras::default(),
             ).await?;
             progress("Starting container...");
-            docker::start_container(&new_id).await?;
+            start_with_limits(&new_id, project, warn).await?;
 
             // The commit above moved `:latest` and orphaned the image it
             // used to point at; the container holding that image open was
@@ -290,7 +293,7 @@ async fn docker_ensure_started(
             new_id
         } else {
             progress("Starting container...");
-            docker::start_container(&existing_id).await?;
+            start_with_limits(&existing_id, project, warn).await?;
             existing_id
         }
     } else {
@@ -313,11 +316,24 @@ async fn docker_ensure_started(
             docker::CreateExtras::default(),
         ).await?;
         progress("Starting container...");
-        docker::start_container(&new_id).await?;
+        start_with_limits(&new_id, project, warn).await?;
         new_id
     };
 
     Ok(container_id)
+}
+
+/// Start a container with its project's limits in place. A container that
+/// cannot take them starts without, and the user is told.
+async fn start_with_limits(
+    container_id: &str,
+    project: &Project,
+    warn: &(dyn Fn(&str) + Send + Sync),
+) -> Result<(), String> {
+    if let Some(warning) = docker::limits::apply_before_start(container_id, project).await {
+        warn(&warning);
+    }
+    docker::start_container(container_id).await
 }
 
 #[cfg(test)]
@@ -347,7 +363,7 @@ mod tests {
         let outcome = async {
             check(host.find_current(&project).await?.is_none(), "no container before the first start")?;
 
-            let first = host.ensure_started(&project, &settings, &store, &progress).await?;
+            let first = host.ensure_started(&project, &settings, &store, &progress, &|w: &str| panic!("{w}")).await?;
             check(first.is_running().await?, "running after start")?;
             let (out, code) = first
                 .exec_oneshot_env_status(vec!["id".into(), "-un".into()], vec![])
@@ -359,7 +375,7 @@ mod tests {
             check(first.has_exited().await, "exited after stop")?;
 
             // Same config, so the existing container is started, not recreated.
-            let second = host.ensure_started(&project, &settings, &store, &progress).await?;
+            let second = host.ensure_started(&project, &settings, &store, &progress, &|w: &str| panic!("{w}")).await?;
             check(second == first, "restart reuses the container")?;
             check(second.is_running().await?, "running after restart")?;
 
