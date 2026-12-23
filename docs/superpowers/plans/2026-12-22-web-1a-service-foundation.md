@@ -63,7 +63,7 @@
 
 **Interfaces — Produces:**
 - `struct Config { public_url: Url, listen: SocketAddr, database_url: String, oidc: OidcConfig, master_key: Zeroizing<[u8; 32]>, trusted_proxies: Vec<IpNet> }`
-- `struct OidcConfig { issuer: Url, client_id: String, client_secret: String, groups_claim: String, allowed_group: Option<String>, admin_group: Option<String>, admin_subject: Option<String>, allow_all_users: bool }`
+- `struct OidcConfig { issuer: String, client_id: String, client_secret: String, groups_claim: String, allowed_group: Option<String>, admin_group: Option<String>, admin_subject: Option<String>, allow_all_users: bool }`
 - `Config::from_vars(get: impl Fn(&str) -> Option<String>) -> Result<Config, String>`. Neither struct's `Debug` prints secrets.
 - `enum ApiError { NotFound, Forbidden, Unauthenticated, Invalid(String), Conflict(String), Internal(anyhow::Error) }`, rendered as `{"error": "<message>"}`. `Internal` logs its cause and returns only `internal error`.
 
