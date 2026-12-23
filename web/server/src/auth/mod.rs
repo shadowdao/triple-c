@@ -17,6 +17,8 @@ use uuid::Uuid;
 use crate::error::ApiError;
 use crate::AppState;
 
+pub mod oidc;
+pub mod policy;
 pub mod session;
 
 use session::SessionToken;

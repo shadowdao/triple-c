@@ -17,6 +17,7 @@ use uuid::Uuid;
 
 mod common;
 
+use common::provider::Provider;
 use common::{add_user, send, Client, COOKIE, ORIGIN};
 
 const TEST_OBJECT: &str = "/api/test/objects/{id}";
@@ -91,7 +92,10 @@ fn any_url(path: &str) -> String {
 #[tokio::test]
 async fn every_route_enforces_its_access() {
     let pool = common::test_db().await;
-    let router = router_from(common::state(pool.clone()), routes());
+    // Sign-in works only with a provider that answers.
+    let provider = Provider::authentik().await;
+    let state = common::state_with(pool.clone(), &[("TCW_OIDC_ISSUER", provider.issuer())]);
+    let router = router_from(state, routes());
     let user = add_user(&pool, "user", false, &[]).await;
     let admin = add_user(&pool, "admin", true, &[]).await;
     let (mut public, mut signed_in, mut admins) = (0, 0, 0);

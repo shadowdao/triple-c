@@ -23,6 +23,7 @@ const MAX_IDLE: TimeDelta = TimeDelta::hours(12);
 const MAX_AGE: TimeDelta = TimeDelta::days(7);
 /// Use of a session is noted at most this often.
 const SEEN_EVERY: TimeDelta = TimeDelta::minutes(1);
+const COOKIE: &str = "tcw";
 
 /// The secret that proves a session. It is never stored or logged.
 #[derive(Clone)]
@@ -35,8 +36,20 @@ impl SessionToken {
     }
 
     fn hash(&self) -> Vec<u8> {
-        Sha256::digest(self.0.as_bytes()).to_vec()
+        hash(&self.0)
     }
+}
+
+/// 256 random bits, in characters that suit a cookie and a URL.
+pub(crate) fn random_token() -> Result<String> {
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes).context("no random bytes for a token")?;
+    Ok(URL_SAFE_NO_PAD.encode(bytes))
+}
+
+/// What the database keeps of a token.
+pub(crate) fn hash(token: &str) -> Vec<u8> {
+    Sha256::digest(token.as_bytes()).to_vec()
 }
 
 impl fmt::Debug for SessionToken {
@@ -51,9 +64,7 @@ pub async fn create(
     user_id: Uuid,
     now: DateTime<Utc>,
 ) -> Result<SessionToken> {
-    let mut bytes = [0u8; 32];
-    getrandom::fill(&mut bytes).context("no random bytes for a session")?;
-    let token = SessionToken(URL_SAFE_NO_PAD.encode(bytes));
+    let token = SessionToken(random_token()?);
     sqlx::query(
         "INSERT INTO sessions (token_hash, user_id, created_at, last_seen_at)
          VALUES ($1, $2, $3, $3)",
@@ -157,43 +168,49 @@ fn is_secure(public_url: &Url) -> bool {
     public_url.scheme() == "https"
 }
 
-/// Browsers accept a `__Host-` cookie only from this host over HTTPS, so no
-/// other site can plant one.
-fn cookie_name(public_url: &Url) -> &'static str {
-    if is_secure(public_url) {
-        "__Host-tcw"
-    } else {
-        "tcw"
-    }
+/// The full name of the cookie `name`. Browsers accept a `__Host-` cookie only
+/// from this host over HTTPS, so no other site can plant one.
+fn cookie_name(name: &str, public_url: &Url) -> String {
+    let prefix = if is_secure(public_url) { "__Host-" } else { "" };
+    format!("{prefix}{name}")
 }
 
-/// The session cookie of a request. Two of them are as good as none: one may
-/// have been planted.
+/// The session cookie of a request.
 pub(super) fn from_headers(headers: &HeaderMap, public_url: &Url) -> Option<SessionToken> {
-    let name = cookie_name(public_url).as_bytes();
+    read_cookie(COOKIE, headers, public_url).map(SessionToken)
+}
+
+/// The value of the cookie `name`. Two of them are as good as none: one may
+/// have been planted.
+pub(crate) fn read_cookie(name: &str, headers: &HeaderMap, public_url: &Url) -> Option<String> {
+    let name = cookie_name(name, public_url);
     let mut values = headers
         .get_all(header::COOKIE)
         .iter()
         .flat_map(|header| header.as_bytes().split(|byte| *byte == b';'))
-        .filter_map(|pair| pair.trim_ascii().strip_prefix(name)?.strip_prefix(b"="));
+        .filter_map(|pair| {
+            let rest = pair.trim_ascii().strip_prefix(name.as_bytes())?;
+            rest.strip_prefix(b"=")
+        });
     match (values.next(), values.next()) {
-        (Some(value), None) => Some(SessionToken(String::from_utf8(value.to_vec()).ok()?)),
+        (Some(value), None) => String::from_utf8(value.to_vec()).ok(),
         _ => None,
     }
 }
 
 /// The `Set-Cookie` value that signs a browser in.
 pub fn set_cookie(token: &SessionToken, public_url: &Url) -> HeaderValue {
-    cookie(token.expose(), MAX_AGE, public_url)
+    cookie(COOKIE, token.expose(), MAX_AGE, public_url)
 }
 
 /// The `Set-Cookie` value that removes the session cookie.
 pub fn clear_cookie(public_url: &Url) -> HeaderValue {
-    cookie("", TimeDelta::zero(), public_url)
+    cookie(COOKIE, "", TimeDelta::zero(), public_url)
 }
 
-fn cookie(value: &str, max_age: TimeDelta, public_url: &Url) -> HeaderValue {
-    let name = cookie_name(public_url);
+/// A `Set-Cookie` value. `value` is a token, or empty.
+pub(crate) fn cookie(name: &str, value: &str, max_age: TimeDelta, public_url: &Url) -> HeaderValue {
+    let name = cookie_name(name, public_url);
     let secure = if is_secure(public_url) {
         "; Secure"
     } else {

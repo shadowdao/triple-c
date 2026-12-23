@@ -3,8 +3,6 @@
 // Each test binary compiles its own copy and uses only some of it.
 #![allow(dead_code)]
 
-use std::sync::Arc;
-
 use axum::body::{to_bytes, Body};
 use axum::http::{header, HeaderMap, Method, Request, StatusCode};
 use axum::Router;
@@ -17,11 +15,15 @@ use triple_c_web::config::Config;
 use triple_c_web::AppState;
 use uuid::Uuid;
 
+pub mod provider;
+
 const URL_VARIABLE: &str = "TCW_TEST_DATABASE_URL";
 
 /// The service's own origin in tests.
 pub const ORIGIN: &str = "https://tcw.example.com";
 pub const COOKIE: &str = "__Host-tcw";
+pub const CLIENT_ID: &str = "triple-c";
+pub const CLIENT_SECRET: &str = "s3cret/client+value";
 
 pub fn database_url() -> String {
     std::env::var(URL_VARIABLE)
@@ -69,14 +71,19 @@ pub async fn drop_test_db(pool: PgPool) {
     pool.close().await;
 }
 
-pub fn state_at(pool: PgPool, public_url: &str) -> AppState {
+/// The service with `settings` on top of the usual ones; an empty value
+/// removes one.
+pub fn state_with(pool: PgPool, settings: &[(&str, &str)]) -> AppState {
     let config = Config::from_vars(|name| {
+        if let Some((_, value)) = settings.iter().find(|(key, _)| *key == name) {
+            return Some(value.to_string());
+        }
         let value = match name {
-            "TCW_PUBLIC_URL" => public_url,
+            "TCW_PUBLIC_URL" => ORIGIN,
             "TCW_DATABASE_URL" => "postgres://unused",
             "TCW_OIDC_ISSUER" => "https://id.example.com",
-            "TCW_OIDC_CLIENT_ID" => "triple-c",
-            "TCW_OIDC_CLIENT_SECRET" => "unused",
+            "TCW_OIDC_CLIENT_ID" => CLIENT_ID,
+            "TCW_OIDC_CLIENT_SECRET" => CLIENT_SECRET,
             "TCW_MASTER_KEY" => "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=",
             "TCW_ADMIN_GROUP" => "admins",
             _ => return None,
@@ -84,14 +91,15 @@ pub fn state_at(pool: PgPool, public_url: &str) -> AppState {
         Some(value.into())
     })
     .expect("the test configuration is valid");
-    AppState {
-        pool,
-        config: Arc::new(config),
-    }
+    AppState::new(pool, config).expect("cannot set up the service")
+}
+
+pub fn state_at(pool: PgPool, public_url: &str) -> AppState {
+    state_with(pool, &[("TCW_PUBLIC_URL", public_url)])
 }
 
 pub fn state(pool: PgPool) -> AppState {
-    state_at(pool, ORIGIN)
+    state_with(pool, &[])
 }
 
 /// Adds a user whose subject is `name` and whose email is `name@example.com`.
@@ -121,6 +129,10 @@ pub struct Reply {
 impl Reply {
     pub fn json(&self) -> Value {
         serde_json::from_slice(&self.body).expect("the body is not JSON")
+    }
+
+    pub fn text(&self) -> &str {
+        std::str::from_utf8(&self.body).expect("the body is not text")
     }
 }
 

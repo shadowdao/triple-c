@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use anyhow::Result;
 use axum::Router;
 use sqlx::PgPool;
 
@@ -19,6 +20,17 @@ pub mod users;
 pub struct AppState {
     pub pool: PgPool,
     pub config: Arc<config::Config>,
+    pub provider: Arc<auth::oidc::Provider>,
+}
+
+impl AppState {
+    pub fn new(pool: PgPool, config: config::Config) -> Result<AppState> {
+        Ok(AppState {
+            pool,
+            provider: Arc::new(auth::oidc::Provider::new(&config.oidc)?),
+            config: Arc::new(config),
+        })
+    }
 }
 
 /// The application: the routes of [`routes::table`] and nothing else.

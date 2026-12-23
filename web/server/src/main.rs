@@ -1,5 +1,4 @@
 use std::process::ExitCode;
-use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::Utc;
@@ -34,14 +33,12 @@ async fn run() -> Result<(), String> {
         .await
         .map_err(|e| format!("{e:#}"))?;
     tokio::spawn(prune_daily(pool.clone()));
-    let listener = tokio::net::TcpListener::bind(config.listen)
+    let listen = config.listen;
+    let state = AppState::new(pool, config).map_err(|e| format!("{e:#}"))?;
+    let listener = tokio::net::TcpListener::bind(listen)
         .await
-        .map_err(|e| format!("cannot listen on {}: {e}", config.listen))?;
-    tracing::info!("listening on {}", config.listen);
-    let state = AppState {
-        pool,
-        config: Arc::new(config),
-    };
+        .map_err(|e| format!("cannot listen on {listen}: {e}"))?;
+    tracing::info!("listening on {listen}");
     axum::serve(listener, triple_c_web::app(state))
         .await
         .map_err(|e| format!("server stopped: {e}"))

@@ -12,6 +12,7 @@ use crate::error::ApiError;
 use crate::AppState;
 
 mod me;
+mod sign_in;
 
 /// One method on one path.
 pub struct Route {
@@ -42,6 +43,18 @@ pub fn table() -> Vec<Route> {
             "/api/sign-out",
             Access::SignedIn,
             post(me::sign_out),
+        ),
+        route(
+            Method::GET,
+            "/auth/sign-in",
+            Access::Public,
+            get(sign_in::start),
+        ),
+        route(
+            Method::GET,
+            "/auth/callback",
+            Access::Public,
+            get(sign_in::finish),
         ),
     ]
 }
@@ -76,7 +89,7 @@ pub fn router_from(state: AppState, routes: Vec<Route>) -> Router {
 
 async fn security_headers(request: Request, next: Next) -> Response {
     let path = request.uri().path();
-    let is_api = path == "/api" || path.starts_with("/api/");
+    let is_private = path == "/api" || path.starts_with("/api/") || path.starts_with("/auth/");
     let mut response = next.run(request).await;
     let mut set = |name: HeaderName, value| {
         response
@@ -89,7 +102,7 @@ async fn security_headers(request: Request, next: Next) -> Response {
     );
     set(header::X_CONTENT_TYPE_OPTIONS, "nosniff");
     set(header::REFERRER_POLICY, "same-origin");
-    if is_api {
+    if is_private {
         set(header::CACHE_CONTROL, "no-store");
     }
     response
