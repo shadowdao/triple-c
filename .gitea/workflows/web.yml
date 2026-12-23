@@ -1,0 +1,205 @@
+name: Web Service
+
+# Format, lint and test the web service (web/server), the connector
+# (web/connector), the crate they share (web/mux) and the tests with the real
+# in-container agent (web/e2e), and build the service's image (web/Dockerfile)
+# and the connector's static binary (web/connector/Dockerfile). Neither is
+# published. The tests run against a real
+# PostgreSQL, started here as a throwaway container. The tests that need a real
+# Authentik, or HAProxy and the workspace image, are ignored here.
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - "web/**"
+      # web/e2e tests the service with it.
+      - "container/triple-c-agent/**"
+      - ".gitea/workflows/web.yml"
+  workflow_dispatch:
+
+env:
+  # The ephemeral Proxmox runners (eph-pve3-*) ship needrestart, which after
+  # any apt-get install stops at an interactive prompt and hangs the job. See
+  # build-app-preview.yml for why it is suspended rather than set to restart.
+  NEEDRESTART_SUSPEND: "1"
+  NEEDRESTART_MODE: l
+  DEBIAN_FRONTEND: noninteractive
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install system dependencies
+        run: |
+          sudo env NEEDRESTART_SUSPEND=1 NEEDRESTART_MODE=l DEBIAN_FRONTEND=noninteractive apt-get update
+          sudo env NEEDRESTART_SUSPEND=1 NEEDRESTART_MODE=l DEBIAN_FRONTEND=noninteractive apt-get install -y \
+            build-essential pkg-config curl
+
+      - name: Install Rust stable
+        run: |
+          if command -v rustup >/dev/null 2>&1; then
+            rustup update stable
+            rustup default stable
+          else
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable
+          fi
+          export PATH="$HOME/.cargo/bin:$PATH"
+          rustup component add rustfmt clippy
+          rustc --version
+          cargo --version
+
+      - name: Check the shared crate
+        working-directory: ./web/mux
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo fmt --check
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked
+
+      # The runners are shared: the name is unique to this run, no port is
+      # published, and the last step removes the container and its volume
+      # whatever happened. Some runners run a job in a container and others on
+      # the machine itself. In a container only its own network is reachable,
+      # so the database joins that; on the machine, Docker's default one is.
+      - name: Start PostgreSQL
+        run: |
+          PG_NAME="tcw-ci-pg-${{ gitea.run_id }}-$(od -An -N4 -tx4 /dev/urandom | tr -d ' ')"
+          echo "PG_NAME=$PG_NAME" >> "$GITHUB_ENV"
+          NETWORK=$(docker inspect --type container "$(hostname)" --format \
+            '{{range $name, $_ := .NetworkSettings.Networks}}{{println $name}}{{end}}' \
+            2>/dev/null | head -n1 || true)
+          docker run -d --name "$PG_NAME" --network "${NETWORK:-bridge}" \
+            -e POSTGRES_USER=tcw -e POSTGRES_PASSWORD=tcw -e POSTGRES_DB=tcw \
+            postgres:18-alpine
+          # Over TCP: the temporary server that runs while the database is
+          # being initialised listens on the Unix socket only.
+          for _ in $(seq 60); do
+            docker exec "$PG_NAME" pg_isready -q -h 127.0.0.1 -U tcw && break
+            sleep 1
+          done
+          docker exec "$PG_NAME" pg_isready -h 127.0.0.1 -U tcw
+          ADDRESS=$(docker inspect "$PG_NAME" --format \
+            '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}')
+          test -n "$ADDRESS"
+          echo "TCW_TEST_DATABASE_URL=postgres://tcw:tcw@$ADDRESS:5432/tcw" >> "$GITHUB_ENV"
+
+      - name: Format
+        working-directory: ./web/server
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo fmt --check
+
+      - name: Lint
+        working-directory: ./web/server
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Test
+        working-directory: ./web/server
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo test --locked
+
+      # A crate of its own, because the service's image is built without the
+      # agent. It needs no database.
+      - name: Test with the real agent
+        working-directory: ./web/e2e
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo fmt --check
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked
+
+      # Against the service itself, so it needs the database too. The second run
+      # is of what only builds for tests can do.
+      - name: Check the connector
+        working-directory: ./web/connector
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo fmt --check
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked
+          cargo clippy --locked --all-targets --features insecure-test -- -D warnings
+          cargo test --locked --features insecure-test
+
+      # Known vulnerabilities in the locked dependencies, and those nobody
+      # maintains. The exceptions are in web/server/.cargo/audit.toml. Does
+      # nothing if the runner has this version already.
+      - name: Audit
+        working-directory: ./web/server
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo install cargo-audit --version 0.22.2 --locked
+          cargo audit --deny warnings
+          # With the same exceptions: it has the same dependencies.
+          cargo audit --deny warnings --file ../e2e/Cargo.lock
+          # The exceptions are for the service, which its tests use. They must
+          # not hide anything that gets into the connector.
+          cargo audit --deny warnings --file ../connector/Cargo.lock
+          CRATES=$(cargo tree --locked --manifest-path ../connector/Cargo.toml \
+            --edges normal,build --prefix none)
+          if echo "$CRATES" | grep -E '^(rsa|chrono) '; then exit 1; fi
+
+      - name: Audit the shared crate
+        working-directory: ./web/mux
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo audit --deny warnings
+
+      - name: Remove PostgreSQL
+        if: always()
+        run: |
+          if [ -n "$PG_NAME" ]; then
+            docker rm -f -v "$PG_NAME"
+          fi
+
+  image:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # The runners are shared: the names are unique to this run,
+      # and the last step removes the image and the builder. The build cache is
+      # the builder's own and goes with it; Docker's would grow with every run,
+      # and pruning it would take other jobs' too.
+      - name: Build the image
+        working-directory: ./web
+        run: |
+          RUN="${{ gitea.run_id }}-$(od -An -N4 -tx4 /dev/urandom | tr -d ' ')"
+          IMAGE="tcw-ci-web:$RUN"
+          BUILDER="tcw-ci-builder-$RUN"
+          echo "IMAGE=$IMAGE" >> "$GITHUB_ENV"
+          echo "BUILDER=$BUILDER" >> "$GITHUB_ENV"
+          docker buildx create --name "$BUILDER" --driver docker-container
+          docker buildx build --builder "$BUILDER" --load -t "$IMAGE" .
+          # It starts, and is the service: without settings it names the first,
+          # and fails.
+          OUTPUT=$(docker run --rm "$IMAGE" 2>&1 || true)
+          echo "$OUTPUT"
+          grep -q TCW_PUBLIC_URL <<< "$OUTPUT"
+
+      # In the same builder, which goes with the last step.
+      - name: Build the connector
+        working-directory: ./web
+        run: |
+          docker buildx build --builder "$BUILDER" -f connector/Dockerfile \
+            --output connector/dist .
+          connector/dist/triple-c-connector --version
+          ls -l connector/dist
+          ldd connector/dist/triple-c-connector | grep 'statically linked'
+
+      - name: Remove the image and the builder
+        if: always()
+        run: |
+          if [ -n "$BUILDER" ]; then
+            docker buildx rm "$BUILDER" || true
+          fi
+          if [ -n "$IMAGE" ]; then
+            docker rmi -f "$IMAGE" || true
+          fi

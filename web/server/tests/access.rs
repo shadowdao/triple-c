@@ -1,0 +1,857 @@
+//! Who may use which route, sessions, and what every response carries.
+
+use axum::body::Body;
+use axum::extract::{Path, State};
+use axum::http::{header, HeaderMap, Method, Request, StatusCode};
+use axum::routing::{delete, get, on, post};
+use axum::Router;
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+use chrono::{DateTime, TimeDelta, Utc};
+use serde_json::{json, Value};
+use sqlx::PgPool;
+use triple_c_web::agent::AgentToken;
+use triple_c_web::auth::{session, Access, CurrentUser};
+use triple_c_web::error::ApiError;
+use triple_c_web::hub::Registration;
+use triple_c_web::routes::{router, router_from, table, Route, NO_BODY};
+use triple_c_web::systems::{Caller, CredentialId, State as Standing};
+use triple_c_web::AppState;
+use uuid::Uuid;
+
+mod common;
+
+use common::enrol::{add_system, connect, enrol, with_credential, ADMITTED};
+use common::machine::{wire, AGENT_TOKEN};
+use common::provider::Provider;
+use common::terminals::Fake;
+use common::{add_user, send, Client, COOKIE, ORIGIN};
+
+const TEST_OBJECT: &str = "/api/test/objects/{id}";
+/// Its owner gets [`ADMITTED`]: these requests cannot become a WebSocket.
+const ATTACH: &str = "/api/systems/{id}/terminals/{terminal}/attach";
+
+/// The real table, and a route of each class it may not have yet: without
+/// them a walk over the table could pass by testing nothing.
+fn routes() -> Vec<Route> {
+    async fn object(
+        State(state): State<AppState>,
+        user: CurrentUser,
+        Path(id): Path<Uuid>,
+    ) -> Result<StatusCode, ApiError> {
+        let found: Option<i32> =
+            sqlx::query_scalar("SELECT 1 FROM secrets WHERE id = $1 AND user_id = $2")
+                .bind(id)
+                .bind(user.id)
+                .fetch_optional(&state.pool)
+                .await
+                .map_err(|e| ApiError::Internal(e.into()))?;
+        found.map(|_| StatusCode::OK).ok_or(ApiError::NotFound)
+    }
+    let mut routes = table();
+    routes.push(Route {
+        method: Method::GET,
+        path: "/api/test/admin",
+        access: Access::Admin,
+        object: false,
+        body_limit: NO_BODY,
+        sign_in_limit: false,
+        is_use: true,
+        handler: get(|| async { StatusCode::OK }),
+    });
+    routes.push(Route {
+        method: Method::GET,
+        path: TEST_OBJECT,
+        access: Access::SignedIn,
+        object: true,
+        body_limit: NO_BODY,
+        sign_in_limit: false,
+        is_use: true,
+        handler: get(object),
+    });
+    routes
+}
+
+/// An object of `owner` for the object route `path`: its URL, and a body the
+/// route accepts. A system is there until the last thing returned is dropped.
+/// Every object route needs an arm here.
+async fn fixture_for(
+    state: &AppState,
+    path: &str,
+    owner: Uuid,
+) -> (String, Value, Option<Registration>) {
+    let pool = &state.pool;
+    let (url, body) = match path {
+        "/api/systems/{id}/terminals" | "/api/systems/{id}/terminals/{terminal}" | ATTACH => {
+            let name = Uuid::new_v4().to_string();
+            let system = add_system(pool, owner, &name).await;
+            let fake = Fake::default();
+            let terminal = Uuid::new_v4();
+            fake.add(terminal);
+            let caller = Caller {
+                owner,
+                system,
+                credential: CredentialId(Uuid::new_v4()),
+                state: Standing::Active,
+            };
+            let token = AgentToken::new(AGENT_TOKEN).unwrap();
+            let live = state.hub.register(caller, wire(fake.agent()), token);
+            let url = path
+                .replace("{id}", &system.0.to_string())
+                .replace("{terminal}", &terminal.to_string())
+                .replace("/attach", "/attach?cols=80&rows=24");
+            let body = json!({ "kind": "bash", "name": "work" });
+            return (url, body, live.ok());
+        }
+        "/api/systems/{id}/disconnect" => {
+            let system = add_system(pool, owner, "box").await;
+            (path.replace("{id}", &system.0.to_string()), json!({}))
+        }
+        TEST_OBJECT | "/api/secrets/{id}" => {
+            let id = Uuid::new_v4();
+            sqlx::query(
+                "INSERT INTO secrets (id, scope, user_id, kind, name, sealed)
+                 VALUES ($1, 'user', $2, 'env', 'token', '\\x01')",
+            )
+            .bind(id)
+            .bind(owner)
+            .execute(pool)
+            .await
+            .unwrap();
+            let body = json!({ "name": "renamed" });
+            (path.replace("{id}", &id.to_string()), body)
+        }
+        _ => panic!("no fixture for {path}: add one, so that its ownership check is tested"),
+    };
+    (url, body, None)
+}
+
+/// `path` with every parameter replaced by a new id.
+fn any_url(path: &str) -> String {
+    path.split('/')
+        .map(|part| match part.starts_with('{') {
+            true => Uuid::new_v4().to_string(),
+            false => part.into(),
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+#[tokio::test]
+async fn every_route_enforces_its_access() {
+    let pool = common::test_db().await;
+    // Sign-in works only with a provider that answers.
+    let provider = Provider::authentik().await;
+    let state = common::state_with(pool.clone(), &[("TCW_OIDC_ISSUER", provider.issuer())]);
+    let router = router_from(state, routes());
+    let user = add_user(&pool, "user", false, &[]).await;
+    let admin = add_user(&pool, "admin", true, &[]).await;
+    let system = add_system(&pool, user, "box").await;
+    let (credential, ..) = enrol(&pool, system).await;
+    let (mut public, mut signed_in, mut admins, mut connectors) = (0, 0, 0, 0);
+
+    for route in routes() {
+        let name = format!("{} {}", route.method, route.path);
+        let url = any_url(route.path);
+        // A session for each request: a route may end the one it is given.
+        let by_user = Client::signed_in(&router, &pool, user).await;
+        let by_admin = Client::signed_in(&router, &pool, admin).await;
+        let status = async |client: Client| {
+            let reply = client
+                .send(route.method.clone(), &url, Some(json!({})))
+                .await;
+            reply.status
+        };
+        // Reached its handler, and that worked: a broken route proves nothing.
+        let served = |status: StatusCode| {
+            let refused = [
+                StatusCode::UNAUTHORIZED,
+                StatusCode::FORBIDDEN,
+                StatusCode::METHOD_NOT_ALLOWED,
+            ];
+            !refused.contains(&status) && !status.is_server_error()
+        };
+
+        let anonymous = status(Client::anonymous(&router)).await;
+        let user = status(by_user).await;
+        match route.access {
+            Access::Public => {
+                assert!(served(anonymous), "{name}: {anonymous}");
+                public += 1;
+            }
+            Access::SignedIn => {
+                assert_eq!(anonymous, StatusCode::UNAUTHORIZED, "{name}");
+                assert!(served(user), "{name}: {user}");
+                signed_in += 1;
+            }
+            Access::Admin => {
+                assert_eq!(anonymous, StatusCode::UNAUTHORIZED, "{name}");
+                assert_eq!(user, StatusCode::FORBIDDEN, "{name}");
+                let admin = status(by_admin).await;
+                assert!(served(admin), "{name}: {admin}");
+                admins += 1;
+            }
+            Access::Connector => {
+                assert_eq!(anonymous, StatusCode::UNAUTHORIZED, "{name}");
+                // No session is any use here.
+                assert_eq!(user, StatusCode::UNAUTHORIZED, "{name}");
+                let admin = status(by_admin).await;
+                assert_eq!(admin, StatusCode::UNAUTHORIZED, "{name}");
+                assert_eq!((&route.method, &*url), (&Method::GET, "/connect"));
+                let machine = with_credential(&credential);
+                let machine = connect(&router, "192.0.2.7", &machine).await.status;
+                assert!(served(machine), "{name}: {machine}");
+                connectors += 1;
+            }
+        }
+        assert!(
+            route.object || route.access == Access::Admin || !route.path.contains('{'),
+            "{name} names something: mark it `object`, so that its ownership check is tested"
+        );
+    }
+    assert!(public > 0 && signed_in > 0 && admins > 0 && connectors > 0);
+
+    common::drop_test_db(pool).await;
+}
+
+#[tokio::test]
+async fn every_object_route_hides_other_peoples_objects() {
+    let pool = common::test_db().await;
+    let state = common::state(pool.clone());
+    let router = router_from(state.clone(), routes());
+    let a = add_user(&pool, "a", false, &[]).await;
+    let b = add_user(&pool, "b", false, &[]).await;
+    let mut walked = 0;
+
+    for route in routes().into_iter().filter(|route| route.object) {
+        let name = format!("{} {}", route.method, route.path);
+        let (url, body, _live) = fixture_for(&state, route.path, a).await;
+        let by_a = Client::signed_in(&router, &pool, a).await;
+        let by_b = Client::signed_in(&router, &pool, b).await;
+
+        let reply = by_b
+            .send(route.method.clone(), &url, Some(body.clone()))
+            .await;
+        assert_eq!(reply.status, StatusCode::NOT_FOUND, "{name} as another");
+        // The owner reaches it, so the 404 was not for a wrong URL.
+        let reply = by_a.send(route.method, &url, Some(body)).await;
+        let is_reached = match route.path {
+            ATTACH => reply.status == ADMITTED,
+            _ => reply.status.is_success(),
+        };
+        assert!(is_reached, "{name}: {}", reply.status);
+        walked += 1;
+    }
+    assert!(walked > 0);
+
+    common::drop_test_db(pool).await;
+}
+
+#[tokio::test]
+async fn methods_on_one_path_keep_their_own_access() {
+    let pool = common::test_db().await;
+    let route = |method, access, handler| Route {
+        method,
+        path: "/api/things",
+        access,
+        object: false,
+        body_limit: NO_BODY,
+        sign_in_limit: false,
+        is_use: true,
+        handler,
+    };
+    let ok = || async { StatusCode::OK };
+    let router = router_from(
+        common::state(pool.clone()),
+        vec![
+            route(Method::GET, Access::SignedIn, get(ok)),
+            route(Method::POST, Access::Admin, post(ok)),
+            // More than was declared: a second method and a catch-all.
+            route(
+                Method::DELETE,
+                Access::Public,
+                delete(ok).put(ok).fallback(ok),
+            ),
+        ],
+    );
+    let user = add_user(&pool, "user", false, &[]).await;
+    let user = Client::signed_in(&router, &pool, user).await;
+    let anonymous = Client::anonymous(&router);
+
+    for (client, method, status) in [
+        (&anonymous, Method::GET, StatusCode::UNAUTHORIZED),
+        (&anonymous, Method::HEAD, StatusCode::UNAUTHORIZED),
+        (&anonymous, Method::POST, StatusCode::UNAUTHORIZED),
+        (&anonymous, Method::DELETE, StatusCode::OK),
+        (&user, Method::GET, StatusCode::OK),
+        (&user, Method::HEAD, StatusCode::OK),
+        (&user, Method::POST, StatusCode::FORBIDDEN),
+        (&user, Method::PUT, StatusCode::METHOD_NOT_ALLOWED),
+        (&user, Method::OPTIONS, StatusCode::METHOD_NOT_ALLOWED),
+    ] {
+        let reply = client.send(method.clone(), "/api/things", None).await;
+        assert_eq!(reply.status, status, "{method}");
+    }
+
+    common::drop_test_db(pool).await;
+}
+
+/// Whether the session is valid at `at`. Asking counts as using it.
+async fn valid(pool: &PgPool, token: &session::SessionToken, at: DateTime<Utc>) -> bool {
+    valid_for(pool, token, TimeDelta::days(7), at).await
+}
+
+/// As [`valid`], with sessions that last `max_age`.
+async fn valid_for(
+    pool: &PgPool,
+    token: &session::SessionToken,
+    max_age: TimeDelta,
+    at: DateTime<Utc>,
+) -> bool {
+    let found = session::lookup(pool, token, max_age, at).await.unwrap();
+    found.is_some()
+}
+
+/// What the page does by itself keeps nobody signed in. Everything else does.
+#[tokio::test]
+async fn exactly_these_routes_are_no_use_of_a_session() {
+    let pool = common::test_db().await;
+    let root = add_user(&pool, "root", true, &[]).await;
+    let mut routes = table();
+    routes.retain(|route| matches!(route.access, Access::SignedIn | Access::Admin));
+    let named: Vec<_> = routes
+        .iter()
+        .map(|route| (route.method.clone(), route.path))
+        .collect();
+    for route in &mut routes {
+        // Only what is done around the handler is of interest.
+        let method = route.method.clone().try_into().unwrap();
+        route.handler = on(method, || async { StatusCode::OK });
+    }
+    let router = router_from(common::state(pool.clone()), routes);
+    let client = Client::signed_in(&router, &pool, root).await;
+
+    let mut no_use = Vec::new();
+    for (method, path) in named {
+        sqlx::query("UPDATE sessions SET last_seen_at = now() - interval '1 hour'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let reply = client.send(method.clone(), &any_url(path), None).await;
+        assert_eq!(reply.status, StatusCode::OK, "{method} {path}");
+        let is_use: bool =
+            sqlx::query_scalar("SELECT last_seen_at > now() - interval '1 minute' FROM sessions")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        if !is_use {
+            no_use.push(format!("{method} {path}"));
+        }
+    }
+
+    let expected = [
+        "GET /api/me",
+        "GET /api/systems/{id}/terminals",
+        "GET /api/systems/{id}/terminals/{terminal}/attach",
+    ];
+    assert_eq!(no_use, expected);
+    common::drop_test_db(pool).await;
+}
+
+#[tokio::test]
+async fn session_expires_after_12_hours_idle() {
+    let pool = common::test_db().await;
+    let user = add_user(&pool, "user", false, &[]).await;
+    let start = Utc::now();
+    let idle = TimeDelta::hours(12);
+    let moment = TimeDelta::milliseconds(1);
+
+    let token = session::create(&pool, user, start).await.unwrap();
+    assert!(!valid(&pool, &token, start + idle).await);
+    // Use just before the limit starts the 12 hours again.
+    let used = start + idle - moment;
+    assert!(valid(&pool, &token, used).await);
+    assert!(valid(&pool, &token, used + idle - moment).await);
+    assert!(!valid(&pool, &token, used + idle - moment + idle).await);
+
+    common::drop_test_db(pool).await;
+}
+
+#[tokio::test]
+async fn session_expires_at_its_maximum_age_even_if_active() {
+    let pool = common::test_db().await;
+    let user = add_user(&pool, "user", false, &[]).await;
+    let start = Utc::now();
+
+    for hours in [2, 24, 168] {
+        let max_age = TimeDelta::hours(hours);
+        let end = start + max_age;
+        let token = session::create(&pool, user, start).await.unwrap();
+        let mut at = start;
+        while at < end {
+            assert!(valid_for(&pool, &token, max_age, at).await, "{at}");
+            at += TimeDelta::hours(1);
+        }
+        let last = end - TimeDelta::milliseconds(1);
+        assert!(valid_for(&pool, &token, max_age, last).await);
+        assert!(!valid_for(&pool, &token, max_age, end).await);
+    }
+
+    common::drop_test_db(pool).await;
+}
+
+#[tokio::test]
+async fn the_setting_applies_to_sessions_that_are_already_open() {
+    let pool = common::test_db().await;
+    let user = add_user(&pool, "user", false, &[]).await;
+    let service = |hours| {
+        let settings = [("TCW_SESSION_MAX_HOURS", hours)];
+        router(common::state_with(pool.clone(), &settings))
+    };
+    let client = Client::signed_in(&service("24"), &pool, user).await;
+    let cookie = format!("{COOKIE}={}", client.token.unwrap());
+    let headers = [("cookie", &*cookie), ("origin", ORIGIN)];
+    let status = async |hours, method, path| {
+        let reply = send(&service(hours), request(method, path, &headers)).await;
+        reply.status
+    };
+    sqlx::query("UPDATE sessions SET created_at = created_at - interval '3 hours'")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    assert_eq!(status("4", Method::GET, "/api/me").await, StatusCode::OK);
+    let refused = status("3", Method::GET, "/api/me").await;
+    assert_eq!(refused, StatusCode::UNAUTHORIZED);
+    // Without the setting it is a day.
+    assert_eq!(status("", Method::GET, "/api/me").await, StatusCode::OK);
+    sqlx::query("UPDATE sessions SET created_at = created_at - interval '21 hours'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let refused = status("", Method::GET, "/api/me").await;
+    assert_eq!(refused, StatusCode::UNAUTHORIZED);
+    assert_eq!(status("25", Method::GET, "/api/me").await, StatusCode::OK);
+
+    common::drop_test_db(pool).await;
+}
+
+#[tokio::test]
+async fn use_is_noted_at_most_once_a_minute() {
+    let pool = common::test_db().await;
+    let user = add_user(&pool, "user", false, &[]).await;
+    let start = Utc::now();
+    let token = session::create(&pool, user, start).await.unwrap();
+    let mut seen = Vec::new();
+
+    for seconds in [0, 59, 60, 119, 120] {
+        let at = start + TimeDelta::seconds(seconds);
+        assert!(valid(&pool, &token, at).await);
+        let last: DateTime<Utc> = sqlx::query_scalar("SELECT last_seen_at FROM sessions")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        // Rounded: the database keeps microseconds.
+        seen.push((last - start).as_seconds_f64().round() as i64);
+    }
+
+    assert_eq!(seen, [0, 0, 60, 60, 120]);
+
+    common::drop_test_db(pool).await;
+}
+
+#[tokio::test]
+async fn pruning_removes_only_expired_sessions() {
+    let pool = common::test_db().await;
+    let user = add_user(&pool, "user", false, &[]).await;
+    let now = Utc::now();
+    let live = session::create(&pool, user, now).await.unwrap();
+    session::create(&pool, user, now - TimeDelta::hours(12))
+        .await
+        .unwrap();
+    let max_age = TimeDelta::hours(48);
+    let old = session::create(&pool, user, now - max_age).await.unwrap();
+    sqlx::query("UPDATE sessions SET last_seen_at = $1 WHERE created_at < $1 - interval '1 day'")
+        .bind(now)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(!valid_for(&pool, &old, max_age, now).await);
+
+    let longer = max_age + TimeDelta::hours(1);
+    assert_eq!(session::prune(&pool, longer, now).await.unwrap(), 1);
+    assert_eq!(session::prune(&pool, max_age, now).await.unwrap(), 1);
+    assert!(valid(&pool, &live, now).await);
+
+    common::drop_test_db(pool).await;
+}
+
+#[tokio::test]
+async fn me_shows_the_signed_in_user() {
+    let pool = common::test_db().await;
+    let router = router(common::state(pool.clone()));
+    let id = add_user(&pool, "ann", true, &["admins", "ops"]).await;
+
+    let reply = Client::signed_in(&router, &pool, id)
+        .await
+        .get("/api/me")
+        .await;
+
+    assert_eq!(reply.status, StatusCode::OK);
+    let expected = json!({
+        "id": id,
+        "label": "ann@example.com",
+        "email": "ann@example.com",
+        "is_admin": true,
+        "groups": ["admins", "ops"],
+    });
+    assert_eq!(reply.json(), expected);
+
+    common::drop_test_db(pool).await;
+}
+
+#[tokio::test]
+async fn sign_out_ends_only_this_session() {
+    let pool = common::test_db().await;
+    let router = router(common::state(pool.clone()));
+    let user = add_user(&pool, "user", false, &[]).await;
+    let this = Client::signed_in(&router, &pool, user).await;
+    let other = Client::signed_in(&router, &pool, user).await;
+
+    let reply = this.send(Method::POST, "/api/sign-out", None).await;
+
+    assert_eq!(reply.status, StatusCode::NO_CONTENT);
+    assert_eq!(
+        reply.headers[header::SET_COOKIE],
+        "__Host-tcw=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0; Secure"
+    );
+    assert_eq!(this.get("/api/me").await.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(other.get("/api/me").await.status, StatusCode::OK);
+    let entries = triple_c_web::activity::list(&pool, None, 10).await.unwrap();
+    let [entry] = &entries[..] else {
+        panic!("{entries:?}")
+    };
+    assert_eq!(entry.actor_id, Some(user));
+    assert_eq!(entry.actor_label, "user@example.com");
+    assert_eq!((&*entry.action, &*entry.result), ("sign_out", "ok"));
+
+    common::drop_test_db(pool).await;
+}
+
+#[tokio::test]
+async fn end_all_ends_every_session_of_one_user() {
+    let pool = common::test_db().await;
+    let router = router(common::state(pool.clone()));
+    let a = add_user(&pool, "a", false, &[]).await;
+    let b = add_user(&pool, "b", false, &[]).await;
+    let first = Client::signed_in(&router, &pool, a).await;
+    let second = Client::signed_in(&router, &pool, a).await;
+    let other = Client::signed_in(&router, &pool, b).await;
+
+    assert_eq!(session::end_all(&pool, a).await.unwrap(), 2);
+
+    assert_eq!(first.get("/api/me").await.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(second.get("/api/me").await.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(other.get("/api/me").await.status, StatusCode::OK);
+
+    common::drop_test_db(pool).await;
+}
+
+#[tokio::test]
+async fn blocked_user_is_signed_out() {
+    let pool = common::test_db().await;
+    let router = router(common::state(pool.clone()));
+    let user = add_user(&pool, "user", false, &[]).await;
+    let client = Client::signed_in(&router, &pool, user).await;
+    assert_eq!(client.get("/api/me").await.status, StatusCode::OK);
+
+    sqlx::query("UPDATE users SET blocked = true WHERE id = $1")
+        .bind(user)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    assert_eq!(client.get("/api/me").await.status, StatusCode::UNAUTHORIZED);
+
+    common::drop_test_db(pool).await;
+}
+
+/// A request with exactly these headers.
+fn request(method: Method, path: &str, headers: &[(&str, &str)]) -> Request<Body> {
+    let mut request = Request::builder().method(method).uri(path);
+    for (name, value) in headers {
+        // Bytes, because a header may hold more than ASCII.
+        request = request.header(*name, value.as_bytes());
+    }
+    request.body(Body::empty()).unwrap()
+}
+
+#[tokio::test]
+async fn cross_origin_post_is_refused() {
+    let pool = common::test_db().await;
+    let router = router(common::state(pool.clone()));
+    let user = add_user(&pool, "user", false, &[]).await;
+    let client = Client::signed_in(&router, &pool, user).await;
+    let cookie = format!("{COOKIE}={}", client.token.as_ref().unwrap());
+
+    let refused: [&[&str]; 10] = [
+        &[],
+        &[""],
+        &["null"],
+        &["https://evil.test"],
+        &["http://tcw.example.com"],
+        &["https://tcw.example.com:8443"],
+        &["https://tcw.example.com.evil.test"],
+        &["https://tcw.example.com/"],
+        &["https://tcw.example.com https://evil.test"],
+        &[ORIGIN, "https://evil.test"],
+    ];
+    for origins in refused {
+        let mut headers = vec![("cookie", &*cookie)];
+        headers.extend(origins.iter().map(|origin| ("origin", *origin)));
+        let reply = send(&router, request(Method::POST, "/api/sign-out", &headers)).await;
+        assert_eq!(reply.status, StatusCode::FORBIDDEN, "{origins:?}");
+        assert!(!reply.headers.contains_key(header::SET_COOKIE));
+    }
+    assert_eq!(client.get("/api/me").await.status, StatusCode::OK);
+
+    let reply = client.send(Method::POST, "/api/sign-out", None).await;
+    assert_eq!(reply.status, StatusCode::NO_CONTENT);
+
+    common::drop_test_db(pool).await;
+}
+
+#[tokio::test]
+async fn cross_origin_websocket_is_refused() {
+    let pool = common::test_db().await;
+    let router = router(common::state(pool.clone()));
+
+    for (upgrade, origin, status) in [
+        ("websocket", None, StatusCode::FORBIDDEN),
+        (
+            "WebSocket",
+            Some("https://evil.test"),
+            StatusCode::FORBIDDEN,
+        ),
+        ("h2c, websocket", None, StatusCode::FORBIDDEN),
+        ("websocket", Some(ORIGIN), StatusCode::OK),
+        ("h2c", None, StatusCode::OK),
+    ] {
+        let mut headers = vec![("connection", "upgrade"), ("upgrade", upgrade)];
+        headers.extend(origin.map(|origin| ("origin", origin)));
+        let reply = send(&router, request(Method::GET, "/healthz", &headers)).await;
+        assert_eq!(reply.status, status, "{upgrade} from {origin:?}");
+    }
+
+    common::drop_test_db(pool).await;
+}
+
+#[tokio::test]
+async fn database_holds_no_usable_token() {
+    let pool = common::test_db().await;
+    let router = router(common::state(pool.clone()));
+    let user = add_user(&pool, "user", false, &[]).await;
+    let mut client = Client::signed_in(&router, &pool, user).await;
+    let token = client.token.clone().unwrap();
+    let bytes = URL_SAFE_NO_PAD.decode(&token).unwrap();
+    assert_eq!(bytes.len(), 32);
+
+    // Bytes columns show as hex.
+    let rows: Vec<String> = sqlx::query_scalar("SELECT row_to_json(s)::text FROM sessions s")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    for form in [token.clone(), hex(token.as_bytes()), hex(&bytes)] {
+        assert!(!rows[0].contains(&form), "the row holds the token");
+    }
+    let stored: Vec<u8> = sqlx::query_scalar("SELECT token_hash FROM sessions")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert!(rows[0].contains(&hex(&stored)), "hex is not how rows show");
+    for form in [URL_SAFE_NO_PAD.encode(&stored), hex(&stored)] {
+        client.token = Some(form);
+        assert_eq!(client.get("/api/me").await.status, StatusCode::UNAUTHORIZED);
+    }
+
+    common::drop_test_db(pool).await;
+}
+
+#[tokio::test]
+async fn only_one_exact_session_cookie_is_accepted() {
+    let pool = common::test_db().await;
+    let user = add_user(&pool, "user", false, &[]).await;
+    let secure = router(common::state(pool.clone()));
+    let local = router(common::state_at(pool.clone(), "http://localhost:8080"));
+    let token = Client::signed_in(&secure, &pool, user).await.token.unwrap();
+    let status = async |router: &Router, cookies: &[String]| {
+        let headers: Vec<_> = cookies.iter().map(|c| ("cookie", &**c)).collect();
+        let reply = send(router, request(Method::GET, "/api/me", &headers)).await;
+        reply.status
+    };
+
+    for accepted in [
+        vec![format!("__Host-tcw={token}")],
+        vec![format!("a=\u{e9}; __Host-tcw={token}; b=2")],
+        vec!["a=1".into(), format!("__Host-tcw={token}")],
+    ] {
+        assert_eq!(
+            status(&secure, &accepted).await,
+            StatusCode::OK,
+            "{accepted:?}"
+        );
+    }
+    for refused in [
+        vec![],
+        vec!["__Host-tcw=".into()],
+        vec!["__Host-tcw".into()],
+        vec![format!("tcw={token}")],
+        vec![format!("__host-tcw={token}")],
+        vec![format!("x__Host-tcw={token}")],
+        vec![format!("__Host-tcw={token}x")],
+        vec![format!("__Host-tcw=\"{token}\"")],
+        vec![format!("a=__Host-tcw={token}")],
+        vec![format!("__Host-tcw={token}; __Host-tcw=forged")],
+        vec!["__Host-tcw=forged".into(), format!("__Host-tcw={token}")],
+    ] {
+        let status = status(&secure, &refused).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{refused:?}");
+    }
+    assert_eq!(
+        status(&local, &[format!("tcw={token}")]).await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        status(&local, &[format!("__Host-tcw={token}")]).await,
+        StatusCode::UNAUTHORIZED
+    );
+
+    common::drop_test_db(pool).await;
+}
+
+fn assert_security_headers(headers: &HeaderMap, case: &str) {
+    for (name, value) in [
+        (
+            "content-security-policy",
+            "default-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'; \
+             object-src 'none'",
+        ),
+        ("x-content-type-options", "nosniff"),
+        ("referrer-policy", "same-origin"),
+        ("strict-transport-security", "max-age=31536000"),
+    ] {
+        let found = headers.get(name).map(|v| v.to_str().unwrap());
+        assert_eq!(found, Some(value), "{case}: {name}");
+    }
+}
+
+#[tokio::test]
+async fn every_response_carries_the_security_headers() {
+    let pool = common::test_db().await;
+    let mut routes = routes();
+    routes.push(Route {
+        method: Method::GET,
+        path: "/test/redirect",
+        access: Access::Public,
+        object: false,
+        body_limit: NO_BODY,
+        sign_in_limit: false,
+        is_use: true,
+        handler: get(|| async { axum::response::Redirect::to("/") }),
+    });
+    routes.push(Route {
+        method: Method::GET,
+        path: "/test/public-with-user",
+        access: Access::Public,
+        object: false,
+        body_limit: NO_BODY,
+        sign_in_limit: false,
+        is_use: true,
+        handler: get(|_: CurrentUser| async { StatusCode::OK }),
+    });
+    let router = router_from(common::state(pool.clone()), routes);
+    let user = add_user(&pool, "user", false, &[]).await;
+    let client = Client::signed_in(&router, &pool, user).await;
+
+    for (method, path, status) in [
+        (Method::GET, "/healthz", 200),
+        (Method::GET, "/test/redirect", 303),
+        // A mistake in the table, which must not pass for "not signed in".
+        (Method::GET, "/test/public-with-user", 500),
+        (Method::GET, "/api/me", 200),
+        (Method::HEAD, "/api/me", 200),
+        (Method::GET, "/api/test/admin", 403),
+        (Method::DELETE, "/api/me", 405),
+        (Method::OPTIONS, "/api/me", 405),
+        (Method::TRACE, "/api/me", 405),
+        (Method::from_bytes(b"BREW").unwrap(), "/api/me", 405),
+        (Method::GET, "/api/me/", 404),
+        (Method::GET, "/api//me", 404),
+        (Method::GET, "/api/%6de", 404),
+        (Method::GET, "/api/x/../me", 404),
+        (Method::GET, "/api", 404),
+        (Method::GET, "/", 200),
+        (Method::GET, "/nowhere", 404),
+        (Method::POST, "/nowhere", 404),
+        // Not a UUID.
+        (Method::GET, "/api/test/objects/x", 400),
+    ] {
+        let reply = client.send(method.clone(), path, None).await;
+        let case = format!("{method} {path}");
+        assert_eq!(reply.status.as_u16(), status, "{case}");
+        assert_security_headers(&reply.headers, &case);
+        let cache = reply.headers.get(header::CACHE_CONTROL);
+        let is_api = path.starts_with("/api");
+        assert_eq!(
+            cache.map(|v| v.as_bytes()),
+            is_api.then_some(&b"no-store"[..]),
+            "{case}"
+        );
+    }
+    for request in [
+        request(Method::GET, "/api/me", &[]),
+        request(Method::POST, "/api/sign-out", &[]),
+    ] {
+        let reply = send(&router, request).await;
+        assert!(reply.status.is_client_error());
+        assert_security_headers(&reply.headers, "refused");
+    }
+
+    common::drop_test_db(pool).await;
+}
+
+/// Browsers would then refuse plain HTTP on the address, for a year.
+#[tokio::test]
+async fn a_service_without_https_does_not_ask_for_it() {
+    let pool = PgPool::connect_lazy("postgres://127.0.0.1/none").unwrap();
+    let router = router(common::state_at(pool, "http://localhost:8080"));
+
+    let reply = Client::anonymous(&router).get("/healthz").await;
+
+    assert_eq!(reply.status, StatusCode::OK);
+    let header = header::STRICT_TRANSPORT_SECURITY;
+    assert!(!reply.headers.contains_key(header));
+}
+
+/// Needs no database, which is the point.
+#[tokio::test]
+async fn a_failing_database_admits_nobody() {
+    let pool = PgPool::connect_lazy("postgres://127.0.0.1/none").unwrap();
+    pool.close().await;
+    let router = router(common::state(pool));
+    let mut client = Client::anonymous(&router);
+
+    let reply = client.get("/healthz").await;
+    assert_eq!(
+        (reply.status, reply.json()),
+        (StatusCode::OK, json!({ "status": "ok" }))
+    );
+    assert_eq!(client.get("/api/me").await.status, StatusCode::UNAUTHORIZED);
+
+    client.token = Some("anything".into());
+    let reply = client.get("/api/me").await;
+    assert_eq!(reply.status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(reply.json(), json!({ "error": "internal error" }));
+    assert_security_headers(&reply.headers, "failed lookup");
+}

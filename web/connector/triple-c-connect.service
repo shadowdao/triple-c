@@ -1,0 +1,29 @@
+[Unit]
+Description=Triple-C connector
+Wants=network-online.target
+After=network-online.target
+# However often it ends, it is started again.
+StartLimitIntervalSec=0
+
+[Service]
+ExecStart=/usr/local/bin/triple-c-connector --state-dir /var/lib/triple-c --run-dir /run/triple-c
+Restart=always
+RestartSec=5
+# Both may be there already, with files in them. The second is not only the
+# connector's, so it stays when this stops.
+StateDirectory=triple-c
+StateDirectoryMode=0700
+RuntimeDirectory=triple-c
+RuntimeDirectoryMode=0711
+RuntimeDirectoryPreserve=yes
+UMask=0077
+# Nothing here needs a mount namespace: in a container without nesting systemd
+# cannot make one, and the connector would not start.
+# But for one: its files may belong to another user, whom root without this
+# is not allowed to read.
+CapabilityBoundingSet=CAP_DAC_OVERRIDE
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+
+[Install]
+WantedBy=multi-user.target

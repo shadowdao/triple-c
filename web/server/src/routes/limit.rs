@@ -1,0 +1,611 @@
+//! How many sign-ins, and how many connections from machines, the service
+//! takes on. Anybody can start one, and each costs work here, and sign-ins at
+//! the provider too. The limits are for everybody together. For sign-ins, one
+//! for each address is the reverse proxy's part. Machines also have one here
+//! for each credential, and for each address from which they fail to prove
+//! which system they are.
+//!
+//! And how much a user can add to the activity log, which is kept for a year.
+
+use std::collections::{HashMap, VecDeque};
+use std::hash::Hash;
+use std::net::{IpAddr, Ipv6Addr};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+
+use axum::extract::{Request, State};
+use axum::middleware::Next;
+use axum::response::Response;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use uuid::Uuid;
+
+use super::sign_in;
+use crate::auth::CurrentUser;
+use crate::error::ApiError;
+use crate::systems::{CredentialKey, SystemId};
+use crate::terminals::TerminalId;
+
+/// The limit on sign-ins.
+pub struct SignInLimit(Rate);
+
+/// A token bucket, and a number of places for the requests in progress.
+struct Rate {
+    per_second: f64,
+    burst: f64,
+    bucket: Mutex<Bucket>,
+    places: Arc<Semaphore>,
+}
+
+struct Bucket {
+    tokens: f64,
+    filled_at: Instant,
+}
+
+impl Default for SignInLimit {
+    fn default() -> SignInLimit {
+        SignInLimit::new(20, 60, 16)
+    }
+}
+
+impl SignInLimit {
+    /// Allows `per_second` requests a second, `burst` at once after a quiet
+    /// time, and `in_progress` that have not been answered.
+    pub fn new(per_second: u32, burst: u32, in_progress: usize) -> SignInLimit {
+        SignInLimit(Rate::new(per_second, burst, in_progress))
+    }
+
+    /// See [`Rate::admit`].
+    fn admit(&self, now: Instant) -> Option<OwnedSemaphorePermit> {
+        self.0.admit(now)
+    }
+}
+
+impl Rate {
+    fn new(per_second: u32, burst: u32, in_progress: usize) -> Rate {
+        Rate {
+            per_second: per_second.into(),
+            burst: burst.into(),
+            bucket: Mutex::new(Bucket {
+                tokens: burst.into(),
+                filled_at: Instant::now(),
+            }),
+            places: Arc::new(Semaphore::new(in_progress)),
+        }
+    }
+
+    /// A place for a request that arrives at `now`, which it has until this is
+    /// dropped. `None` if there is no room.
+    fn admit(&self, now: Instant) -> Option<OwnedSemaphorePermit> {
+        let place = self.places.clone().try_acquire_owned().ok()?;
+        let mut bucket = self.bucket.lock().unwrap_or_else(PoisonError::into_inner);
+        // Zero if another request, with a later `now`, was first.
+        let passed = now.saturating_duration_since(bucket.filled_at);
+        bucket.tokens = (bucket.tokens + passed.as_secs_f64() * self.per_second).min(self.burst);
+        bucket.filled_at = bucket.filled_at.max(now);
+        if bucket.tokens < 1.0 {
+            return None;
+        }
+        bucket.tokens -= 1.0;
+        Some(place)
+    }
+}
+
+const MINUTE: Duration = Duration::from_secs(60);
+const TEN_MINUTES: Duration = Duration::from_secs(10 * 60);
+/// How long a credential counts as good after it was last seen to be.
+const GOOD_FOR: Duration = Duration::from_secs(60 * 60);
+/// How many addresses, credentials or users each limit remembers.
+const MOST_KEYS: usize = 10_000;
+
+/// The limit on connections from machines.
+pub struct ConnectLimit {
+    everybody: Rate,
+    /// The failures of each address: 30 in 10 minutes.
+    failures: Mutex<Counts<Origin>>,
+    /// The attempts with each credential, good or not: 10 a minute. The
+    /// connector's own waits keep to that: see `web/connector/src/backoff.rs`.
+    attempts: Mutex<Counts<CredentialKey>>,
+    /// The credentials that were good lately, and when last.
+    good: Mutex<HashMap<CredentialKey, Instant>>,
+}
+
+impl Default for ConnectLimit {
+    fn default() -> ConnectLimit {
+        ConnectLimit::new(20, 200, 32)
+    }
+}
+
+impl ConnectLimit {
+    /// As [`SignInLimit::new`]. The limits on an address and on a credential
+    /// are always the same.
+    pub fn new(per_second: u32, burst: u32, in_progress: usize) -> ConnectLimit {
+        ConnectLimit {
+            everybody: Rate::new(per_second, burst, in_progress),
+            failures: Mutex::new(Counts::new(30, TEN_MINUTES)),
+            attempts: Mutex::new(Counts::new(10, MINUTE)),
+            good: Mutex::default(),
+        }
+    }
+
+    /// A place for an attempt from `address`, which it has until this is
+    /// dropped, or how long to wait. One that is refused uses up nothing, least
+    /// of all what others need.
+    ///
+    /// An address that has failed too often is refused, but for a credential
+    /// that was good lately: the failures are those of other machines there.
+    pub(super) fn admit(
+        &self,
+        address: Option<IpAddr>,
+        credential: Option<CredentialKey>,
+        now: Instant,
+    ) -> Result<OwnedSemaphorePermit, Duration> {
+        if !credential.is_some_and(|key| self.was_good(key, now)) {
+            if let Some(wait) = locked(&self.failures).wait(&origin(address), now) {
+                return Err(wait);
+            }
+        }
+        // Held to the end, or two at once could both be the tenth.
+        let mut attempts = locked(&self.attempts);
+        if let Some(wait) = credential.and_then(|key| attempts.wait(&key, now)) {
+            return Err(wait);
+        }
+        let place = self.everybody.admit(now).ok_or(Duration::from_secs(1))?;
+        if let Some(key) = credential {
+            attempts.add(key, now);
+        }
+        Ok(place)
+    }
+
+    /// Counts a failed attempt from `address`.
+    pub(super) fn failed(
+        &self,
+        address: Option<IpAddr>,
+        credential: Option<CredentialKey>,
+        now: Instant,
+    ) {
+        if let Some(key) = credential {
+            locked(&self.good).remove(&key);
+        }
+        locked(&self.failures).add(origin(address), now);
+    }
+
+    /// Remembers that `credential` is good now.
+    pub(super) fn is_good(&self, credential: CredentialKey, now: Instant) {
+        let mut good = locked(&self.good);
+        if !good.contains_key(&credential) {
+            good.retain(|_, at| now.saturating_duration_since(*at) < GOOD_FOR);
+            if good.len() >= MOST_KEYS {
+                let oldest = good.iter().min_by_key(|(_, at)| **at);
+                if let Some(oldest) = oldest.map(|(key, _)| *key) {
+                    good.remove(&oldest);
+                }
+            }
+        }
+        good.insert(credential, now);
+    }
+
+    fn was_good(&self, credential: CredentialKey, now: Instant) -> bool {
+        let good = locked(&self.good);
+        let at = good.get(&credential);
+        at.is_some_and(|at| now.saturating_duration_since(*at) < GOOD_FOR)
+    }
+}
+
+/// Who attaches to what. The machine chooses which terminals it says it has, so
+/// the same one on two systems is not the same; and somebody elsewhere may be
+/// somebody else.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) struct Attaching {
+    user: Uuid,
+    system: SystemId,
+    terminal: TerminalId,
+    from: Origin,
+}
+
+impl Attaching {
+    pub(super) fn new(user: &CurrentUser, system: SystemId, terminal: TerminalId) -> Attaching {
+        Attaching {
+            user: user.id,
+            system,
+            terminal,
+            from: origin(user.address),
+        }
+    }
+}
+
+/// The limit on what users do that is recorded, and that costs them nothing.
+pub struct ActivityLimit {
+    /// Terminals created and ended, and systems disconnected: 30 a minute.
+    changes: Mutex<Counts<Uuid>>,
+    /// Entries about attaching: 30 a minute. A system can claim to have any
+    /// terminal, so that one entry for each is no limit by itself.
+    attaching: Mutex<Counts<Uuid>>,
+    /// Who was recorded to attach to what: once in 10 minutes.
+    attached: Mutex<Counts<Attaching>>,
+}
+
+impl Default for ActivityLimit {
+    fn default() -> ActivityLimit {
+        ActivityLimit {
+            changes: Mutex::new(Counts::new(30, MINUTE)),
+            attaching: Mutex::new(Counts::new(30, MINUTE)),
+            attached: Mutex::new(Counts::new(1, TEN_MINUTES)),
+        }
+    }
+}
+
+impl ActivityLimit {
+    /// Counts a change that `user` is about to make, if they may.
+    pub(super) fn change(&self, user: Uuid, now: Instant) -> Result<(), ApiError> {
+        let spent = locked(&self.changes).spend(user, now);
+        spent.map_err(ApiError::TooMany)
+    }
+
+    /// Whether to record this, which counts, or that the user may not do it.
+    /// Once it is recorded, say so with [`ActivityLimit::attached`]: until then
+    /// two at once are both recorded.
+    pub(super) fn attach(&self, what: Attaching, now: Instant) -> Result<bool, ApiError> {
+        if locked(&self.attached).wait(&what, now).is_some() {
+            return Ok(false);
+        }
+        let spent = locked(&self.attaching).spend(what.user, now);
+        spent.map(|()| true).map_err(ApiError::TooMany)
+    }
+
+    pub(super) fn attached(&self, what: Attaching, now: Instant) {
+        locked(&self.attached).add(what, now);
+    }
+}
+
+fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// What failures are counted by: the IPv4 address, or the /64 of an IPv6 one,
+/// which is what one customer has at least. Requests without an address count
+/// together.
+type Origin = Option<IpAddr>;
+
+fn origin(address: Option<IpAddr>) -> Origin {
+    address.map(|address| match address {
+        IpAddr::V4(_) => address,
+        IpAddr::V6(v6) => Ipv6Addr::from_bits(v6.to_bits() & !u128::from(u64::MAX)).into(),
+    })
+}
+
+/// How often each of many did something lately. Each is remembered for
+/// `period` from its first time, and then starts afresh. Of more than
+/// [`MOST_KEYS`], the oldest is forgotten.
+struct Counts<K> {
+    /// How often each may within `period`.
+    most: u32,
+    period: Duration,
+    /// How many times there were, and when the first was.
+    counts: HashMap<K, (u32, Instant)>,
+    /// The keys of `counts` in the order they came, which is also that in
+    /// which they expire: only the front needs looking at.
+    order: VecDeque<K>,
+}
+
+impl<K: Copy + Eq + Hash> Counts<K> {
+    fn new(most: u32, period: Duration) -> Counts<K> {
+        Counts {
+            most,
+            period,
+            counts: HashMap::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    fn forget_expired(&mut self, now: Instant) {
+        while let Some(oldest) = self.order.front() {
+            let (_, since) = self.counts[oldest];
+            if now.saturating_duration_since(since) < self.period {
+                break;
+            }
+            self.forget_oldest();
+        }
+    }
+
+    fn forget_oldest(&mut self) {
+        if let Some(oldest) = self.order.pop_front() {
+            self.counts.remove(&oldest);
+        }
+    }
+
+    /// How long `key` must wait, if that was too often.
+    fn wait(&mut self, key: &K, now: Instant) -> Option<Duration> {
+        self.forget_expired(now);
+        let (count, since) = self.counts.get(key)?;
+        let passed = now.saturating_duration_since(*since);
+        (*count >= self.most).then(|| self.period.saturating_sub(passed))
+    }
+
+    fn add(&mut self, key: K, now: Instant) {
+        self.forget_expired(now);
+        if let Some((count, _)) = self.counts.get_mut(&key) {
+            *count = count.saturating_add(1);
+            return;
+        }
+        if self.order.len() >= MOST_KEYS {
+            self.forget_oldest();
+        }
+        self.counts.insert(key, (1, now));
+        self.order.push_back(key);
+    }
+
+    /// Counts one more time, or says how long to wait and does not.
+    fn spend(&mut self, key: K, now: Instant) -> Result<(), Duration> {
+        match self.wait(&key, now) {
+            Some(wait) => Err(wait),
+            None => {
+                self.add(key, now);
+                Ok(())
+            }
+        }
+    }
+}
+
+/// Lets a request through to its handler if there is room for it.
+pub(super) async fn sign_ins(
+    State(limit): State<Arc<SignInLimit>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let Some(_place) = limit.admit(Instant::now()) else {
+        return sign_in::busy();
+    };
+    next.run(request).await
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    /// How many of 1000 requests at `now` are let through, one after another.
+    fn admitted(limit: &SignInLimit, now: Instant) -> usize {
+        (0..1000).filter(|_| limit.admit(now).is_some()).count()
+    }
+
+    #[test]
+    fn a_burst_then_so_many_a_second() {
+        let limit = SignInLimit::default();
+        let start = Instant::now();
+        let after = |millis| start + Duration::from_millis(millis);
+
+        assert_eq!(admitted(&limit, start), 60);
+        assert_eq!(admitted(&limit, after(49)), 0);
+        assert_eq!(admitted(&limit, after(500)), 10);
+        // A clock read before the last request's gives nothing.
+        assert_eq!(admitted(&limit, start), 0);
+        assert_eq!(admitted(&limit, after(1500)), 20);
+        // A long quiet time gives no more than a burst.
+        assert_eq!(admitted(&limit, after(3_600_000)), 60);
+    }
+
+    #[test]
+    fn sixteen_at_a_time() {
+        let limit = SignInLimit::default();
+        let now = Instant::now();
+        let mut places: Vec<_> = (0..16).map(|_| limit.admit(now).unwrap()).collect();
+        assert!(limit.admit(now).is_none());
+        places.pop();
+        assert!(limit.admit(now).is_some());
+        // The refused request used nothing up: 60 - 16 - 1 are left.
+        drop(places);
+        assert_eq!(admitted(&limit, now), 43);
+    }
+
+    /// Whether an attempt from `address` is let through.
+    fn allows(limit: &ConnectLimit, address: &str, now: Instant) -> bool {
+        limit
+            .admit(Some(address.parse().unwrap()), None, now)
+            .is_ok()
+    }
+
+    fn fail(limit: &ConnectLimit, address: &str, times: usize, now: Instant) {
+        for _ in 0..times {
+            limit.failed(Some(address.parse().unwrap()), None, now);
+        }
+    }
+
+    #[test]
+    fn machines_have_a_burst_of_200_then_20_a_second_and_32_places() {
+        let limit = ConnectLimit::default();
+        let start = Instant::now();
+        let places: Vec<_> = (0..100).map(|_| limit.admit(None, None, start)).collect();
+        assert_eq!(places.iter().filter(|place| place.is_ok()).count(), 32);
+        drop(places);
+        let admitted = |now| {
+            let places = (0..1000).filter(|_| limit.admit(None, None, now).is_ok());
+            places.count()
+        };
+        assert_eq!(admitted(start), 200 - 32);
+        assert_eq!(admitted(start + Duration::from_secs(1)), 20);
+    }
+
+    #[test]
+    fn an_address_may_fail_30_times_in_10_minutes() {
+        let limit = ConnectLimit::default();
+        let start = Instant::now();
+        let after = |seconds| start + Duration::from_secs(seconds);
+
+        fail(&limit, "192.0.2.7", 29, start);
+        assert!(allows(&limit, "192.0.2.7", after(1)));
+        fail(&limit, "192.0.2.7", 1, after(1));
+        let wait = limit.admit(Some("192.0.2.7".parse().unwrap()), None, after(60));
+        assert_eq!(wait.err(), Some(Duration::from_secs(540)));
+        assert!(allows(&limit, "192.0.2.8", after(60)));
+        assert!(!allows(&limit, "192.0.2.7", after(599)));
+        assert!(allows(&limit, "192.0.2.7", after(600)));
+        assert!(locked(&limit.failures).counts.is_empty());
+        // What it was refused in between used up nothing.
+        assert_eq!(admitted(&SignInLimit(limit.everybody), after(600)), 199);
+    }
+
+    #[test]
+    fn an_ipv6_address_counts_by_its_64() {
+        let limit = ConnectLimit::default();
+        let now = Instant::now();
+        fail(&limit, "2001:db8:0:1::1", 15, now);
+        fail(&limit, "2001:db8:0:1:ffff:ffff:ffff:ffff", 15, now);
+        assert!(!allows(&limit, "2001:db8:0:1:8000::", now));
+        assert!(allows(&limit, "2001:db8:0:2::1", now));
+        assert!(allows(&limit, "2001:db8::1", now));
+    }
+
+    #[test]
+    fn only_so_many_addresses_are_remembered() {
+        let limit = ConnectLimit::default();
+        let now = Instant::now();
+        fail(&limit, "192.0.2.7", 30, now);
+        fail(&limit, "192.0.2.8", 30, now);
+        for number in 0..MOST_KEYS as u32 - 2 {
+            limit.failed(Some(IpAddr::V4((0x0a00_0000 + number).into())), None, now);
+        }
+        assert!(!allows(&limit, "192.0.2.7", now));
+
+        // One more, and the oldest makes room.
+        fail(&limit, "198.51.100.1", 1, now);
+
+        assert!(allows(&limit, "192.0.2.7", now));
+        assert!(!allows(&limit, "192.0.2.8", now));
+        let failures = locked(&limit.failures);
+        assert_eq!(failures.counts.len(), MOST_KEYS);
+        assert_eq!(failures.order.len(), MOST_KEYS);
+    }
+
+    fn key(number: u32) -> CredentialKey {
+        CredentialKey::of(&number.to_string())
+    }
+
+    #[test]
+    fn a_credential_has_10_attempts_a_minute_and_uses_up_no_more() {
+        let limit = ConnectLimit::default();
+        let start = Instant::now();
+        let after = |seconds| start + Duration::from_secs(seconds);
+        let with = |number, now| limit.admit(None, Some(key(number)), now).err();
+
+        for second in 0..10 {
+            assert_eq!(with(1, after(second)), None);
+        }
+        for _ in 0..1000 {
+            assert_eq!(with(1, after(10)), Some(Duration::from_secs(50)));
+        }
+        assert_eq!(with(2, after(10)), None);
+        assert_eq!(with(1, after(59)), Some(Duration::from_secs(1)));
+        assert_eq!(with(1, after(60)), None);
+        // The others still have what 1000 refused attempts did not use.
+        let others = (0..1000).filter(|n| with(100 + n, after(60)).is_none());
+        assert_eq!(others.count(), 199);
+    }
+
+    #[test]
+    fn what_everybody_used_up_is_no_attempt_of_a_credential() {
+        let limit = ConnectLimit::new(1, 1, 32);
+        let start = Instant::now();
+        let with = |number, now| limit.admit(None, Some(key(number)), now).err();
+        assert_eq!(with(1, start), None);
+        for _ in 0..20 {
+            assert_eq!(with(2, start), Some(Duration::from_secs(1)));
+        }
+        assert_eq!(with(2, start + Duration::from_secs(1)), None);
+    }
+
+    #[test]
+    fn a_credential_that_was_good_within_the_hour_does_not_pay_for_its_neighbours() {
+        let limit = ConnectLimit::default();
+        let start = Instant::now();
+        let hour = Duration::from_secs(3600);
+        let home: Option<IpAddr> = Some("192.0.2.7".parse().unwrap());
+        let lets_in = |number, now| limit.admit(home, Some(key(number)), now).is_ok();
+
+        limit.is_good(key(1), start);
+        limit.is_good(key(2), start);
+        let late = start + hour - Duration::from_secs(1);
+        fail(&limit, "192.0.2.7", 30, late);
+        assert!(lets_in(1, late) && lets_in(2, late));
+        assert!(!lets_in(3, late));
+        // It was good for the last time an hour ago.
+        assert!(!lets_in(1, start + hour));
+        // Seen again meanwhile, and then revoked.
+        limit.is_good(key(2), late);
+        assert!(lets_in(2, start + hour));
+        limit.failed(home, Some(key(2)), start + hour);
+        assert!(!lets_in(2, start + hour));
+    }
+
+    #[test]
+    fn only_so_many_credentials_are_remembered_and_only_for_so_long() {
+        let limit = ConnectLimit::new(0, u32::MAX, 32);
+        let start = Instant::now();
+        let most = MOST_KEYS as u32;
+        let second = Duration::from_secs(1);
+        limit.is_good(key(0), start);
+        for number in 1..=most {
+            limit.is_good(key(number), start + second);
+        }
+        for number in 0..=most {
+            assert!(limit.admit(None, Some(key(number)), start).is_ok());
+        }
+        assert_eq!(locked(&limit.good).len(), MOST_KEYS);
+        assert!(!limit.was_good(key(0), start + second));
+        assert!(limit.was_good(key(1), start + second));
+        assert_eq!(locked(&limit.attempts).counts.len(), MOST_KEYS);
+
+        let later = start + second + GOOD_FOR;
+        limit.is_good(key(0), later);
+        assert!(limit.admit(None, Some(key(0)), later).is_ok());
+        assert_eq!(locked(&limit.good).len(), 1);
+        assert_eq!(locked(&limit.attempts).counts.len(), 1);
+    }
+
+    #[test]
+    fn a_user_has_30_changes_a_minute_and_one_entry_for_a_terminal_in_10() {
+        let limit = ActivityLimit::default();
+        let start = Instant::now();
+        let after = |seconds| start + Duration::from_secs(seconds);
+        let [ann, bob] = [1, 2].map(Uuid::from_u128);
+        let wait = |result: Result<(), ApiError>| match result {
+            Ok(()) => 0,
+            Err(ApiError::TooMany(wait)) => wait.as_secs(),
+            Err(other) => panic!("{other:?}"),
+        };
+        let changes = |now| (0..30).map(|_| wait(limit.change(ann, now))).sum::<u64>();
+        assert_eq!(changes(start), 0);
+        assert_eq!(wait(limit.change(ann, after(20))), 40);
+        assert_eq!(wait(limit.change(bob, after(20))), 0);
+        assert_eq!(changes(after(60)), 0);
+
+        let what = |user, number| Attaching {
+            user,
+            system: SystemId(Uuid::from_u128(1)),
+            terminal: TerminalId(Uuid::from_u128(number)),
+            from: origin(Some([192, 0, 2, 1].into())),
+        };
+        let attach = |user, number, now| limit.attach(what(user, number), now);
+        // Until it is recorded, it is to be.
+        assert!(attach(ann, 1, start).unwrap() && attach(ann, 1, start).unwrap());
+        limit.attached(what(ann, 1), start);
+        let on_another_system = Attaching {
+            system: SystemId(Uuid::from_u128(2)),
+            ..what(ann, 1)
+        };
+        assert!(limit.attach(on_another_system, start).unwrap());
+        let from_elsewhere = Attaching {
+            from: origin(Some([192, 0, 2, 2].into())),
+            ..what(ann, 1)
+        };
+        assert!(limit.attach(from_elsewhere, start).unwrap());
+        assert!(!attach(ann, 1, after(599)).unwrap());
+        assert!(attach(bob, 1, after(599)).unwrap());
+        assert!(attach(ann, 1, after(600)).unwrap());
+        for number in 2..=30 {
+            assert!(attach(ann, number, after(600)).unwrap());
+        }
+        let refused = attach(ann, 31, after(610)).map(|_| ());
+        assert_eq!(wait(refused), 50);
+    }
+}

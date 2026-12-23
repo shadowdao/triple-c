@@ -1,0 +1,600 @@
+# Triple-C web service
+
+A multi-user version of Triple-C that runs in a browser. It is being built in stages. So far there
+is sign-in through your identity provider, users, teams, stored secrets, an activity log, and
+terminals on systems that connect to the service with the [connector](connector/README.md). It does
+not create systems yet. Its page shows a sign-in link and who is signed in, and `/terminal` is a
+page for trying your terminals; everything else is in the JSON API under `/api/`.
+
+It is one container (`triple-c-web`) with a PostgreSQL database, behind your reverse proxy. It has
+no TLS of its own and writes no files.
+
+- [Set up](#set-up)
+- [Settings](#settings)
+- [Authentik](#authentik)
+- [Microsoft Entra ID](#microsoft-entra-id)
+- [Who may sign in, and what they may do](#who-may-sign-in-and-what-they-may-do)
+- [Terminals](#terminals)
+- [Reverse proxy](#reverse-proxy)
+- [Private certificate authority](#private-certificate-authority)
+- [Backups](#backups)
+- [Development](#development)
+
+## Set up
+
+You need Docker with Compose, a DNS name, a reverse proxy that serves it over HTTPS, and an
+OpenID Connect provider.
+
+1. Register the service at your provider, as described for [Authentik](#authentik) or
+   [Entra ID](#microsoft-entra-id). The redirect URI is `<public URL>/auth/callback`, for example
+   `https://triple-c.example.com/auth/callback`. You get an issuer URL, a client ID and a client
+   secret.
+
+2. In this directory (`web/`), make the compose file:
+
+   ```sh
+   cp compose.example.yml compose.yml
+   ```
+
+3. Write the settings to `.env`:
+
+   ```sh
+   TCW_PUBLIC_URL=https://triple-c.example.com
+   TCW_OIDC_ISSUER=https://auth.example.com/application/o/triple-c/
+   TCW_OIDC_CLIENT_ID=your-client-id
+   TCW_ALLOWED_GROUP=triple-c-users
+   TCW_ADMIN_GROUP=triple-c-admins
+   ```
+
+4. Make the secrets. The master key encrypts every secret the service stores.
+
+   ```sh
+   mkdir -p secrets && chmod 700 secrets
+   openssl rand -base64 32 > secrets/master_key
+   DB_PASSWORD=$(openssl rand -hex 24)
+   printf '%s' "$DB_PASSWORD" > secrets/db_password
+   printf 'postgres://tcw:%s@db/tcw' "$DB_PASSWORD" > secrets/database_url
+   unset DB_PASSWORD
+   ```
+
+   Save the client secret. Run this line **on its own**, then paste the secret and press Enter
+   and Ctrl+D:
+
+   ```sh
+   cat > secrets/oidc_client_secret
+   ```
+
+   Then make the files readable:
+
+   ```sh
+   chmod 444 secrets/*
+   ```
+
+   The files must be readable by everyone: Compose mounts them with their owner and mode, and the
+   service runs as user 10001. The `700` directory is what keeps other users of this machine out.
+   With unreadable files the service stops with `cannot read the file: Permission denied`.
+
+   Now copy `secrets/master_key` somewhere safe, apart from your database backups. **If the key is
+   lost, every stored secret is lost with it.** The service does not start with any other key:
+   it stops with `TCW_MASTER_KEY does not match this database`.
+
+5. Start it:
+
+   ```sh
+   docker compose up -d --build
+   docker compose ps          # both should become healthy
+   docker compose logs web
+   ```
+
+   The build compiles four crates at a time. On a machine with little memory, lower that with
+   `docker compose build --build-arg BUILD_JOBS=2`.
+
+6. Point your [reverse proxy](#reverse-proxy) at `127.0.0.1:8080`, open the public URL and sign
+   in.
+
+The database password is set when the database is first created. Changing the two files later does
+not change it in the database.
+
+To update: [back up the database](#backups), get the new source, then
+`docker compose up -d --build`. With an image of your own for a
+[private certificate authority](#private-certificate-authority), that is not enough: follow the
+steps there instead. Sessions survive a restart. When the service is stopped, running requests get
+10 seconds to finish.
+
+**An older version does not start on a database that a newer one has changed**: it stops with
+`migration 5 was previously applied but is missing`, or another number. The way back to it is the
+[backup](#backups) from before the update.
+
+The log is in `docker compose logs web`, and Docker keeps at most 50 MB of it for each container.
+Sign-in callbacks that anybody could have made up are only counted there, once a minute. To see why
+each was refused, set `RUST_LOG=triple_c_web=debug` in `.env` and run `docker compose up -d`. No
+setting makes the log show more than warnings from `yamux`, the library that carries terminals,
+because it would write down what is in them.
+
+## Settings
+
+Every variable can instead be given as `<NAME>_FILE`, the path of a file that holds the value.
+Setting both is an error, and an empty value counts as unset.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `TCW_PUBLIC_URL` | required | The address people use: scheme, host and perhaps port, with nothing after them. `https`, except on `localhost` and `127.0.0.1`. |
+| `TCW_DATABASE_URL` | required | PostgreSQL URL. Percent-encode special characters in the password. |
+| `TCW_OIDC_ISSUER` | required | The provider's issuer, exactly as it names itself. Same `https` rule. |
+| `TCW_OIDC_CLIENT_ID` | required | The client ID. |
+| `TCW_OIDC_CLIENT_SECRET` | required | The client secret. |
+| `TCW_MASTER_KEY` | required | 32 random bytes in base64: `openssl rand -base64 32`. |
+| `TCW_ADMIN_GROUP` | | Members are admins. |
+| `TCW_ADMIN_SUBJECT` | | The one user with this subject (`sub`) is an admin. |
+| `TCW_ALLOWED_GROUP` | | Members may sign in. |
+| `TCW_ALLOW_ALL_USERS` | `false` | `true` lets everyone the provider vouches for sign in. |
+| `TCW_OIDC_GROUPS_CLAIM` | `groups` | The claim that lists a user's groups. |
+| `TCW_LISTEN` | `0.0.0.0:8080` | Address and port to listen on. |
+| `TCW_SESSION_MAX_HOURS` | `24` | After how many hours everybody must sign in again, however active they are: a whole number from 1 to 168. |
+| `TCW_TRUSTED_PROXIES` | empty | Comma-separated CIDRs of your reverse proxy, whose `X-Forwarded-For` and `X-Forwarded-Proto` are believed. |
+
+At least one of `TCW_ADMIN_GROUP` and `TCW_ADMIN_SUBJECT` must be set. Without
+`TCW_ALLOWED_GROUP` or `TCW_ALLOW_ALL_USERS=true`, only admins can sign in. **An allowed group
+takes precedence over `TCW_ALLOW_ALL_USERS`**: if both are set, only its members (and admins) get
+in.
+
+`TCW_TRUSTED_PROXIES` matters. The activity log records the address each request came from: the
+connection's own, or, if that is a listed proxy, the one the proxy gives in `X-Forwarded-For` (the
+rightmost that is not itself listed). Without the setting every entry has the proxy's address, and
+requests that reached the proxy over plain HTTP are not noticed. List only your proxies: whoever is
+listed can claim any address. The address is shown to admins, and limits failed connections from
+systems (`/connect`): after 30 in 10 minutes an address is refused until the 10 minutes are over,
+but for systems that were connected within the last hour. Without the setting that is the proxy's
+address, so a single stranger could keep every other system out, and after a restart of the service
+all of them. **The log keeps addresses for a year**, like the rest of each entry.
+
+`compose.yml` passes on the settings above that come from `.env`. It sets the three secrets as
+`_FILE` variables itself. Change `TCW_LISTEN` there only if you also change the published port.
+`TCW_BIND_ADDRESS` in `.env` is for Compose alone: the address of this machine on which the port is
+published, by default `127.0.0.1`. Read [A proxy on another machine](#a-proxy-on-another-machine)
+before you change it.
+
+## Authentik
+
+Menu names are those of Authentik 2026.
+
+1. **Directory > Groups**: create `triple-c-users` and `triple-c-admins`, and add people.
+2. **Applications > Applications > New Application > with New Provider**:
+   - Application name `Triple-C`, slug `triple-c`.
+   - Provider type **OAuth2/OpenID Provider**.
+   - Authorization flow: implicit or explicit consent, as you like.
+3. Configure the provider:
+   - Client type **Confidential**. Note the client ID and client secret.
+   - Redirect URI, **strict**: `https://triple-c.example.com/auth/callback`.
+   - **Signing key: select one**, for example *authentik Self-signed Certificate*. Without a key,
+     tokens are signed with the client secret, which the service refuses.
+   - **Encryption key: none.** The service cannot read encrypted tokens.
+   - **Grant types: enable Authorization Code.** It can be empty in a provider that was not made
+     with the wizard, and then no sign-in works.
+   - Scopes: the defaults, `openid`, `email` and `profile`. The `profile` scope is what carries
+     `groups`.
+   - **Issuer mode: "Each provider has a different issuer"** (the default).
+   - **Subject mode: leave "Based on the User's hashed ID".**
+4. The issuer is `https://auth.example.com/application/o/triple-c/`, **with the slash at the
+   end**. Copy it from the provider's page.
+
+The subject is how the service knows who somebody is. Changing the subject mode gives everyone a
+new identity: they appear as new users, without their own secrets, and blocks on them no longer
+apply.
+
+## Microsoft Entra ID
+
+1. **App registrations > New registration**: accounts in this organisational directory only.
+   Redirect URI, platform **Web**: `https://triple-c.example.com/auth/callback`.
+2. From the overview, take the **Application (client) ID** and the **Directory (tenant) ID**.
+3. **Certificates & secrets > New client secret**: copy its **Value** (not its ID), and note when
+   it expires.
+4. The issuer is your tenant's: `https://login.microsoftonline.com/<tenant-id>/v2.0`. Never use
+   `common` or `organizations`; sign-in cannot work with them.
+5. Say which groups or roles people have. **App roles are recommended.**
+
+**App roles.** Under **App registrations > (the app) > App roles**, create for example
+`triple-c-user` and `triple-c-admin` (member type *Users/Groups*). Under **Enterprise applications
+> (the app) > Users and groups**, assign them to people or groups. Assigning a role to a group
+needs Entra ID P1, and members of nested groups do not get it. Then:
+
+```sh
+TCW_OIDC_GROUPS_CLAIM=roles
+TCW_ALLOWED_GROUP=triple-c-user
+TCW_ADMIN_GROUP=triple-c-admin
+```
+
+A team is mapped to an app role's **value**.
+
+**Group claims** instead. Under **Token configuration > Add groups claim**, choose *Groups
+assigned to the application* and send the **Group ID** in the ID token. Entra then sends **object
+IDs**, not names: `TCW_ALLOWED_GROUP`, `TCW_ADMIN_GROUP` and **every team are mapped by object
+ID** (on the group's overview page).
+
+**The group limit.** For a user in more than about 200 groups, Entra sends none of them and marks
+the token instead. The service then refuses the sign-in (`your provider sent too many groups to
+list ...`): it never treats that as "no groups", and it does not ask Microsoft Graph. App roles
+avoid the limit, because a token that carries the user's roles is judged by the roles. Somebody
+who has no app role and is over the limit still gets that message.
+
+The only exception to the refusal is the user named by `TCW_ADMIN_SUBJECT`.
+
+Recreating the app registration gives everyone a new identity, because Entra's subject is
+different for every application: everyone appears as a new user, without their own secrets.
+
+## Who may sign in, and what they may do
+
+**Finding a subject** for `TCW_ADMIN_SUBJECT`: let the person try to sign in, then look at the
+server log (`sign-in refused: ... ("<subject>")`).
+
+**Open sessions.** A session ends after 12 hours without use, and always after
+`TCW_SESSION_MAX_HOURS`, a day by default. A shorter setting also applies to the sessions that are
+open when the service restarts. Groups are read at sign-in, so a change at the provider takes
+effect at the person's next sign-in. *Sign out* on the page ends the session here, not the one at
+the provider, which may sign the person in again without asking.
+
+**Removing somebody's access.** Block the user in Triple-C, or end their sessions, **besides**
+removing them at the provider. The provider alone is not enough: it may refuse the person itself
+(Authentik when the application is bound to a group, Entra when an assignment is required). Their
+browser then never comes back here with an answer, so the service is not told, and
+
+- their open sessions go on, up to `TCW_SESSION_MAX_HOURS`;
+- they keep the groups and admin rights of their last sign-in for that long, and the shared
+  secrets count as theirs to use for 7 days after it.
+
+Ending the sessions stops the first at once, and is enough if the provider refuses the next
+sign-in. Blocking stops both, whatever the provider says. See [below](#block-a-user) for how.
+
+What the service does by itself:
+
+- A sign-in that is refused (not in the allowed group, too many groups, or blocked) also ends all
+  of that user's sessions and takes away their admin rights.
+- Blocking a user ends their sessions, and they cannot sign in until unblocked.
+- A sign-in that fails for another reason, such as a provider that cannot be reached, changes
+  nothing.
+
+**Teams.** An admin gives a team a name, a group of the provider and optionally a manager group.
+Membership follows the groups; nothing is kept in the service.
+
+**Environment variables in shared secrets.** A team's manager may set a variable only if its name
+ends in `_TOKEN`, `_KEY`, `_SECRET`, `_PASSWORD`, `_PASSPHRASE`, `_USERNAME` or `_USER`, and is
+not one that programs are known to act on (for example anything starting with `AWS_`,
+`ANTHROPIC_`, `GIT_`, `SSH_`, `NODE_` or `DOCKER_`, or ending in `PROXY`). Every other name in a
+global or team secret needs an admin. In their own secrets people may use any name, except that
+nobody may set `PATH`, `HOME` or names starting with `LD_`, `TRIPLEC_` or `TRIPLE_C_`. The exact
+rules are in `server/src/secrets/variable.rs`.
+
+**How many secrets.** 200 of their own for each user, 500 for each team and 500 global ones.
+
+### Block a user
+
+The page has no buttons for this yet, so an admin uses the API with the cookie of their own
+session. Sign in as an admin, open the browser's developer tools, and under **Application** (in
+Firefox, **Storage**) > **Cookies** copy the value of `__Host-tcw`. **It is as good as your
+password until you sign out.** Run this line on its own, then paste the value (it is not shown)
+and press Enter:
+
+```sh
+read -rs TCW_COOKIE
+```
+
+Then, with your own public URL, list the users to find the `id`:
+
+```sh
+TCW_URL=https://triple-c.example.com
+tcw() {    # The cookie goes through a pipe, so that other users of this machine cannot see it.
+    printf 'Cookie: __Host-tcw=%s\n' "$TCW_COOKIE" |
+        curl -sS --fail-with-body -H @- -H "Origin: $TCW_URL" "$@"
+}
+tcw "$TCW_URL/api/users"
+```
+
+End the user's sessions, or block them, which also ends their sessions and the connections of
+their systems (these come back by themselves once the user is unblocked):
+
+```sh
+TCW_USER=00000000-0000-0000-0000-000000000000    # the id from the list
+tcw -X POST "$TCW_URL/api/users/$TCW_USER/end-sessions"
+```
+
+```sh
+tcw -X PUT -H 'Content-Type: application/json' -d '{"blocked": true}' \
+    "$TCW_URL/api/users/$TCW_USER/blocked"
+```
+
+The first answers `{"ended":1}`, with the number of sessions. The second answers nothing if it
+worked; `false` instead of `true` unblocks. The `Origin` header is necessary: without it, changes
+are refused as `forbidden`. At the end, `unset TCW_COOKIE` and sign out on the page.
+
+## Terminals
+
+`/terminal` lists your terminals and attaches to them. A terminal runs on its system and goes on
+when nobody is attached.
+
+- **What scrolled away while you were not attached is not shown.** Attaching, also after a lost
+  connection, shows what is on the terminal's screen at that moment, and what is printed from then
+  on.
+- You can be attached to 20 terminals at once, and a system can have 20.
+- The activity log records who created, ended and attached to which terminal, never its name or what
+  is in it. Attaching to the same terminal again from the same address within 10 minutes is not
+  recorded again, also when the page does it by itself after a lost connection.
+- Creating and ending terminals and disconnecting systems together are limited to 30 a minute for
+  each user; more are answered with status 429.
+
+**Memory.** The service buffers what systems and browsers send, and a hostile system can make it
+hold at most 89 MiB for each connection. A user can have 50 of those, so the bound is about 4.3 GiB
+for each user; about 1 to 1.6 GiB of that is estimated to be reachable. `compose.example.yml`
+therefore limits the service to 2 GiB. If it reaches that, it is ended and started again: people are
+attached again by themselves, and nothing in the terminals is lost. If you made your `compose.yml`
+before that limit was in the example, add `mem_limit: 2g` to `web`.
+
+## Reverse proxy
+
+The service expects a proxy that:
+
+- serves the public URL over **HTTPS** and forwards to `127.0.0.1:8080`;
+- passes on **WebSockets**, which carry the terminals and the connections of systems: the `Upgrade`
+  and `Connection` headers, over HTTP/1.1 to the service. It leaves `Origin` and `Cookie` as they
+  are;
+- **keeps a WebSocket open for more than 60 seconds without traffic**, and does not buffer what goes
+  through it. Both kinds of connection carry something at least every 25 seconds, also when nobody
+  types. In HAProxy that is `timeout tunnel`, or without it `timeout client` and `timeout server`;
+  in nginx `proxy_read_timeout` and `proxy_send_timeout`, which are 60 seconds by default;
+- lets every system reach **`/connect`** at the public URL. The systems dial out to it, and nothing
+  has to reach them. If you put something in front of the service that asks people to sign in,
+  leave this path out of it;
+- **limits `/auth/` for each client address.** Anybody can call it. The service has a limit of its
+  own, but one for everybody together: 20 requests a second after a burst of 60, and 16 in
+  progress; more are answered with status 429. Without a limit for each address, one client can
+  use that up and keep others from signing in. Open sessions are not affected;
+- passes on `Authorization`, with which systems prove themselves at `/connect`, and does not log it.
+  A limit for each address on that path is optional, because the service has two of its own: 30
+  failed attempts in 10 minutes for each address, and 10 attempts a minute for each credential. If
+  you set one, or a limit on open connections, leave room for all systems behind one address: each
+  keeps one connection open, and all reconnect when the service restarts. One address or one system
+  cannot use up the service's limit for everybody (20 attempts a second after a burst of 200, and 32
+  in progress). Many addresses, or many systems with good credentials, together still can, which
+  keeps systems from connecting but not people from signing in;
+- **limits how long a client may take to send its request headers**: the service's own limit, 10
+  seconds, only sees the proxy's connections. It also closes connections that are idle for that
+  long, so the proxy should not keep them open for later requests. The examples do not;
+- sets **`X-Forwarded-For`**, and is listed in `TCW_TRUSTED_PROXIES`. A proxy on the Docker host
+  reaches the container from the gateway of the compose network:
+  `docker network inspect triple-c-web_default --format '{{(index .IPAM.Config 0).Gateway}}'`;
+- **sets `X-Forwarded-Proto`** to how the client reached it, replacing whatever the client sent
+  rather than passing it on. If a listed proxy says `http` and the public URL is `https`, the
+  service redirects `GET` and `HEAD` to the public URL and refuses everything else with status 403
+  (`/healthz` is answered all the same).
+
+If the proxy is on another machine, see [below](#a-proxy-on-another-machine).
+
+For nginx:
+
+```nginx
+limit_req_zone $binary_remote_addr zone=tcw_auth:1m rate=30r/m;
+
+map $http_upgrade $tcw_connection {
+    default upgrade;
+    ''      close;
+}
+
+server {
+    listen 443 ssl;
+    server_name triple-c.example.com;
+    ssl_certificate     /etc/nginx/tls/triple-c.crt;
+    ssl_certificate_key /etc/nginx/tls/triple-c.key;
+    client_header_timeout 10s;
+
+    location / {
+        proxy_pass http://127.0.0.1:8080;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $tcw_connection;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_read_timeout 1h;     # WebSockets
+        proxy_send_timeout 1h;
+    }
+
+    location /auth/ {
+        limit_req zone=tcw_auth burst=20 nodelay;
+        proxy_pass http://127.0.0.1:8080;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+}
+```
+
+For HAProxy, with the certificate and its key in one file:
+
+```haproxy
+defaults
+    mode http
+    timeout connect 5s
+    timeout client 60s
+    timeout server 60s
+    timeout tunnel 1h          # WebSockets
+    timeout http-request 10s   # receiving the request headers
+
+frontend https
+    bind :443 ssl crt /etc/haproxy/certs/triple-c.pem
+    stick-table type ipv6 size 100k expire 2m store http_req_rate(1m)
+    acl auth path_beg /auth/
+    http-request track-sc0 src if auth
+    http-request deny deny_status 429 if auth { sc_http_req_rate(0) gt 50 }
+    http-request set-header X-Forwarded-Proto https
+    option forwardfor
+    use_backend triple_c if { hdr(host) -i triple-c.example.com }
+
+backend triple_c
+    option http-server-close   # keeps no idle connections to the service
+    server web 127.0.0.1:8080
+```
+
+The service tells browsers to use only HTTPS for its host name, for a year
+(`Strict-Transport-Security`). It does not say so for subdomains.
+
+### A proxy on another machine
+
+In these examples the proxy is `192.0.2.10` and this machine is `192.0.2.20`.
+
+**The connection between the two is not encrypted.** Whoever can read the traffic there sees
+session cookies and every secret that somebody saves. Use a network that only these two machines
+are on, or an encrypted tunnel such as WireGuard, with the tunnel's addresses below.
+
+1. In `.env`, publish the port on this machine's own address, not on `0.0.0.0`, and name the proxy:
+
+   ```sh
+   TCW_BIND_ADDRESS=192.0.2.20
+   TCW_TRUSTED_PROXIES=192.0.2.10/32
+   ```
+
+2. Let only the proxy reach the port. **A rule in ufw does not do that.** Docker forwards a
+   published port to the container before ufw's rules for incoming traffic are looked at, so the
+   port is open to everybody even if ufw denies it. Rules for published ports belong in the chain
+   `DOCKER-USER`. A rule typed by hand is gone after a restart, so make it a service,
+   `/etc/systemd/system/triple-c-web-firewall.service`:
+
+   ```ini
+   [Unit]
+   Description=Only the reverse proxy reaches Triple-C
+   Before=docker.service
+
+   [Service]
+   Type=oneshot
+   RemainAfterExit=yes
+   # Docker makes this chain if it is not there, and keeps the rules in it.
+   ExecStart=-/usr/sbin/iptables -w -N DOCKER-USER
+   ExecStart=/usr/sbin/iptables -w -I DOCKER-USER -p tcp ! -s 192.0.2.10 -m conntrack --ctdir ORIGINAL --ctorigdst 192.0.2.20 --ctorigdstport 8080 -j DROP
+   ExecStop=/usr/sbin/iptables -w -D DOCKER-USER -p tcp ! -s 192.0.2.10 -m conntrack --ctdir ORIGINAL --ctorigdst 192.0.2.20 --ctorigdstport 8080 -j DROP
+
+   [Install]
+   WantedBy=multi-user.target
+   RequiredBy=docker.service
+   ```
+
+   It runs before Docker, and Docker requires it, so the port is never open without the rule. **If
+   the rule cannot be loaded, Docker does not start**, and with it none of this machine's
+   containers; `systemctl status triple-c-web-firewall.service` says why. For the same reason,
+   stopping or restarting this service also stops or restarts Docker. The rule looks at the address
+   and port the client asked for, because Docker has already replaced them with the container's.
+
+   ```sh
+   sudo systemctl daemon-reload
+   sudo systemctl enable --now triple-c-web-firewall.service
+   docker compose up -d
+   ```
+
+   If you installed an earlier version of this file, which did not make Docker require it, change
+   its `[Install]` section as above and run this. `enable` alone would keep the old links.
+
+   ```sh
+   sudo systemctl daemon-reload
+   sudo systemctl reenable triple-c-web-firewall.service
+   ```
+
+3. Check it, and again after restarting this machine. From the proxy, this answers
+   `{"status":"ok"}`; from any other machine it must time out:
+
+   ```sh
+   curl -m 5 http://192.0.2.20:8080/healthz
+   ```
+
+4. In the proxy's configuration, use `192.0.2.20:8080` instead of `127.0.0.1:8080`.
+
+### Health check
+
+`GET /healthz` answers 200 while the service is up. The image's `HEALTHCHECK` runs
+`triple-c-web --health`, which asks it.
+
+## Private certificate authority
+
+The service checks the provider's certificate against the system's authorities. If yours was
+issued by a private one, build an image on top. Make a directory outside this one with the
+authority's certificate (PEM, and the file name must end in `.crt`) and this `Dockerfile.ca`:
+
+```Dockerfile
+FROM triple-c-web:local
+USER root
+COPY my-ca.crt /usr/local/share/ca-certificates/my-ca.crt
+RUN update-ca-certificates
+USER 10001:10001
+```
+
+In `compose.yml`, give `web` the line `image: triple-c-web:ca` and remove its `build: .`. Then, in
+this directory (`web/`), run all three commands, now and **for every update**:
+
+```sh
+docker build -t triple-c-web:local .
+docker build -t triple-c-web:ca -f /path/to/dir/Dockerfile.ca /path/to/dir
+docker compose up -d
+```
+
+Without `build:`, `docker compose up -d --build` builds nothing and says nothing about it: the
+service would stay at the old version, without its security fixes.
+
+This covers the provider only. For a database with TLS from a private authority, mount its
+certificate and add `?sslmode=verify-full&sslrootcert=/path/to/ca.crt` to the database URL.
+
+## Backups
+
+Back up two things, **and keep them apart**: together they reveal every stored secret.
+
+1. The database:
+
+   ```sh
+   docker compose exec -T db pg_dump -U tcw -d tcw -Fc > tcw-$(date +%F).dump
+   ```
+
+2. The master key, `secrets/master_key`, once: it does not change.
+
+To restore, with the same master key, **replace the whole database**. First see that the backup can
+be read; this must print a list:
+
+```sh
+docker compose exec -T db pg_restore --list < tcw-2030-01-01.dump
+```
+
+Then:
+
+```sh
+docker compose stop web
+docker compose exec -T db dropdb -U tcw tcw
+docker compose exec -T db createdb -U tcw tcw
+docker compose exec -T db pg_restore -U tcw -d tcw --exit-on-error < tcw-2030-01-01.dump
+docker compose start web
+```
+
+Do not restore into the existing database with `pg_restore --clean`: it leaves the tables that the
+backup does not know, and after that a newer version does not start.
+
+**To go back to an older version**, use a backup from before the update, and instead of the last
+line get the older source and run `docker compose up -d --build`. What was saved since the backup is
+lost. The newer version can be started on the restored database at any time, and changes it again.
+
+**A lost master key loses every stored secret.** A database without its key cannot be used with a
+new one; you would have to start with an empty database.
+
+## Development
+
+The service is in `server/`. Its tests need a PostgreSQL server and fail without one:
+
+```sh
+docker run -d --name tcw-test-pg -e POSTGRES_PASSWORD=tcw -p 127.0.0.1:5432:5432 postgres:18-alpine
+export TCW_TEST_DATABASE_URL=postgres://postgres:tcw@127.0.0.1:5432/postgres
+cd server
+cargo test --locked
+```
+
+`cargo test --locked -- --include-ignored` also runs two tests with the real things, which they
+start in containers and remove again. They need Docker on Linux, about 3.5 GB of free memory and
+some minutes:
+
+- `live_authentik` signs in through a real Authentik.
+- `live_connector` uses a terminal through HAProxy, set up as above, the connector and the workspace
+  image, and cuts and restarts everything in between. It needs that image, and builds the connector.
+
+To run the service on your machine, use `TCW_PUBLIC_URL=http://localhost:8080`; the provider then
+needs `http://localhost:8080/auth/callback` as a redirect URI.

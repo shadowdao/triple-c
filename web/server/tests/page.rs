@@ -1,0 +1,151 @@
+//! The page the service shows in a browser.
+
+use axum::body::Body;
+use axum::http::{header, Request, StatusCode};
+use sha2::{Digest, Sha256};
+use sqlx::postgres::PgPoolOptions;
+use triple_c_web::routes::router;
+
+mod common;
+
+use common::{send, Reply};
+
+/// Without a database: the page is the same for everybody.
+async fn get(path: &str) -> Reply {
+    let pool = PgPoolOptions::new()
+        .connect_lazy("postgres://unused@127.0.0.1/unused")
+        .unwrap();
+    let request = Request::get(path).body(Body::empty()).unwrap();
+    send(&router(common::state(pool)), request).await
+}
+
+#[tokio::test]
+async fn the_page_and_its_script_are_served_with_their_types() {
+    for (path, kind) in [
+        ("/", "text/html; charset=utf-8"),
+        ("/app.js", "text/javascript; charset=utf-8"),
+        ("/terminal", "text/html; charset=utf-8"),
+        ("/terminal.js", "text/javascript; charset=utf-8"),
+        ("/xterm.js", "text/javascript; charset=utf-8"),
+        ("/xterm-addon-fit.js", "text/javascript; charset=utf-8"),
+        ("/xterm.css", "text/css; charset=utf-8"),
+    ] {
+        let reply = get(path).await;
+        assert_eq!(reply.status, StatusCode::OK, "{path}");
+        assert_eq!(reply.headers[header::CONTENT_TYPE], kind, "{path}");
+        let policy = &reply.headers[header::CONTENT_SECURITY_POLICY];
+        assert!(policy.to_str().unwrap().contains("default-src 'self'"));
+    }
+}
+
+#[tokio::test]
+async fn the_page_has_no_inline_script_or_style_and_needs_nothing_from_elsewhere() {
+    let page = get("/").await;
+    let page = page.text();
+    // The policy would block them.
+    assert_eq!(page.matches("<script").count(), 1, "{page}");
+    assert!(page.contains(r#"<script src="/app.js" defer></script>"#));
+    assert!(!page.contains("<style") && !page.contains("style="));
+    assert!(page.contains(r#"href="/auth/sign-in""#));
+    // Shown by the script to somebody who is signed in.
+    assert!(page.contains(r#"<button id="sign-out" type="button" hidden>"#));
+    let script = get("/app.js").await;
+    for text in [page, script.text()] {
+        assert!(!text.contains("http://") && !text.contains("https://"));
+    }
+    // What the provider says about the user is only ever text.
+    let script = script.text();
+    for unsafe_way in ["innerHTML", "outerHTML", "insertAdjacentHTML", "write("] {
+        assert!(!script.contains(unsafe_way), "{unsafe_way}");
+    }
+    assert!(script.contains("textContent") && script.contains("/api/me"));
+    assert!(script.contains(r#"fetch("/api/sign-out", { method: "POST" })"#));
+}
+
+/// xterm.js puts its colours and sizes into style elements of its own.
+#[tokio::test]
+async fn only_the_terminal_page_allows_inline_styles_and_none_inline_scripts() {
+    for path in [
+        "/",
+        "/app.js",
+        "/terminal",
+        "/terminal.js",
+        "/terminal/",
+        "/x",
+    ] {
+        let reply = get(path).await;
+        let policy = reply.headers[header::CONTENT_SECURITY_POLICY]
+            .to_str()
+            .unwrap();
+        let styles = policy.contains("style-src 'self' 'unsafe-inline'");
+        assert_eq!(styles, path == "/terminal", "{path}");
+        let unsafe_parts = policy.matches("unsafe").count();
+        assert_eq!(unsafe_parts, usize::from(styles), "{path}: {policy}");
+        for part in [
+            "default-src 'self'",
+            "form-action 'self'",
+            "frame-ancestors 'none'",
+            "base-uri 'none'",
+            "object-src 'none'",
+        ] {
+            assert!(policy.split("; ").any(|p| p == part), "{path}: {policy}");
+        }
+        assert!(!policy.contains("script-src"), "{path}: {policy}");
+    }
+}
+
+#[tokio::test]
+async fn the_terminal_page_has_no_inline_script_and_needs_nothing_from_elsewhere() {
+    let page = get("/terminal").await;
+    let page = page.text();
+    let scripts = ["/xterm.js", "/xterm-addon-fit.js", "/terminal.js"];
+    assert_eq!(page.matches("<script").count(), scripts.len());
+    for script in scripts {
+        let tag = format!(r#"<script src="{script}" defer></script>"#);
+        assert!(page.contains(&tag), "{script}");
+    }
+    let script = get("/terminal.js").await;
+    let script = script.text();
+    for text in [page, script] {
+        assert!(!text.contains("http://") && !text.contains("https://"));
+    }
+    // What the service and a system say is only ever text.
+    for unsafe_way in [
+        "innerHTML",
+        "outerHTML",
+        "insertAdjacentHTML",
+        "document.write",
+        "eval(",
+        "Function(",
+        "setAttribute",
+    ] {
+        assert!(!script.contains(unsafe_way), "{unsafe_way}");
+    }
+}
+
+/// They are as they came: see static/vendor/README.md.
+#[tokio::test]
+async fn the_files_of_others_are_unchanged() {
+    let directory = concat!(env!("CARGO_MANIFEST_DIR"), "/static/vendor");
+    let sums = std::fs::read_to_string(format!("{directory}/SHA256SUMS")).unwrap();
+    let hash = |bytes: &[u8]| -> String {
+        let digest = Sha256::digest(bytes);
+        digest.iter().map(|byte| format!("{byte:02x}")).collect()
+    };
+    let served = [
+        ("xterm/xterm.js", "/xterm.js"),
+        ("xterm/xterm.css", "/xterm.css"),
+        ("addon-fit/addon-fit.js", "/xterm-addon-fit.js"),
+    ];
+    let mut checked = 0;
+    for line in sums.lines() {
+        let (sum, name) = line.split_once("  ").unwrap();
+        let bytes = std::fs::read(format!("{directory}/{name}")).unwrap();
+        assert_eq!(hash(&bytes), sum, "{name}");
+        if let Some((_, path)) = served.iter().find(|(file, _)| *file == name) {
+            assert_eq!(hash(&get(path).await.body), sum, "{path}");
+            checked += 1;
+        }
+    }
+    assert_eq!(checked, served.len());
+}

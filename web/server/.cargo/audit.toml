@@ -1,0 +1,15 @@
+# What `cargo audit` must not report, and why. Look at each again when its
+# reason may have changed.
+
+[advisories]
+ignore = [
+    # rsa: private-key operations leak timing. The service has no RSA private
+    # key: through openidconnect it only verifies the provider's signatures,
+    # with public keys. (The tests sign with throwaway keys.) openidconnect 4
+    # needs rsa 0.9, and the fix is in 0.10.
+    "RUSTSEC-2023-0071",
+    # chrono: unmaintained, with no known vulnerability. The service uses it
+    # directly, and openidconnect and sqlx use it too, with its types in their
+    # interfaces. Replacing it is a change of its own.
+    "RUSTSEC-2026-0543",
+]

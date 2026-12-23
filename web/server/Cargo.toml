@@ -1,0 +1,88 @@
+[package]
+name = "triple-c-web"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.98"
+description = "Triple-C multi-user web service"
+publish = false
+
+# Deliberately not part of any workspace: the web service is built and released
+# on its own cadence, apart from the desktop app and the in-container agent.
+[workspace]
+
+[lib]
+name = "triple_c_web"
+path = "src/lib.rs"
+
+[[bin]]
+name = "triple-c-web"
+path = "src/main.rs"
+
+[dependencies]
+aes-gcm = { version = "0.11", features = ["zeroize"] }
+anyhow = "1"
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio", "ws"] }
+base64 = "0.22"
+bytes = "1"
+chrono = { version = "0.4", default-features = false, features = ["now", "serde", "std"] }
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+getrandom = "0.4"
+http-body-util = "0.1"
+# What axum serves with, for the time limit that axum::serve does not have; and
+# the client for a system's agent.
+hyper = { version = "1", features = ["client", "http1", "server"] }
+hyper-util = { version = "0.1", features = ["service", "tokio"] }
+ipnet = "2"
+openidconnect = { version = "4.1", default-features = false }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "system-proxy"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = { version = "0.11", default-features = false }
+sqlx = { version = "0.9", default-features = false, features = [
+    "chrono",
+    "json",
+    "macros",
+    "migrate",
+    "postgres",
+    "runtime-tokio",
+    "tls-rustls-ring-webpki",
+    "uuid",
+] }
+tokio = { version = "1", features = [
+    "io-util",
+    "macros",
+    "net",
+    "rt-multi-thread",
+    "signal",
+    "sync",
+    "time",
+] }
+# The version axum uses.
+tokio-tungstenite = { version = "0.29", default-features = false, features = ["handshake"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+tracing = "0.1"
+tracing-subscriber = "0.3"
+triple-c-mux = { path = "../mux" }
+url = "2"
+uuid = { version = "1", features = ["serde", "v4"] }
+zeroize = { version = "1", features = ["serde"] }
+
+[dev-dependencies]
+# For a request body that a test sends when it likes.
+http-body = "1"
+# What yamux logs with.
+log = "0.4"
+# The versions openidconnect uses, for the test provider's signing keys.
+rand = "0.8"
+# Makes the certificates of tests/live_connector.rs.
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
+rsa = "0.9"
+tempfile = "3"
+tokio = { version = "1", features = ["test-util"] }
+# Its browser speaks TLS.
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
+tower = { version = "0.5", default-features = false, features = ["util"] }
+
+# Making an RSA key takes many seconds without optimisation.
+[profile.dev.package.num-bigint-dig]
+opt-level = 3

@@ -1,0 +1,433 @@
+//! Every route the service answers, in one table with who may use it.
+
+use std::convert::Infallible;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::extract::{DefaultBodyLimit, Request, State};
+use axum::http::{header, HeaderName, HeaderValue, Method};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Redirect, Response};
+use axum::routing::{delete, get, post, put, MethodRouter};
+use axum::{Json, Router};
+use sqlx::{Postgres, Transaction};
+
+use crate::auth::session::is_secure;
+use crate::auth::{guard, Access, Rule};
+use crate::client_address;
+use crate::error::ApiError;
+use crate::serve::Peer;
+use crate::AppState;
+
+mod activity;
+pub(crate) mod connect;
+mod extract;
+mod limit;
+mod me;
+mod page;
+mod receive;
+mod secrets;
+mod sign_in;
+mod systems;
+mod teams;
+mod terminals;
+mod users;
+
+pub use connect::{report_refused as report_refused_connections, ConnectTiming};
+pub use limit::{ActivityLimit, ConnectLimit, SignInLimit};
+pub use sign_in::{prune as prune_sign_ins, report_turned_away};
+pub use terminals::TerminalTiming;
+
+/// The body limit of a route that takes no body: enough for what a client may
+/// send anyway, such as `{}`.
+pub const NO_BODY: usize = 1024;
+
+/// The body limit of a route that reads JSON.
+pub const JSON_BODY: usize = 2 * 1024 * 1024;
+
+/// One method on one path.
+pub struct Route {
+    /// The only method served, whatever else `handler` answers. GET includes
+    /// HEAD.
+    pub method: Method,
+    pub path: &'static str,
+    pub access: Access,
+    /// Whether the path names an object someone can own. `tests/access.rs`
+    /// checks that such a route hides it from everybody else.
+    pub object: bool,
+    /// The most bytes of a request's body that are taken; a longer one is
+    /// refused. [`NO_BODY`] unless the handler reads one.
+    pub body_limit: usize,
+    /// Whether requests count towards [`SignInLimit`] and are refused when
+    /// there are too many: for what anybody can call and costs work in the
+    /// database or at the provider.
+    pub sign_in_limit: bool,
+    /// Whether a request is a use of the session, which keeps it from running
+    /// out. Not so for what the page sends by itself, with nobody there.
+    pub is_use: bool,
+    pub handler: MethodRouter<AppState>,
+}
+
+pub fn table() -> Vec<Route> {
+    let route = |method, path, access, handler| Route {
+        method,
+        path,
+        access,
+        object: false,
+        body_limit: NO_BODY,
+        sign_in_limit: false,
+        is_use: true,
+        handler,
+    };
+    vec![
+        route(Method::GET, "/healthz", Access::Public, get(healthz)),
+        route(Method::GET, "/", Access::Public, get(page::index)),
+        route(Method::GET, "/app.js", Access::Public, get(page::script)),
+        route(
+            Method::GET,
+            page::TERMINAL,
+            Access::Public,
+            get(page::terminal),
+        ),
+        route(
+            Method::GET,
+            "/terminal.js",
+            Access::Public,
+            get(page::terminal_script),
+        ),
+        route(Method::GET, "/xterm.js", Access::Public, get(page::xterm)),
+        route(
+            Method::GET,
+            "/xterm.css",
+            Access::Public,
+            get(page::xterm_style),
+        ),
+        route(
+            Method::GET,
+            "/xterm-addon-fit.js",
+            Access::Public,
+            get(page::xterm_fit),
+        ),
+        // The page asks this by itself when a terminal's connection is lost.
+        Route {
+            is_use: false,
+            ..route(Method::GET, "/api/me", Access::SignedIn, get(me::show))
+        },
+        route(
+            Method::POST,
+            "/api/sign-out",
+            Access::SignedIn,
+            post(me::sign_out),
+        ),
+        Route {
+            sign_in_limit: true,
+            ..route(
+                Method::GET,
+                "/auth/sign-in",
+                Access::Public,
+                get(sign_in::start),
+            )
+        },
+        Route {
+            sign_in_limit: true,
+            ..route(
+                Method::GET,
+                "/auth/callback",
+                Access::Public,
+                get(sign_in::finish),
+            )
+        },
+        route(Method::GET, "/api/users", Access::Admin, get(users::list)),
+        route(
+            Method::POST,
+            "/api/users/{id}/end-sessions",
+            Access::Admin,
+            post(users::end_sessions),
+        ),
+        Route {
+            body_limit: JSON_BODY,
+            ..route(
+                Method::PUT,
+                "/api/users/{id}/blocked",
+                Access::Admin,
+                put(users::set_blocked),
+            )
+        },
+        route(
+            Method::GET,
+            "/api/teams",
+            Access::SignedIn,
+            get(teams::list),
+        ),
+        Route {
+            body_limit: JSON_BODY,
+            ..route(
+                Method::POST,
+                "/api/teams",
+                Access::Admin,
+                post(teams::create),
+            )
+        },
+        Route {
+            body_limit: JSON_BODY,
+            ..route(
+                Method::PUT,
+                "/api/teams/{id}",
+                Access::Admin,
+                put(teams::update),
+            )
+        },
+        route(
+            Method::DELETE,
+            "/api/teams/{id}",
+            Access::Admin,
+            delete(teams::delete),
+        ),
+        route(
+            Method::GET,
+            "/api/secrets",
+            Access::SignedIn,
+            get(secrets::list),
+        ),
+        Route {
+            body_limit: JSON_BODY,
+            ..route(
+                Method::POST,
+                "/api/secrets",
+                Access::SignedIn,
+                post(secrets::create),
+            )
+        },
+        Route {
+            object: true,
+            body_limit: JSON_BODY,
+            ..route(
+                Method::PUT,
+                "/api/secrets/{id}",
+                Access::SignedIn,
+                put(secrets::update),
+            )
+        },
+        Route {
+            object: true,
+            ..route(
+                Method::DELETE,
+                "/api/secrets/{id}",
+                Access::SignedIn,
+                delete(secrets::delete),
+            )
+        },
+        route(
+            Method::GET,
+            "/api/systems",
+            Access::SignedIn,
+            get(systems::list),
+        ),
+        Route {
+            object: true,
+            ..route(
+                Method::POST,
+                "/api/systems/{id}/disconnect",
+                Access::SignedIn,
+                post(systems::disconnect),
+            )
+        },
+        Route {
+            object: true,
+            is_use: false,
+            ..route(
+                Method::GET,
+                "/api/systems/{id}/terminals",
+                Access::SignedIn,
+                get(terminals::list),
+            )
+        },
+        Route {
+            object: true,
+            body_limit: JSON_BODY,
+            ..route(
+                Method::POST,
+                "/api/systems/{id}/terminals",
+                Access::SignedIn,
+                post(terminals::create),
+            )
+        },
+        Route {
+            object: true,
+            ..route(
+                Method::DELETE,
+                "/api/systems/{id}/terminals/{terminal}",
+                Access::SignedIn,
+                delete(terminals::end),
+            )
+        },
+        Route {
+            object: true,
+            is_use: false,
+            ..route(
+                Method::GET,
+                "/api/systems/{id}/terminals/{terminal}/attach",
+                Access::SignedIn,
+                get(terminals::attach),
+            )
+        },
+        route(
+            Method::GET,
+            "/connect",
+            Access::Connector,
+            get(connect::connect),
+        ),
+        route(
+            Method::GET,
+            "/api/activity",
+            Access::Admin,
+            get(activity::list),
+        ),
+    ]
+}
+
+/// The service's router, built only from [`table`].
+pub fn router(state: AppState) -> Router {
+    router_from(state, table())
+}
+
+/// A router of `routes`, with the access check, the limits on a request's body
+/// and on sign-ins, the refusal of plain HTTP and the security headers.
+/// Public so that tests can add routes of their own.
+pub fn router_from(state: AppState, routes: Vec<Route>) -> Router {
+    let mut router = Router::new();
+    for route in routes {
+        let rule = Rule {
+            state: state.clone(),
+            method: route.method,
+            access: route.access,
+            is_use: route.is_use,
+        };
+        let mut handler = route.handler;
+        if route.sign_in_limit {
+            // Inside the others: a body that is slow to arrive must not take
+            // up one of the few places.
+            handler = handler.layer::<_, Infallible>(middleware::from_fn_with_state(
+                state.sign_in_limit.clone(),
+                limit::sign_ins,
+            ));
+        }
+        // `layer`, unlike `route_layer`, also covers a handler's fallback.
+        // The last one added runs first: a body is read only after the access
+        // check. That lets anybody through on a public route, so each route
+        // also says how much of a body it takes.
+        let handler = handler
+            .layer::<_, Infallible>(middleware::from_fn_with_state(
+                state.body_timeout,
+                receive::body,
+            ))
+            .layer::<_, Infallible>(DefaultBodyLimit::max(route.body_limit))
+            .layer(middleware::from_fn_with_state(rule, guard));
+        router = router.route(route.path, handler);
+    }
+    let is_https = is_secure(&state.config.public_url);
+    router
+        .fallback(|| async { ApiError::NotFound })
+        // Outside the access check: nothing is done with a request that
+        // crossed the network in the clear.
+        .layer(middleware::from_fn_with_state(state.clone(), https_only))
+        // Last, so that it covers the fallback and refused requests too.
+        .layer(middleware::from_fn_with_state(is_https, security_headers))
+        .with_state(state)
+}
+
+const POLICY: &str = "default-src 'self'; form-action 'self'; frame-ancestors 'none'; \
+     base-uri 'none'; object-src 'none'";
+/// As [`POLICY`], and lets xterm.js make style elements of its own.
+const TERMINAL_POLICY: &str = "default-src 'self'; form-action 'self'; frame-ancestors 'none'; \
+     base-uri 'none'; object-src 'none'; style-src 'self' 'unsafe-inline'";
+
+async fn security_headers(State(is_https): State<bool>, request: Request, next: Next) -> Response {
+    let path = request.uri().path();
+    let is_private = path == "/api" || path.starts_with("/api/") || path.starts_with("/auth/");
+    let policy = match path {
+        page::TERMINAL => TERMINAL_POLICY,
+        _ => POLICY,
+    };
+    let mut response = next.run(request).await;
+    let mut set = |name: HeaderName, value| {
+        response
+            .headers_mut()
+            .insert(name, HeaderValue::from_static(value));
+    };
+    set(header::CONTENT_SECURITY_POLICY, policy);
+    set(header::X_CONTENT_TYPE_OPTIONS, "nosniff");
+    set(header::REFERRER_POLICY, "same-origin");
+    if is_https {
+        set(header::STRICT_TRANSPORT_SECURITY, "max-age=31536000");
+    }
+    if is_private {
+        set(header::CACHE_CONTROL, "no-store");
+    }
+    response
+}
+
+/// If the public URL is https and a trusted proxy says that a request reached
+/// it over plain HTTP, sends a GET or HEAD to the same place at the public URL
+/// and refuses anything else: what that carried has already been sent in the
+/// clear. The health check is answered all the same.
+async fn https_only(State(state): State<AppState>, request: Request, next: Next) -> Response {
+    let public_url = &state.config.public_url;
+    let from_proxy = request.extensions().get().is_some_and(|Peer(peer)| {
+        client_address::is_trusted(peer.ip(), &state.config.trusted_proxies)
+    });
+    // Any of them: a client's own header must not outweigh the proxy's.
+    let is_plain = request
+        .headers()
+        .get_all("x-forwarded-proto")
+        .iter()
+        .flat_map(|value| value.as_bytes().split(|byte| *byte == b','))
+        .any(|scheme| scheme.trim_ascii().eq_ignore_ascii_case(b"http"));
+    if !(is_secure(public_url) && from_proxy && is_plain) || request.uri().path() == "/healthz" {
+        return next.run(request).await;
+    }
+    if !matches!(*request.method(), Method::GET | Method::HEAD) {
+        return ApiError::Forbidden.into_response();
+    }
+    // Never the request's Host, which is the sender's to choose. Anything but
+    // a path could, put after the host, become part of it.
+    let path = request.uri().path_and_query().map(|path| path.as_str());
+    let path = path.filter(|path| path.starts_with('/')).unwrap_or("/");
+    let base = public_url.as_str().trim_end_matches('/');
+    Redirect::permanent(&format!("{base}{path}")).into_response()
+}
+
+/// Logs, once in every `period`, how many of `what` there were in it, if there
+/// were any. Never returns.
+async fn report(count: Arc<AtomicU64>, period: Duration, what: &str) {
+    let mut periods = tokio::time::interval(period);
+    loop {
+        periods.tick().await;
+        let count = count.swap(0, Ordering::Relaxed);
+        if count > 0 {
+            let seconds = period.as_secs();
+            tracing::info!("{what} in the last {seconds} seconds: {count}");
+        }
+    }
+}
+
+/// Commits `tx` and then calls `then`, which tells the hub what has changed.
+/// That happens even if the client hangs up meanwhile, and after an error too:
+/// the change may have been saved, and a machine that is still welcome calls
+/// again.
+async fn commit_then(
+    tx: Transaction<'static, Postgres>,
+    then: impl FnOnce() + Send + 'static,
+) -> anyhow::Result<()> {
+    let committed = tokio::spawn(async move {
+        let committed = tx.commit().await;
+        then();
+        committed
+    });
+    committed.await?.map_err(Into::into)
+}
+
+async fn healthz() -> Json<serde_json::Value> {
+    Json(serde_json::json!({ "status": "ok" }))
+}

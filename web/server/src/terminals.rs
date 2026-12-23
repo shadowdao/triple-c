@@ -1,0 +1,362 @@
+//! Terminals on a system. Each is a tmux session there, which goes on when
+//! nobody is attached, so the system alone knows which there are.
+//!
+//! The commands are those of `app/src-tauri/src/host/persistent.rs`, where the
+//! reasons for them are, except that creating a terminal does not attach to it.
+//! What they print is the system's to choose, and so untrusted.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use tokio::sync::OwnedMutexGuard;
+use tokio::time::timeout;
+use uuid::Uuid;
+
+use crate::agent::{AgentClient, AgentError, Attached, ExecResult, ExecSpec};
+use crate::systems::SystemId;
+
+/// How many terminals a system can have.
+pub const MOST_PER_SYSTEM: usize = 20;
+/// How many terminals a user can be attached to, on all systems together.
+pub const MOST_ATTACHED: usize = 20;
+/// The longest name, in characters.
+pub const MAX_NAME: usize = 80;
+
+const TMUX_CONF: &str = "/etc/triple-c/tmux.conf";
+const SOCKET_PREFIX: &str = "triple-c-";
+/// The terminal that tmux draws on: xterm.js.
+const OUTER_TERM: &str = "TERM=xterm-256color";
+/// The tmux option that holds a terminal's name.
+const NAME_OPTION: &str = "@triple_c_name";
+/// How long each of the commands may take, but for attaching.
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(20);
+/// The most sessions and bytes of a listing that are read.
+const MOST_LISTED: usize = 100;
+const MAX_LISTING: usize = 64 * 1024;
+/// The most output of a command that has little to say.
+const MAX_SMALL: usize = 1024;
+
+/// Run before `claude`, which is then up to date. The lock keeps two of these
+/// from working on the same files.
+const UPDATE_PRELUDE: &str = concat!(
+    "flock -w 90 -E 0 /tmp/.triple-c-claude-update.lock ",
+    r#"timeout 60 claude update 2>&1 || echo "(update skipped — continuing)""#,
+);
+
+/// Names a terminal among all there are. It is part of a command, and as a
+/// UUID it can do no harm there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[serde(transparent)]
+pub struct TerminalId(pub Uuid);
+
+impl TerminalId {
+    fn socket(self) -> String {
+        format!("{SOCKET_PREFIX}{}", self.0)
+    }
+}
+
+/// What a terminal runs. Also the name of its tmux session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Kind {
+    Claude,
+    Bash,
+}
+
+impl Kind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Kind::Claude => "claude",
+            Kind::Bash => "bash",
+        }
+    }
+
+    fn parse(text: &str) -> Option<Kind> {
+        [Kind::Claude, Kind::Bash]
+            .into_iter()
+            .find(|kind| kind.as_str() == text)
+    }
+
+    fn command(self) -> Vec<String> {
+        match self {
+            // Ends in a line end, because tmux would take a last `;` for the
+            // end of its own command.
+            Kind::Claude => {
+                let script = format!("{UPDATE_PRELUDE}\nexec claude\n");
+                vec!["bash".into(), "-c".into(), script]
+            }
+            Kind::Bash => vec!["bash".into(), "-l".into()],
+        }
+    }
+}
+
+/// A terminal as its system describes it. Without Debug, which would show the
+/// name.
+#[derive(Serialize)]
+pub struct Terminal {
+    pub id: TerminalId,
+    pub kind: Kind,
+    pub name: Option<String>,
+    pub created_at: DateTime<Utc>,
+    /// Whether anybody is, from here or elsewhere.
+    pub attached: bool,
+}
+
+/// The terminals of a system.
+pub async fn list(agent: &AgentClient) -> Result<Vec<Terminal>, AgentError> {
+    let listing = run(agent, list_command(), MAX_LISTING).await?;
+    if listing.exit_code != 0 {
+        return Err(AgentError::Broken);
+    }
+    Ok(read_listing(&String::from_utf8_lossy(&listing.stdout)))
+}
+
+/// What a terminal runs, or `None` if there is no such terminal.
+pub async fn find(agent: &AgentClient, id: TerminalId) -> Result<Option<Kind>, AgentError> {
+    let command = ["display-message", "-p", "#{session_name}"];
+    let found = run(agent, tmux(id, &command), MAX_SMALL).await?;
+    let name = String::from_utf8_lossy(&found.stdout);
+    let kind = Kind::parse(name.trim_end());
+    Ok(kind.filter(|_| found.exit_code == 0))
+}
+
+/// Starts a terminal. The id must be a new one.
+pub async fn create(
+    agent: &AgentClient,
+    id: TerminalId,
+    kind: Kind,
+    name: &str,
+) -> Result<(), AgentError> {
+    let command = create_command(id, kind, name);
+    match run(agent, command, MAX_SMALL).await?.exit_code {
+        0 => Ok(()),
+        _ => Err(AgentError::NotStarted),
+    }
+}
+
+/// Ends a terminal and all that runs in it. Says whether it was there.
+pub async fn end(agent: &AgentClient, id: TerminalId) -> Result<bool, AgentError> {
+    let ended = run(agent, tmux(id, &["kill-server"]), MAX_SMALL).await?;
+    Ok(ended.exit_code == 0)
+}
+
+/// Attaches to a terminal. If there is none, that ends at once and creates
+/// nothing.
+pub async fn attach(
+    agent: &AgentClient,
+    id: TerminalId,
+    cols: u16,
+    rows: u16,
+) -> Result<Attached, AgentError> {
+    let command = tmux(id, &["-f", TMUX_CONF, "attach-session"]);
+    agent.attach(&spec(command), cols, rows).await
+}
+
+async fn run(
+    agent: &AgentClient,
+    command: Vec<String>,
+    limit: usize,
+) -> Result<ExecResult, AgentError> {
+    let done = timeout(COMMAND_TIMEOUT, agent.exec(&spec(command), limit)).await;
+    done.unwrap_or(Err(AgentError::TimedOut))
+}
+
+fn spec(cmd: Vec<String>) -> ExecSpec {
+    ExecSpec {
+        cmd,
+        user: "claude".into(),
+        working_dir: None,
+        env: vec![OUTER_TERM.into()],
+    }
+}
+
+/// `tmux` for the server of this terminal: each has its own.
+fn tmux(id: TerminalId, arguments: &[&str]) -> Vec<String> {
+    let mut command = vec!["tmux".into(), "-L".into(), id.socket()];
+    command.extend(arguments.iter().map(|argument| argument.to_string()));
+    command
+}
+
+fn create_command(id: TerminalId, kind: Kind, name: &str) -> Vec<String> {
+    let start = ["-f", TMUX_CONF, "new-session", "-d", "-s", kind.as_str()];
+    let mut command = tmux(id, &start);
+    command.push("--".into());
+    command.extend(kind.command());
+    if let Some(name) = clean_name(name) {
+        command.extend([";", "set-option", "-q", NAME_OPTION].map(String::from));
+        command.push(name);
+    }
+    command
+}
+
+/// Prints a line for each terminal: `id \t kind \t created \t attached \t name`.
+/// A socket whose server is gone answers nothing and is left out.
+fn list_command() -> Vec<String> {
+    let script = format!(
+        r#"d="${{TMUX_TMPDIR:-/tmp}}/tmux-$(id -u)"
+command -v tmux >/dev/null 2>&1 || exit 0
+for s in "$d"/{SOCKET_PREFIX}*; do
+  [ -S "$s" ] || continue
+  n=${{s##*/}}
+  line=$(tmux -L "$n" display-message -p '#{{session_name}}	#{{session_created}}	#{{session_attached}}	#{{{NAME_OPTION}}}' 2>/dev/null) || continue
+  printf '%s\t%s\n' "${{n#{SOCKET_PREFIX}}}" "$line"
+done
+exit 0"#
+    );
+    vec!["sh".into(), "-c".into(), script]
+}
+
+/// What [`list_command`] printed. Lines that describe no terminal of ours are
+/// left out.
+fn read_listing(listing: &str) -> Vec<Terminal> {
+    let mut terminals: Vec<Terminal> = Vec::new();
+    for line in listing.split('\n') {
+        if terminals.len() == MOST_LISTED {
+            break;
+        }
+        let Some(terminal) = read_line(line) else {
+            continue;
+        };
+        if terminals.iter().all(|other| other.id != terminal.id) {
+            terminals.push(terminal);
+        }
+    }
+    terminals
+}
+
+fn read_line(line: &str) -> Option<Terminal> {
+    let mut fields = line.splitn(5, '\t');
+    let key = fields.next()?;
+    // Only as this service writes them.
+    let id = Uuid::parse_str(key)
+        .ok()
+        .filter(|id| id.to_string() == key)?;
+    let kind = Kind::parse(fields.next()?)?;
+    let created: u32 = fields.next()?.parse().ok()?;
+    let clients: u32 = fields.next()?.parse().ok()?;
+    Some(Terminal {
+        id: TerminalId(id),
+        kind,
+        name: clean_name(fields.next()?),
+        created_at: DateTime::from_timestamp(created.into(), 0)?,
+        attached: clients > 0,
+    })
+}
+
+/// A name without control characters, no longer than [`MAX_NAME`], and
+/// without a `;` or `\` at its end: tmux takes an argument that ends in `;`
+/// for the end of a command.
+fn clean_name(name: &str) -> Option<String> {
+    let name: String = name
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(MAX_NAME)
+        .collect();
+    let is_end = |c: char| c == ';' || c == '\\' || c.is_whitespace();
+    let name = name.trim_start().trim_end_matches(is_end);
+    (!name.is_empty()).then(|| name.to_owned())
+}
+
+/// Keeps to the limits on terminals.
+#[derive(Default)]
+pub struct Places {
+    /// How many terminals each user is attached to.
+    attached: Mutex<HashMap<Uuid, usize>>,
+    /// The systems on which a terminal is being created.
+    creating: Mutex<HashMap<SystemId, Arc<tokio::sync::Mutex<()>>>>,
+}
+
+/// One of the terminals a user can be attached to, until it is dropped.
+pub struct Place {
+    places: Arc<Places>,
+    user: Uuid,
+}
+
+impl Places {
+    /// `None` if the user has none left.
+    pub fn take(self: &Arc<Self>, user: Uuid) -> Option<Place> {
+        let mut attached = self.attached.lock().unwrap_or_else(PoisonError::into_inner);
+        let count = attached.entry(user).or_default();
+        if *count >= MOST_ATTACHED {
+            return None;
+        }
+        *count += 1;
+        Some(Place {
+            places: self.clone(),
+            user,
+        })
+    }
+
+    /// Waits for a turn to create a terminal on `system`. Between counting
+    /// those there are and creating one, nobody else may.
+    pub async fn turn(&self, system: SystemId) -> OwnedMutexGuard<()> {
+        let turn = {
+            let mut creating = self.creating.lock().unwrap_or_else(PoisonError::into_inner);
+            creating.retain(|_, turn| Arc::strong_count(turn) > 1);
+            creating.entry(system).or_default().clone()
+        };
+        turn.lock_owned().await
+    }
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        let attached = self.places.attached.lock();
+        let mut attached = attached.unwrap_or_else(PoisonError::into_inner);
+        if let Some(count) = attached.get_mut(&self.user) {
+            *count -= 1;
+            if *count == 0 {
+                attached.remove(&self.user);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_that_tmux_would_misread_are_changed() {
+        for (name, expected) in [
+            ("work", Some("work")),
+            ("a;b", Some("a;b")),
+            ("a ; ", Some("a")),
+            ("a\\;", Some("a")),
+            ("a\\ ;\\", Some("a")),
+            (" \x1b[1m\u{9b}é ", Some("[1mé")),
+            (";", None),
+            (" \t", None),
+        ] {
+            assert_eq!(clean_name(name).as_deref(), expected, "{name:?}");
+        }
+        assert_eq!(clean_name(&"é".repeat(81)), Some("é".repeat(80)));
+    }
+
+    #[test]
+    fn no_argument_but_the_separator_ends_in_a_semicolon() {
+        let id = TerminalId(Uuid::from_u128(1));
+        for kind in [Kind::Claude, Kind::Bash] {
+            let command = create_command(id, kind, "x;");
+            let ends = command.iter().filter(|word| word.ends_with(';'));
+            assert_eq!(ends.collect::<Vec<_>>(), [";"]);
+            let command = create_command(id, kind, ";");
+            assert!(!command.contains(&NAME_OPTION.to_string()));
+        }
+    }
+
+    /// Turns that nobody waits for must not pile up.
+    #[tokio::test]
+    async fn turns_are_forgotten_and_places_given_back() {
+        let places = Arc::<Places>::default();
+        for n in 0..10 {
+            let _turn = places.turn(SystemId(Uuid::from_u128(n))).await;
+        }
+        assert_eq!(places.creating.lock().unwrap().len(), 1);
+        drop(places.take(Uuid::nil()));
+        assert!(places.attached.lock().unwrap().is_empty());
+    }
+}

@@ -1,0 +1,103 @@
+//! The Triple-C multi-user web service.
+
+use std::sync::atomic::AtomicU64;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::Result;
+use axum::Router;
+use sqlx::PgPool;
+use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
+
+pub mod activity;
+pub mod agent;
+pub mod auth;
+pub mod client_address;
+pub mod config;
+pub mod crypto;
+pub mod db;
+pub mod error;
+pub mod hub;
+pub mod log;
+pub mod routes;
+pub mod secrets;
+pub mod serve;
+pub mod systems;
+pub mod teams;
+pub mod terminals;
+pub mod users;
+
+/// How long a request's body may take to arrive.
+const BODY_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// What every handler can reach.
+#[derive(Clone)]
+pub struct AppState {
+    pub pool: PgPool,
+    pub config: Arc<config::Config>,
+    pub provider: Arc<auth::oidc::Provider>,
+    pub secrets: secrets::DbSecretStore,
+    pub sign_in_limit: Arc<routes::SignInLimit>,
+    /// Sign-in callbacks refused since [`routes::report_turned_away`] last
+    /// looked.
+    pub turned_away: Arc<AtomicU64>,
+    /// For machines, apart from `sign_in_limit`, so that neither they nor
+    /// people can use up what the other needs.
+    pub connect_limit: Arc<routes::ConnectLimit>,
+    pub activity_limit: Arc<routes::ActivityLimit>,
+    /// Connections refused since [`routes::report_refused_connections`] last
+    /// looked.
+    pub refused_connections: Arc<AtomicU64>,
+    /// [`BODY_TIMEOUT`], except in tests.
+    pub body_timeout: Duration,
+    pub hub: hub::Hub,
+    pub terminals: Arc<terminals::Places>,
+    /// The defaults, except in tests.
+    pub connect_timing: routes::ConnectTiming,
+    /// The defaults, except in tests.
+    pub terminal_timing: routes::TerminalTiming,
+    /// Cancelled when the service stops. Every WebSocket must then close with
+    /// 1001.
+    pub stopping: CancellationToken,
+    /// Has a token of every WebSocket until it is closed.
+    pub sockets: TaskTracker,
+}
+
+impl AppState {
+    pub fn new(pool: PgPool, config: config::Config) -> Result<AppState> {
+        let sealer = crypto::Sealer::new(&config.master_key);
+        Ok(AppState {
+            secrets: secrets::DbSecretStore::new(pool.clone(), sealer),
+            pool,
+            provider: Arc::new(auth::oidc::Provider::new(&config.oidc)?),
+            config: Arc::new(config),
+            sign_in_limit: Arc::default(),
+            turned_away: Arc::default(),
+            connect_limit: Arc::default(),
+            activity_limit: Arc::default(),
+            refused_connections: Arc::default(),
+            body_timeout: BODY_TIMEOUT,
+            hub: hub::Hub::default(),
+            terminals: Arc::default(),
+            connect_timing: routes::ConnectTiming::default(),
+            terminal_timing: routes::TerminalTiming::default(),
+            stopping: CancellationToken::new(),
+            sockets: TaskTracker::new(),
+        })
+    }
+
+    /// Tells every WebSocket that the service stops, and waits until each has
+    /// told its client, or for a little longer than that may take.
+    pub async fn close_sockets(&self) {
+        self.stopping.cancel();
+        self.sockets.close();
+        let limit = self.connect_timing.goodbye + Duration::from_secs(1);
+        let _ = tokio::time::timeout(limit, self.sockets.wait()).await;
+    }
+}
+
+/// The application: the routes of [`routes::table`] and nothing else.
+pub fn app(state: AppState) -> Router {
+    routes::router(state)
+}

@@ -1,0 +1,240 @@
+//! Shared by the integration tests.
+
+// Each test binary compiles its own copy and uses only some of it.
+#![allow(dead_code)]
+
+use std::time::Duration;
+
+use axum::body::{to_bytes, Body};
+use axum::http::{header, HeaderMap, Method, Request, StatusCode};
+use axum::Router;
+use chrono::Utc;
+use serde_json::Value;
+use sqlx::{Connection, PgConnection, PgPool};
+use tower::ServiceExt;
+use triple_c_web::auth::session;
+use triple_c_web::config::Config;
+use triple_c_web::AppState;
+use uuid::Uuid;
+
+pub mod enrol;
+pub mod log;
+pub mod machine;
+pub mod provider;
+pub mod sign_in;
+pub mod terminals;
+
+const URL_VARIABLE: &str = "TCW_TEST_DATABASE_URL";
+
+/// The service's own origin in tests.
+pub const ORIGIN: &str = "https://tcw.example.com";
+pub const COOKIE: &str = "__Host-tcw";
+pub const CLIENT_ID: &str = "triple-c";
+pub const CLIENT_SECRET: &str = "s3cret/client+value";
+
+pub fn database_url() -> String {
+    std::env::var(URL_VARIABLE)
+        .ok()
+        .filter(|url| !url.is_empty())
+        .unwrap_or_else(|| {
+            panic!("{URL_VARIABLE} is not set: database tests need a PostgreSQL server")
+        })
+}
+
+/// A migrated pool on a schema of its own, so tests can run in parallel. Pass
+/// it to [`drop_test_db`] at the end; a failed test leaves its schema behind
+/// to be looked at.
+pub async fn test_db() -> PgPool {
+    let base = database_url();
+    let schema = format!("tcw_test_{}", Uuid::new_v4().simple());
+    let mut admin = PgConnection::connect(&base)
+        .await
+        .expect("cannot connect to the test database");
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+        .execute(&mut admin)
+        .await
+        .expect("cannot create the test schema");
+    admin.close().await.expect("cannot close the connection");
+
+    let mut url = url::Url::parse(&base).expect("the test database URL is not a URL");
+    url.query_pairs_mut()
+        .append_pair("options[search_path]", &schema);
+    triple_c_web::db::connect(url.as_str())
+        .await
+        .expect("cannot migrate the test schema")
+}
+
+/// Removes the schema [`test_db`] made and closes its pool.
+pub async fn drop_test_db(pool: PgPool) {
+    let schema: String = sqlx::query_scalar("SELECT current_schema()::text")
+        .fetch_one(&pool)
+        .await
+        .expect("cannot read the schema name");
+    assert!(schema.starts_with("tcw_test_"), "not a test schema");
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+        .execute(&pool)
+        .await
+        .expect("cannot drop the test schema");
+    pool.close().await;
+}
+
+/// The service with `settings` on top of the usual ones; an empty value
+/// removes one.
+pub fn state_with(pool: PgPool, settings: &[(&str, &str)]) -> AppState {
+    let config = Config::from_vars(|name| {
+        if let Some((_, value)) = settings.iter().find(|(key, _)| *key == name) {
+            return Some(value.to_string());
+        }
+        let value = match name {
+            "TCW_PUBLIC_URL" => ORIGIN,
+            "TCW_DATABASE_URL" => "postgres://unused",
+            "TCW_OIDC_ISSUER" => "https://id.example.com",
+            "TCW_OIDC_CLIENT_ID" => CLIENT_ID,
+            "TCW_OIDC_CLIENT_SECRET" => CLIENT_SECRET,
+            "TCW_MASTER_KEY" => "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=",
+            "TCW_ADMIN_GROUP" => "admins",
+            _ => return None,
+        };
+        Some(value.into())
+    })
+    .expect("the test configuration is valid");
+    AppState::new(pool, config).expect("cannot set up the service")
+}
+
+pub fn state_at(pool: PgPool, public_url: &str) -> AppState {
+    state_with(pool, &[("TCW_PUBLIC_URL", public_url)])
+}
+
+pub fn state(pool: PgPool) -> AppState {
+    state_with(pool, &[])
+}
+
+/// Adds a user whose subject is `name` and whose email is `name@example.com`.
+pub async fn add_user(pool: &PgPool, name: &str, is_admin: bool, groups: &[&str]) -> Uuid {
+    let id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO users (id, issuer, subject, email, is_admin, groups)
+         VALUES ($1, 'https://id.example.com', $2, $3, $4, $5)",
+    )
+    .bind(id)
+    .bind(name)
+    .bind(format!("{name}@example.com"))
+    .bind(is_admin)
+    .bind(groups)
+    .execute(pool)
+    .await
+    .expect("cannot add a user");
+    id
+}
+
+/// Waits until `count` connections wait, directly or not, for the connection
+/// with process id `holder`.
+pub async fn wait_for_blocked(pool: &PgPool, holder: i32, count: i64) {
+    let waiting = async {
+        loop {
+            let blocked: i64 = sqlx::query_scalar(
+                "WITH RECURSIVE held(pid) AS (
+                     SELECT $1::int
+                     UNION
+                     SELECT a.pid FROM pg_stat_activity a, held
+                     WHERE held.pid = ANY(pg_blocking_pids(a.pid))
+                 )
+                 SELECT count(*) - 1 FROM held",
+            )
+            .bind(holder)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+            if blocked == count {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), waiting)
+        .await
+        .expect("the sign-ins did not get stuck as expected");
+}
+
+pub async fn process_id(connection: &mut PgConnection) -> i32 {
+    sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(connection)
+        .await
+        .unwrap()
+}
+
+pub struct Reply {
+    pub status: StatusCode,
+    pub headers: HeaderMap,
+    pub body: Vec<u8>,
+}
+
+impl Reply {
+    pub fn json(&self) -> Value {
+        serde_json::from_slice(&self.body).expect("the body is not JSON")
+    }
+
+    pub fn text(&self) -> &str {
+        std::str::from_utf8(&self.body).expect("the body is not text")
+    }
+}
+
+/// Sends `request` to the service as it is.
+pub async fn send(router: &Router, request: Request<Body>) -> Reply {
+    let response = router.clone().oneshot(request).await.unwrap();
+    let (parts, body) = response.into_parts();
+    Reply {
+        status: parts.status,
+        headers: parts.headers,
+        body: to_bytes(body, 1 << 20).await.unwrap().to_vec(),
+    }
+}
+
+/// A browser on the service's own page, signed in or not.
+pub struct Client {
+    router: Router,
+    /// The session cookie's value.
+    pub token: Option<String>,
+}
+
+impl Client {
+    pub fn anonymous(router: &Router) -> Client {
+        Client {
+            router: router.clone(),
+            token: None,
+        }
+    }
+
+    /// A new session of `user`, on each call.
+    pub async fn signed_in(router: &Router, pool: &PgPool, user: Uuid) -> Client {
+        let token = session::create(pool, user, Utc::now())
+            .await
+            .expect("cannot create a session");
+        Client {
+            router: router.clone(),
+            token: Some(token.expose().into()),
+        }
+    }
+
+    pub async fn send(&self, method: Method, path: &str, body: Option<Value>) -> Reply {
+        let mut request = Request::builder()
+            .method(method)
+            .uri(path)
+            .header(header::ORIGIN, ORIGIN);
+        if let Some(token) = &self.token {
+            request = request.header(header::COOKIE, format!("{COOKIE}={token}"));
+        }
+        let body = match body {
+            Some(json) => {
+                request = request.header(header::CONTENT_TYPE, "application/json");
+                Body::from(json.to_string())
+            }
+            None => Body::empty(),
+        };
+        send(&self.router, request.body(body).unwrap()).await
+    }
+
+    pub async fn get(&self, path: &str) -> Reply {
+        self.send(Method::GET, path, None).await
+    }
+}

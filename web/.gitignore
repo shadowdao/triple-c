@@ -1,0 +1,6 @@
+# A deployment made in this directory from compose.example.yml.
+/.env
+/compose.yml
+/secrets/
+# The connector, as connector/Dockerfile exports it.
+/connector/dist/

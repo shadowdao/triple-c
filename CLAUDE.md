@@ -1554,6 +1554,39 @@ certificate profile, and a client secret with an expiry. Four things are load-be
   `winvm-builder` and `virtual-builder` runners in host mode. It has the Windows SDK's
   `signtool` (10.0.26100) but no .NET — hence the job-local runtime.
 
+## Web service (`web/`)
+
+A multi-user web service (Rust, axum, PostgreSQL), separate from the desktop app: its own workflow
+(`.gitea/workflows/web.yml`), deployment in `web/README.md`. Design:
+`docs/superpowers/specs/2026-12-22-web-service-design.md`. Four crates, each with its own lock file and
+tests: `web/server` (the service), `web/connector` (runs on a system and dials out to the service),
+`web/mux` (the connection those two share) and `web/e2e` (tests of the service with the real
+`container/triple-c-agent`).
+
+- **Every route is a row of `routes::table()`** (`web/server/src/routes/mod.rs`) with its method,
+  access (`Public`, `SignedIn`, `Admin`), whether its path names somebody's object, and its body
+  limit. Never add a route any other way: `tests/access.rs` and `tests/bodies.rs` walk the table,
+  an object route needs a fixture there, and a route that reads a body is listed in both the table
+  and `bodies.rs`.
+- **Somebody else's object is "not found" (404), never "forbidden".** The data functions take the
+  `CurrentUser` and decide it; 403 is for what the caller may see and not do.
+- **Secret values, tokens and keys never appear** in a response, log line, error or `Debug` output.
+- **Database tests fail, never skip, without `TCW_TEST_DATABASE_URL`** (a PostgreSQL server; each
+  test makes its own schema). `tests/live_authentik.rs` and `tests/live_connector.rs` (a terminal
+  through HAProxy, the connector and the workspace image) are ignored by default and need Docker.
+- **`static/vendor/` is unchanged from npm**, and `tests/page.rs` checks its `SHA256SUMS`. Only
+  `/terminal` allows inline styles, which xterm.js needs; no page allows inline scripts.
+
+```bash
+docker run -d --name tcw-test-pg -e POSTGRES_PASSWORD=tcw -p 127.0.0.1:5432:5432 postgres:18-alpine
+export TCW_TEST_DATABASE_URL=postgres://postgres:tcw@127.0.0.1:5432/postgres
+cd web/server
+cargo fmt --check && cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked                       # what CI runs, also in ../mux, ../connector and ../e2e
+cargo test --locked -- --include-ignored  # plus the two live tests
+docker build -t triple-c-web ..           # the image
+```
+
 ## Testing
 
 Frontend tests use Vitest with jsdom environment and React Testing Library. Setup file at `src/test/setup.ts`. Run a single test file:
