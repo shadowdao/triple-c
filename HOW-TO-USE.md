@@ -671,6 +671,36 @@ Things worth knowing:
 > fixed when a container is created, so toggling it recreates the container on the next start.
 > Recreation preserves the home and `.claude` volumes — it is not a Reset.
 
+### Resource Limits
+
+Every project on local Docker has a memory limit and a process limit, so that a runaway script is
+stopped inside its own container instead of taking the computer, and your other projects, with it.
+
+| Limit | Default | Custom |
+|-------|---------|--------|
+| **Memory limit** | Half of the memory Docker has | In GiB, at least 0.5 |
+| **Process limit** | 8192 | 256 or more; threads count too |
+
+Each one can be left on **Default**, set to **Custom**, or turned off with **Unlimited**.
+
+- **Docker's memory is not always the computer's.** Docker Desktop runs in a virtual machine with
+  its own, usually smaller, amount; the default is half of that. The Config tab shows the figure.
+- **At the memory limit, Linux kills a process in the container**, often the biggest one. Usually
+  the container keeps running and only that program ends (`Killed` in the terminal, or exit code
+  137). Triple-C shows a notice that a process was killed and the project is still running. If the
+  container itself goes down, it says the project stopped after running out of memory instead.
+- **No swap is added on top of the memory limit**, so a runaway is stopped at the number you see
+  rather than slowing the whole machine down first.
+- **At the process limit, starting another process or thread fails**, typically with `Resource
+  temporarily unavailable`. What is already running carries on.
+- Each project has its own limit, so several busy projects together can still use more than the
+  computer has. Containers that Claude starts itself (**Allow container spawning**) are not covered
+  by the project's limits.
+
+> Changes apply the next time the project starts, and the container is **not** recreated. Projects
+> made before this setting existed get the defaults on their next start. AWS workspaces do not have
+> these settings; their size is set in the Host section.
+
 ### Mission Control
 
 Toggle **Mission Control** to integrate Flight Control — an AI-first development methodology bundled with Triple-C — into the project. When enabled:
@@ -1659,6 +1689,23 @@ These features are built into Claude Code and work inside Triple-C containers wi
 - Check that the Docker image is "Ready" in Settings.
 - Verify that the mounted folder paths exist on your host.
 - Read the error toast — the full message is behind its **Details** disclosure.
+
+### "Stopped After Running Out of Memory", or a Command Ends With `Killed`
+
+Something in the container needed more memory than the project's limit allows. If the work really
+needs it, stop the project, raise **Config → Resource limits → Memory limit**, and start it again.
+On Docker Desktop, also check how much memory its virtual machine has (Docker Desktop → Settings →
+Resources). If the notice says the container had no limit, Docker as a whole probably ran out.
+
+While the project keeps running, the notice says only that *a* process was killed: Docker does not
+report which one. Look for `Killed` or exit code 137 in your terminals. Repeated kills count as one
+notice until five minutes pass without another, or the project is restarted.
+
+A message that says a process was killed for lack of memory *earlier* means just that: Docker
+records that it happened, not whether it is why the container stopped later.
+
+If commands fail with `Resource temporarily unavailable` or `fork: retry`, the project is at its
+**Process limit** instead. That is usually a script starting copies of itself.
 
 ### OAuth Login URL Not Opening
 

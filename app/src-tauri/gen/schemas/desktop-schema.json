@@ -783,6 +783,12 @@
           "markdownDescription": "Enables the get_project_disk_usage command without any pre-configured scope."
         },
         {
+          "description": "Enables the get_resource_limit_defaults command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-get-resource-limit-defaults",
+          "markdownDescription": "Enables the get_resource_limit_defaults command without any pre-configured scope."
+        },
+        {
           "description": "Enables the get_scheduled_task_log command without any pre-configured scope.",
           "type": "string",
           "const": "allow-get-scheduled-task-log",
@@ -1831,6 +1837,12 @@
           "type": "string",
           "const": "deny-get-project-disk-usage",
           "markdownDescription": "Denies the get_project_disk_usage command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the get_resource_limit_defaults command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-get-resource-limit-defaults",
+          "markdownDescription": "Denies the get_resource_limit_defaults command without any pre-configured scope."
         },
         {
           "description": "Denies the get_scheduled_task_log command without any pre-configured scope.",

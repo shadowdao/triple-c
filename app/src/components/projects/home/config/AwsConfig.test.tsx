@@ -21,6 +21,7 @@ const awsEc2Capacity = vi.fn(async (_id: string): Promise<Ec2Capacity> => NO_EC2
 const ec2FitProblem = vi.fn(async (..._args: unknown[]) => null as string | null);
 
 vi.mock("../../../../lib/tauri-commands", () => ({
+  getResourceLimitDefaults: vi.fn(async () => ({ engine_memory_mib: null, memory_mib: null, pids: 8192 })),
   getAuthBridgeStatus: vi.fn(async () => OFF_BRIDGE),
   setAuthBridgeEnabled: vi.fn(),
   inspectCaCertPath: vi.fn(async () => null),

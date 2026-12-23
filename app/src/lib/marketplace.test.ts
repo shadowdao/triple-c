@@ -25,6 +25,8 @@ const project = (patch: Partial<Project> = {}): Project =>
     name: "api",
     marketplace_installs: [],
     marketplace_disabled: [],
+    memory_limit: { mode: "default" },
+    pids_limit: { mode: "default" },
     ...patch,
   }) as unknown as Project;
 

@@ -1138,6 +1138,7 @@ pub async fn update_project(
     // grandfathering as the folder list, for the same reason — see
     // [`crate::models::validate_env_vars_update`].
     crate::models::validate_env_vars_update(&stored.custom_env_vars, &project.custom_env_vars)?;
+    docker::limits::validate_update(&stored, &project)?;
 
     {
         let settings = state.settings_store.get();
@@ -1499,7 +1500,7 @@ async fn start_project_container_locked(
         let target = host
             .ensure_started(&project, &settings, &state.projects_store, &|msg: &str| {
                 emit_progress(&app_handle, &project_id, msg)
-            })
+            }, &|detail: &str| emit_limits_warning(&app_handle, &project_id, &project.name, detail))
             .await?;
 
         // Sync Bedrock credentials on every start: refresh static/session creds
@@ -1646,6 +1647,20 @@ fn interrupted_warning_payload(project_id: &str, name: &str, detail: &str) -> se
         "detail": detail,
         "topic": "start",
     })
+}
+
+/// A Docker project that started without its memory or process limits: topic
+/// "limits".
+fn emit_limits_warning(app_handle: &tauri::AppHandle, project_id: &str, name: &str, detail: &str) {
+    let _ = app_handle.emit(
+        "workspace-warning",
+        serde_json::json!({
+            "project_id": project_id,
+            "message": format!("“{name}” is starting without all of its resource limits"),
+            "detail": detail,
+            "topic": "limits",
+        }),
+    );
 }
 
 fn connect_warning_payload(project_id: &str, name: &str, detail: &str) -> serde_json::Value {

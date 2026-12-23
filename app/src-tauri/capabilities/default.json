@@ -15,6 +15,7 @@
     "allow-clear-project-caches",
     "allow-check-docker",
     "allow-check-docker-status",
+    "allow-get-resource-limit-defaults",
     "allow-check-image-exists",
     "allow-build-image",
     "allow-get-container-info",

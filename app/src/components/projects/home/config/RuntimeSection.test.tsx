@@ -11,6 +11,7 @@ const OFF_BRIDGE: AuthBridgeStatus = { enabled: false, active_ports: [], conflic
 const setAuthBridgeEnabled = vi.fn(async () => ({ ...OFF_BRIDGE, enabled: true }));
 
 vi.mock("../../../../lib/tauri-commands", () => ({
+  getResourceLimitDefaults: vi.fn(async () => ({ engine_memory_mib: null, memory_mib: null, pids: 8192 })),
   getAuthBridgeStatus: vi.fn(async () => OFF_BRIDGE),
   setAuthBridgeEnabled: (id: string, on: boolean) => setAuthBridgeEnabled(id, on),
 }));
@@ -51,6 +52,8 @@ const baseProject: Project = {
   renamed_session_names: {},
   marketplace_installs: [],
   marketplace_disabled: [],
+  memory_limit: { mode: "default" },
+  pids_limit: { mode: "default" },
   created_at: "2026-01-01T00:00:00Z",
   updated_at: "2026-01-01T00:00:00Z",
 };
@@ -215,5 +218,16 @@ describe("RuntimeSection — Docker and VPN on AWS follow the launch type", () =
     const toEc2 = launchTypePatch(p, "ec2");
     expect(toEc2.allow_docker_access).toBeUndefined();
     expect(toEc2.aws?.launch_type).toBe("ec2");
+  });
+});
+
+describe("RuntimeSection — resource limits", () => {
+  it("offers them on Docker only: an AWS workspace has its own sizing", async () => {
+    const { unmount } = renderSection();
+    expect(await screen.findByRole("combobox", { name: "Memory limit" })).toBeTruthy();
+    unmount();
+    render(<RuntimeSection project={awsProject()} save={save} disabled={false} />);
+    expect(screen.queryByRole("combobox", { name: "Memory limit" })).toBeNull();
+    expect(screen.queryByRole("combobox", { name: "Process limit" })).toBeNull();
   });
 });

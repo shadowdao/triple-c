@@ -5,6 +5,7 @@ mod browser_view;
 mod command_census;
 mod commands;
 mod container_watch;
+mod oom_notice;
 #[cfg(target_os = "linux")]
 mod linux_media;
 mod docker;
@@ -563,6 +564,7 @@ pub fn run() {
             // Docker
             commands::docker_commands::check_docker,
             commands::docker_commands::check_docker_status,
+            commands::docker_commands::get_resource_limit_defaults,
             commands::docker_commands::check_image_exists,
             commands::docker_commands::build_image,
             commands::docker_commands::get_container_info,

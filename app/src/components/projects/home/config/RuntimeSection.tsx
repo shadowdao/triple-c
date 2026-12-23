@@ -5,6 +5,7 @@ import PermissionModeControl, { permissionModePatch } from "../../PermissionMode
 import ClaudeInstructionsEditor from "../../ClaudeInstructionsEditor";
 import ClaudeCodeSettingsEditor from "../../ClaudeCodeSettingsEditor";
 import AuthBridgeRow from "./AuthBridgeRow";
+import ResourceLimitsGroup from "./ResourceLimitsGroup";
 import {
   EC2_DOCKER_ACCESS_NOTE,
   EC2_VPN_HINT,
@@ -119,6 +120,16 @@ export default function RuntimeSection({
           <p className="text-xs text-[var(--text-disabled)]">{disabledReason}</p>
         )}
       </ConfigGroup>
+
+      {/* An AWS workspace is sized in Host settings instead. */}
+      {!aws && (
+        <ResourceLimitsGroup
+          project={project}
+          save={save}
+          disabled={disabled}
+          disabledReason={disabledReason}
+        />
+      )}
 
       <ConfigGroup
         title="Claude instructions"

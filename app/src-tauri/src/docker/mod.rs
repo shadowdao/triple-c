@@ -9,6 +9,7 @@ pub mod image;
 pub mod exec;
 pub mod gateway;
 pub mod legacy_cleanup;
+pub mod limits;
 pub mod migration;
 pub mod service_image;
 pub mod stt;

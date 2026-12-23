@@ -2,7 +2,8 @@ import { useEffect } from "react";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { useAppState } from "../store/appState";
 
-/** `project_commands.rs`'s `workspace-warning`: an AWS workspace started, but
+/** `project_commands.rs`'s `workspace-warning`: a project started, but not
+ *  everything worked. Docker: its resource limits could not be applied. AWS:
  *  its clone or setup script failed (or was still running after 35 minutes).
  *  `detail` carries the failed repos and the setup log's last lines. */
 export interface WorkspaceWarningEvent {
@@ -10,7 +11,7 @@ export interface WorkspaceWarningEvent {
   message: string;
   detail: string;
   /** Set when the warning is about something else than the start's own
-   *  follow (`"ports"`, `"connect"`): keeps it from replacing that toast. */
+   *  follow (`"ports"`, `"connect"`, `"limits"`): keeps it from replacing that toast. */
   topic?: string;
 }
 

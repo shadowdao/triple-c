@@ -169,7 +169,7 @@ Containers follow a **stop/start** model, not create/destroy:
 1. **First start**: A new container is created with bind mounts, named volumes, environment variables, and labels. The entrypoint remaps UID/GID, configures SSH and git, rebuilds the scheduler crontab, then stays resident as root waiting on a root-owned `triple-c-keepalive` sleep — never a process the `claude` user can kill, since any `pkill sleep` a Claude session runs would otherwise stop the container.
 2. **Terminal open**: `docker exec` launches `claude` with a PTY in the running container, with the permission-mode flags from `PermissionMode::cli_args()` (or `bash -l` for a shell session).
 3. **Stop**: `docker stop` halts the container but preserves its filesystem. Any packages Claude installed via `apt`, `pip`, `cargo`, etc. survive.
-4. **Restart**: `docker start` resumes the existing container — unless `container_needs_recreation()` finds a `triple-c.*` label that no longer matches the project's settings, in which case the container is committed to a snapshot image (`triple-c-snapshot-{projectId}:latest`), removed, and recreated from that snapshot. Installed tools survive; the named volumes are untouched.
+4. **Restart**: `docker start` resumes the existing container — unless `container_needs_recreation()` finds a `triple-c.*` label that no longer matches the project's settings, in which case the container is committed to a snapshot image (`triple-c-snapshot-{projectId}:latest`), removed, and recreated from that snapshot. Installed tools survive; the named volumes are untouched. Memory and process limits are the exception: they are brought up to date in place (`docker update`) before every start, without recreating.
 5. **Reset**: `rebuild_project_container` closes live exec sessions, removes the container, removes the snapshot image, calls `remove_project_volumes` to delete **both** named volumes, then starts fresh from the clean base image.
 
 Two named volumes exist per project and they are the only ones it owns:
@@ -536,6 +536,7 @@ triple-c/
             │   ├── container.rs   # Create/start/stop/remove, labels, recreation checks,
             │   │                  # remove_project_volumes, snapshot commit
             │   ├── exec.rs        # create_attached_exec() — the single attached-exec path
+            │   ├── limits.rs      # Memory/process limits, updated in place before a start
             │   ├── image.rs       # Build from Dockerfile, pull from registry
             │   ├── stt.rs         # Speech-to-text container lifecycle
             │   └── legacy_cleanup.rs # Migration shim for the removed MCP feature

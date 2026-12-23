@@ -58,6 +58,8 @@ describe("InstalledPane", () => {
           status: "running",
           marketplace_installs: [{ marketplace_id: "m1", kind: "command", key: "cmd", commit: B }],
           marketplace_disabled: [],
+          memory_limit: { mode: "default" },
+          pids_limit: { mode: "default" },
         },
       ] as unknown as Project[],
     });
@@ -95,6 +97,8 @@ describe("InstalledPane", () => {
           status: "running",
           marketplace_installs: [{ marketplace_id: "m1", kind: "agent", key: "rev", commit: C }],
           marketplace_disabled: [],
+          memory_limit: { mode: "default" },
+          pids_limit: { mode: "default" },
         },
       ] as unknown as Project[],
     });

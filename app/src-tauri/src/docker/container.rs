@@ -1650,6 +1650,11 @@ pub async fn create_container(
 
     let (cap_add, devices, sysctls) = vpn_host_config(project.vpn_support_enabled);
 
+    // Not in `container_needs_recreation`: `limits::apply_before_start` updates
+    // an existing container in place. See `docker/limits.rs`.
+    let (memory, memory_swap, pids_limit) =
+        super::limits::for_create(super::limits::for_project(project).await);
+
     let host_config = HostConfig {
         mounts: Some(mounts),
         port_bindings: if port_bindings.is_empty() { None } else { Some(port_bindings) },
@@ -1659,6 +1664,9 @@ pub async fn create_container(
         devices,
         sysctls,
         extra_hosts: host_alias_extra_hosts(engine_needs_host_alias().await),
+        memory,
+        memory_swap,
+        pids_limit,
         ..Default::default()
     };
 
