@@ -41,6 +41,8 @@ async fn the_page_has_no_inline_script_or_style_and_needs_nothing_from_elsewhere
     assert!(page.contains(r#"<script src="/app.js" defer></script>"#));
     assert!(!page.contains("<style") && !page.contains("style="));
     assert!(page.contains(r#"href="/auth/sign-in""#));
+    // Shown by the script to somebody who is signed in.
+    assert!(page.contains(r#"<button id="sign-out" type="button" hidden>"#));
     let script = get("/app.js").await;
     for text in [page, script.text()] {
         assert!(!text.contains("http://") && !text.contains("https://"));
@@ -51,4 +53,5 @@ async fn the_page_has_no_inline_script_or_style_and_needs_nothing_from_elsewhere
         assert!(!script.contains(unsafe_way), "{unsafe_way}");
     }
     assert!(script.contains("textContent") && script.contains("/api/me"));
+    assert!(script.contains(r#"fetch("/api/sign-out", { method: "POST" })"#));
 }

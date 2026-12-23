@@ -35,10 +35,30 @@ async function show() {
       list.append(term, description);
     }
     list.hidden = false;
+    document.getElementById("sign-out").hidden = false;
   } catch (error) {
     status.textContent = "The service cannot be reached. Reload the page to try again.";
     console.error(error);
   }
 }
 
+async function signOut(event) {
+  const button = event.currentTarget;
+  button.disabled = true;
+  try {
+    const response = await fetch("/api/sign-out", { method: "POST" });
+    // 401: the session was over already.
+    if (!response.ok && response.status !== 401) {
+      throw new Error(`/api/sign-out answered ${response.status}`);
+    }
+    location.reload();
+  } catch (error) {
+    button.disabled = false;
+    document.getElementById("status").textContent =
+      "You are still signed in: signing out failed. Try again.";
+    console.error(error);
+  }
+}
+
+document.getElementById("sign-out").addEventListener("click", signOut);
 show();
