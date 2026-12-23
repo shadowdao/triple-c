@@ -1,9 +1,12 @@
 //! Which machine a connection comes from, and how it came to be that.
 
+use std::net::SocketAddr;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::http::{header, HeaderMap, StatusCode};
+use axum::body::Body;
+use axum::http::{header, HeaderMap, Request, StatusCode};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use chrono::{TimeDelta, Utc};
 use serde_json::json;
@@ -11,18 +14,20 @@ use sqlx::postgres::PgPoolOptions;
 use sqlx::PgPool;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::task::JoinHandle;
 use triple_c_web::routes::{router, ConnectLimit};
 use triple_c_web::serve::serve;
 use triple_c_web::systems::{self, CredentialId, Presented, State, SystemId};
+use triple_c_web::AppState;
 
 mod common;
 
 use common::enrol::{
     add_system, authenticate, authenticate_at, connect, connect_with, enrol, new_credential,
-    new_token, with_credential, with_token, ADMITTED,
+    new_token, upgrade_headers, with_credential, with_token, ADMITTED,
 };
 use common::sign_in::{count, entries};
-use common::{add_user, process_id, wait_for_blocked, Reply, COOKIE, ORIGIN};
+use common::{add_user, process_id, send, wait_for_blocked, Reply, COOKIE, ORIGIN};
 
 const HOME: &str = "192.0.2.7";
 
@@ -182,6 +187,29 @@ async fn token_expires_after_30_minutes() {
     common::drop_test_db(pool).await;
 }
 
+/// Nor does an expired token make anybody wait.
+#[tokio::test]
+async fn an_expired_token_locks_nothing() {
+    let pool = common::test_db().await;
+    let owner = add_user(&pool, "ann", false, &[]).await;
+    let system = add_system(&pool, owner, "box").await;
+    let authorization = with_token(&new_token(&pool, system).await, &new_credential());
+    let mut hold = pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM users FOR UPDATE")
+        .execute(&mut *hold)
+        .await
+        .unwrap();
+
+    let late = Utc::now() + TimeDelta::minutes(31);
+    let found = authenticate_at(&pool, &authorization, late);
+    let found = tokio::time::timeout(Duration::from_secs(5), found).await;
+
+    assert_eq!(found.expect("it waited for a lock"), None);
+    drop(hold);
+
+    common::drop_test_db(pool).await;
+}
+
 #[tokio::test]
 async fn new_token_cancels_the_old() {
     let pool = common::test_db().await;
@@ -228,18 +256,25 @@ async fn second_credential_waits_for_activation() {
 }
 
 #[tokio::test]
-async fn activation_revokes_the_previous() {
+async fn activation_revokes_the_previous_and_all_others() {
     let pool = common::test_db().await;
     let owner = add_user(&pool, "ann", false, &[]).await;
     let system = add_system(&pool, owner, "box").await;
     let other = add_system(&pool, owner, "other").await;
     let (first, first_id, _) = enrol(&pool, system).await;
     let (second, second_id, _) = enrol(&pool, system).await;
+    // Left over from other attempts to replace the machine.
+    let (third, third_id, _) = enrol(&pool, system).await;
+    let unused = with_token(&new_token(&pool, system).await, &new_credential());
     let (others, ..) = enrol(&pool, other).await;
+    let others_unused = with_token(&new_token(&pool, other).await, &new_credential());
 
     assert!(activate(&pool, second_id).await);
 
-    assert_eq!(authenticate(&pool, &with_credential(&first)).await, None);
+    for refused in [&with_credential(&first), &with_credential(&third), &unused] {
+        assert_eq!(authenticate(&pool, refused).await, None);
+    }
+    assert!(authenticate(&pool, &others_unused).await.is_some());
     let found = authenticate(&pool, &with_credential(&second)).await;
     assert_eq!(found, Some((system, second_id, State::Active)));
     let found = authenticate(&pool, &with_credential(&others)).await;
@@ -247,7 +282,9 @@ async fn activation_revokes_the_previous() {
     // Again changes nothing, and what was revoked does not come back.
     assert!(activate(&pool, second_id).await);
     assert!(!activate(&pool, first_id).await);
-    assert_eq!(states(&pool, system).await, ["revoked", "active"]);
+    assert!(!activate(&pool, third_id).await);
+    let states = states(&pool, system).await;
+    assert_eq!(states, ["revoked", "active", "revoked"]);
 
     common::drop_test_db(pool).await;
 }
@@ -328,7 +365,8 @@ async fn two_simultaneous_activations_leave_one_active() {
 
     let (one, two) = at_once!(&pool, system, attempt(second), attempt(third));
 
-    assert!(one.await.unwrap() && two.await.unwrap());
+    // The first one revoked the second's.
+    assert!(one.await.unwrap() && !two.await.unwrap());
     let mut states = states(&pool, system).await;
     states.sort();
     assert_eq!(states, ["active", "revoked", "revoked"]);
@@ -355,8 +393,8 @@ async fn revocation_wins_over_an_enrolment_or_activation_at_the_same_time() {
         let change = {
             let (pool, authorization) = (pool.clone(), authorization.clone());
             async move {
-                activate(&pool, pending).await;
                 authenticate(&pool, &authorization).await;
+                activate(&pool, pending).await;
             }
         };
         if revoke_first {
@@ -547,7 +585,7 @@ async fn refusals_look_alike() {
         ],
     ] {
         let case = format!("{headers:?}");
-        let mut map = HeaderMap::new();
+        let mut map = upgrade_headers();
         for (name, value) in headers {
             map.append(name, value.parse().unwrap());
         }
@@ -573,7 +611,6 @@ async fn browser_requests_are_refused() {
     let owner = add_user(&pool, "ann", false, &[]).await;
     let system = add_system(&pool, owner, "box").await;
     let (credential, ..) = enrol(&pool, system).await;
-    let upgrade = [("upgrade", "websocket"), ("connection", "upgrade")];
     let cookie = format!("{COOKIE}=x");
     let mut requests = 0;
 
@@ -587,10 +624,7 @@ async fn browser_requests_are_refused() {
             ("cookie", &*cookie),
             ("cookie", ""),
         ] {
-            let mut headers = HeaderMap::new();
-            for (name, value) in upgrade {
-                headers.insert(name, value.parse().unwrap());
-            }
+            let mut headers = upgrade_headers();
             headers.insert(
                 "authorization",
                 with_credential(&credential).parse().unwrap(),
@@ -778,6 +812,190 @@ async fn only_hashes_are_stored() {
     common::drop_test_db(pool).await;
 }
 
+/// Only a WebSocket can become a connection.
+#[tokio::test]
+async fn a_plain_request_spends_no_token() {
+    let pool = common::test_db().await;
+    let router = router(common::state(pool.clone()));
+    let owner = add_user(&pool, "ann", false, &[]).await;
+    let system = add_system(&pool, owner, "box").await;
+    let authorization = with_token(&new_token(&pool, system).await, &new_credential());
+    let mut whole = upgrade_headers();
+    whole.insert(header::AUTHORIZATION, authorization.parse().unwrap());
+
+    let mut head = Request::head("/connect").body(Body::empty()).unwrap();
+    *head.headers_mut() = whole.clone();
+    let reply = send(&router, head).await;
+    assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "HEAD");
+    for (name, wrong) in [
+        (header::UPGRADE, "h2c"),
+        (header::CONNECTION, "close"),
+        (header::SEC_WEBSOCKET_VERSION, "12"),
+        (header::SEC_WEBSOCKET_KEY, ""),
+    ] {
+        let mut headers = whole.clone();
+        headers.remove(&name);
+        let reply = connect_with(&router, HOME, headers.clone()).await;
+        assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "no {name}");
+        if !wrong.is_empty() {
+            headers.insert(&name, wrong.parse().unwrap());
+            let reply = connect_with(&router, HOME, headers).await;
+            assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "{name}: {wrong}");
+        }
+    }
+    assert_eq!(count(&pool, "credentials").await, 0);
+    assert_eq!(count(&pool, "activity").await, 0);
+
+    assert_eq!(connect_with(&router, HOME, whole).await.status, ADMITTED);
+
+    common::drop_test_db(pool).await;
+}
+
+/// The service on a port of its own, behind a proxy on this machine.
+async fn served(state: AppState) -> (SocketAddr, JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(serve(
+        listener,
+        router(state),
+        std::future::pending(),
+        Duration::from_secs(60),
+        Duration::ZERO,
+    ));
+    (address, server)
+}
+
+/// Sends a whole request for a connection, forwarded for `from`.
+async fn call(service: SocketAddr, from: &str, authorization: &str) -> TcpStream {
+    let mut stream = TcpStream::connect(service).await.unwrap();
+    let request = format!(
+        "GET /connect HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\n\
+         Connection: Upgrade\r\nSec-WebSocket-Version: 13\r\n\
+         Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nX-Forwarded-For: {from}\r\n\
+         Authorization: {authorization}\r\n\r\n"
+    );
+    stream.write_all(request.as_bytes()).await.unwrap();
+    stream
+}
+
+/// Everything the service answers until it closes the connection.
+async fn answer(mut stream: TcpStream) -> Vec<u8> {
+    let mut answer = Vec::new();
+    let read = stream.read_to_end(&mut answer);
+    tokio::time::timeout(Duration::from_secs(5), read)
+        .await
+        .expect("the connection was not closed")
+        .unwrap();
+    answer
+}
+
+/// The status of the answer.
+async fn status_of(mut stream: TcpStream) -> String {
+    let mut start = [0; 12];
+    let read = stream.read_exact(&mut start);
+    tokio::time::timeout(Duration::from_secs(5), read)
+        .await
+        .expect("there was no answer")
+        .unwrap();
+    String::from_utf8_lossy(&start).into_owned()
+}
+
+/// Makes these attempts and hangs up on all of them before any is answered.
+async fn hang_up_on(pool: &PgPool, service: SocketAddr, from: &str, attempts: &[String]) {
+    let mut hold = pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE credentials IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *hold)
+        .await
+        .unwrap();
+    let mut streams = Vec::new();
+    for authorization in attempts {
+        streams.push(call(service, from, authorization).await);
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    drop(streams);
+    // For the service to notice.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    hold.commit().await.unwrap();
+}
+
+async fn until(what: &str, mut is_so: impl AsyncFnMut() -> bool) {
+    let waiting = async {
+        while !is_so().await {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    let waited = tokio::time::timeout(Duration::from_secs(5), waiting).await;
+    waited.unwrap_or_else(|_| panic!("not in time: {what}"));
+}
+
+#[tokio::test]
+async fn hanging_up_early_hides_no_failure() {
+    let pool = common::test_db().await;
+    let state = common::state_with(pool.clone(), &[("TCW_TRUSTED_PROXIES", "127.0.0.1/32")]);
+    let refused = state.refused_connections.clone();
+    let owner = add_user(&pool, "ann", false, &[]).await;
+    let system = add_system(&pool, owner, "box").await;
+    let good = with_credential(&enrol(&pool, system).await.0);
+    let (service, server) = served(state).await;
+
+    let bad: Vec<_> = (0..31)
+        .map(|_| with_credential(&new_credential()))
+        .collect();
+    hang_up_on(&pool, service, HOME, &bad).await;
+    until("all are counted", async || {
+        refused.load(Ordering::Relaxed) == 31
+    })
+    .await;
+
+    let status = status_of(call(service, HOME, &good).await).await;
+    assert_eq!(status, "HTTP/1.1 429");
+    let status = status_of(call(service, "192.0.2.8", &good).await).await;
+    assert_eq!(status, "HTTP/1.1 101");
+    server.abort();
+
+    common::drop_test_db(pool).await;
+}
+
+/// A home whose link comes and goes.
+#[tokio::test]
+async fn hanging_up_early_is_no_failure_of_a_good_machine() {
+    let pool = common::test_db().await;
+    let state = common::state_with(pool.clone(), &[("TCW_TRUSTED_PROXIES", "127.0.0.1/32")]);
+    let refused = state.refused_connections.clone();
+    let owner = add_user(&pool, "ann", false, &[]).await;
+    let mut good = Vec::new();
+    for number in 0..40 {
+        let system = add_system(&pool, owner, &number.to_string()).await;
+        good.push(with_credential(&enrol(&pool, system).await.0));
+    }
+    sqlx::query("UPDATE credentials SET last_seen_at = NULL")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let (service, server) = served(state).await;
+
+    // Two rounds: 32 at once is the most.
+    for (round, attempts) in good.chunks(20).enumerate() {
+        hang_up_on(&pool, service, HOME, attempts).await;
+        // Each was seen through to its end.
+        until("all were let in", async || {
+            let seen: i64 = sqlx::query_scalar("SELECT count(last_seen_at) FROM credentials")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            seen == 20 * (round as i64 + 1)
+        })
+        .await;
+    }
+
+    let status = status_of(call(service, HOME, &good[0]).await).await;
+    assert_eq!(status, "HTTP/1.1 101");
+    assert_eq!(refused.load(Ordering::Relaxed), 0);
+    server.abort();
+
+    common::drop_test_db(pool).await;
+}
+
 /// Until the service keeps connections, it closes them.
 #[tokio::test]
 async fn a_machine_gets_a_websocket() {
@@ -785,29 +1003,10 @@ async fn a_machine_gets_a_websocket() {
     let owner = add_user(&pool, "ann", false, &[]).await;
     let system = add_system(&pool, owner, "box").await;
     let authorization = with_token(&new_token(&pool, system).await, &new_credential());
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let server = tokio::spawn(serve(
-        listener,
-        router(common::state(pool.clone())),
-        std::future::pending(),
-        Duration::from_secs(60),
-        Duration::ZERO,
-    ));
+    let (service, server) = served(common::state(pool.clone())).await;
 
-    let mut stream = TcpStream::connect(address).await.unwrap();
-    let request = format!(
-        "GET /connect HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\n\
-         Connection: Upgrade\r\nSec-WebSocket-Version: 13\r\n\
-         Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nAuthorization: {authorization}\r\n\r\n"
-    );
-    stream.write_all(request.as_bytes()).await.unwrap();
-    let mut answer = Vec::new();
-    let read = stream.read_to_end(&mut answer);
-    tokio::time::timeout(Duration::from_secs(5), read)
-        .await
-        .expect("the connection was not closed")
-        .unwrap();
+    // The proxy is not trusted here.
+    let answer = answer(call(service, HOME, &authorization).await).await;
 
     let text = String::from_utf8_lossy(&answer);
     assert!(text.starts_with("HTTP/1.1 101 "), "{text}");

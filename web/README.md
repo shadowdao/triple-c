@@ -309,7 +309,11 @@ The service expects a proxy that:
   progress; more are answered with status 429. Without a limit for each address, one client can
   use that up and keep others from signing in. Open sessions are not affected;
 - passes on `Authorization`, with which systems prove themselves at `/connect`, and does not log
-  it. That path needs no limit in the proxy;
+  it. A limit for each address on that path is optional, because the service has one for failed
+  attempts. If you set one, leave room for all systems behind one address, which all reconnect
+  when the service restarts. Many addresses together can still use up the service's limit for
+  everybody (20 attempts a second after a burst of 200, and 32 in progress), which keeps systems
+  from connecting but not people from signing in;
 - **limits how long a client may take to send its request headers**: the service's own limit, 10
   seconds, only sees the proxy's connections. It also closes connections that are idle for that
   long, so the proxy should not keep them open for later requests. The examples do not;

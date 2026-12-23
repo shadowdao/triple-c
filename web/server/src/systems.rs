@@ -271,13 +271,14 @@ async fn enrol(
 ) -> Result<Option<(SystemId, CredentialId, State)>> {
     let (token, credential) = (hash(&token.0), hash(&credential.0));
     let mut tx = pool.begin().await.context("cannot enrol a machine")?;
-    // Only to know what to lock. A made-up token locks nothing.
+    // Only to know what to lock. A made-up or expired token locks nothing.
     let system: Option<System> = sqlx::query_as(
         "SELECT s.id, s.owner_id, s.name
          FROM enrolments e JOIN systems s ON s.id = e.system_id
-         WHERE e.token_hash = $1",
+         WHERE e.token_hash = $1 AND e.expires_at > $2",
     )
     .bind(&token)
+    .bind(now)
     .fetch_optional(&mut *tx)
     .await
     .context("cannot look up an enrolment")?;
@@ -377,8 +378,11 @@ async fn enrol(
     Ok(Some((system.id, id, state)))
 }
 
-/// Makes a pending credential the system's active one and revokes the one that
-/// was. Says whether it is active now: a revoked one stays revoked.
+/// Makes a pending credential the system's active one. Every other credential
+/// of the system is revoked, pending ones too, and its unused tokens are
+/// cancelled: they are left over from other attempts to replace the machine.
+/// Says whether the credential is active now. If it was revoked, it stays so,
+/// and nothing changes.
 pub async fn activate(
     tx: &mut Transaction<'_, Postgres>,
     credential: CredentialId,
@@ -405,13 +409,18 @@ pub async fn activate(
     // First this, or there would be two for a moment.
     sqlx::query(
         "UPDATE credentials SET state = 'revoked'
-         WHERE system_id = $1 AND state = 'active' AND id <> $2",
+         WHERE system_id = $1 AND state <> 'revoked' AND id <> $2",
     )
     .bind(system)
     .bind(credential)
     .execute(&mut **tx)
     .await
-    .context("cannot revoke a credential")?;
+    .context("cannot revoke credentials")?;
+    sqlx::query("DELETE FROM enrolments WHERE system_id = $1 AND credential_id IS NULL")
+        .bind(system)
+        .execute(&mut **tx)
+        .await
+        .context("cannot cancel enrolments")?;
     sqlx::query("UPDATE credentials SET state = 'active' WHERE id = $1")
         .bind(credential)
         .execute(&mut **tx)

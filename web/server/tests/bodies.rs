@@ -16,7 +16,7 @@ use uuid::Uuid;
 
 mod common;
 
-use common::enrol::{add_system, enrol, with_credential};
+use common::enrol::{add_system, enrol, upgrade_headers, with_credential};
 use common::{add_user, send, Client, COOKIE, ORIGIN};
 
 /// The routes that take a body, each of which says so in the table.
@@ -81,6 +81,10 @@ async fn a_route_without_a_body_takes_at_most_a_kilobyte() {
             let request = Request::builder().method(route.method.clone()).uri(&url);
             let request = match route.access {
                 Access::Connector => {
+                    let headers = upgrade_headers();
+                    let request = headers.iter().fold(request, |request, (name, value)| {
+                        request.header(name, value)
+                    });
                     request.header(header::AUTHORIZATION, with_credential(&credential))
                 }
                 _ => request

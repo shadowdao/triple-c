@@ -70,7 +70,19 @@ pub async fn enrol(pool: &PgPool, system: SystemId) -> (String, CredentialId, St
     (credential, id, state)
 }
 
-/// `GET /connect` from `address` with these headers.
+/// What makes a request ask for a WebSocket.
+pub fn upgrade_headers() -> HeaderMap {
+    let headers = [
+        (header::CONNECTION, "Upgrade"),
+        (header::UPGRADE, "websocket"),
+        (header::SEC_WEBSOCKET_VERSION, "13"),
+        (header::SEC_WEBSOCKET_KEY, "dGhlIHNhbXBsZSBub25jZQ=="),
+    ];
+    let headers = headers.map(|(name, value)| (name, value.parse().unwrap()));
+    headers.into_iter().collect()
+}
+
+/// `GET /connect` from `address` with exactly these headers.
 pub async fn connect_with(router: &Router, address: &str, headers: HeaderMap) -> Reply {
     let mut request = Request::get("/connect").body(Body::empty()).unwrap();
     *request.headers_mut() = headers;
@@ -80,7 +92,7 @@ pub async fn connect_with(router: &Router, address: &str, headers: HeaderMap) ->
 }
 
 pub async fn connect(router: &Router, address: &str, authorization: &str) -> Reply {
-    let mut headers = HeaderMap::new();
+    let mut headers = upgrade_headers();
     headers.insert(header::AUTHORIZATION, authorization.parse().unwrap());
     connect_with(router, address, headers).await
 }

@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use axum::extract::{Request, State};
 use axum::middleware::Next;
 use axum::response::Response;
-use tokio::sync::{Semaphore, SemaphorePermit};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use super::sign_in;
 
@@ -24,7 +24,7 @@ struct Rate {
     per_second: f64,
     burst: f64,
     bucket: Mutex<Bucket>,
-    places: Semaphore,
+    places: Arc<Semaphore>,
 }
 
 struct Bucket {
@@ -46,7 +46,7 @@ impl SignInLimit {
     }
 
     /// See [`Rate::admit`].
-    fn admit(&self, now: Instant) -> Option<SemaphorePermit<'_>> {
+    fn admit(&self, now: Instant) -> Option<OwnedSemaphorePermit> {
         self.0.admit(now)
     }
 }
@@ -60,14 +60,14 @@ impl Rate {
                 tokens: burst.into(),
                 filled_at: Instant::now(),
             }),
-            places: Semaphore::new(in_progress),
+            places: Arc::new(Semaphore::new(in_progress)),
         }
     }
 
     /// A place for a request that arrives at `now`, which it has until this is
     /// dropped. `None` if there is no room.
-    fn admit(&self, now: Instant) -> Option<SemaphorePermit<'_>> {
-        let place = self.places.try_acquire().ok()?;
+    fn admit(&self, now: Instant) -> Option<OwnedSemaphorePermit> {
+        let place = self.places.clone().try_acquire_owned().ok()?;
         let mut bucket = self.bucket.lock().unwrap_or_else(PoisonError::into_inner);
         // Zero if another request, with a later `now`, was first.
         let passed = now.saturating_duration_since(bucket.filled_at);
@@ -115,7 +115,7 @@ impl ConnectLimit {
         &self,
         address: Option<IpAddr>,
         now: Instant,
-    ) -> Result<SemaphorePermit<'_>, Duration> {
+    ) -> Result<OwnedSemaphorePermit, Duration> {
         if let Some(wait) = self.failures().wait(origin(address), now) {
             return Err(wait);
         }

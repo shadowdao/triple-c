@@ -113,7 +113,8 @@ pub(crate) async fn guard(
         &rule.state.config.trusted_proxies,
     );
     if rule.access == Access::Connector {
-        let found = connect::admit(&rule.state, request.headers(), address).await?;
+        let found =
+            connect::admit(&rule.state, request.method(), request.headers(), address).await?;
         request.extensions_mut().insert(found);
     } else if rule.access != Access::Public {
         let token = session::from_headers(request.headers(), &rule.state.config.public_url)
