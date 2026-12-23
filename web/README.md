@@ -1,9 +1,10 @@
 # Triple-C web service
 
-A multi-user version of Triple-C that runs in a browser. It is being built in stages. This first
-stage is the foundation: sign-in through your identity provider, users, teams, stored secrets and
-an activity log. It does not run containers yet. Its page shows a sign-in link and who is signed
-in; everything else is in the JSON API under `/api/`.
+A multi-user version of Triple-C that runs in a browser. It is being built in stages. So far there
+is sign-in through your identity provider, users, teams, stored secrets, an activity log, and
+terminals on systems that connect to the service with the [connector](connector/README.md). It does
+not create systems yet. Its page shows a sign-in link and who is signed in, and `/terminal` is a
+page for trying your terminals; everything else is in the JSON API under `/api/`.
 
 It is one container (`triple-c-web`) with a PostgreSQL database, behind your reverse proxy. It has
 no TLS of its own and writes no files.
@@ -303,16 +304,24 @@ are refused as `forbidden`. At the end, `unset TCW_COOKIE` and sign out on the p
 The service expects a proxy that:
 
 - serves the public URL over **HTTPS** and forwards to `127.0.0.1:8080`;
-- passes on **WebSockets** (the `Upgrade` and `Connection` headers) and leaves `Origin` and
-  `Cookie` as they are;
+- passes on **WebSockets**, which carry the terminals and the connections of systems: the `Upgrade`
+  and `Connection` headers, over HTTP/1.1 to the service. It leaves `Origin` and `Cookie` as they
+  are;
+- **keeps a WebSocket open for more than 60 seconds without traffic**, and does not buffer what goes
+  through it. Both kinds of connection carry something at least every 25 seconds, also when nobody
+  types. In HAProxy that is `timeout tunnel`, or without it `timeout client` and `timeout server`;
+  in nginx `proxy_read_timeout` and `proxy_send_timeout`, which are 60 seconds by default;
+- lets every system reach **`/connect`** at the public URL. The systems dial out to it, and nothing
+  has to reach them. If you put something in front of the service that asks people to sign in,
+  leave this path out of it;
 - **limits `/auth/` for each client address.** Anybody can call it. The service has a limit of its
   own, but one for everybody together: 20 requests a second after a burst of 60, and 16 in
   progress; more are answered with status 429. Without a limit for each address, one client can
   use that up and keep others from signing in. Open sessions are not affected;
 - passes on `Authorization`, with which systems prove themselves at `/connect`, and does not log
   it. A limit for each address on that path is optional, because the service has one for failed
-  attempts. If you set one, leave room for all systems behind one address, which all reconnect
-  when the service restarts. Many addresses together can still use up the service's limit for
+  attempts. If you set one, or a limit on open connections, leave room for all systems behind one
+  address: each keeps one connection open, and all reconnect when the service restarts. Many addresses together can still use up the service's limit for
   everybody (20 attempts a second after a burst of 200, and 32 in progress), which keeps systems
   from connecting but not people from signing in;
 - **limits how long a client may take to send its request headers**: the service's own limit, 10
@@ -530,9 +539,13 @@ cd server
 cargo test --locked
 ```
 
-`cargo test --locked -- --include-ignored` also signs in through a real Authentik, which it starts
-in containers and removes again. It needs Docker on Linux, about 3.5 GB of free memory and some
-minutes.
+`cargo test --locked -- --include-ignored` also runs two tests with the real things, which they
+start in containers and remove again. They need Docker on Linux, about 3.5 GB of free memory and
+some minutes:
+
+- `live_authentik` signs in through a real Authentik.
+- `live_connector` uses a terminal through HAProxy, set up as above, the connector and the workspace
+  image, and cuts and restarts everything in between. It needs that image, and builds the connector.
 
 To run the service on your machine, use `TCW_PUBLIC_URL=http://localhost:8080`; the provider then
 needs `http://localhost:8080/auth/callback` as a redirect URI.

@@ -5,8 +5,8 @@ name: Web Service
 # in-container agent (web/e2e), and build the service's image (web/Dockerfile)
 # and the connector's static binary (web/connector/Dockerfile). Neither is
 # published. The tests run against a real
-# PostgreSQL, started here as a throwaway container. The test that needs a real
-# Authentik is ignored here.
+# PostgreSQL, started here as a throwaway container. The tests that need a real
+# Authentik, or HAProxy and the workspace image, are ignored here.
 
 on:
   pull_request:

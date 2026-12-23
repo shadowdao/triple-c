@@ -421,8 +421,13 @@ and Ctrl-C in the Proxmox console must not stop the container. The `ring` TLS li
 for the static targets, so the connector's TLS library must be chosen deliberately.
 
 Still unproven: a first boot with the connector already in the template, an update started through
-the connection, updating to a genuinely different image version, a reverse proxy in front of the
-service, long idle connections, and guest firewalling.
+the connection, updating to a genuinely different image version, and guest firewalling.
+
+Proven since, with containers on one machine (`web/server/tests/live_connector.rs`, 2026-12-23): a
+terminal through HAProxy, the connector and the unmodified image, 90 seconds idle with a proxy
+timeout of 30, and back in the same shell after 45 seconds without a network and after restarts of
+the service and the proxy. Not proven: hours without use, other proxies, and a connection that is
+slow or loses packets between a system and the service.
 
 ## Proxmox facts relied on
 

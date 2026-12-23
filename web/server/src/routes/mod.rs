@@ -84,6 +84,31 @@ pub fn table() -> Vec<Route> {
         route(Method::GET, "/healthz", Access::Public, get(healthz)),
         route(Method::GET, "/", Access::Public, get(page::index)),
         route(Method::GET, "/app.js", Access::Public, get(page::script)),
+        route(
+            Method::GET,
+            page::TERMINAL,
+            Access::Public,
+            get(page::terminal),
+        ),
+        route(
+            Method::GET,
+            "/terminal.js",
+            Access::Public,
+            get(page::terminal_script),
+        ),
+        route(Method::GET, "/xterm.js", Access::Public, get(page::xterm)),
+        route(
+            Method::GET,
+            "/xterm.css",
+            Access::Public,
+            get(page::xterm_style),
+        ),
+        route(
+            Method::GET,
+            "/xterm-addon-fit.js",
+            Access::Public,
+            get(page::xterm_fit),
+        ),
         // The page asks this by itself when a terminal's connection is lost.
         Route {
             is_use: false,
@@ -312,20 +337,26 @@ pub fn router_from(state: AppState, routes: Vec<Route>) -> Router {
         .with_state(state)
 }
 
+const POLICY: &str = "default-src 'self'; form-action 'self'; frame-ancestors 'none'; \
+     base-uri 'none'; object-src 'none'";
+/// As [`POLICY`], and lets xterm.js make style elements of its own.
+const TERMINAL_POLICY: &str = "default-src 'self'; form-action 'self'; frame-ancestors 'none'; \
+     base-uri 'none'; object-src 'none'; style-src 'self' 'unsafe-inline'";
+
 async fn security_headers(State(is_https): State<bool>, request: Request, next: Next) -> Response {
     let path = request.uri().path();
     let is_private = path == "/api" || path.starts_with("/api/") || path.starts_with("/auth/");
+    let policy = match path {
+        page::TERMINAL => TERMINAL_POLICY,
+        _ => POLICY,
+    };
     let mut response = next.run(request).await;
     let mut set = |name: HeaderName, value| {
         response
             .headers_mut()
             .insert(name, HeaderValue::from_static(value));
     };
-    set(
-        header::CONTENT_SECURITY_POLICY,
-        "default-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'; \
-         object-src 'none'",
-    );
+    set(header::CONTENT_SECURITY_POLICY, policy);
     set(header::X_CONTENT_TYPE_OPTIONS, "nosniff");
     set(header::REFERRER_POLICY, "same-origin");
     if is_https {

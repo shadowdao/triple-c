@@ -500,6 +500,8 @@ async fn little_is_on_its_way_to_a_browser_however_much_a_proxy_takes() {
     // Everything so far has arrived.
     browser.types("x").await;
     browser.shows("x").await;
+    // An answer to no ping of the service's says nothing about that.
+    browser.send(Message::Pong(Bytes::from("hello"))).await;
     proxy.passes.send_replace(false);
 
     browser.types("flood").await;

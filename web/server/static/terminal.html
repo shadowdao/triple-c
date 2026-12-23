@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Triple-C terminal</title>
+<link rel="stylesheet" href="/xterm.css">
+<style>
+body { display: flex; flex-direction: column; box-sizing: border-box; height: 100vh; margin: 0; padding: 0.5rem; font-family: sans-serif; }
+header { display: flex; flex-wrap: wrap; align-items: center; gap: 0.75rem; min-height: 2rem; }
+h1 { margin: 0; font-size: 1rem; }
+#status { margin: 0; }
+#terminal { flex: 1; min-height: 0; margin-top: 0.5rem; background: #000; }
+[hidden] { display: none !important; }
+</style>
+<script src="/xterm.js" defer></script>
+<script src="/xterm-addon-fit.js" defer></script>
+<script src="/terminal.js" defer></script>
+</head>
+<body>
+<header>
+<h1 id="title">Terminals</h1>
+<button id="list" type="button">Show the list</button>
+<button id="again" type="button" hidden>Attach again</button>
+<a id="sign-in" href="/auth/sign-in?return_to=/terminal" hidden>Sign in</a>
+<p id="status" role="status"></p>
+</header>
+<noscript><p>This page needs JavaScript.</p></noscript>
+<div id="systems"></div>
+<div id="terminal" hidden></div>
+</body>
+</html>

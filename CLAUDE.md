@@ -1569,7 +1569,10 @@ A multi-user web service (Rust, axum, PostgreSQL), separate from the desktop app
   `CurrentUser` and decide it; 403 is for what the caller may see and not do.
 - **Secret values, tokens and keys never appear** in a response, log line, error or `Debug` output.
 - **Database tests fail, never skip, without `TCW_TEST_DATABASE_URL`** (a PostgreSQL server; each
-  test makes its own schema). `tests/live_authentik.rs` is ignored by default and needs Docker.
+  test makes its own schema). `tests/live_authentik.rs` and `tests/live_connector.rs` (a terminal
+  through HAProxy, the connector and the workspace image) are ignored by default and need Docker.
+- **`static/vendor/` is unchanged from npm**, and `tests/page.rs` checks its `SHA256SUMS`. Only
+  `/terminal` allows inline styles, which xterm.js needs; no page allows inline scripts.
 
 ```bash
 docker run -d --name tcw-test-pg -e POSTGRES_PASSWORD=tcw -p 127.0.0.1:5432:5432 postgres:18-alpine
@@ -1577,7 +1580,7 @@ export TCW_TEST_DATABASE_URL=postgres://postgres:tcw@127.0.0.1:5432/postgres
 cd web/server
 cargo fmt --check && cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked                       # what CI runs
-cargo test --locked -- --include-ignored  # plus the sign-in through a real Authentik
+cargo test --locked -- --include-ignored  # plus the two live tests
 docker build -t triple-c-web ..           # the image
 ```
 
