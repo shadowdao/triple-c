@@ -13,6 +13,11 @@ use triple_c_web::{activity, db, log, routes, serve, AppState};
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 /// How long running requests have to finish when the service is stopped.
 const GRACE: Duration = Duration::from_secs(10);
+/// How long the WebSockets have that opened while the service was stopping, once
+/// the running requests are done. With `GRACE` and what
+/// `AppState::close_sockets` takes, this must stay below the
+/// `stop_grace_period` of 15 seconds.
+const LAST_SOCKETS: Duration = Duration::from_secs(1);
 /// How long a client has to send the headers of a request.
 const HEADER_TIMEOUT: Duration = Duration::from_secs(10);
 /// How often the log says how many sign-ins and machines were turned away.
@@ -66,6 +71,7 @@ async fn run() -> Result<(), String> {
     let app = triple_c_web::app(state.clone());
     let closing = state.close_sockets();
     serve::serve(listener, app, stop, closing, HEADER_TIMEOUT, GRACE).await;
+    let _ = tokio::time::timeout(LAST_SOCKETS, state.sockets.wait()).await;
     Ok(())
 }
 

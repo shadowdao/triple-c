@@ -10,8 +10,9 @@
 //!
 //! On top of what `triple_c_mux` holds for a stream, a request takes at most
 //! 16 KiB for the head of its answer and 16 KiB for a small body, a terminal
-//! two messages of [`MAX_PIECE`], and a command 8 times [`MAX_OUTPUT`]: that
-//! is why only [`MOST_COMMANDS`] run at once on a connection.
+//! two messages of [`MAX_PIECE`], and a command about 2.5 MiB, if its answer is
+//! as long as it may be and made of empty chunks: that is why only
+//! [`MOST_COMMANDS`] run at once on a connection.
 
 use std::borrow::Cow;
 use std::convert::Infallible;

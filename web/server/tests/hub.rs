@@ -335,6 +335,29 @@ async fn revocation_during_the_handshake_wins() {
     setup.finish().await;
 }
 
+/// The state is read again only once the hub has the connection. Otherwise a
+/// revocation between the two would be seen by neither.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_state_is_read_again_after_registering() {
+    let setup = Setup::new().await;
+    let (system, authorization) = setup.system("box").await;
+    let mut socket = dial(setup.address, &authorization).await;
+    let mut hold = setup.pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE credentials IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *hold)
+        .await
+        .unwrap();
+    let holder = common::process_id(&mut hold).await;
+
+    socket.send(hello(AGENT_TOKEN)).await.unwrap();
+    common::wait_for_blocked(&setup.pool, holder, 1).await;
+
+    assert!(setup.state.hub.is_connected(system));
+    hold.rollback().await.unwrap();
+
+    setup.finish().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn blocking_closes_every_connection_of_the_user() {
     let setup = Setup::new().await;
