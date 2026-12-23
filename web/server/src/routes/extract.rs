@@ -60,3 +60,15 @@ pub fn parameters(query: Option<String>) -> HashMap<String, String> {
         .into_owned()
         .collect()
 }
+
+/// Whether a name of any sort will do. The error names the field and does not
+/// quote the value.
+pub fn check_text(field: &str, value: &str, max: usize) -> Result<(), ApiError> {
+    let blank = value.trim().is_empty();
+    if blank || value.chars().any(char::is_control) || value.chars().count() > max {
+        return Err(ApiError::Invalid(format!(
+            "{field} must be 1 to {max} characters, not blank and without control characters"
+        )));
+    }
+    Ok(())
+}

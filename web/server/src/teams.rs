@@ -22,14 +22,19 @@ pub struct Team {
 
 impl Team {
     fn managed_by(&self, user: &CurrentUser) -> bool {
-        let manages = |group| user.groups.contains(group);
-        user.is_admin || self.manager_group.as_ref().is_some_and(manages)
+        manages(user.is_admin, &user.groups, self.manager_group.as_ref())
     }
 
     /// Whether `user` may know that the team exists.
     fn seen_by(&self, user: &CurrentUser) -> bool {
         self.managed_by(user) || user.groups.contains(&self.oidc_group)
     }
+}
+
+/// Whether someone with these groups manages the secrets of a team with this
+/// manager group.
+pub(crate) fn manages(is_admin: bool, groups: &[String], manager_group: Option<&String>) -> bool {
+    is_admin || manager_group.is_some_and(|group| groups.contains(group))
 }
 
 /// A team as one user sees it.

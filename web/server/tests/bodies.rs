@@ -18,10 +18,12 @@ mod common;
 use common::{add_user, send, Client, COOKIE, ORIGIN};
 
 /// The routes that take a body, each of which says so in the table.
-const WITH_A_BODY: [(Method, &str); 3] = [
+const WITH_A_BODY: [(Method, &str); 5] = [
     (Method::PUT, "/api/users/{id}/blocked"),
     (Method::POST, "/api/teams"),
     (Method::PUT, "/api/teams/{id}"),
+    (Method::POST, "/api/secrets"),
+    (Method::PUT, "/api/secrets/{id}"),
 ];
 
 #[test]

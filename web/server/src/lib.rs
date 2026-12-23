@@ -14,6 +14,7 @@ pub mod crypto;
 pub mod db;
 pub mod error;
 pub mod routes;
+pub mod secrets;
 pub mod teams;
 pub mod users;
 
@@ -26,13 +27,16 @@ pub struct AppState {
     pub pool: PgPool,
     pub config: Arc<config::Config>,
     pub provider: Arc<auth::oidc::Provider>,
+    pub secrets: secrets::DbSecretStore,
     /// [`BODY_TIMEOUT`], except in tests.
     pub body_timeout: Duration,
 }
 
 impl AppState {
     pub fn new(pool: PgPool, config: config::Config) -> Result<AppState> {
+        let sealer = crypto::Sealer::new(&config.master_key);
         Ok(AppState {
+            secrets: secrets::DbSecretStore::new(pool.clone(), sealer),
             pool,
             provider: Arc::new(auth::oidc::Provider::new(&config.oidc)?),
             config: Arc::new(config),

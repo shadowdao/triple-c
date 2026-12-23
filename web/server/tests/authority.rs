@@ -81,9 +81,9 @@ impl Pending {
         Pending { body, reply }
     }
 
-    async fn finish(self, body: &'static str) -> Reply {
+    async fn finish(self, body: impl Into<Bytes>) -> Reply {
         // Nobody may be waiting for it any more.
-        let _ = self.body.send(Bytes::from_static(body.as_bytes()));
+        let _ = self.body.send(body.into());
         self.reply.await.unwrap()
     }
 }
@@ -112,9 +112,17 @@ const LOSSES: [(&str, StatusCode); 5] = [
     ),
 ];
 
-/// Every state-changing admin route, on `admin` themselves, on `user` or on
-/// `team`.
-fn changes(admin: Uuid, user: Uuid, team: Uuid) -> [(Method, String, &'static str); 8] {
+const NEW_GLOBAL: &str = r#"{"scope": "global", "name": "New",
+    "value": {"env": {"variable": "A", "value": "a"}}}"#;
+
+/// Every change only an admin may make, on `admin` themselves, on `user`, on
+/// `team` or on the global `secret`.
+fn changes(
+    admin: Uuid,
+    user: Uuid,
+    team: Uuid,
+    secret: Uuid,
+) -> [(Method, String, &'static str); 11] {
     let blocked = |id| format!("/api/users/{id}/blocked");
     let end = |id| format!("/api/users/{id}/end-sessions");
     [
@@ -135,13 +143,20 @@ fn changes(admin: Uuid, user: Uuid, team: Uuid) -> [(Method, String, &'static st
             r#"{"name": "New", "oidc_group": "new"}"#,
         ),
         (Method::DELETE, format!("/api/teams/{team}"), ""),
+        (Method::POST, "/api/secrets".into(), NEW_GLOBAL),
+        (
+            Method::PUT,
+            format!("/api/secrets/{secret}"),
+            r#"{"name": "New"}"#,
+        ),
+        (Method::DELETE, format!("/api/secrets/{secret}"), ""),
     ]
 }
 
 #[tokio::test]
 async fn a_change_needs_authority_when_it_is_made() {
     for (lose, status) in LOSSES {
-        for index in 0..8 {
+        for index in 0..11 {
             let pool = common::test_db().await;
             let router = router(common::state(pool.clone()));
             let admin = add_user(&pool, "root", true, &["admins"]).await;
@@ -154,7 +169,8 @@ async fn a_change_needs_authority_when_it_is_made() {
                 .execute(&pool)
                 .await
                 .unwrap();
-            let (method, path, body) = changes(admin, user, team)[index].clone();
+            let secret = add_secret(&pool, None, None).await;
+            let (method, path, body) = changes(admin, user, team, secret)[index].clone();
             let what = format!("{lose}: {method} {path} {body}");
 
             let pending = Pending::start(&router, &by_admin, method, path).await;
@@ -177,6 +193,104 @@ async fn a_change_needs_authority_when_it_is_made() {
                 .await
                 .unwrap();
             assert_eq!(teams, ["Dev"], "{what}");
+            assert_eq!(secrets(&pool).await, ["old"], "{what}");
+
+            common::drop_test_db(pool).await;
+        }
+    }
+}
+
+/// A secret of the team, of the user, or else a global one.
+async fn add_secret(pool: &PgPool, team: Option<Uuid>, user: Option<Uuid>) -> Uuid {
+    let scope = match (team, user) {
+        (Some(_), _) => "team",
+        (_, Some(_)) => "user",
+        _ => "global",
+    };
+    let id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO secrets (id, scope, team_id, user_id, kind, name, sealed)
+         VALUES ($1, $2, $3, $4, 'env', 'old', '\\x01')",
+    )
+    .bind(id)
+    .bind(scope)
+    .bind(team)
+    .bind(user)
+    .execute(pool)
+    .await
+    .unwrap();
+    id
+}
+
+/// The names of all secrets.
+async fn secrets(pool: &PgPool) -> Vec<String> {
+    sqlx::query_scalar("SELECT name FROM secrets ORDER BY name")
+        .fetch_all(pool)
+        .await
+        .unwrap()
+}
+
+/// The same for those who are no admins: a team's manager, and an owner.
+#[tokio::test]
+async fn a_change_to_a_secret_needs_authority_when_it_is_made() {
+    let gone = "UPDATE users SET groups = '{}'";
+    let demoted = "UPDATE users SET groups = '{dev}'";
+    let regrouped = "UPDATE teams SET manager_group = 'others'";
+    let blocked = "UPDATE users SET blocked = true";
+    let signed_out = "DELETE FROM sessions";
+    let of_team = [
+        (gone, StatusCode::NOT_FOUND),
+        (demoted, StatusCode::FORBIDDEN),
+        (regrouped, StatusCode::NOT_FOUND),
+        (blocked, StatusCode::UNAUTHORIZED),
+        (signed_out, StatusCode::UNAUTHORIZED),
+    ];
+    let cases = of_team.map(|(lose, status)| (true, lose, status));
+    let of_user = [blocked, signed_out].map(|lose| (false, lose, StatusCode::UNAUTHORIZED));
+
+    for (is_team, lose, status) in cases.into_iter().chain(of_user) {
+        for method in [Method::POST, Method::PUT, Method::DELETE] {
+            let pool = common::test_db().await;
+            let router = router(common::state(pool.clone()));
+            let lea = add_user(&pool, "lea", false, &["leads"]).await;
+            let team = Uuid::new_v4();
+            sqlx::query(
+                "INSERT INTO teams (id, name, oidc_group, manager_group)
+                 VALUES ($1, 'Dev', 'dev', 'leads')",
+            )
+            .bind(team)
+            .execute(&pool)
+            .await
+            .unwrap();
+            let id = match is_team {
+                true => add_secret(&pool, Some(team), None).await,
+                false => add_secret(&pool, None, Some(lea)).await,
+            };
+            let value = json!({ "env": { "variable": "A", "value": "a" } });
+            let (path, body) = match (&method, is_team) {
+                (&Method::POST, true) => (
+                    "/api/secrets".into(),
+                    json!({ "scope": "team", "team_id": team, "name": "New", "value": value }),
+                ),
+                (&Method::POST, false) => (
+                    "/api/secrets".into(),
+                    json!({ "scope": "user", "name": "New", "value": value }),
+                ),
+                _ => (format!("/api/secrets/{id}"), json!({ "name": "New" })),
+            };
+            let what = format!("{lose}: {method} {path}");
+            let client = Client::signed_in(&router, &pool, lea).await;
+
+            let pending = Pending::start(&router, &client, method, path).await;
+            sqlx::query(sqlx::AssertSqlSafe(lose.to_owned()))
+                .execute(&pool)
+                .await
+                .unwrap();
+            let reply = pending.finish(body.to_string()).await;
+
+            assert_eq!(reply.status, status, "{what}: {}", reply.text());
+            assert_eq!(secrets(&pool).await, ["old"], "{what}");
+            assert_eq!(count(&pool, "activity").await, 0, "{what}");
 
             common::drop_test_db(pool).await;
         }

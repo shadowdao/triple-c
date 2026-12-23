@@ -17,6 +17,7 @@ mod activity;
 mod extract;
 mod me;
 mod receive;
+mod secrets;
 mod sign_in;
 mod teams;
 mod users;
@@ -120,6 +121,40 @@ pub fn table() -> Vec<Route> {
             Access::Admin,
             delete(teams::delete),
         ),
+        route(
+            Method::GET,
+            "/api/secrets",
+            Access::SignedIn,
+            get(secrets::list),
+        ),
+        Route {
+            body_limit: JSON_BODY,
+            ..route(
+                Method::POST,
+                "/api/secrets",
+                Access::SignedIn,
+                post(secrets::create),
+            )
+        },
+        Route {
+            object: true,
+            body_limit: JSON_BODY,
+            ..route(
+                Method::PUT,
+                "/api/secrets/{id}",
+                Access::SignedIn,
+                put(secrets::update),
+            )
+        },
+        Route {
+            object: true,
+            ..route(
+                Method::DELETE,
+                "/api/secrets/{id}",
+                Access::SignedIn,
+                delete(secrets::delete),
+            )
+        },
         route(
             Method::GET,
             "/api/activity",

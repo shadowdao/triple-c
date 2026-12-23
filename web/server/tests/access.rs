@@ -63,7 +63,7 @@ fn routes() -> Vec<Route> {
 /// route accepts. Every object route needs an arm here.
 async fn fixture_for(pool: &PgPool, path: &str, owner: Uuid) -> (String, Value) {
     match path {
-        TEST_OBJECT => {
+        TEST_OBJECT | "/api/secrets/{id}" => {
             let id = Uuid::new_v4();
             sqlx::query(
                 "INSERT INTO secrets (id, scope, user_id, kind, name, sealed)
@@ -74,7 +74,8 @@ async fn fixture_for(pool: &PgPool, path: &str, owner: Uuid) -> (String, Value) 
             .execute(pool)
             .await
             .unwrap();
-            (path.replace("{id}", &id.to_string()), json!({}))
+            let body = json!({ "name": "renamed" });
+            (path.replace("{id}", &id.to_string()), body)
         }
         _ => panic!("no fixture for {path}: add one, so that its ownership check is tested"),
     }

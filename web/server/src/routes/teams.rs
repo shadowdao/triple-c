@@ -9,7 +9,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use uuid::Uuid;
 
-use super::extract::{ApiJson, Id};
+use super::extract::{check_text, ApiJson, Id};
 use crate::activity::{self, Entry, Outcome, Target};
 use crate::auth::{authorize_change, Access, CurrentUser};
 use crate::error::ApiError;
@@ -45,10 +45,10 @@ impl Fields {
     /// The team with these fields, if they will do. They are kept exactly as
     /// given: groups are matched as the provider writes them.
     fn into_team(self, id: Uuid) -> Result<Team, ApiError> {
-        check("name", &self.name, MAX_NAME)?;
-        check("oidc_group", &self.oidc_group, MAX_GROUP)?;
+        check_text("name", &self.name, MAX_NAME)?;
+        check_text("oidc_group", &self.oidc_group, MAX_GROUP)?;
         if let Some(group) = &self.manager_group {
-            check("manager_group", group, MAX_GROUP)?;
+            check_text("manager_group", group, MAX_GROUP)?;
         }
         Ok(Team {
             id,
@@ -57,16 +57,6 @@ impl Fields {
             manager_group: self.manager_group,
         })
     }
-}
-
-fn check(field: &str, value: &str, max: usize) -> Result<(), ApiError> {
-    let blank = value.trim().is_empty();
-    if blank || value.chars().any(char::is_control) || value.chars().count() > max {
-        return Err(ApiError::Invalid(format!(
-            "{field} must be 1 to {max} characters, not blank and without control characters"
-        )));
-    }
-    Ok(())
 }
 
 pub async fn create(
