@@ -1,0 +1,588 @@
+//! Terminals on a system, and the browsers attached to them.
+//!
+//! An attached terminal is a WebSocket. Its binary messages are what is typed
+//! and shown, its text messages control: so nothing a terminal prints can pass
+//! for control. The browser is told how it ended by the close code, since a
+//! page cannot see the answer to an upgrade that was refused.
+//!
+//! One task sees to each. At most 256 KiB wait in it in either direction: a
+//! message from one side, what is in the pipe between them, and a piece on its
+//! way to the other side.
+
+use std::convert::Infallible;
+use std::future::{pending, Future};
+use std::time::Duration;
+
+use anyhow::Context;
+use axum::extract::ws::rejection::WebSocketUpgradeRejection;
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::{FromRequestParts, Path, RawQuery, State};
+use axum::http::request::Parts;
+use axum::http::StatusCode;
+use axum::response::Response;
+use axum::Json;
+use bytes::Bytes;
+use chrono::{DateTime, Utc};
+use futures_util::stream::{SplitSink, SplitStream};
+use futures_util::{SinkExt, StreamExt};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use tokio::io::{split, AsyncReadExt, AsyncWriteExt, DuplexStream, ReadHalf, WriteHalf};
+use tokio::sync::{oneshot, watch};
+use tokio::time::{interval_at, sleep_until, timeout, timeout_at, Instant, MissedTickBehavior};
+use uuid::Uuid;
+
+use super::connect::{goodbye, Close, OWN_FAULT, STOPPING};
+use super::extract::{check_text, parameters, ApiJson, Id};
+use crate::activity::{self, Actor, Entry, Outcome};
+use crate::agent::{AgentClient, AgentError, Attached, Output, TerminalOutput, MAX_PIECE};
+use crate::auth::{authorize_change, session, Access, CurrentUser};
+use crate::error::ApiError;
+use crate::systems::{self, System, SystemId};
+use crate::terminals::{self, Kind, TerminalId, MAX_NAME, MOST_ATTACHED, MOST_PER_SYSTEM};
+use crate::AppState;
+
+/// The largest message from a browser.
+const MAX_MESSAGE: usize = 64 * 1024;
+/// The largest message to one, and piece of what is typed. Small, so that a
+/// slow browser is seen to take something.
+const PIECE: usize = 16 * 1024;
+/// What waits in the pipe, in each direction.
+const PIPE: usize = 256 * 1024 - MAX_PIECE - PIECE;
+/// The most columns or rows.
+const MAX_SIZE: u16 = 1000;
+
+/// The browser must sign in again.
+const OVER: Close = (4401, "the session is over");
+/// It must not try again.
+const GONE: Close = (4404, "the terminal is gone");
+/// It may try again.
+const LOST: Close = (4503, "the system is not connected");
+
+/// How long the parts of an attached terminal may take.
+#[derive(Debug, Clone, Copy)]
+pub struct TerminalTiming {
+    /// How long it is from one look at the session to the next.
+    pub check_every: Duration,
+    /// How long a terminal goes on if nobody can say whether it may.
+    pub unchecked: Duration,
+    /// How long it is from one ping to the browser to the next.
+    pub ping_every: Duration,
+    /// How long a browser may leave pings unanswered.
+    pub silent: Duration,
+    /// How long a browser may take nothing of what is sent to it.
+    pub stuck: Duration,
+}
+
+impl Default for TerminalTiming {
+    fn default() -> TerminalTiming {
+        TerminalTiming {
+            check_every: Duration::from_secs(10),
+            unchecked: Duration::from_secs(30),
+            ping_every: Duration::from_secs(25),
+            silent: Duration::from_secs(60),
+            stuck: Duration::from_secs(60),
+        }
+    }
+}
+
+/// The `{id}` and `{terminal}` of the path. One that is not an id names
+/// nothing.
+pub struct Named(SystemId, TerminalId);
+
+impl<S: Send + Sync> FromRequestParts<S> for Named {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, ApiError> {
+        let Path((system, terminal)) = Path::<(Uuid, Uuid)>::from_request_parts(parts, state)
+            .await
+            .map_err(|_| ApiError::NotFound)?;
+        Ok(Named(SystemId(system), TerminalId(terminal)))
+    }
+}
+
+pub async fn list(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Id(id): Id,
+) -> Result<Json<Value>, ApiError> {
+    let system = systems::find(&state.pool, &user, SystemId(id)).await?;
+    let terminals = terminals::list(&state.hub.agent(system.id)?).await?;
+    Ok(Json(json!(terminals)))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct New {
+    kind: Kind,
+    name: String,
+}
+
+pub async fn create(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Id(id): Id,
+    ApiJson(New { kind, name }): ApiJson<New>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let system = systems::find(&state.pool, &user, SystemId(id)).await?;
+    check_text("name", &name, MAX_NAME)?;
+    let terminal = TerminalId(Uuid::new_v4());
+    let turn = state.terminals.turn(system.id).await;
+    let agent = state.hub.agent(system.id)?;
+    if terminals::list(&agent).await?.len() >= MOST_PER_SYSTEM {
+        let message = format!("there are already {MOST_PER_SYSTEM} terminals on this system");
+        return Err(ApiError::Conflict(message));
+    }
+    see_through(async move {
+        let _turn = turn;
+        let (actor, system) = authorize(&state, &user, system.id).await?;
+        let created = terminals::create(&agent, terminal, kind, &name).await;
+        let result = match created {
+            Ok(()) => Outcome::Ok,
+            Err(_) => Outcome::Failed,
+        };
+        let entry = entry(actor, "create_terminal", &system, terminal, kind, result);
+        if let Err(error) = record(&state, entry).await {
+            // The log must know of every terminal there is.
+            let _ = terminals::end(&agent, terminal).await;
+            return Err(error);
+        }
+        Ok(created?)
+    })
+    .await?;
+    Ok((StatusCode::CREATED, Json(json!({ "id": terminal }))))
+}
+
+pub async fn end(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Named(system, terminal): Named,
+) -> Result<StatusCode, ApiError> {
+    let system = systems::find(&state.pool, &user, system).await?;
+    let agent = state.hub.agent(system.id)?;
+    let found = terminals::find(&agent, terminal).await?;
+    let kind = found.ok_or(ApiError::NotFound)?;
+    see_through(async move {
+        let (actor, system) = authorize(&state, &user, system.id).await?;
+        let ended = terminals::end(&agent, terminal).await;
+        let result = match ended {
+            Ok(true) => Outcome::Ok,
+            // It ended by itself just now.
+            Ok(false) => return Err(ApiError::NotFound),
+            Err(_) => Outcome::Failed,
+        };
+        let entry = entry(actor, "end_terminal", &system, terminal, kind, result);
+        record(&state, entry).await?;
+        ended?;
+        Ok(StatusCode::NO_CONTENT)
+    })
+    .await
+}
+
+/// Does `what` to its end, even if the client hangs up meanwhile: otherwise
+/// something could be done and not recorded.
+async fn see_through<T: Send + 'static>(
+    what: impl Future<Output = Result<T, ApiError>> + Send + 'static,
+) -> Result<T, ApiError> {
+    let done = tokio::spawn(what).await;
+    done.context("a change to a terminal broke off")?
+}
+
+/// Whether the user may do something to the system now. It is done after this:
+/// no transaction may wait for a system, which can take as long as it likes.
+async fn authorize(
+    state: &AppState,
+    user: &CurrentUser,
+    system: SystemId,
+) -> Result<(Actor, System), ApiError> {
+    let begin = state.pool.begin().await;
+    let mut tx = begin.context("cannot check a user")?;
+    let user = authorize_change(&mut tx, user, Access::SignedIn, None).await?;
+    let system = systems::find(&mut *tx, &user, system).await?;
+    tx.commit().await.context("cannot check a user")?;
+    Ok((user.into(), system))
+}
+
+/// Never the terminal's name, nor anything else that the system said.
+fn entry(
+    actor: Actor,
+    action: &'static str,
+    system: &System,
+    terminal: TerminalId,
+    kind: Kind,
+    result: Outcome,
+) -> Entry {
+    Entry {
+        actor,
+        action,
+        target: Some(system.target()),
+        result,
+        detail: json!({ "terminal": terminal, "kind": kind }),
+    }
+}
+
+async fn record(state: &AppState, entry: Entry) -> Result<(), ApiError> {
+    let begin = state.pool.begin().await;
+    let mut tx = begin.context("cannot record activity")?;
+    activity::record(&mut tx, entry).await?;
+    tx.commit().await.context("cannot record activity")?;
+    Ok(())
+}
+
+/// The size of a terminal. A browser says it when it attaches and when it
+/// changes.
+#[derive(Debug, Clone, Copy, Deserialize)]
+struct Size {
+    cols: u16,
+    rows: u16,
+}
+
+impl Size {
+    fn checked(self) -> Option<Size> {
+        let is_good = |length| (1..=MAX_SIZE).contains(&length);
+        (is_good(self.cols) && is_good(self.rows)).then_some(self)
+    }
+
+    fn from_query(query: Option<String>) -> Result<Size, ApiError> {
+        let parameters = parameters(query);
+        let read = |name| parameters.get(name)?.parse().ok();
+        let size = read("cols").zip(read("rows"));
+        let size = size.and_then(|(cols, rows)| Size { cols, rows }.checked());
+        size.ok_or_else(|| {
+            ApiError::Invalid(format!(
+                "cols and rows must be numbers from 1 to {MAX_SIZE}"
+            ))
+        })
+    }
+
+    /// Of a control message. Anything else is `None`.
+    fn from_message(text: &str) -> Option<Size> {
+        #[derive(Deserialize)]
+        #[serde(tag = "type", rename_all = "lowercase")]
+        enum Control {
+            Resize(Size),
+        }
+        let Control::Resize(size) = serde_json::from_str(text).ok()?;
+        size.checked()
+    }
+}
+
+/// Attaches a browser to a terminal.
+pub async fn attach(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Named(system, terminal): Named,
+    RawQuery(query): RawQuery,
+    upgrade: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
+) -> Result<Response, ApiError> {
+    // First, so that nobody else learns anything about it.
+    let system = systems::find(&state.pool, &user, system).await?.id;
+    let size = Size::from_query(query)?;
+    let upgrade = upgrade.map_err(|_| ApiError::Invalid("this is not a WebSocket".into()))?;
+    let place = state.terminals.take(user.id).ok_or_else(|| {
+        ApiError::Conflict(format!(
+            "you are already attached to {MOST_ATTACHED} terminals"
+        ))
+    })?;
+    let open = state.sockets.token();
+    let upgrade = upgrade
+        .max_message_size(MAX_MESSAGE)
+        .max_frame_size(MAX_MESSAGE)
+        .read_buffer_size(16 * 1024)
+        .write_buffer_size(0)
+        .max_write_buffer_size(4 * PIECE);
+    Ok(upgrade.on_upgrade(async move |socket| {
+        let terminal = Wanted {
+            state: &state,
+            user: &user,
+            system,
+            terminal,
+            size,
+        };
+        let (mut sink, mut stream) = socket.split();
+        let close = terminal.keep(&mut sink, &mut stream).await;
+        drop(place);
+        if let (Some(close), Ok(socket)) = (close, sink.reunite(stream)) {
+            goodbye(socket, close, state.connect_timing.goodbye).await;
+        }
+        drop(open);
+    }))
+}
+
+/// Who wants to be attached to what.
+struct Wanted<'a> {
+    state: &'a AppState,
+    user: &'a CurrentUser,
+    system: SystemId,
+    terminal: TerminalId,
+    size: Size,
+}
+
+impl Wanted<'_> {
+    /// Sees an attached terminal through. Returns how to close the browser's
+    /// connection, or `None` if that is lost.
+    async fn keep(
+        &self,
+        sink: &mut SplitSink<WebSocket, Message>,
+        stream: &mut SplitStream<WebSocket>,
+    ) -> Option<Close> {
+        // When something was typed that the session does not know of yet.
+        let typed = watch::Sender::new(None);
+        let used = async {
+            match self.open().await {
+                Ok((agent, attached)) => self.join(agent, attached, sink, stream, &typed).await,
+                Err(error) => Some(close_for(error)),
+            }
+        };
+        // Everything else is dropped at once when one of the first two is done.
+        tokio::select! {
+            biased;
+            () = self.state.stopping.cancelled() => Some(STOPPING),
+            close = self.watch(&typed) => Some(close),
+            close = used => close,
+        }
+    }
+
+    /// Whether the user may still use the system.
+    async fn check(&self) -> Result<(), ApiError> {
+        let pool = &self.state.pool;
+        if !session::still_valid(pool, &self.user.session, Utc::now()).await? {
+            return Err(ApiError::Unauthenticated);
+        }
+        systems::find(pool, self.user, self.system).await?;
+        Ok(())
+    }
+
+    /// Looks at the session from time to time, and returns once it is over or
+    /// could not be looked at for too long. What was typed is noted as use of
+    /// it; what is shown is not, or a terminal nobody looks at would keep it.
+    async fn watch(&self, typed: &watch::Sender<Option<DateTime<Utc>>>) -> Close {
+        let timing = self.state.terminal_timing;
+        // The guard has just let the user in.
+        let mut sure = Instant::now();
+        loop {
+            let give_up = sure + timing.unchecked;
+            let start = Instant::now();
+            sleep_until(give_up.min(start + timing.check_every)).await;
+            let asked = Instant::now();
+            if asked >= give_up {
+                return OVER;
+            }
+            let look = async {
+                if let Some(at) = typed.send_replace(None) {
+                    session::touch(&self.state.pool, &self.user.session, at).await?;
+                }
+                self.check().await
+            };
+            match timeout_at(give_up, look).await {
+                Ok(Ok(())) => sure = asked,
+                Ok(Err(ApiError::Unauthenticated)) | Err(_) => return OVER,
+                Ok(Err(ApiError::NotFound)) => return GONE,
+                Ok(Err(ApiError::Internal(cause))) => tracing::warn!("{cause:#}"),
+                Ok(Err(_)) => {}
+            }
+        }
+    }
+
+    /// Attaches to the terminal, if it is there.
+    async fn open(&self) -> Result<(AgentClient, Attached), ApiError> {
+        let agent = self.state.hub.agent(self.system)?;
+        let found = terminals::find(&agent, self.terminal).await?;
+        let kind = found.ok_or(ApiError::NotFound)?;
+        let (actor, system) = authorize(self.state, self.user, self.system).await?;
+        let action = "attach_terminal";
+        let entry = entry(actor, action, &system, self.terminal, kind, Outcome::Ok);
+        record(self.state, entry).await?;
+        let Size { cols, rows } = self.size;
+        let attached = terminals::attach(&agent, self.terminal, cols, rows).await?;
+        Ok((agent, attached))
+    }
+
+    /// Joins the terminal to the browser.
+    async fn join(
+        &self,
+        agent: AgentClient,
+        attached: Attached,
+        sink: &mut SplitSink<WebSocket, Message>,
+        stream: &mut SplitStream<WebSocket>,
+        typed: &watch::Sender<Option<DateTime<Utc>>>,
+    ) -> Option<Close> {
+        let timing = self.state.terminal_timing;
+        let (near, far) = tokio::io::duplex(PIPE);
+        let (shown, typing) = split(near);
+        let (size, sizes) = watch::channel(self.size);
+        let (heard, answers) = watch::channel(Instant::now());
+        let (exited, exit) = oneshot::channel();
+        let on_system = async {
+            match run(&agent, attached, far, sizes).await {
+                // The browser first gets what still waits for it.
+                Ok(code) => {
+                    let _ = exited.send(code);
+                    pending().await
+                }
+                // Blocking a user also ends the connections of their systems.
+                Err(_) => match timeout(self.state.connect_timing.goodbye, self.check()).await {
+                    Ok(Err(ApiError::Unauthenticated)) => OVER,
+                    Ok(Err(ApiError::NotFound)) => GONE,
+                    _ => LOST,
+                },
+            }
+        };
+        // Each goes on until all of them are dropped. So none is ever stopped
+        // half-way in sending something and then started again.
+        tokio::select! {
+            close = on_system => Some(close),
+            close = show(sink, shown, exit, timing) => close,
+            () = receive(stream, typing, size, heard, typed) => None,
+            () = silence(answers, timing.silent) => None,
+        }
+    }
+}
+
+fn close_for(error: ApiError) -> Close {
+    match error {
+        ApiError::Unauthenticated => OVER,
+        ApiError::NotFound => GONE,
+        ApiError::Unavailable(_) => LOST,
+        ApiError::Internal(cause) => {
+            tracing::error!("cannot attach to a terminal: {cause:#}");
+            OWN_FAULT
+        }
+        _ => OWN_FAULT,
+    }
+}
+
+/// The system's side: moves bytes between the terminal and the pipe until the
+/// terminal ends, and returns with what code. By then its stream is closed:
+/// there are not many of them.
+async fn run(
+    agent: &AgentClient,
+    attached: Attached,
+    pipe: DuplexStream,
+    mut sizes: watch::Receiver<Size>,
+) -> Result<i64, AgentError> {
+    let Attached {
+        id,
+        mut input,
+        output,
+    } = attached;
+    let (mut typed, shown) = split(pipe);
+    let typing = async {
+        let mut piece = vec![0; PIECE];
+        while let Ok(count @ 1..) = typed.read(&mut piece).await {
+            let sent = input.send(Bytes::copy_from_slice(&piece[..count])).await;
+            if sent.is_err() {
+                break;
+            }
+        }
+        // The output says how it ended.
+        pending::<Infallible>().await
+    };
+    let resizing = async {
+        while sizes.changed().await.is_ok() {
+            let Size { cols, rows } = *sizes.borrow_and_update();
+            // It may have ended just now. If not, the next one may work.
+            let _ = agent.resize(&id, cols, rows).await;
+        }
+        pending::<Infallible>().await
+    };
+    tokio::select! {
+        ended = print(output, shown) => ended,
+        never = typing => match never {},
+        never = resizing => match never {},
+    }
+}
+
+/// Reads what the terminal shows for as long as there is room for it.
+async fn print(
+    mut output: TerminalOutput,
+    mut pipe: WriteHalf<DuplexStream>,
+) -> Result<i64, AgentError> {
+    loop {
+        match output.next().await? {
+            Output::Data(data) => {
+                let written = pipe.write_all(&data).await;
+                written.map_err(|_| AgentError::Broken)?;
+            }
+            Output::Ended(code) => return Ok(code),
+        }
+    }
+}
+
+/// Sends the browser what the terminal shows, and pings. Returns when the
+/// terminal has ended and the browser has everything, or takes nothing more.
+async fn show(
+    sink: &mut SplitSink<WebSocket, Message>,
+    mut pipe: ReadHalf<DuplexStream>,
+    exit: oneshot::Receiver<i64>,
+    timing: TerminalTiming,
+) -> Option<Close> {
+    let mut pings = interval_at(Instant::now() + timing.ping_every, timing.ping_every);
+    pings.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut send = async |message| {
+        let sent = timeout(timing.stuck, sink.send(message)).await;
+        sent.ok()?.ok()
+    };
+    let mut piece = vec![0; PIECE];
+    loop {
+        tokio::select! {
+            biased;
+            _ = pings.tick() => send(Message::Ping(Bytes::new())).await?,
+            read = pipe.read(&mut piece) => match read {
+                Ok(count @ 1..) => {
+                    let data = Bytes::copy_from_slice(&piece[..count]);
+                    send(Message::Binary(data)).await?;
+                }
+                _ => break,
+            },
+        }
+    }
+    let code = exit.await.ok()?;
+    let ended = json!({ "type": "ended", "code": code }).to_string();
+    send(Message::Text(ended.into())).await?;
+    Some(GONE)
+}
+
+/// Takes what the browser sends, until it is gone.
+async fn receive(
+    stream: &mut SplitStream<WebSocket>,
+    mut pipe: WriteHalf<DuplexStream>,
+    size: watch::Sender<Size>,
+    heard: watch::Sender<Instant>,
+    typed: &watch::Sender<Option<DateTime<Utc>>>,
+) {
+    // After a close this goes on, which sends the answer to it.
+    while let Some(Ok(message)) = stream.next().await {
+        match message {
+            Message::Binary(data) if !data.is_empty() => {
+                typed.send_replace(Some(Utc::now()));
+                // The terminal may have ended. The browser is about to hear.
+                let _ = pipe.write_all(&data).await;
+            }
+            Message::Text(text) => {
+                if let Some(new) = Size::from_message(&text) {
+                    size.send_replace(new);
+                }
+            }
+            Message::Pong(_) => {
+                heard.send_replace(Instant::now());
+            }
+            _ => {}
+        }
+        // Many small messages can come out of one read from the network.
+        tokio::task::coop::consume_budget().await;
+    }
+}
+
+/// Completes when there has been no answer to a ping for `limit`.
+async fn silence(mut answers: watch::Receiver<Instant>, limit: Duration) {
+    loop {
+        let last = *answers.borrow_and_update();
+        match timeout_at(last + limit, answers.changed()).await {
+            Ok(Ok(())) => {}
+            // Nobody listens any more.
+            Ok(Err(_)) => pending().await,
+            Err(_) => return,
+        }
+    }
+}

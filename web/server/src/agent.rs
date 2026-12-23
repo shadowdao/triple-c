@@ -54,7 +54,7 @@ const TIMEOUT: Duration = Duration::from_secs(15);
 /// The largest head of an answer, and the largest body of a small one.
 const MAX_SMALL: usize = 16 * 1024;
 /// The largest message of a terminal, either way. The agent sends up to 32 KiB.
-const MAX_PIECE: usize = 64 * 1024;
+pub(crate) const MAX_PIECE: usize = 64 * 1024;
 
 /// What the agent of a system wants to see with every request.
 #[derive(Debug)]

@@ -134,17 +134,9 @@ pub async fn lookup(
     let Some(found) = found else {
         return Ok(None);
     };
+    let session = FoundSession { hash, max_age };
     if found.last_seen_at <= now - SEEN_EVERY {
-        // Checked again here, for requests that arrive together.
-        sqlx::query(
-            "UPDATE sessions SET last_seen_at = $2 WHERE token_hash = $1 AND last_seen_at <= $3",
-        )
-        .bind(&hash)
-        .bind(now)
-        .bind(now - SEEN_EVERY)
-        .execute(pool)
-        .await
-        .context("cannot note the use of a session")?;
+        touch(pool, &session, now).await?;
     }
     Ok(Some(CurrentUser {
         id: found.id,
@@ -153,8 +145,47 @@ pub async fn lookup(
         label: users::label(found.email, found.display_name, found.subject),
         // The guard's to fill in, which has the request.
         address: None,
-        session: FoundSession { hash, max_age },
+        session,
     }))
+}
+
+/// Notes that the session was used at `at`, unless that was done in the minute
+/// before. One that had expired by then stays so.
+pub(crate) async fn touch(pool: &PgPool, session: &FoundSession, at: DateTime<Utc>) -> Result<()> {
+    sqlx::query(
+        "UPDATE sessions SET last_seen_at = $2
+         WHERE token_hash = $1 AND last_seen_at <= $3 AND last_seen_at > $4 AND created_at > $5",
+    )
+    .bind(&session.hash)
+    .bind(at)
+    .bind(at - SEEN_EVERY)
+    .bind(at - MAX_IDLE)
+    .bind(at - session.max_age)
+    .execute(pool)
+    .await
+    .context("cannot note the use of a session")?;
+    Ok(())
+}
+
+/// Whether a session is still there and unexpired, and its user not blocked.
+/// Asking does not count as using it.
+pub(crate) async fn still_valid(
+    pool: &PgPool,
+    session: &FoundSession,
+    now: DateTime<Utc>,
+) -> Result<bool> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (
+             SELECT 1 FROM sessions s JOIN users u ON u.id = s.user_id
+             WHERE s.token_hash = $1 AND NOT u.blocked
+               AND s.last_seen_at > $2 AND s.created_at > $3)",
+    )
+    .bind(&session.hash)
+    .bind(now - MAX_IDLE)
+    .bind(now - session.max_age)
+    .fetch_one(pool)
+    .await
+    .context("cannot check a session")
 }
 
 /// Whether the session of `user_id` is still there and unexpired. If so, it

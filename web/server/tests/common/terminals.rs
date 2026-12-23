@@ -1,0 +1,559 @@
+//! The running service, a machine that only knows tmux, and browsers.
+
+use std::collections::BTreeMap;
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+
+use axum::extract::ws::{Message as AgentMessage, WebSocket, WebSocketUpgrade};
+use axum::extract::{Path, State};
+use axum::http::{header, Method, StatusCode};
+use axum::response::Response;
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use base64::{engine::general_purpose::STANDARD, Engine};
+use bytes::Bytes;
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{json, Value};
+use sqlx::PgPool;
+use tokio::net::TcpSocket;
+use tokio::sync::{broadcast, oneshot};
+use tokio::task::JoinHandle;
+use tokio_tungstenite::client_async;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::{Error, Message};
+use triple_c_web::routes::{router, ConnectTiming, TerminalTiming};
+use triple_c_web::serve::serve;
+use triple_c_web::systems::SystemId;
+use triple_c_web::AppState;
+use uuid::Uuid;
+
+use super::enrol::{add_system, enrol, with_credential};
+use super::machine::{serving, soon, Agent, Machine, Socket};
+use super::{add_user, Client, COOKIE, ORIGIN};
+
+/// What a terminal prints when `flood` is typed: far more than may wait, but
+/// not without end.
+pub const FLOOD: usize = 64 * 1024 * 1024;
+/// The buffers of the browsers' connections, small to tell what waits where.
+const SOCKET_BUFFER: u32 = 16 * 1024;
+
+/// A terminal on the machine.
+pub struct Session {
+    pub kind: String,
+    pub name: String,
+    /// The command it runs.
+    pub inner: Vec<String>,
+    pub typed: Vec<u8>,
+    /// How many are attached.
+    pub clients: usize,
+    shown: broadcast::Sender<Shown>,
+}
+
+#[derive(Clone)]
+enum Shown {
+    Output(Bytes),
+    /// The terminal ended.
+    Exit,
+}
+
+#[derive(Default)]
+pub struct Tmux {
+    pub sessions: BTreeMap<String, Session>,
+    /// Every command, with the user it was to run as.
+    pub commands: Vec<(String, Vec<String>)>,
+    /// The first message of everybody who attached.
+    pub attached: Vec<Value>,
+    /// Who was resized, and to what.
+    pub resized: Vec<(String, Value)>,
+    /// What to answer to the listing instead of the truth.
+    pub listing: Option<String>,
+    /// Commands with this word fail.
+    pub broken: Option<&'static str>,
+    /// The answer to the next command says that it is there, and waits.
+    held: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
+}
+
+/// An agent on a machine where tmux is the only program. What is typed in a
+/// terminal is shown to everybody attached to it, but for a few words.
+#[derive(Clone, Default)]
+pub struct Fake {
+    tmux: Arc<Mutex<Tmux>>,
+    /// How much of a flood was taken.
+    pub taken: Arc<AtomicUsize>,
+    /// How many have detached.
+    pub gone: Arc<AtomicUsize>,
+}
+
+impl Fake {
+    pub fn tmux(&self) -> MutexGuard<'_, Tmux> {
+        self.tmux.lock().unwrap()
+    }
+
+    pub fn agent(&self) -> Agent {
+        let router = Router::new()
+            .route("/v1/exec", post(exec))
+            .route("/v1/exec/{id}/resize", post(resize))
+            .route("/v1/attach", get(attach))
+            .with_state(self.clone());
+        serving(router)
+    }
+
+    /// Adds a terminal that was there before.
+    pub fn add(&self, terminal: Uuid) {
+        let session = Session {
+            kind: "bash".into(),
+            name: "work".into(),
+            inner: Vec::new(),
+            typed: Vec::new(),
+            clients: 0,
+            shown: broadcast::channel(4096).0,
+        };
+        self.tmux().sessions.insert(terminal.to_string(), session);
+    }
+
+    /// How many are attached to the terminal, or `None` if there is no such.
+    pub fn clients(&self, terminal: Uuid) -> Option<usize> {
+        let tmux = self.tmux();
+        Some(tmux.sessions.get(&terminal.to_string())?.clients)
+    }
+
+    pub fn typed(&self, terminal: Uuid) -> String {
+        let typed = self.tmux().sessions[&terminal.to_string()].typed.clone();
+        String::from_utf8(typed).unwrap()
+    }
+
+    /// Shows this to everybody attached. Says whether anybody was.
+    pub fn show(&self, terminal: Uuid, output: impl Into<Bytes>) -> bool {
+        let shown = Shown::Output(output.into());
+        let tmux = self.tmux();
+        let session = tmux.sessions.get(&terminal.to_string());
+        session.is_some_and(|session| session.shown.send(shown).is_ok())
+    }
+
+    /// Holds the answer to the next command up. The first completes when it is
+    /// there, and the second lets it go.
+    pub fn hold(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (asked, was_asked) = oneshot::channel();
+        let (go_on, may_go_on) = oneshot::channel();
+        self.tmux().held = Some((asked, may_go_on));
+        (was_asked, go_on)
+    }
+
+    /// Runs a command, and returns what it prints and its exit code.
+    fn run(&self, command: &[String]) -> (String, i64) {
+        let mut tmux = self.tmux();
+        if let Some(broken) = tmux.broken {
+            if command.iter().any(|word| word == broken) {
+                return ("it is broken".into(), 1);
+            }
+        }
+        let words: Vec<&str> = command.iter().map(String::as_str).collect();
+        if let ["sh", "-c", script] = words[..] {
+            assert!(script.contains("display-message"), "not the listing");
+            let line = |(key, session): (&String, &Session)| {
+                let Session {
+                    kind,
+                    name,
+                    clients,
+                    ..
+                } = session;
+                format!("{key}\t{kind}\t1766500000\t{clients}\t{name}\n")
+            };
+            let truth = || tmux.sessions.iter().map(line).collect();
+            return (tmux.listing.clone().unwrap_or_else(truth), 0);
+        }
+        let ["tmux", "-L", socket, rest @ ..] = &words[..] else {
+            return ("no such program".into(), 127);
+        };
+        let key = socket.strip_prefix("triple-c-").unwrap().to_owned();
+        match rest {
+            ["-f", "/etc/triple-c/tmux.conf", "new-session", "-d", "-s", kind, "--", inner @ ..] => {
+                let end = inner.iter().position(|word| *word == ";").unwrap();
+                let ["set-option", "-q", "@triple_c_name", name] = inner[end + 1..] else {
+                    panic!("{inner:?}")
+                };
+                let session = Session {
+                    kind: kind.to_string(),
+                    name: name.into(),
+                    inner: inner[..end].iter().map(|word| word.to_string()).collect(),
+                    typed: Vec::new(),
+                    clients: 0,
+                    shown: broadcast::channel(4096).0,
+                };
+                assert!(tmux.sessions.insert(key, session).is_none());
+                (String::new(), 0)
+            }
+            ["display-message", "-p", "#{session_name}"] => match tmux.sessions.get(&key) {
+                Some(session) => (format!("{}\n", session.kind), 0),
+                None => ("no server running".into(), 1),
+            },
+            ["kill-server"] => match tmux.sessions.remove(&key) {
+                Some(session) => {
+                    let _ = session.shown.send(Shown::Exit);
+                    (String::new(), 0)
+                }
+                None => ("no server running".into(), 1),
+            },
+            _ => panic!("an unexpected command: {command:?}"),
+        }
+    }
+}
+
+async fn exec(State(fake): State<Fake>, Json(spec): Json<Value>) -> Json<Value> {
+    let command: Vec<String> = serde_json::from_value(spec["cmd"].clone()).unwrap();
+    let user = spec["user"].as_str().unwrap().to_owned();
+    let (output, code) = fake.run(&command);
+    fake.tmux().commands.push((user, command));
+    let held = fake.tmux().held.take();
+    if let Some((asked, may_go_on)) = held {
+        let _ = asked.send(());
+        let _ = may_go_on.await;
+    }
+    let output = STANDARD.encode(output);
+    Json(json!({ "chunks": [{ "s": "out", "d": output }], "exit_code": code }))
+}
+
+async fn resize(
+    State(fake): State<Fake>,
+    Path(id): Path<String>,
+    Json(size): Json<Value>,
+) -> StatusCode {
+    fake.tmux().resized.push((id, size));
+    StatusCode::NO_CONTENT
+}
+
+async fn attach(State(fake): State<Fake>, upgrade: WebSocketUpgrade) -> Response {
+    upgrade.on_upgrade(async move |mut socket| {
+        let Some(Ok(AgentMessage::Text(spec))) = socket.recv().await else {
+            return;
+        };
+        let spec: Value = serde_json::from_str(&spec).unwrap();
+        let command: Vec<String> = serde_json::from_value(spec["cmd"].clone()).unwrap();
+        let key = command[2].strip_prefix("triple-c-").unwrap().to_owned();
+        assert_eq!(command.last().unwrap(), "attach-session");
+        let (id, shown) = {
+            let mut tmux = fake.tmux();
+            tmux.attached.push(spec);
+            let id = format!("exec-{}", tmux.attached.len());
+            let shown = tmux.sessions.get_mut(&key).map(|session| {
+                session.clients += 1;
+                session.shown.subscribe()
+            });
+            (id, shown)
+        };
+        let started = json!({ "type": "started", "exec_id": id });
+        let _ = socket.send(text(started)).await;
+        let Some(shown) = shown else {
+            let _ = socket.send(output(b"no sessions")).await;
+            let _ = socket
+                .send(text(json!({ "type": "exit", "code": 1 })))
+                .await;
+            return;
+        };
+        terminal(&fake, &key, &mut socket, shown).await;
+        if let Some(session) = fake.tmux().sessions.get_mut(&key) {
+            session.clients -= 1;
+        }
+        fake.gone.fetch_add(1, Ordering::SeqCst);
+    })
+}
+
+/// One client of a terminal, until it goes or the terminal ends.
+async fn terminal(
+    fake: &Fake,
+    key: &str,
+    socket: &mut WebSocket,
+    mut shown: broadcast::Receiver<Shown>,
+) {
+    loop {
+        tokio::select! {
+            next = shown.recv() => match next.unwrap() {
+                Shown::Output(bytes) => {
+                    for piece in bytes.chunks(16 * 1024) {
+                        if socket.send(output(piece)).await.is_err() {
+                            return;
+                        }
+                    }
+                }
+                Shown::Exit => {
+                    // As the real one, which keeps the connection open until
+                    // the other side has closed it too.
+                    let _ = socket.send(text(json!({ "type": "exit", "code": 0 }))).await;
+                    while let Some(Ok(_)) = socket.recv().await {}
+                    return;
+                }
+            },
+            message = socket.recv() => {
+                let bytes = match message {
+                    Some(Ok(AgentMessage::Binary(bytes))) => bytes,
+                    Some(Ok(AgentMessage::Text(text))) => panic!("typed as text: {text}"),
+                    Some(Ok(_)) => continue,
+                    _ => return,
+                };
+                if &bytes[..] == b"flood" {
+                    let piece = [b'.'; 16 * 1024];
+                    while fake.taken.load(Ordering::SeqCst) < FLOOD {
+                        if socket.send(output(&piece)).await.is_err() {
+                            return;
+                        }
+                        fake.taken.fetch_add(piece.len(), Ordering::SeqCst);
+                    }
+                    continue;
+                }
+                let mut tmux = fake.tmux();
+                let Some(session) = tmux.sessions.get_mut(key) else { return };
+                session.typed.extend_from_slice(&bytes);
+                let _ = session.shown.send(Shown::Output(bytes));
+            }
+        }
+    }
+}
+
+fn text(value: Value) -> AgentMessage {
+    AgentMessage::Text(value.to_string().into())
+}
+
+fn output(bytes: &[u8]) -> AgentMessage {
+    AgentMessage::Binary([b"\x01", bytes].concat().into())
+}
+
+/// The running service, and its user Ann with a connected system.
+pub struct Setup {
+    pub pool: PgPool,
+    pub state: AppState,
+    pub router: Router,
+    pub address: SocketAddr,
+    pub ann: Uuid,
+    pub system: SystemId,
+    pub fake: Fake,
+    pub machine: Option<Machine>,
+    pub stop: Option<oneshot::Sender<()>>,
+    pub server: JoinHandle<()>,
+}
+
+impl Setup {
+    pub async fn new() -> Setup {
+        Setup::with(TerminalTiming::default()).await
+    }
+
+    pub async fn with(timing: TerminalTiming) -> Setup {
+        let pool = super::test_db().await;
+        let mut state = super::state(pool.clone());
+        state.terminal_timing = timing;
+        state.connect_timing = ConnectTiming {
+            goodbye: Duration::from_millis(300),
+            ..ConnectTiming::default()
+        };
+        let router = router(state.clone());
+        let socket = TcpSocket::new_v4().unwrap();
+        // Those it accepts have the same.
+        socket.set_send_buffer_size(SOCKET_BUFFER).unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let listener = socket.listen(64).unwrap();
+        let address = listener.local_addr().unwrap();
+        let (stop, stopped) = oneshot::channel::<()>();
+        let closing = {
+            let state = state.clone();
+            async move { state.close_sockets().await }
+        };
+        let hour = Duration::from_secs(3600);
+        let stopped = async move {
+            let _ = stopped.await;
+        };
+        let server = serve(listener, router.clone(), stopped, closing, hour, hour);
+        let server = tokio::spawn(server);
+        let ann = add_user(&pool, "ann", false, &[]).await;
+        let mut setup = Setup {
+            pool,
+            state,
+            router,
+            address,
+            ann,
+            system: SystemId(Uuid::nil()),
+            fake: Fake::default(),
+            machine: None,
+            stop: Some(stop),
+            server,
+        };
+        let (system, machine) = setup.system(ann, "box", &setup.fake).await;
+        (setup.system, setup.machine) = (system, Some(machine));
+        setup
+    }
+
+    /// A connected system of `owner`.
+    pub async fn system(&self, owner: Uuid, name: &str, fake: &Fake) -> (SystemId, Machine) {
+        let system = add_system(&self.pool, owner, name).await;
+        let (credential, ..) = enrol(&self.pool, system).await;
+        let authorization = with_credential(&credential);
+        let machine = Machine::connect(self.address, &authorization, fake.agent()).await;
+        (system, machine)
+    }
+
+    pub async fn client(&self, user: Uuid) -> Client {
+        Client::signed_in(&self.router, &self.pool, user).await
+    }
+
+    pub async fn ann(&self) -> Client {
+        self.client(self.ann).await
+    }
+
+    /// Where the terminals of Ann's system are.
+    pub fn path(&self) -> String {
+        format!("/api/systems/{}/terminals", self.system.0)
+    }
+
+    pub fn attach_path(&self, terminal: Uuid) -> String {
+        format!("{}/{terminal}/attach?cols=80&rows=24", self.path())
+    }
+
+    /// A new terminal on Ann's system.
+    pub async fn terminal(&self) -> Uuid {
+        let body = json!({ "kind": "bash", "name": "work" });
+        let reply = self.ann().await;
+        let reply = reply.send(Method::POST, &self.path(), Some(body)).await;
+        assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.text());
+        serde_json::from_value(reply.json()["id"].clone()).unwrap()
+    }
+
+    /// Ann, attached to her terminal.
+    pub async fn attached(&self, terminal: Uuid) -> Browser {
+        self.attached_as(&self.ann().await, terminal).await
+    }
+
+    pub async fn attached_as(&self, client: &Client, terminal: Uuid) -> Browser {
+        let before = self.fake.clients(terminal).unwrap_or(0);
+        let browser = self.open(client, &self.attach_path(terminal)).await;
+        let browser = browser.expect("refused");
+        super::machine::until(|| self.fake.clients(terminal).unwrap_or(1) > before).await;
+        browser
+    }
+
+    /// Opens the WebSocket as the service's own page does, or says with what
+    /// status it was refused.
+    pub async fn open(&self, client: &Client, path: &str) -> Result<Browser, u16> {
+        self.open_from(client, path, &[ORIGIN]).await
+    }
+
+    pub async fn open_from(
+        &self,
+        client: &Client,
+        path: &str,
+        origins: &[&str],
+    ) -> Result<Browser, u16> {
+        let socket = TcpSocket::new_v4().unwrap();
+        socket.set_recv_buffer_size(SOCKET_BUFFER).unwrap();
+        let stream = socket.connect(self.address).await.unwrap();
+        let mut request = format!("ws://{}{path}", self.address)
+            .into_client_request()
+            .unwrap();
+        let headers = request.headers_mut();
+        for origin in origins {
+            headers.append(header::ORIGIN, origin.parse().unwrap());
+        }
+        if let Some(token) = &client.token {
+            let cookie = format!("{COOKIE}={token}").parse().unwrap();
+            headers.insert(header::COOKIE, cookie);
+        }
+        match soon(client_async(request, stream)).await {
+            Ok((socket, _)) => Ok(Browser { socket }),
+            Err(Error::Http(reply)) => Err(reply.status().as_u16()),
+            Err(error) => panic!("{error}"),
+        }
+    }
+
+    /// The activity about terminals, oldest first: what was done, how it went,
+    /// and the details.
+    pub async fn activity(&self) -> Vec<(String, String, Value)> {
+        let rows = triple_c_web::activity::list(&self.pool, None, 200).await;
+        let mut rows = rows.unwrap();
+        rows.reverse();
+        rows.retain(|row| row.action.ends_with("_terminal"));
+        let each = rows.into_iter().map(|row| {
+            assert_eq!(row.target_kind.as_deref(), Some("system"));
+            assert_eq!(row.target_id, Some(self.system.0));
+            assert_eq!(row.target_label.as_deref(), Some("box"));
+            (row.action, row.result, row.detail)
+        });
+        each.collect()
+    }
+
+    pub async fn finish(self) {
+        self.server.abort();
+        let _ = self.server.await;
+        super::drop_test_db(self.pool).await;
+    }
+}
+
+/// A browser's end of an attached terminal.
+pub struct Browser {
+    pub socket: Socket,
+}
+
+/// How the service closed a connection, if it said so.
+pub type End = Option<(u16, String)>;
+
+impl Browser {
+    pub async fn types(&mut self, text: &str) {
+        self.send(Message::binary(text.to_owned())).await
+    }
+
+    pub async fn says(&mut self, control: Value) {
+        self.send(Message::text(control.to_string())).await
+    }
+
+    pub async fn send(&mut self, message: Message) {
+        soon(self.socket.send(message)).await.unwrap();
+    }
+
+    /// The next message that is no ping.
+    pub async fn next(&mut self) -> Option<Message> {
+        soon(async {
+            loop {
+                match self.socket.next().await?.ok()? {
+                    Message::Ping(_) | Message::Pong(_) => {}
+                    message => return Some(message),
+                }
+            }
+        })
+        .await
+    }
+
+    /// Reads until exactly this has been shown.
+    pub async fn shows(&mut self, expected: &str) {
+        let mut shown = Vec::new();
+        while shown.len() < expected.len() {
+            match self.next().await {
+                Some(Message::Binary(bytes)) => shown.extend_from_slice(&bytes),
+                other => panic!("{other:?} after {shown:?}"),
+            }
+        }
+        assert!(shown == expected.as_bytes(), "something else was shown");
+    }
+
+    /// Reads to the end: what was still shown, what the service said, and how
+    /// it closed.
+    pub async fn rest(&mut self) -> (Vec<u8>, Vec<String>, End) {
+        let (mut shown, mut said) = (Vec::new(), Vec::new());
+        loop {
+            match self.next().await {
+                Some(Message::Binary(bytes)) => shown.extend_from_slice(&bytes),
+                Some(Message::Text(text)) => said.push(text.to_string()),
+                Some(Message::Close(frame)) => {
+                    let end = frame.map(|f| (f.code.into(), f.reason.to_string()));
+                    // Nothing at all after it.
+                    assert!(self.next().await.is_none());
+                    return (shown, said, end);
+                }
+                Some(other) => panic!("{other:?}"),
+                None => return (shown, said, None),
+            }
+        }
+    }
+
+    /// The code the service closed with, or 0 if it just went.
+    pub async fn closed(&mut self) -> u16 {
+        self.rest().await.2.map_or(0, |(code, _)| code)
+    }
+}

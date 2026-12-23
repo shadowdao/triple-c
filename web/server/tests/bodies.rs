@@ -20,12 +20,13 @@ use common::enrol::{add_system, enrol, upgrade_headers, with_credential};
 use common::{add_user, send, Client, COOKIE, ORIGIN};
 
 /// The routes that take a body, each of which says so in the table.
-const WITH_A_BODY: [(Method, &str); 5] = [
+const WITH_A_BODY: [(Method, &str); 6] = [
     (Method::PUT, "/api/users/{id}/blocked"),
     (Method::POST, "/api/teams"),
     (Method::PUT, "/api/teams/{id}"),
     (Method::POST, "/api/secrets"),
     (Method::PUT, "/api/secrets/{id}"),
+    (Method::POST, "/api/systems/{id}/terminals"),
 ];
 
 #[test]
@@ -71,7 +72,8 @@ async fn a_route_without_a_body_takes_at_most_a_kilobyte() {
             continue;
         }
         let name = format!("{} {}", route.method, route.path);
-        let url = route.path.replace("{id}", &Uuid::new_v4().to_string());
+        let id = Uuid::new_v4().to_string();
+        let url = route.path.replace("{id}", &id).replace("{terminal}", &id);
         for (length, refused) in [(1024, false), (1025, true)] {
             // A session for each request: a route may end the one it is given.
             let token = Client::signed_in(&router, &pool, admin)

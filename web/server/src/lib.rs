@@ -25,6 +25,7 @@ pub mod secrets;
 pub mod serve;
 pub mod systems;
 pub mod teams;
+pub mod terminals;
 pub mod users;
 
 /// How long a request's body may take to arrive.
@@ -50,8 +51,11 @@ pub struct AppState {
     /// [`BODY_TIMEOUT`], except in tests.
     pub body_timeout: Duration,
     pub hub: hub::Hub,
+    pub terminals: Arc<terminals::Places>,
     /// The defaults, except in tests.
     pub connect_timing: routes::ConnectTiming,
+    /// The defaults, except in tests.
+    pub terminal_timing: routes::TerminalTiming,
     /// Cancelled when the service stops. Every WebSocket must then close with
     /// 1001.
     pub stopping: CancellationToken,
@@ -73,7 +77,9 @@ impl AppState {
             refused_connections: Arc::default(),
             body_timeout: BODY_TIMEOUT,
             hub: hub::Hub::default(),
+            terminals: Arc::default(),
             connect_timing: routes::ConnectTiming::default(),
+            terminal_timing: routes::TerminalTiming::default(),
             stopping: CancellationToken::new(),
             sockets: TaskTracker::new(),
         })

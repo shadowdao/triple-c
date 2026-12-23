@@ -9,19 +9,26 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use chrono::{DateTime, TimeDelta, Utc};
 use serde_json::{json, Value};
 use sqlx::PgPool;
+use triple_c_web::agent::AgentToken;
 use triple_c_web::auth::{session, Access, CurrentUser};
 use triple_c_web::error::ApiError;
+use triple_c_web::hub::Registration;
 use triple_c_web::routes::{router, router_from, table, Route, NO_BODY};
+use triple_c_web::systems::{Caller, CredentialId, State as Standing};
 use triple_c_web::AppState;
 use uuid::Uuid;
 
 mod common;
 
-use common::enrol::{add_system, connect, enrol, with_credential};
+use common::enrol::{add_system, connect, enrol, with_credential, ADMITTED};
+use common::machine::{wire, AGENT_TOKEN};
 use common::provider::Provider;
+use common::terminals::Fake;
 use common::{add_user, send, Client, COOKIE, ORIGIN};
 
 const TEST_OBJECT: &str = "/api/test/objects/{id}";
+/// Its owner gets [`ADMITTED`]: these requests cannot become a WebSocket.
+const ATTACH: &str = "/api/systems/{id}/terminals/{terminal}/attach";
 
 /// The real table, and a route of each class it may not have yet: without
 /// them a walk over the table could pass by testing nothing.
@@ -63,9 +70,36 @@ fn routes() -> Vec<Route> {
 }
 
 /// An object of `owner` for the object route `path`: its URL, and a body the
-/// route accepts. Every object route needs an arm here.
-async fn fixture_for(pool: &PgPool, path: &str, owner: Uuid) -> (String, Value) {
-    match path {
+/// route accepts. A system is there until the last thing returned is dropped.
+/// Every object route needs an arm here.
+async fn fixture_for(
+    state: &AppState,
+    path: &str,
+    owner: Uuid,
+) -> (String, Value, Option<Registration>) {
+    let pool = &state.pool;
+    let (url, body) = match path {
+        "/api/systems/{id}/terminals" | "/api/systems/{id}/terminals/{terminal}" | ATTACH => {
+            let name = Uuid::new_v4().to_string();
+            let system = add_system(pool, owner, &name).await;
+            let fake = Fake::default();
+            let terminal = Uuid::new_v4();
+            fake.add(terminal);
+            let caller = Caller {
+                owner,
+                system,
+                credential: CredentialId(Uuid::new_v4()),
+                state: Standing::Active,
+            };
+            let token = AgentToken::new(AGENT_TOKEN).unwrap();
+            let live = state.hub.register(caller, wire(fake.agent()), token);
+            let url = path
+                .replace("{id}", &system.0.to_string())
+                .replace("{terminal}", &terminal.to_string())
+                .replace("/attach", "/attach?cols=80&rows=24");
+            let body = json!({ "kind": "bash", "name": "work" });
+            return (url, body, live.ok());
+        }
         "/api/systems/{id}/disconnect" => {
             let system = add_system(pool, owner, "box").await;
             (path.replace("{id}", &system.0.to_string()), json!({}))
@@ -85,7 +119,8 @@ async fn fixture_for(pool: &PgPool, path: &str, owner: Uuid) -> (String, Value) 
             (path.replace("{id}", &id.to_string()), body)
         }
         _ => panic!("no fixture for {path}: add one, so that its ownership check is tested"),
-    }
+    };
+    (url, body, None)
 }
 
 /// `path` with every parameter replaced by a new id.
@@ -179,14 +214,15 @@ async fn every_route_enforces_its_access() {
 #[tokio::test]
 async fn every_object_route_hides_other_peoples_objects() {
     let pool = common::test_db().await;
-    let router = router_from(common::state(pool.clone()), routes());
+    let state = common::state(pool.clone());
+    let router = router_from(state.clone(), routes());
     let a = add_user(&pool, "a", false, &[]).await;
     let b = add_user(&pool, "b", false, &[]).await;
     let mut walked = 0;
 
     for route in routes().into_iter().filter(|route| route.object) {
         let name = format!("{} {}", route.method, route.path);
-        let (url, body) = fixture_for(&pool, route.path, a).await;
+        let (url, body, _live) = fixture_for(&state, route.path, a).await;
         let by_a = Client::signed_in(&router, &pool, a).await;
         let by_b = Client::signed_in(&router, &pool, b).await;
 
@@ -196,7 +232,11 @@ async fn every_object_route_hides_other_peoples_objects() {
         assert_eq!(reply.status, StatusCode::NOT_FOUND, "{name} as another");
         // The owner reaches it, so the 404 was not for a wrong URL.
         let reply = by_a.send(route.method, &url, Some(body)).await;
-        assert!(reply.status.is_success(), "{name}: {}", reply.status);
+        let is_reached = match route.path {
+            ATTACH => reply.status == ADMITTED,
+            _ => reply.status.is_success(),
+        };
+        assert!(is_reached, "{name}: {}", reply.status);
         walked += 1;
     }
     assert!(walked > 0);

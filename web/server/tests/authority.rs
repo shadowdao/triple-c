@@ -24,6 +24,7 @@ mod common;
 
 use common::enrol::{add_system, authenticate, enrol, with_credential};
 use common::sign_in::count;
+use common::terminals::Setup;
 use common::{add_user, process_id, send, wait_for_blocked, Client, Reply, COOKIE, ORIGIN};
 
 /// A body that says when it is first asked for, and arrives when it is sent.
@@ -331,6 +332,51 @@ async fn disconnecting_a_system_needs_authority_when_it_is_done() {
         assert!(found.is_some(), "{lose}");
 
         common::drop_test_db(pool).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_to_a_terminal_needs_authority_when_it_is_made() {
+    for (lose, status) in [
+        ("UPDATE users SET blocked = true", StatusCode::UNAUTHORIZED),
+        ("DELETE FROM sessions", StatusCode::UNAUTHORIZED),
+        (
+            "UPDATE systems SET owner_id = (SELECT id FROM users WHERE subject = 'bob')",
+            StatusCode::NOT_FOUND,
+        ),
+    ] {
+        for method in [Method::POST, Method::DELETE] {
+            let setup = Setup::new().await;
+            add_user(&setup.pool, "bob", false, &[]).await;
+            let terminal = setup.terminal().await;
+            let (path, body) = match method {
+                Method::POST => (setup.path(), r#"{"kind": "bash", "name": "new"}"#),
+                _ => (format!("{}/{terminal}", setup.path()), ""),
+            };
+            let what = format!("{lose}: {method}");
+            let client = setup.ann().await;
+
+            // Held up at the machine, which is asked before anything is done.
+            let (asked, go_on) = setup.fake.hold();
+            let router = setup.router.clone();
+            let body = body.to_owned();
+            let reply = tokio::spawn(async move {
+                let pending = Pending::start(&router, &client, method, path).await;
+                pending.finish(body).await
+            });
+            asked.await.unwrap();
+            sqlx::query(sqlx::AssertSqlSafe(lose.to_owned()))
+                .execute(&setup.pool)
+                .await
+                .unwrap();
+            go_on.send(()).unwrap();
+            let reply = reply.await.unwrap();
+
+            assert_eq!(reply.status, status, "{what}: {}", reply.text());
+            assert_eq!(setup.fake.tmux().sessions.len(), 1, "{what}");
+            assert_eq!(setup.activity().await.len(), 1, "{what}");
+            setup.finish().await;
+        }
     }
 }
 

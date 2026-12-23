@@ -22,6 +22,7 @@ pub mod log;
 pub mod machine;
 pub mod provider;
 pub mod sign_in;
+pub mod terminals;
 
 const URL_VARIABLE: &str = "TCW_TEST_DATABASE_URL";
 

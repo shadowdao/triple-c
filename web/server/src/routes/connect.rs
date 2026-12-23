@@ -163,15 +163,15 @@ impl Default for ConnectTiming {
 }
 
 /// A close code and its reason. The codes from 4000 on are the service's own.
-type Close = (u16, &'static str);
+pub(super) type Close = (u16, &'static str);
 
 /// The machine may call again at once.
-const STOPPING: Close = (1001, "the service is stopping");
+pub(super) const STOPPING: Close = (1001, "the service is stopping");
 /// Revoked, blocked or replaced. The machine is not told which.
 const ENDED: Close = (1000, "");
 const BAD_HELLO: Close = (1002, "the hello is not good");
 const NO_HELLO: Close = (1002, "no hello in time");
-const OWN_FAULT: Close = (1011, "internal error");
+pub(super) const OWN_FAULT: Close = (1011, "internal error");
 const FULL: Close = (1013, "too many connections");
 const UPDATE: Close = (4001, "update the connector");
 
@@ -321,7 +321,7 @@ async fn keep_seen(state: &AppState, caller: Caller) -> Infallible {
 
 /// Closes a connection, and waits until the other side has too: what it still
 /// sends would otherwise make the system discard the close on its way.
-async fn goodbye(mut socket: WebSocket, (code, reason): Close, limit: Duration) {
+pub(super) async fn goodbye(mut socket: WebSocket, (code, reason): Close, limit: Duration) {
     let frame = CloseFrame {
         code,
         reason: reason.into(),

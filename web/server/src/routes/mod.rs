@@ -31,11 +31,13 @@ mod secrets;
 mod sign_in;
 mod systems;
 mod teams;
+mod terminals;
 mod users;
 
 pub use connect::{report_refused as report_refused_connections, ConnectTiming};
 pub use limit::{ConnectLimit, SignInLimit};
 pub use sign_in::{prune as prune_sign_ins, report_turned_away};
+pub use terminals::TerminalTiming;
 
 /// The body limit of a route that takes no body: enough for what a client may
 /// send anyway, such as `{}`.
@@ -196,6 +198,43 @@ pub fn table() -> Vec<Route> {
                 "/api/systems/{id}/disconnect",
                 Access::SignedIn,
                 post(systems::disconnect),
+            )
+        },
+        Route {
+            object: true,
+            ..route(
+                Method::GET,
+                "/api/systems/{id}/terminals",
+                Access::SignedIn,
+                get(terminals::list),
+            )
+        },
+        Route {
+            object: true,
+            body_limit: JSON_BODY,
+            ..route(
+                Method::POST,
+                "/api/systems/{id}/terminals",
+                Access::SignedIn,
+                post(terminals::create),
+            )
+        },
+        Route {
+            object: true,
+            ..route(
+                Method::DELETE,
+                "/api/systems/{id}/terminals/{terminal}",
+                Access::SignedIn,
+                delete(terminals::end),
+            )
+        },
+        Route {
+            object: true,
+            ..route(
+                Method::GET,
+                "/api/systems/{id}/terminals/{terminal}/attach",
+                Access::SignedIn,
+                get(terminals::attach),
             )
         },
         route(
