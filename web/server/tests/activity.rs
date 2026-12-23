@@ -14,6 +14,7 @@ fn entry(action: &'static str) -> Entry {
         actor: Actor {
             id: None,
             label: "tester".into(),
+            address: None,
         },
         action,
         target: None,
@@ -69,6 +70,7 @@ async fn list_returns_what_was_recorded() {
             actor: Actor {
                 id: Some(actor),
                 label: "Ada".into(),
+                address: None,
             },
             action: "team.delete",
             target: Some(Target {

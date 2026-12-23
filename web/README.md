@@ -122,15 +122,19 @@ Setting both is an error, and an empty value counts as unset.
 | `TCW_OIDC_GROUPS_CLAIM` | `groups` | The claim that lists a user's groups. |
 | `TCW_LISTEN` | `0.0.0.0:8080` | Address and port to listen on. |
 | `TCW_SESSION_MAX_HOURS` | `24` | After how many hours everybody must sign in again, however active they are: a whole number from 1 to 168. |
-| `TCW_TRUSTED_PROXIES` | empty | Comma-separated CIDRs of your reverse proxy. |
+| `TCW_TRUSTED_PROXIES` | empty | Comma-separated CIDRs of your reverse proxy, whose `X-Forwarded-For` and `X-Forwarded-Proto` are believed. |
 
 At least one of `TCW_ADMIN_GROUP` and `TCW_ADMIN_SUBJECT` must be set. Without
 `TCW_ALLOWED_GROUP` or `TCW_ALLOW_ALL_USERS=true`, only admins can sign in. **An allowed group
 takes precedence over `TCW_ALLOW_ALL_USERS`**: if both are set, only its members (and admins) get
 in.
 
-`TCW_TRUSTED_PROXIES` is checked at start, but this version does not yet read the client address
-from the proxy. Set it now so that it is right when it does.
+`TCW_TRUSTED_PROXIES` matters. The activity log records the address each request came from: the
+connection's own, or, if that is a listed proxy, the one the proxy gives in `X-Forwarded-For`
+(the rightmost that is not itself listed). Without the setting every entry has the proxy's
+address, and requests that reached the proxy over plain HTTP are not noticed. List only your
+proxies: whoever is listed can claim any address. The address is only shown, to admins, and
+decides nothing. **The log keeps addresses for a year**, like the rest of each entry.
 
 `compose.yml` passes on the settings above that come from `.env`. It sets the three secrets as
 `_FILE` variables itself. Change `TCW_LISTEN` there only if you also change the published port.
@@ -305,7 +309,11 @@ The service expects a proxy that:
   long, so the proxy should not keep them open for later requests. The examples do not;
 - sets **`X-Forwarded-For`**, and is listed in `TCW_TRUSTED_PROXIES`. A proxy on the Docker host
   reaches the container from the gateway of the compose network:
-  `docker network inspect triple-c-web_default --format '{{(index .IPAM.Config 0).Gateway}}'`.
+  `docker network inspect triple-c-web_default --format '{{(index .IPAM.Config 0).Gateway}}'`;
+- **sets `X-Forwarded-Proto`** to how the client reached it, replacing whatever the client sent
+  rather than passing it on. If a listed proxy says `http` and the public URL is `https`, the
+  service redirects `GET` and `HEAD` to the public URL and refuses everything else with status 403
+  (`/healthz` is answered all the same).
 
 If the proxy is on another machine, see [below](#a-proxy-on-another-machine).
 
@@ -410,16 +418,28 @@ are on, or an encrypted tunnel such as WireGuard, with the tunnel's addresses be
    ExecStop=/usr/sbin/iptables -w -D DOCKER-USER -p tcp ! -s 192.0.2.10 -m conntrack --ctdir ORIGINAL --ctorigdst 192.0.2.20 --ctorigdstport 8080 -j DROP
 
    [Install]
-   WantedBy=multi-user.target docker.service
+   WantedBy=multi-user.target
+   RequiredBy=docker.service
    ```
 
-   It runs before Docker, so the port is never open without the rule. The rule looks at the address
+   It runs before Docker, and Docker requires it, so the port is never open without the rule. **If
+   the rule cannot be loaded, Docker does not start**, and with it none of this machine's
+   containers; `systemctl status triple-c-web-firewall.service` says why. For the same reason,
+   stopping or restarting this service also stops or restarts Docker. The rule looks at the address
    and port the client asked for, because Docker has already replaced them with the container's.
 
    ```sh
    sudo systemctl daemon-reload
    sudo systemctl enable --now triple-c-web-firewall.service
    docker compose up -d
+   ```
+
+   If you installed an earlier version of this file, which did not make Docker require it, change
+   its `[Install]` section as above and run this. `enable` alone would keep the old links.
+
+   ```sh
+   sudo systemctl daemon-reload
+   sudo systemctl reenable triple-c-web-firewall.service
    ```
 
 3. Check it, and again after restarting this machine. From the proxy, this answers

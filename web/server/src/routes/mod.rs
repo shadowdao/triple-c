@@ -5,13 +5,15 @@ use std::convert::Infallible;
 use axum::extract::{DefaultBodyLimit, Request, State};
 use axum::http::{header, HeaderName, HeaderValue, Method};
 use axum::middleware::{self, Next};
-use axum::response::Response;
+use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{delete, get, post, put, MethodRouter};
 use axum::{Json, Router};
 
 use crate::auth::session::is_secure;
 use crate::auth::{guard, Access, Rule};
+use crate::client_address;
 use crate::error::ApiError;
+use crate::serve::Peer;
 use crate::AppState;
 
 mod activity;
@@ -189,7 +191,7 @@ pub fn router(state: AppState) -> Router {
 }
 
 /// A router of `routes`, with the access check, the limits on a request's body
-/// and on sign-ins, and the security headers.
+/// and on sign-ins, the refusal of plain HTTP and the security headers.
 /// Public so that tests can add routes of their own.
 pub fn router_from(state: AppState, routes: Vec<Route>) -> Router {
     let mut router = Router::new();
@@ -224,6 +226,9 @@ pub fn router_from(state: AppState, routes: Vec<Route>) -> Router {
     let is_https = is_secure(&state.config.public_url);
     router
         .fallback(|| async { ApiError::NotFound })
+        // Outside the access check: nothing is done with a request that
+        // crossed the network in the clear.
+        .layer(middleware::from_fn_with_state(state.clone(), https_only))
         // Last, so that it covers the fallback and refused requests too.
         .layer(middleware::from_fn_with_state(is_https, security_headers))
         .with_state(state)
@@ -252,6 +257,36 @@ async fn security_headers(State(is_https): State<bool>, request: Request, next: 
         set(header::CACHE_CONTROL, "no-store");
     }
     response
+}
+
+/// If the public URL is https and a trusted proxy says that a request reached
+/// it over plain HTTP, sends a GET or HEAD to the same place at the public URL
+/// and refuses anything else: what that carried has already been sent in the
+/// clear. The health check is answered all the same.
+async fn https_only(State(state): State<AppState>, request: Request, next: Next) -> Response {
+    let public_url = &state.config.public_url;
+    let from_proxy = request.extensions().get().is_some_and(|Peer(peer)| {
+        client_address::is_trusted(peer.ip(), &state.config.trusted_proxies)
+    });
+    // Any of them: a client's own header must not outweigh the proxy's.
+    let is_plain = request
+        .headers()
+        .get_all("x-forwarded-proto")
+        .iter()
+        .flat_map(|value| value.as_bytes().split(|byte| *byte == b','))
+        .any(|scheme| scheme.trim_ascii().eq_ignore_ascii_case(b"http"));
+    if !(is_secure(public_url) && from_proxy && is_plain) || request.uri().path() == "/healthz" {
+        return next.run(request).await;
+    }
+    if !matches!(*request.method(), Method::GET | Method::HEAD) {
+        return ApiError::Forbidden.into_response();
+    }
+    // Never the request's Host, which is the sender's to choose. Anything but
+    // a path could, put after the host, become part of it.
+    let path = request.uri().path_and_query().map(|path| path.as_str());
+    let path = path.filter(|path| path.starts_with('/')).unwrap_or("/");
+    let base = public_url.as_str().trim_end_matches('/');
+    Redirect::permanent(&format!("{base}{path}")).into_response()
 }
 
 async fn healthz() -> Json<serde_json::Value> {

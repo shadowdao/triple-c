@@ -143,6 +143,8 @@ pub async fn lookup(
         is_admin: found.is_admin,
         groups: found.groups,
         label: users::label(found.email, found.display_name, found.subject),
+        // The guard's to fill in, which has the request.
+        address: None,
         session: FoundSession { hash, max_age },
     }))
 }
@@ -304,6 +306,7 @@ mod tests {
             is_admin: false,
             groups: Vec::new(),
             label: "ann".into(),
+            address: None,
             session: FoundSession {
                 hash: vec![171; 32],
                 max_age: TimeDelta::hours(2),

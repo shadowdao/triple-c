@@ -2,6 +2,7 @@
 //!
 //! Append-only: entries are never changed, and are removed only by [`prune`].
 
+use std::net::IpAddr;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -18,6 +19,8 @@ const MAX_PAGE: u32 = 200;
 pub struct Actor {
     pub id: Option<Uuid>,
     pub label: String,
+    /// Where their request came from. `None` if no request caused the entry.
+    pub address: Option<IpAddr>,
 }
 
 /// What was acted on.
@@ -70,6 +73,7 @@ pub struct Row {
     pub target_label: Option<String>,
     pub result: String,
     pub detail: serde_json::Value,
+    pub address: Option<String>,
 }
 
 /// Adds an entry. Pass the transaction that makes the change being recorded,
@@ -81,8 +85,9 @@ pub async fn record(tx: &mut Transaction<'_, Postgres>, entry: Entry) -> Result<
     };
     sqlx::query(
         "INSERT INTO activity
-             (actor_id, actor_label, action, target_kind, target_id, target_label, result, detail)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+             (actor_id, actor_label, action, target_kind, target_id, target_label, result, detail,
+              address)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
     )
     .bind(entry.actor.id)
     .bind(entry.actor.label)
@@ -92,6 +97,7 @@ pub async fn record(tx: &mut Transaction<'_, Postgres>, entry: Entry) -> Result<
     .bind(label)
     .bind(entry.result.as_str())
     .bind(entry.detail)
+    .bind(entry.actor.address.map(|address| address.to_string()))
     .execute(&mut **tx)
     .await
     .context("cannot record activity")?;
@@ -103,7 +109,7 @@ pub async fn record(tx: &mut Transaction<'_, Postgres>, entry: Entry) -> Result<
 pub async fn list(pool: &PgPool, before: Option<i64>, limit: u32) -> Result<Vec<Row>> {
     sqlx::query_as(
         "SELECT id, at, actor_id, actor_label, action, target_kind, target_id, target_label,
-                result, detail
+                result, detail, address
          FROM activity
          WHERE $1::bigint IS NULL OR id < $1
          ORDER BY id DESC

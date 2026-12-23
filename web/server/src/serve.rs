@@ -6,9 +6,12 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::pin;
 use std::time::Duration;
 
+use axum::http::Request;
 use axum::serve::Listener;
 use axum::Router;
+use hyper::body::Incoming;
 use hyper::server::conn::http1;
+use hyper::service::{service_fn, Service};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use hyper_util::service::TowerToHyperService;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -18,6 +21,11 @@ use tokio::task::JoinSet;
 
 /// How long [`health`] waits.
 const HEALTH_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// The other end of the connection a request arrived on, which [`serve`] puts
+/// in each request's extensions.
+#[derive(Debug, Clone, Copy)]
+pub struct Peer(pub SocketAddr);
 
 /// Serves `router` until `stop` completes. Then no new connection is taken,
 /// and the running requests have `grace` to finish.
@@ -38,9 +46,9 @@ pub async fn serve(
     loop {
         tokio::select! {
             // axum's, which waits and tries again after an error.
-            (stream, _) = Listener::accept(&mut listener) => {
-                let router = router.clone();
-                connections.spawn(connection(stream, router, header_timeout, stopping.subscribe()));
+            (stream, peer) = Listener::accept(&mut listener) => {
+                let (router, stopping) = (router.clone(), stopping.subscribe());
+                connections.spawn(connection(stream, Peer(peer), router, header_timeout, stopping));
             }
             // Those that have ended need no more memory.
             Some(_) = connections.join_next() => {}
@@ -57,14 +65,20 @@ pub async fn serve(
 /// that is running.
 async fn connection(
     stream: TcpStream,
+    peer: Peer,
     router: Router,
     header_timeout: Duration,
     mut stopping: watch::Receiver<()>,
 ) {
+    let router = TowerToHyperService::new(router);
+    let service = service_fn(move |mut request: Request<Incoming>| {
+        request.extensions_mut().insert(peer);
+        router.call(request)
+    });
     let mut connection = pin!(http1::Builder::new()
         .timer(TokioTimer::new())
         .header_read_timeout(header_timeout)
-        .serve_connection(TokioIo::new(stream), TowerToHyperService::new(router))
+        .serve_connection(TokioIo::new(stream), service)
         .with_upgrades());
     // An error is the client's doing, and there is nobody to tell.
     tokio::select! {

@@ -46,6 +46,7 @@ pub async fn authorize_change(
         is_admin: now.is_admin,
         groups: now.groups,
         label: users::label(now.email, now.display_name, now.subject),
+        address: actor.address,
         session: actor.session.clone(),
     })
 }

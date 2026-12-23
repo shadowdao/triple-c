@@ -4,6 +4,8 @@
 //! may see the object a route names is the data functions' decision: they
 //! take the [`CurrentUser`] and answer "not found" for what is not theirs.
 
+use std::net::IpAddr;
+
 use anyhow::anyhow;
 use axum::extract::{FromRequestParts, Request, State};
 use axum::http::request::Parts;
@@ -15,6 +17,7 @@ use url::Url;
 use uuid::Uuid;
 
 use crate::activity::Actor;
+use crate::client_address;
 use crate::error::ApiError;
 use crate::AppState;
 
@@ -42,6 +45,8 @@ pub struct CurrentUser {
     pub is_admin: bool,
     pub groups: Vec<String>,
     pub label: String,
+    /// Where the request came from, for the activity log only.
+    pub address: Option<IpAddr>,
     /// Of the session the request came with.
     pub(crate) session: FoundSession,
 }
@@ -51,6 +56,7 @@ impl From<CurrentUser> for Actor {
         Actor {
             id: Some(user.id),
             label: user.label,
+            address: user.address,
         }
     }
 }
@@ -96,12 +102,17 @@ pub(crate) async fn guard(
         let token = session::from_headers(request.headers(), &rule.state.config.public_url)
             .ok_or(ApiError::Unauthenticated)?;
         let max_age = rule.state.config.session_max_age;
-        let user = session::lookup(&rule.state.pool, &token, max_age, Utc::now())
+        let mut user = session::lookup(&rule.state.pool, &token, max_age, Utc::now())
             .await?
             .ok_or(ApiError::Unauthenticated)?;
         if rule.access == Access::Admin && !user.is_admin {
             return Err(ApiError::Forbidden);
         }
+        user.address = client_address::from_request(
+            request.extensions(),
+            request.headers(),
+            &rule.state.config.trusted_proxies,
+        );
         request.extensions_mut().insert::<SessionToken>(token);
         request.extensions_mut().insert::<CurrentUser>(user);
     }

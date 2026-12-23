@@ -10,6 +10,7 @@ use sqlx::PgPool;
 
 pub mod activity;
 pub mod auth;
+pub mod client_address;
 pub mod config;
 pub mod crypto;
 pub mod db;

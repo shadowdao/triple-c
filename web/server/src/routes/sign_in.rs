@@ -1,5 +1,6 @@
 //! Signing in through the provider: the way out and the way back.
 
+use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -17,6 +18,7 @@ use crate::activity::{self, Actor, Entry, Outcome};
 use crate::auth::oidc::{Denied, Groups, Person, Refusal, Started};
 use crate::auth::policy::{self, Decision};
 use crate::auth::session;
+use crate::client_address::ClientAddress;
 use crate::error::ApiError;
 use crate::{users, AppState};
 
@@ -59,6 +61,7 @@ pub async fn start(
 /// Takes the browser back from the provider and signs it in.
 pub async fn finish(
     State(state): State<AppState>,
+    address: Option<ClientAddress>,
     headers: HeaderMap,
     RawQuery(query): RawQuery,
 ) -> Result<Response, ApiError> {
@@ -92,16 +95,18 @@ pub async fn finish(
         return Ok(turn_away(&state, Refusal::invalid("there is no code")));
     };
 
+    let address = address.map(|ClientAddress(address)| address);
     let person = state
         .provider
         .finish(&state.config, code, attempt.nonce, attempt.pkce_verifier)
         .await;
     match person {
-        Ok(person) => admit(&state, person, &attempt.return_to).await,
+        Ok(person) => admit(&state, person, address, &attempt.return_to).await,
         Err(Denied::WithToken(refusal)) => {
             let unknown = Actor {
                 id: None,
                 label: "unknown".into(),
+                address,
             };
             refuse(&state, unknown, None, refusal).await
         }
@@ -116,7 +121,12 @@ pub async fn finish(
 
 /// Signs `person` in if the policy lets them. If not, they also lose what an
 /// earlier sign-in gave them.
-async fn admit(state: &AppState, person: Person, return_to: &str) -> Result<Response, ApiError> {
+async fn admit(
+    state: &AppState,
+    person: Person,
+    address: Option<IpAddr>,
+    return_to: &str,
+) -> Result<Response, ApiError> {
     let Person {
         mut identity,
         groups,
@@ -129,6 +139,7 @@ async fn admit(state: &AppState, person: Person, return_to: &str) -> Result<Resp
             identity.display_name.clone(),
             subject.clone(),
         ),
+        address,
     };
     let decide = |groups: &[String]| policy::decide(&state.config.oidc, &subject, groups);
     // Unknown groups are not "no groups". They matter to everyone except the

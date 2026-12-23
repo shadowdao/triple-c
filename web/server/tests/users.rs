@@ -411,6 +411,7 @@ async fn activity_is_listed_in_pages_newest_first() {
         "target_label": null,
         "result": "ok",
         "detail": {},
+        "address": null,
     });
     assert_eq!(entry, expected);
 
