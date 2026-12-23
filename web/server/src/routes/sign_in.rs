@@ -8,10 +8,10 @@ use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{AppendHeaders, Html, IntoResponse, Redirect, Response};
 use chrono::{DateTime, TimeDelta, Utc};
 use serde_json::json;
-use sqlx::PgPool;
+use sqlx::{PgPool, Postgres, Transaction};
 
 use crate::activity::{self, Actor, Entry, Outcome};
-use crate::auth::oidc::{Person, Refusal, Started};
+use crate::auth::oidc::{Groups, Person, Refusal, Started};
 use crate::auth::policy::{self, Decision};
 use crate::auth::session;
 use crate::error::ApiError;
@@ -65,33 +65,25 @@ pub async fn finish(
         None => None,
     };
     let Some(attempt) = attempt else {
-        // Not in the activity log, which anyone could fill this way.
-        let refusal = stale("no such sign-in is under way");
-        tracing::info!("sign-in refused: {}", refusal.reason);
-        return Ok(page(&refusal));
+        return Ok(turn_away(stale("no such sign-in is under way")));
     };
-
-    let unknown = Actor {
-        id: None,
-        label: "unknown".into(),
-    };
-    let browser = session::read_cookie(COOKIE, &headers, &state.config.public_url);
-    if attempt.created_at <= Utc::now() - VALID {
-        return refuse(&state, unknown, None, stale("it took too long")).await;
-    }
-    if browser.map(|browser| session::hash(&browser)) != Some(attempt.browser_hash) {
-        return refuse(&state, unknown, None, stale("another browser started it")).await;
-    }
     if let Some(error) = parameters.get("error") {
         // Only what is known is repeated: anyone can write this parameter.
-        let refusal = Refusal::invalid(match error.as_str() {
+        return Ok(turn_away(Refusal::invalid(match error.as_str() {
             "access_denied" => "the provider answered access_denied",
             _ => "the provider answered with an error",
-        });
-        return refuse(&state, unknown, None, refusal).await;
+        })));
+    }
+
+    let browser = session::read_cookie(COOKIE, &headers, &state.config.public_url);
+    if attempt.created_at <= Utc::now() - VALID {
+        return refuse_unknown(&state, stale("it took too long")).await;
+    }
+    if browser.map(|browser| session::hash(&browser)) != Some(attempt.browser_hash) {
+        return refuse_unknown(&state, stale("another browser started it")).await;
     }
     let Some(code) = parameters.remove("code") else {
-        return refuse(&state, unknown, None, Refusal::invalid("there is no code")).await;
+        return refuse_unknown(&state, Refusal::invalid("there is no code")).await;
     };
 
     let person = state
@@ -100,11 +92,12 @@ pub async fn finish(
         .await;
     match person {
         Ok(person) => admit(&state, person, &attempt.return_to).await,
-        Err(refusal) => refuse(&state, unknown, None, refusal).await,
+        Err(refusal) => refuse_unknown(&state, refusal).await,
     }
 }
 
-/// Signs `person` in if the policy lets them.
+/// Signs `person` in if the policy lets them. If not, they also lose what an
+/// earlier sign-in gave them.
 async fn admit(state: &AppState, person: Person, return_to: &str) -> Result<Response, ApiError> {
     let Person {
         mut identity,
@@ -120,47 +113,55 @@ async fn admit(state: &AppState, person: Person, return_to: &str) -> Result<Resp
         ),
     };
     let decide = |groups: &[String]| policy::decide(&state.config.oidc, &subject, groups);
+    // Unknown groups are not "no groups". They matter to everyone except the
+    // admin who is known by subject.
+    let is_admin_by_subject = decide(&[]) == Decision::Admit { is_admin: true };
     let decision = match groups {
-        Ok(groups) => {
+        Groups::Known(groups) => {
             identity.groups = groups;
-            decide(&identity.groups)
-        }
-        // Unknown groups are not "no groups". They matter to everyone except
-        // the admin who is known by subject.
-        Err(refusal) => match decide(&[]) {
-            admin @ Decision::Admit { is_admin: true } => {
-                tracing::warn!("the admin's groups are not known: {}", refusal.reason);
-                admin
+            match decide(&identity.groups) {
+                Decision::Admit { is_admin } => Ok(is_admin),
+                Decision::Refuse(reason) => Err(forbidden(
+                    "Your account may not use this service. Ask its administrator for access.",
+                    reason,
+                )),
             }
-            _ => return refuse(state, actor, Some(&subject), refusal).await,
-        },
-    };
-    let is_admin = match decision {
-        Decision::Admit { is_admin } => is_admin,
-        Decision::Refuse(reason) => {
-            let refusal = Refusal {
-                status: StatusCode::FORBIDDEN,
-                message: "Your account may not use this service. Ask its administrator for access.",
-                reason,
-                outcome: Outcome::Refused,
-            };
+        }
+        Groups::TooMany | Groups::Unknown(_) if is_admin_by_subject => {
+            tracing::warn!("the admin's groups are not known");
+            Ok(true)
+        }
+        Groups::TooMany => Err(Refusal::too_many_groups()),
+        // This says nothing about the person, so it takes nothing away.
+        Groups::Unknown(refusal) => {
             return refuse(state, actor, Some(&subject), refusal).await;
         }
     };
 
     let mut tx = state.pool.begin().await.context("cannot sign in")?;
+    let known = users::lock(&mut tx, &identity.issuer, &subject).await?;
+    let decision = match &known {
+        Some(user) if user.blocked => Err(forbidden(
+            "Your account is blocked. Ask the administrator of this service.",
+            "the user is blocked",
+        )),
+        _ => decision,
+    };
+    let is_admin = match decision {
+        Ok(is_admin) => is_admin,
+        Err(refusal) => {
+            if let Some(user) = known {
+                users::withdraw(&mut tx, user.id, &identity.groups).await?;
+                actor.id = Some(user.id);
+            }
+            record_refusal(&mut tx, actor, Some(&subject), &refusal).await?;
+            tx.commit().await.context("cannot refuse a sign-in")?;
+            return Ok(page(&refusal));
+        }
+    };
+
     let user = users::upsert(&mut tx, identity, is_admin).await?;
     actor.id = Some(user.id);
-    if user.blocked {
-        tx.rollback().await.context("cannot refuse a sign-in")?;
-        let refusal = Refusal {
-            status: StatusCode::FORBIDDEN,
-            message: "Your account is blocked. Ask the administrator of this service.",
-            reason: "the user is blocked",
-            outcome: Outcome::Refused,
-        };
-        return refuse(state, actor, Some(&subject), refusal).await;
-    }
     let token = session::create(&mut *tx, user.id, Utc::now()).await?;
     let entry = Entry {
         actor,
@@ -179,15 +180,47 @@ async fn admit(state: &AppState, person: Person, return_to: &str) -> Result<Resp
         .into_response())
 }
 
-/// Records a refusal and tells the visitor.
+/// Refuses a callback that no known person is behind. The server log has it,
+/// but not the activity log: this needs no identity, so anyone can do it.
+fn turn_away(refusal: Refusal) -> Response {
+    tracing::info!("sign-in refused: {}", refusal.reason);
+    page(&refusal)
+}
+
+/// Refuses a sign-in before it is known whose it is.
+async fn refuse_unknown(state: &AppState, refusal: Refusal) -> Result<Response, ApiError> {
+    let unknown = Actor {
+        id: None,
+        label: "unknown".into(),
+    };
+    refuse(state, unknown, None, refusal).await
+}
+
+/// Refuses a sign-in, and changes nothing else.
 async fn refuse(
     state: &AppState,
     actor: Actor,
     subject: Option<&str>,
     refusal: Refusal,
 ) -> Result<Response, ApiError> {
-    let subject_shown = subject.unwrap_or("unknown");
-    tracing::warn!("sign-in refused: {} ({subject_shown:?})", refusal.reason);
+    let mut tx = state
+        .pool
+        .begin()
+        .await
+        .context("cannot record a refusal")?;
+    record_refusal(&mut tx, actor, subject, &refusal).await?;
+    tx.commit().await.context("cannot record a refusal")?;
+    Ok(page(&refusal))
+}
+
+async fn record_refusal(
+    tx: &mut Transaction<'_, Postgres>,
+    actor: Actor,
+    subject: Option<&str>,
+    refusal: &Refusal,
+) -> Result<()> {
+    let shown = subject.unwrap_or("unknown");
+    tracing::warn!("sign-in refused: {} ({shown:?})", refusal.reason);
     let entry = Entry {
         actor,
         action: "sign_in",
@@ -196,14 +229,16 @@ async fn refuse(
         // The subject is what TCW_ADMIN_SUBJECT is compared with.
         detail: json!({ "reason": refusal.reason, "subject": subject }),
     };
-    let mut tx = state
-        .pool
-        .begin()
-        .await
-        .context("cannot record a refusal")?;
-    activity::record(&mut tx, entry).await?;
-    tx.commit().await.context("cannot record a refusal")?;
-    Ok(page(&refusal))
+    activity::record(tx, entry).await
+}
+
+fn forbidden(message: &'static str, reason: &'static str) -> Refusal {
+    Refusal {
+        status: StatusCode::FORBIDDEN,
+        message,
+        reason,
+        outcome: Outcome::Refused,
+    }
 }
 
 fn stale(reason: &'static str) -> Refusal {

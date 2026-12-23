@@ -57,6 +57,8 @@ impl Key {
 pub enum Fault {
     Error,
     TooLong,
+    /// Never answers.
+    Hang,
     /// Sends the client on to a place that works.
     Redirect,
 }
@@ -75,6 +77,8 @@ pub struct Behaviour {
     pub signs_with: (Key, &'static str),
     pub publishes: (Key, &'static str),
     pub auth_methods: Value,
+    /// Changes to the discovery document.
+    pub metadata: Value,
     /// By the last part of the endpoint's path.
     pub fault: Option<(&'static str, Fault)>,
 }
@@ -113,6 +117,7 @@ impl Provider {
             signs_with: (Key::Main, "key-1"),
             publishes: (Key::Main, "key-1"),
             auth_methods: json!(["client_secret_post", "client_secret_basic"]),
+            metadata: json!({}),
             fault: None,
         };
         Provider {
@@ -121,7 +126,11 @@ impl Provider {
                 behaviour: Mutex::new(behaviour),
                 grants: Mutex::default(),
                 access_tokens: Mutex::default(),
-                secrets: Mutex::new(vec![CLIENT_SECRET.into()]),
+                secrets: Mutex::new(vec![
+                    CLIENT_SECRET.into(),
+                    form_encoded(CLIENT_SECRET),
+                    basic_credential(),
+                ]),
             }),
             closed: Mutex::new(Some(socket)),
         }
@@ -289,10 +298,7 @@ impl Shared {
             form.get("client_id").map(String::as_str) == Some(CLIENT_ID)
                 && form.get("client_secret").map(String::as_str) == Some(CLIENT_SECRET)
         } else {
-            let encode = |s: &str| url::form_urlencoded::byte_serialize(s.as_bytes()).collect();
-            let (id, secret): (String, String) = (encode(CLIENT_ID), encode(CLIENT_SECRET));
-            let expected = format!("Basic {}", STANDARD.encode(format!("{id}:{secret}")));
-            authorization == Some(&expected)
+            authorization == Some(&format!("Basic {}", basic_credential()))
         };
         if !knows_client {
             return error("invalid_client");
@@ -342,6 +348,16 @@ impl Shared {
     }
 }
 
+fn form_encoded(text: &str) -> String {
+    url::form_urlencoded::byte_serialize(text.as_bytes()).collect()
+}
+
+/// The client ID and secret as they follow `Basic`.
+fn basic_credential() -> String {
+    let (id, secret) = (form_encoded(CLIENT_ID), form_encoded(CLIENT_SECRET));
+    STANDARD.encode(format!("{id}:{secret}"))
+}
+
 fn merge(claims: &mut Value, changes: Value) {
     for (name, value) in changes.as_object().unwrap() {
         match value {
@@ -373,6 +389,7 @@ async fn answer(State(shared): State<Arc<Shared>>, request: Request) -> Response
         return match fault {
             Fault::Error => StatusCode::BAD_GATEWAY.into_response(),
             Fault::TooLong => Json(json!({ "padding": "x".repeat(2 << 20) })).into_response(),
+            Fault::Hang => std::future::pending().await,
             Fault::Redirect => Redirect::temporary(&format!("/moved{path}")).into_response(),
         };
     }
@@ -381,7 +398,8 @@ async fn answer(State(shared): State<Arc<Shared>>, request: Request) -> Response
         .get(header::AUTHORIZATION)
         .map(|value| value.to_str().unwrap().to_owned());
     match endpoint {
-        "/.well-known/openid-configuration" => Json(json!({
+        "/.well-known/openid-configuration" => {
+            let mut metadata = json!({
             "issuer": shared.issuer,
             "authorization_endpoint": format!("{base}/authorize"),
             "token_endpoint": format!("{base}/token"),
@@ -392,8 +410,10 @@ async fn answer(State(shared): State<Arc<Shared>>, request: Request) -> Response
             // What a provider claims to use must not decide what is accepted.
             "id_token_signing_alg_values_supported": ["RS256", "HS256", "none"],
             "token_endpoint_auth_methods_supported": behaviour.auth_methods,
-        }))
-        .into_response(),
+            });
+            merge(&mut metadata, behaviour.metadata);
+            Json(metadata).into_response()
+        }
         "/keys" => {
             let (key, id) = behaviour.publishes;
             Json(json!({ "keys": [key.load(id).as_verification_key()] })).into_response()

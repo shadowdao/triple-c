@@ -7,6 +7,7 @@
 
 use std::future::Future;
 use std::io;
+use std::ops::Deref;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -90,7 +91,7 @@ impl Refusal {
         }
     }
 
-    fn too_many_groups() -> Refusal {
+    pub fn too_many_groups() -> Refusal {
         Refusal {
             status: StatusCode::FORBIDDEN,
             message: "your provider sent too many groups to list; ask your admin to limit the \
@@ -149,12 +150,22 @@ pub struct Started {
 pub struct Person {
     /// Its `groups` are empty: they are below.
     pub identity: Identity,
-    /// Or why they are not known, which is not the same as having none.
-    pub groups: Result<Vec<String>, Refusal>,
+    pub groups: Groups,
+}
+
+/// What the provider says about someone's groups. Only the first can mean
+/// that there are none.
+pub enum Groups {
+    Known(Vec<String>),
+    /// So many that the provider left them out.
+    TooMany,
+    /// It says nothing that can be used, for this reason.
+    Unknown(Refusal),
 }
 
 pub struct Provider {
     http: Http,
+    needs_https: bool,
     remembered: Mutex<Option<(Instant, Arc<CoreProviderMetadata>)>>,
 }
 
@@ -162,16 +173,23 @@ impl Provider {
     /// Nothing is asked of the provider until somebody signs in, so the
     /// service starts without it.
     pub fn new(cfg: &OidcConfig) -> Result<Provider> {
+        Provider::with_timeout(cfg, TIMEOUT)
+    }
+
+    /// As [`Provider::new`], waiting at most `timeout` for each answer.
+    pub fn with_timeout(cfg: &OidcConfig, timeout: Duration) -> Result<Provider> {
+        // The provider names its other endpoints itself, and the client secret
+        // goes to one of them.
+        let needs_https = !cfg.issuer.starts_with("http:");
         let http = reqwest::Client::builder()
-            .timeout(TIMEOUT)
+            .timeout(timeout)
             .redirect(reqwest::redirect::Policy::none())
-            // The provider names its other endpoints itself, and the client
-            // secret goes to one of them.
-            .https_only(!cfg.issuer.starts_with("http:"))
+            .https_only(needs_https)
             .build()
             .context("cannot set up the connection to the sign-in provider")?;
         Ok(Provider {
             http: Http(http),
+            needs_https,
             remembered: Mutex::new(None),
         })
     }
@@ -250,39 +268,40 @@ impl Provider {
             })?;
 
         let subject = claims.subject().clone();
+        let name = claims.name().and_then(|name| name.get(None));
         let mut identity = Identity {
             issuer: config.oidc.issuer.clone(),
             subject: subject.to_string(),
-            email: claims.email().map(|email| email.to_string()),
-            display_name: claims
-                .name()
-                .and_then(|name| name.get(None))
-                .map(|name| name.to_string())
-                .or_else(|| claims.preferred_username().map(|name| name.to_string())),
+            email: text(claims.email()),
+            display_name: text(name).or_else(|| text(claims.preferred_username())),
             groups: Vec::new(),
         };
         let claim = &config.oidc.groups_claim;
         let groups = match groups(claims.additional_claims(), claim) {
-            Ok(None) => match self
+            Some(groups) => groups,
+            None => match self
                 .user_info(&client, answer.access_token().clone(), subject)
                 .await
             {
-                Ok(None) => Ok(Vec::new()),
+                Ok(None) => Groups::Known(Vec::new()),
                 Ok(Some(info)) => {
                     // A provider that leaves groups out of the ID token leaves
                     // these out too.
-                    let email = || info.email().map(|email| email.to_string());
-                    let name = || Some(info.name()?.get(None)?.to_string());
-                    let username = || info.preferred_username().map(|name| name.to_string());
-                    identity.email = identity.email.or_else(email);
-                    identity.display_name = identity.display_name.or_else(name).or_else(username);
-                    groups(info.additional_claims(), claim).map(Option::unwrap_or_default)
+                    let name = info.name().and_then(|name| name.get(None));
+                    identity.email = identity.email.or_else(|| text(info.email()));
+                    identity.display_name = identity
+                        .display_name
+                        .or_else(|| text(name))
+                        .or_else(|| text(info.preferred_username()));
+                    groups(info.additional_claims(), claim).unwrap_or(Groups::Known(Vec::new()))
                 }
-                Err(refusal) => Err(refusal),
+                Err(refusal) => Groups::Unknown(refusal),
             },
-            Ok(Some(groups)) => Ok(groups),
-            Err(refusal) => Err(refusal),
         };
+        let stored = [&identity.email, &identity.display_name];
+        if has_nul(&identity.subject) || stored.into_iter().flatten().any(|text| has_nul(text)) {
+            return Err(Refusal::invalid(NUL));
+        }
         Ok(Person { identity, groups })
     }
 
@@ -309,11 +328,25 @@ impl Provider {
 
     /// The provider's endpoints and keys. A failure is not remembered.
     async fn metadata(&self, cfg: &OidcConfig) -> Result<Arc<CoreProviderMetadata>, Refusal> {
-        if let Some((since, metadata)) = &*self.remembered() {
-            if since.elapsed() < REMEMBERED {
-                return Ok(metadata.clone());
-            }
+        let recent = match &*self.remembered() {
+            Some((since, metadata)) if since.elapsed() < REMEMBERED => Some(metadata.clone()),
+            _ => None,
+        };
+        let metadata = match recent {
+            Some(metadata) => metadata,
+            None => self.discover(cfg).await?,
+        };
+        if self.needs_https && !is_all_https(&metadata) {
+            self.forget();
+            return Err(Refusal::unreachable(
+                "the provider names an endpoint without https (behind a proxy, check that it \
+                 knows its public address)",
+            ));
         }
+        Ok(metadata)
+    }
+
+    async fn discover(&self, cfg: &OidcConfig) -> Result<Arc<CoreProviderMetadata>, Refusal> {
         // Not locked meanwhile: sign-ins that wait for a provider that is
         // down must not also wait for each other.
         let issuer = IssuerUrl::new(cfg.issuer.clone())
@@ -374,8 +407,15 @@ impl Http {
     async fn fetch(&self, request: HttpRequest) -> Result<HttpResponse> {
         let request = reqwest::Request::try_from(request)?;
         let mut response = self.0.execute(request).await?;
+        // The provider has broken down, whatever the body says.
+        let status = response.status();
+        anyhow::ensure!(
+            !status.is_server_error(),
+            "{} answered {status}",
+            response.url()
+        );
         let mut answer = HttpResponse::default();
-        *answer.status_mut() = response.status();
+        *answer.status_mut() = status;
         *answer.headers_mut() = response.headers().clone();
         while let Some(chunk) = response.chunk().await? {
             anyhow::ensure!(
@@ -411,17 +451,43 @@ fn client(config: &Config, metadata: &CoreProviderMetadata) -> Client {
     })
 }
 
+/// Whether the browser and the service would always go to the provider over
+/// HTTPS. The keys have been fetched by now, so their URL is not looked at.
+fn is_all_https(metadata: &CoreProviderMetadata) -> bool {
+    [
+        Some(metadata.authorization_endpoint().url()),
+        metadata.token_endpoint().map(|endpoint| endpoint.url()),
+        metadata.userinfo_endpoint().map(|endpoint| endpoint.url()),
+    ]
+    .into_iter()
+    .flatten()
+    .all(|url| url.scheme() == "https")
+}
+
+/// A claim for the label. A blank one is as good as none.
+fn text(claim: Option<&impl Deref<Target = String>>) -> Option<String> {
+    claim
+        .map(|text| text.to_string())
+        .filter(|text| !text.trim().is_empty())
+}
+
+const NUL: &str = "a claim has a NUL character in it";
+
+/// PostgreSQL cannot store these.
+fn has_nul(text: &str) -> bool {
+    text.contains('\0')
+}
+
 /// The groups in `claims`, or `None` if they say nothing about groups.
-fn groups(
-    Claims(claims): &Claims,
-    claim: &str,
-) -> std::result::Result<Option<Vec<String>>, Refusal> {
-    const MALFORMED: &str = "the groups claim is not a list of names";
+fn groups(Claims(claims): &Claims, claim: &str) -> Option<Groups> {
+    let malformed = Some(Groups::Unknown(Refusal::invalid(
+        "the groups claim is not a list of names",
+    )));
     // Entra leaves out a list that is too long, and says so in one of these.
     let elsewhere = match claims.get("_claim_names") {
         None => None,
         Some(Value::Object(names)) => Some(names),
-        Some(_) => return Err(Refusal::invalid(MALFORMED)),
+        Some(_) => return malformed,
     };
     let is_elsewhere = |claim| elsewhere.is_some_and(|names| names.contains_key(claim));
     let value = claims.get(claim);
@@ -429,18 +495,22 @@ fn groups(
         // Entra can be told to send groups under another name.
         || value.is_none() && (is_elsewhere("groups") || claims.contains_key("hasgroups"))
     {
-        return Err(Refusal::too_many_groups());
+        return Some(Groups::TooMany);
     }
-    match value {
-        None => Ok(None),
-        Some(Value::String(group)) => Ok(Some(vec![group.clone()])),
-        Some(Value::Array(groups)) => groups
+    let names: Option<Vec<String>> = match value? {
+        Value::String(group) => Some(vec![group.clone()]),
+        Value::Array(groups) => groups
             .iter()
             .map(|group| group.as_str().map(String::from))
-            .collect::<Option<_>>()
-            .map(Some)
-            .ok_or(Refusal::invalid(MALFORMED)),
-        Some(_) => Err(Refusal::invalid(MALFORMED)),
+            .collect(),
+        _ => None,
+    };
+    match names {
+        Some(names) if names.iter().any(|name| has_nul(name)) => {
+            Some(Groups::Unknown(Refusal::invalid(NUL)))
+        }
+        Some(names) => Some(Groups::Known(names)),
+        None => malformed,
     }
 }
 
@@ -473,4 +543,84 @@ fn invalid_token(error: &ClaimsVerificationError) -> Refusal {
         },
         _ => "the ID token is not valid",
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ISSUER: &str = "https://id.example.com";
+
+    fn config() -> Config {
+        Config::from_vars(|name| {
+            let value = match name {
+                "TCW_PUBLIC_URL" => "https://tcw.example.com",
+                "TCW_DATABASE_URL" => "postgres://unused",
+                "TCW_OIDC_ISSUER" => ISSUER,
+                "TCW_OIDC_CLIENT_ID" => "triple-c",
+                "TCW_OIDC_CLIENT_SECRET" => "unused",
+                "TCW_MASTER_KEY" => "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=",
+                "TCW_ADMIN_GROUP" => "admins",
+                _ => return None,
+            };
+            Some(value.into())
+        })
+        .unwrap()
+    }
+
+    /// A provider whose discovery document has just been read, with
+    /// `endpoint` at `url`.
+    fn discovered(config: &Config, endpoint: &str, url: &str) -> Provider {
+        let mut document = serde_json::json!({
+            "issuer": ISSUER,
+            "authorization_endpoint": format!("{ISSUER}/authorize"),
+            "token_endpoint": format!("{ISSUER}/token"),
+            "userinfo_endpoint": format!("{ISSUER}/userinfo"),
+            "jwks_uri": format!("{ISSUER}/keys"),
+            "response_types_supported": ["code"],
+            "subject_types_supported": ["public"],
+            "id_token_signing_alg_values_supported": ["RS256"],
+        });
+        document[endpoint] = url.into();
+        let provider = Provider::new(&config.oidc).unwrap();
+        let metadata = Arc::new(serde_json::from_value(document).unwrap());
+        *provider.remembered() = Some((Instant::now(), metadata));
+        provider
+    }
+
+    #[tokio::test]
+    async fn an_https_issuer_cannot_name_an_http_endpoint() {
+        let config = config();
+        let good = format!("{ISSUER}/token");
+        let provider = discovered(&config, "token_endpoint", &good);
+        assert!(provider.start(&config).await.unwrap().is_ok());
+
+        for endpoint in [
+            "authorization_endpoint",
+            "token_endpoint",
+            "userinfo_endpoint",
+        ] {
+            let provider = discovered(&config, endpoint, "http://id.example.com/x");
+            let refusal = provider.start(&config).await.unwrap().err();
+            let refusal = refusal.unwrap_or_else(|| panic!("{endpoint} was accepted"));
+            assert_eq!(refusal.status, StatusCode::SERVICE_UNAVAILABLE);
+            assert!(refusal.reason.contains("https"), "{}", refusal.reason);
+            // Not kept: the provider may be put right.
+            assert!(provider.remembered().is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn an_https_issuer_gets_no_http_request() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let provider = Provider::new(&config().oidc).unwrap();
+        let url = format!("http://{}/keys", listener.local_addr().unwrap());
+        let mut request = HttpRequest::default();
+        *request.uri_mut() = url.parse().unwrap();
+
+        assert!(provider.http.call(request).await.is_err());
+        let error = listener.accept().unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+    }
 }

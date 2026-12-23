@@ -1,125 +1,24 @@
-//! Signing in through the provider, from the first click to the session.
+//! The conversation with the provider: tokens, callbacks, faults and secrets.
 
-use std::collections::BTreeMap;
 use std::io;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-use axum::body::Body;
-use axum::http::{header, Request, StatusCode};
-use axum::Router;
+use axum::http::{header, StatusCode};
 use chrono::Utc;
 use serde_json::{json, Value};
 use sqlx::PgPool;
-use triple_c_web::activity;
+use tokio::time::timeout;
+use triple_c_web::auth::oidc;
 use triple_c_web::routes::router;
-use uuid::Uuid;
 
 mod common;
 
-use common::provider::{Fault, Key, Provider, ADMINS_ID, STAFF_ID};
-use common::{send, Reply, COOKIE};
+use common::provider::{Fault, Key, Provider};
+use common::sign_in::{count, entries, location, refused, service, state, Browser};
+use common::COOKIE;
 
 const SIGN_IN_COOKIE: &str = "__Host-tcw-sign-in";
-const OVERAGE: &str = "your provider sent too many groups to list; ask your admin to limit the \
-                       groups sent to this application or use app roles";
-
-/// The service, set up for `provider`. `staff` may sign in and `admins` are
-/// admins, unless `settings` say otherwise.
-fn service(pool: &PgPool, provider: &Provider, settings: &[(&str, &str)]) -> Router {
-    let mut all = settings.to_vec();
-    all.push(("TCW_OIDC_ISSUER", provider.issuer()));
-    all.push(("TCW_ALLOWED_GROUP", "staff"));
-    router(common::state_with(pool.clone(), &all))
-}
-
-/// A browser with its cookies.
-struct Browser {
-    router: Router,
-    cookies: BTreeMap<String, String>,
-}
-
-impl Browser {
-    fn new(router: &Router) -> Browser {
-        Browser {
-            router: router.clone(),
-            cookies: BTreeMap::new(),
-        }
-    }
-
-    async fn get(&mut self, path: &str) -> Reply {
-        let mut request = Request::get(path);
-        for (name, value) in &self.cookies {
-            request = request.header(header::COOKIE, format!("{name}={value}"));
-        }
-        let reply = send(&self.router, request.body(Body::empty()).unwrap()).await;
-        for cookie in reply.headers.get_all(header::SET_COOKIE) {
-            let (pair, _) = cookie.to_str().unwrap().split_once(';').unwrap();
-            let (name, value) = pair.split_once('=').unwrap();
-            self.cookies.insert(name.into(), value.into());
-        }
-        reply
-    }
-
-    /// Starts a sign-in and signs in at the provider. Returns the callback.
-    async fn start(&mut self, provider: &Provider, path: &str) -> String {
-        let reply = self.get(path).await;
-        assert_eq!(reply.status, StatusCode::SEE_OTHER, "{}", reply.text());
-        provider.sign_in(location(&reply))
-    }
-
-    async fn sign_in(&mut self, provider: &Provider) -> Reply {
-        let callback = self.start(provider, "/auth/sign-in").await;
-        self.get(&callback).await
-    }
-
-    /// `/api/me`, for a browser that is signed in.
-    async fn me(&mut self) -> Value {
-        let reply = self.get("/api/me").await;
-        assert_eq!(reply.status, StatusCode::OK);
-        reply.json()
-    }
-}
-
-fn location(reply: &Reply) -> &str {
-    reply.headers[header::LOCATION].to_str().unwrap()
-}
-
-async fn count(pool: &PgPool, table: &str) -> i64 {
-    sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT count(*) FROM {table}")))
-        .fetch_one(pool)
-        .await
-        .unwrap()
-}
-
-/// The activity log, oldest first.
-async fn entries(pool: &PgPool) -> Vec<activity::Row> {
-    let mut rows = activity::list(pool, None, 200).await.unwrap();
-    rows.reverse();
-    rows
-}
-
-/// A new sign-in in a new browser, which must be refused: a page with
-/// `status`, no session, and one `refused` entry. Returns the page's text and
-/// the reason in the log.
-async fn refused(
-    pool: &PgPool,
-    router: &Router,
-    provider: &Provider,
-    status: StatusCode,
-) -> (String, String) {
-    let (before, sessions) = (entries(pool).await.len(), count(pool, "sessions").await);
-    let mut browser = Browser::new(router);
-    let reply = browser.sign_in(provider).await;
-    assert_eq!(reply.status, status, "{}", reply.text());
-    assert!(!browser.cookies.contains_key(COOKIE));
-    assert_eq!(count(pool, "sessions").await, sessions);
-    let entries = entries(pool).await;
-    assert_eq!(entries.len(), before + 1);
-    let entry = entries.last().unwrap();
-    assert_eq!((&*entry.action, &*entry.result), ("sign_in", "refused"));
-    let reason = entry.detail["reason"].as_str().unwrap().to_owned();
-    (reply.text().to_owned(), reason)
-}
 
 #[tokio::test]
 async fn signs_in_and_returns_to_path() {
@@ -156,48 +55,6 @@ async fn signs_in_and_returns_to_path() {
 }
 
 #[tokio::test]
-async fn second_sign_in_updates_email_and_groups_not_identity() {
-    let pool = common::test_db().await;
-    let provider = Provider::authentik().await;
-    let router = service(&pool, &provider, &[]);
-    let mut browser = Browser::new(&router);
-    browser.sign_in(&provider).await;
-    let first = browser.me().await;
-
-    provider.claim("email", json!("ann.new@example.com"));
-    provider.claim("groups", json!(["staff"]));
-    let mut browser = Browser::new(&router);
-    browser.sign_in(&provider).await;
-    let second = browser.me().await;
-
-    assert_eq!(second["id"], first["id"]);
-    assert_eq!(second["email"], "ann.new@example.com");
-    assert_eq!(second["groups"], json!(["staff"]));
-    assert_eq!(count(&pool, "users").await, 1);
-
-    common::drop_test_db(pool).await;
-}
-
-#[tokio::test]
-async fn same_email_different_subject_is_a_different_user() {
-    let pool = common::test_db().await;
-    let provider = Provider::authentik().await;
-    let router = service(&pool, &provider, &[]);
-    let mut first = Browser::new(&router);
-    first.sign_in(&provider).await;
-
-    provider.claim("sub", json!("somebody-else"));
-    let mut second = Browser::new(&router);
-    second.sign_in(&provider).await;
-
-    let (first, second) = (first.me().await, second.me().await);
-    assert_eq!(first["email"], second["email"]);
-    assert_ne!(first["id"], second["id"]);
-
-    common::drop_test_db(pool).await;
-}
-
-#[tokio::test]
 async fn rejects_bad_tokens() {
     let pool = common::test_db().await;
     let provider = Provider::authentik().await;
@@ -219,6 +76,11 @@ async fn rejects_bad_tokens() {
         ("exp", Value::Null, "cannot be read"),
         ("sub", Value::Null, "cannot be read"),
         ("email", json!(7), "cannot be read"),
+        // PostgreSQL cannot store it.
+        ("sub", json!("a\0b"), "NUL"),
+        ("email", json!("a\0b"), "NUL"),
+        ("name", json!("a\0b"), "NUL"),
+        ("groups", json!(["staff", "a\0b"]), "NUL"),
     ] {
         provider.claim(claim, value.clone());
         let status = StatusCode::BAD_REQUEST;
@@ -232,7 +94,7 @@ async fn rejects_bad_tokens() {
         ("RS256", (Key::Other, "key-1"), "signature is wrong"),
         ("RS256", (Key::Other, "key-2"), "unknown key"),
         ("HS256", (Key::Main, "key-1"), "not accepted"),
-        ("none", (Key::Main, "key-1"), ""),
+        ("none", (Key::Main, "key-1"), "not accepted"),
     ] {
         provider.behaviour().alg = alg;
         provider.behaviour().signs_with = signs_with;
@@ -455,232 +317,6 @@ async fn the_browser_cookie_follows_the_session_cookie() {
 }
 
 #[tokio::test]
-async fn groups_as_a_single_string() {
-    let pool = common::test_db().await;
-    let provider = Provider::authentik().await;
-    let mut browser = Browser::new(&service(&pool, &provider, &[]));
-    provider.claim("groups", json!("staff"));
-
-    browser.sign_in(&provider).await;
-
-    assert_eq!(browser.me().await["groups"], json!(["staff"]));
-
-    common::drop_test_db(pool).await;
-}
-
-#[tokio::test]
-async fn groups_only_in_userinfo() {
-    let pool = common::test_db().await;
-    let provider = Provider::authentik().await;
-    let router = service(&pool, &provider, &[]);
-    // Authentik with "Include claims in id_token" off.
-    for claim in ["groups", "email", "name", "preferred_username"] {
-        provider.claim(claim, Value::Null);
-    }
-    provider.behaviour().userinfo = json!({
-        "groups": ["staff"],
-        "email": "ann@example.com",
-        "name": "Ann Example",
-    });
-    let mut browser = Browser::new(&router);
-    browser.sign_in(&provider).await;
-    let me = browser.me().await;
-    assert_eq!(me["groups"], json!(["staff"]));
-    assert_eq!(me["label"], "ann@example.com");
-
-    // About somebody else.
-    provider.behaviour().userinfo = json!({ "sub": "somebody-else", "groups": ["staff"] });
-    let status = StatusCode::BAD_REQUEST;
-    let (_, why) = refused(&pool, &router, &provider, status).await;
-    assert!(why.contains("userinfo"), "{why}");
-
-    // No groups anywhere is no groups.
-    provider.behaviour().userinfo = json!({});
-    let (_, why) = refused(&pool, &router, &provider, StatusCode::FORBIDDEN).await;
-    assert!(why.contains("TCW_ALLOWED_GROUP"), "{why}");
-
-    common::drop_test_db(pool).await;
-}
-
-#[tokio::test]
-async fn malformed_groups_are_not_no_groups() {
-    let pool = common::test_db().await;
-    let provider = Provider::authentik().await;
-    let subject = provider.behaviour().claims["sub"].clone();
-    // Everyone is allowed, so "no groups" would get in.
-    let open = [("TCW_ALLOWED_GROUP", ""), ("TCW_ALLOW_ALL_USERS", "true")];
-    let router = service(&pool, &provider, &open);
-    let mut for_admin = open.to_vec();
-    for_admin.push(("TCW_ADMIN_SUBJECT", subject.as_str().unwrap()));
-    let for_admin = service(&pool, &provider, &for_admin);
-
-    for (claim, value) in [
-        ("groups", json!(7)),
-        ("groups", json!({ "staff": true })),
-        ("groups", json!(["staff", 7])),
-        ("groups", json!([["staff"]])),
-        ("_claim_names", json!("groups")),
-    ] {
-        provider.claim(claim, value.clone());
-        let status = StatusCode::BAD_REQUEST;
-        let (_, why) = refused(&pool, &router, &provider, status).await;
-        assert!(why.contains("not a list"), "{value}: {why}");
-
-        // In userinfo likewise.
-        provider.behaviour().claims["groups"] = Value::Null;
-        provider.behaviour().claims["_claim_names"] = Value::Null;
-        provider.behaviour().userinfo = json!({ claim: value });
-        refused(&pool, &router, &provider, status).await;
-
-        let mut admin = Browser::new(&for_admin);
-        admin.sign_in(&provider).await;
-        assert_eq!(admin.me().await["is_admin"], true);
-        provider.behaviour().userinfo = json!({});
-    }
-
-    common::drop_test_db(pool).await;
-}
-
-#[tokio::test]
-async fn authentik_preset_signs_in() {
-    let pool = common::test_db().await;
-    let provider = Provider::authentik().await;
-    assert!(provider.issuer().ends_with('/'));
-    provider.claim("groups", json!(["family", "admins"]));
-    let mut browser = Browser::new(&service(&pool, &provider, &[]));
-
-    browser.sign_in(&provider).await;
-
-    assert_eq!(browser.me().await["is_admin"], true);
-    let issuer: String = sqlx::query_scalar("SELECT issuer FROM users")
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-    assert_eq!(issuer, provider.issuer());
-
-    common::drop_test_db(pool).await;
-}
-
-/// Entra's groups are object IDs.
-const ENTRA: [(&str, &str); 2] = [
-    ("TCW_ALLOWED_GROUP", STAFF_ID),
-    ("TCW_ADMIN_GROUP", ADMINS_ID),
-];
-
-#[tokio::test]
-async fn entra_preset_signs_in_with_group_ids() {
-    let pool = common::test_db().await;
-    let provider = Provider::entra().await;
-    assert!(!provider.issuer().ends_with('/'));
-    let router = service(&pool, &provider, &ENTRA);
-    let mut browser = Browser::new(&router);
-
-    browser.sign_in(&provider).await;
-    let me = browser.me().await;
-    assert_eq!(me["is_admin"], false);
-    assert_eq!(me["groups"], json!([STAFF_ID]));
-    assert_eq!(me["email"], Value::Null);
-
-    // An app registration that is not set to send groups.
-    provider.claim("groups", Value::Null);
-    refused(&pool, &router, &provider, StatusCode::FORBIDDEN).await;
-
-    common::drop_test_db(pool).await;
-}
-
-#[tokio::test]
-async fn entra_app_roles_through_the_roles_claim() {
-    let pool = common::test_db().await;
-    let provider = Provider::entra().await;
-    let settings = [
-        ("TCW_OIDC_GROUPS_CLAIM", "roles"),
-        ("TCW_ALLOWED_GROUP", "User"),
-        ("TCW_ADMIN_GROUP", "Admin"),
-    ];
-    let router = service(&pool, &provider, &settings);
-    provider.claim("roles", json!(["User", "Admin"]));
-    // Too many groups do not matter to someone with roles.
-    provider.claim("groups", Value::Null);
-    provider.claim("_claim_names", json!({ "groups": "src1" }));
-
-    let mut browser = Browser::new(&router);
-    browser.sign_in(&provider).await;
-    let me = browser.me().await;
-    assert_eq!(me["is_admin"], true);
-    assert_eq!(me["groups"], json!(["User", "Admin"]));
-
-    common::drop_test_db(pool).await;
-}
-
-#[tokio::test]
-async fn entra_group_overage_is_refused_with_its_own_message() {
-    let pool = common::test_db().await;
-    let provider = Provider::entra().await;
-    let subject = provider.behaviour().claims["sub"].clone();
-    let mut with_subject = ENTRA.to_vec();
-    with_subject.push(("TCW_ADMIN_SUBJECT", subject.as_str().unwrap()));
-    let allow_all = [
-        ("TCW_ALLOWED_GROUP", ""),
-        ("TCW_ALLOW_ALL_USERS", "true"),
-        ("TCW_ADMIN_GROUP", ADMINS_ID),
-    ];
-    // Groups sent in the `roles` claim (`emit_as_roles`).
-    let as_roles = [ENTRA[0], ENTRA[1], ("TCW_OIDC_GROUPS_CLAIM", "roles")];
-    let endpoint = "https://graph.microsoft.com/v1.0/users/x/getMemberObjects";
-    provider.claim("groups", Value::Null);
-
-    for (name, value) in [
-        ("_claim_names", json!({ "groups": "src1" })),
-        ("hasgroups", json!(true)),
-    ] {
-        provider.claim(name, value);
-        provider.claim(
-            "_claim_sources",
-            json!({ "src1": { "endpoint": endpoint } }),
-        );
-        // Whether or not the person is in the admin group, which cannot be
-        // known.
-        for settings in [&ENTRA[..], &allow_all, &as_roles] {
-            let router = service(&pool, &provider, settings);
-            let status = StatusCode::FORBIDDEN;
-            let (page, why) = refused(&pool, &router, &provider, status).await;
-            assert!(page.contains(OVERAGE), "{page}");
-            assert!(why.contains("too many groups"), "{why}");
-        }
-
-        let mut admin = Browser::new(&service(&pool, &provider, &with_subject));
-        admin.sign_in(&provider).await;
-        let me = admin.me().await;
-        assert_eq!(me["is_admin"], true);
-        assert_eq!(me["groups"], json!([]));
-        provider.claim(name, Value::Null);
-    }
-
-    common::drop_test_db(pool).await;
-}
-
-#[tokio::test]
-async fn missing_email_falls_back_for_the_label() {
-    let pool = common::test_db().await;
-    let provider = Provider::entra().await;
-    let router = service(&pool, &provider, &ENTRA);
-    let subject = provider.behaviour().claims["sub"].clone();
-
-    for (missing, label) in [
-        ("email", json!("Ann Example")),
-        ("name", json!("ann@example.com")),
-        ("preferred_username", subject),
-    ] {
-        provider.claim(missing, Value::Null);
-        let mut browser = Browser::new(&router);
-        browser.sign_in(&provider).await;
-        assert_eq!(browser.me().await["label"], label, "without {missing}");
-    }
-
-    common::drop_test_db(pool).await;
-}
-
-#[tokio::test]
 async fn provider_down_at_start_then_recovers() {
     let pool = common::test_db().await;
     let provider = Provider::authentik_closed();
@@ -712,18 +348,96 @@ async fn a_misbehaving_provider_is_unreachable() {
         }
     }
 
-    // In the middle of a sign-in it is a failure, not a refusal.
-    provider.behaviour().fault = Some(("token", Fault::TooLong));
-    let mut browser = Browser::new(&service(&pool, &provider, &[]));
-    let reply = browser.sign_in(&provider).await;
-    assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(entries(&pool).await.last().unwrap().result, "failed");
-    for fault in [Fault::Error, Fault::Redirect] {
-        provider.behaviour().fault = Some(("token", fault));
+    common::drop_test_db(pool).await;
+}
+
+#[tokio::test]
+async fn an_outage_during_a_sign_in_is_not_a_refusal() {
+    let pool = common::test_db().await;
+    let provider = Provider::authentik().await;
+    provider.claim("groups", Value::Null);
+    let good = provider.behaviour().clone();
+    let check = async |what: &str| {
+        // A new service: it remembers the provider's endpoints.
+        let mut browser = Browser::new(&service(&pool, &provider, &[]));
         let reply = browser.sign_in(&provider).await;
-        assert_eq!(reply.status, StatusCode::BAD_REQUEST);
+        assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE, "{what}");
+        assert!(reply.text().contains("sign-in provider unreachable"));
+        assert_eq!(entries(&pool).await.last().unwrap().result, "failed");
+        *provider.behaviour() = good.clone();
+    };
+
+    for endpoint in ["token", "userinfo"] {
+        for fault in [Fault::Error, Fault::TooLong] {
+            provider.behaviour().fault = Some((endpoint, fault));
+            check(endpoint).await;
+        }
+        // Nothing listens there.
+        let nowhere = json!({ format!("{endpoint}_endpoint"): "http://127.0.0.1:1/" });
+        provider.behaviour().metadata = nowhere;
+        check(endpoint).await;
     }
+
+    // A redirect is an answer, though not one to follow.
+    provider.behaviour().fault = Some(("token", Fault::Redirect));
+    let router = service(&pool, &provider, &[]);
+    refused(&pool, &router, &provider, StatusCode::BAD_REQUEST).await;
     assert_eq!(count(&pool, "sessions").await, 0);
+
+    common::drop_test_db(pool).await;
+}
+
+#[tokio::test]
+async fn a_silent_provider_is_given_up_on() {
+    let pool = common::test_db().await;
+    let provider = Provider::authentik().await;
+    provider.claim("groups", Value::Null);
+    let impatient = || {
+        let mut state = state(&pool, &provider, &[]);
+        let timeout = Duration::from_millis(300);
+        state.provider =
+            Arc::new(oidc::Provider::with_timeout(&state.config.oidc, timeout).unwrap());
+        Browser::new(&router(state))
+    };
+    let patience = Duration::from_secs(5);
+
+    for endpoint in ["openid-configuration", "keys"] {
+        provider.behaviour().fault = Some((endpoint, Fault::Hang));
+        let mut browser = impatient();
+        let reply = timeout(patience, browser.get("/auth/sign-in"))
+            .await
+            .unwrap();
+        assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE, "{endpoint}");
+    }
+    for endpoint in ["token", "userinfo"] {
+        provider.behaviour().fault = Some((endpoint, Fault::Hang));
+        let mut browser = impatient();
+        let reply = timeout(patience, browser.sign_in(&provider)).await.unwrap();
+        assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE, "{endpoint}");
+        assert_eq!(entries(&pool).await.last().unwrap().result, "failed");
+    }
+
+    common::drop_test_db(pool).await;
+}
+
+#[tokio::test]
+async fn a_failure_midway_leaves_nothing() {
+    let pool = common::test_db().await;
+    let provider = Provider::authentik().await;
+    let mut browser = Browser::new(&service(&pool, &provider, &[]));
+    // The activity entry is the last thing written.
+    sqlx::query("ALTER TABLE activity ADD CHECK (action <> 'sign_in')")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let reply = browser.sign_in(&provider).await;
+
+    assert_eq!(reply.status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(!browser.cookies.contains_key(COOKIE));
+    for table in ["users", "sessions", "activity"] {
+        assert_eq!(count(&pool, table).await, 0, "{table}");
+    }
 
     common::drop_test_db(pool).await;
 }
@@ -737,65 +451,6 @@ async fn a_provider_without_client_secret_post_gets_basic() {
 
     let reply = browser.sign_in(&provider).await;
     assert_eq!(reply.status, StatusCode::SEE_OTHER);
-
-    common::drop_test_db(pool).await;
-}
-
-#[tokio::test]
-async fn losing_the_admin_group_takes_effect_at_next_sign_in() {
-    let pool = common::test_db().await;
-    let provider = Provider::authentik().await;
-    let router = service(&pool, &provider, &[]);
-    provider.claim("groups", json!(["staff", "admins"]));
-    let mut browser = Browser::new(&router);
-    browser.sign_in(&provider).await;
-    assert_eq!(browser.me().await["is_admin"], true);
-
-    provider.claim("groups", json!(["staff"]));
-    assert_eq!(browser.me().await["is_admin"], true);
-    browser.sign_in(&provider).await;
-    assert_eq!(browser.me().await["is_admin"], false);
-
-    common::drop_test_db(pool).await;
-}
-
-#[tokio::test]
-async fn an_outsider_is_refused_without_naming_the_group() {
-    let pool = common::test_db().await;
-    let provider = Provider::authentik().await;
-    let router = service(&pool, &provider, &[("TCW_ADMIN_GROUP", "chiefs")]);
-    provider.claim("groups", json!(["family"]));
-
-    let (page, why) = refused(&pool, &router, &provider, StatusCode::FORBIDDEN).await;
-
-    assert!(!page.contains("staff") && !page.contains("chiefs"));
-    assert!(!page.contains("TCW_"), "{page}");
-    assert_eq!(why, "not in TCW_ALLOWED_GROUP");
-    let entry = entries(&pool).await.pop().unwrap();
-    assert_eq!(entry.actor_label, "ann@example.com");
-    assert_eq!(entry.detail["subject"], provider.behaviour().claims["sub"]);
-    assert_eq!(count(&pool, "users").await, 0);
-
-    common::drop_test_db(pool).await;
-}
-
-#[tokio::test]
-async fn a_blocked_user_is_told_so() {
-    let pool = common::test_db().await;
-    let provider = Provider::authentik().await;
-    let router = service(&pool, &provider, &[]);
-    Browser::new(&router).sign_in(&provider).await;
-    let id: Uuid = sqlx::query_scalar("UPDATE users SET blocked = true RETURNING id")
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-
-    let (page, why) = refused(&pool, &router, &provider, StatusCode::FORBIDDEN).await;
-
-    assert!(page.contains("blocked"), "{page}");
-    assert_eq!(why, "the user is blocked");
-    let entry = entries(&pool).await.pop().unwrap();
-    assert_eq!(entry.actor_id, Some(id));
 
     common::drop_test_db(pool).await;
 }
@@ -822,10 +477,11 @@ async fn an_error_from_the_provider_is_not_reflected() {
         for text in ["<script", "alert", "access_denied", "<b>", "hi&", "style"] {
             assert!(!page.contains(text), "{page}");
         }
-        assert_eq!(entries(&pool).await.last().unwrap().result, "refused");
         // The attempt is used up.
         assert_eq!(browser.get(&callback).await.status, StatusCode::BAD_REQUEST);
     }
+    // Only in the server log: this needs no identity, so anyone can do it.
+    assert_eq!(count(&pool, "activity").await, 0);
 
     common::drop_test_db(pool).await;
 }
@@ -894,8 +550,15 @@ async fn secrets_stay_out_of_pages_and_logs() {
         .unwrap();
     shown += browser.get(&callback).await.text();
 
+    // Again with the secret in the header.
+    provider.behaviour().auth_methods = json!(["client_secret_basic"]);
+    browser.router = service(&pool, &provider, &[]);
+    browser.sign_in(&provider).await;
+    provider.behaviour().fault = Some(("token", Fault::TooLong));
+    shown += browser.sign_in(&provider).await.text();
+
     let refused = entries(&pool).await;
-    assert_eq!(refused.len(), 10);
+    assert_eq!(refused.len(), 12);
     shown += &format!("{refused:?}");
     let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
     assert!(log.contains("invalid_grant"), "the log was not captured");

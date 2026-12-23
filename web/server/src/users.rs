@@ -5,6 +5,8 @@ use anyhow::{Context, Result};
 use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
+use crate::auth::session;
+
 /// What the provider says about someone.
 #[derive(Debug, Clone)]
 pub struct Identity {
@@ -50,6 +52,41 @@ pub async fn upsert(
     .await
     .context("cannot save a user")?;
     Ok(User { id, blocked })
+}
+
+/// The user with this identity, if they have signed in before. The row stays
+/// locked until `tx` ends, so that sign-ins of one person take turns.
+pub async fn lock(
+    tx: &mut Transaction<'_, Postgres>,
+    issuer: &str,
+    subject: &str,
+) -> Result<Option<User>> {
+    let found: Option<(Uuid, bool)> = sqlx::query_as(
+        "SELECT id, blocked FROM users WHERE issuer = $1 AND subject = $2 FOR UPDATE",
+    )
+    .bind(issuer)
+    .bind(subject)
+    .fetch_optional(&mut **tx)
+    .await
+    .context("cannot look up a user")?;
+    Ok(found.map(|(id, blocked)| User { id, blocked }))
+}
+
+/// Takes away what a user had, after a sign-in that was refused: the admin
+/// flag, every session, and all groups but `groups`.
+pub async fn withdraw(
+    tx: &mut Transaction<'_, Postgres>,
+    id: Uuid,
+    groups: &[String],
+) -> Result<()> {
+    sqlx::query("UPDATE users SET is_admin = false, groups = $2 WHERE id = $1")
+        .bind(id)
+        .bind(groups)
+        .execute(&mut **tx)
+        .await
+        .context("cannot update a user")?;
+    session::end_all(&mut **tx, id).await?;
+    Ok(())
 }
 
 /// What a user is called on screen and in the activity log.
