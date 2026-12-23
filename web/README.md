@@ -316,8 +316,8 @@ when nobody is attached.
   on.
 - You can be attached to 20 terminals at once, and a system can have 20.
 - The activity log records who created, ended and attached to which terminal, never its name or what
-  is in it. Attaching to the same terminal again within 10 minutes is not recorded again, also when
-  the page does it by itself after a lost connection.
+  is in it. Attaching to the same terminal again from the same address within 10 minutes is not
+  recorded again, also when the page does it by itself after a lost connection.
 - Creating and ending terminals and disconnecting systems together are limited to 30 a minute for
   each user; more are answered with status 429.
 

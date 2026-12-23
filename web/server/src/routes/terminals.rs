@@ -45,6 +45,7 @@ use uuid::Uuid;
 
 use super::connect::{goodbye, Close, OWN_FAULT, STOPPING};
 use super::extract::{check_text, parameters, ApiJson, Id};
+use super::limit::Attaching;
 use crate::activity::{self, Actor, Entry, Outcome};
 use crate::agent::{AgentClient, AgentError, Attached, Output, TerminalOutput, MAX_PIECE};
 use crate::auth::{authorize_change, session, Access, CurrentUser};
@@ -442,11 +443,12 @@ impl Wanted<'_> {
         // Not each time: a page attaches again by itself, and can do it as
         // often as it likes.
         let limit = &self.state.activity_limit;
-        if limit.attach(self.user.id, self.terminal, Instant::now().into_std())? {
+        let what = Attaching::new(self.user, self.system, self.terminal);
+        if limit.attach(what, Instant::now().into_std())? {
             let action = "attach_terminal";
             let entry = entry(actor, action, &system, self.terminal, kind, Outcome::Ok);
             record(self.state, entry).await?;
-            limit.attached(self.user.id, self.terminal, Instant::now().into_std());
+            limit.attached(what, Instant::now().into_std());
         }
         let Size { cols, rows } = self.size;
         let attached = terminals::attach(&agent, self.terminal, cols, rows).await?;

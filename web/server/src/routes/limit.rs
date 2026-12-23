@@ -20,8 +20,9 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use uuid::Uuid;
 
 use super::sign_in;
+use crate::auth::CurrentUser;
 use crate::error::ApiError;
-use crate::systems::CredentialKey;
+use crate::systems::{CredentialKey, SystemId};
 use crate::terminals::TerminalId;
 
 /// The limit on sign-ins.
@@ -190,6 +191,28 @@ impl ConnectLimit {
     }
 }
 
+/// Who attaches to what. The machine chooses which terminals it says it has, so
+/// the same one on two systems is not the same; and somebody elsewhere may be
+/// somebody else.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) struct Attaching {
+    user: Uuid,
+    system: SystemId,
+    terminal: TerminalId,
+    from: Origin,
+}
+
+impl Attaching {
+    pub(super) fn new(user: &CurrentUser, system: SystemId, terminal: TerminalId) -> Attaching {
+        Attaching {
+            user: user.id,
+            system,
+            terminal,
+            from: origin(user.address),
+        }
+    }
+}
+
 /// The limit on what users do that is recorded, and that costs them nothing.
 pub struct ActivityLimit {
     /// Terminals created and ended, and systems disconnected: 30 a minute.
@@ -198,7 +221,7 @@ pub struct ActivityLimit {
     /// terminal, so that one entry for each is no limit by itself.
     attaching: Mutex<Counts<Uuid>>,
     /// Who was recorded to attach to what: once in 10 minutes.
-    attached: Mutex<Counts<(Uuid, TerminalId)>>,
+    attached: Mutex<Counts<Attaching>>,
 }
 
 impl Default for ActivityLimit {
@@ -218,27 +241,19 @@ impl ActivityLimit {
         spent.map_err(ApiError::TooMany)
     }
 
-    /// Whether to record that `user` attaches to `terminal`, which counts, or
-    /// that they may not. Once it is recorded, say so with
-    /// [`ActivityLimit::attached`]: until then two at once are both recorded.
-    pub(super) fn attach(
-        &self,
-        user: Uuid,
-        terminal: TerminalId,
-        now: Instant,
-    ) -> Result<bool, ApiError> {
-        if locked(&self.attached)
-            .wait(&(user, terminal), now)
-            .is_some()
-        {
+    /// Whether to record this, which counts, or that the user may not do it.
+    /// Once it is recorded, say so with [`ActivityLimit::attached`]: until then
+    /// two at once are both recorded.
+    pub(super) fn attach(&self, what: Attaching, now: Instant) -> Result<bool, ApiError> {
+        if locked(&self.attached).wait(&what, now).is_some() {
             return Ok(false);
         }
-        let spent = locked(&self.attaching).spend(user, now);
+        let spent = locked(&self.attaching).spend(what.user, now);
         spent.map(|()| true).map_err(ApiError::TooMany)
     }
 
-    pub(super) fn attached(&self, user: Uuid, terminal: TerminalId, now: Instant) {
-        locked(&self.attached).add((user, terminal), now);
+    pub(super) fn attached(&self, what: Attaching, now: Instant) {
+        locked(&self.attached).add(what, now);
     }
 }
 
@@ -564,11 +579,26 @@ mod tests {
         assert_eq!(wait(limit.change(bob, after(20))), 0);
         assert_eq!(changes(after(60)), 0);
 
-        let terminal = |number| TerminalId(Uuid::from_u128(number));
-        let attach = |user, number, now| limit.attach(user, terminal(number), now);
+        let what = |user, number| Attaching {
+            user,
+            system: SystemId(Uuid::from_u128(1)),
+            terminal: TerminalId(Uuid::from_u128(number)),
+            from: origin(Some([192, 0, 2, 1].into())),
+        };
+        let attach = |user, number, now| limit.attach(what(user, number), now);
         // Until it is recorded, it is to be.
         assert!(attach(ann, 1, start).unwrap() && attach(ann, 1, start).unwrap());
-        limit.attached(ann, terminal(1), start);
+        limit.attached(what(ann, 1), start);
+        let on_another_system = Attaching {
+            system: SystemId(Uuid::from_u128(2)),
+            ..what(ann, 1)
+        };
+        assert!(limit.attach(on_another_system, start).unwrap());
+        let from_elsewhere = Attaching {
+            from: origin(Some([192, 0, 2, 2].into())),
+            ..what(ann, 1)
+        };
+        assert!(limit.attach(from_elsewhere, start).unwrap());
         assert!(!attach(ann, 1, after(599)).unwrap());
         assert!(attach(bob, 1, after(599)).unwrap());
         assert!(attach(ann, 1, after(600)).unwrap());
