@@ -84,6 +84,14 @@ pub fn table() -> Vec<Route> {
         route(Method::GET, "/healthz", Access::Public, get(healthz)),
         route(Method::GET, "/", Access::Public, get(page::index)),
         route(Method::GET, "/app.js", Access::Public, get(page::script)),
+        route(Method::GET, "/app.css", Access::Public, get(page::style)),
+        route(Method::GET, "/logo.svg", Access::Public, get(page::logo)),
+        route(
+            Method::GET,
+            "/shell.js",
+            Access::Public,
+            get(page::shell_script),
+        ),
         route(
             Method::GET,
             page::TERMINAL,

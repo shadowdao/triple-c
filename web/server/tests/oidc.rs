@@ -581,7 +581,15 @@ async fn an_error_from_the_provider_is_not_reflected() {
         );
         assert!(reply.headers.contains_key(header::CONTENT_SECURITY_POLICY));
         let page = reply.text();
-        for text in ["<script", "alert", "access_denied", "<b>", "hi&", "style"] {
+        for text in [
+            "<script",
+            "alert",
+            "access_denied",
+            "<b>",
+            "hi&",
+            "<style",
+            "style=",
+        ] {
             assert!(!page.contains(text), "{page}");
         }
         // The attempt is used up.

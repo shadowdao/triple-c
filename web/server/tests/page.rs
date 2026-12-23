@@ -24,6 +24,9 @@ async fn the_page_and_its_script_are_served_with_their_types() {
     for (path, kind) in [
         ("/", "text/html; charset=utf-8"),
         ("/app.js", "text/javascript; charset=utf-8"),
+        ("/app.css", "text/css; charset=utf-8"),
+        ("/logo.svg", "image/svg+xml"),
+        ("/shell.js", "text/javascript; charset=utf-8"),
         ("/terminal", "text/html; charset=utf-8"),
         ("/terminal.js", "text/javascript; charset=utf-8"),
         ("/xterm.js", "text/javascript; charset=utf-8"),
@@ -38,28 +41,77 @@ async fn the_page_and_its_script_are_served_with_their_types() {
     }
 }
 
+/// The ways to make HTML of a text, or to run it.
+const UNSAFE_WAYS: [&str; 7] = [
+    "innerHTML",
+    "outerHTML",
+    "insertAdjacentHTML",
+    "document.write",
+    "eval(",
+    "Function(",
+    "setAttribute",
+];
+
+/// The policy would block them.
+fn has_nothing_inline(page: &str) -> bool {
+    !page.contains("<style") && !page.contains("style=") && !page.contains("<script>")
+}
+
 #[tokio::test]
-async fn the_page_has_no_inline_script_or_style_and_needs_nothing_from_elsewhere() {
+async fn the_sign_in_page_has_nothing_inline() {
     let page = get("/").await;
     let page = page.text();
-    // The policy would block them.
+    assert!(has_nothing_inline(page));
     assert_eq!(page.matches("<script").count(), 1, "{page}");
     assert!(page.contains(r#"<script src="/app.js" defer></script>"#));
-    assert!(!page.contains("<style") && !page.contains("style="));
     assert!(page.contains(r#"href="/auth/sign-in""#));
-    // Shown by the script to somebody who is signed in.
-    assert!(page.contains(r#"<button id="sign-out" type="button" hidden>"#));
     let script = get("/app.js").await;
-    for text in [page, script.text()] {
-        assert!(!text.contains("http://") && !text.contains("https://"));
-    }
-    // What the provider says about the user is only ever text.
     let script = script.text();
-    for unsafe_way in ["innerHTML", "outerHTML", "insertAdjacentHTML", "write("] {
-        assert!(!script.contains(unsafe_way), "{unsafe_way}");
-    }
     assert!(script.contains("textContent") && script.contains("/api/me"));
-    assert!(script.contains(r#"fetch("/api/sign-out", { method: "POST" })"#));
+}
+
+/// Somebody who comes back from the provider in vain sees it. Without a state
+/// in its address nothing is looked up.
+#[tokio::test]
+async fn a_failed_sign_in_has_a_page_with_the_reason_and_nothing_inline() {
+    let reply = get("/auth/callback").await;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST);
+    let page = reply.text();
+    assert!(has_nothing_inline(page) && !page.contains("<script"));
+    assert!(page.contains("<h1>Sign-in failed</h1>"));
+    assert!(page.contains("<p>This sign-in has expired, was already used, or was started"));
+    assert!(!page.contains("{message}"));
+    assert!(page.contains(r#"href="/app.css""#) && page.contains(r#"href="/auth/sign-in""#));
+}
+
+#[tokio::test]
+async fn the_pages_need_nothing_from_elsewhere() {
+    for path in [
+        "/",
+        "/app.js",
+        "/app.css",
+        "/shell.js",
+        "/terminal",
+        "/terminal.js",
+        "/auth/callback",
+    ] {
+        let reply = get(path).await;
+        let text = reply.text();
+        for elsewhere in ["http://", "https://", "url(", "@import"] {
+            assert!(!text.contains(elsewhere), "{path}: {elsewhere}");
+        }
+    }
+}
+
+/// What the provider, the service and a system say is only ever text.
+#[tokio::test]
+async fn the_scripts_make_no_html() {
+    for path in ["/app.js", "/shell.js", "/terminal.js"] {
+        let script = get(path).await;
+        for unsafe_way in UNSAFE_WAYS {
+            assert!(!script.text().contains(unsafe_way), "{path}: {unsafe_way}");
+        }
+    }
 }
 
 /// xterm.js puts its colours and sizes into style elements of its own.
@@ -68,6 +120,10 @@ async fn only_the_terminal_page_allows_inline_styles_and_none_inline_scripts() {
     for path in [
         "/",
         "/app.js",
+        "/app.css",
+        "/logo.svg",
+        "/shell.js",
+        "/auth/callback",
         "/terminal",
         "/terminal.js",
         "/terminal/",
@@ -95,32 +151,25 @@ async fn only_the_terminal_page_allows_inline_styles_and_none_inline_scripts() {
 }
 
 #[tokio::test]
-async fn the_terminal_page_has_no_inline_script_and_needs_nothing_from_elsewhere() {
+async fn the_terminal_page_has_its_scripts_and_nothing_inline() {
     let page = get("/terminal").await;
     let page = page.text();
-    let scripts = ["/xterm.js", "/xterm-addon-fit.js", "/terminal.js"];
+    assert!(has_nothing_inline(page));
+    let scripts = [
+        "/xterm.js",
+        "/xterm-addon-fit.js",
+        "/shell.js",
+        "/terminal.js",
+    ];
     assert_eq!(page.matches("<script").count(), scripts.len());
     for script in scripts {
         let tag = format!(r#"<script src="{script}" defer></script>"#);
         assert!(page.contains(&tag), "{script}");
     }
-    let script = get("/terminal.js").await;
+    assert!(page.contains(r#"<button id="sign-out" type="button">"#));
+    let script = get("/shell.js").await;
     let script = script.text();
-    for text in [page, script] {
-        assert!(!text.contains("http://") && !text.contains("https://"));
-    }
-    // What the service and a system say is only ever text.
-    for unsafe_way in [
-        "innerHTML",
-        "outerHTML",
-        "insertAdjacentHTML",
-        "document.write",
-        "eval(",
-        "Function(",
-        "setAttribute",
-    ] {
-        assert!(!script.contains(unsafe_way), "{unsafe_way}");
-    }
+    assert!(script.contains(r#"fetch("/api/sign-out", { method: "POST" })"#));
 }
 
 /// They are as they came: see static/vendor/README.md.

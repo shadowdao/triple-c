@@ -4,15 +4,18 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
-<title>Triple-C</title>
+<title>Sign in to Triple-C</title>
+<link rel="icon" type="image/svg+xml" href="/logo.svg">
+<link rel="stylesheet" href="/app.css">
 <script src="/app.js" defer></script>
 </head>
-<body>
+<body class="sign-in-page">
+<main class="frame">
 <h1>Triple-C</h1>
+<p>Open Claude Code and shell terminals on your own machines, in your browser.</p>
 <noscript><p>This page needs JavaScript.</p></noscript>
-<p id="status" role="status"></p>
-<p id="signed-out" hidden><a href="/auth/sign-in">Sign in</a></p>
-<dl id="me" hidden></dl>
-<p><button id="sign-out" type="button" hidden>Sign out</button></p>
+<p id="status" class="message" role="status"></p>
+<p id="signed-out" class="prompt" hidden><a class="button primary" href="/auth/sign-in">Sign in</a></p>
+</main>
 </body>
 </html>
