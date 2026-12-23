@@ -14,6 +14,7 @@ no TLS of its own and writes no files.
 - [Authentik](#authentik)
 - [Microsoft Entra ID](#microsoft-entra-id)
 - [Who may sign in, and what they may do](#who-may-sign-in-and-what-they-may-do)
+- [Terminals](#terminals)
 - [Reverse proxy](#reverse-proxy)
 - [Private certificate authority](#private-certificate-authority)
 - [Backups](#backups)
@@ -94,10 +95,15 @@ OpenID Connect provider.
 The database password is set when the database is first created. Changing the two files later does
 not change it in the database.
 
-To update: get the new source, then `docker compose up -d --build`. With an image of your own for a
+To update: [back up the database](#backups), get the new source, then
+`docker compose up -d --build`. With an image of your own for a
 [private certificate authority](#private-certificate-authority), that is not enough: follow the
 steps there instead. Sessions survive a restart. When the service is stopped, running requests get
 10 seconds to finish.
+
+**An older version does not start on a database that a newer one has changed**: it stops with
+`migration 5 was previously applied but is missing`, or another number. The way back to it is the
+[backup](#backups) from before the update.
 
 The log is in `docker compose logs web`, and Docker keeps at most 50 MB of it for each container.
 Sign-in callbacks that anybody could have made up are only counted there, once a minute. To see why
@@ -133,13 +139,14 @@ takes precedence over `TCW_ALLOW_ALL_USERS`**: if both are set, only its members
 in.
 
 `TCW_TRUSTED_PROXIES` matters. The activity log records the address each request came from: the
-connection's own, or, if that is a listed proxy, the one the proxy gives in `X-Forwarded-For`
-(the rightmost that is not itself listed). Without the setting every entry has the proxy's
-address, and requests that reached the proxy over plain HTTP are not noticed. List only your
-proxies: whoever is listed can claim any address. The address is shown to admins, and limits
-failed connections from systems (`/connect`): after 30 in 10 minutes an address is refused until
-the 10 minutes are over. Without the setting that is the proxy's address, so a single stranger
-could keep every system out. **The log keeps addresses for a year**, like the rest of each entry.
+connection's own, or, if that is a listed proxy, the one the proxy gives in `X-Forwarded-For` (the
+rightmost that is not itself listed). Without the setting every entry has the proxy's address, and
+requests that reached the proxy over plain HTTP are not noticed. List only your proxies: whoever is
+listed can claim any address. The address is shown to admins, and limits failed connections from
+systems (`/connect`): after 30 in 10 minutes an address is refused until the 10 minutes are over,
+but for systems that were connected within the last hour. Without the setting that is the proxy's
+address, so a single stranger could keep every other system out, and after a restart of the service
+all of them. **The log keeps addresses for a year**, like the rest of each entry.
 
 `compose.yml` passes on the settings above that come from `.env`. It sets the three secrets as
 `_FILE` variables itself. Change `TCW_LISTEN` there only if you also change the published port.
@@ -299,6 +306,28 @@ The first answers `{"ended":1}`, with the number of sessions. The second answers
 worked; `false` instead of `true` unblocks. The `Origin` header is necessary: without it, changes
 are refused as `forbidden`. At the end, `unset TCW_COOKIE` and sign out on the page.
 
+## Terminals
+
+`/terminal` lists your terminals and attaches to them. A terminal runs on its system and goes on
+when nobody is attached.
+
+- **What scrolled away while you were not attached is not shown.** Attaching, also after a lost
+  connection, shows what is on the terminal's screen at that moment, and what is printed from then
+  on.
+- You can be attached to 20 terminals at once, and a system can have 20.
+- The activity log records who created, ended and attached to which terminal, never its name or what
+  is in it. Attaching to the same terminal again within 10 minutes is not recorded again, also when
+  the page does it by itself after a lost connection.
+- Creating and ending terminals and disconnecting systems together are limited to 30 a minute for
+  each user; more are answered with status 429.
+
+**Memory.** The service buffers what systems and browsers send, and a hostile system can make it
+hold at most 89 MiB for each connection. A user can have 50 of those, so the bound is about 4.3 GiB
+for each user; about 1 to 1.6 GiB of that is estimated to be reachable. `compose.example.yml`
+therefore limits the service to 2 GiB. If it reaches that, it is ended and started again: people are
+attached again by themselves, and nothing in the terminals is lost. If you made your `compose.yml`
+before that limit was in the example, add `mem_limit: 2g` to `web`.
+
 ## Reverse proxy
 
 The service expects a proxy that:
@@ -318,12 +347,14 @@ The service expects a proxy that:
   own, but one for everybody together: 20 requests a second after a burst of 60, and 16 in
   progress; more are answered with status 429. Without a limit for each address, one client can
   use that up and keep others from signing in. Open sessions are not affected;
-- passes on `Authorization`, with which systems prove themselves at `/connect`, and does not log
-  it. A limit for each address on that path is optional, because the service has one for failed
-  attempts. If you set one, or a limit on open connections, leave room for all systems behind one
-  address: each keeps one connection open, and all reconnect when the service restarts. Many addresses together can still use up the service's limit for
-  everybody (20 attempts a second after a burst of 200, and 32 in progress), which keeps systems
-  from connecting but not people from signing in;
+- passes on `Authorization`, with which systems prove themselves at `/connect`, and does not log it.
+  A limit for each address on that path is optional, because the service has two of its own: 30
+  failed attempts in 10 minutes for each address, and 10 attempts a minute for each credential. If
+  you set one, or a limit on open connections, leave room for all systems behind one address: each
+  keeps one connection open, and all reconnect when the service restarts. One address or one system
+  cannot use up the service's limit for everybody (20 attempts a second after a burst of 200, and 32
+  in progress). Many addresses, or many systems with good credentials, together still can, which
+  keeps systems from connecting but not people from signing in;
 - **limits how long a client may take to send its request headers**: the service's own limit, 10
   seconds, only sees the proxy's connections. It also closes connections that are idle for that
   long, so the proxy should not keep them open for later requests. The examples do not;
@@ -362,6 +393,8 @@ server {
         proxy_set_header Connection $tcw_connection;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_read_timeout 1h;     # WebSockets
+        proxy_send_timeout 1h;
     }
 
     location /auth/ {
@@ -517,13 +550,29 @@ Back up two things, **and keep them apart**: together they reveal every stored s
 
 2. The master key, `secrets/master_key`, once: it does not change.
 
-To restore, with the same master key:
+To restore, with the same master key, **replace the whole database**. First see that the backup can
+be read; this must print a list:
+
+```sh
+docker compose exec -T db pg_restore --list < tcw-2030-01-01.dump
+```
+
+Then:
 
 ```sh
 docker compose stop web
-docker compose exec -T db pg_restore -U tcw -d tcw --clean --if-exists < tcw-2030-01-01.dump
+docker compose exec -T db dropdb -U tcw tcw
+docker compose exec -T db createdb -U tcw tcw
+docker compose exec -T db pg_restore -U tcw -d tcw --exit-on-error < tcw-2030-01-01.dump
 docker compose start web
 ```
+
+Do not restore into the existing database with `pg_restore --clean`: it leaves the tables that the
+backup does not know, and after that a newer version does not start.
+
+**To go back to an older version**, use a backup from before the update, and instead of the last
+line get the older source and run `docker compose up -d --build`. What was saved since the backup is
+lost. The newer version can be started on the restored database at any time, and changes it again.
 
 **A lost master key loses every stored secret.** A database without its key cannot be used with a
 new one; you would have to start with an empty database.

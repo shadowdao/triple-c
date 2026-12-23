@@ -37,6 +37,8 @@ services:
     read_only: true
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
+    # See "Memory" in README.md.
+    mem_limit: 2g
     # Running requests get 10 seconds to finish.
     stop_grace_period: 15s
     logging:

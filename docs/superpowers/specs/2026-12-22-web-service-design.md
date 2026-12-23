@@ -128,11 +128,12 @@ it runs inside, next to the agent.
 
 1. At creation the service makes a one-time enrolment token, stored hashed, bound to one system
    and expiring after 30 minutes.
-2. The connector opens a WebSocket over TLS to the service's **agent URL** and swaps the token for a
-   per-system credential. **Workspace code can read that credential**: `claude` has passwordless
-   sudo, and on a VM the Docker socket gives it the whole machine. Its narrow scope is the
-   protection, not where it is kept. On a VM or EC2 instance it is on the OS disk; on Fargate each
-   start enrols again.
+2. The connector makes a per-system credential, saves it, and opens a WebSocket over TLS to the
+   service's **agent URL** with both. The token enrols the credential, once; the service keeps only
+   hashes, and from then on the credential alone is presented. **Workspace code can read that
+   credential**: `claude` has passwordless sudo, and on a VM the Docker socket gives it the whole
+   machine. Its narrow scope is the protection, not where it is kept. On a VM or EC2 instance it is
+   on the OS disk; on Fargate each start enrols again.
 3. The connection is **yamux inside one WebSocket**. The service opens each stream, which becomes a
    plain connection to the agent on loopback, so existing agent client code works as is. Bulk
    transfers slow terminals sharing the connection (median 104 ms in the spike), so they are

@@ -1556,9 +1556,12 @@ certificate profile, and a client secret with an expiry. Four things are load-be
 
 ## Web service (`web/`)
 
-A multi-user web service (Rust, axum, PostgreSQL), separate from the desktop app: its own crate in
-`web/server`, its own workflow (`.gitea/workflows/web.yml`), deployment in `web/README.md`. Design:
-`docs/superpowers/specs/2026-12-22-web-service-design.md`.
+A multi-user web service (Rust, axum, PostgreSQL), separate from the desktop app: its own workflow
+(`.gitea/workflows/web.yml`), deployment in `web/README.md`. Design:
+`docs/superpowers/specs/2026-12-22-web-service-design.md`. Four crates, each with its own lock file and
+tests: `web/server` (the service), `web/connector` (runs on a system and dials out to the service),
+`web/mux` (the connection those two share) and `web/e2e` (tests of the service with the real
+`container/triple-c-agent`).
 
 - **Every route is a row of `routes::table()`** (`web/server/src/routes/mod.rs`) with its method,
   access (`Public`, `SignedIn`, `Admin`), whether its path names somebody's object, and its body
@@ -1579,7 +1582,7 @@ docker run -d --name tcw-test-pg -e POSTGRES_PASSWORD=tcw -p 127.0.0.1:5432:5432
 export TCW_TEST_DATABASE_URL=postgres://postgres:tcw@127.0.0.1:5432/postgres
 cd web/server
 cargo fmt --check && cargo clippy --locked --all-targets -- -D warnings
-cargo test --locked                       # what CI runs
+cargo test --locked                       # what CI runs, also in ../mux, ../connector and ../e2e
 cargo test --locked -- --include-ignored  # plus the two live tests
 docker build -t triple-c-web ..           # the image
 ```
