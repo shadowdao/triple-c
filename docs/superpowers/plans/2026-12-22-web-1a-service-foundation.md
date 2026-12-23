@@ -105,7 +105,7 @@ Any variable may instead be given as `<NAME>_FILE`; setting both is an error.
 
 **Interfaces — Produces:**
 - `db::connect(url: &str) -> Result<PgPool>`, which also runs migrations; `common::test_db() -> PgPool`
-- `activity::record(tx: &mut PgConnection, entry: Entry) -> Result<()>`. Callers pass the transaction making the change, so neither can be saved without the other.
+- `activity::record(tx: &mut Transaction<'_, Postgres>, entry: Entry) -> Result<()>`. Callers pass the transaction making the change, so neither can be saved without the other.
 - `struct Entry { actor: Actor, action: &'static str, target: Option<Target>, result: Outcome, detail: serde_json::Value }`
 - `activity::list(pool, before: Option<i64>, limit: u32) -> Vec<Row>` (limit capped at 200); `activity::prune(pool, older_than: Duration) -> u64`
 
