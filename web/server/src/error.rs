@@ -2,7 +2,9 @@
 //!
 //! An `Internal` cause is logged, so it must never be built from a secret value.
 
-use axum::http::StatusCode;
+use std::time::Duration;
+
+use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 
@@ -17,6 +19,8 @@ pub enum ApiError {
     Conflict(String),
     TooLarge,
     Timeout,
+    /// Over a limit that has room again after this long.
+    TooMany(Duration),
     Internal(anyhow::Error),
 }
 
@@ -42,6 +46,10 @@ fn is_deadlock(cause: &anyhow::Error) -> bool {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
+        let wait = match self {
+            ApiError::TooMany(wait) => Some(wait.as_secs_f64().ceil().max(1.0) as u64),
+            _ => None,
+        };
         let (status, message) = match self {
             ApiError::NotFound => (StatusCode::NOT_FOUND, "not found".into()),
             ApiError::Forbidden => (StatusCode::FORBIDDEN, "forbidden".into()),
@@ -57,12 +65,17 @@ impl IntoResponse for ApiError {
                 StatusCode::REQUEST_TIMEOUT,
                 "the request took too long".into(),
             ),
+            ApiError::TooMany(_) => (
+                StatusCode::TOO_MANY_REQUESTS,
+                "too many attempts; try again later".into(),
+            ),
             ApiError::Internal(cause) => {
                 tracing::error!("internal error: {cause:#}");
                 (StatusCode::INTERNAL_SERVER_ERROR, "internal error".into())
             }
         };
-        (status, Json(serde_json::json!({ "error": message }))).into_response()
+        let wait = wait.map(|seconds| [(header::RETRY_AFTER, seconds.to_string())]);
+        (status, wait, Json(serde_json::json!({ "error": message }))).into_response()
     }
 }
 
@@ -115,10 +128,25 @@ mod tests {
                 StatusCode::REQUEST_TIMEOUT,
                 "the request took too long",
             ),
+            (
+                ApiError::TooMany(Duration::from_secs(1)),
+                StatusCode::TOO_MANY_REQUESTS,
+                "too many attempts; try again later",
+            ),
         ] {
             let expected = serde_json::json!({ "error": message });
             assert_eq!(render(error).await, (status, expected));
         }
+    }
+
+    #[test]
+    fn retry_after_is_whole_seconds_rounded_up() {
+        for (millis, expected) in [(0, "1"), (1000, "1"), (1001, "2"), (600_000, "600")] {
+            let response = ApiError::TooMany(Duration::from_millis(millis)).into_response();
+            assert_eq!(response.headers()[header::RETRY_AFTER], expected);
+        }
+        let other = ApiError::Timeout.into_response();
+        assert!(!other.headers().contains_key(header::RETRY_AFTER));
     }
 
     #[tokio::test]

@@ -17,6 +17,7 @@ use uuid::Uuid;
 
 mod common;
 
+use common::enrol::{add_system, connect, enrol, with_credential};
 use common::provider::Provider;
 use common::{add_user, send, Client, COOKIE, ORIGIN};
 
@@ -65,6 +66,10 @@ fn routes() -> Vec<Route> {
 /// route accepts. Every object route needs an arm here.
 async fn fixture_for(pool: &PgPool, path: &str, owner: Uuid) -> (String, Value) {
     match path {
+        "/api/systems/{id}/disconnect" => {
+            let system = add_system(pool, owner, "box").await;
+            (path.replace("{id}", &system.0.to_string()), json!({}))
+        }
         TEST_OBJECT | "/api/secrets/{id}" => {
             let id = Uuid::new_v4();
             sqlx::query(
@@ -103,7 +108,9 @@ async fn every_route_enforces_its_access() {
     let router = router_from(state, routes());
     let user = add_user(&pool, "user", false, &[]).await;
     let admin = add_user(&pool, "admin", true, &[]).await;
-    let (mut public, mut signed_in, mut admins) = (0, 0, 0);
+    let system = add_system(&pool, user, "box").await;
+    let (credential, ..) = enrol(&pool, system).await;
+    let (mut public, mut signed_in, mut admins, mut connectors) = (0, 0, 0, 0);
 
     for route in routes() {
         let name = format!("{} {}", route.method, route.path);
@@ -146,13 +153,25 @@ async fn every_route_enforces_its_access() {
                 assert!(served(admin), "{name}: {admin}");
                 admins += 1;
             }
+            Access::Connector => {
+                assert_eq!(anonymous, StatusCode::UNAUTHORIZED, "{name}");
+                // No session is any use here.
+                assert_eq!(user, StatusCode::UNAUTHORIZED, "{name}");
+                let admin = status(by_admin).await;
+                assert_eq!(admin, StatusCode::UNAUTHORIZED, "{name}");
+                assert_eq!((&route.method, &*url), (&Method::GET, "/connect"));
+                let machine = with_credential(&credential);
+                let machine = connect(&router, "192.0.2.7", &machine).await.status;
+                assert!(served(machine), "{name}: {machine}");
+                connectors += 1;
+            }
         }
         assert!(
             route.object || route.access == Access::Admin || !route.path.contains('{'),
             "{name} names something: mark it `object`, so that its ownership check is tested"
         );
     }
-    assert!(public > 0 && signed_in > 0 && admins > 0);
+    assert!(public > 0 && signed_in > 0 && admins > 0 && connectors > 0);
 
     common::drop_test_db(pool).await;
 }

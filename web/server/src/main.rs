@@ -15,7 +15,7 @@ const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 const GRACE: Duration = Duration::from_secs(10);
 /// How long a client has to send the headers of a request.
 const HEADER_TIMEOUT: Duration = Duration::from_secs(10);
-/// How often the log says how many sign-ins were turned away.
+/// How often the log says how many sign-ins and machines were turned away.
 const REPORT_EVERY: Duration = Duration::from_secs(60);
 /// How long activity entries are kept.
 const ACTIVITY_KEPT: Duration = Duration::from_secs(365 * 24 * 60 * 60);
@@ -57,6 +57,10 @@ async fn run() -> Result<(), String> {
     };
     tokio::spawn(routes::report_turned_away(
         state.turned_away.clone(),
+        REPORT_EVERY,
+    ));
+    tokio::spawn(routes::report_refused_connections(
+        state.refused_connections.clone(),
         REPORT_EVERY,
     ));
     let app = triple_c_web::app(state);

@@ -22,6 +22,7 @@ use uuid::Uuid;
 
 mod common;
 
+use common::enrol::{add_system, authenticate, enrol, with_credential};
 use common::sign_in::count;
 use common::{add_user, process_id, send, wait_for_blocked, Client, Reply, COOKIE, ORIGIN};
 
@@ -294,6 +295,42 @@ async fn a_change_to_a_secret_needs_authority_when_it_is_made() {
 
             common::drop_test_db(pool).await;
         }
+    }
+}
+
+#[tokio::test]
+async fn disconnecting_a_system_needs_authority_when_it_is_done() {
+    for lose in [
+        "UPDATE users SET blocked = true",
+        "DELETE FROM sessions",
+        "UPDATE sessions SET last_seen_at = now() - interval '13 hours'",
+    ] {
+        let pool = common::test_db().await;
+        let router = router(common::state(pool.clone()));
+        let ann = add_user(&pool, "ann", false, &[]).await;
+        let system = add_system(&pool, ann, "box").await;
+        let (credential, ..) = enrol(&pool, system).await;
+        let client = Client::signed_in(&router, &pool, ann).await;
+        let entries = count(&pool, "activity").await;
+
+        let path = format!("/api/systems/{}/disconnect", system.0);
+        let pending = Pending::start(&router, &client, Method::POST, path).await;
+        sqlx::query(sqlx::AssertSqlSafe(lose.to_owned()))
+            .execute(&pool)
+            .await
+            .unwrap();
+        let reply = pending.finish("").await;
+
+        assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "{lose}");
+        assert_eq!(count(&pool, "activity").await, entries, "{lose}");
+        sqlx::query("UPDATE users SET blocked = false")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let found = authenticate(&pool, &with_credential(&credential)).await;
+        assert!(found.is_some(), "{lose}");
+
+        common::drop_test_db(pool).await;
     }
 }
 

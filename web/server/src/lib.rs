@@ -19,6 +19,7 @@ pub mod log;
 pub mod routes;
 pub mod secrets;
 pub mod serve;
+pub mod systems;
 pub mod teams;
 pub mod users;
 
@@ -36,6 +37,12 @@ pub struct AppState {
     /// Sign-in callbacks refused since [`routes::report_turned_away`] last
     /// looked.
     pub turned_away: Arc<AtomicU64>,
+    /// For machines, apart from `sign_in_limit`, so that neither they nor
+    /// people can use up what the other needs.
+    pub connect_limit: Arc<routes::ConnectLimit>,
+    /// Connections refused since [`routes::report_refused_connections`] last
+    /// looked.
+    pub refused_connections: Arc<AtomicU64>,
     /// [`BODY_TIMEOUT`], except in tests.
     pub body_timeout: Duration,
 }
@@ -50,6 +57,8 @@ impl AppState {
             config: Arc::new(config),
             sign_in_limit: Arc::default(),
             turned_away: Arc::default(),
+            connect_limit: Arc::default(),
+            refused_connections: Arc::default(),
             body_timeout: BODY_TIMEOUT,
         })
     }

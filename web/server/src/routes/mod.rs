@@ -1,6 +1,9 @@
 //! Every route the service answers, in one table with who may use it.
 
 use std::convert::Infallible;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
 
 use axum::extract::{DefaultBodyLimit, Request, State};
 use axum::http::{header, HeaderName, HeaderValue, Method};
@@ -17,6 +20,7 @@ use crate::serve::Peer;
 use crate::AppState;
 
 mod activity;
+pub(crate) mod connect;
 mod extract;
 mod limit;
 mod me;
@@ -24,10 +28,12 @@ mod page;
 mod receive;
 mod secrets;
 mod sign_in;
+mod systems;
 mod teams;
 mod users;
 
-pub use limit::SignInLimit;
+pub use connect::report_refused as report_refused_connections;
+pub use limit::{ConnectLimit, SignInLimit};
 pub use sign_in::{prune as prune_sign_ins, report_turned_away};
 
 /// The body limit of a route that takes no body: enough for what a client may
@@ -178,6 +184,27 @@ pub fn table() -> Vec<Route> {
         },
         route(
             Method::GET,
+            "/api/systems",
+            Access::SignedIn,
+            get(systems::list),
+        ),
+        Route {
+            object: true,
+            ..route(
+                Method::POST,
+                "/api/systems/{id}/disconnect",
+                Access::SignedIn,
+                post(systems::disconnect),
+            )
+        },
+        route(
+            Method::GET,
+            "/connect",
+            Access::Connector,
+            get(connect::connect),
+        ),
+        route(
+            Method::GET,
             "/api/activity",
             Access::Admin,
             get(activity::list),
@@ -287,6 +314,20 @@ async fn https_only(State(state): State<AppState>, request: Request, next: Next)
     let path = path.filter(|path| path.starts_with('/')).unwrap_or("/");
     let base = public_url.as_str().trim_end_matches('/');
     Redirect::permanent(&format!("{base}{path}")).into_response()
+}
+
+/// Logs, once in every `period`, how many of `what` there were in it, if there
+/// were any. Never returns.
+async fn report(count: Arc<AtomicU64>, period: Duration, what: &str) {
+    let mut periods = tokio::time::interval(period);
+    loop {
+        periods.tick().await;
+        let count = count.swap(0, Ordering::Relaxed);
+        if count > 0 {
+            let seconds = period.as_secs();
+            tracing::info!("{what} in the last {seconds} seconds: {count}");
+        }
+    }
 }
 
 async fn healthz() -> Json<serde_json::Value> {

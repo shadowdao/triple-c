@@ -1,0 +1,822 @@
+//! Which machine a connection comes from, and how it came to be that.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::http::{header, HeaderMap, StatusCode};
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+use chrono::{TimeDelta, Utc};
+use serde_json::json;
+use sqlx::postgres::PgPoolOptions;
+use sqlx::PgPool;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use triple_c_web::routes::{router, ConnectLimit};
+use triple_c_web::serve::serve;
+use triple_c_web::systems::{self, CredentialId, Presented, State, SystemId};
+
+mod common;
+
+use common::enrol::{
+    add_system, authenticate, authenticate_at, connect, connect_with, enrol, new_credential,
+    new_token, with_credential, with_token, ADMITTED,
+};
+use common::sign_in::{count, entries};
+use common::{add_user, process_id, wait_for_blocked, Reply, COOKIE, ORIGIN};
+
+const HOME: &str = "192.0.2.7";
+
+/// The states of a system's credentials, oldest first.
+async fn states(pool: &PgPool, system: SystemId) -> Vec<String> {
+    sqlx::query_scalar("SELECT state FROM credentials WHERE system_id = $1 ORDER BY created_at")
+        .bind(system.0)
+        .fetch_all(pool)
+        .await
+        .unwrap()
+}
+
+async fn activate(pool: &PgPool, credential: CredentialId) -> bool {
+    let mut tx = pool.begin().await.unwrap();
+    let activated = systems::activate(&mut tx, credential).await.unwrap();
+    tx.commit().await.unwrap();
+    activated
+}
+
+async fn revoke_all(pool: &PgPool, system: SystemId) {
+    let mut tx = pool.begin().await.unwrap();
+    systems::revoke_all(&mut tx, system).await.unwrap();
+    tx.commit().await.unwrap();
+}
+
+#[tokio::test]
+async fn token_works_once() {
+    let pool = common::test_db().await;
+    let owner = add_user(&pool, "ann", false, &[]).await;
+    let system = add_system(&pool, owner, "box").await;
+    let other = add_system(&pool, owner, "other").await;
+    let token = new_token(&pool, system).await;
+    let credential = new_credential();
+    // Before the token is used, the credential is nothing.
+    assert_eq!(
+        authenticate(&pool, &with_credential(&credential)).await,
+        None
+    );
+
+    let router = router(common::state(pool.clone()));
+    let reply = connect(&router, HOME, &with_token(&token, &credential)).await;
+
+    assert_eq!(reply.status, ADMITTED);
+    let found = authenticate(&pool, &with_credential(&credential)).await;
+    let (found, _, state) = found.unwrap();
+    assert_eq!((found, state), (system, State::Active));
+    // Not for a second machine.
+    let second = new_credential();
+    let refused = authenticate(&pool, &with_token(&token, &second)).await;
+    assert_eq!(refused, None);
+    assert_eq!(authenticate(&pool, &with_credential(&second)).await, None);
+    assert_eq!(states(&pool, system).await, ["active"]);
+    assert!(states(&pool, other).await.is_empty());
+
+    let entries = entries(&pool).await;
+    let [entry] = &entries[..] else {
+        panic!("{entries:?}")
+    };
+    assert_eq!((&*entry.action, &*entry.result), ("enrol", "ok"));
+    assert_eq!((entry.actor_id, &*entry.actor_label), (None, "connector"));
+    assert_eq!(entry.address.as_deref(), Some(HOME));
+    assert_eq!(entry.target_kind.as_deref(), Some("system"));
+    assert_eq!(entry.target_id, Some(system.0));
+    assert_eq!(entry.target_label.as_deref(), Some("box"));
+    assert_eq!(entry.detail, json!({ "credential": "active" }));
+
+    common::drop_test_db(pool).await;
+}
+
+#[tokio::test]
+async fn lost_answer_can_be_repeated_with_the_same_credential() {
+    let pool = common::test_db().await;
+    let owner = add_user(&pool, "ann", false, &[]).await;
+    let system = add_system(&pool, owner, "box").await;
+    let authorization = with_token(&new_token(&pool, system).await, &new_credential());
+
+    let first = authenticate(&pool, &authorization).await;
+    let again = authenticate(&pool, &authorization).await;
+
+    assert!(first.is_some());
+    assert_eq!(first, again);
+    assert_eq!(count(&pool, "credentials").await, 1);
+    assert_eq!(count(&pool, "activity").await, 1);
+    // Until it expires; the credential itself does not.
+    let later = Utc::now() + TimeDelta::minutes(31);
+    assert_eq!(authenticate_at(&pool, &authorization, later).await, None);
+    let (_, credential) = authorization.split_once('.').unwrap();
+    let found = authenticate_at(&pool, &with_credential(credential), later).await;
+    assert_eq!(found, first);
+
+    common::drop_test_db(pool).await;
+}
+
+#[tokio::test]
+async fn spent_token_with_another_credential_is_refused() {
+    let pool = common::test_db().await;
+    let owner = add_user(&pool, "ann", false, &[]).await;
+    let system = add_system(&pool, owner, "box").await;
+    let other = add_system(&pool, owner, "other").await;
+    let token = new_token(&pool, system).await;
+    let credential = new_credential();
+    let first = authenticate(&pool, &with_token(&token, &credential)).await;
+    let (others, ..) = enrol(&pool, other).await;
+
+    // Also not with one that another system has.
+    for wrong in [&new_credential(), &others] {
+        assert_eq!(authenticate(&pool, &with_token(&token, wrong)).await, None);
+    }
+
+    // The first one still works.
+    let again = authenticate(&pool, &with_token(&token, &credential)).await;
+    assert_eq!(again, first);
+    assert_eq!(states(&pool, system).await, ["active"]);
+
+    common::drop_test_db(pool).await;
+}
+
+/// Whoever has two tokens cannot make one credential stand for two systems.
+#[tokio::test]
+async fn a_credential_names_one_system() {
+    let pool = common::test_db().await;
+    let owner = add_user(&pool, "ann", false, &[]).await;
+    let system = add_system(&pool, owner, "box").await;
+    let other = add_system(&pool, owner, "other").await;
+    let (credential, id, _) = enrol(&pool, system).await;
+    let token = new_token(&pool, other).await;
+
+    let refused = authenticate(&pool, &with_token(&token, &credential)).await;
+
+    assert_eq!(refused, None);
+    let found = authenticate(&pool, &with_credential(&credential)).await;
+    assert_eq!(found, Some((system, id, State::Active)));
+    // The token was not spent on it.
+    let found = authenticate(&pool, &with_token(&token, &new_credential())).await;
+    assert_eq!(found.unwrap().0, other);
+
+    common::drop_test_db(pool).await;
+}
+
+#[tokio::test]
+async fn token_expires_after_30_minutes() {
+    let pool = common::test_db().await;
+    let owner = add_user(&pool, "ann", false, &[]).await;
+    let system = add_system(&pool, owner, "box").await;
+    let before = Utc::now();
+    let token = new_token(&pool, system).await;
+    let after = Utc::now();
+    let authorization = with_token(&token, &new_credential());
+
+    let late = after + TimeDelta::minutes(30);
+    assert_eq!(authenticate_at(&pool, &authorization, late).await, None);
+    assert_eq!(count(&pool, "credentials").await, 0);
+    let in_time = before + TimeDelta::minutes(30) - TimeDelta::milliseconds(1);
+    let found = authenticate_at(&pool, &authorization, in_time).await;
+    assert!(found.is_some());
+
+    common::drop_test_db(pool).await;
+}
+
+#[tokio::test]
+async fn new_token_cancels_the_old() {
+    let pool = common::test_db().await;
+    let owner = add_user(&pool, "ann", false, &[]).await;
+    let system = add_system(&pool, owner, "box").await;
+    let other = add_system(&pool, owner, "other").await;
+    let old = new_token(&pool, system).await;
+    let others = new_token(&pool, other).await;
+
+    let new = new_token(&pool, system).await;
+
+    let refused = authenticate(&pool, &with_token(&old, &new_credential())).await;
+    assert_eq!(refused, None);
+    let spent = with_token(&new, &new_credential());
+    assert!(authenticate(&pool, &spent).await.is_some());
+    let found = authenticate(&pool, &with_token(&others, &new_credential())).await;
+    assert_eq!(found.unwrap().0, other);
+    // A spent one is left, for a machine whose answer was lost.
+    new_token(&pool, system).await;
+    assert!(authenticate(&pool, &spent).await.is_some());
+
+    common::drop_test_db(pool).await;
+}
+
+#[tokio::test]
+async fn second_credential_waits_for_activation() {
+    let pool = common::test_db().await;
+    let owner = add_user(&pool, "ann", false, &[]).await;
+    let system = add_system(&pool, owner, "box").await;
+    let (first, first_id, state) = enrol(&pool, system).await;
+    assert_eq!(state, State::Active);
+
+    let (second, second_id, state) = enrol(&pool, system).await;
+
+    assert_eq!(state, State::Pending);
+    let found = authenticate(&pool, &with_credential(&second)).await;
+    assert_eq!(found, Some((system, second_id, State::Pending)));
+    let found = authenticate(&pool, &with_credential(&first)).await;
+    assert_eq!(found, Some((system, first_id, State::Active)));
+    let entries = entries(&pool).await;
+    assert_eq!(entries[1].detail, json!({ "credential": "pending" }));
+
+    common::drop_test_db(pool).await;
+}
+
+#[tokio::test]
+async fn activation_revokes_the_previous() {
+    let pool = common::test_db().await;
+    let owner = add_user(&pool, "ann", false, &[]).await;
+    let system = add_system(&pool, owner, "box").await;
+    let other = add_system(&pool, owner, "other").await;
+    let (first, first_id, _) = enrol(&pool, system).await;
+    let (second, second_id, _) = enrol(&pool, system).await;
+    let (others, ..) = enrol(&pool, other).await;
+
+    assert!(activate(&pool, second_id).await);
+
+    assert_eq!(authenticate(&pool, &with_credential(&first)).await, None);
+    let found = authenticate(&pool, &with_credential(&second)).await;
+    assert_eq!(found, Some((system, second_id, State::Active)));
+    let found = authenticate(&pool, &with_credential(&others)).await;
+    assert_eq!(found.unwrap().2, State::Active);
+    // Again changes nothing, and what was revoked does not come back.
+    assert!(activate(&pool, second_id).await);
+    assert!(!activate(&pool, first_id).await);
+    assert_eq!(states(&pool, system).await, ["revoked", "active"]);
+
+    common::drop_test_db(pool).await;
+}
+
+/// Holds the system's row, so that `count` things that need it are surely
+/// under way at once, and lets go of it.
+macro_rules! at_once {
+    ($pool:expr, $system:expr, $($task:expr),+) => {{
+        let mut hold = $pool.begin().await.unwrap();
+        sqlx::query("SELECT 1 FROM systems WHERE id = $1 FOR UPDATE")
+            .bind($system.0)
+            .execute(&mut *hold)
+            .await
+            .unwrap();
+        let holder = process_id(&mut hold).await;
+        let mut waiting = 0;
+        let tasks = ($({
+            let task = tokio::spawn($task);
+            waiting += 1;
+            wait_for_blocked($pool, holder, waiting).await;
+            task
+        }),+);
+        hold.commit().await.unwrap();
+        tasks
+    }};
+}
+
+#[tokio::test]
+async fn two_simultaneous_enrolments_give_one_credential() {
+    let pool = common::test_db().await;
+    let owner = add_user(&pool, "ann", false, &[]).await;
+    let system = add_system(&pool, owner, "box").await;
+    let token = new_token(&pool, system).await;
+    let attempt = |credential: String| {
+        let (pool, authorization) = (pool.clone(), with_token(&token, &credential));
+        async move { authenticate(&pool, &authorization).await }
+    };
+
+    let (one, two) = at_once!(
+        &pool,
+        system,
+        attempt(new_credential()),
+        attempt(new_credential())
+    );
+
+    let found = [one.await.unwrap(), two.await.unwrap()];
+    assert_eq!(found.iter().flatten().count(), 1, "{found:?}");
+    assert_eq!(states(&pool, system).await, ["active"]);
+
+    // One machine that tries twice at once gets the same answer twice.
+    revoke_all(&pool, system).await;
+    let token = new_token(&pool, system).await;
+    let credential = new_credential();
+    let attempt = || {
+        let (pool, authorization) = (pool.clone(), with_token(&token, &credential));
+        async move { authenticate(&pool, &authorization).await }
+    };
+    let (one, two) = at_once!(&pool, system, attempt(), attempt());
+    let one = one.await.unwrap();
+    assert!(one.is_some());
+    assert_eq!(two.await.unwrap(), one);
+
+    common::drop_test_db(pool).await;
+}
+
+#[tokio::test]
+async fn two_simultaneous_activations_leave_one_active() {
+    let pool = common::test_db().await;
+    let owner = add_user(&pool, "ann", false, &[]).await;
+    let system = add_system(&pool, owner, "box").await;
+    enrol(&pool, system).await;
+    let (_, second, _) = enrol(&pool, system).await;
+    let (_, third, _) = enrol(&pool, system).await;
+    let attempt = |credential| {
+        let pool = pool.clone();
+        async move { activate(&pool, credential).await }
+    };
+
+    let (one, two) = at_once!(&pool, system, attempt(second), attempt(third));
+
+    assert!(one.await.unwrap() && two.await.unwrap());
+    let mut states = states(&pool, system).await;
+    states.sort();
+    assert_eq!(states, ["active", "revoked", "revoked"]);
+
+    common::drop_test_db(pool).await;
+}
+
+/// In whichever order they come.
+#[tokio::test]
+async fn revocation_wins_over_an_enrolment_or_activation_at_the_same_time() {
+    let pool = common::test_db().await;
+    let owner = add_user(&pool, "ann", false, &[]).await;
+    let system = add_system(&pool, owner, "box").await;
+
+    for revoke_first in [true, false] {
+        enrol(&pool, system).await;
+        let (_, pending, _) = enrol(&pool, system).await;
+        let credential = new_credential();
+        let authorization = with_token(&new_token(&pool, system).await, &credential);
+        let revoke = {
+            let pool = pool.clone();
+            async move { revoke_all(&pool, system).await }
+        };
+        let change = {
+            let (pool, authorization) = (pool.clone(), authorization.clone());
+            async move {
+                activate(&pool, pending).await;
+                authenticate(&pool, &authorization).await;
+            }
+        };
+        if revoke_first {
+            let (one, two) = at_once!(&pool, system, revoke, change);
+            one.await.unwrap();
+            two.await.unwrap();
+        } else {
+            let (one, two) = at_once!(&pool, system, change, revoke);
+            two.await.unwrap();
+            one.await.unwrap();
+        }
+        for authorization in [&authorization, &with_credential(&credential)] {
+            assert_eq!(authenticate(&pool, authorization).await, None);
+        }
+        let states = states(&pool, system).await;
+        assert!(states.iter().all(|state| state == "revoked"), "{states:?}");
+    }
+
+    common::drop_test_db(pool).await;
+}
+
+/// The enrolment has done all but commit when the revocation arrives.
+#[tokio::test]
+async fn revocation_catches_an_enrolment_that_is_almost_done() {
+    let pool = common::test_db().await;
+    let owner = add_user(&pool, "ann", false, &[]).await;
+    let system = add_system(&pool, owner, "box").await;
+    let credential = new_credential();
+    let authorization = with_token(&new_token(&pool, system).await, &credential);
+    let mut hold = pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE activity IN EXCLUSIVE MODE")
+        .execute(&mut *hold)
+        .await
+        .unwrap();
+    let holder = process_id(&mut hold).await;
+
+    let enrolment = {
+        let pool = pool.clone();
+        tokio::spawn(async move { authenticate(&pool, &authorization).await })
+    };
+    wait_for_blocked(&pool, holder, 1).await;
+    let revocation = {
+        let pool = pool.clone();
+        tokio::spawn(async move { revoke_all(&pool, system).await })
+    };
+    wait_for_blocked(&pool, holder, 2).await;
+    hold.commit().await.unwrap();
+
+    assert!(enrolment.await.unwrap().is_some());
+    revocation.await.unwrap();
+    assert_eq!(states(&pool, system).await, ["revoked"]);
+    let refused = authenticate(&pool, &with_credential(&credential)).await;
+    assert_eq!(refused, None);
+
+    common::drop_test_db(pool).await;
+}
+
+#[tokio::test]
+async fn revoked_credential_is_refused() {
+    let pool = common::test_db().await;
+    let owner = add_user(&pool, "ann", false, &[]).await;
+    let system = add_system(&pool, owner, "box").await;
+    let other = add_system(&pool, owner, "other").await;
+    let token = new_token(&pool, system).await;
+    let first = new_credential();
+    authenticate(&pool, &with_token(&token, &first)).await;
+    let (second, second_id, _) = enrol(&pool, system).await;
+    let unused = new_token(&pool, system).await;
+    let (others, ..) = enrol(&pool, other).await;
+
+    revoke_all(&pool, system).await;
+
+    for refused in [
+        with_credential(&first),
+        with_credential(&second),
+        // The token it was made with does not bring it back.
+        with_token(&token, &first),
+        with_token(&unused, &new_credential()),
+    ] {
+        assert_eq!(authenticate(&pool, &refused).await, None);
+    }
+    assert!(!activate(&pool, second_id).await);
+    assert!(authenticate(&pool, &with_credential(&others))
+        .await
+        .is_some());
+    // A new token starts afresh.
+    assert_eq!(enrol(&pool, system).await.2, State::Active);
+
+    common::drop_test_db(pool).await;
+}
+
+#[tokio::test]
+async fn blocked_owner_keeps_their_machines_out() {
+    let pool = common::test_db().await;
+    let owner = add_user(&pool, "ann", false, &[]).await;
+    let system = add_system(&pool, owner, "box").await;
+    let (credential, ..) = enrol(&pool, system).await;
+    let used = with_credential(&credential);
+    let spent = with_token(&new_token(&pool, system).await, &new_credential());
+    assert!(authenticate(&pool, &spent).await.is_some());
+    let unused = with_token(&new_token(&pool, system).await, &new_credential());
+    let set_blocked = async |blocked: bool| {
+        sqlx::query("UPDATE users SET blocked = $1")
+            .bind(blocked)
+            .execute(&pool)
+            .await
+            .unwrap();
+    };
+
+    set_blocked(true).await;
+    for authorization in [&used, &spent, &unused] {
+        assert_eq!(authenticate(&pool, authorization).await, None);
+    }
+    assert_eq!(states(&pool, system).await, ["active", "pending"]);
+
+    set_blocked(false).await;
+    for authorization in [&used, &spent, &unused] {
+        assert!(authenticate(&pool, authorization).await.is_some());
+    }
+
+    common::drop_test_db(pool).await;
+}
+
+#[tokio::test]
+async fn refusals_look_alike() {
+    let pool = common::test_db().await;
+    let router = router(common::state(pool.clone()));
+    let ann = add_user(&pool, "ann", false, &[]).await;
+    let bob = add_user(&pool, "bob", false, &[]).await;
+    let system = add_system(&pool, ann, "box").await;
+    let bobs = add_system(&pool, bob, "box").await;
+    let gone = add_system(&pool, ann, "gone").await;
+
+    let spent = new_token(&pool, system).await;
+    let (credential, revoked) = (new_credential(), enrol(&pool, gone).await.0);
+    let first = authenticate(&pool, &with_token(&spent, &credential)).await;
+    assert!(first.is_some());
+    revoke_all(&pool, gone).await;
+    let expired = new_token(&pool, gone).await;
+    sqlx::query("UPDATE enrolments SET expires_at = now() WHERE system_id = $1")
+        .bind(gone.0)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let blocked = enrol(&pool, bobs).await.0;
+    let blocked_token = new_token(&pool, bobs).await;
+    sqlx::query("UPDATE users SET blocked = true WHERE id = $1")
+        .bind(bob)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let (unknown, short) = (new_credential(), &credential[1..]);
+    let one = |value: String| vec![(header::AUTHORIZATION, value)];
+    let good = with_credential(&credential);
+    let mut replies: Vec<(String, Reply)> = Vec::new();
+    for headers in [
+        vec![],
+        one(String::new()),
+        one("Triple-C".into()),
+        one(credential.clone()),
+        one(format!("Bearer {credential}")),
+        one(format!("Triple-C  {credential}")),
+        one(with_credential(short)),
+        one(with_credential(&format!("{credential}="))),
+        one(with_credential(&unknown)),
+        one(with_credential(&spent)),
+        one(with_credential(&format!("{spent}.{credential}"))),
+        one(format!("Triple-C-Enrol {credential}")),
+        one(with_token(&unknown, &credential)),
+        one(with_token(&spent, &unknown)),
+        one(with_token(&spent, short)),
+        one(with_token(&expired, &unknown)),
+        one(with_credential(&revoked)),
+        one(with_credential(&blocked)),
+        one(with_token(&blocked_token, &unknown)),
+        vec![
+            (header::AUTHORIZATION, good.clone()),
+            (header::AUTHORIZATION, good.clone()),
+        ],
+        vec![
+            (header::AUTHORIZATION, good.clone()),
+            (header::ORIGIN, ORIGIN.into()),
+        ],
+        vec![
+            (header::AUTHORIZATION, good.clone()),
+            (header::COOKIE, "a=1".into()),
+        ],
+    ] {
+        let case = format!("{headers:?}");
+        let mut map = HeaderMap::new();
+        for (name, value) in headers {
+            map.append(name, value.parse().unwrap());
+        }
+        replies.push((case, connect_with(&router, HOME, map).await));
+    }
+
+    let (_, expected) = &replies[0];
+    assert_eq!(expected.status, StatusCode::UNAUTHORIZED);
+    for (case, reply) in &replies {
+        assert_eq!(reply.status, expected.status, "{case}");
+        assert_eq!(reply.headers, expected.headers, "{case}");
+        assert_eq!(reply.body, expected.body, "{case}");
+    }
+    assert_eq!(connect(&router, HOME, &good).await.status, ADMITTED);
+
+    common::drop_test_db(pool).await;
+}
+
+#[tokio::test]
+async fn browser_requests_are_refused() {
+    let pool = common::test_db().await;
+    let router = router(common::state(pool.clone()));
+    let owner = add_user(&pool, "ann", false, &[]).await;
+    let system = add_system(&pool, owner, "box").await;
+    let (credential, ..) = enrol(&pool, system).await;
+    let upgrade = [("upgrade", "websocket"), ("connection", "upgrade")];
+    let cookie = format!("{COOKIE}=x");
+    let mut requests = 0;
+
+    // More often than an address may fail: any page can make a visitor's
+    // browser do this, which must not keep out the machines beside it.
+    for _ in 0..10 {
+        for (name, value) in [
+            ("origin", ORIGIN),
+            ("origin", "null"),
+            ("origin", ""),
+            ("cookie", &*cookie),
+            ("cookie", ""),
+        ] {
+            let mut headers = HeaderMap::new();
+            for (name, value) in upgrade {
+                headers.insert(name, value.parse().unwrap());
+            }
+            headers.insert(
+                "authorization",
+                with_credential(&credential).parse().unwrap(),
+            );
+            headers.insert(name, value.parse().unwrap());
+            let reply = connect_with(&router, HOME, headers).await;
+            assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "{name}: {value}");
+            requests += 1;
+        }
+        // An image on such a page has neither header.
+        let reply = connect_with(&router, HOME, HeaderMap::new()).await;
+        assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
+    }
+    assert!(requests > 30);
+    let reply = connect(&router, HOME, &with_credential(&credential)).await;
+    assert_eq!(reply.status, ADMITTED);
+
+    common::drop_test_db(pool).await;
+}
+
+fn assert_too_many(reply: &Reply, wait: std::ops::RangeInclusive<u64>, case: &str) {
+    assert_eq!(reply.status, StatusCode::TOO_MANY_REQUESTS, "{case}");
+    let seconds = reply.headers[header::RETRY_AFTER].to_str().unwrap();
+    assert!(
+        wait.contains(&seconds.parse().unwrap()),
+        "{case}: {seconds}"
+    );
+}
+
+#[tokio::test]
+async fn failures_are_limited_per_address_and_successes_are_not() {
+    let pool = common::test_db().await;
+    let mut state = common::state(pool.clone());
+    state.connect_limit = Arc::new(ConnectLimit::new(1000, 1000, 32));
+    let router = router(state);
+    let owner = add_user(&pool, "ann", false, &[]).await;
+    let system = add_system(&pool, owner, "box").await;
+    let good = with_credential(&enrol(&pool, system).await.0);
+    let status = async |address: &str, authorization: &str| {
+        connect(&router, address, authorization).await.status
+    };
+
+    // A home with many systems, before and between its failures.
+    for _ in 0..40 {
+        assert_eq!(status(HOME, &good).await, ADMITTED);
+    }
+    for attempt in 0..30 {
+        // A malformed one is a failure too.
+        let wrong = match attempt % 2 {
+            0 => with_credential(&new_credential()),
+            _ => "Triple-C nonsense".into(),
+        };
+        assert_eq!(status(HOME, &wrong).await, StatusCode::UNAUTHORIZED);
+        assert_eq!(status(HOME, &good).await.as_u16() == 429, attempt == 29);
+    }
+    for authorization in [&good, &with_credential(&new_credential())] {
+        let reply = connect(&router, HOME, authorization).await;
+        assert_too_many(&reply, 590..=600, "over the limit");
+    }
+    assert_eq!(status("192.0.2.8", &good).await, ADMITTED);
+
+    // An IPv6 address counts by its /64.
+    for host in 1..=30 {
+        let address = format!("2001:db8:0:1::{host:x}");
+        let wrong = with_credential(&new_credential());
+        assert_eq!(status(&address, &wrong).await, StatusCode::UNAUTHORIZED);
+    }
+    let beside = status("2001:db8:0:1:ffff::1", &good).await;
+    assert_eq!(beside, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(status("2001:db8:0:2::1", &good).await, ADMITTED);
+
+    common::drop_test_db(pool).await;
+}
+
+/// Needs no database, which is the point.
+#[tokio::test]
+async fn a_request_over_the_limit_costs_nothing() {
+    let pool = PgPoolOptions::new()
+        .acquire_timeout(Duration::from_millis(50))
+        .connect_lazy("postgres://unused@127.0.0.1:1/unused")
+        .unwrap();
+    let mut state = common::state(pool);
+    state.connect_limit = Arc::new(ConnectLimit::new(0, 40, 32));
+    let router = router(state);
+    let authorization = with_credential(&new_credential());
+
+    // The service's own trouble is not the machine's failure: more than 30.
+    for _ in 0..40 {
+        let reply = connect(&router, HOME, &authorization).await;
+        assert_eq!(reply.status, StatusCode::INTERNAL_SERVER_ERROR);
+    }
+    let reply = connect(&router, HOME, &authorization).await;
+    assert_too_many(&reply, 1..=1, "after the burst");
+    // People sign in all the same.
+    let client = common::Client::anonymous(&router);
+    let reply = client.get("/auth/callback").await;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn only_so_many_are_in_progress_at_once() {
+    let pool = common::test_db().await;
+    let mut state = common::state(pool.clone());
+    state.connect_limit = Arc::new(ConnectLimit::new(1000, 1000, 1));
+    let router = router(state);
+    let owner = add_user(&pool, "ann", false, &[]).await;
+    let system = add_system(&pool, owner, "box").await;
+    let good = with_credential(&enrol(&pool, system).await.0);
+    let enrolment = with_token(&new_token(&pool, system).await, &new_credential());
+
+    let attempt = {
+        let router = router.clone();
+        async move { connect(&router, HOME, &enrolment).await.status }
+    };
+    let mut hold = pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM systems FOR UPDATE")
+        .execute(&mut *hold)
+        .await
+        .unwrap();
+    let holder = process_id(&mut hold).await;
+    let first = tokio::spawn(attempt);
+    wait_for_blocked(&pool, holder, 1).await;
+    let reply = connect(&router, HOME, &good).await;
+    assert_too_many(&reply, 1..=1, "a second one");
+    hold.commit().await.unwrap();
+
+    assert_eq!(first.await.unwrap(), ADMITTED);
+    assert_eq!(connect(&router, HOME, &good).await.status, ADMITTED);
+
+    common::drop_test_db(pool).await;
+}
+
+#[tokio::test]
+async fn only_hashes_are_stored() {
+    let pool = common::test_db().await;
+    let router = router(common::state(pool.clone()));
+    let owner = add_user(&pool, "ann", false, &[]).await;
+    let system = add_system(&pool, owner, "box").await;
+    let token = new_token(&pool, system).await;
+    let credential = new_credential();
+    let authorization = with_token(&token, &credential);
+    let reply = connect(&router, HOME, &authorization).await;
+    assert_eq!(reply.status, ADMITTED);
+
+    let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let mut rows: Vec<String> = Vec::new();
+    for table in ["systems", "enrolments", "credentials", "activity"] {
+        let query = format!("SELECT row_to_json(t)::text FROM {table} t");
+        let found: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(query))
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert_eq!(found.len(), 1, "{table}");
+        rows.extend(found);
+    }
+    let shown = format!(
+        "{rows:?} {} {:?} {:?}",
+        reply.text(),
+        reply.headers,
+        Presented::parse(&authorization)
+    );
+    for secret in [&token, &credential] {
+        let bytes = URL_SAFE_NO_PAD.decode(secret).unwrap();
+        assert_eq!(bytes.len(), 32);
+        for form in [secret.clone(), hex(secret.as_bytes()), hex(&bytes)] {
+            assert!(!shown.contains(&form), "{shown}");
+        }
+    }
+    // What is stored does not work in place of what it was made from.
+    for query in [
+        "SELECT hash FROM credentials",
+        "SELECT token_hash FROM enrolments",
+    ] {
+        let stored: Vec<u8> = sqlx::query_scalar(query).fetch_one(&pool).await.unwrap();
+        assert!(shown.contains(&hex(&stored)), "hex is not how rows show");
+        let stolen = URL_SAFE_NO_PAD.encode(&stored);
+        for refused in [
+            with_credential(&stolen),
+            with_token(&stolen, &new_credential()),
+        ] {
+            assert_eq!(authenticate(&pool, &refused).await, None);
+        }
+    }
+
+    common::drop_test_db(pool).await;
+}
+
+/// Until the service keeps connections, it closes them.
+#[tokio::test]
+async fn a_machine_gets_a_websocket() {
+    let pool = common::test_db().await;
+    let owner = add_user(&pool, "ann", false, &[]).await;
+    let system = add_system(&pool, owner, "box").await;
+    let authorization = with_token(&new_token(&pool, system).await, &new_credential());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(serve(
+        listener,
+        router(common::state(pool.clone())),
+        std::future::pending(),
+        Duration::from_secs(60),
+        Duration::ZERO,
+    ));
+
+    let mut stream = TcpStream::connect(address).await.unwrap();
+    let request = format!(
+        "GET /connect HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\n\
+         Connection: Upgrade\r\nSec-WebSocket-Version: 13\r\n\
+         Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nAuthorization: {authorization}\r\n\r\n"
+    );
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut answer = Vec::new();
+    let read = stream.read_to_end(&mut answer);
+    tokio::time::timeout(Duration::from_secs(5), read)
+        .await
+        .expect("the connection was not closed")
+        .unwrap();
+
+    let text = String::from_utf8_lossy(&answer);
+    assert!(text.starts_with("HTTP/1.1 101 "), "{text}");
+    // An empty close message.
+    assert!(answer.ends_with(b"\r\n\r\n\x88\x00"), "{answer:?}");
+    assert_eq!(states(&pool, system).await, ["active"]);
+    let entries = entries(&pool).await;
+    assert_eq!(entries[0].address.as_deref(), Some("127.0.0.1"));
+    server.abort();
+
+    common::drop_test_db(pool).await;
+}

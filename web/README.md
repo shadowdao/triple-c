@@ -135,8 +135,10 @@ in.
 connection's own, or, if that is a listed proxy, the one the proxy gives in `X-Forwarded-For`
 (the rightmost that is not itself listed). Without the setting every entry has the proxy's
 address, and requests that reached the proxy over plain HTTP are not noticed. List only your
-proxies: whoever is listed can claim any address. The address is only shown, to admins, and
-decides nothing. **The log keeps addresses for a year**, like the rest of each entry.
+proxies: whoever is listed can claim any address. The address is shown to admins, and limits
+failed connections from systems (`/connect`): after 30 in 10 minutes an address is refused until
+the 10 minutes are over. Without the setting that is the proxy's address, so a single stranger
+could keep every system out. **The log keeps addresses for a year**, like the rest of each entry.
 
 `compose.yml` passes on the settings above that come from `.env`. It sets the three secrets as
 `_FILE` variables itself. Change `TCW_LISTEN` there only if you also change the published port.
@@ -306,6 +308,8 @@ The service expects a proxy that:
   own, but one for everybody together: 20 requests a second after a burst of 60, and 16 in
   progress; more are answered with status 429. Without a limit for each address, one client can
   use that up and keep others from signing in. Open sessions are not affected;
+- passes on `Authorization`, with which systems prove themselves at `/connect`, and does not log
+  it. That path needs no limit in the proxy;
 - **limits how long a client may take to send its request headers**: the service's own limit, 10
   seconds, only sees the proxy's connections. It also closes connections that are idle for that
   long, so the proxy should not keep them open for later requests. The examples do not;

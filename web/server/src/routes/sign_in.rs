@@ -46,7 +46,7 @@ pub async fn start(
     // Several tabs share the cookie, or only the last could finish.
     let public_url = &state.config.public_url;
     let browser = match session::read_cookie(COOKIE, &headers, public_url) {
-        Some(browser) if is_token(&browser) => browser,
+        Some(browser) if session::is_token(&browser) => browser,
         _ => session::random_token()?,
     };
     save_attempt(&state.pool, &started, &return_to, &browser, Utc::now()).await?;
@@ -229,17 +229,7 @@ fn turn_away(state: &AppState, refusal: Refusal) -> Response {
 /// Logs, once in every `period`, how many callbacks were turned away in it, if
 /// there were any. `count` is [`AppState::turned_away`]. Never returns.
 pub async fn report_turned_away(count: Arc<AtomicU64>, period: Duration) {
-    let mut periods = tokio::time::interval(period);
-    loop {
-        periods.tick().await;
-        let count = count.swap(0, Ordering::Relaxed);
-        if count > 0 {
-            tracing::info!(
-                "sign-in callbacks refused in the last {} seconds: {count}",
-                period.as_secs()
-            );
-        }
-    }
+    super::report(count, period, "sign-in callbacks refused").await
 }
 
 /// The answer to a sign-in for which [`super::limit`] has no room.
@@ -334,14 +324,6 @@ fn is_local(to: &str) -> bool {
         && to
             .bytes()
             .all(|byte| byte.is_ascii_graphic() && byte != b'\\')
-}
-
-/// Whether `value` looks like one of [`session::random_token`].
-fn is_token(value: &str) -> bool {
-    value.len() == 43
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
 }
 
 /// A sign-in under way. Without `Debug`: it holds secrets.

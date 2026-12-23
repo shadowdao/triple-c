@@ -10,11 +10,13 @@ use axum::body::{Body, Bytes};
 use axum::http::{header, Method, Request, StatusCode};
 use http_body::Frame;
 use serde_json::json;
+use triple_c_web::auth::Access;
 use triple_c_web::routes::{router, table, JSON_BODY, NO_BODY};
 use uuid::Uuid;
 
 mod common;
 
+use common::enrol::{add_system, enrol, with_credential};
 use common::{add_user, send, Client, COOKIE, ORIGIN};
 
 /// The routes that take a body, each of which says so in the table.
@@ -60,6 +62,8 @@ async fn a_route_without_a_body_takes_at_most_a_kilobyte() {
     let pool = common::test_db().await;
     let router = router(common::state(pool.clone()));
     let admin = add_user(&pool, "root", true, &[]).await;
+    let system = add_system(&pool, admin, "box").await;
+    let (credential, ..) = enrol(&pool, system).await;
     let mut walked = 0;
 
     for route in table() {
@@ -74,13 +78,16 @@ async fn a_route_without_a_body_takes_at_most_a_kilobyte() {
                 .await
                 .token
                 .unwrap();
-            let request = Request::builder()
-                .method(route.method.clone())
-                .uri(&url)
-                .header(header::ORIGIN, ORIGIN)
-                .header(header::COOKIE, format!("{COOKIE}={token}"))
-                .body(Body::from(vec![b' '; length]))
-                .unwrap();
+            let request = Request::builder().method(route.method.clone()).uri(&url);
+            let request = match route.access {
+                Access::Connector => {
+                    request.header(header::AUTHORIZATION, with_credential(&credential))
+                }
+                _ => request
+                    .header(header::ORIGIN, ORIGIN)
+                    .header(header::COOKIE, format!("{COOKIE}={token}")),
+            };
+            let request = request.body(Body::from(vec![b' '; length])).unwrap();
             let reply = send(&router, request).await;
             let is_refused = reply.status == StatusCode::PAYLOAD_TOO_LARGE;
             assert_eq!(is_refused, refused, "{name}, {length}: {}", reply.status);

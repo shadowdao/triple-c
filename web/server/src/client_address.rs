@@ -1,7 +1,7 @@
 //! The address a request comes from, as far as a trusted proxy can say.
 //!
-//! It is written to the activity log and is never used to decide who may do
-//! what.
+//! It is written to the activity log, and machines that fail to prove which
+//! system they are count by it. It never decides who may do what.
 
 use std::convert::Infallible;
 use std::net::IpAddr;

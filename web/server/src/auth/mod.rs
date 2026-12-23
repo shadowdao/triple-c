@@ -19,6 +19,7 @@ use uuid::Uuid;
 use crate::activity::Actor;
 use crate::client_address;
 use crate::error::ApiError;
+use crate::routes::connect;
 use crate::AppState;
 
 mod authority;
@@ -35,10 +36,13 @@ pub enum Access {
     Public,
     SignedIn,
     Admin,
+    /// A system's connector, which proves itself with a credential of its own
+    /// and never with a session. A browser is refused.
+    Connector,
 }
 
 /// The signed-in user. As an extractor it works only on routes that need
-/// one; on a [`Access::Public`] route it is an internal error.
+/// one; on others it is an internal error.
 #[derive(Debug, Clone)]
 pub struct CurrentUser {
     pub id: Uuid,
@@ -69,7 +73,7 @@ impl<S: Sync> FromRequestParts<S> for CurrentUser {
             .extensions
             .get()
             .cloned()
-            .ok_or_else(|| ApiError::Internal(anyhow!("a public route asked for its user")))
+            .ok_or_else(|| ApiError::Internal(anyhow!("a route without a user asked for one")))
     }
 }
 
@@ -83,13 +87,18 @@ pub(crate) struct Rule {
 
 /// Lets a request through to its handler only if it follows the route's
 /// rule. The handler finds the [`CurrentUser`] and [`SessionToken`] in the
-/// request's extensions.
+/// request's extensions, or on an [`Access::Connector`] route what
+/// [`crate::systems::authenticate`] found.
 pub(crate) async fn guard(
     State(rule): State<Rule>,
     mut request: Request,
     next: Next,
 ) -> Result<Response, ApiError> {
-    if needs_origin(&request) && !same_origin(request.headers(), &rule.state.config.public_url) {
+    // A connector has no origin to name, and is refused if it does.
+    if rule.access != Access::Connector
+        && needs_origin(&request)
+        && !same_origin(request.headers(), &rule.state.config.public_url)
+    {
         return Err(ApiError::Forbidden);
     }
     // A handler may answer more methods than its route declares. Those have
@@ -98,7 +107,15 @@ pub(crate) async fn guard(
     if *method != rule.method && !(method == Method::HEAD && rule.method == Method::GET) {
         return Ok(StatusCode::METHOD_NOT_ALLOWED.into_response());
     }
-    if rule.access != Access::Public {
+    let address = client_address::from_request(
+        request.extensions(),
+        request.headers(),
+        &rule.state.config.trusted_proxies,
+    );
+    if rule.access == Access::Connector {
+        let found = connect::admit(&rule.state, request.headers(), address).await?;
+        request.extensions_mut().insert(found);
+    } else if rule.access != Access::Public {
         let token = session::from_headers(request.headers(), &rule.state.config.public_url)
             .ok_or(ApiError::Unauthenticated)?;
         let max_age = rule.state.config.session_max_age;
@@ -108,11 +125,7 @@ pub(crate) async fn guard(
         if rule.access == Access::Admin && !user.is_admin {
             return Err(ApiError::Forbidden);
         }
-        user.address = client_address::from_request(
-            request.extensions(),
-            request.headers(),
-            &rule.state.config.trusted_proxies,
-        );
+        user.address = address;
         request.extensions_mut().insert::<SessionToken>(token);
         request.extensions_mut().insert::<CurrentUser>(user);
     }

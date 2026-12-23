@@ -17,6 +17,7 @@ use triple_c_web::config::Config;
 use triple_c_web::AppState;
 use uuid::Uuid;
 
+pub mod enrol;
 pub mod log;
 pub mod provider;
 pub mod sign_in;
