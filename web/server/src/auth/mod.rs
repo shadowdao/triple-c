@@ -1,0 +1,116 @@
+//! Who is asking, and whether they may use a route.
+//!
+//! [`guard`] wraps every route and runs before its handler. Whether the user
+//! may see the object a route names is the data functions' decision: they
+//! take the [`CurrentUser`] and answer "not found" for what is not theirs.
+
+use anyhow::anyhow;
+use axum::extract::{FromRequestParts, Request, State};
+use axum::http::request::Parts;
+use axum::http::{header, HeaderMap, Method, StatusCode};
+use axum::middleware::Next;
+use axum::response::{IntoResponse, Response};
+use chrono::Utc;
+use url::Url;
+use uuid::Uuid;
+
+use crate::error::ApiError;
+use crate::AppState;
+
+pub mod session;
+
+use session::SessionToken;
+
+/// Who may use a route.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Access {
+    Public,
+    SignedIn,
+    Admin,
+}
+
+/// The signed-in user. As an extractor it works only on routes that need
+/// one; on a [`Access::Public`] route it is an internal error.
+#[derive(Debug, Clone)]
+pub struct CurrentUser {
+    pub id: Uuid,
+    pub is_admin: bool,
+    pub groups: Vec<String>,
+    pub label: String,
+}
+
+impl<S: Sync> FromRequestParts<S> for CurrentUser {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, ApiError> {
+        parts
+            .extensions
+            .get()
+            .cloned()
+            .ok_or_else(|| ApiError::Internal(anyhow!("a public route asked for its user")))
+    }
+}
+
+/// What [`guard`] enforces for one route.
+#[derive(Clone)]
+pub(crate) struct Rule {
+    pub state: AppState,
+    pub method: Method,
+    pub access: Access,
+}
+
+/// Lets a request through to its handler only if it follows the route's
+/// rule. The handler finds the [`CurrentUser`] and [`SessionToken`] in the
+/// request's extensions.
+pub(crate) async fn guard(
+    State(rule): State<Rule>,
+    mut request: Request,
+    next: Next,
+) -> Result<Response, ApiError> {
+    if needs_origin(&request) && !same_origin(request.headers(), &rule.state.config.public_url) {
+        return Err(ApiError::Forbidden);
+    }
+    // A handler may answer more methods than its route declares. Those have
+    // no access rule of their own, so they are not served.
+    let method = request.method();
+    if *method != rule.method && !(method == Method::HEAD && rule.method == Method::GET) {
+        return Ok(StatusCode::METHOD_NOT_ALLOWED.into_response());
+    }
+    if rule.access != Access::Public {
+        let token = session::from_headers(request.headers(), &rule.state.config.public_url)
+            .ok_or(ApiError::Unauthenticated)?;
+        let user = session::lookup(&rule.state.pool, &token, Utc::now())
+            .await?
+            .ok_or(ApiError::Unauthenticated)?;
+        if rule.access == Access::Admin && !user.is_admin {
+            return Err(ApiError::Forbidden);
+        }
+        request.extensions_mut().insert::<SessionToken>(token);
+        request.extensions_mut().insert::<CurrentUser>(user);
+    }
+    Ok(next.run(request).await)
+}
+
+/// Whether another site could do harm by making a browser send this.
+fn needs_origin(request: &Request) -> bool {
+    let is_websocket = request
+        .headers()
+        .get_all(header::UPGRADE)
+        .iter()
+        .any(|value| {
+            let value = value.as_bytes().to_ascii_lowercase();
+            value.windows(9).any(|part| part == b"websocket")
+        });
+    is_websocket || !matches!(*request.method(), Method::GET | Method::HEAD)
+}
+
+/// Whether the one `Origin` header is the public URL's origin, written as
+/// browsers write it.
+fn same_origin(headers: &HeaderMap, public_url: &Url) -> bool {
+    let expected = public_url.origin().ascii_serialization();
+    let mut origins = headers.get_all(header::ORIGIN).iter();
+    match (origins.next(), origins.next()) {
+        (Some(origin), None) => origin.as_bytes() == expected.as_bytes(),
+        _ => false,
+    }
+}

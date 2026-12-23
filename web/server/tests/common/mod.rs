@@ -3,10 +3,25 @@
 // Each test binary compiles its own copy and uses only some of it.
 #![allow(dead_code)]
 
+use std::sync::Arc;
+
+use axum::body::{to_bytes, Body};
+use axum::http::{header, HeaderMap, Method, Request, StatusCode};
+use axum::Router;
+use chrono::Utc;
+use serde_json::Value;
 use sqlx::{Connection, PgConnection, PgPool};
+use tower::ServiceExt;
+use triple_c_web::auth::session;
+use triple_c_web::config::Config;
+use triple_c_web::AppState;
 use uuid::Uuid;
 
 const URL_VARIABLE: &str = "TCW_TEST_DATABASE_URL";
+
+/// The service's own origin in tests.
+pub const ORIGIN: &str = "https://tcw.example.com";
+pub const COOKIE: &str = "__Host-tcw";
 
 pub fn database_url() -> String {
     std::env::var(URL_VARIABLE)
@@ -52,4 +67,119 @@ pub async fn drop_test_db(pool: PgPool) {
         .await
         .expect("cannot drop the test schema");
     pool.close().await;
+}
+
+pub fn state_at(pool: PgPool, public_url: &str) -> AppState {
+    let config = Config::from_vars(|name| {
+        let value = match name {
+            "TCW_PUBLIC_URL" => public_url,
+            "TCW_DATABASE_URL" => "postgres://unused",
+            "TCW_OIDC_ISSUER" => "https://id.example.com",
+            "TCW_OIDC_CLIENT_ID" => "triple-c",
+            "TCW_OIDC_CLIENT_SECRET" => "unused",
+            "TCW_MASTER_KEY" => "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=",
+            "TCW_ADMIN_GROUP" => "admins",
+            _ => return None,
+        };
+        Some(value.into())
+    })
+    .expect("the test configuration is valid");
+    AppState {
+        pool,
+        config: Arc::new(config),
+    }
+}
+
+pub fn state(pool: PgPool) -> AppState {
+    state_at(pool, ORIGIN)
+}
+
+/// Adds a user whose subject is `name` and whose email is `name@example.com`.
+pub async fn add_user(pool: &PgPool, name: &str, is_admin: bool, groups: &[&str]) -> Uuid {
+    let id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO users (id, issuer, subject, email, is_admin, groups)
+         VALUES ($1, 'https://id.example.com', $2, $3, $4, $5)",
+    )
+    .bind(id)
+    .bind(name)
+    .bind(format!("{name}@example.com"))
+    .bind(is_admin)
+    .bind(groups)
+    .execute(pool)
+    .await
+    .expect("cannot add a user");
+    id
+}
+
+pub struct Reply {
+    pub status: StatusCode,
+    pub headers: HeaderMap,
+    pub body: Vec<u8>,
+}
+
+impl Reply {
+    pub fn json(&self) -> Value {
+        serde_json::from_slice(&self.body).expect("the body is not JSON")
+    }
+}
+
+/// Sends `request` to the service as it is.
+pub async fn send(router: &Router, request: Request<Body>) -> Reply {
+    let response = router.clone().oneshot(request).await.unwrap();
+    let (parts, body) = response.into_parts();
+    Reply {
+        status: parts.status,
+        headers: parts.headers,
+        body: to_bytes(body, 1 << 20).await.unwrap().to_vec(),
+    }
+}
+
+/// A browser on the service's own page, signed in or not.
+pub struct Client {
+    router: Router,
+    /// The session cookie's value.
+    pub token: Option<String>,
+}
+
+impl Client {
+    pub fn anonymous(router: &Router) -> Client {
+        Client {
+            router: router.clone(),
+            token: None,
+        }
+    }
+
+    /// A new session of `user`, on each call.
+    pub async fn signed_in(router: &Router, pool: &PgPool, user: Uuid) -> Client {
+        let token = session::create(pool, user, Utc::now())
+            .await
+            .expect("cannot create a session");
+        Client {
+            router: router.clone(),
+            token: Some(token.expose().into()),
+        }
+    }
+
+    pub async fn send(&self, method: Method, path: &str, body: Option<Value>) -> Reply {
+        let mut request = Request::builder()
+            .method(method)
+            .uri(path)
+            .header(header::ORIGIN, ORIGIN);
+        if let Some(token) = &self.token {
+            request = request.header(header::COOKIE, format!("{COOKIE}={token}"));
+        }
+        let body = match body {
+            Some(json) => {
+                request = request.header(header::CONTENT_TYPE, "application/json");
+                Body::from(json.to_string())
+            }
+            None => Body::empty(),
+        };
+        send(&self.router, request.body(body).unwrap()).await
+    }
+
+    pub async fn get(&self, path: &str) -> Reply {
+        self.send(Method::GET, path, None).await
+    }
 }

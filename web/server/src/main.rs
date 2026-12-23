@@ -1,10 +1,13 @@
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::time::Duration;
 
+use chrono::Utc;
 use sqlx::PgPool;
+use triple_c_web::auth::session;
 use triple_c_web::config::Config;
 use triple_c_web::crypto::{self, Sealer};
-use triple_c_web::{activity, db};
+use triple_c_web::{activity, db, AppState};
 
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 /// How long activity entries are kept.
@@ -30,17 +33,21 @@ async fn run() -> Result<(), String> {
     crypto::check_key(&pool, &Sealer::new(&config.master_key))
         .await
         .map_err(|e| format!("{e:#}"))?;
-    tokio::spawn(prune_daily(pool));
+    tokio::spawn(prune_daily(pool.clone()));
     let listener = tokio::net::TcpListener::bind(config.listen)
         .await
         .map_err(|e| format!("cannot listen on {}: {e}", config.listen))?;
     tracing::info!("listening on {}", config.listen);
-    axum::serve(listener, triple_c_web::app())
+    let state = AppState {
+        pool,
+        config: Arc::new(config),
+    };
+    axum::serve(listener, triple_c_web::app(state))
         .await
         .map_err(|e| format!("server stopped: {e}"))
 }
 
-/// Prunes the activity log now and then once a day. A failure is logged and
+/// Prunes the activity log and expired sessions now and then once a day. A failure is logged and
 /// tried again the next day.
 async fn prune_daily(pool: PgPool) {
     let mut every_day = tokio::time::interval(DAY);
@@ -49,6 +56,11 @@ async fn prune_daily(pool: PgPool) {
         match activity::prune(&pool, ACTIVITY_KEPT).await {
             Ok(0) => {}
             Ok(removed) => tracing::info!("removed {removed} old activity entries"),
+            Err(e) => tracing::error!("{e:#}"),
+        }
+        match session::prune(&pool, Utc::now()).await {
+            Ok(0) => {}
+            Ok(removed) => tracing::info!("removed {removed} expired sessions"),
             Err(e) => tracing::error!("{e:#}"),
         }
     }

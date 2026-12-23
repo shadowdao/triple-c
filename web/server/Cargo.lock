@@ -1731,8 +1731,10 @@ dependencies = [
  "axum",
  "base64",
  "chrono",
+ "getrandom 0.4.4",
  "ipnet",
  "serde_json",
+ "sha2",
  "sqlx",
  "tempfile",
  "tokio",
@@ -1828,6 +1830,7 @@ checksum = "22fba122fa19a06b197404c06a270ca3f71336b6be37e3caacbb1f8060bd844b"
 dependencies = [
  "getrandom 0.4.4",
  "js-sys",
+ "serde_core",
  "wasm-bindgen",
 ]
 

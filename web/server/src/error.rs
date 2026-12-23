@@ -16,6 +16,12 @@ pub enum ApiError {
     Internal(anyhow::Error),
 }
 
+impl From<anyhow::Error> for ApiError {
+    fn from(cause: anyhow::Error) -> ApiError {
+        ApiError::Internal(cause)
+    }
+}
+
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let (status, message) = match self {

@@ -1,0 +1,100 @@
+//! Every route the service answers, in one table with who may use it.
+
+use axum::extract::Request;
+use axum::http::{header, HeaderName, HeaderValue, Method};
+use axum::middleware::{self, Next};
+use axum::response::Response;
+use axum::routing::{get, post, MethodRouter};
+use axum::{Json, Router};
+
+use crate::auth::{guard, Access, Rule};
+use crate::error::ApiError;
+use crate::AppState;
+
+mod me;
+
+/// One method on one path.
+pub struct Route {
+    /// The only method served, whatever else `handler` answers. GET includes
+    /// HEAD.
+    pub method: Method,
+    pub path: &'static str,
+    pub access: Access,
+    /// Whether the path names an object someone can own. `tests/access.rs`
+    /// checks that such a route hides it from everybody else.
+    pub object: bool,
+    pub handler: MethodRouter<AppState>,
+}
+
+pub fn table() -> Vec<Route> {
+    let route = |method, path, access, handler| Route {
+        method,
+        path,
+        access,
+        object: false,
+        handler,
+    };
+    vec![
+        route(Method::GET, "/healthz", Access::Public, get(healthz)),
+        route(Method::GET, "/api/me", Access::SignedIn, get(me::show)),
+        route(
+            Method::POST,
+            "/api/sign-out",
+            Access::SignedIn,
+            post(me::sign_out),
+        ),
+    ]
+}
+
+/// The service's router, built only from [`table`].
+pub fn router(state: AppState) -> Router {
+    router_from(state, table())
+}
+
+/// A router of `routes`, with the access check and the security headers.
+/// Public so that tests can add routes of their own.
+pub fn router_from(state: AppState, routes: Vec<Route>) -> Router {
+    let mut router = Router::new();
+    for route in routes {
+        let rule = Rule {
+            state: state.clone(),
+            method: route.method,
+            access: route.access,
+        };
+        // `layer`, unlike `route_layer`, also covers a handler's fallback.
+        let handler = route
+            .handler
+            .layer(middleware::from_fn_with_state(rule, guard));
+        router = router.route(route.path, handler);
+    }
+    router
+        .fallback(|| async { ApiError::NotFound })
+        // Last, so that it covers the fallback and refused requests too.
+        .layer(middleware::from_fn(security_headers))
+        .with_state(state)
+}
+
+async fn security_headers(request: Request, next: Next) -> Response {
+    let path = request.uri().path();
+    let is_api = path == "/api" || path.starts_with("/api/");
+    let mut response = next.run(request).await;
+    let mut set = |name: HeaderName, value| {
+        response
+            .headers_mut()
+            .insert(name, HeaderValue::from_static(value));
+    };
+    set(
+        header::CONTENT_SECURITY_POLICY,
+        "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; object-src 'none'",
+    );
+    set(header::X_CONTENT_TYPE_OPTIONS, "nosniff");
+    set(header::REFERRER_POLICY, "same-origin");
+    if is_api {
+        set(header::CACHE_CONTROL, "no-store");
+    }
+    response
+}
+
+async fn healthz() -> Json<serde_json::Value> {
+    Json(serde_json::json!({ "status": "ok" }))
+}
