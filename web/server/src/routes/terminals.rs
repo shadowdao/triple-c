@@ -75,6 +75,8 @@ const LOST: Close = (4503, "the system is not connected");
 /// Somebody detached it, as with `tmux detach`. The terminal is still there,
 /// but attaching again by itself would undo what was asked for.
 const DETACHED: Close = (4410, "detached from the terminal");
+/// It may try again later.
+const BUSY: Close = (1013, "too many attempts");
 
 /// How long the parts of an attached terminal may take.
 #[derive(Debug, Clone, Copy)]
@@ -143,6 +145,9 @@ pub async fn create(
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     let system = systems::find(&state.pool, &user, SystemId(id)).await?;
     check_text("name", &name, MAX_NAME)?;
+    state
+        .activity_limit
+        .change(user.id, Instant::now().into_std())?;
     let terminal = TerminalId(Uuid::new_v4());
     let turn = state.terminals.turn(system.id).await;
     let agent = state.hub.agent(system.id)?;
@@ -181,6 +186,9 @@ pub async fn end(
     Named(system, terminal): Named,
 ) -> Result<StatusCode, ApiError> {
     let system = systems::find(&state.pool, &user, system).await?;
+    state
+        .activity_limit
+        .change(user.id, Instant::now().into_std())?;
     let agent = state.hub.agent(system.id)?;
     let found = terminals::find(&agent, terminal).await?;
     let kind = found.ok_or(ApiError::NotFound)?;
@@ -431,9 +439,15 @@ impl Wanted<'_> {
         let found = terminals::find(&agent, self.terminal).await?;
         let kind = found.ok_or(ApiError::NotFound)?;
         let (actor, system) = authorize(self.state, self.user, self.system).await?;
-        let action = "attach_terminal";
-        let entry = entry(actor, action, &system, self.terminal, kind, Outcome::Ok);
-        record(self.state, entry).await?;
+        // Not each time: a page attaches again by itself, and can do it as
+        // often as it likes.
+        let limit = &self.state.activity_limit;
+        if limit.attach(self.user.id, self.terminal, Instant::now().into_std())? {
+            let action = "attach_terminal";
+            let entry = entry(actor, action, &system, self.terminal, kind, Outcome::Ok);
+            record(self.state, entry).await?;
+            limit.attached(self.user.id, self.terminal, Instant::now().into_std());
+        }
         let Size { cols, rows } = self.size;
         let attached = terminals::attach(&agent, self.terminal, cols, rows).await?;
         Ok((agent, attached))
@@ -491,6 +505,7 @@ fn close_for(error: ApiError) -> Close {
         ApiError::Unauthenticated => OVER,
         ApiError::NotFound => GONE,
         ApiError::Unavailable(_) => LOST,
+        ApiError::TooMany(_) => BUSY,
         ApiError::Internal(cause) => {
             tracing::error!("cannot attach to a terminal: {cause:#}");
             OWN_FAULT

@@ -1,4 +1,6 @@
-//! How long to wait before the next attempt.
+//! How long to wait before the next attempt. The service lets a credential try
+//! 10 times a minute (`web/server/src/routes/limit.rs`), and these waits never
+//! lead to more.
 
 use std::time::Duration;
 
@@ -51,6 +53,8 @@ pub struct Backoff {
     /// The next wait of each series.
     lost: Duration,
     refused: Duration,
+    /// Whether the service has stopped since the series began.
+    stopped: bool,
 }
 
 impl Backoff {
@@ -59,14 +63,20 @@ impl Backoff {
             delays,
             lost: delays.lost.0,
             refused: delays.refused.0,
+            stopped: false,
         }
     }
 
     /// How long to wait, before [`jittered`], after an attempt that ended like
     /// this and had been connected for so long.
     pub fn after(&mut self, ended: Ended, connected: Duration) -> Duration {
-        if connected >= self.delays.settled || ended == Ended::Stopping {
+        if connected >= self.delays.settled {
             *self = Backoff::new(self.delays);
+        }
+        if ended == Ended::Stopping && !self.stopped {
+            // Between two others, and only once, or it could be too often.
+            self.stopped = true;
+            return self.delays.lost.0;
         }
         match ended {
             Ended::Lost | Ended::Stopping => step(&mut self.lost, self.delays.lost.1),
@@ -154,11 +164,38 @@ mod tests {
     }
 
     #[test]
-    fn a_service_that_stops_is_tried_again_at_once() {
+    fn a_service_that_stops_is_tried_again_at_once_but_not_again_and_again() {
         let mut backoff = backoff();
-        let _: [u64; 6] = waits(&mut backoff, Ended::Lost);
-        assert_eq!(waits(&mut backoff, Ended::Stopping), [1, 1]);
-        assert_eq!(waits(&mut backoff, Ended::Lost), [2]);
+        assert_eq!(waits(&mut backoff, Ended::Lost), [1, 2, 4, 8]);
+        assert_eq!(waits(&mut backoff, Ended::Stopping), [1, 16, 30]);
+        let long = Duration::from_secs(30);
+        assert_eq!(backoff.after(Ended::Stopping, long).as_secs(), 1);
+        assert_eq!(waits(&mut backoff, Ended::Lost), [1, 2]);
+    }
+
+    /// The service lets a credential in 10 times a minute, and then makes it
+    /// wait. That is for others: not even the shortest waits may lead there,
+    /// however the attempts end.
+    #[test]
+    fn no_minute_has_more_attempts_than_the_service_allows() {
+        let settled = Delays::default().settled;
+        let ends = [Ended::Lost, Ended::Stopping, Ended::Refused]
+            .into_iter()
+            .flat_map(|ended| [(ended, NEVER), (ended, settled)]);
+        let ends: Vec<_> = ends.collect();
+        // Every order of five of these, again and again.
+        for order in 0..ends.len().pow(5) {
+            let mut backoff = backoff();
+            let mut now = Duration::ZERO;
+            let mut attempts = Vec::new();
+            for attempt in 0..30 {
+                attempts.push(now);
+                let (ended, connected) = ends[order / ends.len().pow(attempt % 5) % ends.len()];
+                now += connected + spread(backoff.after(ended, connected), 0);
+            }
+            let is_slow = |eleven: &[Duration]| eleven[10] - eleven[0] > Duration::from_secs(60);
+            assert!(attempts.windows(11).all(is_slow), "{order}: {attempts:?}");
+        }
     }
 
     #[test]

@@ -661,15 +661,18 @@ async fn failures_are_limited_per_address_and_successes_are_not() {
     state.connect_limit = Arc::new(ConnectLimit::new(1000, 1000, 32));
     let router = router(state);
     let owner = add_user(&pool, "ann", false, &[]).await;
-    let system = add_system(&pool, owner, "box").await;
-    let good = with_credential(&enrol(&pool, system).await.0);
+    let mut good = Vec::new();
+    for number in 0..6 {
+        let system = add_system(&pool, owner, &number.to_string()).await;
+        good.push(with_credential(&enrol(&pool, system).await.0));
+    }
     let status = async |address: &str, authorization: &str| {
         connect(&router, address, authorization).await.status
     };
 
-    // A home with many systems, before and between its failures.
-    for _ in 0..40 {
-        assert_eq!(status(HOME, &good).await, ADMITTED);
+    // A home with many systems, before its failures.
+    for attempt in 0..40 {
+        assert_eq!(status(HOME, &good[attempt % 4]).await, ADMITTED);
     }
     for attempt in 0..30 {
         // A malformed one is a failure too.
@@ -678,13 +681,13 @@ async fn failures_are_limited_per_address_and_successes_are_not() {
             _ => "Triple-C nonsense".into(),
         };
         assert_eq!(status(HOME, &wrong).await, StatusCode::UNAUTHORIZED);
-        assert_eq!(status(HOME, &good).await.as_u16() == 429, attempt == 29);
     }
-    for authorization in [&good, &with_credential(&new_credential())] {
+    // The service has not seen this one yet.
+    for authorization in [&good[4], &with_credential(&new_credential())] {
         let reply = connect(&router, HOME, authorization).await;
         assert_too_many(&reply, 590..=600, "over the limit");
     }
-    assert_eq!(status("192.0.2.8", &good).await, ADMITTED);
+    assert_eq!(status("192.0.2.8", &good[4]).await, ADMITTED);
 
     // An IPv6 address counts by its /64.
     for host in 1..=30 {
@@ -692,10 +695,65 @@ async fn failures_are_limited_per_address_and_successes_are_not() {
         let wrong = with_credential(&new_credential());
         assert_eq!(status(&address, &wrong).await, StatusCode::UNAUTHORIZED);
     }
-    let beside = status("2001:db8:0:1:ffff::1", &good).await;
+    let beside = status("2001:db8:0:1:ffff::1", &good[5]).await;
     assert_eq!(beside, StatusCode::TOO_MANY_REQUESTS);
-    assert_eq!(status("2001:db8:0:2::1", &good).await, ADMITTED);
+    assert_eq!(status("2001:db8:0:2::1", &good[5]).await, ADMITTED);
 
+    common::drop_test_db(pool).await;
+}
+
+/// Its neighbours may be machines that were disconnected, which go on trying.
+#[tokio::test]
+async fn a_machine_that_was_let_in_does_not_pay_for_its_neighbours() {
+    let pool = common::test_db().await;
+    let router = router(common::state(pool.clone()));
+    let owner = add_user(&pool, "ann", false, &[]).await;
+    let system = add_system(&pool, owner, "box").await;
+    let good = with_credential(&enrol(&pool, system).await.0);
+    assert_eq!(connect(&router, HOME, &good).await.status, ADMITTED);
+    for _ in 0..30 {
+        let wrong = with_credential(&new_credential());
+        connect(&router, HOME, &wrong).await;
+    }
+    let wrong = with_credential(&new_credential());
+    assert_too_many(&connect(&router, HOME, &wrong).await, 590..=600, "wrong");
+
+    assert_eq!(connect(&router, HOME, &good).await.status, ADMITTED);
+
+    // Until it is one of them.
+    revoke_all(&pool, system).await;
+    let reply = connect(&router, HOME, &good).await;
+    assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
+    assert_too_many(&connect(&router, HOME, &good).await, 590..=600, "revoked");
+    common::drop_test_db(pool).await;
+}
+
+/// Otherwise one machine could use up what all have together.
+#[tokio::test]
+async fn a_credential_may_be_tried_10_times_a_minute() {
+    let pool = common::test_db().await;
+    let mut state = common::state(pool.clone());
+    // Room for one more.
+    state.connect_limit = Arc::new(ConnectLimit::new(0, 11, 32));
+    let router = router(state);
+    let owner = add_user(&pool, "ann", false, &[]).await;
+    let mut good = Vec::new();
+    for name in ["busy", "other"] {
+        let system = add_system(&pool, owner, name).await;
+        good.push(with_credential(&enrol(&pool, system).await.0));
+    }
+
+    for _ in 0..10 {
+        assert_eq!(connect(&router, HOME, &good[0]).await.status, ADMITTED);
+    }
+    for address in [HOME, "192.0.2.8"] {
+        for _ in 0..50 {
+            let reply = connect(&router, address, &good[0]).await;
+            assert_too_many(&reply, 40..=60, "the eleventh");
+        }
+    }
+
+    assert_eq!(connect(&router, HOME, &good[1]).await.status, ADMITTED);
     common::drop_test_db(pool).await;
 }
 
@@ -709,14 +767,13 @@ async fn a_request_over_the_limit_costs_nothing() {
     let mut state = common::state(pool);
     state.connect_limit = Arc::new(ConnectLimit::new(0, 40, 32));
     let router = router(state);
-    let authorization = with_credential(&new_credential());
+    let attempt = async || connect(&router, HOME, &with_credential(&new_credential())).await;
 
     // The service's own trouble is not the machine's failure: more than 30.
     for _ in 0..40 {
-        let reply = connect(&router, HOME, &authorization).await;
-        assert_eq!(reply.status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(attempt().await.status, StatusCode::INTERNAL_SERVER_ERROR);
     }
-    let reply = connect(&router, HOME, &authorization).await;
+    let reply = attempt().await;
     assert_too_many(&reply, 1..=1, "after the burst");
     // People sign in all the same.
     let client = common::Client::anonymous(&router);

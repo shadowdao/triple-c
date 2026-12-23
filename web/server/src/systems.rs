@@ -15,6 +15,7 @@ use std::net::IpAddr;
 use anyhow::{Context, Result};
 use chrono::{DateTime, TimeDelta, Utc};
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use sqlx::{PgExecutor, PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
@@ -100,6 +101,16 @@ impl fmt::Debug for Credential {
     }
 }
 
+/// Tells credentials apart without being one: its hash.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct CredentialKey([u8; 32]);
+
+impl CredentialKey {
+    pub(crate) fn of(credential: &str) -> CredentialKey {
+        CredentialKey(Sha256::digest(credential.as_bytes()).into())
+    }
+}
+
 /// What a connector presents. Tokens and credentials are 256 random bits in
 /// unpadded URL-safe base64.
 #[derive(Debug)]
@@ -129,6 +140,11 @@ impl Presented {
             }
             _ => None,
         }
+    }
+
+    pub(crate) fn key(&self) -> CredentialKey {
+        let (Presented::Credential(credential) | Presented::Enrol { credential, .. }) = self;
+        CredentialKey::of(&credential.0)
     }
 }
 

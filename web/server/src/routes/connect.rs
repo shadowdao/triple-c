@@ -28,7 +28,7 @@ use super::limit::ConnectLimit;
 use crate::agent::AgentToken;
 use crate::error::ApiError;
 use crate::hub::Registration;
-use crate::systems::{self, Caller, Presented};
+use crate::systems::{self, Caller, CredentialKey, Presented};
 use crate::AppState;
 
 /// An attempt to connect that was let in. It has a place until it is dropped.
@@ -36,6 +36,7 @@ struct Attempt {
     limit: Arc<ConnectLimit>,
     refused: Arc<AtomicU64>,
     address: Option<IpAddr>,
+    credential: Option<CredentialKey>,
     _place: OwnedSemaphorePermit,
 }
 
@@ -43,7 +44,8 @@ impl Attempt {
     /// Counts it as a failure of its address, and only then gives up its place.
     fn fail(self) {
         tracing::debug!("connection refused: the credential is not good");
-        self.limit.failed(self.address, Instant::now());
+        self.limit
+            .failed(self.address, self.credential, Instant::now());
         self.refused.fetch_add(1, Ordering::Relaxed);
     }
 
@@ -59,8 +61,10 @@ impl Attempt {
     ) -> Result<T, ApiError> {
         let judged = tokio::spawn(async move {
             let found = finding.await;
-            if matches!(found, Ok(None)) {
-                self.fail();
+            match (&found, self.credential) {
+                (Ok(None), _) => self.fail(),
+                (Ok(Some(_)), Some(key)) => self.limit.is_good(key, Instant::now()),
+                _ => {}
             }
             found
         });
@@ -70,7 +74,8 @@ impl Attempt {
 }
 
 /// Which system a request to an [`crate::auth::Access::Connector`] route comes
-/// from. Every refusal is the same, except of what is over the limit.
+/// from, and with what credential. Every refusal is the same, except of what is
+/// over the limit.
 ///
 /// What a web page can make a visitor's browser send is refused before the
 /// limits and does not count towards them: it would keep out the systems
@@ -82,7 +87,7 @@ pub(crate) async fn admit(
     method: &Method,
     headers: &HeaderMap,
     address: Option<IpAddr>,
-) -> Result<Caller, ApiError> {
+) -> Result<(Caller, CredentialKey), ApiError> {
     let refuse = |error, reason| {
         tracing::debug!("connection refused: {reason}");
         state.refused_connections.fetch_add(1, Ordering::Relaxed);
@@ -99,27 +104,29 @@ pub(crate) async fn admit(
         return Err(refuse(ApiError::Unauthenticated, "it has no credential"));
     };
 
+    let presented = match authorization.next() {
+        None => first.to_str().ok().and_then(Presented::parse),
+        Some(_) => None,
+    };
+    let credential = presented.as_ref().map(Presented::key);
     let place = state
         .connect_limit
-        .admit(address, Instant::now())
+        .admit(address, credential, Instant::now())
         .map_err(|wait| refuse(ApiError::TooMany(wait), "too many attempts"))?;
     let attempt = Attempt {
         limit: state.connect_limit.clone(),
         refused: state.refused_connections.clone(),
         address,
+        credential,
         _place: place,
     };
-    let presented = match authorization.next() {
-        None => first.to_str().ok().and_then(Presented::parse),
-        Some(_) => None,
-    };
-    let Some(presented) = presented else {
+    let (Some(presented), Some(key)) = (presented, credential) else {
         attempt.fail();
         return Err(ApiError::Unauthenticated);
     };
     let pool = state.pool.clone();
     let finding = async move { systems::authenticate(&pool, presented, address, Utc::now()).await };
-    attempt.judge(finding).await
+    Ok((attempt.judge(finding).await?, key))
 }
 
 /// Whether a request asks for a WebSocket, as [`WebSocketUpgrade`] sees it.
@@ -179,6 +186,7 @@ const UPDATE: Close = (4001, "update the connector");
 pub async fn connect(
     State(state): State<AppState>,
     Extension(caller): Extension<Caller>,
+    Extension(key): Extension<CredentialKey>,
     upgrade: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
 ) -> Result<Response, ApiError> {
     let upgrade = upgrade.map_err(|_| ApiError::Invalid("this is not a WebSocket".into()))?;
@@ -191,13 +199,13 @@ pub async fn connect(
         .write_buffer_size(0)
         .max_write_buffer_size(3 * MAX_MESSAGE);
     Ok(upgrade.on_upgrade(async move |socket| {
-        keep(state, caller, socket).await;
+        keep(state, caller, key, socket).await;
         drop(open);
     }))
 }
 
 /// Sees a connection through from its first message to its last.
-async fn keep(state: AppState, caller: Caller, mut socket: WebSocket) {
+async fn keep(state: AppState, caller: Caller, key: CredentialKey, mut socket: WebSocket) {
     let hello = tokio::select! {
         biased;
         () = state.stopping.cancelled() => Err(STOPPING),
@@ -217,7 +225,7 @@ async fn keep(state: AppState, caller: Caller, mut socket: WebSocket) {
     let close = tokio::select! {
         biased;
         () = state.stopping.cancelled() => Some(STOPPING),
-        close = join(&state, caller, token, Link(socket.clone())) => close,
+        close = join(&state, caller, key, token, Link(socket.clone())) => close,
     };
     if let (Some(close), Some(socket)) = (close, Arc::into_inner(socket)) {
         let socket = socket.into_inner().unwrap_or_else(PoisonError::into_inner);
@@ -255,7 +263,13 @@ fn read_hello(message: Message) -> Result<AgentToken, Close> {
 
 /// Makes the machine's agent reachable for as long as that may be. Returns how
 /// to close the connection, or `None` if it is lost.
-async fn join(state: &AppState, caller: Caller, token: AgentToken, link: Link) -> Option<Close> {
+async fn join(
+    state: &AppState,
+    caller: Caller,
+    key: CredentialKey,
+    token: AgentToken,
+    link: Link,
+) -> Option<Close> {
     // Nothing is sent or received before the driver is polled.
     let binary = |data| ready(io::Result::Ok(Message::Binary(data)));
     let io = MessageIo::new(link.clone().with(binary));
@@ -274,7 +288,7 @@ async fn join(state: &AppState, caller: Caller, token: AgentToken, link: Link) -
         tracing::debug!("system {system} is connected");
         tokio::select! {
             why = driver => tracing::debug!("system {system} is disconnected: {why}"),
-            never = keep_seen(state, caller) => match never {},
+            never = keep_seen(state, caller, key) => match never {},
         }
         None
     };
@@ -309,10 +323,13 @@ async fn welcome(
     Ok(())
 }
 
-/// Notes from time to time that the machine is there.
-async fn keep_seen(state: &AppState, caller: Caller) -> Infallible {
+/// Notes from time to time that the machine is there. A credential in use is
+/// good, so that it is let in again after days without being refused for what
+/// others at its address did.
+async fn keep_seen(state: &AppState, caller: Caller, key: CredentialKey) -> Infallible {
     loop {
         tokio::time::sleep(state.connect_timing.seen_every).await;
+        state.connect_limit.is_good(key, Instant::now());
         if let Err(error) = systems::note_use(&state.pool, caller.credential, Utc::now()).await {
             tracing::warn!("{error:#}");
         }
@@ -402,7 +419,8 @@ mod tests {
             limit: limit.clone(),
             refused: refused.clone(),
             address: None,
-            _place: limit.admit(None, Instant::now()).unwrap(),
+            credential: None,
+            _place: limit.admit(None, None, Instant::now()).unwrap(),
         };
         let judged = attempt.judge(finding).await;
         (judged, refused.load(Ordering::Relaxed))

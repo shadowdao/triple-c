@@ -26,7 +26,7 @@ use uuid::Uuid;
 
 mod common;
 
-use common::enrol::{add_system, enrol, with_credential};
+use common::enrol::{add_system, connect, enrol, new_credential, with_credential, with_token};
 use common::machine::{
     closed, dial, hello, soon, stand_in, try_dial, until, wire, Machine, AGENT_TOKEN,
 };
@@ -753,6 +753,36 @@ async fn last_seen_goes_on_while_a_machine_is_connected() {
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(last_seen().await, noted);
 
+    setup.finish().await;
+}
+
+/// So it is let in again, whatever others at its address did meanwhile.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_credential_stays_good_while_its_machine_is_connected() {
+    let seen_every = Duration::from_millis(500);
+    let setup = Setup::with(ConnectTiming {
+        seen_every,
+        ..ConnectTiming::default()
+    })
+    .await;
+    let (_, authorization) = setup.system("box").await;
+    let _machine = setup.machine(&authorization, "one").await;
+    let home = "127.0.0.1";
+    // It is taken for bad, as if the hour were over: with a token that is not.
+    let credential = authorization.strip_prefix("Triple-C ").unwrap();
+    let bad = with_token(&new_credential(), credential);
+    let refused = connect(&setup.router, home, &bad).await.status;
+    assert_eq!(refused, StatusCode::UNAUTHORIZED);
+    for _ in 0..29 {
+        let bad = with_credential(&new_credential());
+        connect(&setup.router, home, &bad).await;
+    }
+    let status = async || connect(&setup.router, home, &authorization).await.status;
+    assert_eq!(status().await, StatusCode::TOO_MANY_REQUESTS);
+
+    tokio::time::sleep(2 * seen_every).await;
+
+    assert_eq!(status().await, common::enrol::ADMITTED);
     setup.finish().await;
 }
 

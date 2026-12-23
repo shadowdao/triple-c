@@ -303,7 +303,7 @@ fn refusal<T>(answer: &Response<T>) -> End {
         ),
         StatusCode::TOO_MANY_REQUESTS => End(
             Ended::TooMany(retry_after(answer.headers())),
-            "refused (429): too many attempts from this address".into(),
+            "refused (429): too many attempts".into(),
         ),
         _ => lost(format!("the service answered {}", status.as_u16())),
     }

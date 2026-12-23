@@ -1,5 +1,7 @@
 //! What owners do with their systems.
 
+use std::time::Instant;
+
 use anyhow::Context;
 use axum::extract::State;
 use axum::http::StatusCode;
@@ -43,6 +45,7 @@ pub async fn disconnect(
     let mut tx = begin.context("cannot disconnect a system")?;
     let user = authorize_change(&mut tx, &user, Access::SignedIn, None).await?;
     let system = systems::find(&mut *tx, &user, SystemId(id)).await?;
+    state.activity_limit.change(user.id, Instant::now())?;
     let revoked = systems::revoke_all(&mut tx, system.id).await?;
     let entry = Entry {
         actor: user.into(),

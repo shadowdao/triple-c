@@ -114,9 +114,10 @@ pub(crate) async fn guard(
         &rule.state.config.trusted_proxies,
     );
     if rule.access == Access::Connector {
-        let found =
+        let (caller, key) =
             connect::admit(&rule.state, request.method(), request.headers(), address).await?;
-        request.extensions_mut().insert(found);
+        request.extensions_mut().insert(caller);
+        request.extensions_mut().insert(key);
     } else if rule.access != Access::Public {
         let token = session::from_headers(request.headers(), &rule.state.config.public_url)
             .ok_or(ApiError::Unauthenticated)?;

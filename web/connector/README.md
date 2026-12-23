@@ -40,14 +40,15 @@ has seen before.
 ## When there is no connection
 
 The log (standard error) says why, and when the next attempt is. Every wait is up to half shorter or
-longer than this, but never shorter than the service says:
+longer than this, but never shorter than the service says. After a connection that lasted 30 seconds
+they begin again with the first:
 
 | | Wait |
 |---|---|
 | Network error, or any answer not listed here | 1 second, doubling up to 30 |
 | `refused (401)` | 30 seconds, doubling up to 5 minutes |
 | `refused (429)` | As long as the service says |
-| The service is restarting | 1 second |
+| The service is restarting | 1 second the first time, then as after a network error |
 | The connector must be updated | 5 minutes |
 
 401 means that the token or credential is not good, **or** that a proxy in front of the service does not pass

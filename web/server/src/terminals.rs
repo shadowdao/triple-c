@@ -48,7 +48,7 @@ const UPDATE_PRELUDE: &str = concat!(
 
 /// Names a terminal among all there are. It is part of a command, and as a
 /// UUID it can do no harm there.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 #[serde(transparent)]
 pub struct TerminalId(pub Uuid);
 

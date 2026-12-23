@@ -35,7 +35,7 @@ mod terminals;
 mod users;
 
 pub use connect::{report_refused as report_refused_connections, ConnectTiming};
-pub use limit::{ConnectLimit, SignInLimit};
+pub use limit::{ActivityLimit, ConnectLimit, SignInLimit};
 pub use sign_in::{prune as prune_sign_ins, report_turned_away};
 pub use terminals::TerminalTiming;
 

@@ -45,6 +45,7 @@ pub struct AppState {
     /// For machines, apart from `sign_in_limit`, so that neither they nor
     /// people can use up what the other needs.
     pub connect_limit: Arc<routes::ConnectLimit>,
+    pub activity_limit: Arc<routes::ActivityLimit>,
     /// Connections refused since [`routes::report_refused_connections`] last
     /// looked.
     pub refused_connections: Arc<AtomicU64>,
@@ -74,6 +75,7 @@ impl AppState {
             sign_in_limit: Arc::default(),
             turned_away: Arc::default(),
             connect_limit: Arc::default(),
+            activity_limit: Arc::default(),
             refused_connections: Arc::default(),
             body_timeout: BODY_TIMEOUT,
             hub: hub::Hub::default(),

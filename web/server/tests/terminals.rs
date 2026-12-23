@@ -1038,11 +1038,117 @@ async fn what_cannot_be_recorded_does_not_stay() {
     let reply = ann.send(Method::POST, &setup.path(), Some(body)).await;
     assert_eq!(reply.status, StatusCode::INTERNAL_SERVER_ERROR);
     assert_eq!(setup.fake.tmux().sessions.len(), 1);
-    let mut browser = setup
-        .open(&ann, &setup.attach_path(terminal))
-        .await
-        .unwrap();
-    assert_eq!(browser.closed().await, 1011);
+    // The second time it is no more recorded than the first.
+    for _ in 0..2 {
+        let mut browser = setup
+            .open(&ann, &setup.attach_path(terminal))
+            .await
+            .unwrap();
+        assert_eq!(browser.closed().await, 1011);
+    }
     assert_eq!(setup.fake.tmux().attached.len(), 0);
+    setup.finish().await;
+}
+
+/// A page attaches again by itself, and could fill the log with that.
+#[tokio::test(flavor = "multi_thread")]
+async fn attaching_again_is_not_recorded_again() {
+    let setup = Setup::new().await;
+    let (one, two) = (setup.terminal().await, setup.terminal().await);
+    for terminal in [one, one, two, one, two] {
+        let mut browser = setup.attached(terminal).await;
+        browser.types("x").await;
+        browser.shows("x").await;
+    }
+
+    let activity = setup.activity().await;
+    let attached = activity
+        .iter()
+        .filter(|(action, ..)| action == "attach_terminal");
+    let terminals: Vec<_> = attached
+        .map(|(.., detail)| detail["terminal"].clone())
+        .collect();
+    assert_eq!(terminals, [json!(one), json!(two)]);
+
+    // The machine says that there is any terminal, so there is a limit on them
+    // together too: 30 a minute.
+    for number in 0..29 {
+        let terminal = Uuid::from_u128(number);
+        setup.fake.add(terminal);
+        if number < 28 {
+            drop(setup.attached(terminal).await);
+            continue;
+        }
+        let ann = setup.ann().await;
+        let refused = setup.open(&ann, &setup.attach_path(terminal)).await;
+        let (.., end) = refused.unwrap().rest().await;
+        assert_eq!(end, Some((1013, "too many attempts".into())));
+        assert_eq!(setup.fake.clients(terminal), Some(0));
+    }
+    assert_eq!(setup.activity().await.len(), 2 + 30);
+    // What is recorded already goes on.
+    let mut browser = setup.attached(one).await;
+    browser.types("x").await;
+    browser.shows("x").await;
+    setup.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_user_makes_at_most_30_changes_a_minute() {
+    let setup = Setup::new().await;
+    let ann = setup.ann().await;
+    let terminal = setup.terminal().await;
+    let other = add_system(&setup.pool, setup.ann, "other").await;
+    let disconnect = |system: Uuid| format!("/api/systems/{system}/disconnect");
+    let end = format!("{}/{terminal}", setup.path());
+    for number in 0..28 {
+        let path = match number % 2 {
+            0 => format!("{}/{}", setup.path(), Uuid::new_v4()),
+            _ => disconnect(other.0),
+        };
+        let method = if number % 2 == 0 {
+            Method::DELETE
+        } else {
+            Method::POST
+        };
+        let reply = ann.send(method, &path, None).await;
+        assert!(reply.status == StatusCode::NOT_FOUND || reply.status == StatusCode::NO_CONTENT);
+    }
+    // Refused for another reason, these are no changes.
+    let body = |name: &str| Some(json!({ "kind": "bash", "name": name }));
+    for _ in 0..3 {
+        let reply = ann.send(Method::POST, &setup.path(), body("")).await;
+        assert_eq!(reply.status, StatusCode::BAD_REQUEST);
+        let theirs = disconnect(Uuid::new_v4());
+        let reply = ann.send(Method::POST, &theirs, None).await;
+        assert_eq!(reply.status, StatusCode::NOT_FOUND);
+    }
+    setup.terminal().await;
+    let count = async || -> i64 {
+        let count = sqlx::query_scalar("SELECT count(*) FROM activity");
+        count.fetch_one(&setup.pool).await.unwrap()
+    };
+    let recorded = count().await;
+
+    for (method, path, body) in [
+        (Method::POST, setup.path(), body("one more")),
+        (Method::DELETE, end.clone(), None),
+        (Method::POST, disconnect(setup.system.0), None),
+    ] {
+        let reply = ann.send(method, &path, body).await;
+        assert_eq!(reply.status, StatusCode::TOO_MANY_REQUESTS, "{path}");
+        let wait = reply.headers["retry-after"].to_str().unwrap();
+        assert!((1..=60).contains(&wait.parse().unwrap()), "{wait}");
+    }
+
+    assert_eq!(count().await, recorded);
+    assert_eq!(setup.fake.tmux().sessions.len(), 2);
+    setup.attached(terminal).await;
+    // Bob has his own.
+    let bob = add_user(&setup.pool, "bob", false, &[]).await;
+    let theirs = add_system(&setup.pool, bob, "box").await;
+    let bob = setup.client(bob).await;
+    let reply = bob.send(Method::POST, &disconnect(theirs.0), None).await;
+    assert_eq!(reply.status, StatusCode::NO_CONTENT);
     setup.finish().await;
 }
