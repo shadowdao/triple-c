@@ -713,7 +713,7 @@ async fn a_vm_that_somebody_works_on_meanwhile_is_left_alone() {
     fn theirs(number: u32) -> String {
         format!("{STORAGE}:vm-{FIRST}-disk-{number}")
     }
-    let cases: [(&str, Meddle); 7] = [
+    let cases: [(&str, Meddle); 9] = [
         // Turning it off would take the disk out.
         ("off", |site, _| {
             site.proxmox.set_pending(FIRST, "scsi1", "")
@@ -725,6 +725,14 @@ async fn a_vm_that_somebody_works_on_meanwhile_is_left_alone() {
         }),
         ("replace", |site, _| {
             site.proxmox.set_pending(FIRST, "scsi0", &theirs(8));
+        }),
+        ("replace", |site, _| {
+            site.proxmox.set(FIRST, "scsi5", &theirs(8));
+            site.proxmox.set(FIRST, "protection", "0");
+        }),
+        // The data disk is no copy of anything, whatever was asked for.
+        ("asked", |site, before| {
+            site.proxmox.set_pending(FIRST, "scsi0", &before.data);
         }),
         // The old one is what going back needs.
         ("replaced", |site, _| site.proxmox.unset(FIRST, "unused0")),
@@ -746,10 +754,13 @@ async fn a_vm_that_somebody_works_on_meanwhile_is_left_alone() {
         if step == "replaced" {
             common::cases::go_to(&site, "forward", "replace").await;
         } else {
-            sqlx::query("UPDATE jobs SET data = data || '{\"has_begun\": true}'")
+            let notes = json!({ "has_begun": true, "os_asked": step == "asked" });
+            sqlx::query("UPDATE jobs SET data = data || $1")
+                .bind(notes)
                 .execute(site.pool())
                 .await
                 .unwrap();
+            let step = if step == "asked" { "replace" } else { step };
             common::cases::go_to(&site, "forward", step).await;
         }
         if step != "off" {
@@ -799,6 +810,79 @@ async fn nothing_but_the_old_os_disk_is_ever_destroyed() {
     assert_eq!(site.proxmox.config(FIRST)["unused0"], theirs);
     assert_kept(&site, &before, "");
     site.finish().await;
+}
+
+/// The new machine is the system's already, so there is no way back.
+#[tokio::test]
+async fn cleaning_up_waits_for_the_disks_to_be_where_they_were() {
+    type Meddle = fn(&Site, &Before);
+    let cases: [Meddle; 2] = [
+        |site, _| site.proxmox.unset(FIRST, "scsi1"),
+        |site, _| {
+            let other = format!("{STORAGE}:vm-{FIRST}-disk-9");
+            site.proxmox.set(FIRST, "scsi0", &other);
+        },
+    ];
+    for meddle in cases {
+        let (site, before) = asked().await;
+        site.proxmox.refuse("protection=0", usize::MAX);
+        let worker = site.worker();
+        reaches(&site, &before, "clean").await;
+        worker.kill().await;
+        expire_leases(site.pool()).await;
+        // Nothing in it is asked for any more.
+        site.proxmox.power_off(FIRST);
+        let good = site.proxmox.config(FIRST);
+        meddle(&site, &before);
+        let config = site.proxmox.config(FIRST);
+        site.proxmox.recover();
+        let worker = site.worker();
+        soon(async {
+            while !shown(&site, &before).await.1.contains("left alone") {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        assert_eq!(site.proxmox.config(FIRST), config);
+        assert_eq!(site.place(before.system).await.0, "clean");
+        site.proxmox.restore(FIRST, &good);
+        assert_eq!(ended(site.pool(), before.system).await.0, "done");
+        worker.stop().await;
+        assert_eq!(site.proxmox.destroyed(), [&*before.os]);
+        assert_kept(&site, &before, "");
+        site.finish().await;
+    }
+}
+
+/// The new machine was found well, and is about to be made the system's.
+#[tokio::test]
+async fn a_disconnect_wins_over_the_activation_that_comes_after_it() {
+    for had_machine in [true, false] {
+        let (site, system) = in_use(|_| {}).await;
+        if !had_machine {
+            disconnect(&site, system).await;
+        }
+        let before = asks(&site, system).await;
+        site.setup.fake.tmux().read_only = true;
+        let worker = site.worker();
+        reaches(&site, &before, "verify").await;
+        let mut tx = site.pool().begin().await.unwrap();
+        let holder = process_id(&mut tx).await;
+        systems::revoke_all(&mut tx, system).await.unwrap();
+        site.setup.fake.tmux().read_only = false;
+        wait_for_blocked(site.pool(), holder, 1).await;
+        assert_eq!(site.place(system).await.0, "activate");
+        tx.commit().await.unwrap();
+        site.state().hub.disconnect_system(system);
+        let (state, error) = ended(site.pool(), system).await;
+        worker.stop().await;
+        assert_eq!(state, "failed", "{had_machine}");
+        assert!(error.unwrap().contains("disconnected"), "{had_machine}");
+        assert_eq!(site.good_credentials(system).await, 0, "{had_machine}");
+        assert!(!site.state().hub.is_connected(system), "{had_machine}");
+        assert_kept(&site, &before, "");
+        site.finish().await;
+    }
 }
 
 /// Its data is lost, and nothing here can change that.

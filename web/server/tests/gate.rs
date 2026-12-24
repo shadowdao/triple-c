@@ -560,9 +560,11 @@ async fn a_data_disk_stays_where_it_is() {
         passes(change).await;
     }
     let as_os = format!("scsi0={data}%2Cssd%3D1");
-    for change in ["scsi1=local-zfs:10", &as_os] {
+    fake.set(7200, "unused1", data);
+    for change in ["scsi1=local-zfs:10", &as_os, "delete=unused1"] {
         refused(&fake, &gate, "POST", &config, &form(change)).await;
     }
+    fake.unset(7200, "unused1");
     // Out of its slot, or about to be, nothing goes near a disk.
     let elsewhere: [&dyn Fn(); 3] = [
         &|| {

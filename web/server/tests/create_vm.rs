@@ -777,6 +777,25 @@ async fn a_disconnect_wins_over_the_token_of_a_creation() {
     }
 }
 
+/// Not only when the VM would get another token.
+#[tokio::test]
+async fn a_creation_that_waits_for_its_machine_ends_with_a_disconnect() {
+    let site = Site::new().await;
+    site.inside.lock().unwrap().ignores = usize::MAX;
+    let system = site.create("box").await;
+    let worker = site.worker();
+    until(|| !site.inside.lock().unwrap().files.is_empty()).await;
+    let path = format!("/api/systems/{}/disconnect", system.0);
+    let reply = site.setup.ann().await.send(Method::POST, &path, None).await;
+    assert_eq!(reply.status, StatusCode::NO_CONTENT);
+    let (state, error) = ended(site.pool(), system).await;
+    worker.stop().await;
+    assert_eq!(state, "failed");
+    assert!(error.unwrap().contains("disconnected"));
+    site.assert_nothing(system, "").await;
+    site.finish().await;
+}
+
 #[tokio::test]
 async fn a_system_disconnected_too_early_is_not_finished() {
     let (site, system, _) = about_to_go_back().await;
