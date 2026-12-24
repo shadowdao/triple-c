@@ -24,9 +24,10 @@ use super::work::{
     forget, internal, is_enough, is_unlocked, refused, unknown_disk, MachineWork, Place, Proven,
     Tried,
 };
-use super::Machine;
-use crate::jobs::{Job, Next, Phase, Running, StepError, To};
+use super::{set_up, Machine};
+use crate::jobs::{self, Job, JobKind, Next, Phase, Running, StepError, To};
 use crate::proxmox::{Change, NotOurs, Power};
+use crate::reconcile;
 use crate::systems::{self, SystemId};
 
 const CHECK: &str = "check";
@@ -38,8 +39,7 @@ const KEEP: &str = "keep";
 
 /// Under what a VM that is not proven is counted.
 const UNPROVEN: &str = "unproven";
-/// From when on somebody has to see to a VM that cannot be looked at or
-/// destroyed.
+/// From when on somebody has to see to a VM that cannot be destroyed.
 const STUCK: Duration = Duration::from_secs(10 * 60);
 
 pub(super) fn first(phase: Phase) -> &'static str {
@@ -57,41 +57,62 @@ pub(super) fn limit(_: &Job) -> Option<Duration> {
     None
 }
 
-/// Whether an admin may have the system forgotten, with whatever VM it has: if
-/// its deletion has failed and nothing but stops came after it. Or if the
-/// deletion waits in its first step for so long that Proxmox may be gone for
-/// good. **That one is given up here.** It has changed nothing yet, so
-/// no call of it can come late, to another VM with the same VMID. The caller
-/// has locked the system.
+/// Whether an admin may have the system forgotten, with whatever VM it has, or
+/// why not: if its deletion has failed and only stops and set-ups came after it.
+/// Or if one is unfinished, in any step, while Proxmox `is_away`: it may be gone
+/// for good. **That deletion is given up here**, and so is a stop that nobody
+/// but the service asked for. Whoever runs it finds that it is not theirs any
+/// more, and changes nothing after that; but a call that was made before may
+/// still take effect. The caller has locked the system.
 pub(crate) async fn may_be_forgotten(
     tx: &mut Transaction<'_, Postgres>,
     system: SystemId,
-) -> anyhow::Result<bool> {
-    // Whoever runs it finds that it is not theirs any more.
+    is_away: bool,
+) -> anyhow::Result<Result<(), String>> {
+    set_up::go_ahead(tx, system).await?;
+    let job = jobs::unfinished(&mut **tx, system).await?;
+    let is_being_deleted = job.as_ref().is_some_and(|job| job.kind == JobKind::Delete);
+    if !is_being_deleted {
+        let may: Option<bool> = sqlx::query_scalar(
+            "SELECT kind = 'delete' AND state = 'failed'
+             FROM jobs WHERE system_id = $1 AND finished_at IS NOT NULL
+                 AND kind NOT IN ('stop', 'setup')
+             ORDER BY finished_at DESC LIMIT 1",
+        )
+        .bind(system)
+        .fetch_optional(&mut **tx)
+        .await
+        .context("cannot look up a deletion")?;
+        if may != Some(true) {
+            let why = "a system can be forgotten only once its deletion has failed";
+            return Ok(Err(why.into()));
+        }
+    }
+    let Some(job) = job else {
+        return Ok(Ok(()));
+    };
+    if is_being_deleted && !is_away {
+        let waits = job.error.as_deref();
+        return Ok(Err(format!(
+            "the system is still being deleted. It can be forgotten only if that fails, or if \
+             Proxmox or the platform's node does not answer for 10 minutes. So far: {}",
+            waits.unwrap_or("nothing has gone wrong")
+        )));
+    }
+    if !is_being_deleted && !(job.kind == JobKind::Stop && reconcile::is_service(&job.actor)) {
+        let why = "something else is being done with the system: wait until that has ended";
+        return Ok(Err(why.into()));
+    }
     sqlx::query(
         "UPDATE jobs SET state = 'failed', finished_at = clock_timestamp(), lease = NULL,
              lease_until = NULL
-         WHERE system_id = $1 AND state = 'waiting' AND kind = 'delete' AND phase = 'forward'
-             AND step = $2
-             AND step_since <= clock_timestamp() - make_interval(secs => $3)",
+         WHERE id = $1 AND state = 'waiting'",
     )
-    .bind(system)
-    .bind(CHECK)
-    .bind(STUCK.as_secs_f64())
+    .bind(job.id)
     .execute(&mut **tx)
     .await
-    .context("cannot give up a deletion")?;
-    let may: Option<bool> = sqlx::query_scalar(
-        "SELECT kind = 'delete' AND state = 'failed'
-             AND NOT EXISTS (SELECT 1 FROM jobs WHERE system_id = $1 AND state = 'waiting')
-         FROM jobs WHERE system_id = $1 AND finished_at IS NOT NULL AND kind <> 'stop'
-         ORDER BY finished_at DESC LIMIT 1",
-    )
-    .bind(system)
-    .fetch_optional(&mut **tx)
-    .await
-    .context("cannot look up a deletion")?;
-    Ok(may.unwrap_or(false))
+    .context("cannot give up a job")?;
+    Ok(Ok(()))
 }
 
 /// What there is of the system's VM.
@@ -211,9 +232,10 @@ impl MachineWork {
             return self.act(job, name, proven, call).await;
         }
         // Each of them is known. Proxmox is asked once more whether these are
-        // all.
+        // all, and meanwhile an admin may have the system forgotten.
         let volumes = proven.config().volumes();
-        let call = proven.proxmox.destroy(&proven.owned, &volumes);
+        let may = job.still_ours();
+        let call = proven.proxmox.destroy_if(&proven.owned, &volumes, may);
         self.act(job, "removing the machine", proven, call).await
     }
 

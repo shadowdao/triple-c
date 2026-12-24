@@ -3,6 +3,8 @@
 //! activity entry share a transaction, which locks the user and then the
 //! platform.
 
+use std::time::Instant;
+
 use anyhow::Context;
 use axum::extract::State;
 use axum::http::StatusCode;
@@ -21,6 +23,7 @@ use crate::activity::{self, Entry, Outcome, Target};
 use crate::auth::{authorize_change, Access, CurrentUser};
 use crate::crypto::Sealer;
 use crate::error::ApiError;
+use crate::limits;
 use crate::platforms::{self, Network, NetworkFields, Platform, SealedToken, Size};
 use crate::proxmox::{ApiToken, Malformed, Proxmox, Vmid};
 use crate::AppState;
@@ -39,6 +42,7 @@ pub async fn list(State(state): State<AppState>) -> Result<Json<Value>, ApiError
             let mut shown = shown(platform, &sizes);
             let seen = state.seen.of(platform.id);
             shown["unreachable_since"] = json!(seen.unreachable_since);
+            shown["unreachable_node"] = json!(seen.unreachable_node);
             shown["unknown_guests"] = json!(seen.unknown_guests);
             shown["out_of_sight"] = json!(seen.out_of_sight);
             shown
@@ -71,6 +75,10 @@ pub struct Fields {
     connect_ca: Option<String>,
     max_running_cores: i32,
     max_running_memory_mib: i32,
+    /// `null` for no limit. It has to be there: whoever forgets it must not take
+    /// a limit away.
+    #[serde(deserialize_with = "Option::deserialize")]
+    max_data_gib: Option<i32>,
     #[serde(default)]
     enabled: bool,
 }
@@ -127,6 +135,7 @@ impl Fields {
             connect_ca: self.connect_ca,
             max_running_cores: self.max_running_cores,
             max_running_memory_mib: self.max_running_memory_mib,
+            max_data_gib: self.max_data_gib,
             enabled: self.enabled,
             checked_at: None,
             findings: Vec::new(),
@@ -143,6 +152,9 @@ impl Fields {
             return Err(invalid(
                 "max_running_cores and max_running_memory_mib must be at least 1",
             ));
+        }
+        if platform.max_data_gib.is_some_and(|most| most < 1) {
+            return Err(invalid("max_data_gib must be at least 1, or null"));
         }
         Ok(platform)
     }
@@ -235,6 +247,7 @@ pub async fn create(
     let context = "cannot create a platform";
     let mut tx = state.pool.begin().await.context(context)?;
     let admin = authorize_change(&mut tx, &admin, Access::Admin, None).await?;
+    state.activity_limit.change(admin.id, Instant::now())?;
     check_addresses(&mut tx, &platform).await?;
     platforms::save(&mut tx, &platform).await?;
     let entry = entry(admin, "create_platform", &platform, values(&platform));
@@ -266,6 +279,7 @@ pub async fn update(
     let context = "cannot change a platform";
     let mut tx = state.pool.begin().await.context(context)?;
     let admin = authorize_change(&mut tx, &admin, Access::Admin, None).await?;
+    state.activity_limit.change(admin.id, Instant::now())?;
     let old = platforms::find_for_update(&mut tx, id).await?;
     let token_changed = fields.token.is_some();
     let new = fields.into_platform(&state.sealer, id, Some(&old))?;
@@ -305,6 +319,7 @@ pub async fn delete(
     let context = "cannot delete a platform";
     let mut tx = state.pool.begin().await.context(context)?;
     let admin = authorize_change(&mut tx, &admin, Access::Admin, None).await?;
+    state.activity_limit.change(admin.id, Instant::now())?;
     let platform = platforms::find_for_update(&mut tx, id).await?;
     let systems = platforms::systems(&mut tx, id).await?;
     if systems > 0 {
@@ -330,6 +345,7 @@ pub async fn check(
     let context = "cannot check a platform";
     let mut tx = state.pool.begin().await.context(context)?;
     let admin = authorize_change(&mut tx, &admin, Access::Admin, None).await?;
+    state.activity_limit.change(admin.id, Instant::now())?;
     let asked = platforms::find(&mut *tx, id).await?;
     tx.commit().await.context(context)?;
 
@@ -402,6 +418,7 @@ pub async fn create_size(
     let context = "cannot create a size";
     let mut tx = state.pool.begin().await.context(context)?;
     let admin = authorize_change(&mut tx, &admin, Access::Admin, None).await?;
+    state.activity_limit.change(admin.id, Instant::now())?;
     let platform = platforms::find_for_update(&mut tx, platform_id).await?;
     platforms::insert_size(&mut tx, &size).await?;
     let entry = size_entry(admin, "create_size", &size, &platform);
@@ -419,6 +436,7 @@ pub async fn delete_size(
     let context = "cannot delete a size";
     let mut tx = state.pool.begin().await.context(context)?;
     let admin = authorize_change(&mut tx, &admin, Access::Admin, None).await?;
+    state.activity_limit.change(admin.id, Instant::now())?;
     let size = platforms::delete_size(&mut tx, id).await?;
     let platform = platforms::find(&mut *tx, size.platform_id).await?;
     let entry = size_entry(admin, "delete_size", &size, &platform);
@@ -427,10 +445,15 @@ pub async fn delete_size(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// What everybody can choose from. Of the platforms users get no more than an
+/// What the user can choose from. Of the platforms users get no more than an
 /// ID, by which sizes of one belong together.
-pub async fn sizes(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
-    let sizes = platforms::sizes(&state.pool, true).await?;
+pub async fn sizes(
+    State(state): State<AppState>,
+    user: CurrentUser,
+) -> Result<Json<Value>, ApiError> {
+    let limits = limits::of(&state.pool, user.id).await?;
+    let mut sizes = platforms::sizes(&state.pool, true).await?;
+    sizes.retain(|size| limits.allows(size.id));
     Ok(Json(sizes.iter().map(shown_size).collect()))
 }
 
@@ -482,6 +505,7 @@ fn values(platform: &Platform) -> Value {
         "connect_url": platform.connect_url,
         "max_running_cores": platform.max_running_cores,
         "max_running_memory_mib": platform.max_running_memory_mib,
+        "max_data_gib": platform.max_data_gib,
         "enabled": platform.enabled,
     })
 }

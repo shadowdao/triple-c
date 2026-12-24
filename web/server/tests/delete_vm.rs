@@ -1,15 +1,21 @@
 //! Systems are deleted, with their VM and its disks and nothing else.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
 use axum::http::StatusCode;
 use serde_json::json;
+use triple_c_web::jobs::JobTiming;
 use triple_c_web::machines::Power;
 use triple_c_web::reconcile;
+use triple_c_web::systems::SystemId;
 
 mod common;
 
 use common::creation::Site;
 use common::enrol::add_system;
-use common::jobs::{age, ended, HOUR};
+use common::jobs::{age, ended, quick, Worker, HOUR};
 use common::machine::{soon, until};
 use common::managed::*;
 use common::proxmox::{How, Statistics, FIRST, POOL, STORAGE};
@@ -544,5 +550,123 @@ async fn a_deletion_that_proxmox_forbids_fails_and_names_the_way_out() {
         site.proxmox.recover();
         assert_kept(&site, system, &volumes, "forbidden").await;
         site.finish().await;
+    }
+}
+
+/// A deletion that hears what its last look at the VM found only once
+/// `recover` is called. What is left to do is the DELETE.
+async fn about_to_destroy() -> (Site, SystemId, Worker) {
+    let site = Site::new().await;
+    let system = site.created("box").await;
+    site.proxmox.power_off(FIRST);
+    site.proxmox.unset(FIRST, "protection");
+    asks(&site, Does::Delete, system).await;
+    // Two for each look, and two more right before the DELETE.
+    let (seen, held) = (AtomicUsize::new(0), Arc::new(AtomicUsize::new(0)));
+    let is_last = move |call: &str| {
+        call.contains(&format!("/{FIRST}/config")) && seen.fetch_add(1, Ordering::SeqCst) == 7
+    };
+    let number = held.clone();
+    site.proxmox.on_first(is_last, move |proxmox, call| {
+        number.store(call, Ordering::SeqCst);
+        proxmox.fail(call, How::Held);
+    });
+    let worker = site.worker();
+    until(|| {
+        let number = held.load(Ordering::SeqCst);
+        number > 0 && site.proxmox.calls().len() >= number
+    })
+    .await;
+    assert_eq!(site.place(system).await.0, "destroy");
+    (site, system, worker)
+}
+
+/// A slow database must not leave time for the VM to become another one.
+#[tokio::test]
+async fn nothing_is_destroyed_long_after_it_was_looked_at() {
+    let (site, system, worker) = about_to_destroy().await;
+    let mut tx = site.pool().begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM jobs WHERE state = 'waiting' FOR UPDATE")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    site.proxmox.recover();
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    let theirs = format!("{STORAGE}:vm-{FIRST}-disk-7");
+    site.proxmox
+        .set(FIRST, "scsi5", &format!("{theirs},size=8G"));
+    tx.rollback().await.unwrap();
+    let (state, error) = ended(site.pool(), system).await;
+    assert_eq!(state, "failed");
+    assert!(error.unwrap().contains("scsi5"));
+    assert_eq!(site.proxmox.destroyed(), [""; 0]);
+    worker.stop().await;
+    site.finish().await;
+}
+
+#[tokio::test]
+async fn nothing_is_destroyed_while_the_database_is_out_of_order() {
+    let (site, system, worker) = about_to_destroy().await;
+    let rename = async |from: &str, to: &str| {
+        let sql = format!("ALTER TABLE {from} RENAME TO {to}");
+        let done = sqlx::query(sqlx::AssertSqlSafe(sql));
+        done.execute(site.pool()).await.unwrap();
+    };
+    rename("jobs", "gone").await;
+    site.proxmox.recover();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(site.proxmox.guests().contains(&FIRST));
+    assert_eq!(site.proxmox.destroyed(), [""; 0]);
+    rename("gone", "jobs").await;
+    assert_eq!(ended(site.pool(), system).await, done());
+    worker.stop().await;
+    assert_deleted(&site, system, "in order again").await;
+    site.finish().await;
+}
+
+/// Such as one on a storage that hangs. There is room for one job.
+#[tokio::test]
+async fn a_task_that_never_ends_does_not_hold_up_others() {
+    for (what, text) in [
+        (Does::Delete, "/status/stop"),
+        (Does::Stop, "/status/shutdown"),
+    ] {
+        for is_heard in [true, false] {
+            let case = format!("{text}, {is_heard}");
+            let site = Site::with(
+                |_| {},
+                |timing| {
+                    timing.task_most = Duration::from_millis(50);
+                    timing.shutdown = Duration::from_millis(10);
+                },
+            )
+            .await;
+            let system = site.created("box").await;
+            let other = site.created("other").await;
+            site.proxmox.power_off(FIRST + 1);
+            if is_heard {
+                site.proxmox.on_first(
+                    move |call| call.contains(text),
+                    |proxmox, _| proxmox.tasks_take(HOUR),
+                );
+            } else {
+                site.proxmox.lose_answer_to(text, HOUR);
+            }
+            asks(&site, what, system).await;
+            let worker = site.worker_with(JobTiming {
+                at_once: 1,
+                ..quick()
+            });
+            until(|| {
+                let calls = site.proxmox.calls();
+                calls.iter().any(|call| call.contains(text))
+            })
+            .await;
+            asks(&site, Does::Stop, other).await;
+            assert_eq!(ended(site.pool(), other).await, done(), "{case}");
+            assert!(is_waiting(&site, system).await, "{case}");
+            worker.stop().await;
+            site.finish().await;
+        }
     }
 }

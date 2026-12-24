@@ -24,6 +24,7 @@ mod activity;
 pub(crate) mod connect;
 mod extract;
 mod limit;
+mod limits;
 mod me;
 mod page;
 mod platforms;
@@ -52,6 +53,10 @@ pub const JSON_BODY: usize = 64 * 1024;
 /// KiB, of which JSON can make six times that: a control character becomes
 /// `\u0001`. The rest is for the other fields.
 pub const SECRET_BODY: usize = (6 * 64 + 16) * 1024;
+
+/// The body limit of a route that reads a set-up script, of up to 32 KiB before
+/// JSON makes six times that of it, and up to 20 repositories.
+pub const SET_UP_BODY: usize = (6 * 32 + 64) * 1024;
 
 /// One method on one path.
 pub struct Route {
@@ -244,7 +249,7 @@ pub fn table() -> Vec<Route> {
             )
         },
         Route {
-            body_limit: JSON_BODY,
+            body_limit: SET_UP_BODY,
             ..route(
                 Method::POST,
                 "/api/systems",
@@ -343,6 +348,54 @@ pub fn table() -> Vec<Route> {
             is_use: false,
             ..route(
                 Method::GET,
+                "/api/systems/{id}/setup",
+                Access::SignedIn,
+                get(systems::set_up),
+            )
+        },
+        Route {
+            object: true,
+            ..route(
+                Method::POST,
+                "/api/systems/{id}/setup/run",
+                Access::SignedIn,
+                post(systems::run_set_up),
+            )
+        },
+        Route {
+            object: true,
+            ..route(
+                Method::GET,
+                "/api/systems/{id}/secrets",
+                Access::SignedIn,
+                get(systems::secrets),
+            )
+        },
+        Route {
+            object: true,
+            body_limit: JSON_BODY,
+            ..route(
+                Method::PUT,
+                "/api/systems/{id}/secrets",
+                Access::SignedIn,
+                put(systems::choose_secrets),
+            )
+        },
+        Route {
+            object: true,
+            body_limit: SET_UP_BODY,
+            ..route(
+                Method::PUT,
+                "/api/systems/{id}/setup",
+                Access::SignedIn,
+                put(systems::change_set_up),
+            )
+        },
+        Route {
+            object: true,
+            is_use: false,
+            ..route(
+                Method::GET,
                 "/api/systems/{id}/terminals",
                 Access::SignedIn,
                 get(terminals::list),
@@ -433,6 +486,37 @@ pub fn table() -> Vec<Route> {
             "/api/sizes/{id}",
             Access::Admin,
             delete(platforms::delete_size),
+        ),
+        route(
+            Method::GET,
+            "/api/me/limits",
+            Access::SignedIn,
+            get(limits::mine),
+        ),
+        route(Method::GET, "/api/limits", Access::Admin, get(limits::list)),
+        Route {
+            body_limit: JSON_BODY,
+            ..route(
+                Method::PUT,
+                "/api/limits",
+                Access::Admin,
+                put(limits::set_default),
+            )
+        },
+        Route {
+            body_limit: JSON_BODY,
+            ..route(
+                Method::PUT,
+                "/api/users/{id}/limits",
+                Access::Admin,
+                put(limits::set),
+            )
+        },
+        route(
+            Method::DELETE,
+            "/api/users/{id}/limits",
+            Access::Admin,
+            delete(limits::remove),
         ),
         route(
             Method::GET,

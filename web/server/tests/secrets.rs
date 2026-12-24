@@ -509,6 +509,33 @@ async fn only_admin_sets_required() {
         assert_eq!(shown["required"], true);
     }
 
+    // But not what it is for: people get it without choosing it.
+    let env = |variable: &str| json!({ "env": { "variable": variable, "value": "x" } });
+    let git = |host: &str, token: &str| json!({ "git": { "host": host, "username": "u", "token": token } });
+    let host = "git.example.com";
+    let mut body = setup.team_body("git");
+    body["required"] = true.into();
+    body["value"] = git(host, "x");
+    let of_git = setup.create(setup.admin, body).await;
+    let (admin, manager) = (setup.admin, setup.manager);
+    for (by, id, value, status) in [
+        (admin, two, env("ONE_TOKEN"), StatusCode::NO_CONTENT),
+        (manager, two, env("ONE_TOKEN"), StatusCode::NO_CONTENT),
+        (manager, two, env("TWO_TOKEN"), StatusCode::FORBIDDEN),
+        (admin, two, env("TWO_TOKEN"), StatusCode::NO_CONTENT),
+        (manager, of_git, git(host, "y"), StatusCode::NO_CONTENT),
+        (
+            manager,
+            of_git,
+            git("example.org", "y"),
+            StatusCode::FORBIDDEN,
+        ),
+    ] {
+        let body = json!({ "name": format!("name of {id}"), "value": value });
+        let reply = setup.put(by, id, body).await;
+        assert_eq!(reply.status, status, "{value}: {}", reply.text());
+    }
+
     setup.done().await;
 }
 
@@ -792,10 +819,7 @@ async fn reserved_variables_are_refused() {
 
 #[tokio::test]
 async fn a_manager_sets_only_variables_known_to_be_harmless() {
-    let setup = setup().await;
-    let id = setup.team("plain").await;
-
-    for name in [
+    let names = [
         "NODE_OPTIONS",
         "bash_env",
         "Https_Proxy",
@@ -806,68 +830,74 @@ async fn a_manager_sets_only_variables_known_to_be_harmless() {
         "AWS_SECRET_ACCESS_KEY",
         "node_auth_token",
         "_TOKEN",
-    ] {
-        let value = variable(name, "s3cret");
-        let mut body = setup.team_body(name);
-        body["value"] = value.clone();
-        let change = json!({ "name": "plain", "value": value });
+    ];
+    // A site for each few: nobody may change so much in a minute.
+    for names in names.chunks(5) {
+        let setup = setup().await;
+        let id = setup.team("plain").await;
+        for name in names.iter().copied() {
+            let value = variable(name, "s3cret");
+            let mut body = setup.team_body(name);
+            body["value"] = value.clone();
+            let change = json!({ "name": "plain", "value": value });
 
-        // To a variable of this sort.
-        for reply in [
-            setup.post(setup.manager, body.clone()).await,
-            setup.put(setup.manager, id, change.clone()).await,
-        ] {
-            assert_eq!(reply.status, StatusCode::FORBIDDEN, "{name}");
-            let message = message(&reply);
-            let start = format!("an admin must set the variable {name}: ");
-            assert!(message.starts_with(&start), "{message}");
-            for ending in ENDINGS {
-                assert!(message.contains(ending), "{message}");
-            }
-            assert!(!message.contains("s3cret"), "{message}");
-        }
-        // An outsider learns nothing, and a member no more than before.
-        for (user, status) in [
-            (setup.outsider, StatusCode::NOT_FOUND),
-            (setup.member, StatusCode::FORBIDDEN),
-        ] {
+            // To a variable of this sort.
             for reply in [
-                setup.post(user, body.clone()).await,
-                setup.put(user, id, change.clone()).await,
+                setup.post(setup.manager, body.clone()).await,
+                setup.put(setup.manager, id, change.clone()).await,
             ] {
-                assert_eq!(reply.status, status, "{name}");
-                assert!(!reply.text().contains(name), "{}", reply.text());
+                assert_eq!(reply.status, StatusCode::FORBIDDEN, "{name}");
+                let message = message(&reply);
+                let start = format!("an admin must set the variable {name}: ");
+                assert!(message.starts_with(&start), "{message}");
+                for ending in ENDINGS {
+                    assert!(message.contains(ending), "{message}");
+                }
+                assert!(!message.contains("s3cret"), "{message}");
             }
-        }
-        assert_eq!(setup.value(id).await, MARKER);
+            // An outsider learns nothing, and a member no more than before.
+            for (user, status) in [
+                (setup.outsider, StatusCode::NOT_FOUND),
+                (setup.member, StatusCode::FORBIDDEN),
+            ] {
+                for reply in [
+                    setup.post(user, body.clone()).await,
+                    setup.put(user, id, change.clone()).await,
+                ] {
+                    assert_eq!(reply.status, status, "{name}");
+                    assert!(!reply.text().contains(name), "{}", reply.text());
+                }
+            }
+            assert_eq!(setup.value(id).await, MARKER);
 
-        let set = setup.create(setup.admin, body).await;
-        // From one: neither its value nor its variable, but all the rest.
-        for value in [variable(name, "other"), env("other")] {
-            let change = json!({ "name": name, "value": value });
-            let reply = setup.put(setup.manager, set, change).await;
-            assert_eq!(reply.status, StatusCode::FORBIDDEN, "{name}");
-            assert_eq!(setup.value(set).await, "s3cret");
-        }
-        let renamed = json!({ "name": format!("{name}-2") });
-        let reply = setup.put(setup.manager, set, renamed).await;
-        assert_eq!(reply.status, StatusCode::NO_CONTENT);
-        let change = json!({ "name": name, "value": variable(name, "other") });
-        let reply = setup.put(setup.admin, set, change).await;
-        assert_eq!(reply.status, StatusCode::NO_CONTENT);
-        assert_eq!(setup.value(set).await, "other");
-        let reply = setup.delete(setup.manager, set).await;
-        assert_eq!(reply.status, StatusCode::NO_CONTENT);
+            let set = setup.create(setup.admin, body).await;
+            // From one: neither its value nor its variable, but all the rest.
+            for value in [variable(name, "other"), env("other")] {
+                let change = json!({ "name": name, "value": value });
+                let reply = setup.put(setup.manager, set, change).await;
+                assert_eq!(reply.status, StatusCode::FORBIDDEN, "{name}");
+                assert_eq!(setup.value(set).await, "s3cret");
+            }
+            let renamed = json!({ "name": format!("{name}-2") });
+            let reply = setup.put(setup.manager, set, renamed).await;
+            assert_eq!(reply.status, StatusCode::NO_CONTENT);
+            let change = json!({ "name": name, "value": variable(name, "other") });
+            let reply = setup.put(setup.admin, set, change).await;
+            assert_eq!(reply.status, StatusCode::NO_CONTENT);
+            assert_eq!(setup.value(set).await, "other");
+            let reply = setup.delete(setup.manager, set).await;
+            assert_eq!(reply.status, StatusCode::NO_CONTENT);
 
-        // Their own reach nobody else.
-        let body = json!({ "scope": "user", "name": name, "value": variable(name, "a") });
-        let own = setup.create(setup.manager, body).await;
-        let change = json!({ "name": name, "value": variable(name, "b") });
-        let reply = setup.put(setup.manager, own, change).await;
-        assert_eq!(reply.status, StatusCode::NO_CONTENT);
+            // Their own reach nobody else.
+            let body = json!({ "scope": "user", "name": name, "value": variable(name, "a") });
+            let own = setup.create(setup.manager, body).await;
+            let change = json!({ "name": name, "value": variable(name, "b") });
+            let reply = setup.put(setup.manager, own, change).await;
+            assert_eq!(reply.status, StatusCode::NO_CONTENT);
+        }
+
+        setup.done().await;
     }
-
-    setup.done().await;
 }
 
 #[tokio::test]

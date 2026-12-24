@@ -57,6 +57,9 @@ pub enum JobKind {
     Stop,
     Rebuild,
     Delete,
+    /// Runs the owner's repositories and script again.
+    #[sqlx(rename = "setup")]
+    SetUp,
 }
 
 impl JobKind {
@@ -68,6 +71,7 @@ impl JobKind {
             JobKind::Stop => "stop_finished",
             JobKind::Rebuild => "rebuild_finished",
             JobKind::Delete => "delete_finished",
+            JobKind::SetUp => "set_up_finished",
         }
     }
 }
@@ -246,6 +250,29 @@ pub async fn enqueue(
             "something else is being done with this system; wait until it is finished".into(),
         )
     })
+}
+
+/// Ends a job that somebody may be running, as if it had just finished. Whoever
+/// runs it finds that it is not theirs any more, and saves nothing of its last
+/// step; but a call that was made before may still take effect. Changes nothing
+/// if the job has left this step or ended meanwhile. The caller has locked the
+/// system.
+pub(crate) async fn end_early(tx: &mut Transaction<'_, Postgres>, job: &Job) -> Result<()> {
+    let label: Option<String> = sqlx::query_scalar(
+        "UPDATE jobs SET state = 'done', error = NULL, finished_at = clock_timestamp(),
+             lease = NULL, lease_until = NULL
+         WHERE id = $1 AND step = $2 AND state = 'waiting'
+         RETURNING system_label",
+    )
+    .bind(job.id)
+    .bind(&job.step)
+    .fetch_optional(&mut **tx)
+    .await
+    .context("cannot end a job")?;
+    if let Some(label) = label {
+        activity::record(tx, finished(job, &label, None)).await?;
+    }
+    Ok(())
 }
 
 /// Whether the system has a job, or had one that finished after `since` by the
@@ -494,6 +521,9 @@ impl Lease {
     }
 }
 
+/// How long [`Running::still_ours`] may take.
+const STILL_OURS: Duration = Duration::from_secs(2);
+
 /// A job whose step is being run. Of what a step changes in it, only `data`
 /// is ever saved.
 pub struct Running {
@@ -551,6 +581,27 @@ impl Running {
         }
         times.acted = Some(now);
         Ok(())
+    }
+
+    /// For a call that looks at something first: whether it may still be made,
+    /// as [`Running::act_now`] says it, but at the moment when this is awaited.
+    /// A database that is slow to answer, or does not, means no.
+    pub fn still_ours(&self) -> impl Future<Output = bool> + Send + 'static {
+        let lease = self.lease.clone();
+        async move {
+            let asked = timeout(STILL_OURS, lease.renew(None)).await;
+            match asked.context("the database takes too long").flatten() {
+                Ok(true) => {
+                    lease.times().acted = Some(Instant::now());
+                    true
+                }
+                Ok(false) => false,
+                Err(e) => {
+                    tracing::error!("job {}: {e:#}", lease.job.0);
+                    false
+                }
+            }
+        }
     }
 
     /// Says that the last call was answered, so that it has no effect later
@@ -1112,7 +1163,8 @@ impl Worker {
             return Ok(Saved::Lost);
         };
         if place.then == Then::End {
-            activity::record(&mut tx, finished(job, row.error.as_deref())).await?;
+            let error = row.error.as_deref();
+            activity::record(&mut tx, finished(job, &job.system_label, error)).await?;
         }
         tx.commit().await.context("cannot save a job")?;
         Ok(self.saved(row, asked))
@@ -1144,7 +1196,7 @@ fn too_long(step: &str, last: Option<&str>) -> String {
 }
 
 /// The activity entry at the end of a job.
-fn finished(job: &Running, error: Option<&str>) -> Entry {
+fn finished(job: &Job, label: &str, error: Option<&str>) -> Entry {
     let (result, detail) = match job.phase {
         Phase::Forward => (Outcome::Ok, json!({})),
         Phase::Back => (Outcome::Failed, json!({ "error": error })),
@@ -1155,7 +1207,7 @@ fn finished(job: &Running, error: Option<&str>) -> Entry {
         target: Some(Target {
             kind: "system",
             id: Some(job.system.0),
-            label: job.system_label.clone(),
+            label: label.into(),
         }),
         result,
         detail,

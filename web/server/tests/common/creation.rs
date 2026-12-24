@@ -30,6 +30,10 @@ const CREDENTIAL_FILE: &str = "/var/lib/triple-c/credential";
 /// Longer than any test, and than what tests let pass.
 const NEVER: Duration = Duration::from_secs(7 * 24 * 3600);
 
+/// How long Proxmox must be out of reach for a system to be forgotten. It is
+/// counted from one look to another, so after a single one it is not over.
+pub const AWAY: Duration = Duration::from_millis(100);
+
 /// Looks often, and gives nothing up by itself.
 pub fn patient() -> MachineTiming {
     MachineTiming {
@@ -42,8 +46,11 @@ pub fn patient() -> MachineTiming {
         shutdown: Duration::from_secs(90),
         unanswered: Duration::ZERO,
         workspace: NEVER,
+        set_up: NEVER,
         // For what is left of a clone that was killed.
         unproven: Duration::from_millis(500),
+        away: AWAY,
+        task_most: NEVER,
     }
 }
 
@@ -91,6 +98,13 @@ impl Site {
         let mut quickly = patient();
         timing(&mut quickly);
         let setup = Setup::empty(|state| state.machine_timing = quickly).await;
+        // Only what the platform has is in the way, but in the tests of limits.
+        sqlx::query(
+            "UPDATE limits SET max_systems = 50, max_cores = 9999, max_memory_mib = 9999999",
+        )
+        .execute(&setup.pool)
+        .await
+        .unwrap();
         let proxmox = FakeProxmox::start().await;
         proxmox.tasks_take(Duration::from_millis(1));
         let inside = run_vms(&proxmox, &setup);

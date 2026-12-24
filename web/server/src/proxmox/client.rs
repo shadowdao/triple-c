@@ -2,6 +2,7 @@
 //! module: what Proxmox says is looked through before it is read or logged.
 
 use std::collections::BTreeSet;
+use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -444,6 +445,18 @@ impl Proxmox {
         owned: &Owned,
         volumes: &BTreeSet<VolumeId>,
     ) -> Result<Upid, NotOurs> {
+        self.destroy_if(owned, volumes, async { true }).await
+    }
+
+    /// The same, but only if `may` still says so after the configuration was
+    /// read: that can take a while. `may` must not: what happens to the VM
+    /// meanwhile is not seen.
+    pub async fn destroy_if(
+        &self,
+        owned: &Owned,
+        volumes: &BTreeSet<VolumeId>,
+        may: impl Future<Output = bool>,
+    ) -> Result<Upid, NotOurs> {
         owned.check(self)?;
         let expected = owned.expected();
         let now = self.config(&expected.node, expected.vmid).await?;
@@ -452,6 +465,11 @@ impl Proxmox {
         }
         if now.digest != owned.config().digest {
             tracing::warn!("Proxmox: {} was changed after it was proven", expected.vmid);
+            return Err(PveError::TimedOut.into());
+        }
+        // The answer may have taken long, or the reading: then it has to be proven
+        // again, which is not this one's to do.
+        if !may.await || owned.check(self).is_err() {
             return Err(PveError::TimedOut.into());
         }
         let vmid = expected.vmid.to_string();

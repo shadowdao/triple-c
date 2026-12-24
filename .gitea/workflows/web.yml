@@ -5,7 +5,8 @@ name: Web Service
 # in-container agent (web/e2e), test what sets up Proxmox (web/proxmox), and
 # build the service's image (web/Dockerfile) and the connector's static binary
 # (web/connector/Dockerfile). Neither is published. The tests run against a real
-# PostgreSQL, started here as a throwaway container. The tests that need a real
+# PostgreSQL, started here as a throwaway container, and those of what a
+# terminal is given in a container of their own. The tests that need a real
 # Authentik, or HAProxy and the workspace image, are ignored here.
 
 on:
@@ -15,6 +16,8 @@ on:
       - "web/**"
       # web/e2e tests the service with it.
       - "container/triple-c-agent/**"
+      - "container/entrypoint-lib.sh"
+      - "container/triple-c-tmux.conf"
       - ".gitea/workflows/web.yml"
   workflow_dispatch:
 
@@ -115,6 +118,17 @@ jobs:
           cargo clippy --locked --all-targets -- -D warnings
           cargo test --locked
 
+      # Those that change the home of whoever runs them. The names of the image
+      # and the container are unique to this run, and the last step removes both
+      # if the script could not.
+      - name: Test what a terminal is given
+        working-directory: ./web/e2e
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          E2E_NAME="tcw-ci-e2e-${{ gitea.run_id }}-$(od -An -N4 -tx4 /dev/urandom | tr -d ' ')"
+          echo "E2E_NAME=$E2E_NAME" >> "$GITHUB_ENV"
+          ./disposable.sh "$E2E_NAME"
+
       # Against the service itself, so it needs the database too. The second run
       # is of what only builds for tests can do.
       - name: Check the connector
@@ -150,6 +164,14 @@ jobs:
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"
           cargo audit --deny warnings
+
+      - name: Remove the container of the terminals
+        if: always()
+        run: |
+          if [ -n "$E2E_NAME" ]; then
+            docker rm -f "$E2E_NAME" || true
+            docker rmi -f "$E2E_NAME" || true
+          fi
 
       - name: Remove PostgreSQL
         if: always()

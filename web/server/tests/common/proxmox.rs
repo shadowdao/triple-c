@@ -88,6 +88,9 @@ pub enum How {
     WarnTask,
     /// It is done, and answered so much later.
     Late(Duration),
+    /// It is done, and answered only after [`FakeProxmox::recover`]. For
+    /// [`FakeProxmox::fail`].
+    Held,
     /// Proxmox does not answer from this call on, for so long. Calls meanwhile
     /// are neither counted nor done.
     Away(Duration),
@@ -191,6 +194,7 @@ struct State {
     failures: BTreeMap<usize, How>,
     fail_from: Option<(usize, How)>,
     away_until: Option<Instant>,
+    node_is_dead: bool,
     /// The answer to the first call with this in it is lost, and its task takes
     /// so long.
     lose_answer_to: Option<(&'static str, Duration)>,
@@ -315,6 +319,7 @@ impl FakeProxmox {
                 failures: BTreeMap::new(),
                 fail_from: None,
                 away_until: None,
+                node_is_dead: false,
                 lose_answer_to: None,
                 refuse: Vec::new(),
                 task_time: Duration::from_millis(10),
@@ -398,12 +403,14 @@ impl FakeProxmox {
             "template_vmid": TEMPLATE,
             "vmid_first": FIRST,
             "vmid_last": LAST,
-            "network": { "addressing": "dhcp" },
+            // A DNS server of a network that nobody has.
+            "network": { "addressing": "dhcp", "dns": ["203.0.113.53"] },
             "image": "registry.example.com/workspace:1",
             // Of a network that nobody has, and that is not blocked.
             "connect_url": "wss://203.0.113.10/connect",
             "max_running_cores": 16,
             "max_running_memory_mib": 32768,
+            "max_data_gib": null,
             "enabled": true,
         })
     }
@@ -439,6 +446,11 @@ impl FakeProxmox {
         state.refuse.clear();
         state.fail_from = None;
         state.away_until = None;
+    }
+
+    /// The node is gone, while another member of its cluster answers.
+    pub fn kill_node(&self) {
+        self.lock().node_is_dead = true;
     }
 
     /// Something that happens just before the `call`-th call is done.
@@ -838,7 +850,7 @@ impl FakeProxmox {
         if let Some((what, number)) = first {
             what(self, number);
         }
-        let (how, is_lasting, answer, meanwhile) = {
+        let (number, how, is_lasting, answer, meanwhile) = {
             let mut state = self.lock();
             if state.is_away() {
                 return gone();
@@ -860,7 +872,10 @@ impl FakeProxmox {
                 *times -= 1;
                 how = Some(How::Refuse(500));
             }
-            (how, is_lasting, state.answer.clone(), meanwhile)
+            if state.node_is_dead && path.starts_with(&format!("/nodes/{NODE}/")) {
+                how = Some(How::Refuse(595));
+            }
+            (number, how, is_lasting, state.answer.clone(), meanwhile)
         };
         if let Some(meanwhile) = meanwhile {
             meanwhile(self);
@@ -900,6 +915,9 @@ impl FakeProxmox {
         self.lock().look_after(&call);
         if let Some(How::Late(time)) = how {
             tokio::time::sleep(time).await;
+        }
+        while matches!(how, Some(How::Held)) && self.lock().failures.contains_key(&number) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
         }
         if matches!(how, Some(How::LoseAnswer)) {
             return gone();

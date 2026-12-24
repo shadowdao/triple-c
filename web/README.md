@@ -263,8 +263,40 @@ ends in `_TOKEN`, `_KEY`, `_SECRET`, `_PASSWORD`, `_PASSPHRASE`, `_USERNAME` or 
 not one that programs are known to act on (for example anything starting with `AWS_`,
 `ANTHROPIC_`, `GIT_`, `SSH_`, `NODE_` or `DOCKER_`, or ending in `PROXY`). Every other name in a
 global or team secret needs an admin. In their own secrets people may use any name, except that
-nobody may set `PATH`, `HOME` or names starting with `LD_`, `TRIPLEC_` or `TRIPLE_C_`. The exact
-rules are in `server/src/secrets/variable.rs`.
+nobody may set `PATH`, `HOME`, `TERM`, `TMUX`, `TMUX_TMPDIR` or names starting with `LD_`,
+`TRIPLEC_` or `TRIPLE_C_`. The exact rules are in `server/src/secrets/variable.rs`.
+
+**Secrets on systems.** People choose secrets for each of their systems; required ones come by
+themselves. What a terminal gets is decided when it starts, by what its owner may use then:
+
+- API keys, Bedrock credentials and variables are in the environment of that terminal and of nothing
+  else. A changed or withdrawn secret reaches only terminals that are opened after it: **open ones
+  keep the old value** until they are ended.
+- Git tokens are for HTTPS, in a file in the system's memory (`/dev/shm/triple-c-git`), which is
+  written anew before each terminal. A withdrawn token is gone with the next one. A helper of the
+  user's own that saves passwords, such as `store` or `cache`, does not get them from git 2.46 or
+  later, which the workspace image has. It does if a program asks git for a token as user name and
+  password (`git credential fill`) and hands it back to be kept (`git credential approve`). Git LFS may
+  do that: it was not tried.
+- Claude Code may keep the last characters of an `ANTHROPIC_API_KEY` that the user approved in
+  `~/.claude.json`, on the system's disk.
+- **A terminal always opens.** What does not go together or does not fit is withheld: all secrets of
+  a terminal can be 256 KiB together, git tokens 96 KiB, and one token 4 KiB. The user's own come
+  first, then the global ones, then a team's. `GET /api/systems/{id}/secrets` says which are withheld,
+  and why. If git cannot be set up, the answer to the new terminal says why. Only if old git tokens
+  cannot be removed is a terminal refused, because a withdrawn one could be among them.
+- If another account on the system has taken `/dev/shm/triple-c-git`, git uses nothing from there, and
+  terminals open without git tokens and say why. Only that account or root can remove it; a restart does.
+- A variable in a team's secret that only an admin may set is withheld unless an admin set the value.
+  That is not known of values from before this version: an admin must save those again.
+- Bedrock credentials work only as a user's own.
+
+**Setting a system up.** For each new machine, repositories are cloned into `/workspace` and a script
+runs there, in a terminal called `Setup`. The script is stored in the clear, so no secrets belong in
+it: it has those of the system as variables. `GET /api/systems/{id}/setup` says what became of the
+terminal, though not how the script ended, which only the terminal shows. If the system cannot be asked
+to start it for five minutes, the machine goes without. `POST /api/systems/{id}/setup/run` starts
+another; repositories that are there already are left alone.
 
 **How many secrets.** 200 of their own for each user, 500 for each team and 500 global ones.
 
@@ -325,10 +357,25 @@ what the database has of it, and **changes nothing in Proxmox**.
 **Look first whether the system's VM still runs**, by its VMID and its address in Proxmox. The
 address is free at once, and the next system can get it: with the old VM still running there would
 be two machines with one address. If you do not know whose a guest is, leave it alone: that it has
-the VMID does not make it the system's.
+the VMID does not make it the system's. If the deletion had begun, the VM may also **disappear by
+itself** later: Proxmox may have been asked to remove it before it stopped answering.
 
-It works only once a deletion of the system has failed, or has waited for 10 minutes to begin. A
-deletion that has already begun to turn off or remove the VM goes on until that is done. With `tcw` as [above](#block-a-user):
+It works only
+
+- once a deletion of the system has failed, or
+- while one is unfinished and Proxmox, or the platform's own node, has not answered for 10 minutes
+  without a break. The service looks about once a minute, and counts from its own start at the
+  earliest. The deletion is given up then.
+
+While both answer, an unfinished deletion cannot be given up, whatever it waits for: a backup, a
+lock, or rights that the token does not have. The refusal says what it is. A deletion that is stuck
+while it removes the VM goes on by itself after either of these:
+
+- Give the platform an API token that has the rights again.
+- Remove the VM yourself in Proxmox, but only **if you are certain that it is this system's**: its
+  tags name the system's id, and it has no disk that you do not know.
+
+With `tcw` as [above](#block-a-user):
 
 ```sh
 TCW_SYSTEM=00000000-0000-0000-0000-000000000000    # the id from /api/admin/systems
@@ -341,9 +388,62 @@ log: a VM may be left there. Once all systems of a platform are deleted or forgo
 can be deleted too.
 
 `GET /api/platforms` helps to find such cases. `unknown_guests` are guests that no system has; with
-`"marked": false` they do not even carry this service's tags, and may be somebody else's.
+`"marked": false` they do not even carry this service's tags, and may be somebody else's. One with a
+`reason` carries the tags of a system that has another VMID, as a copy of its VM does.
 `out_of_sight` are systems whose VMID is taken by something that the API token cannot see: the VM
-was taken out of the pool, or the token has lost its rights.
+was taken out of the pool, or the token has lost its rights. `unreachable_since` says since when the
+platform cannot be looked at, and `unreachable_node` names its node if only that does not answer.
+
+### What each user may have
+
+So much for all systems of a user together, unless an admin says otherwise:
+
+| | Default | Counts |
+|---|---|---|
+| `max_systems` | 3, at most 50 | all, also those that are stopped or failed |
+| `max_cores` | 8 | systems that run, or are to |
+| `max_memory_mib` | 16384 | the same |
+| `max_data_gib` | 200 | the data disks of all, also of those that are stopped or failed |
+| `sizes` | `null`: all | which sizes can be chosen for a new system |
+
+A lower limit stops nothing: it refuses the next system, or the next start. What a creation that
+failed left behind counts as running until its VM was seen to be off or gone. A size that is kept
+from somebody is not on their list; systems that have it already go on as before.
+
+With `tcw` from above, set the default for everybody, give one user limits of their own, or take
+those away again. All fields have to be there. `/api/sizes` lists the sizes with their IDs.
+
+```sh
+tcw "$TCW_URL/api/limits"
+tcw -X PUT -H 'Content-Type: application/json' "$TCW_URL/api/limits" -d \
+    '{"max_systems": 2, "max_cores": 4, "max_memory_mib": 8192, "max_data_gib": 100, "sizes": null}'
+tcw -X PUT -H 'Content-Type: application/json' "$TCW_URL/api/users/$TCW_USER/limits" -d \
+    '{"max_systems": 5, "max_cores": 16, "max_memory_mib": 32768, "max_data_gib": 400, "sizes": null}'
+tcw -X DELETE "$TCW_URL/api/users/$TCW_USER/limits"
+```
+
+A platform has limits for all its systems together: `max_running_cores`, `max_running_memory_mib`
+and `max_data_gib`, for the data disks of all of them. All three have to be there whenever a
+platform is created or changed. `"max_data_gib": null` means no limit but the storage itself.
+
+**Changes are limited to 30 a minute for each user**, admins too, since each is kept in the activity
+log: creating, changing and deleting of whatever sort. More are answered with status 429.
+
+### DNS on a platform with DHCP
+
+Systems cannot reach the networks that a platform blocks, by default all private ones. If the
+network's DHCP server gives out a DNS server in one of them, such as the router, name it, or names
+will not resolve in systems. Only port 53 of it is open then:
+
+```json
+"network": { "addressing": "dhcp", "dns": ["192.0.2.1"] }
+```
+
+This is for VMs that are created afterwards: the firewall of the others stays as it is.
+
+With DHCP, Proxmox also lets DHCP itself through before anything is blocked: UDP from port 68 to
+port 67 of any IPv4 address, and from 546 to 547 for IPv6. A platform that gives out fixed addresses
+does not have this hole.
 
 ## Terminals
 
@@ -358,8 +458,8 @@ use one it takes every key; `Ctrl+Shift+Up` moves to the button that leads back 
 - The activity log records who created, ended and attached to which terminal, never its name or what
   is in it. Attaching to the same terminal again from the same address within 10 minutes is not
   recorded again, also when the page does it by itself after a lost connection.
-- Creating and ending terminals and disconnecting systems together are limited to 30 a minute for
-  each user; more are answered with status 429.
+- Creating and ending terminals counts as a change, of which each user can make 30 a minute; see
+  [What each user may have](#what-each-user-may-have).
 
 **Memory.** The service buffers what systems, browsers and other clients send and are sent, and a
 hostile one can make it hold as much as it allows. What it allows is bounded for all users together:
@@ -369,11 +469,12 @@ hostile one can make it hold as much as it allows. What it allows is bounded for
 | Requests to systems, among them attached terminals | 540 | 1600 KiB: 960 for its stream, 640 for a terminal's way to the browser | 844 MiB |
 | Connections of systems | 300 | 1568 KiB: 1104 for the connection, 464 for its WebSocket | 459 MiB |
 | Bodies of requests | 8 MiB, and 64 KiB without a session | four times its size, with what is made of it | 32 MiB |
+| Terminals that are given more than 16 KiB of secrets, while they start | 4 | 1344 KiB: five times the most there can be, and 64 | 5 MiB |
 | Answers to commands while they are read | one for each processor, for up to 16 | 2 MiB | 32 MiB |
-| Reserve for fragmentation | | a quarter of all the above | 342 MiB |
+| Reserve for fragmentation | | a quarter of all the above | 343 MiB |
 | What the kernel holds for the connections of systems and attached terminals | 720 | 320 KiB: 192 to send, 128 received | 225 MiB |
 | The program itself, jobs and other requests | | | 96 MiB |
-| **All** | | | **2030 MiB** |
+| **All** | | | **2036 MiB** |
 
 That is below the 2 GiB to which `compose.example.yml` limits the service. It does not compile with
 bounds that add up to more: they are in `server/src/memory.rs` and `server/src/hub.rs`.
@@ -391,7 +492,8 @@ connections. At most 60 of the 80 can be terminals, which leaves 20 for short ca
 are attached and as many old ones have not been forgotten yet. Of all 540, at most 420 can be
 terminals, which is 21 users with 20 each: the rest is kept for short calls, such as listing and ending
 terminals. A user's request bodies can have 1 MiB of the 8, each counted by the most that its route
-takes: 400 KiB for a secret, 64 KiB for everything else.
+takes: 400 KiB for a secret, 256 KiB for a new system and for how one is set up, 64 KiB for everything
+else. Of the terminals with many secrets one can start at a time for each user.
 
 More are refused: requests with status 503, or 429 if it is only that user's bodies, and a system that
 finds no room tries again later. If it is the service that is full it says so, also on the page of a

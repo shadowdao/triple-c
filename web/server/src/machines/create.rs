@@ -22,6 +22,7 @@ use anyhow::Context;
 use chrono::Utc;
 use sqlx::{Postgres, Transaction};
 
+use super::set_up::SET_UP;
 use super::work::{
     failed, forget, internal, is_enough, is_of, is_unlocked, left, note, noted, refused, run,
     shut_out, unknown_disk, waited, MachineWork, Proven, Tried,
@@ -112,6 +113,7 @@ impl MachineWork {
             START => self.start(job).await,
             ENROL => self.enrol(job).await,
             VERIFY => self.verify(job).await,
+            SET_UP => self.set_up(job, To::Done).await,
             REMOVE => self.remove(job).await,
             step => Err(StepError::Fail(format!("there is no step \"{step}\""))),
         }
@@ -494,7 +496,8 @@ impl MachineWork {
         .map_err(internal)?;
         let (hub, system) = (self.state().hub.clone(), job.system);
         Ok(Next {
-            to: To::Done,
+            // It is ready, whatever comes of the rest.
+            to: To::StepForGood(SET_UP),
             tx: Some(tx),
             after: Some(Box::new(move || hub.activate(system, credential))),
         })

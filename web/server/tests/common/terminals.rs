@@ -36,6 +36,8 @@ use super::{add_user, Client, COOKIE, ORIGIN};
 /// What a terminal prints when `flood` is typed: far more than may wait, but
 /// not without end.
 pub const FLOOD: usize = 64 * 1024 * 1024;
+/// How many pieces of output may wait in the machine.
+const ROOM: usize = 32 * 1024;
 /// The buffers of the browsers' connections, small to tell what waits where.
 const SOCKET_BUFFER: u32 = 16 * 1024;
 
@@ -45,6 +47,8 @@ pub struct Session {
     pub name: String,
     /// The command it runs.
     pub inner: Vec<String>,
+    /// What it was given when it started.
+    pub env: Vec<String>,
     pub typed: Vec<u8>,
     /// How many are attached.
     pub clients: usize,
@@ -63,6 +67,12 @@ pub struct Tmux {
     pub sessions: BTreeMap<String, Session>,
     /// Every command, with the user it was to run as.
     pub commands: Vec<(String, Vec<String>)>,
+    /// The environment of each of them.
+    pub environments: Vec<Vec<String>>,
+    /// What git's file holds, if there is one.
+    pub git: Option<String>,
+    /// How setting git up ends, if not well.
+    pub git_exit: Option<i64>,
     /// The first message of everybody who attached.
     pub attached: Vec<Value>,
     /// Who was resized, and to what.
@@ -118,9 +128,10 @@ impl Fake {
             kind: "bash".into(),
             name: "work".into(),
             inner: Vec::new(),
+            env: Vec::new(),
             typed: Vec::new(),
             clients: 0,
-            shown: broadcast::channel(4096).0,
+            shown: broadcast::channel(ROOM).0,
         };
         self.tmux().sessions.insert(terminal.to_string(), session);
     }
@@ -161,7 +172,7 @@ impl Fake {
     }
 
     /// Runs a command, and returns what it prints and its exit code.
-    fn run(&self, command: &[String]) -> (String, i64) {
+    fn run(&self, command: &[String], env: &[String]) -> (String, i64) {
         let mut tmux = self.tmux();
         if let Some(broken) = tmux.broken {
             if command.iter().any(|word| word == broken) {
@@ -177,6 +188,19 @@ impl Fake {
             }
             ["timeout", "3", "bash", "-c", _, _, _] => {
                 return (String::new(), tmux.probe.unwrap_or(1))
+            }
+            ["sh", "-c", script, "triple-c-git", _] if script.contains("TRIPLE_C_GIT") => {
+                if tmux.broken == Some("git") {
+                    return ("it is broken".into(), 1);
+                }
+                if let Some(code) = tmux.git_exit {
+                    return ("it is broken".into(), code);
+                }
+                let text = env
+                    .iter()
+                    .find_map(|pair| pair.strip_prefix("TRIPLE_C_GIT="));
+                tmux.git = text.filter(|text| !text.is_empty()).map(String::from);
+                return (String::new(), 0);
             }
             _ => {}
         }
@@ -208,9 +232,10 @@ impl Fake {
                     kind: kind.to_string(),
                     name: name.into(),
                     inner: inner[..end].iter().map(|word| word.to_string()).collect(),
+                    env: env.to_vec(),
                     typed: Vec::new(),
                     clients: 0,
-                    shown: broadcast::channel(4096).0,
+                    shown: broadcast::channel(ROOM).0,
                 };
                 assert!(tmux.sessions.insert(key, session).is_none());
                 (String::new(), 0)
@@ -242,10 +267,12 @@ async fn exec(
 ) -> Result<Json<Value>, StatusCode> {
     let command: Vec<String> = serde_json::from_value(spec["cmd"].clone()).unwrap();
     let user = spec["user"].as_str().unwrap().to_owned();
-    let (output, code) = fake.run(&command);
+    let env: Vec<String> = serde_json::from_value(spec["env"].clone()).unwrap();
+    let (output, code) = fake.run(&command, &env);
     let lost = fake.tmux().lost;
     let is_lost = lost.is_some_and(|lost| command.iter().any(|word| word == lost));
     fake.tmux().commands.push((user, command));
+    fake.tmux().environments.push(env);
     let held = fake.tmux().held.take();
     if let Some((asked, may_go_on)) = held {
         let _ = asked.send(());

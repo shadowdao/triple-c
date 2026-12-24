@@ -81,7 +81,11 @@ impl Setup {
     /// The texts of what a check finds, with its level before each.
     async fn check(&self, id: Uuid) -> Vec<String> {
         let path = format!("/api/platforms/{id}/check");
-        let reply = self.admin.send(Method::POST, &path, None).await;
+        // Another admin each time: one may not ask so often in a minute.
+        let name = Uuid::new_v4().to_string();
+        let admin = add_user(&self.pool, &name, true, &[]).await;
+        let admin = Client::signed_in(&self.router, &self.pool, admin).await;
+        let reply = admin.send(Method::POST, &path, None).await;
         assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
         let text = |value: &Value| value.as_str().unwrap().to_owned();
         let findings = reply.json();
@@ -305,6 +309,7 @@ async fn what_cannot_be_a_platform_is_refused() {
         ("connect_url", json!("wss://203.0.113.10/connect?token=a")),
         ("max_running_cores", json!(0)),
         ("max_running_memory_mib", json!(-1)),
+        ("max_data_gib", json!(0)),
         ("unknown", json!(1)),
     ] {
         let bad = with(fields.clone(), field, value.clone());
@@ -640,12 +645,12 @@ async fn the_check_finds_an_agent_url_that_is_blocked() {
     };
     let allowing = |port: u16| {
         let allowed = [json!({ "net": "192.168.7.20/32", "port": port })];
-        json!({ "addressing": "dhcp", "allowed": allowed })
+        json!({ "addressing": "dhcp", "dns": ["203.0.113.53"], "allowed": allowed })
     };
 
     let found = check(
         "wss://192.168.7.20/connect",
-        json!({ "addressing": "dhcp" }),
+        json!({ "addressing": "dhcp", "dns": ["203.0.113.53"] }),
     )
     .await;
     assert_eq!(found.len(), 1, "{found:?}");
@@ -689,6 +694,45 @@ async fn the_check_finds_an_agent_url_that_is_blocked() {
         found[0].starts_with("warning: the DNS server 192.168.7.1"),
         "{found:?}"
     );
+    setup.finish().await;
+}
+
+/// Port 53 of a blocked network is open only for the servers that are named, so
+/// an admin has to name the ones that the DHCP server gives out.
+#[tokio::test]
+async fn the_check_asks_for_the_dns_servers_of_a_network_with_dhcp() {
+    let setup = Setup::new().await;
+    let fields = setup.fake.platform("Home");
+    let id = setup.create(fields.clone()).await;
+    for (network, expected) in [
+        (
+            json!({ "addressing": "dhcp" }),
+            Some("warning: no DNS server is named"),
+        ),
+        (
+            json!({ "addressing": "dhcp", "dns": ["192.168.7.1"] }),
+            Some("warning: the DNS server 192.168.7.1 is in the blocked network 192.168.0.0/16"),
+        ),
+        (
+            json!({ "addressing": "dhcp", "dns": ["203.0.113.53"] }),
+            None,
+        ),
+        // Every server can be reached.
+        (json!({ "addressing": "dhcp", "blocked": [] }), None),
+    ] {
+        let reply = setup
+            .put(id, with(fields.clone(), "network", network.clone()))
+            .await;
+        assert_eq!(reply.status, StatusCode::NO_CONTENT, "{}", reply.text());
+        let shown = &setup.admin.get("/api/platforms").await.json()[0]["network"];
+        assert_eq!(shown.get("dns"), network.get("dns"));
+        let findings = setup.check(id).await;
+        let found = problems(&findings);
+        assert_eq!(found.len(), usize::from(expected.is_some()), "{found:?}");
+        if let Some(expected) = expected {
+            assert!(found[0].starts_with(expected), "{found:?}");
+        }
+    }
     setup.finish().await;
 }
 
@@ -1042,10 +1086,18 @@ async fn users_see_sizes_and_nothing_else() {
 async fn a_platform_has_no_more_sizes_than_can_be_chosen_from() {
     let setup = Setup::new().await;
     let id = setup.create(setup.fake.platform("Home")).await;
-    for number in 0..50 {
-        let size = setup.add_size(id, &format!("Size {number}")).await;
-        assert_eq!(size.status, StatusCode::CREATED);
-    }
+    // One admin may not add so many in a minute.
+    sqlx::query(
+        "INSERT INTO sizes
+         SELECT gen_random_uuid(), $1, 'Size ' || number, 2, 4096, 20
+         FROM generate_series(1, 49) number",
+    )
+    .bind(id)
+    .execute(&setup.pool)
+    .await
+    .unwrap();
+    let last = setup.add_size(id, "The last").await;
+    assert_eq!(last.status, StatusCode::CREATED);
     let more = setup.add_size(id, "One more").await;
     assert_eq!(more.status, StatusCode::CONFLICT, "{}", more.text());
     assert_eq!(count(&setup.pool, "sizes").await, 50);

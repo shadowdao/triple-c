@@ -481,6 +481,24 @@ async fn an_old_proof_is_no_proof() {
     assert_eq!(setup.fake.calls().len(), calls);
 }
 
+/// It was good when the configuration was read, and is too old now.
+#[tokio::test]
+async fn a_proof_that_expires_on_the_way_destroys_nothing() {
+    let setup = Setup::with_vm().await;
+    let owned = setup.prove().await.unwrap();
+    let may = async {
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(11)).await;
+        tokio::time::resume();
+        true
+    };
+    let volumes = owned.config().volumes();
+    let result = setup.proxmox.destroy_if(&owned, &volumes, may).await;
+    // It is proven again, then.
+    assert_eq!(result, Err(NotOurs::Pve(PveError::TimedOut)));
+    assert_eq!(setup.fake.destroyed(), [""; 0]);
+}
+
 #[tokio::test]
 async fn a_proof_is_good_for_one_proxmox() {
     let setup = Setup::with_vm().await;
@@ -912,16 +930,41 @@ async fn a_firewall_is_set_whole_each_time() {
 
     let by_dhcp = Firewall {
         address: None,
-        dns: None,
         ..firewall
     };
-    let owned = setup.prove().await.unwrap();
-    setup.proxmox.set_firewall(&owned, &by_dhcp).await.unwrap();
-    let set = setup.fake.firewall(VM);
-    assert_eq!(dest(&set["rules"][0]), ("ACCEPT", "0.0.0.0/0", "53"));
-    assert_eq!(set["options"]["ipfilter"], "0");
-    assert_eq!(set["options"]["dhcp"], "1");
-    assert_eq!(set["ipset"], json!({}));
+    let set_to = async |firewall: &Firewall| {
+        let owned = setup.prove().await.unwrap();
+        setup.proxmox.set_firewall(&owned, firewall).await.unwrap();
+        let set = setup.fake.firewall(VM);
+        // Before all rules Proxmox lets DHCP through then, also to a server in
+        // a blocked network.
+        assert_eq!(set["options"]["dhcp"], "1");
+        assert_eq!(set["options"]["ipfilter"], "0");
+        assert_eq!(set["ipset"], json!({}));
+        set["rules"].clone()
+    };
+    let rules = set_to(&by_dhcp).await;
+    let rules: Vec<_> = rules.as_array().unwrap().iter().map(dest).collect();
+    assert_eq!(rules[0], ("ACCEPT", "192.0.2.1", "53"));
+    assert_eq!(rules[2], ("ACCEPT", "192.168.7.20/32", "443"));
+
+    // Nobody says which DNS servers there are: none in a blocked network can
+    // be reached, and those elsewhere can, as everything there.
+    let unknown = Firewall {
+        dns: None,
+        ..by_dhcp
+    };
+    let rules = set_to(&unknown).await;
+    let rules: Vec<_> = rules.as_array().unwrap().iter().map(dest).collect();
+    assert_eq!(
+        rules,
+        [
+            ("ACCEPT", "192.168.7.20/32", "443"),
+            ("DROP", "10.0.0.0/8", ""),
+            ("DROP", "192.168.0.0/16", ""),
+            ("DROP", "::/0", ""),
+        ]
+    );
 }
 
 #[tokio::test]

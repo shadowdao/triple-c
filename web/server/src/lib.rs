@@ -21,8 +21,11 @@ pub mod config;
 pub mod crypto;
 pub mod db;
 pub mod error;
+pub mod git_access;
 pub mod hub;
+pub mod injection;
 pub mod jobs;
+pub mod limits;
 pub mod log;
 pub mod machines;
 pub mod memory;
@@ -67,6 +70,8 @@ pub struct AppState {
     pub body_timeout: Duration,
     /// The room for request bodies.
     pub bodies: Arc<memory::Bodies>,
+    /// The room for terminals that are given many secrets.
+    pub large: Arc<memory::Large>,
     pub hub: hub::Hub,
     pub terminals: Arc<terminals::Places>,
     /// The defaults, except in tests.
@@ -110,6 +115,7 @@ impl AppState {
             refused_connections: Arc::default(),
             body_timeout: BODY_TIMEOUT,
             bodies: Arc::default(),
+            large: Arc::default(),
             hub: hub::Hub::default(),
             terminals: Arc::default(),
             connect_timing: routes::ConnectTiming::default(),

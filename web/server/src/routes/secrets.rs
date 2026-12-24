@@ -3,6 +3,8 @@
 //! activity entry share a transaction, which locks the user, then the team,
 //! then the secret.
 
+use std::time::Instant;
+
 use anyhow::Context;
 use axum::extract::State;
 use axum::http::StatusCode;
@@ -75,6 +77,7 @@ pub async fn create(
         may_set_required(&actor, scope)?;
     }
     may_set_variable(&actor, scope, &new.value.meta())?;
+    state.activity_limit.change(actor.id, Instant::now())?;
     let secret = secrets::insert(
         &mut tx,
         &state.secrets,
@@ -135,10 +138,21 @@ pub async fn update(
     if value.is_some() {
         may_set_variable(&actor, old.scope, &old.meta)?;
         may_set_variable(&actor, old.scope, &meta)?;
+        // People get a required secret without choosing it, so what it is for
+        // was an admin's decision.
+        let is_for_other = ["variable", "host"]
+            .iter()
+            .any(|of| meta[of] != old.meta[of]);
+        if old.required && is_for_other && !actor.is_admin {
+            return Err(ApiError::Refused(
+                "an admin must change the variable or host of a required secret".into(),
+            ));
+        }
     }
     if value.is_none() && name == old.name && required == old.required {
         return Ok(StatusCode::NO_CONTENT);
     }
+    state.activity_limit.change(actor.id, Instant::now())?;
     secrets::update(
         &mut tx,
         &state.secrets,
@@ -173,6 +187,7 @@ pub async fn delete(
     let mut tx = state.pool.begin().await.context("cannot delete a secret")?;
     let actor = authorize_change(&mut tx, &user, Access::SignedIn, None).await?;
     let secret = secrets::find_for_change(&mut tx, &actor, id).await?;
+    state.activity_limit.change(actor.id, Instant::now())?;
     secrets::delete(&mut tx, id).await?;
     let detail = values(&secret);
     activity::record(&mut tx, entry(actor, "delete_secret", &secret, detail)).await?;
