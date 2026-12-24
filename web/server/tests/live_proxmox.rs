@@ -1,6 +1,6 @@
 //! A VM from nothing on a real Proxmox: checks what the plan only assumes of
-//! Proxmox, creates a system, works in its terminal, restarts the VM, and
-//! removes everything. It runs only when asked for, and only with leave of
+//! Proxmox, creates a system, works in its terminal, stops, starts and deletes
+//! the system, and removes everything else. It runs only when asked for, and only with leave of
 //! whoever owns the Proxmox:
 //!
 //! ```sh
@@ -45,7 +45,7 @@
 //! whatever this test or the service does. The list is tested here with the fake
 //! Proxmox, and so is this whole test.
 //!
-//! What it made it removes also if it fails, once it is proven to be its own.
+//! What it made it removes also if it fails, or if the service does not delete it, once it is proven to be its own.
 //! **A run that is killed leaves** up to two VMs, protected, of which one may run
 //! with its address; the container `tcw-test-proxmox-…` with HAProxy; and the
 //! schema of its database. The VMs are in `live-made.json`, beside the rules, and
@@ -80,7 +80,7 @@ use triple_c_web::jobs::JobTiming;
 use triple_c_web::machines::{self, MachineTiming, MachineWork};
 use triple_c_web::platforms::{self, Platform, REQUIRED_ON_POOL};
 use triple_c_web::proxmox::{
-    self, ApiToken, Change, Expected, Marks, NodeName, NotOurs, Power, Proxmox, PveError,
+    self, ApiToken, Change, Expected, Marks, NodeName, NotOurs, Number, Power, Proxmox, PveError,
     TaskState, Upid, Vmid,
 };
 use triple_c_web::systems::SystemId;
@@ -412,20 +412,57 @@ impl Live {
         self.says(what);
     }
 
-    async fn restart(&self, system: SystemId) {
+    /// Ann asks for something to be done with her system.
+    async fn ask(&self, ann: &Client, method: Method, path: &str, body: Option<Value>) {
+        let reply = ann.send(method, path, body).await;
+        assert_eq!(reply.status, StatusCode::ACCEPTED, "{}", reply.text());
+    }
+
+    /// Stops the system and starts it again, as its owner does.
+    async fn restart(&self, ann: &Client, system: SystemId) {
+        let path = format!("/api/systems/{}", system.0);
+        let is_shown = async |state: &str| {
+            let shown = ann.get(&path).await.json();
+            // Not only a wait that ends too late.
+            assert_ne!(shown["state"], "failed", "{}", shown["error"]);
+            assert_eq!(shown["error"], json!(null));
+            shown["state"] == state
+        };
         let machine = machines::find(&self.setup.pool, system).await.unwrap();
-        let expected = self.expected(system, machine.unwrap().vmid.unwrap());
-        let owned = self.proxmox.prove(&expected, Marks::Tags).await.unwrap();
-        let off = self.proxmox.shutdown(&owned, Duration::from_secs(120));
-        assert_eq!(self.end(&off.await.unwrap()).await, TaskState::Ok);
+        let (node, vmid) = (&self.platform.node, machine.unwrap().vmid.unwrap());
         let hub = &self.setup.state.hub;
-        let is_off = "the VM is off and gone from the service";
-        self.until(is_off, async || !hub.is_connected(system)).await;
-        let owned = self.proxmox.prove(&expected, Marks::Tags).await.unwrap();
-        let on = self.proxmox.start(&owned).await.unwrap();
-        assert_eq!(self.end(&on).await, TaskState::Ok);
-        self.until("it is back", async || hub.is_connected(system))
+        self.ask(ann, Method::POST, &format!("{path}/stop"), None)
             .await;
+        self.until("it is stopped", async || is_shown("stopped").await)
+            .await;
+        assert_eq!(self.proxmox.power(node, vmid).await, Ok(Power::Stopped));
+        assert!(!hub.is_connected(system));
+        self.ask(ann, Method::POST, &format!("{path}/start"), None)
+            .await;
+        self.until("it is back", async || {
+            is_shown("running").await && hub.is_connected(system)
+        })
+        .await;
+    }
+
+    /// Deletes the system, as its owner does.
+    async fn delete(&self, ann: &Client, system: SystemId) {
+        let path = format!("/api/systems/{}", system.0);
+        let machine = machines::find(&self.setup.pool, system).await.unwrap();
+        let vmid = machine.unwrap().vmid.unwrap();
+        let name = json!({ "name": "live" });
+        self.ask(ann, Method::DELETE, &path, Some(name)).await;
+        self.until("it is deleted", async || {
+            let shown = ann.get(&path).await;
+            if shown.status == StatusCode::NOT_FOUND {
+                return true;
+            }
+            let shown = shown.json();
+            assert_eq!(shown["state"], "deleting", "{}", shown["error"]);
+            false
+        })
+        .await;
+        assert_ne!(self.proxmox.number(vmid).await, Ok(Number::Taken));
     }
 
     /// Everything but the end. `echoes`: there is no shell in the terminal, so
@@ -443,7 +480,7 @@ impl Live {
         let (command, answer) = answers("echo live-$((40+2)) | tee /workspace/kept", "live-42");
         self.work(&ann, system, command, answer).await;
         self.says("a terminal works");
-        self.restart(system).await;
+        self.restart(&ann, system).await;
         let (command, answer) = answers("echo again-$(cat /workspace/kept)", "again-live-42");
         let is_up = async || {
             let path = format!("/api/systems/{}/terminals", system.0);
@@ -452,6 +489,7 @@ impl Live {
         self.until("its workspace is up", is_up).await;
         self.work(&ann, system, command, answer).await;
         self.says("and still has its files");
+        self.delete(&ann, system).await;
         facts
     }
 
@@ -893,6 +931,11 @@ async fn the_live_test_works_with_the_fake() {
     assert_eq!(vmids(&gate), [FIRST, LAST]);
     assert_eq!(noted(&from), [Value::Null; 0]);
     assert_eq!(gate.refused(), [""; 0]);
+    // The service itself has deleted the system's VM.
+    let removal = format!("DELETE /nodes/{NODE}/qemu/{FIRST} ");
+    let calls = fake.calls();
+    let removals = calls.iter().filter(|call| call.starts_with(&removal));
+    assert_eq!(removals.count(), 1);
     assert_eq!(fake.guests(), [THEIRS, TEMPLATE]);
     assert_eq!(fake.config(THEIRS), config);
     assert_eq!(fake.volumes(), volumes);
