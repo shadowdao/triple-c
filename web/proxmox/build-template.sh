@@ -61,6 +61,7 @@ done
 for file in "${GUEST_FILES[@]/#/$HERE/guest/}" "$UNIT" "$KEY_FILE" "$CONNECTOR"; do
   [ -f "$file" ] || die "$file is missing"
 done
+CONNECTOR=$(realpath -- "$CONNECTOR")
 # It is not run here, only looked at: a program for Linux on x86_64 that needs
 # no interpreter, that is, no libraries of the system.
 python3 -I - "$CONNECTOR" <<'PY' || die "$CONNECTOR is not the static connector for x86_64; see README.md"

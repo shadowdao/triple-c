@@ -210,6 +210,12 @@ class TemplateTest(unittest.TestCase):
         agent = create[create.index("--agent") + 1].split(",")
         self.assertIn("enabled=1", agent)
 
+    def test_the_connector_may_be_named_from_where_one_is(self):
+        # As the README does; the script goes to a folder of its own.
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(self.scratch)
+        self.assertEqual(self.build("9000", "--connector", "connector"), 0, self.output)
+
     def test_every_file_of_the_guest_gets_into_the_vm(self):
         self.assertEqual(self.build(), 0, self.output)
         seed = self.root / "seed"
