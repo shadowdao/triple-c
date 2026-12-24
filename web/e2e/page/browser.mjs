@@ -105,14 +105,14 @@ export async function start() {
   const problems = [];
   // A new tab, on the list or on a part of the page. With `hasClock` its time
   // only goes on when it is told to.
-  const open = async (part = "", hasClock = false) => {
+  const open = async (part = "", hasClock = false, path = "/terminal") => {
     const page = await context.newPage();
     page.on("pageerror", (error) => problems.push(`error in the page: ${error.message}`));
     page.on("console", (message) => {
       if (/Content Security Policy/.test(message.text())) problems.push(message.text());
     });
     if (hasClock) await page.clock.install();
-    await page.goto(`${way.origin}/terminal${part}`);
+    await page.goto(`${way.origin}${path}${part}`);
     return page;
   };
   // As a program of the user's would ask.

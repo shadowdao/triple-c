@@ -16,6 +16,27 @@ const hasFocus = (page, ...wanted) =>
 // How often something was asked.
 const count = (way, method, path) => way.asked.filter((asked) => asked.method === method && asked.path === path).length;
 
+const PLATFORM = JSON.parse(process.env.PLATFORM);
+const field = (page, name) => page.getByLabel(name, { exact: true });
+// Opens the page for admins, as one.
+const openAsAdmin = ({ open, way }, part = "", hasClock = false) => {
+  way.session = process.env.ADMIN_SESSION;
+  return open(part, hasClock, "/admin");
+};
+const bodies = (way, method, path) =>
+  way.asked.filter((asked) => asked.method === method && asked.path === path).map(({ body }) => JSON.parse(body));
+// All that the page has, or a browser would keep of it.
+const isNowhere = async (page, secret) => {
+  const kept = await page.evaluate(() => {
+    const values = [...document.querySelectorAll("input, textarea")].map((one) => one.value);
+    const stores = [localStorage, sessionStorage].map((store) => JSON.stringify(store));
+    const texts = [document.documentElement.outerHTML, location.href, JSON.stringify(history.state)];
+    // What the forms are compared with.
+    return [...values, ...stores, ...texts, drafts.map(String).join()].join("\n");
+  });
+  check(!kept.includes(secret), "the token is still in the page");
+};
+
 const TESTS = {
   async a_system_from_its_creation_to_its_end({ open, way }) {
     const page = await open();
@@ -679,6 +700,550 @@ const TESTS = {
     for (const text of [unused, used]) check(text.includes("Somebody has to look whose it is."), text);
     // It may be somebody's.
     for (const text of items) check(!/\b(remove|delete|destroy|detach) (it|the|them)\b/i.test(text), `advice: ${text}`);
+  },
+
+  async an_admin_adds_a_platform_and_opens_it(world) {
+    const { open, way, api } = world;
+    way.session = process.env.ADMIN_SESSION;
+    const page = await open();
+    await page.getByRole("link", { name: "Admin", exact: true }).click();
+    await isAt(page, "Platforms");
+    await page.getByRole("link", { name: "Add a platform" }).click();
+    await isAt(page, "Add a platform");
+    const secret = PLATFORM.token.split("=")[1];
+    const fill = async (values) => {
+      for (const [name, value] of Object.entries(values)) await field(page, name).fill(String(value));
+    };
+    check((await field(page, "API token").getAttribute("type")) === "password", "the token can be read");
+    await fill({
+      Name: "Second",
+      "URL of Proxmox": PLATFORM.url,
+      "API token": PLATFORM.token,
+      "Certificate of its authority (CA)": PLATFORM.ca,
+      Node: PLATFORM.node,
+      Pool: PLATFORM.pool,
+      Storage: PLATFORM.storage,
+      "Bridge or VNet": PLATFORM.bridge,
+      "VMID of the template": PLATFORM.template_vmid,
+      "First VMID": PLATFORM.vmid_last,
+      "Last VMID": PLATFORM.vmid_first,
+      "Workspace image": PLATFORM.image,
+      "Processor cores": 16,
+      "Memory in MiB": 32768,
+    });
+    await page.getByRole("radio", { name: /^DHCP/ }).check();
+    await field(page, "DNS servers that it gives out").fill(PLATFORM.network.dns.join(", "));
+    await page.getByText("Blocked networks, and how systems connect").click();
+    await field(page, "Address of this service for systems").fill(PLATFORM.connect_url);
+
+    const add = button(page, "Add platform");
+    await field(page, "Exceptions (optional)").fill("192.0.2.10/32");
+    await add.click();
+    await sees(page, 'The platform was not added: line 1 of "Exceptions" is not a network and a port');
+    check(count(way, "POST", "/api/platforms") === 0, "it was sent all the same");
+    check((await field(page, "API token").inputValue()) === PLATFORM.token, "a token that was not sent is gone");
+    await field(page, "Exceptions (optional)").fill("192.0.2.10/32 443");
+
+    // The service says no, in the words of the page. The token went out once.
+    await add.click();
+    await sees(page, '"First VMID" must not be above "Last VMID"');
+    await sees(page, "The API token is not kept here: enter it again.");
+    check((await field(page, "API token").inputValue()) === "", "the token is still in its field");
+    await isNowhere(page, secret);
+    await fill({ "First VMID": PLATFORM.vmid_first, "Last VMID": PLATFORM.vmid_last });
+    await add.click();
+    await pause(200);
+    check(count(way, "POST", "/api/platforms") === 1, "it was sent without a token");
+    // A browser may keep the page as it is when it is left.
+    await field(page, "API token").fill(PLATFORM.token);
+    await page.evaluate(() => window.dispatchEvent(new Event("pagehide")));
+    check((await field(page, "API token").inputValue()) === "", "the token stays in a page that is left");
+    await field(page, "API token").fill(PLATFORM.token);
+    await add.click();
+    await isAt(page, "Second");
+    await sees(page, "Second was checked: no errors.");
+    await isNowhere(page, secret);
+    const [, sent] = bodies(way, "POST", "/api/platforms");
+    check(sent.network.blocked.length === 5, "nothing is blocked");
+    const second = async () => (await api("GET", "/api/platforms")).find(({ name }) => name === "Second");
+    let made = await second();
+    check(made.enabled === false && made.checked_at !== null, "it is open, or was not checked");
+    check(count(way, "POST", `/api/platforms/${made.id}/check`) === 1, "it was not checked once");
+    check(made.network.allowed[0].port === 443, "the exception is lost");
+    await page.goBack();
+    await isAt(page, "Platforms");
+    await page.getByRole("link", { name: "Settings and sizes of Second" }).click();
+    await isAt(page, "Second");
+
+    // Sizes.
+    await sees(page, "No sizes yet.");
+    const addSize = async () => {
+      const form = page.locator("form", { has: button(page, "Add size") });
+      await form.getByLabel("Name").fill("Small");
+      await form.getByLabel("Processor cores").fill("2");
+      await form.getByLabel("Memory in MiB").fill("4096");
+      await form.getByLabel("Disk in GB").fill("20");
+      await button(form, "Add size").click();
+    };
+    await addSize();
+    await sees(page, "2 processor cores, 4 GB memory, 20 GB disk.");
+    await sees(page, "Added.");
+    await addSize();
+    await sees(page, "The size was not added: this platform already has a size with this name.");
+    await button(page, "Delete the size Small").click();
+    await button(dialog(page), "Delete it").click();
+    await sees(page, "No sizes yet.");
+    await addSize();
+    await sees(page, "2 processor cores, 4 GB memory, 20 GB disk.");
+
+    await button(page, "Open Second to users").click();
+    await dialog(page).getByText("make sure that the firewall of the datacenter is on").waitFor();
+    check((await second()).enabled === false, "it was opened before the answer");
+    await button(dialog(page), "Open it").click();
+    await isIn(page, "Open to users");
+    made = await second();
+    check(made.enabled && made.sizes.length === 1, "it is not open");
+    await until("it is checked again", async () => (await second()).checked_at !== null);
+  },
+
+  async a_platform_keeps_what_an_admin_does_not_change(world) {
+    const { way, api } = world;
+    way.session = process.env.ADMIN_SESSION;
+    // Everything there is, with the line ends of Windows, which a browser drops.
+    const ca = PLATFORM.ca.replaceAll("\n", "\r\n");
+    const range = {
+      first: "198.51.100.50",
+      last: "198.51.100.99",
+      prefix: 25,
+      gateway: "198.51.100.1",
+      dns: ["198.51.100.1", "198.51.100.2"],
+      except: ["198.51.100.60", "198.51.100.61"],
+    };
+    const whole = {
+      ...PLATFORM,
+      ca,
+      connect_ca: ca,
+      network: {
+        addressing: range,
+        blocked: ["10.0.0.0/8", "2001:db8::/32"],
+        allowed: [
+          { net: "192.0.2.10/32", port: 443 },
+          { net: "2001:db8::1/128", port: 8443 },
+        ],
+      },
+      image: "registry.example.com/workspace:2",
+      max_running_cores: 7,
+      max_running_memory_mib: 10001,
+      max_data_gib: null,
+      enabled: false,
+    };
+    const { id } = await api("POST", "/api/platforms", whole);
+    const path = `/api/platforms/${id}`;
+    const now = async () => (await api("GET", "/api/platforms")).find((one) => one.id === id);
+    const settings = async () => {
+      const all = await now();
+      return Object.fromEntries(Object.keys(whole).filter((name) => name !== "token").map((name) => [name, all[name]]));
+    };
+    const same = async (wanted, when) => {
+      const found = await settings();
+      for (const [name, value] of Object.entries(wanted)) {
+        check(JSON.stringify(found[name]) === JSON.stringify(value), `${name} is another ${when}: ${JSON.stringify(found[name])}`);
+      }
+    };
+    const save = async (page) => {
+      const before = count(way, "PUT", path);
+      await button(page, "Save settings").click();
+      await until("it is sent", () => count(way, "PUT", path) === before + 1);
+      await sees(page, "Saved.");
+    };
+    const before = await settings();
+    const page = await openAsAdmin(world, `#platform=${id}`);
+    await isAt(page, "Second");
+    // Not that of a new size.
+    const form = page.locator("form", { has: button(page, "Save settings") });
+    await field(form, "Name").fill("Renamed");
+    await save(page);
+    await isAt(page, "Renamed");
+    await same({ ...before, name: "Renamed" }, "after another name");
+    check(!("token" in bodies(way, "PUT", path)[0]), "a token was sent");
+    await until("it is checked", async () => (await now()).checked_at !== null);
+
+    // Each of these for itself, and back.
+    const rare = page.getByText("Blocked networks, and how systems connect");
+    await rare.click();
+    await field(form, "Blocked networks").fill("");
+    await field(form, "Disks in GB").fill("500");
+    await save(page);
+    const less = { ...before, name: "Renamed", network: { ...before.network, blocked: [] }, max_data_gib: 500 };
+    await same(less, "after blocking nothing");
+    // Nothing is blocked still, and no default takes its place.
+    await page.getByRole("radio", { name: /^DHCP/ }).check();
+    await save(page);
+    await same({ ...less, network: { addressing: "dhcp", allowed: before.network.allowed, blocked: [] } }, "with DHCP");
+
+    // The token belongs to the place that it is sent to.
+    await field(form, "URL of Proxmox").fill("https://192.0.2.30:8006");
+    await button(page, "Save settings").click();
+    await sees(page, "with another url or ca the token must be given again");
+    await field(form, "URL of Proxmox").fill(PLATFORM.url);
+    await field(form, "API token").fill("nonsense");
+    await button(page, "Save settings").click();
+    await sees(page, "The settings were not saved: token is not");
+    await sees(page, "enter it again");
+    await field(form, "API token").fill(PLATFORM.token);
+    await save(page);
+    check(bodies(way, "PUT", path).at(-1).token === PLATFORM.token, "the token was not sent");
+    await isNowhere(page, PLATFORM.token.split("=")[1]);
+
+    // Somebody else was faster.
+    await field(form, "Pool").fill("mine");
+    const others = { ...(await settings()), max_running_cores: 9 };
+    await api("PUT", path, others);
+    const puts = count(way, "PUT", path);
+    await button(page, "Save settings").click();
+    await sees(page, "Nothing was saved: it was changed meanwhile");
+    check(count(way, "PUT", path) === puts, "it was sent all the same");
+    check((await field(form, "Pool").inputValue()) === "mine", "what was entered is gone");
+    await button(page, "Load what is saved").click();
+    await until("the other is seen", async () => (await field(form, "Pool").inputValue()) === PLATFORM.pool);
+    check((await field(form, "Processor cores").inputValue()) === "9", "the other limit is not seen");
+
+    // A setting that this page does not know is not lost without a word.
+    way.meddle = (asked) =>
+      asked.method === "GET" && asked.path === "/api/platforms"
+        ? (body) => JSON.stringify(JSON.parse(body).map((one) => ({ ...one, later: 1 })))
+        : undefined;
+    const newer = await openAsAdmin(world, `#platform=${id}`);
+    await isAt(newer, "Renamed");
+    await button(newer, "Save settings").click();
+    await sees(newer, "a field of the body is missing, unknown or of the wrong type");
+    check(bodies(way, "PUT", path).at(-1).later === 1, "it was left out");
+  },
+
+  async closing_and_deleting_a_platform_ask_first(world) {
+    const { way, api, create } = world;
+    await create("box");
+    way.session = process.env.ADMIN_SESSION;
+    const [home] = await api("GET", "/api/platforms");
+    const path = `/api/platforms/${home.id}`;
+    const isOpen = async () => (await api("GET", "/api/platforms"))[0].enabled;
+    const page = await openAsAdmin(world);
+    await isIn(page, "Open to users");
+    await button(page, "Close Home").click();
+    await sees(page, "Nobody can create systems on it then.");
+    await hasFocus(page, "Cancel");
+    await button(dialog(page), "Cancel").click();
+    check(count(way, "PUT", path) === 0 && (await isOpen()), "it was closed without a yes");
+    await button(page, "Close Home").click();
+    await button(dialog(page), "Close it").click();
+    await isIn(page, "Closed");
+    // The button is another one now, in the same place.
+    await hasFocus(page, "Open to users");
+    check(!(await isOpen()), "it is still open");
+    await button(page, "Open Home to users").click();
+    await button(dialog(page), "Open it").click();
+    await isIn(page, "Open to users");
+
+    // The button that asked is drawn anew while the question is open.
+    await button(page, "Close Home").click();
+    await api("PUT", path, { ...PLATFORM, name: "Home", max_running_cores: 15 });
+    await page.evaluate(() => look());
+    await sees(page, "of 15");
+    await button(dialog(page), "Cancel").click();
+    await hasFocus(page, "title");
+
+    // In the form too, with all else that was changed there.
+    await page.getByRole("link", { name: "Settings and sizes of Home" }).click();
+    await isAt(page, "Home");
+    await page.getByRole("checkbox", { name: "Open to users" }).uncheck();
+    const puts = count(way, "PUT", path);
+    await button(page, "Save settings").click();
+    await sees(page, "Close Home?");
+    await button(dialog(page), "Cancel").click();
+    await pause(100);
+    check(count(way, "PUT", path) === puts, "it was sent without a yes");
+    await button(page, "Save settings").click();
+    await button(dialog(page), "Save and close it").click();
+    await sees(page, "Saved.");
+    await isIn(page, "Closed");
+    check(!(await isOpen()), "the form did not close it");
+
+    // With a system it stays, whatever an old page says.
+    await sees(page, "It has 1 system. Delete or forget it first");
+    check(!(await button(page, "Delete this platform").isVisible()), "it can be deleted with a system");
+    way.meddle = (asked) =>
+      asked.method === "GET" && asked.path === "/api/platforms"
+        ? (body) => JSON.stringify(JSON.parse(body).map((one) => ({ ...one, in_use: { ...one.in_use, systems: 0 } })))
+        : undefined;
+    await button(page, "Refresh").click();
+    await button(page, "Delete this platform").click();
+    await button(dialog(page), "Delete it").click();
+    await sees(page, "This was not done: this platform still has 1 system.");
+    await button(dialog(page), "Cancel").click();
+    way.meddle = () => undefined;
+
+    // One without any goes, once somebody has said yes.
+    const { id } = await api("POST", "/api/platforms", { ...PLATFORM, name: "Second" });
+    await page.evaluate((hash) => (location.hash = hash), `#platform=${id}`);
+    await isAt(page, "Second");
+    await button(page, "Delete this platform").click();
+    await button(dialog(page), "Cancel").click();
+    check((await api("GET", "/api/platforms")).length === 2, "it was deleted without a yes");
+    await button(page, "Delete this platform").click();
+    await button(dialog(page), "Delete it").click();
+    await isAt(page, "Platforms");
+    await hasFocus(page, "title");
+    check((await api("GET", "/api/platforms")).length === 1, "it is still there");
+    const gone = await openAsAdmin(world, `#platform=${id}`);
+    await isAt(gone, "There is no such platform");
+  },
+
+  async an_admin_sees_what_a_platform_has_and_needs(world) {
+    const { way, create } = world;
+    const id = await create("box");
+    const since = "2026-01-02T03:04:05Z";
+    const mark = `<img src=x onerror="document.title='run'"><b>x</b>`;
+    const more = {
+      name: `Home ${mark}`,
+      checked_at: since,
+      findings: [
+        { level: "ok", text: "the bridge is there" },
+        { level: "warning", text: `the token may do too much ${mark}` },
+        { level: "error", text: "the storage is not active" },
+      ],
+      unreachable_since: since,
+      unreachable_node: "node1",
+      unknown_guests: [
+        { vmid: 101, name: mark, marked: false },
+        { vmid: 102, name: null, marked: true, reason: "it is a copy" },
+      ],
+      out_of_sight: [{ system: id, vmid: 103 }],
+      without_tags: [{ system: id, vmid: 104 }],
+    };
+    way.meddle = ({ method, path }) =>
+      method === "GET" && path === "/api/platforms"
+        ? (body) => JSON.stringify(JSON.parse(body).map((one) => ({ ...one, ...more })))
+        : undefined;
+    const page = await openAsAdmin(world);
+    await sees(page, "Home <img");
+    for (const text of ["2 of 16", "4 GB of 32 GB", "20 GB, no limit"]) await sees(page, text);
+    await sees(page, "1 error, 1 warning.");
+    await sees(page, "Error: The storage is not active.");
+    await sees(page, "Warning: The token may do too much");
+    const items = await page.locator(".attention li").allTextContents();
+    check(items.length === 5, `there are ${items.length}`);
+    const [away, unknown, copy, unseen, tags] = items;
+    check(away.includes("Its node node1 has not answered"), away);
+    check(unknown.includes(`VM 101 (${mark})`) && unknown.includes("does not have this service's tags"), unknown);
+    check(copy.includes("VM 102: it is a copy"), copy);
+    check(unseen.includes("VM 103 of box (ann@example.com)") && unseen.includes("back into the pool"), unseen);
+    check(tags.includes("VM 104 of box (ann@example.com)") && tags.includes(`tcs-${id}`), tags);
+    for (const text of [unknown, copy]) {
+      check(text.includes("It may be somebody's") && !/\b(remove|delete|destroy)\b/i.test(text), `advice: ${text}`);
+    }
+    const isText = async (where) => {
+      const made = await page.evaluate(() => document.querySelectorAll("main b, #systems img, dialog b, dialog img").length);
+      check(made === 0 && (await page.title()) !== "run", `a text made elements in ${where}`);
+    };
+    await isText("the list");
+    await page.getByRole("button", { name: /^Close Home/ }).click();
+    await isText("a question");
+    await button(dialog(page), "Cancel").click();
+    await page.getByRole("link", { name: /^Settings and sizes of Home/ }).click();
+    await until("its page is there", async () => (await page.locator("#title").textContent()).startsWith("Home <img"));
+    await isText("the settings");
+
+    // It does not answer to a check either.
+    way.meddle = ({ method }) => (method === "POST" ? { status: 409, body: { error: "the platform was changed during the check" } } : undefined);
+    await page.getByRole("button", { name: /^Check Home/ }).click();
+    await sees(page, "The check did not work: the platform was changed during the check.");
+  },
+
+  async an_admin_says_what_users_may_have(world) {
+    const { way, api } = world;
+    const page = await openAsAdmin(world, "#limits");
+    await isAt(page, "Limits");
+    const save = button(page, "Save limits");
+    await field(page, "Systems").fill("51");
+    await save.click();
+    await pause(200);
+    check(count(way, "PUT", "/api/limits") === 0, "more than the most was sent");
+    await field(page, "Systems").fill("2");
+    await field(page, "Processor cores").fill("4");
+    await save.click();
+    await sees(page, "Saved.");
+    let limits = await api("GET", "/api/limits");
+    const { max_systems, max_cores, max_memory_mib, sizes } = limits.default;
+    check(max_systems === 2 && max_cores === 4 && max_memory_mib === 9999999 && sizes === null, JSON.stringify(limits.default));
+
+    // Somebody else changes them, and that is not undone.
+    await field(page, "Systems").fill("3");
+    await api("PUT", "/api/limits", { ...limits.default, max_cores: 5 });
+    await save.click();
+    await sees(page, "Nothing was saved: it was changed meanwhile");
+    await button(page, "Load what is saved").click();
+    await until("the other is seen", async () => (await field(page, "Processor cores").inputValue()) === "5");
+    check((await field(page, "Systems").inputValue()) === "2", "the two are mixed");
+
+    await sees(page, "Nobody has limits of their own.");
+    await page.getByRole("combobox", { name: "Another user" }).selectOption({ label: "ann@example.com" });
+    await button(page, "Set limits for this user").click();
+    await isAt(page, "Limits of ann@example.com");
+    check((await field(page, "Processor cores").inputValue()) === "5", "it does not begin with those for everybody");
+    await page.getByRole("radio", { name: "Only these" }).check();
+    await page.getByRole("checkbox", { name: "Small" }).check();
+    // One that is deleted meanwhile.
+    const [home] = await api("GET", "/api/platforms");
+    const [small] = home.sizes;
+    await api("DELETE", `/api/sizes/${small.id}`);
+    await save.click();
+    await sees(page, "The limits were not saved: sizes has one that does not exist.");
+    await page.getByRole("checkbox", { name: "Small" }).uncheck();
+    await save.click();
+    await isAt(page, "Limits");
+    await sees(page, "2 systems, 5 processor cores");
+    await sees(page, "no size.");
+    limits = await api("GET", "/api/limits");
+    check(limits.users.length === 1 && limits.users[0].sizes.length === 0, JSON.stringify(limits.users));
+    await button(page, "Remove the limits of ann@example.com").click();
+    await button(dialog(page), "Remove them").click();
+    await sees(page, "Nobody has limits of their own.");
+    check((await api("GET", "/api/limits")).users.length === 0, "they are still there");
+  },
+
+  async an_admin_stops_deletes_and_forgets_systems(world) {
+    const { way, api, create } = world;
+    const id = await create("box");
+    const path = `/api/admin/systems/${id}`;
+    const page = await openAsAdmin(world, "#all-systems");
+    await isIn(page, "Running");
+    for (const text of ["ann@example.com", "Home", "From DHCP", "2 processor cores, 4 GB memory, 20 GB disk"]) await sees(page, text);
+    const which = "box of ann@example.com";
+    check(!(await button(page, `Forget ${which}`).isVisible()), "one that is well can be forgotten");
+    await button(page, `Stop ${which}`).click();
+    await sees(page, "its owner can start it again");
+    await button(dialog(page), "Stop it").click();
+    await isIn(page, "Stopped");
+    check(!(await button(page, `Stop ${which}`).isVisible()), "it can be stopped again");
+
+    // Offered after something went wrong, and refused by the service.
+    way.meddle = (asked) =>
+      asked.method === "GET" && asked.path === "/api/admin/systems"
+        ? (body) => JSON.stringify(JSON.parse(body).map((one) => ({ ...one, error: "it has a disk that is not known", address: "192.0.2.10" })))
+        : undefined;
+    await button(page, "Refresh").click();
+    await sees(page, "It has a disk that is not known.");
+    const forget = async () => {
+      await button(page, `Forget ${which}`).click();
+      await sees(page, "a VM may be left there");
+      await sees(page, "address 192.0.2.10. The next system can get the address at once");
+      await dialog(page).getByRole("textbox").fill("box");
+      await button(dialog(page), "Forget it").click();
+    };
+    await forget();
+    await sees(page, "This was not done: a system can be forgotten only once its deletion has failed.");
+    await button(dialog(page), "Cancel").click();
+    const told = { platform: "Home", vmid: 8200, address: "192.0.2.10", message: "the system is forgotten <b>now</b>" };
+    way.meddle = ((before) => (asked) => (asked.path === `${path}/forget` ? { status: 200, body: told } : before(asked)))(way.meddle);
+    await forget();
+    await sees(page, "The system is forgotten <b>now</b>. It was on Home, VMID 8200, address 192.0.2.10.");
+    way.meddle = () => undefined;
+    // It stays until somebody leaves the page.
+    await button(page, "Refresh").click();
+    await until("the list is as it is", async () => !(await page.getByText("It has a disk that is not known.").isVisible()));
+    await sees(page, "Forgotten: a VM may be left");
+
+    await button(page, `Delete ${which}`).click();
+    await dialog(page).getByRole("textbox").fill("bo");
+    await button(dialog(page), "Delete for good").click();
+    await sees(page, "That is not its name.");
+    check(count(way, "DELETE", path) === 0, "a wrong name was sent");
+    await dialog(page).getByRole("textbox").fill("box");
+    await button(dialog(page), "Delete for good").click();
+    // By itself, since something is under way.
+    await sees(page, "Nobody has a system.");
+    check((await api("GET", "/api/admin/systems")).length === 0, "it is still there");
+  },
+
+  async who_is_no_admin_is_told_so(world) {
+    const { open, way, api } = world;
+    const list = await open();
+    await sees(list, "You have no systems yet");
+    await until("who it is", async () => (await list.locator("#who").textContent()) !== "");
+    check((await list.getByRole("link", { name: "Admin", exact: true }).count()) === 0, "a link to what is not theirs");
+    const page = await open("", false, "/admin");
+    await sees(page, "This page is for administrators, and you are not one.");
+    check(!(await page.locator("#parts").isVisible()), "its parts are offered");
+    check(!(await page.getByText("Home").isVisible()), "it shows something");
+
+    // The role goes while a form is filled in. The service says so by a 403.
+    const form = await openAsAdmin(world, "#limits");
+    await field(form, "Systems").fill("7");
+    const isLost = ({ path }) =>
+      path.startsWith("/api/") && path !== "/api/me" ? { status: 403, body: { error: "forbidden" } } : undefined;
+    way.meddle = isLost;
+    await button(form, "Save limits").click();
+    await sees(form, "The limits were not saved: you are not an administrator any more");
+    await button(form, "Refresh").click();
+    await sees(form, "What you see may be old: you are not an administrator any more");
+    check((await field(form, "Systems").inputValue()) === "7", "what was entered is gone");
+    way.meddle = () => undefined;
+    const settings = await openAsAdmin(world);
+    await isIn(settings, "Open to users");
+    way.meddle = isLost;
+    await button(settings, "Check Home").click();
+    await sees(settings, "you are not one");
+
+    // The session ends.
+    way.meddle = () => undefined;
+    const again = await openAsAdmin(world, "#limits");
+    await field(again, "Systems").fill("8");
+    await api("POST", "/api/sign-out");
+    await button(again, "Save limits").click();
+    await sees(again, "you are not signed in any more");
+    check((await field(again, "Systems").inputValue()) === "8", "what was entered is gone with the session");
+  },
+
+  async the_admin_page_asks_no_more_than_it_has_to(world) {
+    const { way, create } = world;
+    await create("box");
+    const pass = async (page, times) => {
+      const from = way.asked.length;
+      for (let at = 0; at < times; at += 1) {
+        await page.clock.runFor(5000);
+        await pause(40);
+      }
+      return way.asked.slice(from);
+    };
+    // Each question counts as use of the session, which has to end some time.
+    for (const part of ["", "#limits", "#all-systems"]) {
+      const page = await openAsAdmin(world, part, true);
+      await until("it is there", async () => (await page.locator("#systems").textContent()) !== "");
+      await pause(200);
+      const asked = await pass(page, 12);
+      check(asked.length === 0, `${part} asked by itself: ${JSON.stringify(asked)}`);
+      await page.close();
+    }
+    way.meddle = ({ method, path }) =>
+      method === "GET" && path === "/api/admin/systems" ? (body) => body.replace('"running"', '"stopping"') : undefined;
+    const page = await openAsAdmin(world, "#all-systems", true);
+    await isIn(page, "Stopping");
+    await pause(200);
+    const asked = await pass(page, 100);
+    check(asked.length >= 40 && asked.length <= 60, `it asked ${asked.length} times`);
+    check((await pass(page, 12)).length === 0, "it never ends");
+    await button(page, "Refresh").click();
+    check((await pass(page, 5)).length > 1, "it does not go on for somebody who is there");
+
+    // Each of its scripts can be missing.
+    for (const name of ["/shell.js", "/terminal.js", "/manage.js", "/admin.js"]) {
+      way.meddle = ({ path }) => (path === name ? { status: 503 } : undefined);
+      const broken = await openAsAdmin(world);
+      await broken.waitForLoadState();
+      check((await broken.locator("#broken").count()) === 1, `${name} is missing, and nothing says so`);
+      await broken.close();
+    }
+    world.problems.length = 0;
   },
 };
 

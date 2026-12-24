@@ -1,0 +1,1351 @@
+"use strict";
+
+// The page for admins: the platforms, one of them with its settings and sizes
+// (#platform=ID, #platform=new), what users may have (#limits, #limits=ID), and
+// the systems of everybody (#all-systems). The API decides who is an admin. What
+// Proxmox, users and the service say is put into the page as text only. The
+// helpers of terminal.js and manage.js are used here too.
+
+// Looks of its own count as use of the session, which would never end with them.
+// So there are some only while something is under way, and no more than these
+// since somebody did something here.
+const LOOK_EVERY = 5 * 1000;
+const MOST_LOOKS = 60;
+
+const STATES = new Map([
+  ["creating", "Being created"],
+  ["starting", "Starting"],
+  ["running", "Running"],
+  ["unreachable", "Not connected"],
+  ["stopping", "Stopping"],
+  ["stopped", "Stopped"],
+  ["rebuilding", "Being rebuilt"],
+  ["deleting", "Being deleted"],
+  ["failed", "Cannot be used"],
+]);
+const UNDER_WAY = new Set(["creating", "starting", "stopping", "rebuilding", "deleting"]);
+
+// What the API says of a platform besides its settings. All else is sent back
+// when it is changed, also what this page does not know: the service refuses
+// what it does not know either, so nothing is lost without a word.
+const NO_SETTINGS = new Set([
+  "id",
+  "has_token",
+  "checked_at",
+  "findings",
+  "api_reachable",
+  "created_at",
+  "sizes",
+  "in_use",
+  "unreachable_since",
+  "unreachable_node",
+  "unknown_guests",
+  "out_of_sight",
+  "without_tags",
+]);
+// What a new platform blocks: the same as if the service were not told.
+const BLOCKED = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "169.254.0.0/16"];
+const IMAGE = "ghcr.io/shadowdao/triple-c-sandbox:latest";
+const MOST_SYSTEMS = 50;
+const LARGEST = 2 ** 31 - 1;
+
+const BYTE = "(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])";
+const ADDRESS = `${BYTE}([.]${BYTE}){3}`;
+const ADDRESSES = `\\s*${ADDRESS}([\\s,]+${ADDRESS})*[\\s,]*`;
+
+// What the service calls the fields in its refusals, and this page does not.
+const FIELDS = new Map([
+  ["connect_url", "Address of this service for systems"],
+  ["connect_ca", "Certificate for that address"],
+  ["template_vmid", "VMID of the template"],
+  ["vmid_first", "First VMID"],
+  ["vmid_last", "Last VMID"],
+  ["max_running_cores", "Processor cores"],
+  ["max_running_memory_mib", "Memory in MiB"],
+  ["max_systems", "Systems"],
+  ["max_cores", "Processor cores"],
+  ["max_memory_mib", "Memory in MiB"],
+  ["max_data_gib", "Disks in GB"],
+  ["memory_mib", "Memory in MiB"],
+  ["data_gib", "Disk in GB"],
+]);
+
+const NO_ADMIN = "you are not an administrator any more, and only they can do this";
+const CHANGED = "it was changed meanwhile, in another window or by somebody else";
+
+const count = (number, one, many = `${one}s`) => `${number} ${number === 1 ? one : many}`;
+const isSame = (one, other) => JSON.stringify(one) === JSON.stringify(other);
+
+// Asking the service
+
+async function asAdmin(asking) {
+  try {
+    return await asking;
+  } catch (error) {
+    if (error.status === 403 && error.isOwn) error.message = NO_ADMIN;
+    else error.message = error.message.replace(/\b[a-z]+(_[a-z]+)+\b/g, (name) => (FIELDS.has(name) ? `"${FIELDS.get(name)}"` : name));
+    throw error;
+  }
+}
+
+const askAdmin = (path) => asAdmin(ask(path));
+const changeAsAdmin = (method, path, body) => asAdmin(change(method, path, body));
+
+// All of them, or nothing if the user is signed out.
+async function askAll(...paths) {
+  const answers = await Promise.all(paths.map(askAdmin));
+  return answers.includes(null) ? null : answers;
+}
+
+// Something that was not sent, because it would undo what somebody else did.
+function isOther() {
+  return Object.assign(new Error(CHANGED), { isOther: true });
+}
+
+// Offers what is saved now instead of what was entered.
+function offerSaved(error, problem, load) {
+  if (!error.isOther) return;
+  problem.textContent = `Nothing was saved: ${error.message}. What you have entered is still here. `;
+  addedButton(problem, "Load what is saved", "", load);
+}
+
+// What is shown
+
+// What is looked at again: `load` asks for it, and `show` shows it.
+let current = null;
+let nextLook = 0;
+// Checks of platforms that run, or did not work, by the platform's ID.
+const checks = new Map();
+
+function begin(title, part) {
+  const mine = {};
+  listing = mine;
+  current = null;
+  clearTimeout(nextLook);
+  document.querySelector("dialog[open]")?.close();
+  drafts = [];
+  element("title").textContent = title;
+  document.title = `${title} - Triple-C`;
+  element("new").hidden = true;
+  element("list").hidden = false;
+  element("sign-in").hidden = true;
+  element("parts").hidden = false;
+  for (const link of element("parts").children) {
+    link.ariaCurrent = link.hash === part ? "page" : null;
+  }
+  element("systems").replaceChildren();
+  return mine;
+}
+
+// Shows a part of the page. `draw` makes it from what `load` gives, and returns
+// what shows it as it is later. `isBusy` says whether it changes by itself.
+async function showView(title, part, load, draw, isBusy = () => false) {
+  const mine = begin(title, part);
+  say("Loading.", "busy");
+  try {
+    const found = await load();
+    if (listing !== mine || !found) return;
+    say("");
+    current = { mine, load, isBusy, found, left: MOST_LOOKS, turn: 0, hasFailed: false };
+    current.show = draw(element("systems"), found, mine);
+    current.show(found);
+    planLook();
+  } catch (error) {
+    if (listing !== mine) return;
+    if (error.status === 403) showForAdmins();
+    else say(`This cannot be shown: ${error.message}.`, "stop");
+  }
+}
+
+function showForAdmins() {
+  begin("For administrators");
+  say("");
+  element("parts").hidden = true;
+  element("list").hidden = true;
+  const place = element("systems");
+  added(
+    place,
+    "p",
+    "This page is for administrators, and you are not one. If you should be, or have become one just now, sign out and in again: that is when it is looked up.",
+    "gone",
+  );
+  const link = added(place, "a", "Show my systems", "button primary");
+  link.href = "/terminal";
+}
+
+function planLook() {
+  clearTimeout(nextLook);
+  const mine = current;
+  if (!mine || document.hidden || mine.left <= 0 || !mine.isBusy(mine.found)) return;
+  nextLook = setTimeout(() => {
+    mine.left -= 1;
+    // What is asked there is about what is shown.
+    if (document.querySelector("dialog[open]")) planLook();
+    else look();
+  }, LOOK_EVERY);
+}
+
+async function look() {
+  const mine = current;
+  if (!mine) return;
+  clearTimeout(nextLook);
+  mine.turn += 1;
+  const { turn } = mine;
+  try {
+    const found = await mine.load();
+    // One that was asked for later knows more.
+    if (current !== mine || mine.turn !== turn || !found) return;
+    if (mine.hasFailed) say("");
+    mine.hasFailed = false;
+    mine.found = found;
+    mine.show(found);
+  } catch (error) {
+    if (current !== mine || mine.turn !== turn) return;
+    if (error.status === 403 && !hasDraft()) return showForAdmins();
+    mine.hasFailed = true;
+    say(`What you see may be old: ${error.message}.`, "wait");
+  }
+  planLook();
+}
+
+// After something that somebody did. Also what manage.js calls then.
+function lookAgain() {
+  if (current) current.left = MOST_LOOKS;
+  return look();
+}
+
+// A place that is drawn anew when what it shows has changed, and only then. What
+// had the focus gets it back: by its `data-key`, since it is another one then.
+function addArea(parent, draw) {
+  const place = added(parent, "div", "");
+  let last = null;
+  return (...data) => {
+    const now = JSON.stringify(data);
+    if (now === last) return;
+    last = now;
+    const focused = place.contains(document.activeElement) ? document.activeElement : null;
+    place.replaceChildren();
+    draw(place, ...data);
+    if (!focused) return;
+    const keyed = [...place.querySelectorAll("[data-key]")];
+    const { key } = focused.dataset;
+    (keyed.find((one) => key && one.dataset.key === key) ?? element("title")).focus();
+  };
+}
+
+function addKeyed(place, text, className, key, onClick) {
+  const button = addedButton(place, text, className, onClick);
+  button.dataset.key = key;
+  return button;
+}
+
+// Names and values, as short as they are.
+function addFacts(place, facts) {
+  const list = added(place, "dl", "", "left");
+  for (const [title, value, isFull] of facts) {
+    const entry = added(list, "div", "");
+    added(entry, "dt", title);
+    added(entry, "dd", value, isFull ? "why" : "");
+  }
+}
+
+// Fields
+
+function addInput(place, title, value, hint = "", more = {}) {
+  const cell = place.className === "pair" ? added(place, "div", "") : place;
+  const input = addField(cell, title, "input", hint);
+  input.autocomplete = "off";
+  input.spellcheck = false;
+  input.required = true;
+  Object.assign(input, more);
+  input.value = value ?? "";
+  return input;
+}
+
+function addNumber(place, title, value, hint, min, more = {}) {
+  return addInput(place, title, value, hint, { type: "number", min, max: LARGEST, step: 1, ...more });
+}
+
+function addLines(place, title, value, hint, rows) {
+  const input = addField(place, title, "textarea", hint);
+  input.spellcheck = false;
+  input.rows = rows;
+  input.value = value ?? "";
+  return input;
+}
+
+// Fields side by side.
+function addPair(place) {
+  return added(place, "div", "", "pair");
+}
+
+// What is rarely needed. A field in it that will not do is shown.
+function addMore(place, title) {
+  const more = added(place, "details", "", "more");
+  added(more, "summary", title);
+  const fields = added(more, "div", "", "fields");
+  fields.addEventListener("invalid", () => (more.open = true), true);
+  return fields;
+}
+
+// What gives the value of a field. One that nobody changed gives what it was
+// made from: a browser writes some texts in its own way, such as line ends.
+function reading(input, original, read) {
+  const first = input.value;
+  return () => (input.value === first && original !== undefined ? original : read(input.value));
+}
+
+const wordsOf = (text) => text.split(/[\s,]+/).filter(Boolean);
+const textOrNone = (text) => (text.trim() ? text : null);
+const trimmed = (text) => text.trim();
+
+function readAddresses(what) {
+  return (text) => {
+    const words = wordsOf(text);
+    const isGood = words.every((word) => new RegExp(`^${ADDRESS}$`).test(word));
+    if (!isGood) throw new Error(`"${what}" has something that is not an address such as 198.51.100.60`);
+    return words;
+  };
+}
+
+function readAllowed(text) {
+  const lines = text.split("\n").map(trimmed).filter(Boolean);
+  return lines.map((line, index) => {
+    const [, net, port] = /^(\S+)\s+(\d+)$/.exec(line) ?? [];
+    // Not what it is: it may be something that was put in the wrong place.
+    if (!net || Number(port) < 1 || Number(port) > 65535) {
+      throw new Error(`line ${index + 1} of "Exceptions" is not a network and a port, such as 192.0.2.10/32 443`);
+    }
+    return { net, port: Number(port) };
+  });
+}
+
+// What tells whether something was entered in `form`. Of a token no more than
+// that there is one.
+function entered(form) {
+  const each = (field) => {
+    if (field.type === "password") return field.value !== "";
+    return ["checkbox", "radio"].includes(field.type) ? field.checked : field.value;
+  };
+  return () => [...form.elements].filter((field) => field.matches("input, select, textarea")).map(each);
+}
+
+// The end of a form: what became of it, and its button. `save` gives the answer
+// to what it sends. `askFirst` calls what it is given, if and when it may go on.
+function addSave(form, title, save, failed, onSaved, onError = () => {}, askFirst = (go) => go()) {
+  const problem = addProblem(form);
+  const done = added(form, "p", "", "done");
+  done.role = "status";
+  const button = added(form, "button", title, "primary");
+  const submit = async () => {
+    done.textContent = "";
+    const mine = listing;
+    const isSaved = await once(button, "Saving", problem, failed, save, (error) => onError(error, problem));
+    if (listing !== mine) return;
+    if (isSaved) await onSaved();
+    else form.dispatchEvent(new Event("notsaved"));
+  };
+  form.addEventListener("submit", (event) => {
+    event.preventDefault();
+    if (button.ariaDisabled !== "true") askFirst(submit);
+  });
+  return { button, done, problem };
+}
+
+// Platforms
+
+function settingsOf(platform) {
+  return Object.fromEntries(Object.entries(platform).filter(([name]) => !NO_SETTINGS.has(name)));
+}
+
+const pathOf = (id) => `/api/platforms/${encodeURIComponent(id)}`;
+
+// Replaces the settings of a platform, if they are still those that the change
+// was made from.
+async function replaceSettings(shown, settings) {
+  const platforms = await askAdmin("/api/platforms");
+  if (!platforms) return null;
+  const now = platforms.find(({ id }) => id === shown.id);
+  if (!now) throw new Error("the platform was deleted meanwhile");
+  if (!isSame(settingsOf(now), settingsOf(shown))) throw isOther();
+  return changeAsAdmin("PUT", pathOf(shown.id), settings());
+}
+
+function countOf(platform, level) {
+  return platform.findings.filter((finding) => finding.level === level).length;
+}
+
+// Asks Proxmox whether systems could work there. What it finds is with the
+// platform afterwards.
+async function check(id, name) {
+  if (checks.get(id)?.isRunning) return;
+  const set = (state) => {
+    checks.set(id, state);
+    current?.show(current.found);
+  };
+  set({ isRunning: true });
+  let error = null;
+  try {
+    const findings = await changeAsAdmin("POST", `${pathOf(id)}/check`);
+    if (!findings) error = "you are not signed in";
+    else {
+      const found = countOf({ findings }, "error");
+      say(`${name} was checked: ${found ? count(found, "error") : "no errors"}.`, found ? "stop" : "ok");
+    }
+  } catch (failed) {
+    error = failed.message;
+    say(`${name} could not be checked.`, "stop");
+  }
+  await lookAgain();
+  set({ isRunning: false, error });
+}
+
+// What needs a look, and what to do about it. A VM that nobody here knows may
+// well be somebody's, so nothing here says that one should be removed.
+function attentionOf(platform, systems) {
+  const { unreachable_since, unreachable_node, unknown_guests, out_of_sight, without_tags } = platform;
+  const named = new Map(systems.map(({ id, name, owner }) => [id, `${name} (${owner.label})`]));
+  const of = ({ system, vmid }) => `The VM ${vmid} of ${named.get(system) ?? "a system"}`;
+  const found = [];
+  if (unreachable_since) {
+    const what = unreachable_node ? `Its node ${unreachable_node}` : "Proxmox";
+    found.push([
+      `${what} has not answered as it should since ${moment(unreachable_since)}.`,
+      "Look whether it runs. A check says what is wrong. What else is said here may be old.",
+    ]);
+  }
+  for (const { vmid, name, marked, reason } of unknown_guests) {
+    const what = `No system has the VM ${vmid}${name ? ` (${name})` : ""}`;
+    const why = marked ? (reason ? `: ${reason}` : ", though it has this service's tags") : ", and it does not have this service's tags";
+    found.push([`${what}${why}.`, "It may be somebody's: find out whose before you do anything to it. The service leaves it alone."]);
+  }
+  for (const one of out_of_sight) {
+    found.push([
+      `${of(one)} cannot be seen by the token.`,
+      `Put it back into the pool ${platform.pool} if it was taken out, or give the token its rights again.`,
+    ]);
+  }
+  for (const one of without_tags) {
+    found.push([
+      `${of(one)} does not have all of its tags. The service does nothing to it until they are back.`,
+      `If it is this system's, give it these tags in Proxmox: triple-c, tcs-${one.system}, and the one that begins with tci- and that the other VMs here have.`,
+    ]);
+  }
+  return found;
+}
+
+function addAttention(place, title, found) {
+  if (found.length === 0) return;
+  const section = added(place, "section", "", "attention");
+  added(section, "h3", title);
+  const list = added(section, "ul", "");
+  for (const [what, advice] of found) {
+    const item = added(list, "li", what);
+    if (!advice) continue;
+    item.append(" ");
+    added(item, "span", advice, "advice");
+  }
+}
+
+function addFindings(place, platform, state) {
+  const { checked_at, findings } = platform;
+  if (state?.isRunning) {
+    added(place, "p", "Asking Proxmox whether systems can work there. This can take up to a minute.", "none");
+    return;
+  }
+  if (state?.error) added(place, "p", `The check did not work: ${state.error}.`, "problem");
+  if (!checked_at) {
+    added(place, "p", "Not checked since its settings were changed.", "why");
+    return;
+  }
+  const [errors, warnings, good] = ["error", "warning", "ok"].map((level) => countOf(platform, level));
+  const words = [errors ? count(errors, "error") : "no errors", warnings ? count(warnings, "warning") : "no warnings"];
+  added(place, "p", `Checked ${moment(checked_at)}: ${words.join(", ")}.`, errors ? "problem" : warnings ? "why" : "done");
+  const list = (inside, levels) => {
+    const items = added(inside, "ul", "", "findings");
+    for (const [level, title, className] of levels) {
+      for (const finding of findings.filter((one) => one.level === level)) {
+        const item = added(items, "li", "");
+        if (title) added(item, "strong", `${title}: `, className);
+        item.append(sentence(finding.text));
+      }
+    }
+  };
+  if (errors + warnings > 0) {
+    list(place, [
+      ["error", "Error", "problem"],
+      ["warning", "Warning", "why"],
+    ]);
+  }
+  if (good > 0) {
+    const more = added(place, "details", "", "more");
+    added(more, "summary", `What is in order (${good})`).dataset.key = `good:${platform.id}`;
+    list(more, [["ok", "", ""]]);
+  }
+}
+
+function addPlatform(place, platform, systems, state, isInList) {
+  const { id, name, node, pool, enabled, sizes, in_use, unreachable_since } = platform;
+  const section = added(place, "section", "", "system");
+  const about = added(section, "div", "", "about");
+  added(about, "h2", isInList ? name : "State");
+  added(about, "p", enabled ? "Open to users" : "Closed", "state").dataset.state = enabled ? "running" : "stopped";
+  added(about, "p", `Node ${node}, pool ${pool}.`, "seen");
+  const actions = added(about, "div", "", "actions");
+  const button = addKeyed(actions, state?.isRunning ? "Checking" : "Check", "", `check:${id}`, () => check(id, name));
+  button.ariaLabel = `${button.textContent} ${name}`;
+  if (state?.isRunning) button.ariaDisabled = "true";
+  const change = addKeyed(actions, enabled ? "Close" : "Open to users", "", `open:${id}`, () => setOpen(platform));
+  change.ariaLabel = enabled ? `Close ${name}` : `Open ${name} to users`;
+  if (isInList) {
+    const link = added(actions, "a", "Settings and sizes", "button");
+    link.href = `#platform=${encodeURIComponent(id)}`;
+    link.ariaLabel = `Settings and sizes of ${name}`;
+    link.dataset.key = `settings:${id}`;
+  }
+
+  const side = added(section, "div", "", "fields");
+  const { max_running_cores, max_running_memory_mib, max_data_gib } = platform;
+  const isFull = (used, most) => most !== null && used >= most;
+  addFacts(side, [
+    ["Systems", String(in_use.systems)],
+    ["Running cores", `${in_use.running_cores} of ${max_running_cores}`, isFull(in_use.running_cores, max_running_cores)],
+    [
+      "Running memory",
+      `${gigabytes(in_use.running_memory_mib)} of ${gigabytes(max_running_memory_mib)}`,
+      isFull(in_use.running_memory_mib, max_running_memory_mib),
+    ],
+    [
+      "Disks",
+      max_data_gib === null ? `${in_use.data_gib} GB, no limit` : `${in_use.data_gib} GB of ${max_data_gib} GB`,
+      isFull(in_use.data_gib, max_data_gib),
+    ],
+  ]);
+  if (sizes.length === 0) added(side, "p", "It has no sizes, so users cannot create systems on it.", "why");
+  else if (isInList) added(side, "p", `Sizes: ${sizes.map((size) => size.name).join(", ")}.`, "seen");
+  if (!unreachable_since) added(side, "p", "Proxmox: no trouble is known.", "seen");
+  addAttention(side, "This needs a look", attentionOf(platform, systems));
+  addFindings(side, platform, state);
+}
+
+const CLOSING =
+  "Nobody can create systems on it then. Those that are there go on, and their owners can still start, stop and rebuild them.";
+
+// Asks first, and changes nothing else about the platform.
+function setOpen(platform) {
+  const { name, enabled, sizes, checked_at } = platform;
+  const errors = countOf(platform, "error");
+  const texts = enabled
+    ? [CLOSING]
+    : [
+        sizes.length === 0 && "It has no sizes yet, so users cannot create systems on it: add some first.",
+        !checked_at && "It was not checked since its settings were changed.",
+        errors > 0 && `The last check found ${count(errors, "error")}: systems will not work.`,
+        "Users can then create systems on it, and are root in them. Before that, make sure that the firewall of the datacenter is on in Proxmox: while it is off, systems reach everything in their network. The service cannot see that.",
+      ].filter(Boolean);
+  confirmFirst({
+    title: enabled ? `Close ${name}?` : `Open ${name} to users?`,
+    texts,
+    action: enabled ? "Close it" : "Open it",
+    doing: "Saving",
+    run: async () => {
+      const settings = () => ({ ...settingsOf(platform), enabled: !enabled });
+      const answer = await replaceSettings(platform, settings);
+      // Once the question is closed: it gives the focus back to what is there now.
+      if (answer) setTimeout(() => check(platform.id, name));
+      return answer;
+    },
+  });
+}
+
+function showPlatforms() {
+  const load = () => askAll("/api/platforms", "/api/admin/systems");
+  const draw = (place) => {
+    element("new").hidden = false;
+    const show = addArea(place, (area, platforms, systems, states) => {
+      if (platforms.length === 0) {
+        const none = added(area, "section", "", "no-systems");
+        added(none, "h2", "There are no platforms yet");
+        added(none, "p", "A platform is one node of a Proxmox cluster where systems can run, with a pool, a storage, a bridge and a template. Prepare them in Proxmox first, with an API token.");
+      }
+      for (const platform of platforms) addPlatform(area, platform, systems, states[platform.id], true);
+    });
+    return ([platforms, systems]) => show(platforms, namesOf(systems), Object.fromEntries(checks));
+  };
+  return showView("Platforms", "#platforms", load, draw);
+}
+
+// What of the systems is shown with a platform. The rest may change often.
+function namesOf(systems) {
+  return systems.map(({ id, name, owner }) => ({ id, name, owner }));
+}
+
+// Adding a platform, or changing one. Returns what gives its settings, or says
+// what is wrong with them, and the field with the token.
+function addPlatformFields(form, platform) {
+  const old = platform ? settingsOf(platform) : { network: { addressing: {} }, enabled: false };
+  const { network } = old;
+  const range = typeof network.addressing === "object" ? network.addressing : {};
+  const isNew = !platform;
+
+  const basics = addPart(form, "Name", "What it is called here.");
+  const name = addInput(basics, "Name", old.name, "", { maxLength: 100 });
+  const enabled = addChoice(
+    basics,
+    "checkbox",
+    "Open to users",
+    isNew ? "Leave this off until a check finds no errors and there are sizes." : "Users can create systems on it.",
+  );
+  enabled.checked = old.enabled;
+
+  const has = platform?.in_use.systems > 0;
+  const proxmox = addPart(form, "Proxmox", [
+    "The places in Proxmox that you have prepared, by their names there.",
+    has && "While it has systems, the host, node, pool, storage and bridge cannot change.",
+  ].filter(Boolean));
+  const url = addInput(proxmox, "URL of Proxmox", old.url, "Begins with https, and has the port, usually 8006. No path.", {
+    inputMode: "url",
+  });
+  const token = addInput(
+    proxmox,
+    "API token",
+    "",
+    isNew
+      ? "As Proxmox showed it: user@realm!name=secret. It is stored encrypted and never shown again."
+      : "Leave it empty to keep the one there is. With another URL or certificate it has to be entered again.",
+    { type: "password", required: isNew },
+  );
+  const ca = addLines(
+    proxmox,
+    "Certificate of its authority (CA)",
+    old.ca,
+    "The text of /etc/pve/pve-root-ca.pem, never a private key. If it is given, no other certificate is trusted. Leave it empty if a public authority signed the one of Proxmox.",
+    4,
+  );
+  const places = addPair(proxmox);
+  const node = addInput(places, "Node", old.node);
+  const pool = addInput(places, "Pool", old.pool);
+  const storage = addInput(places, "Storage", old.storage);
+  const bridge = addInput(places, "Bridge or VNet", old.bridge);
+
+  const machines = addPart(form, "Machines", [
+    "Each system is a copy of the template, and has a VMID from the first to the last.",
+    "Nothing else may use these VMIDs.",
+  ]);
+  const vmids = addPair(machines);
+  const template = addNumber(vmids, "VMID of the template", old.template_vmid, "", 100);
+  const first = addNumber(vmids, "First VMID", old.vmid_first, "", 100);
+  const last = addNumber(vmids, "Last VMID", old.vmid_last, "", 100);
+  const image = addInput(machines, "Workspace image", old.image ?? IMAGE, "The container image that new and rebuilt systems run.");
+
+  const net = addPart(form, "Network", [
+    "How systems are on the network, and what they can reach.",
+    "What they can reach is for systems that are created afterwards. A rebuild does not change it for the others.",
+  ]);
+  const ways = added(net, "fieldset", "", "choices");
+  added(ways, "legend", "Addresses", "title");
+  const way = (title, about) => {
+    const input = addChoice(ways, "radio", title, about);
+    input.name = "addressing";
+    return input;
+  };
+  const isRange = way("A range of its own", "The service gives each system an address. Nothing else may have these, also not the DHCP server.");
+  const isDhcp = way("DHCP", "The network's DHCP server gives the addresses.");
+  isDhcp.checked = network.addressing === "dhcp";
+  isRange.checked = !isDhcp.checked;
+  const ip = { pattern: `\\s*${ADDRESS}\\s*`, title: "An address such as 198.51.100.50" };
+  const ips = { pattern: ADDRESSES, title: "Addresses such as 198.51.100.1, with spaces in between" };
+  const ofRange = added(net, "fieldset", "", "fields");
+  ofRange.ariaLabel = "The range";
+  const ends = addPair(ofRange);
+  const lowest = addInput(ends, "First address", range.first, "", ip);
+  const highest = addInput(ends, "Last address", range.last, "", ip);
+  const gateway = addInput(ends, "Gateway", range.gateway, "", ip);
+  const prefix = addNumber(ends, "Length of the network prefix", range.prefix ?? 24, "", 16, { max: 30 });
+  const dns = addInput(ofRange, "DNS servers", range.dns?.join(" "), "One to three addresses.", ips);
+  const except = addInput(
+    ofRange,
+    "Addresses in between that are taken (optional)",
+    range.except?.join(" "),
+    "Systems do not get these.",
+    { ...ips, required: false },
+  );
+  const ofDhcp = added(net, "fieldset", "", "fields");
+  ofDhcp.ariaLabel = "DHCP";
+  const dhcpDns = addInput(
+    ofDhcp,
+    "DNS servers that it gives out",
+    network.dns?.join(" "),
+    "Up to three. Needed if they are in a network that is blocked, such as the router: names do not resolve in systems otherwise. Leave it empty if not.",
+    { ...ips, required: false },
+  );
+  const showWay = () => {
+    for (const [fields, isShown] of [
+      [ofRange, isRange.checked],
+      [ofDhcp, isDhcp.checked],
+    ]) {
+      fields.hidden = !isShown;
+      // Or what is not seen would have to be filled in.
+      fields.disabled = !isShown;
+    }
+  };
+  ways.addEventListener("change", showWay);
+  showWay();
+  const allowed = addLines(
+    net,
+    "Exceptions (optional)",
+    network.allowed?.map((to) => `${to.net} ${to.port}`).join("\n"),
+    "What systems may reach in blocked networks: a network and a TCP port in each line, such as 192.0.2.10/32 443. Your reverse proxy has to be here if its address is private.",
+    2,
+  );
+
+  const most = addPart(form, "Limits", "For all its systems together. A lower limit stops nothing: it refuses the next system or start.");
+  const limits = addPair(most);
+  const cores = addNumber(limits, "Processor cores", old.max_running_cores, "Of systems that run.", 1);
+  const memory = addNumber(limits, "Memory in MiB", old.max_running_memory_mib, "The same. 1024 are 1 GB.", 1);
+  const data = addNumber(limits, "Disks in GB", old.max_data_gib, "Of all systems, stopped ones too. Empty: no limit but the storage itself.", 1, {
+    required: false,
+  });
+
+  const rare = addMore(addPart(form, "Rarely needed", "Usual networks can leave this as it is."), "Blocked networks, and how systems connect");
+  const blocked = addLines(
+    rare,
+    "Blocked networks",
+    (network.blocked ?? BLOCKED).join("\n"),
+    "What systems cannot reach. At first these are all private networks. If it is empty, nothing is blocked.",
+    5,
+  );
+  const connectUrl = addInput(
+    rare,
+    "Address of this service for systems",
+    old.connect_url,
+    "Only if systems reach it under another name than browsers do, such as wss://triple-c.example.com/connect.",
+    { required: false },
+  );
+  const connectCa = addLines(
+    rare,
+    "Certificate for that address",
+    old.connect_ca,
+    "That of the authority, if a private one signed the certificate of your reverse proxy.",
+    4,
+  );
+
+  const read = {
+    origin: reading(url, old.url, trimmed),
+    ca: reading(ca, old.ca, textOrNone),
+    blocked: reading(blocked, network.blocked, wordsOf),
+    allowed: reading(allowed, network.allowed, readAllowed),
+    dns: reading(dns, range.dns, readAddresses("DNS servers")),
+    except: reading(except, range.except, readAddresses("Addresses in between that are taken")),
+    dhcpDns: reading(dhcpDns, network.dns, readAddresses("DNS servers that it gives out")),
+    connectUrl: reading(connectUrl, old.connect_url, (text) => text.trim() || null),
+    connectCa: reading(connectCa, old.connect_ca, textOrNone),
+  };
+  const readNetwork = () => {
+    const { dns: _, ...others } = network;
+    const both = { ...others, blocked: read.blocked(), allowed: read.allowed() };
+    if (isDhcp.checked) return { ...both, addressing: "dhcp", dns: read.dhcpDns() };
+    const addressing = {
+      ...range,
+      first: lowest.value.trim(),
+      last: highest.value.trim(),
+      prefix: Number(prefix.value),
+      gateway: gateway.value.trim(),
+      dns: read.dns(),
+      except: read.except(),
+    };
+    return { ...both, addressing };
+  };
+  const settings = () => ({
+    ...old,
+    name: name.value,
+    url: read.origin(),
+    ca: read.ca(),
+    node: node.value.trim(),
+    pool: pool.value.trim(),
+    storage: storage.value.trim(),
+    bridge: bridge.value.trim(),
+    template_vmid: Number(template.value),
+    vmid_first: Number(first.value),
+    vmid_last: Number(last.value),
+    network: readNetwork(),
+    image: image.value.trim(),
+    connect_url: read.connectUrl(),
+    connect_ca: read.connectCa(),
+    max_running_cores: Number(cores.value),
+    max_running_memory_mib: Number(memory.value),
+    max_data_gib: data.value === "" ? null : Number(data.value),
+    enabled: enabled.checked,
+  });
+  return { settings, token, name, enabled };
+}
+
+// The form with its button. `send` sends the settings that it is given.
+function addPlatformForm(place, platform, send, onSaved, onOther) {
+  const form = added(place, "form", "", "parts");
+  const { settings, token, name, enabled } = addPlatformFields(form, platform);
+  let hadToken = false;
+  // The token goes out once, whatever comes of it, and is nowhere here then.
+  const withToken = () => {
+    const whole = settings();
+    hadToken = token.value !== "";
+    if (hadToken) whole.token = token.value.trim();
+    token.value = "";
+    return whole;
+  };
+  const save = () => {
+    hadToken = false;
+    // Says what is wrong before anything is sent.
+    settings();
+    return send(withToken);
+  };
+  const askFirst = (submit) => {
+    if (!platform?.enabled || enabled.checked) return submit();
+    confirmFirst({
+      title: `Close ${platform.name}?`,
+      texts: [CLOSING, "What else you have changed is saved with this."],
+      action: "Save and close it",
+      doing: "Saving",
+      run: () => {
+        document.querySelector("dialog[open]").close();
+        // It goes on beside the form, which has what was entered.
+        submit();
+        return null;
+      },
+    });
+  };
+  const end = added(form, "div", "", "end");
+  const failed = platform ? "The settings were not saved" : "The platform was not added";
+  const parts = addSave(form, platform ? "Save settings" : "Add platform", save, failed, onSaved, (error, problem) => {
+    if (error.isOther) return offerSaved(error, problem, onOther);
+    if (error.isUnknown && !platform) {
+      problem.textContent = `It is not known whether the platform was added: ${error.message}. Look at the list of platforms before you try again.`;
+    }
+  }, askFirst);
+  form.addEventListener("notsaved", () => {
+    if (hadToken) parts.problem.append(" The API token is not kept here: enter it again.");
+  });
+  end.append(parts.problem, parts.done, parts.button);
+  added(end, "p", "It is checked at once. A check changes nothing in Proxmox.", "hint");
+  watch(form, entered(form));
+  return { ...parts, form, name };
+}
+
+function showNewPlatform() {
+  begin("Add a platform", "#platforms");
+  say("");
+  element("list").hidden = true;
+  let made = null;
+  const send = async (settings) => {
+    made = await changeAsAdmin("POST", "/api/platforms", settings());
+    return made;
+  };
+  const onSaved = async () => {
+    // Going back must not lead to an empty form.
+    await go(`#platform=${encodeURIComponent(made.id)}`, true);
+    check(made.id, made.name);
+  };
+  addPlatformForm(element("systems"), null, send, onSaved).name.focus();
+}
+
+function showPlatform(id) {
+  const load = async () => {
+    const found = await askAll("/api/platforms", "/api/admin/systems");
+    if (!found) return null;
+    const [platforms, systems] = found;
+    return { platform: platforms.find((one) => one.id === id) ?? null, systems: namesOf(systems) };
+  };
+  const draw = (place, { platform }, mine) => {
+    if (!platform) return showGonePlatform;
+    element("title").textContent = platform.name;
+    document.title = `${platform.name} - Triple-C`;
+    const showState = addArea(place, (area, now, systems, state) => addPlatform(area, now, systems, state, false));
+    const sizes = addSizesPart(place, id);
+    const settings = added(place, "div", "");
+    const showEnd = addArea(place, addDeletion);
+    // Only when somebody asks for it: a look must not undo what is being typed.
+    const addForm = (now) => {
+      settings.replaceChildren();
+      const send = (body) => replaceSettings(now, body);
+      const onSaved = async () => {
+        await lookAgain();
+        if (listing !== mine || !current.found.platform) return;
+        const again = addForm(current.found.platform);
+        again.done.textContent = "Saved.";
+        again.button.focus();
+        check(id, current.found.platform.name);
+      };
+      const onOther = async () => {
+        await lookAgain();
+        if (listing === mine && current.found.platform) addForm(current.found.platform).button.focus();
+      };
+      return addPlatformForm(settings, now, send, onSaved, onOther);
+    };
+    addForm(platform);
+    return ({ platform: now, systems }) => {
+      if (!now) return showGonePlatform();
+      element("title").textContent = now.name;
+      showState(now, systems, checks.get(id));
+      sizes(now.sizes);
+      showEnd(id, now.name, now.in_use.systems);
+    };
+  };
+  return showView("Platform", "#platforms", load, draw);
+}
+
+function showGonePlatform() {
+  if (hasDraft()) {
+    current = null;
+    say("This platform was deleted. What you have entered cannot be saved any more, but you can still copy it.", "stop");
+    return;
+  }
+  begin("There is no such platform", "#platforms");
+  say("");
+  element("list").hidden = true;
+  added(element("systems"), "p", "It was deleted, or the address is wrong.", "gone");
+}
+
+function addDeletion(place, id, name, systems) {
+  const part = addPart(place, "Delete", "Removes the platform and its sizes from this service, and the API token with it. Nothing is changed in Proxmox.");
+  if (systems > 0) {
+    added(part, "p", `It has ${count(systems, "system")}. Delete or forget ${systems === 1 ? "it" : "them"} first, under "All systems".`, "none");
+    return;
+  }
+  addKeyed(part, "Delete this platform", "danger", "delete", () =>
+    confirmFirst({
+      title: `Delete ${name}?`,
+      texts: ["Its settings, its sizes and the API token are gone for good. Nothing is changed in Proxmox: the pool, the template and the token stay there."],
+      action: "Delete it",
+      doing: "Deleting",
+      isDanger: true,
+      run: async () => {
+        const answer = await changeAsAdmin("DELETE", pathOf(id));
+        if (answer) go("#platforms", true);
+        return answer;
+      },
+    }),
+  );
+}
+
+// Sizes
+
+function addSizesPart(place, id) {
+  const part = addPart(place, "Sizes", [
+    "What users choose from when they create a system here.",
+    "A size cannot be changed, only deleted and added anew. Systems that have it stay as they are.",
+  ]);
+  const show = addArea(part, (area, sizes) => {
+    area.className = "fields";
+    if (sizes.length === 0) added(area, "p", "No sizes yet.", "none");
+    const rows = added(area, "ul", "", "rows");
+    for (const size of sizes) {
+      const row = added(rows, "li", "", "row");
+      const words = added(row, "div", "");
+      added(words, "span", size.name, "title");
+      added(words, "span", `${sizeInWords(size)}.`, "seen");
+      const remove = addKeyed(row, "Delete", "", `size:${size.id}`, () => deleteSize(size));
+      remove.ariaLabel = `Delete the size ${size.name}`;
+    }
+  });
+  const form = added(part, "form", "", "fields");
+  added(form, "h3", "Add a size");
+  const fields = addPair(form);
+  const name = addInput(fields, "Name", "", "", { maxLength: 100 });
+  const cores = addNumber(fields, "Processor cores", "", "", 1, { max: 512 });
+  const memory = addNumber(fields, "Memory in MiB", "", "At least 1024, which are 1 GB.", 1024, { max: 4 * 1024 * 1024 });
+  const data = addNumber(fields, "Disk in GB", "", "For the home folder and /workspace.", 1, { max: 64 * 1024 });
+  const save = () =>
+    changeAsAdmin("POST", `${pathOf(id)}/sizes`, {
+      name: name.value,
+      cores: Number(cores.value),
+      memory_mib: Number(memory.value),
+      data_gib: Number(data.value),
+    });
+  const { button, done } = addSave(form, "Add size", save, "The size was not added", async () => {
+    form.reset();
+    done.textContent = "Added.";
+    name.focus();
+    await lookAgain();
+  });
+  button.className = "";
+  watch(form, entered(form));
+  return show;
+}
+
+function deleteSize({ id, name }) {
+  confirmFirst({
+    title: `Delete the size ${name}?`,
+    texts: [
+      "Nobody can choose it any more. Systems that have it stay as they are.",
+      "If you add it again, it is another one: users whose limits name their sizes do not get it by themselves.",
+    ],
+    action: "Delete it",
+    doing: "Deleting",
+    run: () => changeAsAdmin("DELETE", `/api/sizes/${encodeURIComponent(id)}`),
+  });
+}
+
+// Limits
+
+function limitsOf({ max_systems, max_cores, max_memory_mib, max_data_gib, sizes }) {
+  return { max_systems, max_cores, max_memory_mib, max_data_gib, sizes };
+}
+
+function limitsInWords({ max_systems, max_cores, max_memory_mib, max_data_gib, sizes }) {
+  const chosen = sizes === null ? "all sizes" : sizes.length === 0 ? "no size" : count(sizes.length, "size");
+  return `${count(max_systems, "system")}, ${coresInWords(max_cores)}, ${gigabytes(max_memory_mib)} memory, ${max_data_gib} GB disks, ${chosen}.`;
+}
+
+// `path` is where they are saved. `find` gives them from a new answer of
+// `/api/limits`: nobody undoes a change that they have not seen.
+function addLimitsForm(place, limits, platforms, path, find, onSaved, onOther) {
+  const form = added(place, "form", "", "fields");
+  const pair = addPair(form);
+  const systems = addNumber(pair, "Systems", limits.max_systems, `All, also stopped and failed ones. At most ${MOST_SYSTEMS}.`, 0, {
+    max: MOST_SYSTEMS,
+  });
+  const cores = addNumber(pair, "Processor cores", limits.max_cores, "Of systems that run, or are to.", 0);
+  const memory = addNumber(pair, "Memory in MiB", limits.max_memory_mib, "The same. 1024 are 1 GB.", 0);
+  const data = addNumber(pair, "Disks in GB", limits.max_data_gib, "Of all, also stopped and failed ones.", 0);
+  const choices = added(form, "fieldset", "", "choices");
+  added(choices, "legend", "Sizes for new systems", "title");
+  const way = (title, about) => {
+    const input = addChoice(choices, "radio", title, about);
+    input.name = "sizes";
+    return input;
+  };
+  const isAll = way("All sizes", "Also those that are added later.");
+  const isSome = way("Only these", "Systems that have another size already go on as before.");
+  isAll.checked = limits.sizes === null;
+  isSome.checked = !isAll.checked;
+  const some = added(form, "fieldset", "", "fields");
+  some.ariaLabel = "Sizes that can be chosen";
+  const chosen = platforms.flatMap((platform) =>
+    platform.sizes.map((size) => {
+      const about = `${sizeInWords(size)}. On ${platform.name}${platform.enabled ? "" : ", which is closed"}.`;
+      const input = addChoice(some, "checkbox", size.name, about);
+      input.checked = limits.sizes?.includes(size.id) ?? false;
+      return [size.id, input];
+    }),
+  );
+  if (chosen.length === 0) added(some, "p", "There are no sizes yet.", "none");
+  const showSome = () => {
+    some.hidden = !isSome.checked;
+  };
+  choices.addEventListener("change", showSome);
+  showSome();
+  const save = async () => {
+    const now = await askAdmin("/api/limits");
+    if (!now) return null;
+    if (!isSame(find(now), limits)) throw isOther();
+    return changeAsAdmin("PUT", path, {
+      max_systems: Number(systems.value),
+      max_cores: Number(cores.value),
+      max_memory_mib: Number(memory.value),
+      max_data_gib: Number(data.value),
+      sizes: isAll.checked ? null : chosen.filter(([, input]) => input.checked).map(([id]) => id),
+    });
+  };
+  const parts = addSave(form, "Save limits", save, "The limits were not saved", onSaved, (error, problem) =>
+    offerSaved(error, problem, onOther),
+  );
+  watch(form, entered(form));
+  return parts;
+}
+
+const ABOUT_LIMITS = [
+  "So much one user may have, on all platforms together.",
+  "A lower limit stops nothing: it refuses the next system or start.",
+];
+
+const loadLimits = async () => {
+  const found = await askAll("/api/limits", "/api/platforms", "/api/users");
+  if (!found) return null;
+  const [limits, platforms, users] = found;
+  const sizes = platforms.map(({ name, enabled, sizes }) => ({ name, enabled, sizes }));
+  return { limits, platforms: sizes, users: users.map(({ id, label, email }) => ({ id, label, email })) };
+};
+
+function userInWords({ label, email }) {
+  return email && email !== label ? `${label} (${email})` : label;
+}
+
+function showLimits() {
+  const draw = (place, first, mine) => {
+    const part = addPart(place, "For everybody", [...ABOUT_LIMITS, "Users with limits of their own have those instead."]);
+    const holder = added(part, "div", "", "fields");
+    const addForm = ({ limits, platforms }) => {
+      holder.replaceChildren();
+      const again = async (text) => {
+        await lookAgain();
+        if (listing !== mine) return;
+        const { done, button } = addForm(current.found);
+        done.textContent = text;
+        button.focus();
+      };
+      const find = (now) => limitsOf(now.default);
+      return addLimitsForm(holder, find(limits), platforms, "/api/limits", find, () => again("Saved."), () => again(""));
+    };
+    addForm(first);
+    const own = addPart(place, "For one user", "Limits of their own, instead of those for everybody.");
+    const show = addArea(own, (area, limits, users) => {
+      area.className = "fields";
+      const known = new Map(users.map((user) => [user.id, user]));
+      if (limits.users.length === 0) added(area, "p", "Nobody has limits of their own.", "none");
+      const rows = added(area, "ul", "", "rows");
+      for (const user of limits.users) {
+        const name = userInWords(known.get(user.user) ?? user);
+        const row = added(rows, "li", "", "row");
+        const words = added(row, "div", "");
+        added(words, "span", name, "title");
+        added(words, "span", limitsInWords(user), "seen");
+        const actions = added(row, "div", "", "actions");
+        const link = added(actions, "a", "Change", "button");
+        link.href = `#limits=${encodeURIComponent(user.user)}`;
+        link.ariaLabel = `Change the limits of ${name}`;
+        link.dataset.key = `limits:${user.user}`;
+        const remove = addKeyed(actions, "Remove", "", `remove:${user.user}`, () => removeLimits(user.user, name));
+        remove.ariaLabel = `Remove the limits of ${name}`;
+      }
+      const has = new Set(limits.users.map(({ user }) => user));
+      const others = users.filter(({ id }) => !has.has(id));
+      if (others.length === 0) return;
+      const select = addField(area, "Another user", "select");
+      for (const user of others) added(select, "option", userInWords(user)).value = user.id;
+      select.dataset.key = "user";
+      addKeyed(area, "Set limits for this user", "", "set", () => {
+        mayLeave(() => go(`#limits=${encodeURIComponent(select.value)}`));
+      });
+    });
+    return ({ limits, users }) => show(limits, users);
+  };
+  return showView("Limits", "#limits", loadLimits, draw);
+}
+
+function removeLimits(id, name) {
+  confirmFirst({
+    title: `Remove the limits of ${name}?`,
+    texts: ["The limits for everybody are theirs again. Systems that they have stay as they are."],
+    action: "Remove them",
+    doing: "Removing",
+    run: () => changeAsAdmin("DELETE", `/api/users/${encodeURIComponent(id)}/limits`),
+  });
+}
+
+function showLimitsOf(id) {
+  // Nothing if the user has none of their own.
+  const find = (now) => {
+    const own = now.users.find(({ user }) => user === id);
+    return limitsOf(own ?? now.default);
+  };
+  const draw = (place, first, mine) => {
+    const user = first.users.find((one) => one.id === id);
+    if (!user) {
+      added(place, "p", "There is no such user.", "gone");
+      return () => {};
+    }
+    const name = userInWords(user);
+    element("title").textContent = `Limits of ${name}`;
+    document.title = `Limits of ${name} - Triple-C`;
+    const about = added(place, "div", "");
+    const addForm = ({ limits, platforms }) => {
+      about.replaceChildren();
+      const hasOwn = limits.users.some((one) => one.user === id);
+      const part = addPart(about, "Limits", [
+        ...ABOUT_LIMITS,
+        hasOwn ? "These are the user's own." : "The user has none of their own yet: these are the ones for everybody.",
+      ]);
+      const path = `/api/users/${encodeURIComponent(id)}/limits`;
+      const onOther = async () => {
+        await lookAgain();
+        if (listing === mine) addForm(current.found).button.focus();
+      };
+      return addLimitsForm(part, find(limits), platforms, path, find, () => go("#limits", true), onOther);
+    };
+    addForm(first);
+    return () => {};
+  };
+  return showView("Limits of a user", "#limits", loadLimits, draw);
+}
+
+// The systems of everybody
+
+// What the service says of one that it has forgotten, until the page is left.
+let forgotten = [];
+
+function noticesOf({ leftovers, unknown_disks }) {
+  const found = [];
+  for (const { volume, since, error } of leftovers) {
+    const why = error ? ` The last try failed: ${sentence(error)}` : "";
+    found.push([`Since ${moment(since)} the disk ${volume} is left of a rebuild.${why}`, "The service destroys it by itself, and the system can be used meanwhile."]);
+  }
+  for (const { slot, volume } of unknown_disks) {
+    const cannot = /^unused\d+$/.test(slot) ? "rebuilt or deleted" : "started, rebuilt or deleted";
+    found.push([
+      `Its VM has ${volume ? `the disk ${volume}` : "a disk"} in ${slot}, which the service does not know and does not touch.`,
+      `Look whose it is, and take it out of the VM in Proxmox. Until then the system cannot be ${cannot}.`,
+    ]);
+  }
+  return found;
+}
+
+function addAnySystem(place, system) {
+  const { id, name, owner, state, size, platform, vmid, address, error } = system;
+  const section = added(place, "section", "", "system");
+  const about = added(section, "div", "", "about");
+  added(about, "h2", name);
+  added(about, "p", STATES.get(state) ?? state, "state").dataset.state = state;
+  added(about, "p", size ? `${sizeInWords(size)}.` : "Enrolled by hand.", "seen");
+  const actions = added(about, "div", "", "actions");
+  const which = `${name} of ${owner.label}`;
+  const add = (text, className, key, onClick) => {
+    addKeyed(actions, text, className, `${key}:${id}`, onClick).ariaLabel = `${text} ${which}`;
+  };
+  if (vmid !== null && ["running", "unreachable", "starting"].includes(state)) {
+    add("Stop", "", "stop", () => stopSystem(system, which));
+  }
+  if (state !== "deleting") add("Delete", "danger", "delete", () => deleteSystem(system, which));
+  // The service decides whether it may be: only after a deletion that failed, or
+  // while Proxmox is away in the middle of one.
+  if (state === "deleting" || error !== null) add("Forget", "danger", "forget", () => forgetSystem(system, which));
+
+  const side = added(section, "div", "", "fields");
+  addFacts(side, [
+    ["Owner", owner.label],
+    ["Platform", platform ?? "None"],
+    ["VMID", vmid === null ? "None" : String(vmid)],
+    ["Address", address ?? (size ? "From DHCP" : "Not known")],
+  ]);
+  if (error) added(side, "p", sentence(error), "problem");
+  addAttention(side, "This needs a look", noticesOf(system));
+}
+
+const adminPathOf = ({ id }) => `/api/admin/systems/${encodeURIComponent(id)}`;
+
+function stopSystem(system, which) {
+  confirmFirst({
+    title: `Stop ${which}?`,
+    texts: ["Everything that runs in it ends, also what runs in its terminals.", "Its files are kept, and its owner can start it again at any time."],
+    action: "Stop it",
+    doing: "Stopping",
+    run: () => changeAsAdmin("POST", `${adminPathOf(system)}/stop`),
+  });
+}
+
+function deleteSystem(system, which) {
+  confirmFirst({
+    title: `Delete ${which}?`,
+    texts: system.size
+      ? [
+          "Its VM is destroyed with both disks, at once and for good, also the owner's files. Nobody can bring them back, unless Proxmox has a backup.",
+          system.state === "failed" && "If its VM is only missing, bring it back from a backup with the same VMID instead.",
+        ].filter(Boolean)
+      : ["It is removed from this service. The service did not make its machine: that goes on running, and keeps its files."],
+    action: "Delete for good",
+    doing: "Deleting",
+    isDanger: true,
+    name: system.name,
+    run: (name) => changeAsAdmin("DELETE", adminPathOf(system), { name }),
+  });
+}
+
+function whereItIs({ platform, vmid, address }) {
+  const words = [vmid === null ? "no VMID is known" : `VMID ${vmid}`, address ? `address ${address}` : "no address is known"];
+  return platform ? `on ${platform}, ${words.join(", ")}` : "it has no machine that the service made";
+}
+
+function forgetSystem(system, which) {
+  confirmFirst({
+    title: `Forget ${which}?`,
+    texts: [
+      "Only for a system that cannot be deleted. The service removes what it knows of it and changes nothing in Proxmox, so a VM may be left there.",
+      `Look first whether that VM still runs: ${whereItIs(system)}. The next system can get the address at once, and two machines would have it.`,
+      "If you do not know whose a guest is, leave it alone: that it has the VMID does not make it this system's.",
+    ],
+    action: "Forget it",
+    doing: "Forgetting",
+    isDanger: true,
+    name: system.name,
+    run: async (name) => {
+      const left = await changeAsAdmin("POST", `${adminPathOf(system)}/forget`, { name });
+      if (left) {
+        forgotten.push([`${which}: ${sentence(left.message)}`, `It was ${whereItIs(left)}.`]);
+        // Now, since the look that follows may fail.
+        current?.show(current.found);
+      }
+      return left;
+    },
+  });
+}
+
+function showAllSystems() {
+  forgotten = [];
+  const draw = (place) => {
+    const showForgotten = addArea(place, (area, found) => addAttention(area, "Forgotten: a VM may be left", found));
+    const show = addArea(place, (area, systems) => {
+      if (systems.length === 0) added(area, "p", "Nobody has a system.", "gone");
+      for (const system of systems) addAnySystem(area, system);
+    });
+    return ([systems]) => {
+      showForgotten(forgotten);
+      show(systems);
+    };
+  };
+  const isBusy = ([systems]) => systems.some(({ state }) => UNDER_WAY.has(state));
+  return showView("All systems", "#all-systems", () => askAll("/api/admin/systems"), draw, isBusy);
+}
+
+// Which part is shown
+
+function showPart() {
+  const [part, id] = location.hash.slice(1).split("=");
+  if (part === "platform" && id === "new") return showNewPlatform();
+  if (part === "platform" && id) return showPlatform(id);
+  if (part === "limits") return id ? showLimitsOf(id) : showLimits();
+  if (part === "all-systems") return showAllSystems();
+  return showPlatforms();
+}
+
+function go(hash, isInstead = false) {
+  if (isInstead) history.replaceState(null, "", hash);
+  else history.pushState(null, "", hash);
+  const shown = showPart();
+  element("title").focus();
+  return shown;
+}
+
+element("list").addEventListener("click", () => {
+  if (current) lookAgain();
+  else mayLeave(showPart);
+});
+window.addEventListener("hashchange", ({ oldURL, newURL }) => {
+  if (!hasDraft()) {
+    showPart();
+    element("title").focus();
+    return;
+  }
+  // The address has changed already. It goes with what is shown.
+  history.pushState(null, "", oldURL);
+  if (document.querySelector("dialog[open]")) return;
+  mayLeave(() => go(new URL(newURL).hash));
+});
+window.addEventListener("beforeunload", (event) => {
+  if (hasDraft()) event.preventDefault();
+});
+// A browser may keep the page as it is, to go back to it.
+window.addEventListener("pagehide", () => {
+  for (const field of document.querySelectorAll("input[type=password]")) field.value = "";
+});
+element("sign-in").addEventListener("click", ({ currentTarget }) => {
+  currentTarget.target = hasDraft() ? "_blank" : "";
+});
+element("reload").addEventListener("click", () => location.reload());
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) clearTimeout(nextLook);
+  else if (!document.querySelector("dialog[open]")) lookAgain();
+});
+
+// As in systems.js: whether each of the other scripts is there.
+const canRun = typeof element === "function" && typeof confirmFirst === "function";
+if (canRun) showPart();
+if (canRun && element("account").dataset.isReady) element("broken").remove();

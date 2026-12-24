@@ -68,6 +68,9 @@ async fn browse_on(site: &Site, name: &'static str) {
     .env("SERVICE_PORT", site.setup.address.port().to_string())
     .env("SESSION", ann.token.unwrap())
     .env("NEXT_SESSION", again.token.unwrap())
+    .env("ADMIN_SESSION", site.admin.token.clone().unwrap())
+    // What an admin would enter for the Proxmox that is not real.
+    .env("PLATFORM", site.proxmox.platform("Second").to_string())
     .stdin(Stdio::null());
     // It ends by itself after a minute at the most.
     let done = tokio::task::spawn_blocking(move || node.output()).await;
@@ -103,6 +106,14 @@ in_a_browser! {
     a_system_that_is_shut_out_or_lost_gets_honest_advice
     a_page_that_is_old_or_incomplete_says_so
     an_admin_is_told_what_needs_a_look
+    an_admin_adds_a_platform_and_opens_it
+    a_platform_keeps_what_an_admin_does_not_change
+    closing_and_deleting_a_platform_ask_first
+    an_admin_sees_what_a_platform_has_and_needs
+    an_admin_says_what_users_may_have
+    an_admin_stops_deletes_and_forgets_systems
+    who_is_no_admin_is_told_so
+    the_admin_page_asks_no_more_than_it_has_to
 }
 
 #[tokio::test(flavor = "multi_thread")]
