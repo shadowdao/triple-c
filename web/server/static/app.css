@@ -1045,6 +1045,33 @@ ul.rows {
   overflow-wrap: anywhere;
 }
 
+/* Says that a click did not count. It lies over the page and takes no click. */
+
+.too-soon {
+  position: fixed;
+  z-index: 30;
+  right: var(--space-4);
+  left: var(--space-4);
+  width: fit-content;
+  max-width: 30rem;
+  margin: 0 auto;
+  padding: var(--space-3) var(--space-4);
+  border: 1px solid var(--border-control);
+  border-radius: var(--radius-panel);
+  background: var(--bg-overlay);
+  box-shadow: var(--shadow-overlay);
+  color: var(--text-primary);
+  pointer-events: none;
+}
+
+.too-soon[data-at="top"] {
+  top: var(--space-4);
+}
+
+.too-soon[data-at="bottom"] {
+  bottom: var(--space-4);
+}
+
 /* Finishing a sign-in, on its own page and in a question. */
 
 .finish p {

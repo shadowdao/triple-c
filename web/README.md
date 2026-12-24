@@ -1381,3 +1381,9 @@ has the list of systems, `manage.js` has the form for a new one and the settings
 `sign-in.js` finishes sign-ins. `/finish` uses that too; its `finish.js` runs before all else, to take
 the address out of the page's. `/admin` has `admin.js`, and uses the helpers of `terminal.js` and
 `manage.js`, so it has every element that `terminal.js` looks for when it starts.
+
+Another page can lie in front of one of these and be gone at the first click of a double click, so that
+the second lands on what is below. So a click that changes something at once begins with
+`if (isTooSoon(button)) return;`, from `shell.js`. It drops a click within half a second after the page
+came to the front, or after the question that it answers appeared, and says so. What asks first has it in
+`confirmFirst`. Opening a terminal and typing into one do not wait.

@@ -55,6 +55,44 @@
     links.append(link);
   }
 
+  // A click that was meant for what was there before does not count: another page
+  // can lie in front of this one, and be gone at the first click of two. So this
+  // is how long the page has to be in front, and a question to be there.
+  const TOO_SOON = 500;
+  // Since when somebody can see this page and use it.
+  let inFrontSince = Infinity;
+  let hint = null;
+
+  function look() {
+    inFrontSince = !document.hidden && document.hasFocus() ? performance.now() : Infinity;
+  }
+  look();
+  for (const kind of ["focus", "blur"]) window.addEventListener(kind, look);
+  document.addEventListener("visibilitychange", look);
+  // Before the button hears of the click, which may bring the next hint.
+  document.addEventListener("click", () => hint?.remove(), true);
+
+  // For the first line of whatever changes something at one click on `button`,
+  // or the key for it. Then the click is dropped, and that is said: one that
+  // only waited would do in the end what nobody meant. `since` is when the
+  // question was asked that the button answers.
+  globalThis.isTooSoon = (button, since = -Infinity) => {
+    // By now it is in front, also if the browser did not say so.
+    if (inFrontSince === Infinity) look();
+    if (performance.now() - Math.max(inFrontSince, since) >= TOO_SOON) return false;
+    hint?.remove();
+    hint = document.createElement("p");
+    hint.className = "too-soon";
+    hint.role = "alert";
+    hint.textContent = "That click came too soon to count. Read what it is about, then click again.";
+    // Over the page, which must not move under the next click, and not over the
+    // button. Nothing outside of an open question is seen or heard.
+    const { top, bottom } = button.getBoundingClientRect();
+    hint.dataset.at = top + bottom > innerHeight ? "top" : "bottom";
+    (button.closest("dialog") ?? document.body).append(hint);
+    return true;
+  };
+
   const button = document.getElementById("sign-out");
 
   async function signOut() {
@@ -80,6 +118,7 @@
   }
 
   button.addEventListener("click", () => {
+    if (isTooSoon(button)) return;
     // First, while there is a session to save with. Not every page has forms.
     if (globalThis.mayLeave) mayLeave(signOut);
     else signOut();

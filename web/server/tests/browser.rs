@@ -101,6 +101,8 @@ in_a_browser! {
     the_page_asks_no_more_than_it_has_to
     two_tabs_do_not_overwrite_each_other
     a_name_is_only_text
+    a_click_that_comes_too_soon_changes_nothing
+    a_click_that_comes_too_soon_changes_nothing_for_admins
     what_was_typed_stays_until_somebody_gives_it_up
     a_lost_answer_is_not_taken_for_a_no
     a_system_that_is_shut_out_or_lost_gets_honest_advice

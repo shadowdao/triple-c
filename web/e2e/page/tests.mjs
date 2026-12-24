@@ -2,7 +2,7 @@
 // done for each start, with a service of its own: see
 // ../../server/tests/browser.rs.
 
-import { button, check, dialog, focused, pause, sees, setHidden, start, state, until } from "./browser.mjs";
+import { button, check, dialog, focused, isRead, pause, sees, setHidden, start, state, until } from "./browser.mjs";
 
 const MOST = 60_000;
 
@@ -46,6 +46,54 @@ const UNFINISHED = [
   ],
 ];
 const sent = (way) => way.asked.filter(({ path }) => path.endsWith("/sign-in"));
+
+const TOO_SOON = "That click came too soon";
+// As if another window were in front of the page, or gone from there.
+const setInFront = (page, isInFront) =>
+  page.evaluate((value) => {
+    document.hasFocus = () => value;
+    window.dispatchEvent(new Event(value ? "focus" : "blur"));
+  }, isInFront);
+// All that was to change something.
+const changes = (way) => way.asked.filter(({ method }) => method !== "GET").map(({ method, path }) => `${method} ${path}`);
+// A click that does not count, and says so without moving anything.
+const isDropped = async (page, way, one) => {
+  const before = changes(way).length;
+  await one.scrollIntoViewIfNeeded();
+  const place = JSON.stringify(await one.boundingBox());
+  await one.click({ isAtOnce: true });
+  await sees(page, TOO_SOON);
+  const now = JSON.stringify(await one.boundingBox());
+  check(now === place, `the button went from ${place} to ${now}`);
+  check(changes(way).length === before, `it was done: ${changes(way).at(-1)}`);
+};
+// Clicks on `one` as soon as the page is in front, and until it counts. Then
+// `wanted` was asked, and once only. The time of `page` stands still.
+const countsLater = async (page, way, one, ...wanted) => {
+  const before = changes(way).length;
+  await one.waitFor();
+  await setInFront(page, false);
+  await page.clock.runFor(5000);
+  await setInFront(page, true);
+  await isDropped(page, way, one);
+  await page.clock.runFor(499);
+  await isDropped(page, way, one);
+  await page.clock.runFor(1);
+  await one.click({ isAtOnce: true });
+  await until(`it is done: ${wanted}`, () => changes(way).length >= before + wanted.length);
+  const done = changes(way).slice(before);
+  check(String(done) === String(wanted), `done: ${done}`);
+  await until("the hint is gone", async () => (await page.getByText(TOO_SOON).count()) === 0);
+};
+// Its time stands still from the beginning.
+const openStill = async (world, path) => {
+  const page = await world.context.newPage();
+  page.on("pageerror", (error) => world.problems.push(`error in the page: ${error.message}`));
+  await page.clock.install({ time: 0 });
+  await page.clock.pauseAt(1000);
+  await page.goto(`${world.way.origin}${path}`);
+  return page;
+};
 
 const PLATFORM = JSON.parse(process.env.PLATFORM);
 const field = (page, name) => page.getByLabel(name, { exact: true });
@@ -125,8 +173,8 @@ const TESTS = {
     // Neither a key nor a click that was meant for something before it.
     await page.keyboard.press("Enter");
     const place = await choice.boundingBox();
-    await choice.click();
-    await sees(page, "That click came too soon");
+    await choice.click({ isAtOnce: true });
+    await sees(page, TOO_SOON);
     // The next click is in the same place.
     const now = await choice.boundingBox();
     check(now.x === place.x && now.y === place.y, `the button went from ${place.y} to ${now.y}`);
@@ -136,23 +184,18 @@ const TESTS = {
 
     // Nor one that was meant for what was in front of this until now, however
     // long this was there below.
-    const inFront = (isInFront) =>
-      page.evaluate((value) => {
-        document.hasFocus = () => value;
-        window.dispatchEvent(new Event(value ? "focus" : "blur"));
-      }, isInFront);
     await page.clock.runFor(1000);
-    await inFront(false);
+    await setInFront(page, false);
     await page.clock.runFor(5000);
-    await inFront(true);
+    await setInFront(page, true);
     await page.clock.runFor(300);
-    await choice.click();
-    await sees(page, "That click came too soon");
+    await choice.click({ isAtOnce: true });
+    await sees(page, TOO_SOON);
     await setHidden(page, true);
     await page.clock.runFor(5000);
     await setHidden(page, false);
     await page.clock.runFor(300);
-    await choice.click();
+    await choice.click({ isAtOnce: true });
     await pause(200);
     check(sent(way).length === 0, "a click that was meant for another window sent it");
 
@@ -174,6 +217,8 @@ const TESTS = {
     await page.evaluate(() => (location.hash = "#http://[::1]:41369/callback?code=s3cret"));
     await button(page, "Finish it on <b>crate</b>, port 41369").waitFor();
     check(!(await page.evaluate(() => location.href)).includes("#"), "the next address is still shown");
+    // Long in front, but it has just begun to ask this.
+    await isDropped(page, way, button(page, "Finish it on <b>crate</b>, port 41369"));
     await page.clock.runFor(1000);
     await button(page, "Finish it on <b>crate</b>, port 41369").click();
     await sees(page, "answered with error 400:");
@@ -208,6 +253,121 @@ const TESTS = {
     await pause(300);
     check(!page.url().includes("s3cret"), "it is in the history");
     check(sent(way).length === before, "it was sent again");
+  },
+
+  async a_click_that_comes_too_soon_changes_nothing(world) {
+    const { way, create, api } = world;
+    const id = await create("box");
+    const path = `/api/systems/${id}`;
+    const page = await openStill(world, "/terminal");
+    const stop = button(page, "Stop");
+    await stop.waitFor();
+    // Both clicks of a double click, the second on the question of the first.
+    await page.evaluate(() => {
+      const named = (name) => [...document.querySelectorAll("button")].find((one) => one.textContent === name);
+      named("Stop").click();
+      named("Stop it").click();
+    });
+    await sees(page, TOO_SOON);
+    check(await dialog(page).getByRole("alert").filter({ hasText: TOO_SOON }).isVisible(), "it is not said in the question");
+    const stopIt = button(dialog(page), "Stop it");
+    // Long in front, but not long asked.
+    await button(dialog(page), "Cancel").click({ isAtOnce: true });
+    await page.clock.runFor(5000);
+    await stop.click({ isAtOnce: true });
+    await isDropped(page, way, stopIt);
+    await page.clock.runFor(499);
+    await isDropped(page, way, stopIt);
+    // Nor is a key that is held down taken for an answer.
+    await stopIt.focus();
+    await page.keyboard.press("Enter");
+    await sees(page, TOO_SOON);
+    await page.clock.runFor(1);
+    // Long asked, but not long in front.
+    await countsLater(page, way, stopIt, `POST ${path}/stop`);
+    await until("it has stopped", async () => (await api("GET", path)).state === "stopped");
+    await page.clock.runFor(5000);
+    await countsLater(page, way, button(page, "Start"), `POST ${path}/start`);
+    await until("it runs", async () => (await api("GET", path)).state === "running");
+    await until("the page knows", async () => {
+      await page.clock.runFor(1000);
+      return (await state(page)) === "Running";
+    });
+
+    // A terminal is opened, and typed into, without any wait.
+    const before = changes(way).length;
+    await button(page, "New terminal").click({ isAtOnce: true });
+    await nameField(page).fill("work");
+    await setInFront(page, false);
+    await setInFront(page, true);
+    await button(page, "Create terminal").click({ isAtOnce: true });
+    await isAt(page, "work");
+    check(changes(way).length === before + 1, `done: ${changes(way).slice(before)}`);
+    check((await page.getByText(TOO_SOON).count()) === 0, "opening a terminal has to wait");
+    // Again long in front, but not long asked.
+    await page.clock.runFor(5000);
+    await button(page, "Finish a sign-in").click({ isAtOnce: true });
+    const field = dialog(page).getByLabel("Address", { exact: true });
+    await field.fill("http://localhost:9/s3cret");
+    const finish = button(dialog(page), "Finish the sign-in");
+    await isDropped(page, way, finish);
+    check((await field.inputValue()) !== "", "what was pasted is gone");
+    await countsLater(page, way, finish, `POST ${path}/sign-in`);
+    await page.close();
+
+    const settings = await openStill(world, `/terminal${settingsOf(id)}`);
+    await script(settings).fill("make");
+    await countsLater(settings, way, button(settings, "Save set-up"), `PUT ${path}/setup`);
+    await sees(settings, "Saved. It is used when the set-up runs again.");
+    await countsLater(settings, way, button(settings, "Run set-up again"), `POST ${path}/setup/run`);
+    await settings.getByRole("checkbox", { name: "First" }).check();
+    await countsLater(settings, way, button(settings, "Save secrets"), `PUT ${path}/secrets`);
+    await settings.close();
+
+    const form = await openStill(world, "/terminal#new");
+    await nameField(form).fill("next");
+    await countsLater(form, way, button(form, "Create system"), "POST /api/systems");
+    await isAt(form, "Systems");
+    way.meddle = (asked) => (asked.path === "/api/sign-out" ? { status: 503 } : undefined);
+    await form.locator("#who").click();
+    await countsLater(form, way, button(form, "Sign out"), "POST /api/sign-out");
+  },
+
+  async a_click_that_comes_too_soon_changes_nothing_for_admins(world) {
+    const { way, api, create } = world;
+    await create("box");
+    way.session = process.env.ADMIN_SESSION;
+    const [{ id }] = await api("GET", "/api/platforms");
+    const path = `/api/platforms/${id}`;
+    const page = await openStill(world, "/admin");
+    await countsLater(page, way, button(page, "Check Home"), `POST ${path}/check`);
+    await button(page, "Close Home").click({ isAtOnce: true });
+    const closeIt = button(dialog(page), "Close it");
+    await isDropped(page, way, closeIt);
+    await countsLater(page, way, closeIt, `PUT ${path}`);
+    // The check that follows by itself is not one of the next page's.
+    await until("it is checked again", async () => {
+      await page.clock.runFor(1000);
+      return count(way, "POST", `${path}/check`) === 2;
+    });
+    await page.close();
+
+    // What was entered stays, also a token.
+    const settings = await openStill(world, `/admin#platform=${id}`);
+    const rare = settings.getByText("Blocked networks, and how systems connect");
+    await rare.waitFor();
+    const save = button(settings, "Save settings");
+    const token = settings.locator('input[type="password"]');
+    await token.fill("fake-token");
+    way.meddle = ({ method }) => (method === "PUT" ? { status: 400, body: { error: "no" } } : undefined);
+    await countsLater(settings, way, save, `PUT ${path}`);
+    await sees(settings, "The settings were not saved: no.");
+    await token.fill("fake-token");
+    await setInFront(settings, false);
+    await setInFront(settings, true);
+    await isDropped(settings, way, save);
+    check((await token.inputValue()) === "fake-token", "the token is gone");
+    await sees(settings, "The settings were not saved: no.");
   },
 
   async an_address_that_leads_nowhere_is_not_sent(world) {
@@ -248,8 +408,10 @@ const TESTS = {
     await sees(out, "Then start the sign-in of your program again.");
     const link = out.getByRole("link", { name: "Sign in", exact: true });
     check((await link.getAttribute("href")) === "/auth/sign-in?return_to=/terminal", "it leads elsewhere");
-    way.meddle = ({ path }) => (path === "/sign-in.js" ? { status: 503 } : undefined);
-    await sees(await bring(world, "http://localhost:8250/s3cret"), "This page did not load completely");
+    for (const script of ["/sign-in.js", "/shell.js"]) {
+      way.meddle = ({ path }) => (path === script ? { status: 503 } : undefined);
+      await sees(await bring(world, "http://localhost:8250/s3cret"), "This page did not load completely");
+    }
     check(sent(way).length === 0, "it was sent");
     check(!way.asked.some(({ path }) => path.includes("s3cret")), "the address was asked for");
   },
@@ -263,9 +425,11 @@ const TESTS = {
     await page.keyboard.press("Enter");
     await hasFocus(page, "INPUT");
     const field = dialog(page).getByLabel("Address", { exact: true });
+    await isRead(page);
     await page.keyboard.press("Enter");
     await sees(page, "Paste the address first.");
     await field.fill("  http://localhost:8250/callback?code=s3cret ");
+    await isRead(page);
     way.meddle = ({ path }) => (path.endsWith("/sign-in") ? 1500 : undefined);
     await page.keyboard.press("Enter");
     await until("the field is empty", async () => (await field.inputValue()) === "");
@@ -310,6 +474,7 @@ const TESTS = {
     await finish.click();
     await dialog(page).getByRole("heading", { name: "Finish a sign-in on box" }).waitFor();
     await field.fill("http://[::1]:41369/callback?code=s3cret");
+    await isRead(page);
     await page.keyboard.press("Enter");
     await sees(page, "Invalid state parameter");
     await button(dialog(page), "Close").click();
@@ -355,6 +520,7 @@ const TESTS = {
     await page.getByRole("link", { name: "Settings of box" }).click();
     await button(page, "Delete this system").click();
     await dialog(page).getByRole("textbox").fill("box");
+    await isRead(page);
     await page.keyboard.press("Enter");
     await isAt(page, "Systems");
     await hasFocus(page, "title");
