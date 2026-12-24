@@ -3352,6 +3352,7 @@ dependencies = [
  "triple-c-mux",
  "triple-c-web",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]
