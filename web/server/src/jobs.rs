@@ -553,6 +553,25 @@ impl Running {
         Ok(())
     }
 
+    /// For a call that looks at something first: whether it may still be made,
+    /// as [`Running::act_now`] says it, but at the moment when this is awaited.
+    pub fn still_ours(&self) -> impl Future<Output = bool> + Send + 'static {
+        let lease = self.lease.clone();
+        async move {
+            match lease.renew(None).await {
+                Ok(true) => {
+                    lease.times().acted = Some(Instant::now());
+                    true
+                }
+                Ok(false) => false,
+                Err(e) => {
+                    tracing::error!("job {}: {e:#}", lease.job.0);
+                    false
+                }
+            }
+        }
+    }
+
     /// Says that the last call was answered, so that it has no effect later
     /// than now, or that it was certainly never made. An error is then dealt
     /// with at once. Not after a time limit or a broken connection.

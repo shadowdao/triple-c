@@ -10,7 +10,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
@@ -49,6 +49,10 @@ pub struct Seen {
     /// but the token does not see by what. It may have lost its rights, or
     /// somebody took the VM out of the pool.
     pub out_of_sight: Vec<OutOfSight>,
+    /// Since when, and until which look, Proxmox gave no answer at all when it
+    /// was asked for its guests.
+    #[serde(skip)]
+    away: Option<(Instant, Instant)>,
 }
 
 /// A guest that no system here has.
@@ -60,6 +64,10 @@ pub struct Unknown {
     /// and has one of the platform's VMIDs in its pool: a creation that failed
     /// may have left it, or it is somebody else's.
     pub marked: bool,
+    /// Why it is listed though it has a system's tags. It may well be a copy that
+    /// somebody wants.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<&'static str>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -80,6 +88,13 @@ impl Results {
     /// Nothing is known of a platform that was not looked at yet.
     pub fn of(&self, platform: Uuid) -> Seen {
         self.lock().get(&platform).cloned().unwrap_or_default()
+    }
+
+    /// How long Proxmox has been out of reach, without a break, by the last
+    /// look. A refusal is an answer, and so is one that makes no sense.
+    pub fn away(&self, platform: Uuid) -> Duration {
+        let away = self.lock().get(&platform).and_then(|seen| seen.away);
+        away.map_or(Duration::ZERO, |(since, until)| until - since)
     }
 }
 
@@ -134,6 +149,8 @@ fn logged(done: Result<()>) {
 
 /// Why a platform could not be looked at.
 enum Failed {
+    /// It did not even answer.
+    Away(PveError),
     Proxmox(PveError),
     Here(anyhow::Error),
 }
@@ -163,17 +180,20 @@ async fn look(state: &AppState, platform: &Platform) {
                 tracing::info!("platform {:?} answers again", platform.name);
             }
         }
-        Err(Failed::Proxmox(error)) => {
+        Err(Failed::Here(error)) => {
+            tracing::error!("cannot look at platform {:?}: {error:#}", platform.name);
+        }
+        Err(failed @ (Failed::Away(error) | Failed::Proxmox(error))) => {
             let mut all = state.seen.lock();
             let seen = all.entry(platform.id).or_default();
+            let now = Instant::now();
+            let since = seen.away.map_or(now, |(since, _)| since);
+            seen.away = matches!(failed, Failed::Away(_)).then_some((since, now));
             // Once, not every minute.
             if seen.unreachable_since.is_none() {
                 tracing::warn!("platform {:?} cannot be looked at: {error}", platform.name);
                 seen.unreachable_since = Some(Utc::now());
             }
-        }
-        Err(Failed::Here(error)) => {
-            tracing::error!("cannot look at platform {:?}: {error:#}", platform.name);
         }
     }
 }
@@ -194,7 +214,14 @@ async fn look_with(
     // A system can go while its guest is listed still, and may come after this:
     // so a guest is unknown only if no system had it before or has it after.
     let before = Known::now(state, platform).await?;
-    let guests = proxmox.guests().await?;
+    let guests = proxmox.guests().await.map_err(|error| {
+        let failed = if error.is_transient() {
+            Failed::Away
+        } else {
+            Failed::Proxmox
+        };
+        failed(error)
+    })?;
     let after = Known::now(state, platform).await?;
     let mut out_of_sight = Vec::new();
     for machine in &machines::on_platform(pool, platform.id).await? {
@@ -220,20 +247,34 @@ async fn look_with(
         }
     }
     let mark = proxmox::installation_tag(state.installation);
-    let unknown = guests.into_iter().filter_map(|guest| {
+    let mut unknown = Vec::new();
+    for guest in guests {
         let marked = guest.tags.contains(&mark);
-        let is_unknown =
-            (marked || may_be_left(platform, &guest)) && !before.has(&guest) && !after.has(&guest);
-        is_unknown.then(|| Unknown {
+        let mut reason = None;
+        if let Some(system) = before.copied(&guest) {
+            // Only a job gives it another VMID, or takes it away.
+            if jobs::was_busy(pool, system, begun).await? {
+                continue;
+            }
+            reason = Some("carries the marks of a system that has another VMID");
+        } else if !(marked || may_be_left(platform, &guest))
+            || before.has(&guest)
+            || after.has(&guest)
+        {
+            continue;
+        }
+        unknown.push(Unknown {
             vmid: guest.vmid.get(),
             name: guest.name,
             marked,
-        })
-    });
+            reason,
+        });
+    }
     Ok(Seen {
         unreachable_since: None,
-        unknown_guests: unknown.collect(),
+        unknown_guests: unknown,
         out_of_sight,
+        away: None,
     })
 }
 
@@ -253,42 +294,49 @@ fn may_be_left(platform: &Platform, guest: &Listed) -> bool {
 /// all.
 struct Known {
     vmids: HashSet<u32>,
-    /// The tag of every system there is.
-    tags: HashSet<String>,
+    /// The tag of every system there is, and its VMID if it has one here.
+    tags: HashMap<String, (SystemId, Option<u32>)>,
 }
 
 impl Known {
     async fn now(state: &AppState, platform: &Platform) -> Result<Known> {
-        let context = "cannot look up which guests are known";
-        let vmids: Vec<(i32, String)> = sqlx::query_as(
-            "SELECT m.vmid, p.url FROM machines m JOIN platforms p ON p.id = m.platform_id
-             WHERE m.vmid IS NOT NULL",
+        let systems: Vec<(SystemId, Option<i32>, Option<String>)> = sqlx::query_as(
+            "SELECT s.id, m.vmid, p.url FROM systems s
+             LEFT JOIN machines m ON m.system_id = s.id
+             LEFT JOIN platforms p ON p.id = m.platform_id",
         )
         .fetch_all(&state.pool)
         .await
-        .context(context)?;
-        let systems: Vec<SystemId> = sqlx::query_scalar("SELECT id FROM systems")
-            .fetch_all(&state.pool)
-            .await
-            .context(context)?;
-        let is_here = |url: &str| {
+        .context("cannot look up which guests are known")?;
+        let is_here = |url: &String| {
             let url = Url::parse(url);
             url.is_ok_and(|url| url.host() == platform.url.host())
         };
-        let here = vmids.into_iter().filter(|(_, url)| is_here(url));
-        let tags = systems.into_iter().map(|system| {
+        let tags = systems.into_iter().map(|(system, vmid, url)| {
             let [_, _, tag] = proxmox::tags(state.installation, system);
-            tag
+            let vmid = vmid.filter(|_| url.as_ref().is_some_and(is_here));
+            (tag, (system, vmid.map(|vmid| vmid as u32)))
         });
+        let tags: HashMap<_, _> = tags.collect();
         Ok(Known {
-            vmids: here.map(|(vmid, _)| vmid as u32).collect(),
-            tags: tags.collect(),
+            vmids: tags.values().filter_map(|(_, vmid)| *vmid).collect(),
+            tags,
         })
     }
 
     fn has(&self, guest: &Listed) -> bool {
         self.vmids.contains(&guest.vmid.get())
-            || guest.tags.iter().any(|tag| self.tags.contains(tag))
+            || guest.tags.iter().any(|tag| self.tags.contains_key(tag))
+    }
+
+    /// The system that the guest is marked as, if that has another VMID here
+    /// and nobody has this one: somebody made a copy of its VM.
+    fn copied(&self, guest: &Listed) -> Option<SystemId> {
+        if self.vmids.contains(&guest.vmid.get()) {
+            return None;
+        }
+        let mut marked = guest.tags.iter().filter_map(|tag| self.tags.get(tag));
+        marked.find_map(|(system, vmid)| vmid.map(|_| *system))
     }
 }
 

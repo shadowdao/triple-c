@@ -302,6 +302,51 @@ async fn a_system_of_another_platform_at_the_same_host_is_not_unknown() {
     }
 }
 
+/// An admin copied the system's VM, and the copy kept its tags.
+#[tokio::test]
+async fn a_copy_of_a_systems_vm_is_listed_with_the_reason() {
+    let site = Site::new().await;
+    let mut fields = site.proxmox.platform("Second");
+    fields["vmid_first"] = json!(FIRST + 20);
+    fields["vmid_last"] = json!(FIRST + 39);
+    let path = "/api/platforms";
+    let reply = site.admin.send(Method::POST, path, Some(fields)).await;
+    assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.text());
+    let system = site.created("box").await;
+    let tags = site.proxmox.config(FIRST)["tags"].clone();
+    let copy = FIRST + 50;
+    let config = [("tags", &*tags), ("name", "copy")];
+    site.proxmox.add_guest(copy, Some(POOL), &config);
+    let shown = async |name: &str| {
+        reconcile::once(site.state()).await;
+        platform_named(&site, name).await["unknown_guests"].clone()
+    };
+    let reason = "carries the marks of a system that has another VMID";
+    let expected = json!([{ "vmid": copy, "name": "copy", "marked": true, "reason": reason }]);
+    for name in ["Home", "Second"] {
+        assert_eq!(shown(name).await, expected, "{name}");
+    }
+    // Something is being done with the system: it may be about to get this one.
+    asks(&site, Does::Stop, system).await;
+    assert_eq!(shown("Home").await, json!([]));
+    let worker = site.worker();
+    assert_eq!(ended(site.pool(), system).await, done());
+    worker.stop().await;
+    assert_eq!(shown("Home").await, expected);
+    // At another cluster it can have any number.
+    let elsewhere = "UPDATE platforms SET url = 'https://127.0.0.2:1' WHERE name = 'Home'";
+    sqlx::query(elsewhere).execute(site.pool()).await.unwrap();
+    assert_eq!(shown("Second").await, json!([]));
+    let back = "UPDATE platforms SET url = (SELECT url FROM platforms WHERE name = 'Second')";
+    sqlx::query(back).execute(site.pool()).await.unwrap();
+    assert_eq!(shown("Second").await, expected);
+    // Then the VMID that it has is not certain.
+    let unset = "UPDATE machines SET vmid = NULL";
+    sqlx::query(unset).execute(site.pool()).await.unwrap();
+    assert_eq!(shown("Home").await, json!([]));
+    site.finish().await;
+}
+
 /// A creation can leave a clone that never got its tags. It may as well be
 /// somebody else's, and that is said.
 #[tokio::test]

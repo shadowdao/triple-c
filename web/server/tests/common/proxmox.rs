@@ -88,6 +88,9 @@ pub enum How {
     WarnTask,
     /// It is done, and answered so much later.
     Late(Duration),
+    /// It is done, and answered only after [`FakeProxmox::recover`]. For
+    /// [`FakeProxmox::fail`].
+    Held,
     /// Proxmox does not answer from this call on, for so long. Calls meanwhile
     /// are neither counted nor done.
     Away(Duration),
@@ -764,7 +767,7 @@ impl FakeProxmox {
         if let Some((what, number)) = first {
             what(self, number);
         }
-        let (how, is_lasting, answer, meanwhile) = {
+        let (number, how, is_lasting, answer, meanwhile) = {
             let mut state = self.lock();
             if state.is_away() {
                 return gone();
@@ -786,7 +789,7 @@ impl FakeProxmox {
                 *times -= 1;
                 how = Some(How::Refuse(500));
             }
-            (how, is_lasting, state.answer.clone(), meanwhile)
+            (number, how, is_lasting, state.answer.clone(), meanwhile)
         };
         if let Some(meanwhile) = meanwhile {
             meanwhile(self);
@@ -825,6 +828,9 @@ impl FakeProxmox {
         let result = self.act(&head.method, &path, parameters, how, is_lasting);
         if let Some(How::Late(time)) = how {
             tokio::time::sleep(time).await;
+        }
+        while matches!(how, Some(How::Held)) && self.lock().failures.contains_key(&number) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
         }
         if matches!(how, Some(How::LoseAnswer)) {
             return gone();

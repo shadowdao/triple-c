@@ -26,6 +26,10 @@ pub const ENROL_FILE: &str = "/run/triple-c/enrol/enrol.json";
 /// Longer than any test, and than what tests let pass.
 const NEVER: Duration = Duration::from_secs(7 * 24 * 3600);
 
+/// How long Proxmox must be out of reach for a system to be forgotten. It is
+/// counted from one look to another, so after a single one it is not over.
+pub const AWAY: Duration = Duration::from_millis(100);
+
 /// Looks often, and gives nothing up by itself.
 pub fn patient() -> MachineTiming {
     MachineTiming {
@@ -39,6 +43,7 @@ pub fn patient() -> MachineTiming {
         workspace: NEVER,
         // For what is left of a clone that was killed.
         unproven: Duration::from_millis(500),
+        away: AWAY,
     }
 }
 

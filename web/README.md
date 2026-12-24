@@ -324,10 +324,19 @@ what the database has of it, and **changes nothing in Proxmox**.
 **Look first whether the system's VM still runs**, by its VMID and its address in Proxmox. The
 address is free at once, and the next system can get it: with the old VM still running there would
 be two machines with one address. If you do not know whose a guest is, leave it alone: that it has
-the VMID does not make it the system's.
+the VMID does not make it the system's. If the deletion had begun, the VM may also **disappear by
+itself** later: Proxmox may have been asked to remove it before it stopped answering.
 
-It works only once a deletion of the system has failed, or has waited for 10 minutes to begin. A
-deletion that has already begun to turn off or remove the VM goes on until that is done. With `tcw` as [above](#block-a-user):
+It works only
+
+- once a deletion of the system has failed, or
+- while one is unfinished and Proxmox has not answered for 10 minutes without a break. That counts
+  from the start of the service at the earliest. The deletion is given up then.
+
+While Proxmox answers, an unfinished deletion cannot be given up, whatever it waits for: a backup, a
+lock, or rights that the token does not have. The refusal says what it is.
+
+With `tcw` as [above](#block-a-user):
 
 ```sh
 TCW_SYSTEM=00000000-0000-0000-0000-000000000000    # the id from /api/admin/systems
@@ -340,7 +349,8 @@ log: a VM may be left there. Once all systems of a platform are deleted or forgo
 can be deleted too.
 
 `GET /api/platforms` helps to find such cases. `unknown_guests` are guests that no system has; with
-`"marked": false` they do not even carry this service's tags, and may be somebody else's.
+`"marked": false` they do not even carry this service's tags, and may be somebody else's. One with a
+`reason` carries the tags of a system that has another VMID, as a copy of its VM does.
 `out_of_sight` are systems whose VMID is taken by something that the API token cannot see: the VM
 was taken out of the pool, or the token has lost its rights.
 

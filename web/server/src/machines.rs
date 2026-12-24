@@ -331,6 +331,9 @@ pub struct MachineTiming {
     /// How long a VM that is to be removed may be out of sight, or not as it was
     /// left, before it is left alone.
     pub unproven: Duration,
+    /// How long Proxmox must have been out of reach, without a break, before an
+    /// admin can have a system forgotten that is still being deleted.
+    pub away: Duration,
 }
 
 impl Default for MachineTiming {
@@ -348,6 +351,7 @@ impl Default for MachineTiming {
             shutdown: Duration::from_secs(90),
             workspace: minutes(19),
             unproven: minutes(10),
+            away: minutes(10),
         }
     }
 }
