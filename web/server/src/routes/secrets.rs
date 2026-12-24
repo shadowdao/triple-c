@@ -135,6 +135,16 @@ pub async fn update(
     if value.is_some() {
         may_set_variable(&actor, old.scope, &old.meta)?;
         may_set_variable(&actor, old.scope, &meta)?;
+        // People get a required secret without choosing it, so what it is for
+        // was an admin's decision.
+        let is_for_other = ["variable", "host"]
+            .iter()
+            .any(|of| meta[of] != old.meta[of]);
+        if old.required && is_for_other && !actor.is_admin {
+            return Err(ApiError::Refused(
+                "an admin must change the variable or host of a required secret".into(),
+            ));
+        }
     }
     if value.is_none() && name == old.name && required == old.required {
         return Ok(StatusCode::NO_CONTENT);

@@ -509,6 +509,33 @@ async fn only_admin_sets_required() {
         assert_eq!(shown["required"], true);
     }
 
+    // But not what it is for: people get it without choosing it.
+    let env = |variable: &str| json!({ "env": { "variable": variable, "value": "x" } });
+    let git = |host: &str, token: &str| json!({ "git": { "host": host, "username": "u", "token": token } });
+    let host = "git.example.com";
+    let mut body = setup.team_body("git");
+    body["required"] = true.into();
+    body["value"] = git(host, "x");
+    let of_git = setup.create(setup.admin, body).await;
+    let (admin, manager) = (setup.admin, setup.manager);
+    for (by, id, value, status) in [
+        (admin, two, env("ONE_TOKEN"), StatusCode::NO_CONTENT),
+        (manager, two, env("ONE_TOKEN"), StatusCode::NO_CONTENT),
+        (manager, two, env("TWO_TOKEN"), StatusCode::FORBIDDEN),
+        (admin, two, env("TWO_TOKEN"), StatusCode::NO_CONTENT),
+        (manager, of_git, git(host, "y"), StatusCode::NO_CONTENT),
+        (
+            manager,
+            of_git,
+            git("example.org", "y"),
+            StatusCode::FORBIDDEN,
+        ),
+    ] {
+        let body = json!({ "name": format!("name of {id}"), "value": value });
+        let reply = setup.put(by, id, body).await;
+        assert_eq!(reply.status, status, "{value}: {}", reply.text());
+    }
+
     setup.done().await;
 }
 
