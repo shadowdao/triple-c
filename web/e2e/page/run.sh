@@ -33,4 +33,6 @@ fi
 
 # Each has a browser of its own, and the runners are small.
 cd ../../server
-exec cargo test --locked --test browser -- --ignored --test-threads 3
+cargo test --locked --test browser -- --ignored --test-threads 3
+# The live test through the page, with a Proxmox that is not real.
+exec cargo test --locked --test live_proxmox page_test -- --ignored --test-threads 3

@@ -27,9 +27,11 @@ pub mod journal;
 pub mod log;
 pub mod machine;
 pub mod managed;
+pub mod page;
 pub mod provider;
 pub mod proxmox;
 pub mod rebuild;
+pub mod service;
 pub mod sign_in;
 pub mod terminals;
 

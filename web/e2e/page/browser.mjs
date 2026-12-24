@@ -2,10 +2,12 @@
 // can be late, lost or others.
 
 import http from "node:http";
+import net from "node:net";
 import { chromium } from "playwright-core";
 
 const ORIGIN = "https://tcw.example.com";
 const COOKIE = "__Host-tcw";
+const SERVICE = { host: process.env.SERVICE_HOST ?? "127.0.0.1", port: Number(process.env.SERVICE_PORT) };
 
 export function check(isSo, what) {
   if (!isSo) throw new Error(what);
@@ -30,6 +32,12 @@ export const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 // or a function that changes the service's answer.
 async function startProxy(session) {
   const way = { session, asked: [], meddle: () => undefined };
+  const attached = new Set();
+  const asTheProxy = (given) => {
+    const headers = { ...given, host: new URL(ORIGIN).host, cookie: `${COOKIE}=${way.session}` };
+    if (headers.origin) headers.origin = ORIGIN;
+    return headers;
+  };
   const server = http.createServer(async (request, response) => {
     const chunks = [];
     for await (const chunk of request) chunks.push(chunk);
@@ -43,9 +51,8 @@ async function startProxy(session) {
       response.writeHead(instead.status, { "content-type": "application/json", ...instead.headers });
       return response.end(JSON.stringify(instead.body ?? {}));
     }
-    const headers = { ...request.headers, host: new URL(ORIGIN).host, cookie: `${COOKIE}=${way.session}` };
-    if (headers.origin) headers.origin = ORIGIN;
-    const options = { host: "127.0.0.1", port: process.env.SERVICE_PORT, method: request.method, path: request.url };
+    const headers = asTheProxy(request.headers);
+    const options = { ...SERVICE, method: request.method, path: request.url };
     const onward = http.request({ ...options, headers }, async (answer) => {
       const parts = [];
       for await (const part of answer) parts.push(part);
@@ -62,11 +69,30 @@ async function startProxy(session) {
     onward.on("error", () => response.destroy());
     onward.end(body);
   });
+  // A terminal: the two ends are put together, and whatever they say goes through.
+  server.on("upgrade", (request, browser, first) => {
+    const service = net.connect(SERVICE);
+    const ends = [browser, service];
+    for (const end of ends) {
+      attached.add(end);
+      end.on("error", () => {});
+      end.on("close", () => {
+        attached.delete(end);
+        for (const other of ends) other.destroySoon();
+      });
+    }
+    const headers = Object.entries(asTheProxy(request.headers)).map(([name, value]) => `${name}: ${value}\r\n`);
+    service.write(`GET ${request.url} HTTP/1.1\r\n${headers.join("")}\r\n`);
+    service.write(first);
+    browser.pipe(service);
+    service.pipe(browser);
+  });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   way.origin = `http://127.0.0.1:${server.address().port}`;
   way.stop = () => {
     server.close();
     server.closeAllConnections();
+    for (const end of attached) end.destroy();
   };
   return way;
 }
@@ -91,7 +117,7 @@ export async function start() {
   };
   // As a program of the user's would ask.
   const api = async (method, path, body) => {
-    const answer = await fetch(`http://127.0.0.1:${process.env.SERVICE_PORT}${path}`, {
+    const answer = await fetch(`http://${SERVICE.host}:${SERVICE.port}${path}`, {
       method,
       headers: { origin: ORIGIN, cookie: `${COOKIE}=${way.session}`, "content-type": "application/json" },
       body: body && JSON.stringify(body),

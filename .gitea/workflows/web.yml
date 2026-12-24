@@ -112,7 +112,7 @@ jobs:
       # In a browser. The versions are pinned in web/e2e/page, and the last step
       # removes what was fetched, whatever happened.
       - name: Test the page
-        timeout-minutes: 8
+        timeout-minutes: 12
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"
           PAGE_DIR=$(mktemp -d "${RUNNER_TEMP:-/tmp}/tcw-ci-page-XXXXXX")

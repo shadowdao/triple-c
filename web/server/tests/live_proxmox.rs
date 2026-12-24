@@ -10,6 +10,9 @@
 //!     cargo test --locked --test live_proxmox a_vm_from_nothing -- --ignored --exact --nocapture
 //! ```
 //!
+//! `a_system_from_first_to_last` does it again as its owner does: in a browser, by
+//! clicking through the page. See below.
+//!
 //! **It needs up to three hours**, and most often some minutes: it ends itself
 //! after two at the latest, and then cleans up. A shorter limit from outside,
 //! such as the minute that other tests get, kills it halfway.
@@ -42,6 +45,37 @@
 //! It also needs Docker, for HAProxy, and must run on the Docker host or in a
 //! container of its default bridge.
 //!
+//! # Through the page
+//!
+//! `a_system_from_first_to_last` takes the same variables and keeps the same
+//! rules. In the page it creates a system with a repository and a script, works in
+//! terminals, stops and starts it, rebuilds it while the service is stopped and
+//! another one started, rebuilds it with an image that does not exist, disconnects
+//! it and lets it back in, and deletes it. The browser and Node.js run on this
+//! machine, and what they do is in `web/e2e/page/live.mjs`:
+//!
+//! ```sh
+//! (cd ../e2e/page && npm ci --ignore-scripts && \
+//!     node node_modules/playwright-core/cli.js install --only-shell chromium)
+//! mkdir -p /tmp/live-shots && export TCW_LIVE_SCREENSHOTS=/tmp/live-shots
+//! CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="prlimit --data=3221225472 -- timeout 3h" \
+//!     cargo test --locked --test live_proxmox a_system_from_first_to_last -- --ignored --exact --nocapture
+//! ```
+//!
+//! It makes one VM, starts it six times, and probably needs a quarter of an hour
+//! to half an hour. Its limits are those above: it ends itself after two hours. The
+//! VM has to reach github.com, besides what every machine needs, and no credential
+//! is given to it: Claude Code is only watched until its first question.
+//!
+//! `TCW_LIVE_SCREENSHOTS` is an empty directory for some 25 pictures of the page,
+//! and may be left out. They and the output hold no secret, but the output has
+//! VMIDs, and perhaps names of the network: neither belongs in the repository. If
+//! a step fails, the error has the text of the page.
+//!
+//! If it is killed, the browser ends by itself, and the rest is as below.
+//!
+//! # What it may do, and what it leaves
+//!
 //! Every call goes through [`Gate`], which lets through only what is on its list,
 //! whatever this test or the service does. The list is tested here with the fake
 //! Proxmox, and so is this whole test.
@@ -65,20 +99,22 @@
 //! Not checked, because it needs the datacenter's firewall and a VM that takes
 //! a wrong address: whether `ipfilter` stops that.
 
+use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::panic::AssertUnwindSafe;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use axum::http::{Method, StatusCode};
 use futures_util::FutureExt;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use tokio::time::error::Elapsed;
 use tokio::time::sleep;
 use tokio_tungstenite::tungstenite::Message;
-use triple_c_web::jobs::JobTiming;
+use triple_c_web::jobs::{JobTiming, Phase};
 use triple_c_web::machines::{self, leftover, MachineTiming, MachineWork};
 use triple_c_web::platforms::{self, Platform, REQUIRED_ON_POOL};
 use triple_c_web::proxmox::{
@@ -91,12 +127,14 @@ use uuid::Uuid;
 
 mod common;
 
-use common::creation::{patient, run_vms};
+use common::creation::{patient, run_vms, Inside};
 use common::gate::{Behind, Gate, Rules, RULES};
 use common::jobs::{age, quick, Worker};
 use common::journal::{Entry, Journal, MADE};
+use common::page::{self, Page};
 use common::proxmox::{vmid, FakeProxmox, API_TOKEN, BRIDGE, NODE, POOL, STORAGE, TEMPLATE};
-use common::terminals::Setup;
+use common::service::{Place, Service};
+use common::terminals::{Fake as Terminals, Setup};
 use common::{add_user, Client};
 
 const IMAGE: &str = "ghcr.io/shadowdao/triple-c-sandbox:latest";
@@ -112,6 +150,17 @@ const HOME: u32 = 300_000;
 const LONGEST: Duration = Duration::from_secs(2 * 60 * 60);
 /// How long anything else may take.
 const PATIENCE: Duration = Duration::from_secs(10 * 60);
+/// How long a service may take to stop: more than its own limits together.
+const STOP: Duration = Duration::from_secs(60);
+
+/// What the test through the page clones: public, tiny, and as it is for years.
+const REPOSITORY: &str = "https://github.com/octocat/Hello-World";
+/// What it runs then.
+const SCRIPT: &str = "echo set-up-$((40+2)) > /workspace/mark";
+/// What shows that both are there.
+const CLONE_AND_MARK: &str = "cat /workspace/Hello-World/README /workspace/mark";
+/// The checksums, without the files' names.
+const SUMS: &str = "sha256sum < /workspace/data; sha256sum < ~/data";
 
 /// The Proxmox, and what may be done there.
 struct Access {
@@ -488,20 +537,15 @@ impl Live {
     /// Whether the files in the workspace and the home are what
     /// [`Self::write_files`] wrote.
     async fn has_its_files(&self, ann: &Client, system: SystemId, echoes: bool) {
-        // Shown without the file's name, so that it is not what was typed.
-        let sums = "sha256sum < /workspace/data; sha256sum < ~/data";
-        let (first, second) = (sum(WORKSPACE), sum(HOME));
-        for answer in [first, second] {
-            let answer = if echoes { sums.into() } else { answer };
-            self.work(ann, system, sums, &answer).await;
+        for answer in [sum(WORKSPACE), sum(HOME)] {
+            let answer = if echoes { SUMS.into() } else { answer };
+            self.work(ann, system, SUMS, &answer).await;
         }
     }
 
     async fn write_files(&self, ann: &Client, system: SystemId, echoes: bool) {
-        let command =
-            format!("seq {WORKSPACE} > /workspace/data; seq {HOME} > ~/data; echo is-$((40+2))");
         let answer = if echoes { "seq" } else { "is-42" };
-        self.work(ann, system, &command, answer).await;
+        self.work(ann, system, &write_files(), answer).await;
     }
 
     async fn is_up(&self, ann: &Client, system: SystemId) {
@@ -531,12 +575,8 @@ impl Live {
         self.has_its_files(ann, system, echoes).await;
         self.says("it is rebuilt, and has its files");
 
-        let image = format!("{}-does-not-exist", self.platform.image);
-        sqlx::query("UPDATE platforms SET image = $1")
-            .bind(image)
-            .execute(&self.setup.pool)
-            .await
-            .unwrap();
+        self.set_image(&format!("{}-does-not-exist", self.platform.image))
+            .await;
         let shown = self.rebuild(ann, system, true).await;
         let error = shown["error"].as_str().unwrap_or_default();
         assert!(error.contains("workspace did not come up"), "{error}");
@@ -545,6 +585,12 @@ impl Live {
         assert_eq!(self.disks(system).await, second);
         self.has_its_files(ann, system, echoes).await;
         self.says("it is as before the rebuild that failed, and has its files");
+    }
+
+    /// What the machines get from now on.
+    async fn set_image(&self, image: &str) {
+        let set = sqlx::query("UPDATE platforms SET image = $1").bind(image);
+        set.execute(&self.setup.pool).await.unwrap();
     }
 
     /// Ann asks for something to be done with her system.
@@ -636,6 +682,12 @@ impl Live {
         let done = AssertUnwindSafe(test).catch_unwind().await;
         // As in a crash: what it was doing, the clean-up waits for.
         worker.kill().await;
+        self.finish(done).await
+    }
+
+    /// Removes what there is, and only then says how the test went. No service
+    /// may run any more.
+    async fn finish<T>(self, done: std::thread::Result<Result<T, Elapsed>>) -> T {
         let cleaner = Cleaner {
             gate: self.gate.clone(),
             proxmox: self.proxmox.clone(),
@@ -644,13 +696,240 @@ impl Live {
         let left = AssertUnwindSafe(cleaner.clean_up()).catch_unwind().await;
         println!("made: {:?}", self.gate.made());
         println!("refused by the gate: {:?}", self.gate.refused());
-        let facts = match done {
-            Ok(facts) => facts.expect("it took too long"),
+        let done = match done {
+            Ok(done) => done.expect("it took too long"),
             Err(panic) => std::panic::resume_unwind(panic),
         };
         assert_eq!(left.expect("the clean-up failed"), [""; 0]);
         self.setup.finish().await;
-        facts
+        done
+    }
+
+    /// The whole test through the page. The service is another one than in
+    /// [`Self::run`]: with all that its program has, and at the same address
+    /// each time.
+    async fn run_page(mut self, hands: Hands) {
+        let ended = tokio::spawn(async {});
+        let server = std::mem::replace(&mut self.setup.server, ended);
+        drop(self.setup.stop.take());
+        server.await.unwrap();
+        let place = Place::hold(self.setup.address);
+        let mut service = None;
+        let test = self.first_to_last(&place, &mut service, &hands);
+        let test = tokio::time::timeout(hands.longest, test);
+        let done = AssertUnwindSafe(test).catch_unwind().await;
+        // The browser is gone by now.
+        if let Some(service) = &mut service {
+            let stopped = tokio::time::timeout(STOP, service.stop()).await;
+            if stopped.is_err() {
+                self.says("the service does not stop");
+            }
+        }
+        drop(service);
+        self.finish(done).await
+    }
+
+    async fn start_service(&mut self, place: &Place) -> Service {
+        let machine_timing = self.setup.state.machine_timing;
+        let service = Service::start(place, &self.setup.pool, machine_timing, self.timing).await;
+        // Whoever asks from here asks the one that runs.
+        self.setup.state = service.state.clone();
+        self.setup.router = triple_c_web::app(service.state.clone());
+        self.says("the service runs");
+        service
+    }
+
+    /// Everything but the end: `web/e2e/page/live.mjs` does it, and asks for
+    /// what is not to be had at the page.
+    async fn first_to_last(&mut self, place: &Place, service: &mut Option<Service>, hands: &Hands) {
+        *service = Some(self.start_service(place).await);
+        let millis = |limit: Duration| limit.as_millis() as u64;
+        let work = json!({
+            "name": "live",
+            "repository": REPOSITORY,
+            "script": SCRIPT,
+            "clone": { "read": CLONE_AND_MARK, "shown": ["Hello World!", "set-up-42"] },
+            "files": {
+                "write": write_files(), "written": "is-42",
+                "read": SUMS, "sums": [sum(WORKSPACE), sum(HOME)],
+            },
+            "limits": {
+                "creation": millis(CREATION),
+                "rebuild": millis(REBUILD),
+                "usual": millis(hands.patience),
+            },
+        });
+        let session = self.setup.ann().await.token.unwrap();
+        let shots = hands.shots.as_deref();
+        let mut page = Page::open(place.address, &session, &work, shots, self.start);
+        let mut disks = None;
+        while let Some(asked) = page.next().await {
+            self.says(&asked);
+            let helped = async {
+                (hands.before)(&asked, &page);
+                self.help(&asked, place, service, hands, &mut disks).await
+            };
+            match AssertUnwindSafe(helped).catch_unwind().await {
+                Ok(()) => page.answer(json!({})).await,
+                Err(panic) => {
+                    // It still says what the page shows.
+                    page.answer(json!({ "error": "the test failed there" }))
+                        .await;
+                    let _ = page.end().await;
+                    std::panic::resume_unwind(panic);
+                }
+            }
+        }
+        if let Err(why) = page.end().await {
+            panic!("the test in the browser failed: {why}");
+        }
+    }
+
+    /// Does what the script asks for, or fails. `disks` are those that the
+    /// system had when they were looked at last.
+    async fn help(
+        &mut self,
+        asked: &str,
+        place: &Place,
+        service: &mut Option<Service>,
+        hands: &Hands,
+        disks: &mut Option<[VolumeId; 2]>,
+    ) {
+        match asked {
+            "note its disks" => *disks = Some(self.disks(self.system().await).await),
+            "wait until its system disk is replaced" => {
+                hands.hold(true);
+                self.is_replaced(disks).await;
+            }
+            "stop the service" => {
+                assert!(self.has_new_machine().await, "the rebuild is over");
+                service.as_mut().unwrap().stop().await;
+                *service = None;
+                let is_away = tokio::net::TcpStream::connect(place.address).await.is_err();
+                assert!(is_away, "something still listens");
+                // Its job was given back, and waits for the next service.
+                assert!(self.has_new_machine().await, "the rebuild is over");
+            }
+            "start the service again" => {
+                *service = Some(self.start_service(place).await);
+                hands.hold(false);
+            }
+            "see that only its system disk is another" => {
+                let system = self.system().await;
+                self.is_cleaned_up(system).await;
+                let now = self.disks(system).await;
+                let before = disks.replace(now.clone()).unwrap();
+                assert_ne!(before[0], now[0]);
+                assert_eq!(before[1], now[1]);
+            }
+            "let there be no such image" => {
+                self.set_image(&format!("{}-does-not-exist", self.platform.image))
+                    .await;
+            }
+            "let its time run out" => {
+                let system = self.system().await;
+                self.until("the new machine is looked at", async || {
+                    self.rebuilding().await.is_some_and(|step| step == "verify")
+                })
+                .await;
+                // It has tried to get its image by then.
+                sleep(self.timing.poll * 60).await;
+                let time = self.setup.state.machine_timing.workspace;
+                age(&self.setup.pool, system, time).await;
+            }
+            "see that its disks are the same" => {
+                let system = self.system().await;
+                self.set_image(&self.platform.image).await;
+                self.is_cleaned_up(system).await;
+                assert_eq!(Some(self.disks(system).await), *disks);
+            }
+            "see that it is shut out" => {
+                let system = self.system().await;
+                assert!(!self.setup.state.hub.is_connected(system));
+                // That is no Stop.
+                let vmid = self.machine(system).await.vmid.unwrap();
+                let power = self.proxmox.power(&self.platform.node, vmid).await;
+                assert_eq!(power, Ok(Power::Running));
+            }
+            "see that a new machine is on its way" => {
+                hands.hold(true);
+                self.is_replaced(disks).await;
+                hands.hold(false);
+            }
+            "see that its machine is gone" => {
+                let made = self.gate.made();
+                assert_eq!(made.len(), 1, "{made:?}");
+                let number = self.proxmox.number(vmid(made[0].vmid)).await;
+                assert_ne!(number, Ok(Number::Taken));
+            }
+            _ => panic!("nobody here knows how to {asked}"),
+        }
+    }
+
+    /// The one that there is.
+    async fn system(&self) -> SystemId {
+        let one = sqlx::query_scalar("SELECT id FROM systems");
+        one.fetch_one(&self.setup.pool).await.unwrap()
+    }
+
+    /// The step of a rebuild that goes on and has not begun to go back.
+    async fn rebuilding(&self) -> Option<String> {
+        let step = sqlx::query_scalar(
+            "SELECT step FROM jobs WHERE state = 'waiting' AND kind = 'rebuild' AND phase = $1",
+        );
+        let step = step.bind(Phase::Forward);
+        step.fetch_optional(&self.setup.pool).await.unwrap()
+    }
+
+    /// Whether a rebuild has replaced the system disk, and is not over.
+    async fn has_new_machine(&self) -> bool {
+        let step = self.rebuilding().await;
+        step.is_some_and(|step| ["start", "enrol", "verify"].contains(&&*step))
+    }
+
+    /// Waits until the system's VM has another system disk than in `disks`, and
+    /// has not been changed over to yet.
+    async fn is_replaced(&self, disks: &Option<[VolumeId; 2]>) {
+        self.until("the system disk is replaced", async || {
+            self.has_new_machine().await
+        })
+        .await;
+        let vmid = self.machine(self.system().await).await.vmid.unwrap();
+        let config = self.proxmox.config(&self.platform.node, vmid).await;
+        let now = config.unwrap().volume("scsi0").cloned();
+        assert_ne!(now, disks.as_ref().map(|[system, _]| system.clone()));
+    }
+
+    /// The service itself destroys what a rebuild has left.
+    async fn is_cleaned_up(&self, system: SystemId) {
+        self.until("what the rebuild has left is gone", async || {
+            let left = leftover::of(&self.setup.pool, &[system]).await.unwrap();
+            left.is_empty()
+        })
+        .await;
+    }
+}
+
+/// What the test through the page has, and how it is disturbed.
+struct Hands {
+    /// Then it has failed.
+    longest: Duration,
+    /// Where the pictures of the page go.
+    shots: Option<PathBuf>,
+    /// How long the script waits for anything but a creation and a rebuild.
+    patience: Duration,
+    /// The VMs of the fake, which would be quicker than anybody at the page.
+    inside: Option<Arc<Mutex<Inside>>>,
+    /// Called with what the script asks for, before that is done.
+    before: Box<dyn Fn(&str, &Page) + Send + Sync>,
+}
+
+impl Hands {
+    /// Whether new machines wait before they enrol.
+    fn hold(&self, waits: bool) {
+        if let Some(inside) = &self.inside {
+            inside.lock().unwrap().waits = waits;
+        }
     }
 }
 
@@ -759,6 +1038,11 @@ impl Cleaner {
         });
         Ok(ours.map(|guest| guest.vmid.get()).collect())
     }
+}
+
+/// The command for it. What it says at the end is not what was typed.
+fn write_files() -> String {
+    format!("seq {WORKSPACE} > /workspace/data; seq {HOME} > ~/data; echo is-$((40+2))")
 }
 
 /// The checksum of what `seq` writes.
@@ -884,12 +1168,12 @@ fn own_address() -> Ipv4Addr {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "makes VMs on a real Proxmox: see the top of this file"]
-async fn a_vm_from_nothing() {
+/// The service, with the real Proxmox that the variables name, and what the VMs
+/// reach it through. `None` if there is none.
+async fn with_the_real_one() -> Option<(Live, Proxy)> {
     if std::env::var_os("TCW_LIVE_PROXMOX").is_none() {
         println!("skipped: TCW_LIVE_PROXMOX is not set");
-        return;
+        return None;
     }
     let given = Given::from_vars(|name| std::env::var(name).ok());
     let given = given.unwrap_or_else(|why| panic!("refused: {why}"));
@@ -907,9 +1191,48 @@ async fn a_vm_from_nothing() {
     let access = given.access;
     let gate = Gate::open(access.rules, access.behind, access.journal).await;
     let live = Live::new(setup, gate, platform, JobTiming::default()).await;
+    Some((live, proxy))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "makes VMs on a real Proxmox: see the top of this file"]
+async fn a_vm_from_nothing() {
+    let Some((live, _proxy)) = with_the_real_one().await else {
+        return;
+    };
     let facts = live.run(false).await;
     let wrong: Vec<_> = facts.iter().filter(|(_, is_so)| !is_so).collect();
     assert!(wrong.is_empty(), "the plan is wrong about: {wrong:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "makes VMs on a real Proxmox: see the top of this file"]
+async fn a_system_from_first_to_last() {
+    // Before anything is made.
+    let shots = std::env::var_os("TCW_LIVE_SCREENSHOTS").map(PathBuf::from);
+    let shots = shots.map(|shots| empty(&shots).unwrap_or_else(|why| panic!("refused: {why}")));
+    page::check().unwrap_or_else(|why| panic!("refused: {why}"));
+    let Some((live, _proxy)) = with_the_real_one().await else {
+        return;
+    };
+    let hands = Hands {
+        longest: LONGEST,
+        shots,
+        patience: PATIENCE,
+        inside: None,
+        before: Box::new(|_, _| {}),
+    };
+    live.run_page(hands).await;
+}
+
+/// The directory for the pictures, in which there must be none of another run.
+fn empty(directory: &Path) -> Result<PathBuf, &'static str> {
+    let directory = directory.canonicalize();
+    let directory = directory.map_err(|_| "TCW_LIVE_SCREENSHOTS is no directory")?;
+    match std::fs::read_dir(&directory).map(|mut files| files.next().is_none()) {
+        Ok(true) => Ok(directory),
+        _ => Err("TCW_LIVE_SCREENSHOTS is no empty directory"),
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1118,6 +1441,217 @@ async fn a_live_test_that_fails_leaves_nothing() {
     assert_eq!(vmids(&gate), [FIRST, LAST]);
     assert_eq!(noted(&from), [Value::Null; 0]);
     assert_eq!(fake.guests(), [TEMPLATE]);
+}
+
+/// What the shells of the fake are like. It has no VM's programs: it knows the
+/// commands of the test through the page, and keeps on the VM's data disk what
+/// they leave, so that it is gone with that disk.
+async fn act_as_shells(fake: FakeProxmox, terminals: Terminals) {
+    const PROMPT: &str = "$ ";
+    // By terminal: how many are attached, and how much of what was typed is done.
+    let mut seen = HashMap::<Uuid, (usize, usize)>::new();
+    let content = || {
+        let data = fake.volume(FIRST, "scsi1")?;
+        Some((fake.read(&data).unwrap_or_default(), data))
+    };
+    let has = |what: &str| {
+        let content = content().unwrap_or_default().0;
+        String::from_utf8_lossy(&content).contains(what)
+    };
+    let keep = |what: &str| {
+        let (content, data) = content().expect("it has no data disk");
+        fake.write(&data, &[&content[..], what.as_bytes()].concat());
+    };
+    loop {
+        sleep(Duration::from_millis(5)).await;
+        let sessions: Vec<_> = {
+            let tmux = terminals.tmux();
+            let each = tmux.sessions.iter().map(|(id, session)| {
+                let id: Uuid = id.parse().unwrap();
+                let typed = String::from_utf8(session.typed.clone()).unwrap();
+                let is_told = |what| session.env.iter().any(|given| given.contains(what));
+                let is_told = is_told(REPOSITORY) && is_told(SCRIPT);
+                (id, session.kind.clone(), is_told, session.clients, typed)
+            });
+            each.collect()
+        };
+        for (id, kind, is_told, clients, typed) in sessions {
+            // Once only, or what is lost would come back.
+            if kind == "setup" && is_told && !seen.contains_key(&id) {
+                keep("set-up ");
+            }
+            let (attached, done) = seen.entry(id).or_default();
+            if clients > *attached {
+                let shown = match &*kind {
+                    "claude" => "Welcome\x1b[1Cto\x1b[1CClaude\x1b[1CCode\r\n",
+                    "setup" => "Triple-C: the set-up script ended with code 0\r\n$ ",
+                    _ => PROMPT,
+                };
+                terminals.show(id, shown);
+            }
+            *attached = clients;
+            while let Some(end) = typed[*done..].find('\r') {
+                let command = typed[*done..*done + end].to_owned();
+                *done += end + 1;
+                let answer = if command == write_files() {
+                    keep("files ");
+                    "is-42".into()
+                } else if command == SUMS && has("files") {
+                    format!("{}  -\r\n{}  -", sum(WORKSPACE), sum(HOME))
+                } else if command == CLONE_AND_MARK && has("set-up") {
+                    "Hello World!\r\nset-up-42".into()
+                } else {
+                    "No such file or directory".into()
+                };
+                terminals.show(id, format!("\r\n{answer}\r\n{PROMPT}"));
+            }
+        }
+    }
+}
+
+/// How the test through the page went with the fake, disturbed by `before`.
+struct Clicked {
+    result: std::thread::Result<()>,
+    fake: FakeProxmox,
+    gate: Gate,
+    from: tempfile::TempDir,
+    /// Every process that the script was seen to have.
+    processes: Vec<u32>,
+    address: SocketAddr,
+}
+
+impl Clicked {
+    async fn new(
+        longest: Duration,
+        shots: Option<PathBuf>,
+        before: impl Fn(&str, &Page) + Send + Sync + 'static,
+    ) -> Clicked {
+        let (fake, gate, platform, from) = behind_a_gate().await;
+        let theirs = [("scsi0", "local-zfs:vm-7110-disk-0,size=8G")];
+        fake.add_guest(THEIRS, Some(POOL), &theirs);
+        let setup = Setup::empty(|state| state.machine_timing = patient()).await;
+        let (address, inside) = (setup.address, run_vms(&fake, &setup));
+        fake.tasks_take(Duration::from_millis(100));
+        let shells = tokio::spawn(act_as_shells(fake.clone(), setup.fake.clone()));
+        let processes = Arc::<Mutex<Vec<u32>>>::default();
+        let live = Live::new(setup, gate.clone(), platform, quick()).await;
+        let seen = processes.clone();
+        let hands = Hands {
+            longest,
+            shots,
+            // The page looks every half a minute if nothing goes on.
+            patience: Duration::from_secs(60),
+            inside: Some(inside),
+            before: Box::new(move |asked, page| {
+                seen.lock().unwrap().extend(page.processes());
+                before(asked, page);
+            }),
+        };
+        let result = AssertUnwindSafe(live.run_page(hands)).catch_unwind().await;
+        shells.abort();
+        let processes = std::mem::take(&mut *processes.lock().unwrap());
+        Clicked {
+            result,
+            fake,
+            gate,
+            from,
+            processes,
+            address,
+        }
+    }
+
+    /// Nothing is left: no VM, no disk, no browser and no service. What is
+    /// somebody else's is still there.
+    async fn assert_nothing(&self) {
+        assert_eq!(vmids(&self.gate), [FIRST]);
+        assert_eq!(noted(&self.from), [Value::Null; 0]);
+        assert_eq!(self.gate.refused(), [""; 0]);
+        assert_eq!(self.fake.guests(), [THEIRS, TEMPLATE]);
+        let volumes = self.fake.volumes();
+        let is_ours = |volume: &&String| volume.contains(&format!("-{FIRST}-"));
+        assert_eq!(volumes.iter().find(is_ours), None);
+        // A browser at least.
+        assert!(self.processes.len() > 2, "{:?}", self.processes);
+        common::machine::until(|| page::running(&self.processes).is_empty()).await;
+        let service = tokio::net::TcpStream::connect(self.address).await;
+        assert!(service.is_err(), "the service still listens");
+    }
+
+    /// Why it failed.
+    fn why(&self) -> &str {
+        let why = self.result.as_ref().expect_err("it did not fail");
+        let text = why.downcast_ref::<String>().map(String::as_str);
+        text.or(why.downcast_ref::<&str>().copied()).unwrap()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a browser: run web/e2e/page/run.sh"]
+async fn the_page_test_works_with_the_fake() {
+    let shots = tempfile::tempdir().unwrap();
+    let clicked = Clicked::new(LONGEST, Some(shots.path().into()), |_, _| {}).await;
+    if clicked.result.is_err() {
+        panic!("{}", clicked.why());
+    }
+    clicked.assert_nothing().await;
+    // The service itself has deleted the system's VM.
+    let removal = format!("DELETE /nodes/{NODE}/qemu/{FIRST} ");
+    let calls = clicked.fake.calls();
+    let removals = calls.iter().filter(|call| call.starts_with(&removal));
+    assert_eq!(removals.count(), 1);
+    let pictures = std::fs::read_dir(shots.path()).unwrap().count();
+    assert!(pictures > 20, "{pictures}");
+}
+
+/// Two of the worst moments: a rebuild is half done and no service is there, and
+/// a system is shut out and gets a new machine.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a browser: run web/e2e/page/run.sh"]
+async fn a_page_test_that_fails_leaves_nothing() {
+    for at in [
+        "start the service again",
+        "see that a new machine is on its way",
+    ] {
+        let clicked = Clicked::new(LONGEST, None, move |asked, _| assert_ne!(asked, at)).await;
+        assert!(clicked.why().contains(at), "{}", clicked.why());
+        clicked.assert_nothing().await;
+    }
+}
+
+/// Nobody asks the script then what it has seen: it is killed with its browser.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a browser: run web/e2e/page/run.sh"]
+async fn a_page_test_that_takes_too_long_leaves_nothing() {
+    let clicked = Clicked::new(Duration::from_secs(12), None, |_, _| {}).await;
+    assert!(
+        clicked.why().contains("it took too long"),
+        "{}",
+        clicked.why()
+    );
+    clicked.assert_nothing().await;
+}
+
+/// Of the script's processes only the browser, or the script itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a browser: run web/e2e/page/run.sh"]
+async fn a_page_test_whose_browser_is_killed_leaves_nothing() {
+    for is_browser in [true, false] {
+        let clicked = Clicked::new(LONGEST, None, move |asked, page| {
+            if asked != "stop the service" {
+                return;
+            }
+            let all = page.processes();
+            let victim = if is_browser { all[1] } else { all[0] };
+            let killed = Command::new("kill")
+                .args(["-9", &victim.to_string()])
+                .status();
+            assert!(killed.unwrap().success());
+        })
+        .await;
+        let why = clicked.why();
+        assert!(why.contains("the test in the browser failed"), "{why}");
+        clicked.assert_nothing().await;
+    }
 }
 
 /// Runs the live test until the system's VM runs, and kills it then.
