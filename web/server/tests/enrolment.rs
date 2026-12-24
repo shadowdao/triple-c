@@ -1043,6 +1043,88 @@ async fn hanging_up_early_is_no_failure_of_a_good_machine() {
     common::drop_test_db(pool).await;
 }
 
+/// The machine that a system has stays in, and nobody else.
+#[tokio::test]
+async fn pending_machines_are_shut_out_without_the_active_one() {
+    let pool = common::test_db().await;
+    let owner = add_user(&pool, "ann", false, &[]).await;
+    let system = add_system(&pool, owner, "box").await;
+    let other = add_system(&pool, owner, "other").await;
+    let (first, active, _) = enrol(&pool, system).await;
+    let (second, pending, _) = enrol(&pool, system).await;
+    enrol(&pool, other).await;
+    enrol(&pool, other).await;
+    let (unused, others) = (
+        new_token(&pool, system).await,
+        new_token(&pool, other).await,
+    );
+
+    let mut tx = pool.begin().await.unwrap();
+    let revoked = systems::revoke_pending(&mut tx, system).await.unwrap();
+    assert_eq!(revoked, [pending]);
+    let revoked = systems::revoke_pending(&mut tx, system).await.unwrap();
+    assert_eq!(revoked, []);
+    tx.commit().await.unwrap();
+
+    assert_eq!(states(&pool, system).await, ["active", "revoked"]);
+    assert_eq!(states(&pool, other).await, ["active", "pending"]);
+    let good = authenticate(&pool, &with_credential(&first)).await;
+    assert_eq!(good, Some((system, active, State::Active)));
+    assert_eq!(authenticate(&pool, &with_credential(&second)).await, None);
+    let late = with_token(&unused, &new_credential());
+    assert_eq!(authenticate(&pool, &late).await, None);
+    let late = with_token(&others, &new_credential());
+    assert!(authenticate(&pool, &late).await.is_some());
+
+    common::drop_test_db(pool).await;
+}
+
+#[tokio::test]
+async fn one_credential_is_revoked_without_the_others() {
+    let pool = common::test_db().await;
+    let owner = add_user(&pool, "ann", false, &[]).await;
+    let system = add_system(&pool, owner, "box").await;
+    let (_, active, _) = enrol(&pool, system).await;
+    let (_, pending, _) = enrol(&pool, system).await;
+    let revoke = async |credential| {
+        let mut tx = pool.begin().await.unwrap();
+        systems::revoke(&mut tx, credential).await.unwrap();
+        tx.commit().await.unwrap();
+    };
+    revoke(CredentialId(uuid::Uuid::new_v4())).await;
+    revoke(pending).await;
+    assert_eq!(states(&pool, system).await, ["active", "revoked"]);
+    // It does not come back.
+    assert!(!activate(&pool, pending).await);
+    revoke(active).await;
+    assert_eq!(states(&pool, system).await, ["revoked", "revoked"]);
+
+    common::drop_test_db(pool).await;
+}
+
+#[tokio::test]
+async fn it_is_known_whether_a_system_was_shut_out_since() {
+    let pool = common::test_db().await;
+    let owner = add_user(&pool, "ann", false, &[]).await;
+    let system = add_system(&pool, owner, "box").await;
+    let is_let_in = async |active| {
+        let is = systems::is_let_in(&pool, system, active).await;
+        is.unwrap()
+    };
+    // Without a machine a token says so, also one that was used or replaced.
+    assert!(!is_let_in(None).await);
+    new_token(&pool, system).await;
+    assert!(is_let_in(None).await);
+    let (_, active, _) = enrol(&pool, system).await;
+    assert!(is_let_in(None).await && is_let_in(Some(active)).await);
+    let (_, pending, _) = enrol(&pool, system).await;
+    assert!(!is_let_in(Some(pending)).await);
+    revoke_all(&pool, system).await;
+    assert!(!is_let_in(None).await && !is_let_in(Some(active)).await);
+
+    common::drop_test_db(pool).await;
+}
+
 #[tokio::test]
 async fn a_machine_gets_a_websocket() {
     let pool = common::test_db().await;
