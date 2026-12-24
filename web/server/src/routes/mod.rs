@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::extract::{DefaultBodyLimit, Request, State};
+use axum::extract::{Request, State};
 use axum::http::{header, HeaderName, HeaderValue, Method};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Redirect, Response};
@@ -44,8 +44,14 @@ pub use terminals::TerminalTiming;
 /// send anyway, such as `{}`.
 pub const NO_BODY: usize = 1024;
 
-/// The body limit of a route that reads JSON.
-pub const JSON_BODY: usize = 2 * 1024 * 1024;
+/// The body limit of a route that reads JSON. The largest is a platform, with
+/// two certificates of 16 KiB and little else.
+pub const JSON_BODY: usize = 64 * 1024;
+
+/// The body limit of a route that reads a secret. The store takes values of 64
+/// KiB, of which JSON can make six times that: a control character becomes
+/// `\u0001`. The rest is for the other fields.
+pub const SECRET_BODY: usize = (6 * 64 + 16) * 1024;
 
 /// One method on one path.
 pub struct Route {
@@ -200,7 +206,7 @@ pub fn table() -> Vec<Route> {
             get(secrets::list),
         ),
         Route {
-            body_limit: JSON_BODY,
+            body_limit: SECRET_BODY,
             ..route(
                 Method::POST,
                 "/api/secrets",
@@ -210,7 +216,7 @@ pub fn table() -> Vec<Route> {
         },
         Route {
             object: true,
-            body_limit: JSON_BODY,
+            body_limit: SECRET_BODY,
             ..route(
                 Method::PUT,
                 "/api/secrets/{id}",
@@ -385,10 +391,14 @@ pub fn router_from(state: AppState, routes: Vec<Route>) -> Router {
         // also says how much of a body it takes.
         let handler = handler
             .layer::<_, Infallible>(middleware::from_fn_with_state(
-                state.body_timeout,
+                receive::Limits {
+                    most: route.body_limit,
+                    time: state.body_timeout,
+                    room: state.bodies.clone(),
+                    full: state.hub.full(),
+                },
                 receive::body,
             ))
-            .layer::<_, Infallible>(DefaultBodyLimit::max(route.body_limit))
             .layer(middleware::from_fn_with_state(rule, guard));
         router = router.route(route.path, handler);
     }

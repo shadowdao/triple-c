@@ -114,6 +114,21 @@ async fn the_scripts_make_no_html() {
     }
 }
 
+/// Or it would say that the connection is lost, and ask whether the session is
+/// over.
+#[tokio::test]
+async fn the_page_says_why_it_is_not_attached() {
+    let script = get("/terminal.js").await;
+    for (code, text) in [
+        (4429, "Too much is going on on your systems."),
+        (4503, "The system is not connected."),
+        (4513, "The service is full."),
+    ] {
+        let case = format!("case {code}:\n      attachLater(mine, \"{text}\");");
+        assert!(script.text().contains(&case), "{code}");
+    }
+}
+
 /// xterm.js puts its colours and sizes into style elements of its own.
 #[tokio::test]
 async fn only_the_terminal_page_allows_inline_styles_and_none_inline_scripts() {

@@ -69,6 +69,14 @@
 //! service have 128 streams, since it may hear of the end of one after the start
 //! of the next: at most 148 MiB. What the WebSocket itself buffers comes on top.
 //!
+//! Beside the streams that were asked for, a connection holds at most 1104 KiB:
+//! 784 for a ping, which has nothing to send, 272 for one that is ending, and
+//! three frames on their way.
+//!
+//! Who has many connections can bound the streams of all of them together with
+//! [`Opener::open_with`]: its permit is held for as long as the stream holds
+//! anything, also while it is ending.
+//!
 //! [yamux]: https://github.com/hashicorp/yamux/blob/master/spec.md
 
 use std::fmt;
@@ -81,7 +89,6 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use futures_util::stream::FuturesUnordered;
-use futures_util::task::noop_waker_ref;
 use futures_util::{AsyncWrite as _, Sink, Stream, StreamExt};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -109,6 +116,12 @@ pub const MAX_HELLO: usize = 16 * 1024;
 /// How many streams can be ending: dropped, but still known to yamux, which
 /// forgets them once it can send again. Beyond that the connection ends.
 const MAX_ENDING: usize = 64;
+
+/// How many streams of pings there can be, with those that are ending. A side
+/// that answers pings without reading them would otherwise make them pile up.
+/// Where data gets through, the one before the last is forgotten long before
+/// the next is due.
+const MOST_PINGS: usize = 2;
 
 /// What the connector says first, before yamux starts.
 #[derive(Serialize, Deserialize)]
@@ -284,7 +297,7 @@ impl Default for Timing {
 /// waker: the task that asked first would never hear from it again. So yamux
 /// gets a waker that wakes both.
 #[derive(Default)]
-struct Waiting(Mutex<[Option<Waker>; 2]>);
+pub(crate) struct Waiting(Mutex<[Option<Waker>; 2]>);
 
 /// The places in [`Waiting`].
 const READER: usize = 0;
@@ -310,7 +323,8 @@ impl Wake for Waiting {
 /// If the stream was reset or the connection lost, it is an error. Dropping a
 /// stream that is not finished resets it, after what was written to it.
 pub struct MuxStream {
-    stream: yamux::Stream,
+    /// There until this is dropped.
+    stream: Option<yamux::Stream>,
     id: u32,
     ledger: Arc<Ledger>,
     /// The frame being read, and how much of it has been.
@@ -319,6 +333,8 @@ pub struct MuxStream {
     waiting: Arc<Waiting>,
     /// The stream's place among those that may be open.
     _slot: Option<OwnedSemaphorePermit>,
+    /// See [`Opener::open_with`].
+    held: Option<Held>,
 }
 
 impl MuxStream {
@@ -326,17 +342,20 @@ impl MuxStream {
         stream: yamux::Stream,
         ledger: &Arc<Ledger>,
         slot: Option<OwnedSemaphorePermit>,
+        held: Option<Held>,
     ) -> MuxStream {
         let id = stream.id().val();
-        ledger.enter(id);
+        let waiting = Arc::<Waiting>::default();
+        ledger.enter(id, &waiting);
         MuxStream {
-            stream,
+            stream: Some(stream),
             id,
             ledger: ledger.clone(),
             frame: None,
             is_shut_down: false,
-            waiting: Arc::default(),
+            waiting,
             _slot: slot,
+            held,
         }
     }
 
@@ -348,10 +367,13 @@ impl MuxStream {
         cx: &mut Context<'_>,
         poll: impl FnOnce(Pin<&mut yamux::Stream>, &mut Context<'_>) -> Poll<T>,
     ) -> Poll<T> {
+        let Some(stream) = &mut self.stream else {
+            return Poll::Pending;
+        };
         // Before yamux is asked: it may call at once.
         self.waiting.wakers()[who] = Some(cx.waker().clone());
         let waker = Waker::from(self.waiting.clone());
-        let polled = poll(Pin::new(&mut self.stream), &mut Context::from_waker(&waker));
+        let polled = poll(Pin::new(stream), &mut Context::from_waker(&waker));
         if polled.is_ready() {
             self.waiting.wakers()[who] = None;
         }
@@ -375,13 +397,21 @@ impl AsyncRead for MuxStream {
         let this = &mut *self;
         if this.frame.is_none() {
             let next = this.poll_yamux(READER, cx, |stream, cx| stream.poll_next(cx));
-            match ready!(next?) {
-                Some(frame) => {
+            match next? {
+                Poll::Ready(Some(frame)) => {
                     this.ledger.read(this.id)?;
                     this.frame = Some((frame, 0));
                 }
-                None if this.ledger.has_ended(this.id) => return Poll::Ready(Ok(())),
-                None => return Poll::Ready(Err(io::ErrorKind::ConnectionReset.into())),
+                // yamux does not know how the other side ended a stream. If that
+                // comes only now, this task is woken.
+                nothing => {
+                    return match this.ledger.end(this.id) {
+                        Some(end) => Poll::Ready(end),
+                        None if nothing.is_pending() => Poll::Pending,
+                        // The connection is lost.
+                        None => Poll::Ready(Err(io::ErrorKind::ConnectionReset.into())),
+                    };
+                }
             }
         }
         let Some((frame, read)) = &mut this.frame else {
@@ -404,7 +434,14 @@ impl AsyncWrite for MuxStream {
         cx: &mut Context<'_>,
         bytes: &[u8],
     ) -> Poll<io::Result<usize>> {
-        self.poll_yamux(WRITER, cx, |stream, cx| stream.poll_write(cx, bytes))
+        let (ledger, id) = (self.ledger.clone(), self.id);
+        self.poll_yamux(WRITER, cx, |stream, cx| {
+            // Asked only now, when a reset would wake this task.
+            if ledger.is_reset(id) {
+                return Poll::Ready(Err(io::ErrorKind::ConnectionReset.into()));
+            }
+            stream.poll_write(cx, bytes)
+        })
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -412,7 +449,7 @@ impl AsyncWrite for MuxStream {
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if !self.is_shut_down {
+        if !self.is_shut_down && !self.ledger.is_reset(self.id) {
             ready!(self.poll_yamux(WRITER, cx, |stream, cx| stream.poll_close(cx)))?;
             self.is_shut_down = true;
         }
@@ -424,18 +461,66 @@ impl Drop for MuxStream {
     fn drop(&mut self) {
         // yamux may keep its waker for longer.
         *self.waiting.wakers() = [None, None];
-        // From here on, data for it is thrown away.
-        self.ledger.leave(self.id, self.is_shut_down);
+        self.frame = None;
+        if let Some(stream) = self.stream.take() {
+            let last = Last {
+                stream,
+                held: self.held.take(),
+            };
+            // From here on, data for it is thrown away.
+            self.ledger.leave(self.id, self.is_shut_down, last);
+        }
+    }
+}
+
+/// A stream that nobody uses any more.
+struct Last {
+    stream: yamux::Stream,
+    held: Option<Held>,
+}
+
+/// Lies in yamux's own record of a stream, in the place of a reader. yamux
+/// drops it when it forgets the stream, or when more data comes for it.
+struct Holding {
+    _held: Held,
+}
+
+// It is there to be dropped, which a waker of the standard library is not.
+#[allow(clippy::manual_noop_waker)]
+impl Wake for Holding {
+    fn wake(self: Arc<Self>) {}
+}
+
+impl Last {
+    /// Drops the stream. No more frames may reach yamux for it. With `finish` it
+    /// is ended instead of reset.
+    fn let_go(mut self, finish: Option<&Ledger>) {
+        let waker = match self.held.take() {
+            Some(held) => Waker::from(Arc::new(Holding { _held: held })),
+            None => Waker::noop().clone(),
+        };
+        let mut cx = Context::from_waker(&waker);
+        if let Some(ledger) = finish {
+            // There is no waiting for room in its queue.
+            if Pin::new(&mut self.stream).poll_close(&mut cx).is_pending() {
+                ledger.finish(self.stream.id().val());
+            }
+        }
         // yamux forgets the stream only when it can send again. What has come
-        // must not wait for that.
-        let mut cx = Context::from_waker(noop_waker_ref());
+        // must not wait for that. Once nothing is left yamux keeps the waker,
+        // unless the connection has ended: it believes that every stream may
+        // still receive something, since the guard keeps ends and resets from it.
         while let Poll::Ready(Some(Ok(_))) = self.stream.poll_next_unpin(&mut cx) {}
     }
 }
 
+/// What is dropped once a stream is forgotten.
+type Held = Box<dyn Send + Sync>;
+
 /// Asks the driver for a stream.
 struct Request {
     slot: Option<OwnedSemaphorePermit>,
+    held: Option<Held>,
     answer: oneshot::Sender<MuxStream>,
 }
 
@@ -446,11 +531,12 @@ type Requests = mpsc::Sender<Request>;
 async fn open(
     requests: &Requests,
     slot: Option<OwnedSemaphorePermit>,
+    held: Option<Held>,
     kind: Kind,
 ) -> io::Result<MuxStream> {
     let (answer, stream) = oneshot::channel();
     // There is always room: nobody asks without a slot, except for one ping.
-    let request = Request { slot, answer };
+    let request = Request { slot, held, answer };
     requests.try_send(request).map_err(|_| gone())?;
     let mut stream = stream.await.map_err(|_| gone())?;
     stream.write_all(&[kind as u8]).await?;
@@ -473,13 +559,30 @@ impl Opener {
     /// `NotConnected`; if [`MAX_STREAMS`] are open, at once `QuotaExceeded`.
     /// That the stream opened does not mean that the other side has it.
     pub async fn open(&self, kind: Kind) -> io::Result<MuxStream> {
+        self.open_holding(kind, None).await
+    }
+
+    /// As [`Opener::open`], for a stream that counts elsewhere too. `permit` is
+    /// dropped once yamux has forgotten the stream and what it held is gone,
+    /// which on a connection that cannot send is long after the stream was
+    /// dropped; or with the connection; or at once if there is no stream. It may
+    /// be several permits. Dropping it must not wait for anything.
+    pub async fn open_with(
+        &self,
+        kind: Kind,
+        permit: impl Send + Sync + 'static,
+    ) -> io::Result<MuxStream> {
+        self.open_holding(kind, Some(Box::new(permit))).await
+    }
+
+    async fn open_holding(&self, kind: Kind, held: Option<Held>) -> io::Result<MuxStream> {
         if self.requests.is_closed() {
             return Err(gone());
         }
         let slot = self.slots.clone().try_acquire_owned().map_err(|_| {
             io::Error::new(io::ErrorKind::QuotaExceeded, "too many streams are open")
         })?;
-        open(&self.requests, Some(slot), kind).await
+        open(&self.requests, Some(slot), held, kind).await
     }
 }
 
@@ -498,7 +601,8 @@ where
     let driver = async move {
         let (mut connection, ledger) = start(io, Mode::Client, MAX_STREAMS + 1);
         let mut dead = pin!(sleep(timing.dead_after));
-        let mut ping = pin!(ping(&requests, Duration::ZERO));
+        let pings = Arc::new(Semaphore::new(MOST_PINGS));
+        let mut ping = pin!(ping(&requests, &pings, Duration::ZERO));
         loop {
             tokio::select! {
                 biased;
@@ -507,7 +611,7 @@ where
                     if done.is_ok() {
                         dead.as_mut().reset(Instant::now() + timing.dead_after);
                     }
-                    ping.set(self::ping(&requests, timing.ping_every));
+                    ping.set(self::ping(&requests, &pings, timing.ping_every));
                 }
                 // Everything that is sent or received is so in here. Before
                 // the requests, so that yamux forgets old streams before it gets new
@@ -518,14 +622,14 @@ where
                     Some(Err(error)) => return ended(Some(error)),
                     None => return ended(None),
                 },
-                Some(Request { slot, answer }) = requested.recv() => {
+                Some(Request { slot, held, answer }) = requested.recv() => {
                     // Ready at once: yamux waits only for a peer that has not
                     // acknowledged more streams than there can be.
                     let opened = poll_fn(|cx| Poll::Ready(connection.poll_new_outbound(cx)));
                     match opened.await {
                         Poll::Ready(Ok(stream)) => {
                             // Dropped if nobody waits for it any more.
-                            let _ = answer.send(MuxStream::new(stream, &ledger, slot));
+                            let _ = answer.send(MuxStream::new(stream, &ledger, slot, held));
                         }
                         Poll::Ready(Err(error)) => return ended(Some(error)),
                         Poll::Pending => {}
@@ -538,9 +642,10 @@ where
 }
 
 /// After `wait`, sends something through the connection and back.
-async fn ping(requests: &Requests, wait: Duration) -> io::Result<()> {
+async fn ping(requests: &Requests, pings: &Arc<Semaphore>, wait: Duration) -> io::Result<()> {
     sleep(wait).await;
-    let mut stream = open(requests, None, Kind::Ping).await?;
+    let permit = pings.clone().acquire_owned().await.map_err(|_| gone())?;
+    let mut stream = open(requests, None, Some(Box::new(permit)), Kind::Ping).await?;
     stream.read_u8().await?;
     // Tells the connector that its answer has arrived.
     stream.shutdown().await
@@ -579,7 +684,7 @@ where
                 Some(Ok(stream)) => {
                     let slot = slots.clone().try_acquire_owned().ok();
                     let is_one_too_many = slot.is_none();
-                    let stream = MuxStream::new(stream, &ledger, slot);
+                    let stream = MuxStream::new(stream, &ledger, slot, None);
                     if !is_one_too_many {
                         arrivals.push(arrive(stream));
                     }

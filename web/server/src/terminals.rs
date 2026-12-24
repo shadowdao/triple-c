@@ -16,6 +16,7 @@ use tokio::time::timeout;
 use uuid::Uuid;
 
 use crate::agent::{AgentClient, AgentError, Attached, ExecResult, ExecSpec};
+use crate::hub::TerminalRoom;
 use crate::systems::SystemId;
 
 /// How many terminals a system can have.
@@ -147,12 +148,13 @@ pub async fn end(agent: &AgentClient, id: TerminalId) -> Result<bool, AgentError
 /// nothing.
 pub async fn attach(
     agent: &AgentClient,
+    room: TerminalRoom,
     id: TerminalId,
     cols: u16,
     rows: u16,
 ) -> Result<Attached, AgentError> {
     let command = tmux(id, &["-f", TMUX_CONF, "attach-session"]);
-    agent.attach(&spec(command), cols, rows).await
+    agent.attach_in(room, &spec(command), cols, rows).await
 }
 
 async fn run(

@@ -196,6 +196,12 @@ function afterClose(mine, code) {
     case 4503:
       attachLater(mine, "The system is not connected.");
       break;
+    case 4429:
+      attachLater(mine, "Too much is going on on your systems.");
+      break;
+    case 4513:
+      attachLater(mine, "The service is full.");
+      break;
     default:
       // A page is not told why, or whether an upgrade was refused.
       checkSession(mine);

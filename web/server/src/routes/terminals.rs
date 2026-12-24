@@ -40,7 +40,9 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::io::{split, AsyncReadExt, AsyncWriteExt, DuplexStream, ReadHalf, WriteHalf};
 use tokio::sync::{oneshot, watch};
-use tokio::time::{interval_at, sleep_until, timeout, timeout_at, Instant, MissedTickBehavior};
+use tokio::time::{
+    interval_at, sleep, sleep_until, timeout, timeout_at, Instant, MissedTickBehavior,
+};
 use uuid::Uuid;
 
 use super::connect::{goodbye, Close, OWN_FAULT, STOPPING};
@@ -50,6 +52,7 @@ use crate::activity::{self, Actor, Entry, Outcome};
 use crate::agent::{AgentClient, AgentError, Attached, Output, TerminalOutput, MAX_PIECE};
 use crate::auth::{authorize_change, session, Access, CurrentUser};
 use crate::error::ApiError;
+use crate::hub::TerminalRoom;
 use crate::systems::{self, System, SystemId};
 use crate::terminals::{self, Kind, TerminalId, MAX_NAME, MOST_ATTACHED, MOST_PER_SYSTEM};
 use crate::AppState;
@@ -78,6 +81,10 @@ const LOST: Close = (4503, "the system is not connected");
 const DETACHED: Close = (4410, "detached from the terminal");
 /// It may try again later.
 const BUSY: Close = (1013, "too many attempts");
+/// The same: the user has too much open already.
+const TOO_MUCH: Close = (4429, "too much is going on on your systems");
+/// The same: all users together have.
+const FULL: Close = (4513, "the service is full");
 
 /// How long the parts of an attached terminal may take.
 #[derive(Debug, Clone, Copy)]
@@ -90,7 +97,8 @@ pub struct TerminalTiming {
     pub ping_every: Duration,
     /// How long nothing may come from a browser, not even answers to pings.
     pub silent: Duration,
-    /// How long a browser may take nothing of what is sent to it.
+    /// How long a browser may take nothing of what is sent to it, and how long
+    /// it has for all that is left once the terminal has ended.
     pub stuck: Duration,
 }
 
@@ -369,8 +377,17 @@ impl Wanted<'_> {
         // When a person did something that the session does not know of yet.
         let used = watch::Sender::new(None);
         let attached = async {
-            match self.open().await {
-                Ok((agent, attached)) => self.join(agent, attached, sink, stream, &used).await,
+            // Kept to the end: what is still on its way to the browser when the
+            // stream is gone counts too.
+            let agent = self.state.hub.agent(self.system);
+            let room = agent.and_then(|agent| Ok((agent.terminal_room()?, agent)));
+            let (room, agent) = match room {
+                Ok(room) => room,
+                Err(ApiError::Unavailable(_)) => return Some(self.lost().await),
+                Err(error) => return Some(close_for(error)),
+            };
+            match self.open(&agent, room.clone()).await {
+                Ok(attached) => self.join(agent, attached, sink, stream, &used).await,
                 Err(ApiError::Unavailable(_)) => Some(self.lost().await),
                 Err(error) => Some(close_for(error)),
             }
@@ -435,9 +452,8 @@ impl Wanted<'_> {
     }
 
     /// Attaches to the terminal, if it is there.
-    async fn open(&self) -> Result<(AgentClient, Attached), ApiError> {
-        let agent = self.state.hub.agent(self.system)?;
-        let found = terminals::find(&agent, self.terminal).await?;
+    async fn open(&self, agent: &AgentClient, room: TerminalRoom) -> Result<Attached, ApiError> {
+        let found = terminals::find(agent, self.terminal).await?;
         let kind = found.ok_or(ApiError::NotFound)?;
         let (actor, system) = authorize(self.state, self.user, self.system).await?;
         // Not each time: a page attaches again by itself, and can do it as
@@ -451,8 +467,7 @@ impl Wanted<'_> {
             limit.attached(what, Instant::now().into_std());
         }
         let Size { cols, rows } = self.size;
-        let attached = terminals::attach(&agent, self.terminal, cols, rows).await?;
-        Ok((agent, attached))
+        Ok(terminals::attach(agent, room, self.terminal, cols, rows).await?)
     }
 
     /// Joins the terminal to the browser.
@@ -482,14 +497,17 @@ impl Wanted<'_> {
             let end = match terminals::find(&agent, self.terminal).await {
                 Ok(None) => Ok(code),
                 Ok(Some(_)) => Err(DETACHED),
-                Err(_) => match self.lost().await {
-                    LOST => Err(LOST),
+                Err(error) => match self.lost().await {
+                    // Or there was no room to ask.
+                    LOST => Err(close_for(error.into())),
                     close => return close,
                 },
             };
             // The browser first gets what still waits for it.
             let _ = exited.send(end);
-            pending().await
+            // But it could take for ever over that.
+            sleep(timing.stuck).await;
+            end.err().unwrap_or(GONE)
         };
         // Each goes on until all of them are dropped. So none is ever stopped
         // half-way in sending something and then started again.
@@ -508,6 +526,8 @@ fn close_for(error: ApiError) -> Close {
         ApiError::NotFound => GONE,
         ApiError::Unavailable(_) => LOST,
         ApiError::TooMany(_) => BUSY,
+        ApiError::Busy(_) => TOO_MUCH,
+        ApiError::Full => FULL,
         ApiError::Internal(cause) => {
             tracing::error!("cannot attach to a terminal: {cause:#}");
             OWN_FAULT

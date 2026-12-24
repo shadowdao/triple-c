@@ -14,10 +14,17 @@ use hyper::server::conn::http1;
 use hyper::service::{service_fn, Service};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use hyper_util::service::TowerToHyperService;
+use socket2::SockRef;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 use tokio::task::JoinSet;
+
+use crate::memory::SOCKET_BUFFER;
+
+/// The most of an answer that waits to be sent, and how much of a request may be
+/// there before more is read: twice as much at most, also of headers.
+const HTTP_BUFFER: usize = 64 * 1024;
 
 /// How long [`health`] waits.
 const HEALTH_TIMEOUT: Duration = Duration::from_secs(3);
@@ -75,6 +82,11 @@ async fn connection(
 ) {
     // What is typed in a terminal goes out at once. An error matters to nobody.
     let _ = stream.set_nodelay(true);
+    // The kernel would otherwise hold megabytes for a client that stops reading.
+    // Not set on the listener: those who connect before that would be missed.
+    let socket = SockRef::from(&stream);
+    let _ = socket.set_send_buffer_size(SOCKET_BUFFER);
+    let _ = socket.set_recv_buffer_size(SOCKET_BUFFER);
     let router = TowerToHyperService::new(router);
     let service = service_fn(move |mut request: Request<Incoming>| {
         request.extensions_mut().insert(peer);
@@ -83,6 +95,7 @@ async fn connection(
     let mut connection = pin!(http1::Builder::new()
         .timer(TokioTimer::new())
         .header_read_timeout(header_timeout)
+        .max_buf_size(HTTP_BUFFER)
         .serve_connection(TokioIo::new(stream), service)
         .with_upgrades());
     // An error is the client's doing, and there is nobody to tell.

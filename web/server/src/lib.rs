@@ -24,6 +24,7 @@ pub mod error;
 pub mod hub;
 pub mod jobs;
 pub mod log;
+pub mod memory;
 pub mod platforms;
 pub mod proxmox;
 pub mod routes;
@@ -62,6 +63,8 @@ pub struct AppState {
     pub refused_connections: Arc<AtomicU64>,
     /// [`BODY_TIMEOUT`], except in tests.
     pub body_timeout: Duration,
+    /// The room for request bodies.
+    pub bodies: Arc<memory::Bodies>,
     pub hub: hub::Hub,
     pub terminals: Arc<terminals::Places>,
     /// The defaults, except in tests.
@@ -93,6 +96,7 @@ impl AppState {
             activity_limit: Arc::default(),
             refused_connections: Arc::default(),
             body_timeout: BODY_TIMEOUT,
+            bodies: Arc::default(),
             hub: hub::Hub::default(),
             terminals: Arc::default(),
             connect_timing: routes::ConnectTiming::default(),

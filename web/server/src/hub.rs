@@ -14,25 +14,67 @@ use uuid::Uuid;
 
 use crate::agent::{AgentClient, AgentError, AgentToken};
 use crate::error::ApiError;
+use crate::memory::{FullLog, NoPlace, Places, Taken, UserPlaces};
 use crate::systems::{Caller, CredentialId, State, SystemId};
 
-/// How many connections the systems of one user can have together. The machines
-/// are theirs, and each can make its connection take as much memory as
-/// `triple_c_mux` allows.
-const MOST_PER_USER: usize = 50;
+// Machines are their owners', and each can make the service hold as much as
+// `triple_c_mux` allows. `crate::memory` has the sum of these bounds.
+
+/// How many connections the systems of one user can have together.
+pub const MOST_PER_USER: usize = 50;
+/// How many connections there can be in all.
+pub const MOST_CONNECTIONS: usize = 300;
+/// How many streams for requests there can be in all, on all connections, with
+/// those that were given up and that their connection has not forgotten yet.
+pub const MOST_STREAMS: usize = 540;
+/// How many of them can be on connections of one user.
+pub const MOST_STREAMS_PER_USER: usize = 80;
+/// How many of the streams can be for terminals. The rest is kept for short
+/// calls, without which nobody could even end a terminal. It is more than one
+/// user can have.
+pub const MOST_TERMINALS: usize = 420;
+/// How many of one user's can be: 20 that are attached, and twice as many that
+/// their connection has not forgotten yet.
+pub const MOST_TERMINALS_PER_USER: usize = 60;
+
+const _: () = assert!(MOST_STREAMS - MOST_TERMINALS > MOST_STREAMS_PER_USER);
 
 #[derive(Clone, Default)]
 pub struct Hub(Arc<Mutex<Connections>>);
 
-#[derive(Default)]
 struct Connections {
     /// The number of the last one.
     last: u64,
     /// There are few enough to look through them all.
     live: Vec<Connection>,
+    /// Of each user too, for as long as anything uses them, which can be longer
+    /// than the user has a connection.
+    streams: Places,
+    terminals: Places,
+    full: FullLog,
+}
+
+impl Default for Connections {
+    fn default() -> Connections {
+        Connections {
+            last: 0,
+            live: Vec::new(),
+            streams: Places::new(MOST_STREAMS, MOST_STREAMS_PER_USER),
+            terminals: Places::new(MOST_TERMINALS, MOST_TERMINALS_PER_USER),
+            full: FullLog::default(),
+        }
+    }
 }
 
 impl Connections {
+    fn streams(&self, owner: Uuid) -> Streams {
+        Streams {
+            all: self.streams.of(owner),
+            terminals: self.terminals.of(owner),
+            full: self.full.clone(),
+        }
+    }
+
     /// Moves the credential's connection, if there is one, to the active place.
     /// Another that has it was revoked.
     fn make_active(&mut self, system: SystemId, credential: CredentialId) {
@@ -48,6 +90,43 @@ impl Connections {
         }
     }
 }
+
+/// The streams that a user may still open.
+#[derive(Clone)]
+pub(crate) struct Streams {
+    all: UserPlaces,
+    terminals: UserPlaces,
+    full: FullLog,
+}
+
+impl Streams {
+    /// Room for a short call, until this is dropped.
+    pub(crate) fn take(&self) -> Result<Taken, AgentError> {
+        self.all.take(1).map_err(|why| self.refuse(why, "requests"))
+    }
+
+    /// Room for a terminal, until this and all its clones are dropped.
+    pub(crate) fn take_terminal(&self) -> Result<TerminalRoom, AgentError> {
+        let of_terminals = self.terminals.take(1);
+        let of_terminals = of_terminals.map_err(|why| self.refuse(why, "terminals"))?;
+        Ok(TerminalRoom(Arc::new([of_terminals, self.take()?])))
+    }
+
+    fn refuse(&self, why: NoPlace, what: &str) -> AgentError {
+        match why {
+            NoPlace::OfUser => AgentError::Busy,
+            NoPlace::AtAll => {
+                self.full.note(what);
+                AgentError::Full
+            }
+        }
+    }
+}
+
+/// Room for one attached terminal: its stream, and what is on the way from it to
+/// the browser. Taken until all clones of it are dropped.
+#[derive(Clone)]
+pub struct TerminalRoom(#[allow(dead_code)] Arc<[Taken; 2]>);
 
 /// Taking this out of the hub ends the connection.
 struct Connection {
@@ -123,6 +202,10 @@ impl Hub {
         if is_taken || of_user >= MOST_PER_USER {
             return Err(Full);
         }
+        if others().count() >= MOST_CONNECTIONS {
+            connections.full.note("connections of systems");
+            return Err(Full);
+        }
         connections
             .live
             .retain(|c| c.caller.credential != caller.credential);
@@ -130,10 +213,11 @@ impl Hub {
         let number = connections.last;
         let end = CancellationToken::new();
         let token = Arc::new(token);
+        let streams = connections.streams(caller.owner);
         connections.live.push(Connection {
             number,
             caller,
-            agent: AgentClient::new(opener, &token),
+            agent: AgentClient::new(opener, &token, streams),
             _token: token,
             _end: end.clone().drop_guard(),
         });
@@ -143,6 +227,11 @@ impl Hub {
             number,
             end,
         })
+    }
+
+    /// Where it is noted that the service is full.
+    pub fn full(&self) -> FullLog {
+        self.lock().full.clone()
     }
 
     /// Whether the system has a connection its owner can use.

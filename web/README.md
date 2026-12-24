@@ -322,12 +322,51 @@ use one it takes every key; `Ctrl+Shift+Up` moves to the button that leads back 
 - Creating and ending terminals and disconnecting systems together are limited to 30 a minute for
   each user; more are answered with status 429.
 
-**Memory.** The service buffers what systems and browsers send, and a hostile system can make it
-hold at most 89 MiB for each connection. A user can have 50 of those, so the bound is about 4.3 GiB
-for each user; about 1 to 1.6 GiB of that is estimated to be reachable. `compose.example.yml`
-therefore limits the service to 2 GiB. If it reaches that, it is ended and started again: people are
-attached again by themselves, and nothing in the terminals is lost. If you made your `compose.yml`
-before that limit was in the example, add `mem_limit: 2g` to `web`.
+**Memory.** The service buffers what systems, browsers and other clients send and are sent, and a
+hostile one can make it hold as much as it allows. What it allows is bounded for all users together:
+
+| | At most | Each holds at most | Together |
+|---|---|---|---|
+| Requests to systems, among them attached terminals | 540 | 1600 KiB: 960 for its stream, 640 for a terminal's way to the browser | 844 MiB |
+| Connections of systems | 300 | 1568 KiB: 1104 for the connection, 464 for its WebSocket | 459 MiB |
+| Bodies of requests | 8 MiB, and 64 KiB without a session | four times its size, with what is made of it | 32 MiB |
+| Answers to commands while they are read | one for each processor, for up to 16 | 2 MiB | 32 MiB |
+| Reserve for fragmentation | | a quarter of all the above | 342 MiB |
+| What the kernel holds for the connections of systems and attached terminals | 720 | 320 KiB: 192 to send, 128 received | 225 MiB |
+| The program itself, jobs and other requests | | | 96 MiB |
+| **All** | | | **2030 MiB** |
+
+That is below the 2 GiB to which `compose.example.yml` limits the service. It does not compile with
+bounds that add up to more: they are in `server/src/memory.rs` and `server/src/hub.rs`.
+
+- **Fragmentation** is memory that is free but cannot be used again or given back, because something
+  small next to it is still in use. A quarter is a reserve, not a bound: in a model of the worst case,
+  many small pieces that are mostly freed and then large ones, it was more than four fifths.
+- **Other requests are not limited in number.** Each connection holds up to 128 KiB of headers and
+  320 KiB in the kernel. How many one address may have is for the reverse proxy to limit.
+- A request to a system counts until its connection has forgotten it. If the system takes nothing
+  more, that can be long after it was given up, but such a connection ends within a minute.
+
+One user can have 80 of the requests to systems at once, on all systems together, and 50 of the
+connections. At most 60 of the 80 can be terminals, which leaves 20 for short calls when 20 terminals
+are attached and as many old ones have not been forgotten yet. Of all 540, at most 420 can be
+terminals, which is 21 users with 20 each: the rest is kept for short calls, such as listing and ending
+terminals. A user's request bodies can have 1 MiB of the 8, each counted by the most that its route
+takes: 400 KiB for a secret, 64 KiB for everything else.
+
+More are refused: requests with status 503, or 429 if it is only that user's bodies, and a system that
+finds no room tries again later. If it is the service that is full it says so, also on the page of a
+terminal, and logs it at most once a minute. So one user cannot keep others from their terminals,
+whatever they do. **Seven users together can**, and six can take all the connections, so that no
+further system connects. Eight can take all the room for request bodies, but have to send them again
+every 30 seconds.
+
+With its small network buffers, one connection carries about 2 MiB a second on a link where an answer
+takes 50 ms, and 1 MiB where it takes 100.
+
+If the service reaches its limit all the same, it is ended and started again: people are attached
+again by themselves, and nothing in the terminals is lost. If you made your `compose.yml` before that
+limit was in the example, add `mem_limit: 2g` to `web`.
 
 ## Reverse proxy
 

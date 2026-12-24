@@ -1,0 +1,223 @@
+//! How much memory the service may take, and what of it is for what. "Memory"
+//! in README.md explains it for people: change both.
+//!
+//! Machines are their owners', and anybody can send requests. So whatever one
+//! of them can make the service hold is bounded, for each user and in all, and
+//! the sum of the bounds stays below the limit in `compose.example.yml`: above
+//! it the kernel ends the service, for everybody.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::time::Duration;
+
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::time::Instant;
+use uuid::Uuid;
+
+use crate::hub::{MOST_CONNECTIONS, MOST_STREAMS, MOST_TERMINALS};
+
+const KIB: usize = 1 << 10;
+const MIB: usize = 1 << 20;
+
+/// `mem_limit` in `compose.example.yml`.
+pub const LIMIT: usize = 2048 * MIB;
+
+/// What a stream may take: see `triple_c_mux`.
+pub const STREAM: usize = 960 * KIB;
+/// What a request on a stream takes on top of that: a terminal on its way to
+/// the browser, or a command until its answer is read.
+pub const REQUEST: usize = 640 * KIB;
+/// What a system's connection may take beside its streams: see `triple_c_mux`.
+pub const CONNECTION: usize = 1104 * KIB;
+/// And its WebSocket.
+pub const WEBSOCKET: usize = 464 * KIB;
+
+/// What is asked for as a socket's buffer, in each direction. A link where an
+/// answer takes 50 ms still carries more than 1 MiB a second with it.
+pub const SOCKET_BUFFER: usize = 64 * KIB;
+/// What the kernel may then hold for a socket: it doubles what it is asked for,
+/// and takes up to 64 KiB more to send as long as it is below that.
+pub const SOCKET: usize = 2 * 2 * SOCKET_BUFFER + 64 * KIB;
+
+/// How much of request bodies there can be in all, counted by the most that
+/// each may have, from before the first byte is read to the answer.
+pub const MOST_OF_BODIES: usize = 8 * MIB;
+/// How much of that one user can have.
+pub const MOST_OF_BODIES_PER_USER: usize = MIB;
+/// How much there can be of bodies that come without a session, which no route
+/// needs. Apart from the others, so that they are in nobody's way.
+pub const MOST_OF_BODIES_OF_NOBODY: usize = 64 * KIB;
+/// How many times its size a body takes at most, with what is made of it.
+pub const BODY: usize = 4;
+
+/// What reading the answers to commands takes: 2 MiB for each processor, up to
+/// 16 of them.
+const ANSWERS: usize = 32 * MIB;
+/// The program itself, its connections to the database, jobs and all other
+/// requests.
+const REST: usize = 96 * MIB;
+
+/// What is allocated for users and their systems.
+const HEAP: usize = MOST_STREAMS * (STREAM + REQUEST)
+    + MOST_CONNECTIONS * (CONNECTION + WEBSOCKET)
+    + BODY * (MOST_OF_BODIES + MOST_OF_BODIES_OF_NOBODY)
+    + ANSWERS;
+/// What the allocator cannot give back or use again, because something small is
+/// still in use between what is free. No bound follows from anything: this is a
+/// reserve.
+const FRAGMENTATION: usize = HEAP / 4;
+/// What the kernel holds for the network. It counts too.
+const SOCKETS: usize = (MOST_CONNECTIONS + MOST_TERMINALS) * SOCKET;
+
+const _: () = assert!(
+    HEAP + FRAGMENTATION + SOCKETS + REST <= LIMIT,
+    "the service may take more memory than it has"
+);
+
+/// A number of places for everybody, of which each user can have only some.
+pub(crate) struct Places {
+    each: usize,
+    of_all: Arc<Semaphore>,
+    /// An entry is good for as long as anything uses it.
+    of_users: Mutex<HashMap<Uuid, Weak<Semaphore>>>,
+}
+
+/// Why there is no place.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NoPlace {
+    /// The user has as many as one can.
+    OfUser,
+    /// All are taken.
+    AtAll,
+}
+
+/// Has its places until it is dropped.
+pub(crate) type Taken = [OwnedSemaphorePermit; 2];
+
+impl Places {
+    pub(crate) fn new(all: usize, each: usize) -> Places {
+        Places {
+            each,
+            of_all: Arc::new(Semaphore::new(all)),
+            of_users: Mutex::default(),
+        }
+    }
+
+    pub(crate) fn of(&self, user: Uuid) -> UserPlaces {
+        let mut of_users = self.of_users.lock().unwrap_or_else(PoisonError::into_inner);
+        of_users.retain(|_, places| places.strong_count() > 0);
+        let of_user = of_users.get(&user).and_then(Weak::upgrade);
+        let of_user = of_user.unwrap_or_else(|| {
+            let places = Arc::new(Semaphore::new(self.each));
+            of_users.insert(user, Arc::downgrade(&places));
+            places
+        });
+        UserPlaces {
+            of_user,
+            of_all: self.of_all.clone(),
+        }
+    }
+}
+
+/// The places that one user may still take.
+#[derive(Clone)]
+pub(crate) struct UserPlaces {
+    of_user: Arc<Semaphore>,
+    of_all: Arc<Semaphore>,
+}
+
+impl UserPlaces {
+    /// Never waits. The user's own come first, so that whoever has too many
+    /// takes nothing from the others, not even for a moment.
+    pub(crate) fn take(&self, count: u32) -> Result<Taken, NoPlace> {
+        let take = |places: &Arc<Semaphore>| places.clone().try_acquire_many_owned(count);
+        let of_user = take(&self.of_user).map_err(|_| NoPlace::OfUser)?;
+        let of_all = take(&self.of_all).map_err(|_| NoPlace::AtAll)?;
+        Ok([of_user, of_all])
+    }
+}
+
+const MINUTE: Duration = Duration::from_secs(60);
+
+/// Says in the log that the service is full, at most once a minute.
+#[derive(Clone, Default)]
+pub struct FullLog(Arc<Mutex<Option<Instant>>>);
+
+impl FullLog {
+    /// `what` there are too many of.
+    pub(crate) fn note(&self, what: &str) {
+        let now = Instant::now();
+        let mut said = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if said.is_some_and(|at| now.duration_since(at) < MINUTE) {
+            return;
+        }
+        *said = Some(now);
+        tracing::warn!("the service is full, and refuses more: too many {what}");
+    }
+}
+
+/// The room for request bodies.
+pub struct Bodies {
+    of_users: Places,
+    of_nobody: Arc<Semaphore>,
+}
+
+impl Default for Bodies {
+    fn default() -> Bodies {
+        Bodies {
+            of_users: Places::new(MOST_OF_BODIES / KIB, MOST_OF_BODIES_PER_USER / KIB),
+            of_nobody: Arc::new(Semaphore::new(MOST_OF_BODIES_OF_NOBODY / KIB)),
+        }
+    }
+}
+
+impl Bodies {
+    /// Room for a body of at most `most` bytes, until this is dropped.
+    pub(crate) fn take(
+        &self,
+        user: Option<Uuid>,
+        most: usize,
+    ) -> Result<Vec<OwnedSemaphorePermit>, NoPlace> {
+        let count = u32::try_from(most.div_ceil(KIB)).unwrap_or(u32::MAX);
+        match user {
+            Some(user) => self.of_users.of(user).take(count).map(Vec::from),
+            None => {
+                let taken = self.of_nobody.clone().try_acquire_many_owned(count);
+                taken.map(|taken| vec![taken]).map_err(|_| NoPlace::OfUser)
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Or the table would grow with everybody who was ever here.
+    #[test]
+    fn users_who_use_nothing_are_forgotten() {
+        let places = Places::new(10, 2);
+        let ann = Uuid::new_v4();
+        let anns = places.of(ann).take(1).unwrap();
+        for _ in 0..100 {
+            drop(places.of(Uuid::new_v4()).take(1).unwrap());
+        }
+        assert!(places.of_users.lock().unwrap().len() <= 2);
+        // But not what somebody still has.
+        let _second = places.of(ann).take(1).unwrap();
+        assert_eq!(places.of(ann).take(1).err(), Some(NoPlace::OfUser));
+        drop(anns);
+        assert!(places.of(ann).take(1).is_ok());
+    }
+
+    #[test]
+    fn who_has_too_many_takes_nothing_from_the_others() {
+        let places = Places::new(3, 2);
+        let (ann, bob) = (places.of(Uuid::new_v4()), places.of(Uuid::new_v4()));
+        let _anns = ann.take(2).unwrap();
+        assert_eq!(ann.take(1).err(), Some(NoPlace::OfUser));
+        // Neither does a refusal use up what is left.
+        assert_eq!(bob.take(2).err(), Some(NoPlace::AtAll));
+        assert!(bob.take(1).is_ok());
+    }
+}

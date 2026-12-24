@@ -3,7 +3,7 @@
 
 use std::future::Future;
 use std::io;
-use std::pin::Pin;
+use std::pin::{pin, Pin};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::Arc;
 use std::task::{Context, Poll, Wake, Waker};
@@ -12,7 +12,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Semaphore};
 use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout, Instant};
 use triple_c_mux::{
@@ -545,6 +545,49 @@ async fn a_dropped_stream_frees_the_other_end() {
     }
 }
 
+/// Nothing is lost by it, so the other end must not take it for a failure.
+#[tokio::test]
+async fn dropping_a_stream_that_the_other_end_finished_is_an_end() {
+    let mut pair = connect(pipe());
+    let (mut near, mut far) = pair.stream().await;
+    far.shutdown().await.unwrap();
+    assert_eq!(soon(near.read(&mut [0])).await.unwrap(), 0);
+    near.write_all(b"last words").await.unwrap();
+    drop(near);
+    let mut heard = Vec::new();
+    soon(far.read_to_end(&mut heard)).await.unwrap();
+    assert_eq!(heard, b"last words");
+}
+
+/// The same, if yamux has no room left to be told so.
+#[tokio::test]
+async fn dropping_a_finished_stream_with_a_full_queue_is_an_end() {
+    let (_opener, _driver, mut stream, mut raw, id) = hostile().await;
+    raw.frame(DATA, FIN, id, b"").await;
+    assert_eq!(soon(stream.read(&mut [0])).await.unwrap(), 0);
+    // Nothing is read from the pipe, so that the queue fills up.
+    let mut written = 0;
+    let piece = [b'x'; 1024];
+    while let Ok(n) = timeout(Duration::from_millis(50), stream.write(&piece)).await {
+        written += n.unwrap();
+    }
+    drop(stream);
+
+    let mut received = 0;
+    let last = loop {
+        let frame = soon(raw.read()).await.unwrap();
+        if frame.id != id {
+            continue;
+        }
+        received += frame.body.len();
+        if frame.flags & (FIN | RST) != 0 {
+            break frame.flags;
+        }
+    };
+    assert_eq!(last & (FIN | RST), FIN);
+    assert_eq!(received, written);
+}
+
 #[tokio::test]
 async fn an_unknown_kind_is_reset() {
     let (near, far) = pipe();
@@ -599,10 +642,16 @@ async fn hostile() -> (Opener, JoinHandle<io::Error>, MuxStream, Raw, u32) {
     let driver = tokio::spawn(driver);
     let mut raw = Raw(far);
     let stream = soon(opener.open(Kind::Agent)).await.unwrap();
+    let id = opened(&mut raw).await;
+    (opener, driver, stream, raw, id)
+}
+
+/// The ID of the next stream for the agent.
+async fn opened(raw: &mut Raw) -> u32 {
     loop {
         let frame = soon(raw.read()).await.unwrap();
         if frame.body == b"a" {
-            return (opener, driver, stream, raw, frame.id);
+            return frame.id;
         }
     }
 }
@@ -686,6 +735,10 @@ async fn a_flood_of_tiny_frames_ends_only_its_stream() {
     let error = soon(stream.read_to_end(&mut heard)).await.unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     assert!(!driver.is_finished());
+    // Nor after what is left of it.
+    for _ in 0..9000 {
+        assert!(soon(stream.read_u8()).await.is_err());
+    }
 
     // Any number of them is fine for a stream that is read.
     let mut read = soon(opener.open(Kind::Agent)).await.unwrap();
@@ -738,4 +791,196 @@ async fn an_ended_connection_is_not_a_full_one() {
     soon(pair.service).await.unwrap();
     let error = pair.opener.open(Kind::Agent).await.unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::NotConnected);
+}
+
+/// The end can come with a window or with data, and only counts once that is
+/// there.
+#[tokio::test]
+async fn a_reader_hears_of_the_end_after_all_that_came_before() {
+    let (_opener, _driver, mut stream, mut raw, id) = hostile().await;
+    let reader = tokio::spawn(async move { stream.read(&mut [0]).await });
+    sleep(Duration::from_millis(20)).await;
+    raw.header(WINDOW_UPDATE, FIN, id, 0).await;
+    assert_eq!(soon(reader).await.unwrap().unwrap(), 0);
+
+    let (_opener, _driver, mut stream, mut raw, id) = hostile().await;
+    let reader = tokio::spawn(async move {
+        let mut heard = Vec::new();
+        stream.read_to_end(&mut heard).await.map(|_| heard)
+    });
+    raw.header(DATA, FIN, id, 5).await;
+    sleep(Duration::from_millis(20)).await;
+    raw.0.send(b"after"[..].into()).await.unwrap();
+    // What comes after the end is thrown away.
+    raw.frame(DATA, 0, id, b"more").await;
+    assert_eq!(soon(reader).await.unwrap().unwrap(), b"after");
+}
+
+/// How the two sides had ended a stream when it was dropped. yamux says
+/// something about its end in some of these cases only.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Ends {
+    None,
+    Ours,
+    Theirs,
+    OursThenTheirs,
+    TheirsThenOurs,
+    Reset,
+    OursThenReset,
+}
+
+/// Streams that are dropped while nothing can be sent. What is queued for them
+/// takes memory until the other side reads.
+#[tokio::test]
+async fn a_permit_is_held_until_the_stream_is_forgotten() {
+    for ends in [
+        Ends::None,
+        Ends::Ours,
+        Ends::Theirs,
+        Ends::OursThenTheirs,
+        Ends::TheirsThenOurs,
+        Ends::Reset,
+        Ends::OursThenReset,
+    ] {
+        let (opener, driver, mut other, mut raw, _) = hostile().await;
+        let permits = Arc::new(Semaphore::new(1));
+        let permit = permits.clone().try_acquire_owned().unwrap();
+        let mut stream = soon(opener.open_with(Kind::Agent, permit)).await.unwrap();
+        let id = opened(&mut raw).await;
+        // Nothing more can be sent, and some of this stream's data waits.
+        let mut cx = Context::from_waker(Waker::noop());
+        for _ in 0..5 {
+            write_all_it_takes(&mut other, &mut cx);
+            sleep(Duration::from_millis(2)).await;
+        }
+        stream.write_all(b"last words").await.unwrap();
+        for end in match ends {
+            Ends::None => &[][..],
+            Ends::Ours => &[Ends::Ours],
+            Ends::Theirs => &[Ends::Theirs],
+            Ends::OursThenTheirs => &[Ends::Ours, Ends::Theirs],
+            Ends::TheirsThenOurs => &[Ends::Theirs, Ends::Ours],
+            Ends::Reset => &[Ends::Reset],
+            _ => &[Ends::Ours, Ends::Reset],
+        } {
+            match end {
+                Ends::Ours => stream.shutdown().await.unwrap(),
+                Ends::Theirs => raw.frame(DATA, FIN, id, b"").await,
+                _ => raw.header(DATA, RST, id, 0).await,
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+
+        drop(stream);
+        // Whatever comes for it now changes nothing.
+        for (tag, flags) in [(DATA, 0), (WINDOW_UPDATE, 0), (DATA, FIN), (DATA, RST)] {
+            raw.header(tag, flags, id, 0).await;
+        }
+        raw.frame(DATA, 0, id, b"more").await;
+        sleep(Duration::from_millis(20)).await;
+        assert_eq!(permits.available_permits(), 0, "{ends:?}");
+        assert!(!driver.is_finished(), "{ends:?}");
+
+        // It is forgotten as soon as that is possible, and not with the
+        // connection.
+        let (_to_service, mut from_service) = raw.split();
+        let (sender, mut heard) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Some(frame) = read_frame(&mut from_service).await {
+                if frame.id == id && !frame.body.is_empty() {
+                    let _ = sender.send(frame.body);
+                }
+            }
+        });
+        assert_eq!(soon(heard.recv()).await.unwrap(), b"last words", "{ends:?}");
+        let _permit = soon(permits.acquire()).await.unwrap();
+        assert!(!driver.is_finished(), "{ends:?}");
+    }
+}
+
+/// Whatever becomes of a stream, or of who asked for it.
+#[tokio::test]
+async fn a_permit_is_never_lost() {
+    let permits = Arc::new(Semaphore::new(1));
+    let take = || permits.clone().try_acquire_owned().unwrap();
+    let is_back = async || drop(soon(permits.acquire()).await.unwrap());
+
+    // The stream is dropped in the middle of a frame, the rest of which yamux
+    // still puts into it.
+    let (opener, driver, _other, mut raw, _) = hostile().await;
+    let stream = soon(opener.open_with(Kind::Agent, take())).await.unwrap();
+    let id = opened(&mut raw).await;
+    raw.header(DATA, 0, id, 2).await;
+    raw.0.send(b"1"[..].into()).await.unwrap();
+    sleep(Duration::from_millis(20)).await;
+    drop(stream);
+    sleep(Duration::from_millis(20)).await;
+    assert_eq!(permits.available_permits(), 0);
+    raw.0.send(b"2"[..].into()).await.unwrap();
+    is_back().await;
+
+    // Or the rest never comes, and the connection ends.
+    let stream = soon(opener.open_with(Kind::Agent, take())).await.unwrap();
+    let id = opened(&mut raw).await;
+    raw.header(DATA, 0, id, 2).await;
+    sleep(Duration::from_millis(20)).await;
+    drop(stream);
+    sleep(Duration::from_millis(20)).await;
+    assert_eq!(permits.available_permits(), 0);
+    driver.abort();
+    is_back().await;
+
+    // Nobody waits for the stream any more.
+    let (opener, driver, other, raw, _) = hostile().await;
+    {
+        let mut opening = pin!(opener.open_with(Kind::Agent, take()));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(opening.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(permits.available_permits(), 0);
+    }
+    is_back().await;
+
+    // It outlives its connection, and may still hold something.
+    let stream = soon(opener.open_with(Kind::Agent, take())).await.unwrap();
+    driver.abort();
+    assert!(driver.await.unwrap_err().is_cancelled());
+    assert_eq!(permits.available_permits(), 0);
+    drop(stream);
+    is_back().await;
+
+    // There is no connection, or no room.
+    let error = opener.open_with(Kind::Agent, take()).await.unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::NotConnected);
+    assert_eq!(permits.available_permits(), 1);
+    drop((other, raw));
+    let mut pair = connect(pipe());
+    let mut open = Vec::new();
+    for _ in 0..MAX_STREAMS {
+        open.push(pair.stream().await);
+    }
+    let error = pair.opener.open_with(Kind::Agent, take()).await;
+    assert_eq!(error.unwrap_err().kind(), io::ErrorKind::QuotaExceeded);
+    assert_eq!(permits.available_permits(), 1);
+}
+
+/// The streams of such pings could not end, and each would hold memory.
+#[tokio::test(start_paused = true)]
+async fn answers_to_pings_that_were_not_read_do_not_keep_a_connection() {
+    let (_opener, driver, mut stream, mut raw, _) = hostile().await;
+    let start = Instant::now();
+    let mut cx = Context::from_waker(Waker::noop());
+    for _ in 0..5 {
+        write_all_it_takes(&mut stream, &mut cx);
+        sleep(Duration::from_millis(1)).await;
+    }
+    while !driver.is_finished() {
+        for id in (1..400).step_by(2) {
+            raw.frame(DATA, 0, id, b"p").await;
+        }
+        sleep(Duration::from_secs(1)).await;
+        assert!(start.elapsed() < Duration::from_secs(60));
+    }
+    assert_eq!(driver.await.unwrap().kind(), io::ErrorKind::TimedOut);
+    // It was not taken for silent at once.
+    assert!(start.elapsed() > Duration::from_secs(35));
 }

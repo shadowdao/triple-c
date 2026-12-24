@@ -5,19 +5,22 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use axum::body::{Body, Bytes};
 use axum::http::{header, Method, Request, StatusCode};
 use http_body::Frame;
 use serde_json::json;
+use tokio::task::JoinSet;
 use triple_c_web::auth::Access;
-use triple_c_web::routes::{router, table, JSON_BODY, NO_BODY};
+use triple_c_web::routes::{router, table, JSON_BODY, NO_BODY, SECRET_BODY};
 use uuid::Uuid;
 
 mod common;
 
 use common::enrol::{add_system, enrol, upgrade_headers, with_credential};
-use common::{add_user, send, Client, COOKIE, ORIGIN};
+use common::machine::soon;
+use common::{add_user, send, Client, Reply, COOKIE, ORIGIN};
 
 /// The routes that take a body, each of which says so in the table.
 const WITH_A_BODY: [(Method, &str); 9] = [
@@ -37,7 +40,11 @@ fn only_the_routes_that_take_a_body_have_room_for_one() {
     let mut listed = 0;
     for route in table() {
         let takes_one = WITH_A_BODY.contains(&(route.method.clone(), route.path));
-        let expected = if takes_one { JSON_BODY } else { NO_BODY };
+        let expected = match takes_one {
+            true if route.path.starts_with("/api/secrets") => SECRET_BODY,
+            true => JSON_BODY,
+            false => NO_BODY,
+        };
         let name = format!("{} {}", route.method, route.path);
         assert_eq!(route.body_limit, expected, "{name}");
         listed += usize::from(takes_one);
@@ -129,5 +136,165 @@ async fn an_oversized_body_is_not_read_to_its_end() {
     // The second chunk goes over; no more are wanted.
     assert_eq!(asked.load(Ordering::SeqCst), 2);
 
+    common::drop_test_db(pool).await;
+}
+
+/// A body of which only the start ever arrives.
+struct Stalled(Option<Bytes>);
+
+impl http_body::Body for Stalled {
+    type Data = Bytes;
+    type Error = Infallible;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
+        let start = self.0.take();
+        start.map_or(Poll::Pending, |start| {
+            Poll::Ready(Some(Ok(Frame::data(start))))
+        })
+    }
+}
+
+fn stalled(method: Method, path: &str, token: Option<&str>) -> Request<Body> {
+    let mut request = Request::builder()
+        .method(method)
+        .uri(path)
+        .header(header::ORIGIN, ORIGIN)
+        .header(header::CONTENT_TYPE, "application/json");
+    if let Some(token) = token {
+        request = request.header(header::COOKIE, format!("{COOKIE}={token}"));
+    }
+    let start = Bytes::from_static(b"{");
+    request.body(Body::new(Stalled(Some(start)))).unwrap()
+}
+
+/// The answers that come although no request is ever complete: all but
+/// `waiting` of them.
+async fn refused(requests: &mut JoinSet<Reply>, waiting: usize) -> Vec<Reply> {
+    let mut refused = Vec::new();
+    while requests.len() > waiting {
+        refused.push(soon(requests.join_next()).await.unwrap().unwrap());
+    }
+    let more = tokio::time::timeout(Duration::from_millis(100), requests.join_next()).await;
+    assert!(more.is_err(), "fewer wait than expected");
+    refused
+}
+
+fn a_secret(value: &str) -> serde_json::Value {
+    let value = json!({ "env": { "variable": "NOTE", "value": value } });
+    json!({ "scope": "user", "name": "note", "value": value })
+}
+
+#[tokio::test]
+async fn one_user_can_only_have_so_many_bodies_on_their_way() {
+    let pool = common::test_db().await;
+    let mut state = common::state(pool.clone());
+    state.body_timeout = Duration::from_secs(2);
+    let router = router(state);
+    let mallory = add_user(&pool, "mallory", false, &[]).await;
+    let ann = add_user(&pool, "ann", false, &[]).await;
+    let mallory = Client::signed_in(&router, &pool, mallory).await;
+    let ann = Client::signed_in(&router, &pool, ann).await;
+
+    let mut requests = JoinSet::new();
+    for _ in 0..50 {
+        let request = stalled(Method::POST, "/api/secrets", mallory.token.as_deref());
+        let router = router.clone();
+        requests.spawn(async move { send(&router, request).await });
+    }
+
+    for reply in refused(&mut requests, 2).await {
+        assert_eq!(reply.status, StatusCode::TOO_MANY_REQUESTS);
+        assert!(reply.headers.contains_key(header::RETRY_AFTER));
+    }
+    // What has no body goes on, and so do the others.
+    assert_eq!(mallory.get("/api/secrets").await.status, StatusCode::OK);
+    let secret = Some(a_secret("x"));
+    let reply = ann.send(Method::POST, "/api/secrets", secret.clone()).await;
+    assert_eq!(reply.status, StatusCode::CREATED);
+
+    // The two are given up in time, and leave room.
+    while let Some(reply) = soon(requests.join_next()).await {
+        assert_eq!(reply.unwrap().status, StatusCode::REQUEST_TIMEOUT);
+    }
+    let reply = mallory.send(Method::POST, "/api/secrets", secret).await;
+    assert_eq!(reply.status, StatusCode::CREATED);
+
+    common::drop_test_db(pool).await;
+}
+
+#[tokio::test]
+async fn bodies_of_all_users_together_are_limited_too() {
+    let pool = common::test_db().await;
+    let router = router(common::state(pool.clone()));
+    let mut requests = JoinSet::new();
+    let mut last = None;
+    for n in 0..11 {
+        let user = add_user(&pool, &format!("user-{n}"), false, &[]).await;
+        let user = Client::signed_in(&router, &pool, user).await;
+        for _ in 0..2 {
+            let request = stalled(Method::POST, "/api/secrets", user.token.as_deref());
+            let router = router.clone();
+            requests.spawn(async move { send(&router, request).await });
+        }
+        last = Some(user);
+    }
+
+    // 8 MiB, at 400 KiB for each.
+    for reply in refused(&mut requests, 20).await {
+        assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE);
+        let expected = json!({ "error": "the service is full; try again later" });
+        assert_eq!(reply.json(), expected);
+    }
+    let reply = last.unwrap().get("/api/me").await;
+    assert_eq!(reply.status, StatusCode::OK);
+
+    drop(requests);
+    common::drop_test_db(pool).await;
+}
+
+/// They have room of their own, so that they keep nobody else from anything.
+#[tokio::test]
+async fn bodies_of_nobody_are_limited_apart_from_those_of_users() {
+    let pool = common::test_db().await;
+    let router = router(common::state(pool.clone()));
+    let ann = add_user(&pool, "ann", false, &[]).await;
+    let ann = Client::signed_in(&router, &pool, ann).await;
+    let mut requests = JoinSet::new();
+    for _ in 0..200 {
+        let request = stalled(Method::GET, "/healthz", None);
+        let router = router.clone();
+        requests.spawn(async move { send(&router, request).await });
+    }
+
+    for reply in refused(&mut requests, 64).await {
+        assert_eq!(reply.status, StatusCode::TOO_MANY_REQUESTS);
+    }
+    let healthy = Client::anonymous(&router).get("/healthz").await;
+    assert_eq!(healthy.status, StatusCode::OK);
+    let reply = ann
+        .send(Method::POST, "/api/secrets", Some(a_secret("x")))
+        .await;
+    assert_eq!(reply.status, StatusCode::CREATED);
+
+    drop(requests);
+    common::drop_test_db(pool).await;
+}
+
+/// As large as the store takes it, and with every byte written in six.
+#[tokio::test]
+async fn the_largest_secret_fits_in_a_body() {
+    let pool = common::test_db().await;
+    let router = router(common::state(pool.clone()));
+    let ann = add_user(&pool, "ann", false, &[]).await;
+    let ann = Client::signed_in(&router, &pool, ann).await;
+    let secret = a_secret(&"\u{1}".repeat(64 * 1024));
+    assert!(secret.to_string().len() > 6 * 64 * 1024);
+
+    let reply = ann.send(Method::POST, "/api/secrets", Some(secret)).await;
+
+    assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.text());
     common::drop_test_db(pool).await;
 }

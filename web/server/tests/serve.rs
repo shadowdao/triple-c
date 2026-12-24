@@ -1,13 +1,17 @@
 //! Starting, stopping and the health check.
 
+use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
-use axum::routing::get;
+use axum::body::{Body, Bytes};
+use axum::routing::{get, post};
 use axum::Router;
+use http_body_util::BodyExt;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot};
+use triple_c_web::memory::{SOCKET, SOCKET_BUFFER};
 use triple_c_web::serve::{health, serve};
 
 /// Longer than any test here takes.
@@ -443,3 +447,114 @@ mod binary {
 }
 
 mod common;
+
+const MIB: usize = 1 << 20;
+
+/// What the kernel holds for the service's end of its one connection: bytes to
+/// send, and bytes received that nobody has read. It counts as the service's
+/// memory too.
+fn queued(service: SocketAddr) -> (usize, usize) {
+    const ESTABLISHED: &str = "01";
+    let port = format!(":{:04X}", service.port());
+    let sockets = std::fs::read_to_string("/proc/net/tcp").unwrap();
+    let ours = sockets.lines().find_map(|line| {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        let is_ours = fields[1].ends_with(&port) && fields[3] == ESTABLISHED;
+        is_ours.then(|| fields[4].split_once(':').unwrap())
+    });
+    let (to_send, unread) = ours.expect("there is no connection");
+    let number = |hex| usize::from_str_radix(hex, 16).unwrap();
+    (number(to_send), number(unread))
+}
+
+/// Without a limit it would be 4 MiB: as long as the client reads, the kernel
+/// makes more and more room.
+#[tokio::test(flavor = "multi_thread")]
+async fn little_waits_for_a_client_that_stops_reading() {
+    let endless = get(async || {
+        let piece = || Ok::<_, Infallible>(Bytes::from_static(&[b'x'; 16 * 1024]));
+        Body::from_stream(futures_util::stream::repeat_with(piece))
+    });
+    let (listener, address) = listener().await;
+    let server = tokio::spawn(serve(
+        listener,
+        Router::new().route("/endless", endless),
+        std::future::pending(),
+        std::future::ready(()),
+        HEADER_TIMEOUT,
+        HEADER_TIMEOUT,
+    ));
+    let mut client = TcpStream::connect(address).await.unwrap();
+    let request = b"GET /endless HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    client.write_all(request).await.unwrap();
+
+    let mut read = 0;
+    let mut piece = vec![0; 64 * 1024];
+    while read < 64 * MIB {
+        read += client.read(&mut piece).await.unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    let (to_send, _) = queued(address);
+    assert!((1..=SOCKET).contains(&to_send), "{} KiB", to_send / 1024);
+    server.abort();
+}
+
+/// The same, the other way round.
+#[tokio::test(flavor = "multi_thread")]
+async fn little_waits_for_a_handler_that_stops_reading() {
+    let take = post(async |mut body: Body| {
+        let mut taken = 0;
+        while taken < 64 * MIB {
+            let frame = body.frame().await.unwrap().unwrap();
+            taken += frame.data_ref().unwrap().len();
+        }
+        std::future::pending::<()>().await
+    });
+    let (listener, address) = listener().await;
+    let server = tokio::spawn(serve(
+        listener,
+        Router::new().route("/take", take),
+        std::future::pending(),
+        std::future::ready(()),
+        HEADER_TIMEOUT,
+        HEADER_TIMEOUT,
+    ));
+    let mut client = TcpStream::connect(address).await.unwrap();
+    let head = b"POST /take HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1000000000\r\n\r\n";
+    client.write_all(head).await.unwrap();
+
+    let piece = [b'x'; 64 * 1024];
+    let half_a_second = Duration::from_millis(500);
+    while let Ok(written) = tokio::time::timeout(half_a_second, client.write(&piece)).await {
+        written.unwrap();
+    }
+
+    let (_, unread) = queued(address);
+    assert!(
+        (1..=2 * SOCKET_BUFFER).contains(&unread),
+        "{} KiB",
+        unread / 1024
+    );
+    server.abort();
+}
+
+/// They are read into memory before anybody knows whose request it is.
+#[tokio::test]
+async fn headers_have_a_largest_size() {
+    let (address, _arrivals, _stop, server) =
+        slow_server(Duration::ZERO, Duration::from_secs(1)).await;
+    for (size, expected) in [(32, "200"), (200, "431")] {
+        let header = "x".repeat(size * 1024);
+        let mut client = TcpStream::connect(address).await.unwrap();
+        let request = format!(
+            "GET /slow HTTP/1.1\r\nHost: localhost\r\nX: {header}\r\nConnection: close\r\n\r\n"
+        );
+        // It may answer, and close, before it has everything.
+        let _ = client.write_all(request.as_bytes()).await;
+        let mut answer = [0; 12];
+        client.read_exact(&mut answer).await.unwrap();
+        assert_eq!(&answer[9..], expected.as_bytes(), "{size} KiB");
+    }
+    server.abort();
+}

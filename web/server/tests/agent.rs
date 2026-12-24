@@ -15,6 +15,7 @@ use axum::{Json, Router};
 use bytes::Bytes;
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::task::JoinSet;
 use triple_c_web::agent::{
     AgentClient, AgentError, AgentToken, Attached, ExecSpec, Output, MAX_OUTPUT,
 };
@@ -288,15 +289,16 @@ async fn few_commands_run_at_once() {
 
 #[tokio::test(start_paused = true)]
 async fn more_streams_than_there_can_be_are_an_error() {
-    let (client, _live) = client(terminals(async |mut socket| {
-        started(&mut socket).await;
-        while socket.recv().await.is_some() {}
-    }));
-    let mut open = Vec::new();
+    let silent = agent(async |stream| match forever(stream).await {});
+    let (client, _live) = client(silent);
+    let mut waiting = JoinSet::new();
     for _ in 0..triple_c_mux::MAX_STREAMS {
-        open.push(client.attach(&spec(), 80, 24).await.unwrap());
+        let client = client.clone();
+        waiting.spawn(async move { client.health().await });
     }
+    tokio::time::sleep(Duration::from_millis(1)).await;
     assert_eq!(client.health().await.unwrap_err(), AgentError::Busy);
+    assert!(waiting.try_join_next().is_none(), "one was given up");
 }
 
 #[tokio::test(start_paused = true)]
