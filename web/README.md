@@ -2,9 +2,10 @@
 
 A multi-user version of Triple-C that runs in a browser. It is being built in stages. So far there
 is sign-in through your identity provider, users, teams, stored secrets, an activity log, and
-terminals on systems that connect to the service with the [connector](connector/README.md). It does
-not create systems yet, and machines cannot be added from its pages. `/` is the sign-in page, and
-`/terminal` has your systems and their terminals; everything else is in the JSON API under `/api/`.
+terminals on systems that connect to the service with the [connector](connector/README.md). It
+creates systems as VMs on Proxmox, but cannot stop or delete them yet, and has no page for that. `/` is
+the sign-in page, and `/terminal` has your systems and their terminals; everything else is in the JSON
+API under `/api/`.
 
 It is one container (`triple-c-web`) with a PostgreSQL database, behind your reverse proxy. It has
 no TLS of its own and writes no files.
@@ -635,6 +636,9 @@ some minutes:
 - `live_authentik` signs in through a real Authentik.
 - `live_connector` uses a terminal through HAProxy, set up as above, the connector and the workspace
   image, and cuts and restarts everything in between. It needs that image, and builds the connector.
+
+A third, `live_proxmox`, makes VMs on a real Proxmox. It does nothing unless it is told which: the top
+of `server/tests/live_proxmox.rs` says how, and which rules it keeps.
 
 To run the service on your machine, use `TCW_PUBLIC_URL=http://localhost:8080`; the provider then
 needs `http://localhost:8080/auth/callback` as a redirect URI.

@@ -102,8 +102,10 @@ async fn fixture_for(
             let body = json!({ "kind": "bash", "name": "work" });
             return (url, body, live.ok());
         }
-        "/api/systems/{id}/disconnect" => {
-            let system = add_system(pool, owner, "box").await;
+        "/api/systems/{id}" | "/api/systems/{id}/disconnect" => {
+            // A name can be used once.
+            let name = Uuid::new_v4().simple().to_string();
+            let system = add_system(pool, owner, &name).await;
             (path.replace("{id}", &system.0.to_string()), json!({}))
         }
         TEST_OBJECT | "/api/secrets/{id}" => {
@@ -350,6 +352,8 @@ async fn exactly_these_routes_are_no_use_of_a_session() {
 
     let expected = [
         "GET /api/me",
+        "GET /api/systems",
+        "GET /api/systems/{id}",
         "GET /api/systems/{id}/terminals",
         "GET /api/systems/{id}/terminals/{terminal}/attach",
     ];

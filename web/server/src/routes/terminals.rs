@@ -53,6 +53,7 @@ use crate::agent::{AgentClient, AgentError, Attached, Output, TerminalOutput, MA
 use crate::auth::{authorize_change, session, Access, CurrentUser};
 use crate::error::ApiError;
 use crate::hub::TerminalRoom;
+use crate::machines;
 use crate::systems::{self, System, SystemId};
 use crate::terminals::{self, Kind, TerminalId, MAX_NAME, MOST_ATTACHED, MOST_PER_SYSTEM};
 use crate::AppState;
@@ -153,6 +154,11 @@ pub async fn create(
     ApiJson(New { kind, name }): ApiJson<New>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     let system = systems::find(&state.pool, &user, SystemId(id)).await?;
+    // Until it is ready its disk is new, and may be destroyed.
+    let machine = machines::find(&state.pool, system.id).await?;
+    if machine.is_some_and(|machine| !machine.data_ready) {
+        return Err(ApiError::Conflict("the system is not ready yet".into()));
+    }
     check_text("name", &name, MAX_NAME)?;
     state
         .activity_limit

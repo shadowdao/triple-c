@@ -219,6 +219,46 @@ pub async fn list(pool: &PgPool) -> Result<Vec<Platform>> {
         .context("cannot list platforms")
 }
 
+/// The other platforms whose systems are certainly in one network with those of
+/// `platform`: on the same bridge of the same node, at the same host. Nothing
+/// says whether two hosts, or two nodes, are of one network. Until the
+/// transaction ends, nobody else saves a platform or gives out an address after
+/// calling this. Lock the platform's row before, and nothing of others after.
+pub async fn neighbours(
+    tx: &mut Transaction<'_, Postgres>,
+    platform: &Platform,
+) -> Result<Vec<Platform>> {
+    let context = "cannot compare platforms";
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext('platform addresses'))")
+        .execute(&mut **tx)
+        .await
+        .context(context)?;
+    let mut others: Vec<Platform> =
+        sqlx::query_as("SELECT * FROM platforms WHERE node = $1 AND bridge = $2 AND id <> $3")
+            .bind(platform.node.as_str())
+            .bind(platform.bridge.as_str())
+            .bind(platform.id)
+            .fetch_all(&mut **tx)
+            .await
+            .context(context)?;
+    others.retain(|other| other.url.host() == platform.url.host());
+    Ok(others)
+}
+
+/// The name of a neighbour that gives out an address that `platform` does too.
+/// Addresses that its systems have from an older range are not among them:
+/// [`crate::machines::add`] leaves those out.
+pub async fn shares_addresses(
+    tx: &mut Transaction<'_, Postgres>,
+    platform: &Platform,
+) -> Result<Option<String>> {
+    let others = neighbours(tx, platform).await?;
+    let same = others
+        .into_iter()
+        .find(|other| other.network.shares_addresses(&platform.network));
+    Ok(same.map(|other| other.name))
+}
+
 /// Creates or changes a platform: all but its ID and when it was created. Fails
 /// as a conflict if another one has the name.
 pub async fn save(tx: &mut Transaction<'_, Postgres>, platform: &Platform) -> Result<(), ApiError> {
@@ -283,15 +323,6 @@ pub async fn delete(tx: &mut Transaction<'_, Postgres>, id: Uuid) -> Result<(), 
 /// How many systems are on the platform. Lock its row before, so that this
 /// stays true.
 pub async fn systems(tx: &mut Transaction<'_, Postgres>, id: Uuid) -> Result<i64> {
-    // The table comes with the migration for machines, 0008. Until then no
-    // system is on a platform.
-    let is_there: bool = sqlx::query_scalar("SELECT to_regclass('machines') IS NOT NULL")
-        .fetch_one(&mut **tx)
-        .await
-        .context("cannot look for machines")?;
-    if !is_there {
-        return Ok(0);
-    }
     sqlx::query_scalar("SELECT count(*) FROM machines WHERE platform_id = $1")
         .bind(id)
         .fetch_one(&mut **tx)
@@ -310,6 +341,19 @@ pub async fn sizes(pool: &PgPool, only_enabled: bool) -> Result<Vec<Size>> {
     .fetch_all(pool)
     .await
     .context("cannot list sizes")
+}
+
+/// A size of a platform that is enabled. Lock that platform's row and call this
+/// again before anything depends on it.
+pub async fn find_size(db: impl PgExecutor<'_>, id: Uuid) -> Result<Option<Size>> {
+    sqlx::query_as(
+        "SELECT s.* FROM sizes s JOIN platforms p ON p.id = s.platform_id
+         WHERE s.id = $1 AND p.enabled",
+    )
+    .bind(id)
+    .fetch_optional(db)
+    .await
+    .context("cannot look up a size")
 }
 
 /// Lock the platform's row before. Fails as a conflict if it has a size of this

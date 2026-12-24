@@ -344,18 +344,34 @@ async fn template(
         ),
         (!config.has_agent, "does not have the guest agent enabled"),
         (config.volume("scsi0").is_none(), "has no OS disk at scsi0"),
-        (
-            config
-                .disks
-                .keys()
-                .any(|slot| slot.starts_with("scsi1 ") || slot == "scsi1"),
-            "has a disk at scsi1, where the systems' data disks go",
-        ),
     ];
-    let mut is_good = true;
-    for (_, problem) in problems.iter().filter(|(is_so, _)| *is_so) {
+    let problems = problems.into_iter().filter(|(is_so, _)| *is_so);
+    let mut problems: Vec<String> = problems.map(|(_, problem)| problem.into()).collect();
+    // Every system would get a copy, and is given up with a disk that is not
+    // known. Unused volumes are not copied.
+    let mut cloud_inits = 0;
+    for (slot, disk) in &config.disks {
+        cloud_inits += u32::from(disk.is_cloud_init);
+        let is_cd = disk.options.get("media").is_some_and(|m| m == "cdrom");
+        let is_known = match &disk.volume {
+            None => is_cd,
+            Some(_) if disk.is_cloud_init => cloud_inits == 1,
+            Some(_) => slot == "scsi0",
+        };
+        if slot.split(' ').next() == Some("scsi1") {
+            problems.push("has a disk at scsi1, where the systems' data disks go".into());
+        } else if !is_known {
+            problems.push(format!(
+                "has a disk at {slot}, and may have none but its OS disk and one cloud-init drive"
+            ));
+        }
+    }
+    for extra in &config.extras {
+        problems.push(format!("has {extra} set, and every system would get that"));
+    }
+    let is_good = problems.is_empty();
+    for problem in problems {
         findings.error(format!("the template {vmid} {problem}"));
-        is_good = false;
     }
     if is_good {
         findings.ok(format!("the template {vmid} can be used"));

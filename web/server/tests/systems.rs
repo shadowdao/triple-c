@@ -6,7 +6,7 @@ use serde_json::{json, Value};
 use triple_c_web::auth::session;
 use triple_c_web::error::ApiError;
 use triple_c_web::routes::router;
-use triple_c_web::systems::{self, State};
+use triple_c_web::systems::{self, State, SystemId};
 use uuid::Uuid;
 
 mod common;
@@ -73,12 +73,27 @@ async fn owners_see_their_systems_by_name() {
 
     let first = last_seen().await;
     assert!((Utc::now() - first).abs() < TimeDelta::seconds(30));
+    // Without a machine of the service's there is nothing to say about one.
+    let system = |id: SystemId, name: &str, last_seen: Value| {
+        json!({
+            "id": id.0, "name": name, "state": "unreachable", "connected": false,
+            "last_seen": last_seen, "size": null, "platform": null, "created_at": null,
+            "step": null, "error": null,
+        })
+    };
     let expected = json!([
-        { "id": old.0, "name": "box", "connected": false, "last_seen": first.to_rfc3339() },
-        { "id": new.0, "name": "new", "connected": false, "last_seen": null },
+        system(old, "box", json!(first.to_rfc3339())),
+        system(new, "new", Value::Null),
     ]);
     let mut shown: Value = client.get("/api/systems").await.json();
+    let one = client.get(&format!("/api/systems/{}", new.0)).await.json();
+    assert_eq!(one, shown[1]);
     shown[0]["last_seen"] = json!(first.to_rfc3339());
+    for system in shown.as_array_mut().unwrap() {
+        let created = system["created_at"].take();
+        let created = DateTime::parse_from_rfc3339(created.as_str().unwrap()).unwrap();
+        assert!((Utc::now() - created.to_utc()).abs() < TimeDelta::seconds(30));
+    }
     assert_eq!(shown, expected);
 
     // Noted at most once a minute.

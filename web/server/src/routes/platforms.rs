@@ -11,6 +11,7 @@ use chrono::{SubsecRound, Utc};
 use reqwest::Certificate;
 use serde::Deserialize;
 use serde_json::{json, Value};
+use sqlx::{Postgres, Transaction};
 use url::Url;
 use uuid::Uuid;
 use zeroize::Zeroizing;
@@ -227,11 +228,25 @@ pub async fn create(
     let context = "cannot create a platform";
     let mut tx = state.pool.begin().await.context(context)?;
     let admin = authorize_change(&mut tx, &admin, Access::Admin, None).await?;
+    check_addresses(&mut tx, &platform).await?;
     platforms::save(&mut tx, &platform).await?;
     let entry = entry(admin, "create_platform", &platform, values(&platform));
     activity::record(&mut tx, entry).await?;
     tx.commit().await.context(context)?;
     Ok((StatusCode::CREATED, Json(shown(&platform, &[]))))
+}
+
+/// Two systems with one address would disturb each other.
+async fn check_addresses(
+    tx: &mut Transaction<'_, Postgres>,
+    platform: &Platform,
+) -> Result<(), ApiError> {
+    match platforms::shares_addresses(tx, platform).await? {
+        Some(other) => Err(ApiError::Conflict(format!(
+            "the platform {other:?} gives out some of these addresses on the same bridge"
+        ))),
+        None => Ok(()),
+    }
 }
 
 /// What the last check found is forgotten, as it was about other settings.
@@ -250,15 +265,18 @@ pub async fn update(
     let is_elsewhere = old.url.host() != new.url.host()
         || old.node != new.node
         || old.pool != new.pool
-        || old.storage != new.storage;
-    // Their guests and disks would still be where they were.
+        || old.storage != new.storage
+        || old.bridge != new.bridge;
+    // Their guests and disks would still be where they were, and their addresses
+    // in the old network.
     if is_elsewhere && platforms::systems(&mut tx, id).await? > 0 {
         return Err(ApiError::Conflict(
-            "this platform has systems, so the host of its url, its node, its pool and its \
-             storage cannot change"
+            "this platform has systems, so the host of its url, its node, its pool, its \
+             storage and its bridge cannot change"
                 .into(),
         ));
     }
+    check_addresses(&mut tx, &new).await?;
     platforms::save(&mut tx, &new).await?;
     let detail = json!({
         "old": values(&old),

@@ -9,16 +9,21 @@ use axum::Router;
 use serde_json::{json, Value};
 use sqlx::PgPool;
 use triple_c_web::crypto::check_key;
-use triple_c_web::platforms::{self, REQUIRED_ON_BRIDGE, REQUIRED_ON_POOL, REQUIRED_ON_STORAGE};
+use triple_c_web::machines;
+use triple_c_web::platforms::{
+    self, Size, REQUIRED_ON_BRIDGE, REQUIRED_ON_POOL, REQUIRED_ON_STORAGE,
+};
 use triple_c_web::routes::router;
 use triple_c_web::AppState;
 use uuid::Uuid;
 
 mod common;
 
+use common::enrol::add_system;
 use common::machine::{soon, until};
 use common::proxmox::{
     FakeProxmox, How, Statistics, API_TOKEN, BRIDGE, FIRST, NODE, POOL, STORAGE, TEMPLATE,
+    TEMPLATE_HAS,
 };
 use common::sign_in::count;
 use common::{add_user, Client, Reply};
@@ -446,7 +451,10 @@ async fn the_check_finds_a_template_that_will_not_do() {
     let id = setup.create(setup.fake.platform("Home")).await;
     let good = setup.fake.config(TEMPLATE);
     let fake = &setup.fake;
-    let changes: [(&str, &dyn Fn()); 7] = [
+    let has: Vec<&str> = good.keys().map(String::as_str).collect();
+    assert_eq!(has, TEMPLATE_HAS);
+    assert_eq!(problems(&setup.check(id).await), [""; 0]);
+    let changes: [(&str, &dyn Fn()); 10] = [
         ("build-template.sh", &|| {
             fake.set(TEMPLATE, "description", "Triple-C template version 10")
         }),
@@ -457,6 +465,15 @@ async fn the_check_finds_a_template_that_will_not_do() {
         }),
         ("a disk at scsi1", &|| {
             fake.set_pending(TEMPLATE, "scsi1", "local-zfs:vm-9000-disk-1")
+        }),
+        ("a disk at sata0", &|| {
+            fake.set(TEMPLATE, "sata0", "local-zfs:base-9000-disk-1,size=4M")
+        }),
+        ("a disk at efidisk0", &|| {
+            fake.set(TEMPLATE, "efidisk0", "local-zfs:base-9000-disk-1,size=1M")
+        }),
+        ("a disk at ide3", &|| {
+            fake.set(TEMPLATE, "ide3", "other:vm-9000-cloudinit,media=cdrom")
         }),
         ("not a template", &|| fake.unset(TEMPLATE, "template")),
         ("has no guest", &|| fake.move_to_pool(TEMPLATE, None)),
@@ -472,7 +489,93 @@ async fn the_check_finds_a_template_that_will_not_do() {
         let good: Vec<(&str, &str)> = good.iter().map(|(k, v)| (&**k, &**v)).collect();
         fake.add_guest(TEMPLATE, Some(POOL), &good);
     }
+    for (name, value) in [
+        ("net1", "virtio=BC:24:11:00:00:01,bridge=vmbr0"),
+        ("net12", "virtio=BC:24:11:00:00:01,bridge=vmbr0"),
+        ("hostpci0", "0000:01:00.0"),
+        ("usb0", "host=1234:5678"),
+        ("usb3", "spice"),
+        ("serial0", "/dev/ttyS0"),
+        ("parallel0", "/dev/parport0"),
+        ("virtiofs0", "dirid=home"),
+        ("ivshmem", "size=32"),
+        ("args", "-snapshot"),
+        ("hookscript", "local:snippets/x"),
+        ("cicustom", "network=local:snippets/x"),
+        ("onboot", "1"),
+    ] {
+        for is_pending in [false, true] {
+            match is_pending {
+                true => fake.set_pending(TEMPLATE, name, value),
+                false => fake.set(TEMPLATE, name, value),
+            }
+            let findings = setup.check(id).await;
+            let expected = format!("error: the template 9000 has {name} set");
+            let found = problems(&findings);
+            assert!(found.iter().any(|t| t.starts_with(&expected)), "{found:?}");
+            let good: Vec<(&str, &str)> = good.iter().map(|(k, v)| (&**k, &**v)).collect();
+            fake.add_guest(TEMPLATE, Some(POOL), &good);
+        }
+    }
+    fake.set(TEMPLATE, "onboot", "0");
+    // Neither is copied.
+    fake.set(TEMPLATE, "sata0", "none,media=cdrom");
+    fake.set(TEMPLATE, "unused0", "local-zfs:vm-9000-disk-1");
     assert_eq!(problems(&setup.check(id).await), [""; 0]);
+    setup.finish().await;
+}
+
+/// Two platforms for one bridge would give one address to two systems.
+#[tokio::test]
+async fn an_address_is_given_out_by_one_platform() {
+    let setup = Setup::new().await;
+    let range = |first: u8, last: u8| {
+        json!({ "addressing": {
+            "first": format!("192.0.2.{first}"), "last": format!("192.0.2.{last}"),
+            "prefix": 24, "gateway": "192.0.2.1", "dns": ["192.0.2.1"],
+        } })
+    };
+    let fields = |name: &str, network: Value| with(setup.fake.platform(name), "network", network);
+    let post = async |fields: Value| {
+        setup
+            .admin
+            .send(Method::POST, "/api/platforms", Some(fields))
+            .await
+    };
+    let first = post(fields("Home", range(10, 20))).await;
+    assert_eq!(first.status, StatusCode::CREATED, "{}", first.text());
+
+    let mut port = setup.fake.url.clone();
+    port.set_port(Some(1)).unwrap();
+    for url in [&setup.fake.url, &port] {
+        let again = with(fields("Again", range(20, 30)), "url", json!(url));
+        let again = post(again).await;
+        assert_eq!(again.status, StatusCode::CONFLICT);
+        assert!(again.text().contains("Home"), "{}", again.text());
+    }
+    // Another bridge or node may be another network, and other addresses are
+    // others.
+    let mut elsewhere = fields("Bridge", range(10, 20));
+    elsewhere["bridge"] = json!("vmbr7");
+    for good in [
+        elsewhere,
+        fields("Next", range(21, 30)),
+        fields("Dhcp", json!({ "addressing": "dhcp" })),
+    ] {
+        let reply = post(good).await;
+        assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.text());
+    }
+    // Nor by a change, while a platform is no other to itself.
+    let path = format!("/api/platforms/{}", id_of(&first));
+    let put = async |fields: Value| setup.admin.send(Method::PUT, &path, Some(fields)).await;
+    assert_eq!(
+        put(fields("Home", range(10, 21))).await.status,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        put(fields("Home", range(10, 19))).await.status,
+        StatusCode::NO_CONTENT
+    );
     setup.finish().await;
 }
 
@@ -1000,16 +1103,22 @@ async fn a_platform_in_use_stays() {
     let setup = Setup::new().await;
     let fields = setup.fake.platform("Home");
     let id = setup.create(fields.clone()).await;
-    // Stands in for the table that comes with the machines.
-    sqlx::query("CREATE TABLE IF NOT EXISTS machines (platform_id uuid REFERENCES platforms)")
-        .execute(&setup.pool)
+    let ann = add_user(&setup.pool, "ann", false, &[]).await;
+    let system = add_system(&setup.pool, ann, "box").await;
+    let size = Size {
+        id: Uuid::nil(),
+        platform_id: id,
+        name: "Small".into(),
+        cores: 1,
+        memory_mib: 2048,
+        data_gib: 1,
+    };
+    let platform = platforms::find(&setup.pool, id).await.unwrap();
+    let mut tx = setup.pool.begin().await.unwrap();
+    machines::add(&mut tx, system, &platform, &size)
         .await
         .unwrap();
-    sqlx::query("INSERT INTO machines (platform_id) VALUES ($1)")
-        .bind(id)
-        .execute(&setup.pool)
-        .await
-        .unwrap();
+    tx.commit().await.unwrap();
 
     let reply = setup.delete(format!("/api/platforms/{id}")).await;
     assert_eq!(reply.status, StatusCode::CONFLICT, "{}", reply.text());
@@ -1023,6 +1132,7 @@ async fn a_platform_in_use_stays() {
         ("node", "pve2"),
         ("pool", "other"),
         ("storage", "other"),
+        ("bridge", "vmbr7"),
     ] {
         let reply = setup
             .put(id, with(fields.clone(), field, json!(value)))

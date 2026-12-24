@@ -233,12 +233,35 @@ pub fn table() -> Vec<Route> {
                 delete(secrets::delete),
             )
         },
-        route(
-            Method::GET,
-            "/api/systems",
-            Access::SignedIn,
-            get(systems::list),
-        ),
+        // The page asks these two by itself, to show what has changed.
+        Route {
+            is_use: false,
+            ..route(
+                Method::GET,
+                "/api/systems",
+                Access::SignedIn,
+                get(systems::list),
+            )
+        },
+        Route {
+            body_limit: JSON_BODY,
+            ..route(
+                Method::POST,
+                "/api/systems",
+                Access::SignedIn,
+                post(systems::create),
+            )
+        },
+        Route {
+            object: true,
+            is_use: false,
+            ..route(
+                Method::GET,
+                "/api/systems/{id}",
+                Access::SignedIn,
+                get(systems::show),
+            )
+        },
         Route {
             object: true,
             ..route(

@@ -22,6 +22,7 @@ use uuid::Uuid;
 
 mod common;
 
+use common::creation::Site;
 use common::enrol::{add_system, authenticate, enrol, with_credential};
 use common::sign_in::count;
 use common::terminals::Setup;
@@ -351,6 +352,34 @@ async fn a_change_to_a_secret_needs_authority_when_it_is_made() {
 
             common::drop_test_db(pool).await;
         }
+    }
+}
+
+#[tokio::test]
+async fn creating_a_system_needs_authority_when_it_is_done() {
+    for lose in [
+        "UPDATE users SET blocked = true WHERE subject = 'ann'",
+        "DELETE FROM sessions",
+        "UPDATE sessions SET last_seen_at = now() - interval '13 hours'",
+    ] {
+        let site = Site::new().await;
+        let ann = site.setup.ann().await;
+        let entries = count(site.pool(), "activity").await;
+
+        let path = "/api/systems".to_owned();
+        let pending = Pending::start(&site.setup.router, &ann, Method::POST, path).await;
+        sqlx::query(sqlx::AssertSqlSafe(lose.to_owned()))
+            .execute(site.pool())
+            .await
+            .unwrap();
+        let body = json!({ "name": "box", "size_id": site.size });
+        let reply = pending.finish(body.to_string()).await;
+
+        assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "{lose}");
+        for (table, rows) in [("activity", entries), ("systems", 0), ("jobs", 0)] {
+            assert_eq!(count(site.pool(), table).await, rows, "{lose}: {table}");
+        }
+        site.finish().await;
     }
 }
 

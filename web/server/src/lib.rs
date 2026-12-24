@@ -24,6 +24,7 @@ pub mod error;
 pub mod hub;
 pub mod jobs;
 pub mod log;
+pub mod machines;
 pub mod memory;
 pub mod platforms;
 pub mod proxmox;
@@ -71,6 +72,8 @@ pub struct AppState {
     pub connect_timing: routes::ConnectTiming,
     /// The defaults, except in tests.
     pub terminal_timing: routes::TerminalTiming,
+    /// The defaults, except in tests.
+    pub machine_timing: machines::MachineTiming,
     /// Told with `notify_one` once a transaction that added a job is committed.
     pub wake_jobs: Arc<Notify>,
     /// Cancelled when the service stops. Every WebSocket must then close with
@@ -101,6 +104,7 @@ impl AppState {
             terminals: Arc::default(),
             connect_timing: routes::ConnectTiming::default(),
             terminal_timing: routes::TerminalTiming::default(),
+            machine_timing: machines::MachineTiming::default(),
             wake_jobs: Arc::default(),
             stopping: CancellationToken::new(),
             sockets: TaskTracker::new(),

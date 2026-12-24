@@ -1,7 +1,7 @@
-//! The running service, a machine that only knows tmux, and browsers.
+//! The running service, a machine that knows little but tmux, and browsers.
 
 use std::collections::BTreeMap;
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -73,11 +73,20 @@ pub struct Tmux {
     pub broken: Option<&'static str>,
     /// Commands with this word are run, but their answer makes no sense.
     pub lost: Option<&'static str>,
+    /// Whether `/workspace` cannot be written.
+    pub read_only: bool,
+    /// The user ID that commands run with, if it is not the usual one.
+    pub user_id: Option<u32>,
+    /// The version of the agent's protocol, if it is not the usual one.
+    pub protocol: Option<u32>,
+    /// How connecting to somewhere from there ends, if it is not refused.
+    pub probe: Option<i64>,
     /// The answer to the next command says that it is there, and waits.
     held: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
 }
 
-/// An agent on a machine where tmux is the only program. What is typed in a
+/// An agent on a machine where tmux is the only program, but for what tells
+/// whether the machine is well. What is typed in a
 /// terminal is shown to everybody attached to it, but for a few words.
 #[derive(Clone, Default)]
 pub struct Fake {
@@ -95,6 +104,7 @@ impl Fake {
 
     pub fn agent(&self) -> Agent {
         let router = Router::new()
+            .route("/v1/health", get(health))
             .route("/v1/exec", post(exec))
             .route("/v1/exec/{id}/resize", post(resize))
             .route("/v1/attach", get(attach))
@@ -159,6 +169,17 @@ impl Fake {
             }
         }
         let words: Vec<&str> = command.iter().map(String::as_str).collect();
+        match words[..] {
+            ["id", "-u"] => return (format!("{}\n", tmux.user_id.unwrap_or(1000)), 0),
+            ["sh", "-c", script] if script.contains("mktemp") => {
+                assert!(script.contains("/workspace /home/claude"), "{script}");
+                return (String::new(), tmux.read_only.into());
+            }
+            ["timeout", "3", "bash", "-c", _, _, _] => {
+                return (String::new(), tmux.probe.unwrap_or(1))
+            }
+            _ => {}
+        }
         if let ["sh", "-c", script] = words[..] {
             assert!(script.contains("display-message"), "not the listing");
             let line = |(key, session): (&String, &Session)| {
@@ -208,6 +229,11 @@ impl Fake {
             _ => panic!("an unexpected command: {command:?}"),
         }
     }
+}
+
+async fn health(State(fake): State<Fake>) -> Json<Value> {
+    let protocol = fake.tmux().protocol.unwrap_or(1);
+    Json(json!({ "agent": "fake", "version": "0.0.0", "protocol": protocol }))
 }
 
 async fn exec(
@@ -357,18 +383,32 @@ impl Setup {
     }
 
     pub async fn with(timing: TerminalTiming) -> Setup {
+        let mut setup = Setup::empty(|state| state.terminal_timing = timing).await;
+        let (system, machine) = setup.system(setup.ann, "box", &setup.fake).await;
+        (setup.system, setup.machine) = (system, Some(machine));
+        setup
+    }
+
+    /// Without a system. `change` has the last word on the service's state.
+    pub async fn empty(change: impl FnOnce(&mut AppState)) -> Setup {
+        Setup::empty_at(Ipv4Addr::LOCALHOST, change).await
+    }
+
+    /// As [`Self::empty`], at an address of this machine's.
+    pub async fn empty_at(ip: Ipv4Addr, change: impl FnOnce(&mut AppState)) -> Setup {
         let pool = super::test_db().await;
         let mut state = super::state(pool.clone());
-        state.terminal_timing = timing;
+        state.installation = triple_c_web::platforms::installation(&pool).await.unwrap();
         state.connect_timing = ConnectTiming {
             goodbye: Duration::from_millis(300),
             ..ConnectTiming::default()
         };
+        change(&mut state);
         let router = router(state.clone());
         let socket = TcpSocket::new_v4().unwrap();
         // Those it accepts have the same.
         socket.set_send_buffer_size(SOCKET_BUFFER).unwrap();
-        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        socket.bind((ip, 0).into()).unwrap();
         let listener = socket.listen(64).unwrap();
         let address = listener.local_addr().unwrap();
         let (stop, stopped) = oneshot::channel::<()>();
@@ -383,7 +423,7 @@ impl Setup {
         let server = serve(listener, router.clone(), stopped, closing, hour, hour);
         let server = tokio::spawn(server);
         let ann = add_user(&pool, "ann", false, &[]).await;
-        let mut setup = Setup {
+        Setup {
             pool,
             state,
             router,
@@ -394,10 +434,7 @@ impl Setup {
             machine: None,
             stop: Some(stop),
             server,
-        };
-        let (system, machine) = setup.system(ann, "box", &setup.fake).await;
-        (setup.system, setup.machine) = (system, Some(machine));
-        setup
+        }
     }
 
     /// A connected system of `owner`.

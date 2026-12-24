@@ -1,4 +1,5 @@
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{TimeDelta, Utc};
@@ -8,6 +9,8 @@ use tracing_subscriber::util::SubscriberInitExt;
 use triple_c_web::auth::session;
 use triple_c_web::config::{self, Config};
 use triple_c_web::crypto::{self, Sealer};
+use triple_c_web::jobs::JobTiming;
+use triple_c_web::machines::MachineWork;
 use triple_c_web::{activity, db, jobs, log, platforms, routes, serve, AppState};
 
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
@@ -15,7 +18,7 @@ const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 const GRACE: Duration = Duration::from_secs(10);
 /// How long the WebSockets have that opened while the service was stopping, once
 /// the running requests are done. With `GRACE` and what
-/// `AppState::close_sockets` takes, this must stay below the
+/// `AppState::close` takes, this must stay below the
 /// `stop_grace_period` of 15 seconds.
 const LAST_SOCKETS: Duration = Duration::from_secs(1);
 /// How long a client has to send the headers of a request.
@@ -71,7 +74,14 @@ async fn run() -> Result<(), String> {
         REPORT_EVERY,
     ));
     let app = triple_c_web::app(state.clone());
-    let closing = state.close_sockets();
+    let jobs = tokio::spawn(jobs::work(
+        state.pool.clone(),
+        Arc::new(MachineWork(state.clone())),
+        state.wake_jobs.clone(),
+        JobTiming::default(),
+        state.stopping.clone(),
+    ));
+    let closing = state.close(jobs);
     serve::serve(listener, app, stop, closing, HEADER_TIMEOUT, GRACE).await;
     let _ = tokio::time::timeout(LAST_SOCKETS, state.sockets.wait()).await;
     Ok(())

@@ -1,5 +1,6 @@
 //! How a platform's systems are on the network.
 
+use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr};
 
 use ipnet::{IpNet, Ipv4Net};
@@ -48,7 +49,9 @@ pub enum Word {
     Dhcp,
 }
 
-/// Addresses that the service gives out itself.
+/// Addresses that the service gives out itself. Only the admin can know whether
+/// others have them: another platform on the same network too, unless it is on
+/// the same bridge at the same host, which is noticed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StaticRange {
@@ -68,6 +71,13 @@ impl StaticRange {
         (u32::from(self.first)..=u32::from(self.last))
             .map(Ipv4Addr::from)
             .filter(|address| !self.except.contains(address) && *address != self.gateway)
+    }
+
+    /// Whether a system with this address, which it may have from an older range,
+    /// is in the network of the gateway.
+    pub fn reaches(&self, address: Ipv4Addr) -> bool {
+        let net = Ipv4Net::new(self.gateway, self.prefix);
+        net.is_ok_and(|net| net.contains(&address)) && address != self.gateway
     }
 }
 
@@ -139,6 +149,17 @@ impl Network {
                     port: to.port,
                 })
                 .collect(),
+        }
+    }
+
+    /// Whether there is an address that both would give to a system.
+    pub fn shares_addresses(&self, other: &Network) -> bool {
+        match (&self.addressing, &other.addressing) {
+            (Addressing::Static(ours), Addressing::Static(theirs)) => {
+                let theirs: HashSet<Ipv4Addr> = theirs.addresses().collect();
+                ours.addresses().any(|address| theirs.contains(&address))
+            }
+            _ => false,
         }
     }
 

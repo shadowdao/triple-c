@@ -459,6 +459,10 @@ pub struct VmConfig {
     pub net0: Option<Net0>,
     /// Whether there is a first network card that `net0` cannot say all of.
     pub(super) has_odd_net0: bool,
+    /// The settings, also pending ones, that give the VM what no system may
+    /// have: another network card, which our firewall does not cover; a device,
+    /// a file or a program of the host; or a start of its own.
+    pub extras: BTreeSet<String>,
 }
 
 impl VmConfig {
@@ -487,6 +491,9 @@ impl VmConfig {
                 disks.insert(format!("{slot} (pending)"), disk);
             }
         }
+        let extras = now.iter().chain(later);
+        let extras = extras.filter(|(name, value)| is_extra(name, value));
+        let extras = extras.map(|(name, _)| name.clone()).collect();
         let names: BTreeSet<&String> = now.keys().chain(later.keys()).collect();
         let pending = names
             .into_iter()
@@ -509,6 +516,7 @@ impl VmConfig {
             pending,
             has_odd_net0: net0 == Some(None),
             net0: net0.flatten(),
+            extras,
         })
     }
 
@@ -546,11 +554,29 @@ fn is_drive(name: &str) -> bool {
     const KINDS: [&str; 7] = [
         "ide", "sata", "scsi", "virtio", "efidisk", "tpmstate", "unused",
     ];
-    KINDS.iter().any(|kind| {
-        name.strip_prefix(kind).is_some_and(|number| {
-            !number.is_empty() && number.chars().all(|digit| digit.is_ascii_digit())
-        })
+    KINDS.iter().any(|kind| is_numbered(name, kind))
+}
+
+/// Whether `name` is `kind` with a number, such as `scsi0`.
+fn is_numbered(name: &str, kind: &str) -> bool {
+    name.strip_prefix(kind).is_some_and(|number| {
+        !number.is_empty() && number.chars().all(|digit| digit.is_ascii_digit())
     })
+}
+
+/// See [`VmConfig::extras`].
+fn is_extra(name: &str, value: &Value) -> bool {
+    match name {
+        "net0" => false,
+        "onboot" => flag(value),
+        // The last two are the host's memory, and its files for cloud-init.
+        "args" | "hookscript" | "ivshmem" | "cicustom" => true,
+        // Anything else is a device of the host.
+        _ if is_numbered(name, "serial") => text(value).as_deref() != Some("socket"),
+        _ => ["net", "hostpci", "usb", "parallel", "virtiofs"]
+            .iter()
+            .any(|kind| is_numbered(name, kind)),
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

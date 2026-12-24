@@ -269,6 +269,8 @@ async fn the_health_check_refuses_another_answer() {
 mod binary {
     use std::process::{Child, Command, Stdio};
 
+    use triple_c_web::jobs::{self, JobKind};
+
     use super::*;
 
     /// The service's binary, set up to listen on `address`.
@@ -386,6 +388,29 @@ mod binary {
         tokio::time::timeout(Duration::from_secs(20), pruned)
             .await
             .expect("not everything that has expired was removed");
+        service.stop("-TERM").await;
+        common::drop_test_db(pool).await;
+    }
+
+    /// One that cannot come to much: its system has no machine.
+    #[tokio::test]
+    async fn jobs_are_worked_on() {
+        let pool = common::test_db().await;
+        let ann = common::add_user(&pool, "ann", false, &[]).await;
+        let system = common::enrol::add_system(&pool, ann, "box").await;
+        let mut tx = pool.begin().await.unwrap();
+        let (kind, actor) = (JobKind::Create, common::jobs::actor());
+        let job = jobs::enqueue(&mut tx, system, kind, serde_json::json!({}), actor);
+        job.await.unwrap();
+        tx.commit().await.unwrap();
+
+        let address = free_address().await;
+        let url = url_of(&pool).await;
+        let service = Service(command(address, url.as_str()).spawn().unwrap());
+
+        let (state, error) = common::jobs::ended(&pool, system).await;
+        assert_eq!(state, "failed");
+        assert_eq!(error.as_deref(), Some("the system has no machine"));
         service.stop("-TERM").await;
         common::drop_test_db(pool).await;
     }

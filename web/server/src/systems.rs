@@ -169,18 +169,27 @@ pub async fn find(
 pub struct Listed {
     pub id: SystemId,
     pub name: String,
+    pub created_at: DateTime<Utc>,
     /// When a machine last proved to be this system.
     pub last_seen: Option<DateTime<Utc>>,
 }
 
-/// The systems of `user`, by name. An admin too gets only their own.
-pub async fn list(db: impl PgExecutor<'_>, user: &CurrentUser) -> Result<Vec<Listed>> {
+/// The systems of `user`, by name, or `only` one of them. An admin too gets only
+/// their own.
+pub async fn list(
+    db: impl PgExecutor<'_>,
+    user: &CurrentUser,
+    only: Option<SystemId>,
+) -> Result<Vec<Listed>> {
     sqlx::query_as(
-        "SELECT s.id, s.name,
+        "SELECT s.id, s.name, s.created_at,
                 (SELECT max(last_seen_at) FROM credentials WHERE system_id = s.id) AS last_seen
-         FROM systems s WHERE s.owner_id = $1 ORDER BY s.name, s.id",
+         FROM systems s
+         WHERE s.owner_id = $1 AND ($2::uuid IS NULL OR s.id = $2)
+         ORDER BY s.name, s.id",
     )
     .bind(user.id)
+    .bind(only)
     .fetch_all(db)
     .await
     .context("cannot list systems")
@@ -430,6 +439,25 @@ async fn enrol(
     activity::record(&mut tx, entry).await?;
     tx.commit().await.context("cannot enrol a machine")?;
     Ok(Some(caller(id, state)))
+}
+
+/// The newest credential of the system that is not revoked, and is not `except`:
+/// that of the machine it has already, when another is to take its place.
+pub async fn enrolled(
+    db: impl PgExecutor<'_>,
+    system: SystemId,
+    except: Option<CredentialId>,
+) -> Result<Option<(CredentialId, State)>> {
+    sqlx::query_as(
+        "SELECT id, state FROM credentials
+         WHERE system_id = $1 AND state <> 'revoked' AND ($2::uuid IS NULL OR id <> $2)
+         ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(system)
+    .bind(except)
+    .fetch_optional(db)
+    .await
+    .context("cannot look up credentials")
 }
 
 /// Makes a pending credential the system's active one. Every other credential

@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::future::BoxFuture;
+use sqlx::postgres::PgPoolOptions;
 use sqlx::PgPool;
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
@@ -99,6 +100,8 @@ pub fn actor() -> Actor {
 
 /// One copy of the service, as far as jobs are concerned.
 pub struct Worker {
+    pool: PgPool,
+    name: String,
     stopping: CancellationToken,
     task: JoinHandle<()>,
 }
@@ -107,17 +110,38 @@ impl Worker {
     pub fn start(pool: &PgPool, work: Arc<dyn Work>, timing: JobTiming) -> Worker {
         let stopping = CancellationToken::new();
         let wake = Arc::new(Notify::new());
-        let run = jobs::work(pool.clone(), work, wake, timing, stopping.clone());
+        // The worker makes connections of its own, with these options.
+        let name = uuid::Uuid::new_v4().to_string();
+        let options = (*pool.connect_options()).clone().application_name(&name);
+        let named = PgPoolOptions::new().connect_lazy_with(options);
+        let run = jobs::work(named, work, wake, timing, stopping.clone());
         Worker {
+            pool: pool.clone(),
+            name,
             stopping,
             task: tokio::spawn(run),
         }
     }
 
-    /// As when the process is killed: nothing is given back.
+    /// As when the process is killed: nothing is given back. A query that is on
+    /// its way is still done, such as one that takes a job: after this there is
+    /// none.
     pub async fn kill(self) {
         self.task.abort();
         assert!(self.task.await.unwrap_err().is_cancelled());
+        super::machine::soon(async {
+            let theirs = "SELECT count(*) FROM pg_stat_activity WHERE application_name = $1";
+            while sqlx::query_scalar::<_, i64>(theirs)
+                .bind(&self.name)
+                .fetch_one(&self.pool)
+                .await
+                .unwrap()
+                > 0
+            {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await;
     }
 
     /// As when the service is stopped.
@@ -189,5 +213,16 @@ pub async fn ended(pool: &PgPool, system: SystemId) -> (String, Option<String>) 
             }
         }
     };
-    super::machine::soon(waiting).await
+    if let Ok(last) = tokio::time::timeout(Duration::from_secs(20), waiting).await {
+        return last;
+    }
+    let job: Option<String> = sqlx::query_scalar(
+        "SELECT (to_jsonb(j) || jsonb_build_object('now', now()))::text FROM jobs j
+         WHERE system_id = $1 ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(system)
+    .fetch_optional(pool)
+    .await
+    .unwrap();
+    panic!("it hangs: {job:?}");
 }

@@ -74,7 +74,7 @@ jobs:
             2>/dev/null | head -n1 || true)
           docker run -d --name "$PG_NAME" --network "${NETWORK:-bridge}" \
             -e POSTGRES_USER=tcw -e POSTGRES_PASSWORD=tcw -e POSTGRES_DB=tcw \
-            postgres:18-alpine
+            postgres:18-alpine -c max_connections=300
           # Over TCP: the temporary server that runs while the database is
           # being initialised listens on the Unix socket only.
           for _ in $(seq 60); do

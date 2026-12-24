@@ -17,8 +17,13 @@ use triple_c_web::config::Config;
 use triple_c_web::AppState;
 use uuid::Uuid;
 
+pub mod cases;
+pub mod creation;
 pub mod enrol;
+pub mod gate;
+pub mod https;
 pub mod jobs;
+pub mod journal;
 pub mod log;
 pub mod machine;
 pub mod provider;

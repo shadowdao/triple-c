@@ -564,7 +564,9 @@ impl Running {
         })
     }
 
-    fn step_age(&self) -> Duration {
+    /// How long the job has been at this step, over all tries, without the time
+    /// in which nobody had it, such as while the service was down.
+    pub fn step_age(&self) -> Duration {
         self.age.0 + self.age.1.elapsed()
     }
 }

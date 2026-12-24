@@ -20,27 +20,48 @@ use axum::body::{to_bytes, Body};
 use axum::http::{header, HeaderMap, Method, Request, Response, StatusCode};
 use hyper::body::Incoming;
 use hyper::ext::ReasonPhrase;
-use hyper_util::rt::TokioIo;
-use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, IsCa, KeyPair};
 use serde_json::{json, Map, Value};
 use sha2::{Digest as _, Sha256};
-use tokio::net::TcpListener;
 use tokio::time::Instant;
-use tokio_rustls::rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
-use tokio_rustls::rustls::{self, ServerConfig};
-use tokio_rustls::TlsAcceptor;
 use tokio_util::sync::CancellationToken;
 use triple_c_web::platforms::{REQUIRED_ON_BRIDGE, REQUIRED_ON_POOL, REQUIRED_ON_STORAGE};
 use triple_c_web::proxmox::{ApiToken, NodeName, Proxmox, Vmid};
 use url::Url;
 
+use super::https::Https;
+
 /// Not one that any Proxmox has given out.
 pub const API_TOKEN: &str = "tcw@pve!web=feedc0de-0000-4000-8000-fa4efa4efa4e";
-pub const NODE: &str = "pve";
+pub const NODE: &str = "node1";
 pub const POOL: &str = "tcw";
 pub const STORAGE: &str = "local-zfs";
 pub const BRIDGE: &str = "vmbr0";
 pub const TEMPLATE: u32 = 9000;
+/// All settings of the template that `build-template.sh` makes.
+pub const TEMPLATE_HAS: [&str; 22] = [
+    "agent",
+    "boot",
+    "ciupgrade",
+    "cores",
+    "cpu",
+    "description",
+    "ide2",
+    "ipconfig0",
+    "machine",
+    "memory",
+    "meta",
+    "name",
+    "net0",
+    "ostype",
+    "scsi0",
+    "scsihw",
+    "serial0",
+    "smbios1",
+    "tags",
+    "template",
+    "vga",
+    "vmgenid",
+];
 /// What is left on a volume that was pulled from a running VM.
 pub const TORN: &[u8] = b"torn";
 /// The VMIDs that [`FakeProxmox::platform`] gives to systems.
@@ -54,6 +75,8 @@ pub enum How {
     Refuse(u16),
     /// It is done, and the connection ends before the answer.
     LoseAnswer,
+    /// It is done, and the answer is not Proxmox's.
+    Garble,
     /// Its task fails, and nothing is done. A call without a task is refused.
     FailTask,
     /// Its task is killed halfway. A change of the configuration leaves half of
@@ -116,6 +139,8 @@ pub struct Seen {
 }
 
 type Meanwhile = Box<dyn FnOnce(&FakeProxmox) + Send>;
+type IsIt = Box<dyn Fn(&str) -> bool + Send>;
+type OnFirst = Box<dyn FnOnce(&FakeProxmox, usize) + Send>;
 type Answer = Arc<dyn Fn(&Seen) -> Response<Body> + Send + Sync>;
 
 #[derive(Clone)]
@@ -162,11 +187,21 @@ struct State {
     is_killed: bool,
     calls: Vec<String>,
     meanwhile: BTreeMap<usize, Meanwhile>,
+    on_first: Option<(IsIt, OnFirst)>,
     failures: BTreeMap<usize, How>,
     fail_from: Option<(usize, How)>,
     away_until: Option<Instant>,
+    /// The answer to the first call with this in it is lost, and its task takes
+    /// so long.
+    lose_answer_to: Option<(&'static str, Duration)>,
+    /// So many calls with this in them are refused.
+    refuse: Vec<(&'static str, usize)>,
     task_time: Duration,
+    /// Of the next task alone.
+    next_task_time: Option<Duration>,
     ignores_shutdown: bool,
+    hides_power: bool,
+    is_mute: bool,
     hook: Option<Hook>,
     answer: Option<Answer>,
 }
@@ -226,30 +261,11 @@ impl FakeProxmox {
     /// With a template and nothing else, and a token that may do what it
     /// should.
     pub async fn start() -> FakeProxmox {
-        let mut ca = CertificateParams::new(Vec::new()).unwrap();
-        ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-        let ca = CertifiedIssuer::self_signed(ca, KeyPair::generate().unwrap()).unwrap();
-        let key = KeyPair::generate().unwrap();
-        let certificate = CertificateParams::new(vec!["127.0.0.1".into()])
-            .unwrap()
-            .signed_by(&key, &ca)
-            .unwrap();
-        let key = PrivateKeyDer::from(PrivatePkcs8KeyDer::from(key.serialize_der()));
-        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-        let tls = ServerConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_no_client_auth()
-            .with_single_cert(vec![certificate.der().clone()], key)
-            .unwrap();
-        let tls = TlsAcceptor::from(Arc::new(tls));
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-
+        let https = Https::listen().await;
         let names = |names: &[&str]| names.iter().map(|name| name.to_string()).collect();
         let fake = FakeProxmox {
-            url: Url::parse(&format!("https://{address}")).unwrap(),
-            ca: ca.pem(),
+            url: https.url.clone(),
+            ca: https.ca.clone(),
             state: Arc::new(Mutex::new(State {
                 guests: BTreeMap::new(),
                 volumes: BTreeMap::new(),
@@ -280,17 +296,24 @@ impl FakeProxmox {
                 frozen: BTreeMap::new(),
                 is_killed: false,
                 meanwhile: BTreeMap::new(),
+                on_first: None,
                 calls: Vec::new(),
                 failures: BTreeMap::new(),
                 fail_from: None,
                 away_until: None,
+                lose_answer_to: None,
+                refuse: Vec::new(),
                 task_time: Duration::from_millis(10),
+                next_task_time: None,
                 ignores_shutdown: false,
+                hides_power: false,
+                is_mute: false,
                 hook: None,
                 answer: None,
             })),
         };
-        let disk = format!("{STORAGE}:base-{TEMPLATE}-disk-0,discard=on,iothread=1,size=3G,ssd=1");
+        // As `build-template.sh` left it on a real node.
+        let disk = format!("{STORAGE}:base-{TEMPLATE}-disk-0,discard=on,iothread=1,size=20G,ssd=1");
         fake.add_guest(
             TEMPLATE,
             Some(POOL),
@@ -299,42 +322,39 @@ impl FakeProxmox {
                 ("template", "1"),
                 ("tags", "triple-c-template"),
                 ("description", "Triple-C template version 1\nmade today"),
-                ("agent", "enabled=1"),
+                ("agent", "enabled=1,fstrim_cloned_disks=1"),
+                ("ciupgrade", "0"),
                 ("cores", "2"),
+                ("cpu", "x86-64-v2-AES"),
+                ("ipconfig0", "ip=dhcp"),
+                ("machine", "q35"),
                 ("memory", "2048"),
+                ("ostype", "l26"),
+                ("serial0", "socket"),
+                ("smbios1", "uuid=00000000-0000-4000-8000-000000009000"),
+                ("vga", "serial0"),
                 ("scsihw", "virtio-scsi-single"),
                 ("boot", "order=scsi0"),
                 ("net0", "virtio=BC:24:11:00:00:00,bridge=vmbr0"),
+                ("meta", "creation-qemu=10.1.2,ctime=1766000000"),
+                ("vmgenid", "00000000-0000-4000-8000-000000009001"),
                 ("scsi0", &disk),
                 (
                     "ide2",
-                    &format!("{STORAGE}:vm-{TEMPLATE}-cloudinit,media=cdrom,size=4M"),
+                    &format!("{STORAGE}:vm-{TEMPLATE}-cloudinit,media=cdrom"),
                 ),
             ],
         );
         fake.write(&format!("{STORAGE}:base-{TEMPLATE}-disk-0"), b"template");
 
-        let serving = fake.clone();
-        tokio::spawn(async move {
-            while let Ok((connection, _)) = listener.accept().await {
-                if serving.lock().is_away() {
-                    continue;
-                }
-                let (tls, fake) = (tls.clone(), serving.clone());
-                tokio::spawn(async move {
-                    let Ok(connection) = tls.accept(connection).await else {
-                        return;
-                    };
-                    let service = hyper::service::service_fn(move |request| {
-                        let fake = fake.clone();
-                        async move { fake.serve(request).await }
-                    });
-                    let _ = hyper::server::conn::http1::Builder::new()
-                        .serve_connection(TokioIo::new(connection), service)
-                        .await;
-                });
-            }
-        });
+        let (away, serving) = (fake.clone(), fake.clone());
+        https.serve(
+            move || away.lock().is_away(),
+            move |request| {
+                let fake = serving.clone();
+                async move { fake.serve(request).await }
+            },
+        );
         fake
     }
 
@@ -379,7 +399,19 @@ impl FakeProxmox {
         self.lock().failures.insert(call, how);
     }
 
-    /// Every call from the `call`-th on goes wrong, until [`Self::recover`].
+    /// The answer to the next call with `text` in it is lost, while its task
+    /// takes `time`.
+    pub fn lose_answer_to(&self, text: &'static str, time: Duration) {
+        self.lock().lose_answer_to = Some((text, time));
+    }
+
+    /// The next `times` calls with `text` in them are refused.
+    pub fn refuse(&self, text: &'static str, times: usize) {
+        self.lock().refuse.push((text, times));
+    }
+
+    /// Every call from the `call`-th on goes wrong, until [`Self::recover`]. If
+    /// it is their tasks that fail, calls without one are done as usual.
     pub fn fail_from(&self, call: usize, how: How) {
         self.lock().fail_from = Some((call, how));
     }
@@ -397,7 +429,17 @@ impl FakeProxmox {
         self.lock().meanwhile.insert(call, Box::new(what));
     }
 
-    /// Every call that was counted, such as `POST /nodes/pve/qemu/8200/config
+    /// Something that is done with the number of the first call that `is_it`, just
+    /// before it counts, such as [`Self::fail`].
+    pub fn on_first(
+        &self,
+        is_it: impl Fn(&str) -> bool + Send + 'static,
+        what: impl FnOnce(&FakeProxmox, usize) + Send + 'static,
+    ) {
+        self.lock().on_first = Some((Box::new(is_it), Box::new(what)));
+    }
+
+    /// Every call that was counted, such as `POST /nodes/node1/qemu/8200/config
     /// cores=2 digest=…`. Of a file for the guest only the length is in it.
     pub fn calls(&self) -> Vec<String> {
         self.lock().calls.clone()
@@ -438,6 +480,16 @@ impl FakeProxmox {
     /// Whether VMs do nothing when they are asked to shut down.
     pub fn ignore_shutdown(&self, ignore: bool) {
         self.lock().ignores_shutdown = ignore;
+    }
+
+    /// Whether no guest agent answers.
+    pub fn mute_agents(&self, mute: bool) {
+        self.lock().is_mute = mute;
+    }
+
+    /// Whether Proxmox does not know which VMs run.
+    pub fn hide_power(&self, hide: bool) {
+        self.lock().hides_power = hide;
     }
 
     pub fn set_version(&self, version: &str) {
@@ -688,7 +740,19 @@ impl FakeProxmox {
         }
 
         let gone = || Err(io::Error::other("no answer"));
-        let (how, answer, meanwhile) = {
+        let first = {
+            let mut state = self.lock();
+            let number = state.calls.len() + 1;
+            let is_away = state.is_away();
+            let first = state
+                .on_first
+                .take_if(|(is_it, _)| !is_away && is_it(&call));
+            first.map(|(_, what)| (what, number))
+        };
+        if let Some((what, number)) = first {
+            what(self, number);
+        }
+        let (how, is_lasting, answer, meanwhile) = {
             let mut state = self.lock();
             if state.is_away() {
                 return gone();
@@ -698,8 +762,19 @@ impl FakeProxmox {
             let from = state.fail_from.filter(|(from, _)| number >= *from);
             let how = state.failures.get(&number).copied();
             let meanwhile = state.meanwhile.remove(&number);
-            let how = how.or(from.map(|(_, how)| how));
-            (how, state.answer.clone(), meanwhile)
+            let is_lasting = how.is_none();
+            let mut how = how.or(from.map(|(_, how)| how));
+            if let Some((_, time)) = state.lose_answer_to.filter(|(t, _)| call.contains(t)) {
+                state.lose_answer_to = None;
+                how = Some(How::LoseAnswer);
+                state.next_task_time = Some(time);
+            }
+            let mut refused = state.refuse.iter_mut();
+            if let Some((_, times)) = refused.find(|(text, n)| *n > 0 && call.contains(text)) {
+                *times -= 1;
+                how = Some(How::Refuse(500));
+            }
+            (how, is_lasting, state.answer.clone(), meanwhile)
         };
         if let Some(meanwhile) = meanwhile {
             meanwhile(self);
@@ -735,12 +810,15 @@ impl FakeProxmox {
             return Ok(refusal(Refusal(501, message.into())));
         }
 
-        let result = self.act(&head.method, &path, parameters, how);
+        let result = self.act(&head.method, &path, parameters, how, is_lasting);
         if let Some(How::Late(time)) = how {
             tokio::time::sleep(time).await;
         }
         if matches!(how, Some(How::LoseAnswer)) {
             return gone();
+        }
+        if matches!(how, Some(How::Garble)) {
+            return Ok(Response::new(Body::from("<html>a proxy</html>")));
         }
         Ok(match result {
             Ok(data) => Response::new(Body::from(json!({ "data": data }).to_string())),
@@ -754,12 +832,13 @@ impl FakeProxmox {
         path: &str,
         parameters: Parameters,
         how: Option<How>,
+        is_lasting: bool,
     ) -> Result<Value, Refusal> {
         let mut state = self.lock();
         let parts: Vec<&str> = path.split('/').skip(1).collect();
         let done = state.call(method, &parts, parameters)?;
         let (kind, vmid, locks, effects) = match done {
-            Done::Data(_) if matches!(how, Some(How::FailTask | How::KillTask)) => {
+            Done::Data(_) if !is_lasting && matches!(how, Some(How::FailTask | How::KillTask)) => {
                 return refused(500, "failed by the test")
             }
             Done::Data(data) => return Ok(data),
@@ -779,12 +858,13 @@ impl FakeProxmox {
             locks,
             end: None,
         });
-        let (time, fake) = (state.task_time, self.clone());
+        let time = state.next_task_time.take().unwrap_or(state.task_time);
+        let fake = self.clone();
         tokio::spawn(async move {
             let mut end = Ok(());
-            for effect in effects {
+            for (part, effect) in effects.into_iter().enumerate() {
                 tokio::time::sleep(time).await;
-                end = fake.go_on(number - 1, effect, how);
+                end = fake.go_on(number - 1, part == 0, effect, how);
                 if end.is_err() {
                     break;
                 }
@@ -799,19 +879,31 @@ impl FakeProxmox {
     /// is answered with the name of a task that then fails (`fork_worker` around
     /// `lock_config` in `update_vm_api`, `vm_start`, `vm_stop`, `vm_shutdown` and
     /// `destroy_vm` of `Qemu.pm`).
-    fn go_on(&self, task: usize, effect: Effect, how: Option<How>) -> Result<(), String> {
+    fn go_on(
+        &self,
+        task: usize,
+        is_first: bool,
+        effect: Effect,
+        how: Option<How>,
+    ) -> Result<(), String> {
         let mut state = self.lock();
         let (kind, vmid) = (state.tasks[task].kind, state.tasks[task].locks);
-        if matches!(how, Some(How::FailTask)) {
-            // Unlike one that is killed, it cleans up.
+        // Unlike one that is killed, a clone that fails cleans up.
+        let clean_up = |state: &mut State| {
             if kind == "qmclone" {
                 state.guests.remove(&vmid);
             }
+        };
+        if matches!(how, Some(How::FailTask)) {
+            clean_up(&mut state);
             return Err("failed by the test".into());
         }
         let mut before = state.tasks[..task].iter();
-        if state.held.contains(&vmid) || before.any(|task| task.end.is_none() && task.locks == vmid)
-        {
+        let is_locked = state.held.contains(&vmid)
+            || before.any(|task| task.end.is_none() && task.locks == vmid);
+        // It has the lock file until it ends.
+        if is_first && is_locked {
+            clean_up(&mut state);
             // `lock_file_full` in `Tools.pm`.
             let file = format!("/var/lock/qemu-server/lock-{vmid}.conf");
             return Err(format!("can't lock file '{file}' - got timeout"));
@@ -1140,7 +1232,11 @@ impl State {
             }
             ("GET", ["status", "current"]) => {
                 let is_running = self.guest(vmid)?.off.is_some();
-                let status = if is_running { "running" } else { "stopped" };
+                let status = match is_running {
+                    _ if self.hides_power => "unknown",
+                    true => "running",
+                    false => "stopped",
+                };
                 data(json!({ "vmid": vmid, "status": status }))
             }
             ("POST", ["clone"]) => self.clone_guest(vmid, p),
@@ -1239,6 +1335,7 @@ impl State {
                 })
             }
             ("POST", ["agent", what]) => {
+                let is_mute = self.is_mute;
                 let guest = self.guest(vmid)?;
                 if !guest.config.contains_key("agent") {
                     return refused(500, "No QEMU guest agent configured");
@@ -1246,7 +1343,7 @@ impl State {
                 if guest.off.is_none() {
                     return refused(500, format!("VM {vmid} is not running"));
                 }
-                if !guest.agent_answers {
+                if !guest.agent_answers || is_mute {
                     return refused(500, "QEMU guest agent is not running");
                 }
                 let os = volume_in("scsi0", &guest.config["scsi0"]).unwrap();
@@ -1470,6 +1567,9 @@ impl State {
                 config.remove("template");
                 config.insert("name".into(), p["name"].clone());
                 config.insert("description".into(), p["description"].clone());
+                if let Some(id) = config.get_mut("smbios1") {
+                    *id = format!("uuid={}", uuid::Uuid::new_v4());
+                }
                 for (key, value) in config.iter_mut() {
                     if key.starts_with("net") {
                         let mac = format!("BC:24:11:00:{:02X}:{:02X}", new >> 8 & 0xff, new & 0xff);
