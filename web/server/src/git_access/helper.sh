@@ -1,5 +1,6 @@
 # git asks this for a login: "get" on the command line and what it wants on
-# stdin. The tokens lie beside this file, in memory.
+# stdin. The tokens lie beside this file, in memory, in the folder that this
+# runs in.
 #
 # "store" and "erase" are left alone: the file is written by Triple-C only.
 [ "$1" = get ] || exit 0
@@ -7,7 +8,7 @@
 # git says the host as the URL has it. In the file it is in lower case and
 # without the usual port.
 asked=$(sed '/^host=/ { s/:443$//; y/ABCDEFGHIJKLMNOPQRSTUVWXYZ/abcdefghijklmnopqrstuvwxyz/; }')
-found=$(printf '%s\n\n' "$asked" | git credential-store --file "${0%/*}/credentials" get)
+found=$(printf '%s\n\n' "$asked" | git credential-store --file ./credentials get)
 [ -n "$found" ] || exit 0
 
 case $asked in

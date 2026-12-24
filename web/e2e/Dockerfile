@@ -6,7 +6,7 @@ FROM ubuntu:26.04
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-        ca-certificates git openssl procps python3 tmux \
+        ca-certificates git openssl procps python3 sudo tmux \
     && rm -rf /var/lib/apt/lists/*
 
 COPY triple-c-tmux.conf /etc/triple-c/tmux.conf
@@ -14,6 +14,10 @@ COPY entrypoint-lib.sh /usr/local/lib/triple-c/entrypoint-lib.sh
 
 RUN useradd --create-home --shell /bin/bash claude \
     && install -d -o claude /workspace
+# Somebody else on the system, for whom the tests act too.
+RUN useradd --create-home --shell /bin/bash eve \
+    && echo 'claude ALL=(eve) NOPASSWD: ALL' > /etc/sudoers.d/eve \
+    && chmod 440 /etc/sudoers.d/eve
 USER claude
 WORKDIR /tmp
 ENV TCW_DISPOSABLE=1

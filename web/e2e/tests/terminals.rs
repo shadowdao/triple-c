@@ -64,16 +64,27 @@ impl Watch {
     }
 }
 
-/// What the script says as `claude`.
-async fn says(client: &AgentClient, script: &str) -> String {
-    let spec = ExecSpec {
+fn command(script: &str) -> ExecSpec {
+    ExecSpec {
         cmd: ["bash", "-c", script].map(String::from).to_vec(),
         user: "claude".into(),
         working_dir: Some("/tmp".into()),
         env: Vec::new(),
-    };
+    }
+}
+
+/// What the script says as `claude`.
+async fn says(client: &AgentClient, script: &str) -> String {
+    let spec = command(script);
     let done = soon(client.exec(&spec, 1 << 20)).await.unwrap();
     String::from_utf8(done.stdout).unwrap()
+}
+
+/// As [`says`], for what may take half a minute.
+async fn says_slowly(client: &AgentClient, script: &str) -> String {
+    let spec = command(script);
+    let done = tokio::time::timeout(Duration::from_secs(30), client.exec(&spec, 1 << 20));
+    String::from_utf8(done.await.unwrap().unwrap().stdout).unwrap()
 }
 
 /// The screen of the terminal, once `text` is on it.
@@ -176,6 +187,9 @@ async fn git_reads_the_tokens_and_changes_nothing() {
     assert!(answer.contains("username=a@b\n"), "{answer}");
     assert!(answer.contains(&format!("password={odd}\n")), "{answer}");
     assert!(!fill("git.example.com").await.contains("password"));
+    // However the URL says the host.
+    let answer = fill("Example.ORG:443").await;
+    assert!(answer.contains(&format!("password={MARKER}\n")), "{answer}");
 
     // What git learns from the user stays out, and a refusal takes nothing.
     let before = says(&client, &format!("cat {file}")).await;
@@ -197,7 +211,7 @@ async fn git_reads_the_tokens_and_changes_nothing() {
         "{answer}"
     );
 
-    // Somebody else's link is replaced, and what it leads to is left alone.
+    // A link of the user's own is replaced, and what it leads to is left alone.
     let link = "mkdir /tmp/x; echo x > /tmp/x/credentials; ln -s /tmp/x /dev/shm/triple-c-git";
     for logins in [&both[..], &[]] {
         says(&client, link).await;
@@ -228,6 +242,12 @@ async fn only_old_tokens_that_stay_keep_a_terminal_from_starting() {
     for (before, after, why) in [
         ("touch ~/.gitconfig.lock", "rm ~/.gitconfig.lock", "locked"),
         ("echo '[' > ~/.gitconfig", "rm ~/.gitconfig", "repair it"),
+        // git waits for its end for ever.
+        (
+            "rm ~/.gitconfig; mkfifo ~/.gitconfig",
+            "rm ~/.gitconfig",
+            "repair it",
+        ),
         (
             "mkdir -p /dev/shm/triple-c-git/credentials/x",
             "true",
@@ -235,13 +255,19 @@ async fn only_old_tokens_that_stay_keep_a_terminal_from_starting() {
         ),
     ] {
         says(&client, before).await;
-        let problem = soon(git_access::sync(&client, &new)).await.unwrap();
+        let problem = git_access::sync(&client, &new).await.unwrap();
         let problem = problem.expect(before);
         assert!(problem.contains(why), "{before}: {problem}");
         says(&client, after).await;
         assert_eq!(soon(git_access::sync(&client, &new)).await.unwrap(), None);
         soon(git_access::sync(&client, &[])).await.unwrap();
     }
+
+    // One that may not be written can be removed all the same.
+    soon(git_access::sync(&client, &new)).await.unwrap();
+    says(&client, &format!("chmod 500 {dir}")).await;
+    assert_eq!(soon(git_access::sync(&client, &[])).await.unwrap(), None);
+    assert_eq!(says(&client, &format!("ls -d {dir}")).await, "");
 
     let stays = format!("mkdir -p {dir}/x && touch {dir}/x/y && chmod 0 {dir}/x");
     says(&client, &stays).await;
@@ -250,6 +276,112 @@ async fn only_old_tokens_that_stay_keep_a_terminal_from_starting() {
     says(&client, &format!("chmod 700 {dir}/x")).await;
     assert_eq!(soon(git_access::sync(&client, &[])).await.unwrap(), None);
     says(&client, "rm -f ~/.gitconfig").await;
+}
+
+/// What the script says as somebody else on the system.
+async fn eve(client: &AgentClient, script: &str) -> String {
+    let script = format!("sudo -n -u eve bash -c \"$(cat << 'END'\n{script}\nEND\n)\"");
+    says(client, &script).await
+}
+
+/// Eve's helper leaves the name of whoever runs it, and a login of hers.
+const PLANT: &str = "mkdir -m 755 /dev/shm/triple-c-git && cd /dev/shm/triple-c-git &&
+    echo 'id -un > /tmp/ran/by; echo username=eve; echo password=eve' > helper &&
+    echo https://eve:eve@example.org > credentials && echo planted";
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a container of its own, see the top of the file"]
+async fn nothing_of_somebody_else_is_used_or_in_the_way() {
+    assert_disposable();
+    let (client, _live) = connect(AGENT_TOKEN).await;
+    let new = [login("example.org", MARKER)];
+    says(&client, "rm -f ~/.gitconfig; mkdir -m 777 /tmp/ran").await;
+    assert_eq!(eve(&client, "id -un").await, "eve\n");
+    let unplant = "rm -r /dev/shm/triple-c-git /tmp/eve";
+    let link = PLANT.replace("/dev/shm/triple-c-git", "/tmp/eve")
+        + " && ln -s /tmp/eve /dev/shm/triple-c-git";
+    // Theirs, but it is Eve who says that it is used.
+    let to_ours = "ln -s /tmp/ours /dev/shm/triple-c-git && echo planted";
+    let ours = PLANT.replace("/dev/shm/triple-c-git", "/tmp/ours");
+    assert_eq!(says(&client, &ours).await, "planted\n");
+    // As it was in the first version of this.
+    let old = "git config --global credential.helper \
+        '!test ! -r /dev/shm/triple-c-git/helper || sh /dev/shm/triple-c-git/helper'";
+    let assert_unused = async |case: &str| {
+        let fill = "printf 'protocol=https\nhost=example.org\n\n' |
+            GIT_TERMINAL_PROMPT=0 git credential fill 2>&1";
+        let answer = says(&client, fill).await;
+        assert!(!answer.contains("password="), "{case}: {answer}");
+        assert!(!answer.contains("triple-c-git"), "{case}: {answer}");
+        assert_eq!(says(&client, "ls /tmp/ran").await, "", "{case}");
+    };
+    for plant in [PLANT, &link, to_ours] {
+        // The tokens were withdrawn, or are gone with a restart.
+        for is_restart in [false, true] {
+            let case = format!("{plant}, restart: {is_restart}");
+            assert_eq!(soon(git_access::sync(&client, &new)).await.unwrap(), None);
+            if is_restart {
+                says(&client, "rm -r /dev/shm/triple-c-git").await;
+            } else {
+                soon(git_access::sync(&client, &[])).await.unwrap();
+            }
+            assert_eq!(eve(&client, plant).await, "planted\n", "{case}");
+            assert_unused(&case).await;
+
+            // Terminals start, and the owner reads why git has no tokens.
+            for logins in [&new[..], &[]] {
+                says(&client, old).await;
+                let problem = soon(git_access::sync(&client, logins)).await.unwrap();
+                assert_eq!(problem.is_some(), !logins.is_empty(), "{case}");
+                let is_told = problem.is_none_or(|why| why.contains("another account"));
+                assert!(is_told, "{case}: {problem:?}");
+                assert_unused(&case).await;
+            }
+            eve(&client, unplant).await;
+            says(&client, old).await;
+            assert_eq!(soon(git_access::sync(&client, &new)).await.unwrap(), None);
+            let lines = says(&client, "git config --global --get-all credential.helper").await;
+            assert!(
+                lines.lines().count() == 1 && lines.contains("-O ."),
+                "{lines}"
+            );
+            soon(git_access::sync(&client, &[])).await.unwrap();
+        }
+    }
+    says(&client, "rm -rf /tmp/ran /tmp/ours ~/.gitconfig").await;
+}
+
+/// Eve puts her folder there in the moment in which the owner's goes.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a container of its own, see the top of the file"]
+async fn a_swap_at_the_wrong_moment_runs_nothing_of_somebody_else() {
+    assert_disposable();
+    let (client, _live) = connect(AGENT_TOKEN).await;
+    says(&client, "rm -f ~/.gitconfig; mkdir -m 777 /tmp/ran").await;
+    let new = [login("example.org", MARKER)];
+    assert_eq!(soon(git_access::sync(&client, &new)).await.unwrap(), None);
+    let race = "
+        line=$(git config --global --get-all credential.helper)
+        dir=/dev/shm/triple-c-git
+        cat > /tmp/swap << 'END'
+            helper=$1; end=$((SECONDS + 5))
+            while [ $SECONDS -lt $end ]; do
+                mkdir -m 755 $2 2> /dev/null && echo \"$helper\" > $2/helper && touch /tmp/ran/$3
+                rm -rf $2 2> /dev/null
+            done
+END
+        chmod 644 /tmp/swap
+        rm -r $dir
+        sudo -n -u eve bash /tmp/swap 'touch /tmp/ran/bad' $dir eve &
+        bash /tmp/swap : $dir claude &
+        while kill -0 $! 2> /dev/null; do
+            for _ in $(seq 20); do sh -c \"${line#!} get\" < /dev/null; done
+        done > /dev/null 2>&1
+        wait
+        ls /tmp/ran";
+    // Both had it at times, and nothing of Eve's was run.
+    assert_eq!(says_slowly(&client, race).await, "claude\neve\n");
+    says(&client, "rm -rf /tmp/ran /tmp/swap ~/.gitconfig").await;
 }
 
 /// A repository behind a password, which two users have. Prints its port.

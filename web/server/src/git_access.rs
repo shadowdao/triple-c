@@ -71,7 +71,8 @@ pub async fn sync(
             "git access could not be set up: there is no git on the system",
         )),
         6 => Ok(Some(
-            "git access could not be set up: /dev/shm on the system cannot be written",
+            "git access could not be set up: /dev/shm/triple-c-git on the system cannot be written, \
+             or belongs to another account there",
         )),
         _ => Err(AgentError::OldTokens),
     }

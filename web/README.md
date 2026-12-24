@@ -284,6 +284,8 @@ themselves. What a terminal gets is decided when it starts, by what its owner ma
   first, then the global ones, then a team's. `GET /api/systems/{id}/secrets` says which are withheld,
   and why. If git cannot be set up, the answer to the new terminal says why. Only if old git tokens
   cannot be removed is a terminal refused, because a withdrawn one could be among them.
+- If another account on the system has taken `/dev/shm/triple-c-git`, git uses nothing from there, and
+  terminals open without git tokens and say why. Only that account or root can remove it; a restart does.
 - A variable in a team's secret that only an admin may set is withheld unless an admin set the value.
   That is not known of values from before this version: an admin must save those again.
 - Bedrock credentials work only as a user's own.
