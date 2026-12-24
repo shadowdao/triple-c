@@ -1,5 +1,6 @@
 //! Creating a system whose machine is a VM. What happens if a call goes wrong is
-//! in `create_vm_failure.rs`, `create_vm_back.rs` and `create_vm_crash.rs`.
+//! in the other `create_vm_*.rs`. The slow ones hold one test each, since each
+//! file has its own time limit.
 
 use std::time::Duration;
 

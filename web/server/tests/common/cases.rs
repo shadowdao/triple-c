@@ -325,3 +325,60 @@ pub const ONCE: [How; 7] = [
 ];
 
 pub const TASKS: [How; 2] = [How::FailTask, How::KillTask];
+
+/// Somebody else is at work on the VM from the `call`-th call on, for a while.
+#[derive(Debug, Clone, Copy)]
+pub enum Busy {
+    /// Holds the lock file: tasks fail.
+    File,
+    /// Has set a lock in the configuration, as a backup does.
+    Backup,
+}
+
+pub async fn waits(site: &Site, system: SystemId, before: usize, call: At, busy: Busy) {
+    let lock = move |site: &FakeProxmox, on| match busy {
+        Busy::File => site.hold_lock(FIRST, on),
+        // Not before there is a VM.
+        Busy::Backup if !site.config(FIRST).contains_key("scsi0") => {}
+        Busy::Backup if on => site.set(FIRST, "lock", "backup"),
+        Busy::Backup => site.unset(FIRST, "lock"),
+    };
+    call.when(site, before, move |proxmox, n| {
+        proxmox.meanwhile(n, move |proxmox| lock(proxmox, true))
+    });
+    let worker = site.worker();
+    let is_long = || {
+        let begun = call.number(site, before);
+        begun.is_some_and(|begun| site.proxmox.calls().len() >= begun + 40)
+    };
+    soon(async {
+        while !is_long() && ended_already(site, system).await.is_none() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await;
+    // It waits, and neither goes back nor destroys anything.
+    lock(&site.proxmox, false);
+    ended(site.pool(), system).await;
+    worker.stop().await;
+}
+
+/// A creation, one call of which goes wrong, is finished all the same.
+pub async fn goes_on(call: At, how: How) -> Option<String> {
+    let (site, system, before) = asked().await;
+    let case = format!("{call:?} {how:?}");
+    call.when(&site, before, move |proxmox, n| proxmox.fail(n, how));
+    let worker = site.worker();
+    let (state, error) = ended(site.pool(), system).await;
+    assert_eq!(state, "done", "{case}: {error:?}");
+    worker.stop().await;
+    let hit = hit(&site, before, call);
+    let vmids = guests(&site);
+    assert_eq!(vmids.len(), 1, "{case}: {vmids:?}");
+    site.assert_whole(system, vmids[0], &case).await;
+    // Another VMID only after a clone that was killed.
+    let is_killed = matches!(how, How::KillTask) && hit.as_deref() == Some(FORWARD[0]);
+    assert_eq!(vmids[0], FIRST + u32::from(is_killed), "{case}");
+    site.finish().await;
+    hit
+}
