@@ -16,7 +16,7 @@ use common::creation::Site;
 use common::jobs::ended;
 use common::machine::{soon, until};
 use common::managed::{does, done, is_there, is_waiting, Does};
-use common::proxmox::{FakeProxmox, How, FIRST, STORAGE};
+use common::proxmox::{vmid, FakeProxmox, How, FIRST, STORAGE};
 use common::rebuild::*;
 use common::{process_id, wait_for_blocked};
 
@@ -703,6 +703,13 @@ fn adds_theirs(proxmox: &FakeProxmox, slot: &str, volume: &str) {
 /// The administrator's disk is there, the VM protected, and an administrator is
 /// told of the disk. The owner is not kept from starting the system.
 async fn assert_theirs_is_kept(site: &Site, before: &Before, volume: &str, case: &str) {
+    assert_theirs_is_shown(site, before, volume, case).await;
+    assert_eq!(does(site, Does::Stop, before.system).await, done());
+    let ended = does(site, Does::Start, before.system).await;
+    assert_eq!(ended, done(), "{case}");
+}
+
+async fn assert_theirs_is_shown(site: &Site, before: &Before, volume: &str, case: &str) {
     for _ in 0..2 {
         clean_up_is_due(site).await;
         leftover::once(site.state()).await;
@@ -716,12 +723,6 @@ async fn assert_theirs_is_kept(site: &Site, before: &Before, volume: &str, case:
     let expected = json!([{ "slot": "unused0", "volume": volume }]);
     assert_eq!(shown, expected, "{case}");
     assert_kept(site, before, case);
-    assert_eq!(does(site, Does::Stop, before.system).await, done());
-    assert_eq!(
-        does(site, Does::Start, before.system).await,
-        done(),
-        "{case}"
-    );
 }
 
 async fn run(site: &Site, sql: &'static str) {
@@ -1234,6 +1235,191 @@ async fn it_leaves_a_vm_alone_that_is_locked() {
     assert_eq!(changes(&site, &before), [""; 0]);
     assert!(error(&site, before.system).await.contains("backup"));
     site.proxmox.unset(FIRST, "lock");
+    clean_up_is_due(&site).await;
+    leftover::once(site.state()).await;
+    assert_gone(&site, &before, "").await;
+    site.finish().await;
+}
+
+/// Whatever was in the way of the drop is gone some minutes later. It is certain
+/// that the disk is still the leftover, however long that took.
+#[tokio::test]
+async fn a_drop_that_was_refused_leaves_no_doubt() {
+    for (how, cleans_up) in [
+        (None, true),
+        (None, false),
+        (Some(How::FailTask), true),
+        (Some(How::FailTask), false),
+    ] {
+        let case = format!("{how:?} {cleans_up}");
+        let (site, before) = rebuilt().await;
+        match how {
+            None => site.proxmox.refuse("delete=", 1),
+            Some(how) => site.proxmox.on_first(
+                |call| call.contains("delete="),
+                move |proxmox, number| proxmox.fail(number, how),
+            ),
+        }
+        leftover::once(site.state()).await;
+        assert_still_there(&site, &before, &case).await;
+        run(
+            &site,
+            "UPDATE leftovers SET dropped_since = dropped_since - interval '6 min'",
+        )
+        .await;
+        if cleans_up {
+            clean_up_is_due(&site).await;
+            leftover::once(site.state()).await;
+            assert_gone(&site, &before, &case).await;
+            assert_eq!(seen_as(&site, "unknown_disks").await, json!([]), "{case}");
+        }
+        let ended = does(&site, Does::Delete, before.system).await;
+        assert_eq!(ended, done(), "{case}");
+        assert_eq!(site.volumes(), [""; 0], "{case}");
+        site.finish().await;
+    }
+}
+
+/// The service has died right after it noted a drop, which was never made.
+async fn in_doubt() -> (Site, Before) {
+    let (site, before) = rebuilt().await;
+    site.proxmox.set(FIRST, "protection", "0");
+    let (client, node) = (site.proxmox.client(), common::proxmox::node());
+    let config = client.config(&node, vmid(FIRST)).await.unwrap();
+    sqlx::query(
+        "UPDATE leftovers SET is_open = true, dropped_at = $1,
+             dropped_since = clock_timestamp()",
+    )
+    .bind(config.digest.as_str())
+    .execute(site.pool())
+    .await
+    .unwrap();
+    let calls = site.proxmox.calls().len();
+    (site, Before { calls, ..before })
+}
+
+/// A crash alone keeps nobody from anything, and says nothing to an administrator.
+#[tokio::test]
+async fn a_job_goes_on_after_a_crash_if_nothing_has_changed() {
+    for what in ["delete", "rebuild", "start"] {
+        let (site, before) = in_doubt().await;
+        let system = before.system;
+        match what {
+            "delete" => {
+                assert_eq!(does(&site, Does::Delete, system).await, done());
+                assert_eq!(site.volumes(), [""; 0]);
+                site.finish().await;
+                continue;
+            }
+            "rebuild" => {
+                asks(&site, system).await;
+                let worker = site.worker();
+                assert_eq!(ended(site.pool(), system).await, done());
+                worker.stop().await;
+                assert_eq!(leftovers(&site, system).await.len(), 2);
+            }
+            _ => {
+                assert_eq!(does(&site, Does::Stop, system).await, done());
+                assert_eq!(does(&site, Does::Start, system).await, done());
+                // From then on it is certain, also much later.
+                run(
+                    &site,
+                    "UPDATE leftovers SET dropped_since = dropped_since - interval '6 min'",
+                )
+                .await;
+            }
+        }
+        assert_eq!(seen_as(&site, "unknown_disks").await, json!([]), "{what}");
+        clean_up_is_due(&site).await;
+        leftover::once(site.state()).await;
+        assert_eq!(leftovers(&site, system).await, [], "{what}");
+        assert!(!site.proxmox.volumes().contains(&before.os), "{what}");
+        assert_eq!(site.proxmox.config(FIRST)["protection"], "1", "{what}");
+        site.finish().await;
+    }
+}
+
+/// It may be somebody's by now. An administrator is shown it, and the system can
+/// be deleted once it is taken out of the VM.
+#[tokio::test]
+async fn nothing_is_deleted_or_rebuilt_with_a_disk_that_is_in_doubt() {
+    for is_same in [true, false] {
+        for what in ["delete", "rebuild"] {
+            let case = format!("{what} {is_same}");
+            let (site, before) = in_doubt().await;
+            let system = before.system;
+            site.proxmox.write(&before.os, THEIRS);
+            match is_same {
+                true => {
+                    run(
+                        &site,
+                        "UPDATE leftovers SET dropped_since = dropped_since - interval '6 min'",
+                    )
+                    .await
+                }
+                false => site.proxmox.set(FIRST, "description", "changed"),
+            }
+            let ended = match what {
+                "delete" => does(&site, Does::Delete, system).await,
+                _ => {
+                    asks(&site, system).await;
+                    let worker = site.worker();
+                    let ended = ended(site.pool(), system).await;
+                    worker.stop().await;
+                    ended
+                }
+            };
+            assert_eq!(ended.0, "failed", "{case}: {ended:?}");
+            assert!(ended.1.unwrap().contains("left alone"), "{case}");
+            assert_eq!(changes(&site, &before), [""; 0], "{case}");
+            assert_theirs_is_shown(&site, &before, &before.os, &case).await;
+            if what == "rebuild" {
+                // Whoever wanted it deleted has shut it out.
+                assert_theirs_is_kept(&site, &before, &before.os, &case).await;
+            }
+
+            site.proxmox.unset(FIRST, "unused0");
+            assert_eq!(does(&site, Does::Delete, system).await, done(), "{case}");
+            assert_eq!(site.proxmox.read(&before.os).as_deref(), Some(THEIRS));
+            site.finish().await;
+        }
+    }
+}
+
+/// Then no look says that the disk is still there, but the refusal has said it.
+#[tokio::test]
+async fn a_drop_that_was_refused_leaves_no_doubt_if_nothing_answers_after_it() {
+    let (site, before) = rebuilt().await;
+    site.proxmox.on_first(
+        |call| call.contains("delete="),
+        |proxmox, number| proxmox.fail_from(number, How::Refuse(500)),
+    );
+    leftover::once(site.state()).await;
+    assert!(site.proxmox.volumes().contains(&before.os));
+    assert_eq!(site.proxmox.config(FIRST)["protection"], "0");
+    run(
+        &site,
+        "UPDATE leftovers SET dropped_since = dropped_since - interval '6 min'",
+    )
+    .await;
+    site.proxmox.recover();
+    clean_up_is_due(&site).await;
+    leftover::once(site.state()).await;
+    assert_gone(&site, &before, "").await;
+    site.finish().await;
+}
+
+/// The look between two tries does not decide, and raises no alarm.
+#[tokio::test]
+async fn a_look_says_nothing_of_a_disk_that_is_in_doubt() {
+    let (site, before) = in_doubt().await;
+    run(
+        &site,
+        "UPDATE leftovers SET not_before = clock_timestamp() + interval '1 min'",
+    )
+    .await;
+    leftover::once(site.state()).await;
+    assert_eq!(seen_as(&site, "unknown_disks").await, json!([]));
     clean_up_is_due(&site).await;
     leftover::once(site.state()).await;
     assert_gone(&site, &before, "").await;

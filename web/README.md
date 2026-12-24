@@ -552,7 +552,8 @@ lists the leftover**, which takes about a minute. Proxmox gives the name of a di
 next one, and until then the service takes a disk of that name for the leftover and destroys it.
 
 A disk that the service does not know is never destroyed. If it is not certain that a disk is still
-the leftover, for example because the service stopped in the middle, it is not destroyed either.
+the leftover, it is not destroyed either. That is so if the service or Proxmox went away in the middle
+and came back only after more than five minutes, or if the VM was changed in between.
 `/api/admin/systems` shows such disks as `unknown_disks`, with their slot, and the log names them.
 While one is in an unused slot, the system can be started and stopped, but not rebuilt or deleted;
 with one in any other slot it is not started either. Look whose disk it is, and remove it from the VM

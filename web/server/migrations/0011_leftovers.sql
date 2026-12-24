@@ -12,7 +12,7 @@ CREATE TABLE leftovers (
     -- Whether the VM may be without its protection because of this.
     is_open     boolean NOT NULL DEFAULT false,
     -- The digest of the configuration that the volume was last asked to be dropped
-    -- with, unless it is known that this had no effect.
+    -- with, and when, unless it is known that this had no effect.
     dropped_at  text,
     dropped_since timestamptz,
     -- It was seen that the VM does not have it any more, or that may be so. What
@@ -23,7 +23,8 @@ CREATE TABLE leftovers (
     lease       uuid,
     lease_until timestamptz,
     PRIMARY KEY (system_id, volume),
-    CONSTRAINT leftovers_lease CHECK ((lease IS NULL) = (lease_until IS NULL))
+    CONSTRAINT leftovers_lease CHECK ((lease IS NULL) = (lease_until IS NULL)),
+    CONSTRAINT leftovers_dropped CHECK ((dropped_at IS NULL) = (dropped_since IS NULL))
 );
 
 -- The disks of the VM that this service did not know when it last looked, for an

@@ -22,7 +22,7 @@ use zeroize::Zeroizing;
 
 use super::power::START_CALLED;
 use super::set_up::SET_UP;
-use super::{create, delete, power, rebuild, Machine};
+use super::{create, delete, leftover, power, rebuild, Machine};
 use crate::agent::{AgentClient, ExecSpec};
 use crate::error::ApiError;
 use crate::jobs::{Job, JobKind, Next, Phase, Running, StepError, To, Work};
@@ -425,6 +425,7 @@ impl MachineWork {
         let has_others = match unused {
             Unused::Known(volume) => unknown_disk(machine, Some(os), volume, config).is_some(),
             Unused::Any => {
+                let machine = &self.settled(machine, config).await?;
                 self.save_unknown(machine, None, config).await?;
                 let unknown = unknown_disks(machine, Some(os), None, config);
                 let is_unused = |slot: &str| config.unused.contains_key(slot);
@@ -444,6 +445,17 @@ impl MachineWork {
         let call = proven.proxmox.start(&proven.owned);
         self.act(job, "starting the machine", &proven, call).await?;
         Ok(false)
+    }
+
+    /// `machine` with the leftovers that its VM certainly has, see
+    /// [`leftover::settle`]. For a job that has just looked at the VM.
+    pub(super) async fn settled(
+        &self,
+        machine: &Machine,
+        config: &VmConfig,
+    ) -> Result<Machine, StepError> {
+        let settled = leftover::settle(&self.state().pool, machine, config, None).await;
+        settled.map_err(internal)
     }
 
     /// Notes for an admin which disks the VM has that this service does not know.

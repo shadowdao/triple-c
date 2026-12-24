@@ -241,6 +241,7 @@ impl MachineWork {
     async fn prepare(&self, job: &mut Running) -> Tried {
         let machine = self.machine(job.system).await?;
         let proven = self.look(job, &machine, Marks::Tags).await?;
+        let machine = self.settled(&machine, proven.config()).await?;
         self.save_unknown(&machine, None, proven.config()).await?;
         is_as_saved(&machine, proven.config())?;
         match proven.proxmox.has_snapshots(&proven.owned).await {

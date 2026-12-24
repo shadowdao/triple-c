@@ -166,6 +166,7 @@ impl MachineWork {
                 forget(job, UNPROVEN);
                 let proven = Proven { proxmox, owned };
                 is_unlocked(proven.config())?;
+                let machine = self.settled(&machine, proven.config()).await?;
                 let os = machine.os_volume.as_ref();
                 let Some(slot) = unknown_disk(&machine, os, None, proven.config()) else {
                     return Ok(Found::Ours(Box::new(proven)));

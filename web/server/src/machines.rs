@@ -73,7 +73,8 @@ pub struct Machine {
     /// What must be in `scsi1`.
     pub data_volume: Option<VolumeId>,
     /// OS disks that rebuilds have left, which may be in an unused slot until
-    /// they are destroyed: see [`leftover`].
+    /// they are destroyed: see [`leftover`]. Not those of which it is in doubt
+    /// whether they are gone already: see [`leftover::settle`].
     pub leftovers: Vec<VolumeId>,
     /// Those of the VM that this service did not know when it last looked: a
     /// `slot` and a `volume` each. For an admin.
@@ -142,7 +143,7 @@ pub async fn find_all(
     let found: Vec<Machine> = sqlx::query_as(
         "SELECT m.*, p.name AS platform_name,
                 ARRAY(SELECT volume FROM leftovers l
-                      WHERE l.system_id = m.system_id AND NOT is_gone
+                      WHERE l.system_id = m.system_id AND NOT is_gone AND dropped_at IS NULL
                       ORDER BY since, volume) AS leftovers
          FROM machines m JOIN platforms p ON p.id = m.platform_id
          WHERE m.system_id = ANY($1)",
@@ -160,7 +161,7 @@ pub async fn on_platform(db: impl PgExecutor<'_>, platform: Uuid) -> Result<Vec<
     sqlx::query_as(
         "SELECT m.*, p.name AS platform_name,
                 ARRAY(SELECT volume FROM leftovers l
-                      WHERE l.system_id = m.system_id AND NOT is_gone
+                      WHERE l.system_id = m.system_id AND NOT is_gone AND dropped_at IS NULL
                       ORDER BY since, volume) AS leftovers
          FROM machines m JOIN platforms p ON p.id = m.platform_id
          WHERE m.platform_id = $1",
