@@ -124,7 +124,12 @@ const TESTS = {
     await opener.close();
     // Neither a key nor a click that was meant for something before it.
     await page.keyboard.press("Enter");
+    const place = await choice.boundingBox();
     await choice.click();
+    await sees(page, "That click came too soon");
+    // The next click is in the same place.
+    const now = await choice.boundingBox();
+    check(now.x === place.x && now.y === place.y, `the button went from ${place.y} to ${now.y}`);
     await pause(200);
     check(sent(way).length === 0, "it was sent without being asked for");
     check(!way.asked.some(({ path }) => path.includes("s3cret")), "the address was asked for");
@@ -218,6 +223,16 @@ const TESTS = {
       const page = await bring(world, address);
       await sees(page, said);
       check(!page.url().includes("s3cret"), "the address is still shown");
+      await page.close();
+    }
+    // Its top is that of the other pages.
+    const top = (page) => page.getByRole("navigation", { name: "Main" }).getByRole("link").allTextContents();
+    const user = way.session;
+    for (const [session, links] of [[process.env.ADMIN_SESSION, "Systems,Admin"], [user, "Systems"]]) {
+      way.session = session;
+      const page = await bring(world, "");
+      await page.locator("#account").waitFor();
+      check(String(await top(page)) === links, `at the top: ${await top(page)}`);
       await page.close();
     }
     way.meddle = ({ path }) => (path.endsWith("/ports") ? { status: 503, body: { error: "no" } } : undefined);

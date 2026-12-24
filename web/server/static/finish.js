@@ -49,6 +49,7 @@
   function say(...texts) {
     element("finish").replaceChildren();
     element("choices").replaceChildren();
+    element("too-soon").replaceChildren();
     for (const text of texts) added(element("finish"), "p", text);
   }
 
@@ -168,7 +169,7 @@
       "Go on only if you have just started this sign-in yourself. If you came here by a link that somebody gave you, close this page: the program could be signed in to an account of theirs.",
     );
     if (unknown.length > 0) added(element("finish"), "p", `These systems could not be asked: ${unknown.join(", ")}.`);
-    const tooSoon = added(element("finish"), "p", "");
+    const tooSoon = added(element("too-soon"), "p", "");
     look();
     for (const system of listening) {
       const text = `Finish it on ${system.name}, port ${port}`;

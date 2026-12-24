@@ -462,7 +462,8 @@ fn plain_text(page: &str) -> String {
         let is_end = rest.starts_with("</");
         let tag = rest;
         rest = after_tag(rest);
-        let closes_itself = tag[..tag.len() - rest.len()].ends_with("/>");
+        // In HTML only an element of SVG can.
+        let closes_itself = name == "svg" && tag[..tag.len() - rest.len()].ends_with("/>");
         if !IN_LINE.contains(&&*name) {
             text.push('\n');
         }
@@ -759,6 +760,9 @@ mod tests {
             ),
             ("a\u{202e}b\u{200b}c\u{1b}[1m\u{9b}d\0\u{feff}", "abc[1md"),
             ("<svg width=1/><p>Login failed", "Login failed"),
+            // In HTML nothing else closes itself, whatever it looks like.
+            ("<script/>code()</script>Signed in", "Signed in"),
+            ("<style a=b/>p {}</style>Signed in", "Signed in"),
             ("a\u{e0041}\u{fff9}\u{3164}\u{115f}\u{34f}\u{2800}b", "ab"),
             ("<script>never ends", ""),
             ("a<!-- never ends", "a"),
