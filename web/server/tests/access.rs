@@ -269,7 +269,7 @@ fn body_for(method: &Method, path: &str) -> Value {
             "token": "tcw@pve!web=feedc0de-0000-4000-8000-fa4efa4efa4e", "storage": "local",
             "bridge": "vmbr0", "template_vmid": 9000, "vmid_first": 8200, "vmid_last": 8209,
             "network": { "addressing": "dhcp" }, "image": "image", "max_running_cores": 1,
-            "max_running_memory_mib": 1,
+            "max_running_memory_mib": 1, "max_data_gib": null,
         }),
         ("POST", "/api/platforms/{id}/sizes") => {
             json!({ "name": "New", "cores": 1, "memory_mib": 2048, "data_gib": 1 })
@@ -277,6 +277,12 @@ fn body_for(method: &Method, path: &str) -> Value {
         _ => json!({}),
     }
 }
+
+/// The routes that are not GET and do not spend the limit on changes.
+const NOT_LIMITED: [&str; 1] = [
+    // It ends the session that it needs, and sign-ins have a limit of their own.
+    "POST /api/sign-out",
+];
 
 /// Each adds to the activity log, which is kept for a year, or costs work.
 #[tokio::test]
@@ -287,12 +293,15 @@ async fn every_change_is_limited() {
     let mut walked = 0;
 
     for route in table() {
-        let is_for_users = matches!(route.access, Access::SignedIn | Access::Admin);
-        // Signing out needs a session, and sign-ins have a limit of their own.
-        if !is_for_users || route.method == Method::GET || route.path == "/api/sign-out" {
+        let name = format!("{} {}", route.method, route.path);
+        if route.method == Method::GET || NOT_LIMITED.contains(&&*name) {
             continue;
         }
-        let name = format!("{} {}", route.method, route.path);
+        assert!(
+            matches!(route.access, Access::SignedIn | Access::Admin),
+            "{name} changes something for somebody who is no user: limit it in another way, and \
+             name it in `NOT_LIMITED` with the reason"
+        );
         // Everybody has a limit of their own.
         let user = add_user(&pool, &name, true, &[]).await;
         let client = Client::signed_in(&router, &pool, user).await;
@@ -337,6 +346,13 @@ async fn every_change_is_limited() {
         walked += 1;
     }
     assert!(walked > 15, "{walked}");
+    let there: Vec<String> = table()
+        .iter()
+        .map(|route| format!("{} {}", route.method, route.path))
+        .collect();
+    for name in NOT_LIMITED {
+        assert!(there.iter().any(|route| route == name), "{name} is gone");
+    }
 
     common::drop_test_db(pool).await;
 }

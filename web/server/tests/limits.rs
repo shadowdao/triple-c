@@ -238,7 +238,12 @@ async fn each_limit_is_refused_by_its_name() {
             site.create_as(&bob, name).await;
             site.create_as(&ann, name).await;
         }
-        assert_refused(&site.ask(&ann, "c").await, about);
+        let refused = site.ask(&ann, "c").await;
+        assert_refused(&refused, about);
+        if ["max_systems", "max_data_gib"].contains(&field) {
+            // Which is why somebody may find nothing that takes so much.
+            assert_refused(&refused, "stopped or failed");
+        }
         for table in ["systems", "machines", "jobs"] {
             assert_eq!(count(site.pool(), table).await, 4, "{field}: {table}");
         }
@@ -430,7 +435,15 @@ async fn a_platform_has_so_much_room_for_data() {
     }
     assert_eq!(site.ask(&bob, "d").await.status, StatusCode::ACCEPTED);
     assert_refused(&site.ask(&bob, "e").await, "disk space");
-    let fields = site.proxmox.platform("Home");
+    // Whoever forgets it takes no limit away: that has to be said, with null.
+    let mut fields = site.proxmox.platform("Home");
+    fields.as_object_mut().unwrap().remove("max_data_gib");
+    for (method, path) in [(Method::PUT, &*path), (Method::POST, "/api/platforms")] {
+        let reply = admin.send(method, path, Some(fields.clone())).await;
+        assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{path}");
+    }
+    assert_refused(&site.ask(&bob, "e").await, "disk space");
+    let fields = with(site.proxmox.platform("Home"), "max_data_gib", Value::Null);
     let reply = admin.send(Method::PUT, &path, Some(fields)).await;
     assert_eq!(reply.status, StatusCode::NO_CONTENT);
     assert_eq!(site.ask(&bob, "e").await.status, StatusCode::ACCEPTED);
@@ -536,4 +549,38 @@ async fn creating_on_two_platforms_at_once_does_not_get_stuck() {
         }
     }
     site.finish().await;
+}
+
+/// Or two admins who set each other's limits could wait for each other.
+#[tokio::test]
+async fn both_users_are_locked_in_the_order_of_their_ids() {
+    let pool = common::test_db().await;
+    let router = router(common::state(pool.clone()));
+    let mut ids = [
+        add_user(&pool, "one", true, &[]).await,
+        add_user(&pool, "two", true, &[]).await,
+    ];
+    ids.sort();
+    let [low, high] = ids;
+    let by_high = Client::signed_in(&router, &pool, high).await;
+    let lock = "SELECT id FROM users WHERE id = $1 FOR UPDATE NOWAIT";
+    for (method, body) in [(Method::PUT, Some(usual())), (Method::DELETE, None)] {
+        let mut hold = pool.begin().await.unwrap();
+        sqlx::query(lock)
+            .bind(low)
+            .execute(&mut *hold)
+            .await
+            .unwrap();
+        let holder = process_id(&mut hold).await;
+        let path = of(low);
+        let (reply, ()) = tokio::join!(by_high.send(method.clone(), &path, body), async {
+            wait_for_blocked(&pool, holder, 1).await;
+            // It waits for the lower one, and has not locked the higher.
+            let is_free = sqlx::query(lock).bind(high).execute(&pool).await;
+            assert!(is_free.is_ok(), "{method}: {is_free:?}");
+            hold.commit().await.unwrap();
+        });
+        assert_eq!(reply.status, StatusCode::NO_CONTENT, "{}", reply.text());
+    }
+    common::drop_test_db(pool).await;
 }

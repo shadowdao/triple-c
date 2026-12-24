@@ -186,7 +186,7 @@ const PLATFORM: &str = r#"{"name": "New", "url": "https://127.0.0.1:1",
     "token": "tcw@pve!web=feedc0de-0000-4000-8000-fa4efa4efa4e", "node": "pve", "pool": "tcw",
     "storage": "local", "bridge": "vmbr0", "template_vmid": 9000, "vmid_first": 8200,
     "vmid_last": 8209, "network": {"addressing": "dhcp"}, "image": "image",
-    "max_running_cores": 1, "max_running_memory_mib": 1}"#;
+    "max_running_cores": 1, "max_running_memory_mib": 1, "max_data_gib": null}"#;
 
 /// A platform and its size, both named `old`.
 async fn add_platform(pool: &PgPool) -> (Uuid, Uuid) {

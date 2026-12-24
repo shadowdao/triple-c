@@ -67,7 +67,9 @@ pub struct Fields {
     connect_ca: Option<String>,
     max_running_cores: i32,
     max_running_memory_mib: i32,
-    /// No limit if absent.
+    /// `null` for no limit. It has to be there: whoever forgets it must not take
+    /// a limit away.
+    #[serde(deserialize_with = "Option::deserialize")]
     max_data_gib: Option<i32>,
     #[serde(default)]
     enabled: bool,

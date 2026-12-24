@@ -389,6 +389,7 @@ impl FakeProxmox {
             "connect_url": "wss://203.0.113.10/connect",
             "max_running_cores": 16,
             "max_running_memory_mib": 32768,
+            "max_data_gib": null,
             "enabled": true,
         })
     }

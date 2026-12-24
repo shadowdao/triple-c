@@ -316,7 +316,7 @@ So much for all systems of a user together, unless an admin says otherwise:
 | `max_systems` | 3, at most 50 | all, also those that are stopped or failed |
 | `max_cores` | 8 | systems that run, or are to |
 | `max_memory_mib` | 16384 | the same |
-| `max_data_gib` | 200 | the data disks of all, also of those that are stopped |
+| `max_data_gib` | 200 | the data disks of all, also of those that are stopped or failed |
 | `sizes` | `null`: all | which sizes can be chosen for a new system |
 
 A lower limit stops nothing: it refuses the next system, or the next start. What a creation that
@@ -336,7 +336,8 @@ tcw -X DELETE "$TCW_URL/api/users/$TCW_USER/limits"
 ```
 
 A platform has limits for all its systems together: `max_running_cores`, `max_running_memory_mib`
-and `max_data_gib`. The last may be left out, and then only the storage itself is a limit.
+and `max_data_gib`, for the data disks of all of them. All three have to be there whenever a
+platform is created or changed. `"max_data_gib": null` means no limit but the storage itself.
 
 **Changes are limited to 30 a minute for each user**, admins too, since each is kept in the activity
 log: creating, changing and deleting of whatever sort. More are answered with status 429.
@@ -352,6 +353,10 @@ will not resolve in systems. Only port 53 of it is open then:
 ```
 
 This is for VMs that are created afterwards: the firewall of the others stays as it is.
+
+With DHCP, Proxmox also lets DHCP itself through before anything is blocked: UDP from port 68 to
+port 67 of any IPv4 address, and from 546 to 547 for IPv6. A platform that gives out fixed addresses
+does not have this hole.
 
 ## Terminals
 

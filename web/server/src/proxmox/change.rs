@@ -225,7 +225,8 @@ pub struct Allowed {
 
 /// What a VM may send and receive. Nothing comes in. What goes out may go
 /// anywhere but to `blocked` and by IPv6; port 53 of `dns` and what is
-/// `allowed` come before that.
+/// `allowed` come before that. Without an `address` DHCP is an exception to all
+/// of this: see [`Firewall::options`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Firewall {
     /// The only address the VM may send from. `None` if it asks a DHCP server,
@@ -241,7 +242,13 @@ pub struct Firewall {
 type Parameters = Vec<(&'static str, String)>;
 
 impl Firewall {
-    /// The options. Without `is_open` nothing goes out, whatever the rules say.
+    /// The options. Without `is_open` nothing goes out that no rule accepts.
+    ///
+    /// With `dhcp` Proxmox lets DHCP through before it looks at any rule: UDP
+    /// from port 68 to port 67 of every IPv4 address, not only the DHCP
+    /// server's and also in a blocked network, and DHCPv6 (546 to 547) although
+    /// IPv6 is dropped; and the answers to both. A VM with an address of its own
+    /// does not need it, and has it off.
     pub(super) fn options(&self, is_open: bool) -> Parameters {
         let flag = |on: bool| u8::from(on).to_string();
         vec![
@@ -250,8 +257,7 @@ impl Firewall {
             ("policy_out", if is_open { "ACCEPT" } else { "DROP" }.into()),
             ("macfilter", flag(true)),
             ("ipfilter", flag(self.address.is_some())),
-            // Proxmox lets DHCP through before all rules if this is on, which it
-            // is if it is not said: also to a server in a blocked network.
+            // On if it is not said.
             ("dhcp", flag(self.address.is_none())),
             ("ndp", flag(false)),
             ("radv", flag(false)),

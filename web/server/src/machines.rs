@@ -264,7 +264,7 @@ pub async fn admit_data(
     if !has_room(used.data_gib, data_gib, most) {
         return Err(ApiError::Conflict(format!(
             "your systems may have at most {most} GiB of data disks together, also counting those \
-             that are stopped; delete one first"
+             that are stopped or failed; delete one first"
         )));
     }
     let Some(most) = platform.max_data_gib else {
