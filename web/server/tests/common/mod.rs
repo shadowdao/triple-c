@@ -147,7 +147,8 @@ pub async fn add_user(pool: &PgPool, name: &str, is_admin: bool, groups: &[&str]
 }
 
 /// Waits until `count` connections wait, directly or not, for the connection
-/// with process id `holder`.
+/// with process id `holder`. Notes that a machine is there do not count: they
+/// come at any time, on a slow machine also in the middle of a test.
 pub async fn wait_for_blocked(pool: &PgPool, holder: i32, count: i64) {
     let waiting = async {
         loop {
@@ -157,6 +158,7 @@ pub async fn wait_for_blocked(pool: &PgPool, holder: i32, count: i64) {
                      UNION
                      SELECT a.pid FROM pg_stat_activity a, held
                      WHERE held.pid = ANY(pg_blocking_pids(a.pid))
+                         AND a.query NOT LIKE 'UPDATE credentials SET last_seen_at = %'
                  )
                  SELECT count(*) - 1 FROM held",
             )
