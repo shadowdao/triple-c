@@ -392,6 +392,48 @@ async fn a_value_that_is_not_the_one_that_was_judged_is_not_given() {
     world.setup.finish().await;
 }
 
+/// Each time everything is looked at again, and what was given before is not
+/// kept: it may be what was withdrawn.
+#[tokio::test(flavor = "multi_thread")]
+async fn nothing_is_left_of_a_look_that_was_given_up() {
+    let world = World::new().await;
+    let first = world.own("a", env("FIRST", "x")).await;
+    let changing = world.own("b", env("OLD", "x")).await;
+    world.chooses(&[first, changing]).await;
+    // Never what its value says.
+    let query =
+        format!("UPDATE secrets SET meta = '{{\"variable\": \"NEW\"}}' WHERE id = '{changing}'");
+    world.sql(&query).await;
+    assert_eq!(world.given().await, ["FIRST=x"]);
+    world.setup.finish().await;
+}
+
+/// Changed between the look at what it is for and that at its value.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_secret_that_changed_meanwhile_is_given_as_it_is_now() {
+    let world = World::new().await;
+    let id = world.own("mine", env("NEW", MARKER)).await;
+    world.chooses(&[id]).await;
+    // Only who looks first sees the old variable.
+    world.sql("CREATE SEQUENCE looks").await;
+    world
+        .sql("ALTER TABLE secrets RENAME TO real_secrets")
+        .await;
+    world
+        .sql(
+            r#"CREATE VIEW secrets AS
+               SELECT id, scope, user_id, team_id, kind, name, sealed, version, required,
+                      set_by_admin, value_set_by, updated_at,
+                      CASE WHEN nextval('looks') = 1 THEN '{"variable": "OLD"}'::jsonb
+                           ELSE meta END AS meta
+               FROM real_secrets"#,
+        )
+        .await;
+    let expected = format!("NEW={MARKER}");
+    assert_eq!(world.given().await, [&*expected]);
+    world.setup.finish().await;
+}
+
 /// Others are given all the same.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_value_that_cannot_be_opened_is_withheld() {

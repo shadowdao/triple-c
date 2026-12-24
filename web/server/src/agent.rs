@@ -546,3 +546,26 @@ where
         _ => Said::Other,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_what_time_may_change_is_out_of_reach() {
+        use AgentError::*;
+        for (error, is) in [
+            (NotConnected, true),
+            (Busy, true),
+            (Full, true),
+            (TimedOut, false),
+            (TooMuchOutput, false),
+            (Refused(500), false),
+            (OldTokens, false),
+            (NotStarted, false),
+            (Broken, false),
+        ] {
+            assert_eq!(error.is_out_of_reach(), is, "{error:?}");
+        }
+    }
+}

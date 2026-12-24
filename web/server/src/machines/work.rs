@@ -62,14 +62,18 @@ impl Work for MachineWork {
         match kind {
             JobKind::Create => create::first(phase),
             JobKind::SetUp => SET_UP,
-            _ => NOT_YET,
+            JobKind::Start | JobKind::Stop | JobKind::Rebuild | JobKind::Delete => NOT_YET,
         }
     }
 
     fn limit(&self, job: &Job) -> Option<Duration> {
         match job.kind {
             JobKind::Create => create::limit(job),
-            _ => None,
+            JobKind::Start
+            | JobKind::Stop
+            | JobKind::Rebuild
+            | JobKind::Delete
+            | JobKind::SetUp => None,
         }
     }
 
@@ -79,8 +83,12 @@ impl Work for MachineWork {
             let tried = match job.kind {
                 JobKind::Create => self.create(job).await,
                 JobKind::SetUp => self.set_up(job, To::Done).await,
-                _ if is_back => Ok(To::Done.into()),
-                _ => Err(StepError::Fail("this cannot be done yet".into())),
+                JobKind::Start | JobKind::Stop | JobKind::Rebuild | JobKind::Delete => {
+                    match is_back {
+                        true => Ok(To::Done.into()),
+                        false => Err(StepError::Fail("this cannot be done yet".into())),
+                    }
+                }
             };
             match is_back {
                 true => going_back(job, tried).await,

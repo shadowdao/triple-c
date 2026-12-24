@@ -34,6 +34,8 @@ const MOST_TRIES: u32 = 3;
 const TRIES: &str = "set_up_tries";
 /// The terminal that they were to start.
 const TERMINAL: &str = "set_up_terminal";
+/// What it goes without, for the case that the answer to its start is lost.
+const GIT_PROBLEM: &str = "set_up_git_problem";
 /// Why the last of them failed.
 const PROBLEM: &str = "set_up_problem";
 
@@ -269,7 +271,7 @@ impl MachineWork {
         }
         let tries: u32 = noted(job, TRIES).unwrap_or(0);
         let (terminal, problem) = match self.start_set_up(job, &system, &wanted).await {
-            Ok((terminal, problem)) => (Some(terminal), problem.map(String::from)),
+            Ok((terminal, problem)) => (Some(terminal), problem),
             Err(why) => {
                 let timing = self.state().machine_timing;
                 let mut reason = why.reason();
@@ -327,7 +329,7 @@ impl MachineWork {
         job: &mut Running,
         system: &System,
         wanted: &SetUp,
-    ) -> Result<(TerminalId, Option<&'static str>), NotYet> {
+    ) -> Result<(TerminalId, Option<String>), NotYet> {
         let state = self.state();
         let _turn = state.terminals.turn(system.id).await;
         let agent = state.hub.agent(system.id).map_err(NotYet::unsent)?;
@@ -335,7 +337,7 @@ impl MachineWork {
         let earlier: Option<Uuid> = noted(job, TERMINAL);
         if let Some(earlier) = earlier.map(TerminalId) {
             if there.iter().any(|terminal| terminal.id == earlier) {
-                return Ok((earlier, None));
+                return Ok((earlier, noted(job, GIT_PROBLEM)));
             }
         }
         let tries: u32 = noted(job, TRIES).unwrap_or(0);
@@ -366,7 +368,8 @@ impl MachineWork {
         let lost = |_| NotYet::unsent(ApiError::Internal(anyhow!("a job's lease is gone")));
         job.act_now().await.map_err(lost)?;
         let problem = git_access::sync(&agent, &given.git).await;
-        let problem = problem.map_err(NotYet::asked)?;
+        let problem = problem.map_err(NotYet::asked)?.map(String::from);
+        note(job, GIT_PROBLEM, &problem);
         job.act_now().await.map_err(lost)?;
         let created = terminals::create(&agent, terminal, Kind::Setup, NAME, &given).await;
         created.map_err(NotYet::asked)?;

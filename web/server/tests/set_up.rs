@@ -425,6 +425,7 @@ async fn after_the_last_try_there_is_a_last_look() {
     assert_eq!(ended(&setup.pool, system).await, ("done".into(), None));
     let old = setup.fake.tmux().sessions.keys().next().unwrap().clone();
     setup.fake.tmux().commands.clear();
+    setup.fake.tmux().git_exit = Some(4);
     setup.fake.tmux().broken = Some("new-session");
     run(&ann, system).await;
     until(|| {
@@ -443,10 +444,11 @@ async fn after_the_last_try_there_is_a_last_look() {
     worker.stop().await;
     let mut there: Vec<String> = setup.fake.tmux().sessions.keys().cloned().collect();
     there.retain(|id| *id != old);
-    assert_eq!(
-        set_up(&ann, system).await["last"]["terminal"],
-        json!(there[0])
-    );
+    let last = set_up(&ann, system).await["last"].clone();
+    assert_eq!(last["terminal"], json!(there[0]));
+    // Nor is what it goes without.
+    let problem = last["problem"].as_str().unwrap();
+    assert!(problem.contains(".gitconfig.lock"), "{problem}");
     setup.finish().await;
 }
 
