@@ -381,7 +381,7 @@ impl MachineWork {
     ///
     /// Starting makes every change that is pending, so it fails if one is to a
     /// disk, or if a disk is not the one it should be: `os`, the data disk of
-    /// `machine`, and in no slot at most `unused`.
+    /// `machine`, and in no slot at most `unused` and its leftovers.
     pub async fn runs(
         &self,
         job: &mut Running,
@@ -652,7 +652,8 @@ pub(super) async fn run(agent: &AgentClient, command: &[&str]) -> Result<(i64, V
 
 /// The slot of a disk that is not known, if there is one. Known are `os` and the
 /// data disk of `machine`, each in its slot, one cloud-init drive of this VM,
-/// and `unused` in no slot. An empty CD drive is no disk.
+/// and in no slot `unused` and what rebuilds have left. An empty CD drive is no
+/// disk.
 pub fn unknown_disk(
     machine: &Machine,
     os: Option<&VolumeId>,
@@ -679,7 +680,8 @@ pub fn unknown_disk(
         }
     }
     let mut others = config.unused.iter();
-    let unknown = others.find(|(_, volume)| Some(*volume) != unused);
+    let is_known = |volume: &VolumeId| Some(volume) == unused || machine.leftovers.contains(volume);
+    let unknown = others.find(|(_, volume)| !is_known(volume));
     unknown.map(|(slot, _)| slot.clone())
 }
 
@@ -701,7 +703,7 @@ pub(super) fn is_unlocked(config: &VmConfig) -> Result<(), StepError> {
 }
 
 /// Whether the call has certainly no effect later than now.
-fn is_answer(error: NotOurs) -> bool {
+pub(super) fn is_answer(error: NotOurs) -> bool {
     match error {
         NotOurs::Pve(error) => !error.is_transient() && error != PveError::Broken,
         // It was not made.

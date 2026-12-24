@@ -45,7 +45,7 @@ async fn a_user_creates_a_vm_and_types_in_its_terminal() {
     let worker = site.worker();
     assert_eq!(ended(site.pool(), system).await, ("done".into(), None));
 
-    let shown = site.shown(system).await;
+    let mut shown = site.shown(system).await;
     assert_eq!(
         (&shown["state"], &shown["connected"]),
         (&json!("running"), &json!(true))
@@ -55,6 +55,8 @@ async fn a_user_creates_a_vm_and_types_in_its_terminal() {
         (&Value::Null, &Value::Null)
     );
     let list = ann.get("/api/systems").await.json();
+    // Only for whoever looks at one.
+    shown.as_object_mut().unwrap().remove("rebuild_warning");
     assert_eq!(list, json!([shown]));
     site.assert_whole(system, FIRST, "").await;
     let config = site.proxmox.config(FIRST);

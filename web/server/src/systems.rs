@@ -604,6 +604,16 @@ pub async fn revoke(tx: &mut Transaction<'_, Postgres>, credential: CredentialId
     Ok(())
 }
 
+pub async fn is_owner_blocked(db: impl PgExecutor<'_>, system: SystemId) -> Result<bool> {
+    let query = "SELECT u.blocked FROM systems s JOIN users u ON u.id = s.owner_id WHERE s.id = $1";
+    let is_blocked: Option<bool> = sqlx::query_scalar(query)
+        .bind(system)
+        .fetch_optional(db)
+        .await
+        .context("cannot look whether an owner is blocked")?;
+    Ok(is_blocked.unwrap_or(false))
+}
+
 /// Whether nobody shut the system out since it had `active` as its active
 /// credential. If it had none, a token was made for it then, used or not, and
 /// only [`revoke_all`] leaves a system without any.

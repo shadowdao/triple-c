@@ -35,6 +35,7 @@ fn machine(power: Option<Power>, since: DateTime<Utc>) -> Machine {
         address: None,
         os_volume: None,
         data_volume: None,
+        leftovers: Vec::new(),
         data_ready: true,
         wanted: Wanted::Running,
         power,

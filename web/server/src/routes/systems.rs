@@ -20,7 +20,7 @@ use crate::auth::{authorize_change, Access, CurrentUser};
 use crate::error::ApiError;
 use crate::hub::Hub;
 use crate::jobs::{self, Finished, Job, JobKind};
-use crate::machines::{self, Machine, Needs, Power, SystemState, Wanted};
+use crate::machines::{self, leftover, Machine, Needs, Power, SystemState, Wanted};
 use crate::platforms;
 use crate::reconcile::request_stop;
 use crate::systems::{self, Listed, System, SystemId};
@@ -42,7 +42,12 @@ pub async fn show(
     let system = systems::find(&state.pool, &user, SystemId(id)).await?;
     let systems = systems::list(&state.pool, &user, Some(system.id)).await?;
     let mut shown = describe(&state, systems).await?;
-    shown.pop().map(Json).ok_or(ApiError::NotFound)
+    let mut shown = shown.pop().ok_or(ApiError::NotFound)?;
+    // Only one with a machine can be rebuilt.
+    if !shown["platform"].is_null() {
+        shown["rebuild_warning"] = machines::rebuild::WARNING.into();
+    }
+    Ok(Json(shown))
 }
 
 /// What an owner is told about these systems of theirs.
@@ -501,9 +506,18 @@ pub async fn list_all(State(state): State<AppState>) -> Result<Json<Value>, ApiE
     let jobs = jobs::unfinished_of(&state.pool, &ids).await?;
     let finished = jobs::last_finished_of(&state.pool, &ids).await?;
     let machines = machines::find_all(&state.pool, &ids).await?;
+    let mut leftovers = leftover::of(&state.pool, &ids).await?;
     let now = Utc::now();
     let each = systems.into_iter().map(|system| {
         let id = system.id;
+        let left = leftovers.remove(&id).unwrap_or_default().into_iter();
+        let left = left.map(|left| {
+            json!({
+                "volume": left.volume,
+                "since": left.since.to_rfc3339(),
+                "error": left.error,
+            })
+        });
         let machine = machines.get(&id);
         let does = does(&state.hub, id, machine, jobs.get(&id), now);
         json!({
@@ -514,6 +528,7 @@ pub async fn list_all(State(state): State<AppState>) -> Result<Json<Value>, ApiE
             "size": machine.map(size),
             "platform": machine.map(|machine| &machine.platform_name),
             "vmid": machine.and_then(|machine| machine.vmid).map(|vmid| vmid.get()),
+            "leftovers": left.collect::<Vec<_>>(),
             "error": error(machine, jobs.get(&id), finished.get(&id)),
         })
     });

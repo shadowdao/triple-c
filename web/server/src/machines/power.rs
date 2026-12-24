@@ -76,7 +76,7 @@ impl MachineWork {
 
     /// Nothing has changed at Proxmox but perhaps the power, which the next
     /// look at the platform finds out.
-    pub(super) fn end(&self) -> Next {
+    fn end(&self) -> Next {
         let wake = self.state().wake_reconcile.clone();
         Next {
             after: Some(Box::new(move || wake.notify_one())),

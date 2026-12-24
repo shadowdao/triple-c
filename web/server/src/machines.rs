@@ -21,6 +21,7 @@ use crate::systems::{self, SystemId};
 
 mod create;
 mod delete;
+pub mod leftover;
 pub(crate) mod power;
 pub mod rebuild;
 pub mod work;
@@ -65,6 +66,9 @@ pub struct Machine {
     pub os_volume: Option<VolumeId>,
     /// What must be in `scsi1`.
     pub data_volume: Option<VolumeId>,
+    /// OS disks that rebuilds have left, which may be in an unused slot until
+    /// they are destroyed: see [`leftover`].
+    pub leftovers: Vec<VolumeId>,
     /// Whether the owner may have put something on the data disk.
     pub data_ready: bool,
     pub wanted: Wanted,
@@ -86,6 +90,8 @@ impl<'r> FromRow<'r, PgRow> for Machine {
             let volume: Option<String> = row.try_get(column)?;
             checked(volume.map(VolumeId::new).transpose())
         };
+        let leftovers: Vec<String> = row.try_get("leftovers")?;
+        let leftovers = leftovers.into_iter().map(VolumeId::new);
         let vmid: Option<i32> = row.try_get("vmid")?;
         let address: Option<String> = row.try_get("address")?;
         Ok(Machine {
@@ -100,6 +106,7 @@ impl<'r> FromRow<'r, PgRow> for Machine {
             address: checked(address.map(|address| address.parse()).transpose())?,
             os_volume: volume("os_volume")?,
             data_volume: volume("data_volume")?,
+            leftovers: checked(leftovers.collect())?,
             data_ready: row.try_get("data_ready")?,
             wanted: row.try_get("wanted")?,
             power: row.try_get("power")?,
@@ -123,7 +130,9 @@ pub async fn find_all(
 ) -> Result<HashMap<SystemId, Machine>> {
     let ids: Vec<Uuid> = systems.iter().map(|system| system.0).collect();
     let found: Vec<Machine> = sqlx::query_as(
-        "SELECT m.*, p.name AS platform_name
+        "SELECT m.*, p.name AS platform_name,
+                ARRAY(SELECT volume FROM leftovers l WHERE l.system_id = m.system_id
+                      ORDER BY since, volume) AS leftovers
          FROM machines m JOIN platforms p ON p.id = m.platform_id
          WHERE m.system_id = ANY($1)",
     )
@@ -138,7 +147,9 @@ pub async fn find_all(
 /// The machines on this platform.
 pub async fn on_platform(db: impl PgExecutor<'_>, platform: Uuid) -> Result<Vec<Machine>> {
     sqlx::query_as(
-        "SELECT m.*, p.name AS platform_name
+        "SELECT m.*, p.name AS platform_name,
+                ARRAY(SELECT volume FROM leftovers l WHERE l.system_id = m.system_id
+                      ORDER BY since, volume) AS leftovers
          FROM machines m JOIN platforms p ON p.id = m.platform_id
          WHERE m.platform_id = $1",
     )
@@ -330,6 +341,9 @@ pub struct MachineTiming {
     pub enrol: Duration,
     /// How long the system in a VM has to shut down before its plug is pulled.
     pub shutdown: Duration,
+    /// How long a call that was not answered may still take effect. More than any
+    /// call may take.
+    pub unanswered: Duration,
     /// How long the workspace may take to come up. Its image is pulled then.
     pub workspace: Duration,
     /// How long a VM that is to be removed may be out of sight, or not as it was
@@ -350,6 +364,7 @@ impl Default for MachineTiming {
             // than that the step took too long.
             enrol: minutes(9),
             shutdown: Duration::from_secs(90),
+            unanswered: Duration::from_secs(25),
             workspace: minutes(19),
             unproven: minutes(10),
         }

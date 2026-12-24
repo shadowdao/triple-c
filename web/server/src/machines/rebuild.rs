@@ -8,10 +8,10 @@
 //! in its slot, with nothing pending, nothing at all is changed. The VM is never
 //! told that the disk is a new one, which it could format.
 //!
-//! **Which volumes may be destroyed.** Forward, the old OS disk that the database
-//! names, once the new machine is the system's. Going back, the new one: what
-//! this job was given when it asked for a copy. Both by name, and only from a
-//! slot of unused volumes.
+//! **No volume is destroyed here.** The job ends once the system has one of the two
+//! machines, and leaves the other's OS disk to [`leftover`], by its name: the old
+//! one, or the copy that this job has seen in its slot. A copy that it never saw
+//! is not guessed at.
 //!
 //! **There are always two machines to choose from.** The old one's disk and its
 //! credential stay good until [`ACTIVATE`], which decides for the new one, for
@@ -25,9 +25,9 @@ use sqlx::{Postgres, Transaction};
 
 use super::work::{
     internal, is_of, is_unlocked, note, noted, refused, shut_out, unknown_disk, MachineWork, Off,
-    Proven, Tried, IMAGE,
+    Place, Proven, Tried, IMAGE,
 };
-use super::{power, Machine, Needs, Power, Wanted};
+use super::{leftover, power, Machine, Needs, Power, Wanted};
 use crate::activity::Actor;
 use crate::error::ApiError;
 use crate::jobs::{self, Job, JobKind, Next, Phase, Running, StepError, To};
@@ -42,7 +42,6 @@ const START: &str = "start";
 const ENROL: &str = "enrol";
 const VERIFY: &str = "verify";
 const ACTIVATE: &str = "activate";
-const CLEAN: &str = "clean";
 const SHUT_OUT: &str = "shut_out";
 const RESTORE: &str = "restore";
 const RESTART: &str = "restart";
@@ -60,7 +59,7 @@ const ASKED: &str = "os_asked";
 const NEW_OS: &str = "new_os";
 /// The credential that was found to be that of a good machine.
 const NEW_CREDENTIAL: &str = "new_credential";
-/// Whether it is in the log that cleaning up does not work.
+/// Whether it is in the log that the VM has a disk that nobody knows.
 const IS_LOGGED: &str = "is_logged";
 
 pub(super) fn first(phase: Phase) -> &'static str {
@@ -73,12 +72,26 @@ pub(super) fn first(phase: Phase) -> &'static str {
 pub(super) fn limit(job: &Job) -> Option<Duration> {
     let minutes = |minutes: u64| Some(Duration::from_secs(60 * minutes));
     match job.step.as_str() {
-        CLEAN | SHUT_OUT | RESTORE | RESTART => None,
+        SHUT_OUT | RESTORE | RESTART => None,
         // The image is pulled then.
         VERIFY => minutes(20),
         _ => minutes(10),
     }
 }
+
+const HAS_SNAPSHOT: &str = "nothing was changed: the machine has a snapshot, which would keep the \
+                            disk that a rebuild replaces. An administrator has to remove the \
+                            snapshot in Proxmox, and then the system can be rebuilt";
+
+/// What an owner has to know before they ask for a rebuild. The page shows it, and
+/// the README says the same.
+pub const WARNING: &str = "A rebuild keeps what is in /home/claude and /workspace, and nothing \
+                           else. Installed packages, changes to the system and all terminals are \
+                           lost, and so is everything of Docker: containers, images and named \
+                           volumes, with databases that are in them. A folder that a container \
+                           got with -v or a bind mount is lost too, also one that is called \
+                           /workspace/…: Docker takes that name for a folder of the machine and \
+                           not for your workspace. Copy what you need to /workspace first.";
 
 /// What came of [`ask`].
 pub struct Asked {
@@ -174,12 +187,14 @@ fn has_its_data(machine: &Machine, config: &VmConfig) -> bool {
 impl MachineWork {
     pub(super) async fn rebuild(&self, job: &mut Running) -> Tried {
         let step = job.step.clone();
-        // Once the new machine is the system's, the old credential is no good.
-        if job.phase == Phase::Forward && step != CLEAN {
-            let old = old_credential(job);
-            let is_let_in = systems::is_let_in(&self.state().pool, job.system, old).await;
+        if job.phase == Phase::Forward {
+            let (pool, old) = (&self.state().pool, old_credential(job));
+            let is_let_in = systems::is_let_in(pool, job.system, old).await;
             if !is_let_in.map_err(internal)? {
                 return Err(shut_out());
+            }
+            if self.is_blocked(job).await? {
+                return Err(StepError::Fail("the system's owner is blocked".into()));
             }
         }
         match step.as_str() {
@@ -190,7 +205,6 @@ impl MachineWork {
             ENROL => self.enrol_new(job).await,
             VERIFY => self.verify_new(job).await,
             ACTIVATE => self.activate_new(job).await,
-            CLEAN => self.clean(job).await,
             SHUT_OUT => self.shut_out_new(job).await,
             RESTORE => self.restore(job).await,
             RESTART => self.restart(job).await,
@@ -198,18 +212,41 @@ impl MachineWork {
         }
     }
 
+    async fn is_blocked(&self, job: &Job) -> Result<bool, StepError> {
+        let is_blocked = systems::is_owner_blocked(&self.state().pool, job.system).await;
+        is_blocked.map_err(internal)
+    }
+
     /// What runs in the VM should have its data on the disk when it is off.
     fn gently(&self) -> Off {
         Off::Gently(self.state().machine_timing.shutdown)
     }
 
-    /// Changes nothing: a VM that somebody else is at work on stays as it is.
+    /// Changes nothing but that the VM is protected, if a clean-up was cut off: one
+    /// that somebody else is at work on stays as it is. With a snapshot, no disk
+    /// that a rebuild leaves could be destroyed.
     async fn prepare(&self, job: &mut Running) -> Tried {
         let machine = self.machine(job.system).await?;
         let proven = self.look(job, &machine, Marks::Tags).await?;
         is_as_saved(&machine, proven.config())?;
+        match proven.proxmox.has_snapshots(&proven.owned).await {
+            Ok(false) => {}
+            Ok(true) => return Err(StepError::Fail(HAS_SNAPSHOT.into())),
+            Err(error) => return Err(refused(job, error.into()).await),
+        }
+        if !proven.config().is_protected {
+            self.adjust(job, &proven, Change::Protection(true)).await?;
+            return Ok(To::Again(Duration::ZERO).into());
+        }
         note(job, HAS_BEGUN, &true);
-        Ok(To::Step(OFF).into())
+        // The copy may get the name of one that is gone.
+        let mut tx = self.begin().await?;
+        let forgotten = leftover::forget_gone(&mut tx, job.system, proven.config()).await;
+        forgotten.map_err(internal)?;
+        Ok(Next {
+            tx: Some(tx),
+            ..To::Step(OFF).into()
+        })
     }
 
     async fn off(&self, job: &mut Running) -> Tried {
@@ -232,6 +269,7 @@ impl MachineWork {
             return Err(left_alone());
         }
         let old = machine.os_volume.as_ref().ok_or_else(left_alone)?;
+        self.note_copy(job, &machine, config).await?;
         let is_new = |volume: &VolumeId| may_be_new(job, &machine, volume);
         if config.pending.contains("scsi0") {
             // The task did not get to its end. If it is ours, any change
@@ -245,6 +283,10 @@ impl MachineWork {
         let now = config.volume("scsi0").ok_or_else(left_alone)?;
         if now == old {
             is_as_saved(&machine, config)?;
+            if new_os(job).is_some() {
+                // Somebody has put it back, and one copy is enough.
+                return Err(left_alone());
+            }
             let platform = self.platform(&machine).await?;
             let template = proven
                 .proxmox
@@ -270,9 +312,28 @@ impl MachineWork {
         if !is_new(now) || !is_kept || has_others || config.has_pending_disk() {
             return Err(left_alone());
         }
-        let now = now.as_str().to_owned();
-        note(job, NEW_OS, &now);
         Ok(To::Step(START).into())
+    }
+
+    /// Notes the copy's name as soon as it is in the OS disk's slot, or about to
+    /// be, and before anything else happens to it: only what is noted is ever
+    /// destroyed.
+    async fn note_copy(
+        &self,
+        job: &mut Running,
+        machine: &Machine,
+        config: &VmConfig,
+    ) -> Result<(), StepError> {
+        if new_os(job).is_some() {
+            return Ok(());
+        }
+        let slots = ["scsi0 (pending)", "scsi0"];
+        let mut there = slots.iter().filter_map(|slot| config.volume(slot));
+        if let Some(copy) = there.find(|volume| may_be_new(job, machine, volume)) {
+            note(job, NEW_OS, &copy.as_str());
+            job.save().await?;
+        }
+        Ok(())
     }
 
     async fn start_new(&self, job: &mut Running) -> Tried {
@@ -310,11 +371,21 @@ impl MachineWork {
         Ok(To::Step(ACTIVATE).into())
     }
 
-    /// The point of no return.
+    /// The point of no return, and the end: the system has its new machine, and the
+    /// old disk is a leftover.
     async fn activate_new(&self, job: &mut Running) -> Tried {
         let (system, old) = (job.system, old_credential(job));
         let credential = noted(job, NEW_CREDENTIAL).map(CredentialId);
         let credential = credential.ok_or_else(shut_out)?;
+        let machine = self.machine(system).await?;
+        let new_disk = new_os(job).ok_or_else(left_alone)?;
+        let old_disk = machine.os_volume.as_ref().ok_or_else(left_alone)?;
+        let Place { proxmox, expected } = self.place(&machine).await?;
+        let power = match proxmox.power(&expected.node, expected.vmid).await {
+            Ok(proxmox::Power::Stopped) => Power::Stopped,
+            // Its agent answered a moment ago, and the next look says more.
+            _ => Power::Running,
+        };
         let mut tx = self.begin().await?;
         systems::lock(&mut tx, system).await.map_err(internal)?;
         let is_let_in = systems::is_let_in(&mut *tx, system, old).await;
@@ -330,78 +401,38 @@ impl MachineWork {
         if !activated.map_err(internal)? {
             return Err(shut_out());
         }
-        let hub = self.state().hub.clone();
-        Ok(Next {
-            to: To::StepForGood(CLEAN),
-            tx: Some(tx),
-            after: Some(Box::new(move || hub.activate(system, credential))),
-        })
-    }
-
-    /// Destroys the old OS disk. The system is in use meanwhile, and this is tried
-    /// for ever.
-    async fn clean(&self, job: &mut Running) -> Tried {
-        if let Some(credential) = noted(job, NEW_CREDENTIAL).map(CredentialId) {
-            // The service may have ended before it did so.
-            self.state().hub.activate(job.system, credential);
-        }
-        match self.drop_old(job).await {
-            // One line in the log is enough.
-            Err(StepError::Fail(reason)) if noted(job, IS_LOGGED) == Some(true) => {
-                Err(StepError::Retry(reason))
-            }
-            Err(StepError::Fail(reason)) => {
-                note(job, IS_LOGGED, &true);
-                job.save().await?;
-                Err(StepError::Fail(reason))
-            }
-            other => other,
-        }
-    }
-
-    async fn drop_old(&self, job: &mut Running) -> Tried {
-        let machine = self.machine(job.system).await?;
-        let new = new_os(job).ok_or_else(left_alone)?;
-        let old = machine.os_volume.as_ref().ok_or_else(left_alone)?;
-        let proven = self.look(job, &machine, Marks::Tags).await?;
-        let config = proven.config();
-        if !has_its_data(&machine, config)
-            || config.volume("scsi0") != Some(&new)
-            || *old == new
-            || machine.data_volume.as_ref() == Some(old)
-        {
-            return Err(left_alone());
-        }
-        let change = match drop_unused(config, old)? {
-            Some(change) => change,
-            None if !config.is_protected => Change::Protection(true),
-            None => return self.is_rebuilt(job, &new).await,
-        };
-        self.adjust(job, &proven, change).await?;
-        Ok(To::Again(Duration::ZERO).into())
-    }
-
-    async fn is_rebuilt(&self, job: &Running, new: &VolumeId) -> Tried {
-        let mut tx = self.begin().await?;
-        let locked = systems::lock(&mut tx, job.system).await;
-        locked.map_err(internal)?;
         sqlx::query(
             "UPDATE machines SET os_volume = $2, image = coalesce($3, image), failure = NULL
              WHERE system_id = $1",
         )
-        .bind(job.system)
-        .bind(new.as_str())
+        .bind(system)
+        .bind(new_disk.as_str())
         .bind(noted::<String>(job, IMAGE))
         .execute(&mut *tx)
         .await
         .context("cannot save that a machine was rebuilt")
         .map_err(internal)?;
-        let saved = power::save(&mut tx, job.system, Power::Running).await;
+        let saved = power::save(&mut tx, system, power).await;
         saved.map_err(internal)?;
+        let left = leftover::add(&mut tx, system, old_disk).await;
+        left.map_err(internal)?;
+        let (hub, wake) = (self.state().hub.clone(), self.wake_all());
         Ok(Next {
+            to: To::Done,
             tx: Some(tx),
-            ..self.end()
+            after: Some(Box::new(move || {
+                hub.activate(system, credential);
+                wake();
+            })),
         })
+    }
+
+    /// For the end of the job: what it has left can be seen to, and what the VM
+    /// does looked at.
+    fn wake_all(&self) -> impl FnOnce() + Send + use<> {
+        let state = self.state();
+        let all = [state.wake_leftovers.clone(), state.wake_reconcile.clone()];
+        move || all.iter().for_each(|wake| wake.notify_one())
     }
 
     // Going back.
@@ -465,14 +496,14 @@ impl MachineWork {
         }
     }
 
-    /// Puts the old OS disk back and destroys the new one, one change at a time,
-    /// each after a new look.
+    /// Puts the old OS disk back, one change at a time, each after a new look.
     async fn restore(&self, job: &mut Running) -> Tried {
         let machine = self.machine(job.system).await?;
         let Some(proven) = self.look_back(job, &machine).await? else {
             return self.is_back(job, Some(Power::Missing)).await;
         };
         let config = proven.config();
+        self.note_copy(job, &machine, config).await?;
         let Some(change) = way_back(job, &machine, config)? else {
             return Ok(To::Step(RESTART).into());
         };
@@ -493,17 +524,47 @@ impl MachineWork {
     /// unless the system was shut out. Nobody waits for that here.
     async fn restart(&self, job: &mut Running) -> Tried {
         let machine = self.machine(job.system).await?;
-        if self.look_back(job, &machine).await?.is_none() {
+        let Some(proven) = self.look_back(job, &machine).await? else {
             return self.is_back(job, Some(Power::Missing)).await;
-        }
-        if noted(job, WAS_STOPPED) == Some(true) {
+        };
+        self.tell_of_unknown(job, &machine, proven.config()).await?;
+        if noted(job, WAS_STOPPED) == Some(true) || self.is_blocked(job).await? {
             self.power_off(job, &machine, Marks::Tags, self.gently())
                 .await?;
             return self.is_back(job, Some(Power::Stopped)).await;
         }
         let old = machine.os_volume.as_ref().ok_or_else(left_alone)?;
-        self.boot(job, &machine, old, None).await?;
+        let machine = with_all_unused(&machine, proven.config());
+        self.runs(job, &machine, old, None).await?;
         self.is_back(job, Some(Power::Running)).await
+    }
+
+    /// The copy that was asked for may be there without ever having been seen in
+    /// its slot, but so may somebody else's disk. Only an admin can tell.
+    async fn tell_of_unknown(
+        &self,
+        job: &mut Running,
+        machine: &Machine,
+        config: &VmConfig,
+    ) -> Result<(), StepError> {
+        let new = new_os(job);
+        let mut unused = config.unused.iter();
+        let is_known =
+            |volume: &VolumeId| Some(volume) == new.as_ref() || machine.leftovers.contains(volume);
+        let unknown = unused.find(|(_, volume)| !is_known(volume));
+        let (Some((slot, volume)), None) = (unknown, noted::<bool>(job, IS_LOGGED)) else {
+            return Ok(());
+        };
+        tracing::error!(
+            "platform {:?}: the VM of system {} has the disk {volume} in {slot}, which this \
+             service does not know. It may be a copy that a rebuild asked for, or somebody \
+             else's, and is left as it is. Until it is removed from the VM in Proxmox, the \
+             system can be stopped, but not started, rebuilt or deleted",
+            machine.platform_name,
+            job.system.0
+        );
+        note(job, IS_LOGGED, &true);
+        job.save().await
     }
 
     /// The end of going back. `power` is what the VM was seen to be, unless
@@ -534,9 +595,14 @@ impl MachineWork {
             None => Ok(()),
         };
         saved.map_err(internal)?;
+        if let (Some(new), false) = (new_os(job), is_missing) {
+            let left = leftover::add(&mut tx, job.system, &new).await;
+            left.map_err(internal)?;
+        }
         Ok(Next {
+            to: To::Done,
             tx: Some(tx),
-            ..self.end()
+            after: Some(Box::new(self.wake_all())),
         })
     }
 
@@ -578,13 +644,15 @@ fn is_as_saved(machine: &Machine, config: &VmConfig) -> Result<(), StepError> {
     is_so.then_some(()).ok_or_else(left_alone)
 }
 
-/// Whether the volume is the copy that this job asked for. Before it was seen in
-/// its slot it is known by this: there was none but the machine's own disks
-/// before, and Proxmox named it after the VM.
+/// Whether the volume, which is in the OS disk's slot or about to be, is the copy
+/// that this job asked for. When it is first seen there it is known by this: it
+/// is none that the machine had before, and Proxmox named it after the VM.
 fn may_be_new(job: &Job, machine: &Machine, volume: &VolumeId) -> bool {
-    let is_own = [&machine.os_volume, &machine.data_volume]
+    let mut own = [&machine.os_volume, &machine.data_volume]
         .into_iter()
-        .any(|own| own.as_ref() == Some(volume));
+        .flatten()
+        .chain(&machine.leftovers);
+    let is_own = own.any(|own| own == volume);
     let is_it = match new_os(job) {
         Some(new) => *volume == new,
         None => machine.vmid.is_some_and(|vmid| is_of(volume, vmid)),
@@ -592,28 +660,10 @@ fn may_be_new(job: &Job, machine: &Machine, volume: &VolumeId) -> bool {
     noted(job, ASKED) == Some(true) && !is_own && is_it
 }
 
-/// The next change on the way to destroying `volume`, or `None` if it is in no
-/// slot any more. Proxmox does that only while the VM is not protected.
-fn drop_unused(config: &VmConfig, volume: &VolumeId) -> Result<Option<Change>, StepError> {
-    let mut unused = config.unused.iter();
-    let Some((slot, _)) = unused.find(|(_, unused)| *unused == volume) else {
-        return Ok(None);
-    };
-    if config.is_protected {
-        return Ok(Some(Change::Protection(false)));
-    }
-    if config.has_pending_disk() {
-        return Err(left_alone());
-    }
-    Ok(Some(Change::DropUnused {
-        slot: slot.clone(),
-        volume: volume.clone(),
-    }))
-}
-
-/// The next change on the way back to the old OS disk, or `None` if the VM is as
-/// it was before. Fails, and nothing is to be changed, if a disk is not where
-/// this job can have left it.
+/// The next change on the way back to the old OS disk, or `None` if the VM runs
+/// from it again after the next start. Fails, and nothing is to be changed, if a
+/// disk is not where this job can have left it. Volumes that are in no slot are
+/// no reason for that: they do nothing, and the owner needs the machine.
 fn way_back(job: &Job, machine: &Machine, config: &VmConfig) -> Result<Option<Change>, StepError> {
     let old = machine.os_volume.as_ref().ok_or_else(left_alone)?;
     if !has_its_data(machine, config) {
@@ -630,21 +680,24 @@ fn way_back(job: &Job, machine: &Machine, config: &VmConfig) -> Result<Option<Ch
             _ => Err(left_alone()),
         };
     }
+    let machine = with_all_unused(machine, config);
+    let has_others = unknown_disk(&machine, Some(now), None, config).is_some();
+    if has_others || config.has_pending_disk() {
+        return Err(left_alone());
+    }
     if now == old {
-        let new = config.unused.values().find(|volume| is_new(volume));
-        if unknown_disk(machine, Some(old), new, config).is_some() {
-            return Err(left_alone());
-        }
-        let change = new.map(|new| drop_unused(config, new)).transpose()?;
-        if let Some(change) = change.flatten() {
-            return Ok(Some(change));
-        }
         return Ok((!config.is_protected).then_some(Change::Protection(true)));
     }
     let is_kept = config.unused.values().any(|volume| volume == old);
-    let has_others = unknown_disk(machine, Some(now), Some(old), config).is_some();
-    if !is_new(now) || !is_kept || has_others || config.has_pending_disk() {
+    if !is_new(now) || !is_kept {
         return Err(left_alone());
     }
     Ok(Some(Change::OsVolume(old.clone())))
+}
+
+/// `machine`, as if all that is unused in `config` were known.
+fn with_all_unused(machine: &Machine, config: &VmConfig) -> Machine {
+    let mut machine = machine.clone();
+    machine.leftovers.extend(config.unused.values().cloned());
+    machine
 }

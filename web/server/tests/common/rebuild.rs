@@ -5,6 +5,8 @@ use std::time::Duration;
 
 use axum::http::{Method, StatusCode};
 use serde_json::Value;
+use sqlx::Connection;
+use triple_c_web::machines::leftover::{self, Leftover};
 use triple_c_web::machines::{MachineTiming, Power, Wanted};
 use triple_c_web::systems::{self, CredentialId, SystemId};
 
@@ -21,20 +23,22 @@ pub const WORK: &[u8] = b"the only copy of somebody's work";
 pub const NEW_IMAGE: &str = "registry.example.com/workspace:2";
 
 /// Every call that changes something while a machine is replaced.
-pub const FORWARD: [&str; 8] = [
+pub const FORWARD: [&str; 5] = [
     "POST nodes/node1/qemu/n/status/shutdown",
     "POST nodes/node1/qemu/n/config scsi0=",
     "POST nodes/node1/qemu/n/status/start",
     "POST nodes/node1/qemu/n/agent/ping",
     "POST nodes/node1/qemu/n/agent/file-write",
-    "POST nodes/node1/qemu/n/config protection=0",
-    "POST nodes/node1/qemu/n/config delete=",
-    "POST nodes/node1/qemu/n/config protection=1",
 ];
 
 /// And while the old one is put back.
-pub const BACK: [&str; 6] = [
-    FORWARD[0], FORWARD[1], FORWARD[2], FORWARD[5], FORWARD[6], FORWARD[7],
+pub const BACK: [&str; 3] = [FORWARD[0], FORWARD[1], FORWARD[2]];
+
+/// And while the other's disk is destroyed, once that is over.
+pub const CLEAN_UP: [&str; 3] = [
+    "POST nodes/node1/qemu/n/config protection=0",
+    "POST nodes/node1/qemu/n/config delete=",
+    "POST nodes/node1/qemu/n/config protection=1",
 ];
 
 /// The system before it was rebuilt.
@@ -253,9 +257,44 @@ pub fn assert_kept(site: &Site, before: &Before, case: &str) {
     }
 }
 
-/// One VM, which runs with two disks and nothing left over, and is connected with
-/// its only credential.
+/// The next try is due, and whoever was at it is dead.
+pub async fn clean_up_is_due(site: &Site) {
+    sqlx::query(
+        "UPDATE leftovers SET not_before = clock_timestamp(), lease = NULL, lease_until = NULL",
+    )
+    .execute(site.pool())
+    .await
+    .unwrap();
+}
+
+pub async fn leftovers(site: &Site, system: SystemId) -> Vec<Leftover> {
+    let mut all = leftover::of(site.pool(), &[system]).await.unwrap();
+    all.remove(&system).unwrap_or_default()
+}
+
+/// All that is unused is known by its name, so the system is in order: it is
+/// protected, and the rest is destroyed later.
+pub async fn assert_in_order(site: &Site, system: SystemId, case: &str) {
+    let config = site.proxmox.config(FIRST);
+    assert_eq!(config["protection"], "1", "{case}");
+    assert!(site.proxmox.pending(FIRST).is_empty(), "{case}");
+    let unused = config.iter().filter(|(k, _)| k.starts_with("unused"));
+    let mut unused: Vec<String> = unused.map(|(_, volume)| volume.clone()).collect();
+    let left = leftovers(site, system).await.into_iter();
+    let mut left: Vec<String> = left.map(|left| left.volume).collect();
+    unused.sort();
+    left.sort();
+    assert_eq!(unused, left, "{case}");
+}
+
+/// One VM, which runs with two disks and nothing left over once that is cleaned
+/// up, and is connected with its only credential.
 async fn assert_complete(site: &Site, before: &Before, case: &str) {
+    assert_in_order(site, before.system, case).await;
+    // What was to go wrong with a call that the job never made.
+    site.proxmox.recover();
+    leftover::once(site.state()).await;
+    assert_eq!(leftovers(site, before.system).await, [], "{case}");
     assert_kept(site, before, case);
     assert_eq!(guests(site), [FIRST], "{case}");
     let config = site.proxmox.config(FIRST);
@@ -317,4 +356,28 @@ pub async fn shown(site: &Site, before: &Before) -> (String, String) {
     let shown: Value = site.shown(before.system).await;
     let text = |name: &str| shown[name].as_str().unwrap_or_default().to_owned();
     (text("state"), text("error"))
+}
+
+/// Runs this statement in a transaction that it ends after `time`. Returns once
+/// it is done, so for a hook of the fake: whoever asked waits for that.
+pub fn holds(pool: &sqlx::PgPool, statement: &'static str, time: Duration) {
+    let options = (*pool.connect_options()).clone();
+    let (told, done) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut runtime = tokio::runtime::Builder::new_current_thread();
+        let runtime = runtime.enable_all().build().unwrap();
+        runtime.block_on(async {
+            let mut database = sqlx::PgConnection::connect_with(&options).await.unwrap();
+            let mut tx = database.begin().await.unwrap();
+            sqlx::query(statement).execute(&mut *tx).await.unwrap();
+            if time.is_zero() {
+                tx.commit().await.unwrap();
+                return told.send(()).unwrap();
+            }
+            told.send(()).unwrap();
+            tokio::time::sleep(time).await;
+            tx.commit().await.unwrap();
+        });
+    });
+    done.recv().unwrap();
 }

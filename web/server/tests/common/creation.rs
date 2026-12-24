@@ -40,6 +40,7 @@ pub fn patient() -> MachineTiming {
         token: NEVER,
         enrol: NEVER,
         shutdown: Duration::from_secs(90),
+        unanswered: Duration::ZERO,
         workspace: NEVER,
         // For what is left of a clone that was killed.
         unproven: Duration::from_millis(500),

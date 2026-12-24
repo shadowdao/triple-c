@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use axum::http::{Method, StatusCode};
 use serde_json::json;
 use triple_c_web::agent::AgentToken;
-use triple_c_web::machines::{Power, Wanted};
+use triple_c_web::machines::{leftover, Power, Wanted};
 use triple_c_web::systems::{self, Caller, CredentialId, State, SystemId};
 use uuid::Uuid;
 
@@ -73,7 +73,11 @@ async fn a_rebuild_keeps_what_was_written() {
         succeeds(&site, &before).await;
 
         assert_kept(&site, &before, "");
+        assert_in_order(&site, system, "").await;
         assert_ne!(site.proxmox.volume(FIRST, "scsi0"), Some(before.os.clone()));
+        assert_eq!(site.proxmox.destroyed().len(), round - 1);
+        leftover::once(site.state()).await;
+        assert_in_order(&site, system, "").await;
         assert_eq!(site.proxmox.destroyed().len(), round);
         assert_eq!(site.proxmox.destroyed()[round - 1], before.os);
         assert_eq!(site.volumes().len(), 3);
@@ -97,18 +101,30 @@ async fn a_rebuild_keeps_what_was_written() {
     site.finish().await;
 }
 
-/// Protection guards the whole VM, so it is off only while a disk is destroyed.
+/// Neither forward nor back: that is only for the clean-up.
 #[tokio::test]
-async fn the_vm_is_protected_until_its_old_disk_goes() {
-    let (site, before) = asked().await;
-    succeeds(&site, &before).await;
-    let changes = changes(&site, &before);
-    let at = |what: &str| changes.iter().position(|call| call.contains(what)).unwrap();
-    let off = at("protection=0");
-    assert!(at("scsi0=") < off && at("file-write") < off, "{changes:#?}");
-    assert_eq!(at("delete=unused0"), off + 1, "{changes:#?}");
-    assert_eq!(at("protection=1"), off + 2, "{changes:#?}");
-    site.finish().await;
+async fn a_rebuild_destroys_nothing_and_leaves_the_vm_protected() {
+    for goes_back in [false, true] {
+        let (site, before) = match goes_back {
+            false => asked().await,
+            true => about_to_go_back().await,
+        };
+        match goes_back {
+            false => succeeds(&site, &before).await,
+            true => drop(fails(&site, &before).await),
+        }
+        let changes = changes(&site, &before);
+        let is_about = |what: &str| changes.iter().any(|call| call.contains(what));
+        assert!(is_about("scsi0="), "{changes:#?}");
+        assert!(
+            !is_about("protection") && !is_about("delete="),
+            "{changes:#?}"
+        );
+        assert_eq!(site.proxmox.destroyed(), [""; 0]);
+        assert_eq!(leftovers(&site, before.system).await.len(), 1);
+        assert_in_order(&site, before.system, "").await;
+        site.finish().await;
+    }
 }
 
 #[tokio::test]
@@ -282,6 +298,7 @@ async fn disconnect_during_a_rebuild_shuts_both_out() {
         let os = site.proxmox.volume(FIRST, "scsi0");
         assert_eq!(os.as_deref(), Some(&*before.os), "{step}");
         assert!(site.proxmox.is_running(FIRST), "{step}");
+        leftover::once(site.state()).await;
         assert_eq!(site.volumes().len(), 3, "{step}");
         assert_eq!(site.good_credentials(before.system).await, 0, "{step}");
         assert!(!site.state().hub.is_connected(before.system), "{step}");
@@ -389,7 +406,7 @@ async fn a_shut_out_system_stays_so_if_its_rebuild_fails() {
         reaches(&site, &before, "verify").await;
         worker.kill().await;
         expire_leases(site.pool()).await;
-        assert!(site.state().hub.is_connected(system));
+        until(|| site.state().hub.is_connected(system)).await;
         match is_disconnected {
             true => disconnect(&site, system).await,
             false => common::jobs::age(site.pool(), system, common::jobs::HOUR).await,
@@ -407,9 +424,7 @@ async fn a_shut_out_system_stays_so_if_its_rebuild_fails() {
 async fn a_hub_that_was_not_told_is_put_right() {
     let (site, before) = asked().await;
     let system = before.system;
-    site.proxmox.refuse("delete=", usize::MAX);
-    let worker = site.worker();
-    reaches(&site, &before, "clean").await;
+    succeeds(&site, &before).await;
     is_connected(&site, &before).await;
     // It would call again.
     site.proxmox.power_off(FIRST);
@@ -424,8 +439,9 @@ async fn a_hub_that_was_not_told_is_put_right() {
     let token = AgentToken::new(AGENT_TOKEN).unwrap();
     let agent = wire(site.setup.fake.agent());
     let _live = hub.register(caller, agent, token).ok().unwrap();
-    until(|| hub.is_connected(system)).await;
-    worker.stop().await;
+    assert!(!hub.is_connected(system));
+    leftover::once(site.state()).await;
+    assert!(hub.is_connected(system));
     site.finish().await;
 }
 
@@ -456,23 +472,6 @@ async fn a_machine_that_is_given_up_is_shut_out_at_once() {
         assert_old(&site, &before, "").await;
         site.finish().await;
     }
-}
-
-/// The new machine works from then on, whatever becomes of the old disk.
-#[tokio::test]
-async fn a_disk_that_cannot_be_dropped_does_not_undo_the_rebuild() {
-    let (site, before) = asked().await;
-    site.proxmox.refuse("delete=", 12);
-    let worker = site.worker();
-    reaches(&site, &before, "clean").await;
-    is_connected(&site, &before).await;
-    let path = format!("/api/systems/{}/terminals", before.system.0);
-    let terminals = site.setup.ann().await.get(&path).await;
-    assert_eq!(terminals.status, StatusCode::OK);
-    assert_eq!(ended(site.pool(), before.system).await.0, "done");
-    worker.stop().await;
-    assert_new(&site, &before, "").await;
-    site.finish().await;
 }
 
 #[tokio::test]
@@ -713,7 +712,12 @@ async fn a_vm_that_somebody_works_on_meanwhile_is_left_alone() {
     fn theirs(number: u32) -> String {
         format!("{STORAGE}:vm-{FIRST}-disk-{number}")
     }
-    let cases: [(&str, Meddle); 9] = [
+    let cases: [(&str, Meddle); 10] = [
+        // Proxmox names a copy after the VM that it is for.
+        ("asked", |site, _| {
+            let others = format!("{STORAGE}:vm-{}-disk-0", FIRST + 1);
+            site.proxmox.set_pending(FIRST, "scsi0", &others);
+        }),
         // Turning it off would take the disk out.
         ("off", |site, _| {
             site.proxmox.set_pending(FIRST, "scsi1", "")
@@ -737,13 +741,14 @@ async fn a_vm_that_somebody_works_on_meanwhile_is_left_alone() {
         // The old one is what going back needs.
         ("replaced", |site, _| site.proxmox.unset(FIRST, "unused0")),
         ("replaced", |site, _| {
-            site.proxmox.set(FIRST, "unused1", &theirs(8));
-        }),
-        ("replaced", |site, _| {
             site.proxmox.set(FIRST, "scsi5", &theirs(8));
         }),
         ("replaced", |site, _| {
             site.proxmox.set(FIRST, "scsi0", &theirs(8));
+        }),
+        // Any change would complete this one too.
+        ("replaced", |site, _| {
+            site.proxmox.set_pending(FIRST, "ide2", "");
         }),
     ];
     for (number, (step, meddle)) in cases.into_iter().enumerate() {
@@ -784,72 +789,9 @@ async fn a_vm_that_somebody_works_on_meanwhile_is_left_alone() {
         assert_eq!(ended(site.pool(), before.system).await.0, "failed");
         worker.stop().await;
         site.proxmox.lose(&theirs(8));
+        site.proxmox
+            .lose(&format!("{STORAGE}:vm-{}-disk-0", FIRST + 1));
         assert_old(&site, &before, &format!("{number}")).await;
-        site.finish().await;
-    }
-}
-
-/// Somebody else has an unused disk in the VM too, and in the first slot.
-#[tokio::test]
-async fn nothing_but_the_old_os_disk_is_ever_destroyed() {
-    let (site, before) = asked().await;
-    site.proxmox.refuse("protection=0", usize::MAX);
-    let worker = site.worker();
-    reaches(&site, &before, "clean").await;
-    worker.kill().await;
-    expire_leases(site.pool()).await;
-    let theirs = format!("{STORAGE}:vm-{FIRST}-disk-9");
-    assert_eq!(site.proxmox.config(FIRST)["unused0"], before.os);
-    site.proxmox.set(FIRST, "unused0", &theirs);
-    site.proxmox.write(&theirs, b"theirs");
-    site.proxmox.set(FIRST, "unused1", &before.os);
-    site.proxmox.recover();
-    succeeds(&site, &before).await;
-    assert_eq!(site.proxmox.destroyed(), [&*before.os]);
-    assert_eq!(site.proxmox.read(&theirs).as_deref(), Some(&b"theirs"[..]));
-    assert_eq!(site.proxmox.config(FIRST)["unused0"], theirs);
-    assert_kept(&site, &before, "");
-    site.finish().await;
-}
-
-/// The new machine is the system's already, so there is no way back.
-#[tokio::test]
-async fn cleaning_up_waits_for_the_disks_to_be_where_they_were() {
-    type Meddle = fn(&Site, &Before);
-    let cases: [Meddle; 2] = [
-        |site, _| site.proxmox.unset(FIRST, "scsi1"),
-        |site, _| {
-            let other = format!("{STORAGE}:vm-{FIRST}-disk-9");
-            site.proxmox.set(FIRST, "scsi0", &other);
-        },
-    ];
-    for meddle in cases {
-        let (site, before) = asked().await;
-        site.proxmox.refuse("protection=0", usize::MAX);
-        let worker = site.worker();
-        reaches(&site, &before, "clean").await;
-        worker.kill().await;
-        expire_leases(site.pool()).await;
-        // Nothing in it is asked for any more.
-        site.proxmox.power_off(FIRST);
-        let good = site.proxmox.config(FIRST);
-        meddle(&site, &before);
-        let config = site.proxmox.config(FIRST);
-        site.proxmox.recover();
-        let worker = site.worker();
-        soon(async {
-            while !shown(&site, &before).await.1.contains("left alone") {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await;
-        assert_eq!(site.proxmox.config(FIRST), config);
-        assert_eq!(site.place(before.system).await.0, "clean");
-        site.proxmox.restore(FIRST, &good);
-        assert_eq!(ended(site.pool(), before.system).await.0, "done");
-        worker.stop().await;
-        assert_eq!(site.proxmox.destroyed(), [&*before.os]);
-        assert_kept(&site, &before, "");
         site.finish().await;
     }
 }
@@ -930,5 +872,326 @@ async fn a_vm_out_of_the_pool_is_waited_for() {
     assert_eq!(ended(site.pool(), before.system).await.0, "failed");
     worker.stop().await;
     assert_old(&site, &before, "").await;
+    site.finish().await;
+}
+
+/// Whoever asks is told at once, and the workers are too.
+#[tokio::test]
+async fn a_rebuild_is_begun_at_once() {
+    let (site, system) = in_use(|_| {}).await;
+    let woken = site.state().wake_jobs.clone();
+    // Whatever was told before.
+    let _ = tokio::time::timeout(Duration::ZERO, woken.notified()).await;
+    asks(&site, system).await;
+    soon(woken.notified()).await;
+    site.finish().await;
+}
+
+#[tokio::test]
+async fn rebuilding_is_limited() {
+    let (site, before) = asked().await;
+    let mut last = StatusCode::OK;
+    for _ in 0..40 {
+        last = ask(&site, before.system).await.status;
+    }
+    assert_eq!(last, StatusCode::TOO_MANY_REQUESTS);
+    site.finish().await;
+}
+
+#[tokio::test]
+async fn whoever_looks_at_a_system_is_told_what_a_rebuild_takes() {
+    let (site, system) = in_use(|_| {}).await;
+    let warning = site.shown(system).await["rebuild_warning"].clone();
+    let warning = warning.as_str().unwrap();
+    for lost in ["containers", "images", "named volumes", "bind mount"] {
+        assert!(warning.contains(lost), "{warning}");
+    }
+    site.finish().await;
+}
+
+/// Proxmox destroys no volume that a snapshot has.
+#[tokio::test]
+async fn a_system_with_a_snapshot_is_not_rebuilt() {
+    let (site, system) = in_use(|_| {}).await;
+    site.proxmox.take_snapshot(FIRST, "nightly");
+    let config = site.proxmox.config(FIRST);
+    let before = asks(&site, system).await;
+    let error = fails(&site, &before).await;
+    assert!(error.contains("nothing was changed"), "{error}");
+    assert!(
+        error.contains("has to remove the snapshot in Proxmox"),
+        "{error}"
+    );
+    assert_eq!(changes(&site, &before), [""; 0]);
+    assert_eq!(site.proxmox.config(FIRST), config);
+    assert_eq!(shown(&site, &before).await, ("running".into(), error));
+    assert_eq!(credential(&site, system).await, before.credential);
+    is_connected(&site, &before).await;
+
+    site.proxmox.remove_snapshot(FIRST, "nightly");
+    let before = asks(&site, system).await;
+    succeeds(&site, &before).await;
+    assert_new(&site, &before, "").await;
+    site.finish().await;
+}
+
+/// Two changes wait at once: the job's own, which any change to the VM would
+/// complete, and the removal of the data disk, which that would complete too.
+#[tokio::test]
+async fn the_copy_is_not_completed_if_that_takes_the_data_disk_out() {
+    for asked_again in [false, true] {
+        let (site, before) = asked().await;
+        let copy = format!("{STORAGE}:vm-{FIRST}-disk-2");
+        let mut notes = json!({ "has_begun": true, "os_asked": true });
+        if asked_again {
+            notes["new_os"] = json!(copy);
+        }
+        sqlx::query("UPDATE jobs SET data = data || $1")
+            .bind(notes)
+            .execute(site.pool())
+            .await
+            .unwrap();
+        common::cases::go_to(&site, "forward", "replace").await;
+        site.proxmox.power_off(FIRST);
+        let good = site.proxmox.config(FIRST);
+        // The fake makes the volume with the setting.
+        site.proxmox.set(FIRST, "unused7", &copy);
+        site.proxmox.unset(FIRST, "unused7");
+        site.proxmox.set_pending(FIRST, "scsi0", &copy);
+        site.proxmox.set_pending(FIRST, "scsi1", "");
+        let worker = site.worker();
+        soon(async {
+            while !shown(&site, &before).await.1.contains("administrator") {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        assert_eq!(changes(&site, &before), [""; 0], "{asked_again}");
+        assert_eq!(site.proxmox.config(FIRST), good, "{asked_again}");
+
+        // Without the second it goes back by itself.
+        site.proxmox.unset_pending(FIRST, "scsi1");
+        site.proxmox.keep_again();
+        assert_eq!(ended(site.pool(), before.system).await.0, "failed");
+        worker.stop().await;
+        assert_old(&site, &before, "").await;
+        assert_eq!(site.proxmox.destroyed(), [copy], "{asked_again}");
+        site.finish().await;
+    }
+}
+
+/// The storage is full, so there is no copy, and an administrator attaches a disk
+/// that has the name of one. It may be all that is left of somebody's work.
+#[tokio::test]
+async fn a_disk_that_the_job_has_not_seen_to_be_its_copy_is_left() {
+    let (site, before) = asked().await;
+    let theirs = format!("{STORAGE}:vm-{FIRST}-disk-9");
+    let volume = theirs.clone();
+    site.proxmox.on_first(
+        |call| call.contains("import-from"),
+        move |proxmox, _| {
+            proxmox.set(FIRST, "unused0", &volume);
+            proxmox.write(&volume, b"theirs");
+        },
+    );
+    site.proxmox.refuse("import-from", usize::MAX);
+    fails(&site, &before).await;
+    assert_eq!(leftovers(&site, before.system).await, []);
+    leftover::once(site.state()).await;
+    assert_eq!(site.proxmox.destroyed(), [""; 0]);
+    assert_eq!(site.proxmox.read(&theirs).as_deref(), Some(&b"theirs"[..]));
+    assert_eq!(site.proxmox.config(FIRST)["unused0"], theirs);
+    // The owner has the machine from before, and not a wait for somebody.
+    assert_eq!(shown(&site, &before).await.0, "running");
+    is_connected(&site, &before).await;
+    let os = site.proxmox.volume(FIRST, "scsi0");
+    assert_eq!(os.as_ref(), Some(&before.os));
+
+    // With a copy that it knows, too.
+    site.proxmox.recover();
+    site.proxmox.unset(FIRST, "unused0");
+    site.setup.fake.tmux().read_only = true;
+    let before = asks(&site, before.system).await;
+    let worker = site.worker();
+    reaches(&site, &before, "verify").await;
+    let copy = site.proxmox.volume(FIRST, "scsi0").unwrap();
+    site.proxmox.set(FIRST, "unused5", &theirs);
+    common::jobs::age(site.pool(), before.system, common::jobs::HOUR).await;
+    assert_eq!(ended(site.pool(), before.system).await.0, "failed");
+    worker.stop().await;
+    assert!(site.proxmox.is_running(FIRST));
+    let left = leftovers(&site, before.system).await;
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].volume, copy);
+    assert_eq!(site.proxmox.config(FIRST)["unused5"], theirs);
+    assert_kept(&site, &before, "");
+    site.finish().await;
+}
+
+/// The old disk is back in its slot, and nothing else matters to the owner.
+#[tokio::test]
+async fn the_old_machine_runs_again_though_the_copy_cannot_be_destroyed() {
+    let (site, before) = about_to_go_back().await;
+    site.proxmox.refuse("protection=", usize::MAX);
+    site.proxmox.refuse("delete=", usize::MAX);
+    let error = fails(&site, &before).await;
+    assert_eq!(shown(&site, &before).await, ("running".into(), error));
+    is_connected(&site, &before).await;
+    leftover::once(site.state()).await;
+    assert_eq!(shown(&site, &before).await.0, "running");
+    clean_up_is_due(&site).await;
+    assert_old(&site, &before, "").await;
+    site.finish().await;
+}
+
+#[tokio::test]
+async fn a_machine_that_turns_off_at_the_last_moment_is_not_called_running() {
+    let (site, before) = at("verify").await;
+    site.setup.fake.tmux().read_only = false;
+    let credential = credential(&site, before.system).await.unwrap();
+    sqlx::query("UPDATE jobs SET data = data || jsonb_build_object('new_credential', $1::uuid)")
+        .bind(credential.0)
+        .execute(site.pool())
+        .await
+        .unwrap();
+    common::cases::go_to(&site, "forward", "activate").await;
+    site.proxmox.power_off(FIRST);
+    succeeds(&site, &before).await;
+    let row = site.row(before.system).await;
+    assert_eq!(
+        (row.wanted, row.power),
+        (Wanted::Stopped, Some(Power::Stopped))
+    );
+    assert_eq!(shown(&site, &before).await.0, "stopped");
+    site.finish().await;
+}
+
+async fn block(site: &Site) {
+    let path = format!("/api/users/{}/blocked", site.setup.ann);
+    let body = Some(json!({ "blocked": true }));
+    let reply = site.admin.send(Method::PUT, &path, body).await;
+    assert_eq!(reply.status, StatusCode::NO_CONTENT, "{}", reply.text());
+}
+
+/// Neither machine is started, and the disks are in order.
+#[tokio::test]
+async fn the_machine_of_a_blocked_owner_is_not_started() {
+    for step in ["", "off", "replace", "start", "verify", "back"] {
+        let (site, mut before) = match step {
+            "" => asked().await,
+            "back" => at("verify").await,
+            step => at(step).await,
+        };
+        if step == "back" {
+            common::cases::go_to(&site, "back", "shut_out").await;
+        }
+        block(&site).await;
+        before.calls = site.proxmox.calls().len();
+        let error = fails(&site, &before).await;
+        assert_eq!(error.contains("blocked"), step != "back", "{step}: {error}");
+        let changes = changes(&site, &before);
+        let is_started = changes.iter().any(|call| call.contains("/status/start"));
+        assert!(!is_started, "{step}: {changes:#?}");
+        assert_kept(&site, &before, step);
+        assert_in_order(&site, before.system, step).await;
+        let os = site.proxmox.volume(FIRST, "scsi0");
+        assert_eq!(os.as_ref(), Some(&before.os), "{step}");
+        let row = site.row(before.system).await;
+        assert_eq!(row.os_volume.unwrap().as_str(), before.os, "{step}");
+        if step.is_empty() {
+            // Nothing was done to it, and `reconcile` stops it.
+            assert_eq!(changes, [""; 0]);
+        } else {
+            assert!(!site.proxmox.is_running(FIRST), "{step}");
+            assert_eq!(
+                (row.wanted, row.power),
+                (Wanted::Stopped, Some(Power::Stopped)),
+                "{step}"
+            );
+        }
+        site.finish().await;
+    }
+}
+
+/// Between the old disk's return and the start.
+#[tokio::test]
+async fn a_vm_that_goes_at_the_last_moment_ends_the_job_too() {
+    let (site, before) = about_to_go_back().await;
+    common::cases::go_to(&site, "back", "restart").await;
+    site.proxmox.remove(FIRST);
+    fails(&site, &before).await;
+    let row = site.row(before.system).await;
+    assert_eq!(
+        (row.wanted, row.power),
+        (Wanted::Stopped, Some(Power::Missing))
+    );
+    assert_eq!(leftovers(&site, before.system).await, []);
+    site.finish().await;
+}
+
+/// Somebody has put the old disk back between two tries. There is a copy already,
+/// and only one is ever known.
+#[tokio::test]
+async fn a_rebuild_makes_one_copy_only() {
+    for is_gone in [false, true] {
+        let (site, before) = at("start").await;
+        let copy = site.proxmox.volume(FIRST, "scsi0").unwrap();
+        site.proxmox.power_off(FIRST);
+        site.proxmox.set(FIRST, "scsi0", &before.os);
+        let config = site.proxmox.config(FIRST);
+        let is_old = |slot: &&String| slot.starts_with("unused") && config[*slot] == before.os;
+        let slot = config.keys().find(is_old).unwrap();
+        match is_gone {
+            // It is destroyed, and the next one would get another name or the same.
+            true => {
+                site.proxmox.unset(FIRST, slot);
+                site.proxmox.lose(&copy);
+            }
+            false => site.proxmox.set(FIRST, slot, &copy),
+        }
+        common::cases::go_to(&site, "forward", "replace").await;
+        let calls = site.proxmox.calls().len();
+        fails(&site, &before).await;
+        let made = site.proxmox.calls().into_iter().skip(calls);
+        assert_eq!(made.filter(|call| call.contains("import-from")).count(), 0);
+        let left = leftovers(&site, before.system).await;
+        assert_eq!((left.len(), &left[0].volume), (1, &copy));
+        leftover::once(site.state()).await;
+        assert_eq!(leftovers(&site, before.system).await, []);
+        assert_kept(&site, &before, "");
+        assert_in_order(&site, before.system, "").await;
+        let os = site.proxmox.volume(FIRST, "scsi0");
+        assert_eq!(os.as_ref(), Some(&before.os));
+        site.finish().await;
+    }
+}
+
+/// The database does not answer between the last look at the VM and the call that
+/// replaces its disk, and an administrator attaches one meanwhile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_disk_is_not_replaced_on_an_old_look() {
+    let (site, before) = asked().await;
+    let pool = site.pool().clone();
+    let theirs = format!("{STORAGE}:vm-{FIRST}-disk-9");
+    let volume = theirs.clone();
+    site.proxmox.on_first(
+        |call| call.contains("/9000/config"),
+        move |proxmox, _| {
+            let lock = "SELECT 1 FROM jobs FOR UPDATE";
+            holds(&pool, lock, Duration::from_secs(11));
+            proxmox.set(FIRST, "unused3", &volume);
+        },
+    );
+    let worker = site.worker();
+    let ended = tokio::time::timeout(Duration::from_secs(40), ended(site.pool(), before.system));
+    assert_eq!(ended.await.unwrap().0, "failed");
+    worker.stop().await;
+    let changes = changes(&site, &before);
+    assert!(
+        !changes.iter().any(|call| call.contains("scsi0=")),
+        "{changes:#?}"
+    );
+    assert_eq!(site.proxmox.config(FIRST)["unused3"], theirs);
+    assert_kept(&site, &before, "");
     site.finish().await;
 }

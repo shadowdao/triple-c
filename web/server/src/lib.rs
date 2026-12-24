@@ -82,6 +82,8 @@ pub struct AppState {
     pub wake_reconcile: Arc<Notify>,
     /// The same for the systems of blocked users, once one is blocked.
     pub wake_stops: Arc<Notify>,
+    /// The same for what rebuilds have left, once one has ended.
+    pub wake_leftovers: Arc<Notify>,
     /// What [`reconcile`] saw last.
     pub seen: Arc<reconcile::Results>,
     /// Cancelled when the service stops. Every WebSocket must then close with
@@ -116,6 +118,7 @@ impl AppState {
             wake_jobs: Arc::default(),
             wake_reconcile: Arc::default(),
             wake_stops: Arc::default(),
+            wake_leftovers: Arc::default(),
             seen: Arc::default(),
             stopping: CancellationToken::new(),
             sockets: TaskTracker::new(),

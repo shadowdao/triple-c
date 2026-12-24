@@ -10,7 +10,7 @@ use triple_c_web::auth::session;
 use triple_c_web::config::{self, Config};
 use triple_c_web::crypto::{self, Sealer};
 use triple_c_web::jobs::JobTiming;
-use triple_c_web::machines::MachineWork;
+use triple_c_web::machines::{leftover, MachineWork};
 use triple_c_web::{activity, db, jobs, log, platforms, reconcile, routes, serve, AppState};
 
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
@@ -74,6 +74,7 @@ async fn run() -> Result<(), String> {
         REPORT_EVERY,
     ));
     tokio::spawn(reconcile::run(state.clone(), state.stopping.clone()));
+    tokio::spawn(leftover::run(state.clone(), state.stopping.clone()));
     let app = triple_c_web::app(state.clone());
     let jobs = tokio::spawn(jobs::work(
         state.pool.clone(),

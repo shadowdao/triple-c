@@ -79,7 +79,7 @@ use sha2::{Digest, Sha256};
 use tokio::time::sleep;
 use tokio_tungstenite::tungstenite::Message;
 use triple_c_web::jobs::JobTiming;
-use triple_c_web::machines::{self, MachineTiming, MachineWork};
+use triple_c_web::machines::{self, leftover, MachineTiming, MachineWork};
 use triple_c_web::platforms::{self, Platform, REQUIRED_ON_POOL};
 use triple_c_web::proxmox::{
     self, ApiToken, Change, Expected, Marks, NodeName, NotOurs, Number, Power, Proxmox, PveError,
@@ -424,8 +424,21 @@ impl Live {
         machine.unwrap().unwrap()
     }
 
-    /// The disks that the VM has, and that none is in a slot where nobody expects
-    /// it.
+    /// The disk that a rebuild has left is destroyed, as the service does it by
+    /// itself. A second try is due after a minute.
+    async fn clean_up(&self, system: SystemId) {
+        let state = &self.setup.state;
+        let is_gone = async || {
+            leftover::once(state).await;
+            let left = leftover::of(&state.pool, &[system]).await.unwrap();
+            left.is_empty()
+        };
+        self.until("what the rebuild has left is gone", is_gone)
+            .await;
+    }
+
+    /// The disks that the VM has, that none is in a slot where nobody expects it,
+    /// and that the VM is protected.
     async fn disks(&self, system: SystemId) -> [VolumeId; 2] {
         let machine = self.machine(system).await;
         let node = &self.platform.node;
@@ -507,6 +520,10 @@ impl Live {
         assert_eq!(shown["state"], "running", "{}", shown["error"]);
         assert_eq!(shown["error"], Value::Null);
         self.is_up(ann, system).await;
+        let left = leftover::of(&self.setup.pool, &[system]).await.unwrap();
+        assert_eq!(left[&system].len(), 1);
+        assert_eq!(left[&system][0].volume, first[0].as_str());
+        self.clean_up(system).await;
         let second = self.disks(system).await;
         assert_ne!(first[0], second[0]);
         assert_eq!(first[1], second[1]);
@@ -523,6 +540,7 @@ impl Live {
         let error = shown["error"].as_str().unwrap_or_default();
         assert!(error.contains("workspace did not come up"), "{error}");
         self.is_up(ann, system).await;
+        self.clean_up(system).await;
         assert_eq!(self.disks(system).await, second);
         self.has_its_files(ann, system, echoes).await;
         self.says("it is as before the rebuild that failed, and has its files");

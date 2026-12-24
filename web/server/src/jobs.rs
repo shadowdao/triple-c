@@ -758,6 +758,9 @@ impl Worker {
                  SELECT id FROM jobs
                  WHERE state = 'waiting' AND not_before <= now()
                      AND (lease IS NULL OR lease_until <= now()) AND id <> ALL($3)
+                     -- Not while the VM is cleaned up: see `machines::leftover`.
+                     AND NOT EXISTS (SELECT 1 FROM leftovers l
+                         WHERE l.system_id = jobs.system_id AND l.lease_until > clock_timestamp())
                  ORDER BY not_before LIMIT $1 FOR UPDATE SKIP LOCKED
              )
              UPDATE jobs SET lease = gen_random_uuid(),
