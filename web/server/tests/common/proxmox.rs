@@ -660,6 +660,20 @@ impl FakeProxmox {
         guest.pending.insert(key.into(), value.into());
     }
 
+    /// The VM has just this configuration again.
+    pub fn restore(&self, vmid: u32, config: &BTreeMap<String, String>) {
+        let mut state = self.lock();
+        let guest = state.guests.get_mut(&vmid).unwrap();
+        guest.config = config.clone();
+        guest.pending.clear();
+        state.not_kept.clear();
+    }
+
+    /// Takes away a volume that is in no configuration.
+    pub fn lose(&self, volume: &str) {
+        self.lock().volumes.remove(volume);
+    }
+
     pub fn unset_pending(&self, vmid: u32, key: &str) {
         let mut state = self.lock();
         state.guests.get_mut(&vmid).unwrap().pending.remove(key);

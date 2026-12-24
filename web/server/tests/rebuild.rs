@@ -645,6 +645,79 @@ async fn a_data_disk_that_is_about_to_go_stops_everything() {
     site.finish().await;
 }
 
+/// Somebody is at work on the VM while the job is, and nothing is changed until
+/// it is as it was.
+#[tokio::test]
+async fn a_vm_that_somebody_works_on_meanwhile_is_left_alone() {
+    type Meddle = fn(&Site, &Before);
+    fn theirs(number: u32) -> String {
+        format!("{STORAGE}:vm-{FIRST}-disk-{number}")
+    }
+    let cases: [(&str, Meddle); 7] = [
+        // Turning it off would take the disk out.
+        ("off", |site, _| {
+            site.proxmox.set_pending(FIRST, "scsi1", "")
+        }),
+        // Before the job asked for a copy, this one is not its own.
+        ("replace", |site, before| {
+            site.proxmox.set(FIRST, "scsi0", &theirs(8));
+            site.proxmox.set(FIRST, "unused0", &before.os);
+        }),
+        ("replace", |site, _| {
+            site.proxmox.set_pending(FIRST, "scsi0", &theirs(8));
+        }),
+        // The old one is what going back needs.
+        ("replaced", |site, _| site.proxmox.unset(FIRST, "unused0")),
+        ("replaced", |site, _| {
+            site.proxmox.set(FIRST, "unused1", &theirs(8));
+        }),
+        ("replaced", |site, _| {
+            site.proxmox.set(FIRST, "scsi5", &theirs(8));
+        }),
+        ("replaced", |site, _| {
+            site.proxmox.set(FIRST, "scsi0", &theirs(8));
+        }),
+    ];
+    for (number, (step, meddle)) in cases.into_iter().enumerate() {
+        let (site, before) = match step {
+            "replaced" => at("start").await,
+            _ => asked().await,
+        };
+        if step == "replaced" {
+            common::cases::go_to(&site, "forward", "replace").await;
+        } else {
+            sqlx::query("UPDATE jobs SET data = data || '{\"has_begun\": true}'")
+                .execute(site.pool())
+                .await
+                .unwrap();
+            common::cases::go_to(&site, "forward", step).await;
+        }
+        if step != "off" {
+            site.proxmox.power_off(FIRST);
+        }
+        let good = site.proxmox.config(FIRST);
+        meddle(&site, &before);
+        let config = site.proxmox.config(FIRST);
+        let worker = site.worker();
+        soon(async {
+            while !shown(&site, &before).await.1.contains("administrator") {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        assert_eq!(site.proxmox.config(FIRST), config, "{number}");
+        assert_eq!(site.proxmox.is_running(FIRST), step == "off", "{number}");
+        assert_eq!(site.proxmox.destroyed(), [""; 0], "{number}");
+
+        site.proxmox.restore(FIRST, &good);
+        assert_eq!(ended(site.pool(), before.system).await.0, "failed");
+        worker.stop().await;
+        site.proxmox.lose(&theirs(8));
+        assert_old(&site, &before, &format!("{number}")).await;
+        site.finish().await;
+    }
+}
+
 /// Somebody else has an unused disk in the VM too, and in the first slot.
 #[tokio::test]
 async fn nothing_but_the_old_os_disk_is_ever_destroyed() {
