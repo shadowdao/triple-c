@@ -123,10 +123,11 @@ const TESTS = {
     await page.keyboard.press("Enter");
     await sees(page, "Paste the address first.");
     await field.fill("  http://localhost:8250/callback?code=s3cret ");
-    way.meddle = ({ path }) => (path.endsWith("/sign-in") ? 300 : undefined);
+    way.meddle = ({ path }) => (path.endsWith("/sign-in") ? 1500 : undefined);
     await page.keyboard.press("Enter");
     await until("the field is empty", async () => (await field.inputValue()) === "");
-    // Twice is once.
+    // Twice is once, also with something in the field again.
+    await field.fill("http://localhost:8250/callback?code=s3cret");
     await page.keyboard.press("Enter");
     await sees(page, "Signed in <img src=x onerror=alert(1)>");
     check(sent(way).length === 1, "it was sent twice");
