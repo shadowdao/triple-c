@@ -307,6 +307,18 @@ The first answers `{"ended":1}`, with the number of sessions. The second answers
 worked; `false` instead of `true` unblocks. The `Origin` header is necessary: without it, changes
 are refused as `forbidden`. At the end, `unset TCW_COOKIE` and sign out on the page.
 
+### DNS on a platform with DHCP
+
+Systems cannot reach the networks that a platform blocks, by default all private ones. If the
+network's DHCP server gives out a DNS server in one of them, such as the router, name it, or names
+will not resolve in systems. Only port 53 of it is open then:
+
+```json
+"network": { "addressing": "dhcp", "dns": ["192.0.2.1"] }
+```
+
+This is for VMs that are created afterwards: the firewall of the others stays as it is.
+
 ## Terminals
 
 `/terminal` lists your systems with their terminals, attaches to them and creates new ones, with

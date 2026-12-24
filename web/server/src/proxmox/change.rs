@@ -231,7 +231,8 @@ pub struct Firewall {
     /// The only address the VM may send from. `None` if it asks a DHCP server,
     /// and may then use any.
     pub address: Option<Ipv4Addr>,
-    /// `None` if the DHCP server says which: port 53 is then open everywhere.
+    /// `None` if nobody named them: port 53 is then no exception, and is reached
+    /// where everything is.
     pub dns: Option<Vec<Ipv4Addr>>,
     pub allowed: Vec<Allowed>,
     pub blocked: Vec<IpNet>,
@@ -249,7 +250,8 @@ impl Firewall {
             ("policy_out", if is_open { "ACCEPT" } else { "DROP" }.into()),
             ("macfilter", flag(true)),
             ("ipfilter", flag(self.address.is_some())),
-            // Without this Proxmox lets DHCP through.
+            // Proxmox lets DHCP through before all rules if this is on, which it
+            // is if it is not said: also to a server in a blocked network.
             ("dhcp", flag(self.address.is_none())),
             ("ndp", flag(false)),
             ("radv", flag(false)),
@@ -271,14 +273,10 @@ impl Firewall {
             }
             rule
         };
-        let dns: Vec<String> = match &self.dns {
-            Some(servers) => servers.iter().map(Ipv4Addr::to_string).collect(),
-            None => vec!["0.0.0.0/0".into()],
-        };
+        let dns = self.dns.iter().flatten();
         let dns = dns
-            .iter()
             .flat_map(|server| ["udp", "tcp"].map(|protocol| (server, protocol)))
-            .map(|(server, protocol)| rule("ACCEPT", server.clone(), Some((protocol, 53))));
+            .map(|(server, protocol)| rule("ACCEPT", server.to_string(), Some((protocol, 53))));
         let allowed = self
             .allowed
             .iter()

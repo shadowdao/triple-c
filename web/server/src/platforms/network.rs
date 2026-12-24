@@ -26,6 +26,9 @@ const MAX_DNS: usize = 3;
 #[serde(deny_unknown_fields)]
 pub struct NetworkFields {
     pub addressing: AddressingFields,
+    /// Only with DHCP: a range has its own.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dns: Vec<Ipv4Addr>,
     #[serde(default = "blocked")]
     pub blocked: Vec<String>,
     #[serde(default)]
@@ -98,6 +101,9 @@ pub enum Addressing {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Network {
     pub addressing: Addressing,
+    /// The DNS servers that the DHCP server gives out, if an admin named them.
+    /// Without them nothing says which ones in a blocked network systems need.
+    pub dns: Vec<Ipv4Addr>,
     /// Where systems cannot connect to.
     pub blocked: Vec<IpNet>,
     /// Where they can all the same, by TCP.
@@ -115,6 +121,15 @@ impl Network {
                 Addressing::Static(range)
             }
         };
+        match &addressing {
+            Addressing::Dhcp if fields.dns.len() > MAX_DNS => {
+                return Err("dns must be at most three addresses");
+            }
+            Addressing::Static(_) if !fields.dns.is_empty() => {
+                return Err("the dns of a range belongs into addressing");
+            }
+            _ => {}
+        }
         if fields.blocked.len() > MAX_ENTRIES || fields.allowed.len() > MAX_ENTRIES {
             return Err("network has more than 20 blocked or 20 allowed networks");
         }
@@ -128,6 +143,7 @@ impl Network {
         let allowed: Option<_> = allowed.collect();
         Ok(Network {
             addressing,
+            dns: fields.dns,
             blocked,
             allowed: allowed
                 .ok_or("allowed must be networks with a port, such as 192.0.2.10/32 and 443")?,
@@ -140,6 +156,7 @@ impl Network {
                 Addressing::Dhcp => AddressingFields::Word(Word::Dhcp),
                 Addressing::Static(range) => AddressingFields::Static(range.clone()),
             },
+            dns: self.dns.clone(),
             blocked: self.blocked.iter().map(IpNet::to_string).collect(),
             allowed: self
                 .allowed
@@ -168,7 +185,8 @@ impl Network {
         Firewall {
             address,
             dns: match &self.addressing {
-                Addressing::Dhcp => None,
+                Addressing::Dhcp if self.dns.is_empty() => None,
+                Addressing::Dhcp => Some(self.dns.clone()),
                 Addressing::Static(range) => Some(range.dns.clone()),
             },
             allowed: self.allowed.clone(),
@@ -256,6 +274,24 @@ mod tests {
     }
 
     #[test]
+    fn only_dns_servers_that_are_named_are_asked_in_a_blocked_network() {
+        let firewall = |network| read(network).unwrap().firewall(None);
+        // As rows from before have it.
+        assert_eq!(firewall(json!({ "addressing": "dhcp" })).dns, None);
+        let named = json!({ "addressing": "dhcp", "dns": ["192.168.7.1", "192.168.7.2"] });
+        let servers = ["192.168.7.1", "192.168.7.2"].map(|server| server.parse().unwrap());
+        assert_eq!(firewall(named.clone()).dns, Some(servers.into()));
+        let written = serde_json::to_value(read(named.clone()).unwrap().fields()).unwrap();
+        assert_eq!(written["dns"], named["dns"]);
+        // Without any it is written as before, too.
+        let written = read(json!({ "addressing": "dhcp" })).unwrap().fields();
+        let written = serde_json::to_value(written).unwrap();
+        assert!(written.get("dns").is_none());
+        let of_range = firewall(json!({ "addressing": range() })).dns;
+        assert_eq!(of_range, Some(vec!["192.0.2.1".parse().unwrap()]));
+    }
+
+    #[test]
     fn a_firewall_is_small_enough_to_be_replaced_in_time() {
         let blocked = |count| json!({ "addressing": "dhcp", "blocked": vec!["10.0.0.0/8"; count] });
         let to = json!({ "net": "192.0.2.20/32", "port": 443 });
@@ -307,6 +343,9 @@ mod tests {
             json!({ "addressing": "dhcp", "blocked": ["10.0.0.1"] }),
             json!({ "addressing": "dhcp", "allowed": [{ "net": "10.0.0.0/8", "port": 0 }] }),
             json!({ "addressing": "dhcp", "alowed": [] }),
+            json!({ "addressing": "dhcp", "dns": ["resolver"] }),
+            json!({ "addressing": "dhcp", "dns": vec!["192.0.2.1"; 4] }),
+            json!({ "addressing": range(), "dns": ["192.0.2.1"] }),
         ] {
             assert!(read(bad.clone()).is_err(), "{bad}");
         }

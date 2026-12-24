@@ -550,15 +550,24 @@ async fn network(findings: &mut Findings, platform: &Platform, connect_url: &Url
         )),
         None => findings.ok(format!("systems may connect to {host}")),
     }
-    if let Addressing::Static(range) = &platform.network.addressing {
-        for server in &range.dns {
-            if let Some(net) = platform.network.blocks(*server, 53) {
-                findings.warning(format!(
-                    "the DNS server {server} is in the blocked network {net}: systems reach port \
-                     53 there, and nothing else"
-                ));
-            }
+    let servers = match &platform.network.addressing {
+        Addressing::Static(range) => &range.dns,
+        Addressing::Dhcp => &platform.network.dns,
+    };
+    for server in servers {
+        if let Some(net) = platform.network.blocks(*server, 53) {
+            findings.warning(format!(
+                "the DNS server {server} is in the blocked network {net}: systems reach port 53 \
+                 there, and nothing else"
+            ));
         }
+    }
+    if servers.is_empty() && !platform.network.blocked.is_empty() {
+        findings.warning(
+            "no DNS server is named: if the network's DHCP server gives out one in a blocked \
+             network, it has to be named in dns of the network, or names will not resolve in \
+             systems",
+        );
     }
     match platform.api_reachable {
         Some(true) => findings.warning(

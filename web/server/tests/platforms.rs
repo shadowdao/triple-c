@@ -640,12 +640,12 @@ async fn the_check_finds_an_agent_url_that_is_blocked() {
     };
     let allowing = |port: u16| {
         let allowed = [json!({ "net": "192.168.7.20/32", "port": port })];
-        json!({ "addressing": "dhcp", "allowed": allowed })
+        json!({ "addressing": "dhcp", "dns": ["203.0.113.53"], "allowed": allowed })
     };
 
     let found = check(
         "wss://192.168.7.20/connect",
-        json!({ "addressing": "dhcp" }),
+        json!({ "addressing": "dhcp", "dns": ["203.0.113.53"] }),
     )
     .await;
     assert_eq!(found.len(), 1, "{found:?}");
@@ -689,6 +689,45 @@ async fn the_check_finds_an_agent_url_that_is_blocked() {
         found[0].starts_with("warning: the DNS server 192.168.7.1"),
         "{found:?}"
     );
+    setup.finish().await;
+}
+
+/// Port 53 of a blocked network is open only for the servers that are named, so
+/// an admin has to name the ones that the DHCP server gives out.
+#[tokio::test]
+async fn the_check_asks_for_the_dns_servers_of_a_network_with_dhcp() {
+    let setup = Setup::new().await;
+    let fields = setup.fake.platform("Home");
+    let id = setup.create(fields.clone()).await;
+    for (network, expected) in [
+        (
+            json!({ "addressing": "dhcp" }),
+            Some("warning: no DNS server is named"),
+        ),
+        (
+            json!({ "addressing": "dhcp", "dns": ["192.168.7.1"] }),
+            Some("warning: the DNS server 192.168.7.1 is in the blocked network 192.168.0.0/16"),
+        ),
+        (
+            json!({ "addressing": "dhcp", "dns": ["203.0.113.53"] }),
+            None,
+        ),
+        // Every server can be reached.
+        (json!({ "addressing": "dhcp", "blocked": [] }), None),
+    ] {
+        let reply = setup
+            .put(id, with(fields.clone(), "network", network.clone()))
+            .await;
+        assert_eq!(reply.status, StatusCode::NO_CONTENT, "{}", reply.text());
+        let shown = &setup.admin.get("/api/platforms").await.json()[0]["network"];
+        assert_eq!(shown.get("dns"), network.get("dns"));
+        let findings = setup.check(id).await;
+        let found = problems(&findings);
+        assert_eq!(found.len(), usize::from(expected.is_some()), "{found:?}");
+        if let Some(expected) = expected {
+            assert!(found[0].starts_with(expected), "{found:?}");
+        }
+    }
     setup.finish().await;
 }
 
