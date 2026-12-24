@@ -17,7 +17,7 @@ use crate::error::ApiError;
 use crate::jobs::{Job, JobKind};
 use crate::platforms::{self, Addressing, Platform, Size};
 use crate::proxmox::{Vmid, VolumeId};
-use crate::systems::SystemId;
+use crate::systems::{self, SystemId};
 
 mod create;
 pub mod rebuild;
@@ -226,6 +226,9 @@ pub async fn add(
     .execute(&mut **tx)
     .await
     .context("cannot add a machine")?;
+    // Nobody gets this one. If the owner disconnects the system before it has a
+    // machine, this is what is gone then: see `systems::is_let_in`.
+    systems::new_enrolment(tx, system).await?;
     Ok(())
 }
 

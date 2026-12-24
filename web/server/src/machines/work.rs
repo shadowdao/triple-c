@@ -434,6 +434,11 @@ impl MachineWork {
         if let Some((credential, _)) = found.map_err(internal)? {
             return Ok(Some(credential));
         }
+        // Before it waits for long: what counts is asked in `deliver`.
+        let is_let_in = systems::is_let_in(&self.0.pool, job.system, except).await;
+        if !is_let_in.map_err(internal)? {
+            return Err(shut_out());
+        }
         let timing = self.0.machine_timing;
         if waited(job, "enrolment") >= timing.enrol {
             let reason = "the machine was started, but did not connect to this service";
@@ -441,20 +446,36 @@ impl MachineWork {
         }
         let delivered: Option<DateTime<Utc>> = noted(job, "delivered");
         if delivered.is_none_or(|at| since(at) >= timing.token) {
-            self.deliver(job, new_data).await?;
+            self.deliver(job, except, new_data).await?;
         }
         Ok(None)
     }
 
     /// Makes a token, which cancels one that was not used, and gives it to the
     /// VM. It is in memory only here, and nowhere else but in the VM's file.
+    /// `active` is the system's credential when the job was asked for. Fails if
+    /// the system was shut out since: that is asked with the system locked, so no
+    /// token is ever made after it, and what [`systems::is_let_in`] goes by stays
+    /// gone.
+    ///
     /// `new_data` lets the VM format its data disk if that is blank: **only for
     /// a disk that nobody has used**.
-    pub async fn deliver(&self, job: &mut Running, new_data: bool) -> Result<(), StepError> {
+    async fn deliver(
+        &self,
+        job: &mut Running,
+        active: Option<CredentialId>,
+        new_data: bool,
+    ) -> Result<(), StepError> {
         let machine = self.machine(job.system).await?;
         let platform = self.platform(&machine).await?;
         let proven = self.prove(job, &machine, Marks::Tags).await?;
         let mut tx = self.begin().await?;
+        let locked = systems::lock(&mut tx, job.system).await;
+        locked.map_err(internal)?;
+        let is_let_in = systems::is_let_in(&mut *tx, job.system, active).await;
+        if !is_let_in.map_err(internal)? {
+            return Err(shut_out());
+        }
         let token = systems::new_enrolment(&mut tx, job.system).await;
         let token = token.map_err(internal)?;
         let committed = tx.commit().await.context("cannot save a token");
@@ -558,6 +579,11 @@ async fn going_back(job: &mut Running, tried: Tried) -> Tried {
         let _ = job.save().await;
     }
     Err(error)
+}
+
+/// The owner, or an administrator, wants no machine to get in as this system.
+pub(super) fn shut_out() -> StepError {
+    StepError::Fail("the system was disconnected before it was ready".into())
 }
 
 /// Whether the job can only go back once an admin has helped.

@@ -7,7 +7,7 @@ use axum::http::{Method, StatusCode};
 use serde_json::json;
 use triple_c_web::agent::AgentToken;
 use triple_c_web::machines::{Power, Wanted};
-use triple_c_web::systems::{Caller, CredentialId, State, SystemId};
+use triple_c_web::systems::{self, Caller, CredentialId, State, SystemId};
 use uuid::Uuid;
 
 mod common;
@@ -20,6 +20,7 @@ use common::machine::{soon, until, wire, Machine, AGENT_TOKEN};
 use common::proxmox::{FIRST, STORAGE};
 use common::rebuild::*;
 use common::sign_in::entries;
+use common::{process_id, wait_for_blocked};
 
 const SHORT: Duration = Duration::from_millis(100);
 
@@ -294,6 +295,45 @@ async fn disconnect_during_a_rebuild_shuts_both_out() {
     }
 }
 
+/// The job has seen that the system is let in, and is about to make a token.
+#[tokio::test]
+async fn a_disconnect_wins_over_the_token_that_is_made_after_it() {
+    for (had_machine, dies) in [(true, false), (false, false), (true, true), (false, true)] {
+        let case = format!("{had_machine} {dies}");
+        let (site, system) = in_use(|_| {}).await;
+        if !had_machine {
+            disconnect(&site, system).await;
+        }
+        let before = asks(&site, system).await;
+        // Until it is committed only a transaction that locks the system waits.
+        let mut tx = site.pool().begin().await.unwrap();
+        let holder = process_id(&mut tx).await;
+        systems::revoke_all(&mut tx, system).await.unwrap();
+        let mut worker = site.worker();
+        wait_for_blocked(site.pool(), holder, 1).await;
+        assert_eq!(site.place(system).await.0, "enrol", "{case}");
+        tx.commit().await.unwrap();
+        site.state().hub.disconnect_system(system);
+        if dies {
+            worker.kill().await;
+            expire_leases(site.pool()).await;
+            worker = site.worker();
+        }
+        let (state, error) = ended(site.pool(), system).await;
+        worker.stop().await;
+        assert_eq!(state, "failed", "{case}");
+        assert!(error.unwrap().contains("disconnected"), "{case}");
+        assert_eq!(site.good_credentials(system).await, 0, "{case}");
+        assert!(!site.state().hub.is_connected(system), "{case}");
+        // Only the creation's: the new machine was never told anything.
+        assert_eq!(site.inside.lock().unwrap().files.len(), 1, "{case}");
+        assert_kept(&site, &before, &case);
+        let os = site.proxmox.volume(FIRST, "scsi0");
+        assert_eq!(os, Some(before.os), "{case}");
+        site.finish().await;
+    }
+}
+
 #[tokio::test]
 async fn a_shut_out_system_enrols_again_by_rebuilding() {
     let (site, system) = in_use(|_| {}).await;
@@ -482,8 +522,10 @@ async fn a_stopped_system_needs_room_to_be_rebuilt() {
 #[tokio::test]
 async fn a_vm_with_other_disks_is_not_touched() {
     type Meddle = fn(&Site, &Before);
-    let cases: [Meddle; 6] = [
-        // The data disk is in no slot, in another, or another is in its place.
+    let cases: [Meddle; 7] = [
+        // The data disk is nowhere, in no slot, in another, or another is in its
+        // place.
+        |site, _| site.proxmox.unset(FIRST, "scsi1"),
         |site, before| {
             site.proxmox.unset(FIRST, "scsi1");
             site.proxmox.set(FIRST, "unused0", &before.data);
@@ -530,14 +572,20 @@ async fn a_vm_with_other_disks_is_not_touched() {
 #[tokio::test]
 async fn a_data_disk_that_was_taken_out_stops_everything() {
     for (step, unused) in [
-        ("replace", "unused0"),
-        ("start", "unused1"),
-        ("verify", "unused1"),
+        ("replace", Some("unused0")),
+        ("start", Some("unused1")),
+        ("verify", Some("unused1")),
+        // To another VM, for example.
+        ("replace", None),
+        ("start", None),
+        ("verify", None),
     ] {
         let (site, before) = at(step).await;
         let disk = site.proxmox.config(FIRST)["scsi1"].clone();
         site.proxmox.unset(FIRST, "scsi1");
-        site.proxmox.set(FIRST, unused, &before.data);
+        if let Some(unused) = unused {
+            site.proxmox.set(FIRST, unused, &before.data);
+        }
         let config = site.proxmox.config(FIRST);
         if step == "verify" {
             common::jobs::age(site.pool(), before.system, common::jobs::HOUR).await;
@@ -562,7 +610,9 @@ async fn a_data_disk_that_was_taken_out_stops_everything() {
         // Nor may another job begin.
         assert_eq!(ask(&site, before.system).await.status, StatusCode::CONFLICT);
 
-        site.proxmox.unset(FIRST, unused);
+        if let Some(unused) = unused {
+            site.proxmox.unset(FIRST, unused);
+        }
         site.proxmox.set(FIRST, "scsi1", &disk);
         site.proxmox.keep_again();
         assert_eq!(ended(site.pool(), before.system).await.0, "failed");

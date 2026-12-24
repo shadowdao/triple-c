@@ -24,7 +24,7 @@ use sqlx::{Postgres, Transaction};
 
 use super::work::{
     failed, forget, internal, is_enough, is_of, is_unlocked, left, note, noted, refused, run,
-    unknown_disk, waited, MachineWork, Proven, Tried,
+    shut_out, unknown_disk, waited, MachineWork, Proven, Tried,
 };
 use super::{Machine, Power};
 use crate::agent::AgentClient;
@@ -447,8 +447,7 @@ impl MachineWork {
         let machine = self.machine(job.system).await?;
         let enrolled = systems::enrolled(&self.state().pool, job.system, None).await;
         let Some((credential, _)) = enrolled.map_err(internal)? else {
-            let reason = "the system was disconnected before it was ready";
-            return Err(StepError::Fail(reason.into()));
+            return Err(shut_out());
         };
         let agent = self.state().hub.agent_with(credential).ok();
         if !self.is_up(job, agent.as_ref()).await? {

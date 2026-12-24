@@ -556,8 +556,12 @@ pub async fn revoke(tx: &mut Transaction<'_, Postgres>, credential: CredentialId
 }
 
 /// Whether nobody shut the system out since it had `active` as its active
-/// credential. If it had none, there was a token then, and shutting out is the
-/// only thing that removes the last: see [`revoke_all`].
+/// credential. If it had none, a token was made for it then, used or not, and
+/// only [`revoke_all`] leaves a system without any.
+///
+/// So **whoever makes a token for a job asks this first, in the same transaction
+/// and with the system locked**. A token made later would hide that it was shut
+/// out.
 pub async fn is_let_in(
     db: impl PgExecutor<'_>,
     system: SystemId,

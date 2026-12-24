@@ -25,15 +25,15 @@ use serde_json::json;
 use sqlx::{Postgres, Transaction};
 
 use super::work::{
-    internal, is_of, is_unlocked, note, noted, refused, unknown_disk, MachineWork, Off, Proven,
-    Tried, IMAGE,
+    internal, is_of, is_unlocked, note, noted, refused, shut_out, unknown_disk, MachineWork, Off,
+    Proven, Tried, IMAGE,
 };
 use super::{Machine, Needs, Power, Wanted};
 use crate::activity::Actor;
 use crate::error::ApiError;
 use crate::jobs::{self, Job, JobKind, Next, Phase, Running, StepError, To};
 use crate::platforms;
-use crate::proxmox::{Change, Marks, NotOurs, VmConfig, Vmid, VolumeId};
+use crate::proxmox::{self, Change, Marks, NotOurs, VmConfig, Vmid, VolumeId};
 use crate::systems::{self, CredentialId, System};
 
 const PREPARE: &str = "prepare";
@@ -163,10 +163,6 @@ fn new_os(job: &Job) -> Option<VolumeId> {
 
 fn left_alone() -> StepError {
     StepError::Fail("the machine was left alone: its disks are not those it should have".into())
-}
-
-fn shut_out() -> StepError {
-    StepError::Fail("the system was disconnected while it was rebuilt".into())
 }
 
 /// Whether the data disk is in its slot, and will be after the next start.
@@ -484,12 +480,11 @@ impl MachineWork {
         };
         let is_about_the_os = config.pending.contains("scsi0")
             || matches!(change, Change::OsVolume(_) | Change::Revert(_));
-        // The new machine may have the data disk in use.
-        if is_about_the_os
-            && self
-                .power_off(job, &machine, Marks::Tags, self.gently())
-                .await?
-        {
+        // One question, so that the proof is still good for the change.
+        if is_about_the_os && self.power(job, &proven).await? != proxmox::Power::Stopped {
+            // The new machine may have the data disk in use.
+            self.power_off(job, &machine, Marks::Tags, self.gently())
+                .await?;
             return Ok(To::Again(Duration::ZERO).into());
         }
         self.adjust(job, &proven, change).await?;
