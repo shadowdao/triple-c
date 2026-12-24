@@ -421,14 +421,24 @@ Image fixes needed: `entrypoint.sh` must trap TERM first thing, since a stop rig
 and Ctrl-C in the Proxmox console must not stop the container. The `ring` TLS library did not build
 for the static targets, so the connector's TLS library must be chosen deliberately.
 
-Still unproven: a first boot with the connector already in the template, an update started through
-the connection, updating to a genuinely different image version, and guest firewalling.
+Still unproven: rebuilding a system on a real node, updating to a genuinely different image version,
+and guest firewalling, `ipfilter` included, which has no effect while the datacenter's firewall is off.
+
+Proven since, on a real Proxmox node with a pool-scoped token (`web/server/tests/live_proxmox.rs`,
+2026-12-24): a system from nothing, with the connector in the template, usable about two minutes after
+it was asked for; a terminal in it; stop, start and delete through the API, with the files kept over a
+restart and nothing left on the node after the delete; and that the token may replace a VM's disk with a
+copy of the template's while the VM is off.
 
 Proven since, with containers on one machine (`web/server/tests/live_connector.rs`, 2026-12-23): a
 terminal through HAProxy, the connector and the unmodified image, 90 seconds idle with a proxy
 timeout of 30, and back in the same shell after 45 seconds without a network and after restarts of
-the service and the proxy. Not proven: hours without use, other proxies, and a connection that is
-slow or loses packets between a system and the service.
+the service and the proxy. Not proven: hours without use, and a connection that is slow or loses
+packets between a system and the service.
+
+With TLS between the reverse proxy and the service (`web/server/tests/live_tls.rs`, 2026-12-24), a
+system and a terminal come through HAProxy and nginx, set up as in `web/README.md`, and nobody does
+without the proxy's certificate.
 
 ## Proxmox facts relied on
 
