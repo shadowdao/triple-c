@@ -28,6 +28,7 @@ use super::limit::ConnectLimit;
 use crate::agent::AgentToken;
 use crate::error::ApiError;
 use crate::hub::Registration;
+use crate::serve::Place;
 use crate::systems::{self, Caller, CredentialKey, Presented};
 use crate::AppState;
 
@@ -187,6 +188,7 @@ pub async fn connect(
     State(state): State<AppState>,
     Extension(caller): Extension<Caller>,
     Extension(key): Extension<CredentialKey>,
+    place: Option<Extension<Place>>,
     upgrade: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
 ) -> Result<Response, ApiError> {
     let upgrade = upgrade.map_err(|_| ApiError::Invalid("this is not a WebSocket".into()))?;
@@ -199,13 +201,20 @@ pub async fn connect(
         .write_buffer_size(0)
         .max_write_buffer_size(3 * MAX_MESSAGE);
     Ok(upgrade.on_upgrade(async move |socket| {
-        keep(state, caller, key, socket).await;
+        keep(state, caller, key, place, socket).await;
         drop(open);
     }))
 }
 
-/// Sees a connection through from its first message to its last.
-async fn keep(state: AppState, caller: Caller, key: CredentialKey, mut socket: WebSocket) {
+/// Sees a connection through from its first message to its last. It has `place`
+/// until it is in the hub, which counts it from then on.
+async fn keep(
+    state: AppState,
+    caller: Caller,
+    key: CredentialKey,
+    mut place: Option<Extension<Place>>,
+    mut socket: WebSocket,
+) {
     let hello = tokio::select! {
         biased;
         () = state.stopping.cancelled() => Err(STOPPING),
@@ -225,7 +234,7 @@ async fn keep(state: AppState, caller: Caller, key: CredentialKey, mut socket: W
     let close = tokio::select! {
         biased;
         () = state.stopping.cancelled() => Some(STOPPING),
-        close = join(&state, caller, key, token, Link(socket.clone())) => close,
+        close = join(&state, caller, key, token, &mut place, Link(socket.clone())) => close,
     };
     if let (Some(close), Some(socket)) = (close, Arc::into_inner(socket)) {
         let socket = socket.into_inner().unwrap_or_else(PoisonError::into_inner);
@@ -268,6 +277,7 @@ async fn join(
     caller: Caller,
     key: CredentialKey,
     token: AgentToken,
+    place: &mut Option<Extension<Place>>,
     link: Link,
 ) -> Option<Close> {
     // Nothing is sent or received before the driver is polled.
@@ -277,6 +287,7 @@ async fn join(
     let Ok(registration) = state.hub.register(caller, opener, token) else {
         return Some(FULL);
     };
+    *place = None;
     let used = async {
         let admitted = welcome(state, caller, &registration, link);
         match timeout(state.connect_timing.hello, admitted).await {

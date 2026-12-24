@@ -1,30 +1,47 @@
 //! Running the server, stopping it, and asking whether one is up.
+//!
+//! Anybody can connect, and each connection takes memory and may be slow. So
+//! there are only so many, of which one address can have only some: see
+//! [`Limits`].
 
-use std::future::Future;
+use std::future::{ready, Future};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::pin;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use axum::http::Request;
+use axum::response::{IntoResponse, Response};
 use axum::serve::Listener;
 use axum::Router;
+use futures_util::future::Either;
 use hyper::body::Incoming;
 use hyper::server::conn::http1;
 use hyper::service::{service_fn, Service};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use hyper_util::service::TowerToHyperService;
+use ipnet::IpNet;
 use socket2::SockRef;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::watch;
+use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinSet;
 
-use crate::memory::SOCKET_BUFFER;
+use crate::client_address;
+use crate::error::ApiError;
+use crate::memory::{
+    Each, FullLog, HTTP_BUFFER, MORE_FROM_HERE, MOST_PLAIN, MOST_PLAIN_PER_ADDRESS, SOCKET_BUFFER,
+};
 
-/// The most of an answer that waits to be sent, and how much of a request may be
-/// there before more is read: twice as much at most, also of headers.
-const HTTP_BUFFER: usize = 64 * 1024;
+/// How long a connection may go on, unless it is a WebSocket. What is asked last
+/// has as long again. Twice as long as any answer takes.
+const LONGEST: Duration = Duration::from_secs(120);
+/// What a connection is told for which there is no room, before anything is read
+/// from it.
+const NO_ROOM: &[u8] = b"HTTP/1.1 503 Service Unavailable\r\n\
+    Content-Type: application/json\r\nContent-Length: 48\r\nConnection: close\r\n\r\n\
+    {\"error\":\"the service is full; try again later\"}";
 
 /// How long [`health`] waits.
 const HEALTH_TIMEOUT: Duration = Duration::from_secs(3);
@@ -34,21 +51,117 @@ const HEALTH_TIMEOUT: Duration = Duration::from_secs(3);
 #[derive(Debug, Clone, Copy)]
 pub struct Peer(pub SocketAddr);
 
+/// What a client may do. The numbers of connections are in [`crate::memory`],
+/// and count those that are no WebSocket, or whose WebSocket still has its
+/// [`Place`].
+#[derive(Clone)]
+pub struct Limits {
+    /// How long it has to send the headers of a request, counted from the start
+    /// of the connection or from the answer to the request before.
+    pub header_timeout: Duration,
+    /// See [`LONGEST`].
+    pub longest: Duration,
+    /// The proxies. Their connections are those of many clients, and only the
+    /// headers say of whom.
+    pub trusted: Vec<IpNet>,
+    /// Where it is noted that there is no room.
+    pub full: FullLog,
+}
+
+impl From<Duration> for Limits {
+    fn from(header_timeout: Duration) -> Limits {
+        Limits {
+            header_timeout,
+            longest: LONGEST,
+            trusted: Vec::new(),
+            full: FullLog::default(),
+        }
+    }
+}
+
+/// The place of a connection among all, and among those of its client. Each
+/// request has it in its extensions. A WebSocket keeps it until it is counted
+/// elsewhere.
+#[derive(Clone)]
+pub struct Place {
+    _of_all: Arc<OwnedSemaphorePermit>,
+    _of_client: Option<Arc<OwnedSemaphorePermit>>,
+}
+
+struct Door {
+    limits: Limits,
+    all: Arc<Semaphore>,
+    /// For this machine itself, once all others are taken.
+    here: Arc<Semaphore>,
+    clients: Each<IpAddr>,
+}
+
+impl Door {
+    fn new(limits: Limits) -> Door {
+        Door {
+            limits,
+            all: Arc::new(Semaphore::new(MOST_PLAIN)),
+            here: Arc::new(Semaphore::new(MORE_FROM_HERE)),
+            clients: Each::new(MOST_PLAIN_PER_ADDRESS),
+        }
+    }
+
+    /// The place of a new connection, if there is one. The client's own comes
+    /// first, so that whoever has too many takes nothing from the others.
+    fn enter(&self, peer: IpAddr) -> Option<Place> {
+        let is_proxy = client_address::is_trusted(peer, &self.limits.trusted);
+        let is_here = peer.to_canonical().is_loopback();
+        let of_client = match is_proxy || is_here {
+            true => None,
+            false => Some(self.client(peer)?),
+        };
+        let mut of_all = self.all.clone().try_acquire_owned();
+        if of_all.is_err() {
+            self.limits.full.note("HTTP connections");
+            if is_here && !is_proxy {
+                of_all = self.here.clone().try_acquire_owned();
+            }
+        }
+        Some(Place {
+            _of_all: Arc::new(of_all.ok()?),
+            _of_client: of_client,
+        })
+    }
+
+    fn client(&self, address: IpAddr) -> Option<Arc<OwnedSemaphorePermit>> {
+        let places = self.clients.of(client_address::network(address));
+        places.try_acquire_owned().ok().map(Arc::new)
+    }
+
+    /// Whose request it is that came through a proxy. `None` if it is the
+    /// proxy's own, as far as anybody can say, or if it does not count: systems
+    /// are not kept out for what others at their address do, and `/connect` has
+    /// limits of its own.
+    fn client_of(&self, peer: IpAddr, request: &Request<Incoming>) -> Option<IpAddr> {
+        let trusted = &self.limits.trusted;
+        if !client_address::is_trusted(peer, trusted) || request.uri().path() == "/connect" {
+            return None;
+        }
+        let client = client_address::of(peer, request.headers(), trusted);
+        (!client_address::is_trusted(client, trusted)).then_some(client)
+    }
+}
+
 /// Serves `router` until `stop` completes. Then no new connection is taken,
 /// `closing` is run, and the running requests have `grace` to finish.
 /// WebSockets are not among those: `closing` must end them.
 ///
-/// A connection is closed if the headers of a request have not arrived within
-/// `header_timeout`, counted from its start or from the answer to the request
-/// before. `axum::serve` has no such limit, and is otherwise the same.
+/// `limits` can be only how long headers may take, and is then for a service
+/// without a proxy. `axum::serve` has no limits, and is otherwise the same.
 pub async fn serve(
     mut listener: TcpListener,
     router: Router,
     stop: impl Future<Output = ()>,
     closing: impl Future<Output = ()>,
-    header_timeout: Duration,
+    limits: impl Into<Limits>,
     grace: Duration,
 ) {
+    let door = Arc::new(Door::new(limits.into()));
     let mut stop = pin!(stop);
     let (stopping, _) = watch::channel(());
     let mut connections = JoinSet::new();
@@ -56,8 +169,16 @@ pub async fn serve(
         tokio::select! {
             // axum's, which waits and tries again after an error.
             (stream, peer) = Listener::accept(&mut listener) => {
+                let Some(place) = door.enter(peer.ip()) else {
+                    // It has room for this, or nobody is told. Whoever is not
+                    // served must not be waited for.
+                    let _ = stream.try_write(NO_ROOM);
+                    continue;
+                };
                 let (router, stopping) = (router.clone(), stopping.subscribe());
-                connections.spawn(connection(stream, Peer(peer), router, header_timeout, stopping));
+                connections.spawn(connection(
+                    stream, Peer(peer), router, door.clone(), place, stopping,
+                ));
             }
             // Those that have ended need no more memory.
             Some(_) = connections.join_next() => {}
@@ -71,13 +192,15 @@ pub async fn serve(
     let _ = tokio::time::timeout(grace, finished).await;
 }
 
-/// Serves one connection. When `stopping` closes, it ends after the request
-/// that is running.
+/// Serves one connection. When `stopping` closes, or it has gone on for too
+/// long, it ends after the request that is running. This returns once it is
+/// over or a WebSocket, and gives up `place` then.
 async fn connection(
     stream: TcpStream,
-    peer: Peer,
+    Peer(peer): Peer,
     router: Router,
-    header_timeout: Duration,
+    door: Arc<Door>,
+    place: Place,
     mut stopping: watch::Receiver<()>,
 ) {
     // What is typed in a terminal goes out at once. An error matters to nobody.
@@ -87,10 +210,34 @@ async fn connection(
     let socket = SockRef::from(&stream);
     let _ = socket.set_send_buffer_size(SOCKET_BUFFER);
     let _ = socket.set_recv_buffer_size(SOCKET_BUFFER);
+    let Limits {
+        header_timeout,
+        longest,
+        ..
+    } = door.limits;
     let router = TowerToHyperService::new(router);
+    // Whose place it has is kept beyond the answer, which the client may not
+    // have read yet, to the next request.
+    let current = Mutex::new(place);
     let service = service_fn(move |mut request: Request<Incoming>| {
-        request.extensions_mut().insert(peer);
-        router.call(request)
+        let place = {
+            let mut place = current.lock().unwrap_or_else(PoisonError::into_inner);
+            if client_address::is_trusted(peer.ip(), &door.limits.trusted) {
+                // First, or it could be in its own way.
+                place._of_client = None;
+                if let Some(client) = door.client_of(peer.ip(), &request) {
+                    place._of_client = door.client(client);
+                    if place._of_client.is_none() {
+                        let refusal = ApiError::TooMany(Duration::from_secs(1));
+                        return Either::Left(ready(Ok::<Response, _>(refusal.into_response())));
+                    }
+                }
+            }
+            place.clone()
+        };
+        request.extensions_mut().insert(Peer(peer));
+        request.extensions_mut().insert(place);
+        Either::Right(router.call(request))
     });
     let mut connection = pin!(http1::Builder::new()
         .timer(TokioTimer::new())
@@ -102,9 +249,10 @@ async fn connection(
     tokio::select! {
         _ = &mut connection => return,
         _ = stopping.changed() => {}
+        () = tokio::time::sleep(longest) => {}
     }
     connection.as_mut().graceful_shutdown();
-    let _ = connection.await;
+    let _ = tokio::time::timeout(longest, connection).await;
 }
 
 /// Completes on SIGTERM or SIGINT. The handlers are in place as soon as this

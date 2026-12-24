@@ -27,7 +27,7 @@ use std::time::Duration;
 use anyhow::Context;
 use axum::extract::ws::rejection::WebSocketUpgradeRejection;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{FromRequestParts, Path, RawQuery, State};
+use axum::extract::{Extension, FromRequestParts, Path, RawQuery, State};
 use axum::http::request::Parts;
 use axum::http::StatusCode;
 use axum::response::Response;
@@ -55,6 +55,7 @@ use crate::error::ApiError;
 use crate::hub::TerminalRoom;
 use crate::jobs::{self, JobKind};
 use crate::machines;
+use crate::serve::Place;
 use crate::systems::{self, System, SystemId};
 use crate::terminals::{self, Kind, TerminalId, MAX_NAME, MOST_ATTACHED, MOST_PER_SYSTEM};
 use crate::AppState;
@@ -333,6 +334,7 @@ pub async fn attach(
     user: CurrentUser,
     Named(system, terminal): Named,
     RawQuery(query): RawQuery,
+    connection: Option<Extension<Place>>,
     upgrade: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
 ) -> Result<Response, ApiError> {
     // First, so that nobody else learns anything about it.
@@ -363,7 +365,8 @@ pub async fn attach(
             size,
         };
         let (mut sink, mut stream) = socket.split();
-        let close = terminal.keep(&mut sink, &mut stream).await;
+        let mut connection = connection;
+        let close = terminal.keep(&mut sink, &mut stream, &mut connection).await;
         drop(place);
         if let (Some(close), Ok(socket)) = (close, sink.reunite(stream)) {
             goodbye(socket, close, state.connect_timing.goodbye).await;
@@ -383,11 +386,13 @@ struct Wanted<'a> {
 
 impl Wanted<'_> {
     /// Sees an attached terminal through. Returns how to close the browser's
-    /// connection, or `None` if that is lost.
+    /// connection, or `None` if that is lost. The connection has its `place`
+    /// until there is room for a terminal, and counts as one from then on.
     async fn keep(
         &self,
         sink: &mut SplitSink<WebSocket, Message>,
         stream: &mut SplitStream<WebSocket>,
+        place: &mut Option<Extension<Place>>,
     ) -> Option<Close> {
         // When a person did something that the session does not know of yet.
         let used = watch::Sender::new(None);
@@ -401,6 +406,7 @@ impl Wanted<'_> {
                 Err(ApiError::Unavailable(_)) => return Some(self.lost().await),
                 Err(error) => return Some(close_for(error)),
             };
+            *place = None;
             match self.open(&agent, room.clone()).await {
                 Ok(attached) => self.join(agent, attached, sink, stream, &used).await,
                 Err(ApiError::Unavailable(_)) => Some(self.lost().await),

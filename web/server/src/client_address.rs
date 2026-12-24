@@ -4,7 +4,7 @@
 //! system they are count by it. It never decides who may do what.
 
 use std::convert::Infallible;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv6Addr};
 
 use axum::extract::OptionalFromRequestParts;
 use axum::http::request::Parts;
@@ -46,6 +46,15 @@ pub(crate) fn from_request(
 pub(crate) fn is_trusted(address: IpAddr, trusted: &[IpNet]) -> bool {
     let address = address.to_canonical();
     trusted.iter().any(|net| net.contains(&address))
+}
+
+/// What limits on an address go by: the IPv4 address, or the /64 of an IPv6
+/// one, which is what one customer has at least.
+pub(crate) fn network(address: IpAddr) -> IpAddr {
+    match address.to_canonical() {
+        IpAddr::V6(v6) => Ipv6Addr::from_bits(v6.to_bits() & !u128::from(u64::MAX)).into(),
+        v4 => v4,
+    }
 }
 
 /// `peer`, unless it is a trusted proxy. Then the rightmost address of
