@@ -83,10 +83,17 @@ pub async fn drop_test_db(pool: PgPool) {
         .await
         .expect("cannot read the schema name");
     assert!(schema.starts_with("tcw_test_"), "not a test schema");
-    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&pool)
-        .await
-        .expect("cannot drop the test schema");
+    // What the service still reads may stand in the way (40P01, a deadlock); it
+    // is over a moment later.
+    for tries_left in (0..10).rev() {
+        let drop = sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")));
+        match drop.execute(&pool).await {
+            Ok(_) => break,
+            Err(sqlx::Error::Database(error))
+                if tries_left > 0 && error.code().as_deref() == Some("40P01") => {}
+            Err(error) => panic!("cannot drop the test schema: {error:?}"),
+        }
+    }
     pool.close().await;
 }
 

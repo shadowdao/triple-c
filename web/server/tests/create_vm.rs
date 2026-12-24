@@ -605,6 +605,8 @@ async fn a_vmid_that_was_only_reserved_is_let_go() {
 async fn nobody_works_on_a_system_that_is_not_ready() {
     let (site, system, _) = about_to_go_back().await;
     let ann = site.setup.ann().await;
+    // It has enrolled, and is connected a moment later.
+    until(|| site.state().hub.is_connected(system)).await;
     assert_eq!(site.shown(system).await["connected"], true);
     let path = format!("/api/systems/{}/terminals", system.0);
     let body = json!({ "kind": "bash", "name": "work" });
