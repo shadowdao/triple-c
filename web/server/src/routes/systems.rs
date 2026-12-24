@@ -86,6 +86,9 @@ fn error(machine: Option<&Machine>, job: Option<&Job>, last: Option<&Finished>) 
     if let Some(job) = job {
         let error = job.error.clone();
         return match machines::work::needs_admin(job) {
+            true if job.kind == JobKind::Rebuild => {
+                Some(machines::rebuild::stuck(error.as_deref()))
+            }
             true => Some(machines::work::left(error.as_deref())),
             false => error,
         };
@@ -98,6 +101,12 @@ fn error(machine: Option<&Machine>, job: Option<&Job>, last: Option<&Finished>) 
     }
     let failed = last.filter(|last| last.has_failed);
     let is_missing = machine.is_some_and(|machine| machine.power == Some(Power::Missing));
+    // Nor is why it was rebuilt of any use to somebody whose machine is gone.
+    if is_missing && failed.is_some_and(|last| last.job.kind == JobKind::Rebuild) {
+        if let Some(failure) = machine.and_then(|machine| machine.failure.clone()) {
+            return Some(failure);
+        }
+    }
     failed
         .and_then(|last| last.job.error.clone())
         // Jobs are not kept for ever.
@@ -187,4 +196,40 @@ pub async fn disconnect(
         .await
         .context("cannot disconnect a system")?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// Gives the system a new machine with the same data: a new copy of the
+/// template, with the platform's image as it is now. **What is in the home and
+/// the workspace is kept. Whatever else was installed is lost, and so is all that
+/// runs.** Answers before that is done.
+pub async fn rebuild(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Id(id): Id,
+) -> Result<StatusCode, ApiError> {
+    let begin = state.pool.begin().await;
+    let mut tx = begin.context("cannot rebuild a system")?;
+    let user = authorize_change(&mut tx, &user, Access::SignedIn, None).await?;
+    let system = systems::find(&mut *tx, &user, SystemId(id)).await?;
+    state.activity_limit.change(user.id, Instant::now())?;
+    let actor = Actor::from(user);
+    let asked = machines::rebuild::ask(&mut tx, &system, actor.clone()).await?;
+    let entry = Entry {
+        actor,
+        action: "rebuild_system",
+        target: Some(system.target()),
+        result: Outcome::Ok,
+        detail: json!({ "platform": asked.platform }),
+    };
+    activity::record(&mut tx, entry).await?;
+    let (hub, wake) = (state.hub.clone(), state.wake_jobs.clone());
+    commit_then(tx, move || {
+        for credential in asked.revoked {
+            hub.disconnect(credential);
+        }
+        wake.notify_one();
+    })
+    .await
+    .context("cannot rebuild a system")?;
+    Ok(StatusCode::ACCEPTED)
 }

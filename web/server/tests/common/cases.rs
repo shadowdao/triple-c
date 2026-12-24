@@ -70,10 +70,26 @@ pub fn kind(call: &str) -> String {
     });
     let mut kind = format!("{method} {}", parts.collect::<Vec<_>>().join("/"));
     if path.ends_with("/config") {
-        for name in ["tags=", "cores=", "scsi1=", "protection=0"] {
+        let mut names = Vec::new();
+        for name in [
+            "tags=",
+            "cores=",
+            "scsi1=",
+            "protection=0",
+            "scsi0=",
+            "delete=",
+            "revert=",
+        ] {
             if words.clone().any(|word| word.starts_with(name)) {
-                kind += &format!(" {name}");
+                names.push(name);
             }
+        }
+        // It comes with others too, which say more.
+        if names.is_empty() && words.any(|word| word == "protection=1") {
+            names.push("protection=1");
+        }
+        for name in names {
+            kind += &format!(" {name}");
         }
     }
     kind
@@ -207,7 +223,8 @@ pub fn is_ruin(site: &Site, vmid: u32) -> bool {
 }
 
 pub async fn ended_already(site: &Site, system: SystemId) -> Option<String> {
-    let state: String = sqlx::query_scalar("SELECT state FROM jobs WHERE system_id = $1")
+    let state = "SELECT state FROM jobs WHERE system_id = $1 ORDER BY created_at DESC LIMIT 1";
+    let state: String = sqlx::query_scalar(state)
         .bind(system)
         .fetch_one(site.pool())
         .await

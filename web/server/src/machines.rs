@@ -20,6 +20,7 @@ use crate::proxmox::{Vmid, VolumeId};
 use crate::systems::SystemId;
 
 mod create;
+pub mod rebuild;
 pub mod work;
 
 pub use work::MachineWork;
@@ -306,6 +307,8 @@ pub struct MachineTiming {
     pub token: Duration,
     /// How long it has with all its tokens.
     pub enrol: Duration,
+    /// How long the system in a VM has to shut down before its plug is pulled.
+    pub shutdown: Duration,
     /// How long the workspace may take to come up. Its image is pulled then.
     pub workspace: Duration,
     /// How long a VM that is to be removed may be out of sight, or not as it was
@@ -325,6 +328,7 @@ impl Default for MachineTiming {
             // These two are a little less than their steps have, to say more
             // than that the step took too long.
             enrol: minutes(9),
+            shutdown: Duration::from_secs(90),
             workspace: minutes(19),
             unproven: minutes(10),
         }

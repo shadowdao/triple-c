@@ -14,7 +14,7 @@ use triple_c_web::auth::{session, Access, CurrentUser};
 use triple_c_web::error::ApiError;
 use triple_c_web::hub::Registration;
 use triple_c_web::routes::{router, router_from, table, Route, NO_BODY};
-use triple_c_web::systems::{Caller, CredentialId, State as Standing};
+use triple_c_web::systems::{Caller, CredentialId, State as Standing, SystemId};
 use triple_c_web::AppState;
 use uuid::Uuid;
 
@@ -102,6 +102,10 @@ async fn fixture_for(
             let body = json!({ "kind": "bash", "name": "work" });
             return (url, body, live.ok());
         }
+        "/api/systems/{id}/rebuild" => {
+            let system = add_ready_machine(pool, owner).await;
+            (path.replace("{id}", &system.0.to_string()), json!({}))
+        }
         "/api/systems/{id}" | "/api/systems/{id}/disconnect" => {
             // A name can be used once.
             let name = Uuid::new_v4().simple().to_string();
@@ -125,6 +129,34 @@ async fn fixture_for(
         _ => panic!("no fixture for {path}: add one, so that its ownership check is tested"),
     };
     (url, body, None)
+}
+
+/// A system whose machine has been in use. Nothing listens at its platform.
+async fn add_ready_machine(pool: &PgPool, owner: Uuid) -> SystemId {
+    let system = add_system(pool, owner, &Uuid::new_v4().to_string()).await;
+    let platform = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO platforms
+             (id, name, url, sealed, node, pool, storage, bridge, template_vmid, vmid_first,
+              vmid_last, network, image, max_running_cores, max_running_memory_mib, enabled)
+         VALUES ($1, 'Used', 'https://127.0.0.1:1/', '\\x01', 'pve', 'tcw', 'local', 'vmbr0', 9000,
+                 8200, 8209, '{\"addressing\": \"dhcp\"}', 'image', 1, 2048, true)",
+    )
+    .bind(platform)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO machines
+             (system_id, platform_id, cores, memory_mib, data_gib, image, wanted, data_ready)
+         VALUES ($1, $2, 1, 2048, 1, 'image', 'running', true)",
+    )
+    .bind(system)
+    .bind(platform)
+    .execute(pool)
+    .await
+    .unwrap();
+    system
 }
 
 /// `path` with every parameter replaced by a new id.

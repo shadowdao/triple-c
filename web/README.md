@@ -3,7 +3,8 @@
 A multi-user version of Triple-C that runs in a browser. It is being built in stages. So far there
 is sign-in through your identity provider, users, teams, stored secrets, an activity log, and
 terminals on systems that connect to the service with the [connector](connector/README.md). It
-creates systems as VMs on Proxmox, but cannot stop or delete them yet, and has no page for that. `/` is
+creates systems as VMs on Proxmox and [rebuilds](#rebuild-a-system) them, but cannot stop or delete them
+yet, and has no page for that. `/` is
 the sign-in page, and `/terminal` has your systems and their terminals; everything else is in the JSON
 API under `/api/`.
 
@@ -16,6 +17,7 @@ no TLS of its own and writes no files.
 - [Microsoft Entra ID](#microsoft-entra-id)
 - [Who may sign in, and what they may do](#who-may-sign-in-and-what-they-may-do)
 - [Terminals](#terminals)
+- [Rebuild a system](#rebuild-a-system)
 - [Reverse proxy](#reverse-proxy)
 - [Private certificate authority](#private-certificate-authority)
 - [Backups](#backups)
@@ -368,6 +370,36 @@ takes 50 ms, and 1 MiB where it takes 100.
 If the service reaches its limit all the same, it is ended and started again: people are attached
 again by themselves, and nothing in the terminals is lost. If you made your `compose.yml` before that
 limit was in the example, add `mem_limit: 2g` to `web`.
+
+## Rebuild a system
+
+A rebuild gives a system a new machine with the same files: for a new workspace image, a new
+template, or a system that somebody has broken or disconnected.
+
+```sh
+TCW_SYSTEM=00000000-0000-0000-0000-000000000000    # the id from /api/systems
+tcw -X POST "$TCW_URL/api/systems/$TCW_SYSTEM/rebuild"
+```
+
+- **What is in the home folder and in `/workspace` is kept.** They are on a disk of their own, which
+  stays where it is.
+- **Everything else is lost:** installed packages, changes to the system, and every terminal with
+  what runs in it.
+- The VM keeps its number and address. It gets a new copy of the platform's template and runs the
+  platform's image, both as they are at that time.
+
+The answer comes at once, with status 202, and `/api/systems` shows how far it is. If the new machine
+does not come up, the one from before is put back and started, and the system's `error` says why.
+What the new one did to the home folder or the workspace by then stays. A system that was stopped runs
+afterwards, so there must be room for it on its platform; one whose creation failed cannot be rebuilt.
+
+`POST /api/systems/ID/disconnect` works meanwhile too. It shuts out both machines, and only another
+rebuild lets the system in again.
+
+If the error says that **an administrator has to look at it**, a disk of the VM is not where the
+service left it, or the VM is out of its reach. The service changes nothing then, looks again every
+minute, and goes on by itself once that is put right. If the VM is gone from Proxmox, bring it back
+from a backup with the same number.
 
 ## Reverse proxy
 

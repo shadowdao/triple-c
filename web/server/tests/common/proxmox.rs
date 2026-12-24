@@ -204,6 +204,18 @@ struct State {
     is_mute: bool,
     hook: Option<Hook>,
     answer: Option<Answer>,
+    kept: Option<Kept>,
+    /// When what is [`FakeProxmox::keep`]t was not as it was.
+    not_kept: Vec<String>,
+}
+
+/// A disk that nobody may touch.
+struct Kept {
+    vmid: u32,
+    slot: &'static str,
+    /// Its volume and options.
+    value: String,
+    bytes: Vec<u8>,
 }
 
 #[derive(Default, Clone)]
@@ -310,6 +322,8 @@ impl FakeProxmox {
                 is_mute: false,
                 hook: None,
                 answer: None,
+                kept: None,
+                not_kept: Vec::new(),
             })),
         };
         // As `build-template.sh` left it on a real node.
@@ -455,6 +469,30 @@ impl FakeProxmox {
     /// Every volume that was destroyed, in order.
     pub fn destroyed(&self) -> Vec<String> {
         self.lock().destroyed.clone()
+    }
+
+    /// From now on it is looked after every call, and after every part of a task,
+    /// whether the disk in this slot is still there, as it is and with what is on
+    /// it: see [`Self::not_kept`].
+    pub fn keep(&self, vmid: u32, slot: &'static str) {
+        let volume = self.volume(vmid, slot).expect("there is no such disk");
+        let kept = Kept {
+            vmid,
+            slot,
+            value: self.config(vmid)[slot].clone(),
+            bytes: self.read(&volume).unwrap(),
+        };
+        self.lock().kept = Some(kept);
+    }
+
+    /// After what the disk was not as it should be.
+    pub fn not_kept(&self) -> Vec<String> {
+        self.lock().not_kept.clone()
+    }
+
+    /// The disk was put back.
+    pub fn keep_again(&self) {
+        self.lock().not_kept.clear();
     }
 
     /// Called for each VM that is started, in a task of its own.
@@ -817,6 +855,7 @@ impl FakeProxmox {
         }
 
         let result = self.act(&head.method, &path, parameters, how, is_lasting);
+        self.lock().look_after(&call);
         if let Some(How::Late(time)) = how {
             tokio::time::sleep(time).await;
         }
@@ -920,6 +959,7 @@ impl FakeProxmox {
             false => effect(&mut state),
         };
         state.is_killed = false;
+        state.look_after(&format!("a part of {kind}"));
         end
     }
 
@@ -1015,6 +1055,22 @@ fn digest_of(what: &impl std::fmt::Debug) -> String {
 }
 
 impl State {
+    fn look_after(&mut self, what: &str) {
+        let Some(kept) = &self.kept else {
+            return;
+        };
+        let guest = self.guests.get(&kept.vmid);
+        let volume = volume_in(kept.slot, &kept.value).unwrap();
+        let is_kept = guest.is_some_and(|guest| {
+            guest.config.get(kept.slot) == Some(&kept.value)
+                && !guest.pending.contains_key(kept.slot)
+                && guest.volumes().filter(|named| *named == volume).count() == 1
+        }) && self.volumes.get(&volume) == Some(&kept.bytes);
+        if !is_kept {
+            self.not_kept.push(what.into());
+        }
+    }
+
     fn is_away(&self) -> bool {
         self.away_until.is_some_and(|until| Instant::now() < until)
     }

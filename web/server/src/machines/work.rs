@@ -20,7 +20,7 @@ use serde_json::{json, Value};
 use sqlx::{Postgres, Transaction};
 use zeroize::Zeroizing;
 
-use super::{create, Machine};
+use super::{create, rebuild, Machine};
 use crate::agent::{AgentClient, ExecSpec};
 use crate::error::ApiError;
 use crate::jobs::{Job, JobKind, Next, Phase, Running, StepError, To, Work};
@@ -49,6 +49,8 @@ const MOST_REFUSALS: u32 = 4;
 const STUCK: Duration = Duration::from_secs(10 * 60);
 /// Whether going back needs an admin.
 const NEEDS_ADMIN: &str = "needs_admin";
+/// The image that the VM is to run, if not the one it has.
+pub(super) const IMAGE: &str = "image";
 /// Of the jobs that nobody can ask for yet.
 const NOT_YET: &str = "not yet";
 
@@ -60,6 +62,7 @@ impl Work for MachineWork {
     fn first(&self, kind: JobKind, phase: Phase) -> &'static str {
         match kind {
             JobKind::Create => create::first(phase),
+            JobKind::Rebuild => rebuild::first(phase),
             _ => NOT_YET,
         }
     }
@@ -67,6 +70,7 @@ impl Work for MachineWork {
     fn limit(&self, job: &Job) -> Option<Duration> {
         match job.kind {
             JobKind::Create => create::limit(job),
+            JobKind::Rebuild => rebuild::limit(job),
             _ => None,
         }
     }
@@ -76,6 +80,7 @@ impl Work for MachineWork {
             let is_back = job.phase == Phase::Back;
             let tried = match job.kind {
                 JobKind::Create => self.create(job).await,
+                JobKind::Rebuild => self.rebuild(job).await,
                 _ if is_back => Ok(To::Done.into()),
                 _ => Err(StepError::Fail("this cannot be done yet".into())),
             };
@@ -454,6 +459,8 @@ impl MachineWork {
         let token = token.map_err(internal)?;
         let committed = tx.commit().await.context("cannot save a token");
         committed.map_err(internal)?;
+        // A machine that takes the place of another may get another image.
+        let image = noted(job, IMAGE).unwrap_or(machine.image);
         let file = Enrolment {
             version: 1,
             system: job.system.0,
@@ -463,7 +470,7 @@ impl MachineWork {
                 "ca": platform.connect_ca,
                 "agent": AGENT_ADDRESS,
             }),
-            workspace: json!({ "image": machine.image }),
+            workspace: json!({ "image": image }),
             data: json!({ "new": new_data }),
         };
         let file = file.write().map_err(internal)?;
@@ -553,7 +560,7 @@ async fn going_back(job: &mut Running, tried: Tried) -> Tried {
     Err(error)
 }
 
-/// Whether what the job has made can only be removed once an admin has helped.
+/// Whether the job can only go back once an admin has helped.
 pub fn needs_admin(job: &Job) -> bool {
     job.phase == Phase::Back && noted(job, NEEDS_ADMIN) == Some(true)
 }

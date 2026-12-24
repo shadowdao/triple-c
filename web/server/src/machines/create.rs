@@ -117,7 +117,7 @@ impl MachineWork {
         }
     }
 
-    fn again(&self) -> Tried {
+    pub(super) fn again(&self) -> Tried {
         Ok(To::Again(self.state().machine_timing.look).into())
     }
 
@@ -594,7 +594,7 @@ impl MachineWork {
 
     /// Fails until the VM was not as it should be at every look for a long time:
     /// a wrong look, or a few, may be a mistake of the moment.
-    async fn has_waited(&self, job: &mut Running) -> Result<(), StepError> {
+    pub(super) async fn has_waited(&self, job: &mut Running) -> Result<(), StepError> {
         let is_over = waited(job, UNPROVEN) >= self.state().machine_timing.unproven;
         // The error would forget since when.
         job.save().await?;
@@ -607,7 +607,7 @@ impl MachineWork {
     }
 
     /// The VM is as it should be, so [`MachineWork::has_waited`] begins anew.
-    async fn stop_waiting(&self, job: &mut Running) -> Result<(), StepError> {
+    pub(super) async fn stop_waiting(&self, job: &mut Running) -> Result<(), StepError> {
         let key = format!("waits for {UNPROVEN}");
         if noted::<serde_json::Value>(job, &key).is_some() {
             forget(job, &key);
