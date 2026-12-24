@@ -425,7 +425,10 @@ impl Live {
             let shown = ann.get(&path).await.json();
             // Not only a wait that ends too late.
             assert_ne!(shown["state"], "failed", "{}", shown["error"]);
-            assert_eq!(shown["error"], json!(null));
+            // One that a job shows while it waits is only why its last try failed.
+            if !["stopping", "starting"].contains(&shown["state"].as_str().unwrap()) {
+                assert_eq!(shown["error"], json!(null));
+            }
             shown["state"] == state
         };
         let machine = machines::find(&self.setup.pool, system).await.unwrap();
@@ -923,6 +926,18 @@ async fn the_live_test_works_with_the_fake() {
     let theirs = [("scsi0", "local-zfs:vm-7110-disk-0,size=8G")];
     fake.add_guest(THEIRS, Some(POOL), &theirs);
     let (config, volumes) = (fake.config(THEIRS), fake.volumes());
+    // A backup, for which the job waits. That is no failure.
+    fake.on_first(
+        |call| call.contains("/status/shutdown"),
+        |fake, _| {
+            fake.set(FIRST, "lock", "backup");
+            let fake = fake.clone();
+            tokio::spawn(async move {
+                sleep(Duration::from_millis(500)).await;
+                fake.unset(FIRST, "lock");
+            });
+        },
+    );
     let live = Live::new(setup, gate.clone(), platform, quick()).await;
     let facts = live.run(true).await;
 
