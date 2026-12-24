@@ -36,6 +36,8 @@ const TRIES: &str = "set_up_tries";
 const TERMINAL: &str = "set_up_terminal";
 /// What it goes without, for the case that the answer to its start is lost.
 const GIT_PROBLEM: &str = "set_up_git_problem";
+/// What the log of activity says of one that was not waited for.
+const GAVE_WAY: &str = "something else was asked for, so the set-up was not waited for";
 /// Why the last of them failed.
 const PROBLEM: &str = "set_up_problem";
 
@@ -218,7 +220,7 @@ pub fn is_for(job: &Job) -> bool {
 pub(crate) async fn go_ahead(tx: &mut Transaction<'_, Postgres>, system: SystemId) -> Result<()> {
     let job = jobs::unfinished(&mut **tx, system).await?;
     match job.filter(is_for) {
-        Some(job) => jobs::end_early(tx, &job).await,
+        Some(job) => jobs::end_early(tx, &job, GAVE_WAY).await,
         None => Ok(()),
     }
 }

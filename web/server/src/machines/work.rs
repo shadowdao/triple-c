@@ -22,7 +22,7 @@ use zeroize::Zeroizing;
 
 use super::power::START_CALLED;
 use super::set_up::SET_UP;
-use super::{create, delete, power, Machine};
+use super::{create, delete, leftover, power, rebuild, Machine};
 use crate::agent::{AgentClient, ExecSpec};
 use crate::error::ApiError;
 use crate::jobs::{Job, JobKind, Next, Phase, Running, StepError, To, Work};
@@ -53,8 +53,8 @@ const STILL_BUSY: &str = "a task of the machine is still running at Proxmox";
 const STUCK: Duration = Duration::from_secs(10 * 60);
 /// Whether going back needs an admin.
 const NEEDS_ADMIN: &str = "needs_admin";
-/// Of the job that nobody can ask for yet.
-const NOT_YET: &str = "not yet";
+/// The image that the VM is to run, if not the one it has.
+pub(super) const IMAGE: &str = "image";
 
 /// What is done to machines, with one module for each kind of job.
 #[derive(Clone)]
@@ -64,9 +64,9 @@ impl Work for MachineWork {
     fn first(&self, kind: JobKind, phase: Phase) -> &'static str {
         match kind {
             JobKind::Create => create::first(phase),
+            JobKind::Rebuild => rebuild::first(phase),
             JobKind::Start => power::first_of_start(phase),
             JobKind::Stop => power::first_of_stop(phase),
-            JobKind::Rebuild => NOT_YET,
             JobKind::Delete => delete::first(phase),
             JobKind::SetUp => SET_UP,
         }
@@ -75,9 +75,10 @@ impl Work for MachineWork {
     fn limit(&self, job: &Job) -> Option<Duration> {
         match job.kind {
             JobKind::Create => create::limit(job),
+            JobKind::Rebuild => rebuild::limit(job),
             JobKind::Start | JobKind::Stop => power::limit(job),
             JobKind::Delete => delete::limit(job),
-            JobKind::Rebuild | JobKind::SetUp => None,
+            JobKind::SetUp => None,
         }
     }
 
@@ -86,12 +87,9 @@ impl Work for MachineWork {
             let is_back = job.phase == Phase::Back;
             let tried = match job.kind {
                 JobKind::Create => self.create(job).await,
+                JobKind::Rebuild => self.rebuild(job).await,
                 JobKind::Start => self.start_system(job).await,
                 JobKind::Stop => self.stop_system(job).await,
-                JobKind::Rebuild => match is_back {
-                    true => Ok(To::Done.into()),
-                    false => Err(StepError::Fail("this cannot be done yet".into())),
-                },
                 JobKind::Delete => self.delete_system(job).await,
                 JobKind::SetUp => self.set_up(job, To::Done).await,
             };
@@ -139,6 +137,13 @@ pub enum Off {
     Gently(Duration),
     /// Pulls the plug: for a VM with nothing on it that is worth anything.
     AtOnce,
+}
+
+/// Which disks a VM that is started may have in no slot, besides its leftovers.
+pub enum Unused<'a> {
+    Known(Option<&'a VolumeId>),
+    /// They do nothing there, and somebody needs the machine. An admin is told.
+    Any,
 }
 
 impl MachineWork {
@@ -404,20 +409,29 @@ impl MachineWork {
     ///
     /// Starting makes every change that is pending, so it fails if one is to a
     /// disk, or if a disk is not the one it should be: `os`, the data disk of
-    /// `machine`, and in no slot at most `unused`.
+    /// `machine`, and in no slot those that `unused` says.
     pub async fn runs(
         &self,
         job: &mut Running,
         machine: &Machine,
         os: &VolumeId,
-        unused: Option<&VolumeId>,
+        unused: Unused<'_>,
     ) -> Result<bool, StepError> {
         let proven = self.look(job, machine, Marks::Tags).await?;
         let config = proven.config();
         let has_its_own = config.volume("scsi0") == Some(os)
             && config.volume("scsi1") == machine.data_volume.as_ref()
             && machine.data_volume.is_some();
-        let has_others = unknown_disk(machine, Some(os), unused, config).is_some();
+        let has_others = match unused {
+            Unused::Known(volume) => unknown_disk(machine, Some(os), volume, config).is_some(),
+            Unused::Any => {
+                let machine = &self.settled(machine, config).await?;
+                self.save_unknown(machine, None, config).await?;
+                let unknown = unknown_disks(machine, Some(os), None, config);
+                let is_unused = |slot: &str| config.unused.contains_key(slot);
+                unknown.iter().any(|(slot, _)| !is_unused(slot))
+            }
+        };
         if !has_its_own || config.has_pending_disk() || has_others {
             return Err(StepError::Fail(
                 "the machine was left alone: its disks are not those it should have".into(),
@@ -433,6 +447,60 @@ impl MachineWork {
         Ok(false)
     }
 
+    /// `machine` with the leftovers that its VM certainly has, see
+    /// [`leftover::settle`]. For a job that has just looked at the VM.
+    pub(super) async fn settled(
+        &self,
+        machine: &Machine,
+        config: &VmConfig,
+    ) -> Result<Machine, StepError> {
+        let settled = leftover::settle(&self.state().pool, machine, config, None).await;
+        settled.map_err(internal)
+    }
+
+    /// Notes for an admin which disks the VM has that this service does not know.
+    /// `also` is known too.
+    pub(super) async fn save_unknown(
+        &self,
+        machine: &Machine,
+        also: Option<&VolumeId>,
+        config: &VmConfig,
+    ) -> Result<(), StepError> {
+        let unknown = unknown_disks(machine, machine.os_volume.as_ref(), also, config);
+        let shown: Vec<Value> = unknown
+            .iter()
+            .map(|(slot, volume)| {
+                let volume = volume.as_ref().map(VolumeId::as_str);
+                json!({ "slot": slot, "volume": volume })
+            })
+            .collect();
+        let saved = sqlx::query(
+            "UPDATE machines SET unknown_disks = $2
+             WHERE system_id = $1 AND unknown_disks <> $2",
+        )
+        .bind(machine.system)
+        .bind(Value::from(shown))
+        .execute(&self.state().pool)
+        .await
+        .context("cannot save which disks are not known")
+        .map_err(internal)?;
+        if saved.rows_affected() == 0 {
+            return Ok(());
+        }
+        for (slot, volume) in unknown {
+            tracing::error!(
+                "platform {:?}: the VM of system {} has the disk {} in {slot}, which this service \
+                 does not know. It may be a copy that a rebuild asked for, or somebody else's, \
+                 and is left as it is. Until it is removed from the VM in Proxmox, the system \
+                 cannot be rebuilt or deleted, and not started either unless the disk is unused",
+                machine.platform_name,
+                machine.system.0,
+                volume.as_ref().map_or("without a name", VolumeId::as_str)
+            );
+        }
+        Ok(())
+    }
+
     /// [`Self::runs`], and says whether the VM's guest agent answers. If not, ask
     /// again a little later; it fails if that takes too long.
     pub async fn boot(
@@ -442,7 +510,7 @@ impl MachineWork {
         os: &VolumeId,
         unused: Option<&VolumeId>,
     ) -> Result<bool, StepError> {
-        self.runs(job, machine, os, unused).await?;
+        self.runs(job, machine, os, Unused::Known(unused)).await?;
         // The first proof may be too old by now.
         let proven = self.prove(job, machine, Marks::Tags).await?;
         match proven.proxmox.agent_ping(&proven.owned).await {
@@ -475,6 +543,11 @@ impl MachineWork {
         if let Some((credential, _)) = found.map_err(internal)? {
             return Ok(Some(credential));
         }
+        // Before it waits for long: what counts is asked in `deliver`.
+        let is_let_in = systems::is_let_in(&self.0.pool, job.system, except).await;
+        if !is_let_in.map_err(internal)? {
+            return Err(shut_out());
+        }
         let timing = self.0.machine_timing;
         if waited(job, "enrolment") >= timing.enrol {
             let reason = "the machine was started, but did not connect to this service";
@@ -482,24 +555,42 @@ impl MachineWork {
         }
         let delivered: Option<DateTime<Utc>> = noted(job, "delivered");
         if delivered.is_none_or(|at| since(at) >= timing.token) {
-            self.deliver(job, new_data).await?;
+            self.deliver(job, except, new_data).await?;
         }
         Ok(None)
     }
 
     /// Makes a token, which cancels one that was not used, and gives it to the
     /// VM. It is in memory only here, and nowhere else but in the VM's file.
+    /// `active` is the system's credential when the job was asked for. Fails if
+    /// the system was shut out since: that is asked with the system locked, so no
+    /// token is ever made after it, and what [`systems::is_let_in`] goes by stays
+    /// gone.
+    ///
     /// `new_data` lets the VM format its data disk if that is blank: **only for
     /// a disk that nobody has used**.
-    pub async fn deliver(&self, job: &mut Running, new_data: bool) -> Result<(), StepError> {
+    async fn deliver(
+        &self,
+        job: &mut Running,
+        active: Option<CredentialId>,
+        new_data: bool,
+    ) -> Result<(), StepError> {
         let machine = self.machine(job.system).await?;
         let platform = self.platform(&machine).await?;
         let proven = self.prove(job, &machine, Marks::Tags).await?;
         let mut tx = self.begin().await?;
+        let locked = systems::lock(&mut tx, job.system).await;
+        locked.map_err(internal)?;
+        let is_let_in = systems::is_let_in(&mut *tx, job.system, active).await;
+        if !is_let_in.map_err(internal)? {
+            return Err(shut_out());
+        }
         let token = systems::new_enrolment(&mut tx, job.system).await;
         let token = token.map_err(internal)?;
         let committed = tx.commit().await.context("cannot save a token");
         committed.map_err(internal)?;
+        // A machine that takes the place of another may get another image.
+        let image = noted(job, IMAGE).unwrap_or(machine.image);
         let file = Enrolment {
             version: 1,
             system: job.system.0,
@@ -509,7 +600,7 @@ impl MachineWork {
                 "ca": platform.connect_ca,
                 "agent": AGENT_ADDRESS,
             }),
-            workspace: json!({ "image": machine.image }),
+            workspace: json!({ "image": image }),
             data: json!({ "new": new_data }),
         };
         let file = file.write().map_err(internal)?;
@@ -599,7 +690,12 @@ async fn going_back(job: &mut Running, tried: Tried) -> Tried {
     Err(error)
 }
 
-/// Whether what the job has made can only be removed once an admin has helped.
+/// The owner, or an administrator, wants no machine to get in as this system.
+pub(super) fn shut_out() -> StepError {
+    StepError::Fail("the system was disconnected before it was ready".into())
+}
+
+/// Whether the job can only go back once an admin has helped.
 pub fn needs_admin(job: &Job) -> bool {
     job.phase == Phase::Back && noted(job, NEEDS_ADMIN) == Some(true)
 }
@@ -645,15 +741,27 @@ pub(super) async fn run(agent: &AgentClient, command: &[&str]) -> Result<(i64, V
     Ok((done.exit_code, done.stdout))
 }
 
-/// The slot of a disk that is not known, if there is one. Known are `os` and the
-/// data disk of `machine`, each in its slot, one cloud-init drive of this VM,
-/// and `unused` in no slot. An empty CD drive is no disk.
+/// The slot of a disk that is not known, if there is one.
 pub fn unknown_disk(
     machine: &Machine,
     os: Option<&VolumeId>,
     unused: Option<&VolumeId>,
     config: &VmConfig,
 ) -> Option<String> {
+    let mut unknown = unknown_disks(machine, os, unused, config).into_iter();
+    unknown.next().map(|(slot, _)| slot)
+}
+
+/// The disks that are not known, by their slots. Known are `os` and the data
+/// disk of `machine`, each in its slot, one cloud-init drive of this VM, and in
+/// no slot `unused` and what rebuilds have left. An empty CD drive is no disk.
+fn unknown_disks(
+    machine: &Machine,
+    os: Option<&VolumeId>,
+    unused: Option<&VolumeId>,
+    config: &VmConfig,
+) -> Vec<(String, Option<VolumeId>)> {
+    let mut unknown = Vec::new();
     let is_cloud_init = |volume: &VolumeId| machine.vmid.is_some_and(|v| is_of(volume, v));
     let mut cloud_inits = 0;
     for (slot, disk) in &config.disks {
@@ -670,12 +778,13 @@ pub fn unknown_disk(
             _ => false,
         };
         if !is_known {
-            return Some(slot.clone());
+            unknown.push((slot.clone(), disk.volume.clone()));
         }
     }
-    let mut others = config.unused.iter();
-    let unknown = others.find(|(_, volume)| Some(*volume) != unused);
-    unknown.map(|(slot, _)| slot.clone())
+    let is_known = |volume: &VolumeId| Some(volume) == unused || machine.leftovers.contains(volume);
+    let others = config.unused.iter().filter(|(_, volume)| !is_known(volume));
+    unknown.extend(others.map(|(slot, volume)| (slot.clone(), Some(volume.clone()))));
+    unknown
 }
 
 /// Whether Proxmox made the volume for this VMID: by its name.
@@ -696,7 +805,7 @@ pub(super) fn is_unlocked(config: &VmConfig) -> Result<(), StepError> {
 }
 
 /// Whether the call has certainly no effect later than now.
-fn is_answer(error: NotOurs) -> bool {
+pub(super) fn is_answer(error: NotOurs) -> bool {
     match error {
         NotOurs::Pve(error) => !error.is_transient() && error != PveError::Broken,
         // It was not made.

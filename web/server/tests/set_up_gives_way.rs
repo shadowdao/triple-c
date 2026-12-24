@@ -6,6 +6,7 @@ use std::time::Duration;
 use axum::http::{Method, StatusCode};
 use serde_json::{json, Value};
 use triple_c_web::jobs::JobTiming;
+use triple_c_web::machines::leftover;
 use triple_c_web::reconcile;
 use triple_c_web::systems::SystemId;
 
@@ -13,9 +14,10 @@ mod common;
 
 use common::creation::Site;
 use common::jobs::{ended, quick};
-use common::machine::soon;
+use common::machine::{soon, until};
 use common::managed::*;
 use common::proxmox::{FIRST, POOL};
+use common::rebuild::{self, active, in_use, leftovers, NEW_IMAGE};
 use common::{process_id, wait_for_blocked, Reply};
 
 async fn run(site: &Site, sql: &str) {
@@ -36,6 +38,8 @@ async fn count(site: &Site, what: &str) -> i64 {
 enum By {
     /// The last step of making the system.
     Creation,
+    /// The last step of rebuilding it.
+    Rebuild,
     /// Its owner asked for it again.
     Owner,
 }
@@ -45,6 +49,7 @@ impl By {
     fn names(self) -> (&'static str, &'static str) {
         match self {
             By::Creation => ("create", "create_finished"),
+            By::Rebuild => ("rebuild", "rebuild_finished"),
             By::Owner => ("setup", "set_up_finished"),
         }
     }
@@ -53,6 +58,14 @@ impl By {
     async fn waits(self) -> (Site, SystemId) {
         let site = Site::new().await;
         let system = site.created("box").await;
+        if self == By::Rebuild {
+            let reply = rebuild::ask(&site, system).await;
+            assert_eq!(reply.status, StatusCode::ACCEPTED, "{}", reply.text());
+            let worker = site.worker();
+            assert_eq!(ended(site.pool(), system).await, done());
+            worker.stop().await;
+            until(|| site.state().hub.is_connected(system)).await;
+        }
         run(&site, "UPDATE systems SET setup_script = 'make'").await;
         match self {
             By::Creation => {
@@ -64,6 +77,19 @@ impl By {
                 run(
                     &site,
                     "DELETE FROM activity WHERE action = 'create_finished'",
+                )
+                .await;
+            }
+            By::Rebuild => {
+                run(
+                    &site,
+                    "UPDATE jobs SET state = 'waiting', step = 'set_up', finished_at = NULL
+                     WHERE kind = 'rebuild'",
+                )
+                .await;
+                run(
+                    &site,
+                    "DELETE FROM activity WHERE action = 'rebuild_finished'",
                 )
                 .await;
             }
@@ -91,14 +117,19 @@ impl By {
         for key in ["lease", "lease_until", "error"] {
             assert_eq!(job[key], Value::Null, "{case}: {key}");
         }
-        let entries: Vec<(String, String, String)> = sqlx::query_as(
-            "SELECT result, actor_label, target_label FROM activity WHERE action = $1",
+        let entries: Vec<(String, String, String, Value)> = sqlx::query_as(
+            "SELECT result, actor_label, target_label, detail FROM activity WHERE action = $1",
         )
         .bind(self.names().1)
         .fetch_all(site.pool())
         .await
         .unwrap();
-        let entry = ("ok".into(), "ann@example.com".into(), "box".into());
+        // It does not pass for one that has started a terminal.
+        let detail = json!({
+            "ended_early": "something else was asked for, so the set-up was not waited for"
+        });
+        let label = "ann@example.com".into();
+        let entry = ("ok".into(), label, "box".into(), detail);
         assert_eq!(entries, [entry], "{case}");
         job
     }
@@ -115,7 +146,7 @@ fn asked_for(site: &Site, word: &str) -> usize {
 /// or starts the terminal.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_stop_and_a_deletion_go_ahead_of_a_set_up_that_runs() {
-    for by in [By::Creation, By::Owner] {
+    for by in [By::Creation, By::Rebuild, By::Owner] {
         for does in [Does::Stop, Does::Delete] {
             for (before, git) in [("the tokens", 0), ("the terminal", 1)] {
                 let case = format!("{by:?} {does:?} {before}");
@@ -170,7 +201,7 @@ async fn a_stop_and_a_deletion_go_ahead_of_a_set_up_that_runs() {
 /// Nobody runs it, since its system does not answer.
 #[tokio::test]
 async fn an_admin_and_the_service_go_ahead_too() {
-    for by in [By::Creation, By::Owner] {
+    for by in [By::Creation, By::Rebuild, By::Owner] {
         for how in ["stop", "delete", "block"] {
             let case = format!("{by:?} {how}");
             let (site, system) = by.waits().await;
@@ -279,5 +310,82 @@ async fn a_set_up_does_not_keep_a_system_from_being_forgotten() {
     assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
     By::Owner.assert_ended(&site, "forgotten").await;
     assert!(!is_there(&site, system).await);
+    site.finish().await;
+}
+
+/// The machine is new and in use, and nothing that comes after it is needed: not
+/// even that its set-up terminal starts.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rebuild_is_over_once_its_set_up_waits() {
+    for how in ["stop", "delete", "rebuild", "disconnect"] {
+        let (site, system) = in_use(|timing| {
+            if how == "disconnect" {
+                timing.set_up = Duration::from_millis(300);
+            }
+        })
+        .await;
+        run(&site, "UPDATE systems SET setup_script = 'make'").await;
+        let before = rebuild::asks(&site, system).await;
+        let (mut is_asked, mut go_on) = site.setup.fake.hold();
+        let worker = site.worker();
+        // What the new machine is asked before, until it is well.
+        while site.place(system).await.0 != "set_up" {
+            let next = site.setup.fake.hold();
+            let _ = go_on.send(());
+            (is_asked, go_on) = next;
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        drop(is_asked);
+        // All is saved: the disks, the credential and the image.
+        let row = site.row(system).await;
+        assert_ne!(row.os_volume.unwrap().as_str(), before.os, "{how}");
+        assert_eq!(row.image, NEW_IMAGE, "{how}");
+        assert_eq!(leftovers(&site, system).await[0].volume, before.os);
+        assert_ne!(active(&site, system).await, before.credential, "{how}");
+        assert_eq!(site.good_credentials(system).await, 1, "{how}");
+        assert_eq!(site.shown(system).await["state"], "running", "{how}");
+
+        let ann = site.setup.ann().await;
+        let reply = match how {
+            "stop" => Does::Stop.ask(&ann, system).await,
+            "delete" => Does::Delete.ask(&ann, system).await,
+            "rebuild" => rebuild::ask(&site, system).await,
+            _ => post(&ann, &format!("/api/systems/{}/disconnect", system.0)).await,
+        };
+        assert!(reply.status.is_success(), "{how}: {}", reply.text());
+        let _ = go_on.send(());
+        assert_eq!(ended(site.pool(), system).await, done(), "{how}");
+        worker.stop().await;
+        let failed = "jobs WHERE state <> 'done' OR phase <> 'forward'";
+        assert_eq!(count(&site, failed).await, 0, "{how}");
+        match how {
+            "delete" => assert_deleted(&site, system, how).await,
+            "disconnect" => {
+                // It has the new machine, which is shut out.
+                assert_eq!(site.good_credentials(system).await, 0);
+                assert!(site.proxmox.is_running(FIRST));
+            }
+            "stop" => assert!(!site.proxmox.is_running(FIRST)),
+            _ => assert_eq!(count(&site, "jobs WHERE kind = 'rebuild'").await, 2),
+        }
+        site.finish().await;
+    }
+}
+
+/// It had to wait for the job.
+#[tokio::test]
+async fn the_clean_up_begins_when_the_set_up_has_ended() {
+    let (site, system) = in_use(|_| {}).await;
+    run(&site, "UPDATE systems SET setup_script = 'make'").await;
+    let before = rebuild::asks(&site, system).await;
+    let state = site.state().clone();
+    let clean_up = tokio::spawn(leftover::run(state.clone()));
+    let worker = site.worker();
+    until(|| site.proxmox.destroyed() == [&*before.os]).await;
+    assert_eq!(ended(site.pool(), system).await, done());
+    assert_eq!(asked_for(&site, "new-session"), 1);
+    worker.stop().await;
+    state.stopping.cancel();
+    soon(clean_up).await.unwrap();
     site.finish().await;
 }

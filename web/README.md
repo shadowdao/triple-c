@@ -3,9 +3,9 @@
 A multi-user version of Triple-C that runs in a browser. It is being built in stages. So far there
 is sign-in through your identity provider, users, teams, stored secrets, an activity log, and
 terminals on systems that connect to the service with the [connector](connector/README.md). It
-creates, starts, stops and deletes systems as VMs on Proxmox. `/` is the sign-in page, and
-`/terminal` has your systems: creating and managing them, and their terminals. Everything else, such
-as platforms, limits and saving secrets, is in the JSON API under `/api/`.
+creates, starts, stops, [rebuilds](#rebuild-a-system) and deletes systems as VMs on Proxmox. `/` is
+the sign-in page, and `/terminal` has your systems: creating and managing them, and their terminals.
+Everything else, such as platforms, limits and saving secrets, is in the JSON API under `/api/`.
 
 It is one container (`triple-c-web`) with a PostgreSQL database, behind your reverse proxy. It has
 no TLS of its own and writes no files.
@@ -16,6 +16,7 @@ no TLS of its own and writes no files.
 - [Microsoft Entra ID](#microsoft-entra-id)
 - [Who may sign in, and what they may do](#who-may-sign-in-and-what-they-may-do)
 - [Terminals](#terminals)
+- [Rebuild a system](#rebuild-a-system)
 - [Reverse proxy](#reverse-proxy)
 - [Private certificate authority](#private-certificate-authority)
 - [Backups](#backups)
@@ -507,6 +508,64 @@ takes 50 ms, and 1 MiB where it takes 100.
 If the service reaches its limit all the same, it is ended and started again: people are attached
 again by themselves, and nothing in the terminals is lost. If you made your `compose.yml` before that
 limit was in the example, add `mem_limit: 2g` to `web`.
+
+## Rebuild a system
+
+A rebuild gives a system a new machine with the same files: for a new workspace image, a new
+template, or a system that somebody has broken or disconnected.
+
+```sh
+TCW_SYSTEM=00000000-0000-0000-0000-000000000000    # the id from /api/systems
+tcw -X POST "$TCW_URL/api/systems/$TCW_SYSTEM/rebuild"
+```
+
+- **What is in the home folder and in `/workspace` is kept.** They are on a disk of their own, which
+  stays where it is.
+- **Everything else is lost:** installed packages, changes to the system, and every terminal with
+  what runs in it.
+- **So is all of Docker:** containers, images and named volumes, also a database that is in one, and
+  every folder that a container got from the VM's own file system with `-v` or a bind mount. **That
+  goes for `-v /workspace/...` too.** Docker runs on the VM and not in the workspace, and takes the
+  name for a folder of the VM, which has nothing to do with your `/workspace`. For Docker that is
+  `/data/workspace`, and the home folder is `/data/home`: `-v /data/workspace/db:/var/lib/db` is
+  kept, and shows up as `/workspace/db`. Save what you need before, for example with
+  `docker run --rm -v NAME:/from:ro alpine tar cz -C /from . > /workspace/NAME.tar.gz`.
+- The VM keeps its number and address. It gets a new copy of the platform's template and runs the
+  platform's image, both as they are at that time.
+
+The answer comes at once, with status 202, and `/api/systems` shows how far it is. If the new machine
+does not come up, the one from before is put back and started, and the system's `error` says why.
+What the new one did to the home folder or the workspace by then stays. A system that was stopped runs
+afterwards, so there must be room for it on its platform; one whose creation failed cannot be rebuilt.
+
+**A system whose VM has a snapshot is not rebuilt**, and nothing is changed: Proxmox keeps every
+disk that a snapshot has. An administrator removes the snapshot in Proxmox first.
+
+The disk with the machine that is not used any more is destroyed after the rebuild, while the system
+is in use. If Proxmox refuses that, the system is not affected and can be rebuilt again. The service
+tries again, at last once a day, and `/api/admin/systems` shows such disks as `leftovers`, with the
+reason. If the reason says that the VM is without its protection, it can be destroyed by mistake in
+Proxmox until that is put right.
+
+**If you remove a leftover by hand, add a disk to that VM only once `/api/admin/systems` no longer
+lists the leftover**, which takes about a minute. Proxmox gives the name of a disk that is gone to the
+next one, and until then the service takes a disk of that name for the leftover and destroys it.
+
+A disk that the service does not know is never destroyed. If it is not certain that a disk is still
+the leftover, it is not destroyed either. That is so if the service or Proxmox went away in the middle
+and came back only after more than five minutes, or if the VM was changed in between.
+`/api/admin/systems` shows such disks as `unknown_disks`, with their slot, and the log names them.
+While one is in an unused slot, the system can be started and stopped, but not rebuilt or deleted;
+with one in any other slot it is not started either. Look whose disk it is, and remove it from the VM
+in Proxmox.
+
+`POST /api/systems/ID/disconnect` works meanwhile too. It shuts out both machines, and only another
+rebuild lets the system in again.
+
+If the error says that **an administrator has to look at it**, a disk of the VM is not where the
+service left it, or the VM is out of its reach. The service changes nothing then, looks again every
+minute, and goes on by itself once that is put right. If the VM is gone from Proxmox, bring it back
+from a backup with the same number.
 
 ## Reverse proxy
 

@@ -170,6 +170,17 @@ async fn what_is_not_on_the_list_is_refused() {
     let with = |more: &str| format!("{good}&{more}");
     for (method, path, form) in [
         ("GET", "/nodes/node1/qemu/7110/config", ""),
+        // Snapshots are only listed, and only those of VMs for tests.
+        ("GET", "/nodes/node1/qemu/7110/snapshot", ""),
+        ("GET", "/nodes/node1/qemu/9000/snapshot", ""),
+        ("GET", "/nodes/other/qemu/7200/snapshot", ""),
+        ("GET", "/nodes/node1/qemu/7200/snapshot?a=b", ""),
+        ("GET", "/nodes/node1/qemu/7200/snapshot/nightly/config", ""),
+        (
+            "POST",
+            "/nodes/node1/qemu/7250/snapshot",
+            "snapname=nightly",
+        ),
         (
             "GET",
             "/nodes/node1/tasks?source=active&limit=500&vmid=7110",
@@ -392,6 +403,10 @@ async fn a_vm_of_ours_gets_only_what_it_may() {
         ("DELETE", "?purge=1&destroy-unreferenced-disks=0", "a=b"),
         ("POST", "/move_disk", "disk=scsi0"),
         ("POST", "/unlink", "idlist=scsi1"),
+        ("POST", "/snapshot", "snapname=nightly"),
+        ("POST", "/snapshot/nightly/rollback", ""),
+        ("PUT", "/snapshot/nightly/config", "description=x"),
+        ("DELETE", "/snapshot/nightly", ""),
         ("POST", "/clone", "newid=7201"),
         ("POST", "/status/reset", ""),
         ("POST", "/status/stop", "skiplock=1"),
@@ -439,6 +454,9 @@ async fn a_vm_of_ours_gets_only_what_it_may() {
     ] {
         refused(&fake, &gate, method, &format!("{one}{path}"), form).await;
     }
+
+    let snapshots = format!("{one}/snapshot");
+    assert_eq!(call(&gate, "GET", &snapshots, "").await, 200);
 
     // On, it would take what it has. That a change was asked for is not enough.
     refused(&fake, &gate, "POST", &start, "").await;
@@ -531,6 +549,93 @@ async fn a_vm_starts_only_with_what_a_system_has() {
     fake.unset(7200, "scsi1");
     fake.set_pending(7200, "scsi1", &good["scsi1"]);
     assert_eq!(call(&gate, "POST", start, "").await, 200);
+}
+
+/// The OS disk is replaced around it, and it goes only with its VM.
+#[tokio::test]
+async fn a_data_disk_stays_where_it_is() {
+    let (fake, gate, _directory) = before_a_fake().await;
+    clones(&fake, &gate, 7200).await;
+    let one = "/nodes/node1/qemu/7200";
+    let (config, start) = (format!("{one}/config"), format!("{one}/status/start"));
+    let form = |change: &str| format!("digest={DIGEST}&{change}");
+    // What is let through fails for its digest, and changes nothing.
+    let passes = async |change: &str| {
+        let status = call(&gate, "POST", &config, &form(change)).await;
+        assert_eq!(status, 500, "{change}");
+    };
+    let (data, old) = ("local-zfs:vm-7200-disk-1", "local-zfs:vm-7200-disk-5");
+    let copy = "scsi0=local-zfs:0%2Cimport-from%3Dlocal-zfs:base-9000-disk-0";
+    fake.set(7200, "unused0", old);
+    // None yet, so there may be one, and whatever is unused may go.
+    for change in ["scsi1=local-zfs:10", copy, "delete=unused0"] {
+        passes(change).await;
+    }
+
+    fake.set(7200, "scsi1", &format!("{data},size=10G"));
+    let put_back = format!("scsi0={old}");
+    for change in [copy, &put_back, "delete=unused0", "revert=scsi0"] {
+        passes(change).await;
+    }
+    let as_os = format!("scsi0={data}%2Cssd%3D1");
+    // Proxmox takes both for the same.
+    let other_name = "local-zfs:base-9000-disk-0/vm-7200-disk-1";
+    let as_os_too = format!("scsi0={other_name}");
+    for name in [data, other_name] {
+        fake.set(7200, "unused1", name);
+        for change in ["scsi1=local-zfs:10", &as_os, &as_os_too, "delete=unused1"] {
+            refused(&fake, &gate, "POST", &config, &form(change)).await;
+        }
+    }
+    fake.unset(7200, "unused1");
+    // Nor may a disk go that was not made for this VM, or one that is not there.
+    for theirs in [
+        "local-zfs:vm-7110-disk-0",
+        "other:vm-7200-disk-6",
+        "/dev/sdb",
+    ] {
+        fake.set(7200, "unused1", theirs);
+        refused(&fake, &gate, "POST", &config, &form("delete=unused1")).await;
+    }
+    fake.unset(7200, "unused1");
+    refused(&fake, &gate, "POST", &config, &form("delete=unused1")).await;
+    // With all else that a start needs, so that only the data disk is in its way.
+    fake.set(7200, "ipconfig0", "ip=192.0.2.50/24,gw=192.0.2.1");
+    let card = "virtio=BC:24:11:00:00:01,bridge=vmbr0,firewall=1";
+    fake.set(7200, "net0", card);
+    assert_eq!(call(&gate, "POST", &start, "").await, 200);
+    until(|| fake.is_running(7200)).await;
+    fake.power_off(7200);
+    // Out of its slot, or about to be, nothing goes near a disk.
+    let elsewhere: [&dyn Fn(); 4] = [
+        &|| {
+            fake.unset(7200, "scsi1");
+            fake.set(7200, "unused0", data);
+        },
+        &|| fake.set(7200, "scsi1", "local-zfs:vm-7200-disk-7"),
+        &|| {
+            fake.set(7200, "scsi1", data);
+            fake.set_pending(7200, "scsi1", "local-zfs:vm-7200-disk-7");
+        },
+        &|| fake.set_pending(7200, "scsi1", ""),
+    ];
+    for meddle in elsewhere {
+        meddle();
+        // Any change makes what is pending.
+        for change in [
+            "scsi1=local-zfs:10",
+            copy,
+            &put_back,
+            "delete=unused0",
+            "onboot=0",
+            "protection=1",
+        ] {
+            refused(&fake, &gate, "POST", &config, &form(change)).await;
+        }
+        refused(&fake, &gate, "POST", &start, "").await;
+    }
+    let destroy = format!("{one}?purge=1&destroy-unreferenced-disks=0");
+    assert_eq!(call(&gate, "DELETE", &destroy, "").await, 200);
 }
 
 /// Its answer to the clone was clear, and later somebody removed the VM and has

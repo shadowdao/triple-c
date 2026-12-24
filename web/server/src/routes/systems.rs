@@ -24,7 +24,7 @@ use crate::injection;
 use crate::jobs::{self, Finished, Job, JobKind};
 use crate::limits;
 use crate::machines::set_up::{self, Last, Repo, SetUp};
-use crate::machines::{self, Machine, Needs, Power, SystemState, Wanted};
+use crate::machines::{self, leftover, Machine, Needs, Power, SystemState, Wanted};
 use crate::platforms;
 use crate::reconcile::request_stop;
 use crate::secrets::{Scope, SecretView};
@@ -52,6 +52,10 @@ pub async fn show(
     let mut shown = shown.pop().ok_or(ApiError::NotFound)?;
     // So that a page that follows one system needs no second question.
     shown["setup"] = set_up;
+    // Only one with a machine can be rebuilt.
+    if !shown["platform"].is_null() {
+        shown["rebuild_warning"] = machines::rebuild::WARNING.into();
+    }
     Ok(Json(shown))
 }
 
@@ -133,6 +137,9 @@ fn error(machine: Option<&Machine>, job: Option<&Job>, last: Option<&Finished>) 
     if let Some(job) = job {
         let error = job.error.clone();
         return match machines::work::needs_admin(job) {
+            true if job.kind == JobKind::Rebuild => {
+                Some(machines::rebuild::stuck(error.as_deref()))
+            }
             true => Some(machines::work::left(error.as_deref())),
             false => error,
         };
@@ -145,11 +152,16 @@ fn error(machine: Option<&Machine>, job: Option<&Job>, last: Option<&Finished>) 
     }
     let failed = last.filter(|last| last.has_failed);
     let is_missing = machine.is_some_and(|machine| machine.power == Some(Power::Missing));
+    let missing = || "its machine is no longer in Proxmox".to_owned();
+    // Why it was given up is of no use to somebody whose machine is gone.
+    if is_missing && failed.is_some_and(|last| last.job.kind == JobKind::Rebuild) {
+        return Some(missing());
+    }
     failed
         .and_then(|last| last.job.error.clone())
         // Jobs are not kept for ever.
         .or_else(|| machine?.failure.clone())
-        .or_else(|| is_missing.then(|| "its machine is no longer in Proxmox".into()))
+        .or_else(|| is_missing.then(missing))
 }
 
 #[derive(Deserialize)]
@@ -436,6 +448,7 @@ pub async fn run_set_up(
     let found = SetUp::find(&mut *tx, system.id).await?;
     let (_, set_up) = found.ok_or(ApiError::NotFound)?;
     let actor = Actor::from(user);
+    systems::lock(&mut tx, system.id).await?;
     jobs::enqueue(&mut tx, system.id, JobKind::SetUp, json!({}), actor.clone()).await?;
     if set_up.is_empty() {
         let reason = "the system has neither repositories nor a script to set it up with";
@@ -486,6 +499,42 @@ pub async fn disconnect(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// Gives the system a new machine with the same data: a new copy of the
+/// template, with the platform's image as it is now. **What is in the home and
+/// the workspace is kept. Whatever else was installed is lost, and so is all that
+/// runs.** Answers before that is done.
+pub async fn rebuild(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Id(id): Id,
+) -> Result<StatusCode, ApiError> {
+    let begin = state.pool.begin().await;
+    let mut tx = begin.context("cannot rebuild a system")?;
+    let user = authorize_change(&mut tx, &user, Access::SignedIn, None).await?;
+    let system = systems::find(&mut *tx, &user, SystemId(id)).await?;
+    state.activity_limit.change(user.id, Instant::now())?;
+    let actor = Actor::from(user);
+    let asked = machines::rebuild::ask(&mut tx, &system, actor.clone()).await?;
+    let entry = Entry {
+        actor,
+        action: "rebuild_system",
+        target: Some(system.target()),
+        result: Outcome::Ok,
+        detail: json!({ "platform": asked.platform }),
+    };
+    activity::record(&mut tx, entry).await?;
+    let (hub, wake) = (state.hub.clone(), state.wake_jobs.clone());
+    commit_then(tx, move || {
+        for credential in asked.revoked {
+            hub.disconnect(credential);
+        }
+        wake.notify_one();
+    })
+    .await
+    .context("cannot rebuild a system")?;
+    Ok(StatusCode::ACCEPTED)
+}
+
 /// Answers before the machine runs: its state says how far it is.
 pub async fn start(
     State(state): State<AppState>,
@@ -506,7 +555,12 @@ pub async fn start(
     let system = systems::find(&mut *tx, &user, system.id).await?;
     let machine = machines::find(&mut *tx, system.id).await?;
     let machine = machine.ok_or_else(no_machine)?;
-    if !machine.data_ready || machine.failure.is_some() {
+    if machine.data_ready && machine.failure.is_some() {
+        return Err(ApiError::Conflict(
+            "this system cannot be started as it is; it can be rebuilt, or deleted".into(),
+        ));
+    }
+    if !machine.data_ready {
         return Err(ApiError::Conflict(
             "this system cannot be used, so it is not started".into(),
         ));
@@ -729,9 +783,18 @@ pub async fn list_all(State(state): State<AppState>) -> Result<Json<Value>, ApiE
     let jobs = jobs::unfinished_of(&state.pool, &ids).await?;
     let finished = jobs::last_finished_of(&state.pool, &ids).await?;
     let machines = machines::find_all(&state.pool, &ids).await?;
+    let mut leftovers = leftover::of(&state.pool, &ids).await?;
     let now = Utc::now();
     let each = systems.into_iter().map(|system| {
         let id = system.id;
+        let left = leftovers.remove(&id).unwrap_or_default().into_iter();
+        let left = left.map(|left| {
+            json!({
+                "volume": left.volume,
+                "since": left.since.to_rfc3339(),
+                "error": left.error,
+            })
+        });
         let machine = machines.get(&id);
         let does = does(&state.hub, id, machine, jobs.get(&id), now);
         json!({
@@ -742,6 +805,8 @@ pub async fn list_all(State(state): State<AppState>) -> Result<Json<Value>, ApiE
             "size": machine.map(size),
             "platform": machine.map(|machine| &machine.platform_name),
             "vmid": machine.and_then(|machine| machine.vmid).map(|vmid| vmid.get()),
+            "leftovers": left.collect::<Vec<_>>(),
+            "unknown_disks": machine.map_or(json!([]), |machine| machine.unknown_disks.clone()),
             "error": error(machine, jobs.get(&id), finished.get(&id)),
         })
     });

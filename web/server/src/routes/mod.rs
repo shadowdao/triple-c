@@ -348,6 +348,15 @@ pub fn table() -> Vec<Route> {
         },
         Route {
             object: true,
+            ..route(
+                Method::POST,
+                "/api/systems/{id}/rebuild",
+                Access::SignedIn,
+                post(systems::rebuild),
+            )
+        },
+        Route {
+            object: true,
             is_use: false,
             ..route(
                 Method::GET,

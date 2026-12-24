@@ -5,7 +5,7 @@
 //! time it takes are not those of a real one. Files named in comments are those
 //! of Proxmox: `Qemu.pm` is `PVE/API2/Qemu.pm` of qemu-server.
 //!
-//! What it does not do: snapshots, waiting 10 seconds for a lock (it fails at
+//! What it does not do: rolling back to a snapshot, waiting 10 seconds for a lock (it fails at
 //! once), and checking the token's privileges, but that guests, bridges and
 //! VNets are not seen without them.
 
@@ -208,6 +208,18 @@ struct State {
     is_mute: bool,
     hook: Option<Hook>,
     answer: Option<Answer>,
+    kept: Option<Kept>,
+    /// When what is [`FakeProxmox::keep`]t was not as it was.
+    not_kept: Vec<String>,
+}
+
+/// A disk that nobody may touch.
+struct Kept {
+    vmid: u32,
+    slot: &'static str,
+    /// Its volume and options.
+    value: String,
+    bytes: Vec<u8>,
 }
 
 #[derive(Default, Clone)]
@@ -224,6 +236,8 @@ struct Guest {
     firewall: BTreeMap<String, String>,
     rules: Vec<BTreeMap<String, String>>,
     ipsets: BTreeMap<String, Vec<String>>,
+    /// The configuration that each snapshot has kept.
+    snapshots: BTreeMap<String, BTreeMap<String, String>>,
 }
 
 struct Task {
@@ -315,6 +329,8 @@ impl FakeProxmox {
                 is_mute: false,
                 hook: None,
                 answer: None,
+                kept: None,
+                not_kept: Vec::new(),
             })),
         };
         // As `build-template.sh` left it on a real node.
@@ -427,6 +443,7 @@ impl FakeProxmox {
     pub fn recover(&self) {
         let mut state = self.lock();
         state.failures.clear();
+        state.refuse.clear();
         state.fail_from = None;
         state.away_until = None;
     }
@@ -467,6 +484,30 @@ impl FakeProxmox {
     /// Every volume that was destroyed, in order.
     pub fn destroyed(&self) -> Vec<String> {
         self.lock().destroyed.clone()
+    }
+
+    /// From now on it is looked after every call, and after every part of a task,
+    /// whether the disk in this slot is still there, as it is and with what is on
+    /// it: see [`Self::not_kept`].
+    pub fn keep(&self, vmid: u32, slot: &'static str) {
+        let volume = self.volume(vmid, slot).expect("there is no such disk");
+        let kept = Kept {
+            vmid,
+            slot,
+            value: self.config(vmid)[slot].clone(),
+            bytes: self.read(&volume).unwrap(),
+        };
+        self.lock().kept = Some(kept);
+    }
+
+    /// After what the disk was not as it should be.
+    pub fn not_kept(&self) -> Vec<String> {
+        self.lock().not_kept.clone()
+    }
+
+    /// The disk was put back.
+    pub fn keep_again(&self) {
+        self.lock().not_kept.clear();
     }
 
     /// Called for each VM that is started, in a task of its own.
@@ -558,6 +599,26 @@ impl FakeProxmox {
         self.lock().backup_jobs.iter().copied().collect()
     }
 
+    /// Somebody else's task at this VM, such as a move of a disk. It runs until
+    /// what this returns is called.
+    pub fn begin_task(&self, vmid: u32) -> impl FnOnce() + use<> {
+        let mut state = self.lock();
+        let number = state.tasks.len();
+        let upid = format!(
+            "UPID:{NODE}:000ABCDE:{:08X}:6B2A0000:qmmove:{vmid}:root@pam:",
+            number + 1
+        );
+        state.tasks.push(Task {
+            upid,
+            kind: "qmmove",
+            vmid,
+            locks: vmid,
+            end: None,
+        });
+        let fake = self.clone();
+        move || fake.lock().tasks[number].end = Some("OK".into())
+    }
+
     /// Whether somebody else holds the lock file of the guest: every task for it
     /// fails meanwhile. A lock *in* its configuration, as a backup sets it, is
     /// `set(vmid, "lock", "backup")`.
@@ -625,11 +686,72 @@ impl FakeProxmox {
         state.guests.get_mut(&vmid).unwrap().config.remove(key);
     }
 
-    /// Something that waits for the VM to be started again.
+    /// An administrator takes a disk out of its slot. `is_kept`: it is unused then,
+    /// in the first slot that is free, as Proxmox does it. Gives what the slot had.
+    pub fn take_out(&self, vmid: u32, slot: &str, is_kept: bool) -> String {
+        let mut state = self.lock();
+        let config = &mut state.guests.get_mut(&vmid).unwrap().config;
+        let disk = config.remove(slot).expect("there is no such disk");
+        if is_kept {
+            state.keep_unused(vmid, volume_in(slot, &disk).unwrap());
+        }
+        disk
+    }
+
+    /// And puts it back, wherever it was.
+    pub fn put_back(&self, vmid: u32, slot: &str, disk: &str) {
+        let mut state = self.lock();
+        let volume = volume_in(slot, disk).unwrap();
+        let config = &mut state.guests.get_mut(&vmid).unwrap().config;
+        config.retain(|key, value| !key.starts_with("unused") || *value != volume);
+        config.insert(slot.into(), disk.into());
+    }
+
+    /// Whether no task runs.
+    pub fn is_idle(&self) -> bool {
+        self.lock().tasks.iter().all(|task| task.end.is_some())
+    }
+
+    /// Something that waits for the VM to be started again. An empty value is the
+    /// removal of what is there.
     pub fn set_pending(&self, vmid: u32, key: &str, value: &str) {
         let mut state = self.lock();
         let guest = state.guests.get_mut(&vmid).unwrap();
         guest.pending.insert(key.into(), value.into());
+    }
+
+    /// The VM has just this configuration again.
+    pub fn restore(&self, vmid: u32, config: &BTreeMap<String, String>) {
+        let mut state = self.lock();
+        let guest = state.guests.get_mut(&vmid).unwrap();
+        guest.config = config.clone();
+        guest.pending.clear();
+        state.not_kept.clear();
+    }
+
+    pub fn take_snapshot(&self, vmid: u32, name: &str) {
+        let mut state = self.lock();
+        let guest = state.guests.get_mut(&vmid).unwrap();
+        let config = guest.config.clone();
+        guest.snapshots.insert(name.into(), config);
+    }
+
+    pub fn remove_snapshot(&self, vmid: u32, name: &str) {
+        let mut state = self.lock();
+        let guest = state.guests.get_mut(&vmid).unwrap();
+        guest.snapshots.remove(name);
+    }
+
+    /// Takes away a volume that is in no configuration, and what is on it.
+    pub fn lose(&self, volume: &str) {
+        let mut state = self.lock();
+        state.volumes.remove(volume);
+        state.files.retain(|(on, _), _| on != volume);
+    }
+
+    pub fn unset_pending(&self, vmid: u32, key: &str) {
+        let mut state = self.lock();
+        state.guests.get_mut(&vmid).unwrap().pending.remove(key);
     }
 
     pub fn move_to_pool(&self, vmid: u32, pool: Option<&str>) {
@@ -838,6 +960,7 @@ impl FakeProxmox {
         }
 
         let result = self.act(&head.method, &path, parameters, how, is_lasting);
+        self.lock().look_after(&call);
         if let Some(How::Late(time)) = how {
             tokio::time::sleep(time).await;
         }
@@ -944,6 +1067,7 @@ impl FakeProxmox {
             false => effect(&mut state),
         };
         state.is_killed = false;
+        state.look_after(&format!("a part of {kind}"));
         end
     }
 
@@ -1039,6 +1163,22 @@ fn digest_of(what: &impl std::fmt::Debug) -> String {
 }
 
 impl State {
+    fn look_after(&mut self, what: &str) {
+        let Some(kept) = &self.kept else {
+            return;
+        };
+        let guest = self.guests.get(&kept.vmid);
+        let volume = volume_in(kept.slot, &kept.value).unwrap();
+        let is_kept = guest.is_some_and(|guest| {
+            guest.config.get(kept.slot) == Some(&kept.value)
+                && !guest.pending.contains_key(kept.slot)
+                && guest.volumes().filter(|named| *named == volume).count() == 1
+        }) && self.volumes.get(&volume) == Some(&kept.bytes);
+        if !is_kept {
+            self.not_kept.push(what.into());
+        }
+    }
+
     fn is_away(&self) -> bool {
         self.away_until.is_some_and(|until| Instant::now() < until)
     }
@@ -1247,6 +1387,7 @@ impl State {
                 let mut config = guest.config.clone();
                 if !is_current {
                     config.extend(guest.pending.clone());
+                    config.retain(|_, value| !value.is_empty());
                 }
                 let mut shown: Map<String, Value> = config
                     .into_iter()
@@ -1268,6 +1409,14 @@ impl State {
                     false => "stopped",
                 };
                 data(json!({ "vmid": vmid, "status": status }))
+            }
+            // Also without any the VM as it is now is listed.
+            ("GET", ["snapshot"]) => {
+                only(p, &[])?;
+                let guest = self.guest(vmid)?;
+                let names = guest.snapshots.keys().map(String::as_str);
+                let names = names.chain(["current"]);
+                data(names.map(|name| json!({ "name": name })).collect())
             }
             ("POST", ["clone"]) => self.clone_guest(vmid, p),
             ("POST", ["config"]) => {
@@ -1761,7 +1910,14 @@ impl State {
             .and_then(|old| volume_in(key, &old));
         let is_unused = key.starts_with("unused");
         for volume in waiting.into_iter().chain(old) {
-            let is_used = self.guests[&vmid].volumes().any(|used| used == volume);
+            // A snapshot has it as a disk, not as an unused one
+            // (`is_volume_in_use` in `QemuServer/Drive.pm`).
+            let guest = &self.guests[&vmid];
+            let mut kept = guest.snapshots.values().flatten();
+            let is_used = guest.volumes().any(|used| used == volume)
+                || kept.any(|(key, value)| {
+                    !key.starts_with("unused") && volume_in(key, value).as_ref() == Some(&volume)
+                });
             match is_unused && is_of(&volume, vmid) {
                 true if is_used => {
                     let guest = self.guests.get_mut(&vmid).unwrap();
@@ -1790,6 +1946,16 @@ impl State {
     fn apply(&mut self, vmid: u32, key: &str) {
         let guest = self.guests.get_mut(&vmid).unwrap();
         let value = guest.pending.remove(key).unwrap();
+        if value.is_empty() {
+            if let Some(old) = guest
+                .config
+                .remove(key)
+                .and_then(|old| volume_in(key, &old))
+            {
+                self.keep_unused(vmid, old);
+            }
+            return;
+        }
         let new = volume_in(key, &value);
         let old = guest.config.insert(key.into(), value);
         guest.tidy();
