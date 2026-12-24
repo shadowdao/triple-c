@@ -37,6 +37,10 @@ impl SealedToken {
     pub fn seal(sealer: &Sealer, platform: Uuid, token: &ApiToken) -> SealedToken {
         SealedToken(sealer.seal(&context(platform), token.expose().as_bytes()))
     }
+
+    pub fn sealed(&self) -> &[u8] {
+        &self.0
+    }
 }
 
 impl fmt::Debug for SealedToken {

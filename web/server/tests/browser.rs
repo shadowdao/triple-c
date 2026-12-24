@@ -68,6 +68,9 @@ async fn browse_on(site: &Site, name: &'static str) {
     .env("SERVICE_PORT", site.setup.address.port().to_string())
     .env("SESSION", ann.token.unwrap())
     .env("NEXT_SESSION", again.token.unwrap())
+    .env("ADMIN_SESSION", site.admin.token.clone().unwrap())
+    // What an admin would enter for the Proxmox that is not real.
+    .env("PLATFORM", site.proxmox.platform("Second").to_string())
     .stdin(Stdio::null());
     // It ends by itself after a minute at the most.
     let done = tokio::task::spawn_blocking(move || node.output()).await;
@@ -103,6 +106,52 @@ in_a_browser! {
     a_system_that_is_shut_out_or_lost_gets_honest_advice
     a_page_that_is_old_or_incomplete_says_so
     an_admin_is_told_what_needs_a_look
+    an_admin_adds_a_platform_and_opens_it
+    a_platform_keeps_what_an_admin_does_not_change
+    closing_and_deleting_a_platform_ask_first
+    an_admin_sees_what_a_platform_has_and_needs
+    an_admin_says_what_users_may_have
+    an_admin_stops_deletes_and_forgets_systems
+    who_is_no_admin_is_told_so
+    the_admin_page_asks_no_more_than_it_has_to
+    a_platform_with_a_range_is_made_as_it_was_entered
+    each_field_of_a_platform_can_be_changed
+    the_buttons_of_a_platform_do_not_stand_in_the_way_of_its_form
+    a_token_that_was_not_taken_is_not_forgotten
+    what_is_shown_after_saving_is_what_was_saved
+    a_change_during_a_check_is_checked_too
+    the_form_asks_before_it_opens_a_platform_or_blocks_nothing
+}
+
+/// The same with programs on the systems that wait for a sign-in to be finished.
+async fn browse_with_programs(name: &'static str) {
+    let site = Site::with(|_| {}, |timing| timing.look = Duration::from_millis(20)).await;
+    let page = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n<title>Fake</title>\
+                <p>Signed in &lt;img src=x onerror=alert(1)&gt;";
+    site.setup.fake.listen(false, 8250, page);
+    site.setup.fake.listen(false, 8300, "garbage\r\n\r\n");
+    let refusal = "HTTP/1.1 400 Bad Request\r\n\r\nInvalid state parameter";
+    site.setup.fake.listen(true, 41369, refusal);
+    browse_on(&site, name).await;
+    site.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a browser: run web/e2e/page/run.sh"]
+async fn an_address_that_is_brought_waits_for_a_click() {
+    browse_with_programs("an_address_that_is_brought_waits_for_a_click").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a browser: run web/e2e/page/run.sh"]
+async fn an_address_that_leads_nowhere_is_not_sent() {
+    browse_with_programs("an_address_that_leads_nowhere_is_not_sent").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a browser: run web/e2e/page/run.sh"]
+async fn a_sign_in_is_finished_where_the_program_runs() {
+    browse_with_programs("a_sign_in_is_finished_where_the_program_runs").await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

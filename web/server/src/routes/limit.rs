@@ -224,6 +224,8 @@ pub struct ActivityLimit {
     attaching: Mutex<Counts<Uuid>>,
     /// Who was recorded to attach to what: once in 10 minutes.
     attached: Mutex<Counts<Attaching>>,
+    /// Sign-ins on systems that are finished, or tried to be: 10 a minute.
+    finishing: Mutex<Counts<Uuid>>,
 }
 
 impl Default for ActivityLimit {
@@ -232,6 +234,7 @@ impl Default for ActivityLimit {
             changes: Mutex::new(Counts::new(30, MINUTE)),
             attaching: Mutex::new(Counts::new(30, MINUTE)),
             attached: Mutex::new(Counts::new(1, TEN_MINUTES)),
+            finishing: Mutex::new(Counts::new(10, MINUTE)),
         }
     }
 }
@@ -241,6 +244,19 @@ impl ActivityLimit {
     pub(super) fn change(&self, user: Uuid, now: Instant) -> Result<(), ApiError> {
         let spent = locked(&self.changes).spend(user, now);
         spent.map_err(ApiError::TooMany)
+    }
+
+    /// Counts a sign-in that `user` is about to finish on a system, if they may.
+    /// It is a change too, since it is recorded.
+    pub(super) fn finish(&self, user: Uuid, now: Instant) -> Result<(), ApiError> {
+        // Held to the end, or two at once could both be the tenth.
+        let mut finishing = locked(&self.finishing);
+        if let Some(wait) = finishing.wait(&user, now) {
+            return Err(ApiError::TooMany(wait));
+        }
+        self.change(user, now)?;
+        finishing.add(user, now);
+        Ok(())
     }
 
     /// Whether to record this, which counts, or that the user may not do it.

@@ -34,6 +34,11 @@ async fn the_page_and_its_script_are_served_with_their_types() {
         ("/terminal.js", "text/javascript; charset=utf-8"),
         ("/manage.js", "text/javascript; charset=utf-8"),
         ("/systems.js", "text/javascript; charset=utf-8"),
+        ("/sign-in.js", "text/javascript; charset=utf-8"),
+        ("/finish", "text/html; charset=utf-8"),
+        ("/finish.js", "text/javascript; charset=utf-8"),
+        ("/admin", "text/html; charset=utf-8"),
+        ("/admin.js", "text/javascript; charset=utf-8"),
         ("/xterm.js", "text/javascript; charset=utf-8"),
         ("/xterm-addon-fit.js", "text/javascript; charset=utf-8"),
         ("/xterm.css", "text/css; charset=utf-8"),
@@ -131,6 +136,11 @@ async fn the_pages_need_nothing_from_elsewhere() {
         "/terminal.js",
         "/manage.js",
         "/systems.js",
+        "/sign-in.js",
+        "/finish",
+        "/finish.js",
+        "/admin",
+        "/admin.js",
         "/auth/callback",
     ] {
         let reply = get(path).await;
@@ -150,6 +160,9 @@ async fn the_scripts_make_no_html() {
         "/terminal.js",
         "/manage.js",
         "/systems.js",
+        "/sign-in.js",
+        "/finish.js",
+        "/admin.js",
     ] {
         let script = get(path).await;
         for unsafe_way in UNSAFE_WAYS {
@@ -258,6 +271,11 @@ async fn only_the_terminal_page_allows_inline_styles_and_none_inline_scripts() {
         "/terminal.js",
         "/manage.js",
         "/systems.js",
+        "/sign-in.js",
+        "/finish",
+        "/finish.js",
+        "/admin",
+        "/admin.js",
         "/terminal/",
         "/x",
     ] {
@@ -293,6 +311,7 @@ async fn the_terminal_page_has_its_scripts_and_nothing_inline() {
         "/shell.js",
         "/terminal.js",
         "/manage.js",
+        "/sign-in.js",
         "/systems.js",
     ];
     assert_eq!(page.matches("<script").count(), scripts.len());
@@ -304,6 +323,81 @@ async fn the_terminal_page_has_its_scripts_and_nothing_inline() {
     let script = get("/shell.js").await;
     let script = script.text();
     assert!(script.contains(r#"fetch("/api/sign-out", { method: "POST" })"#));
+}
+
+/// Nothing on the page may run before the address is out of the browser's own.
+#[tokio::test]
+async fn the_page_that_finishes_a_sign_in_takes_the_address_first() {
+    let page = get("/finish").await;
+    // So that whoever opened the tab cannot lead it on.
+    assert_eq!(page.headers["cross-origin-opener-policy"], "same-origin");
+    // The browser extension waits for exactly this, also without a session.
+    assert_eq!(page.status, StatusCode::OK);
+    let page = page.text();
+    assert!(has_nothing_inline(page));
+    let (before, _) = page
+        .split_once(r#"<script src="/finish.js"></script>"#)
+        .unwrap();
+    assert!(!before.contains("src=") && !before.contains("href="));
+    assert_eq!(page.matches("<script").count(), 3);
+    let script = get("/finish.js").await;
+    assert!(script.text().contains("history.replaceState(null"));
+    // Nothing keeps it.
+    for script in ["/finish.js", "/sign-in.js"] {
+        let script = get(script).await;
+        for place in ["Storage", "cookie", "console", "indexedDB", "caches"] {
+            assert!(!script.text().contains(place), "{place}");
+        }
+    }
+}
+
+/// It has the helpers of the terminal page, and no terminals.
+#[tokio::test]
+async fn the_admin_page_has_its_scripts_and_nothing_inline() {
+    let page = get("/admin").await;
+    let page = page.text();
+    assert!(has_nothing_inline(page));
+    let scripts = ["/shell.js", "/terminal.js", "/manage.js", "/admin.js"];
+    assert_eq!(page.matches("<script").count(), scripts.len());
+    for script in scripts {
+        let tag = format!(r#"<script src="{script}" defer></script>"#);
+        assert!(page.contains(&tag), "{script}");
+    }
+    let version = get("/api/me").await;
+    let version = version.headers["x-page-version"].to_str().unwrap();
+    assert!(page.contains(&format!("<meta name=\"version\" content=\"{version}\">")));
+}
+
+#[tokio::test]
+async fn the_admin_page_has_words_for_every_state() {
+    use triple_c_web::machines::SystemState::*;
+    let script = get("/admin.js").await;
+    for state in [
+        Creating,
+        Starting,
+        Running,
+        Unreachable,
+        Stopping,
+        Stopped,
+        Rebuilding,
+        Deleting,
+        Failed,
+    ] {
+        let name = format!("\n  [\"{}\", ", state.as_str());
+        assert!(script.text().contains(&name), "{}", state.as_str());
+    }
+}
+
+/// The form of a new platform is filled with what the service would block. An
+/// empty one blocks nothing.
+#[tokio::test]
+async fn the_admin_page_blocks_what_the_service_does() {
+    use triple_c_web::platforms::NetworkFields;
+    let fields: NetworkFields = serde_json::from_str(r#"{"addressing": "dhcp"}"#).unwrap();
+    assert!(!fields.blocked.is_empty());
+    let script = get("/admin.js").await;
+    let blocked = format!("const BLOCKED = {:?};", fields.blocked);
+    assert!(script.text().contains(&blocked), "{blocked}");
 }
 
 /// They are as they came: see static/vendor/README.md.

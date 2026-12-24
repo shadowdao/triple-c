@@ -17,6 +17,7 @@ use triple_c_mux::MAX_MESSAGE;
 use uuid::Uuid;
 
 use crate::hub::{MOST_CONNECTIONS, MOST_STREAMS, MOST_TERMINALS};
+use crate::systems::SystemId;
 
 const KIB: usize = 1 << 10;
 const MIB: usize = 1 << 20;
@@ -29,6 +30,10 @@ pub const STREAM: usize = 960 * KIB;
 /// What a request on a stream takes on top of that: a terminal on its way to
 /// the browser, or a command until its answer is read.
 pub const REQUEST: usize = 640 * KIB;
+const _: () = assert!(
+    crate::finishing::HELD <= REQUEST,
+    "finishing a sign-in may take more than a request has"
+);
 /// What a system's connection may take beside its streams: see `triple_c_mux`.
 pub const CONNECTION: usize = 1104 * KIB;
 /// And its WebSocket.
@@ -273,6 +278,26 @@ impl Default for Large {
 impl Large {
     pub(crate) fn take(&self, user: Uuid) -> Result<Taken, NoPlace> {
         self.0.of(user).take(1)
+    }
+}
+
+/// How many sign-ins can be finished at once on a system. They are requests like
+/// others: this keeps one that hangs from being tried again and again.
+const MOST_FINISHING: usize = 2;
+
+/// The room for them.
+pub struct Finishing(Each<SystemId>);
+
+impl Default for Finishing {
+    fn default() -> Finishing {
+        Finishing(Each::new(MOST_FINISHING))
+    }
+}
+
+impl Finishing {
+    /// Room for one, until this is dropped.
+    pub(crate) fn take(&self, system: SystemId) -> Option<OwnedSemaphorePermit> {
+        self.0.of(system).try_acquire_owned().ok()
     }
 }
 

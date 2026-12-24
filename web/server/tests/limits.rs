@@ -454,6 +454,56 @@ async fn a_platform_has_so_much_room_for_data() {
     site.finish().await;
 }
 
+/// What an admin sees is what the limits go by: a system that would need more
+/// than is left is refused, and one that needs just that is not.
+#[tokio::test]
+async fn an_admin_sees_what_a_platform_has_in_use() {
+    let limits = |platform: &mut Value| {
+        common::creation::with_addresses(platform);
+        platform["max_running_cores"] = json!(6);
+        platform["max_running_memory_mib"] = json!(12288);
+        platform["max_data_gib"] = json!(60);
+    };
+    let site = Site::with(limits, |_| {}).await;
+    let admin = root(&site).await;
+    let (other, _) = second_platform(&site, &admin).await;
+    let in_use = async || {
+        let shown = admin.get("/api/platforms").await.json();
+        assert_eq!(shown[1]["id"], json!(other));
+        let none = json!({ "systems": 0, "running_cores": 0, "running_memory_mib": 0,
+                           "data_gib": 0 });
+        assert_eq!(shown[1]["in_use"], none);
+        shown[0]["in_use"].clone()
+    };
+    // Stopped, failed with something left behind, and one that is to run.
+    let stopped = site.create("stopped").await;
+    let ready = "power = 'stopped', data_ready = true";
+    set(&site, stopped, &format!("wanted = 'stopped', {ready}")).await;
+    let failed = site.create("failed").await;
+    set(&site, failed, "wanted = 'stopped', vmid = 8250").await;
+    let expected = |systems: i64, running: i64| {
+        json!({ "systems": systems, "running_cores": 2 * running,
+                "running_memory_mib": 4096 * running, "data_gib": 20 * systems })
+    };
+    assert_eq!(in_use().await, expected(2, 1));
+    site.create("third").await;
+    assert_eq!(in_use().await, expected(3, 2));
+    assert_refused(&site.ask(&admin, "fourth").await, "disk space");
+    // The 6 cores and 12288 MiB are taken to the last one with this.
+    let mut tx = site.pool().begin().await.unwrap();
+    start(&mut tx, site.platform, site.setup.ann, stopped)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(in_use().await, expected(3, 3));
+    let systems = admin.get("/api/admin/systems").await.json();
+    let mut addresses: Vec<_> = systems.as_array().unwrap().iter().collect();
+    addresses.sort_by_key(|system| system["address"].as_str());
+    assert_eq!(addresses[0]["address"], "192.0.2.10");
+    assert_eq!(addresses[2]["address"], "192.0.2.12");
+    site.finish().await;
+}
+
 /// The one that comes second waits until the first is through, and then sees
 /// what that took. Also if they are on two platforms, each with a lock of its
 /// own.

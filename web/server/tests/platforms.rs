@@ -275,6 +275,80 @@ async fn another_url_needs_the_token_again() {
     setup.finish().await;
 }
 
+/// The version of a platform, as an admin sees it.
+async fn version_of(setup: &Setup, id: Uuid) -> Value {
+    let shown = setup.admin.get("/api/platforms").await.json();
+    let shown = shown.as_array().unwrap().iter();
+    let mut shown = shown.filter(|platform| platform["id"] == json!(id));
+    let version = shown.next().unwrap()["version"].clone();
+    assert!(version.is_string(), "{version}");
+    version
+}
+
+#[tokio::test]
+async fn a_change_can_say_which_settings_it_was_made_from() {
+    let setup = Setup::new().await;
+    let fields = setup.fake.platform("Home");
+    let reply = setup
+        .admin
+        .send(Method::POST, "/api/platforms", Some(fields.clone()))
+        .await;
+    let id = id_of(&reply);
+    let first = version_of(&setup, id).await;
+    assert_eq!(reply.json()["version"], first);
+    // Neither of these is a setting.
+    setup.check(id).await;
+    let size = setup.add_size(id, "Small").await;
+    assert_eq!(size.status, StatusCode::CREATED);
+    assert_eq!(version_of(&setup, id).await, first);
+
+    let kept = without(fields.clone(), "token");
+    let from = |fields: &Value, version: &Value| with(fields.clone(), "version", version.clone());
+    let more = with(kept.clone(), "max_running_cores", json!(9));
+    let reply = setup.put(id, from(&more, &first)).await;
+    assert_eq!(reply.status, StatusCode::NO_CONTENT, "{}", reply.text());
+    let second = version_of(&setup, id).await;
+    assert_ne!(second, first);
+
+    // Whoever has seen only the first would undo that.
+    for stale in [first, json!("nonsense")] {
+        let reply = setup.put(id, from(&kept, &stale)).await;
+        assert_eq!(reply.status, StatusCode::CONFLICT, "{}", reply.text());
+        assert!(
+            reply.text().contains("changed meanwhile"),
+            "{}",
+            reply.text()
+        );
+    }
+    let platform = platforms::find(&setup.pool, id).await.unwrap();
+    assert_eq!(platform.max_running_cores, 9);
+
+    // Another token is another state, though nobody is shown one.
+    let reply = setup
+        .put(id, with(more.clone(), "token", json!(OTHER_TOKEN)))
+        .await;
+    assert_eq!(reply.status, StatusCode::NO_CONTENT, "{}", reply.text());
+    assert_ne!(version_of(&setup, id).await, second);
+    let reply = setup.put(id, from(&fields, &second)).await;
+    assert_eq!(reply.status, StatusCode::CONFLICT, "{}", reply.text());
+    // So are other certificates.
+    let before = version_of(&setup, id).await;
+    let with_ca = with(more, "connect_ca", fields["ca"].clone());
+    assert_eq!(setup.put(id, with_ca).await.status, StatusCode::NO_CONTENT);
+    assert_ne!(version_of(&setup, id).await, before);
+
+    // Who does not say it replaces what there is.
+    assert_eq!(setup.put(id, kept).await.status, StatusCode::NO_CONTENT);
+    // Nothing is there that a new one could have been made from.
+    let another = with(setup.fake.platform("Second"), "version", json!("x"));
+    let reply = setup
+        .admin
+        .send(Method::POST, "/api/platforms", Some(another))
+        .await;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{}", reply.text());
+    setup.finish().await;
+}
+
 #[tokio::test]
 async fn what_cannot_be_a_platform_is_refused() {
     let setup = Setup::new().await;

@@ -23,6 +23,11 @@ pub enum ApiError {
     TooMany(Duration),
     /// A system cannot do its part now. Never what the system itself said.
     Unavailable(&'static str),
+    /// A system was given its part, and nobody knows what came of it, for this
+    /// reason. A page must not say that nothing was done.
+    Unknown(&'static str),
+    /// The same, because it took too long.
+    TooSlow(&'static str),
     /// The user has too much going on on their systems, for this reason.
     Busy(&'static str),
     /// The service has no room for more, whoever asks.
@@ -78,6 +83,8 @@ impl IntoResponse for ApiError {
             ApiError::Unavailable(message) | ApiError::Busy(message) => {
                 (StatusCode::SERVICE_UNAVAILABLE, message.into())
             }
+            ApiError::Unknown(message) => (StatusCode::BAD_GATEWAY, message.into()),
+            ApiError::TooSlow(message) => (StatusCode::GATEWAY_TIMEOUT, message.into()),
             ApiError::Full => (
                 StatusCode::SERVICE_UNAVAILABLE,
                 "the service is full; try again later".into(),
@@ -155,6 +162,16 @@ mod tests {
                 ApiError::Busy("too much is going on"),
                 StatusCode::SERVICE_UNAVAILABLE,
                 "too much is going on",
+            ),
+            (
+                ApiError::Unknown("no sense"),
+                StatusCode::BAD_GATEWAY,
+                "no sense",
+            ),
+            (
+                ApiError::TooSlow("no answer"),
+                StatusCode::GATEWAY_TIMEOUT,
+                "no answer",
             ),
             (
                 ApiError::Full,

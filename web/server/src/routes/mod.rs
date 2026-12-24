@@ -23,6 +23,7 @@ use crate::AppState;
 mod activity;
 pub(crate) mod connect;
 mod extract;
+mod finish;
 mod limit;
 mod limits;
 mod me;
@@ -127,6 +128,26 @@ pub fn table() -> Vec<Route> {
             "/systems.js",
             Access::Public,
             get(page::systems_script),
+        ),
+        route(
+            Method::GET,
+            "/sign-in.js",
+            Access::Public,
+            get(page::sign_in_script),
+        ),
+        route(Method::GET, "/finish", Access::Public, get(page::finish)),
+        route(
+            Method::GET,
+            "/finish.js",
+            Access::Public,
+            get(page::finish_script),
+        ),
+        route(Method::GET, "/admin", Access::Public, get(page::admin)),
+        route(
+            Method::GET,
+            "/admin.js",
+            Access::Public,
+            get(page::admin_script),
         ),
         route(Method::GET, "/xterm.js", Access::Public, get(page::xterm)),
         route(
@@ -443,6 +464,27 @@ pub fn table() -> Vec<Route> {
                 get(terminals::attach),
             )
         },
+        // The page asks this by itself when it is opened with an address.
+        Route {
+            object: true,
+            is_use: false,
+            ..route(
+                Method::GET,
+                "/api/systems/{id}/ports",
+                Access::SignedIn,
+                get(finish::ports),
+            )
+        },
+        Route {
+            object: true,
+            body_limit: JSON_BODY,
+            ..route(
+                Method::POST,
+                "/api/systems/{id}/sign-in",
+                Access::SignedIn,
+                post(finish::finish),
+            )
+        },
         route(
             Method::GET,
             "/api/platforms",
@@ -617,6 +659,7 @@ async fn security_headers(State(is_https): State<bool>, request: Request, next: 
         page::TERMINAL => TERMINAL_POLICY,
         _ => POLICY,
     };
+    let is_finish = path == "/finish";
     let mut response = next.run(request).await;
     let mut set = |name: HeaderName, value| {
         response
@@ -626,6 +669,14 @@ async fn security_headers(State(is_https): State<bool>, request: Request, next: 
     set(header::CONTENT_SECURITY_POLICY, policy);
     set(header::X_CONTENT_TYPE_OPTIONS, "nosniff");
     set(header::REFERRER_POLICY, "same-origin");
+    if is_finish {
+        // Whoever opened the tab could otherwise bring an address to it at the
+        // moment of a click.
+        set(
+            HeaderName::from_static("cross-origin-opener-policy"),
+            "same-origin",
+        );
+    }
     if is_https {
         set(header::STRICT_TRANSPORT_SECURITY, "max-age=31536000");
     }
