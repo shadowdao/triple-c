@@ -725,7 +725,9 @@ impl Worker {
     }
 
     /// Takes up to `room` jobs that are due and that nobody has. The time that
-    /// they waited to be taken does not count for their steps.
+    /// they waited to be taken does not count for their steps, but for the first
+    /// `poll` of it: jobs are always taken a little late, and a step that is
+    /// tried often would otherwise get several times what its limit says.
     ///
     /// Not those that run here, though their lease may have run out by a clock
     /// that is ahead of this process's: their steps have not ended, and the
@@ -742,13 +744,16 @@ impl Worker {
              )
              UPDATE jobs SET lease = gen_random_uuid(),
                  lease_until = clock_timestamp() + make_interval(secs => $2),
-                 step_since = step_since + (clock_timestamp() - greatest(not_before, lease_until))
+                 step_since = step_since + greatest(interval '0',
+                     clock_timestamp() - greatest(not_before, lease_until)
+                         - make_interval(secs => $4))
              FROM due WHERE jobs.id = due.id
              RETURNING jobs.*, extract(epoch FROM clock_timestamp() - step_since)::float8 AS step_age",
         )
         .bind(room as i64)
         .bind(self.timing.lease.as_secs_f64())
         .bind(here)
+        .bind(self.timing.poll.as_secs_f64())
         .fetch_all(&self.pool)
         .await
         .context("cannot look for jobs")?;

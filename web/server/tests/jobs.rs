@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::future::pending;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures_util::future::BoxFuture;
 use futures_util::FutureExt;
@@ -1526,6 +1526,41 @@ async fn waiting_for_a_place_uses_up_no_limit() {
         assert_eq!(ended(&pool, system).await, ("done".into(), None));
         worker.stop().await;
     }
+    common::drop_test_db(pool).await;
+}
+
+/// Each try is due long before somebody looks for it.
+#[tokio::test]
+async fn a_step_that_is_tried_often_has_no_more_time() {
+    let pool = common::test_db().await;
+    let system = add_new(&pool, JobKind::Create).await;
+    let (seen, mut ages) = unbounded_channel();
+    let work = script(move |job| {
+        seen.send((Instant::now(), job.step_age())).unwrap();
+        async { to(To::Again(Duration::from_millis(20))) }.boxed()
+    });
+    let timing = JobTiming {
+        poll: Duration::from_millis(100),
+        ..quick()
+    };
+    let worker = Worker::start(&pool, work, timing);
+
+    let (begun, first) = next(&mut ages).await;
+    let mut last = (begun, first);
+    for _ in 0..10 {
+        last = next(&mut ages).await;
+    }
+
+    let (passed, counted) = (last.0 - begun, last.1 - first);
+    assert!(passed > timing.poll * 8, "{passed:?}");
+    assert!(counted > passed / 2, "{counted:?} of {passed:?}");
+    assert!(counted < passed * 11 / 10, "{counted:?} of {passed:?}");
+    worker.stop().await;
+    sqlx::query("DELETE FROM jobs WHERE system_id = $1")
+        .bind(system)
+        .execute(&pool)
+        .await
+        .unwrap();
     common::drop_test_db(pool).await;
 }
 
