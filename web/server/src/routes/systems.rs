@@ -101,17 +101,16 @@ fn error(machine: Option<&Machine>, job: Option<&Job>, last: Option<&Finished>) 
     }
     let failed = last.filter(|last| last.has_failed);
     let is_missing = machine.is_some_and(|machine| machine.power == Some(Power::Missing));
-    // Nor is why it was rebuilt of any use to somebody whose machine is gone.
+    let missing = || "its machine is no longer in Proxmox".to_owned();
+    // Why it was given up is of no use to somebody whose machine is gone.
     if is_missing && failed.is_some_and(|last| last.job.kind == JobKind::Rebuild) {
-        if let Some(failure) = machine.and_then(|machine| machine.failure.clone()) {
-            return Some(failure);
-        }
+        return Some(missing());
     }
     failed
         .and_then(|last| last.job.error.clone())
         // Jobs are not kept for ever.
         .or_else(|| machine?.failure.clone())
-        .or_else(|| is_missing.then(|| "its machine is no longer in Proxmox".into()))
+        .or_else(|| is_missing.then(missing))
 }
 
 #[derive(Deserialize)]

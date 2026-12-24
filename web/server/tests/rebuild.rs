@@ -345,6 +345,37 @@ async fn a_shut_out_system_enrols_again_by_rebuilding() {
     site.finish().await;
 }
 
+/// Such as one that could not be deleted. It is as good as any once it has a new
+/// machine, and no better than before if it gets none.
+#[tokio::test]
+async fn a_system_that_cannot_be_used_can_be_rebuilt() {
+    let (site, system) = in_use(|timing| timing.workspace = SHORT).await;
+    disconnect(&site, system).await;
+    sqlx::query("UPDATE machines SET failure = 'a reason'")
+        .execute(site.pool())
+        .await
+        .unwrap();
+    set_image(&site, NO_IMAGE).await;
+    let before = asks(&site, system).await;
+    fails(&site, &before).await;
+    assert_eq!(site.row(system).await.failure.as_deref(), Some("a reason"));
+    assert_eq!(shown(&site, &before).await.0, "failed");
+    assert_eq!(site.good_credentials(system).await, 0);
+
+    set_image(&site, NEW_IMAGE).await;
+    let before = asks(&site, system).await;
+    succeeds(&site, &before).await;
+    is_connected(&site, &before).await;
+    let row = site.row(system).await;
+    assert_eq!(row.failure, None);
+    assert_eq!(
+        (row.wanted, row.power),
+        (Wanted::Running, Some(Power::Running))
+    );
+    assert_eq!(shown(&site, &before).await, ("running".into(), "".into()));
+    site.finish().await;
+}
+
 /// Its new machine is its only one, and does not stay in if it is given up, or
 /// if the owner disconnects it.
 #[tokio::test]
