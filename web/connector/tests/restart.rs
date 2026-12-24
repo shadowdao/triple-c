@@ -3,6 +3,7 @@
 
 use std::time::{Duration, Instant};
 
+use rustix::process::{getrlimit, setrlimit, Resource};
 use sqlx::PgPool;
 use tokio::sync::Mutex;
 use triple_c_web::hub::{MOST_CONNECTIONS, MOST_PER_USER};
@@ -36,6 +37,17 @@ async fn add_user(pool: &PgPool, name: &str) -> Uuid {
     id
 }
 
+/// Every end of every connection is open in this process: more than the 1024
+/// files that are usual.
+fn allow_many_files() {
+    let mut limit = getrlimit(Resource::Nofile);
+    let enough = 8192.min(limit.maximum.unwrap_or(u64::MAX));
+    if limit.current.is_some_and(|current| current < enough) {
+        limit.current = Some(enough);
+        setrlimit(Resource::Nofile, limit).unwrap();
+    }
+}
+
 /// The two tests need much of the machine, and measure time.
 static ALONE: Mutex<()> = Mutex::const_new(());
 
@@ -48,6 +60,7 @@ struct All {
 
 impl All {
     async fn new() -> All {
+        allow_many_files();
         let s = setup().await;
         let url = format!("wss://localhost:{}/connect", s.relay.port);
         let mut systems = Vec::new();

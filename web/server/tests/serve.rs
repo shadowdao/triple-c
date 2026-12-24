@@ -9,6 +9,7 @@ use axum::extract::ws::WebSocketUpgrade;
 use axum::routing::{any, get, post};
 use axum::{Extension, Router};
 use http_body_util::BodyExt;
+use rustix::process::{getrlimit, setrlimit, Resource};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot};
@@ -639,6 +640,7 @@ async fn guarded_server(is_proxied: bool, header_timeout: Duration) -> (SocketAd
 /// The same with these limits. `/much` is more than the kernel sends by itself,
 /// and `/ws/over` is closed by the service at once.
 async fn limited_server(limits: Limits) -> (SocketAddr, Server) {
+    allow_many_files();
     let endless = async || {
         let piece = || Ok::<_, Infallible>(Bytes::from_static(&[b'x'; 16 * 1024]));
         Body::from_stream(futures_util::stream::repeat_with(piece))
@@ -677,6 +679,17 @@ async fn limited_server(limits: Limits) -> (SocketAddr, Server) {
         Duration::ZERO,
     ));
     (SocketAddr::from(([127, 0, 0, 1], port)), Server(server))
+}
+
+/// Both ends of every connection are open in this process, and in others of its
+/// tests at the same time: more than the 1024 files that are usual.
+fn allow_many_files() {
+    let mut limit = getrlimit(Resource::Nofile);
+    let enough = 8192.min(limit.maximum.unwrap_or(u64::MAX));
+    if limit.current.is_some_and(|current| current < enough) {
+        limit.current = Some(enough);
+        setrlimit(Resource::Nofile, limit).unwrap();
+    }
 }
 
 /// Ends with the test.

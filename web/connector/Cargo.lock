@@ -3428,6 +3428,7 @@ dependencies = [
  "futures-util",
  "getrandom 0.4.4",
  "rcgen",
+ "rustix",
  "rustls",
  "rustls-native-certs",
  "serde",

@@ -79,6 +79,9 @@ rand = "0.8"
 # Makes the certificates of tests/live_connector.rs and tests/live_tls.rs.
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
 rsa = "0.9"
+# Raises the limit on open files, for tests that are a full service and all its
+# clients in one.
+rustix = { version = "1", default-features = false, features = ["process", "std"] }
 tempfile = "3"
 tokio = { version = "1", features = ["process", "test-util"] }
 # Its browser speaks TLS.
