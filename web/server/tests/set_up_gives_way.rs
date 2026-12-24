@@ -174,6 +174,9 @@ async fn an_admin_and_the_service_go_ahead_too() {
         for how in ["stop", "delete", "block"] {
             let case = format!("{by:?} {how}");
             let (site, system) = by.waits().await;
+            // Of its last try.
+            let error = "UPDATE jobs SET error = 'marker' WHERE state = 'waiting'";
+            run(&site, error).await;
             let path = format!("/api/admin/systems/{}", system.0);
             let reply = match how {
                 "stop" => post(&site.admin, &format!("{path}/stop")).await,
