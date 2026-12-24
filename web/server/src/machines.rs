@@ -20,6 +20,8 @@ use crate::proxmox::{Vmid, VolumeId};
 use crate::systems::SystemId;
 
 mod create;
+mod delete;
+pub(crate) mod power;
 pub mod work;
 
 pub use work::MachineWork;
@@ -40,7 +42,8 @@ pub enum Wanted {
 pub enum Power {
     Running,
     Stopped,
-    /// No guest has its VMID.
+    /// No guest has its VMID: Proxmox lists none, and says so when it is asked
+    /// for that number.
     Missing,
 }
 
@@ -130,6 +133,19 @@ pub async fn find_all(
     Ok(each.collect())
 }
 
+/// The machines on this platform.
+pub async fn on_platform(db: impl PgExecutor<'_>, platform: Uuid) -> Result<Vec<Machine>> {
+    sqlx::query_as(
+        "SELECT m.*, p.name AS platform_name
+         FROM machines m JOIN platforms p ON p.id = m.platform_id
+         WHERE m.platform_id = $1",
+    )
+    .bind(platform)
+    .fetch_all(db)
+    .await
+    .context("cannot look up the machines of a platform")
+}
+
 /// What somebody wants to have besides what they have already.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Needs {
@@ -143,7 +159,7 @@ pub struct Needs {
 /// conflict if not. Locks the platform's row, so that this stays true until
 /// `tx` ends. Every machine that is wanted to run counts, whether it does or
 /// not: call this before the one it is for is. So does what a failed creation
-/// left behind, unless it was seen to be off.
+/// left behind, unless it was seen to be off or gone.
 pub async fn admit(
     tx: &mut Transaction<'_, Postgres>,
     platform: Uuid,
@@ -155,7 +171,8 @@ pub async fn admit(
         "SELECT coalesce(sum(cores), 0), coalesce(sum(memory_mib), 0)
          FROM machines WHERE platform_id = $1
              AND (wanted = 'running'
-                  OR NOT data_ready AND vmid IS NOT NULL AND power IS DISTINCT FROM 'stopped')",
+                  OR NOT data_ready AND vmid IS NOT NULL
+                     AND (power IS NULL OR power = 'running'))",
     )
     .bind(platform.id)
     .fetch_one(&mut **tx)
@@ -306,6 +323,8 @@ pub struct MachineTiming {
     pub token: Duration,
     /// How long it has with all its tokens.
     pub enrol: Duration,
+    /// How long the system in a VM has to shut down before its plug is pulled.
+    pub shutdown: Duration,
     /// How long the workspace may take to come up. Its image is pulled then.
     pub workspace: Duration,
     /// How long a VM that is to be removed may be out of sight, or not as it was
@@ -325,6 +344,7 @@ impl Default for MachineTiming {
             // These two are a little less than their steps have, to say more
             // than that the step took too long.
             enrol: minutes(9),
+            shutdown: Duration::from_secs(90),
             workspace: minutes(19),
             unproven: minutes(10),
         }

@@ -29,6 +29,17 @@ pub fn tags(installation: Uuid, system: SystemId) -> [String; 3] {
     ]
 }
 
+/// The tag of every guest of this installation.
+pub fn installation_tag(installation: Uuid) -> String {
+    let [_, tag, _] = tags(installation, SystemId(Uuid::nil()));
+    tag
+}
+
+/// Whether a tag says whose the guest is.
+pub fn is_mark(tag: &str) -> bool {
+    tag.starts_with(INSTALLATION) || tag.starts_with(SYSTEM)
+}
+
 /// The description of that guest, which a clone gets with the call that makes
 /// it. Tags come only afterwards.
 pub fn description(installation: Uuid, system: SystemId) -> String {

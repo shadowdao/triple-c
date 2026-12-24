@@ -20,7 +20,7 @@ use serde_json::{json, Value};
 use sqlx::{Postgres, Transaction};
 use zeroize::Zeroizing;
 
-use super::{create, Machine};
+use super::{create, delete, power, Machine};
 use crate::agent::{AgentClient, ExecSpec};
 use crate::error::ApiError;
 use crate::jobs::{Job, JobKind, Next, Phase, Running, StepError, To, Work};
@@ -49,7 +49,7 @@ const MOST_REFUSALS: u32 = 4;
 const STUCK: Duration = Duration::from_secs(10 * 60);
 /// Whether going back needs an admin.
 const NEEDS_ADMIN: &str = "needs_admin";
-/// Of the jobs that nobody can ask for yet.
+/// Of the job that nobody can ask for yet.
 const NOT_YET: &str = "not yet";
 
 /// What is done to machines, with one module for each kind of job.
@@ -60,6 +60,9 @@ impl Work for MachineWork {
     fn first(&self, kind: JobKind, phase: Phase) -> &'static str {
         match kind {
             JobKind::Create => create::first(phase),
+            JobKind::Start => power::first_of_start(phase),
+            JobKind::Stop => power::first_of_stop(phase),
+            JobKind::Delete => delete::first(phase),
             _ => NOT_YET,
         }
     }
@@ -67,6 +70,8 @@ impl Work for MachineWork {
     fn limit(&self, job: &Job) -> Option<Duration> {
         match job.kind {
             JobKind::Create => create::limit(job),
+            JobKind::Start | JobKind::Stop => power::limit(job),
+            JobKind::Delete => delete::limit(job),
             _ => None,
         }
     }
@@ -76,6 +81,9 @@ impl Work for MachineWork {
             let is_back = job.phase == Phase::Back;
             let tried = match job.kind {
                 JobKind::Create => self.create(job).await,
+                JobKind::Start => self.start_system(job).await,
+                JobKind::Stop => self.stop_system(job).await,
+                JobKind::Delete => self.delete_system(job).await,
                 _ if is_back => Ok(To::Done.into()),
                 _ => Err(StepError::Fail("this cannot be done yet".into())),
             };
@@ -100,9 +108,9 @@ impl Proven {
 }
 
 /// Where a VM should be.
-struct Place {
-    proxmox: Proxmox,
-    expected: Expected,
+pub(super) struct Place {
+    pub(super) proxmox: Proxmox,
+    pub(super) expected: Expected,
 }
 
 impl Place {
@@ -191,7 +199,7 @@ impl MachineWork {
         Ok(proven)
     }
 
-    async fn place(&self, machine: &Machine) -> Result<Place, StepError> {
+    pub(super) async fn place(&self, machine: &Machine) -> Result<Place, StepError> {
         let platform = self.platform(machine).await?;
         let vmid = machine.vmid;
         let vmid = vmid.ok_or_else(|| StepError::Fail("the machine has no VMID".into()))?;
@@ -369,13 +377,12 @@ impl MachineWork {
         }
     }
 
-    /// Starts the VM unless it runs, and says whether its guest agent answers.
-    /// If not, ask again a little later; it fails if that takes too long.
+    /// Starts the VM unless it runs, and says whether it did so already.
     ///
     /// Starting makes every change that is pending, so it fails if one is to a
     /// disk, or if a disk is not the one it should be: `os`, the data disk of
     /// `machine`, and in no slot at most `unused`.
-    pub async fn boot(
+    pub async fn runs(
         &self,
         job: &mut Running,
         machine: &Machine,
@@ -393,10 +400,24 @@ impl MachineWork {
                 "the machine was left alone: its disks are not those it should have".into(),
             ));
         }
-        if self.power(job, &proven).await? != Power::Running {
-            let call = proven.proxmox.start(&proven.owned);
-            self.act(job, "starting the machine", &proven, call).await?;
+        if self.power(job, &proven).await? == Power::Running {
+            return Ok(true);
         }
+        let call = proven.proxmox.start(&proven.owned);
+        self.act(job, "starting the machine", &proven, call).await?;
+        Ok(false)
+    }
+
+    /// [`Self::runs`], and says whether the VM's guest agent answers. If not, ask
+    /// again a little later; it fails if that takes too long.
+    pub async fn boot(
+        &self,
+        job: &mut Running,
+        machine: &Machine,
+        os: &VolumeId,
+        unused: Option<&VolumeId>,
+    ) -> Result<bool, StepError> {
+        self.runs(job, machine, os, unused).await?;
         // The first proof may be too old by now.
         let proven = self.prove(job, machine, Marks::Tags).await?;
         match proven.proxmox.agent_ping(&proven.owned).await {

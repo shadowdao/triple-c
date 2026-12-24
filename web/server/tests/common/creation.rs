@@ -35,6 +35,7 @@ pub fn patient() -> MachineTiming {
         agent: NEVER,
         token: NEVER,
         enrol: NEVER,
+        shutdown: Duration::from_secs(90),
         workspace: NEVER,
         // For what is left of a clone that was killed.
         unproven: Duration::from_millis(500),
@@ -71,7 +72,7 @@ pub struct Site {
     pub inside: Arc<Mutex<Inside>>,
     pub platform: Uuid,
     pub size: Uuid,
-    admin: Client,
+    pub admin: Client,
 }
 
 impl Site {

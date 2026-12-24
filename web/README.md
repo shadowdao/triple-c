@@ -3,7 +3,7 @@
 A multi-user version of Triple-C that runs in a browser. It is being built in stages. So far there
 is sign-in through your identity provider, users, teams, stored secrets, an activity log, and
 terminals on systems that connect to the service with the [connector](connector/README.md). It
-creates systems as VMs on Proxmox, but cannot stop or delete them yet, and has no page for that. `/` is
+creates, starts, stops and deletes systems as VMs on Proxmox, but has no page for that yet. `/` is
 the sign-in page, and `/terminal` has your systems and their terminals; everything else is in the JSON
 API under `/api/`.
 
