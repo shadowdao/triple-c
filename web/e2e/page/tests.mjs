@@ -434,6 +434,9 @@ const TESTS = {
     // Long there, but it was behind another window from the beginning.
     await page.clock.runFor(5000);
     await isDropped(page, way, save);
+    // The time of the first hint is not that of the next.
+    await page.clock.runFor(5000);
+    await isDropped(page, way, save);
     await page.clock.runFor(9000);
     check(await page.getByText(TOO_SOON).isVisible(), "nobody can read it in that time");
     await page.clock.runFor(1000);
