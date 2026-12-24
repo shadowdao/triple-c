@@ -1,0 +1,96 @@
+// What a sign-in is made of, on this computer: a provider, the service, and a
+// program that listens on `localhost` and must not hear of it.
+
+import fs from "node:fs";
+import http from "node:http";
+import https from "node:https";
+
+// Names that the browsers are told to find here.
+export const NAMES = ["service.example", "other.example", "provider.example"];
+
+const listen = (server, port, host) =>
+  new Promise((resolve, reject) => {
+    server.on("error", reject);
+    server.listen(port, host, () => resolve(server.address().port));
+  });
+
+async function bodyOf(request) {
+  let body = "";
+  for await (const chunk of request) body += chunk;
+  return body;
+}
+
+const escaped = (text) => text.replaceAll("&", "&amp;").replaceAll('"', "&quot;");
+
+export async function startServers(directory) {
+  const tls = { key: fs.readFileSync(`${directory}/key.pem`), cert: fs.readFileSync(`${directory}/cert.pem`) };
+  const asked = { service: [], local: [] };
+  const page = (response, title, body) => {
+    response.setHeader("content-type", "text/html; charset=utf-8");
+    response.end(`<!doctype html><title>${title}</title>${body}`);
+  };
+  const keep = async (list, request) => {
+    const body = await bodyOf(request);
+    if (request.url !== "/favicon.ico") list.push({ method: request.method, path: request.url, body });
+  };
+
+  const onLocal = async (request, response) => {
+    await keep(asked.local, request);
+    page(response, "Program", "A program of the user's own computer.");
+  };
+  // Like the page of the service: it takes the address and clears it away.
+  const onService = async (request, response) => {
+    await keep(asked.service, request);
+    const isFinish = request.url === "/finish";
+    page(
+      response,
+      isFinish ? "Finish" : "Service",
+      isFinish ? '<script>window.given = location.hash.slice(1); history.replaceState(null, "", "/finish");</script>' : "",
+    );
+  };
+  const onProvider = async (request, response) => {
+    await bodyOf(request);
+    const url = new URL(request.url, "https://provider.example");
+    const to = url.searchParams.get("to");
+    if (url.pathname === "/sign-in") {
+      return page(response, "Provider", `<form method="post" action="/done${escaped(url.search)}"><button>Go</button></form>`);
+    }
+    if (url.pathname === "/form-post") {
+      const field = '<input type="hidden" name="code" value="not-a-real-code">';
+      return page(response, "Provider", `<form method="post" action="${escaped(to)}">${field}<button>Go</button></form>`);
+    }
+    if (url.pathname === "/frame") return page(response, "Provider", `<iframe src="${escaped(to)}"></iframe>`);
+    response.writeHead(302, { location: to });
+    response.end();
+  };
+
+  const local4 = http.createServer(onLocal);
+  const local6 = http.createServer(onLocal);
+  const service = https.createServer(tls, onService);
+  const localService = http.createServer(onService);
+  const provider = https.createServer(tls, onProvider);
+  const servers = [local4, local6, service, localService, provider];
+
+  const localPort = await listen(local4, 0, "127.0.0.1");
+  // `localhost` is both. A machine without IPv6 has only the first.
+  await listen(local6, localPort, "::1").catch((error) => {
+    if (!["EADDRNOTAVAIL", "EAFNOSUPPORT"].includes(error.code)) throw error;
+  });
+  const servicePort = await listen(service, 0, "127.0.0.1");
+  const providerPort = await listen(provider, 0, "127.0.0.1");
+  const localServicePort = await listen(localService, 0, "127.0.0.1");
+  return {
+    asked,
+    localPort,
+    service: `https://service.example:${servicePort}`,
+    other: `https://other.example:${servicePort}`,
+    localService: `http://localhost:${localServicePort}`,
+    provider: (path, to) => `https://provider.example:${providerPort}${path}?to=${encodeURIComponent(to)}`,
+    stop() {
+      for (const server of servers) {
+        server.close();
+        server.closeAllConnections();
+      }
+    },
+  };
+}

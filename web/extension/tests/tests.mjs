@@ -1,0 +1,346 @@
+// What the extension does in a browser, with a provider, a service and a program
+// on `localhost` that are all stand-ins. Usage: tests.mjs DIRECTORY BROWSER
+// SOURCE PACKAGE [TEST], started by run.sh.
+
+import fs from "node:fs";
+import { startChromium } from "./chromium.mjs";
+import { startFirefox } from "./firefox.mjs";
+import { startServers } from "./servers.mjs";
+
+// Every character that something on the way could encode, decode or cut off.
+const QUERY = "/oidc/callback?code=a%2Fb+c%20d%3D%26&state=x==&e=%C3%A9&u=http://y.example/?z=1&p=|&b=\\0\\1&iss=https%3A%2F%2Fop";
+const MOST = 60_000;
+
+function check(isSo, what) {
+  if (!isSo) throw new Error(what);
+}
+
+async function until(what, isSo, most = 10_000) {
+  const end = Date.now() + most;
+  for (;;) {
+    // A page that is being left cannot be asked.
+    if (await Promise.resolve(isSo()).catch(() => false)) return;
+    if (Date.now() > end) throw new Error(`not within ${most / 1000} s: ${what}`);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+}
+
+// What the browser itself has of the extension.
+const stateOf = (own) =>
+  own.evaluate(async () => {
+    const rules = await chrome.declarativeNetRequest.getSessionRules();
+    const alarms = await chrome.alarms.getAll();
+    return {
+      rules: rules.length,
+      minutes: alarms.map((alarm) => (alarm.scheduledTime - Date.now()) / 60_000),
+      badge: await chrome.action.getBadgeText({}),
+      title: await chrome.action.getTitle({}),
+      stored: { ...(await chrome.storage.local.get()), ...(await chrome.storage.session.get()) },
+    };
+  });
+const isIdle = async (own) => {
+  const state = await stateOf(own);
+  return state.rules === 0 && state.badge === "" && state.minutes.length === 0;
+};
+const idle = (own) => until("it no longer waits", () => isIdle(own));
+
+async function setUp(browser, address) {
+  const own = await browser.openOwn("setup.html");
+  await own.fill("Address of the service", address);
+  await own.click("Save");
+  if (browser.answer && !address.startsWith("http://localhost")) await browser.answer(true);
+  await until("it is saved", async () => (await own.text()).includes("Saved."));
+  return own;
+}
+
+async function wait(browser) {
+  const popup = await browser.openOwn("popup.html");
+  await until("the button is there", async () => (await popup.text()).includes("Wait for a sign-in"));
+  await popup.click("Wait for a sign-in");
+  await until("it waits", async () => (await stateOf(popup)).badge === "ON");
+  return popup;
+}
+
+const isGiven = (tab, address) =>
+  until(`the service was given ${address.slice(0, 100)}`, async () => (await tab.given()) === address);
+
+const TESTS = {
+  async a_sign_in_that_a_provider_ends_at_localhost_goes_to_the_service({ browser, servers, address }) {
+    await setUp(browser, servers.service);
+    const popup = await wait(browser);
+    const tab = await browser.open();
+    // As most do: the form is a POST, and its answer sends the browser on.
+    await tab.go(servers.provider("/sign-in", address));
+    await tab.click("Go");
+    await isGiven(tab, address);
+    check(servers.asked.local.length === 0, "the program on this computer heard of it");
+    const [asked, ...more] = servers.asked.service;
+    check(asked.path === "/finish" && asked.method === "GET" && more.length === 0, "the service's log has the address");
+    await idle(popup);
+    await until("the popup says so", async () => (await popup.text()).includes("Wait for a sign-in"));
+  },
+
+  async only_one_sign_in_is_caught({ browser, servers, address }) {
+    await setUp(browser, servers.service);
+    const popup = await wait(browser);
+    const tab = await browser.open();
+    await tab.go(servers.provider("/redirect", address));
+    await isGiven(tab, address);
+    await idle(popup);
+    await tab.go(address);
+    check((await tab.title()) === "Program", "a second one was caught");
+    check(servers.asked.service.length === 1, "the service was asked twice");
+  },
+
+  async an_address_that_is_opened_or_reloaded_is_caught_on_both_names({ browser, servers, address }) {
+    await setUp(browser, servers.service);
+    const other = address.replace("localhost", "127.0.0.1");
+    for (const opened of [`${address}#a=b`, other, "http://localhost/callback?code=1"]) {
+      const popup = await wait(browser);
+      const tab = await browser.open();
+      await tab.go(opened);
+      await isGiven(tab, opened);
+      await idle(popup);
+      await popup.close();
+      await tab.close();
+    }
+    check(servers.asked.local.length === 0, "the program on this computer heard of it");
+    // Nothing listens there, and the person presses the button only afterwards.
+    const late = "http://localhost:1023/callback?code=late";
+    const tab = await browser.open();
+    await tab.go(late);
+    await wait(browser);
+    await tab.reload();
+    await isGiven(tab, late);
+  },
+
+  async a_typed_address_is_caught({ browser, servers, address }) {
+    // Playwright cannot type into the address bar of Chromium.
+    if (!browser.type) return "skipped";
+    await setUp(browser, servers.service);
+    await wait(browser);
+    const tab = await browser.open();
+    await tab.go("about:blank");
+    await browser.type(address);
+    await isGiven(tab, address);
+    check(servers.asked.local.length === 0, "the program on this computer heard of it");
+  },
+
+  async nothing_changes_unless_it_waits({ browser, servers, address }) {
+    const own = await setUp(browser, servers.service);
+    const tab = await browser.open();
+    await tab.go(address);
+    check((await tab.title()) === "Program", "it was caught without having been told to");
+    const popup = await wait(browser);
+    await popup.click("Stop waiting");
+    await idle(own);
+    await tab.go(address);
+    check((await tab.title()) === "Program", "it was caught after it was told to stop");
+    check(servers.asked.service.length === 0, "the service was asked");
+  },
+
+  async a_submitted_form_is_left_alone({ browser, servers, address }) {
+    await setUp(browser, servers.service);
+    const popup = await wait(browser);
+    const tab = await browser.open();
+    await tab.go(servers.provider("/form-post", address));
+    await tab.click("Go");
+    await until("it arrived", () => servers.asked.local.length > 0);
+    check(servers.asked.local[0].body === "code=not-a-real-code", "it did not arrive as it was sent");
+    check(servers.asked.service.length === 0, "the body of the form was sent to the service");
+    check((await stateOf(popup)).badge === "ON", "it stopped waiting");
+  },
+
+  async what_a_page_loads_from_localhost_is_left_alone({ browser, servers, address }) {
+    await setUp(browser, servers.service);
+    const popup = await wait(browser);
+    const tab = await browser.open();
+    await tab.go(servers.provider("/frame", address));
+    await tab.go(servers.service);
+    check(servers.asked.service.every((asked) => asked.path !== "/finish"), "a frame was caught");
+    check((await stateOf(popup)).badge === "ON", "it stopped waiting");
+  },
+
+  async a_service_on_localhost_can_be_used_while_it_waits({ browser, servers, address }) {
+    const own = await setUp(browser, `${servers.localService}/terminal`);
+    const popup = await wait(browser);
+    const tab = await browser.open();
+    await tab.go(`${servers.localService}/terminal`);
+    check((await tab.title()) === "Service", "the service itself was caught");
+    check((await stateOf(popup)).badge === "ON", "it stopped waiting");
+    await tab.go(servers.provider("/redirect", address));
+    await isGiven(tab, address);
+    check((await tab.url()) === `${servers.localService}/finish`, "it went elsewhere");
+    await idle(own);
+  },
+
+  async it_stops_by_itself_even_if_its_background_was_ended({ browser, servers, address }) {
+    await setUp(browser, servers.service);
+    const popup = await wait(browser);
+    const { minutes } = await stateOf(popup);
+    check(minutes.length === 1 && minutes[0] > 4.5 && minutes[0] <= 5, `it waits for ${minutes} minutes`);
+    // The same end, only sooner.
+    await popup.evaluate(async () => {
+      const [alarm] = await chrome.alarms.getAll();
+      await chrome.alarms.create(alarm.name, { when: Date.now() + 2000 });
+    });
+    // The popup would do it too. This page does nothing.
+    const own = await browser.openOwn("manifest.json");
+    await popup.close();
+    await browser.stopBackground();
+    check((await stateOf(own)).rules > 0, "it stopped with its background");
+    await idle(own);
+    const tab = await browser.open();
+    await tab.go(address);
+    check((await tab.title()) === "Program", "it was caught after the time was over");
+  },
+
+  async a_clock_that_is_set_back_does_not_make_it_wait_longer({ browser, servers }) {
+    const own = await setUp(browser, servers.service);
+    const popup = await wait(browser);
+    await popup.close();
+    // How it looks to the extension.
+    await own.evaluate(async () => {
+      const [alarm] = await chrome.alarms.getAll();
+      await chrome.alarms.create(alarm.name, { when: Date.now() + 60 * 60_000 });
+    });
+    await browser.openOwn("popup.html");
+    await idle(own);
+  },
+
+  async a_sign_in_is_caught_and_counted_after_its_background_was_ended({ browser, servers, address }) {
+    await setUp(browser, servers.service);
+    const popup = await wait(browser);
+    await browser.stopBackground();
+    const tab = await browser.open();
+    await tab.go(servers.provider("/redirect", address));
+    await isGiven(tab, address);
+    await idle(popup);
+  },
+
+  async a_restart_of_the_browser_ends_the_waiting({ browser, servers, address }) {
+    // A temporary extension is gone when Firefox starts again.
+    if (!browser.restart) return "skipped";
+    await setUp(browser, servers.service);
+    await wait(browser);
+    await browser.restart();
+    const tab = await browser.open();
+    await tab.go(address);
+    check((await tab.title()) === "Program", "it still catches");
+    // On a page that does nothing itself.
+    await idle(await browser.openOwn("manifest.json"));
+    const popup = await browser.openOwn("popup.html");
+    await until("the service is still known", async () => (await popup.text()).includes("Wait for a sign-in"));
+  },
+
+  async it_keeps_nothing_but_the_address_of_the_service({ browser, servers, address }) {
+    const own = await setUp(browser, ` ${servers.service}/terminal?x=1#y `);
+    const isOnly = async (when) => {
+      const { stored } = await stateOf(own);
+      check(JSON.stringify(stored) === JSON.stringify({ service: servers.service }), `${when}: ${JSON.stringify(stored)}`);
+    };
+    await isOnly("set up");
+    await wait(browser);
+    await isOnly("waiting");
+    const tab = await browser.open();
+    await tab.go(address);
+    await isGiven(tab, address);
+    await idle(own);
+    await isOnly("caught");
+  },
+
+  async what_was_typed_before_the_page_was_ready_stays({ browser, servers }) {
+    // Only Playwright can make the storage slow.
+    if (!browser.openSlow) return "skipped";
+    await setUp(browser, servers.service);
+    const own = await browser.openSlow("setup.html");
+    await own.fill("Address of the service", "typed");
+    await until("the storage answered", () => own.evaluate(() => window.hasAnswered));
+    const value = await own.evaluate(() => document.getElementById("address").value);
+    check(value === "typed", `it became ${value}`);
+  },
+
+  async an_address_that_cannot_be_the_service_is_refused({ browser }) {
+    const own = await browser.openOwn("setup.html");
+    const refused = [
+      "", "http://service.example", "ftp://service.example", "https://*/", "https://*.example",
+      "https://me:secret@service.example", "http://localhost.example:8080", "javascript:alert(1)",
+    ];
+    for (const text of refused) {
+      await own.fill("Address of the service", text);
+      await own.click("Save");
+      await until(`"${text}" is refused`, async () => (await own.text()).includes("That is not an address"));
+      check(!(await own.text()).includes("Saved."), `"${text}" was saved`);
+      // So that the next refusal is not this one.
+      await own.reload();
+    }
+    check(Object.keys((await stateOf(own)).stored).length === 0, "something was stored");
+    const popup = await browser.openOwn("popup.html");
+    await until("the popup leads there", async () => (await popup.text()).includes("Set it up"));
+    check(!(await popup.text()).includes("Wait for a sign-in"), "it can wait without a service");
+  },
+
+  async the_browser_asks_for_the_one_origin_and_no_is_an_answer({ browser, servers }) {
+    // In Chromium nothing can answer the question.
+    if (!browser.answer) return "skipped";
+    const origins = (own) => own.evaluate(async () => (await chrome.permissions.getAll()).origins.sort());
+    const own = await browser.openOwn("setup.html");
+    const local = ["http://127.0.0.1/*", "http://localhost/*"];
+    check(JSON.stringify(await origins(own)) === JSON.stringify(local), `at first it has ${await origins(own)}`);
+    await own.fill("Address of the service", servers.service);
+    await own.click("Save");
+    const question = await browser.answer(false);
+    check(question.includes("service.example"), "the question does not name the service");
+    await until("it says so", async () => (await own.text()).includes("Not saved"));
+    check(Object.keys((await stateOf(own)).stored).length === 0, "it was stored without the permission");
+
+    await setUp(browser, servers.service);
+    check(JSON.stringify(await origins(own)) === JSON.stringify([...local, "https://service.example/*"]), `it has ${await origins(own)}`);
+    // Another service, while it waits: the first one's permission is given back.
+    await wait(browser);
+    await setUp(browser, servers.other);
+    check(JSON.stringify(await origins(own)) === JSON.stringify([...local, "https://other.example/*"]), `then ${await origins(own)}`);
+    await idle(own);
+    // Taken away in the browser's settings, while it waits.
+    const popup = await wait(browser);
+    await own.evaluate(() => chrome.permissions.remove({ origins: ["https://other.example/*"] }));
+    await idle(own);
+    await popup.evaluate(() => location.reload());
+    await until("the popup leads there", async () => (await popup.text()).includes("Set it up"));
+  },
+};
+
+const [directory, which, source, file, only] = process.argv.slice(2);
+let failed = 0;
+let done = 0;
+let skipped = 0;
+for (const [name, test] of Object.entries(TESTS)) {
+  if (only && !name.includes(only)) continue;
+  const own = fs.mkdtempSync(`${directory}/${which}-`);
+  const servers = await startServers(directory);
+  let browser;
+  let timer;
+  try {
+    const late = new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error("it takes too long")), MOST);
+    });
+    const run = async () => {
+      browser = await (which === "firefox" ? startFirefox : startChromium)({ extension: source, package: file, directory: own });
+      if (done + failed + skipped === 0) console.log(`${browser.name} ${browser.version()}`);
+      return test({ browser, servers, address: `http://localhost:${servers.localPort}${QUERY}` });
+    };
+    const result = await Promise.race([run(), late]);
+    if (result) skipped += 1;
+    else done += 1;
+    console.log(`${result ?? "ok"}: ${name}`);
+  } catch (error) {
+    failed += 1;
+    console.log(`FAILED: ${name}\n    ${error.stack}`);
+  } finally {
+    clearTimeout(timer);
+    await browser?.stop().catch(() => {});
+    servers.stop();
+  }
+}
+console.log(`${which}: ${done} done, ${skipped} skipped, ${failed} failed`);
+process.exit(failed || !(done + skipped) ? 1 : 0);
