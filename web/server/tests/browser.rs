@@ -57,6 +57,9 @@ in_a_browser! {
     two_tabs_do_not_overwrite_each_other
     a_name_is_only_text
     a_click_that_comes_too_soon_changes_nothing
+    a_run_of_quick_clicks_answers_no_question
+    a_run_of_quick_clicks_starts_nothing
+    what_is_said_about_a_click_goes_by_itself
     a_click_that_comes_too_soon_changes_nothing_for_admins
     what_was_typed_stays_until_somebody_gives_it_up
     a_lost_answer_is_not_taken_for_a_no
@@ -92,6 +95,12 @@ async fn browse_with_programs(name: &'static str) {
 #[ignore = "needs a browser: run web/e2e/page/run.sh"]
 async fn an_address_that_is_brought_waits_for_a_click() {
     browse_with_programs("an_address_that_is_brought_waits_for_a_click").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a browser: run web/e2e/page/run.sh"]
+async fn a_run_of_quick_clicks_finishes_no_sign_in() {
+    browse_with_programs("a_run_of_quick_clicks_finishes_no_sign_in").await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

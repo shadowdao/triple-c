@@ -112,6 +112,8 @@ function noteWhatIsNew() {
     showModal.call(this);
     note();
   };
+  // One that does not count is the beginning of the next wait.
+  document.addEventListener("click", () => performance.now() - globalThis.newSince < 500 && note(), true);
 }
 
 // Until a click counts: a page drops one that comes within half a second. Where

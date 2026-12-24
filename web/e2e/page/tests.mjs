@@ -78,12 +78,45 @@ const countsLater = async (page, way, one, ...wanted) => {
   await isDropped(page, way, one);
   await page.clock.runFor(499);
   await isDropped(page, way, one);
-  await page.clock.runFor(1);
+  await page.clock.runFor(500);
   await one.click({ isAtOnce: true });
   await until(`it is done: ${wanted}`, () => changes(way).length >= before + wanted.length);
   const done = changes(way).slice(before);
   check(String(done) === String(wanted), `done: ${done}`);
   await until("the hint is gone", async () => (await page.getByText(TOO_SOON).count()) === 0);
+};
+// Ten clicks on one spot, quicker than a click may be to count. What they have
+// changed is returned.
+const clickTenTimes = async (page, way, { x, y }) => {
+  const before = changes(way).length;
+  for (let at = 0; at < 10; at += 1) {
+    if (at > 0) await page.clock.runFor(180);
+    await page.mouse.click(x, y);
+  }
+  // What was sent has come here by now.
+  await page.evaluate(() => fetch("/api/me").then((answer) => answer.text()));
+  return changes(way).slice(before);
+};
+const middleOf = async (one) => {
+  await one.scrollIntoViewIfNeeded();
+  const { x, y, width, height } = await one.boundingBox();
+  return { x: x + width / 2, y: y + height / 2 };
+};
+// A run is not to be the end of it: one calm click counts.
+const afterwards = async (page, way, one, wanted) => {
+  const before = changes(way).length;
+  await sees(page, "Wait a moment, then click once.");
+  await page.clock.runFor(499);
+  check((await page.getByText(TOO_SOON).count()) === 1, "it does not say any more what to do");
+  await page.clock.runFor(1);
+  await one.click({ isAtOnce: true });
+  await until(`it is done: ${wanted}`, () => changes(way).length > before);
+  check(String(changes(way).slice(before)) === wanted, `done: ${changes(way).slice(before)}`);
+};
+const comeToTheFront = async (page) => {
+  await setInFront(page, false);
+  await page.clock.runFor(5000);
+  await setInFront(page, true);
 };
 // Its time stands still from the beginning.
 const openStill = async (world, path) => {
@@ -331,6 +364,83 @@ const TESTS = {
     way.meddle = (asked) => (asked.path === "/api/sign-out" ? { status: 503 } : undefined);
     await form.locator("#who").click();
     await countsLater(form, way, button(form, "Sign out"), "POST /api/sign-out");
+  },
+
+  async a_run_of_quick_clicks_finishes_no_sign_in(world) {
+    const { way, create } = world;
+    const path = `/api/systems/${await create("box")}`;
+    const finish = await openStill(world, "/finish#http://localhost:8250/s3cret");
+    const choice = button(finish, "Finish it on box, port 8250");
+    await choice.waitFor();
+    await comeToTheFront(finish);
+    const sentThere = await clickTenTimes(finish, way, await middleOf(choice));
+    check(sentThere.length === 0, `done on /finish: ${sentThere}`);
+    await afterwards(finish, way, choice, `POST ${path}/sign-in`);
+  },
+
+  async a_run_of_quick_clicks_answers_no_question(world) {
+    const { way, create } = world;
+    const path = `/api/systems/${await create("box")}`;
+    // The first click asks, and the next ones are where the answer is.
+    const page = await openStill(world, "/terminal");
+    const [stop, stopIt] = [button(page, "Stop"), button(dialog(page), "Stop it")];
+    await stop.waitFor();
+    let place = null;
+    for (let height = 400; !place && height <= 700; height += 10) {
+      await page.setViewportSize({ width: 500, height });
+      const one = await stop.boundingBox();
+      await stop.click({ isAtOnce: true });
+      const other = await stopIt.boundingBox();
+      await button(dialog(page), "Cancel").click({ isAtOnce: true });
+      const [x, y] = [Math.max(one.x, other.x) + 1, Math.max(one.y, other.y) + 1];
+      const isInBoth = [one, other].every((box) => x < box.x + box.width && y < box.y + box.height);
+      if (isInBoth) place = { x, y };
+    }
+    check(place, "the two buttons are never in the same place");
+    await page.clock.runFor(5000);
+    const answered = await clickTenTimes(page, way, place);
+    check(answered.length === 0, `done by the question: ${answered}`);
+    await afterwards(page, way, stopIt, `POST ${path}/stop`);
+  },
+
+  async a_run_of_quick_clicks_starts_nothing(world) {
+    const { way, create, api } = world;
+    const path = `/api/systems/${await create("box")}`;
+    await api("POST", `${path}/stop`);
+    await until("it has stopped", async () => (await api("GET", path)).state === "stopped");
+    const page = await openStill(world, "/terminal");
+    const start = button(page, "Start");
+    await start.waitFor();
+    await comeToTheFront(page);
+    const started = await clickTenTimes(page, way, await middleOf(start));
+    check(started.length === 0, `done at one click: ${started}`);
+    // Also if the first ones are on what does not ask for the time.
+    await comeToTheFront(page);
+    for (let at = 0; at < 4; at += 1) {
+      await page.locator("#title").click();
+      await page.clock.runFor(180);
+    }
+    await isDropped(page, way, start);
+    await afterwards(page, way, start, `POST ${path}/start`);
+  },
+
+  async what_is_said_about_a_click_goes_by_itself(world) {
+    const { way, create } = world;
+    const id = await create("box");
+    await world.context.addInitScript(() => (document.hasFocus = () => false));
+    const page = await openStill(world, `/terminal${settingsOf(id)}`);
+    const save = button(page, "Save set-up");
+    await save.waitFor();
+    // Long there, but it was behind another window from the beginning.
+    await page.clock.runFor(5000);
+    await isDropped(page, way, save);
+    await page.clock.runFor(9000);
+    check(await page.getByText(TOO_SOON).isVisible(), "nobody can read it in that time");
+    await page.clock.runFor(1000);
+    check((await page.getByText(TOO_SOON).count()) === 0, "it stays over the page");
+    await isDropped(page, way, save);
+    await script(page).press("a");
+    check((await page.getByText(TOO_SOON).count()) === 0, "it stays while somebody types");
   },
 
   async a_click_that_comes_too_soon_changes_nothing_for_admins(world) {
