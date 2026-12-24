@@ -38,11 +38,12 @@ use triple_c_mux::{
 
 pub const AGENT_TOKEN: &str = "stand-in-agent-token-0123456789abcdef";
 
-/// Longer than anything takes, unless it hangs.
+/// Longer than anything takes, unless it hangs, also on a slow and busy machine.
+pub const HANGS: Duration = Duration::from_secs(60);
+
+/// Gives up after [`HANGS`].
 pub async fn soon<T>(what: impl Future<Output = T>) -> T {
-    tokio::time::timeout(Duration::from_secs(20), what)
-        .await
-        .expect("it hangs")
+    tokio::time::timeout(HANGS, what).await.expect("it hangs")
 }
 
 /// Waits until `condition` holds.

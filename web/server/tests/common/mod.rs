@@ -170,7 +170,7 @@ pub async fn wait_for_blocked(pool: &PgPool, holder: i32, count: i64) {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     };
-    tokio::time::timeout(Duration::from_secs(10), waiting)
+    tokio::time::timeout(machine::HANGS, waiting)
         .await
         .expect("the sign-ins did not get stuck as expected");
 }

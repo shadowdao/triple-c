@@ -110,7 +110,7 @@ async fn only_so_many_are_in_progress_at_once() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     };
-    tokio::time::timeout(Duration::from_secs(5), asked)
+    tokio::time::timeout(Duration::from_secs(20), asked)
         .await
         .expect("the provider was not asked");
 

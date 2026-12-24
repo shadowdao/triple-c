@@ -19,8 +19,8 @@ use super::machine::soon;
 use super::proxmox::{FakeProxmox, How, FIRST, TEMPLATE};
 
 /// How many cases run together, in all tests of a binary: about five of the
-/// database's connections each. A server with too few of them makes everybody
-/// wait, which looks as if a test hung.
+/// database's connections each, and a few for each processor. With too few of
+/// either everybody waits, which looks as if a test hung.
 async fn room() -> &'static Semaphore {
     static ROOM: OnceCell<Semaphore> = OnceCell::const_new();
     let count = async {
@@ -29,7 +29,8 @@ async fn room() -> &'static Semaphore {
             .fetch_one(&mut database)
             .await
             .unwrap();
-        Semaphore::new((most as usize / 8).clamp(1, 32))
+        let processors = std::thread::available_parallelism().map_or(1, |n| n.get());
+        Semaphore::new((most as usize / 8).min(4 * processors).clamp(1, 32))
     };
     ROOM.get_or_init(|| count).await
 }

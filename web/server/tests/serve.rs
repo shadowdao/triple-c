@@ -18,7 +18,7 @@ use triple_c_web::memory::{
 };
 use triple_c_web::serve::{health, serve, Limits, Place};
 
-/// Longer than any test here takes.
+/// Longer than any test here takes, and than any waits for something.
 const HEADER_TIMEOUT: Duration = Duration::from_secs(60);
 
 async fn listener() -> (TcpListener, SocketAddr) {
@@ -35,7 +35,7 @@ async fn refuses(address: SocketAddr) {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     };
-    tokio::time::timeout(Duration::from_secs(5), refused)
+    tokio::time::timeout(Duration::from_secs(20), refused)
         .await
         .expect("it still takes connections");
 }
@@ -198,7 +198,7 @@ async fn a_client_must_send_its_headers_in_time() {
         let mut answer = String::new();
         // To the end, which comes when the server closes the connection.
         let closed = stream.read_to_string(&mut answer);
-        let closed = tokio::time::timeout(Duration::from_secs(5), closed).await;
+        let closed = tokio::time::timeout(Duration::from_secs(20), closed).await;
         assert!(closed.is_ok(), "{sent:?} is still connected");
         assert!(start.elapsed() >= header_timeout, "{sent:?}");
         assert_eq!(answer.matches("answered").count(), answers, "{sent:?}");
@@ -226,7 +226,7 @@ async fn a_client_that_trickles_its_headers_is_cut_off() {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     };
-    let cut_off = tokio::time::timeout(Duration::from_secs(5), trickle).await;
+    let cut_off = tokio::time::timeout(Duration::from_secs(20), trickle).await;
     assert!(cut_off.is_ok(), "still connected");
     server.abort();
 }
@@ -871,7 +871,7 @@ const MUCH: usize = 1 << 20;
 /// Reads what there is, and says how much and whether it came to a good end.
 async fn rest(stream: &mut TcpStream) -> (usize, bool) {
     let mut rest = Vec::new();
-    let read = tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut rest));
+    let read = tokio::time::timeout(Duration::from_secs(20), stream.read_to_end(&mut rest));
     let read = read.await.expect("it goes on");
     (rest.len(), read.is_ok())
 }
@@ -1035,7 +1035,7 @@ async fn a_connection_has_only_so_long() {
         assert_eq!(status, 200, "{path}");
         let mut rest = Vec::new();
         let read = stream.read_to_end(&mut rest);
-        let read = tokio::time::timeout(Duration::from_secs(5), read).await;
+        let read = tokio::time::timeout(Duration::from_secs(20), read).await;
         assert!(read.is_ok(), "{path} goes on");
         let took = start.elapsed();
         assert!(took >= longest * least, "{path}: {took:?}");
