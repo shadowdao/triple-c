@@ -1,0 +1,137 @@
+// A browser on the page, and what is between it and the service: there answers
+// can be late, lost or others.
+
+import http from "node:http";
+import { chromium } from "playwright-core";
+
+const ORIGIN = "https://tcw.example.com";
+const COOKIE = "__Host-tcw";
+
+export function check(isSo, what) {
+  if (!isSo) throw new Error(what);
+}
+
+// Waits until it is so. A page changes a moment after what is done to it.
+export async function until(what, isSo, most = 10_000) {
+  const end = Date.now() + most;
+  for (;;) {
+    if (await isSo()) return;
+    if (Date.now() > end) throw new Error(`not within ${most / 1000} s: ${what}`);
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+}
+
+export const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// The browser speaks to this in the clear, and it speaks to the service as a
+// proxy with a certificate would. `way.session` is whose cookie is sent.
+// `way.meddle` may return, for a request: "hang" (it never arrives), "lose" (it
+// arrives, and its answer does not), a wait in ms, an answer `{ status, body }`,
+// or a function that changes the service's answer.
+async function startProxy(session) {
+  const way = { session, asked: [], meddle: () => undefined };
+  const server = http.createServer(async (request, response) => {
+    const chunks = [];
+    for await (const chunk of request) chunks.push(chunk);
+    const body = Buffer.concat(chunks);
+    const asked = { method: request.method, path: request.url, body: body.toString() };
+    way.asked.push(asked);
+    const instead = way.meddle(asked);
+    if (instead === "hang") return;
+    if (typeof instead === "number") await pause(instead);
+    if (instead?.status) {
+      response.writeHead(instead.status, { "content-type": "application/json", ...instead.headers });
+      return response.end(JSON.stringify(instead.body ?? {}));
+    }
+    const headers = { ...request.headers, host: new URL(ORIGIN).host, cookie: `${COOKIE}=${way.session}` };
+    if (headers.origin) headers.origin = ORIGIN;
+    const options = { host: "127.0.0.1", port: process.env.SERVICE_PORT, method: request.method, path: request.url };
+    const onward = http.request({ ...options, headers }, async (answer) => {
+      const parts = [];
+      for await (const part of answer) parts.push(part);
+      let whole = Buffer.concat(parts);
+      if (instead === "lose") return response.destroy();
+      const theirs = { ...answer.headers };
+      if (typeof instead === "function") {
+        whole = Buffer.from(instead(whole.toString(), theirs));
+        delete theirs["content-length"];
+      }
+      response.writeHead(answer.statusCode, theirs);
+      response.end(whole);
+    });
+    onward.on("error", () => response.destroy());
+    onward.end(body);
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  way.origin = `http://127.0.0.1:${server.address().port}`;
+  way.stop = () => {
+    server.close();
+    server.closeAllConnections();
+  };
+  return way;
+}
+
+export async function start() {
+  const way = await startProxy(process.env.SESSION);
+  const browser = await chromium.launch({ executablePath: process.env.CHROMIUM || undefined });
+  const context = await browser.newContext();
+  context.setDefaultTimeout(10_000);
+  const problems = [];
+  // A new tab, on the list or on a part of the page. With `hasClock` its time
+  // only goes on when it is told to.
+  const open = async (part = "", hasClock = false) => {
+    const page = await context.newPage();
+    page.on("pageerror", (error) => problems.push(`error in the page: ${error.message}`));
+    page.on("console", (message) => {
+      if (/Content Security Policy/.test(message.text())) problems.push(message.text());
+    });
+    if (hasClock) await page.clock.install();
+    await page.goto(`${way.origin}/terminal${part}`);
+    return page;
+  };
+  // As a program of the user's would ask.
+  const api = async (method, path, body) => {
+    const answer = await fetch(`http://127.0.0.1:${process.env.SERVICE_PORT}${path}`, {
+      method,
+      headers: { origin: ORIGIN, cookie: `${COOKIE}=${way.session}`, "content-type": "application/json" },
+      body: body && JSON.stringify(body),
+    });
+    const text = await answer.text();
+    check(answer.ok, `${method} ${path} answered ${answer.status}: ${text}`);
+    return text ? JSON.parse(text) : null;
+  };
+  // A system that is ready, made without the page.
+  const create = async (name, more = {}) => {
+    const [size] = await api("GET", "/api/sizes");
+    const { id } = await api("POST", "/api/systems", { name, size_id: size.id, ...more });
+    await until(`${name} is ready`, async () => {
+      const system = await api("GET", `/api/systems/${id}`);
+      return system.state === "running" && system.step === null;
+    });
+    return id;
+  };
+  const stop = async () => {
+    await browser.close();
+    way.stop();
+  };
+  return { way, context, open, api, create, problems, stop };
+}
+
+// What people see and use.
+export const button = (place, name) => place.getByRole("button", { name, exact: true });
+export const dialog = (page) => page.getByRole("dialog");
+export const state = (page) => page.locator(".state").textContent();
+export const sees = (page, text) =>
+  until(`"${text}" is seen`, () => page.getByText(text).first().isVisible());
+// The text of what has the focus, or its ID.
+export const focused = (page) =>
+  page.evaluate(() => {
+    const { activeElement } = document;
+    return activeElement.id || activeElement.textContent || activeElement.tagName;
+  });
+// As if the tab were in the background, or in front again.
+export const setHidden = (page, isHidden) =>
+  page.evaluate((value) => {
+    Object.defineProperty(document, "hidden", { value, configurable: true });
+    document.dispatchEvent(new Event("visibilitychange"));
+  }, isHidden);
