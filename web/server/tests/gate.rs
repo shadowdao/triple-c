@@ -588,6 +588,17 @@ async fn a_data_disk_stays_where_it_is() {
         }
     }
     fake.unset(7200, "unused1");
+    // Nor may a disk go that was not made for this VM, or one that is not there.
+    for theirs in [
+        "local-zfs:vm-7110-disk-0",
+        "other:vm-7200-disk-6",
+        "/dev/sdb",
+    ] {
+        fake.set(7200, "unused1", theirs);
+        refused(&fake, &gate, "POST", &config, &form("delete=unused1")).await;
+    }
+    fake.unset(7200, "unused1");
+    refused(&fake, &gate, "POST", &config, &form("delete=unused1")).await;
     // With all else that a start needs, so that only the data disk is in its way.
     fake.set(7200, "ipconfig0", "ip=192.0.2.50/24,gw=192.0.2.1");
     let card = "virtio=BC:24:11:00:00:01,bridge=vmbr0,firewall=1";

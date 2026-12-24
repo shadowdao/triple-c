@@ -983,6 +983,13 @@ impl Gate {
         if let Some(data) = data {
             keeps_data(&config, &data, is_start, call)?;
         }
+        if let Some(slot) = call.parameters.get("delete") {
+            // Whatever else is unused there may be somebody's.
+            let volume = volume_in(&config, slot);
+            if !volume.is_some_and(|volume| self.rules.is_volume_of(&volume, vm.vmid)) {
+                return Err("what is in that slot was not made for this VM".into());
+            }
+        }
         match is_start {
             // On, it takes whatever it has.
             true => self.rules.may_start(&config, vm.vmid),
