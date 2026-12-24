@@ -185,6 +185,7 @@ async fn a_machine_that_is_gone_is_shown_and_keeps_its_row() {
     let shown = site.shown(system).await;
     assert_eq!(shown["state"], "failed");
     assert_eq!(shown["error"], "its machine is no longer in Proxmox");
+    assert_eq!(shown["is_lost"], true);
     let row = site.row(system).await;
     assert_eq!(row.vmid.unwrap().get(), FIRST);
     assert!(row.data_volume.is_some());
@@ -205,8 +206,10 @@ async fn a_machine_that_left_the_pool_is_not_gone() {
     let shown = platform(&site).await;
     assert_eq!(shown["out_of_sight"], expected);
     assert_eq!(shown["unreachable_since"], json!(null));
+    assert_eq!(site.shown(system).await["is_lost"], true);
     site.proxmox.move_to_pool(FIRST, Some(POOL));
     reconcile::once(site.state()).await;
+    assert_eq!(site.shown(system).await["is_lost"], false);
     assert_eq!(platform(&site).await["out_of_sight"], json!([]));
     site.finish().await;
 }

@@ -187,6 +187,18 @@ impl Reply {
     }
 }
 
+/// What a system's secrets and its set-up have as their version while there are
+/// none.
+pub const NO_SECRETS: &str = "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945";
+pub const NO_SET_UP: &str = "bb5bb1b3a77487eecdeb0af136abad36d6d9d84ba2480015de68f2e21a70372a";
+
+/// The version of what is at `path`, which a change has to name.
+pub async fn version(client: &Client, path: &str) -> Value {
+    let shown = client.get(path).await.json();
+    assert!(shown["version"].is_string(), "{shown}");
+    shown["version"].clone()
+}
+
 /// Sends `request` to the service as it is.
 pub async fn send(router: &Router, request: Request<Body>) -> Reply {
     let response = router.clone().oneshot(request).await.unwrap();

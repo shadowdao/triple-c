@@ -14,7 +14,7 @@ mod common;
 use common::enrol::add_system;
 use common::sign_in::entries;
 use common::terminals::Setup;
-use common::{add_user, process_id, wait_for_blocked, Client, Reply};
+use common::{add_user, process_id, version, wait_for_blocked, Client, Reply, NO_SECRETS};
 
 const MARKER: &str = "marker-5c0e";
 
@@ -101,7 +101,8 @@ impl World {
     }
 
     async fn choose(&self, ids: &[Uuid]) -> Reply {
-        let body = json!({ "secret_ids": ids });
+        let version = version(&self.ann, &self.path()).await;
+        let body = json!({ "secret_ids": ids, "version": version });
         self.ann.send(Method::PUT, &self.path(), Some(body)).await
     }
 
@@ -489,7 +490,8 @@ async fn a_choice_waits_for_another_for_the_same_system() {
 async fn changing_what_a_system_gets_counts_as_a_change() {
     let world = World::new().await;
     let set_up = format!("/api/systems/{}/setup", world.setup.system.0);
-    let none = json!({ "repos": [], "script": null });
+    let mut none = json!({ "repos": [], "script": null });
+    none["version"] = version(&world.ann, &set_up).await;
     for number in 0..30 {
         let reply = match number % 2 {
             0 => world.choose(&[]).await,
@@ -649,14 +651,14 @@ async fn another_users_secret_cannot_be_chosen() {
         assert_eq!(reply.json(), json!({ "error": "not found" }));
     }
     // Nor for the system of somebody else.
-    let body = Some(json!({ "secret_ids": [of_lea] }));
+    let body = Some(json!({ "secret_ids": [of_lea], "version": NO_SECRETS }));
     let reply = world.lea.send(Method::PUT, &path, body.clone()).await;
     assert_eq!(reply.status, StatusCode::NOT_FOUND);
     let lea = sqlx::query_scalar("SELECT id FROM users WHERE subject = 'lea'");
     let lea: Uuid = lea.fetch_one(&world.setup.pool).await.unwrap();
     let hers = add_system(&world.setup.pool, lea, "hers").await;
     let path = format!("/api/systems/{}/secrets", hers.0);
-    let body = Some(json!({ "secret_ids": [of_team] }));
+    let body = Some(json!({ "secret_ids": [of_team], "version": NO_SECRETS }));
     let reply = world.lea.send(Method::PUT, &path, body).await;
     assert_eq!(reply.status, StatusCode::NOT_FOUND);
     assert_eq!(world.listed().await, []);

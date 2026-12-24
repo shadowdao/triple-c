@@ -1,8 +1,9 @@
 "use strict";
 
 // Attaches to terminals, and lists and creates those of a system. What the
-// other scripts of the page need too is here as well. Names, and all else that comes from the service or a system, are put into the
-// page as text only, never as HTML.
+// other scripts of the page need too is here as well. Names, and all else that
+// comes from the service or a system, are put into the page as text only, never
+// as HTML.
 
 // The service takes no larger message.
 const MAX_MESSAGE = 64 * 1024;
@@ -12,6 +13,10 @@ const USED_EVERY = 60 * 1000;
 const CONFIRM_EVERY = 32 * 1024;
 // How long the page waits to hear whether the session is over.
 const LONGEST_CHECK = 10 * 1000;
+// The same for any other answer, and for that to a change. A request that never
+// ends would hold up all that follows it.
+const LONGEST_LOOK = 15 * 1000;
+const LONGEST_CHANGE = 60 * 1000;
 // Waits before attaching again: doubling between these, and spread by half.
 const FIRST_WAIT = 1000;
 const LONGEST_WAIT = 30 * 1000;
@@ -66,6 +71,9 @@ let shown = null;
 // The list or form that is shown, or being made, if there is one. What belongs
 // to an older one is dropped.
 let listing = null;
+// What tells whether something would be lost by leaving: one for each form that
+// is shown.
+let drafts = [];
 
 // `tone` is how it looks: "ok", "busy", "wait" (it goes on by itself) or "stop"
 // (it does not).
@@ -255,9 +263,24 @@ function signedOut() {
   element("sign-in").hidden = false;
 }
 
+// Says it where somebody has just done something, which may be in a dialog or
+// far from the notice. In a new tab, or what they have typed would be lost.
+function askToSignIn(place) {
+  place.textContent = "This was not done: you are not signed in any more. What you have entered stays here. ";
+  const link = added(place, "a", "Sign in in a new tab");
+  link.href = element("sign-in").href;
+  link.target = "_blank";
+  place.append(", then come back and try again.");
+}
+
+function hasDraft() {
+  return drafts.some((isTyped) => isTyped());
+}
+
 function openTerminal(path, name, place = "") {
   leave();
   listing = null;
+  drafts = [];
   element("title").textContent = name;
   element("place").textContent = place;
   element("list").textContent = "All systems";
@@ -271,15 +294,36 @@ function openTerminal(path, name, place = "") {
   shown.term.focus();
 }
 
+// `isUnknown` says that nobody knows what became of the request: it may have
+// arrived.
+function failure(message, status, isUnknown) {
+  return Object.assign(new Error(message), { status, isUnknown });
+}
+
+// A page that was open during an update has scripts of before it.
+function checkVersion(response) {
+  const now = response.headers.get("x-page-version");
+  if (now && now !== document.querySelector("meta[name=version]").content) element("old").hidden = false;
+}
+
 async function ask(path, options = {}) {
-  const response = await fetch(path, { cache: "no-store", ...options }).catch(() => {
-    throw new Error("the service cannot be reached");
+  const signal = AbortSignal.timeout(options.method ? LONGEST_CHANGE : LONGEST_LOOK);
+  const response = await fetch(path, { cache: "no-store", signal, ...options }).catch(() => {
+    throw failure("the service cannot be reached", 0, true);
   });
+  checkVersion(response);
   if (response.status === 401) {
     signedOut();
     return null;
   }
-  const text = await response.text().catch(() => null);
+  // Signed in again, in another tab.
+  if (!shown && !element("sign-in").hidden) {
+    element("sign-in").hidden = true;
+    say("");
+  }
+  const text = await response.text().catch(() => {
+    throw failure("its answer did not arrive", response.status, true);
+  });
   // Changes that go on after the answer, or have nothing to say.
   if (text === "" && (response.status === 202 || response.status === 204)) return {};
   let answer = null;
@@ -291,7 +335,9 @@ async function ask(path, options = {}) {
   if (!response.ok || answer === null) {
     const wait = response.status === 429 && Number(response.headers.get("retry-after"));
     const when = wait ? ` (in ${wait} s)` : "";
-    throw new Error((answer?.error ?? `the service answered ${response.status}`) + when);
+    // Those of a proxy, which got no answer itself.
+    const isUnknown = [502, 504].includes(response.status) || (response.ok && answer === null);
+    throw failure((answer?.error ?? `the service answered ${response.status}`) + when, response.status, isUnknown);
   }
   return answer;
 }
@@ -326,10 +372,12 @@ function kindName(kind) {
 function addTerminals(place, system) {
   const path = `/api/systems/${encodeURIComponent(system.id)}/terminals`;
   const open = (id, kind, name) =>
-    openTerminal(
-      `${path}/${encodeURIComponent(id)}`,
-      name ?? "Unnamed",
-      `${kindName(kind)} on ${system.name}`,
+    mayLeave(() =>
+      openTerminal(
+        `${path}/${encodeURIComponent(id)}`,
+        name ?? "Unnamed",
+        `${kindName(kind)} on ${system.name}`,
+      ),
     );
   const rows = added(place, "div", "", "rows");
   added(rows, "p", "Loading terminals.", "none");
@@ -413,14 +461,21 @@ function addCreation(place, path, open, load) {
     try {
       const created = await change("POST", path, { kind, name });
       // Not if the user has gone somewhere else meanwhile.
-      if (!created || listing !== mine) return;
-      if (!created.git_problem) return open(created.id, kind, name);
-      // In the terminal nobody would read it.
+      if (listing !== mine) return;
+      if (!created) return askToSignIn(problem);
+      if (!created.git_problem && !hasDraft()) return open(created.id, kind, name);
       await load();
       form.reset();
       show(false);
+      if (!created.git_problem) return;
+      // In the terminal nobody would read it.
       without.textContent = `"${name}" was created, but without your git secrets: ${created.git_problem}.`;
     } catch (error) {
+      if (error.isUnknown) {
+        problem.textContent = `It is not known whether the terminal was created: ${error.message}. Look whether it is in the list.`;
+        load();
+        return;
+      }
       problem.textContent = `The terminal was not created: ${error.message}.`;
     } finally {
       submit.disabled = false;

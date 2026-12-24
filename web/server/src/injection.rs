@@ -14,7 +14,7 @@ use std::fmt;
 use anyhow::{anyhow, Context, Result};
 use chrono::{DateTime, Utc};
 use serde_json::Value;
-use sqlx::{Postgres, Transaction};
+use sqlx::{PgExecutor, Postgres, Transaction};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
@@ -164,6 +164,18 @@ async fn judge(
     unreachable!("the last round always says something")
 }
 
+/// The secrets that were chosen for a system, also those that its owner may not
+/// use any more.
+pub async fn chosen(db: impl PgExecutor<'_>, system: SystemId) -> Result<Vec<Uuid>> {
+    sqlx::query_scalar(
+        "SELECT secret_id FROM system_secrets WHERE system_id = $1 ORDER BY secret_id",
+    )
+    .bind(system)
+    .fetch_all(db)
+    .await
+    .context("cannot look up the secrets of a system")
+}
+
 /// `None` if a secret changed meanwhile, unless this is the last round.
 async fn judge_once(
     state: &AppState,
@@ -176,13 +188,7 @@ async fn judge_once(
     if let Some(given) = given.as_deref_mut() {
         *given = Injected::default();
     }
-    let chosen: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT secret_id FROM system_secrets WHERE system_id = $1 ORDER BY secret_id",
-    )
-    .bind(system)
-    .fetch_all(&state.pool)
-    .await
-    .context("cannot look up the secrets of a system")?;
+    let chosen = chosen(&state.pool, system).await?;
     let mut wanted = secrets::usable_by(&state.pool, owner, now).await?;
     wanted.retain(|secret| secret.required || chosen.contains(&secret.id));
     wanted.sort_by(|a, b| rank(a).cmp(&rank(b)));

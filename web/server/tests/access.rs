@@ -24,7 +24,7 @@ use common::enrol::{add_system, connect, enrol, with_credential, ADMITTED};
 use common::machine::{wire, AGENT_TOKEN};
 use common::provider::Provider;
 use common::terminals::Fake;
-use common::{add_user, send, Client, COOKIE, ORIGIN};
+use common::{add_user, send, Client, COOKIE, NO_SECRETS, NO_SET_UP, ORIGIN};
 
 const TEST_OBJECT: &str = "/api/test/objects/{id}";
 /// Its owner gets [`ADMITTED`]: these requests cannot become a WebSocket.
@@ -122,8 +122,10 @@ async fn fixture_for(
             let name = Uuid::new_v4().simple().to_string();
             let system = add_system(pool, owner, &name).await;
             let body = match path {
-                "/api/systems/{id}/secrets" => json!({ "secret_ids": [] }),
-                "/api/systems/{id}/setup" => json!({ "repos": [], "script": "make" }),
+                "/api/systems/{id}/secrets" => json!({ "secret_ids": [], "version": NO_SECRETS }),
+                "/api/systems/{id}/setup" => {
+                    json!({ "repos": [], "script": "make", "version": NO_SET_UP })
+                }
                 // What deleting and forgetting it ask for, and nobody else looks at.
                 _ => json!({ "name": name }),
             };
@@ -965,12 +967,12 @@ async fn every_response_carries_the_security_headers() {
         assert_eq!(reply.status.as_u16(), status, "{case}");
         assert_security_headers(&reply.headers, &case);
         let cache = reply.headers.get(header::CACHE_CONTROL);
-        let is_api = path.starts_with("/api");
-        assert_eq!(
-            cache.map(|v| v.as_bytes()),
-            is_api.then_some(&b"no-store"[..]),
-            "{case}"
-        );
+        let expected = match path {
+            "/" => Some(&b"no-cache"[..]),
+            _ if path.starts_with("/api") => Some(&b"no-store"[..]),
+            _ => None,
+        };
+        assert_eq!(cache.map(|v| v.as_bytes()), expected, "{case}");
     }
     for request in [
         request(Method::GET, "/api/me", &[]),

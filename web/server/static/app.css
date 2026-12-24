@@ -495,6 +495,50 @@ button[aria-disabled="true"] {
   background: var(--tone);
 }
 
+#old,
+#broken {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-3) var(--space-4);
+  margin-top: var(--space-6);
+}
+
+#old {
+  padding: var(--space-3) var(--space-4);
+  border: 1px solid var(--border-color);
+  border-left: 4px solid var(--accent);
+  border-radius: var(--radius-control);
+  background: var(--bg-secondary);
+  font-size: var(--text-small);
+}
+
+#old p,
+#broken p {
+  flex: 1 1 20rem;
+  max-width: 65ch;
+}
+
+/* It would change the size of the terminal, and is seen again in the list. */
+main:has(#terminal:not([hidden])) #old {
+  display: none;
+}
+
+/* No script is needed for it, since it says that one is missing. */
+#broken {
+  animation: appear 1ms 8s backwards;
+}
+
+@keyframes appear {
+  from {
+    visibility: hidden;
+  }
+}
+
+.gone {
+  margin: var(--space-6) 0;
+}
+
 .system,
 .part,
 .no-systems {
@@ -600,6 +644,10 @@ button[aria-disabled="true"] {
 
 .problem {
   overflow-wrap: anywhere;
+}
+
+.problem a {
+  color: var(--accent);
 }
 
 .problem:empty,

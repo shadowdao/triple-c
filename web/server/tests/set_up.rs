@@ -18,7 +18,7 @@ use common::jobs::{ended, expire_leases, quick, Worker, HOUR};
 use common::machine::{soon, until, Machine};
 use common::proxmox::FIRST;
 use common::terminals::Setup;
-use common::{Client, Reply};
+use common::{version, Client, Reply};
 
 const SCRIPT: &str = "echo 'hello $USER'\nmake\n";
 
@@ -550,7 +550,8 @@ async fn how_a_system_is_set_up_can_be_changed() {
     // As long as it may be, and as JSON makes it longest.
     let longest = "\u{1}".repeat(32 * 1024);
     for script in [json!(SCRIPT), json!(longest), json!(null)] {
-        let body = json!({ "repos": repos(), "script": script });
+        let version = version(&ann, &path).await;
+        let body = json!({ "repos": repos(), "script": script, "version": version });
         let reply = ann.send(Method::PUT, &path, Some(body)).await;
         assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
         let shown = reply.json();
@@ -570,6 +571,8 @@ async fn how_a_system_is_set_up_can_be_changed() {
         json!({ "repos": [{ "url": "https://git.example.com/a", "folder": "../a" }] }),
         json!({ "repos": [], "scirpt": "" }),
     ] {
+        let mut body = body;
+        body["version"] = version(&ann, &path).await;
         let reply = ann.send(Method::PUT, &path, Some(body)).await;
         assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{}", reply.text());
         assert!(!reply.text().contains("hunter2"));

@@ -57,8 +57,7 @@ pub struct Repo {
 }
 
 /// Kept in the clear. No secret belongs in it.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SetUp {
     pub repos: Vec<Repo>,
     pub script: Option<String>,

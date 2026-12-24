@@ -5,7 +5,9 @@
 // scripts, all that comes from the service is put into the page as text only.
 
 // How often what is shown is looked at again: while something is under way, and
-// otherwise. Not at all while nobody sees the page.
+// otherwise. Not at all while nobody sees the page. The waits are spread by a
+// half, so that all pages do not ask at once after a restart, and double from
+// the first to the second while the service cannot be reached.
 const SOON = 3 * 1000;
 const LATER = 30 * 1000;
 
@@ -60,13 +62,22 @@ let following = null;
 let nextLook = 0;
 
 function follow(mine, look, show, isBusy) {
-  following = { mine, look, show, isBusy, isSoon: false, running: null, more: false, hasFailed: false };
+  following = { mine, look, show, isBusy, isSoon: false, running: null, more: false, failures: 0 };
 }
 
 function planLook() {
   clearTimeout(nextLook);
   if (!following || listing !== following.mine || document.hidden) return;
-  nextLook = setTimeout(lookAgain, following.isSoon ? SOON : LATER);
+  const { failures, isSoon } = following;
+  const usual = isSoon ? SOON : LATER;
+  const wait = failures > 0 ? Math.min(LATER, SOON * 2 ** (failures - 1)) : usual;
+  // Nothing is asked while the user is signed out.
+  const look = () => (isSignedOut() ? planLook() : lookAgain());
+  nextLook = setTimeout(look, wait * (0.75 + Math.random() / 2));
+}
+
+function isSignedOut() {
+  return !element("sign-in").hidden;
 }
 
 // Looks now. Resolves once something is shown that was asked for after the call.
@@ -91,18 +102,18 @@ async function showNow(mine) {
     const found = await mine.look();
     if (listing !== mine.mine) return;
     // Signed out.
-    if (!found) {
-      following = null;
-      return;
-    }
-    if (mine.hasFailed) say("");
-    mine.hasFailed = false;
+    if (!found) return;
+    if (mine.failures > 0) say("");
+    mine.failures = 0;
     mine.isSoon = mine.isBusy(found);
     mine.show(found);
   } catch (error) {
     if (listing !== mine.mine) return;
-    mine.hasFailed = true;
-    say(`What you see may be old: ${error.message}. It is tried again.`, "wait");
+    if (error.status === 404) return showGone();
+    mine.failures += 1;
+    const text = `What you see may be old: ${error.message}. It is tried again.`;
+    // Or it would be read out each time.
+    if (element("status").textContent !== text) say(text, "wait");
   }
 }
 
@@ -112,8 +123,7 @@ async function lookAtList() {
 }
 
 async function lookAtSystem(path) {
-  const found = await Promise.all([ask(path), ask(`${path}/setup`)]);
-  return found.includes(null) ? null : found;
+  return ask(path);
 }
 
 function isUnderWay(system) {
@@ -127,16 +137,22 @@ function stateOf({ state, step, is_shut_out }) {
 
 // One system
 
-function changeAndLook(method, path) {
-  return change(method, path).then(async (answer) => {
-    if (answer) await lookAgain();
-    return answer;
-  });
+// Resolves once what has changed is shown, so that nobody sends it twice.
+async function changeAndLook(method, path) {
+  const answer = await change(method, path);
+  if (answer) await lookAgain();
+  return answer;
 }
 
 // What an owner can do about the state, or has to know.
-function advice({ state, size, is_shut_out }, isInList) {
+function advice({ state, size, is_shut_out, is_lost }, isInList) {
   const inSettings = isInList ? " in its settings" : " below";
+  const isStill = ["stopped", "unreachable", "failed"].includes(state);
+  if (is_lost && isStill) return LOST;
+  if (is_shut_out && isStill && state !== "failed") {
+    const start = state === "stopped" ? " Starting it does not change that." : "";
+    return `It was disconnected, and its machine is shut out.${start} What you can do is${inSettings}.`;
+  }
   switch (state) {
     case "starting":
       return "It connects by itself, usually in less than a minute.";
@@ -149,9 +165,8 @@ function advice({ state, size, is_shut_out }, isInList) {
     case "deleting":
       return "Its machine and its data are being destroyed. It leaves the list when that is done.";
     case "failed":
-      return `You can delete it${inSettings} and create another. If this happens again, ask an administrator.`;
+      return `It never became ready, so nothing of yours is on it. You can delete it${inSettings} and create another. If that does not help, ask an administrator.`;
     case "unreachable":
-      if (is_shut_out) return `It was disconnected, and its machine is shut out. What you can do is${inSettings}.`;
       return size
         ? "It should be connected, and is not. It may come back by itself within some minutes. If not, stop it and start it again: its files are kept."
         : "Its terminals are shown when it is connected.";
@@ -196,6 +211,7 @@ function addSystem(place, first, heading = null) {
   const actions = added(about, "div", "", "actions");
   const problem = addProblem(about);
   let settings = null;
+  let latest = first;
 
   const side = added(section, "div", "", "terminals");
   const error = added(side, "p", "", "problem");
@@ -213,11 +229,14 @@ function addSystem(place, first, heading = null) {
     confirmFirst({
       title: `Stop ${first.name}?`,
       texts: [
-        "Everything that runs in it ends, also what runs in its terminals. Its files are kept, and you can start it again at any time.",
+        "Everything that runs in it ends, also what runs in its terminals.",
+        latest.is_shut_out
+          ? "Its files are kept. It stays shut out: starting it again does not connect it."
+          : "Its files are kept, and you can start it again at any time.",
       ],
       action: "Stop it",
       doing: "Stopping",
-      run: () => changeAndLook("POST", `${path}/stop`),
+      run: () => change("POST", `${path}/stop`),
     }),
   );
   if (!heading) {
@@ -229,6 +248,7 @@ function addSystem(place, first, heading = null) {
   let listAgain = null;
   let lastStep = null;
   const update = (now) => {
+    latest = now;
     const system = { ...now, state: stateOf(now) };
     const isCreating = system.state === "creating";
     const isRunning = system.state === "running";
@@ -245,15 +265,24 @@ function addSystem(place, first, heading = null) {
     progress.value = Math.max(0, [...CREATION.keys()].indexOf(system.step));
     setText(hint, isCreating ? describeTime(system.created_at) : advice(system, !heading));
 
-    const hadFocus = [start, stop].includes(document.activeElement);
-    start.hidden = !system.size || system.state !== "stopped";
+    // Before it is hidden, which takes the focus from it at once.
+    const focused = [start, stop].find((button) => button === document.activeElement);
+    start.hidden = !system.size || system.state !== "stopped" || system.is_shut_out || system.is_lost;
     stop.hidden =
       !system.size || !(["running", "unreachable"].includes(system.state) || (system.state === "starting" && !system.step));
-    if (hadFocus && document.activeElement.hidden) (settings ?? element("title")).focus();
+    if (focused?.hidden) ([start, stop].find((button) => !button.hidden) ?? settings ?? element("title")).focus();
 
+    // It may be back in a moment, so what somebody types for a new terminal stays.
+    const isTyping = system.state === "unreachable" && terminals.querySelector("form:not([hidden])");
+    const wasAway = listAgain && terminals.firstChild.hidden;
+    if (listAgain) terminals.firstChild.hidden = !isRunning;
     if (!isRunning) {
-      terminals.replaceChildren();
-      listAgain = null;
+      if (!isTyping) {
+        terminals.replaceChildren();
+        listAgain = null;
+      }
+    } else if (wasAway) {
+      listAgain();
     } else if (!listAgain) {
       listAgain = addTerminals(terminals, system);
     } else if (lastStep === "set_up" && system.step === null) {
@@ -358,7 +387,7 @@ function attentionOf(platforms, systems) {
     for (const { volume, since, error } of leftovers ?? []) {
       const why = error ? ` The last try failed: ${sentence(error)}` : "";
       found.push(
-        `The old disk ${volume} of ${named.get(id)} is left since ${moment(since)}. The service removes it by itself.${why}`,
+        `The old disk ${volume} of ${named.get(id)} is left since ${moment(since)}. The service tries to remove it.${why}`,
       );
     }
   }
@@ -396,6 +425,7 @@ function begin(title, isList = false) {
   clearTimeout(nextLook);
   // A question about something that is left.
   document.querySelector("dialog")?.close();
+  drafts = [];
   element("title").textContent = title;
   element("place").textContent = "";
   element("list").textContent = isList ? "Refresh" : "All systems";
@@ -421,16 +451,44 @@ function showPart() {
   return showList();
 }
 
-element("list").addEventListener("click", () => {
-  if (location.hash) history.pushState(null, "", location.pathname);
-  showList();
+element("list").addEventListener("click", () =>
+  mayLeave(() => {
+    if (location.hash) history.pushState(null, "", location.pathname);
+    showList();
+  }),
+);
+window.addEventListener("hashchange", ({ oldURL, newURL }) => {
+  const go = () => {
+    showPart();
+    element("title").focus();
+  };
+  if (!hasDraft()) return go();
+  // The address has changed already. It goes with what is shown.
+  history.pushState(null, "", oldURL);
+  mayLeave(() => {
+    history.pushState(null, "", newURL);
+    go();
+  });
 });
-window.addEventListener("hashchange", () => {
-  showPart();
-  element("title").focus();
+window.addEventListener("beforeunload", (event) => {
+  if (hasDraft()) event.preventDefault();
 });
+element("sign-in").addEventListener("click", ({ currentTarget }) => {
+  const isTyping = hasDraft() || element("systems").querySelector(".new-terminal:not([hidden])");
+  currentTarget.target = isTyping ? "_blank" : "";
+});
+element("reload").addEventListener("click", () => location.reload());
 document.addEventListener("visibilitychange", () => {
   if (document.hidden) clearTimeout(nextLook);
   else lookAgain();
 });
-showPart();
+
+// Signed in again in another window, and this one was seen all the time.
+window.addEventListener("focus", () => isSignedOut() && lookAgain());
+
+// Whether each of the other scripts is there: terminal.js is, or nothing of this
+// one would have run up to here. If one is missing, the sentence in the page
+// stays, with its button.
+const canRun = typeof Terminal === "function" && typeof FitAddon === "object" && typeof addSettings === "function";
+if (canRun) showPart();
+if (canRun && element("account").dataset.isReady) element("broken").remove();

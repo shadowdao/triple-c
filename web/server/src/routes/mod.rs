@@ -596,6 +596,10 @@ const POLICY: &str = "default-src 'self'; form-action 'self'; frame-ancestors 'n
 const TERMINAL_POLICY: &str = "default-src 'self'; form-action 'self'; frame-ancestors 'none'; \
      base-uri 'none'; object-src 'none'; style-src 'self' 'unsafe-inline'";
 
+fn in_hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
 async fn security_headers(State(is_https): State<bool>, request: Request, next: Next) -> Response {
     let path = request.uri().path();
     let is_private = path == "/api" || path.starts_with("/api/") || path.starts_with("/auth/");
@@ -617,6 +621,8 @@ async fn security_headers(State(is_https): State<bool>, request: Request, next: 
     }
     if is_private {
         set(header::CACHE_CONTROL, "no-store");
+        // For a page that is older than the service.
+        set(page::VERSION_HEADER, page::version());
     }
     response
 }

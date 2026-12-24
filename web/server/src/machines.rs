@@ -5,6 +5,7 @@
 //! then the platform's.
 
 use std::collections::HashMap;
+use std::fmt::Display;
 use std::net::Ipv4Addr;
 use std::time::Duration;
 
@@ -238,16 +239,17 @@ pub async fn admit(
              failed; delete one first"
         )));
     }
-    let running = |most: i32, what: &str| {
+    let running = |most: &dyn Display, what: &str| {
         ApiError::Conflict(format!(
             "your running systems may have at most {most} {what} together; stop another one first"
         ))
     };
     if !has_room(used.cores, needs.cores, limits.max_cores) {
-        return Err(running(limits.max_cores, "processor cores"));
+        return Err(running(&limits.max_cores, "processor cores"));
     }
     if !has_room(used.memory_mib, needs.memory_mib, limits.max_memory_mib) {
-        return Err(running(limits.max_memory_mib, "MiB of memory"));
+        let most = limits.max_memory_mib;
+        return Err(running(&in_gb(most), "of memory"));
     }
     let used = taken(&mut **tx, By::Platform(platform.id)).await?;
     if !has_room(used.cores, needs.cores, platform.max_running_cores) {
@@ -261,6 +263,12 @@ pub async fn admit(
         return Err(full("memory"));
     }
     Ok(())
+}
+
+/// As the page writes it, and most people say it: 1 GB are 1024 MiB.
+fn in_gb(mib: i32) -> String {
+    let tenths = (f64::from(mib) / 102.4).round();
+    format!("{} GB", tenths / 10.0)
 }
 
 fn full(what: &str) -> ApiError {
@@ -282,7 +290,7 @@ pub async fn admit_data(
     let used = taken(&mut **tx, By::Owner(owner)).await?;
     if !has_room(used.data_gib, data_gib, most) {
         return Err(ApiError::Conflict(format!(
-            "your systems may have at most {most} GiB of data disks together, also counting those \
+            "your systems may have at most {most} GB of data disks together, also counting those \
              that are stopped or failed; delete one first"
         )));
     }

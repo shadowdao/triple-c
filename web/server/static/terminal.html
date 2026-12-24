@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, interactive-widget=resizes-content">
 <meta name="color-scheme" content="light dark">
+<meta name="version" content="{version}">
 <title>Systems - Triple-C</title>
 <link rel="icon" type="image/svg+xml" href="/logo.svg">
 <link rel="stylesheet" href="/xterm.css">
@@ -43,6 +44,15 @@
 <button id="again" type="button" hidden>Attach again</button>
 <a id="sign-in" class="button primary" href="/auth/sign-in?return_to=/terminal" hidden>Sign in</a>
 <div id="wait" aria-hidden="true"></div>
+</div>
+<div id="old" role="status" hidden>
+<p>Triple-C was updated, and this page is still the one from before. Reload it when you have finished what you are entering: that would be lost.</p>
+<button id="reload" type="button">Reload the page</button>
+</div>
+<!-- Seen after some seconds, unless the scripts take it away. -->
+<div id="broken">
+<p>This page did not load completely. Reload it. If that does not help, try again in some minutes.</p>
+<a class="button primary" href="/terminal">Reload the page</a>
 </div>
 <noscript><p>This page needs JavaScript.</p></noscript>
 <div id="systems"></div>

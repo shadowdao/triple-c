@@ -75,5 +75,6 @@
       if (!account.contains(target)) account.open = false;
     });
   }
+  account.dataset.isReady = "yes";
   showAccount();
 })();

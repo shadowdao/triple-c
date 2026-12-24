@@ -202,6 +202,8 @@ async fn a_vm_that_leaves_the_pool_on_the_way_is_kept() {
     let (state, _) = does(&site, Does::Delete, system).await;
     assert_eq!(state, "failed");
     assert_kept(&site, system, &volumes, "moved").await;
+    // So that its owner asks before they try it again.
+    assert_eq!(site.shown(system).await["is_lost"], true);
     site.finish().await;
 }
 
@@ -215,6 +217,8 @@ async fn delete_of_a_failed_system_needs_no_proxmox() {
     assert_eq!(ended(site.pool(), system).await.0, "failed");
     worker.stop().await;
     assert_eq!(site.row(system).await.vmid, None);
+    // Nobody ever had files there.
+    assert_eq!(site.shown(system).await["is_lost"], false);
     let by_hand = add_system(site.pool(), site.setup.ann, "by hand").await;
     // Nothing answers any more.
     site.proxmox.fail_from(next, How::Refuse(595));

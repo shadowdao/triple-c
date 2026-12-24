@@ -8,7 +8,7 @@ use uuid::Uuid;
 mod common;
 
 use common::terminals::Setup;
-use common::Client;
+use common::{version, Client};
 
 const MARKER: &str = "marker-5c0e";
 
@@ -22,7 +22,7 @@ async fn secret(ann: &Client, name: &str, host: &str, token: &str) -> Uuid {
 
 async fn choose(setup: &Setup, ann: &Client, ids: &[Uuid]) {
     let path = format!("/api/systems/{}/secrets", setup.system.0);
-    let body = json!({ "secret_ids": ids });
+    let body = json!({ "secret_ids": ids, "version": version(ann, &path).await });
     let reply = ann.send(Method::PUT, &path, Some(body)).await;
     assert_eq!(reply.status, StatusCode::NO_CONTENT, "{}", reply.text());
 }

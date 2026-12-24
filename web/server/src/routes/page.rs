@@ -1,8 +1,13 @@
 //! The pages: signing in, and the user's systems with their terminals. They are
 //! part of the binary, so the container needs no files of its own.
 
-use axum::http::header;
-use axum::response::IntoResponse;
+use std::sync::LazyLock;
+
+use axum::http::{header, HeaderMap, HeaderName, StatusCode};
+use axum::response::{IntoResponse, Response};
+use sha2::{Digest, Sha256};
+
+use super::in_hex;
 
 /// Where the terminal page is. It alone may have inline styles.
 pub const TERMINAL: &str = "/terminal";
@@ -12,62 +17,111 @@ const SCRIPT: &str = "text/javascript; charset=utf-8";
 const STYLE: &str = "text/css; charset=utf-8";
 const IMAGE: &str = "image/svg+xml";
 
-fn file(kind: &'static str, content: &'static str) -> impl IntoResponse {
-    ([(header::CONTENT_TYPE, kind)], content)
+const INDEX: &str = include_str!("../../static/index.html");
+const APP: &str = include_str!("../../static/app.js");
+const LOOK: &str = include_str!("../../static/app.css");
+const LOGO: &str = include_str!("../../static/logo.svg");
+const SHELL: &str = include_str!("../../static/shell.js");
+const PAGE: &str = include_str!("../../static/terminal.html");
+const TERMINALS: &str = include_str!("../../static/terminal.js");
+const MANAGE: &str = include_str!("../../static/manage.js");
+const SYSTEMS: &str = include_str!("../../static/systems.js");
+const XTERM: &str = include_str!("../../static/vendor/xterm/xterm.js");
+const XTERM_LOOK: &str = include_str!("../../static/vendor/xterm/xterm.css");
+const XTERM_FIT: &str = include_str!("../../static/vendor/addon-fit/addon-fit.js");
+
+/// Says with each answer of the API which version of the pages goes with it.
+pub const VERSION_HEADER: HeaderName = HeaderName::from_static("x-page-version");
+
+/// Changes when any of the files does.
+pub fn version() -> &'static str {
+    static VERSION: LazyLock<String> = LazyLock::new(|| {
+        let files = [
+            INDEX, APP, LOOK, LOGO, SHELL, PAGE, TERMINALS, MANAGE, SYSTEMS, XTERM, XTERM_LOOK,
+            XTERM_FIT,
+        ];
+        let mut hash = Sha256::new();
+        for file in files {
+            hash.update(Sha256::digest(file));
+        }
+        in_hex(&hash.finalize()[..16])
+    });
+    &VERSION
 }
 
-pub async fn index() -> impl IntoResponse {
-    file(HTML, include_str!("../../static/index.html"))
+/// A browser may keep it, but asks each time whether it is still right. If not,
+/// a page could get a script of another version.
+fn file(headers: &HeaderMap, kind: &'static str, content: &'static str) -> Response {
+    let tag = format!("\"{}\"", version());
+    // A proxy that compresses makes a weak tag of it.
+    let has_it = headers
+        .get_all(header::IF_NONE_MATCH)
+        .iter()
+        .filter_map(|tags| tags.to_str().ok())
+        .flat_map(|tags| tags.split(','))
+        .map(|given| given.trim().trim_start_matches("W/"))
+        .any(|given| given == tag || given == "*");
+    let caching = [
+        (header::CACHE_CONTROL, "no-cache".to_owned()),
+        (header::ETAG, tag),
+    ];
+    match has_it {
+        true => (StatusCode::NOT_MODIFIED, caching).into_response(),
+        false => (caching, [(header::CONTENT_TYPE, kind)], content).into_response(),
+    }
+}
+
+pub async fn index(headers: HeaderMap) -> Response {
+    file(&headers, HTML, INDEX)
 }
 
 /// A file of its own: the content security policy allows no inline script.
-pub async fn script() -> impl IntoResponse {
-    file(SCRIPT, include_str!("../../static/app.js"))
+pub async fn script(headers: HeaderMap) -> Response {
+    file(&headers, SCRIPT, APP)
 }
 
 /// The look of every page, also of the one that says a sign-in failed.
-pub async fn style() -> impl IntoResponse {
-    file(STYLE, include_str!("../../static/app.css"))
+pub async fn style(headers: HeaderMap) -> Response {
+    file(&headers, STYLE, LOOK)
 }
 
-pub async fn logo() -> impl IntoResponse {
-    file(IMAGE, include_str!("../../static/logo.svg"))
+pub async fn logo(headers: HeaderMap) -> Response {
+    file(&headers, IMAGE, LOGO)
 }
 
 /// The top of the pages for signed-in users.
-pub async fn shell_script() -> impl IntoResponse {
-    file(SCRIPT, include_str!("../../static/shell.js"))
+pub async fn shell_script(headers: HeaderMap) -> Response {
+    file(&headers, SCRIPT, SHELL)
 }
 
-pub async fn terminal() -> impl IntoResponse {
-    file(HTML, include_str!("../../static/terminal.html"))
+pub async fn terminal(headers: HeaderMap) -> Response {
+    // So that its scripts know which version they are of.
+    static PAGE_NOW: LazyLock<String> = LazyLock::new(|| PAGE.replace("{version}", version()));
+    file(&headers, HTML, &PAGE_NOW)
 }
 
-pub async fn terminal_script() -> impl IntoResponse {
-    file(SCRIPT, include_str!("../../static/terminal.js"))
+pub async fn terminal_script(headers: HeaderMap) -> Response {
+    file(&headers, SCRIPT, TERMINALS)
 }
 
 /// Creating a system, and the settings of one.
-pub async fn manage_script() -> impl IntoResponse {
-    file(SCRIPT, include_str!("../../static/manage.js"))
+pub async fn manage_script(headers: HeaderMap) -> Response {
+    file(&headers, SCRIPT, MANAGE)
 }
 
 /// The list of systems, and which part of the page is shown.
-pub async fn systems_script() -> impl IntoResponse {
-    file(SCRIPT, include_str!("../../static/systems.js"))
+pub async fn systems_script(headers: HeaderMap) -> Response {
+    file(&headers, SCRIPT, SYSTEMS)
 }
 
-pub async fn xterm() -> impl IntoResponse {
-    file(SCRIPT, include_str!("../../static/vendor/xterm/xterm.js"))
+pub async fn xterm(headers: HeaderMap) -> Response {
+    file(&headers, SCRIPT, XTERM)
 }
 
-pub async fn xterm_style() -> impl IntoResponse {
-    file(STYLE, include_str!("../../static/vendor/xterm/xterm.css"))
+pub async fn xterm_style(headers: HeaderMap) -> Response {
+    file(&headers, STYLE, XTERM_LOOK)
 }
 
-pub async fn xterm_fit() -> impl IntoResponse {
-    file(
-        SCRIPT,
-        include_str!("../../static/vendor/addon-fit/addon-fit.js"),
-    )
+pub async fn xterm_fit(headers: HeaderMap) -> Response {
+    file(&headers, SCRIPT, XTERM_FIT)
 }

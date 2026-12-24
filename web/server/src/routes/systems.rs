@@ -8,13 +8,14 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use axum::Json;
 use chrono::{DateTime, Utc};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
 
-use super::commit_then;
 use super::extract::{name, ApiJson, Id};
+use super::{commit_then, in_hex};
 use crate::activity::{self, Actor, Entry, Outcome};
 use crate::auth::{authorize_change, Access, CurrentUser};
 use crate::error::ApiError;
@@ -45,8 +46,13 @@ pub async fn show(
 ) -> Result<Json<Value>, ApiError> {
     let system = systems::find(&state.pool, &user, SystemId(id)).await?;
     let systems = systems::list(&state.pool, &user, Some(system.id)).await?;
+    // Before the rest, for the same reason as in `describe`.
+    let set_up = went(&state, system.id).await?;
     let mut shown = describe(&state, systems).await?;
-    shown.pop().map(Json).ok_or(ApiError::NotFound)
+    let mut shown = shown.pop().ok_or(ApiError::NotFound)?;
+    // So that a page that follows one system needs no second question.
+    shown["setup"] = set_up;
+    Ok(Json(shown))
 }
 
 /// What an owner is told about these systems of theirs.
@@ -71,6 +77,7 @@ async fn describe(state: &AppState, systems: Vec<Listed>) -> Result<Vec<Value>, 
             "connected": connected,
             "last_seen": system.last_seen.map(|at| at.to_rfc3339()),
             "is_shut_out": system.is_shut_out,
+            "is_lost": machine.is_some_and(|machine| is_lost(state, machine)),
             "size": machine.map(size),
             "platform": machine.map(|machine| &machine.platform_name),
             "created_at": system.created_at.to_rfc3339(),
@@ -79,6 +86,21 @@ async fn describe(state: &AppState, systems: Vec<Listed>) -> Result<Vec<Value>, 
         })
     });
     Ok(each.collect())
+}
+
+/// Whether there may be files on a machine that cannot be found now, or was not
+/// proven to be the system's when it was to be deleted. An admin may be able to
+/// bring them back, as long as nobody deletes the system.
+fn is_lost(state: &AppState, machine: &Machine) -> bool {
+    let is_out_of_sight = || {
+        let seen = state.seen.of(machine.platform);
+        let mut machines = seen.out_of_sight.iter();
+        machines.any(|seen| seen.system == machine.system.0)
+    };
+    // Of a machine that was ready once, only a deletion that failed says that it
+    // has failed.
+    let is_gone = machine.power == Some(Power::Missing) || machine.failure.is_some();
+    machine.data_ready && (is_gone || is_out_of_sight())
 }
 
 fn does(
@@ -220,6 +242,33 @@ fn choice(actor: Actor, system: &System, chosen: &[SecretView]) -> Entry {
     }
 }
 
+/// Names a state, so that a change can say which one it was made from. Whoever
+/// has seen an older one would undo a change that they do not know of.
+fn version(state: &impl Serialize) -> String {
+    let state = serde_json::to_vec(state).expect("a state is plain data");
+    in_hex(&Sha256::digest(state))
+}
+
+fn version_of_secrets(mut chosen: Vec<Uuid>) -> String {
+    chosen.sort_unstable();
+    version(&chosen)
+}
+
+fn version_of_set_up(set_up: &SetUp) -> String {
+    version(&(&set_up.repos, &set_up.script))
+}
+
+fn check_version(given: &str, now: &str) -> Result<(), ApiError> {
+    match given == now {
+        true => Ok(()),
+        false => Err(ApiError::Conflict(
+            "this was changed meanwhile, in another window or by somebody else, so nothing was \
+             saved; look at it again first"
+                .into(),
+        )),
+    }
+}
+
 /// The secrets of a system: those that were chosen, and the required ones.
 pub async fn secrets(
     State(state): State<AppState>,
@@ -247,8 +296,11 @@ pub async fn secrets(
         })
     });
     let each: Vec<Value> = each.collect();
+    let chosen = listed.iter().filter(|listed| listed.chosen);
+    let chosen = chosen.map(|listed| listed.id).collect();
     Ok(Json(json!({
         "secrets": each,
+        "version": version_of_secrets(chosen),
         "note": "A change reaches only terminals that are opened after it. Those that are open \
                  keep what they were given.",
     })))
@@ -258,6 +310,8 @@ pub async fn secrets(
 #[serde(deny_unknown_fields)]
 pub struct Choice {
     secret_ids: Vec<Uuid>,
+    /// That of the choice that this one replaces.
+    version: String,
 }
 
 /// Replaces what was chosen before.
@@ -265,19 +319,30 @@ pub async fn choose_secrets(
     State(state): State<AppState>,
     user: CurrentUser,
     Id(id): Id,
-    ApiJson(Choice { secret_ids }): ApiJson<Choice>,
+    ApiJson(new): ApiJson<Choice>,
 ) -> Result<StatusCode, ApiError> {
     let context = "cannot change the secrets of a system";
     let mut tx = state.pool.begin().await.context(context)?;
     let user = authorize_change(&mut tx, &user, Access::SignedIn, None).await?;
     let system = systems::find(&mut *tx, &user, SystemId(id)).await?;
     state.activity_limit.change(user.id, Instant::now())?;
-    let chosen = injection::choose(&mut tx, user.id, &secret_ids, Utc::now()).await?;
+    let chosen = injection::choose(&mut tx, user.id, &new.secret_ids, Utc::now()).await?;
     systems::lock(&mut tx, system.id).await?;
+    let before = injection::chosen(&mut *tx, system.id).await?;
+    check_version(&new.version, &version_of_secrets(before))?;
     injection::save(&mut tx, system.id, &chosen).await?;
     activity::record(&mut tx, choice(user.into(), &system, &chosen)).await?;
     tx.commit().await.context(context)?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChangedSetUp {
+    repos: Vec<Repo>,
+    script: Option<String>,
+    /// That of the set-up that this one replaces.
+    version: String,
 }
 
 /// What the system's next machine begins with. The one that it has stays as it
@@ -286,14 +351,19 @@ pub async fn change_set_up(
     State(state): State<AppState>,
     user: CurrentUser,
     Id(id): Id,
-    ApiJson(new): ApiJson<SetUp>,
+    ApiJson(new): ApiJson<ChangedSetUp>,
 ) -> Result<Json<Value>, ApiError> {
     let context = "cannot change how a system is set up";
     let mut tx = state.pool.begin().await.context(context)?;
     let user = authorize_change(&mut tx, &user, Access::SignedIn, None).await?;
     let system = systems::find(&mut *tx, &user, SystemId(id)).await?;
-    let new = new.checked()?;
+    let (repos, script, version) = (new.repos, new.script, new.version);
+    let new = SetUp { repos, script }.checked()?;
     state.activity_limit.change(user.id, Instant::now())?;
+    systems::lock(&mut tx, system.id).await?;
+    let before = SetUp::find(&mut *tx, system.id).await?;
+    let (_, before) = before.ok_or(ApiError::NotFound)?;
+    check_version(&version, &version_of_set_up(&before))?;
     new.save(&mut tx, system.id).await?;
     let entry = Entry {
         actor: user.into(),
@@ -305,7 +375,8 @@ pub async fn change_set_up(
     };
     activity::record(&mut tx, entry).await?;
     tx.commit().await.context(context)?;
-    shown_set_up(&state, system.id).await
+    // As it was saved, whatever somebody else has saved since.
+    shown_set_up(&state, system.id, new).await
 }
 
 /// What a new machine of the system begins with, and what became of the last
@@ -316,28 +387,39 @@ pub async fn set_up(
     Id(id): Id,
 ) -> Result<Json<Value>, ApiError> {
     let system = systems::find(&state.pool, &user, SystemId(id)).await?;
-    shown_set_up(&state, system.id).await
+    let found = SetUp::find(&state.pool, system.id).await?;
+    let (_, set_up) = found.ok_or(ApiError::NotFound)?;
+    shown_set_up(&state, system.id, set_up).await
 }
 
-async fn shown_set_up(state: &AppState, system: SystemId) -> Result<Json<Value>, ApiError> {
+async fn shown_set_up(
+    state: &AppState,
+    system: SystemId,
+    set_up: SetUp,
+) -> Result<Json<Value>, ApiError> {
+    let mut shown = went(state, system).await?;
+    shown["version"] = version_of_set_up(&set_up).into();
+    shown["repos"] = json!(set_up.repos);
+    shown["script"] = set_up.script.into();
+    shown["note"] = "The script is stored in the clear: put no secrets in it. Choose a secret for \
+                     the system instead, which the script then has as a variable."
+        .into();
+    Ok(Json(shown))
+}
+
+/// How setting the system up went, or whether that is still to come.
+async fn went(state: &AppState, system: SystemId) -> Result<Value, ApiError> {
     // The job first: when it ends, what became of it is there.
     let job = jobs::unfinished(&state.pool, system).await?;
-    let found = SetUp::find(&state.pool, system).await?;
-    let (_, set_up) = found.ok_or(ApiError::NotFound)?;
     let last = Last::find(&state.pool, system).await?;
-    let is_waiting = job.is_some_and(|job| set_up::is_for(&job));
-    Ok(Json(json!({
-        "repos": set_up.repos,
-        "script": set_up.script,
-        "is_starting": is_waiting,
+    Ok(json!({
+        "is_starting": job.is_some_and(|job| set_up::is_for(&job)),
         "last": last.map(|last| json!({
             "at": last.at.to_rfc3339(),
             "terminal": last.terminal,
             "problem": last.problem,
         })),
-        "note": "The script is stored in the clear: put no secrets in it. Choose a secret for \
-                 the system instead, which the script then has as a variable.",
-    })))
+    }))
 }
 
 /// Starts another set-up terminal. Repositories that are there are left alone.

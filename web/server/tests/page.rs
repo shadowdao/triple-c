@@ -12,10 +12,13 @@ use common::{send, Reply};
 
 /// Without a database: the page is the same for everybody.
 async fn get(path: &str) -> Reply {
+    ask(Request::get(path).body(Body::empty()).unwrap()).await
+}
+
+async fn ask(request: Request<Body>) -> Reply {
     let pool = PgPoolOptions::new()
         .connect_lazy("postgres://unused@127.0.0.1/unused")
         .unwrap();
-    let request = Request::get(path).body(Body::empty()).unwrap();
     send(&router(common::state(pool)), request).await
 }
 
@@ -41,6 +44,37 @@ async fn the_page_and_its_script_are_served_with_their_types() {
         let policy = &reply.headers[header::CONTENT_SECURITY_POLICY];
         assert!(policy.to_str().unwrap().contains("default-src 'self'"));
     }
+}
+
+/// Or a page that somebody opens after an update could run with a script of
+/// before it.
+#[tokio::test]
+async fn a_browser_asks_each_time_whether_its_copy_is_still_right() {
+    let mut tags = Vec::new();
+    for path in ["/", "/app.css", "/terminal", "/systems.js", "/xterm.js"] {
+        let reply = get(path).await;
+        assert_eq!(reply.headers[header::CACHE_CONTROL], "no-cache", "{path}");
+        let tag = reply.headers[header::ETAG].to_str().unwrap().to_owned();
+        for (known, status) in [
+            (tag.clone(), StatusCode::NOT_MODIFIED),
+            (format!("\"x\", W/{tag}"), StatusCode::NOT_MODIFIED),
+            ("\"x\"".into(), StatusCode::OK),
+        ] {
+            let request = Request::get(path).header(header::IF_NONE_MATCH, &known);
+            let reply = ask(request.body(Body::empty()).unwrap()).await;
+            assert_eq!(reply.status, status, "{path}: {known}");
+            assert_eq!(reply.body.is_empty(), status != StatusCode::OK);
+            assert_eq!(reply.headers[header::ETAG], tag);
+        }
+        tags.push(tag);
+    }
+    // Each answer of the API says the version that the page has.
+    let reply = get("/api/me").await;
+    let version = reply.headers["x-page-version"].to_str().unwrap();
+    assert_eq!(tags[0], format!("\"{version}\""));
+    let page = get("/terminal").await;
+    let meta = format!("<meta name=\"version\" content=\"{version}\">");
+    assert!(page.text().contains(&meta));
 }
 
 /// The ways to make HTML of a text, or to run it.
@@ -185,7 +219,7 @@ async fn the_page_asks_by_itself_only_for_what_is_no_use_of_the_session() {
     assert_eq!(looks.len(), 2);
     for call in looks.iter().flat_map(|look| look.split("ask(").skip(1)) {
         let (path, _) = call.split_once(')').unwrap();
-        let paths = [r#""/api/systems""#, "path", "`${path}/setup`"];
+        let paths = [r#""/api/systems""#, "path"];
         assert!(paths.contains(&path), "{path}");
     }
 }

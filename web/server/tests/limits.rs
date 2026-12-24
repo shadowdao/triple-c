@@ -227,8 +227,8 @@ async fn each_limit_is_refused_by_its_name() {
     for (field, most, about) in [
         ("max_systems", 2, "2 systems"),
         ("max_cores", 5, "5 processor cores"),
-        ("max_memory_mib", 3 * 4096 - 1, "12287 MiB of memory"),
-        ("max_data_gib", 59, "59 GiB of data disks"),
+        ("max_memory_mib", 3 * 4096 - 1, "12 GB of memory"),
+        ("max_data_gib", 59, "59 GB of data disks"),
     ] {
         let (site, admin) = site().await;
         put(&admin, "/api/limits", with(usual(), field, most)).await;

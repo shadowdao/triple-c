@@ -54,7 +54,9 @@ async fn a_user_creates_a_vm_and_types_in_its_terminal() {
         (&shown["step"], &shown["error"]),
         (&Value::Null, &Value::Null)
     );
-    let list = ann.get("/api/systems").await.json();
+    let mut list = ann.get("/api/systems").await.json();
+    // How its set-up went is only told of one alone.
+    list[0]["setup"] = shown["setup"].clone();
     assert_eq!(list, json!([shown]));
     site.assert_whole(system, FIRST, "").await;
     let config = site.proxmox.config(FIRST);

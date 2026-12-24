@@ -77,8 +77,8 @@ async fn owners_see_their_systems_by_name() {
     let system = |id: SystemId, name: &str, last_seen: Value| {
         json!({
             "id": id.0, "name": name, "state": "unreachable", "connected": false,
-            "last_seen": last_seen, "is_shut_out": false, "size": null, "platform": null,
-            "created_at": null, "step": null, "error": null,
+            "last_seen": last_seen, "is_shut_out": false, "is_lost": false, "size": null,
+            "platform": null, "created_at": null, "step": null, "error": null,
         })
     };
     let expected = json!([
@@ -86,7 +86,8 @@ async fn owners_see_their_systems_by_name() {
         system(new, "new", Value::Null),
     ]);
     let mut shown: Value = client.get("/api/systems").await.json();
-    let one = client.get(&format!("/api/systems/{}", new.0)).await.json();
+    let mut one = client.get(&format!("/api/systems/{}", new.0)).await.json();
+    assert!(one.as_object_mut().unwrap().remove("setup").is_some());
     assert_eq!(one, shown[1]);
     shown[0]["last_seen"] = json!(first.to_rfc3339());
     for system in shown.as_array_mut().unwrap() {
@@ -124,6 +125,75 @@ async fn a_name_is_unique_per_owner() {
     };
     assert_eq!(message, "there is already a system with this name");
 
+    common::drop_test_db(pool).await;
+}
+
+/// Two people, or two tabs, that change the same. The second reads of the first
+/// instead of undoing it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_made_from_an_older_state_is_refused() {
+    let pool = common::test_db().await;
+    let router = router(common::state(pool.clone()));
+    let ann = add_user(&pool, "ann", false, &[]).await;
+    let system = add_system(&pool, ann, "box").await;
+    let ann = Client::signed_in(&router, &pool, ann).await;
+    let value = json!({ "env": { "variable": "A_TOKEN", "value": "x" } });
+    let secret = json!({ "scope": "user", "name": "a", "value": value });
+    let secret = ann.send(Method::POST, "/api/secrets", Some(secret)).await;
+    let secret = secret.json()["id"].clone();
+    for (what, one, other) in [
+        (
+            "secrets",
+            json!({ "secret_ids": [secret] }),
+            json!({ "secret_ids": [] }),
+        ),
+        (
+            "setup",
+            json!({ "repos": [], "script": "one" }),
+            json!({ "repos": [], "script": "other" }),
+        ),
+    ] {
+        let path = format!("/api/systems/{}/{what}", system.0);
+        let put = async |mut body: Value, version: Value| {
+            body["version"] = version;
+            ann.send(Method::PUT, &path, Some(body)).await
+        };
+        let first = common::version(&ann, &path).await;
+        let reply = put(one.clone(), first.clone()).await;
+        assert!(reply.status.is_success(), "{}", reply.text());
+        let state = ann.get(&path).await.json();
+        assert_ne!(state["version"], first, "{what}");
+
+        let reply = put(other.clone(), first.clone()).await;
+        assert_eq!(reply.status, StatusCode::CONFLICT, "{what}");
+        let error = reply.json()["error"].as_str().unwrap().to_owned();
+        assert!(error.contains("changed meanwhile"), "{what}: {error}");
+        assert_eq!(ann.get(&path).await.json(), state, "{what}");
+        let reply = ann.send(Method::PUT, &path, Some(other.clone())).await;
+        assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{what}");
+        assert_eq!(ann.get(&path).await.json(), state, "{what}");
+
+        // Of two at the same moment one wins.
+        let version = state["version"].clone();
+        let (a, b) = tokio::join!(put(other.clone(), version.clone()), put(other, version));
+        let is_refused = |reply: &common::Reply| reply.status == StatusCode::CONFLICT;
+        assert!(is_refused(&a) != is_refused(&b), "{what}");
+    }
+    common::drop_test_db(pool).await;
+}
+
+/// So that the page needs one question to follow a system.
+#[tokio::test]
+async fn one_system_is_shown_with_how_its_set_up_goes() {
+    let pool = common::test_db().await;
+    let router = router(common::state(pool.clone()));
+    let ann = add_user(&pool, "ann", false, &[]).await;
+    let system = add_system(&pool, ann, "box").await;
+    let ann = Client::signed_in(&router, &pool, ann).await;
+    let path = format!("/api/systems/{}", system.0);
+    let shown = ann.get(&path).await.json();
+    let expected = json!({ "is_starting": false, "last": null });
+    assert_eq!(shown["setup"], expected);
     common::drop_test_db(pool).await;
 }
 
