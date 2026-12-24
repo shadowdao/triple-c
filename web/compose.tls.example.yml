@@ -1,0 +1,56 @@
+# TLS between the service and a reverse proxy on another machine, which has to
+# show a certificate of its own. See "A proxy on another machine" in README.md:
+# copy this file to compose.tls.yml, and name both files in .env:
+#
+#   COMPOSE_FILE=compose.yml:compose.tls.yml
+
+services:
+  web:
+    # Not published any more: only `tls` reaches the service.
+    ports: !reset []
+    networks:
+      default:
+      proxy:
+        ipv4_address: 172.31.254.3
+    environment:
+      # The address of `tls`, and nothing else. This replaces the one in .env.
+      TCW_TRUSTED_PROXIES: 172.31.254.2/32
+
+  tls:
+    # Whoever changes what this name leads to would have the private key. Newer
+    # versions come with this file: see "To update" in README.md.
+    image: haproxy:3.2.29@sha256:c7c13243c8cc6793365e823506234e8d03857faa12eef4bedc1ae0cfc0da81a8
+    restart: unless-stopped
+    depends_on: [web]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    # Below what 1000 connections could take, all of them stuck: 740 MiB.
+    mem_limit: 768m
+    logging:
+      driver: json-file
+      options: {max-size: "10m", max-file: "5"}
+    ports:
+      - "${TCW_TLS_BIND_ADDRESS:?set TCW_TLS_BIND_ADDRESS in .env}:8443:8443"
+    networks:
+      proxy:
+        ipv4_address: 172.31.254.2
+    volumes:
+      - ./tls/haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro
+    secrets:
+      - tls_service
+      - tls_proxy_cert
+
+networks:
+  # For these two alone. If something of yours has these addresses already, take
+  # others, in all four places of this file.
+  proxy:
+    ipam:
+      config:
+        - subnet: 172.31.254.0/29
+
+secrets:
+  tls_service:
+    file: ./secrets/tls_service
+  tls_proxy_cert:
+    file: ./secrets/tls_proxy_cert

@@ -1,18 +1,21 @@
 //! Starting, stopping and the health check.
 
 use std::convert::Infallible;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::time::{Duration, Instant};
 
 use axum::body::{Body, Bytes};
-use axum::routing::{get, post};
-use axum::Router;
+use axum::extract::ws::WebSocketUpgrade;
+use axum::routing::{any, get, post};
+use axum::{Extension, Router};
 use http_body_util::BodyExt;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot};
-use triple_c_web::memory::{SOCKET, SOCKET_BUFFER};
-use triple_c_web::serve::{health, serve};
+use triple_c_web::memory::{
+    MORE_FROM_HERE, MOST_PLAIN, MOST_PLAIN_PER_ADDRESS, SOCKET, SOCKET_BUFFER,
+};
+use triple_c_web::serve::{health, serve, Limits, Place};
 
 /// Longer than any test here takes.
 const HEADER_TIMEOUT: Duration = Duration::from_secs(60);
@@ -392,6 +395,42 @@ mod binary {
         common::drop_test_db(pool).await;
     }
 
+    /// With the setting, not everybody behind the proxy is one client.
+    #[tokio::test]
+    async fn the_proxies_of_the_setting_are_believed() {
+        let pool = common::test_db().await;
+        let url = url_of(&pool).await;
+        // How many of these get an answer, each from another client.
+        let answered = async |proxies: Option<&str>| {
+            let address = SocketAddr::new(outer_address(), free_address().await.port());
+            let mut command = command(address, url.as_str());
+            command.envs(proxies.map(|proxies| ("TCW_TRUSTED_PROXIES", proxies)));
+            let service = Service(command.spawn().unwrap());
+            for _ in 0..500 {
+                if TcpStream::connect(address).await.is_ok() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            let mut open = Vec::new();
+            for n in 0..2 * MOST_PLAIN_PER_ADDRESS {
+                let client = format!("198.51.100.{n}");
+                let (stream, status) = asks(address, &client, "/healthz").await;
+                if status == 200 {
+                    open.push(stream);
+                }
+            }
+            let count = open.len();
+            drop(open);
+            service.stop("-TERM").await;
+            count
+        };
+        let here = format!("{}/32", outer_address());
+        assert_eq!(answered(Some(&here)).await, 2 * MOST_PLAIN_PER_ADDRESS);
+        assert_eq!(answered(None).await, MOST_PLAIN_PER_ADDRESS);
+        common::drop_test_db(pool).await;
+    }
+
     /// One that cannot come to much: its system has no machine.
     #[tokio::test]
     async fn jobs_are_worked_on() {
@@ -582,4 +621,412 @@ async fn headers_have_a_largest_size() {
         assert_eq!(&answer[9..], expected.as_bytes(), "{size} KiB");
     }
     server.abort();
+}
+
+/// A server that takes connections at every address of this machine, believes
+/// proxies at 127.0.0.0/8 if `is_proxied`, and allows `header_timeout` for
+/// headers. `/endless` never comes to its end, and `/ws` is a WebSocket, which
+/// keeps its place if it is asked to with `/ws/keep`.
+async fn guarded_server(is_proxied: bool, header_timeout: Duration) -> (SocketAddr, Server) {
+    let trusted = is_proxied.then(|| "127.0.0.0/8".parse().unwrap());
+    limited_server(Limits {
+        trusted: trusted.into_iter().collect(),
+        ..header_timeout.into()
+    })
+    .await
+}
+
+/// The same with these limits. `/much` is more than the kernel sends by itself,
+/// and `/ws/over` is closed by the service at once.
+async fn limited_server(limits: Limits) -> (SocketAddr, Server) {
+    let endless = async || {
+        let piece = || Ok::<_, Infallible>(Bytes::from_static(&[b'x'; 16 * 1024]));
+        Body::from_stream(futures_util::stream::repeat_with(piece))
+    };
+    let over = async |upgrade: WebSocketUpgrade| upgrade.on_upgrade(async |_| {});
+    let socket = |is_kept: bool| {
+        any(
+            async move |Extension(place): Extension<Place>, upgrade: WebSocketUpgrade| {
+                upgrade.on_upgrade(async move |mut socket| {
+                    if !is_kept {
+                        place.becomes(());
+                    }
+                    while let Some(Ok(_)) = socket.recv().await {}
+                })
+            },
+        )
+    };
+    let router = Router::new()
+        .route("/healthz", get(|| async { "ok" }))
+        .route("/connect", get(|| async { "a system" }))
+        .route("/endless", get(endless))
+        // Fits into the kernel's buffers, so that the service is done with it.
+        .route("/part", get(async || vec![b'x'; SOCKET_BUFFER]))
+        .route("/much", get(async || vec![b'x'; MUCH]))
+        .route("/ws/over", any(over))
+        .route("/ws", socket(false))
+        .route("/ws/keep", socket(true));
+    let listener = TcpListener::bind("0.0.0.0:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(serve(
+        listener,
+        router,
+        std::future::pending(),
+        std::future::ready(()),
+        limits,
+        Duration::ZERO,
+    ));
+    (SocketAddr::from(([127, 0, 0, 1], port)), Server(server))
+}
+
+/// Ends with the test.
+struct Server(tokio::task::JoinHandle<()>);
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// An address of this machine that is not the loopback one.
+fn outer_address() -> IpAddr {
+    let socket = UdpSocket::bind("0.0.0.0:0").unwrap();
+    // Sends nothing, and only chooses the way there.
+    socket.connect("192.0.2.1:9").unwrap();
+    socket.local_addr().unwrap().ip()
+}
+
+/// Connects, sends `head` with the end of the headers if there is any, and
+/// returns the connection and the status it gets: 0 if nothing comes soon.
+async fn sends(address: SocketAddr, head: &str) -> (TcpStream, u16) {
+    let mut stream = TcpStream::connect(address).await.unwrap();
+    if !head.is_empty() {
+        let head = format!("{head}\r\nHost: localhost\r\n\r\n");
+        // It may be refused before it was read.
+        let _ = stream.write_all(head.as_bytes()).await;
+    }
+    let mut answer = [0; 12];
+    let read = stream.read_exact(&mut answer);
+    let read = tokio::time::timeout(Duration::from_millis(500), read).await;
+    let status = match read {
+        Ok(Ok(_)) => std::str::from_utf8(&answer[9..]).unwrap().parse().unwrap(),
+        _ => 0,
+    };
+    (stream, status)
+}
+
+/// As a proxy passes on what `client` asks for.
+async fn asks(proxied: SocketAddr, client: &str, path: &str) -> (TcpStream, u16) {
+    let head = format!("GET {path} HTTP/1.1\r\nX-Forwarded-For: 203.0.113.9, {client}");
+    sends(proxied, &head).await
+}
+
+/// Opens `count` connections that say nothing.
+async fn silent(address: SocketAddr, count: usize) -> Vec<TcpStream> {
+    let mut silent = Vec::new();
+    for _ in 0..count {
+        silent.push(TcpStream::connect(address).await.unwrap());
+    }
+    // Until the service has seen them all.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    silent
+}
+
+#[tokio::test]
+async fn one_address_cannot_use_up_the_connections() {
+    let (here, _server) = guarded_server(false, HEADER_TIMEOUT).await;
+    let outside = SocketAddr::new(outer_address(), here.port());
+    let slow = silent(outside, MOST_PLAIN * 2).await;
+
+    let (_, status) = sends(outside, "GET /healthz HTTP/1.1").await;
+    assert_eq!(status, 503);
+    // Others have all that is left, which is most of it.
+    let others = MOST_PLAIN - MOST_PLAIN_PER_ADDRESS;
+    let mut open = silent(here, others - 1).await;
+    let (last, status) = sends(here, "GET /healthz HTTP/1.1").await;
+    assert_eq!(status, 200);
+    open.push(last);
+
+    // Those that were refused were closed, and nothing else is.
+    let mut refused = 0;
+    for mut stream in slow {
+        let mut text = String::new();
+        let read = stream.read_to_string(&mut text);
+        if tokio::time::timeout(Duration::from_millis(20), read)
+            .await
+            .is_ok()
+        {
+            assert!(text.starts_with("HTTP/1.1 503 "), "{text}");
+            assert!(text.contains("the service is full"), "{text}");
+            refused += 1;
+        }
+    }
+    assert_eq!(refused, MOST_PLAIN * 2 - MOST_PLAIN_PER_ADDRESS);
+}
+
+#[tokio::test]
+async fn the_health_check_gets_through_when_the_service_is_full() {
+    let (here, _server) = guarded_server(false, HEADER_TIMEOUT).await;
+    let _slow = silent(here, MOST_PLAIN).await;
+    health(here).await.unwrap();
+    // It has only a few places of its own.
+    let _more = silent(here, MORE_FROM_HERE).await;
+    assert!(health(here).await.is_err());
+}
+
+#[tokio::test]
+async fn slow_connections_make_room_in_time() {
+    let header_timeout = Duration::from_secs(1);
+    let (here, _server) = guarded_server(true, header_timeout).await;
+    let start = Instant::now();
+    let _slow = silent(here, MOST_PLAIN).await;
+    assert_eq!(asks(here, "198.51.100.1", "/healthz").await.1, 503);
+    tokio::time::sleep_until((start + header_timeout * 2).into()).await;
+    assert_eq!(asks(here, "198.51.100.1", "/healthz").await.1, 200);
+}
+
+/// Behind a proxy all connections are from one address, and only the request
+/// says whose it is.
+#[tokio::test]
+async fn one_client_of_a_proxy_cannot_use_up_the_connections() {
+    let (proxied, _server) = guarded_server(true, HEADER_TIMEOUT).await;
+    let mut open = Vec::new();
+    // They ask, and do not read the answer.
+    for _ in 0..MOST_PLAIN_PER_ADDRESS {
+        let (stream, status) = asks(proxied, "198.51.100.1", "/endless").await;
+        assert_eq!(status, 200);
+        open.push(stream);
+    }
+    assert_eq!(asks(proxied, "198.51.100.1", "/healthz").await.1, 429);
+    // Its systems are not kept out: `/connect` has limits of its own.
+    assert_eq!(asks(proxied, "198.51.100.1", "/connect").await.1, 200);
+    // Others are not concerned. Whoever has one /64 of IPv6 may have 256.
+    assert_eq!(asks(proxied, "198.51.100.2", "/healthz").await.1, 200);
+    for n in 0..MOST_PLAIN_PER_ADDRESS {
+        let client = format!("2001:db8:0:{n:x}::1");
+        let (stream, status) = asks(proxied, &client, "/endless").await;
+        assert_eq!(status, 200);
+        open.push(stream);
+    }
+    assert_eq!(asks(proxied, "2001:db8:0:ff::1", "/healthz").await.1, 429);
+    assert_eq!(asks(proxied, "2001:db8:0:100::1", "/healthz").await.1, 200);
+
+    // There is room again once they are gone.
+    drop(open);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(asks(proxied, "198.51.100.1", "/healthz").await.1, 200);
+}
+
+/// The next request on a connection may be somebody else's.
+#[tokio::test]
+async fn a_connection_counts_for_whom_it_serves() {
+    let (proxied, _server) = guarded_server(true, HEADER_TIMEOUT).await;
+    let mut open = Vec::new();
+    for _ in 0..MOST_PLAIN_PER_ADDRESS {
+        let (stream, status) = asks(proxied, "198.51.100.1", "/healthz").await;
+        assert_eq!(status, 200);
+        open.push(stream);
+    }
+    assert_eq!(asks(proxied, "198.51.100.1", "/healthz").await.1, 429);
+    // Those it has go on, and are not in their own way.
+    let again = "GET /healthz HTTP/1.1\r\nHost: localhost\r\nX-Forwarded-For: 198.51.100.1\r\n\r\n";
+    open[0].write_all(again.as_bytes()).await.unwrap();
+    let mut answer = Vec::new();
+    let read = async { while open[0].read_buf(&mut answer).await.unwrap() > 0 {} };
+    let read = tokio::time::timeout(Duration::from_millis(300), read).await;
+    assert!(read.is_err(), "it was closed");
+    let answer = String::from_utf8(answer).unwrap();
+    assert!(answer.contains("HTTP/1.1 200 "), "{answer}");
+    assert_eq!(asks(proxied, "198.51.100.1", "/healthz").await.1, 429);
+    for stream in &mut open {
+        let head =
+            "GET /healthz HTTP/1.1\r\nHost: localhost\r\nX-Forwarded-For: 198.51.100.2\r\n\r\n";
+        stream.write_all(head.as_bytes()).await.unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(asks(proxied, "198.51.100.1", "/healthz").await.1, 200);
+    assert_eq!(asks(proxied, "198.51.100.2", "/healthz").await.1, 429);
+}
+
+/// The end of a request for a WebSocket that a proxy passes on.
+const UPGRADE: &str = " HTTP/1.1\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\
+     Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: AAAAAAAAAAAAAAAAAAAAAA==\r\n\
+     X-Forwarded-For: 198.51.100.1";
+/// More than one socket holds.
+const MUCH: usize = 1 << 20;
+
+/// Reads what there is, and says how much and whether it came to a good end.
+async fn rest(stream: &mut TcpStream) -> (usize, bool) {
+    let mut rest = Vec::new();
+    let read = tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut rest));
+    let read = read.await.expect("it goes on");
+    (rest.len(), read.is_ok())
+}
+
+/// The service is done with it, and the client is not: neither its memory nor
+/// what a proxy holds for it is free yet.
+#[tokio::test]
+async fn a_websocket_counts_until_both_have_closed_it() {
+    let closing = Duration::from_secs(2);
+    let (proxied, _server) = limited_server(Limits {
+        closing,
+        trusted: vec!["127.0.0.0/8".parse().unwrap()],
+        ..HEADER_TIMEOUT.into()
+    })
+    .await;
+    let start = Instant::now();
+    let mut open = Vec::new();
+    for _ in 0..MOST_PLAIN_PER_ADDRESS {
+        let (stream, status) = sends(proxied, &format!("GET /ws/over{UPGRADE}")).await;
+        assert_eq!(status, 101);
+        open.push(stream);
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(asks(proxied, "198.51.100.1", "/healthz").await.1, 429);
+    // One that is closed on both sides makes room.
+    drop(open.pop());
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(asks(proxied, "198.51.100.1", "/healthz").await.1, 200);
+    assert!(
+        start.elapsed() < closing,
+        "the machine is too slow for this"
+    );
+
+    // The others are not waited for without end, and nothing is left of them:
+    // with a mere end a proxy would wait for the client too.
+    tokio::time::sleep(closing).await;
+    assert_eq!(asks(proxied, "198.51.100.1", "/healthz").await.1, 200);
+    let mut stream = open.pop().unwrap();
+    assert!(
+        stream.write_all(b"x").await.is_err(),
+        "it is not broken off"
+    );
+}
+
+/// An answer that is written is in the kernel, and counts as long as it is.
+#[tokio::test]
+async fn an_answer_that_nobody_reads_counts_for_a_time() {
+    let unread = Duration::from_secs(2);
+    let (proxied, _server) = limited_server(Limits {
+        unread,
+        trusted: vec!["127.0.0.0/8".parse().unwrap()],
+        ..HEADER_TIMEOUT.into()
+    })
+    .await;
+    // One has been written, and the service closes; of the other there is more.
+    for (path, more) in [("/part", "\r\nConnection: close"), ("/endless", "")] {
+        let start = Instant::now();
+        let mut open = Vec::new();
+        for _ in 0..MOST_PLAIN_PER_ADDRESS {
+            let head = format!("GET {path} HTTP/1.1\r\nX-Forwarded-For: 198.51.100.1{more}");
+            let (stream, status) = sends(proxied, &head).await;
+            assert_eq!(status, 200, "{path}");
+            open.push(stream);
+        }
+        tokio::time::sleep(unread / 4).await;
+        assert_eq!(
+            asks(proxied, "198.51.100.1", "/healthz").await.1,
+            429,
+            "{path}"
+        );
+        assert!(start.elapsed() < unread, "the machine is too slow for this");
+        // The kernel looks only from time to time, at longer and longer waits.
+        tokio::time::sleep(unread * 3).await;
+        assert_eq!(
+            asks(proxied, "198.51.100.1", "/healthz").await.1,
+            200,
+            "{path}"
+        );
+        // What the client has already is all of the first.
+        let is_whole = rest(&mut open[0]).await.1;
+        assert_eq!(is_whole, path == "/part", "{path}");
+    }
+}
+
+/// Whoever is slow is not cut off, as long as they take something.
+#[tokio::test]
+async fn a_slow_client_gets_all_of_its_answer() {
+    let unread = Duration::from_secs(1);
+    let (address, _server) = limited_server(Limits {
+        unread,
+        ..HEADER_TIMEOUT.into()
+    })
+    .await;
+    let start = Instant::now();
+    let head = "GET /much HTTP/1.1\r\nConnection: close";
+    let (mut stream, status) = sends(address, head).await;
+    assert_eq!(status, 200);
+    let mut read = 0;
+    let mut piece = vec![0; 128 * 1024];
+    loop {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        match stream.read(&mut piece).await.unwrap() {
+            0 => break,
+            count => read += count,
+        }
+    }
+    assert!(read > MUCH, "{read}");
+    assert!(start.elapsed() > unread * 2, "it was not slow");
+}
+
+/// It has room of its own from then on: see `memory`.
+#[tokio::test]
+async fn a_websocket_gives_up_its_place_once_it_may() {
+    let (proxied, _server) = guarded_server(true, HEADER_TIMEOUT).await;
+    let mut open = Vec::new();
+    for _ in 0..MOST_PLAIN_PER_ADDRESS * 2 {
+        let (stream, status) = sends(proxied, &format!("GET /ws{UPGRADE}")).await;
+        assert_eq!(status, 101);
+        open.push(stream);
+    }
+    for _ in 0..MOST_PLAIN_PER_ADDRESS {
+        let (stream, status) = sends(proxied, &format!("GET /ws/keep{UPGRADE}")).await;
+        assert_eq!(status, 101);
+        open.push(stream);
+    }
+    assert_eq!(asks(proxied, "198.51.100.1", "/healthz").await.1, 429);
+}
+
+/// Nobody can have an answer for ever, however slowly they read it.
+#[tokio::test]
+async fn a_connection_has_only_so_long() {
+    let endless = get(async || {
+        let piece = async || {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            Ok::<_, Infallible>(Bytes::from_static(b"x"))
+        };
+        Body::from_stream(futures_util::stream::unfold((), move |()| async move {
+            Some((piece().await, ()))
+        }))
+    });
+    let longest = Duration::from_millis(300);
+    let (listener, address) = listener().await;
+    let limits = Limits {
+        longest,
+        ..HEADER_TIMEOUT.into()
+    };
+    let server = Server(tokio::spawn(serve(
+        listener,
+        Router::new()
+            .route("/endless", endless)
+            .route("/", get(|| async { "ok" })),
+        std::future::pending(),
+        std::future::ready(()),
+        limits,
+        Duration::ZERO,
+    )));
+    // What runs has as long again.
+    for (path, least, most) in [("/", 1, 2), ("/endless", 2, 4)] {
+        let start = Instant::now();
+        let (mut stream, status) = sends(address, &format!("GET {path} HTTP/1.1")).await;
+        assert_eq!(status, 200, "{path}");
+        let mut rest = Vec::new();
+        let read = stream.read_to_end(&mut rest);
+        let read = tokio::time::timeout(Duration::from_secs(5), read).await;
+        assert!(read.is_ok(), "{path} goes on");
+        let took = start.elapsed();
+        assert!(took >= longest * least, "{path}: {took:?}");
+        assert!(took < longest * (most + 1), "{path}: {took:?}");
+    }
+    drop(server);
 }

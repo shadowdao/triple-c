@@ -1487,3 +1487,142 @@ async fn a_value_needs_its_row() {
 
     setup.done().await;
 }
+
+/// It is read and sent in parts, which must not show.
+#[tokio::test]
+async fn a_long_list_is_whole_and_in_order() {
+    let setup = setup().await;
+    assert_eq!(setup.list(setup.admin).await, json!([]));
+    setup.global("name 0").await;
+    // Around once and twice what is read at once. Each odd one has the name of
+    // the one before, and is the team's.
+    for count in [99, 100, 101, 199, 200, 201, 250] {
+        sqlx::query(
+            "INSERT INTO secrets (id, scope, team_id, kind, name, meta, sealed)
+             SELECT gen_random_uuid(), CASE n % 2 WHEN 0 THEN 'global' ELSE 'team' END,
+                 CASE n % 2 WHEN 1 THEN $1 END, s.kind, 'name ' || n / 2, s.meta, s.sealed
+             FROM (SELECT * FROM secrets WHERE name = 'name 0' AND scope = 'global') s,
+                 generate_series((SELECT count(*) FROM secrets), $2 - 1) n",
+        )
+        .bind(setup.team)
+        .bind(count)
+        .execute(&setup.pool)
+        .await
+        .unwrap();
+        let expected: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM secrets ORDER BY name, id")
+            .fetch_all(&setup.pool)
+            .await
+            .unwrap();
+        let list = setup.list(setup.admin).await;
+        let list = list.as_array().unwrap().iter();
+        let list: Vec<Uuid> = list
+            .map(|item| item["id"].as_str().unwrap().parse().unwrap())
+            .collect();
+        assert_eq!(list.len() as i64, count);
+        assert_eq!(list, expected);
+    }
+    setup.done().await;
+}
+
+/// Nobody can have the service hold all that they may see.
+#[tokio::test]
+async fn a_list_is_read_as_the_client_takes_it() {
+    use axum::body::Body;
+    use axum::http::{header, Request};
+    use common::COOKIE;
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+
+    let setup = setup().await;
+    let first = setup.global("name 0").await;
+    sqlx::query(
+        "INSERT INTO secrets (id, scope, kind, name, meta, sealed)
+         SELECT gen_random_uuid(), 'global', kind, 'name ' || n, meta, sealed
+         FROM secrets, generate_series(1, 999) n WHERE id = $1",
+    )
+    .bind(first)
+    .execute(&setup.pool)
+    .await
+    .unwrap();
+    let token = setup.client(setup.admin).await.token.unwrap();
+    let request = Request::get("/api/secrets")
+        .header(header::COOKIE, format!("{COOKIE}={token}"))
+        .body(Body::empty());
+    let answer = setup.router.clone().oneshot(request.unwrap()).await;
+    let mut body = answer.unwrap().into_body();
+    let part = body.frame().await.unwrap().unwrap().into_data().unwrap();
+    sqlx::query("DELETE FROM secrets")
+        .execute(&setup.pool)
+        .await
+        .unwrap();
+    let rest = body.collect().await.unwrap().to_bytes();
+    assert!(part.len() < 100 * 1024, "{}", part.len());
+    assert_eq!(rest, "]");
+    setup.done().await;
+}
+
+/// If the rest cannot be read, nobody may take what came for all there is.
+#[tokio::test]
+async fn a_list_that_breaks_off_is_no_answer() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    let setup = setup().await;
+    let first = setup.global(&"n".repeat(60)).await;
+    // More than waits in all buffers for a client that does not read.
+    sqlx::query(
+        "INSERT INTO secrets (id, scope, kind, name, meta, sealed)
+         SELECT gen_random_uuid(), 'global', kind, name || n, meta, sealed
+         FROM secrets, generate_series(1, 9999) n WHERE id = $1",
+    )
+    .bind(first)
+    .execute(&setup.pool)
+    .await
+    .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let minute = std::time::Duration::from_secs(60);
+    let server = tokio::spawn(triple_c_web::serve::serve(
+        listener,
+        setup.router.clone(),
+        std::future::pending(),
+        std::future::ready(()),
+        minute,
+        minute,
+    ));
+    let token = setup.client(setup.admin).await.token.unwrap();
+    let ask = async || {
+        let mut stream = TcpStream::connect(address).await.unwrap();
+        let request = format!(
+            "GET /api/secrets HTTP/1.1\r\nHost: x\r\nCookie: {}={token}\r\nConnection: close\r\n\r\n",
+            common::COOKIE
+        );
+        stream.write_all(request.as_bytes()).await.unwrap();
+        // The answer has begun.
+        stream.read_u8().await.unwrap();
+        stream
+    };
+    let rest = async |mut stream: TcpStream| {
+        let mut rest = Vec::new();
+        let read = tokio::time::timeout(minute, stream.read_to_end(&mut rest));
+        let _ = read.await.expect("it goes on");
+        String::from_utf8(rest).unwrap()
+    };
+    // The last chunk says that the answer is whole.
+    const LAST: &str = "\r\n0\r\n\r\n";
+    let whole = rest(ask().await).await;
+    assert!(whole.ends_with(&format!("]{LAST}")));
+
+    let half = ask().await;
+    sqlx::query("ALTER TABLE secrets RENAME TO gone")
+        .execute(&setup.pool)
+        .await
+        .unwrap();
+    let half = rest(half).await;
+
+    assert!(half.starts_with("TTP/1.1 200"), "it had not begun");
+    assert!(half.len() < whole.len());
+    assert!(!half.ends_with(LAST), "it seems whole");
+    server.abort();
+    setup.done().await;
+}

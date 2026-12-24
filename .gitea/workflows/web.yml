@@ -7,8 +7,8 @@ name: Web Service
 # (web/connector/Dockerfile). Neither is published. The tests run against a real
 # PostgreSQL, started here as a throwaway container, and those of what a
 # terminal is given in a container of their own. The page is tested in a headless
-# Chromium, which is fetched into a directory that is removed. The tests that need a real
-# Authentik, or HAProxy and the workspace image, are ignored here.
+# Chromium, which is fetched into a directory that is removed. The tests that
+# need a real Authentik, a reverse proxy or the workspace image are ignored here.
 
 on:
   pull_request:

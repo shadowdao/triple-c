@@ -13,18 +13,24 @@ use std::sync::{Mutex, PoisonError};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
+use axum::body::Body;
+use axum::extract::ws::WebSocketUpgrade;
+use axum::routing::{any, get};
+use axum::Router;
 use bytes::Bytes;
 use futures_util::future::join_all;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, ReadHalf, WriteHalf};
+use tokio::net::{TcpListener, TcpStream};
 use tokio::time::{sleep, Instant};
 use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
 use triple_c_mux::{drive_service, Opener, Timing};
 use triple_c_web::agent::{AgentClient, AgentError, AgentToken, Attached, ExecSpec, Output};
 use triple_c_web::hub::{
     Hub, Registration, MOST_CONNECTIONS, MOST_PER_USER, MOST_STREAMS, MOST_STREAMS_PER_USER,
-    MOST_TERMINALS_PER_USER,
+    MOST_TERMINALS, MOST_TERMINALS_PER_USER,
 };
-use triple_c_web::memory::{CONNECTION, STREAM};
+use triple_c_web::memory::{CONNECTION, MOST_PLAIN, PLAIN, STREAM};
+use triple_c_web::serve::serve;
 use triple_c_web::systems::{Caller, CredentialId, State, SystemId};
 use triple_c_web::terminals::MOST_ATTACHED;
 use uuid::Uuid;
@@ -218,10 +224,12 @@ async fn hostile_systems_of_many_users() {
     let each = MOST_CONNECTIONS / users;
     let mut systems = Vec::new();
     let mut live = Vec::new();
+    let mut all_terminals = 0;
     for _ in 0..users {
         let owner = Uuid::new_v4();
         let share = MOST_STREAMS_PER_USER.min(left);
         left -= share;
+        all_terminals += MOST_TERMINALS_PER_USER.min(share);
         for n in 0..each {
             let (service, connector) = tokio::io::duplex(16 * KIB);
             let (opener, driver) = drive_service(service, Timing::default());
@@ -254,7 +262,8 @@ async fn hostile_systems_of_many_users() {
     });
     let attached: Vec<_> = join_all(attached).await;
     let mut attached: Vec<Attached> = attached.into_iter().map(Result::unwrap).collect();
-    assert_eq!(attached.len(), greedy * MOST_TERMINALS_PER_USER);
+    assert_eq!(attached.len(), all_terminals);
+    assert!(all_terminals > MOST_TERMINALS / 10 * 9);
     let mut commands = Vec::new();
     for (client, _, mine, terminals, _) in &systems {
         for _ in *terminals..*mine {
@@ -468,4 +477,88 @@ async fn an_answer_in_small_pieces() {
         "{} KiB",
         peak / KIB
     );
+}
+
+#[test]
+fn connections_that_only_take_memory_stay_within_their_share() {
+    alone(connections_that_only_take_memory());
+}
+
+/// As many as there may be, each with headers that do not end, or an answer
+/// that nobody reads and as much of the next request as is taken.
+async fn connections_that_only_take_memory() {
+    static MUCH: [u8; 32 * KIB] = [b'x'; 32 * KIB];
+    // The network does not wait for a clock that is stopped.
+    tokio::time::resume();
+    let endless = get(async || {
+        // As an answer that was made for this request.
+        let piece = || Ok::<_, std::convert::Infallible>(Bytes::copy_from_slice(&MUCH[..KIB]));
+        Body::from_stream(futures_util::stream::repeat_with(piece))
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    // As those of systems and terminals are, before they count as such.
+    let socket = any(async |upgrade: WebSocketUpgrade| {
+        let upgrade = upgrade
+            .max_message_size(64 * KIB)
+            .max_frame_size(64 * KIB)
+            .read_buffer_size(16 * KIB);
+        upgrade.on_upgrade(async |mut socket| while let Some(Ok(_)) = socket.recv().await {})
+    });
+    let router = Router::new()
+        .route("/endless", endless)
+        .route("/ws", socket);
+    let minute = Duration::from_secs(60);
+    let forever = std::future::pending();
+    let done = std::future::ready(());
+    let server = tokio::spawn(serve(listener, router, forever, done, minute, minute));
+
+    // Most of a message, and all of the next part but its last byte.
+    let mut part = vec![0; 64 * KIB + 14 - 1];
+    part[..10].copy_from_slice(&[0x02, 0xff, 0, 0, 0, 0, 0, 0, 0xff, 0xff]);
+    let mut more = part.clone();
+    more[0] = 0;
+    let frames = [part, more[..64 * KIB + 12].to_vec()].concat();
+    const UPGRADE: &str = "GET /ws HTTP/1.1\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\
+        Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: AAAAAAAAAAAAAAAAAAAAAA==\r\n\r\n";
+
+    // Longer headers are refused, and the connection with them.
+    for (head, more) in [
+        (UPGRADE, 0),
+        ("GET /endless HTTP/1.1\r\n\r\n", 20 * MUCH.len()),
+        ("GET / HTTP/1.1\r\nX: ", 31 * KIB),
+    ] {
+        let mut clients = Vec::with_capacity(MOST_PLAIN + 1);
+        let before = HELD.load(Relaxed);
+        PEAK.store(before, Relaxed);
+        for _ in 0..MOST_PLAIN {
+            clients.push(TcpStream::connect(address).await.unwrap());
+        }
+        for client in &mut clients {
+            client.write_all(head.as_bytes()).await.unwrap();
+        }
+        if head == UPGRADE {
+            sleep(Duration::from_millis(100)).await;
+            for client in &mut clients {
+                client.write_all(&frames).await.unwrap();
+            }
+            sleep(Duration::from_millis(100)).await;
+        }
+        for _ in 0..more.div_ceil(MUCH.len()) {
+            for client in &clients {
+                let _ = client.try_write(&MUCH[..more.min(MUCH.len())]);
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+        let held = HELD.load(Relaxed) - before;
+        let peak = PEAK.load(Relaxed) - before;
+        let each = (held / MOST_PLAIN / KIB, peak / MOST_PLAIN / KIB);
+        eprintln!("{} and at most {} KiB each: {head:?}", each.0, each.1);
+        assert!(peak < MOST_PLAIN * PLAIN, "{} KiB each", each.1);
+        // It was worth trying.
+        assert!(held > MOST_PLAIN * PLAIN / 8, "{} KiB each", each.0);
+        drop(clients);
+        sleep(Duration::from_millis(200)).await;
+    }
+    server.abort();
 }
