@@ -338,6 +338,8 @@ impl Rules {
             {
                 match rest {
                     ["config"] => fine(call.only(&[Rule::may("current", &is("1"))])),
+                    // Only the list of them, and only of a VM for tests.
+                    ["snapshot"] if vmid(guest) != Some(self.template_vmid) => fine(call.only(&[])),
                     ["status", "current"] | ["firewall", "options" | "rules" | "ipset"] => {
                         fine(call.only(&[]))
                     }
@@ -477,23 +479,38 @@ fn volume_in(config: &Value, slot: &str) -> Option<String> {
     Some(volume.into())
 }
 
-/// Whether the call leaves alone a data disk that the VM has already. Only
-/// destroying the whole VM, which is for the end of a test, takes it too.
+/// Without the name of what a linked clone was cloned from: Proxmox takes a
+/// volume with it and without it, for the same one.
+fn bare(volume: &str) -> String {
+    match volume.split_once(':') {
+        Some((storage, name)) => {
+            let own = name.rsplit('/').next().unwrap_or(name);
+            format!("{storage}:{own}")
+        }
+        None => volume.into(),
+    }
+}
+
+/// Whether the call leaves alone a data disk that the VM has already. A change to
+/// any setting and a start make all that is pending, so the disk has to be in its
+/// slot then, and `config` is what the VM has once that is made. Only destroying
+/// the whole VM, which is for the end of a test, takes the disk too.
 fn keeps_data(config: &Value, data: &str, is_start: bool, call: &Asked) -> Result<(), String> {
     let form = &call.parameters;
     if form.contains_key("scsi1") {
         return Err("it has a data disk already".into());
     }
-    let disk = ["scsi0", "delete", "revert"];
-    if !is_start && !disk.iter().any(|name| form.contains_key(*name)) {
+    let is_config = call.path.last().is_some_and(|last| last == "config");
+    if !is_start && !is_config {
         return Ok(());
     }
-    if volume_in(config, "scsi1").as_deref() != Some(data) {
+    let is_data = |volume: &str| bare(volume) == bare(data);
+    if !volume_in(config, "scsi1").is_some_and(|volume| is_data(&volume)) {
         return Err("its data disk is not in its slot".into());
     }
     let os = form.get("scsi0").and_then(|disk| disk.split(',').next());
     let dropped = form.get("delete").and_then(|slot| volume_in(config, slot));
-    match os == Some(data) || dropped.as_deref() == Some(data) {
+    match os.is_some_and(is_data) || dropped.is_some_and(|volume| is_data(&volume)) {
         true => Err("that is its data disk".into()),
         false => Ok(()),
     }

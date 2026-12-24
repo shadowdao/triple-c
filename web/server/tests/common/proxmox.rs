@@ -5,7 +5,7 @@
 //! time it takes are not those of a real one. Files named in comments are those
 //! of Proxmox: `Qemu.pm` is `PVE/API2/Qemu.pm` of qemu-server.
 //!
-//! What it does not do: snapshots, waiting 10 seconds for a lock (it fails at
+//! What it does not do: rolling back to a snapshot, waiting 10 seconds for a lock (it fails at
 //! once), and checking the token's privileges, but that guests, bridges and
 //! VNets are not seen without them.
 
@@ -232,6 +232,8 @@ struct Guest {
     firewall: BTreeMap<String, String>,
     rules: Vec<BTreeMap<String, String>>,
     ipsets: BTreeMap<String, Vec<String>>,
+    /// The configuration that each snapshot has kept.
+    snapshots: BTreeMap<String, BTreeMap<String, String>>,
 }
 
 struct Task {
@@ -667,6 +669,19 @@ impl FakeProxmox {
         guest.config = config.clone();
         guest.pending.clear();
         state.not_kept.clear();
+    }
+
+    pub fn take_snapshot(&self, vmid: u32, name: &str) {
+        let mut state = self.lock();
+        let guest = state.guests.get_mut(&vmid).unwrap();
+        let config = guest.config.clone();
+        guest.snapshots.insert(name.into(), config);
+    }
+
+    pub fn remove_snapshot(&self, vmid: u32, name: &str) {
+        let mut state = self.lock();
+        let guest = state.guests.get_mut(&vmid).unwrap();
+        guest.snapshots.remove(name);
     }
 
     /// Takes away a volume that is in no configuration.
@@ -1329,6 +1344,14 @@ impl State {
                 };
                 data(json!({ "vmid": vmid, "status": status }))
             }
+            // Also without any the VM as it is now is listed.
+            ("GET", ["snapshot"]) => {
+                only(p, &[])?;
+                let guest = self.guest(vmid)?;
+                let names = guest.snapshots.keys().map(String::as_str);
+                let names = names.chain(["current"]);
+                data(names.map(|name| json!({ "name": name })).collect())
+            }
             ("POST", ["clone"]) => self.clone_guest(vmid, p),
             ("POST", ["config"]) => {
                 self.check_config(vmid, p)?;
@@ -1821,7 +1844,14 @@ impl State {
             .and_then(|old| volume_in(key, &old));
         let is_unused = key.starts_with("unused");
         for volume in waiting.into_iter().chain(old) {
-            let is_used = self.guests[&vmid].volumes().any(|used| used == volume);
+            // A snapshot has it as a disk, not as an unused one
+            // (`is_volume_in_use` in `QemuServer/Drive.pm`).
+            let guest = &self.guests[&vmid];
+            let mut kept = guest.snapshots.values().flatten();
+            let is_used = guest.volumes().any(|used| used == volume)
+                || kept.any(|(key, value)| {
+                    !key.starts_with("unused") && volume_in(key, value).as_ref() == Some(&volume)
+                });
             match is_unused && is_of(&volume, vmid) {
                 true if is_used => {
                     let guest = self.guests.get_mut(&vmid).unwrap();
