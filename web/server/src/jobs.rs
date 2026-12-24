@@ -255,9 +255,13 @@ pub async fn enqueue(
 /// Ends a job that somebody may be running, as if it had just finished. Whoever
 /// runs it finds that it is not theirs any more, and saves nothing of its last
 /// step; but a call that was made before may still take effect. Changes nothing
-/// if the job has left this step or ended meanwhile. The caller has locked the
-/// system.
-pub(crate) async fn end_early(tx: &mut Transaction<'_, Postgres>, job: &Job) -> Result<()> {
+/// if the job has left this step or ended meanwhile. `reason` goes into the log
+/// of activity. The caller has locked the system.
+pub(crate) async fn end_early(
+    tx: &mut Transaction<'_, Postgres>,
+    job: &Job,
+    reason: &str,
+) -> Result<()> {
     let label: Option<String> = sqlx::query_scalar(
         "UPDATE jobs SET state = 'done', error = NULL, finished_at = clock_timestamp(),
              lease = NULL, lease_until = NULL
@@ -270,7 +274,9 @@ pub(crate) async fn end_early(tx: &mut Transaction<'_, Postgres>, job: &Job) -> 
     .await
     .context("cannot end a job")?;
     if let Some(label) = label {
-        activity::record(tx, finished(job, &label, None)).await?;
+        let mut entry = finished(job, &label, None);
+        entry.detail = json!({ "ended_early": reason });
+        activity::record(tx, entry).await?;
     }
     Ok(())
 }

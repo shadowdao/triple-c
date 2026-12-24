@@ -11,9 +11,21 @@ CREATE TABLE leftovers (
     not_before  timestamptz NOT NULL DEFAULT clock_timestamp(),
     -- Whether the VM may be without its protection because of this.
     is_open     boolean NOT NULL DEFAULT false,
+    -- The digest of the configuration that the volume was last asked to be dropped
+    -- with, unless it is known that this had no effect.
+    dropped_at  text,
+    dropped_since timestamptz,
+    -- It was seen that the VM does not have it any more, or that may be so. What
+    -- has this name from then on is somebody else's. The row stays until the VM is
+    -- protected.
+    is_gone     boolean NOT NULL DEFAULT false,
     -- Who is at it, and until when. No job of the system is run meanwhile.
     lease       uuid,
     lease_until timestamptz,
     PRIMARY KEY (system_id, volume),
     CONSTRAINT leftovers_lease CHECK ((lease IS NULL) = (lease_until IS NULL))
 );
+
+-- The disks of the VM that this service did not know when it last looked, for an
+-- admin: [{"slot": "unused0", "volume": "local:vm-100-disk-3"}].
+ALTER TABLE machines ADD COLUMN unknown_disks jsonb NOT NULL DEFAULT '[]';

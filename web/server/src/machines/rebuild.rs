@@ -23,9 +23,10 @@ use anyhow::Context;
 use serde_json::json;
 use sqlx::{Postgres, Transaction};
 
+use super::set_up::{self, SET_UP};
 use super::work::{
     internal, is_of, is_unlocked, note, noted, refused, shut_out, unknown_disk, MachineWork, Off,
-    Place, Proven, Tried, IMAGE,
+    Place, Proven, Tried, Unused, IMAGE,
 };
 use super::{leftover, power, Machine, Needs, Power, Wanted};
 use crate::activity::Actor;
@@ -59,8 +60,6 @@ const ASKED: &str = "os_asked";
 const NEW_OS: &str = "new_os";
 /// The credential that was found to be that of a good machine.
 const NEW_CREDENTIAL: &str = "new_credential";
-/// Whether it is in the log that the VM has a disk that nobody knows.
-const IS_LOGGED: &str = "is_logged";
 
 pub(super) fn first(phase: Phase) -> &'static str {
     match phase {
@@ -116,6 +115,7 @@ pub async fn ask(
     })?;
     let platform = platforms::find_for_update(tx, machine.platform).await?;
     systems::lock(tx, system.id).await?;
+    set_up::go_ahead(tx, system.id).await?;
     // As it is now that nobody else can change it.
     let machine = super::find(&mut **tx, system.id).await?;
     let machine = machine.ok_or(ApiError::NotFound)?;
@@ -187,7 +187,11 @@ fn has_its_data(machine: &Machine, config: &VmConfig) -> bool {
 impl MachineWork {
     pub(super) async fn rebuild(&self, job: &mut Running) -> Tried {
         let step = job.step.clone();
-        if job.phase == Phase::Forward {
+        // Not once the machine is active. The old credential is revoked by then, so
+        // that it would look as if the system had been shut out; and there is no way
+        // back that an error here could choose. Whoever stops the system, as for
+        // a blocked owner, ends the set-up: see `set_up::go_ahead`.
+        if job.phase == Phase::Forward && step != SET_UP {
             let (pool, old) = (&self.state().pool, old_credential(job));
             let is_let_in = systems::is_let_in(pool, job.system, old).await;
             if !is_let_in.map_err(internal)? {
@@ -205,6 +209,15 @@ impl MachineWork {
             ENROL => self.enrol_new(job).await,
             VERIFY => self.verify_new(job).await,
             ACTIVATE => self.activate_new(job).await,
+            SET_UP => {
+                let mut next = self.set_up(job, To::Done).await?;
+                if matches!(next.to, To::Done) {
+                    // Only now that no job is left it can begin. If the set-up is
+                    // ended early, it is found within a minute.
+                    next.after = Some(Box::new(self.wake_all()));
+                }
+                Ok(next)
+            }
             SHUT_OUT => self.shut_out_new(job).await,
             RESTORE => self.restore(job).await,
             RESTART => self.restart(job).await,
@@ -228,6 +241,7 @@ impl MachineWork {
     async fn prepare(&self, job: &mut Running) -> Tried {
         let machine = self.machine(job.system).await?;
         let proven = self.look(job, &machine, Marks::Tags).await?;
+        self.save_unknown(&machine, None, proven.config()).await?;
         is_as_saved(&machine, proven.config())?;
         match proven.proxmox.has_snapshots(&proven.owned).await {
             Ok(false) => {}
@@ -239,14 +253,7 @@ impl MachineWork {
             return Ok(To::Again(Duration::ZERO).into());
         }
         note(job, HAS_BEGUN, &true);
-        // The copy may get the name of one that is gone.
-        let mut tx = self.begin().await?;
-        let forgotten = leftover::forget_gone(&mut tx, job.system, proven.config()).await;
-        forgotten.map_err(internal)?;
-        Ok(Next {
-            tx: Some(tx),
-            ..To::Step(OFF).into()
-        })
+        Ok(To::Step(OFF).into())
     }
 
     async fn off(&self, job: &mut Running) -> Tried {
@@ -299,6 +306,14 @@ impl MachineWork {
             let template = template.ok_or_else(|| {
                 StepError::Fail("the platform's template has no disk to copy".into())
             })?;
+            // The copy may get the name of a leftover that is gone. This is the
+            // configuration that Proxmox compares, so none can go after it
+            // without that the copy is refused.
+            let mut tx = self.begin().await?;
+            let forgotten = leftover::forget_gone(&mut tx, job.system, config).await;
+            forgotten.map_err(internal)?;
+            let done = tx.commit().await.context("cannot forget what is gone");
+            done.map_err(internal)?;
             note(job, ASKED, &true);
             let copy = Change::OsFromTemplate {
                 storage: platform.storage,
@@ -371,8 +386,9 @@ impl MachineWork {
         Ok(To::Step(ACTIVATE).into())
     }
 
-    /// The point of no return, and the end: the system has its new machine, and the
-    /// old disk is a leftover.
+    /// The point of no return: the system has its new machine, and the old disk is a
+    /// leftover. All that is needed is saved here, since the set-up that comes after
+    /// it can be ended at any time.
     async fn activate_new(&self, job: &mut Running) -> Tried {
         let (system, old) = (job.system, old_credential(job));
         let credential = noted(job, NEW_CREDENTIAL).map(CredentialId);
@@ -416,14 +432,11 @@ impl MachineWork {
         saved.map_err(internal)?;
         let left = leftover::add(&mut tx, system, old_disk).await;
         left.map_err(internal)?;
-        let (hub, wake) = (self.state().hub.clone(), self.wake_all());
+        let hub = self.state().hub.clone();
         Ok(Next {
-            to: To::Done,
+            to: To::StepForGood(SET_UP),
             tx: Some(tx),
-            after: Some(Box::new(move || {
-                hub.activate(system, credential);
-                wake();
-            })),
+            after: Some(Box::new(move || hub.activate(system, credential))),
         })
     }
 
@@ -527,44 +540,19 @@ impl MachineWork {
         let Some(proven) = self.look_back(job, &machine).await? else {
             return self.is_back(job, Some(Power::Missing)).await;
         };
-        self.tell_of_unknown(job, &machine, proven.config()).await?;
+        // The copy that was asked for may be there without ever having been seen in
+        // its slot, but so may somebody else's disk. Only an admin can tell.
+        self.save_unknown(&machine, new_os(job).as_ref(), proven.config())
+            .await?;
         if noted(job, WAS_STOPPED) == Some(true) || self.is_blocked(job).await? {
             self.power_off(job, &machine, Marks::Tags, self.gently())
                 .await?;
             return self.is_back(job, Some(Power::Stopped)).await;
         }
         let old = machine.os_volume.as_ref().ok_or_else(left_alone)?;
-        let machine = with_all_unused(&machine, proven.config());
-        self.runs(job, &machine, old, None).await?;
+        self.runs(job, &with_copy(&machine, job), old, Unused::Any)
+            .await?;
         self.is_back(job, Some(Power::Running)).await
-    }
-
-    /// The copy that was asked for may be there without ever having been seen in
-    /// its slot, but so may somebody else's disk. Only an admin can tell.
-    async fn tell_of_unknown(
-        &self,
-        job: &mut Running,
-        machine: &Machine,
-        config: &VmConfig,
-    ) -> Result<(), StepError> {
-        let new = new_os(job);
-        let mut unused = config.unused.iter();
-        let is_known =
-            |volume: &VolumeId| Some(volume) == new.as_ref() || machine.leftovers.contains(volume);
-        let unknown = unused.find(|(_, volume)| !is_known(volume));
-        let (Some((slot, volume)), None) = (unknown, noted::<bool>(job, IS_LOGGED)) else {
-            return Ok(());
-        };
-        tracing::error!(
-            "platform {:?}: the VM of system {} has the disk {volume} in {slot}, which this \
-             service does not know. It may be a copy that a rebuild asked for, or somebody \
-             else's, and is left as it is. Until it is removed from the VM in Proxmox, the \
-             system can be stopped, but not started, rebuilt or deleted",
-            machine.platform_name,
-            job.system.0
-        );
-        note(job, IS_LOGGED, &true);
-        job.save().await
     }
 
     /// The end of going back. `power` is what the VM was seen to be, unless
@@ -693,6 +681,13 @@ fn way_back(job: &Job, machine: &Machine, config: &VmConfig) -> Result<Option<Ch
         return Err(left_alone());
     }
     Ok(Some(Change::OsVolume(old.clone())))
+}
+
+/// `machine`, as if the job's copy were a leftover already.
+fn with_copy(machine: &Machine, job: &Job) -> Machine {
+    let mut machine = machine.clone();
+    machine.leftovers.extend(new_os(job));
+    machine
 }
 
 /// `machine`, as if all that is unused in `config` were known.

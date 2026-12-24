@@ -599,6 +599,26 @@ impl FakeProxmox {
         self.lock().backup_jobs.iter().copied().collect()
     }
 
+    /// Somebody else's task at this VM, such as a move of a disk. It runs until
+    /// what this returns is called.
+    pub fn begin_task(&self, vmid: u32) -> impl FnOnce() + use<> {
+        let mut state = self.lock();
+        let number = state.tasks.len();
+        let upid = format!(
+            "UPID:{NODE}:000ABCDE:{:08X}:6B2A0000:qmmove:{vmid}:root@pam:",
+            number + 1
+        );
+        state.tasks.push(Task {
+            upid,
+            kind: "qmmove",
+            vmid,
+            locks: vmid,
+            end: None,
+        });
+        let fake = self.clone();
+        move || fake.lock().tasks[number].end = Some("OK".into())
+    }
+
     /// Whether somebody else holds the lock file of the guest: every task for it
     /// fails meanwhile. A lock *in* its configuration, as a backup sets it, is
     /// `set(vmid, "lock", "backup")`.
@@ -696,9 +716,11 @@ impl FakeProxmox {
         guest.snapshots.remove(name);
     }
 
-    /// Takes away a volume that is in no configuration.
+    /// Takes away a volume that is in no configuration, and what is on it.
     pub fn lose(&self, volume: &str) {
-        self.lock().volumes.remove(volume);
+        let mut state = self.lock();
+        state.volumes.remove(volume);
+        state.files.retain(|(on, _), _| on != volume);
     }
 
     pub fn unset_pending(&self, vmid: u32, key: &str) {

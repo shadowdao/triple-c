@@ -366,6 +366,7 @@ pub async fn run_set_up(
     let found = SetUp::find(&mut *tx, system.id).await?;
     let (_, set_up) = found.ok_or(ApiError::NotFound)?;
     let actor = Actor::from(user);
+    systems::lock(&mut tx, system.id).await?;
     jobs::enqueue(&mut tx, system.id, JobKind::SetUp, json!({}), actor.clone()).await?;
     if set_up.is_empty() {
         let reason = "the system has neither repositories nor a script to set it up with";
@@ -723,6 +724,7 @@ pub async fn list_all(State(state): State<AppState>) -> Result<Json<Value>, ApiE
             "platform": machine.map(|machine| &machine.platform_name),
             "vmid": machine.and_then(|machine| machine.vmid).map(|vmid| vmid.get()),
             "leftovers": left.collect::<Vec<_>>(),
+            "unknown_disks": machine.map_or(json!([]), |machine| machine.unknown_disks.clone()),
             "error": error(machine, jobs.get(&id), finished.get(&id)),
         })
     });

@@ -139,6 +139,13 @@ pub enum Off {
     AtOnce,
 }
 
+/// Which disks a VM that is started may have in no slot, besides its leftovers.
+pub enum Unused<'a> {
+    Known(Option<&'a VolumeId>),
+    /// They do nothing there, and somebody needs the machine. An admin is told.
+    Any,
+}
+
 impl MachineWork {
     pub(super) fn state(&self) -> &AppState {
         &self.0
@@ -402,20 +409,28 @@ impl MachineWork {
     ///
     /// Starting makes every change that is pending, so it fails if one is to a
     /// disk, or if a disk is not the one it should be: `os`, the data disk of
-    /// `machine`, and in no slot at most `unused` and its leftovers.
+    /// `machine`, and in no slot those that `unused` says.
     pub async fn runs(
         &self,
         job: &mut Running,
         machine: &Machine,
         os: &VolumeId,
-        unused: Option<&VolumeId>,
+        unused: Unused<'_>,
     ) -> Result<bool, StepError> {
         let proven = self.look(job, machine, Marks::Tags).await?;
         let config = proven.config();
         let has_its_own = config.volume("scsi0") == Some(os)
             && config.volume("scsi1") == machine.data_volume.as_ref()
             && machine.data_volume.is_some();
-        let has_others = unknown_disk(machine, Some(os), unused, config).is_some();
+        let has_others = match unused {
+            Unused::Known(volume) => unknown_disk(machine, Some(os), volume, config).is_some(),
+            Unused::Any => {
+                self.save_unknown(machine, None, config).await?;
+                let unknown = unknown_disks(machine, Some(os), None, config);
+                let is_unused = |slot: &str| config.unused.contains_key(slot);
+                unknown.iter().any(|(slot, _)| !is_unused(slot))
+            }
+        };
         if !has_its_own || config.has_pending_disk() || has_others {
             return Err(StepError::Fail(
                 "the machine was left alone: its disks are not those it should have".into(),
@@ -431,6 +446,49 @@ impl MachineWork {
         Ok(false)
     }
 
+    /// Notes for an admin which disks the VM has that this service does not know.
+    /// `also` is known too.
+    pub(super) async fn save_unknown(
+        &self,
+        machine: &Machine,
+        also: Option<&VolumeId>,
+        config: &VmConfig,
+    ) -> Result<(), StepError> {
+        let unknown = unknown_disks(machine, machine.os_volume.as_ref(), also, config);
+        let shown: Vec<Value> = unknown
+            .iter()
+            .map(|(slot, volume)| {
+                let volume = volume.as_ref().map(VolumeId::as_str);
+                json!({ "slot": slot, "volume": volume })
+            })
+            .collect();
+        let saved = sqlx::query(
+            "UPDATE machines SET unknown_disks = $2
+             WHERE system_id = $1 AND unknown_disks <> $2",
+        )
+        .bind(machine.system)
+        .bind(Value::from(shown))
+        .execute(&self.state().pool)
+        .await
+        .context("cannot save which disks are not known")
+        .map_err(internal)?;
+        if saved.rows_affected() == 0 {
+            return Ok(());
+        }
+        for (slot, volume) in unknown {
+            tracing::error!(
+                "platform {:?}: the VM of system {} has the disk {} in {slot}, which this service \
+                 does not know. It may be a copy that a rebuild asked for, or somebody else's, \
+                 and is left as it is. Until it is removed from the VM in Proxmox, the system \
+                 cannot be rebuilt or deleted, and not started either unless the disk is unused",
+                machine.platform_name,
+                machine.system.0,
+                volume.as_ref().map_or("without a name", VolumeId::as_str)
+            );
+        }
+        Ok(())
+    }
+
     /// [`Self::runs`], and says whether the VM's guest agent answers. If not, ask
     /// again a little later; it fails if that takes too long.
     pub async fn boot(
@@ -440,7 +498,7 @@ impl MachineWork {
         os: &VolumeId,
         unused: Option<&VolumeId>,
     ) -> Result<bool, StepError> {
-        self.runs(job, machine, os, unused).await?;
+        self.runs(job, machine, os, Unused::Known(unused)).await?;
         // The first proof may be too old by now.
         let proven = self.prove(job, machine, Marks::Tags).await?;
         match proven.proxmox.agent_ping(&proven.owned).await {
@@ -671,16 +729,27 @@ pub(super) async fn run(agent: &AgentClient, command: &[&str]) -> Result<(i64, V
     Ok((done.exit_code, done.stdout))
 }
 
-/// The slot of a disk that is not known, if there is one. Known are `os` and the
-/// data disk of `machine`, each in its slot, one cloud-init drive of this VM,
-/// and in no slot `unused` and what rebuilds have left. An empty CD drive is no
-/// disk.
+/// The slot of a disk that is not known, if there is one.
 pub fn unknown_disk(
     machine: &Machine,
     os: Option<&VolumeId>,
     unused: Option<&VolumeId>,
     config: &VmConfig,
 ) -> Option<String> {
+    let mut unknown = unknown_disks(machine, os, unused, config).into_iter();
+    unknown.next().map(|(slot, _)| slot)
+}
+
+/// The disks that are not known, by their slots. Known are `os` and the data
+/// disk of `machine`, each in its slot, one cloud-init drive of this VM, and in
+/// no slot `unused` and what rebuilds have left. An empty CD drive is no disk.
+fn unknown_disks(
+    machine: &Machine,
+    os: Option<&VolumeId>,
+    unused: Option<&VolumeId>,
+    config: &VmConfig,
+) -> Vec<(String, Option<VolumeId>)> {
+    let mut unknown = Vec::new();
     let is_cloud_init = |volume: &VolumeId| machine.vmid.is_some_and(|v| is_of(volume, v));
     let mut cloud_inits = 0;
     for (slot, disk) in &config.disks {
@@ -697,13 +766,13 @@ pub fn unknown_disk(
             _ => false,
         };
         if !is_known {
-            return Some(slot.clone());
+            unknown.push((slot.clone(), disk.volume.clone()));
         }
     }
-    let mut others = config.unused.iter();
     let is_known = |volume: &VolumeId| Some(volume) == unused || machine.leftovers.contains(volume);
-    let unknown = others.find(|(_, volume)| !is_known(volume));
-    unknown.map(|(slot, _)| slot.clone())
+    let others = config.unused.iter().filter(|(_, volume)| !is_known(volume));
+    unknown.extend(others.map(|(slot, volume)| (slot.clone(), Some(volume.clone()))));
+    unknown
 }
 
 /// Whether Proxmox made the volume for this VMID: by its name.

@@ -11,6 +11,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use chrono::{DateTime, TimeDelta, Utc};
 use serde::Serialize;
+use serde_json::Value;
 use sqlx::postgres::PgRow;
 use sqlx::{FromRow, PgExecutor, Postgres, Row, Transaction};
 use uuid::Uuid;
@@ -74,6 +75,9 @@ pub struct Machine {
     /// OS disks that rebuilds have left, which may be in an unused slot until
     /// they are destroyed: see [`leftover`].
     pub leftovers: Vec<VolumeId>,
+    /// Those of the VM that this service did not know when it last looked: a
+    /// `slot` and a `volume` each. For an admin.
+    pub unknown_disks: Value,
     /// Whether the owner may have put something on the data disk.
     pub data_ready: bool,
     pub wanted: Wanted,
@@ -112,6 +116,7 @@ impl<'r> FromRow<'r, PgRow> for Machine {
             os_volume: volume("os_volume")?,
             data_volume: volume("data_volume")?,
             leftovers: checked(leftovers.collect())?,
+            unknown_disks: row.try_get("unknown_disks")?,
             data_ready: row.try_get("data_ready")?,
             wanted: row.try_get("wanted")?,
             power: row.try_get("power")?,
@@ -136,7 +141,8 @@ pub async fn find_all(
     let ids: Vec<Uuid> = systems.iter().map(|system| system.0).collect();
     let found: Vec<Machine> = sqlx::query_as(
         "SELECT m.*, p.name AS platform_name,
-                ARRAY(SELECT volume FROM leftovers l WHERE l.system_id = m.system_id
+                ARRAY(SELECT volume FROM leftovers l
+                      WHERE l.system_id = m.system_id AND NOT is_gone
                       ORDER BY since, volume) AS leftovers
          FROM machines m JOIN platforms p ON p.id = m.platform_id
          WHERE m.system_id = ANY($1)",
@@ -153,7 +159,8 @@ pub async fn find_all(
 pub async fn on_platform(db: impl PgExecutor<'_>, platform: Uuid) -> Result<Vec<Machine>> {
     sqlx::query_as(
         "SELECT m.*, p.name AS platform_name,
-                ARRAY(SELECT volume FROM leftovers l WHERE l.system_id = m.system_id
+                ARRAY(SELECT volume FROM leftovers l
+                      WHERE l.system_id = m.system_id AND NOT is_gone
                       ORDER BY since, volume) AS leftovers
          FROM machines m JOIN platforms p ON p.id = m.platform_id
          WHERE m.platform_id = $1",
@@ -447,6 +454,8 @@ pub struct MachineTiming {
     /// How long a call that was not answered may still take effect. More than any
     /// call may take.
     pub unanswered: Duration,
+    /// How long one try to destroy what a rebuild has left may take.
+    pub clean_up: Duration,
     /// How long the workspace may take to come up. Its image is pulled then.
     pub workspace: Duration,
     /// How long the set-up terminal is waited for while the system cannot be
@@ -477,6 +486,7 @@ impl Default for MachineTiming {
             enrol: minutes(9),
             shutdown: Duration::from_secs(90),
             unanswered: Duration::from_secs(25),
+            clean_up: minutes(2),
             workspace: minutes(19),
             set_up: minutes(5),
             unproven: minutes(10),

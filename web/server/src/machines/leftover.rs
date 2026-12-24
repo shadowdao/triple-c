@@ -11,10 +11,18 @@
 //! and from an unused slot. Rebuilds add the row for a disk that was the
 //! system's, or that they have seen to be their own copy.
 //!
+//! **Proxmox gives the name of a volume that is gone to the next one**, and that
+//! may be somebody's work. So a name that was once seen to be gone is never
+//! dropped again. Each drop is noted before it is sent, with the digest of the
+//! configuration that it is for: if nobody hears what became of it, the volume is
+//! still the same only if that digest is. In doubt it is left, and an admin is
+//! told. Each leftover is looked at every minute, however long the next try waits.
+//!
 //! The VM is protected again before a row goes, so that a crash in between is put
 //! right by the next try.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -22,13 +30,12 @@ use chrono::{DateTime, Utc};
 use futures_util::StreamExt;
 use sqlx::{PgExecutor, PgPool, Postgres, Transaction};
 use tokio::time::{sleep, timeout};
-use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use super::work::{unknown_disk, MachineWork, Place};
 use super::Machine;
 use crate::error::ApiError;
-use crate::jobs::StepError;
+use crate::jobs::{self, StepError};
 use crate::proxmox::{Change, Marks, NotOurs, Owned, PveError, TaskState, VmConfig, VolumeId};
 use crate::systems::{self, State, SystemId};
 use crate::AppState;
@@ -37,15 +44,23 @@ const EVERY: Duration = Duration::from_secs(60);
 /// The wait after a failure, doubled each time up to the second.
 const TRY_AGAIN: Duration = Duration::from_secs(60);
 const TRY_AGAIN_MOST: Duration = Duration::from_secs(24 * 60 * 60);
-/// How long one try may take.
-const LONGEST: Duration = Duration::from_secs(2 * 60);
-/// What must be left of the lease before a call: more than until it is made, for
-/// which the proof has to be good still, and what it can take then.
-const MARGIN: Duration = Duration::from_secs(45);
+/// How long a try has the VM to itself, counted from its last sign of life and
+/// anew before each change. More than such a call may take and may have an effect
+/// after that, and what the owner waits for at most if this process dies.
+const LEASE: Duration = Duration::from_secs(60);
+const RENEW: Duration = Duration::from_secs(15);
+/// How long after a drop that nobody heard of the same digest says that the volume
+/// is the same. Somebody could remove the disk by hand and put another into the
+/// slot, with a configuration that reads like the first; not so soon.
+const SURE: Duration = Duration::from_secs(5 * 60);
+/// How long a look may take that changes nothing.
+const LOOK: Duration = Duration::from_secs(30);
 /// How long the question for the lease may take. It stands between the last look
 /// at the VM and a call that cannot be undone, and without an answer that is not
 /// made.
 const ASK: Duration = Duration::from_secs(5);
+/// Like that of a job, this is within what the service has to stop.
+const GIVE_BACK: Duration = Duration::from_secs(2);
 /// How many systems are seen to together.
 const AT_ONCE: usize = 4;
 /// How many looks a try has. A good one needs four.
@@ -116,26 +131,86 @@ pub(super) async fn forget_gone(
     Ok(())
 }
 
+/// Whether somebody cleans up the system's VM right now. The caller has locked the
+/// system.
+pub(super) async fn is_under_way(db: impl PgExecutor<'_>, system: SystemId) -> Result<bool> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM leftovers
+             WHERE system_id = $1 AND lease_until > clock_timestamp())",
+    )
+    .bind(system)
+    .fetch_one(db)
+    .await
+    .context("cannot look for a clean-up")
+}
+
 /// Sees to what is due once a minute and whenever `AppState::wake_leftovers` is
-/// told, until `stopping`. It can be dropped at any time.
-pub async fn run(state: AppState, stopping: CancellationToken) {
-    let work = async {
-        loop {
-            once(&state).await;
+/// told, and looks at the rest every minute, until `AppState::stopping`. Returns
+/// once it has given back what it had, which does not take long.
+pub async fn run(state: AppState) {
+    let tries = async {
+        while !state.stopping.is_cancelled() {
+            try_all(&state).await;
             tokio::select! {
                 () = sleep(EVERY) => {}
                 () = state.wake_leftovers.notified() => {}
+                () = state.stopping.cancelled() => {}
             }
         }
     };
-    tokio::select! {
-        () = stopping.cancelled() => {}
-        () = work => {}
-    }
+    // On their own, since a try may take longer. They can be dropped at any time.
+    let looks = async {
+        loop {
+            look_at_all(&state).await;
+            sleep(EVERY).await;
+        }
+    };
+    let looks = async {
+        tokio::select! {
+            () = state.stopping.cancelled() => {}
+            () = looks => {}
+        }
+    };
+    tokio::join!(tries, looks);
 }
 
-/// Tries each that is due once.
+/// One look at each that waits, and one try of each that is due.
 pub async fn once(state: &AppState) {
+    look_at_all(state).await;
+    try_all(state).await;
+}
+
+/// Forgets what is gone, and changes no VM. For those that are not tried now, and
+/// for systems whose VM has a disk that nobody knows.
+async fn look_at_all(state: &AppState) {
+    let query = sqlx::query_as(
+        "SELECT m.system_id, clock_timestamp() FROM machines m
+         WHERE m.unknown_disks <> '[]' OR EXISTS (SELECT 1 FROM leftovers l
+             WHERE l.system_id = m.system_id
+                 AND l.not_before NOT BETWEEN clock_timestamp() - make_interval(secs => $1)
+                     AND clock_timestamp())",
+    );
+    let found = query.bind(EVERY.as_secs_f64()).fetch_all(&state.pool).await;
+    let systems: Vec<(SystemId, DateTime<Utc>)> = match found {
+        Ok(systems) => systems,
+        Err(error) => return tracing::error!("cannot look for leftovers: {error}"),
+    };
+    let each = systems.into_iter().map(|(system, since)| async move {
+        let work = MachineWork(state.clone());
+        match timeout(LOOK, work.forget_what_is_gone(system, since)).await {
+            Ok(Ok(())) => {}
+            // It is tried again soon, and Proxmox being away is known already.
+            Ok(Err(Failure(reason))) => {
+                tracing::debug!("system {}: cannot look for leftovers: {reason}", system.0)
+            }
+            Err(_) => tracing::debug!("system {}: looking for leftovers took too long", system.0),
+        }
+    });
+    let each = futures_util::stream::iter(each);
+    each.for_each_concurrent(AT_ONCE, |one| one).await;
+}
+
+async fn try_all(state: &AppState) {
     let due = match due(&state.pool).await {
         Ok(due) => due,
         Err(error) => return tracing::error!("{error:#}"),
@@ -149,6 +224,9 @@ pub async fn once(state: &AppState) {
     }
     let each = systems.into_iter().map(|(system, volumes)| async move {
         for volume in volumes {
+            if state.stopping.is_cancelled() {
+                return;
+            }
             if let Err(error) = try_one(state, system, &volume).await {
                 tracing::error!("{error:#}");
             }
@@ -179,6 +257,10 @@ struct Lease {
     token: Uuid,
     /// Whether an earlier try may have left the VM without its protection.
     was_open: bool,
+    /// For which configuration a drop was asked for, if it may have had an effect.
+    dropped_at: Option<String>,
+    /// Whether the name may be somebody else's by now.
+    is_gone: bool,
 }
 
 impl Lease {
@@ -189,53 +271,89 @@ impl Lease {
         let mut tx = pool.begin().await.context(context)?;
         // Whoever adds a job has it locked too, so either is seen by the other.
         systems::lock(&mut tx, system).await?;
-        let taken: Option<bool> = sqlx::query_scalar(
+        let taken: Option<(bool, bool, Option<String>)> = sqlx::query_as(
             "UPDATE leftovers SET lease = $3,
                  lease_until = clock_timestamp() + make_interval(secs => $4)
              WHERE system_id = $1 AND volume = $2 AND not_before <= clock_timestamp()
                  AND NOT EXISTS (SELECT 1 FROM jobs WHERE system_id = $1 AND state = 'waiting')
                  AND NOT EXISTS (SELECT 1 FROM leftovers
                      WHERE system_id = $1 AND lease_until > clock_timestamp())
-             RETURNING is_open",
+             RETURNING is_open, is_gone,
+                 -- No digest is empty.
+                 CASE WHEN dropped_since < clock_timestamp() - make_interval(secs => $5)
+                     THEN '' ELSE dropped_at END",
         )
         .bind(system)
         .bind(volume.as_str())
         .bind(token)
-        .bind((LONGEST + MARGIN).as_secs_f64())
+        .bind(LEASE.as_secs_f64())
+        .bind(SURE.as_secs_f64())
         .fetch_optional(&mut *tx)
         .await
         .context(context)?;
         tx.commit().await.context(context)?;
-        Ok(taken.map(|was_open| Lease {
+        Ok(taken.map(|(was_open, is_gone, dropped_at)| Lease {
             pool: pool.clone(),
             system,
             volume: volume.clone(),
             token,
             was_open,
+            dropped_at,
+            is_gone,
         }))
     }
 
     /// Whether a call that is made now ends before a job can begin. Asked before
     /// each one that changes something, since this process may have slept.
-    /// `opens`: it takes the protection away, which is noted.
+    /// What the call may do is noted: `opens`, that it takes the protection away,
+    /// and `dropped_at`, that it drops the volume.
     ///
     /// Nothing else may wait between the look at the VM and the call. `configure`
     /// sees to the rest right before it: the look is not older than
     /// [`crate::proxmox::PROOF_VALID`], and by its digest Proxmox refuses the call if
     /// anything in the configuration has changed since.
-    async fn is_good(&self, opens: bool) -> Result<bool> {
+    async fn is_good(&mut self, opens: bool, dropped_at: Option<String>) -> Result<bool> {
+        let is_drop = dropped_at.is_some();
+        // Also if there is no answer.
+        self.dropped_at = dropped_at.or(self.dropped_at.take());
         let asked = sqlx::query(
-            "UPDATE leftovers SET is_open = is_open OR $3
-             WHERE lease = $1 AND lease_until > clock_timestamp() + make_interval(secs => $2)",
+            "UPDATE leftovers SET is_open = is_open OR $3, dropped_at = $4,
+                 dropped_since = CASE WHEN $5 THEN clock_timestamp() ELSE dropped_since END,
+                 lease_until = clock_timestamp() + make_interval(secs => $2)
+             WHERE lease = $1 AND lease_until > clock_timestamp()",
         )
         .bind(self.token)
-        .bind(MARGIN.as_secs_f64())
+        .bind(LEASE.as_secs_f64())
         .bind(opens)
+        .bind(&self.dropped_at)
+        .bind(is_drop)
         .execute(&self.pool);
         let context = "cannot look whether a clean-up may go on";
         let done = timeout(ASK, asked).await.context(context)?;
         let done = done.context(context)?;
         Ok(done.rows_affected() == 1)
+    }
+
+    /// The drop had no effect, and will have none.
+    async fn not_dropped(&mut self) -> Result<()> {
+        sqlx::query("UPDATE leftovers SET dropped_at = NULL WHERE lease = $1")
+            .bind(self.token)
+            .execute(&self.pool)
+            .await
+            .context("cannot save that a leftover was not dropped")?;
+        self.dropped_at = None;
+        Ok(())
+    }
+
+    /// From now on the volume is not touched, also if there is one of its name.
+    async fn is_gone_now(&mut self) -> Result<()> {
+        self.is_gone = true;
+        sqlx::query("UPDATE leftovers SET is_gone = true WHERE lease = $1")
+            .bind(self.token)
+            .execute(&self.pool)
+            .await
+            .context("cannot save that a leftover is gone")?;
+        Ok(())
     }
 
     /// The volume is gone, and the VM is protected.
@@ -258,7 +376,8 @@ impl Lease {
                  not_before = clock_timestamp() + make_interval(secs =>
                      CASE WHEN $3 THEN $4 ELSE least($4 * 2::float8 ^ least(l.tries, 30), $5) END),
                  lease = CASE WHEN $6 THEN NULL ELSE l.lease END,
-                 lease_until = CASE WHEN $6 THEN NULL ELSE l.lease_until END
+                 lease_until = CASE WHEN $6 THEN NULL
+                     ELSE clock_timestamp() + make_interval(secs => $7) END
              FROM leftovers old
              WHERE l.lease = $1 AND old.system_id = l.system_id AND old.volume = l.volume
              RETURNING old.error",
@@ -269,10 +388,43 @@ impl Lease {
         .bind(TRY_AGAIN.as_secs_f64())
         .bind(TRY_AGAIN_MOST.as_secs_f64())
         .bind(is_over)
+        .bind(LEASE.as_secs_f64())
         .fetch_optional(&self.pool)
         .await
         .context("cannot save why a leftover is still there")?;
         Ok(before.is_some_and(|before| before.as_deref() != Some(reason)))
+    }
+}
+
+/// Keeps the lease for as long as this is asked for.
+async fn keep(pool: &PgPool, token: Uuid) {
+    loop {
+        sleep(RENEW).await;
+        let renewed = sqlx::query(
+            "UPDATE leftovers SET lease_until = clock_timestamp() + make_interval(secs => $2)
+             WHERE lease = $1 AND lease_until > clock_timestamp()",
+        )
+        .bind(token)
+        .bind(LEASE.as_secs_f64())
+        .execute(pool);
+        // Whether it is still good is asked before each change.
+        if let Ok(Err(error)) = timeout(ASK, renewed).await {
+            tracing::warn!("cannot keep a clean-up's lease: {error}");
+        }
+    }
+}
+
+/// For the end of the service: the next one, or a job, can begin at once.
+async fn give_back(pool: &PgPool, token: Uuid, is_open: bool) {
+    let update = sqlx::query(
+        "UPDATE leftovers SET lease = NULL, lease_until = NULL, is_open = $2 WHERE lease = $1",
+    )
+    .bind(token)
+    .bind(is_open)
+    .execute(pool);
+    // If this fails, the lease runs out by itself.
+    if !matches!(timeout(GIVE_BACK, update).await, Ok(Ok(_))) {
+        tracing::warn!("cannot give back a clean-up's lease");
     }
 }
 
@@ -312,17 +464,32 @@ impl From<StepError> for Failure {
 }
 
 async fn try_one(state: &AppState, system: SystemId, volume: &VolumeId) -> Result<()> {
-    let Some(lease) = Lease::take(&state.pool, system, volume).await? else {
+    let Some(mut lease) = Lease::take(&state.pool, system, volume).await? else {
         return Ok(());
     };
     let work = MachineWork(state.clone());
     // Until the VM was looked at, it is as an earlier try has left it.
     let mut is_open = lease.was_open;
-    let tried = timeout(LONGEST, work.clean_up(&lease, &mut is_open)).await;
-    let is_over = tried.is_ok();
+    let (token, longest) = (lease.token, state.machine_timing.clean_up);
+    // Whether a call was made that may still take effect.
+    let is_calling = AtomicBool::new(false);
+    let tried = tokio::select! {
+        tried = timeout(longest, work.clean_up(&mut lease, &mut is_open, &is_calling)) => tried,
+        () = keep(&state.pool, token) => return Ok(()),
+        () = state.stopping.cancelled() => {
+            if !is_calling.load(Ordering::Relaxed) {
+                give_back(&state.pool, token, is_open).await;
+            }
+            return Ok(());
+        }
+    };
+    let is_over = !is_calling.load(Ordering::Relaxed);
     match tried.unwrap_or_else(|_| Err(Failure::new("it took too long"))) {
         Ok(()) => lease.done().await?,
-        Err(Failure(reason)) => {
+        Err(Failure(mut reason)) => {
+            if is_open {
+                reason.push_str("; the VM may be without its protection in Proxmox until then");
+            }
             if lease.failed(&reason, is_open, is_over).await? {
                 tracing::error!(
                     "system {}: the disk {volume} that a rebuild has left cannot be destroyed so \
@@ -340,15 +507,22 @@ async fn try_one(state: &AppState, system: SystemId, volume: &VolumeId) -> Resul
 impl MachineWork {
     /// One change after each look, until the volume is gone and the VM protected.
     /// After the first thing that is wrong only the protection is put back.
-    async fn clean_up(&self, lease: &Lease, is_open: &mut bool) -> Result<(), Failure> {
+    async fn clean_up(
+        &self,
+        lease: &mut Lease,
+        is_open: &mut bool,
+        is_calling: &AtomicBool,
+    ) -> Result<(), Failure> {
         let state = self.state();
         let active = systems::enrolled(&state.pool, lease.system, None).await;
         if let Some((credential, State::Active)) = active.map_err(ApiError::from)? {
             // The rebuild tells it so too, unless the database was away for long.
             state.hub.activate(lease.system, credential);
         }
-        let machine = self.machine(lease.system).await?;
+        let mut machine = self.machine(lease.system).await?;
         let place = self.place(&machine).await?;
+        // Whether Proxmox said that the drop is done.
+        let mut is_done = false;
         let mut failure: Option<Failure> = None;
         for _ in 0..MOST_LOOKS {
             let owned = match self.look_at(&place).await {
@@ -357,13 +531,38 @@ impl MachineWork {
             };
             let config = owned.config();
             *is_open = !config.is_protected;
-            // Any change would make it.
-            if config.has_pending_disk() {
-                let error = "a change to one of the machine's disks is pending";
-                return Err(failure.unwrap_or(Failure::new(error)));
-            }
             let mut unused = config.unused.iter();
             let slot = unused.find(|(_, unused)| **unused == lease.volume);
+            if !lease.is_gone {
+                let is_same = lease.dropped_at.as_deref() == Some(config.digest.as_str());
+                match (slot, &lease.dropped_at) {
+                    (None, _) => lease.is_gone_now().await.map_err(ApiError::from)?,
+                    (Some(_), None) => {}
+                    (Some(_), Some(_)) if is_same && !is_done => {
+                        lease.not_dropped().await.map_err(ApiError::from)?;
+                    }
+                    (Some((slot, volume)), Some(_)) => {
+                        lease.is_gone_now().await.map_err(ApiError::from)?;
+                        tracing::error!(
+                            "system {}: Proxmox was asked to destroy the disk {volume} that a \
+                             rebuild has left, and it is not certain that the one of this name \
+                             in {slot} is still that. It is left as it is: look whose it is",
+                            lease.system.0
+                        );
+                    }
+                }
+            }
+            if lease.is_gone && slot.is_some() {
+                machine.leftovers.retain(|volume| *volume != lease.volume);
+                self.save_unknown(&machine, None, config).await?;
+            }
+            let slot = slot.filter(|_| !lease.is_gone);
+            // Any change would make it.
+            if config.has_pending_disk() {
+                let error = "a change to one of the machine's disks is pending, and any other \
+                             would make it: complete or revert it in Proxmox";
+                return Err(failure.unwrap_or(Failure::new(error)));
+            }
             if let (Some(_), None) = (slot, &failure) {
                 failure = in_the_way(&place, &owned, &machine, &lease.volume)
                     .await
@@ -380,12 +579,61 @@ impl MachineWork {
                 None => return Ok(()),
             };
             *is_open |= change == Change::Protection(false);
-            if let Err(error) = self.change_vm(lease, &place, &owned, change).await {
-                failure.get_or_insert(error);
+            let is_drop = matches!(change, Change::DropUnused { .. });
+            is_calling.store(true, Ordering::Relaxed);
+            let changed = self.change_vm(lease, &place, &owned, change).await;
+            is_calling.store(false, Ordering::Relaxed);
+            match changed {
+                Ok(()) => is_done |= is_drop,
+                Err(error) => _ = failure.get_or_insert(error),
             }
         }
         let error = "the machine's configuration changes all the time";
         Err(failure.unwrap_or(Failure::new(error)))
+    }
+
+    /// Asked for since `since`, by the database's clock.
+    async fn forget_what_is_gone(
+        &self,
+        system: SystemId,
+        since: DateTime<Utc>,
+    ) -> Result<(), Failure> {
+        let pool = &self.state().pool;
+        let machine = self.machine(system).await?;
+        let Place { proxmox, expected } = self.place(&machine).await?;
+        let owned = proxmox.prove(&expected, Marks::Tags).await?;
+        let config = owned.config();
+        let there: Vec<&str> = config.unused.values().map(VolumeId::as_str).collect();
+        // One that was added since may be missing in what was looked at. And if
+        // the VM is not protected, that has to be put right before the row goes.
+        let context = "cannot forget what a rebuild had left";
+        let forgotten = sqlx::query(
+            "DELETE FROM leftovers WHERE system_id = $1 AND volume <> ALL($2) AND since < $3
+                 AND $4 AND (lease_until IS NULL OR lease_until <= clock_timestamp())",
+        )
+        .bind(system)
+        .bind(&there)
+        .bind(since)
+        .bind(config.is_protected);
+        let forgotten = forgotten.execute(pool).await.context(context);
+        forgotten.map_err(ApiError::from)?;
+        let noted = sqlx::query(
+            "UPDATE leftovers SET is_gone = true, not_before = clock_timestamp()
+             WHERE system_id = $1 AND volume <> ALL($2) AND since < $3 AND NOT is_gone
+                 AND (lease_until IS NULL OR lease_until <= clock_timestamp())",
+        )
+        .bind(system)
+        .bind(&there)
+        .bind(since);
+        let noted = noted.execute(pool).await.context(context);
+        noted.map_err(ApiError::from)?;
+        // While a job is at work, its own disks may be among them.
+        let was_busy = jobs::was_busy(pool, system, since).await;
+        if !was_busy.map_err(ApiError::from)? {
+            let machine = self.machine(system).await?;
+            self.save_unknown(&machine, None, config).await?;
+        }
+        Ok(())
     }
 
     /// Once no task of the VM is under way and nobody has it locked.
@@ -406,14 +654,17 @@ impl MachineWork {
     /// Makes one change, and waits until it can have no effect any more.
     async fn change_vm(
         &self,
-        lease: &Lease,
+        lease: &mut Lease,
         place: &Place,
         owned: &Owned,
         change: Change,
     ) -> Result<(), Failure> {
         let timing = self.state().machine_timing;
         let opens = change == Change::Protection(false);
-        if !lease.is_good(opens).await.map_err(ApiError::from)? {
+        let is_drop = matches!(change, Change::DropUnused { .. });
+        let digest = is_drop.then(|| owned.config().digest.to_string());
+        let is_good = lease.is_good(opens, digest).await;
+        if !is_good.map_err(ApiError::from)? {
             return Err(Failure::new("internal error"));
         }
         let changes = [change];
@@ -421,8 +672,10 @@ impl MachineWork {
             Ok(None) => return Ok(()),
             Ok(Some(task)) => task,
             Err(error) => {
-                if !super::work::is_answer(error) {
-                    sleep(timing.unanswered).await;
+                match super::work::is_answer(error) {
+                    false => sleep(timing.unanswered).await,
+                    true if is_drop => lease.not_dropped().await.map_err(ApiError::from)?,
+                    true => {}
                 }
                 return Err(error.into());
             }

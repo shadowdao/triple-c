@@ -543,10 +543,20 @@ disk that a snapshot has. An administrator removes the snapshot in Proxmox first
 
 The disk with the machine that is not used any more is destroyed after the rebuild, while the system
 is in use. If Proxmox refuses that, the system is not affected and can be rebuilt again. The service
-tries again, up to once a day, and `/api/admin/systems` shows such disks as `leftovers`, with the
-reason. A disk that the service does not know is never destroyed. If a rebuild finds one in an
-unused slot while it goes back, the log names it, and the system is not started, rebuilt or deleted
-afterwards until an administrator has removed that disk from the VM.
+tries again, at last once a day, and `/api/admin/systems` shows such disks as `leftovers`, with the
+reason. If the reason says that the VM is without its protection, it can be destroyed by mistake in
+Proxmox until that is put right.
+
+**If you remove a leftover by hand, add a disk to that VM only once `/api/admin/systems` no longer
+lists the leftover**, which takes about a minute. Proxmox gives the name of a disk that is gone to the
+next one, and until then the service takes a disk of that name for the leftover and destroys it.
+
+A disk that the service does not know is never destroyed. If it is not certain that a disk is still
+the leftover, for example because the service stopped in the middle, it is not destroyed either.
+`/api/admin/systems` shows such disks as `unknown_disks`, with their slot, and the log names them.
+While one is in an unused slot, the system can be started and stopped, but not rebuilt or deleted;
+with one in any other slot it is not started either. Look whose disk it is, and remove it from the VM
+in Proxmox.
 
 `POST /api/systems/ID/disconnect` works meanwhile too. It shuts out both machines, and only another
 rebuild lets the system in again.

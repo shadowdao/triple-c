@@ -24,7 +24,7 @@ use super::work::{
     forget, internal, is_enough, is_unlocked, refused, unknown_disk, MachineWork, Place, Proven,
     Tried,
 };
-use super::{set_up, Machine};
+use super::{leftover, set_up, Machine};
 use crate::jobs::{self, Job, JobKind, Next, Phase, Running, StepError, To};
 use crate::proxmox::{Change, NotOurs, Power};
 use crate::reconcile;
@@ -70,6 +70,11 @@ pub(crate) async fn may_be_forgotten(
     is_away: bool,
 ) -> anyhow::Result<Result<(), String>> {
     set_up::go_ahead(tx, system).await?;
+    if leftover::is_under_way(&mut **tx, system).await? {
+        let why = "a disk that a rebuild has left is being removed from its machine: try again in \
+                   a minute";
+        return Ok(Err(why.into()));
+    }
     let job = jobs::unfinished(&mut **tx, system).await?;
     let is_being_deleted = job.as_ref().is_some_and(|job| job.kind == JobKind::Delete);
     if !is_being_deleted {
@@ -165,6 +170,7 @@ impl MachineWork {
                 let Some(slot) = unknown_disk(&machine, os, None, proven.config()) else {
                     return Ok(Found::Ours(Box::new(proven)));
                 };
+                self.save_unknown(&machine, None, proven.config()).await?;
                 let what = format!("it has a disk in {slot} that this service does not know");
                 return Ok(left_alone(job, &machine, &what, ""));
             }

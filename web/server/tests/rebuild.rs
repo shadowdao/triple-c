@@ -136,6 +136,7 @@ async fn an_image_that_does_not_start_goes_back() {
     assert!(error.contains("workspace did not come up"), "{error}");
     assert_old(&site, &before, "").await;
     assert_eq!(site.proxmox.destroyed().len(), 1);
+    is_connected(&site, &before).await;
     assert_eq!(shown(&site, &before).await, ("running".into(), error));
 
     // The next one is not taken in by what is left, though its disk has the name
@@ -924,6 +925,7 @@ async fn a_system_with_a_snapshot_is_not_rebuilt() {
     );
     assert_eq!(changes(&site, &before), [""; 0]);
     assert_eq!(site.proxmox.config(FIRST), config);
+    is_connected(&site, &before).await;
     assert_eq!(shown(&site, &before).await, ("running".into(), error));
     assert_eq!(credential(&site, system).await, before.credential);
     is_connected(&site, &before).await;
@@ -1002,8 +1004,8 @@ async fn a_disk_that_the_job_has_not_seen_to_be_its_copy_is_left() {
     assert_eq!(site.proxmox.read(&theirs).as_deref(), Some(&b"theirs"[..]));
     assert_eq!(site.proxmox.config(FIRST)["unused0"], theirs);
     // The owner has the machine from before, and not a wait for somebody.
-    assert_eq!(shown(&site, &before).await.0, "running");
     is_connected(&site, &before).await;
+    assert_eq!(shown(&site, &before).await.0, "running");
     let os = site.proxmox.volume(FIRST, "scsi0");
     assert_eq!(os.as_ref(), Some(&before.os));
 
@@ -1035,8 +1037,8 @@ async fn the_old_machine_runs_again_though_the_copy_cannot_be_destroyed() {
     site.proxmox.refuse("protection=", usize::MAX);
     site.proxmox.refuse("delete=", usize::MAX);
     let error = fails(&site, &before).await;
-    assert_eq!(shown(&site, &before).await, ("running".into(), error));
     is_connected(&site, &before).await;
+    assert_eq!(shown(&site, &before).await, ("running".into(), error));
     leftover::once(site.state()).await;
     assert_eq!(shown(&site, &before).await.0, "running");
     clean_up_is_due(&site).await;
