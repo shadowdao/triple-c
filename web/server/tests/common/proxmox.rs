@@ -685,6 +685,12 @@ impl FakeProxmox {
         self.lock().files.get(&(os, path.into())).cloned()
     }
 
+    /// Puts a file into the VM.
+    pub fn put_file(&self, vmid: u32, path: &str, content: &str) {
+        let os = self.volume(vmid, "scsi0").expect("it has no OS disk");
+        self.lock().files.insert((os, path.into()), content.into());
+    }
+
     /// A rule before the others, as somebody else could make it.
     pub fn set_firewall_rule(&self, vmid: u32, dest: &str) {
         let rule = [("type", "out"), ("action", "ACCEPT"), ("dest", dest)];

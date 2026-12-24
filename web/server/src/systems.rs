@@ -530,8 +530,8 @@ pub async fn revoke_all(tx: &mut Transaction<'_, Postgres>, system: SystemId) ->
     Ok(done.rows_affected())
 }
 
-/// Locks the system's row until `tx` ends.
-async fn lock(tx: &mut Transaction<'_, Postgres>, system: SystemId) -> Result<()> {
+/// Locks the system's row until `tx` ends. Nobody enrols as it meanwhile.
+pub async fn lock(tx: &mut Transaction<'_, Postgres>, system: SystemId) -> Result<()> {
     sqlx::query("SELECT 1 FROM systems WHERE id = $1 FOR UPDATE")
         .bind(system)
         .execute(&mut **tx)

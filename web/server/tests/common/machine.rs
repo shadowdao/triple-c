@@ -214,13 +214,18 @@ impl Machine {
     }
 
     /// Goes on with `socket`, on which nothing has been said yet.
-    pub async fn on(mut socket: Socket, agent: Agent) -> Machine {
-        socket.send(hello(AGENT_TOKEN)).await.unwrap();
+    pub async fn on(socket: Socket, agent: Agent) -> Machine {
+        Machine::try_on(socket, agent).await.expect("no welcome")
+    }
+
+    /// `None` if the connection ends before the welcome.
+    pub async fn try_on(mut socket: Socket, agent: Agent) -> Option<Machine> {
+        socket.send(hello(AGENT_TOKEN)).await.ok()?;
         match soon(socket.next()).await {
             Some(Ok(Message::Text(welcome))) => {
                 assert_eq!(welcome.as_str(), format!("{{\"version\":{VERSION}}}"))
             }
-            other => panic!("no welcome: {other:?}"),
+            _ => return None,
         }
         let seen = Arc::<Mutex<_>>::default();
         let link = Link {
@@ -231,7 +236,7 @@ impl Machine {
             let on_stream = move |stream| agent(stream);
             drive_connector(MessageIo::new(link), Timing::default(), on_stream).await;
         });
-        Machine { task, seen }
+        Some(Machine { task, seen })
     }
 
     pub fn is_connected(&self) -> bool {

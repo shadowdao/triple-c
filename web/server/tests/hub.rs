@@ -443,10 +443,12 @@ async fn activation_moves_the_live_connection_over() {
     let mut old = setup.machine(&active, "old").await;
     let new = setup.machine(&pending, "new").await;
     let agent = hub.pending_agent(system).unwrap();
+    assert_eq!(name(hub.agent_with(credential)).await, "new");
 
     setup.activate(system, credential).await;
 
     assert_eq!(name(hub.agent(system)).await, "new");
+    assert_eq!(name(hub.agent_with(credential)).await, "new");
     assert_not_connected(hub.pending_agent(system));
     assert_eq!(shown(&old.closed().await), ENDED);
     assert!(new.is_connected());

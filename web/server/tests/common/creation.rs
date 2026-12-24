@@ -58,6 +58,11 @@ pub struct Inside {
     pub files: Vec<Value>,
     /// So many files are deleted without a word, as if they were bad.
     pub ignores: usize,
+    /// VMs read files, but do not enrol with them yet.
+    pub waits: bool,
+    /// Each file gets a new credential, as if the VM had lost the one it has.
+    /// The real connector keeps its own.
+    pub forgets: bool,
 }
 
 pub struct Site {
@@ -273,7 +278,8 @@ pub fn run_vms(proxmox: &FakeProxmox, setup: &Setup) -> Arc<Mutex<Inside>> {
 }
 
 /// What the template's programs do in a VM: enrol with each file that comes, and
-/// stay connected with the credential, which is on the OS disk.
+/// stay connected with the credential, which is on the OS disk. A connection
+/// that ends is made again, and a token that is refused is left out.
 async fn run_vm(started: Started, address: SocketAddr, agent: Agent, inside: Arc<Mutex<Inside>>) {
     let off = started.off.clone();
     let work = async {
@@ -281,15 +287,22 @@ async fn run_vm(started: Started, address: SocketAddr, agent: Agent, inside: Arc
             return;
         };
         let known = inside.lock().unwrap().credentials.get(&disk).cloned();
-        let mut machine = match known {
-            Some(credential) => connect(address, &with_credential(&credential), &agent).await,
-            None => None,
-        };
-        let mut last = started.proxmox.file(started.vmid, ENROL_FILE);
-        if machine.is_none() {
-            last = None;
+        let mut last = None;
+        if known.is_some() {
+            last = started.proxmox.file(started.vmid, ENROL_FILE);
         }
+        // None once it was refused, until there is another file.
+        let mut credential = known;
+        let mut machine: Option<Machine> = None;
         loop {
+            if let Some(mine) = &credential {
+                if !machine.as_ref().is_some_and(Machine::is_connected) {
+                    match connect(address, &with_credential(mine), &agent).await {
+                        Ok(new) => machine = new,
+                        Err(Refused) => credential = None,
+                    }
+                }
+            }
             tokio::time::sleep(Duration::from_millis(2)).await;
             let file = started.proxmox.file(started.vmid, ENROL_FILE);
             if file == last {
@@ -297,24 +310,33 @@ async fn run_vm(started: Started, address: SocketAddr, agent: Agent, inside: Arc
             }
             last = file.clone();
             let file: Value = serde_json::from_str(&file.unwrap_or_default()).unwrap();
-            let is_ignored = {
+            let (is_ignored, forgets) = {
                 let mut inside = inside.lock().unwrap();
                 inside.files.push(file.clone());
                 let is_ignored = inside.ignores > 0;
                 inside.ignores = inside.ignores.saturating_sub(1);
-                is_ignored
+                (is_ignored, inside.forgets)
             };
             if is_ignored {
                 continue;
             }
-            let credential = new_credential();
-            let authorization = with_token(file["token"].as_str().unwrap(), &credential);
-            drop(machine.take());
-            machine = connect(address, &authorization, &agent).await;
-            if machine.is_some() {
-                let mut inside = inside.lock().unwrap();
-                inside.credentials.insert(disk.clone(), credential);
+            while inside.lock().unwrap().waits {
+                tokio::time::sleep(Duration::from_millis(1)).await;
             }
+            drop(machine.take());
+            let saved = inside.lock().unwrap().credentials.get(&disk).cloned();
+            let mine = saved.clone().filter(|_| !forgets);
+            let mine = mine.unwrap_or_else(new_credential);
+            let authorization = with_token(file["token"].as_str().unwrap(), &mine);
+            credential = match connect(address, &authorization, &agent).await {
+                Ok(new) => {
+                    machine = new;
+                    let mut inside = inside.lock().unwrap();
+                    inside.credentials.insert(disk.clone(), mine.clone());
+                    Some(mine)
+                }
+                Err(Refused) => saved,
+            };
         }
     };
     tokio::select! {
@@ -323,7 +345,17 @@ async fn run_vm(started: Started, address: SocketAddr, agent: Agent, inside: Arc
     }
 }
 
-async fn connect(address: SocketAddr, authorization: &str, agent: &Agent) -> Option<Machine> {
-    let socket = try_dial(address, authorization).await.ok()?;
-    Some(Machine::on(socket, agent.clone()).await)
+/// What it proves itself with is not good.
+struct Refused;
+
+/// `None` if the service let it in, but gave the connection up at once.
+async fn connect(
+    address: SocketAddr,
+    authorization: &str,
+    agent: &Agent,
+) -> Result<Option<Machine>, Refused> {
+    let socket = try_dial(address, authorization)
+        .await
+        .map_err(|_| Refused)?;
+    Ok(Machine::try_on(socket, agent.clone()).await)
 }

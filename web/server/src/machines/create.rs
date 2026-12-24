@@ -431,22 +431,26 @@ impl MachineWork {
     async fn enrol(&self, job: &mut Running) -> Tried {
         let machine = self.machine(job.system).await?;
         match self.enrolled(job, None, !machine.data_ready).await? {
-            Some(credential) => {
-                note(job, "credential", &credential.0);
-                Ok(To::Step(VERIFY).into())
-            }
+            Some(_) => Ok(To::Step(VERIFY).into()),
             None => self.again(),
         }
     }
 
+    /// Makes sure that the machine works, and makes its credential the active
+    /// one.
+    ///
+    /// The machine may enrol once more at any time: a second token can have been
+    /// on its way while it used the first. Its newest credential is then only a
+    /// pending one, but the one that it has: there is no older machine here that
+    /// is worth keeping.
     async fn verify(&self, job: &mut Running) -> Tried {
         let machine = self.machine(job.system).await?;
         let enrolled = systems::enrolled(&self.state().pool, job.system, None).await;
-        if enrolled.map_err(internal)?.is_none() {
+        let Some((credential, _)) = enrolled.map_err(internal)? else {
             let reason = "the system was disconnected before it was ready";
             return Err(StepError::Fail(reason.into()));
-        }
-        let agent = self.state().hub.agent(job.system).ok();
+        };
+        let agent = self.state().hub.agent_with(credential).ok();
         if !self.is_up(job, agent.as_ref()).await? {
             return self.again();
         }
@@ -465,6 +469,17 @@ impl MachineWork {
         .await
         .context("cannot save what a system can reach")
         .map_err(internal)?;
+        let locked = systems::lock(&mut tx, job.system).await;
+        locked.map_err(internal)?;
+        let newest = systems::enrolled(&mut *tx, job.system, None).await;
+        if newest.map_err(internal)?.map(|(newest, _)| newest) != Some(credential) {
+            // It was another that was found well.
+            return self.again();
+        }
+        // Also if it is active already: a token that was not used must not be
+        // good any more.
+        let activated = systems::activate(&mut tx, credential).await;
+        activated.map_err(internal)?;
         // From here on the disk may hold what somebody put there.
         sqlx::query(
             "UPDATE machines SET data_ready = true, power = $2, power_since = $3, failure = NULL
@@ -477,9 +492,11 @@ impl MachineWork {
         .await
         .context("cannot save that a machine is ready")
         .map_err(internal)?;
+        let (hub, system) = (self.state().hub.clone(), job.system);
         Ok(Next {
+            to: To::Done,
             tx: Some(tx),
-            ..To::Done.into()
+            after: Some(Box::new(move || hub.activate(system, credential))),
         })
     }
 

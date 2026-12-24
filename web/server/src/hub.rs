@@ -251,10 +251,20 @@ impl Hub {
         self.find(system, State::Pending)
     }
 
+    /// The agent on the machine with this credential, whether that is the active
+    /// one or not. Never for what the owner asks for.
+    pub fn agent_with(&self, credential: CredentialId) -> Result<AgentClient, ApiError> {
+        self.find_by(|caller| caller.credential == credential)
+    }
+
     fn find(&self, system: SystemId, state: State) -> Result<AgentClient, ApiError> {
+        self.find_by(|caller| caller.system == system && caller.state == state)
+    }
+
+    fn find_by(&self, is_it: impl Fn(&Caller) -> bool) -> Result<AgentClient, ApiError> {
         let connections = self.lock();
         let mut live = connections.live.iter();
-        let found = live.find(|c| c.caller.system == system && c.caller.state == state);
+        let found = live.find(|connection| is_it(&connection.caller));
         Ok(found.ok_or(AgentError::NotConnected)?.agent.clone())
     }
 

@@ -413,6 +413,10 @@ impl MachineWork {
     /// there is none yet, sees to it that the VM has a good token, and is to be
     /// called again a little later; it fails if that takes too long.
     ///
+    /// The credential may be a pending one, and the machine may enrol once more
+    /// after this, with a token that was on its way. Whoever verifies the machine
+    /// asks again for the newest, and for its agent with `Hub::agent_with`.
+    ///
     /// The VM deletes a file that it does not like without a word, so only a
     /// missing enrolment tells that something is wrong.
     pub async fn enrolled(
