@@ -14,7 +14,7 @@ use triple_c_web::auth::{session, Access, CurrentUser};
 use triple_c_web::error::ApiError;
 use triple_c_web::hub::Registration;
 use triple_c_web::routes::{router, router_from, table, Route, NO_BODY};
-use triple_c_web::systems::{Caller, CredentialId, State as Standing};
+use triple_c_web::systems::{Caller, CredentialId, State as Standing, SystemId};
 use triple_c_web::AppState;
 use uuid::Uuid;
 
@@ -121,9 +121,16 @@ async fn fixture_for(
             let body = match path {
                 "/api/systems/{id}/secrets" => json!({ "secret_ids": [] }),
                 "/api/systems/{id}/setup" => json!({ "repos": [], "script": "make" }),
-                _ => json!({}),
+                // What deleting it asks for, and nobody else looks at.
+                _ => json!({ "name": name }),
             };
             (path.replace("{id}", &system.0.to_string()), body)
+        }
+        "/api/systems/{id}/start" | "/api/systems/{id}/stop" => {
+            let name = Uuid::new_v4().simple().to_string();
+            let system = add_system(pool, owner, &name).await;
+            add_machine(pool, system).await;
+            (path.replace("{id}", &system.0.to_string()), json!({}))
         }
         TEST_OBJECT | "/api/secrets/{id}" => {
             let id = Uuid::new_v4();
@@ -142,6 +149,27 @@ async fn fixture_for(
         _ => panic!("no fixture for {path}: add one, so that its ownership check is tested"),
     };
     (url, body, None)
+}
+
+/// A machine for the system, on a platform of its own that nobody asks.
+async fn add_machine(pool: &PgPool, system: SystemId) {
+    sqlx::query(
+        "WITH platform AS (
+             INSERT INTO platforms
+                 (id, name, url, sealed, node, pool, storage, bridge, template_vmid, vmid_first,
+                  vmid_last, network, image, max_running_cores, max_running_memory_mib, enabled)
+             VALUES ($1, $1::text, 'https://127.0.0.1:1/', '\\x01', 'node1', 'tcw', 'local',
+                     'vmbr0', 9000, 8200, 8209, '{\"addressing\": \"dhcp\"}', 'image', 8, 8192, true)
+             RETURNING id)
+         INSERT INTO machines
+             (system_id, platform_id, cores, memory_mib, data_gib, image, vmid, data_ready, wanted)
+         SELECT $2, id, 1, 2048, 1, 'image', 8200, true, 'stopped' FROM platform",
+    )
+    .bind(Uuid::new_v4())
+    .bind(system)
+    .execute(pool)
+    .await
+    .unwrap();
 }
 
 /// `path` with every parameter replaced by a new id.

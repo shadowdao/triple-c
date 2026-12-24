@@ -13,7 +13,9 @@ mod types;
 
 pub use change::{Allowed, Change, Firewall, IpConfig};
 pub use client::{Bridge, Number, Proxmox, MAX_FILE};
-pub use proof::{description, tags, Expected, Marks, Owned, PROOF_VALID};
+pub use proof::{
+    description, installation_tag, is_mark, tags, Expected, Marks, Owned, PROOF_VALID,
+};
 pub use types::{
     ApiToken, BridgeName, Digest, Disk, Listed, Mac, Malformed, Net0, NodeName, Permissions, Power,
     StorageId, StorageState, TagRules, TaskState, Upid, Version, VmConfig, Vmid, VolumeId,

@@ -383,6 +383,67 @@ async fn creating_a_system_needs_authority_when_it_is_done() {
     }
 }
 
+/// Also what an admin does with somebody else's system.
+#[tokio::test]
+async fn starting_stopping_and_deleting_need_authority_when_they_are_done() {
+    let site = Site::new().await;
+    let system = site.created("box").await;
+    let row = site.row(system).await;
+    for (method, path, is_admin) in [
+        (Method::POST, "systems/{id}/start", false),
+        (Method::POST, "systems/{id}/stop", false),
+        (Method::DELETE, "systems/{id}", false),
+        (Method::POST, "admin/systems/{id}/stop", true),
+        (Method::DELETE, "admin/systems/{id}", true),
+        (Method::POST, "admin/systems/{id}/forget", true),
+    ] {
+        let mut losses = vec![
+            ("UPDATE users SET blocked = true", StatusCode::UNAUTHORIZED),
+            ("DELETE FROM sessions", StatusCode::UNAUTHORIZED),
+        ];
+        if is_admin {
+            losses.push(("UPDATE users SET is_admin = false", StatusCode::FORBIDDEN));
+        }
+        for (lose, expected) in losses {
+            let again = "UPDATE users SET blocked = false, is_admin = (subject = 'boss')";
+            sqlx::query(again).execute(site.pool()).await.unwrap();
+            let boss = "INSERT INTO users (id, issuer, subject, is_admin)
+                        VALUES (gen_random_uuid(), 'https://id.example.com', 'boss', true)
+                        ON CONFLICT DO NOTHING";
+            sqlx::query(boss).execute(site.pool()).await.unwrap();
+            let user = match is_admin {
+                true => sqlx::query_scalar("SELECT id FROM users WHERE subject = 'boss'")
+                    .fetch_one(site.pool())
+                    .await
+                    .unwrap(),
+                false => site.setup.ann,
+            };
+            let client = site.setup.client(user).await;
+            let (jobs, entries) = (
+                count(site.pool(), "jobs").await,
+                count(site.pool(), "activity").await,
+            );
+            let url = format!("/api/{}", path.replace("{id}", &system.0.to_string()));
+            let pending = Pending::start(&site.setup.router, &client, method.clone(), url).await;
+            sqlx::query(sqlx::AssertSqlSafe(lose.to_owned()))
+                .execute(site.pool())
+                .await
+                .unwrap();
+            let body = match method == Method::DELETE || path.ends_with("/forget") {
+                true => json!({ "name": "box" }).to_string(),
+                false => String::new(),
+            };
+            let reply = pending.finish(body).await;
+            assert_eq!(reply.status, expected, "{path}: {lose}");
+            assert_eq!(count(site.pool(), "jobs").await, jobs, "{path}: {lose}");
+            assert_eq!(count(site.pool(), "activity").await, entries, "{path}");
+            assert_eq!(site.good_credentials(system).await, 1, "{path}: {lose}");
+        }
+    }
+    assert_eq!(site.row(system).await.wanted, row.wanted);
+    site.finish().await;
+}
+
 #[tokio::test]
 async fn disconnecting_a_system_needs_authority_when_it_is_done() {
     for lose in [

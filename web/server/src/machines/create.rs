@@ -315,7 +315,8 @@ impl MachineWork {
                 "platform {name:?}: the copy of the template with VMID {vmid} did not appear in \
                  time, and another VMID is used. An interrupted copy is left there locked and in \
                  no pool, and one that was only slow may still appear, turned off: look at VMID \
-                 {vmid} in Proxmox, and remove it there"
+                 {vmid} in Proxmox. It is such a copy only if its description names system {}",
+                job.system.0
             );
         } else {
             tracing::warn!("platform {name:?}: VMID {vmid} was taken by somebody else");

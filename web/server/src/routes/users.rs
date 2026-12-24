@@ -85,10 +85,12 @@ pub async fn set_blocked(
         "unblock"
     };
     activity::record(&mut tx, entry(admin, action, &user, json!({}))).await?;
-    let hub = state.hub.clone();
+    let (hub, wake) = (state.hub.clone(), state.wake_stops.clone());
     let disconnect = move || {
         if blocked {
             hub.disconnect_user(id);
+            // Which stops their systems.
+            wake.notify_one();
         }
     };
     commit_then(tx, disconnect)

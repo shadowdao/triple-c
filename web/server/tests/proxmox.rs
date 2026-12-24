@@ -481,6 +481,24 @@ async fn an_old_proof_is_no_proof() {
     assert_eq!(setup.fake.calls().len(), calls);
 }
 
+/// It was good when the configuration was read, and is too old now.
+#[tokio::test]
+async fn a_proof_that_expires_on_the_way_destroys_nothing() {
+    let setup = Setup::with_vm().await;
+    let owned = setup.prove().await.unwrap();
+    let may = async {
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(11)).await;
+        tokio::time::resume();
+        true
+    };
+    let volumes = owned.config().volumes();
+    let result = setup.proxmox.destroy_if(&owned, &volumes, may).await;
+    // It is proven again, then.
+    assert_eq!(result, Err(NotOurs::Pve(PveError::TimedOut)));
+    assert_eq!(setup.fake.destroyed(), [""; 0]);
+}
+
 #[tokio::test]
 async fn a_proof_is_good_for_one_proxmox() {
     let setup = Setup::with_vm().await;

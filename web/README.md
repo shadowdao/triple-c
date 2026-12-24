@@ -3,7 +3,7 @@
 A multi-user version of Triple-C that runs in a browser. It is being built in stages. So far there
 is sign-in through your identity provider, users, teams, stored secrets, an activity log, and
 terminals on systems that connect to the service with the [connector](connector/README.md). It
-creates systems as VMs on Proxmox, but cannot stop or delete them yet, and has no page for that. `/` is
+creates, starts, stops and deletes systems as VMs on Proxmox, but has no page for that yet. `/` is
 the sign-in page, and `/terminal` has your systems and their terminals; everything else is in the JSON
 API under `/api/`.
 
@@ -322,8 +322,10 @@ tcw() {    # The cookie goes through a pipe, so that other users of this machine
 tcw "$TCW_URL/api/users"
 ```
 
-End the user's sessions, or block them, which also ends their sessions and the connections of
-their systems (these come back by themselves once the user is unblocked):
+End the user's sessions, or block them. Blocking also ends their sessions, disconnects their systems
+and shuts down the VMs that this service made for them. The VMs' disks are kept. Once the user is
+unblocked, those VMs stay off until the user starts them again; systems that were enrolled by hand
+connect again by themselves:
 
 ```sh
 TCW_USER=00000000-0000-0000-0000-000000000000    # the id from the list
@@ -338,6 +340,58 @@ tcw -X PUT -H 'Content-Type: application/json' -d '{"blocked": true}' \
 The first answers `{"ended":1}`, with the number of sessions. The second answers nothing if it
 worked; `false` instead of `true` unblocks. The `Origin` header is necessary: without it, changes
 are refused as `forbidden`. At the end, `unset TCW_COOKIE` and sign out on the page.
+
+### Forget a system that cannot be deleted
+
+The service removes a VM only if it is certain that it is the system's: in the platform's pool, with
+its tags, and with no other disks. Otherwise the deletion fails, and the VM, the system, its VMID
+and its address stay. `GET /api/admin/systems` shows the reason (`error`) and the `vmid`. While
+Proxmox is away or the VM is being backed up, a deletion waits, for days if it has to.
+
+If the VM can be made what it was, do that in Proxmox and delete the system again. If not, such as
+when the VM is gone and its VMID belongs to **somebody else's guest** by now, or when the whole
+Proxmox host is gone for good, an admin can make the service forget the system. That removes only
+what the database has of it, and **changes nothing in Proxmox**.
+
+**Look first whether the system's VM still runs**, by its VMID and its address in Proxmox. The
+address is free at once, and the next system can get it: with the old VM still running there would
+be two machines with one address. If you do not know whose a guest is, leave it alone: that it has
+the VMID does not make it the system's. If the deletion had begun, the VM may also **disappear by
+itself** later: Proxmox may have been asked to remove it before it stopped answering.
+
+It works only
+
+- once a deletion of the system has failed, or
+- while one is unfinished and Proxmox, or the platform's own node, has not answered for 10 minutes
+  without a break. The service looks about once a minute, and counts from its own start at the
+  earliest. The deletion is given up then.
+
+While both answer, an unfinished deletion cannot be given up, whatever it waits for: a backup, a
+lock, or rights that the token does not have. The refusal says what it is. A deletion that is stuck
+while it removes the VM goes on by itself after either of these:
+
+- Give the platform an API token that has the rights again.
+- Remove the VM yourself in Proxmox, but only **if you are certain that it is this system's**: its
+  tags name the system's id, and it has no disk that you do not know.
+
+With `tcw` as [above](#block-a-user):
+
+```sh
+TCW_SYSTEM=00000000-0000-0000-0000-000000000000    # the id from /api/admin/systems
+tcw -X POST -H 'Content-Type: application/json' -d '{"name": "its exact name"}' \
+    "$TCW_URL/api/admin/systems/$TCW_SYSTEM/forget"
+```
+
+The answer has the `platform`, `vmid` and `address` that the system had, and so has the activity
+log: a VM may be left there. Once all systems of a platform are deleted or forgotten, the platform
+can be deleted too.
+
+`GET /api/platforms` helps to find such cases. `unknown_guests` are guests that no system has; with
+`"marked": false` they do not even carry this service's tags, and may be somebody else's. One with a
+`reason` carries the tags of a system that has another VMID, as a copy of its VM does.
+`out_of_sight` are systems whose VMID is taken by something that the API token cannot see: the VM
+was taken out of the pool, or the token has lost its rights. `unreachable_since` says since when the
+platform cannot be looked at, and `unreachable_node` names its node if only that does not answer.
 
 ## Terminals
 

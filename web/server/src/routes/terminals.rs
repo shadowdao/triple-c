@@ -53,6 +53,7 @@ use crate::agent::{AgentClient, AgentError, Attached, Output, TerminalOutput, MA
 use crate::auth::{authorize_change, session, Access, CurrentUser};
 use crate::error::ApiError;
 use crate::hub::TerminalRoom;
+use crate::jobs::{self, JobKind};
 use crate::machines;
 use crate::systems::{self, System, SystemId};
 use crate::terminals::{self, Kind, TerminalId, MAX_NAME, MOST_ATTACHED, MOST_PER_SYSTEM};
@@ -458,10 +459,19 @@ impl Wanted<'_> {
     /// How to close when the system is gone. Blocking a user also ends the
     /// connections of their systems, and must not look like that.
     async fn lost(&self) -> Close {
-        match timeout(self.state.connect_timing.goodbye, self.check()).await {
+        match timeout(self.state.connect_timing.goodbye, self.check_lost()).await {
             Ok(Err(ApiError::Unauthenticated)) => OVER,
             Ok(Err(ApiError::NotFound)) => GONE,
             _ => LOST,
+        }
+    }
+
+    /// As [`Self::check`], and a system that is being deleted counts as gone.
+    async fn check_lost(&self) -> Result<(), ApiError> {
+        self.check().await?;
+        match jobs::unfinished(&self.state.pool, self.system).await? {
+            Some(job) if job.kind == JobKind::Delete => Err(ApiError::NotFound),
+            _ => Ok(()),
         }
     }
 

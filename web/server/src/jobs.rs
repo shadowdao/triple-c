@@ -252,6 +252,24 @@ pub async fn enqueue(
     })
 }
 
+/// Whether the system has a job, or had one that finished after `since` by the
+/// database's clock: then nothing that was seen of it since is certain.
+pub async fn was_busy(
+    db: impl PgExecutor<'_>,
+    system: SystemId,
+    since: DateTime<Utc>,
+) -> Result<bool> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM jobs WHERE system_id = $1
+             AND (state = 'waiting' OR finished_at >= $2))",
+    )
+    .bind(system)
+    .bind(since)
+    .fetch_one(db)
+    .await
+    .context("cannot look up jobs")
+}
+
 /// The job this system has now, if any.
 pub async fn unfinished(db: impl PgExecutor<'_>, system: SystemId) -> Result<Option<Job>> {
     let row: Option<Row> = sqlx::query_as(
@@ -480,6 +498,9 @@ impl Lease {
     }
 }
 
+/// How long [`Running::still_ours`] may take.
+const STILL_OURS: Duration = Duration::from_secs(2);
+
 /// A job whose step is being run. Of what a step changes in it, only `data`
 /// is ever saved.
 pub struct Running {
@@ -537,6 +558,27 @@ impl Running {
         }
         times.acted = Some(now);
         Ok(())
+    }
+
+    /// For a call that looks at something first: whether it may still be made,
+    /// as [`Running::act_now`] says it, but at the moment when this is awaited.
+    /// A database that is slow to answer, or does not, means no.
+    pub fn still_ours(&self) -> impl Future<Output = bool> + Send + 'static {
+        let lease = self.lease.clone();
+        async move {
+            let asked = timeout(STILL_OURS, lease.renew(None)).await;
+            match asked.context("the database takes too long").flatten() {
+                Ok(true) => {
+                    lease.times().acted = Some(Instant::now());
+                    true
+                }
+                Ok(false) => false,
+                Err(e) => {
+                    tracing::error!("job {}: {e:#}", lease.job.0);
+                    false
+                }
+            }
+        }
     }
 
     /// Says that the last call was answered, so that it has no effect later

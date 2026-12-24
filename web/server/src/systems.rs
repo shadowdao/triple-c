@@ -149,7 +149,8 @@ impl Presented {
 }
 
 /// The system with this id, if it is `user`'s: not found otherwise, for admins
-/// too. **The only way to load a system for a request.**
+/// too. **The only way to load a system for a request**, but for what
+/// [`find_for_admin`] is for.
 pub async fn find(
     db: impl PgExecutor<'_>,
     user: &CurrentUser,
@@ -162,6 +163,54 @@ pub async fn find(
         .await
         .context("cannot look up a system")?
         .ok_or(ApiError::NotFound)
+}
+
+/// The system with this id, whoever owns it, for an admin who stops or deletes
+/// it, or has it forgotten. **For nothing else**: what is on a system is its owner's alone.
+pub async fn find_for_admin(
+    tx: &mut Transaction<'_, Postgres>,
+    admin: &CurrentUser,
+    id: SystemId,
+) -> Result<System, ApiError> {
+    if !admin.is_admin {
+        return Err(ApiError::Forbidden);
+    }
+    sqlx::query_as("SELECT id, owner_id, name FROM systems WHERE id = $1")
+        .bind(id)
+        .fetch_optional(&mut **tx)
+        .await
+        .context("cannot look up a system")?
+        .ok_or(ApiError::NotFound)
+}
+
+/// Every system there is, with its owner: no more than an admin needs to stop
+/// or delete one.
+pub async fn list_all(db: impl PgExecutor<'_>) -> Result<Vec<Owned>> {
+    sqlx::query_as(
+        "SELECT s.id, s.name, s.owner_id, u.subject, u.email, u.display_name
+         FROM systems s JOIN users u ON u.id = s.owner_id
+         ORDER BY s.name, s.id",
+    )
+    .fetch_all(db)
+    .await
+    .context("cannot list systems")
+}
+
+/// A system in the list of all.
+#[derive(Debug, sqlx::FromRow)]
+pub struct Owned {
+    pub id: SystemId,
+    pub name: String,
+    pub owner_id: Uuid,
+    subject: String,
+    email: Option<String>,
+    display_name: Option<String>,
+}
+
+impl Owned {
+    pub fn owner_label(self) -> String {
+        users::label(self.email, self.display_name, self.subject)
+    }
 }
 
 /// A system in its owner's list.
@@ -528,6 +577,18 @@ pub async fn revoke_all(tx: &mut Transaction<'_, Postgres>, system: SystemId) ->
     .await
     .context("cannot revoke credentials")?;
     Ok(done.rows_affected())
+}
+
+/// Removes the system with its machine, credentials and tokens from the
+/// database. **Its VM must be gone**, unless an admin has it forgotten: nothing
+/// would say any more whose it is.
+pub(crate) async fn delete(tx: &mut Transaction<'_, Postgres>, system: SystemId) -> Result<()> {
+    sqlx::query("DELETE FROM systems WHERE id = $1")
+        .bind(system)
+        .execute(&mut **tx)
+        .await
+        .context("cannot remove a system")?;
+    Ok(())
 }
 
 /// Locks the system's row until `tx` ends. Nobody enrols as it meanwhile.

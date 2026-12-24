@@ -9,7 +9,7 @@
 //! one key for each thing, so that no kind of job needs to know the others'.
 
 use std::future::Future;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use chrono::{DateTime, Utc};
@@ -20,8 +20,9 @@ use serde_json::{json, Value};
 use sqlx::{Postgres, Transaction};
 use zeroize::Zeroizing;
 
+use super::power::START_CALLED;
 use super::set_up::SET_UP;
-use super::{create, Machine};
+use super::{create, delete, power, Machine};
 use crate::agent::{AgentClient, ExecSpec};
 use crate::error::ApiError;
 use crate::jobs::{Job, JobKind, Next, Phase, Running, StepError, To, Work};
@@ -46,11 +47,13 @@ const MAX_SMALL: usize = 1024;
 /// How often a step may be refused something before it gives up. In between
 /// are the waits that jobs make.
 const MOST_REFUSALS: u32 = 4;
+/// What is said while a task takes longer than a job waits for it at a time.
+const STILL_BUSY: &str = "a task of the machine is still running at Proxmox";
 /// How long going back may be in somebody's way before that counts as stuck.
 const STUCK: Duration = Duration::from_secs(10 * 60);
 /// Whether going back needs an admin.
 const NEEDS_ADMIN: &str = "needs_admin";
-/// Of the jobs that nobody can ask for yet.
+/// Of the job that nobody can ask for yet.
 const NOT_YET: &str = "not yet";
 
 /// What is done to machines, with one module for each kind of job.
@@ -61,19 +64,20 @@ impl Work for MachineWork {
     fn first(&self, kind: JobKind, phase: Phase) -> &'static str {
         match kind {
             JobKind::Create => create::first(phase),
+            JobKind::Start => power::first_of_start(phase),
+            JobKind::Stop => power::first_of_stop(phase),
+            JobKind::Rebuild => NOT_YET,
+            JobKind::Delete => delete::first(phase),
             JobKind::SetUp => SET_UP,
-            JobKind::Start | JobKind::Stop | JobKind::Rebuild | JobKind::Delete => NOT_YET,
         }
     }
 
     fn limit(&self, job: &Job) -> Option<Duration> {
         match job.kind {
             JobKind::Create => create::limit(job),
-            JobKind::Start
-            | JobKind::Stop
-            | JobKind::Rebuild
-            | JobKind::Delete
-            | JobKind::SetUp => None,
+            JobKind::Start | JobKind::Stop => power::limit(job),
+            JobKind::Delete => delete::limit(job),
+            JobKind::Rebuild | JobKind::SetUp => None,
         }
     }
 
@@ -82,13 +86,14 @@ impl Work for MachineWork {
             let is_back = job.phase == Phase::Back;
             let tried = match job.kind {
                 JobKind::Create => self.create(job).await,
+                JobKind::Start => self.start_system(job).await,
+                JobKind::Stop => self.stop_system(job).await,
+                JobKind::Rebuild => match is_back {
+                    true => Ok(To::Done.into()),
+                    false => Err(StepError::Fail("this cannot be done yet".into())),
+                },
+                JobKind::Delete => self.delete_system(job).await,
                 JobKind::SetUp => self.set_up(job, To::Done).await,
-                JobKind::Start | JobKind::Stop | JobKind::Rebuild | JobKind::Delete => {
-                    match is_back {
-                        true => Ok(To::Done.into()),
-                        false => Err(StepError::Fail("this cannot be done yet".into())),
-                    }
-                }
             };
             match is_back {
                 true => going_back(job, tried).await,
@@ -111,9 +116,9 @@ impl Proven {
 }
 
 /// Where a VM should be.
-struct Place {
-    proxmox: Proxmox,
-    expected: Expected,
+pub(super) struct Place {
+    pub(super) proxmox: Proxmox,
+    pub(super) expected: Expected,
 }
 
 impl Place {
@@ -202,7 +207,7 @@ impl MachineWork {
         Ok(proven)
     }
 
-    async fn place(&self, machine: &Machine) -> Result<Place, StepError> {
+    pub(super) async fn place(&self, machine: &Machine) -> Result<Place, StepError> {
         let platform = self.platform(machine).await?;
         let vmid = machine.vmid;
         let vmid = vmid.ok_or_else(|| StepError::Fail("the machine has no VMID".into()))?;
@@ -220,10 +225,14 @@ impl MachineWork {
         proxmox: &Proxmox,
         expected: &Expected,
     ) -> Result<(), StepError> {
+        let begun = Instant::now();
         loop {
             let tasks = proxmox.running_tasks(&expected.node, expected.vmid);
             match tasks.await {
                 Ok(tasks) if tasks.is_empty() => return Ok(()),
+                Ok(_) if begun.elapsed() >= self.0.machine_timing.task_most => {
+                    return Err(StepError::Retry(STILL_BUSY.into()))
+                }
                 Ok(_) => tokio::time::sleep(self.0.machine_timing.task).await,
                 Err(error) => return Err(refused(job, error.into()).await),
             }
@@ -281,17 +290,36 @@ impl MachineWork {
         proven: &Proven,
         task: &Upid,
     ) -> Result<(), StepError> {
+        let longest = self.0.machine_timing.task_most;
+        match self.ended(job, proven, task, longest).await? {
+            TaskState::Failed { transient: true } => {
+                Err(StepError::Retry(PveError::TimedOut.to_string()))
+            }
+            TaskState::Failed { transient: false } => {
+                Err(failed(job, format!("{name} failed at Proxmox")).await)
+            }
+            TaskState::Ok | TaskState::Running => Ok(()),
+        }
+    }
+
+    /// How a task ended. If it takes `longest`, the job is tried again later, and
+    /// [`Self::settle`] waits for the task then.
+    async fn ended(
+        &self,
+        job: &mut Running,
+        proven: &Proven,
+        task: &Upid,
+        longest: Duration,
+    ) -> Result<TaskState, StepError> {
         let node = &proven.owned.expected().node;
+        let begun = Instant::now();
         loop {
             match proven.proxmox.task(node, task).await {
+                Ok(TaskState::Running) if begun.elapsed() >= longest => {
+                    return Err(StepError::Retry(STILL_BUSY.into()))
+                }
                 Ok(TaskState::Running) => tokio::time::sleep(self.0.machine_timing.task).await,
-                Ok(TaskState::Ok) => return Ok(()),
-                Ok(TaskState::Failed { transient: true }) => {
-                    return Err(StepError::Retry(PveError::TimedOut.to_string()))
-                }
-                Ok(TaskState::Failed { transient: false }) => {
-                    return Err(failed(job, format!("{name} failed at Proxmox")).await)
-                }
+                Ok(ended) => return Ok(ended),
                 Err(error) => return Err(refused(job, error.into()).await),
             }
         }
@@ -349,21 +377,13 @@ impl MachineWork {
                 .proxmox
                 .shutdown(&proven.owned, left.max(Duration::from_secs(1)));
             let task = self.call(job, call).await?;
-            let node = &proven.owned.expected().node;
-            loop {
-                match proven.proxmox.task(node, &task).await {
-                    Ok(TaskState::Running) => {
-                        tokio::time::sleep(self.0.machine_timing.task).await;
-                    }
-                    Ok(TaskState::Failed { transient: true }) => {
-                        return Err(StepError::Retry(PveError::TimedOut.to_string()))
-                    }
-                    // Failing is the usual way for it to say that the time was
-                    // not enough. Whether it was shows above.
-                    Ok(TaskState::Ok | TaskState::Failed { transient: false }) => break,
-                    Err(error) => return Err(refused(job, error.into()).await),
-                }
+            let longest = left + self.0.machine_timing.task_most;
+            let ended = self.ended(job, &proven, &task, longest).await?;
+            if ended == (TaskState::Failed { transient: true }) {
+                return Err(StepError::Retry(PveError::TimedOut.to_string()));
             }
+            // Failing otherwise is the usual way for it to say that the time was
+            // not enough. Whether it was shows above.
             tokio::time::sleep(self.0.machine_timing.look.min(left)).await;
         }
     }
@@ -380,13 +400,12 @@ impl MachineWork {
         }
     }
 
-    /// Starts the VM unless it runs, and says whether its guest agent answers.
-    /// If not, ask again a little later; it fails if that takes too long.
+    /// Starts the VM unless it runs, and says whether it did so already.
     ///
     /// Starting makes every change that is pending, so it fails if one is to a
     /// disk, or if a disk is not the one it should be: `os`, the data disk of
     /// `machine`, and in no slot at most `unused`.
-    pub async fn boot(
+    pub async fn runs(
         &self,
         job: &mut Running,
         machine: &Machine,
@@ -404,10 +423,26 @@ impl MachineWork {
                 "the machine was left alone: its disks are not those it should have".into(),
             ));
         }
-        if self.power(job, &proven).await? != Power::Running {
-            let call = proven.proxmox.start(&proven.owned);
-            self.act(job, "starting the machine", &proven, call).await?;
+        if self.power(job, &proven).await? == Power::Running {
+            return Ok(true);
         }
+        // Saved right before the call.
+        note(job, START_CALLED, &true);
+        let call = proven.proxmox.start(&proven.owned);
+        self.act(job, "starting the machine", &proven, call).await?;
+        Ok(false)
+    }
+
+    /// [`Self::runs`], and says whether the VM's guest agent answers. If not, ask
+    /// again a little later; it fails if that takes too long.
+    pub async fn boot(
+        &self,
+        job: &mut Running,
+        machine: &Machine,
+        os: &VolumeId,
+        unused: Option<&VolumeId>,
+    ) -> Result<bool, StepError> {
+        self.runs(job, machine, os, unused).await?;
         // The first proof may be too old by now.
         let proven = self.prove(job, machine, Marks::Tags).await?;
         match proven.proxmox.agent_ping(&proven.owned).await {
