@@ -1274,9 +1274,9 @@ main:has(#terminal:not([hidden])) #notice:is([data-tone="ok"], [data-tone="busy"
 }
 
 @media (max-width: 40rem) {
-  /* The navigation needs its room more. */
+  /* The navigation needs its room more, all of it on the smallest screens. */
   #who {
-    max-width: 9.5rem;
+    max-width: min(9.5rem, calc(100vw - 15.75rem));
   }
 
   .top {
@@ -1306,6 +1306,11 @@ main:has(#terminal:not([hidden])) #notice:is([data-tone="ok"], [data-tone="busy"
 
   .bar {
     flex-wrap: wrap;
+  }
+
+  /* Two buttons do not fit beside every title. */
+  #parts ~ .bar h1 {
+    flex-basis: auto;
   }
 
   main:has(#terminal:not([hidden])) .bar {

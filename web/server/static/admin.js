@@ -35,6 +35,7 @@ const NO_SETTINGS = new Set([
   "findings",
   "api_reachable",
   "created_at",
+  "version",
   "sizes",
   "in_use",
   "unreachable_since",
@@ -97,16 +98,23 @@ async function askAll(...paths) {
   return answers.includes(null) ? null : answers;
 }
 
-// Something that was not sent, because it would undo what somebody else did.
+// Something that was not saved, because it would undo what somebody else did.
 function isOther() {
   return Object.assign(new Error(CHANGED), { isOther: true });
 }
 
 // Offers what is saved now instead of what was entered.
-function offerSaved(error, problem, load) {
+function offerSaved(error, problem, load, why = error.message) {
   if (!error.isOther) return;
-  problem.textContent = `Nothing was saved: ${error.message}. What you have entered is still here. `;
+  problem.textContent = `Nothing was saved: ${why}. What you have entered is still here. `;
   addedButton(problem, "Load what is saved", "", load);
+}
+
+// After saving, when the look that follows has failed: what was read before is
+// not what is saved.
+function sayUnread(done, load) {
+  done.textContent = "Saved, but it could not be read again. Before you change more: ";
+  addedButton(done, "Load what is saved", "", load);
 }
 
 // What is shown
@@ -116,6 +124,13 @@ let current = null;
 let nextLook = 0;
 // Checks of platforms that run, or did not work, by the platform's ID.
 const checks = new Map();
+// The names of those whose settings were changed while a check runs.
+const toCheck = new Map();
+
+function entitle(title) {
+  element("title").textContent = title;
+  document.title = `${title} - Triple-C`;
+}
 
 function begin(title, part) {
   const mine = {};
@@ -124,12 +139,10 @@ function begin(title, part) {
   clearTimeout(nextLook);
   document.querySelector("dialog[open]")?.close();
   drafts = [];
-  element("title").textContent = title;
-  document.title = `${title} - Triple-C`;
+  entitle(title);
   element("new").hidden = true;
   element("list").hidden = false;
   element("sign-in").hidden = true;
-  element("parts").hidden = false;
   for (const link of element("parts").children) {
     link.ariaCurrent = link.hash === part ? "page" : null;
   }
@@ -146,7 +159,9 @@ async function showView(title, part, load, draw, isBusy = () => false) {
     const found = await load();
     if (listing !== mine || !found) return;
     say("");
-    current = { mine, load, isBusy, found, left: MOST_LOOKS, turn: 0, hasFailed: false };
+    // Not before the service has answered as it only does to an admin.
+    element("parts").hidden = false;
+    current = { mine, load, isBusy, found, left: MOST_LOOKS, turn: 0, last: null, hasFailed: false };
     current.show = draw(element("systems"), found, mine);
     current.show(found);
     planLook();
@@ -185,27 +200,41 @@ function planLook() {
   }, LOOK_EVERY);
 }
 
+// Asks again. Gives whether what is shown now is from this answer or a later one.
 async function look() {
   const mine = current;
-  if (!mine) return;
+  if (!mine) return false;
   clearTimeout(nextLook);
+  for (let last = (mine.last = lookOnce(mine)); ; last = mine.last) {
+    const isNew = await last;
+    // One that was asked for later knows more.
+    if (mine.last === last) return isNew;
+  }
+}
+
+async function lookOnce(mine) {
   mine.turn += 1;
   const { turn } = mine;
+  const isPast = () => current !== mine || mine.turn !== turn;
   try {
     const found = await mine.load();
-    // One that was asked for later knows more.
-    if (current !== mine || mine.turn !== turn || !found) return;
+    if (isPast() || !found) return false;
     if (mine.hasFailed) say("");
     mine.hasFailed = false;
     mine.found = found;
     mine.show(found);
+    planLook();
+    return true;
   } catch (error) {
-    if (current !== mine || mine.turn !== turn) return;
-    if (error.status === 403 && !hasDraft()) return showForAdmins();
-    mine.hasFailed = true;
-    say(`What you see may be old: ${error.message}.`, "wait");
+    if (isPast()) return false;
+    if (error.status === 403 && !hasDraft()) showForAdmins();
+    else {
+      mine.hasFailed = true;
+      say(`What you see may be old: ${error.message}.`, "wait");
+      planLook();
+    }
+    return false;
   }
-  planLook();
 }
 
 // After something that somebody did. Also what manage.js calls then.
@@ -320,6 +349,8 @@ function readAllowed(text) {
   });
 }
 
+const fieldsOf = (form) => [...form.elements].filter((field) => field.matches("input, select, textarea"));
+
 // What tells whether something was entered in `form`. Of a token no more than
 // that there is one.
 function entered(form) {
@@ -327,7 +358,7 @@ function entered(form) {
     if (field.type === "password") return field.value !== "";
     return ["checkbox", "radio"].includes(field.type) ? field.checked : field.value;
   };
-  return () => [...form.elements].filter((field) => field.matches("input, select, textarea")).map(each);
+  return () => fieldsOf(form).map(each);
 }
 
 // The end of a form: what became of it, and its button. `save` gives the answer
@@ -361,14 +392,18 @@ function settingsOf(platform) {
 const pathOf = (id) => `/api/platforms/${encodeURIComponent(id)}`;
 
 // Replaces the settings of a platform, if they are still those that the change
-// was made from.
-async function replaceSettings(shown, settings) {
-  const platforms = await askAdmin("/api/platforms");
-  if (!platforms) return null;
-  const now = platforms.find(({ id }) => id === shown.id);
-  if (!now) throw new Error("the platform was deleted meanwhile");
-  if (!isSame(settingsOf(now), settingsOf(shown))) throw isOther();
-  return changeAsAdmin("PUT", pathOf(shown.id), settings());
+// was made from. That is for the service to say: nobody comes in between then.
+async function replaceSettings({ id, version }, settings) {
+  try {
+    return await changeAsAdmin("PUT", pathOf(id), { ...settings(), version });
+  } catch (error) {
+    if (error.status === 404 && error.isOwn) error.message = "the platform was deleted meanwhile";
+    if (error.status !== 409) throw error;
+    // There are other reasons for this answer.
+    const platforms = await askAdmin("/api/platforms").catch(() => null);
+    const now = platforms?.find((one) => one.id === id);
+    throw now && now.version !== version ? isOther() : error;
+  }
 }
 
 function countOf(platform, level) {
@@ -388,16 +423,25 @@ async function check(id, name) {
   try {
     const findings = await changeAsAdmin("POST", `${pathOf(id)}/check`);
     if (!findings) error = "you are not signed in";
-    else {
+    else if (!toCheck.has(id)) {
       const found = countOf({ findings }, "error");
       say(`${name} was checked: ${found ? count(found, "error") : "no errors"}.`, found ? "stop" : "ok");
     }
   } catch (failed) {
     error = failed.message;
-    say(`${name} could not be checked.`, "stop");
+    if (!toCheck.has(id)) say(`${name} could not be checked.`, "stop");
   }
   await lookAgain();
-  set({ isRunning: false, error });
+  const next = toCheck.get(id);
+  toCheck.delete(id);
+  set({ isRunning: false, error: next === undefined ? error : null });
+  if (next !== undefined) await check(id, next);
+}
+
+// After a change: a check that runs already is about the settings from before.
+function checkAnew(id, name) {
+  if (checks.get(id)?.isRunning) toCheck.set(id, name);
+  else check(id, name);
 }
 
 // What needs a look, and what to do about it. A VM that nobody here knows may
@@ -530,29 +574,45 @@ function addPlatform(place, platform, systems, state, isInList) {
 
 const CLOSING =
   "Nobody can create systems on it then. Those that are there go on, and their owners can still start, stop and rebuild them.";
+const BLOCKING_NOTHING =
+  "Systems that are created from then on can reach whatever nothing else keeps from them: your other machines, each other and the login page of Proxmox. For those that are there nothing changes.";
+
+// What to know before users can create systems on `platform`. A new one has
+// nothing yet.
+function openingOf({ sizes = [], checked_at = null, findings = [] }) {
+  const errors = countOf({ findings }, "error");
+  return [
+    sizes.length === 0 && "It has no sizes yet, so users cannot create systems on it: add some first.",
+    !checked_at && "It was not checked since its settings were changed.",
+    errors > 0 && `The last check found ${count(errors, "error")}: systems will not work.`,
+    "Users can then create systems on it, and are root in them. Before that, make sure that the firewall of the datacenter is on in Proxmox: while it is off, systems reach everything in their network. The service cannot see that.",
+  ].filter(Boolean);
+}
 
 // Asks first, and changes nothing else about the platform.
 function setOpen(platform) {
-  const { name, enabled, sizes, checked_at } = platform;
-  const errors = countOf(platform, "error");
-  const texts = enabled
-    ? [CLOSING]
-    : [
-        sizes.length === 0 && "It has no sizes yet, so users cannot create systems on it: add some first.",
-        !checked_at && "It was not checked since its settings were changed.",
-        errors > 0 && `The last check found ${count(errors, "error")}: systems will not work.`,
-        "Users can then create systems on it, and are root in them. Before that, make sure that the firewall of the datacenter is on in Proxmox: while it is off, systems reach everything in their network. The service cannot see that.",
-      ].filter(Boolean);
+  const { id, name, enabled } = platform;
   confirmFirst({
     title: enabled ? `Close ${name}?` : `Open ${name} to users?`,
-    texts,
+    texts: enabled ? [CLOSING] : openingOf(platform),
     action: enabled ? "Close it" : "Open it",
     doing: "Saving",
     run: async () => {
-      const settings = () => ({ ...settingsOf(platform), enabled: !enabled });
-      const answer = await replaceSettings(platform, settings);
+      const shown = current;
+      // For the form on this page, which has to know that this was not somebody
+      // else. Before it is sent, since the answer may be lost.
+      if (shown) shown.opened = !enabled;
+      let answer = null;
+      try {
+        answer = await replaceSettings(platform, () => ({ ...settingsOf(platform), enabled: !enabled }));
+      } catch (error) {
+        if (shown && !error.isUnknown) shown.opened = null;
+        // What the question is about is not what there is.
+        if (error.isOther) lookAgain();
+        throw error;
+      }
       // Once the question is closed: it gives the focus back to what is there now.
-      if (answer) setTimeout(() => check(platform.id, name));
+      if (answer) setTimeout(() => checkAnew(id, name));
       return answer;
     },
   });
@@ -613,8 +673,10 @@ function addPlatformFields(form, platform) {
     isNew
       ? "As Proxmox showed it: user@realm!name=secret. It is stored encrypted and never shown again."
       : "Leave it empty to keep the one there is. With another URL or certificate it has to be entered again.",
-    { type: "password", required: isNew },
+    // "off" is not heeded for a password. This keeps one from being filled in.
+    { type: "password", required: isNew, autocomplete: "new-password" },
   );
+  const keep = addChoice(proxmox, "checkbox", "Keep the present token", "The one that you entered last was not taken, or nobody knows whether it was.");
   const ca = addLines(
     proxmox,
     "Certificate of its authority (CA)",
@@ -777,14 +839,38 @@ function addPlatformFields(form, platform) {
     max_data_gib: data.value === "" ? null : Number(data.value),
     enabled: enabled.checked,
   });
-  return { settings, token, name, enabled };
+  // Whether a list that has something would be empty then.
+  const isUnblocking = () => (network.blocked ?? BLOCKED).length > 0 && wordsOf(blocked.value).length === 0;
+  return { settings, token, keep, name, enabled, isUnblocking };
 }
 
-// The form with its button. `send` sends the settings that it is given.
-function addPlatformForm(place, platform, send, onSaved, onOther) {
+// The form with its button. `send` sends the settings that it is given, and which
+// ones they were made from. With `isTokenLost` a token was entered before, and
+// it is not known to be the platform's.
+function addPlatformForm(place, platform, send, onSaved, onOther, isTokenLost = false) {
+  let from = platform;
   const form = added(place, "form", "", "parts");
-  const { settings, token, name, enabled } = addPlatformFields(form, platform);
+  const { settings, token, keep, name, enabled, isUnblocking } = addPlatformFields(form, platform);
   let hadToken = false;
+  // Whether what was sent from here may be what is saved now.
+  let mayBeOurs = false;
+  // Without the token that was meant, saving must not look as if it were taken.
+  const showNeed = () => {
+    keep.parentElement.hidden = !platform || !isTokenLost;
+    token.required = !platform || (isTokenLost && !keep.checked);
+  };
+  const loseToken = () => {
+    isTokenLost = true;
+    keep.checked = false;
+    showNeed();
+  };
+  showNeed();
+  keep.addEventListener("change", showNeed);
+  token.addEventListener("input", () => {
+    keep.checked = false;
+    showNeed();
+  });
+  token.addEventListener("emptied", loseToken);
   // The token goes out once, whatever comes of it, and is nowhere here then.
   const withToken = () => {
     const whole = settings();
@@ -797,14 +883,29 @@ function addPlatformForm(place, platform, send, onSaved, onOther) {
     hadToken = false;
     // Says what is wrong before anything is sent.
     settings();
-    return send(withToken);
+    return send(withToken, from);
   };
   const askFirst = (submit) => {
-    if (!platform?.enabled || enabled.checked) return submit();
+    try {
+      settings();
+    } catch {
+      // It says what is wrong, and sends nothing.
+      return submit();
+    }
+    const isUnblocked = isUnblocking();
+    const isChange = enabled.checked !== (from?.enabled ?? false);
+    if (!isChange && !isUnblocked) return submit();
+    const called = from?.name ?? "the platform";
+    const [title, texts, action] = !isChange
+      ? ["Block nothing?", [], "Save it"]
+      : enabled.checked
+        ? // As it is now: the form may be from before a check.
+          [`Open ${called} to users?`, openingOf(current?.found.platform ?? {}), "Save and open it"]
+        : [`Close ${called}?`, [CLOSING], "Save and close it"];
     confirmFirst({
-      title: `Close ${platform.name}?`,
-      texts: [CLOSING, "What else you have changed is saved with this."],
-      action: "Save and close it",
+      title,
+      texts: [...texts, isUnblocked && BLOCKING_NOTHING, platform && "What else you have changed is saved with this."].filter(Boolean),
+      action,
       doing: "Saving",
       run: () => {
         document.querySelector("dialog[open]").close();
@@ -816,36 +917,59 @@ function addPlatformForm(place, platform, send, onSaved, onOther) {
   };
   const end = added(form, "div", "", "end");
   const failed = platform ? "The settings were not saved" : "The platform was not added";
-  const parts = addSave(form, platform ? "Save settings" : "Add platform", save, failed, onSaved, (error, problem) => {
-    if (error.isOther) return offerSaved(error, problem, onOther);
+  const parts = addSave(form, platform ? "Save settings" : "Add platform", save, failed, () => {
+    mayBeOurs = true;
+    return onSaved();
+  }, (error, problem) => {
+    if (error.isUnknown) mayBeOurs = true;
+    if (error.isOther) {
+      const why = mayBeOurs ? "it is not as it was, perhaps because your last try was saved after all" : error.message;
+      return offerSaved(error, problem, () => onOther(isTokenLost), why);
+    }
     if (error.isUnknown && !platform) {
       problem.textContent = `It is not known whether the platform was added: ${error.message}. Look at the list of platforms before you try again.`;
     }
   }, askFirst);
   form.addEventListener("notsaved", () => {
-    if (hadToken) parts.problem.append(" The API token is not kept here: enter it again.");
+    if (!hadToken) return;
+    loseToken();
+    parts.problem.append(` The API token is not kept here: enter it again${platform ? ", or choose to keep the present one" : ""}.`);
   });
   end.append(parts.problem, parts.done, parts.button);
   added(end, "p", "It is checked at once. A check changes nothing in Proxmox.", "hint");
-  watch(form, entered(form));
-  return { ...parts, form, name };
+  const value = entered(form);
+  const first = value();
+  const remember = watch(form, value);
+  // Takes in that somebody has opened or closed it here, if nothing else is
+  // different. Then the rest of the form is as good as before.
+  const follow = (now) => {
+    if (!isSame({ ...settingsOf(from), enabled: now.enabled }, settingsOf(now))) return;
+    from = now;
+    enabled.checked = now.enabled;
+    first[fieldsOf(form).indexOf(enabled)] = now.enabled;
+    remember(first);
+  };
+  return { ...parts, name, follow, remember };
 }
 
 function showNewPlatform() {
-  begin("Add a platform", "#platforms");
-  say("");
-  element("list").hidden = true;
-  let made = null;
-  const send = async (settings) => {
-    made = await changeAsAdmin("POST", "/api/platforms", settings());
-    return made;
+  const draw = (place) => {
+    element("list").hidden = true;
+    let made = null;
+    const send = async (settings) => {
+      made = await changeAsAdmin("POST", "/api/platforms", settings());
+      return made;
+    };
+    const onSaved = async () => {
+      // Going back must not lead to an empty form.
+      await go(`#platform=${encodeURIComponent(made.id)}`, true);
+      checkAnew(made.id, made.name);
+    };
+    addPlatformForm(place, null, send, onSaved).name.focus();
+    return () => {};
   };
-  const onSaved = async () => {
-    // Going back must not lead to an empty form.
-    await go(`#platform=${encodeURIComponent(made.id)}`, true);
-    check(made.id, made.name);
-  };
-  addPlatformForm(element("systems"), null, send, onSaved).name.focus();
+  // What it gives is not needed here, but only admins get it.
+  return showView("Add a platform", "#platforms", () => askAdmin("/api/platforms"), draw);
 }
 
 function showPlatform(id) {
@@ -857,34 +981,42 @@ function showPlatform(id) {
   };
   const draw = (place, { platform }, mine) => {
     if (!platform) return showGonePlatform;
-    element("title").textContent = platform.name;
-    document.title = `${platform.name} - Triple-C`;
     const showState = addArea(place, (area, now, systems, state) => addPlatform(area, now, systems, state, false));
     const sizes = addSizesPart(place, id);
     const settings = added(place, "div", "");
     const showEnd = addArea(place, addDeletion);
+    let form = null;
     // Only when somebody asks for it: a look must not undo what is being typed.
-    const addForm = (now) => {
+    const addForm = (now, isTokenLost = false) => {
       settings.replaceChildren();
-      const send = (body) => replaceSettings(now, body);
+      const send = (body, from) => replaceSettings(from, body);
+      const loadSaved = async (isTokenLost) => {
+        const isNew = await lookAgain();
+        if (listing === mine && isNew && current?.found.platform) addForm(current.found.platform, isTokenLost).button.focus();
+      };
       const onSaved = async () => {
-        await lookAgain();
-        if (listing !== mine || !current.found.platform) return;
-        const again = addForm(current.found.platform);
-        again.done.textContent = "Saved.";
-        again.button.focus();
-        check(id, current.found.platform.name);
+        // Nothing of it is lost when somebody leaves now.
+        form.remember();
+        const isNew = await lookAgain();
+        if (listing !== mine || !current?.found.platform) return;
+        if (isNew) {
+          const again = addForm(current.found.platform);
+          again.done.textContent = "Saved.";
+          again.button.focus();
+        } else sayUnread(form.done, () => loadSaved(false));
+        checkAnew(id, current.found.platform.name);
       };
-      const onOther = async () => {
-        await lookAgain();
-        if (listing === mine && current.found.platform) addForm(current.found.platform).button.focus();
-      };
-      return addPlatformForm(settings, now, send, onSaved, onOther);
+      form = addPlatformForm(settings, now, send, onSaved, loadSaved, isTokenLost);
+      return form;
     };
     addForm(platform);
     return ({ platform: now, systems }) => {
       if (!now) return showGonePlatform();
-      element("title").textContent = now.name;
+      entitle(now.name);
+      if (now.enabled === current.opened) {
+        current.opened = null;
+        form.follow(now);
+      }
       showState(now, systems, checks.get(id));
       sizes(now.sizes);
       showEnd(id, now.name, now.in_use.systems);
@@ -1049,8 +1181,7 @@ function addLimitsForm(place, limits, platforms, path, find, onSaved, onOther) {
   const parts = addSave(form, "Save limits", save, "The limits were not saved", onSaved, (error, problem) =>
     offerSaved(error, problem, onOther),
   );
-  watch(form, entered(form));
-  return parts;
+  return { ...parts, remember: watch(form, entered(form)) };
 }
 
 const ABOUT_LIMITS = [
@@ -1077,17 +1208,26 @@ function showLimits() {
     const addForm = ({ limits, platforms }) => {
       holder.replaceChildren();
       const again = async (text) => {
-        await lookAgain();
-        if (listing !== mine) return;
+        const isNew = await lookAgain();
+        if (listing !== mine || !isNew) return false;
         const { done, button } = addForm(current.found);
         done.textContent = text;
         button.focus();
+        return true;
+      };
+      const load = () => again("");
+      const onSaved = async () => {
+        form.remember();
+        if (!(await again("Saved.")) && listing === mine) sayUnread(form.done, load);
       };
       const find = (now) => limitsOf(now.default);
-      return addLimitsForm(holder, find(limits), platforms, "/api/limits", find, () => again("Saved."), () => again(""));
+      const form = addLimitsForm(holder, find(limits), platforms, "/api/limits", find, onSaved, load);
+      return form;
     };
     addForm(first);
     const own = addPart(place, "For one user", "Limits of their own, instead of those for everybody.");
+    // Who was chosen, also when the list is drawn anew.
+    let chosen = null;
     const show = addArea(own, (area, limits, users) => {
       area.className = "fields";
       const known = new Map(users.map((user) => [user.id, user]));
@@ -1113,6 +1253,8 @@ function showLimits() {
       const select = addField(area, "Another user", "select");
       for (const user of others) added(select, "option", userInWords(user)).value = user.id;
       select.dataset.key = "user";
+      if (others.some(({ id }) => id === chosen)) select.value = chosen;
+      select.addEventListener("change", () => (chosen = select.value));
       addKeyed(area, "Set limits for this user", "", "set", () => {
         mayLeave(() => go(`#limits=${encodeURIComponent(select.value)}`));
       });
@@ -1145,8 +1287,7 @@ function showLimitsOf(id) {
       return () => {};
     }
     const name = userInWords(user);
-    element("title").textContent = `Limits of ${name}`;
-    document.title = `Limits of ${name} - Triple-C`;
+    entitle(`Limits of ${name}`);
     const about = added(place, "div", "");
     const addForm = ({ limits, platforms }) => {
       about.replaceChildren();
@@ -1157,8 +1298,8 @@ function showLimitsOf(id) {
       ]);
       const path = `/api/users/${encodeURIComponent(id)}/limits`;
       const onOther = async () => {
-        await lookAgain();
-        if (listing === mine) addForm(current.found).button.focus();
+        const isNew = await lookAgain();
+        if (listing === mine && isNew) addForm(current.found).button.focus();
       };
       return addLimitsForm(part, find(limits), platforms, path, find, () => go("#limits", true), onOther);
     };
@@ -1225,7 +1366,7 @@ const adminPathOf = ({ id }) => `/api/admin/systems/${encodeURIComponent(id)}`;
 function stopSystem(system, which) {
   confirmFirst({
     title: `Stop ${which}?`,
-    texts: ["Everything that runs in it ends, also what runs in its terminals.", "Its files are kept, and its owner can start it again at any time."],
+    texts: ["Everything that runs in it ends, also what runs in its terminals.", "Its files are kept. Its owner can start it again, if their limits and those of the platform allow it then."],
     action: "Stop it",
     doing: "Stopping",
     run: () => changeAsAdmin("POST", `${adminPathOf(system)}/stop`),
@@ -1259,7 +1400,7 @@ function forgetSystem(system, which) {
     title: `Forget ${which}?`,
     texts: [
       "Only for a system that cannot be deleted. The service removes what it knows of it and changes nothing in Proxmox, so a VM may be left there.",
-      `Look first whether that VM still runs: ${whereItIs(system)}. The next system can get the address at once, and two machines would have it.`,
+      `Look first whether that VM still runs: ${whereItIs(system)}.${system.address ? " The next system can get the address at once, and two machines would have it." : ""}`,
       "If you do not know whose a guest is, leave it alone: that it has the VMID does not make it this system's.",
     ],
     action: "Forget it",
@@ -1334,7 +1475,11 @@ window.addEventListener("beforeunload", (event) => {
 });
 // A browser may keep the page as it is, to go back to it.
 window.addEventListener("pagehide", () => {
-  for (const field of document.querySelectorAll("input[type=password]")) field.value = "";
+  for (const field of document.querySelectorAll("input[type=password]")) {
+    if (field.value === "") continue;
+    field.value = "";
+    field.dispatchEvent(new Event("emptied"));
+  }
 });
 element("sign-in").addEventListener("click", ({ currentTarget }) => {
   currentTarget.target = hasDraft() ? "_blank" : "";

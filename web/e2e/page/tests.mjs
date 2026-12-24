@@ -37,6 +37,38 @@ const isNowhere = async (page, secret) => {
   check(!kept.includes(secret), "the token is still in the page");
 };
 
+const formWith = (page, name) => page.locator("form", { has: button(page, name) });
+const fill = async (place, values) => {
+  for (const [name, value] of Object.entries(values)) await field(place, name).fill(String(value));
+};
+// The browser itself did not let it go: that field has to be filled in first.
+const mustFill = (input) =>
+  until("a field has to be filled in first", () => input.evaluate((one) => one === document.activeElement && !one.validity.valid));
+// Until the page has taken in the last answer that it asked for by itself.
+const settled = (page) => page.evaluate(async () => void (await current?.last));
+// Lets time go by, and all that the page does in it.
+const pass = async (page, times) => {
+  for (let at = 0; at < times; at += 1) {
+    await page.clock.runFor(5000);
+    await settled(page);
+  }
+};
+// In one order, however it was written.
+const inOrder = (value) => {
+  if (Array.isArray(value)) return value.map(inOrder);
+  if (value === null || typeof value !== "object") return value;
+  return Object.fromEntries(Object.keys(value).sort().map((key) => [key, inOrder(value[key])]));
+};
+// All of a platform but what a check finds, and what names its settings.
+const wholeOf = ({ version, checked_at, findings, api_reachable, ...whole }) => inOrder(whole);
+const isWhole = (found, wanted, when) => {
+  const [is, should] = [wholeOf(found), wholeOf(wanted)];
+  for (const name of new Set([...Object.keys(is), ...Object.keys(should)])) {
+    const [one, other] = [is, should].map((all) => JSON.stringify(all[name]));
+    check(one === other, `${name} is ${one} and not ${other} ${when}`);
+  }
+};
+
 const TESTS = {
   async a_system_from_its_creation_to_its_end({ open, way }) {
     const page = await open();
@@ -711,11 +743,11 @@ const TESTS = {
     await page.getByRole("link", { name: "Add a platform" }).click();
     await isAt(page, "Add a platform");
     const secret = PLATFORM.token.split("=")[1];
-    const fill = async (values) => {
-      for (const [name, value] of Object.entries(values)) await field(page, name).fill(String(value));
-    };
-    check((await field(page, "API token").getAttribute("type")) === "password", "the token can be read");
-    await fill({
+    const token = field(page, "API token");
+    check((await token.getAttribute("type")) === "password", "the token can be read");
+    // Browsers do not heed "off" for one of these.
+    check((await token.getAttribute("autocomplete")) === "new-password", "a kept password may be filled in");
+    await fill(page, {
       Name: "Second",
       "URL of Proxmox": PLATFORM.url,
       "API token": PLATFORM.token,
@@ -750,9 +782,9 @@ const TESTS = {
     await sees(page, "The API token is not kept here: enter it again.");
     check((await field(page, "API token").inputValue()) === "", "the token is still in its field");
     await isNowhere(page, secret);
-    await fill({ "First VMID": PLATFORM.vmid_first, "Last VMID": PLATFORM.vmid_last });
+    await fill(page, { "First VMID": PLATFORM.vmid_first, "Last VMID": PLATFORM.vmid_last });
     await add.click();
-    await pause(200);
+    await mustFill(token);
     check(count(way, "POST", "/api/platforms") === 1, "it was sent without a token");
     // A browser may keep the page as it is when it is left.
     await field(page, "API token").fill(PLATFORM.token);
@@ -763,7 +795,8 @@ const TESTS = {
     await isAt(page, "Second");
     await sees(page, "Second was checked: no errors.");
     await isNowhere(page, secret);
-    const [, sent] = bodies(way, "POST", "/api/platforms");
+    const [, sent, ...more] = bodies(way, "POST", "/api/platforms");
+    check(more.length === 0, "it was sent more than twice");
     check(sent.network.blocked.length === 5, "nothing is blocked");
     const second = async () => (await api("GET", "/api/platforms")).find(({ name }) => name === "Second");
     let made = await second();
@@ -850,9 +883,10 @@ const TESTS = {
         check(JSON.stringify(found[name]) === JSON.stringify(value), `${name} is another ${when}: ${JSON.stringify(found[name])}`);
       }
     };
-    const save = async (page) => {
+    const save = async (page, answer = null) => {
       const before = count(way, "PUT", path);
       await button(page, "Save settings").click();
+      if (answer) await button(dialog(page), answer).click();
       await until("it is sent", () => count(way, "PUT", path) === before + 1);
       await sees(page, "Saved.");
     };
@@ -864,6 +898,7 @@ const TESTS = {
     await field(form, "Name").fill("Renamed");
     await save(page);
     await isAt(page, "Renamed");
+    await until("the tab has the name too", async () => (await page.title()) === "Renamed - Triple-C");
     await same({ ...before, name: "Renamed" }, "after another name");
     check(!("token" in bodies(way, "PUT", path)[0]), "a token was sent");
     await until("it is checked", async () => (await now()).checked_at !== null);
@@ -873,7 +908,7 @@ const TESTS = {
     await rare.click();
     await field(form, "Blocked networks").fill("");
     await field(form, "Disks in GB").fill("500");
-    await save(page);
+    await save(page, "Save it");
     const less = { ...before, name: "Renamed", network: { ...before.network, blocked: [] }, max_data_gib: 500 };
     await same(less, "after blocking nothing");
     // Nothing is blocked still, and no default takes its place.
@@ -895,14 +930,17 @@ const TESTS = {
     check(bodies(way, "PUT", path).at(-1).token === PLATFORM.token, "the token was not sent");
     await isNowhere(page, PLATFORM.token.split("=")[1]);
 
-    // Somebody else was faster.
+    // Somebody else was faster, if only by a moment.
     await field(form, "Pool").fill("mine");
     const others = { ...(await settings()), max_running_cores: 9 };
-    await api("PUT", path, others);
     const puts = count(way, "PUT", path);
+    way.meddle = ({ method }) => (method === "PUT" ? 1000 : undefined);
     await button(page, "Save settings").click();
+    await until("it is under way", () => count(way, "PUT", path) > puts);
+    await api("PUT", path, others);
     await sees(page, "Nothing was saved: it was changed meanwhile");
-    check(count(way, "PUT", path) === puts, "it was sent all the same");
+    way.meddle = () => undefined;
+    await same(others, "after a change that came too late");
     check((await field(form, "Pool").inputValue()) === "mine", "what was entered is gone");
     await button(page, "Load what is saved").click();
     await until("the other is seen", async () => (await field(form, "Pool").inputValue()) === PLATFORM.pool);
@@ -960,11 +998,10 @@ const TESTS = {
     await button(page, "Save settings").click();
     await sees(page, "Close Home?");
     await button(dialog(page), "Cancel").click();
-    await pause(100);
-    check(count(way, "PUT", path) === puts, "it was sent without a yes");
     await button(page, "Save settings").click();
     await button(dialog(page), "Save and close it").click();
     await sees(page, "Saved.");
+    check(count(way, "PUT", path) === puts + 1, "it was sent without a yes");
     await isIn(page, "Closed");
     check(!(await isOpen()), "the form did not close it");
 
@@ -1066,14 +1103,21 @@ const TESTS = {
     const save = button(page, "Save limits");
     await field(page, "Systems").fill("51");
     await save.click();
-    await pause(200);
+    await mustFill(field(page, "Systems"));
     check(count(way, "PUT", "/api/limits") === 0, "more than the most was sent");
+    // Whoever is chosen here stays so while something else is done.
+    const user = page.getByRole("combobox", { name: "Another user" });
+    const last = (await user.locator("option").allTextContents()).at(-1);
+    check((await user.locator("option").count()) > 1, "there is nobody to choose");
+    await user.selectOption({ label: last });
     await field(page, "Systems").fill("2");
     await field(page, "Processor cores").fill("4");
     await save.click();
     await sees(page, "Saved.");
     let limits = await api("GET", "/api/limits");
     const { max_systems, max_cores, max_memory_mib, sizes } = limits.default;
+    const chosen = () => user.evaluate((one) => one.selectedOptions[0].textContent);
+    check((await chosen()) === last, `${await chosen()} is chosen and not ${last}`);
     check(max_systems === 2 && max_cores === 4 && max_memory_mib === 9999999 && sizes === null, JSON.stringify(limits.default));
 
     // Somebody else changes them, and that is not undone.
@@ -1086,7 +1130,7 @@ const TESTS = {
     check((await field(page, "Systems").inputValue()) === "2", "the two are mixed");
 
     await sees(page, "Nobody has limits of their own.");
-    await page.getByRole("combobox", { name: "Another user" }).selectOption({ label: "ann@example.com" });
+    await user.selectOption({ label: "ann@example.com" });
     await button(page, "Set limits for this user").click();
     await isAt(page, "Limits of ann@example.com");
     check((await field(page, "Processor cores").inputValue()) === "5", "it does not begin with those for everybody");
@@ -1121,18 +1165,30 @@ const TESTS = {
     const which = "box of ann@example.com";
     check(!(await button(page, `Forget ${which}`).isVisible()), "one that is well can be forgotten");
     await button(page, `Stop ${which}`).click();
-    await sees(page, "its owner can start it again");
+    await sees(page, "Its owner can start it again, if their limits and those of the platform allow it then.");
     await button(dialog(page), "Stop it").click();
     await isIn(page, "Stopped");
     check(!(await button(page, `Stop ${which}`).isVisible()), "it can be stopped again");
 
     // Offered after something went wrong, and refused by the service.
-    way.meddle = (asked) =>
+    const withAddress = (asked) =>
       asked.method === "GET" && asked.path === "/api/admin/systems"
         ? (body) => JSON.stringify(JSON.parse(body).map((one) => ({ ...one, error: "it has a disk that is not known", address: "192.0.2.10" })))
         : undefined;
+    way.meddle = (asked) => {
+      const instead = withAddress(asked);
+      return instead && ((body) => instead(body).replace('"192.0.2.10"', "null"));
+    };
     await button(page, "Refresh").click();
     await sees(page, "It has a disk that is not known.");
+    // With DHCP the service has no address to give to the next one.
+    await button(page, `Forget ${which}`).click();
+    await sees(page, "no address is known.");
+    check(!(await dialog(page).getByText("can get").isVisible()), "it speaks of an address that is not known");
+    await button(dialog(page), "Cancel").click();
+    way.meddle = withAddress;
+    await button(page, "Refresh").click();
+    await sees(page, "192.0.2.10");
     const forget = async () => {
       await button(page, `Forget ${which}`).click();
       await sees(page, "a VM may be left there");
@@ -1175,6 +1231,28 @@ const TESTS = {
     await sees(page, "This page is for administrators, and you are not one.");
     check(!(await page.locator("#parts").isVisible()), "its parts are offered");
     check(!(await page.getByText("Home").isVisible()), "it shows something");
+    // Nor is the form for a new platform there, not even for a moment.
+    const isEmpty = async (one, what) => {
+      check((await one.locator("#systems form").count()) === 0, `${what} has a form`);
+      check(!(await one.locator("#parts").isVisible()), `${what} has the parts`);
+    };
+    let answer;
+    const held = new Promise((resolve) => (answer = resolve));
+    way.meddle = ({ path }) => (path === "/api/platforms" ? (body) => held.then(() => body) : undefined);
+    const before = way.asked.length;
+    const add = await open("#platform=new", false, "/admin");
+    await until("it asks", () => way.asked.slice(before).some(({ path }) => path === "/api/platforms"));
+    await isEmpty(add, "a page without an answer");
+    answer();
+    await sees(add, "This page is for administrators, and you are not one.");
+    await isEmpty(add, "the page of one who is no admin");
+    way.meddle = () => undefined;
+    const own = way.session;
+    way.session = "nobody";
+    const out = await open("#platform=new", false, "/admin");
+    await out.getByRole("link", { name: "Sign in", exact: true }).waitFor();
+    await isEmpty(out, "the page of one who is signed out");
+    way.session = own;
 
     // The role goes while a form is filled in. The service says so by a 403.
     const form = await openAsAdmin(world, "#limits");
@@ -1207,20 +1285,18 @@ const TESTS = {
   async the_admin_page_asks_no_more_than_it_has_to(world) {
     const { way, create } = world;
     await create("box");
-    const pass = async (page, times) => {
+    const isThere = (page) =>
+      until("all is there", () => page.evaluate(() => current !== null && document.getElementById("who").textContent !== ""));
+    const asks = async (page, times) => {
       const from = way.asked.length;
-      for (let at = 0; at < times; at += 1) {
-        await page.clock.runFor(5000);
-        await pause(40);
-      }
+      await pass(page, times);
       return way.asked.slice(from);
     };
     // Each question counts as use of the session, which has to end some time.
     for (const part of ["", "#limits", "#all-systems"]) {
       const page = await openAsAdmin(world, part, true);
-      await until("it is there", async () => (await page.locator("#systems").textContent()) !== "");
-      await pause(200);
-      const asked = await pass(page, 12);
+      await isThere(page);
+      const asked = await asks(page, 12);
       check(asked.length === 0, `${part} asked by itself: ${JSON.stringify(asked)}`);
       await page.close();
     }
@@ -1228,12 +1304,13 @@ const TESTS = {
       method === "GET" && path === "/api/admin/systems" ? (body) => body.replace('"running"', '"stopping"') : undefined;
     const page = await openAsAdmin(world, "#all-systems", true);
     await isIn(page, "Stopping");
-    await pause(200);
-    const asked = await pass(page, 100);
-    check(asked.length >= 40 && asked.length <= 60, `it asked ${asked.length} times`);
-    check((await pass(page, 12)).length === 0, "it never ends");
+    await isThere(page);
+    const asked = await asks(page, 60);
+    check(asked.length === 60, `it asked ${asked.length} times`);
+    check((await asks(page, 12)).length === 0, "it never ends");
     await button(page, "Refresh").click();
-    check((await pass(page, 5)).length > 1, "it does not go on for somebody who is there");
+    await settled(page);
+    check((await asks(page, 5)).length === 5, "it does not go on for somebody who is there");
 
     // Each of its scripts can be missing.
     for (const name of ["/shell.js", "/terminal.js", "/manage.js", "/admin.js"]) {
@@ -1244,6 +1321,469 @@ const TESTS = {
       await broken.close();
     }
     world.problems.length = 0;
+  },
+  async a_platform_with_a_range_is_made_as_it_was_entered(world) {
+    const { way, api } = world;
+    const page = await openAsAdmin(world, "#platform=new");
+    await isAt(page, "Add a platform");
+    await fill(page, {
+      Name: "Second",
+      "URL of Proxmox": PLATFORM.url,
+      "API token": PLATFORM.token,
+      "Certificate of its authority (CA)": PLATFORM.ca,
+      Node: PLATFORM.node,
+      Pool: PLATFORM.pool,
+      Storage: PLATFORM.storage,
+      "Bridge or VNet": PLATFORM.bridge,
+      "VMID of the template": PLATFORM.template_vmid,
+      "First VMID": PLATFORM.vmid_first,
+      "Last VMID": PLATFORM.vmid_last,
+      "Workspace image": PLATFORM.image,
+      "First address": "198.51.100.50",
+      "Last address": "198.51.100.99",
+      Gateway: "198.51.100.1",
+      "Length of the network prefix": 25,
+      "DNS servers": "198.51.100.2, 198.51.100.3",
+      "Addresses in between that are taken (optional)": "198.51.100.60 198.51.100.61",
+      "Exceptions (optional)": "192.0.2.10/32 443\n192.0.2.11/32 8443",
+      "Processor cores": 16,
+      "Memory in MiB": 32768,
+      "Disks in GB": 500,
+    });
+    // Nothing has been looked at yet.
+    const add = button(page, "Add platform");
+    const enabled = page.getByRole("checkbox", { name: "Open to users" });
+    await enabled.check();
+    await add.click();
+    await sees(page, "It has no sizes yet");
+    await button(dialog(page), "Cancel").click();
+    await enabled.uncheck();
+    await add.click();
+    await isAt(page, "Second");
+    check(count(way, "POST", "/api/platforms") === 1, "it was sent without a yes");
+    const { token, ...others } = PLATFORM;
+    const made = (await api("GET", "/api/platforms")).find(({ name }) => name === "Second");
+    const wanted = {
+      ...others,
+      id: made.id,
+      created_at: made.created_at,
+      has_token: true,
+      connect_url: null,
+      connect_ca: null,
+      network: {
+        addressing: {
+          first: "198.51.100.50",
+          last: "198.51.100.99",
+          prefix: 25,
+          gateway: "198.51.100.1",
+          dns: ["198.51.100.2", "198.51.100.3"],
+          except: ["198.51.100.60", "198.51.100.61"],
+        },
+        blocked: ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "169.254.0.0/16"],
+        allowed: [
+          { net: "192.0.2.10/32", port: 443 },
+          { net: "192.0.2.11/32", port: 8443 },
+        ],
+      },
+      max_data_gib: 500,
+      enabled: false,
+      sizes: [],
+      in_use: { systems: 0, running_cores: 0, running_memory_mib: 0, data_gib: 0 },
+      unreachable_since: null,
+      unreachable_node: null,
+      unknown_guests: [],
+      out_of_sight: [],
+      without_tags: [],
+    };
+    isWhole(made, wanted, "once it is made");
+  },
+
+  async each_field_of_a_platform_can_be_changed(world) {
+    const { way, api } = world;
+    way.session = process.env.ADMIN_SESSION;
+    const first = {
+      ...PLATFORM,
+      connect_ca: PLATFORM.ca,
+      network: {
+        addressing: {
+          first: "198.51.100.50",
+          last: "198.51.100.99",
+          prefix: 25,
+          gateway: "198.51.100.1",
+          dns: ["198.51.100.1"],
+          except: ["198.51.100.60"],
+        },
+        blocked: ["10.0.0.0/8"],
+        allowed: [{ net: "192.0.2.10/32", port: 443 }],
+      },
+      max_data_gib: 400,
+      enabled: false,
+    };
+    const { id } = await api("POST", "/api/platforms", first);
+    const now = async () => (await api("GET", "/api/platforms")).find((one) => one.id === id);
+    const page = await openAsAdmin(world, `#platform=${id}`);
+    await isAt(page, "Second");
+    const form = formWith(page, "Save settings");
+    const save = async (answer = null) => {
+      await button(page, "Save settings").click();
+      if (answer) await button(dialog(page), answer).click();
+      await sees(page, "Saved.");
+    };
+    let wanted = await now();
+    const rare = page.getByText("Blocked networks, and how systems connect");
+    const twice = `${PLATFORM.ca.trim()}\n${PLATFORM.ca.trim()}\n`;
+
+    // Every one of them, and no two alike.
+    await rare.click();
+    await fill(form, {
+      Name: "Third",
+      // Nobody answers there.
+      "URL of Proxmox": "https://127.0.0.1:1",
+      "API token": PLATFORM.token,
+      "Certificate of its authority (CA)": twice,
+      Node: "node8",
+      Pool: "pool8",
+      Storage: "storage8",
+      "Bridge or VNet": "vmbr8",
+      "VMID of the template": 7000,
+      "First VMID": 7001,
+      "Last VMID": 7002,
+      "Workspace image": "registry.example.com/other:3",
+      "First address": "203.0.113.20",
+      "Last address": "203.0.113.30",
+      Gateway: "203.0.113.2",
+      "Length of the network prefix": 26,
+      "DNS servers": "203.0.113.3 203.0.113.4",
+      "Addresses in between that are taken (optional)": "203.0.113.21, 203.0.113.22",
+      "Exceptions (optional)": "192.0.2.12/32 444\n192.0.2.13/32 445",
+      "Processor cores": 5,
+      "Memory in MiB": 6000,
+      "Disks in GB": 700,
+      "Blocked networks": "10.0.0.0/8\n172.16.0.0/12",
+      "Address of this service for systems": "wss://203.0.113.11/connect",
+      "Certificate for that address": twice,
+    });
+    await page.getByRole("checkbox", { name: "Open to users" }).check();
+    await save("Save and open it");
+    wanted = {
+      ...wanted,
+      name: "Third",
+      url: "https://127.0.0.1:1/",
+      ca: twice,
+      node: "node8",
+      pool: "pool8",
+      storage: "storage8",
+      bridge: "vmbr8",
+      template_vmid: 7000,
+      vmid_first: 7001,
+      vmid_last: 7002,
+      image: "registry.example.com/other:3",
+      network: {
+        addressing: {
+          first: "203.0.113.20",
+          last: "203.0.113.30",
+          prefix: 26,
+          gateway: "203.0.113.2",
+          dns: ["203.0.113.3", "203.0.113.4"],
+          except: ["203.0.113.21", "203.0.113.22"],
+        },
+        blocked: ["10.0.0.0/8", "172.16.0.0/12"],
+        allowed: [
+          { net: "192.0.2.12/32", port: 444 },
+          { net: "192.0.2.13/32", port: 445 },
+        ],
+      },
+      connect_url: "wss://203.0.113.11/connect",
+      connect_ca: twice,
+      max_running_cores: 5,
+      max_running_memory_mib: 6000,
+      max_data_gib: 700,
+      enabled: true,
+    };
+    // Which of them are in use, or cannot be looked at, may come at any moment.
+    const isNow = async (when) => {
+      const { unreachable_since, unreachable_node } = await now();
+      wanted = { ...wanted, unreachable_since, unreachable_node };
+      isWhole({ ...(await now()), unreachable_since, unreachable_node }, wanted, when);
+    };
+    await isNow("after all was changed");
+
+    // Whatever can be empty.
+    await rare.click();
+    await fill(form, {
+      "API token": PLATFORM.token,
+      "Certificate of its authority (CA)": "",
+      "Addresses in between that are taken (optional)": "",
+      "Exceptions (optional)": "",
+      "Disks in GB": "",
+      "Address of this service for systems": "",
+      "Certificate for that address": "",
+    });
+    await save();
+    const { addressing, blocked } = wanted.network;
+    wanted = { ...wanted, ca: null, connect_url: null, connect_ca: null, max_data_gib: null };
+    wanted.network = { addressing: { ...addressing, except: [] }, blocked, allowed: [] };
+    await isNow("after all was emptied");
+
+    // From a range to DHCP, and back: each has DNS servers of its own.
+    await page.getByRole("radio", { name: /^DHCP/ }).check();
+    await field(form, "DNS servers that it gives out").fill("203.0.113.53 203.0.113.54");
+    await save();
+    wanted.network = { addressing: "dhcp", dns: ["203.0.113.53", "203.0.113.54"], blocked, allowed: [] };
+    await isNow("with DHCP");
+    await page.getByRole("radio", { name: /^A range/ }).check();
+    await fill(form, {
+      "First address": "198.51.100.70",
+      "Last address": "198.51.100.80",
+      Gateway: "198.51.100.1",
+      "DNS servers": "198.51.100.5",
+    });
+    await save();
+    const range = { first: "198.51.100.70", last: "198.51.100.80", prefix: 24, gateway: "198.51.100.1", dns: ["198.51.100.5"], except: [] };
+    wanted.network = { addressing: range, blocked, allowed: [] };
+    await isNow("with a range again");
+  },
+
+  async the_buttons_of_a_platform_do_not_stand_in_the_way_of_its_form(world) {
+    const { way, api } = world;
+    way.session = process.env.ADMIN_SESSION;
+    const [{ id }] = await api("GET", "/api/platforms");
+    const path = `/api/platforms/${id}`;
+    const now = async () => (await api("GET", "/api/platforms"))[0];
+    const page = await openAsAdmin(world, `#platform=${id}`);
+    await isIn(page, "Open to users");
+    const form = formWith(page, "Save settings");
+    const enabled = page.getByRole("checkbox", { name: "Open to users" });
+    const press = async (name, answer, wanted) => {
+      await button(page, name).click();
+      await button(dialog(page), answer).click();
+      await isIn(page, wanted);
+      await dialog(page).waitFor({ state: "detached" });
+    };
+    await press("Close Home", "Close it", "Closed");
+    await until("the form knows it", async () => !(await enabled.isChecked()));
+    check(!(await page.evaluate(() => hasDraft())), "it is taken for something that was entered");
+    await field(form, "Processor cores").fill("9");
+    await button(page, "Save settings").click();
+    await sees(page, "Saved.");
+    let { enabled: isOpen, max_running_cores } = await now();
+    check(!isOpen && max_running_cores === 9, `open: ${isOpen}, ${max_running_cores} cores`);
+
+    // What was entered stays, and can be saved.
+    await field(form, "Processor cores").fill("10");
+    await press("Open Home to users", "Open it", "Open to users");
+    await until("the form knows it", () => enabled.isChecked());
+    check((await field(form, "Processor cores").inputValue()) === "10", "what was entered is gone");
+    check(await page.evaluate(() => hasDraft()), "it is not known any more that something was entered");
+    await button(page, "Save settings").click();
+    await sees(page, "Saved.");
+    ({ enabled: isOpen, max_running_cores } = await now());
+    check(isOpen && max_running_cores === 10, `open: ${isOpen}, ${max_running_cores} cores`);
+
+    // What somebody else has changed is not taken for the same.
+    await field(form, "Processor cores").fill("11");
+    const { max_running_memory_mib: memory } = await now();
+    await api("PUT", path, { ...PLATFORM, name: "Home", max_running_cores: 10, max_running_memory_mib: memory - 1024 });
+    await button(page, "Refresh").click();
+    await sees(page, "of 31 GB");
+    await press("Close Home", "Close it", "Closed");
+    await settled(page);
+    await button(page, "Save settings").click();
+    await sees(page, "Nothing was saved: it was changed meanwhile");
+    check((await now()).max_running_memory_mib === memory - 1024, "the other change was undone");
+  },
+
+  async a_token_that_was_not_taken_is_not_forgotten(world) {
+    const { way, api } = world;
+    way.session = process.env.ADMIN_SESSION;
+    const [{ id }] = await api("GET", "/api/platforms");
+    const path = `/api/platforms/${id}`;
+    const page = await openAsAdmin(world, `#platform=${id}`);
+    await isAt(page, "Home");
+    const form = formWith(page, "Save settings");
+    const token = field(form, "API token");
+    const keep = page.getByRole("checkbox", { name: "Keep the present token" });
+    const save = button(page, "Save settings");
+    const sent = () => bodies(way, "PUT", path);
+    const isNotSent = async (what) => {
+      const before = sent().length;
+      await save.click();
+      await mustFill(token);
+      check(sent().length === before, `it was sent without a token ${what}`);
+    };
+    check(!(await keep.isVisible()), "there is something to choose before it is needed");
+
+    // Refused for something else.
+    await token.fill(PLATFORM.token);
+    await field(form, "Last VMID").fill("100");
+    await save.click();
+    await sees(page, "The API token is not kept here: enter it again, or choose to keep the present one.");
+    await field(form, "Last VMID").fill(String(PLATFORM.vmid_last));
+    await isNotSent("after a refusal");
+    await keep.check();
+    await save.click();
+    await sees(page, "Saved.");
+    check(!("token" in sent().at(-1)), "a token was sent that nobody entered");
+    check(!(await keep.isVisible()), "it is still asked for after a choice");
+    await field(form, "Processor cores").fill("9");
+    await save.click();
+    await until("it is saved without a question", () => sent().length === 3);
+    await sees(page, "Saved.");
+
+    // Nobody knows whether it was taken.
+    await token.fill(PLATFORM.token);
+    way.meddle = ({ method }) => (method === "PUT" ? "lose" : undefined);
+    await save.click();
+    await sees(page, "It is not known whether this was done");
+    way.meddle = () => undefined;
+    await isNotSent("after a lost answer");
+    await token.fill(PLATFORM.token);
+    await save.click();
+    await sees(page, "Nothing was saved: it is not as it was, perhaps because your last try was saved after all.");
+    await button(page, "Load what is saved").click();
+    await until("the form is another", async () => !(await page.getByText("Nothing was saved").isVisible()));
+    await isNotSent("in the form that was loaded");
+    await token.fill(PLATFORM.token);
+    await save.click();
+    await sees(page, "Saved.");
+    check(sent().at(-1).token === PLATFORM.token, "the token was not sent");
+
+    // A page that is left forgets it too, and may be shown again.
+    await token.fill(PLATFORM.token);
+    await page.evaluate(() => window.dispatchEvent(new Event("pagehide")));
+    await isNotSent("after the page was left");
+    await isNowhere(page, PLATFORM.token.split("=")[1]);
+  },
+
+  async what_is_shown_after_saving_is_what_was_saved(world) {
+    const { way, api } = world;
+    way.session = process.env.ADMIN_SESSION;
+    const [{ id }] = await api("GET", "/api/platforms");
+    const path = `/api/platforms/${id}`;
+    const page = await openAsAdmin(world, `#platform=${id}`);
+    await isAt(page, "Home");
+    const form = formWith(page, "Save settings");
+    const cores = field(form, "Processor cores");
+    // After a change, `then` says what becomes of the questions for it.
+    const after = (change, then) => {
+      let looks = null;
+      way.meddle = ({ method, path: asked }) => {
+        if (method === "PUT" && asked === change) looks = 0;
+        if (looks === null || method !== "GET" || asked !== (change === path ? "/api/platforms" : change)) return undefined;
+        looks += 1;
+        return then(looks);
+      };
+    };
+    const gone = { status: 503, body: { error: "the database is away" } };
+    after(path, () => gone);
+    await cores.fill("9");
+    await button(page, "Save settings").click();
+    await sees(page, "Saved, but it could not be read again.");
+    check((await cores.inputValue()) === "9", "an old value is shown as saved");
+    way.meddle = () => undefined;
+    // It was no other who changed it.
+    await button(page, "Save settings").click();
+    await sees(page, "Nothing was saved: it is not as it was, perhaps because your last try was saved after all.");
+    await button(page, "Load what is saved").click();
+    await until("the form is another", async () => !(await page.getByText("Nothing was saved").isVisible()));
+    check((await cores.inputValue()) === "9", "another value is loaded");
+
+    // Somebody asks again before the first answer is there, and gets one later.
+    let answer;
+    const held = new Promise((resolve) => (answer = resolve));
+    let looks = 0;
+    after(path, (look) => {
+      looks = look;
+      return (body) => held.then(() => body);
+    });
+    await cores.fill("11");
+    await button(page, "Save settings").click();
+    await until("it asks", () => looks === 1);
+    await button(page, "Refresh").click();
+    await until("it asks again", () => looks === 2);
+    answer();
+    await sees(page, "Saved.");
+    check((await cores.inputValue()) === "11", "the value from before is shown as saved");
+    way.meddle = () => undefined;
+    await cores.fill("12");
+    await button(page, "Save settings").click();
+    await until("it is saved", async () => (await api("GET", "/api/platforms"))[0].max_running_cores === 12);
+
+    // The same with limits.
+    const limits = await openAsAdmin(world, "#limits");
+    await isAt(limits, "Limits");
+    after("/api/limits", () => gone);
+    // The page asks before it saves, too.
+    await field(limits, "Systems").fill("2");
+    await button(limits, "Save limits").click();
+    await sees(limits, "Saved, but it could not be read again.");
+    check((await field(limits, "Systems").inputValue()) === "2", "an old limit is shown as saved");
+  },
+
+  async a_change_during_a_check_is_checked_too(world) {
+    const { way, api } = world;
+    way.session = process.env.ADMIN_SESSION;
+    const [{ id }] = await api("GET", "/api/platforms");
+    const checks = () => count(way, "POST", `/api/platforms/${id}/check`);
+    let answer;
+    const held = new Promise((resolve) => (answer = resolve));
+    way.meddle = ({ method, path }) =>
+      method === "POST" && path.endsWith("/check") && checks() === 1 ? (body) => held.then(() => body) : undefined;
+    const page = await openAsAdmin(world, `#platform=${id}`);
+    await isAt(page, "Home");
+    const form = formWith(page, "Save settings");
+    const save = async (cores) => {
+      await field(form, "Processor cores").fill(cores);
+      await button(page, "Save settings").click();
+      await until("it is saved", async () => (await api("GET", "/api/platforms"))[0].max_running_cores === Number(cores));
+      await sees(page, "Saved.");
+    };
+    await save("9");
+    await until("it is checked", () => checks() === 1);
+    await save("10");
+    // Who only presses the button gets the answer to the check that runs.
+    await button(page, "Checking Home").click({ force: true });
+    answer();
+    await until("it is checked again", () => checks() === 2);
+    await sees(page, "Home was checked: no errors.");
+    check((await api("GET", "/api/platforms"))[0].checked_at !== null, "the last settings are not checked");
+    check(checks() === 2, `it was checked ${checks()} times`);
+  },
+
+  async the_form_asks_before_it_opens_a_platform_or_blocks_nothing(world) {
+    const { way, api } = world;
+    way.session = process.env.ADMIN_SESSION;
+    const { id } = await api("POST", "/api/platforms", { ...PLATFORM, enabled: false });
+    const path = `/api/platforms/${id}`;
+    const now = async () => (await api("GET", "/api/platforms")).find((one) => one.id === id);
+    const page = await openAsAdmin(world, `#platform=${id}`);
+    await isAt(page, "Second");
+    const form = formWith(page, "Save settings");
+    const save = button(page, "Save settings");
+    await page.getByRole("checkbox", { name: "Open to users" }).check();
+    await save.click();
+    await sees(page, "Open Second to users?");
+    for (const text of ["It has no sizes yet", "It was not checked", "make sure that the firewall of the datacenter is on"]) await sees(page, text);
+    await button(dialog(page), "Cancel").click();
+    await save.click();
+    await button(dialog(page), "Save and open it").click();
+    await sees(page, "Saved.");
+    check(count(way, "PUT", path) === 1 && (await now()).enabled, "it is not open, or was opened without a yes");
+
+    await page.getByText("Blocked networks, and how systems connect").click();
+    await field(form, "Blocked networks").fill(" ");
+    await save.click();
+    await sees(page, "Block nothing?");
+    await button(dialog(page), "Cancel").click();
+    await save.click();
+    await button(dialog(page), "Save it").click();
+    await sees(page, "Saved.");
+    check(count(way, "PUT", path) === 2, "it was sent without a yes");
+    check((await now()).network.blocked.length === 0, "something is blocked still");
+    // Nothing was blocked before either.
+    await field(form, "Processor cores").fill("9");
+    await save.click();
+    await until("it is saved", async () => (await now()).max_running_cores === 9);
   },
 };
 

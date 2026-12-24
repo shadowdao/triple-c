@@ -114,6 +114,13 @@ in_a_browser! {
     an_admin_stops_deletes_and_forgets_systems
     who_is_no_admin_is_told_so
     the_admin_page_asks_no_more_than_it_has_to
+    a_platform_with_a_range_is_made_as_it_was_entered
+    each_field_of_a_platform_can_be_changed
+    the_buttons_of_a_platform_do_not_stand_in_the_way_of_its_form
+    a_token_that_was_not_taken_is_not_forgotten
+    what_is_shown_after_saving_is_what_was_saved
+    a_change_during_a_check_is_checked_too
+    the_form_asks_before_it_opens_a_platform_or_blocks_nothing
 }
 
 #[tokio::test(flavor = "multi_thread")]

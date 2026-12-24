@@ -7,6 +7,8 @@ import { chromium } from "playwright-core";
 
 const ORIGIN = "https://tcw.example.com";
 const COOKIE = "__Host-tcw";
+// Added to each answer, in ms: what holds only on a fast machine shows with it.
+const SLOW = Number(process.env.SLOW ?? 0);
 const SERVICE = { host: process.env.SERVICE_HOST ?? "127.0.0.1", port: Number(process.env.SERVICE_PORT) };
 
 export function check(isSo, what) {
@@ -29,7 +31,7 @@ export const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 // proxy with a certificate would. `way.session` is whose cookie is sent.
 // `way.meddle` may return, for a request: "hang" (it never arrives), "lose" (it
 // arrives, and its answer does not), a wait in ms, an answer `{ status, body }`,
-// or a function that changes the service's answer.
+// or a function that changes the service's answer, or holds it back.
 async function startProxy(session) {
   const way = { session, asked: [], meddle: () => undefined };
   const attached = new Set();
@@ -46,7 +48,8 @@ async function startProxy(session) {
     way.asked.push(asked);
     const instead = way.meddle(asked);
     if (instead === "hang") return;
-    if (typeof instead === "number") await pause(instead);
+    const wait = SLOW + (typeof instead === "number" ? instead : 0);
+    if (wait > 0) await pause(wait);
     if (instead?.status) {
       response.writeHead(instead.status, { "content-type": "application/json", ...instead.headers });
       return response.end(JSON.stringify(instead.body ?? {}));
@@ -60,7 +63,7 @@ async function startProxy(session) {
       if (instead === "lose") return response.destroy();
       const theirs = { ...answer.headers };
       if (typeof instead === "function") {
-        whole = Buffer.from(instead(whole.toString(), theirs));
+        whole = Buffer.from(await instead(whole.toString(), theirs));
         delete theirs["content-length"];
       }
       response.writeHead(answer.statusCode, theirs);
