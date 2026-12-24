@@ -493,13 +493,15 @@ class GuestTest(unittest.TestCase):
     KINDS = ("ext4", "ext4 with the label of somebody else", "a partition table",
              "random bytes", "one byte at 63 MiB", "one byte at the end")
 
-    # Of the superblock, at 1024: when it was last written, and its checksum.
-    # Seen once in CI, not understood: a check of a clean filesystem wrote them.
-    WRITTEN = {1024 + at for at in (*range(0x30, 0x34), 0x274, *range(0x3FC, 0x400))}
+    # Of the superblock, at 1024: when it was last written, how much was written
+    # so far, and its checksum. Debian's fsck.ext4 changes these also if the
+    # filesystem is clean; Ubuntu's does not.
+    WRITTEN = {1024 + at for at in (
+        *range(0x30, 0x34), 0x274, *range(0x178, 0x180), *range(0x3FC, 0x400))}
 
     def refuses(self, machine, checked=False):
         """Nothing on the disk is changed. If its filesystem was `checked`, that
-        can have noted the time."""
+        can have been noted in the superblock."""
         before = machine.fingerprint()
         self.assertEqual(machine.run("data"), 1, machine.output)
         self.assertEqual(machine.calls("mkfs.ext4"), [])

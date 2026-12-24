@@ -817,10 +817,20 @@ async fn a_disconnect_wins_over_the_activation_that_comes_after_it() {
         let mut tx = site.pool().begin().await.unwrap();
         let holder = process_id(&mut tx).await;
         systems::revoke_all(&mut tx, system).await.unwrap();
-        site.setup.fake.tmux().read_only = false;
-        wait_for_blocked(site.pool(), holder, 1).await;
-        assert_eq!(site.place(system).await.0, "activate");
-        tx.commit().await.unwrap();
+        // As the service notes at any time that a machine is there. It waits too,
+        // and is not what is waited for here.
+        let pool = site.pool().clone();
+        let note = "UPDATE credentials SET last_seen_at = now() WHERE system_id = $1";
+        let note = sqlx::query(note).bind(system).execute(&pool);
+        let looks = async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            site.setup.fake.tmux().read_only = false;
+            wait_for_blocked(site.pool(), holder, 1).await;
+            assert_eq!(site.place(system).await.0, "activate");
+            tx.commit().await.unwrap();
+        };
+        let (noted, ()) = tokio::join!(note, looks);
+        noted.unwrap();
         site.state().hub.disconnect_system(system);
         let (state, error) = ended(site.pool(), system).await;
         worker.stop().await;
