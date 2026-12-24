@@ -72,7 +72,8 @@
 //! VMIDs, and perhaps names of the network: neither belongs in the repository. If
 //! a step fails, the error has the text of the page.
 //!
-//! If it is killed, the browser ends by itself, and the rest is as below.
+//! If it is killed, the browser ends by itself, its files stay in the directory
+//! for temporary files, and the rest is as below.
 //!
 //! # What it may do, and what it leaves
 //!
@@ -910,6 +911,8 @@ impl Live {
     }
 }
 
+type Disturb = dyn Fn(&str, &Page) + Send + Sync;
+
 /// What the test through the page has, and how it is disturbed.
 struct Hands {
     /// Then it has failed.
@@ -921,7 +924,7 @@ struct Hands {
     /// The VMs of the fake, which would be quicker than anybody at the page.
     inside: Option<Arc<Mutex<Inside>>>,
     /// Called with what the script asks for, before that is done.
-    before: Box<dyn Fn(&str, &Page) + Send + Sync>,
+    before: Box<Disturb>,
 }
 
 impl Hands {

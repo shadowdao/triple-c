@@ -13,7 +13,7 @@ use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use triple_c_web::jobs::{self, JobTiming};
 use triple_c_web::machines::{leftover, MachineTiming, MachineWork};
-use triple_c_web::serve::serve;
+use triple_c_web::serve::{serve, Limits};
 use triple_c_web::{platforms, reconcile, AppState};
 
 /// Those of `src/main.rs`.
@@ -90,8 +90,13 @@ impl Service {
                 let _ = stopped.await;
             };
             let app = triple_c_web::app(mine.clone());
+            let limits = Limits {
+                trusted: mine.config.trusted_proxies.clone(),
+                full: mine.hub.full(),
+                ..HEADER_TIMEOUT.into()
+            };
             let closing = mine.close(both);
-            serve(listener, app, stopped, closing, HEADER_TIMEOUT, GRACE).await;
+            serve(listener, app, stopped, closing, limits, GRACE).await;
             let _ = tokio::time::timeout(LAST_SOCKETS, mine.sockets.wait()).await;
         });
         Service {
