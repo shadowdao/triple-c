@@ -20,6 +20,7 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use super::extract::{check_text, name, ApiJson, Id};
+use super::systems::{check_version, version};
 use crate::activity::{self, Entry, Outcome, Target};
 use crate::auth::{authorize_change, Access, CurrentUser};
 use crate::crypto::Sealer;
@@ -97,6 +98,9 @@ pub struct Fields {
     max_data_gib: Option<i32>,
     #[serde(default)]
     enabled: bool,
+    /// Only in a change: which settings it was made from. Without it, whatever
+    /// is there is replaced.
+    version: Option<String>,
 }
 
 impl Fields {
@@ -259,6 +263,9 @@ pub async fn create(
     admin: CurrentUser,
     ApiJson(fields): ApiJson<Fields>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
+    if fields.version.is_some() {
+        return Err(invalid("a new platform has no version yet"));
+    }
     let platform = fields.into_platform(&state.sealer, Uuid::new_v4(), None)?;
     let context = "cannot create a platform";
     let mut tx = state.pool.begin().await.context(context)?;
@@ -297,6 +304,9 @@ pub async fn update(
     let admin = authorize_change(&mut tx, &admin, Access::Admin, None).await?;
     state.activity_limit.change(admin.id, Instant::now())?;
     let old = platforms::find_for_update(&mut tx, id).await?;
+    if let Some(given) = &fields.version {
+        check_version(given, &version_of(&old))?;
+    }
     let token_changed = fields.token.is_some();
     let new = fields.into_platform(&state.sealer, id, Some(&old))?;
     let is_elsewhere = old.url.host() != new.url.host()
@@ -496,12 +506,20 @@ fn shown(platform: &Platform, sizes: &[Size]) -> Value {
         "findings": platform.findings,
         "api_reachable": platform.api_reachable,
         "created_at": platform.created_at,
+        "version": version_of(platform),
         "sizes": sizes.map(shown_size).collect::<Vec<_>>(),
     });
     if let (Value::Object(shown), Value::Object(more)) = (&mut shown, more) {
         shown.extend(more);
     }
     shown
+}
+
+/// Names the settings, with the token as it is stored: nobody is shown that, but
+/// another one is another state.
+fn version_of(platform: &Platform) -> String {
+    let Platform { ca, connect_ca, .. } = platform;
+    version(&(values(platform), ca, connect_ca, platform.token.sealed()))
 }
 
 /// What an activity entry says a platform was.
