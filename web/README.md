@@ -100,8 +100,14 @@ not change it in the database.
 To update: [back up the database](#backups), get the new source, then
 `docker compose up -d --build`. With an image of your own for a
 [private certificate authority](#private-certificate-authority), that is not enough: follow the
-steps there instead. Sessions survive a restart. When the service is stopped, running requests get
-10 seconds to finish.
+steps there instead. With [TLS to the proxy](#tls-with-two-certificates), first compare
+`compose.tls.yml` with the new example: new versions of its HAProxy come only that way. Sessions
+survive a restart. When the service is stopped, running requests get 10 seconds to finish.
+
+**Behind a reverse proxy, check that `TCW_TRUSTED_PROXIES` names it** before you update from a version
+that worked without. All requests through a proxy that is not named count as those of one client, which
+can have 32 connections: with a few people the page then fails now and then, with status 503. The log
+says so: `sends X-Forwarded-For, and TCW_TRUSTED_PROXIES does not name it`.
 
 **An older version does not start on a database that a newer one has changed**: it stops with
 `migration 5 was previously applied but is missing`, or another number. The way back to it is the
@@ -148,13 +154,16 @@ listed can claim any address. The address is shown to admins, and limits failed 
 systems (`/connect`): after 30 in 10 minutes an address is refused until the 10 minutes are over,
 but for systems that were connected within the last hour. Without the setting that is the proxy's
 address, so a single stranger could keep every other system out, and after a restart of the service
-all of them. **The log keeps addresses for a year**, like the rest of each entry.
+all of them. And [all people together](#terminals) have the connections of one. If the log says that
+somebody `sends X-Forwarded-For`, and that is your proxy, add it here. If it is not, somebody reaches
+the service around your proxy. **The log keeps addresses for a year**, like the rest of each entry.
 
 `compose.yml` passes on the settings above that come from `.env`. It sets the three secrets as
 `_FILE` variables itself. Change `TCW_LISTEN` there only if you also change the published port.
 `TCW_BIND_ADDRESS` in `.env` is for Compose alone: the address of this machine on which the port is
 published, by default `127.0.0.1`. Read [A proxy on another machine](#a-proxy-on-another-machine)
-before you change it.
+before you change it. `TCW_TLS_BIND_ADDRESS` is the same for the port with
+[TLS to the proxy](#tls-with-two-certificates), and has no default.
 
 ## Authentik
 
@@ -625,17 +634,17 @@ hostile one can make it hold as much as it allows. What it allows is bounded for
 
 | | At most | Each holds at most | Together |
 |---|---|---|---|
-| Requests to systems, among them attached terminals | 500 | 1600 KiB: 960 for its stream, 640 for a terminal's way to the browser | 781 MiB |
+| Requests to systems, among them attached terminals | 490 | 1600 KiB: 960 for its stream, 640 for a terminal's way to the browser | 766 MiB |
 | Connections of systems | 300 | 1568 KiB: 1104 for the connection, 464 for its WebSocket | 459 MiB |
 | Bodies of requests | 8 MiB, and 64 KiB without a session | four times its size, with what is made of it | 32 MiB |
 | Terminals that are given more than 16 KiB of secrets, while they start | 4 | 1344 KiB: five times the most there can be, and 64 | 5 MiB |
-| Other connections: those of requests, and of whoever only connects | 128, and 4 for this machine itself | 128 KiB: 96 for headers and an answer on its way, 32 for its task | 17 MiB |
+| Other connections: those of requests, of whoever only connects, and of WebSockets that have not said what they are or are being closed | 128, and 4 for this machine itself | 176 KiB: 128 for a message in parts, 16 to read, 32 for its task. Headers and an answer on its way take less | 23 MiB |
 | Answers to commands while they are read | one for each processor, for up to 16 | 2 MiB | 32 MiB |
-| Reserve for fragmentation | | a quarter of all the above | 332 MiB |
+| Reserve for fragmentation | | a quarter of all the above | 329 MiB |
 | What the kernel holds for the connections of systems, attached terminals and all others | 832 | 320 KiB: 192 to send, 128 received | 260 MiB |
-| Answers to other requests | 128 | 512 KiB, an estimate: a list of all secrets that one user can see | 64 MiB |
+| Answers to other requests | 128 | 512 KiB, an estimate. A list of secrets can be larger, and is read and sent in parts | 64 MiB |
 | The program itself and its jobs | | an estimate | 64 MiB |
-| **All** | | | **2046 MiB** |
+| **All** | | | **2035 MiB** |
 
 That is below the 2 GiB to which `compose.example.yml` limits the service. It does not compile with
 bounds that add up to more: they are in `server/src/memory.rs` and `server/src/hub.rs`.
@@ -643,20 +652,30 @@ bounds that add up to more: they are in `server/src/memory.rs` and `server/src/h
 - **Fragmentation** is memory that is free but cannot be used again or given back, because something
   small next to it is still in use. A quarter is a reserve, not a bound: in a model of the worst case,
   many small pieces that are mostly freed and then large ones, it was more than four fifths.
-- **Of the other connections one address can have 32**, or one /64 of IPv6. So a single slow or hostile
-  client cannot keep others out; four addresses together can. Behind a proxy the service knows the
+- **Of the other connections one address can have 32**, or one /56 of IPv6, which is what many
+  providers give a customer. So a single slow or hostile client cannot keep others out; four addresses
+  together can. Behind a proxy the service knows the
   address only from the request, so `TCW_TRUSTED_PROXIES` has to be right: without it, the proxy itself
-  is the one address that can have only 32. More are refused: a client of your proxy with 429, and with
-  503 whoever has too many without a proxy, or if all are taken. Systems at the same address are not kept out by the first: `/connect` does
+  is the one address that can have only 32. The log names an address that has too many, at most once a
+  minute. More are refused: a client of your proxy with 429, and with 503 whoever has too many without a
+  proxy, or if all are taken. Systems at the same address are not kept out by the first: `/connect` does
   not count for it. Four connections are kept for the health check.
 - A connection has 10 seconds for the headers of a request. After 2 minutes it is closed, or once the
   request that runs then is answered, for which it has 2 minutes more. That is not for WebSockets.
+- **A connection counts until it is closed on both sides**, also a terminal that has ended or a system
+  that has connected again. Whoever is told that a WebSocket is over has some seconds to close it too,
+  and is then cut off; at once, if a new system of the same user finds no room otherwise. **Whoever takes
+  nothing of an answer for a minute is cut off.** A slow client that always takes a little is not, until
+  the 2 and 2 minutes above are over.
+- A system that has connected must say hello within 10 seconds. Until then it counts as one of the other
+  connections: 2 for each credential, 8 for each user and 64 in all. More are told to come again in a
+  second. After a restart all 300 systems are back in about 10 seconds.
 - A request to a system counts until its connection has forgotten it. If the system takes nothing
   more, that can be long after it was given up, but such a connection ends within a minute.
 
 One user can have 80 of the requests to systems at once, on all systems together, and 50 of the
 connections. At most 60 of the 80 can be terminals, which leaves 20 for short calls when 20 terminals
-are attached and as many old ones have not been forgotten yet. Of all 500, at most 400 can be
+are attached and as many old ones have not been forgotten yet. Of all 490, at most 400 can be
 terminals, which is 20 users with 20 each: the rest is kept for short calls, such as listing and ending
 terminals. A user's request bodies can have 1 MiB of the 8, each counted by the most that its route
 takes: 400 KiB for a secret, 256 KiB for a new system and for how one is set up, 64 KiB for everything
@@ -684,9 +703,11 @@ The service expects a proxy that:
 - passes on **WebSockets**, which carry the terminals and the connections of systems: the `Upgrade`
   and `Connection` headers, over HTTP/1.1 to the service. It leaves `Origin` and `Cookie` as they
   are;
-- **keeps a WebSocket open for more than 60 seconds without traffic**, and does not buffer what goes
-  through it. Both kinds of connection carry something at least every 25 seconds, also when nobody
-  types. In HAProxy that is `timeout tunnel`, or without it `timeout client` and `timeout server`;
+- **keeps a WebSocket open for 60 seconds without traffic**, and does not buffer what goes
+  through it. Both kinds of connection carry something in both directions at least every 25 seconds, also
+  when nobody types. Much longer is no use: a client that is gone without a word would take up a
+  connection of the proxy for that long. In HAProxy that is `timeout tunnel`, or without it
+  `timeout client` and `timeout server`;
   in nginx `proxy_read_timeout` and `proxy_send_timeout`, which are 60 seconds by default;
 - lets every system reach **`/connect`** at the public URL. The systems dial out to it, and nothing
   has to reach them. If you put something in front of the service that asks people to sign in,
@@ -764,7 +785,7 @@ defaults
     timeout connect 5s
     timeout client 60s
     timeout server 60s
-    timeout tunnel 1h          # WebSockets
+    timeout tunnel 60s         # WebSockets, which carry something every 25 s
     timeout http-request 10s   # receiving the request headers
 
 frontend https
@@ -815,7 +836,7 @@ and accepts no other. Private keys stay on the machine where they were made.
 
    ```sh
    cp compose.tls.example.yml compose.tls.yml
-   openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -noenc -days 730 \
+   openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -noenc -days 3650 \
        -subj /CN=triple-c-web -addext subjectAltName=DNS:triple-c-web \
        -keyout secrets/tls_service.key -out secrets/tls_service.crt
    cat secrets/tls_service.crt secrets/tls_service.key | install -m 444 /dev/stdin secrets/tls_service
@@ -826,7 +847,7 @@ and accepts no other. Private keys stay on the machine where they were made.
    ```sh
    install -d -m 700 /etc/triple-c-proxy
    cd /etc/triple-c-proxy
-   openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -noenc -days 730 \
+   openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -noenc -days 3650 \
        -subj /CN=triple-c-proxy -keyout proxy.key -out proxy.crt
    cat proxy.crt proxy.key | install -m 400 /dev/stdin proxy.pem
    ```
@@ -849,9 +870,12 @@ and accepts no other. Private keys stay on the machine where they were made.
    that both files are used from now on, by every `docker compose` command:
 
    ```sh
-   TCW_BIND_ADDRESS=192.0.2.20
+   TCW_TLS_BIND_ADDRESS=192.0.2.20
    COMPOSE_FILE=compose.yml:compose.tls.yml
    ```
+
+   **Take out `TCW_BIND_ADDRESS` if it is there.** It publishes the port without TLS, which happens as
+   soon as a command is run without `compose.tls.yml`.
 
    `TCW_TRUSTED_PROXIES` is set in `compose.tls.yml`, to the address of the HAProxy beside the service.
    One in `.env` has no effect.
@@ -897,15 +921,54 @@ and accepts no other. Private keys stay on the machine where they were made.
        https://triple-c-web:8443/healthz
    ```
 
-**The certificates are good for two years (`-days 730`), and nothing renews them. Once one has expired
-the site is down**: the proxy answers 502 or 503, and `docker compose logs tls` or the proxy's log names
-the certificate. Put the date in your calendar. This says until when one is good, and fails if that is
-less than 30 days away:
+**The certificates are good for ten years (`-days 3650`), and nothing renews them. Once one has expired
+the site is down**: the proxy answers 502 or 503. nginx names the certificate in its error log; the
+HAProxy of the example logs nothing, and neither does `docker compose logs tls`. This says until when
+one is good, and fails if that is less than 30 days away:
 
 ```sh
 openssl x509 -noout -enddate -checkend 2592000 -in secrets/tls_service.crt
 openssl x509 -noout -enddate -checkend 2592000 -in secrets/tls_proxy_cert
 ```
+
+Nobody remembers that in ten years, so let this machine look every day. As root, make
+`/etc/systemd/system/triple-c-web-certificates.service`, with the path of your `web/`:
+
+```ini
+[Unit]
+Description=The certificates between Triple-C and its proxy are good for 30 more days
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/triple-c/web
+ExecStart=/usr/bin/openssl x509 -noout -enddate -checkend 2592000 -in secrets/tls_service.crt
+ExecStart=/usr/bin/openssl x509 -noout -enddate -checkend 2592000 -in secrets/tls_proxy_cert
+```
+
+and `/etc/systemd/system/triple-c-web-certificates.timer`:
+
+```ini
+[Unit]
+Description=Looks at the certificates of Triple-C every day
+
+[Timer]
+OnCalendar=daily
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+```
+
+Then start it:
+
+```sh
+systemctl daemon-reload
+systemctl enable --now triple-c-web-certificates.timer
+systemctl start triple-c-web-certificates.service    # looks now, and fails if one is not good
+```
+
+If one is not good any more, `systemctl --failed` lists the service. To be told, have your monitoring
+look at that, or give the service an `OnFailure=` that sends you a message.
 
 To renew them, or if a key may be in the wrong hands, repeat the commands of steps 1 to 3 without the
 first `cp`, and then load the new files, on this machine and on the proxy (nginx: `systemctl reload

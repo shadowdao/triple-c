@@ -17,7 +17,9 @@ services:
       TCW_TRUSTED_PROXIES: 172.31.254.2/32
 
   tls:
-    image: haproxy:3.2
+    # Whoever changes what this name leads to would have the private key. Newer
+    # versions come with this file: see "To update" in README.md.
+    image: haproxy:3.2.29@sha256:c7c13243c8cc6793365e823506234e8d03857faa12eef4bedc1ae0cfc0da81a8
     restart: unless-stopped
     depends_on: [web]
     read_only: true
@@ -29,7 +31,7 @@ services:
       driver: json-file
       options: {max-size: "10m", max-file: "5"}
     ports:
-      - "${TCW_BIND_ADDRESS:?set TCW_BIND_ADDRESS in .env}:8443:8443"
+      - "${TCW_TLS_BIND_ADDRESS:?set TCW_TLS_BIND_ADDRESS in .env}:8443:8443"
     networks:
       proxy:
         ipv4_address: 172.31.254.2

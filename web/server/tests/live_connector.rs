@@ -60,7 +60,7 @@ const PROXY_IMAGE: &str = "haproxy:3.2";
 const PLAIN_IMAGE: &str = "debian:12-slim";
 /// The host in the README's example.
 const HOST: &str = "triple-c.example.com";
-/// The proxy's `timeout tunnel`, instead of the README's hour.
+/// The proxy's `timeout tunnel`, instead of the README's minute.
 const TUNNEL: Duration = Duration::from_secs(30);
 /// How long the machine is without a network.
 const CUT: Duration = Duration::from_secs(45);
@@ -97,7 +97,7 @@ fn proxy_config(service: SocketAddr) -> String {
         config.replace(from, &to)
     };
     let tunnel = format!("timeout tunnel {}s", TUNNEL.as_secs());
-    let config = changed(example.into(), "timeout tunnel 1h", tunnel);
+    let config = changed(example.into(), "timeout tunnel 60s", tunnel);
     changed(config, "127.0.0.1:8080", service.to_string())
 }
 

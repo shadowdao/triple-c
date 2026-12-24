@@ -1579,7 +1579,9 @@ tests: `web/server` (the service), `web/connector` (runs on a system and dials o
 - **What users and machines can make the service hold has a bound**, and `src/memory.rs` adds all of
   them up to `mem_limit` in `compose.example.yml`; it does not compile above that. README "Memory" has
   the same numbers. Whatever is new and kept per connection, request or terminal belongs in that sum.
-  A WebSocket holds a `serve::Place` until something else counts it.
+  What a connection counts as belongs to its socket (`serve::Place`) and is given back only once that
+  is closed, also by the other side: a handler that has ended frees nothing. A WebSocket counts as a
+  request until `Place::becomes`.
 - **`compose.tls.example.yml` is the way to have the reverse proxy on another machine**: each side
   has a self-signed certificate that only the other knows. The HAProxy there must never add to
   `X-Forwarded-For`, or the service takes the proxy for every client.

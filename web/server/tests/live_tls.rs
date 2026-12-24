@@ -39,14 +39,13 @@ use common::machine::{Machine, Socket};
 use common::terminals::Fake;
 use common::{add_user, COOKIE};
 
-const HAPROXY: &str = "haproxy:3.2";
 const NGINX: &str = "nginx:1.30-alpine";
 /// The host in the README's examples.
 const HOST: &str = "triple-c.example.com";
 /// The name in the certificate of the HAProxy beside the service.
 const INNER: &str = "triple-c-web";
-/// `timeout client` and `timeout server` of all proxies, instead of a minute.
-const SHORT: Duration = Duration::from_secs(3);
+/// Longer than `timeout tunnel` of all proxies, which stays as it is.
+const IDLE: Duration = Duration::from_secs(80);
 /// An address that a client claims to have.
 const FORGED: &str = "203.0.113.66";
 
@@ -132,6 +131,28 @@ async fn health(at: SocketAddr) -> Option<u16> {
     let request = http().get(format!("http://{at}/healthz"));
     let answer = request.header("host", HOST).send().await.ok()?;
     Some(answer.status().as_u16())
+}
+
+/// Whether a WebSocket on which nothing happens stays open for [`IDLE`]. As a
+/// browser does, this answers pings.
+async fn stays(browser: &mut Socket) -> bool {
+    let end = async { while let Some(Ok(_)) = browser.next().await {} };
+    tokio::time::timeout(IDLE, end).await.is_err()
+}
+
+/// How many connections the HAProxy in this container has from outside, with
+/// those of which only a half is left.
+fn connections(container: &str) -> usize {
+    let port = format!(":{:04X}", 8443);
+    let table = docker(&["exec", container, "cat", "/proc/net/tcp", "/proc/net/tcp6"]);
+    let lines = table.lines().filter(|line| line.contains(&port));
+    let of_clients = lines.filter(|line| {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        // Not the one that listens, nor those that are the kernel's alone.
+        let is_listening = fields[3] == "0A";
+        fields[1].ends_with(&port) && !is_listening && fields[9] != "0"
+    });
+    of_clients.count()
 }
 
 async fn until_healthy(at: SocketAddr) {
@@ -247,6 +268,10 @@ async fn certificates() {
     // The same name, and not the same certificate.
     let wrong = Identity::new("triple-c-proxy", false);
     let expired = Identity::new("triple-c-proxy", true);
+    let overlay = file("compose.tls.example.yml");
+    let image = overlay.split_once("image: ").unwrap().1;
+    let image = image.lines().next().unwrap();
+    assert!(image.contains("@sha256:"), "{image}");
     let config = changed(
         &file("tls/haproxy.cfg"),
         &[
@@ -266,7 +291,7 @@ async fn certificates() {
     let known = format!("{}{}", expired.certificate, proxy.certificate);
     let inner_address = start(
         "inner",
-        HAPROXY,
+        image,
         &[
             ("/usr/local/etc/haproxy/haproxy.cfg", config.as_bytes()),
             ("/run/secrets/tls_service", inner.both().as_bytes()),
@@ -300,7 +325,7 @@ async fn certificates() {
         let (haproxy, nginx) = outer_configs(to);
         let of_haproxy = start(
             parts[0],
-            HAPROXY,
+            image,
             &[
                 ("/usr/local/etc/haproxy/haproxy.cfg", haproxy.as_bytes()),
                 ("/etc/haproxy/certs/triple-c.pem", site.both().as_bytes()),
@@ -327,7 +352,7 @@ async fn certificates() {
     let impostor = Identity::new(INNER, false);
     let of_impostor = start(
         "impostor",
-        HAPROXY,
+        image,
         &[
             ("/usr/local/etc/haproxy/haproxy.cfg", config.as_bytes()),
             ("/run/secrets/tls_service", impostor.both().as_bytes()),
@@ -354,6 +379,7 @@ async fn certificates() {
     let admin = add_user(&pool, "root", true, &[]).await;
     let token = session::create(&pool, admin, Utc::now()).await.unwrap();
     let cookie = format!("{COOKIE}={}", token.expose());
+    let mut idle = Vec::new();
     for (name, outer) in outer(at_inner, ["haproxy", "nginx"]) {
         let through = tunnel(SocketAddr::new(outer, 443), HOST, &site, None).await;
         until_healthy(through).await;
@@ -380,8 +406,8 @@ async fn certificates() {
         assert_eq!(recorded, own_address().to_string(), "{name}");
 
         // A system connects without a certificate of its own, and a browser gets
-        // to a terminal there. Both stay, though less goes on than the proxies
-        // wait for in a request.
+        // to a terminal there. Both stay, though nothing happens for longer than
+        // any proxy waits: they carry pings.
         let system = add_system(&pool, admin, name).await;
         let token = new_token(&pool, system).await;
         let authorization = with_token(&token, &new_credential());
@@ -398,7 +424,38 @@ async fn certificates() {
         let headers = [("cookie", &*cookie), ("origin", &*origin)];
         let mut browser = websocket(through, &path, &headers).await;
         assert!(shows(&mut browser, "before").await, "{name}");
-        sleep(SHORT * 3).await;
+        idle.push((name, machine, browser));
+    }
+
+    // Terminals that are not there, so that the service closes these. The client
+    // does not, and what is left of them must not stay for long: there is room
+    // for only so many.
+    let inner_name = containers.name("inner");
+    let before = connections(&inner_name);
+    let ann = add_user(&pool, "ann", false, &[]).await;
+    let token = session::create(&pool, ann, Utc::now()).await.unwrap();
+    let cookie = format!("{COOKIE}={}", token.expose());
+    let system = add_system(&pool, ann, "box").await;
+    let mut halves = Vec::new();
+    for _ in 0..10 {
+        let path = format!(
+            "/api/systems/{}/terminals/{}/attach?cols=80&rows=24",
+            system.0,
+            Uuid::new_v4()
+        );
+        let origin = format!("https://{HOST}");
+        let headers = [("cookie", &*cookie), ("origin", &*origin)];
+        halves.push(websocket(with_right, &path, &headers).await);
+    }
+    assert_eq!(connections(&inner_name), before + 10);
+    let still = idle.iter_mut().map(|(_, _, browser)| stays(browser));
+    let still = futures_util::future::join_all(still).await;
+    let left = connections(&inner_name);
+    assert!(left <= before, "{before} before, and now {left}");
+    drop(halves);
+
+    for ((name, machine, mut browser), stayed) in idle.into_iter().zip(still) {
+        assert!(stayed, "{name}");
         assert!(shows(&mut browser, "after").await, "{name}");
         assert!(machine.is_connected(), "{name}");
     }
@@ -407,36 +464,54 @@ async fn certificates() {
     common::drop_test_db(pool).await;
 }
 
-/// What the overlay makes of the example, as Compose sees it.
-#[test]
-#[ignore = "needs Docker Compose"]
-fn only_the_proxy_beside_the_service_is_published() {
-    let web = format!("{}/..", env!("CARGO_MANIFEST_DIR"));
+/// These files as Compose reads them, with these settings in `.env`.
+fn composed(files: &[&str], settings: &[(&str, &str)]) -> serde_json::Value {
     let done = Command::new("docker")
-        .args(["compose", "-f", "compose.example.yml"])
-        .args(["-f", "compose.tls.example.yml", "config", "--format=json"])
-        .current_dir(web)
+        .arg("compose")
+        .args(files.iter().flat_map(|file| ["-f", file]))
+        .args(["config", "--format=json"])
+        .current_dir(format!("{}/..", env!("CARGO_MANIFEST_DIR")))
         .env("TCW_PUBLIC_URL", format!("https://{HOST}"))
         .env("TCW_OIDC_ISSUER", "https://id.example.com")
         .env("TCW_OIDC_CLIENT_ID", "triple-c")
-        .env("TCW_BIND_ADDRESS", "192.0.2.20")
         .env("TCW_TRUSTED_PROXIES", "0.0.0.0/0")
+        .envs(settings.iter().copied())
         .output()
         .unwrap();
     let error = String::from_utf8_lossy(&done.stderr);
     assert!(done.status.success(), "{error}");
-    let config: serde_json::Value = serde_json::from_slice(&done.stdout).unwrap();
+    serde_json::from_slice(&done.stdout).unwrap()
+}
+
+/// What the overlay makes of the example, as Compose sees it.
+#[test]
+#[ignore = "needs Docker Compose"]
+fn only_the_proxy_beside_the_service_is_published() {
+    // Both are there, as when somebody comes from a proxy without TLS.
+    let settings = [
+        ("TCW_BIND_ADDRESS", "192.0.2.20"),
+        ("TCW_TLS_BIND_ADDRESS", "192.0.2.21"),
+    ];
+    let config = composed(
+        &["compose.example.yml", "compose.tls.example.yml"],
+        &settings,
+    );
     let services = &config["services"];
     assert!(services["web"]["ports"]
         .as_array()
         .is_none_or(Vec::is_empty));
     assert!(services["db"]["ports"].as_array().is_none_or(Vec::is_empty));
     let published = &services["tls"]["ports"][0];
-    assert_eq!(published["host_ip"], "192.0.2.20");
+    assert_eq!(published["host_ip"], "192.0.2.21");
     assert_eq!(published["target"], 8443);
     let tls = &services["tls"]["networks"];
     assert_eq!(tls.as_object().unwrap().len(), 1, "it reaches the database");
     let address = tls["proxy"]["ipv4_address"].as_str().unwrap();
     let trusted = &services["web"]["environment"]["TCW_TRUSTED_PROXIES"];
     assert_eq!(*trusted, format!("{address}/32"));
+
+    // Whoever forgets the overlay publishes nothing without TLS.
+    let config = composed(&["compose.example.yml"], &settings[1..]);
+    let published = &config["services"]["web"]["ports"][0];
+    assert_eq!(published["host_ip"], "127.0.0.1");
 }
