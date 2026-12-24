@@ -3,6 +3,8 @@
 //! activity entry share a transaction, which locks the user and then the
 //! platform.
 
+use std::time::Instant;
+
 use anyhow::Context;
 use axum::extract::State;
 use axum::http::StatusCode;
@@ -235,6 +237,7 @@ pub async fn create(
     let context = "cannot create a platform";
     let mut tx = state.pool.begin().await.context(context)?;
     let admin = authorize_change(&mut tx, &admin, Access::Admin, None).await?;
+    state.activity_limit.change(admin.id, Instant::now())?;
     check_addresses(&mut tx, &platform).await?;
     platforms::save(&mut tx, &platform).await?;
     let entry = entry(admin, "create_platform", &platform, values(&platform));
@@ -266,6 +269,7 @@ pub async fn update(
     let context = "cannot change a platform";
     let mut tx = state.pool.begin().await.context(context)?;
     let admin = authorize_change(&mut tx, &admin, Access::Admin, None).await?;
+    state.activity_limit.change(admin.id, Instant::now())?;
     let old = platforms::find_for_update(&mut tx, id).await?;
     let token_changed = fields.token.is_some();
     let new = fields.into_platform(&state.sealer, id, Some(&old))?;
@@ -305,6 +309,7 @@ pub async fn delete(
     let context = "cannot delete a platform";
     let mut tx = state.pool.begin().await.context(context)?;
     let admin = authorize_change(&mut tx, &admin, Access::Admin, None).await?;
+    state.activity_limit.change(admin.id, Instant::now())?;
     let platform = platforms::find_for_update(&mut tx, id).await?;
     let systems = platforms::systems(&mut tx, id).await?;
     if systems > 0 {
@@ -330,6 +335,7 @@ pub async fn check(
     let context = "cannot check a platform";
     let mut tx = state.pool.begin().await.context(context)?;
     let admin = authorize_change(&mut tx, &admin, Access::Admin, None).await?;
+    state.activity_limit.change(admin.id, Instant::now())?;
     let asked = platforms::find(&mut *tx, id).await?;
     tx.commit().await.context(context)?;
 
@@ -402,6 +408,7 @@ pub async fn create_size(
     let context = "cannot create a size";
     let mut tx = state.pool.begin().await.context(context)?;
     let admin = authorize_change(&mut tx, &admin, Access::Admin, None).await?;
+    state.activity_limit.change(admin.id, Instant::now())?;
     let platform = platforms::find_for_update(&mut tx, platform_id).await?;
     platforms::insert_size(&mut tx, &size).await?;
     let entry = size_entry(admin, "create_size", &size, &platform);
@@ -419,6 +426,7 @@ pub async fn delete_size(
     let context = "cannot delete a size";
     let mut tx = state.pool.begin().await.context(context)?;
     let admin = authorize_change(&mut tx, &admin, Access::Admin, None).await?;
+    state.activity_limit.change(admin.id, Instant::now())?;
     let size = platforms::delete_size(&mut tx, id).await?;
     let platform = platforms::find(&mut *tx, size.platform_id).await?;
     let entry = size_entry(admin, "delete_size", &size, &platform);

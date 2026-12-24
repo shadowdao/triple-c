@@ -248,6 +248,99 @@ async fn every_object_route_hides_other_peoples_objects() {
     common::drop_test_db(pool).await;
 }
 
+/// A body that the route accepts, for those that name nobody's object.
+fn body_for(method: &Method, path: &str) -> Value {
+    match (method.as_str(), path) {
+        ("PUT", "/api/users/{id}/blocked") => json!({ "blocked": true }),
+        ("PUT", "/api/limits" | "/api/users/{id}/limits") => json!({
+            "max_systems": 1, "max_cores": 1, "max_memory_mib": 1, "max_data_gib": 1,
+            "sizes": null,
+        }),
+        ("POST" | "PUT", "/api/teams" | "/api/teams/{id}") => {
+            json!({ "name": "New", "oidc_group": "new" })
+        }
+        ("POST", "/api/secrets") => {
+            let value = json!({ "env": { "variable": "NOTE", "value": "a" } });
+            json!({ "scope": "user", "name": "New", "value": value })
+        }
+        ("POST", "/api/systems") => json!({ "name": "new", "size_id": Uuid::new_v4() }),
+        ("POST" | "PUT", "/api/platforms" | "/api/platforms/{id}") => json!({
+            "name": "New", "url": "https://127.0.0.1:1", "node": "pve", "pool": "tcw",
+            "token": "tcw@pve!web=feedc0de-0000-4000-8000-fa4efa4efa4e", "storage": "local",
+            "bridge": "vmbr0", "template_vmid": 9000, "vmid_first": 8200, "vmid_last": 8209,
+            "network": { "addressing": "dhcp" }, "image": "image", "max_running_cores": 1,
+            "max_running_memory_mib": 1,
+        }),
+        ("POST", "/api/platforms/{id}/sizes") => {
+            json!({ "name": "New", "cores": 1, "memory_mib": 2048, "data_gib": 1 })
+        }
+        _ => json!({}),
+    }
+}
+
+/// Each adds to the activity log, which is kept for a year, or costs work.
+#[tokio::test]
+async fn every_change_is_limited() {
+    let pool = common::test_db().await;
+    let state = common::state(pool.clone());
+    let router = router_from(state.clone(), table());
+    let mut walked = 0;
+
+    for route in table() {
+        let is_for_users = matches!(route.access, Access::SignedIn | Access::Admin);
+        // Signing out needs a session, and sign-ins have a limit of their own.
+        if !is_for_users || route.method == Method::GET || route.path == "/api/sign-out" {
+            continue;
+        }
+        let name = format!("{} {}", route.method, route.path);
+        // Everybody has a limit of their own.
+        let user = add_user(&pool, &name, true, &[]).await;
+        let client = Client::signed_in(&router, &pool, user).await;
+        let other = async || {
+            let path = format!("/api/users/{}/limits", Uuid::new_v4());
+            client.send(Method::DELETE, &path, None).await.status
+        };
+        let this = async || {
+            // Of theirs, and another each time, since it may be gone then.
+            let (url, body, _live) = match route.object {
+                true => fixture_for(&state, route.path, user).await,
+                false => {
+                    let body = body_for(&route.method, route.path);
+                    (any_url(route.path), body, None)
+                }
+            };
+            client.send(route.method.clone(), &url, Some(body)).await
+        };
+
+        for _ in 0..29 {
+            assert_eq!(other().await, StatusCode::NOT_FOUND, "{name}");
+        }
+        // The last one that is allowed: it has to be counted.
+        let reply = this().await;
+        assert_ne!(reply.status, StatusCode::TOO_MANY_REQUESTS, "{name}");
+        assert!(!reply.status.is_server_error(), "{name}: {}", reply.status);
+        assert_eq!(other().await, StatusCode::TOO_MANY_REQUESTS, "{name}");
+        let count = async || -> i64 {
+            let count = sqlx::query_scalar("SELECT count(*) FROM activity");
+            count.fetch_one(&pool).await.unwrap()
+        };
+        let recorded = count().await;
+        let reply = this().await;
+        assert_eq!(
+            reply.status,
+            StatusCode::TOO_MANY_REQUESTS,
+            "{name} does not spend `activity_limit.change`, or needs a body in `body_for`: {}",
+            reply.text()
+        );
+        assert!(reply.headers.contains_key(header::RETRY_AFTER), "{name}");
+        assert_eq!(count().await, recorded, "{name}");
+        walked += 1;
+    }
+    assert!(walked > 15, "{walked}");
+
+    common::drop_test_db(pool).await;
+}
+
 #[tokio::test]
 async fn methods_on_one_path_keep_their_own_access() {
     let pool = common::test_db().await;

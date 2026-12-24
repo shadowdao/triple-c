@@ -81,7 +81,11 @@ impl Setup {
     /// The texts of what a check finds, with its level before each.
     async fn check(&self, id: Uuid) -> Vec<String> {
         let path = format!("/api/platforms/{id}/check");
-        let reply = self.admin.send(Method::POST, &path, None).await;
+        // Another admin each time: one may not ask so often in a minute.
+        let name = Uuid::new_v4().to_string();
+        let admin = add_user(&self.pool, &name, true, &[]).await;
+        let admin = Client::signed_in(&self.router, &self.pool, admin).await;
+        let reply = admin.send(Method::POST, &path, None).await;
         assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
         let text = |value: &Value| value.as_str().unwrap().to_owned();
         let findings = reply.json();
@@ -1082,10 +1086,18 @@ async fn users_see_sizes_and_nothing_else() {
 async fn a_platform_has_no_more_sizes_than_can_be_chosen_from() {
     let setup = Setup::new().await;
     let id = setup.create(setup.fake.platform("Home")).await;
-    for number in 0..50 {
-        let size = setup.add_size(id, &format!("Size {number}")).await;
-        assert_eq!(size.status, StatusCode::CREATED);
-    }
+    // One admin may not add so many in a minute.
+    sqlx::query(
+        "INSERT INTO sizes
+         SELECT gen_random_uuid(), $1, 'Size ' || number, 2, 4096, 20
+         FROM generate_series(1, 49) number",
+    )
+    .bind(id)
+    .execute(&setup.pool)
+    .await
+    .unwrap();
+    let last = setup.add_size(id, "The last").await;
+    assert_eq!(last.status, StatusCode::CREATED);
     let more = setup.add_size(id, "One more").await;
     assert_eq!(more.status, StatusCode::CONFLICT, "{}", more.text());
     assert_eq!(count(&setup.pool, "sizes").await, 50);

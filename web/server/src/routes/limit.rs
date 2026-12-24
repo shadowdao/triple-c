@@ -215,7 +215,8 @@ impl Attaching {
 
 /// The limit on what users do that is recorded, and that costs them nothing.
 pub struct ActivityLimit {
-    /// Terminals created and ended, and systems disconnected: 30 a minute.
+    /// Everything that is changed: 30 a minute. A route spends it once the user
+    /// is known to be allowed to, so that asking for what is not theirs is none.
     changes: Mutex<Counts<Uuid>>,
     /// Entries about attaching: 30 a minute. A system can claim to have any
     /// terminal, so that one entry for each is no limit by itself.
