@@ -8,7 +8,7 @@ use tracing_subscriber::util::SubscriberInitExt;
 use triple_c_web::auth::session;
 use triple_c_web::config::{self, Config};
 use triple_c_web::crypto::{self, Sealer};
-use triple_c_web::{activity, db, log, routes, serve, AppState};
+use triple_c_web::{activity, db, jobs, log, routes, serve, AppState};
 
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 /// How long running requests have to finish when the service is stopped.
@@ -24,6 +24,8 @@ const HEADER_TIMEOUT: Duration = Duration::from_secs(10);
 const REPORT_EVERY: Duration = Duration::from_secs(60);
 /// How long activity entries are kept.
 const ACTIVITY_KEPT: Duration = Duration::from_secs(365 * 24 * 60 * 60);
+/// How long finished jobs are kept.
+const JOBS_KEPT: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -93,8 +95,9 @@ async fn start() -> Result<(TcpListener, AppState), String> {
     Ok((listener, state))
 }
 
-/// Prunes the activity log, expired sessions and unfinished sign-ins at start,
-/// then once a day. A failure is logged and tried again the next day.
+/// Prunes the activity log, finished jobs, expired sessions and unfinished
+/// sign-ins at start, then once a day. A failure is logged and tried again the
+/// next day.
 async fn prune_daily(pool: PgPool, session_max_age: TimeDelta) {
     let mut every_day = tokio::time::interval(DAY);
     loop {
@@ -102,6 +105,11 @@ async fn prune_daily(pool: PgPool, session_max_age: TimeDelta) {
         match activity::prune(&pool, ACTIVITY_KEPT).await {
             Ok(0) => {}
             Ok(removed) => tracing::info!("removed {removed} old activity entries"),
+            Err(e) => tracing::error!("{e:#}"),
+        }
+        match jobs::prune(&pool, JOBS_KEPT).await {
+            Ok(0) => {}
+            Ok(removed) => tracing::info!("removed {removed} finished jobs"),
             Err(e) => tracing::error!("{e:#}"),
         }
         match session::prune(&pool, session_max_age, Utc::now()).await {

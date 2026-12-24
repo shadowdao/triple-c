@@ -7,6 +7,8 @@ use std::time::Duration;
 use anyhow::Result;
 use axum::Router;
 use sqlx::PgPool;
+use tokio::sync::Notify;
+use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
@@ -19,6 +21,7 @@ pub mod crypto;
 pub mod db;
 pub mod error;
 pub mod hub;
+pub mod jobs;
 pub mod log;
 pub mod routes;
 pub mod secrets;
@@ -57,6 +60,8 @@ pub struct AppState {
     pub connect_timing: routes::ConnectTiming,
     /// The defaults, except in tests.
     pub terminal_timing: routes::TerminalTiming,
+    /// Told with `notify_one` once a transaction that added a job is committed.
+    pub wake_jobs: Arc<Notify>,
     /// Cancelled when the service stops. Every WebSocket must then close with
     /// 1001.
     pub stopping: CancellationToken,
@@ -82,6 +87,7 @@ impl AppState {
             terminals: Arc::default(),
             connect_timing: routes::ConnectTiming::default(),
             terminal_timing: routes::TerminalTiming::default(),
+            wake_jobs: Arc::default(),
             stopping: CancellationToken::new(),
             sockets: TaskTracker::new(),
         })
@@ -94,6 +100,12 @@ impl AppState {
         self.sockets.close();
         let limit = self.connect_timing.goodbye + Duration::from_secs(1);
         let _ = tokio::time::timeout(limit, self.sockets.wait()).await;
+    }
+
+    /// [`AppState::close_sockets`], and beside it waits for [`jobs::work`],
+    /// which must have been given `stopping`. It takes no longer than either.
+    pub async fn close(&self, jobs: JoinHandle<()>) {
+        let _ = tokio::join!(self.close_sockets(), jobs);
     }
 }
 

@@ -18,6 +18,7 @@ use triple_c_web::AppState;
 use uuid::Uuid;
 
 pub mod enrol;
+pub mod jobs;
 pub mod log;
 pub mod machine;
 pub mod provider;
