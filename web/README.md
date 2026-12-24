@@ -446,7 +446,8 @@ failed left behind counts as running until its VM was seen to be off or gone. A 
 from somebody is not on their list; systems that have it already go on as before.
 
 **Admin > Limits** sets them for everybody, gives one user limits of their own, or takes those away
-again. If somebody else has changed them since you opened the page, it saves nothing and says so.
+again. If somebody else has changed them since you opened the page, it saves nothing and says so. It
+looks just before it saves: of two admins who save at the same moment, the later one still wins.
 
 The same with `tcw` from above. All fields have to be there. `/api/sizes` lists the sizes with their IDs.
 
@@ -531,18 +532,20 @@ Then, on the page:
 
 1. **Admin > Platforms > Add a platform.** What each field takes is said beside it. Leave *Open to
    users* off. Paste the text of `pve-root-ca.pem` and the API token. The token is stored encrypted and
-   never shown again. The page does not keep it either: if the service refuses something, enter it anew.
+   never shown again. The page empties the field when it sends the token: if the service refuses
+   something, enter it anew. Do not let the browser keep it as a password, should it offer that.
 2. The service looks at Proxmox at once, changes nothing there, and says what is wrong. Put that right
    and press **Check**, until there are no errors, and read the warnings.
 3. Add **sizes**, which users choose from. A size cannot be changed, only deleted and added anew;
    systems that have it stay as they are.
 4. **Open to users.** Read [what must be so before](#before-anybody-but-you-gets-a-system).
 
-Settings are changed in the same form, and the platform is checked again. The token stays if its field
-is left empty, unless the URL or the certificate changes: then it has to be entered again. If somebody
-else has changed the platform meanwhile, nothing is saved, and the page says so. Closing a platform
-only keeps new systems away. One that has systems cannot be deleted, and its host, node, pool, storage
-and bridge cannot change.
+Settings are changed in the same form, and the platform is checked again. The token stays if its
+field is left empty, unless the URL or the certificate changes: then it has to be entered again.
+After a new token was refused, or its answer was lost, the page saves nothing until you enter it
+again or choose to keep the present one. If somebody else has changed the platform meanwhile,
+nothing is saved, and the page says so. Closing a platform only keeps new systems away. One that has
+systems cannot be deleted, and its host, node, pool, storage and bridge cannot change.
 
 These fields need some thought. The names are those of the API; the page says them in words:
 
@@ -636,6 +639,10 @@ each time.
 jq --rawfile ca pve-root-ca.pem '.ca = $ca' platform.json > with-ca.json
 tcw -X PUT -H 'Content-Type: application/json' -d @with-ca.json "$TCW_URL/api/platforms/$TCW_PLATFORM"
 ```
+
+This replaces whatever is there. If others may change platforms too, send the `version` that the
+platform had in `GET /api/platforms` when you looked: if its settings or its token are others by now,
+the answer is 409 and nothing is changed.
 
 `tcw "$TCW_URL/api/platforms" | jq` shows all platforms with their sizes and what the last check found,
 `-X DELETE` on `/api/platforms/ID` or `/api/sizes/ID` removes one. A platform that has systems cannot
