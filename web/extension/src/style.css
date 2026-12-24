@@ -108,6 +108,18 @@ li {
   margin: 0;
 }
 
+form p {
+  margin: 0.75rem 0;
+}
+
+form p:empty {
+  margin: 0;
+}
+
+form .note {
+  margin-top: 0;
+}
+
 .note {
   color: var(--text-secondary);
   font-size: 0.875rem;

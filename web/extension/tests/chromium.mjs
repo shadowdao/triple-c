@@ -31,7 +31,7 @@ export async function startChromium({ extension, directory }) {
         `--host-resolver-rules=${NAMES.map((name) => `MAP ${name} 127.0.0.1`).join(",")}`,
       ],
     });
-    context.setDefaultTimeout(10_000);
+    context.setDefaultTimeout(120_000);
     // The worker may have started and stopped before anybody looked.
     const worker = context.serviceWorkers()[0] ?? (await context.waitForEvent("serviceworker"));
     id = new URL(worker.url()).host;
@@ -61,14 +61,14 @@ export async function startChromium({ extension, directory }) {
       await own.page.goto(`chrome-extension://${id}/${path}`);
       return own;
     },
-    // Its storage takes a second to answer.
+    // Its storage answers only when the page is told `letStorageAnswer()`.
     async openSlow(path) {
       const own = await open();
       await own.page.addInitScript(() => {
         const get = chrome.storage.local.get.bind(chrome.storage.local);
+        const isTold = new Promise((resolve) => (window.letStorageAnswer = resolve));
         chrome.storage.local.get = async (...keys) => {
-          await new Promise((resolve) => setTimeout(resolve, 1000));
-          setTimeout(() => (window.hasAnswered = true), 100);
+          await isTold;
           return get(...keys);
         };
       });
@@ -86,7 +86,7 @@ export async function startChromium({ extension, directory }) {
       });
       await session.send("ServiceWorker.enable");
       await session.send("ServiceWorker.stopAllWorkers");
-      const end = Date.now() + 10_000;
+      const end = Date.now() + 120_000;
       while (versions.size === 0 || [...versions.values()].some((status) => status !== "stopped")) {
         if (Date.now() > end) throw new Error("the worker does not stop");
         await new Promise((resolve) => setTimeout(resolve, 25));

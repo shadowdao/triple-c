@@ -25,6 +25,9 @@ const escaped = (text) => text.replaceAll("&", "&amp;").replaceAll('"', "&quot;"
 export async function startServers(directory) {
   const tls = { key: fs.readFileSync(`${directory}/key.pem`), cert: fs.readFileSync(`${directory}/cert.pem`) };
   const asked = { service: [], local: [] };
+  // What the service does with `/finish`: "page", "redirect", "missing", or "hang",
+  // which never answers.
+  const way = { finish: "page" };
   const page = (response, title, body) => {
     response.setHeader("content-type", "text/html; charset=utf-8");
     response.end(`<!doctype html><title>${title}</title>${body}`);
@@ -42,6 +45,13 @@ export async function startServers(directory) {
   const onService = async (request, response) => {
     await keep(asked.service, request);
     const isFinish = request.url === "/finish";
+    if (isFinish && way.finish === "hang") return;
+    if (isFinish && way.finish === "redirect") {
+      // As a proxy does that asks for a sign-in of its own.
+      response.writeHead(302, { location: `https://provider.example:${providerPort}/` });
+      return response.end();
+    }
+    if (isFinish && way.finish === "missing") response.statusCode = 404;
     page(
       response,
       isFinish ? "Finish" : "Service",
@@ -59,6 +69,7 @@ export async function startServers(directory) {
       const field = '<input type="hidden" name="code" value="not-a-real-code">';
       return page(response, "Provider", `<form method="post" action="${escaped(to)}">${field}<button>Go</button></form>`);
     }
+    if (url.pathname === "/") return page(response, "Provider", "");
     if (url.pathname === "/frame") return page(response, "Provider", `<iframe src="${escaped(to)}"></iframe>`);
     response.writeHead(302, { location: to });
     response.end();
@@ -81,6 +92,7 @@ export async function startServers(directory) {
   const localServicePort = await listen(localService, 0, "127.0.0.1");
   return {
     asked,
+    way,
     localPort,
     service: `https://service.example:${servicePort}`,
     other: `https://other.example:${servicePort}`,

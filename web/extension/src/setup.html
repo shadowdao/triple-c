@@ -19,18 +19,18 @@
         <label for="address">Address of the service</label>
         <input id="address" type="text" inputmode="url" autocomplete="off" autocapitalize="none" spellcheck="false" aria-describedby="hint message">
         <p id="hint" class="note">As in the address bar when you use it, for example https://triple-c.example.com</p>
+        <p>
+          The address that this extension hands over contains the code of that sign-in. Your service asks you before it
+          uses it. Only enter a service that you trust.
+        </p>
         <button type="submit">Save</button>
         <p id="message" role="status"></p>
       </form>
       <h2>What it does with your data</h2>
       <ul>
         <li>It waits only after you press its button, for one sign-in and for five minutes at most.</li>
-        <li>
-          The address it hands over contains the code of that sign-in. Your service asks you before it uses it. Only
-          enter a service that you trust.
-        </li>
         <li>The extension stores the address of your service and nothing else. It reads no pages.</li>
-        <li>Your browser asks you to let it use this one site. That is how it sees that a sign-in has arrived there.</li>
+        <li>Your browser asks you to let it use this one site. With that it checks, when you save, that the service itself answers there.</li>
       </ul>
     </main>
   </body>

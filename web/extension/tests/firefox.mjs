@@ -46,18 +46,20 @@ export async function startFirefox({ package: file, directory }) {
       method,
       headers: { "content-type": "application/json" },
       body: body && JSON.stringify(body),
-      signal: AbortSignal.timeout(30_000),
+      signal: AbortSignal.timeout(120_000),
     });
     const { value } = await answer.json();
     if (value?.error) throw new Error(`${value.error}: ${value.message}`);
     return value;
   };
-  for (const end = Date.now() + 10_000; ; await pause(50)) {
+  for (const end = Date.now() + 120_000; ; await pause(50)) {
     if (await call("GET", "/status").then(() => true, () => false)) break;
     if (Date.now() > end) throw new Error("geckodriver does not start");
   }
   const prefs = {
     "network.dns.localDomains": NAMES.join(","),
+    // A click on a question counts at once, though nobody can have read it.
+    "security.notification_enable_delay": 0,
     "extensions.webextensions.uuids": JSON.stringify({ [id]: UUID }),
   };
   const { sessionId, capabilities } = await call("POST", "/session", {
@@ -131,12 +133,10 @@ export async function startFirefox({ package: file, directory }) {
     answer: (isYes) =>
       inBrowser(async (yes) => {
         const { PopupNotifications, setTimeout } = Services.wm.getMostRecentWindow("navigator:browser");
-        for (let tries = 0; tries < 200; tries += 1) {
+        for (let tries = 0; tries < 2400; tries += 1) {
           const element = PopupNotifications.panel.firstElementChild;
           if (PopupNotifications.panel.state === "open" && element?.button) {
             const text = element.textContent + element.outerHTML;
-            // Clicks in the first moment are ignored, as nobody can have read it.
-            await new Promise((resolve) => setTimeout(resolve, 1000));
             (yes ? element.button : element.secondaryButton).click();
             return text;
           }

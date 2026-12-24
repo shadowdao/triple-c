@@ -1,11 +1,19 @@
 // Waiting for one sign-in. That it waits is a rule of the browser's, and until
 // when is an alarm of the browser's: both outlive this extension's background,
 // the rules are gone when the browser ends, and nothing about it is stored.
+//
+// The popup, the set-up page and the background all do this, at any time. What
+// changes something does it under a lock that they share, one after the other.
 
 import { getService, isAllowed } from "./service.js";
 
 const MOST = 5 * 60_000;
 const ALARM = "stop-waiting";
+// Every minute, for an end that did not come: the alarm of a browser may not
+// count the time that a computer slept.
+const LOOK = "look";
+// Any address here, and nothing in front of the host.
+const LOCAL = "^http://(localhost|127\\.0\\.0\\.1)(:[0-9]+)?/.*$";
 const CATCH = 1;
 const LEAVE_SERVICE = 2;
 const RULES = [CATCH, LEAVE_SERVICE];
@@ -18,7 +26,7 @@ function rulesFor(service) {
       id: CATCH,
       priority: 1,
       condition: {
-        regexFilter: "^http://(localhost|127\\.0\\.0\\.1)(:[0-9]+)?/.*$",
+        regexFilter: LOCAL,
         resourceTypes: ["main_frame"],
         // Never another: the browser would send the body of a form, with the
         // code in it, on to the service.
@@ -36,9 +44,16 @@ function rulesFor(service) {
   ];
 }
 
-// When it stops at the latest, or null if it does not wait.
-export async function waitsUntil() {
-  // In this order: the alarm is there before the rule.
+// Whether the rule sends this request to the service. It is looked at and
+// forgotten.
+export function isCaught({ method, url }, service) {
+  return method === "GET" && new RegExp(LOCAL).test(url) && new URL(url).origin !== service;
+}
+
+const alone = (work) => navigator.locks.request("waiting", work);
+
+// When it stops at the latest, or null if it does not wait or has no end.
+async function waitsUntil() {
   const rules = await chrome.declarativeNetRequest.getSessionRules();
   const alarm = await chrome.alarms.get(ALARM);
   if (!rules.some((rule) => rule.id === CATCH) || !alarm) return null;
@@ -53,26 +68,33 @@ async function show(isWaiting) {
   await chrome.action.setTitle({ title: isWaiting ? "Triple-C Sign-in: waiting for a sign-in" : "Triple-C Sign-in" });
 }
 
-export async function wait() {
-  const service = await getService();
-  if (!service || !(await isAllowed(service))) throw new Error("it is not set up");
-  await chrome.alarms.create(ALARM, { when: Date.now() + MOST });
-  await chrome.declarativeNetRequest.updateSessionRules({ removeRuleIds: RULES, addRules: rulesFor(service) });
-  await chrome.action.setBadgeBackgroundColor({ color: "#1a66dd" });
-  await chrome.action.setBadgeTextColor({ color: "#ffffff" });
-  await show(true);
-}
-
-export async function stop() {
+async function end() {
   await chrome.declarativeNetRequest.updateSessionRules({ removeRuleIds: RULES });
   await chrome.alarms.clear(ALARM);
+  await chrome.alarms.clear(LOOK);
   await show(false);
 }
 
-// Makes the icon and the rule agree with the time, whatever happened before, and
-// says what waitsUntil() does.
-export async function settle() {
-  const until = await waitsUntil();
-  if (until === null) await stop();
-  return until;
-}
+export const wait = () =>
+  alone(async () => {
+    const service = await getService();
+    if (!service || !(await isAllowed(service))) throw new Error("it is not set up");
+    // The end first: a rule without one would stay.
+    await chrome.alarms.create(ALARM, { when: Date.now() + MOST });
+    await chrome.alarms.create(LOOK, { periodInMinutes: 1 });
+    await chrome.declarativeNetRequest.updateSessionRules({ removeRuleIds: RULES, addRules: rulesFor(service) });
+    await chrome.action.setBadgeBackgroundColor({ color: "#1a66dd" });
+    await chrome.action.setBadgeTextColor({ color: "#ffffff" });
+    await show(true);
+  });
+
+export const stop = () => alone(end);
+
+// Makes the rule, its end and the icon agree, whatever happened before, and says
+// when it stops, or null if it does not wait.
+export const settle = () =>
+  alone(async () => {
+    const until = await waitsUntil();
+    if (until === null) await end();
+    return until;
+  });

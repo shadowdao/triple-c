@@ -18,12 +18,17 @@ Nothing is published, and no address is built in.
 ## What it does and does not do
 
 - It waits only after its button was pressed: for one sign-in, and five minutes at most. The icon says `ON` meanwhile.
-  It also ends when the browser is closed. If the computer sleeps, it ends when the computer wakes.
+  It also ends when the browser is closed. If the computer sleeps meanwhile, it should end within a minute after it wakes.
+  If its clock is set back meanwhile, Chromium waits longer by as much, or until the popup is opened: its alarms go by
+  the clock.
+- It ends as soon as a tab was sent to the service, whatever the service answers. Only pages that are opened in the
+  very same moment can go there together.
 - While it waits, the next page that a tab opens on `http://localhost` or `http://127.0.0.1`, with any port, goes to
   `https://SERVICE/finish#ADDRESS`. That is **any** page there, not only a sign-in: `/finish` shows what it was asked
   to do and does nothing without a click.
 - The address comes after a `#`, which a browser does not send. The service's server and its logs do not get it; the
-  page `/finish` does.
+  page `/finish` does. If `/finish` sent the browser on to another address, that one would get it. So an address is
+  only saved if its `/finish` answers itself, see [below](#a-proxy-with-a-sign-in-of-its-own).
 - It stores the address of the service and nothing else, and reads no page.
 - The service's own pages are never caught, also if the service runs on `localhost`. Then a program that uses the very
   same host and port as the service cannot be told apart from it, and that sign-in has to be pasted.
@@ -31,7 +36,8 @@ Nothing is published, and no address is built in.
 It does not catch:
 
 - **a form that is submitted to `localhost`** (`response_mode=form_post`), see [below](#a-submitted-form);
-- `http://[::1]`, `https://localhost`, and names under `.localhost`;
+- `http://[::1]`, `https://localhost`, names under `.localhost`, `localhost.` with a dot at the end, and addresses with
+  a name or password in front of the host, like `http://me@localhost`;
 - anything in a private window, unless the browser's settings allow the extension there.
 
 ## Try it by hand
@@ -98,6 +104,17 @@ person's own computer, where usually nobody listens. The extension keeps waiting
 finished neither with the extension nor by pasting, as the address has no code. The program has to be set to
 `response_mode=query`, which is the default for the code flow.
 
+### A proxy with a sign-in of its own
+
+A browser takes what is after the `#` along when a page sends it on. If a reverse proxy in front of the service asks
+for a sign-in of its own, and sends whoever has none to a provider, that provider's page gets the address with the
+code. The same happens with an address that only leads to another, like a bare domain that leads to `www`.
+
+So the extension asks for `SERVICE/finish` when the address is saved, without cookies, and refuses it if the answer is
+a redirect, an error, or none within ten seconds. **Such a proxy has to let `/finish` through without its own
+sign-in.** The page itself is public and shows nothing without a session of the service. The extension does not ask
+again later: whoever puts such a proxy in front of a service that is in use already has to think of it.
+
 ## Permissions
 
 | Permission | What for |
@@ -105,12 +122,13 @@ finished neither with the extension nor by pasting, as the address has no code. 
 | `declarativeNetRequestWithHostAccess` | The rule. This variant can do nothing on sites without a permission of their own. |
 | `alarms` | The end of the five minutes, also if the browser ended the extension's background meanwhile. |
 | `storage` | The address of the service. |
+| `webRequest` | To be told that a tab is on its way to `localhost`, and so that a sign-in was caught. The extension listens for those two hosts only, and this permission cannot change a request. |
 | `http://localhost/*`, `http://127.0.0.1/*` | A redirect needs the permission for the address that is left. Permissions are for all ports. |
-| The service's origin, asked for when it is entered | The browser tells the extension that a tab arrived there, and so that a sign-in was caught. |
+| The service's origin, asked for when it is entered | To ask for `/finish` once, when the address is saved, and see whether it is a redirect. |
 
 The last one is in the manifest as `optional_host_permissions: https://*/*`, because the address is not known before.
 It gives nothing by itself: the browser asks for the one site. Entering another service gives the first one's back.
-`tabs`, `webRequest`, `webNavigation` and `<all_urls>` are not needed.
+`tabs`, `webNavigation` and `<all_urls>` are not needed.
 
 Minimum versions, from MDN's
 [compatibility data](https://github.com/mdn/browser-compat-data): session rules exist from Chrome 90 and Firefox 113,
@@ -128,7 +146,7 @@ web/extension/package.py DIRECTORY --firefox-id sign-in@your-domain.example \
 ```
 
 makes `triple-c-sign-in-VERSION-chromium.zip` and `triple-c-sign-in-VERSION-firefox.xpi` (not signed yet). Each
-service's owner publishes under an account of their own. Raise `version` in `src/manifest.json` for every upload.
+service's owner publishes under an account of their own. Raise `version` in `src/manifest.json` for every upload. A file that is new in `src/` has to be named in the script.
 What follows was read on 2026-12-24; check it again before you pay or publish.
 
 ### Chrome Web Store, unlisted
@@ -149,7 +167,7 @@ Organisations can also install them by policy.
   purpose, a reason for each permission (the table above) and the data that is handled. The address of a sign-in has
   its code in it, so choose authentication information. Handling such data
   [needs a privacy policy](https://developer.chrome.com/docs/webstore/program-policies/user-data-faq) at an address of
-  yours, also if it stays on the device, and a disclosure in the extension itself, which its set-up page has.
+  yours, also if it stays on the device, and a disclosure in the extension itself before anybody agrees, which its set-up page has above the button.
 - **Updates** come from the store, each after a review.
 
 ### Firefox, signed and hosted by you
@@ -193,7 +211,7 @@ web/extension/tests/run.sh EMPTY_DIRECTORY [PART_OF_A_NAME]
 ```
 
 makes the packages and tries them in a real Chromium and a real Firefox, both without a window, with stand-ins for the
-provider, the service and a program on `localhost`. It needs `python3`, `openssl` and `curl`, and fetches the rest. The
+provider, the service and a program on `localhost`. It needs `python3`, `openssl`, `curl`, `tar` and `xz`, and fetches the rest. The
 versions of Firefox and geckodriver, with their checksums, are in the script; that of Playwright is the one of
 [`web/e2e/page`](../e2e/page).
 
@@ -208,4 +226,5 @@ What these tests cannot do:
 - In Chromium the tests load the extension anew at each start, which clears the icon by itself. That the extension
   clears it too, when it was installed for good, is not tested.
 - The popup is opened in a tab, not from the icon.
+- A clock that is set back was tried once by hand, in Chromium. A computer that sleeps was not tried.
 - Signing, the stores and updates were not tried.
