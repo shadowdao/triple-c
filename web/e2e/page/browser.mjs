@@ -31,7 +31,7 @@ export const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 // proxy with a certificate would. `way.session` is whose cookie is sent.
 // `way.meddle` may return, for a request: "hang" (it never arrives), "lose" (it
 // arrives, and its answer does not), a wait in ms, an answer `{ status, body }`,
-// or a function that changes the service's answer.
+// or a function that changes the service's answer, or holds it back.
 async function startProxy(session) {
   const way = { session, asked: [], meddle: () => undefined };
   const attached = new Set();
@@ -63,7 +63,7 @@ async function startProxy(session) {
       if (instead === "lose") return response.destroy();
       const theirs = { ...answer.headers };
       if (typeof instead === "function") {
-        whole = Buffer.from(instead(whole.toString(), theirs));
+        whole = Buffer.from(await instead(whole.toString(), theirs));
         delete theirs["content-length"];
       }
       response.writeHead(answer.statusCode, theirs);
@@ -108,14 +108,14 @@ export async function start() {
   const problems = [];
   // A new tab, on the list or on a part of the page. With `hasClock` its time
   // only goes on when it is told to.
-  const open = async (part = "", hasClock = false) => {
+  const open = async (part = "", hasClock = false, path = "/terminal") => {
     const page = await context.newPage();
     page.on("pageerror", (error) => problems.push(`error in the page: ${error.message}`));
     page.on("console", (message) => {
       if (/Content Security Policy/.test(message.text())) problems.push(message.text());
     });
     if (hasClock) await page.clock.install();
-    await page.goto(`${way.origin}/terminal${part}`);
+    await page.goto(`${way.origin}${path}${part}`);
     return page;
   };
   // As a program of the user's would ask.

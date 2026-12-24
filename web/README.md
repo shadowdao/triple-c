@@ -313,8 +313,8 @@ since, nothing runs, and the answer has status 409. Repositories that are there 
 
 ### Block a user
 
-The page has no buttons for this yet, so an admin uses the API with the cookie of their own
-session. Sign in as an admin, open the browser's developer tools, and under **Application** (in
+The page has no buttons for this yet, also not [the one for admins](#the-page-for-admins), so an admin
+uses the API with the cookie of their own session. Sign in as an admin, open the browser's developer tools, and under **Application** (in
 Firefox, **Storage**) > **Cookies** copy the value of `__Host-tcw`. **It is as good as your
 password until you sign out.** Run this line on its own, then paste the value (it is not shown)
 and press Enter:
@@ -353,11 +353,28 @@ The first answers `{"ended":1}`, with the number of sessions. The second answers
 worked; `false` instead of `true` unblocks. The `Origin` header is necessary: without it, changes
 are refused as `forbidden`. At the end, `unset TCW_COOKIE` and sign out on the page.
 
+### The page for admins
+
+Admins have a link **Admin** at the top of the page, which leads to `/admin`. It has three parts:
+
+- **Platforms**: how each is set up and used, whether Proxmox answers, what the last check found, and
+  what needs a look. Platforms and their sizes are added, changed and deleted here.
+- **Limits**: what users may have, for everybody and for one user.
+- **All systems**: whose they are and what they do, with *Stop*, *Delete* and *Forget*.
+
+Whoever is no admin is only told that the page is for admins: the API decides that, not the page. The
+page looks again by itself only while something is under way, and for some minutes at most, because
+that counts as use of the session. **Refresh** shows what there is now.
+
+Everything on it can also be done through the API, with `tcw` from [above](#block-a-user). Users are
+blocked, and secrets and teams managed, only there so far.
+
 ### Forget a system that cannot be deleted
 
 The service removes a VM only if it is certain that it is the system's: in the platform's pool, with
 its tags, and with no other disks. Otherwise the deletion fails, and the VM, the system, its VMID
-and its address stay. `GET /api/admin/systems` shows the reason (`error`) and the `vmid`. While
+and its address stay. **Admin > All systems** shows the reason, the VMID and the address
+(`GET /api/admin/systems`: `error`, `vmid` and `address`, which is `null` with DHCP). While
 Proxmox is away or the VM is being backed up, a deletion waits, for days if it has to.
 
 If the VM can be made what it was, do that in Proxmox and delete the system again. If not, such as
@@ -386,7 +403,11 @@ while it removes the VM goes on by itself after either of these:
 - Remove the VM yourself in Proxmox, but only **if you are certain that it is this system's**: its
   tags name the system's id, and it has no disk that you do not know.
 
-With `tcw` as [above](#block-a-user):
+On the page, *Forget* is beside a system that is being deleted, or that something went wrong with. If it is not
+there, delete the system again first. The page asks for the system's name, and then says where a VM may
+be left: note it, since that is gone when you leave the list.
+
+Or through the API, with `tcw` as [above](#block-a-user):
 
 ```sh
 TCW_SYSTEM=00000000-0000-0000-0000-000000000000    # the id from /api/admin/systems
@@ -398,7 +419,8 @@ The answer has the `platform`, `vmid` and `address` that the system had, and so 
 log: a VM may be left there. Once all systems of a platform are deleted or forgotten, the platform
 can be deleted too.
 
-`GET /api/platforms` helps to find such cases. `unknown_guests` are guests that no system has; with
+**Admin > Platforms** helps to find such cases, under *This needs a look*, and says what to do about
+each. In `GET /api/platforms` they have these names: `unknown_guests` are guests that no system has; with
 `"marked": false` they do not even carry this service's tags, and may be somebody else's. One with a
 `reason` carries the tags of a system that has another VMID, as a copy of its VM does.
 `out_of_sight` are systems whose VMID is taken by something that the API token cannot see: the VM
@@ -423,8 +445,11 @@ A lower limit stops nothing: it refuses the next system, or the next start. What
 failed left behind counts as running until its VM was seen to be off or gone. A size that is kept
 from somebody is not on their list; systems that have it already go on as before.
 
-With `tcw` from above, set the default for everybody, give one user limits of their own, or take
-those away again. All fields have to be there. `/api/sizes` lists the sizes with their IDs.
+**Admin > Limits** sets them for everybody, gives one user limits of their own, or takes those away
+again. If somebody else has changed them since you opened the page, it saves nothing and says so. It
+looks just before it saves: of two admins who save at the same moment, the later one still wins.
+
+The same with `tcw` from above. All fields have to be there. `/api/sizes` lists the sizes with their IDs.
 
 ```sh
 tcw "$TCW_URL/api/limits"
@@ -436,8 +461,10 @@ tcw -X DELETE "$TCW_URL/api/users/$TCW_USER/limits"
 ```
 
 A platform has limits for all its systems together: `max_running_cores`, `max_running_memory_mib`
-and `max_data_gib`, for the data disks of all of them. All three have to be there whenever a
-platform is created or changed. `"max_data_gib": null` means no limit but the storage itself.
+and `max_data_gib`, for the data disks of all of them. **Admin > Platforms** shows how much of each is
+in use, counted as the limits count it; in `GET /api/platforms` that is `in_use`, with `systems`,
+`running_cores`, `running_memory_mib` and `data_gib`. Through the API, all three limits have to be
+there whenever a platform is created or changed. `"max_data_gib": null` means no limit but the storage itself.
 
 **Changes are limited to 30 a minute for each user**, admins too, since each is kept in the activity
 log: creating, changing and deleting of whatever sort. More are answered with status 429.
@@ -460,8 +487,8 @@ does not have this hole.
 
 ## Systems on Proxmox
 
-A system is a VM on a Proxmox node. This section is for the administrator of the service; everything
-here goes through the API so far, with `tcw` from [above](#block-a-user). `jq` is needed too.
+A system is a VM on a Proxmox node. This section is for the administrator of the service, who sets
+platforms up on [the page for admins](#the-page-for-admins).
 
 ### Before anybody but you gets a system
 
@@ -501,7 +528,47 @@ A platform is one node, with a pool, a storage, a bridge and a template. Prepare
 [Setting up Proxmox](proxmox/README.md), where you also get the API token and the certificate of the
 cluster's own authority, `/etc/pve/pve-root-ca.pem`. For a second node, add a second platform.
 
-Write the settings to a file, `platform.json`, without the token:
+Then, on the page:
+
+1. **Admin > Platforms > Add a platform.** What each field takes is said beside it. Leave *Open to
+   users* off. Paste the text of `pve-root-ca.pem` and the API token. The token is stored encrypted and
+   never shown again. The page empties the field when it sends the token: if the service refuses
+   something, enter it anew. Do not let the browser keep it as a password, should it offer that.
+2. The service looks at Proxmox at once, changes nothing there, and says what is wrong. Put that right
+   and press **Check**, until there are no errors, and read the warnings.
+3. Add **sizes**, which users choose from. A size cannot be changed, only deleted and added anew;
+   systems that have it stay as they are.
+4. **Open to users.** Read [what must be so before](#before-anybody-but-you-gets-a-system).
+
+Settings are changed in the same form, and the platform is checked again. The token stays if its
+field is left empty, unless the URL or the certificate changes: then it has to be entered again.
+After a new token was refused, or its answer was lost, the page saves nothing until you enter it
+again or choose to keep the present one. If somebody else has changed the platform meanwhile,
+nothing is saved, and the page says so. Closing a platform only keeps new systems away. One that has
+systems cannot be deleted, and its host, node, pool, storage and bridge cannot change.
+
+These fields need some thought. The names are those of the API; the page says them in words:
+
+- `vmid_first` to `vmid_last` are the numbers that systems get, one each. Nothing else may use them.
+- `addressing` is a range of addresses that nothing else has, also not the DHCP server; `except` in it
+  is a list of those in between that are taken. With `"addressing": "dhcp"` your DHCP server gives the
+  addresses: then see [DNS on a platform with DHCP](#dns-on-a-platform-with-dhcp).
+- `blocked` are the networks that systems cannot reach. Without it, these are all private ones:
+  `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10` and `169.254.0.0/16`. The form of a
+  new platform has them, under *Rarely needed*; if it is emptied, nothing is blocked. `allowed` are
+  exceptions, each a network and one TCP port. **Both are for systems that are created afterwards**: a
+  rebuild does not change them for the others.
+- **Systems connect to `/connect` at the public URL, through your reverse proxy**, as browsers do. They
+  need no certificate for that, also not with [TLS](#tls-with-two-certificates) between the proxy and
+  the service, whose port they never use. If the name leads to a private address, `allowed` has to have
+  the proxy's. If systems reach the proxy under another name, set `connect_url`, such as
+  `wss://triple-c.example.com/connect`. If a private authority signed its certificate, set
+  `connect_ca` to that authority's.
+
+#### The same through the API
+
+With `tcw` from [above](#block-a-user) and `jq`. Write the settings to a file, `platform.json`,
+without the token:
 
 ```json
 {
@@ -532,20 +599,6 @@ Write the settings to a file, `platform.json`, without the token:
 }
 ```
 
-- `vmid_first` to `vmid_last` are the numbers that systems get, one each. Nothing else may use them.
-- `addressing` is a range of addresses that nothing else has, also not the DHCP server; `except` in it
-  is a list of those in between that are taken. With `"addressing": "dhcp"` your DHCP server gives the
-  addresses: then see [DNS on a platform with DHCP](#dns-on-a-platform-with-dhcp).
-- `blocked` are the networks that systems cannot reach. Without it, these are all private ones:
-  `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10` and `169.254.0.0/16`. `allowed` are
-  exceptions, each a network and one TCP port.
-- **Systems connect to `/connect` at the public URL, through your reverse proxy**, as browsers do. They
-  need no certificate for that, also not with [TLS](#tls-with-two-certificates) between the proxy and
-  the service, whose port they never use. If the name leads to a private address, `allowed` has to have
-  the proxy's, as here. If systems reach the proxy under another name, set `connect_url`, such as
-  `wss://triple-c.example.com/connect`. If a private authority signed its certificate, set
-  `connect_ca` to that authority's.
-
 Read the token without showing it (paste it and press Enter; it looks like
 `triple-c@pve!web=00000000-0000-0000-0000-000000000000`):
 
@@ -562,18 +615,15 @@ tcw -X POST -H 'Content-Type: application/json' -d @with-token.json "$TCW_URL/ap
 rm with-token.json; unset PVE_TOKEN
 ```
 
-The token is stored encrypted, and the service never shows it again. Now let the service look at
-Proxmox. It changes nothing there and says what is wrong, `error` by `error`; repeat it until there are
-none, and read the warnings:
+Let the service look at Proxmox, until it finds no `error`:
 
 ```sh
 TCW_PLATFORM=00000000-0000-0000-0000-000000000000    # the id of the platform
 tcw -X POST "$TCW_URL/api/platforms/$TCW_PLATFORM/check" | jq
 ```
 
-Users choose from sizes. `cores` and `memory_mib` are the VM's, `data_gib` is its disk for the home
-folder and `/workspace`. A size cannot be changed, only deleted and added anew; systems that have it
-stay as they are.
+Add sizes. `cores` and `memory_mib` are the VM's, `data_gib` is its disk for the home folder and
+`/workspace`.
 
 ```sh
 tcw -X POST -H 'Content-Type: application/json' "$TCW_URL/api/platforms/$TCW_PLATFORM/sizes" -d \
@@ -589,6 +639,10 @@ each time.
 jq --rawfile ca pve-root-ca.pem '.ca = $ca' platform.json > with-ca.json
 tcw -X PUT -H 'Content-Type: application/json' -d @with-ca.json "$TCW_URL/api/platforms/$TCW_PLATFORM"
 ```
+
+This replaces whatever is there. If others may change platforms too, send the `version` that the
+platform had in `GET /api/platforms` when you looked: if its settings or its token are others by now,
+the answer is 409 and nothing is changed.
 
 `tcw "$TCW_URL/api/platforms" | jq` shows all platforms with their sizes and what the last check found,
 `-X DELETE` on `/api/platforms/ID` or `/api/sizes/ID` removes one. A platform that has systems cannot
@@ -1299,4 +1353,5 @@ The pages are plain files in `server/static/`, with no build step. `app.css` has
 them, as custom properties that share their names with the desktop app's. `shell.js` is for the top of
 every page for signed-in users; a new part of the service gets a link in that page's `<nav>`.
 `/terminal` has three more, which share their names: `terminal.js` attaches to terminals, `systems.js`
-has the list of systems, and `manage.js` has the form for a new one and the settings of one.
+has the list of systems, and `manage.js` has the form for a new one and the settings of one. `/admin`
+has `admin.js`, and uses the helpers of `terminal.js` and `manage.js`.

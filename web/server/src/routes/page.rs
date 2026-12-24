@@ -26,6 +26,8 @@ const PAGE: &str = include_str!("../../static/terminal.html");
 const TERMINALS: &str = include_str!("../../static/terminal.js");
 const MANAGE: &str = include_str!("../../static/manage.js");
 const SYSTEMS: &str = include_str!("../../static/systems.js");
+const ADMIN_PAGE: &str = include_str!("../../static/admin.html");
+const ADMIN: &str = include_str!("../../static/admin.js");
 const XTERM: &str = include_str!("../../static/vendor/xterm/xterm.js");
 const XTERM_LOOK: &str = include_str!("../../static/vendor/xterm/xterm.css");
 const XTERM_FIT: &str = include_str!("../../static/vendor/addon-fit/addon-fit.js");
@@ -37,8 +39,8 @@ pub const VERSION_HEADER: HeaderName = HeaderName::from_static("x-page-version")
 pub fn version() -> &'static str {
     static VERSION: LazyLock<String> = LazyLock::new(|| {
         let files = [
-            INDEX, APP, LOOK, LOGO, SHELL, PAGE, TERMINALS, MANAGE, SYSTEMS, XTERM, XTERM_LOOK,
-            XTERM_FIT,
+            INDEX, APP, LOOK, LOGO, SHELL, PAGE, TERMINALS, MANAGE, SYSTEMS, ADMIN_PAGE, ADMIN,
+            XTERM, XTERM_LOOK, XTERM_FIT,
         ];
         let mut hash = Sha256::new();
         for file in files {
@@ -112,6 +114,18 @@ pub async fn manage_script(headers: HeaderMap) -> Response {
 /// The list of systems, and which part of the page is shown.
 pub async fn systems_script(headers: HeaderMap) -> Response {
     file(&headers, SCRIPT, SYSTEMS)
+}
+
+/// The page for admins. Anybody gets it: what it shows comes from the API, which
+/// decides who may have it.
+pub async fn admin(headers: HeaderMap) -> Response {
+    static PAGE_NOW: LazyLock<String> =
+        LazyLock::new(|| ADMIN_PAGE.replace("{version}", version()));
+    file(&headers, HTML, &PAGE_NOW)
+}
+
+pub async fn admin_script(headers: HeaderMap) -> Response {
+    file(&headers, SCRIPT, ADMIN)
 }
 
 pub async fn xterm(headers: HeaderMap) -> Response {

@@ -36,12 +36,23 @@
         document.getElementById("me").append(term, description);
       }
       document.getElementById("who").textContent = shown(me.label);
+      if (me.is_admin) addAdminLink();
     } catch (error) {
       // Signing out must be possible all the same.
       document.getElementById("who").textContent = "Account";
       console.error(error);
     }
     account.hidden = false;
+  }
+
+  // Only spares others a page that is not for them: the API decides.
+  function addAdminLink() {
+    const links = document.querySelector(".top nav");
+    if (!links || links.querySelector('[href="/admin"]')) return;
+    const link = document.createElement("a");
+    link.href = "/admin";
+    link.textContent = "Admin";
+    links.append(link);
   }
 
   const button = document.getElementById("sign-out");
