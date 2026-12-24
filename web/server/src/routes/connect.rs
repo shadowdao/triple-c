@@ -192,6 +192,12 @@ pub async fn connect(
     upgrade: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
 ) -> Result<Response, ApiError> {
     let upgrade = upgrade.map_err(|_| ApiError::Invalid("this is not a WebSocket".into()))?;
+    // Others are done with theirs in a moment, also when all systems come back
+    // at once.
+    let waiting = state.hub.waiting(&caller);
+    let waiting = waiting.ok_or(ApiError::TooMany(Duration::from_secs(1)))?;
+    let place = place.map(|Extension(place)| place).unwrap_or_default();
+    place.keep(waiting);
     let open = state.sockets.token();
     // Room to send one message while another is stuck, and a pong or a close.
     let upgrade = upgrade
@@ -206,13 +212,13 @@ pub async fn connect(
     }))
 }
 
-/// Sees a connection through from its first message to its last. It has `place`
-/// until it is in the hub, which counts it from then on.
+/// Sees a connection through from its first message to its last. It counts as
+/// one of requests until the machine has said hello.
 async fn keep(
     state: AppState,
     caller: Caller,
     key: CredentialKey,
-    mut place: Option<Extension<Place>>,
+    place: Place,
     mut socket: WebSocket,
 ) {
     let hello = tokio::select! {
@@ -227,18 +233,35 @@ async fn keep(
     };
     let token = match hello {
         Ok(token) => token,
-        Err(close) => return goodbye(socket, close, state.connect_timing.goodbye).await,
+        Err(close) => {
+            return goodbye(socket, close, state.connect_timing.goodbye, || {
+                place.hurry()
+            })
+            .await
+        }
     };
+    // Before the hub has it: what it ends is not over until its socket is.
+    let Some(room) = state.hub.room(&caller).await else {
+        return goodbye(socket, FULL, state.connect_timing.goodbye, || place.hurry()).await;
+    };
+    place.becomes(room);
     // Shared only with what is dropped before this goes on.
     let socket = Arc::new(Mutex::new(socket));
     let close = tokio::select! {
         biased;
         () = state.stopping.cancelled() => Some(STOPPING),
-        close = join(&state, caller, key, token, &mut place, Link(socket.clone())) => close,
+        close = join(&state, caller, key, token, Link(socket.clone())) => close,
     };
+    if close == Some(ENDED) && !state.hub.has_room(caller.owner) {
+        // Another connection needs the place, perhaps the one that ended this.
+        return place.hurry();
+    }
     if let (Some(close), Some(socket)) = (close, Arc::into_inner(socket)) {
         let socket = socket.into_inner().unwrap_or_else(PoisonError::into_inner);
-        goodbye(socket, close, state.connect_timing.goodbye).await;
+        goodbye(socket, close, state.connect_timing.goodbye, || {
+            place.hurry()
+        })
+        .await;
     }
 }
 
@@ -277,7 +300,6 @@ async fn join(
     caller: Caller,
     key: CredentialKey,
     token: AgentToken,
-    place: &mut Option<Extension<Place>>,
     link: Link,
 ) -> Option<Close> {
     // Nothing is sent or received before the driver is polled.
@@ -287,7 +309,6 @@ async fn join(
     let Ok(registration) = state.hub.register(caller, opener, token) else {
         return Some(FULL);
     };
-    *place = None;
     let used = async {
         let admitted = welcome(state, caller, &registration, link);
         match timeout(state.connect_timing.hello, admitted).await {
@@ -349,7 +370,13 @@ async fn keep_seen(state: &AppState, caller: Caller, key: CredentialKey) -> Infa
 
 /// Closes a connection, and waits until the other side has too: what it still
 /// sends would otherwise make the system discard the close on its way.
-pub(super) async fn goodbye(mut socket: WebSocket, (code, reason): Close, limit: Duration) {
+/// If it does not in time, `is_late` is called before the socket is dropped.
+pub(super) async fn goodbye(
+    mut socket: WebSocket,
+    (code, reason): Close,
+    limit: Duration,
+    is_late: impl FnOnce(),
+) {
     let frame = CloseFrame {
         code,
         reason: reason.into(),
@@ -359,7 +386,9 @@ pub(super) async fn goodbye(mut socket: WebSocket, (code, reason): Close, limit:
             while let Some(Ok(_)) = socket.recv().await {}
         }
     };
-    let _ = timeout(limit, closing).await;
+    if timeout(limit, closing).await.is_err() {
+        is_late();
+    }
 }
 
 /// A connection as [`MessageIo`] wants it: only binary messages come out.

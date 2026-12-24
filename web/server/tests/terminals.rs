@@ -14,9 +14,11 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, watch};
 use tokio_tungstenite::tungstenite::Message;
 use triple_c_web::agent::AgentError;
+use triple_c_web::hub::MOST_TERMINALS_PER_USER;
 use triple_c_web::memory::{MORE_FROM_HERE, MOST_PLAIN};
 use triple_c_web::routes::TerminalTiming;
 use triple_c_web::serve::health;
+use triple_c_web::terminals::MOST_ATTACHED;
 use uuid::Uuid;
 
 mod common;
@@ -1253,6 +1255,55 @@ async fn a_user_makes_at_most_30_changes_a_minute() {
     let bob = setup.client(bob).await;
     let reply = bob.send(Method::POST, &disconnect(theirs.0), None).await;
     assert_eq!(reply.status, StatusCode::NO_CONTENT);
+    setup.finish().await;
+}
+
+/// How long a browser takes to close its end is up to it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_terminal_that_was_closed_counts_until_its_browser_is_gone() {
+    let setup = Setup::new().await;
+    let ann = setup.ann().await;
+    let agent = setup.state.hub.agent(setup.system).unwrap();
+    let rooms = || {
+        let mut rooms = Vec::new();
+        while let Ok(room) = agent.terminal_room() {
+            rooms.push(room);
+        }
+        rooms.len()
+    };
+    assert_eq!(rooms(), MOST_TERMINALS_PER_USER);
+
+    // There is no such terminal, and none of these answers when told so.
+    let mut open = Vec::new();
+    for _ in 0..MOST_ATTACHED {
+        let path = setup.attach_path(Uuid::new_v4());
+        open.push(setup.open(&ann, &path).await.unwrap());
+    }
+    // Longer than they are waited for to say goodbye.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let path = setup.attach_path(Uuid::new_v4());
+    let one_more = setup.open(&ann, &path).await;
+    assert_eq!(one_more.err(), Some(409));
+    assert_eq!(rooms(), MOST_TERMINALS_PER_USER - MOST_ATTACHED);
+
+    drop(open);
+    until(|| rooms() == MOST_TERMINALS_PER_USER).await;
+
+    // As little if it could not even ask for the terminal.
+    let system = add_system(&setup.pool, setup.ann, "off").await;
+    let path = format!(
+        "/api/systems/{}/terminals/{}/attach?cols=80&rows=24",
+        system.0,
+        Uuid::new_v4()
+    );
+    let mut open = Vec::new();
+    for _ in 0..MOST_ATTACHED {
+        open.push(setup.open(&ann, &path).await.unwrap());
+    }
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let one_more = setup.open(&ann, &path).await;
+    assert_eq!(one_more.err(), Some(409));
+    drop(open);
     setup.finish().await;
 }
 

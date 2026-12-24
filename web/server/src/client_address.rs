@@ -48,11 +48,23 @@ pub(crate) fn is_trusted(address: IpAddr, trusted: &[IpNet]) -> bool {
     trusted.iter().any(|net| net.contains(&address))
 }
 
+pub(crate) const FORWARDED_FOR: &str = "x-forwarded-for";
+
 /// What limits on an address go by: the IPv4 address, or the /64 of an IPv6
 /// one, which is what one customer has at least.
 pub(crate) fn network(address: IpAddr) -> IpAddr {
+    of_ipv6(address, 64)
+}
+
+/// The same for what one customer must not use up for all: the /56 of an IPv6
+/// address, which is what many have.
+pub(crate) fn customer(address: IpAddr) -> IpAddr {
+    of_ipv6(address, 56)
+}
+
+fn of_ipv6(address: IpAddr, prefix: u32) -> IpAddr {
     match address.to_canonical() {
-        IpAddr::V6(v6) => Ipv6Addr::from_bits(v6.to_bits() & !u128::from(u64::MAX)).into(),
+        IpAddr::V6(v6) => Ipv6Addr::from_bits(v6.to_bits() & (u128::MAX << (128 - prefix))).into(),
         v4 => v4,
     }
 }
@@ -64,7 +76,7 @@ pub(crate) fn network(address: IpAddr) -> IpAddr {
 pub fn of(peer: IpAddr, headers: &HeaderMap, trusted: &[IpNet]) -> IpAddr {
     let mut address = peer.to_canonical();
     let entries = headers
-        .get_all("x-forwarded-for")
+        .get_all(FORWARDED_FOR)
         .iter()
         .rev()
         .flat_map(|value| value.as_bytes().rsplit(|byte| *byte == b','));

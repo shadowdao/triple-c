@@ -13,6 +13,7 @@ use std::time::Duration;
 
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
+use triple_c_mux::MAX_MESSAGE;
 use uuid::Uuid;
 
 use crate::hub::{MOST_CONNECTIONS, MOST_STREAMS, MOST_TERMINALS};
@@ -50,10 +51,14 @@ pub const MORE_FROM_HERE: usize = 4;
 /// The most of an answer that waits to be sent, and how much of a request may be
 /// there before more is read: twice as much at most, also of headers.
 pub const HTTP_BUFFER: usize = 32 * KIB;
-/// What such a connection takes beside its socket: both of these, and its task.
-pub const PLAIN: usize = 3 * HTTP_BUFFER + 32 * KIB;
-/// The largest answer to a request, as an estimate: a list of all the secrets
-/// that one user can see.
+/// What such a connection takes beside its socket. As one of requests that is
+/// three of these buffers. More is held by a WebSocket on which nothing was
+/// understood yet or which is being closed: a message in two parts, of which
+/// the second is not all there, and its read buffer. 145 KiB were measured.
+pub const PLAIN: usize = 2 * MAX_MESSAGE + 16 * KIB + 32 * KIB;
+const _: () = assert!(PLAIN >= 3 * HTTP_BUFFER + 32 * KIB);
+/// The largest answer to a request, as an estimate. A list of secrets could be
+/// larger and is sent in pieces: see `routes/secrets.rs`.
 const ANSWER: usize = 512 * KIB;
 
 /// How much of request bodies there can be in all, counted by the most that
@@ -177,24 +182,48 @@ impl UserPlaces {
         let of_all = take(&self.of_all).map_err(|_| NoPlace::AtAll)?;
         Ok([of_user, of_all])
     }
+
+    /// One place, as soon as there is one.
+    pub(crate) async fn wait(&self) -> Option<Taken> {
+        let of_user = self.of_user.clone().acquire_owned().await.ok()?;
+        let of_all = self.of_all.clone().acquire_owned().await.ok()?;
+        Some([of_user, of_all])
+    }
+
+    pub(crate) fn is_any_left(&self) -> bool {
+        self.of_user.available_permits() > 0 && self.of_all.available_permits() > 0
+    }
 }
 
 const MINUTE: Duration = Duration::from_secs(60);
 
-/// Says in the log that the service is full, at most once a minute.
+/// For what is logged at most once a minute.
 #[derive(Clone, Default)]
-pub struct FullLog(Arc<Mutex<Option<Instant>>>);
+pub(crate) struct Minutely(Arc<Mutex<Option<Instant>>>);
+
+impl Minutely {
+    /// Whether it may be said now. If so, it is not for another minute.
+    pub(crate) fn may_say(&self) -> bool {
+        let now = Instant::now();
+        let mut said = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let is_due = said.is_none_or(|at| now.duration_since(at) >= MINUTE);
+        if is_due {
+            *said = Some(now);
+        }
+        is_due
+    }
+}
+
+/// Says in the log that the service is full.
+#[derive(Clone, Default)]
+pub struct FullLog(Minutely);
 
 impl FullLog {
     /// `what` there are too many of.
     pub(crate) fn note(&self, what: &str) {
-        let now = Instant::now();
-        let mut said = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        if said.is_some_and(|at| now.duration_since(at) < MINUTE) {
-            return;
+        if self.0.may_say() {
+            tracing::warn!("the service is full, and refuses more: too many {what}");
         }
-        *said = Some(now);
-        tracing::warn!("the service is full, and refuses more: too many {what}");
     }
 }
 
