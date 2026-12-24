@@ -87,6 +87,13 @@ impl Site {
         let mut quickly = patient();
         timing(&mut quickly);
         let setup = Setup::empty(|state| state.machine_timing = quickly).await;
+        // Only what the platform has is in the way, but in the tests of limits.
+        sqlx::query(
+            "UPDATE limits SET max_systems = 50, max_cores = 9999, max_memory_mib = 9999999",
+        )
+        .execute(&setup.pool)
+        .await
+        .unwrap();
         let proxmox = FakeProxmox::start().await;
         proxmox.tasks_take(Duration::from_millis(1));
         let inside = run_vms(&proxmox, &setup);

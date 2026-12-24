@@ -18,6 +18,7 @@ use uuid::Uuid;
 
 mod common;
 
+use common::add_user;
 use common::creation::{with_addresses, Site};
 use common::enrol::{add_system, enrol};
 use common::proxmox::vmid;
@@ -117,7 +118,8 @@ fn states_are_told_apart() {
     assert_eq!(names.len(), all.len());
 }
 
-/// Otherwise two would each have the last room.
+/// Otherwise two would each have the last room: on the platform, or of what one
+/// user may have, wherever.
 #[tokio::test]
 async fn nobody_else_is_admitted_meanwhile() {
     let site = Site::new().await;
@@ -126,19 +128,33 @@ async fn nobody_else_is_admitted_meanwhile() {
         cores: 1,
         memory_mib: 1,
     };
-    let (platform, ann) = (site.platform, site.setup.ann);
-    let mut first = site.pool().begin().await.unwrap();
-    machines::admit(&mut first, platform, ann, needs)
-        .await
-        .unwrap();
-    let mut second = site.pool().begin().await.unwrap();
-    sqlx::query("SET LOCAL lock_timeout = '100ms'")
-        .execute(&mut *second)
-        .await
-        .unwrap();
-    let waited = machines::admit(&mut second, platform, ann, needs).await;
-    assert!(matches!(waited, Err(ApiError::Internal(_))), "{waited:?}");
-    drop((first, second));
+    let (home, ann) = (site.platform, site.setup.ann);
+    let bob = add_user(site.pool(), "bob", false, &[]).await;
+    let like = platforms::find(site.pool(), home).await.unwrap();
+    let mut other = like.clone();
+    (other.id, other.name) = (Uuid::new_v4(), "Other".into());
+    save(&site, &other).await;
+    for (platform, owner, waits) in [
+        (home, bob, true),
+        (other.id, ann, true),
+        (other.id, bob, false),
+    ] {
+        let mut first = site.pool().begin().await.unwrap();
+        machines::admit(&mut first, home, ann, needs).await.unwrap();
+        let mut second = site.pool().begin().await.unwrap();
+        sqlx::query("SET LOCAL lock_timeout = '100ms'")
+            .execute(&mut *second)
+            .await
+            .unwrap();
+        let admitted = machines::admit(&mut second, platform, owner, needs).await;
+        match waits {
+            true => assert!(
+                matches!(admitted, Err(ApiError::Internal(_))),
+                "{admitted:?}"
+            ),
+            false => admitted.unwrap(),
+        }
+    }
     site.finish().await;
 }
 

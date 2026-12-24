@@ -24,6 +24,7 @@ mod activity;
 pub(crate) mod connect;
 mod extract;
 mod limit;
+mod limits;
 mod me;
 mod page;
 mod platforms;
@@ -366,6 +367,37 @@ pub fn table() -> Vec<Route> {
             "/api/sizes/{id}",
             Access::Admin,
             delete(platforms::delete_size),
+        ),
+        route(
+            Method::GET,
+            "/api/me/limits",
+            Access::SignedIn,
+            get(limits::mine),
+        ),
+        route(Method::GET, "/api/limits", Access::Admin, get(limits::list)),
+        Route {
+            body_limit: JSON_BODY,
+            ..route(
+                Method::PUT,
+                "/api/limits",
+                Access::Admin,
+                put(limits::set_default),
+            )
+        },
+        Route {
+            body_limit: JSON_BODY,
+            ..route(
+                Method::PUT,
+                "/api/users/{id}/limits",
+                Access::Admin,
+                put(limits::set),
+            )
+        },
+        route(
+            Method::DELETE,
+            "/api/users/{id}/limits",
+            Access::Admin,
+            delete(limits::remove),
         ),
         route(
             Method::GET,

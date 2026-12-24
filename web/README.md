@@ -307,6 +307,40 @@ The first answers `{"ended":1}`, with the number of sessions. The second answers
 worked; `false` instead of `true` unblocks. The `Origin` header is necessary: without it, changes
 are refused as `forbidden`. At the end, `unset TCW_COOKIE` and sign out on the page.
 
+### What each user may have
+
+So much for all systems of a user together, unless an admin says otherwise:
+
+| | Default | Counts |
+|---|---|---|
+| `max_systems` | 3, at most 50 | all, also those that are stopped or failed |
+| `max_cores` | 8 | systems that run, or are to |
+| `max_memory_mib` | 16384 | the same |
+| `max_data_gib` | 200 | the data disks of all, also of those that are stopped |
+| `sizes` | `null`: all | which sizes can be chosen for a new system |
+
+A lower limit stops nothing: it refuses the next system, or the next start. What a creation that
+failed left behind counts as running until its VM was seen to be off. A size that is kept from
+somebody is not on their list; systems that have it already go on as before.
+
+With `tcw` from above, set the default for everybody, give one user limits of their own, or take
+those away again. All fields have to be there. `/api/sizes` lists the sizes with their IDs.
+
+```sh
+tcw "$TCW_URL/api/limits"
+tcw -X PUT -H 'Content-Type: application/json' "$TCW_URL/api/limits" -d \
+    '{"max_systems": 2, "max_cores": 4, "max_memory_mib": 8192, "max_data_gib": 100, "sizes": null}'
+tcw -X PUT -H 'Content-Type: application/json' "$TCW_URL/api/users/$TCW_USER/limits" -d \
+    '{"max_systems": 5, "max_cores": 16, "max_memory_mib": 32768, "max_data_gib": 400, "sizes": null}'
+tcw -X DELETE "$TCW_URL/api/users/$TCW_USER/limits"
+```
+
+A platform has limits for all its systems together: `max_running_cores`, `max_running_memory_mib`
+and `max_data_gib`. The last may be left out, and then only the storage itself is a limit.
+
+**Changes are limited to 30 a minute for each user**, admins too, since each is kept in the activity
+log: creating, changing and deleting of whatever sort. More are answered with status 429.
+
 ### DNS on a platform with DHCP
 
 Systems cannot reach the networks that a platform blocks, by default all private ones. If the
@@ -332,8 +366,8 @@ use one it takes every key; `Ctrl+Shift+Up` moves to the button that leads back 
 - The activity log records who created, ended and attached to which terminal, never its name or what
   is in it. Attaching to the same terminal again from the same address within 10 minutes is not
   recorded again, also when the page does it by itself after a lost connection.
-- Creating and ending terminals and disconnecting systems together are limited to 30 a minute for
-  each user; more are answered with status 429.
+- Creating and ending terminals counts as a change, of which each user can make 30 a minute; see
+  [What each user may have](#what-each-user-may-have).
 
 **Memory.** The service buffers what systems, browsers and other clients send and are sent, and a
 hostile one can make it hold as much as it allows. What it allows is bounded for all users together:

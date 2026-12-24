@@ -305,6 +305,7 @@ async fn what_cannot_be_a_platform_is_refused() {
         ("connect_url", json!("wss://203.0.113.10/connect?token=a")),
         ("max_running_cores", json!(0)),
         ("max_running_memory_mib", json!(-1)),
+        ("max_data_gib", json!(0)),
         ("unknown", json!(1)),
     ] {
         let bad = with(fields.clone(), field, value.clone());

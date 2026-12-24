@@ -23,6 +23,7 @@ pub mod db;
 pub mod error;
 pub mod hub;
 pub mod jobs;
+pub mod limits;
 pub mod log;
 pub mod machines;
 pub mod memory;

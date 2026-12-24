@@ -21,6 +21,7 @@ use crate::activity::{self, Entry, Outcome, Target};
 use crate::auth::{authorize_change, Access, CurrentUser};
 use crate::crypto::Sealer;
 use crate::error::ApiError;
+use crate::limits;
 use crate::platforms::{self, Network, NetworkFields, Platform, SealedToken, Size};
 use crate::proxmox::{ApiToken, Malformed, Proxmox, Vmid};
 use crate::AppState;
@@ -64,6 +65,8 @@ pub struct Fields {
     connect_ca: Option<String>,
     max_running_cores: i32,
     max_running_memory_mib: i32,
+    /// No limit if absent.
+    max_data_gib: Option<i32>,
     #[serde(default)]
     enabled: bool,
 }
@@ -120,6 +123,7 @@ impl Fields {
             connect_ca: self.connect_ca,
             max_running_cores: self.max_running_cores,
             max_running_memory_mib: self.max_running_memory_mib,
+            max_data_gib: self.max_data_gib,
             enabled: self.enabled,
             checked_at: None,
             findings: Vec::new(),
@@ -136,6 +140,9 @@ impl Fields {
             return Err(invalid(
                 "max_running_cores and max_running_memory_mib must be at least 1",
             ));
+        }
+        if platform.max_data_gib.is_some_and(|most| most < 1) {
+            return Err(invalid("max_data_gib must be at least 1, or null"));
         }
         Ok(platform)
     }
@@ -420,10 +427,15 @@ pub async fn delete_size(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// What everybody can choose from. Of the platforms users get no more than an
+/// What the user can choose from. Of the platforms users get no more than an
 /// ID, by which sizes of one belong together.
-pub async fn sizes(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
-    let sizes = platforms::sizes(&state.pool, true).await?;
+pub async fn sizes(
+    State(state): State<AppState>,
+    user: CurrentUser,
+) -> Result<Json<Value>, ApiError> {
+    let limits = limits::of(&state.pool, user.id).await?;
+    let mut sizes = platforms::sizes(&state.pool, true).await?;
+    sizes.retain(|size| limits.allows(size.id));
     Ok(Json(sizes.iter().map(shown_size).collect()))
 }
 
@@ -475,6 +487,7 @@ fn values(platform: &Platform) -> Value {
         "connect_url": platform.connect_url,
         "max_running_cores": platform.max_running_cores,
         "max_running_memory_mib": platform.max_running_memory_mib,
+        "max_data_gib": platform.max_data_gib,
         "enabled": platform.enabled,
     })
 }

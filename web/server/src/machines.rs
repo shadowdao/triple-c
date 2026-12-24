@@ -1,7 +1,8 @@
 //! The VM behind a system: what the database knows of it, what may run on a
 //! platform, and what its owner is told. What is done to it is in [`work`].
 //!
-//! Whatever adds a machine, or lets one run, locks the platform's row first.
+//! Whatever adds a machine, or lets one run, locks its owner's row first and
+//! then the platform's.
 
 use std::collections::HashMap;
 use std::net::Ipv4Addr;
@@ -9,15 +10,18 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, TimeDelta, Utc};
+use serde::Serialize;
 use sqlx::postgres::PgRow;
 use sqlx::{FromRow, PgExecutor, Postgres, Row, Transaction};
 use uuid::Uuid;
 
 use crate::error::ApiError;
 use crate::jobs::{Job, JobKind};
+use crate::limits;
 use crate::platforms::{self, Addressing, Platform, Size};
 use crate::proxmox::{Vmid, VolumeId};
 use crate::systems::SystemId;
+use crate::users;
 
 mod create;
 pub mod work;
@@ -139,34 +143,99 @@ pub struct Needs {
     pub memory_mib: i32,
 }
 
-/// Whether so much more may run on the platform for `owner`. Fails as a
-/// conflict if not. Locks the platform's row, so that this stays true until
-/// `tx` ends. Every machine that is wanted to run counts, whether it does or
-/// not: call this before the one it is for is. So does what a failed creation
-/// left behind, unless it was seen to be off.
+/// Whose systems to add up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum By {
+    Owner(Uuid),
+    Platform(Uuid),
+}
+
+/// What systems take together.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, FromRow, Serialize)]
+pub struct InUse {
+    /// All there are, also those that have no machine or cannot be used.
+    pub systems: i64,
+    /// Of every machine that is wanted to run, whether it does or not. So does
+    /// what a failed creation left behind count, unless it was seen to be off.
+    pub cores: i64,
+    /// Of the same ones.
+    pub memory_mib: i64,
+    /// Of all machines, stopped ones too.
+    pub data_gib: i64,
+}
+
+/// The one place that says what counts, for users and platforms alike.
+pub async fn taken(db: impl PgExecutor<'_>, by: By) -> Result<InUse> {
+    let (owner, platform) = match by {
+        By::Owner(owner) => (Some(owner), None),
+        By::Platform(platform) => (None, Some(platform)),
+    };
+    sqlx::query_as(
+        "SELECT count(*) AS systems,
+                coalesce(sum(cores) FILTER (WHERE counts), 0) AS cores,
+                coalesce(sum(memory_mib) FILTER (WHERE counts), 0) AS memory_mib,
+                coalesce(sum(data_gib), 0) AS data_gib
+         FROM (SELECT m.cores, m.memory_mib, m.data_gib,
+                      m.wanted = 'running'
+                      OR NOT m.data_ready AND m.vmid IS NOT NULL
+                         AND m.power IS DISTINCT FROM 'stopped' AS counts
+               FROM systems s LEFT JOIN machines m ON m.system_id = s.id
+               WHERE s.owner_id = $1 OR m.platform_id = $2) AS each",
+    )
+    .bind(owner)
+    .bind(platform)
+    .fetch_one(db)
+    .await
+    .context("cannot add up what systems take")
+}
+
+fn has_room(used: i64, more: i32, most: i32) -> bool {
+    used + i64::from(more) <= i64::from(most)
+}
+
+/// Whether so much more may run on the platform, and `owner` may have it. Fails
+/// as a conflict if not. Locks the owner's row and then the platform's, so that
+/// this stays true until `tx` ends; lock no platform and no system before,
+/// unless you have locked the owner. Every machine that is wanted to run counts:
+/// call this before the one it is for is. For a new system, call [`admit_data`]
+/// too.
 pub async fn admit(
     tx: &mut Transaction<'_, Postgres>,
     platform: Uuid,
-    _owner: Uuid,
+    owner: Uuid,
     needs: Needs,
 ) -> Result<(), ApiError> {
+    // Their systems may be on several platforms, so that the lock on one is not
+    // enough. Whoever makes a change for a request has it already.
+    users::lock_rows(tx, &[owner]).await?;
     let platform = platforms::find_for_update(tx, platform).await?;
-    let (cores, memory_mib): (i64, i64) = sqlx::query_as(
-        "SELECT coalesce(sum(cores), 0), coalesce(sum(memory_mib), 0)
-         FROM machines WHERE platform_id = $1
-             AND (wanted = 'running'
-                  OR NOT data_ready AND vmid IS NOT NULL AND power IS DISTINCT FROM 'stopped')",
-    )
-    .bind(platform.id)
-    .fetch_one(&mut **tx)
-    .await
-    .context("cannot add up what runs on a platform")?;
-    let has_room = |used: i64, more: i32, most: i32| used + i64::from(more) <= i64::from(most);
-    if !has_room(cores, needs.cores, platform.max_running_cores) {
+    let limits = limits::of(&mut **tx, owner).await?;
+    let used = taken(&mut **tx, By::Owner(owner)).await?;
+    let most = limits.max_systems;
+    if needs.new_system && !has_room(used.systems, 1, most) {
+        let plural = if most == 1 { "" } else { "s" };
+        return Err(ApiError::Conflict(format!(
+            "you may have at most {most} system{plural}, also counting those that are stopped or \
+             failed; delete one first"
+        )));
+    }
+    let running = |most: i32, what: &str| {
+        ApiError::Conflict(format!(
+            "your running systems may have at most {most} {what} together; stop another one first"
+        ))
+    };
+    if !has_room(used.cores, needs.cores, limits.max_cores) {
+        return Err(running(limits.max_cores, "processor cores"));
+    }
+    if !has_room(used.memory_mib, needs.memory_mib, limits.max_memory_mib) {
+        return Err(running(limits.max_memory_mib, "MiB of memory"));
+    }
+    let used = taken(&mut **tx, By::Platform(platform.id)).await?;
+    if !has_room(used.cores, needs.cores, platform.max_running_cores) {
         return Err(full("processor cores"));
     }
     if !has_room(
-        memory_mib,
+        used.memory_mib,
         needs.memory_mib,
         platform.max_running_memory_mib,
     ) {
@@ -181,9 +250,39 @@ fn full(what: &str) -> ApiError {
     ))
 }
 
+/// Whether `owner` may have a new data disk of this size, and the platform has
+/// room for it. Fails as a conflict if not. Call [`admit`] before, which locks
+/// both.
+pub async fn admit_data(
+    tx: &mut Transaction<'_, Postgres>,
+    platform: &Platform,
+    owner: Uuid,
+    data_gib: i32,
+) -> Result<(), ApiError> {
+    let most = limits::of(&mut **tx, owner).await?.max_data_gib;
+    let used = taken(&mut **tx, By::Owner(owner)).await?;
+    if !has_room(used.data_gib, data_gib, most) {
+        return Err(ApiError::Conflict(format!(
+            "your systems may have at most {most} GiB of data disks together, also counting those \
+             that are stopped; delete one first"
+        )));
+    }
+    let Some(most) = platform.max_data_gib else {
+        return Ok(());
+    };
+    let used = taken(&mut **tx, By::Platform(platform.id)).await?;
+    if !has_room(used.data_gib, data_gib, most) {
+        return Err(ApiError::Conflict(
+            "the platform has not enough disk space left for this; ask an administrator".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Gives a new system a machine that is wanted to run, with the lowest address
 /// that no system in the same network has, whatever its platform gives out now.
-/// The caller has locked the platform's row, with [`admit`].
+/// The caller has locked the platform's row, with [`admit`], and called
+/// [`admit_data`].
 pub async fn add(
     tx: &mut Transaction<'_, Postgres>,
     system: SystemId,

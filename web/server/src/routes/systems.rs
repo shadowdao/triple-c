@@ -17,6 +17,7 @@ use crate::activity::{self, Actor, Entry, Outcome};
 use crate::auth::{authorize_change, Access, CurrentUser};
 use crate::error::ApiError;
 use crate::jobs::{self, Finished, Job, JobKind};
+use crate::limits;
 use crate::machines::{self, Machine, Needs, Power, SystemState};
 use crate::platforms;
 use crate::systems::{self, Listed, SystemId};
@@ -124,7 +125,10 @@ pub async fn create(
     let user = authorize_change(&mut tx, &user, Access::SignedIn, None).await?;
     state.activity_limit.change(user.id, Instant::now())?;
     let unknown = || ApiError::Invalid("there is no such size".into());
+    // One that is kept from the user is the same to them.
+    let limits = limits::of(&mut *tx, user.id).await?;
     let size = platforms::find_size(&mut *tx, new.size_id).await?;
+    let size = size.filter(|size| limits.allows(size.id));
     let size = size.ok_or_else(unknown)?;
     let platform = platforms::find_for_update(&mut tx, size.platform_id).await?;
     // As it is now that nobody else can change the platform or its sizes.
@@ -136,6 +140,7 @@ pub async fn create(
         memory_mib: size.memory_mib,
     };
     machines::admit(&mut tx, platform.id, user.id, needs).await?;
+    machines::admit_data(&mut tx, &platform, user.id, size.data_gib).await?;
     let system = systems::create(&mut tx, user.id, &name).await?;
     machines::add(&mut tx, system.id, &platform, &size).await?;
     let actor = Actor::from(user);
