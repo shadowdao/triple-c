@@ -850,6 +850,8 @@ pub async fn list_all(State(state): State<AppState>) -> Result<Json<Value>, ApiE
             "size": machine.map(size),
             "platform": machine.map(|machine| &machine.platform_name),
             "vmid": machine.and_then(|machine| machine.vmid).map(|vmid| vmid.get()),
+            // `null` if the network's DHCP server gives it one.
+            "address": machine.and_then(|machine| machine.address),
             "leftovers": left.collect::<Vec<_>>(),
             "unknown_disks": machine.map_or(json!([]), |machine| machine.unknown_disks.clone()),
             "error": error(machine, jobs.get(&id), finished.get(&id)),

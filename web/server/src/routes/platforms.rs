@@ -3,6 +3,7 @@
 //! activity entry share a transaction, which locks the user and then the
 //! platform.
 
+use std::collections::HashMap;
 use std::time::Instant;
 
 use anyhow::Context;
@@ -24,6 +25,7 @@ use crate::auth::{authorize_change, Access, CurrentUser};
 use crate::crypto::Sealer;
 use crate::error::ApiError;
 use crate::limits;
+use crate::machines::{self, By};
 use crate::platforms::{self, Network, NetworkFields, Platform, SealedToken, Size};
 use crate::proxmox::{ApiToken, Malformed, Proxmox, Vmid};
 use crate::AppState;
@@ -36,10 +38,23 @@ const MAX_URL: usize = 500;
 pub async fn list(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
     let platforms = platforms::list(&state.pool).await?;
     let sizes = platforms::sizes(&state.pool, false).await?;
+    let mut in_use = HashMap::new();
+    for platform in &platforms {
+        let taken = machines::taken(&state.pool, By::Platform(platform.id)).await?;
+        in_use.insert(platform.id, taken);
+    }
     let platforms: Vec<Value> = platforms
         .iter()
         .map(|platform| {
             let mut shown = shown(platform, &sizes);
+            let taken = &in_use[&platform.id];
+            // As the limits are called that they count towards.
+            shown["in_use"] = json!({
+                "systems": taken.systems,
+                "running_cores": taken.cores,
+                "running_memory_mib": taken.memory_mib,
+                "data_gib": taken.data_gib,
+            });
             let seen = state.seen.of(platform.id);
             shown["unreachable_since"] = json!(seen.unreachable_since);
             shown["unreachable_node"] = json!(seen.unreachable_node);
