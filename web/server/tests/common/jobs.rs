@@ -213,7 +213,7 @@ pub async fn ended(pool: &PgPool, system: SystemId) -> (String, Option<String>) 
             }
         }
     };
-    if let Ok(last) = tokio::time::timeout(Duration::from_secs(20), waiting).await {
+    if let Ok(last) = tokio::time::timeout(super::machine::HANGS, waiting).await {
         return last;
     }
     let job: Option<String> = sqlx::query_scalar(

@@ -205,12 +205,19 @@ const TESTS = {
     // by itself: it would never end while the page is open.
     const allowed = ["/api/me", "/api/systems", path, `${path}/setup`, `${path}/terminals`];
     // Lets a minute pass, and says what was asked in it.
+    // Its clock waits for the answers, which take as long as they like.
     const minute = async (page) => {
       const from = way.asked.length;
+      const open = new Set();
+      const [begins, ends] = [(request) => open.add(request), (request) => open.delete(request)];
+      page.on("request", begins).on("requestfinished", ends).on("requestfailed", ends);
       for (let at = 0; at < 60; at += 1) {
         await page.clock.runFor(1000);
         await pause(15);
+        await until("all is answered", () => open.size === 0);
+        await pause(5);
       }
+      page.off("request", begins).off("requestfinished", ends).off("requestfailed", ends);
       const asked = way.asked.slice(from);
       const others = asked.filter((one) => one.method !== "GET" || !allowed.includes(one.path));
       check(others.length === 0, `asked by itself: ${JSON.stringify(others)}`);

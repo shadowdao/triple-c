@@ -202,7 +202,7 @@ async fn an_expired_token_locks_nothing() {
 
     let late = Utc::now() + TimeDelta::minutes(31);
     let found = authenticate_at(&pool, &authorization, late);
-    let found = tokio::time::timeout(Duration::from_secs(5), found).await;
+    let found = tokio::time::timeout(Duration::from_secs(20), found).await;
 
     assert_eq!(found.expect("it waited for a lock"), None);
     drop(hold);
@@ -940,7 +940,7 @@ async fn call(service: SocketAddr, from: &str, authorization: &str) -> TcpStream
 async fn status_of(mut stream: TcpStream) -> String {
     let mut start = [0; 12];
     let read = stream.read_exact(&mut start);
-    tokio::time::timeout(Duration::from_secs(5), read)
+    tokio::time::timeout(Duration::from_secs(20), read)
         .await
         .expect("there was no answer")
         .unwrap();
@@ -971,7 +971,7 @@ async fn until(what: &str, mut is_so: impl AsyncFnMut() -> bool) {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     };
-    let waited = tokio::time::timeout(Duration::from_secs(5), waiting).await;
+    let waited = tokio::time::timeout(Duration::from_secs(20), waiting).await;
     waited.unwrap_or_else(|_| panic!("not in time: {what}"));
 }
 

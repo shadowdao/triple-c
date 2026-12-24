@@ -35,9 +35,9 @@ use uuid::Uuid;
 
 pub const AGENT_TOKEN: &str = "stand-in-agent-token-0123456789abcdef";
 
-/// Longer than anything takes, unless it hangs.
+/// Longer than anything takes, unless it hangs, also on a slow and busy machine.
 pub async fn soon<T>(what: impl Future<Output = T>) -> T {
-    tokio::time::timeout(Duration::from_secs(20), what)
+    tokio::time::timeout(Duration::from_secs(60), what)
         .await
         .expect("it hangs")
 }

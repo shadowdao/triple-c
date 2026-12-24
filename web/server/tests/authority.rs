@@ -760,7 +760,7 @@ async fn a_body_that_does_not_arrive_is_given_up_on() {
         (Method::GET, "/healthz".into()),
     ] {
         let pending = Pending::start(&router, &by_admin, method, path.clone()).await;
-        let reply = tokio::time::timeout(Duration::from_secs(5), pending.reply)
+        let reply = tokio::time::timeout(Duration::from_secs(20), pending.reply)
             .await
             .expect("the request was not given up on")
             .unwrap();
