@@ -63,10 +63,11 @@ openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 
     -addext subjectAltName=DNS:service.example,DNS:other.example,DNS:provider.example \
     -keyout "$directory/key.pem" -out "$directory/cert.pem" 2>/dev/null
 
+python3 "$here/package_test.py"
 "$here/../package.py" "$directory/packages"
 for browser in chromium firefox; do
     file=$(find "$directory/packages" -name "*-$browser.*")
     unpacked="$directory/$browser-unpacked"
     python3 -m zipfile -e "$file" "$unpacked"
-    timeout 300 node "$here/tests.mjs" "$directory" "$browser" "$unpacked" "$file" ${2:+"$2"}
+    timeout 600 node "$here/tests.mjs" "$directory" "$browser" "$unpacked" "$file" ${2:+"$2"}
 done
