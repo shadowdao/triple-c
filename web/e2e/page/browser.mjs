@@ -7,6 +7,8 @@ import { chromium } from "playwright-core";
 
 const ORIGIN = "https://tcw.example.com";
 const COOKIE = "__Host-tcw";
+// Added to each answer, in ms: what holds only on a fast machine shows with it.
+const SLOW = Number(process.env.SLOW ?? 0);
 const SERVICE = { host: process.env.SERVICE_HOST ?? "127.0.0.1", port: Number(process.env.SERVICE_PORT) };
 
 export function check(isSo, what) {
@@ -46,7 +48,8 @@ async function startProxy(session) {
     way.asked.push(asked);
     const instead = way.meddle(asked);
     if (instead === "hang") return;
-    if (typeof instead === "number") await pause(instead);
+    const wait = SLOW + (typeof instead === "number" ? instead : 0);
+    if (wait > 0) await pause(wait);
     if (instead?.status) {
       response.writeHead(instead.status, { "content-type": "application/json", ...instead.headers });
       return response.end(JSON.stringify(instead.body ?? {}));
