@@ -14,7 +14,7 @@ directory=$(realpath "$1")
 here=$(dirname "$(realpath "$0")")
 
 fetch() { # URL SHA256 FILE
-    curl --proto '=https' -fsSL "$1" -o "$3"
+    curl --proto '=https' --retry 5 --retry-all-errors --connect-timeout 20 -fsSL "$1" -o "$3"
     echo "$2  $3" | sha256sum -c -
 }
 
