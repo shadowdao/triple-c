@@ -51,6 +51,9 @@ pub struct Before {
     pub credential: Option<CredentialId>,
     /// How many calls there were.
     pub calls: usize,
+    /// How many files the VM had read. The creation writes another if the VM takes
+    /// long to enrol.
+    pub files: usize,
 }
 
 impl Before {
@@ -64,6 +67,7 @@ impl Before {
             image: site.row(system).await.image,
             credential: credential(site, system).await,
             calls: site.proxmox.calls().len(),
+            files: site.inside.lock().unwrap().files.len(),
         }
     }
 }
@@ -250,9 +254,8 @@ pub fn assert_kept(site: &Site, before: &Before, case: &str) {
         assert!(!call.contains("scsi1"), "{case}: {call}");
         assert!(!call.contains(&before.data), "{case}: {call}");
     }
-    // The first file was the creation's.
     let inside = site.inside.lock().unwrap();
-    for file in &inside.files[1..] {
+    for file in inside.files.iter().skip(before.files) {
         assert_eq!(file["data"]["new"], false, "{case}");
     }
 }

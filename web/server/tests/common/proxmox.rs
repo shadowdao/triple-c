@@ -686,6 +686,32 @@ impl FakeProxmox {
         state.guests.get_mut(&vmid).unwrap().config.remove(key);
     }
 
+    /// An administrator takes a disk out of its slot. `is_kept`: it is unused then,
+    /// in the first slot that is free, as Proxmox does it. Gives what the slot had.
+    pub fn take_out(&self, vmid: u32, slot: &str, is_kept: bool) -> String {
+        let mut state = self.lock();
+        let config = &mut state.guests.get_mut(&vmid).unwrap().config;
+        let disk = config.remove(slot).expect("there is no such disk");
+        if is_kept {
+            state.keep_unused(vmid, volume_in(slot, &disk).unwrap());
+        }
+        disk
+    }
+
+    /// And puts it back, wherever it was.
+    pub fn put_back(&self, vmid: u32, slot: &str, disk: &str) {
+        let mut state = self.lock();
+        let volume = volume_in(slot, disk).unwrap();
+        let config = &mut state.guests.get_mut(&vmid).unwrap().config;
+        config.retain(|key, value| !key.starts_with("unused") || *value != volume);
+        config.insert(slot.into(), disk.into());
+    }
+
+    /// Whether no task runs.
+    pub fn is_idle(&self) -> bool {
+        self.lock().tasks.iter().all(|task| task.end.is_some())
+    }
+
     /// Something that waits for the VM to be started again. An empty value is the
     /// removal of what is there.
     pub fn set_pending(&self, vmid: u32, key: &str, value: &str) {

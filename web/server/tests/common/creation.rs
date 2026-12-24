@@ -323,6 +323,10 @@ async fn run_vm(started: Started, address: SocketAddr, well: Agent, inside: Arc<
             }
             tokio::time::sleep(Duration::from_millis(2)).await;
             let file = started.proxmox.file(started.vmid, ENROL_FILE);
+            // It may be from another disk that the VM has got since.
+            if started.off.is_cancelled() {
+                return;
+            }
             if file == last {
                 continue;
             }

@@ -627,36 +627,42 @@ async fn a_vm_with_other_disks_is_not_touched() {
     }
 }
 
+/// While the machine is waited for, its disks are not looked at. The worker may
+/// have come that far before it was killed, or does now.
+async fn until_left_to_an_administrator(site: &Site, before: &Before) {
+    soon(async {
+        while !shown(site, before).await.1.contains("administrator") {
+            let (now, phase) = site.place(before.system).await;
+            if phase == "forward" && (now == "enrol" || now == "verify") {
+                common::jobs::age(site.pool(), before.system, common::jobs::HOUR).await;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+}
+
 /// Somebody takes the data disk out in the middle. Nobody but they can say what
 /// that is about, so everything stays as it is until it is back.
 #[tokio::test]
 async fn a_data_disk_that_was_taken_out_stops_everything() {
-    for (step, unused) in [
-        ("replace", Some("unused0")),
-        ("start", Some("unused1")),
-        ("verify", Some("unused1")),
+    for (step, is_unused) in [
+        ("replace", true),
+        ("start", true),
+        ("verify", true),
         // To another VM, for example.
-        ("replace", None),
-        ("start", None),
-        ("verify", None),
+        ("replace", false),
+        ("start", false),
+        ("verify", false),
     ] {
         let (site, before) = at(step).await;
-        let disk = site.proxmox.config(FIRST)["scsi1"].clone();
-        site.proxmox.unset(FIRST, "scsi1");
-        if let Some(unused) = unused {
-            site.proxmox.set(FIRST, unused, &before.data);
-        }
+        // The worker may have asked for the copy before it was killed, and that
+        // goes on without it. Then the old OS disk is unused too.
+        until(|| site.proxmox.is_idle()).await;
+        let disk = site.proxmox.take_out(FIRST, "scsi1", is_unused);
         let config = site.proxmox.config(FIRST);
-        if step == "verify" {
-            common::jobs::age(site.pool(), before.system, common::jobs::HOUR).await;
-        }
         let worker = site.worker();
-        soon(async {
-            while !shown(&site, &before).await.1.contains("administrator") {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await;
+        until_left_to_an_administrator(&site, &before).await;
         let (state, error) = shown(&site, &before).await;
         assert_eq!(state, "rebuilding", "{step}");
         assert!(!error.contains("cannot be removed"), "{step}: {error}");
@@ -670,10 +676,7 @@ async fn a_data_disk_that_was_taken_out_stops_everything() {
         // Nor may another job begin.
         assert_eq!(ask(&site, before.system).await.status, StatusCode::CONFLICT);
 
-        if let Some(unused) = unused {
-            site.proxmox.unset(FIRST, unused);
-        }
-        site.proxmox.set(FIRST, "scsi1", &disk);
+        site.proxmox.put_back(FIRST, "scsi1", &disk);
         site.proxmox.keep_again();
         assert_eq!(ended(site.pool(), before.system).await.0, "failed");
         worker.stop().await;
@@ -686,16 +689,12 @@ async fn a_data_disk_that_was_taken_out_stops_everything() {
 #[tokio::test]
 async fn a_data_disk_that_is_about_to_go_stops_everything() {
     let (site, before) = at("replace").await;
+    until(|| site.proxmox.is_idle()).await;
     site.proxmox.set_pending(FIRST, "scsi1", "");
     site.proxmox.set(FIRST, "protection", "0");
     let config = site.proxmox.config(FIRST);
     let worker = site.worker();
-    soon(async {
-        while !shown(&site, &before).await.1.contains("administrator") {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await;
+    until_left_to_an_administrator(&site, &before).await;
     assert_eq!(site.proxmox.config(FIRST), config);
     site.proxmox.unset_pending(FIRST, "scsi1");
     site.proxmox.keep_again();
