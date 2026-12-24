@@ -203,6 +203,8 @@ struct State {
     task_time: Duration,
     /// Of the next task alone.
     next_task_time: Option<Duration>,
+    /// The call that the next task waits for before it goes on.
+    next_task_waits_for: Option<&'static str>,
     ignores_shutdown: bool,
     hides_power: bool,
     is_mute: bool,
@@ -324,6 +326,7 @@ impl FakeProxmox {
                 refuse: Vec::new(),
                 task_time: Duration::from_millis(10),
                 next_task_time: None,
+                next_task_waits_for: None,
                 ignores_shutdown: false,
                 hides_power: false,
                 is_mute: false,
@@ -528,6 +531,12 @@ impl FakeProxmox {
     /// How long tasks take from now on.
     pub fn tasks_take(&self, time: Duration) {
         self.lock().task_time = time;
+    }
+
+    /// The next task runs at least until a call has this in it, however long that
+    /// takes: for a test that has to see it running.
+    pub fn next_task_waits_for(&self, call: &'static str) {
+        self.lock().next_task_waits_for = Some(call);
     }
 
     /// Whether VMs do nothing when they are asked to shut down.
@@ -1012,8 +1021,21 @@ impl FakeProxmox {
             end: None,
         });
         let time = state.next_task_time.take().unwrap_or(state.task_time);
+        let waits_for = state.next_task_waits_for.take();
+        let calls = state.calls.len();
         let fake = self.clone();
         tokio::spawn(async move {
+            if let Some(text) = waits_for {
+                let is_made = || fake.lock().calls[calls..].iter().any(|c| c.contains(text));
+                let start = Instant::now();
+                while !is_made() {
+                    assert!(
+                        start.elapsed() < super::machine::HANGS,
+                        "nobody has called {text}"
+                    );
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }
             let mut end = Ok(());
             for (part, effect) in effects.into_iter().enumerate() {
                 tokio::time::sleep(time).await;

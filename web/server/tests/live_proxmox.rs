@@ -1387,9 +1387,9 @@ async fn the_live_test_works_with_the_fake() {
     let (fake, gate, platform, from) = behind_a_gate().await;
     let setup = Setup::empty(|state| state.machine_timing = patient()).await;
     run_vms(&fake, &setup);
-    // The gate writes to the disk before it passes on the answer to a clone, and
-    // the task has to run still when it is asked for.
-    fake.tasks_take(Duration::from_millis(100));
+    // The first clone has to run still when it is asked for, and the gate writes
+    // to the disk before it passes on the answer.
+    fake.next_task_waits_for("source=active");
     // Somebody else's, which must not change.
     let theirs = [("scsi0", "local-zfs:vm-7110-disk-0,size=8G")];
     fake.add_guest(THEIRS, Some(POOL), &theirs);
