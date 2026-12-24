@@ -264,6 +264,64 @@ pub fn table() -> Vec<Route> {
         },
         Route {
             object: true,
+            body_limit: JSON_BODY,
+            ..route(
+                Method::DELETE,
+                "/api/systems/{id}",
+                Access::SignedIn,
+                delete(systems::delete),
+            )
+        },
+        Route {
+            object: true,
+            ..route(
+                Method::POST,
+                "/api/systems/{id}/start",
+                Access::SignedIn,
+                post(systems::start),
+            )
+        },
+        Route {
+            object: true,
+            ..route(
+                Method::POST,
+                "/api/systems/{id}/stop",
+                Access::SignedIn,
+                post(systems::stop),
+            )
+        },
+        route(
+            Method::GET,
+            "/api/admin/systems",
+            Access::Admin,
+            get(systems::list_all),
+        ),
+        route(
+            Method::POST,
+            "/api/admin/systems/{id}/stop",
+            Access::Admin,
+            post(systems::stop_any),
+        ),
+        Route {
+            body_limit: JSON_BODY,
+            ..route(
+                Method::DELETE,
+                "/api/admin/systems/{id}",
+                Access::Admin,
+                delete(systems::delete_any),
+            )
+        },
+        Route {
+            body_limit: JSON_BODY,
+            ..route(
+                Method::POST,
+                "/api/admin/systems/{id}/forget",
+                Access::Admin,
+                post(systems::forget),
+            )
+        },
+        Route {
+            object: true,
             ..route(
                 Method::POST,
                 "/api/systems/{id}/disconnect",

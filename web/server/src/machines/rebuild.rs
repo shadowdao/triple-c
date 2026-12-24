@@ -20,7 +20,6 @@
 use std::time::Duration;
 
 use anyhow::Context;
-use chrono::Utc;
 use serde_json::json;
 use sqlx::{Postgres, Transaction};
 
@@ -28,7 +27,7 @@ use super::work::{
     internal, is_of, is_unlocked, note, noted, refused, shut_out, unknown_disk, MachineWork, Off,
     Proven, Tried, IMAGE,
 };
-use super::{Machine, Needs, Power, Wanted};
+use super::{power, Machine, Needs, Power, Wanted};
 use crate::activity::Actor;
 use crate::error::ApiError;
 use crate::jobs::{self, Job, JobKind, Next, Phase, Running, StepError, To};
@@ -384,23 +383,24 @@ impl MachineWork {
 
     async fn is_rebuilt(&self, job: &Running, new: &VolumeId) -> Tried {
         let mut tx = self.begin().await?;
+        let locked = systems::lock(&mut tx, job.system).await;
+        locked.map_err(internal)?;
         sqlx::query(
-            "UPDATE machines SET os_volume = $2, image = coalesce($3, image), wanted = 'running',
-                 power = $4, power_since = $5, failure = NULL
+            "UPDATE machines SET os_volume = $2, image = coalesce($3, image), failure = NULL
              WHERE system_id = $1",
         )
         .bind(job.system)
         .bind(new.as_str())
         .bind(noted::<String>(job, IMAGE))
-        .bind(Power::Running)
-        .bind(Utc::now())
         .execute(&mut *tx)
         .await
         .context("cannot save that a machine was rebuilt")
         .map_err(internal)?;
+        let saved = power::save(&mut tx, job.system, Power::Running).await;
+        saved.map_err(internal)?;
         Ok(Next {
             tx: Some(tx),
-            ..To::Done.into()
+            ..self.end()
         })
     }
 
@@ -524,23 +524,19 @@ impl MachineWork {
         // may bring it back from a backup. So does `failure`: the machine from
         // before is no better than it was.
         let mut tx = self.begin().await?;
-        if is_missing || noted(job, WAS_STOPPED) == Some(true) {
-            let stopped = set_wanted(&mut tx, &machine, Wanted::Stopped).await;
-            stopped.map_err(internal)?;
-        }
-        if power.is_some() {
-            sqlx::query("UPDATE machines SET power = $2, power_since = $3 WHERE system_id = $1")
-                .bind(job.system)
-                .bind(power)
-                .bind(Utc::now())
-                .execute(&mut *tx)
-                .await
-                .context("cannot save that a machine is as before")
-                .map_err(internal)?;
-        }
+        let locked = systems::lock(&mut tx, job.system).await;
+        locked.map_err(internal)?;
+        let saved = match power {
+            Some(power) => power::save(&mut tx, job.system, power).await,
+            None if noted(job, WAS_STOPPED) == Some(true) => {
+                set_wanted(&mut tx, &machine, Wanted::Stopped).await
+            }
+            None => Ok(()),
+        };
+        saved.map_err(internal)?;
         Ok(Next {
             tx: Some(tx),
-            ..To::Done.into()
+            ..self.end()
         })
     }
 

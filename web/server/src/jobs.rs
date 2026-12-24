@@ -248,6 +248,24 @@ pub async fn enqueue(
     })
 }
 
+/// Whether the system has a job, or had one that finished after `since` by the
+/// database's clock: then nothing that was seen of it since is certain.
+pub async fn was_busy(
+    db: impl PgExecutor<'_>,
+    system: SystemId,
+    since: DateTime<Utc>,
+) -> Result<bool> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM jobs WHERE system_id = $1
+             AND (state = 'waiting' OR finished_at >= $2))",
+    )
+    .bind(system)
+    .bind(since)
+    .fetch_one(db)
+    .await
+    .context("cannot look up jobs")
+}
+
 /// The job this system has now, if any.
 pub async fn unfinished(db: impl PgExecutor<'_>, system: SystemId) -> Result<Option<Job>> {
     let row: Option<Row> = sqlx::query_as(

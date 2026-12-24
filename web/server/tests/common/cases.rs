@@ -147,7 +147,7 @@ pub enum At {
 }
 
 impl At {
-    fn all(calls: usize, kinds: &[&'static str]) -> Vec<At> {
+    pub fn all(calls: usize, kinds: &[&'static str]) -> Vec<At> {
         // A few more than there were this time.
         let numbers = (1..=calls + 5).map(At::Call);
         numbers

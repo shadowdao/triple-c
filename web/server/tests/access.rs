@@ -102,14 +102,18 @@ async fn fixture_for(
             let body = json!({ "kind": "bash", "name": "work" });
             return (url, body, live.ok());
         }
-        "/api/systems/{id}/rebuild" => {
-            let system = add_ready_machine(pool, owner).await;
-            (path.replace("{id}", &system.0.to_string()), json!({}))
-        }
         "/api/systems/{id}" | "/api/systems/{id}/disconnect" => {
             // A name can be used once.
             let name = Uuid::new_v4().simple().to_string();
             let system = add_system(pool, owner, &name).await;
+            // What deleting it asks for, and nobody else looks at.
+            let body = json!({ "name": name });
+            (path.replace("{id}", &system.0.to_string()), body)
+        }
+        "/api/systems/{id}/start" | "/api/systems/{id}/stop" | "/api/systems/{id}/rebuild" => {
+            let name = Uuid::new_v4().simple().to_string();
+            let system = add_system(pool, owner, &name).await;
+            add_machine(pool, system).await;
             (path.replace("{id}", &system.0.to_string()), json!({}))
         }
         TEST_OBJECT | "/api/secrets/{id}" => {
@@ -131,32 +135,25 @@ async fn fixture_for(
     (url, body, None)
 }
 
-/// A system whose machine has been in use. Nothing listens at its platform.
-async fn add_ready_machine(pool: &PgPool, owner: Uuid) -> SystemId {
-    let system = add_system(pool, owner, &Uuid::new_v4().to_string()).await;
-    let platform = Uuid::new_v4();
+/// A machine for the system, on a platform of its own that nobody asks.
+async fn add_machine(pool: &PgPool, system: SystemId) {
     sqlx::query(
-        "INSERT INTO platforms
-             (id, name, url, sealed, node, pool, storage, bridge, template_vmid, vmid_first,
-              vmid_last, network, image, max_running_cores, max_running_memory_mib, enabled)
-         VALUES ($1, 'Used', 'https://127.0.0.1:1/', '\\x01', 'pve', 'tcw', 'local', 'vmbr0', 9000,
-                 8200, 8209, '{\"addressing\": \"dhcp\"}', 'image', 1, 2048, true)",
+        "WITH platform AS (
+             INSERT INTO platforms
+                 (id, name, url, sealed, node, pool, storage, bridge, template_vmid, vmid_first,
+                  vmid_last, network, image, max_running_cores, max_running_memory_mib, enabled)
+             VALUES ($1, $1::text, 'https://127.0.0.1:1/', '\\x01', 'node1', 'tcw', 'local',
+                     'vmbr0', 9000, 8200, 8209, '{\"addressing\": \"dhcp\"}', 'image', 8, 8192, true)
+             RETURNING id)
+         INSERT INTO machines
+             (system_id, platform_id, cores, memory_mib, data_gib, image, vmid, data_ready, wanted)
+         SELECT $2, id, 1, 2048, 1, 'image', 8200, true, 'stopped' FROM platform",
     )
-    .bind(platform)
-    .execute(pool)
-    .await
-    .unwrap();
-    sqlx::query(
-        "INSERT INTO machines
-             (system_id, platform_id, cores, memory_mib, data_gib, image, wanted, data_ready)
-         VALUES ($1, $2, 1, 2048, 1, 'image', 'running', true)",
-    )
+    .bind(Uuid::new_v4())
     .bind(system)
-    .bind(platform)
     .execute(pool)
     .await
     .unwrap();
-    system
 }
 
 /// `path` with every parameter replaced by a new id.

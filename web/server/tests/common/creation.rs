@@ -74,7 +74,7 @@ pub struct Site {
     pub inside: Arc<Mutex<Inside>>,
     pub platform: Uuid,
     pub size: Uuid,
-    admin: Client,
+    pub admin: Client,
 }
 
 impl Site {
