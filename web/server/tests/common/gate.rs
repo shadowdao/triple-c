@@ -471,6 +471,34 @@ impl Rules {
     }
 }
 
+/// The volume in a slot of this configuration.
+fn volume_in(config: &Value, slot: &str) -> Option<String> {
+    let volume = config[slot].as_str()?.split(',').next()?;
+    Some(volume.into())
+}
+
+/// Whether the call leaves alone a data disk that the VM has already. Only
+/// destroying the whole VM, which is for the end of a test, takes it too.
+fn keeps_data(config: &Value, data: &str, is_start: bool, call: &Asked) -> Result<(), String> {
+    let form = &call.parameters;
+    if form.contains_key("scsi1") {
+        return Err("it has a data disk already".into());
+    }
+    let disk = ["scsi0", "delete", "revert"];
+    if !is_start && !disk.iter().any(|name| form.contains_key(*name)) {
+        return Ok(());
+    }
+    if volume_in(config, "scsi1").as_deref() != Some(data) {
+        return Err("its data disk is not in its slot".into());
+    }
+    let os = form.get("scsi0").and_then(|disk| disk.split(',').next());
+    let dropped = form.get("delete").and_then(|slot| volume_in(config, slot));
+    match os == Some(data) || dropped.as_deref() == Some(data) {
+        true => Err("that is its data disk".into()),
+        false => Ok(()),
+    }
+}
+
 const NOT_LISTED: &str = "not among what tests may do";
 /// The largest VM that a test needs.
 const MOST_CORES: u32 = 4;
@@ -679,6 +707,9 @@ struct Made {
     vms: BTreeMap<u32, Entry>,
     /// Those that were seen to be gone. Somebody else may have the VMID.
     gone: BTreeSet<u32>,
+    /// The data disk that each VM was first seen with. It never gets another, and
+    /// that one is destroyed only with its VM.
+    data: BTreeMap<u32, String>,
     journal: Journal,
     /// What was not let through, and why.
     refused: Vec<String>,
@@ -747,6 +778,7 @@ impl Gate {
                 may_clone,
                 vms,
                 gone: BTreeSet::new(),
+                data: BTreeMap::new(),
                 journal,
                 refused: Vec::new(),
             })),
@@ -911,18 +943,28 @@ impl Gate {
             effect
         };
         if let Effect::Change(vm, is_start) = &effect {
-            self.look_first(vm, *is_start).await?;
+            self.look_first(vm, *is_start, &asked).await?;
         }
         Ok((effect, request))
     }
 
     /// What has to be seen of a VM before it is changed.
-    async fn look_first(&self, vm: &Entry, is_start: bool) -> Result<(), String> {
+    async fn look_first(&self, vm: &Entry, is_start: bool, call: &Asked) -> Result<(), String> {
         // Somebody may have removed it, and have its VMID now.
         let config = self.config(vm.vmid).await.map_err(|e| e.to_string())?;
         let description = config["description"].as_str().unwrap_or_default();
         if description.trim_end() != vm.description() {
             return Err("nothing says that this VM is of a live test".into());
+        }
+        let data = {
+            let mut made = self.made.lock().unwrap();
+            if let Some(data) = volume_in(&config, "scsi1") {
+                made.data.entry(vm.vmid).or_insert(data);
+            }
+            made.data.get(&vm.vmid).cloned()
+        };
+        if let Some(data) = data {
+            keeps_data(&config, &data, is_start, call)?;
         }
         match is_start {
             // On, it takes whatever it has.

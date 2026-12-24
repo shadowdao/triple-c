@@ -533,6 +533,60 @@ async fn a_vm_starts_only_with_what_a_system_has() {
     assert_eq!(call(&gate, "POST", start, "").await, 200);
 }
 
+/// The OS disk is replaced around it, and it goes only with its VM.
+#[tokio::test]
+async fn a_data_disk_stays_where_it_is() {
+    let (fake, gate, _directory) = before_a_fake().await;
+    clones(&fake, &gate, 7200).await;
+    let one = "/nodes/node1/qemu/7200";
+    let (config, start) = (format!("{one}/config"), format!("{one}/status/start"));
+    let form = |change: &str| format!("digest={DIGEST}&{change}");
+    // What is let through fails for its digest, and changes nothing.
+    let passes = async |change: &str| {
+        let status = call(&gate, "POST", &config, &form(change)).await;
+        assert_eq!(status, 500, "{change}");
+    };
+    let (data, old) = ("local-zfs:vm-7200-disk-1", "local-zfs:vm-7200-disk-5");
+    let copy = "scsi0=local-zfs:0%2Cimport-from%3Dlocal-zfs:base-9000-disk-0";
+    fake.set(7200, "unused0", old);
+    // None yet, so there may be one, and whatever is unused may go.
+    for change in ["scsi1=local-zfs:10", copy, "delete=unused0"] {
+        passes(change).await;
+    }
+
+    fake.set(7200, "scsi1", &format!("{data},size=10G"));
+    let put_back = format!("scsi0={old}");
+    for change in [copy, &put_back, "delete=unused0", "revert=scsi0"] {
+        passes(change).await;
+    }
+    let as_os = format!("scsi0={data}%2Cssd%3D1");
+    for change in ["scsi1=local-zfs:10", &as_os] {
+        refused(&fake, &gate, "POST", &config, &form(change)).await;
+    }
+    // Out of its slot, or about to be, nothing goes near a disk.
+    let elsewhere: [&dyn Fn(); 3] = [
+        &|| {
+            fake.unset(7200, "scsi1");
+            fake.set(7200, "unused0", data);
+        },
+        &|| fake.set(7200, "scsi1", "local-zfs:vm-7200-disk-7"),
+        &|| {
+            fake.set(7200, "scsi1", data);
+            fake.set_pending(7200, "scsi1", "local-zfs:vm-7200-disk-7");
+        },
+    ];
+    for meddle in elsewhere {
+        meddle();
+        for change in ["scsi1=local-zfs:10", copy, &put_back, "delete=unused0"] {
+            refused(&fake, &gate, "POST", &config, &form(change)).await;
+        }
+        refused(&fake, &gate, "POST", &start, "").await;
+        passes("onboot=0").await;
+    }
+    let destroy = format!("{one}?purge=1&destroy-unreferenced-disks=0");
+    assert_eq!(call(&gate, "DELETE", &destroy, "").await, 200);
+}
+
 /// Its answer to the clone was clear, and later somebody removed the VM and has
 /// the VMID.
 #[tokio::test]
