@@ -8,7 +8,7 @@ use tracing_subscriber::util::SubscriberInitExt;
 use triple_c_web::auth::session;
 use triple_c_web::config::{self, Config};
 use triple_c_web::crypto::{self, Sealer};
-use triple_c_web::{activity, db, jobs, log, routes, serve, AppState};
+use triple_c_web::{activity, db, jobs, log, platforms, routes, serve, AppState};
 
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 /// How long running requests have to finish when the service is stopped.
@@ -85,9 +85,13 @@ async fn start() -> Result<(TcpListener, AppState), String> {
     crypto::check_key(&pool, &Sealer::new(&config.master_key))
         .await
         .map_err(|e| format!("{e:#}"))?;
+    let installation = platforms::installation(&pool)
+        .await
+        .map_err(|e| format!("{e:#}"))?;
     tokio::spawn(prune_daily(pool.clone(), config.session_max_age));
     let listen = config.listen;
-    let state = AppState::new(pool, config).map_err(|e| format!("{e:#}"))?;
+    let mut state = AppState::new(pool, config).map_err(|e| format!("{e:#}"))?;
+    state.installation = installation;
     let listener = TcpListener::bind(listen)
         .await
         .map_err(|e| format!("cannot listen on {listen}: {e}"))?;

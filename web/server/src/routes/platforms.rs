@@ -1,0 +1,495 @@
+//! Platforms and sizes: what an admin does with them, and the sizes that users
+//! can choose from. An API token is only ever received. Each change and its
+//! activity entry share a transaction, which locks the user and then the
+//! platform.
+
+use anyhow::Context;
+use axum::extract::State;
+use axum::http::StatusCode;
+use axum::Json;
+use chrono::{SubsecRound, Utc};
+use reqwest::Certificate;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use url::Url;
+use uuid::Uuid;
+use zeroize::Zeroizing;
+
+use super::extract::{check_text, name, ApiJson, Id};
+use crate::activity::{self, Entry, Outcome, Target};
+use crate::auth::{authorize_change, Access, CurrentUser};
+use crate::crypto::Sealer;
+use crate::error::ApiError;
+use crate::platforms::{self, Network, NetworkFields, Platform, SealedToken, Size};
+use crate::proxmox::{ApiToken, Malformed, Proxmox, Vmid};
+use crate::AppState;
+
+/// The most bytes of a CA certificate. Two of them must fit, with all else
+/// that a new system is told, into what the guest agent takes for one file.
+const MAX_CA: usize = 16 * 1024;
+const MAX_URL: usize = 500;
+
+pub async fn list(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
+    let platforms = platforms::list(&state.pool).await?;
+    let sizes = platforms::sizes(&state.pool, false).await?;
+    let platforms: Vec<Value> = platforms
+        .iter()
+        .map(|platform| shown(platform, &sizes))
+        .collect();
+    Ok(Json(platforms.into()))
+}
+
+/// Unknown fields are refused: a misspelled one that may be left out would
+/// otherwise be lost.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Fields {
+    name: String,
+    url: String,
+    ca: Option<String>,
+    /// Only ever received. Needed for a new platform, and to send it to another
+    /// place; otherwise the one there is stays.
+    token: Option<Zeroizing<String>>,
+    node: String,
+    pool: String,
+    storage: String,
+    bridge: String,
+    template_vmid: i64,
+    vmid_first: i64,
+    vmid_last: i64,
+    network: NetworkFields,
+    image: String,
+    connect_url: Option<String>,
+    connect_ca: Option<String>,
+    max_running_cores: i32,
+    max_running_memory_mib: i32,
+    #[serde(default)]
+    enabled: bool,
+}
+
+impl Fields {
+    /// The platform with these fields, if they will do. No error quotes one: it
+    /// may be the token, put in the wrong place. `old` is what it was.
+    fn into_platform(
+        self,
+        sealer: &Sealer,
+        id: Uuid,
+        old: Option<&Platform>,
+    ) -> Result<Platform, ApiError> {
+        let url = origin(&self.url)?;
+        check_ca("ca", self.ca.as_deref())?;
+        check_ca("connect_ca", self.connect_ca.as_deref())?;
+        let token = self.token.as_deref().map(|text| ApiToken::parse(text));
+        let token = token.transpose().map_err(field("token"))?;
+        let token = match (token, old) {
+            (Some(token), _) => {
+                // Whether the certificate can be used shows only here.
+                Proxmox::new(&url, self.ca.as_deref(), &token)
+                    .map_err(|_| invalid("ca is not a certificate that can be used"))?;
+                SealedToken::seal(sealer, id, &token)
+            }
+            // An admin may set a token but not learn it, and whoever can say
+            // where it is sent could.
+            (None, Some(old)) if old.url == url && old.ca == self.ca => old.token.clone(),
+            (None, Some(_)) => {
+                return Err(invalid(
+                    "with another url or ca the token must be given again",
+                ))
+            }
+            (None, None) => return Err(invalid("token is missing")),
+        };
+        check_pool(&self.pool)?;
+        check_image(&self.image)?;
+        let platform = Platform {
+            id,
+            name: name(&self.name)?,
+            url,
+            ca: self.ca,
+            token,
+            node: self.node.try_into().map_err(field("node"))?,
+            pool: self.pool,
+            storage: self.storage.try_into().map_err(field("storage"))?,
+            bridge: self.bridge.try_into().map_err(field("bridge"))?,
+            template_vmid: Vmid::new(self.template_vmid).map_err(field("template_vmid"))?,
+            vmid_first: Vmid::new(self.vmid_first).map_err(field("vmid_first"))?,
+            vmid_last: Vmid::new(self.vmid_last).map_err(field("vmid_last"))?,
+            network: Network::new(self.network).map_err(invalid)?,
+            image: self.image,
+            connect_url: self.connect_url.as_deref().map(connect_url).transpose()?,
+            connect_ca: self.connect_ca,
+            max_running_cores: self.max_running_cores,
+            max_running_memory_mib: self.max_running_memory_mib,
+            enabled: self.enabled,
+            checked_at: None,
+            findings: Vec::new(),
+            api_reachable: None,
+            created_at: old.map_or_else(|| Utc::now().trunc_subsecs(6), |old| old.created_at),
+        };
+        let vmids = platform.vmid_first..=platform.vmid_last;
+        if vmids.is_empty() || vmids.contains(&platform.template_vmid) {
+            return Err(invalid(
+                "vmid_first must not be above vmid_last, nor template_vmid between them",
+            ));
+        }
+        if platform.max_running_cores < 1 || platform.max_running_memory_mib < 1 {
+            return Err(invalid(
+                "max_running_cores and max_running_memory_mib must be at least 1",
+            ));
+        }
+        Ok(platform)
+    }
+}
+
+fn invalid(message: &str) -> ApiError {
+    ApiError::Invalid(message.into())
+}
+
+fn field(name: &'static str) -> impl Fn(Malformed) -> ApiError {
+    move |Malformed(what)| ApiError::Invalid(format!("{name} is not {what}"))
+}
+
+/// Where the token is sent: over HTTPS, without exception.
+fn origin(url: &str) -> Result<Url, ApiError> {
+    let parsed = Url::parse(url).ok().filter(|_| url.len() <= MAX_URL);
+    let is_origin = |url: &Url| {
+        url.scheme() == "https"
+            && url.has_host()
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.path() == "/"
+            && url.query().is_none()
+            && url.fragment().is_none()
+    };
+    parsed.filter(is_origin).ok_or(invalid(
+        "url must be https:// with a host and perhaps a port, such as https://pve.example.com:8006",
+    ))
+}
+
+fn connect_url(url: &str) -> Result<Url, ApiError> {
+    let parsed = Url::parse(url).ok().filter(|_| url.len() <= MAX_URL);
+    let is_good = |url: &Url| {
+        url.scheme() == "wss"
+            && url.has_host()
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.query().is_none()
+            && url.fragment().is_none()
+    };
+    parsed.filter(is_good).ok_or(invalid(
+        "connect_url must be such as wss://triple-c.example.com/connect",
+    ))
+}
+
+/// Certificates and nothing else: these are shown to admins and sent to
+/// systems, so a private key must not get in with them.
+fn check_ca(field: &str, ca: Option<&str>) -> Result<(), ApiError> {
+    let Some(ca) = ca else {
+        return Ok(());
+    };
+    let mut begins = ca.lines().filter(|line| line.contains("-----BEGIN"));
+    let is_plain = begins.all(|line| line.trim() == "-----BEGIN CERTIFICATE-----");
+    let found = Certificate::from_pem_bundle(ca.as_bytes()).unwrap_or_default();
+    if ca.len() > MAX_CA || !is_plain || found.is_empty() {
+        return Err(ApiError::Invalid(format!(
+            "{field} must be certificates in PEM form, nothing else, of at most 16 KiB"
+        )));
+    }
+    Ok(())
+}
+
+fn check_pool(pool: &str) -> Result<(), ApiError> {
+    let is_part = |part: &str| {
+        let is_known = |c: char| c.is_ascii_alphanumeric() || "-_.".contains(c);
+        part.starts_with(|c: char| c.is_ascii_alphanumeric()) && part.chars().all(is_known)
+    };
+    // Pools can be in pools.
+    if pool.len() > 100 || !pool.split('/').all(is_part) {
+        return Err(invalid("pool is not the name of a Proxmox pool"));
+    }
+    Ok(())
+}
+
+fn check_image(image: &str) -> Result<(), ApiError> {
+    check_text("image", image, 255)?;
+    let is_known = |c: char| c.is_ascii_alphanumeric() || "-_./:@".contains(c);
+    if !image.starts_with(|c: char| c.is_ascii_alphanumeric()) || !image.chars().all(is_known) {
+        return Err(invalid("image is not the name of a container image"));
+    }
+    Ok(())
+}
+
+pub async fn create(
+    State(state): State<AppState>,
+    admin: CurrentUser,
+    ApiJson(fields): ApiJson<Fields>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let platform = fields.into_platform(&state.sealer, Uuid::new_v4(), None)?;
+    let context = "cannot create a platform";
+    let mut tx = state.pool.begin().await.context(context)?;
+    let admin = authorize_change(&mut tx, &admin, Access::Admin, None).await?;
+    platforms::save(&mut tx, &platform).await?;
+    let entry = entry(admin, "create_platform", &platform, values(&platform));
+    activity::record(&mut tx, entry).await?;
+    tx.commit().await.context(context)?;
+    Ok((StatusCode::CREATED, Json(shown(&platform, &[]))))
+}
+
+/// What the last check found is forgotten, as it was about other settings.
+pub async fn update(
+    State(state): State<AppState>,
+    admin: CurrentUser,
+    Id(id): Id,
+    ApiJson(fields): ApiJson<Fields>,
+) -> Result<StatusCode, ApiError> {
+    let context = "cannot change a platform";
+    let mut tx = state.pool.begin().await.context(context)?;
+    let admin = authorize_change(&mut tx, &admin, Access::Admin, None).await?;
+    let old = platforms::find_for_update(&mut tx, id).await?;
+    let token_changed = fields.token.is_some();
+    let new = fields.into_platform(&state.sealer, id, Some(&old))?;
+    let is_elsewhere = old.url.host() != new.url.host()
+        || old.node != new.node
+        || old.pool != new.pool
+        || old.storage != new.storage;
+    // Their guests and disks would still be where they were.
+    if is_elsewhere && platforms::systems(&mut tx, id).await? > 0 {
+        return Err(ApiError::Conflict(
+            "this platform has systems, so the host of its url, its node, its pool and its \
+             storage cannot change"
+                .into(),
+        ));
+    }
+    platforms::save(&mut tx, &new).await?;
+    let detail = json!({
+        "old": values(&old),
+        "new": values(&new),
+        "token_changed": token_changed,
+        "ca_changed": old.ca != new.ca,
+        "connect_ca_changed": old.connect_ca != new.connect_ca,
+    });
+    activity::record(&mut tx, entry(admin, "update_platform", &new, detail)).await?;
+    tx.commit().await.context(context)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub async fn delete(
+    State(state): State<AppState>,
+    admin: CurrentUser,
+    Id(id): Id,
+) -> Result<StatusCode, ApiError> {
+    let context = "cannot delete a platform";
+    let mut tx = state.pool.begin().await.context(context)?;
+    let admin = authorize_change(&mut tx, &admin, Access::Admin, None).await?;
+    let platform = platforms::find_for_update(&mut tx, id).await?;
+    let systems = platforms::systems(&mut tx, id).await?;
+    if systems > 0 {
+        let plural = if systems == 1 { "" } else { "s" };
+        return Err(ApiError::Conflict(format!(
+            "this platform still has {systems} system{plural}"
+        )));
+    }
+    platforms::delete(&mut tx, id).await?;
+    let entry = entry(admin, "delete_platform", &platform, values(&platform));
+    activity::record(&mut tx, entry).await?;
+    tx.commit().await.context(context)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Asks Proxmox whether systems could work there, and keeps the answer. That
+/// takes a while, in which nothing is locked.
+pub async fn check(
+    State(state): State<AppState>,
+    admin: CurrentUser,
+    Id(id): Id,
+) -> Result<Json<Value>, ApiError> {
+    let context = "cannot check a platform";
+    let mut tx = state.pool.begin().await.context(context)?;
+    let admin = authorize_change(&mut tx, &admin, Access::Admin, None).await?;
+    let asked = platforms::find(&mut *tx, id).await?;
+    tx.commit().await.context(context)?;
+
+    let proxmox = platforms::client(&state, &asked)?;
+    let connect_url = platforms::connect_url(&state, &asked);
+    let findings = platforms::check(&proxmox, &asked, state.installation, &connect_url).await;
+
+    let mut tx = state.pool.begin().await.context(context)?;
+    authorize_change(&mut tx, &admin, Access::Admin, None).await?;
+    let now = platforms::find_for_update(&mut tx, id).await?;
+    // Others may have checked it meanwhile, or a system may have tried to reach
+    // the API; those are no settings.
+    let same = Platform {
+        checked_at: asked.checked_at,
+        findings: asked.findings.clone(),
+        api_reachable: asked.api_reachable,
+        ..now.clone()
+    };
+    if same != asked {
+        return Err(ApiError::Conflict(
+            "the platform was changed during the check; check it again".into(),
+        ));
+    }
+    let checked = Platform {
+        checked_at: Some(Utc::now()),
+        findings,
+        ..now
+    };
+    platforms::save(&mut tx, &checked).await?;
+    tx.commit().await.context(context)?;
+    Ok(Json(json!(checked.findings)))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SizeFields {
+    name: String,
+    cores: i32,
+    memory_mib: i32,
+    data_gib: i32,
+}
+
+pub async fn create_size(
+    State(state): State<AppState>,
+    admin: CurrentUser,
+    Id(platform_id): Id,
+    ApiJson(fields): ApiJson<SizeFields>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let size = Size {
+        id: Uuid::new_v4(),
+        platform_id,
+        name: name(&fields.name)?,
+        cores: fields.cores,
+        memory_mib: fields.memory_mib,
+        data_gib: fields.data_gib,
+    };
+    // The most is what is certainly a mistake. A workspace image does not run in
+    // less than the least.
+    for (field, value, least, most) in [
+        ("cores", size.cores, 1, 512),
+        ("memory_mib", size.memory_mib, 1024, 4 * 1024 * 1024),
+        ("data_gib", size.data_gib, 1, 64 * 1024),
+    ] {
+        if !(least..=most).contains(&value) {
+            return Err(ApiError::Invalid(format!(
+                "{field} must be from {least} to {most}"
+            )));
+        }
+    }
+    let context = "cannot create a size";
+    let mut tx = state.pool.begin().await.context(context)?;
+    let admin = authorize_change(&mut tx, &admin, Access::Admin, None).await?;
+    let platform = platforms::find_for_update(&mut tx, platform_id).await?;
+    platforms::insert_size(&mut tx, &size).await?;
+    let entry = size_entry(admin, "create_size", &size, &platform);
+    activity::record(&mut tx, entry).await?;
+    tx.commit().await.context(context)?;
+    Ok((StatusCode::CREATED, Json(shown_size(&size))))
+}
+
+/// Systems of this size stay as they are.
+pub async fn delete_size(
+    State(state): State<AppState>,
+    admin: CurrentUser,
+    Id(id): Id,
+) -> Result<StatusCode, ApiError> {
+    let context = "cannot delete a size";
+    let mut tx = state.pool.begin().await.context(context)?;
+    let admin = authorize_change(&mut tx, &admin, Access::Admin, None).await?;
+    let size = platforms::delete_size(&mut tx, id).await?;
+    let platform = platforms::find(&mut *tx, size.platform_id).await?;
+    let entry = size_entry(admin, "delete_size", &size, &platform);
+    activity::record(&mut tx, entry).await?;
+    tx.commit().await.context(context)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// What everybody can choose from. Of the platforms users get no more than an
+/// ID, by which sizes of one belong together.
+pub async fn sizes(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
+    let sizes = platforms::sizes(&state.pool, true).await?;
+    Ok(Json(sizes.iter().map(shown_size).collect()))
+}
+
+fn shown_size(size: &Size) -> Value {
+    json!({
+        "id": size.id,
+        "platform": size.platform_id,
+        "name": size.name,
+        "cores": size.cores,
+        "memory_mib": size.memory_mib,
+        "data_gib": size.data_gib,
+    })
+}
+
+fn shown(platform: &Platform, sizes: &[Size]) -> Value {
+    let sizes = sizes.iter().filter(|size| size.platform_id == platform.id);
+    let mut shown = values(platform);
+    let more = json!({
+        "id": platform.id,
+        "ca": platform.ca,
+        "has_token": true,
+        "connect_ca": platform.connect_ca,
+        "checked_at": platform.checked_at,
+        "findings": platform.findings,
+        "api_reachable": platform.api_reachable,
+        "created_at": platform.created_at,
+        "sizes": sizes.map(shown_size).collect::<Vec<_>>(),
+    });
+    if let (Value::Object(shown), Value::Object(more)) = (&mut shown, more) {
+        shown.extend(more);
+    }
+    shown
+}
+
+/// What an activity entry says a platform was.
+fn values(platform: &Platform) -> Value {
+    json!({
+        "name": platform.name,
+        "url": platform.url,
+        "node": platform.node,
+        "pool": platform.pool,
+        "storage": platform.storage,
+        "bridge": platform.bridge,
+        "template_vmid": platform.template_vmid,
+        "vmid_first": platform.vmid_first,
+        "vmid_last": platform.vmid_last,
+        "network": platform.network.fields(),
+        "image": platform.image,
+        "connect_url": platform.connect_url,
+        "max_running_cores": platform.max_running_cores,
+        "max_running_memory_mib": platform.max_running_memory_mib,
+        "enabled": platform.enabled,
+    })
+}
+
+fn entry(admin: CurrentUser, action: &'static str, platform: &Platform, detail: Value) -> Entry {
+    Entry {
+        actor: admin.into(),
+        action,
+        target: Some(Target {
+            kind: "platform",
+            id: Some(platform.id),
+            label: platform.name.clone(),
+        }),
+        result: Outcome::Ok,
+        detail,
+    }
+}
+
+fn size_entry(admin: CurrentUser, action: &'static str, size: &Size, platform: &Platform) -> Entry {
+    Entry {
+        actor: admin.into(),
+        action,
+        target: Some(Target {
+            kind: "size",
+            id: Some(size.id),
+            label: size.name.clone(),
+        }),
+        result: Outcome::Ok,
+        detail: json!({
+            "platform": platform.name,
+            "cores": size.cores,
+            "memory_mib": size.memory_mib,
+            "data_gib": size.data_gib,
+        }),
+    }
+}

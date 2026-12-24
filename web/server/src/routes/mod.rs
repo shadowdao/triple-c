@@ -26,6 +26,7 @@ mod extract;
 mod limit;
 mod me;
 mod page;
+mod platforms;
 mod receive;
 mod secrets;
 mod sign_in;
@@ -280,6 +281,63 @@ pub fn table() -> Vec<Route> {
                 get(terminals::attach),
             )
         },
+        route(
+            Method::GET,
+            "/api/platforms",
+            Access::Admin,
+            get(platforms::list),
+        ),
+        Route {
+            body_limit: JSON_BODY,
+            ..route(
+                Method::POST,
+                "/api/platforms",
+                Access::Admin,
+                post(platforms::create),
+            )
+        },
+        Route {
+            body_limit: JSON_BODY,
+            ..route(
+                Method::PUT,
+                "/api/platforms/{id}",
+                Access::Admin,
+                put(platforms::update),
+            )
+        },
+        route(
+            Method::DELETE,
+            "/api/platforms/{id}",
+            Access::Admin,
+            delete(platforms::delete),
+        ),
+        route(
+            Method::POST,
+            "/api/platforms/{id}/check",
+            Access::Admin,
+            post(platforms::check),
+        ),
+        Route {
+            body_limit: JSON_BODY,
+            ..route(
+                Method::POST,
+                "/api/platforms/{id}/sizes",
+                Access::Admin,
+                post(platforms::create_size),
+            )
+        },
+        route(
+            Method::GET,
+            "/api/sizes",
+            Access::SignedIn,
+            get(platforms::sizes),
+        ),
+        route(
+            Method::DELETE,
+            "/api/sizes/{id}",
+            Access::Admin,
+            delete(platforms::delete_size),
+        ),
         route(
             Method::GET,
             "/connect",

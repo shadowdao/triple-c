@@ -22,6 +22,7 @@ pub mod jobs;
 pub mod log;
 pub mod machine;
 pub mod provider;
+pub mod proxmox;
 pub mod sign_in;
 pub mod terminals;
 

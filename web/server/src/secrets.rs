@@ -154,11 +154,8 @@ pub struct DbSecretStore {
 }
 
 impl DbSecretStore {
-    pub fn new(pool: PgPool, sealer: Sealer) -> DbSecretStore {
-        DbSecretStore {
-            pool,
-            sealer: Arc::new(sealer),
-        }
+    pub fn new(pool: PgPool, sealer: Arc<Sealer>) -> DbSecretStore {
+        DbSecretStore { pool, sealer }
     }
 }
 

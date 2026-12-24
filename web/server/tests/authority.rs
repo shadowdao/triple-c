@@ -118,13 +118,14 @@ const NEW_GLOBAL: &str = r#"{"scope": "global", "name": "New",
     "value": {"env": {"variable": "A", "value": "a"}}}"#;
 
 /// Every change only an admin may make, on `admin` themselves, on `user`, on
-/// `team` or on the global `secret`.
+/// `team`, on the global `secret`, on `platform` or on its `size`.
 fn changes(
     admin: Uuid,
     user: Uuid,
     team: Uuid,
     secret: Uuid,
-) -> [(Method, String, &'static str); 11] {
+    (platform, size): (Uuid, Uuid),
+) -> [(Method, String, &'static str); 17] {
     let blocked = |id| format!("/api/users/{id}/blocked");
     let end = |id| format!("/api/users/{id}/end-sessions");
     [
@@ -152,13 +153,64 @@ fn changes(
             r#"{"name": "New"}"#,
         ),
         (Method::DELETE, format!("/api/secrets/{secret}"), ""),
+        (Method::POST, "/api/platforms".into(), PLATFORM),
+        (Method::PUT, format!("/api/platforms/{platform}"), PLATFORM),
+        (Method::DELETE, format!("/api/platforms/{platform}"), ""),
+        (Method::POST, format!("/api/platforms/{platform}/check"), ""),
+        (
+            Method::POST,
+            format!("/api/platforms/{platform}/sizes"),
+            r#"{"name": "New", "cores": 1, "memory_mib": 2048, "data_gib": 1}"#,
+        ),
+        (Method::DELETE, format!("/api/sizes/{size}"), ""),
     ]
+}
+
+/// Where nothing listens.
+const PLATFORM: &str = r#"{"name": "New", "url": "https://127.0.0.1:1",
+    "token": "tcw@pve!web=feedc0de-0000-4000-8000-fa4efa4efa4e", "node": "pve", "pool": "tcw",
+    "storage": "local", "bridge": "vmbr0", "template_vmid": 9000, "vmid_first": 8200,
+    "vmid_last": 8209, "network": {"addressing": "dhcp"}, "image": "image",
+    "max_running_cores": 1, "max_running_memory_mib": 1}"#;
+
+/// A platform and its size, both named `old`.
+async fn add_platform(pool: &PgPool) -> (Uuid, Uuid) {
+    let (platform, size) = (Uuid::new_v4(), Uuid::new_v4());
+    sqlx::query(
+        "INSERT INTO platforms
+             (id, name, url, sealed, node, pool, storage, bridge, template_vmid, vmid_first,
+              vmid_last, network, image, max_running_cores, max_running_memory_mib, enabled)
+         VALUES ($1, 'old', 'https://127.0.0.1:1/', '\\x01', 'pve', 'tcw', 'local', 'vmbr0', 9000,
+                 8200, 8209, '{\"addressing\": \"dhcp\"}', 'image', 1, 1, true)",
+    )
+    .bind(platform)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO sizes VALUES ($1, $2, 'old', 1, 2048, 1)")
+        .bind(size)
+        .bind(platform)
+        .execute(pool)
+        .await
+        .unwrap();
+    (platform, size)
+}
+
+/// The names of all platforms and sizes, and whether any was checked.
+async fn platforms(pool: &PgPool) -> Vec<(String, bool)> {
+    sqlx::query_as(
+        "SELECT name, checked_at IS NOT NULL FROM platforms
+         UNION ALL SELECT name, false FROM sizes",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap()
 }
 
 #[tokio::test]
 async fn a_change_needs_authority_when_it_is_made() {
     for (lose, status) in LOSSES {
-        for index in 0..11 {
+        for index in 0..17 {
             let pool = common::test_db().await;
             let router = router(common::state(pool.clone()));
             let admin = add_user(&pool, "root", true, &["admins"]).await;
@@ -172,7 +224,8 @@ async fn a_change_needs_authority_when_it_is_made() {
                 .await
                 .unwrap();
             let secret = add_secret(&pool, None, None).await;
-            let (method, path, body) = changes(admin, user, team, secret)[index].clone();
+            let platform = add_platform(&pool).await;
+            let (method, path, body) = changes(admin, user, team, secret, platform)[index].clone();
             let what = format!("{lose}: {method} {path} {body}");
 
             let pending = Pending::start(&router, &by_admin, method, path).await;
@@ -196,6 +249,8 @@ async fn a_change_needs_authority_when_it_is_made() {
                 .unwrap();
             assert_eq!(teams, ["Dev"], "{what}");
             assert_eq!(secrets(&pool).await, ["old"], "{what}");
+            let old = ("old".to_owned(), false);
+            assert_eq!(platforms(&pool).await, [old.clone(), old], "{what}");
 
             common::drop_test_db(pool).await;
         }

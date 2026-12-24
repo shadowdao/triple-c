@@ -11,6 +11,7 @@ use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
+use uuid::Uuid;
 
 pub mod activity;
 pub mod agent;
@@ -23,6 +24,8 @@ pub mod error;
 pub mod hub;
 pub mod jobs;
 pub mod log;
+pub mod platforms;
+pub mod proxmox;
 pub mod routes;
 pub mod secrets;
 pub mod serve;
@@ -41,6 +44,11 @@ pub struct AppState {
     pub config: Arc<config::Config>,
     pub provider: Arc<auth::oidc::Provider>,
     pub secrets: secrets::DbSecretStore,
+    /// Seals what is stored, for all but [`secrets`].
+    pub sealer: Arc<crypto::Sealer>,
+    /// Marks this installation's guests; see [`platforms::installation`]. Nil,
+    /// which marks nobody's, until it is read.
+    pub installation: Uuid,
     pub sign_in_limit: Arc<routes::SignInLimit>,
     /// Sign-in callbacks refused since [`routes::report_turned_away`] last
     /// looked.
@@ -71,9 +79,11 @@ pub struct AppState {
 
 impl AppState {
     pub fn new(pool: PgPool, config: config::Config) -> Result<AppState> {
-        let sealer = crypto::Sealer::new(&config.master_key);
+        let sealer = Arc::new(crypto::Sealer::new(&config.master_key));
         Ok(AppState {
-            secrets: secrets::DbSecretStore::new(pool.clone(), sealer),
+            secrets: secrets::DbSecretStore::new(pool.clone(), sealer.clone()),
+            sealer,
+            installation: Uuid::nil(),
             pool,
             provider: Arc::new(auth::oidc::Provider::new(&config.oidc)?),
             config: Arc::new(config),
