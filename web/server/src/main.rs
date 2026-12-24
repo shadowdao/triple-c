@@ -86,8 +86,13 @@ async fn run() -> Result<(), String> {
     let both = tokio::spawn(async {
         let _ = tokio::join!(jobs, clean_up);
     });
+    let limits = serve::Limits {
+        trusted: state.config.trusted_proxies.clone(),
+        full: state.hub.full(),
+        ..HEADER_TIMEOUT.into()
+    };
     let closing = state.close(both);
-    serve::serve(listener, app, stop, closing, HEADER_TIMEOUT, GRACE).await;
+    serve::serve(listener, app, stop, closing, limits, GRACE).await;
     let _ = tokio::time::timeout(LAST_SOCKETS, state.sockets.wait()).await;
     Ok(())
 }

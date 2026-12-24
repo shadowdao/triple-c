@@ -276,7 +276,8 @@ pub enum Kind {
 /// When each side asks whether the other is there, and when it gives up.
 #[derive(Debug, Clone, Copy)]
 pub struct Timing {
-    /// How long the service waits from one ping to the next.
+    /// How long the service waits from one ping to the next. `timeout tunnel`
+    /// of the proxies depends on it: see `web/tls/haproxy.cfg`.
     pub ping_every: Duration,
     /// How long after the last completed ping a side ends the connection.
     pub dead_after: Duration,

@@ -15,7 +15,7 @@
 //!
 //! ```sh
 //! docker ps -a --filter name=tcw-test-authentik- --format '{{.Names}}  {{.Status}}'
-//! docker rm -f -v tcw-test-authentik-<process id>-{server,worker,db}
+//! docker rm -f -v tcw-test-authentik-<run>-{server,worker,db}
 //! ```
 
 use std::collections::BTreeMap;
@@ -34,6 +34,7 @@ use uuid::Uuid;
 
 mod common;
 
+use common::docker::{address, docker, Containers};
 use common::sign_in::{entries, location, Browser};
 use common::{CLIENT_ID, CLIENT_SECRET, COOKIE, ORIGIN};
 
@@ -49,87 +50,11 @@ const STARTS_WITHIN: Duration = Duration::from_secs(10 * 60);
 /// How long one request to Authentik may take. It is slow while it starts.
 const ANSWERS_WITHIN: Duration = Duration::from_secs(60);
 
-/// The test's containers, removed when this is dropped, also by a panic.
-struct Containers {
-    database: String,
-    server: String,
-    worker: String,
-}
-
-impl Containers {
-    fn new() -> Containers {
-        let name = |part| format!("tcw-test-authentik-{}-{part}", std::process::id());
-        Containers {
-            database: name("db"),
-            server: name("server"),
-            worker: name("worker"),
-        }
-    }
-}
-
-impl Drop for Containers {
-    fn drop(&mut self) {
-        let names = [&self.server, &self.worker, &self.database];
-        if std::thread::panicking() {
-            for name in names {
-                let logs = Command::new("docker")
-                    .args(["logs", "--tail", "40", name])
-                    .output();
-                if let Ok(logs) = logs {
-                    eprintln!("--- {name}");
-                    eprintln!("{}", String::from_utf8_lossy(&logs.stdout));
-                    eprintln!("{}", String::from_utf8_lossy(&logs.stderr));
-                }
-            }
-        }
-        // One at a time: a container that was never made must not keep the
-        // others. `-v` removes the volumes their images declare.
-        for name in names {
-            match Command::new("docker")
-                .args(["rm", "-f", "-v", name])
-                .output()
-            {
-                Ok(done) if done.status.success() => {}
-                Ok(done) => eprintln!("{}", String::from_utf8_lossy(&done.stderr)),
-                Err(error) => eprintln!("cannot remove {name}: {error}"),
-            }
-        }
-    }
-}
-
-/// Runs `docker` and returns what it printed.
-fn docker(args: &[&str]) -> String {
-    let done = Command::new("docker")
-        .args(args)
-        .output()
-        .expect("cannot run docker");
-    assert!(
-        done.status.success(),
-        "docker {}: {}",
-        args[0],
-        String::from_utf8_lossy(&done.stderr)
-    );
-    String::from_utf8(done.stdout).unwrap().trim().to_owned()
-}
-
-/// Makes a container, without starting it, with `memory` and no more.
-fn create(name: &str, memory: &str, env: &[(&str, &str)], image: &str, command: &[&str]) {
-    let env: Vec<String> = env.iter().map(|(k, v)| format!("{k}={v}")).collect();
-    let mut args = vec!["create", "--name", name];
-    args.extend(["--memory", memory, "--memory-swap", memory]);
-    for variable in &env {
-        args.extend(["--env", variable]);
-    }
-    args.push(image);
-    args.extend(command);
-    docker(&args);
-}
-
-fn address(container: &str) -> String {
-    let format = "{{.NetworkSettings.Networks.bridge.IPAddress}}";
-    let address = docker(&["inspect", "--format", format, container]);
-    assert!(!address.is_empty(), "{container} has no address");
-    address
+/// The options that give a container these variables.
+fn options(env: &[(&str, &str)]) -> Vec<String> {
+    let each = env.iter();
+    each.flat_map(|(name, value)| ["--env".into(), format!("{name}={value}")])
+        .collect()
 }
 
 /// A password or key for this run only.
@@ -215,9 +140,15 @@ entries:
 
 /// Starts Authentik and returns its server's address.
 async fn start_authentik(containers: &Containers, password: &str) -> SocketAddr {
+    let create = |part: &str, memory: &str, env: &[(&str, &str)], image: &str, command: &[&str]| {
+        let options = options(env);
+        let options: Vec<&str> = options.iter().map(String::as_str).collect();
+        containers.make(part, memory, &options, image, command);
+        containers.name(part)
+    };
     let database_password = random();
-    create(
-        &containers.database,
+    let database_container = create(
+        "db",
         "512m",
         &[
             ("POSTGRES_USER", "authentik"),
@@ -227,12 +158,12 @@ async fn start_authentik(containers: &Containers, password: &str) -> SocketAddr 
         DATABASE_IMAGE,
         &[],
     );
-    docker(&["start", &containers.database]);
-    let database = address(&containers.database);
+    docker(&["start", &database_container]);
+    let database = address(&database_container).to_string();
     let ready = async {
         loop {
             let asked = Command::new("docker")
-                .args(["exec", &containers.database, "pg_isready", "-q"])
+                .args(["exec", &database_container, "pg_isready", "-q"])
                 .args(["-h", "127.0.0.1", "-U", "authentik"])
                 .status()
                 .expect("cannot run docker");
@@ -269,13 +200,13 @@ async fn start_authentik(containers: &Containers, password: &str) -> SocketAddr 
             .set_permissions(std::fs::Permissions::from_mode(0o644))
             .unwrap();
     }
-    create(&containers.worker, "1536m", &env, IMAGE, &["worker"]);
-    let target = format!("{}:/blueprints/{APPLICATION}.yaml", containers.worker);
+    let worker = create("worker", "1536m", &env, IMAGE, &["worker"]);
+    let target = format!("{worker}:/blueprints/{APPLICATION}.yaml");
     docker(&["cp", file.path().to_str().unwrap(), &target]);
-    docker(&["start", &containers.worker]);
-    create(&containers.server, "1536m", &env, IMAGE, &["server"]);
-    docker(&["start", &containers.server]);
-    SocketAddr::new(address(&containers.server).parse().unwrap(), 9000)
+    docker(&["start", &worker]);
+    let server = create("server", "1536m", &env, IMAGE, &["server"]);
+    docker(&["start", &server]);
+    SocketAddr::new(address(&server), 9000)
 }
 
 /// Forwards a port of 127.0.0.1 to `to`, and returns it. The service takes an
@@ -432,7 +363,7 @@ impl AtAuthentik {
 #[tokio::test]
 #[ignore = "needs Docker and takes minutes"]
 async fn signs_in_through_authentik() {
-    let containers = Containers::new();
+    let containers = Containers::new("authentik");
     let password = random();
     let server = start_authentik(&containers, &password).await;
     let port = forward(server).await;

@@ -19,6 +19,7 @@ use uuid::Uuid;
 
 pub mod cases;
 pub mod creation;
+pub mod docker;
 pub mod enrol;
 pub mod gate;
 pub mod https;

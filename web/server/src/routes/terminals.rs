@@ -22,12 +22,13 @@
 use std::convert::Infallible;
 use std::future::{pending, Future};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context;
 use axum::extract::ws::rejection::WebSocketUpgradeRejection;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{FromRequestParts, Path, RawQuery, State};
+use axum::extract::{Extension, FromRequestParts, Path, RawQuery, State};
 use axum::http::request::Parts;
 use axum::http::StatusCode;
 use axum::response::Response;
@@ -55,6 +56,7 @@ use crate::error::ApiError;
 use crate::hub::TerminalRoom;
 use crate::jobs::{self, JobKind};
 use crate::machines;
+use crate::serve::Place;
 use crate::systems::{self, System, SystemId};
 use crate::terminals::{self, Kind, TerminalId, MAX_NAME, MOST_ATTACHED, MOST_PER_SYSTEM};
 use crate::AppState;
@@ -96,7 +98,8 @@ pub struct TerminalTiming {
     pub check_every: Duration,
     /// How long a terminal goes on if nobody can say whether it may.
     pub unchecked: Duration,
-    /// How long it is from one ping to the browser to the next.
+    /// How long it is from one ping to the browser to the next. `timeout tunnel`
+    /// of the proxies depends on it: see `web/tls/haproxy.cfg`.
     pub ping_every: Duration,
     /// How long nothing may come from a browser, not even answers to pings.
     pub silent: Duration,
@@ -333,6 +336,7 @@ pub async fn attach(
     user: CurrentUser,
     Named(system, terminal): Named,
     RawQuery(query): RawQuery,
+    place: Option<Extension<Place>>,
     upgrade: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
 ) -> Result<Response, ApiError> {
     // First, so that nobody else learns anything about it.
@@ -342,11 +346,14 @@ pub async fn attach(
     // A browser that leaves while it is being attached is noticed only after
     // that, and keeps its place until then: for up to about 35 seconds, if the
     // system does not answer.
-    let place = state.terminals.take(user.id).ok_or_else(|| {
+    let attached = state.terminals.take(user.id).ok_or_else(|| {
         ApiError::Conflict(format!(
             "you are already attached to {MOST_ATTACHED} terminals"
         ))
     })?;
+    let place = place.map(|Extension(place)| place).unwrap_or_default();
+    let attached = Arc::new(attached);
+    place.keep(attached.clone());
     let open = state.sockets.token();
     let upgrade = upgrade
         .max_message_size(MAX_MESSAGE)
@@ -363,10 +370,14 @@ pub async fn attach(
             size,
         };
         let (mut sink, mut stream) = socket.split();
-        let close = terminal.keep(&mut sink, &mut stream).await;
-        drop(place);
+        // Whatever it counts as, it does until its socket is closed: how long
+        // that takes is up to the browser.
+        let count = |room| place.becomes((room, attached));
+        let close = terminal.keep(&mut sink, &mut stream, count).await;
         if let (Some(close), Ok(socket)) = (close, sink.reunite(stream)) {
-            goodbye(socket, close, state.connect_timing.goodbye).await;
+            // On a slow link it may still be reading what was shown last: its
+            // socket has a little more time.
+            goodbye(socket, close, state.connect_timing.goodbye, || {}).await;
         }
         drop(open);
     }))
@@ -383,11 +394,13 @@ struct Wanted<'a> {
 
 impl Wanted<'_> {
     /// Sees an attached terminal through. Returns how to close the browser's
-    /// connection, or `None` if that is lost.
+    /// connection, or `None` if that is lost. The connection is one of requests
+    /// until there is room for a terminal, which is given to `count`.
     async fn keep(
         &self,
         sink: &mut SplitSink<WebSocket, Message>,
         stream: &mut SplitStream<WebSocket>,
+        count: impl FnOnce(TerminalRoom),
     ) -> Option<Close> {
         // When a person did something that the session does not know of yet.
         let used = watch::Sender::new(None);
@@ -401,6 +414,7 @@ impl Wanted<'_> {
                 Err(ApiError::Unavailable(_)) => return Some(self.lost().await),
                 Err(error) => return Some(close_for(error)),
             };
+            count(room.clone());
             match self.open(&agent, room.clone()).await {
                 Ok(attached) => self.join(agent, attached, sink, stream, &used).await,
                 Err(ApiError::Unavailable(_)) => Some(self.lost().await),

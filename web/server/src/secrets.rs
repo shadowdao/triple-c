@@ -13,7 +13,7 @@ use uuid::Uuid;
 use crate::auth::CurrentUser;
 use crate::crypto::Sealer;
 use crate::error::ApiError;
-use crate::teams;
+use crate::teams::{self, TeamView};
 
 mod value;
 mod variable;
@@ -209,18 +209,31 @@ impl SecretStore for DbSecretStore {
 
 /// The secrets `user` may know of, by name: global ones, those of the teams
 /// they see, and their own. Not even an admin gets another user's.
-pub async fn for_user(pool: &PgPool, user: &CurrentUser) -> Result<Vec<SecretView>> {
-    let teams = teams::for_user(pool, user).await?;
+///
+/// At most `count` of them, from the one after `last` on. `teams` are those that
+/// the user sees.
+pub async fn for_user(
+    pool: &PgPool,
+    user: &CurrentUser,
+    teams: &[TeamView],
+    last: Option<&SecretView>,
+    count: i64,
+) -> Result<Vec<SecretView>> {
     let ids: Vec<Uuid> = teams.iter().map(|view| view.team.id).collect();
     let rows: Vec<Row> = sqlx::query_as(concat!(
         "SELECT ",
         columns!(),
         " FROM secrets s
-         WHERE s.scope = 'global' OR s.team_id = ANY($1) OR s.user_id = $2
-         ORDER BY s.name, s.id"
+         WHERE (s.scope = 'global' OR s.team_id = ANY($1) OR s.user_id = $2)
+             AND ($3::text IS NULL OR (s.name, s.id) > ($3, $4))
+         ORDER BY s.name, s.id
+         LIMIT $5"
     ))
     .bind(ids)
     .bind(user.id)
+    .bind(last.map(|last| &last.name))
+    .bind(last.map(|last| last.id))
+    .bind(count)
     .fetch_all(pool)
     .await
     .context("cannot list secrets")?;

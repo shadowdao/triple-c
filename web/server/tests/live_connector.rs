@@ -11,7 +11,7 @@
 //! network: so it is outside the workspace, as on a VM. The proxy is reached at
 //! its address on Docker's default bridge, and reaches the service at this
 //! machine's, so the test must run on Linux, on the Docker host or in a
-//! container of its default bridge.
+//! container of its default bridge, or of the network in `TCW_TEST_NETWORK`.
 //!
 //! A run that is killed leaves its containers and its network behind. List
 //! them, and remove those that no other run is using, by name:
@@ -22,10 +22,9 @@
 //! docker network rm tcw-test-connector-<run>-network
 //! ```
 
-use std::cell::RefCell;
-use std::net::{IpAddr, SocketAddr, TcpListener, UdpSocket};
+use std::net::SocketAddr;
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
+use std::process::Command;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -51,6 +50,7 @@ use uuid::Uuid;
 
 mod common;
 
+use common::docker::{address, bridge, docker, logs, put, Containers, Service};
 use common::enrol::{add_system, new_token};
 use common::{add_user, COOKIE};
 
@@ -60,7 +60,7 @@ const PROXY_IMAGE: &str = "haproxy:3.2";
 const PLAIN_IMAGE: &str = "debian:12-slim";
 /// The host in the README's example.
 const HOST: &str = "triple-c.example.com";
-/// The proxy's `timeout tunnel`, instead of the README's hour.
+/// The proxy's `timeout tunnel`, instead of the README's minute.
 const TUNNEL: Duration = Duration::from_secs(30);
 /// How long the machine is without a network.
 const CUT: Duration = Duration::from_secs(45);
@@ -69,139 +69,6 @@ const PATIENCE: Duration = Duration::from_secs(90);
 /// How long the whole test may take. It must end by itself, or its containers
 /// stay.
 const WHOLE: Duration = Duration::from_secs(12 * 60);
-
-/// The names of the test's containers and network. Those that this run made
-/// are removed when this is dropped, also by a panic.
-struct Containers {
-    connector: String,
-    workspace: String,
-    proxy: String,
-    network: String,
-    /// The names of those there are, each with the id Docker gave it. Only by
-    /// that are they removed: others may use the same Docker.
-    made: RefCell<Vec<(String, String)>>,
-}
-
-impl Containers {
-    fn new() -> Containers {
-        // Not the process id, which is the same in another container.
-        let run = Uuid::new_v4().simple().to_string();
-        let name = |part| format!("tcw-test-connector-{}-{part}", &run[..12]);
-        Containers {
-            connector: name("connector"),
-            workspace: name("workspace"),
-            proxy: name("proxy"),
-            network: name("network"),
-            made: RefCell::default(),
-        }
-    }
-
-    fn make_network(&self) {
-        let id = docker(&["network", "create", &self.network]);
-        self.made.borrow_mut().push((self.network.clone(), id));
-    }
-
-    /// Makes a container, without starting it, with `memory` and no more.
-    fn make(&self, name: &str, memory: &str, options: &[&str], image: &str, command: &[&str]) {
-        let mut args = vec!["create", "--name", name];
-        args.extend(["--memory", memory, "--memory-swap", memory]);
-        args.extend(["--pids-limit", "1024"]);
-        args.extend(options);
-        args.push(image);
-        args.extend(command);
-        let id = docker(&args);
-        self.made.borrow_mut().push((name.into(), id));
-    }
-}
-
-impl Drop for Containers {
-    fn drop(&mut self) {
-        // The last one first: the network, which is the first, is in use.
-        for (name, id) in self.made.get_mut().iter().rev() {
-            if *name == self.network {
-                remove(&["network", "rm", id]);
-                continue;
-            }
-            if std::thread::panicking() {
-                eprintln!("--- {name}\n{}", logs(id, "40"));
-            }
-            remove(&["rm", "-f", "-v", id]);
-        }
-    }
-}
-
-fn remove(args: &[&str]) {
-    match Command::new("docker").args(args).output() {
-        Ok(done) if done.status.success() => {}
-        Ok(done) => eprintln!("{}", String::from_utf8_lossy(&done.stderr)),
-        Err(error) => eprintln!("cannot run docker: {error}"),
-    }
-}
-
-/// The last `lines` a container printed.
-fn logs(container: &str, lines: &str) -> String {
-    let args = ["logs", "--tail", lines, container];
-    let done = Command::new("docker").args(args).output().unwrap();
-    String::from_utf8_lossy(&[done.stdout, done.stderr].concat()).into_owned()
-}
-
-/// Runs `docker` and returns what it printed.
-fn docker(args: &[&str]) -> String {
-    let done = Command::new("docker")
-        .args(args)
-        .output()
-        .expect("cannot run docker");
-    assert!(
-        done.status.success(),
-        "docker {}: {}",
-        args[0],
-        String::from_utf8_lossy(&done.stderr)
-    );
-    String::from_utf8(done.stdout).unwrap().trim().to_owned()
-}
-
-/// Puts files into a container, by their paths in it. Not mounted: Docker may
-/// run on another machine than this test.
-fn put(container: &str, files: &[(&str, &[u8])]) {
-    let from = tempfile::tempdir().unwrap();
-    let paths = files.iter().map(|(path, _)| path.trim_start_matches('/'));
-    for (path, (_, content)) in paths.clone().zip(files) {
-        let file = from.path().join(path);
-        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-        std::fs::write(file, content).unwrap();
-    }
-    let archive = from.path().join("archive.tar");
-    let packed = Command::new("tar")
-        .args(["--owner=0", "--group=0", "--mode=0755", "-cf"])
-        .arg(&archive)
-        .arg("-C")
-        .arg(from.path())
-        .args(paths)
-        .status()
-        .unwrap();
-    assert!(packed.success());
-    let copied = Command::new("docker")
-        .args(["cp", "-", &format!("{container}:/")])
-        .stdin(std::fs::File::open(archive).unwrap())
-        .output()
-        .unwrap();
-    let error = String::from_utf8_lossy(&copied.stderr);
-    assert!(copied.status.success(), "docker cp: {error}");
-}
-
-/// Something about Docker's default bridge.
-fn bridge(what: &str) -> String {
-    let format = format!("{{{{(index .IPAM.Config 0).{what}}}}}");
-    docker(&["network", "inspect", "bridge", "--format", &format])
-}
-
-/// This machine's own address on that bridge.
-fn own_address() -> IpAddr {
-    let socket = UdpSocket::bind("0.0.0.0:0").unwrap();
-    // Sends nothing, and only chooses the way there.
-    socket.connect((bridge("Gateway"), 9)).unwrap();
-    socket.local_addr().unwrap().ip()
-}
 
 /// The connector as the README of `web/connector` says how to build it.
 fn build_connector() -> Vec<u8> {
@@ -230,7 +97,7 @@ fn proxy_config(service: SocketAddr) -> String {
         config.replace(from, &to)
     };
     let tunnel = format!("timeout tunnel {}s", TUNNEL.as_secs());
-    let config = changed(example.into(), "timeout tunnel 1h", tunnel);
+    let config = changed(example.into(), "timeout tunnel 60s", tunnel);
     changed(config, "127.0.0.1:8080", service.to_string())
 }
 
@@ -243,76 +110,6 @@ fn certificates() -> (String, String) {
     let certificate = CertificateParams::new([HOST.to_owned()]).unwrap();
     let certificate = certificate.signed_by(&key, &authority).unwrap();
     (certificate.pem() + &key.serialize_pem(), authority.pem())
-}
-
-/// The service's own program. It ends when this is dropped.
-struct Service {
-    listen: SocketAddr,
-    database: String,
-    running: Option<Child>,
-}
-
-impl Service {
-    async fn new(pool: &PgPool) -> Service {
-        let schema: String = sqlx::query_scalar("SELECT current_schema()::text")
-            .fetch_one(pool)
-            .await
-            .unwrap();
-        let mut database = url::Url::parse(&common::database_url()).unwrap();
-        database
-            .query_pairs_mut()
-            .append_pair("options[search_path]", &schema);
-        // One that is free now, and most likely stays so.
-        let port = TcpListener::bind("0.0.0.0:0").unwrap();
-        let port = port.local_addr().unwrap().port();
-        Service {
-            listen: SocketAddr::new(own_address(), port),
-            database: database.into(),
-            running: None,
-        }
-    }
-
-    fn start(&mut self) {
-        let child = Command::new(env!("CARGO_BIN_EXE_triple-c-web"))
-            .env_clear()
-            .env("TCW_PUBLIC_URL", format!("https://{HOST}"))
-            .env("TCW_LISTEN", self.listen.to_string())
-            .env("TCW_DATABASE_URL", &self.database)
-            .env("TCW_OIDC_ISSUER", "https://id.example.com")
-            .env("TCW_OIDC_CLIENT_ID", "triple-c")
-            .env("TCW_OIDC_CLIENT_SECRET", "unused")
-            .env(
-                "TCW_MASTER_KEY",
-                "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=",
-            )
-            .env("TCW_ADMIN_GROUP", "admins")
-            .env("TCW_TRUSTED_PROXIES", bridge("Subnet"))
-            .stdout(Stdio::inherit())
-            .spawn()
-            .expect("cannot run the service");
-        self.running = Some(child);
-    }
-
-    /// Stops it as `docker stop` does, and returns once it has ended.
-    async fn stop(&mut self) {
-        let mut child = self.running.take().unwrap();
-        let id = child.id().to_string();
-        let told = Command::new("kill").args(["-TERM", &id]).status();
-        assert!(told.unwrap().success());
-        until("the service ends", async || {
-            child.try_wait().unwrap().is_some()
-        })
-        .await;
-    }
-}
-
-impl Drop for Service {
-    fn drop(&mut self) {
-        if let Some(mut child) = self.running.take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-    }
 }
 
 /// Waits until `condition` holds, and returns how long that took.
@@ -346,19 +143,14 @@ impl Setup {
     async fn new() -> Setup {
         let connector = build_connector();
         let pool = common::test_db().await;
-        let mut service = Service::new(&pool).await;
-        let containers = Containers::new();
-        let Containers {
-            connector: outside,
-            workspace,
-            proxy,
-            network,
-            ..
-        } = &containers;
+        let mut service = Service::new(&pool, HOST).await;
+        let containers = Containers::new("connector");
+        let names = ["connector", "workspace", "proxy", "network"];
+        let [outside, workspace, proxy, network] = &names.map(|part| containers.name(part));
         let (certificate, authority) = certificates();
 
-        containers.make_network();
-        containers.make(proxy, "256m", &[], PROXY_IMAGE, &[]);
+        containers.make_network("network");
+        containers.make("proxy", "256m", &[], PROXY_IMAGE, &[]);
         let config = proxy_config(service.listen);
         put(
             proxy,
@@ -368,7 +160,7 @@ impl Setup {
             ],
         );
         docker(&["network", "connect", "--alias", HOST, network, proxy]);
-        service.start();
+        service.start(&bridge("Subnet"));
         docker(&["start", proxy]);
 
         let user = add_user(&pool, "ann", false, &[]).await;
@@ -380,13 +172,13 @@ impl Setup {
         let agent_token = agent_token.concat();
         let given = format!("TRIPLEC_AGENT_TOKEN={agent_token}");
         let options = ["--network", network, "--env", &given];
-        containers.make(workspace, "2g", &options, WORKSPACE_IMAGE, &[]);
+        containers.make("workspace", "2g", &options, WORKSPACE_IMAGE, &[]);
         docker(&["start", workspace]);
 
         let beside = format!("container:{workspace}");
         let program = "/usr/local/bin/triple-c-connector";
         containers.make(
-            outside,
+            "connector",
             "128m",
             &["--network", &beside],
             PLAIN_IMAGE,
@@ -423,9 +215,7 @@ impl Setup {
 
     /// Where the proxy is. It may be elsewhere after a restart.
     fn proxy(&self) -> SocketAddr {
-        let format = "{{.NetworkSettings.Networks.bridge.IPAddress}}";
-        let address = docker(&["inspect", "--format", format, &self.containers.proxy]);
-        SocketAddr::new(address.parse().expect("the proxy has no address"), 443)
+        SocketAddr::new(address(&self.containers.name("proxy")), 443)
     }
 
     /// A request as the page makes it: the status and the answer, or `None` if
@@ -524,7 +314,7 @@ impl Setup {
 
     /// How often the connector has got in since it was started.
     fn connections(&self) -> usize {
-        let log = logs(&self.containers.connector, "all");
+        let log = logs(&self.containers.name("connector"), "all");
         log.matches("connected to").count()
     }
 
@@ -660,7 +450,7 @@ async fn through_everything() {
     })
     .await;
     eprintln!("the first terminal is possible after {took:.1?}");
-    let connector = &setup.containers.connector;
+    let connector = &setup.containers.name("connector");
     let files = "ls /run/triple-c; stat -c '%n %a' /var/lib/triple-c/credential";
     let files = docker(&["exec", connector, "sh", "-c", files]);
     // The token is used up and gone.
@@ -684,9 +474,7 @@ async fn through_everything() {
     // The machine loses its network, while something runs in the terminal.
     browser.types("sleep 20; echo done-'mean'while\r").await;
     browser.stays(Duration::from_secs(1)).await.unwrap();
-    let Containers {
-        workspace, network, ..
-    } = &setup.containers;
+    let [workspace, network] = &["workspace", "network"].map(|part| setup.containers.name(part));
     docker(&["network", "disconnect", network, workspace]);
     let cut = Instant::now();
     assert_eq!(browser.closed().await, Some(4503));
@@ -702,13 +490,13 @@ async fn through_everything() {
     // The service is restarted.
     setup.service.stop().await;
     assert_eq!(browser.closed().await, Some(1001));
-    setup.service.start();
+    setup.service.start(&bridge("Subnet"));
     let (mut browser, shown, took) = setup.attach_again(&terminal, &shell).await;
     assert!(shown.contains("before-everything"), "{shown:?}");
     eprintln!("back {took:.1?} after a restart of the service");
 
     // So is the proxy, which cuts every connection without a word.
-    docker(&["restart", "--time", "1", &setup.containers.proxy]);
+    docker(&["restart", "--time", "1", &setup.containers.name("proxy")]);
     assert_eq!(browser.closed().await, None);
     let (mut browser, shown, took) = setup.attach_again(&terminal, &shell).await;
     assert!(shown.contains("before-everything"), "{shown:?}");
@@ -725,7 +513,7 @@ async fn through_everything() {
         start.elapsed()
     );
     until("the connector is refused", async || {
-        logs(&setup.containers.connector, "5").contains("refused (401)")
+        logs(&setup.containers.name("connector"), "5").contains("refused (401)")
     })
     .await;
     assert!(!setup.is_connected().await);

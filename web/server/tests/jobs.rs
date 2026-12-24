@@ -1104,7 +1104,8 @@ async fn a_call_under_way_is_waited_for() {
     let pool = common::test_db().await;
     let timing = JobTiming {
         call: HOUR,
-        last_try: Duration::from_millis(1),
+        // Within this a step gets as far as its call, also on a busy machine.
+        last_try: Duration::from_secs(1),
         ..quick()
     };
     const LATER: &str = "SELECT count(*) FROM jobs WHERE lease IS NULL AND state = 'waiting'

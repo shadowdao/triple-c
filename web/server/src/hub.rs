@@ -7,14 +7,17 @@
 //! always sees the other.
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
+use tokio::sync::OwnedSemaphorePermit;
+use tokio::time::timeout;
 use tokio_util::sync::{CancellationToken, DropGuard};
 use triple_c_mux::Opener;
 use uuid::Uuid;
 
 use crate::agent::{AgentClient, AgentError, AgentToken};
 use crate::error::ApiError;
-use crate::memory::{FullLog, NoPlace, Places, Taken, UserPlaces};
+use crate::memory::{Each, FullLog, NoPlace, Places, Taken, UserPlaces, MOST_PLAIN};
 use crate::systems::{Caller, CredentialId, State, SystemId};
 
 // Machines are their owners', and each can make the service hold as much as
@@ -26,17 +29,28 @@ pub const MOST_PER_USER: usize = 50;
 pub const MOST_CONNECTIONS: usize = 300;
 /// How many streams for requests there can be in all, on all connections, with
 /// those that were given up and that their connection has not forgotten yet.
-pub const MOST_STREAMS: usize = 540;
+pub const MOST_STREAMS: usize = 490;
 /// How many of them can be on connections of one user.
 pub const MOST_STREAMS_PER_USER: usize = 80;
 /// How many of the streams can be for terminals. The rest is kept for short
 /// calls, without which nobody could even end a terminal. It is more than one
 /// user can have.
-pub const MOST_TERMINALS: usize = 420;
+pub const MOST_TERMINALS: usize = 400;
 /// How many of one user's can be: 20 that are attached, and twice as many that
 /// their connection has not forgotten yet.
 pub const MOST_TERMINALS_PER_USER: usize = 60;
 
+/// How many connections can be there that no machine has said hello on. They
+/// count as connections of requests, of which half are left for people.
+pub const MOST_WAITING: usize = 64;
+/// How many of them can be for one user's systems.
+pub const MOST_WAITING_PER_USER: usize = 8;
+/// And with one credential: a machine has one, or two if it lost the first.
+pub const MOST_WAITING_PER_CREDENTIAL: usize = 2;
+/// How long a connection waits for the place of the one that it replaces.
+const MAKES_ROOM: Duration = Duration::from_secs(1);
+
+const _: () = assert!(MOST_WAITING * 2 <= MOST_PLAIN);
 const _: () = assert!(MOST_STREAMS - MOST_TERMINALS > MOST_STREAMS_PER_USER);
 
 #[derive(Clone, Default)]
@@ -51,6 +65,11 @@ struct Connections {
     /// than the user has a connection.
     streams: Places,
     terminals: Places,
+    /// Those who say nothing yet.
+    waiting: Places,
+    waiting_with: Each<CredentialId>,
+    /// Of connections, until their sockets are closed: longer than in `live`.
+    sockets: Places,
     full: FullLog,
 }
 
@@ -61,6 +80,9 @@ impl Default for Connections {
             live: Vec::new(),
             streams: Places::new(MOST_STREAMS, MOST_STREAMS_PER_USER),
             terminals: Places::new(MOST_TERMINALS, MOST_TERMINALS_PER_USER),
+            waiting: Places::new(MOST_WAITING, MOST_WAITING_PER_USER),
+            waiting_with: Each::new(MOST_WAITING_PER_CREDENTIAL),
+            sockets: Places::new(MOST_CONNECTIONS, MOST_PER_USER),
             full: FullLog::default(),
         }
     }
@@ -128,6 +150,12 @@ impl Streams {
 #[derive(Clone)]
 pub struct TerminalRoom(#[allow(dead_code)] Arc<[Taken; 2]>);
 
+/// Room for one connection on which nothing has been said yet.
+pub(crate) struct WaitingRoom(
+    #[allow(dead_code)] OwnedSemaphorePermit,
+    #[allow(dead_code)] Taken,
+);
+
 /// Taking this out of the hub ends the connection.
 struct Connection {
     number: u64,
@@ -177,6 +205,50 @@ impl Drop for Registration {
 impl Hub {
     fn lock(&self) -> MutexGuard<'_, Connections> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Room for a connection on which nothing has been said yet.
+    pub(crate) fn waiting(&self, caller: &Caller) -> Option<WaitingRoom> {
+        let connections = self.lock();
+        let with = connections.waiting_with.of(caller.credential);
+        let with = with.try_acquire_owned().ok()?;
+        match connections.waiting.of(caller.owner).take(1) {
+            Ok(taken) => Some(WaitingRoom(with, taken)),
+            Err(NoPlace::OfUser) => None,
+            Err(NoPlace::AtAll) => {
+                connections.full.note("connections without a hello");
+                None
+            }
+        }
+    }
+
+    /// Room for the socket of a connection to a system. If there is none, the
+    /// one that it replaces makes room, which it does at once: see
+    /// [`Hub::has_room`].
+    pub(crate) async fn room(&self, caller: &Caller) -> Option<Taken> {
+        let places = self.lock().sockets.of(caller.owner);
+        let why = match places.take(1) {
+            Ok(taken) => return Some(taken),
+            Err(why) => why,
+        };
+        if let Ok(taken) = timeout(MAKES_ROOM, async {
+            self.disconnect(caller.credential);
+            places.wait().await
+        })
+        .await
+        {
+            return taken;
+        }
+        if why == NoPlace::AtAll {
+            self.lock().full.note("connections of systems");
+        }
+        None
+    }
+
+    /// Whether another system of this user could connect. If not, nobody may
+    /// take the time to close a connection well.
+    pub(crate) fn has_room(&self, owner: Uuid) -> bool {
+        self.lock().sockets.of(owner).is_any_left()
     }
 
     /// Adds a connection. An earlier one with the same credential is ended: the

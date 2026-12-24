@@ -1,30 +1,60 @@
 //! Running the server, stopping it, and asking whether one is up.
+//!
+//! Anybody can connect, and each connection takes memory and may be slow. So
+//! there are only so many, of which one address can have only some: see
+//! [`Limits`].
 
-use std::future::Future;
-use std::io;
+use std::any::Any;
+use std::future::{ready, Future};
+use std::io::{self, IoSlice};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::pin::pin;
+use std::pin::{pin, Pin};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
-use axum::http::Request;
+use axum::http::{HeaderMap, Request, StatusCode};
+use axum::response::{IntoResponse, Response};
 use axum::serve::Listener;
 use axum::Router;
+use futures_util::future::Either;
+use futures_util::TryFutureExt;
 use hyper::body::Incoming;
 use hyper::server::conn::http1;
 use hyper::service::{service_fn, Service};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use hyper_util::service::TowerToHyperService;
+use ipnet::IpNet;
 use socket2::SockRef;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::watch;
+use tokio::runtime::Handle;
+use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinSet;
 
-use crate::memory::SOCKET_BUFFER;
+use crate::client_address;
+use crate::error::ApiError;
+use crate::memory::{
+    Each, FullLog, Minutely, HTTP_BUFFER, MORE_FROM_HERE, MOST_PLAIN, MOST_PLAIN_PER_ADDRESS,
+    SOCKET_BUFFER,
+};
 
-/// The most of an answer that waits to be sent, and how much of a request may be
-/// there before more is read: twice as much at most, also of headers.
-const HTTP_BUFFER: usize = 64 * 1024;
+/// How long a connection may go on, unless it is a WebSocket. What is asked last
+/// has as long again. Twice as long as any answer takes.
+const LONGEST: Duration = Duration::from_secs(120);
+/// What a connection is told for which there is no room, before anything is read
+/// from it.
+const NO_ROOM: &[u8] = b"HTTP/1.1 503 Service Unavailable\r\n\
+    Content-Type: application/json\r\nContent-Length: 48\r\nConnection: close\r\n\r\n\
+    {\"error\":\"the service is full; try again later\"}";
+
+/// How long the other side of a WebSocket has to close it too.
+const CLOSING: Duration = Duration::from_secs(10);
+/// How long whoever has an answer waiting may take nothing of it.
+const UNREAD: Duration = Duration::from_secs(60);
+/// So much of an answer is nothing to wait for: the kernel sends it by itself.
+const LITTLE: usize = 4096;
 
 /// How long [`health`] waits.
 const HEALTH_TIMEOUT: Duration = Duration::from_secs(3);
@@ -34,21 +64,319 @@ const HEALTH_TIMEOUT: Duration = Duration::from_secs(3);
 #[derive(Debug, Clone, Copy)]
 pub struct Peer(pub SocketAddr);
 
+/// What a client may do. The numbers of connections are in [`crate::memory`],
+/// and count those that have not become anything else: see [`Place`].
+#[derive(Clone)]
+pub struct Limits {
+    /// How long it has to send the headers of a request, counted from the start
+    /// of the connection or from the answer to the request before.
+    pub header_timeout: Duration,
+    /// See [`LONGEST`].
+    pub longest: Duration,
+    /// How long it may take nothing of an answer that waits for it.
+    pub unread: Duration,
+    /// How long it has to close a WebSocket too.
+    pub closing: Duration,
+    /// The proxies. Their connections are those of many clients, and only the
+    /// headers say of whom.
+    pub trusted: Vec<IpNet>,
+    /// Where it is noted that there is no room.
+    pub full: FullLog,
+}
+
+impl From<Duration> for Limits {
+    fn from(header_timeout: Duration) -> Limits {
+        Limits {
+            header_timeout,
+            longest: LONGEST,
+            unread: UNREAD,
+            closing: CLOSING,
+            trusted: Vec::new(),
+            full: FullLog::default(),
+        }
+    }
+}
+
+/// What a connection counts as, until its socket is closed. Each request has it
+/// in its extensions.
+///
+/// It belongs to the socket: whoever has it can change what the connection
+/// counts as, and cannot give that back before the socket is closed.
+#[derive(Clone, Default)]
+pub struct Place(Arc<Mutex<Held>>);
+
+/// Whatever is given back when it is dropped.
+type Room = Box<dyn Any + Send>;
+
+#[derive(Default)]
+struct Held {
+    /// The connection's place among all of [`MOST_PLAIN`].
+    of_all: Option<OwnedSemaphorePermit>,
+    /// And among those of its client.
+    of_client: Option<OwnedSemaphorePermit>,
+    rooms: Vec<Room>,
+    is_websocket: bool,
+    is_in_a_hurry: bool,
+}
+
+impl Place {
+    fn new(of_all: OwnedSemaphorePermit, of_client: Option<OwnedSemaphorePermit>) -> Place {
+        Place(Arc::new(Mutex::new(Held {
+            of_all: Some(of_all),
+            of_client,
+            ..Held::default()
+        })))
+    }
+
+    fn held(&self) -> MutexGuard<'_, Held> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The connection counts as `room` too.
+    pub fn keep(&self, room: impl Any + Send) {
+        self.held().rooms.push(Box::new(room));
+    }
+
+    /// The connection counts as `room` from now on, and as nothing else.
+    pub fn becomes(&self, room: impl Any + Send) {
+        let mut held = self.held();
+        (held.of_all, held.of_client) = (None, None);
+        held.rooms = vec![Box::new(room)];
+    }
+
+    /// There is no time to close the connection well: once it is dropped, what
+    /// the other side has not taken yet is lost.
+    pub(crate) fn hurry(&self) {
+        self.held().is_in_a_hurry = true;
+    }
+
+    /// The socket is closed.
+    fn give_back(&self) {
+        let held = std::mem::take(&mut *self.held());
+        drop(held);
+    }
+}
+
+/// A client's connection with its [`Place`].
+///
+/// When a socket is closed, the kernel keeps what the other side has not taken
+/// yet, and a proxy may keep its connection for as long as the client has not
+/// closed its own. Nothing would count either. So this is dropped in two parts:
+/// the service first waits for the other side to close too, and then breaks the
+/// connection off.
+struct Socket {
+    /// There until this is dropped.
+    stream: Option<TcpStream>,
+    place: Place,
+    written: usize,
+    /// See [`Limits`].
+    unread: Duration,
+    closing: Duration,
+}
+
+impl Socket {
+    fn stream(self: Pin<&mut Self>) -> Pin<&mut TcpStream> {
+        let stream = self.get_mut().stream.as_mut();
+        Pin::new(stream.expect("it is there until the socket is dropped"))
+    }
+
+    fn count(self: Pin<&mut Self>, done: Poll<io::Result<usize>>) -> Poll<io::Result<usize>> {
+        if let Poll::Ready(Ok(count)) = done {
+            let socket = self.get_mut();
+            socket.written = socket.written.saturating_add(count);
+        }
+        done
+    }
+}
+
+impl AsyncRead for Socket {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buffer: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        self.stream().poll_read(cx, buffer)
+    }
+}
+
+impl AsyncWrite for Socket {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        data: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let done = self.as_mut().stream().poll_write(cx, data);
+        self.count(done)
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        data: &[IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let done = self.as_mut().stream().poll_write_vectored(cx, data);
+        self.count(done)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        true
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.stream().poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.stream().poll_shutdown(cx)
+    }
+}
+
+impl Drop for Socket {
+    fn drop(&mut self) {
+        let Some(stream) = self.stream.take() else {
+            return;
+        };
+        let place = self.place.clone();
+        let limit = {
+            let held = place.held();
+            match (held.is_in_a_hurry, held.is_websocket) {
+                (true, _) => Some(Duration::ZERO),
+                (false, true) => Some(self.closing),
+                (false, false) => (self.written > LITTLE).then_some(self.unread),
+            }
+        };
+        match (limit, Handle::try_current()) {
+            (Some(Duration::ZERO), _) => break_off(stream, &place),
+            (Some(limit), Ok(runtime)) => {
+                runtime.spawn(async move {
+                    close(stream, &place, limit).await;
+                });
+            }
+            _ => {
+                drop(stream);
+                place.give_back();
+            }
+        }
+    }
+}
+
+/// Closes a socket, once the other side has too or `limit` is over.
+async fn close(mut stream: TcpStream, place: &Place, limit: Duration) {
+    let closing = async {
+        let _ = stream.shutdown().await;
+        let mut waste = [0; 1024];
+        while let Ok(1..) = stream.read(&mut waste).await {}
+    };
+    let _ = tokio::time::timeout(limit, closing).await;
+    break_off(stream, place);
+}
+
+/// Closes a socket, and has the kernel forget at once what is not sent yet. If
+/// the other side has closed too, there is nothing left to forget.
+fn break_off(stream: TcpStream, place: &Place) {
+    let _ = SockRef::from(&stream).set_linger(Some(Duration::ZERO));
+    drop(stream);
+    place.give_back();
+}
+
+struct Door {
+    limits: Limits,
+    all: Arc<Semaphore>,
+    /// For this machine itself, once all others are taken.
+    here: Arc<Semaphore>,
+    clients: Each<IpAddr>,
+    /// Where it is noted that a client has too many.
+    crowded: Minutely,
+    /// Whether it was said that somebody seems to be a proxy.
+    has_warned: AtomicBool,
+}
+
+impl Door {
+    fn new(limits: Limits) -> Door {
+        Door {
+            limits,
+            all: Arc::new(Semaphore::new(MOST_PLAIN)),
+            here: Arc::new(Semaphore::new(MORE_FROM_HERE)),
+            clients: Each::new(MOST_PLAIN_PER_ADDRESS),
+            crowded: Minutely::default(),
+            has_warned: AtomicBool::new(false),
+        }
+    }
+
+    /// The place of a new connection, if there is one. The client's own comes
+    /// first, so that whoever has too many takes nothing from the others.
+    fn enter(&self, peer: IpAddr) -> Option<Place> {
+        let is_proxy = client_address::is_trusted(peer, &self.limits.trusted);
+        let is_here = peer.to_canonical().is_loopback();
+        let of_client = match is_proxy || is_here {
+            true => None,
+            false => Some(self.client(peer)?),
+        };
+        let mut of_all = self.all.clone().try_acquire_owned();
+        if of_all.is_err() {
+            self.limits.full.note("HTTP connections");
+            if is_here && !is_proxy {
+                of_all = self.here.clone().try_acquire_owned();
+            }
+        }
+        Some(Place::new(of_all.ok()?, of_client))
+    }
+
+    fn client(&self, address: IpAddr) -> Option<OwnedSemaphorePermit> {
+        let places = self.clients.of(client_address::customer(address));
+        let place = places.try_acquire_owned().ok();
+        if place.is_none() && self.crowded.may_say() {
+            tracing::warn!(
+                "{address} already has {MOST_PLAIN_PER_ADDRESS} connections for requests, and is \
+                 refused more. If that is your reverse proxy, TCW_TRUSTED_PROXIES must name it"
+            );
+        }
+        place
+    }
+
+    /// Says once that somebody who is not trusted speaks for others. Without a
+    /// right setting everybody behind a proxy is one client.
+    fn look_for_a_proxy(&self, peer: IpAddr, headers: &HeaderMap) {
+        if headers.contains_key(client_address::FORWARDED_FOR)
+            && !self.has_warned.swap(true, Ordering::Relaxed)
+        {
+            tracing::warn!(
+                "{peer} sends X-Forwarded-For, and TCW_TRUSTED_PROXIES does not name it. If it is \
+                 your reverse proxy, add it there: until then all who come through it count as one \
+                 client, which can have only {MOST_PLAIN_PER_ADDRESS} connections"
+            );
+        }
+    }
+
+    /// Whose request it is that came through a proxy. `None` if it is the
+    /// proxy's own, as far as anybody can say, or if it does not count: systems
+    /// are not kept out for what others at their address do, and `/connect` has
+    /// limits of its own.
+    fn client_of(&self, peer: IpAddr, request: &Request<Incoming>) -> Option<IpAddr> {
+        let trusted = &self.limits.trusted;
+        if !client_address::is_trusted(peer, trusted) || request.uri().path() == "/connect" {
+            return None;
+        }
+        let client = client_address::of(peer, request.headers(), trusted);
+        (!client_address::is_trusted(client, trusted)).then_some(client)
+    }
+}
+
 /// Serves `router` until `stop` completes. Then no new connection is taken,
 /// `closing` is run, and the running requests have `grace` to finish.
 /// WebSockets are not among those: `closing` must end them.
 ///
-/// A connection is closed if the headers of a request have not arrived within
-/// `header_timeout`, counted from its start or from the answer to the request
-/// before. `axum::serve` has no such limit, and is otherwise the same.
+/// `limits` can be only how long headers may take, and is then for a service
+/// without a proxy. `axum::serve` has no limits, and is otherwise the same.
 pub async fn serve(
     mut listener: TcpListener,
     router: Router,
     stop: impl Future<Output = ()>,
     closing: impl Future<Output = ()>,
-    header_timeout: Duration,
+    limits: impl Into<Limits>,
     grace: Duration,
 ) {
+    let door = Arc::new(Door::new(limits.into()));
     let mut stop = pin!(stop);
     let (stopping, _) = watch::channel(());
     let mut connections = JoinSet::new();
@@ -56,8 +384,16 @@ pub async fn serve(
         tokio::select! {
             // axum's, which waits and tries again after an error.
             (stream, peer) = Listener::accept(&mut listener) => {
+                let Some(place) = door.enter(peer.ip()) else {
+                    // It has room for this, or nobody is told. Whoever is not
+                    // served must not be waited for.
+                    let _ = stream.try_write(NO_ROOM);
+                    continue;
+                };
                 let (router, stopping) = (router.clone(), stopping.subscribe());
-                connections.spawn(connection(stream, Peer(peer), router, header_timeout, stopping));
+                connections.spawn(connection(
+                    stream, Peer(peer), router, door.clone(), place, stopping,
+                ));
             }
             // Those that have ended need no more memory.
             Some(_) = connections.join_next() => {}
@@ -71,13 +407,15 @@ pub async fn serve(
     let _ = tokio::time::timeout(grace, finished).await;
 }
 
-/// Serves one connection. When `stopping` closes, it ends after the request
-/// that is running.
+/// Serves one connection. When `stopping` closes, or it has gone on for too
+/// long, it ends after the request that is running. This returns once it is
+/// over or a WebSocket. Its socket has `place` for as long as it is there.
 async fn connection(
     stream: TcpStream,
-    peer: Peer,
+    Peer(peer): Peer,
     router: Router,
-    header_timeout: Duration,
+    door: Arc<Door>,
+    place: Place,
     mut stopping: watch::Receiver<()>,
 ) {
     // What is typed in a terminal goes out at once. An error matters to nobody.
@@ -87,24 +425,67 @@ async fn connection(
     let socket = SockRef::from(&stream);
     let _ = socket.set_send_buffer_size(SOCKET_BUFFER);
     let _ = socket.set_recv_buffer_size(SOCKET_BUFFER);
+    // Whoever takes nothing of what waits for them is gone after this, also when
+    // the socket is closed. Only the kernel can tell that from a slow link.
+    #[cfg(target_os = "linux")]
+    let _ = socket.set_tcp_user_timeout(Some(door.limits.unread));
+    let Limits {
+        header_timeout,
+        longest,
+        unread,
+        closing,
+        ..
+    } = door.limits;
     let router = TowerToHyperService::new(router);
+    let socket = Socket {
+        stream: Some(stream),
+        place: place.clone(),
+        written: 0,
+        unread,
+        closing,
+    };
+    let of_requests = place.clone();
+    // Whose place it has is kept beyond the answer, which the client may not
+    // have read yet, to the next request.
     let service = service_fn(move |mut request: Request<Incoming>| {
-        request.extensions_mut().insert(peer);
-        router.call(request)
+        if client_address::is_trusted(peer.ip(), &door.limits.trusted) {
+            // First, or it could be in its own way.
+            of_requests.held().of_client = None;
+            if let Some(client) = door.client_of(peer.ip(), &request) {
+                let Some(of_client) = door.client(client) else {
+                    let refusal = ApiError::TooMany(Duration::from_secs(1));
+                    return Either::Left(ready(Ok::<Response, _>(refusal.into_response())));
+                };
+                of_requests.held().of_client = Some(of_client);
+            }
+        } else {
+            door.look_for_a_proxy(peer.ip(), request.headers());
+        }
+        request.extensions_mut().insert(Peer(peer));
+        request.extensions_mut().insert(of_requests.clone());
+        let (answer, of_requests) = (router.call(request), of_requests.clone());
+        Either::Right(answer.inspect_ok(move |answer| {
+            // Now, since its handler may drop the socket at any moment.
+            if answer.status() == StatusCode::SWITCHING_PROTOCOLS {
+                of_requests.held().is_websocket = true;
+            }
+        }))
     });
-    let mut connection = pin!(http1::Builder::new()
+    let connection = http1::Builder::new()
         .timer(TokioTimer::new())
         .header_read_timeout(header_timeout)
         .max_buf_size(HTTP_BUFFER)
-        .serve_connection(TokioIo::new(stream), service)
-        .with_upgrades());
+        .serve_connection(TokioIo::new(socket), service)
+        .with_upgrades();
+    let mut connection = pin!(connection);
     // An error is the client's doing, and there is nobody to tell.
     tokio::select! {
         _ = &mut connection => return,
         _ = stopping.changed() => {}
+        () = tokio::time::sleep(longest) => {}
     }
     connection.as_mut().graceful_shutdown();
-    let _ = connection.await;
+    let _ = tokio::time::timeout(longest, connection).await;
 }
 
 /// Completes on SIGTERM or SIGINT. The handlers are in place as soon as this
