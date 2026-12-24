@@ -26,6 +26,9 @@ Nothing is published, and no address is built in.
 - While it waits, the next page that a tab opens on `http://localhost` or `http://127.0.0.1`, with any port, goes to
   `https://SERVICE/finish#ADDRESS`. That is **any** page there, not only a sign-in: `/finish` shows what it was asked
   to do and does nothing without a click.
+- In Chromium a page can end the waiting early: if it tells the browser to load a `localhost` address ahead
+  (`prefetch` or `prerender`), the extension cannot tell that from a visit. The address goes to your service at most,
+  never to that page. Press the button again.
 - The address comes after a `#`, which a browser does not send. The service's server and its logs do not get it; the
   page `/finish` does. If `/finish` sent the browser on to another address, that one would get it. So an address is
   only saved if its `/finish` answers itself, see [below](#a-proxy-with-a-sign-in-of-its-own).
@@ -65,7 +68,8 @@ It is gone when Firefox closes, and its settings with it, because it is not sign
 ### Then, in both
 
 1. Press the icon, then **Set it up**. Enter the address of your service as you use it, and press **Save**.
-2. The browser asks whether the extension may use that one site. Allow it.
+2. The browser may ask whether the extension may use that one site. Allow it: it is needed to look at the service once,
+   and is given back right after. Firefox asks at each save, Chrome usually only the first time.
 3. In a terminal of your system start a sign-in that ends at `localhost`, for example `bao login -method=oidc`.
 4. Press the icon, then **Wait for a sign-in**. The icon says `ON`.
 5. Open the address that the program shows, and sign in. You arrive at the service's `/finish` page, and the icon no
@@ -111,8 +115,8 @@ for a sign-in of its own, and sends whoever has none to a provider, that provide
 code. The same happens with an address that only leads to another, like a bare domain that leads to `www`.
 
 So the extension asks for `SERVICE/finish` when the address is saved, without cookies, and refuses it if the answer is
-a redirect, an error, or none within ten seconds. **Such a proxy has to let `/finish` through without its own
-sign-in.** The page itself is public and shows nothing without a session of the service. The extension does not ask
+a redirect, an error, or none within ten seconds. If it is a 401 or 403, it says that something in front of the
+service asks for a sign-in. **Such a proxy has to let `/finish` through without its own sign-in.** The page itself is public and shows nothing without a session of the service. The extension does not ask
 again later: whoever puts such a proxy in front of a service that is in use already has to think of it.
 
 ## Permissions
@@ -124,11 +128,20 @@ again later: whoever puts such a proxy in front of a service that is in use alre
 | `storage` | The address of the service. |
 | `webRequest` | To be told that a tab is on its way to `localhost`, and so that a sign-in was caught. The extension listens for those two hosts only, and this permission cannot change a request. |
 | `http://localhost/*`, `http://127.0.0.1/*` | A redirect needs the permission for the address that is left. Permissions are for all ports. |
-| The service's origin, asked for when it is entered | To ask for `/finish` once, when the address is saved, and see whether it is a redirect. |
+| The service's origin, asked for when it is saved | To ask for `/finish` once and see whether it is a redirect. Given back right after, whatever the answer. |
 
 The last one is in the manifest as `optional_host_permissions: https://*/*`, because the address is not known before.
-It gives nothing by itself: the browser asks for the one site. Entering another service gives the first one's back.
+It gives nothing by itself: the browser asks for the one site, each time an address is saved. Sending a sign-in there
+needs no permission for the service, so between two saves the extension has the two local hosts only.
 `tabs`, `webNavigation` and `<all_urls>` are not needed.
+
+**With `webRequest` the extension is told of every page that a tab opens on those two hosts, with its address, also
+when it does not wait.** It then does nothing with it and keeps nothing. Neither browser mentions this permission when the
+extension is installed: they only name the hosts.
+
+Firefox also says, when it is installed, that the extension wants to **"Share authentication information with extension
+developer"**. That is Firefox's fixed text for `authenticationInfo`. Here the sign-in goes to the service that the
+person entered, and nothing goes to whoever made the extension. Tell your users before they read it.
 
 Minimum versions, from MDN's
 [compatibility data](https://github.com/mdn/browser-compat-data): session rules exist from Chrome 90 and Firefox 113,
@@ -148,6 +161,8 @@ web/extension/package.py DIRECTORY --firefox-id sign-in@your-domain.example \
 makes `triple-c-sign-in-VERSION-chromium.zip` and `triple-c-sign-in-VERSION-firefox.xpi` (not signed yet). Each
 service's owner publishes under an account of their own. Raise `version` in `src/manifest.json` for every upload. A file that is new in `src/` has to be named in the script.
 What follows was read on 2026-12-24; check it again before you pay or publish.
+
+**[STORES.md](STORES.md) goes through both forms step by step, with the texts to enter.**
 
 ### Chrome Web Store, unlisted
 
@@ -177,7 +192,7 @@ Firefox installs only what Mozilla signed. It need not be in Mozilla's catalogue
 - **Account:** one at addons.mozilla.org. The documentation that was read names no fee.
 - **Signing:** upload the `.xpi` and choose to distribute it yourself. It is
   [checked by a program, which can take up to 24 hours, and can be reviewed by people at any time after](https://extensionworkshop.com/documentation/publish/signing-and-distribution-overview/).
-  You get a signed `.xpi` back. The source is not minified, so there is nothing else to hand in.
+  You get a signed `.xpi` back. [STORES.md](STORES.md#mozilla) says how to hand in the source.
 - **ID:** use one of your own with `--firefox-id`, and keep it: it is what updates go by.
 - **Hosting:** any `https` server, with
   [`Content-Type: application/x-xpinstall`](https://extensionworkshop.com/documentation/publish/self-distribution/).
@@ -218,8 +233,9 @@ versions of Firefox and geckodriver, with their checksums, are in the script; th
 What these tests cannot do:
 
 - In Chromium nothing can answer the browser's question for the permission or type into the address bar. The tested
-  copy has the permission from the start. Both were tried once by hand in a window, with the real popup. In Firefox
-  the tests do both.
+  copy has the permission for one service from the start, so that it is given back is only tested in Firefox. That a
+  sign-in is caught without it is tested in both, with a second service. Both were tried once by hand in a window,
+  with the real popup. In Firefox the tests do both.
 - In Firefox an extension that is not signed is gone after a restart, so what a restart does is only tested in
   Chromium. Firefox [forgets session rules](https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/declarativeNetRequest)
   when it ends too.
