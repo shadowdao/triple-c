@@ -1,0 +1,177 @@
+/* The colours are those of the service's pages (web/server/static/app.css). */
+
+:root {
+  color-scheme: light dark;
+  --bg-primary: #e8edf4;
+  --bg-secondary: #f8fafc;
+  --bg-tertiary: #d9e1eb;
+  --border-control: #707c8c;
+  --text-primary: #101822;
+  --text-secondary: #475364;
+  --accent: #0b57c4;
+  --accent-emphasis: #1a66dd;
+  --accent-emphasis-hover: #0f52bd;
+  --error: #b42318;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg-primary: #0d1117;
+    --bg-secondary: #161b22;
+    --bg-tertiary: #21262d;
+    --border-control: #6e7681;
+    --text-primary: #e6edf3;
+    --text-secondary: #9aa4af;
+    --accent: #58a6ff;
+    --accent-emphasis: #1f6feb;
+    --accent-emphasis-hover: #1a5fcc;
+    --error: #ff7b72;
+  }
+}
+
+* {
+  box-sizing: border-box;
+}
+
+[hidden] {
+  display: none !important;
+}
+
+body {
+  margin: 0;
+  background: var(--bg-primary);
+  color: var(--text-primary);
+  font: 1rem/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
+  overflow-wrap: anywhere;
+}
+
+main {
+  max-width: 40rem;
+  margin: 0 auto;
+  padding: 2.5rem 1rem;
+}
+
+.popup {
+  width: 21rem;
+  max-width: 100%;
+  font-size: 0.875rem;
+}
+
+.popup main {
+  padding: 1rem;
+}
+
+h1 {
+  margin: 0 0 1rem;
+  font-size: 1.75rem;
+  line-height: 1.25;
+}
+
+h2 {
+  margin: 2.5rem 0 0.75rem;
+  font-size: 1.25rem;
+}
+
+.popup h1 {
+  margin-bottom: 0.75rem;
+  font-size: 1.25rem;
+}
+
+p {
+  margin: 0 0 0.75rem;
+}
+
+p:empty {
+  margin: 0;
+}
+
+ul {
+  padding-left: 1.25rem;
+}
+
+li {
+  margin-bottom: 0.5rem;
+}
+
+.waiting {
+  margin-bottom: 0.75rem;
+  padding: 0.75rem;
+  border-left: 4px solid var(--accent);
+  background: var(--bg-secondary);
+}
+
+.waiting p:first-child {
+  font-weight: 600;
+}
+
+.waiting p:last-child {
+  margin: 0;
+}
+
+.note {
+  color: var(--text-secondary);
+  font-size: 0.875rem;
+}
+
+.error,
+#error {
+  color: var(--error);
+}
+
+form {
+  margin-top: 1.5rem;
+}
+
+label {
+  display: block;
+  margin-bottom: 0.25rem;
+  font-weight: 600;
+}
+
+input {
+  width: 100%;
+  min-height: 2.75rem;
+  margin-bottom: 0.25rem;
+  padding: 0.5rem 0.75rem;
+  border: 1px solid var(--border-control);
+  border-radius: 6px;
+  background: var(--bg-secondary);
+  color: inherit;
+  font: inherit;
+}
+
+button {
+  min-height: 2.75rem;
+  margin-bottom: 0.75rem;
+  padding: 0.5rem 1rem;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: var(--accent-emphasis);
+  color: #fff;
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+button:hover {
+  background: var(--accent-emphasis-hover);
+}
+
+.popup button {
+  width: 100%;
+}
+
+button.quiet {
+  border-color: var(--border-control);
+  background: var(--bg-secondary);
+  color: var(--text-primary);
+}
+
+button.quiet:hover {
+  background: var(--bg-tertiary);
+}
+
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
