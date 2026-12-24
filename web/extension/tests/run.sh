@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 # Tests the packages in a real Chromium and a real Firefox.
-# Usage: run.sh DIRECTORY [TEST]
+# Usage: run.sh DIRECTORY [TEST | --screenshots]
 #
 # What it fetches goes into DIRECTORY, an empty one, and into the node_modules of
 # web/e2e/page, whose version of Playwright this uses. Whoever starts it removes
 # both. On the system it only installs libraries that the browsers miss, and
 # changes none that is there. CHROMIUM, or FIREFOX with GECKODRIVER, are used
-# instead of fetching one.
+# instead of fetching one. With --screenshots it tests nothing and makes the
+# pictures for the stores, in DIRECTORY/screenshots.
 set -euo pipefail
 
 directory=$(realpath "$1")
@@ -44,7 +45,7 @@ if [ -z "${CHROMIUM:-}" ]; then
     node "$playwright" install --no-shell chromium
     misses chromium "$(find "$PLAYWRIGHT_BROWSERS_PATH" -name chrome -type f)"
 fi
-if [ -z "${FIREFOX:-}" ]; then
+if [ -z "${FIREFOX:-}" ] && [ "${2:-}" != --screenshots ]; then
     # Mozilla's own: that of Playwright is changed. The sums are from
     # ftp.mozilla.org/pub/firefox/releases/162.0.2/SHA256SUMS and from the file
     # of the release on GitHub.
@@ -62,6 +63,11 @@ fi
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 2 -subj /CN=service.example \
     -addext subjectAltName=DNS:service.example,DNS:other.example,DNS:provider.example \
     -keyout "$directory/key.pem" -out "$directory/cert.pem" 2>/dev/null
+
+if [ "${2:-}" = --screenshots ]; then
+    timeout 600 node "$here/screenshots.mjs" "$directory" "$here/../src"
+    exit
+fi
 
 python3 "$here/package_test.py"
 "$here/../package.py" "$directory/packages"

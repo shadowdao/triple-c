@@ -8,7 +8,7 @@ import { NAMES } from "./servers.mjs";
 
 const require = createRequire(new URL("../../e2e/page/", import.meta.url));
 
-export async function startChromium({ extension, directory }) {
+export async function startChromium({ extension, directory, options = {} }) {
   const { chromium } = require("playwright-core");
   const copy = `${directory}/chromium-extension`;
   fs.cpSync(extension, copy, { recursive: true });
@@ -23,6 +23,7 @@ export async function startChromium({ extension, directory }) {
       channel: "chromium",
       executablePath: process.env.CHROMIUM || undefined,
       viewport: { width: 420, height: 640 },
+      ...options,
       args: [
         // Playwright's own option forgets it after a redirect by a rule.
         "--ignore-certificate-errors",
