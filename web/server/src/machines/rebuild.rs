@@ -612,10 +612,6 @@ fn drop_unused(config: &VmConfig, volume: &VolumeId) -> Result<Option<Change>, S
     if config.is_protected {
         return Ok(Some(Change::Protection(false)));
     }
-    if config.pending.contains(slot) {
-        // The task did not get to its end: any change completes it.
-        return Ok(Some(Change::OnBoot(false)));
-    }
     if config.has_pending_disk() {
         return Err(left_alone());
     }

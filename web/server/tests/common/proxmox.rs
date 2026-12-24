@@ -434,6 +434,7 @@ impl FakeProxmox {
     pub fn recover(&self) {
         let mut state = self.lock();
         state.failures.clear();
+        state.refuse.clear();
         state.fail_from = None;
         state.away_until = None;
     }
@@ -651,11 +652,17 @@ impl FakeProxmox {
         state.guests.get_mut(&vmid).unwrap().config.remove(key);
     }
 
-    /// Something that waits for the VM to be started again.
+    /// Something that waits for the VM to be started again. An empty value is the
+    /// removal of what is there.
     pub fn set_pending(&self, vmid: u32, key: &str, value: &str) {
         let mut state = self.lock();
         let guest = state.guests.get_mut(&vmid).unwrap();
         guest.pending.insert(key.into(), value.into());
+    }
+
+    pub fn unset_pending(&self, vmid: u32, key: &str) {
+        let mut state = self.lock();
+        state.guests.get_mut(&vmid).unwrap().pending.remove(key);
     }
 
     pub fn move_to_pool(&self, vmid: u32, pool: Option<&str>) {
@@ -1279,6 +1286,7 @@ impl State {
                 let mut config = guest.config.clone();
                 if !is_current {
                     config.extend(guest.pending.clone());
+                    config.retain(|_, value| !value.is_empty());
                 }
                 let mut shown: Map<String, Value> = config
                     .into_iter()
@@ -1822,6 +1830,16 @@ impl State {
     fn apply(&mut self, vmid: u32, key: &str) {
         let guest = self.guests.get_mut(&vmid).unwrap();
         let value = guest.pending.remove(key).unwrap();
+        if value.is_empty() {
+            if let Some(old) = guest
+                .config
+                .remove(key)
+                .and_then(|old| volume_in(key, &old))
+            {
+                self.keep_unused(vmid, old);
+            }
+            return;
+        }
         let new = volume_in(key, &value);
         let old = guest.config.insert(key.into(), value);
         guest.tidy();

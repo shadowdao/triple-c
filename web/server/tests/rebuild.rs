@@ -622,6 +622,52 @@ async fn a_data_disk_that_was_taken_out_stops_everything() {
     }
 }
 
+/// Any change to a VM that is off makes all that is pending, so there is none.
+#[tokio::test]
+async fn a_data_disk_that_is_about_to_go_stops_everything() {
+    let (site, before) = at("replace").await;
+    site.proxmox.set_pending(FIRST, "scsi1", "");
+    site.proxmox.set(FIRST, "protection", "0");
+    let config = site.proxmox.config(FIRST);
+    let worker = site.worker();
+    soon(async {
+        while !shown(&site, &before).await.1.contains("administrator") {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    assert_eq!(site.proxmox.config(FIRST), config);
+    site.proxmox.unset_pending(FIRST, "scsi1");
+    site.proxmox.keep_again();
+    assert_eq!(ended(site.pool(), before.system).await.0, "failed");
+    worker.stop().await;
+    assert_old(&site, &before, "").await;
+    site.finish().await;
+}
+
+/// Somebody else has an unused disk in the VM too, and in the first slot.
+#[tokio::test]
+async fn nothing_but_the_old_os_disk_is_ever_destroyed() {
+    let (site, before) = asked().await;
+    site.proxmox.refuse("protection=0", usize::MAX);
+    let worker = site.worker();
+    reaches(&site, &before, "clean").await;
+    worker.kill().await;
+    expire_leases(site.pool()).await;
+    let theirs = format!("{STORAGE}:vm-{FIRST}-disk-9");
+    assert_eq!(site.proxmox.config(FIRST)["unused0"], before.os);
+    site.proxmox.set(FIRST, "unused0", &theirs);
+    site.proxmox.write(&theirs, b"theirs");
+    site.proxmox.set(FIRST, "unused1", &before.os);
+    site.proxmox.recover();
+    succeeds(&site, &before).await;
+    assert_eq!(site.proxmox.destroyed(), [&*before.os]);
+    assert_eq!(site.proxmox.read(&theirs).as_deref(), Some(&b"theirs"[..]));
+    assert_eq!(site.proxmox.config(FIRST)["unused0"], theirs);
+    assert_kept(&site, &before, "");
+    site.finish().await;
+}
+
 /// Its data is lost, and nothing here can change that.
 #[tokio::test]
 async fn a_vm_that_is_gone_ends_the_job() {
