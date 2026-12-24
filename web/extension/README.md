@@ -162,6 +162,9 @@ makes `triple-c-sign-in-VERSION-chromium.zip` and `triple-c-sign-in-VERSION-fire
 service's owner publishes under an account of their own. Raise `version` in `src/manifest.json` for every upload. A file that is new in `src/` has to be named in the script.
 What follows was read on 2026-12-24; check it again before you pay or publish.
 
+Tell the service where they are, and it offers them to its users:
+[web/README.md](../README.md#the-browser-extension).
+
 **[STORES.md](STORES.md) goes through both forms step by step, with the texts to enter.**
 
 ### Chrome Web Store, unlisted
@@ -229,6 +232,9 @@ makes the packages and tries them in a real Chromium and a real Firefox, both wi
 provider, the service and a program on `localhost`. It needs `python3`, `openssl`, `curl`, `tar` and `xz`, and fetches the rest. The
 versions of Firefox and geckodriver, with their checksums, are in the script; that of Playwright is the one of
 [`web/e2e/page`](../e2e/page).
+
+With the PostgreSQL of `TCW_TEST_DATABASE_URL` (see [web/README.md](../README.md#development)) it then starts the service
+itself, and both browsers bring a sign-in through its `/finish` to a program on a system that is not real.
 
 What these tests cannot do:
 

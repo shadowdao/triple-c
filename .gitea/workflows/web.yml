@@ -128,6 +128,7 @@ jobs:
       - name: Test the browser extension
         timeout-minutes: 12
         run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
           EXTENSION_DIR=$(mktemp -d "${RUNNER_TEMP:-/tmp}/tcw-ci-extension-XXXXXX")
           echo "EXTENSION_DIR=$EXTENSION_DIR" >> "$GITHUB_ENV"
           web/extension/tests/run.sh "$EXTENSION_DIR"

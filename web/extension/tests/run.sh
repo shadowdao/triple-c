@@ -77,3 +77,11 @@ for browser in chromium firefox; do
     python3 -m zipfile -e "$file" "$unpacked"
     timeout 600 node "$here/tests.mjs" "$directory" "$browser" "$unpacked" "$file" ${2:+"$2"}
 done
+
+# With the service itself, for which it needs a database.
+if [ -n "${TCW_TEST_DATABASE_URL:-}" ] && [ -z "${2:-}" ]; then
+    cd "$here/../../server"
+    EXTENSION_DIR=$directory cargo test --locked --test extension -- --ignored --test-threads 1 --nocapture
+else
+    echo "not tested with the service itself: that needs TCW_TEST_DATABASE_URL, and all tests"
+fi
