@@ -47,6 +47,16 @@ pub async fn terminal_script() -> impl IntoResponse {
     file(SCRIPT, include_str!("../../static/terminal.js"))
 }
 
+/// Creating a system, and the settings of one.
+pub async fn manage_script() -> impl IntoResponse {
+    file(SCRIPT, include_str!("../../static/manage.js"))
+}
+
+/// The list of systems, and which part of the page is shown.
+pub async fn systems_script() -> impl IntoResponse {
+    file(SCRIPT, include_str!("../../static/systems.js"))
+}
+
 pub async fn xterm() -> impl IntoResponse {
     file(SCRIPT, include_str!("../../static/vendor/xterm/xterm.js"))
 }

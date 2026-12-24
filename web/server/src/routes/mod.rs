@@ -116,6 +116,18 @@ pub fn table() -> Vec<Route> {
             Access::Public,
             get(page::terminal_script),
         ),
+        route(
+            Method::GET,
+            "/manage.js",
+            Access::Public,
+            get(page::manage_script),
+        ),
+        route(
+            Method::GET,
+            "/systems.js",
+            Access::Public,
+            get(page::systems_script),
+        ),
         route(Method::GET, "/xterm.js", Access::Public, get(page::xterm)),
         route(
             Method::GET,

@@ -1,0 +1,436 @@
+"use strict";
+
+// The list of the user's systems, and which part of the page is shown: the list,
+// creating a system (#new), or the settings of one (#system=ID). As in the other
+// scripts, all that comes from the service is put into the page as text only.
+
+// How often what is shown is looked at again: while something is under way, and
+// otherwise. Not at all while nobody sees the page.
+const SOON = 3 * 1000;
+const LATER = 30 * 1000;
+
+const STATES = new Map([
+  ["creating", "Being created"],
+  ["starting", "Starting"],
+  ["running", "Running"],
+  ["unreachable", "Not connected"],
+  ["stopping", "Stopping"],
+  ["stopped", "Stopped"],
+  ["rebuilding", "Being rebuilt"],
+  ["deleting", "Being deleted"],
+  ["failed", "Cannot be used"],
+]);
+const UNDER_WAY = new Set(["creating", "starting", "stopping", "rebuilding", "deleting"]);
+
+// The steps of a creation, in their order.
+const CREATION = new Map([
+  ["reserve", "Reserving a place"],
+  ["clone", "Copying its disk"],
+  ["configure", "Setting its processor, memory and network"],
+  ["data_disk", "Adding the disk for your files"],
+  ["firewall", "Setting up its firewall"],
+  ["start", "Starting the machine"],
+  ["enrol", "Waiting for it to connect"],
+  ["verify", "Checking that it works"],
+]);
+// Those that are not a part of it, or of a rebuild.
+const OTHER_STEPS = new Map([
+  ["remove", "This did not work. What there is of the machine is being removed"],
+  ["set_up", "Starting its set-up"],
+  ["prepare", "Checking that it can be rebuilt"],
+  ["off", "Switching the old machine off"],
+  ["replace", "Replacing its system disk"],
+  ["activate", "Changing over to the new machine"],
+  ["shut_out", "This did not work. The new machine is being shut out"],
+  ["restore", "This did not work. The old machine is being put back"],
+  ["restart", "This did not work. The old machine is being started again"],
+]);
+// After this long a creation is slower than usual.
+const LONG = 5 * 60 * 1000;
+
+function setText(place, text) {
+  // Or it would be read out again.
+  if (place.textContent !== text) place.textContent = text;
+}
+
+// Looking again
+
+// What is looked at again and again, until something else is shown.
+let following = null;
+let nextLook = 0;
+
+function follow(mine, look, show, isBusy) {
+  following = { mine, look, show, isBusy, isSoon: false, running: null, more: false, hasFailed: false };
+}
+
+function planLook() {
+  clearTimeout(nextLook);
+  if (!following || listing !== following.mine || document.hidden) return;
+  nextLook = setTimeout(lookAgain, following.isSoon ? SOON : LATER);
+}
+
+// Looks now. Resolves once something is shown that was asked for after the call.
+function lookAgain() {
+  const mine = following;
+  if (!mine || listing !== mine.mine) return Promise.resolve();
+  clearTimeout(nextLook);
+  mine.more = true;
+  mine.running ??= (async () => {
+    while (mine.more && listing === mine.mine) {
+      mine.more = false;
+      await showNow(mine);
+    }
+    mine.running = null;
+    if (following === mine) planLook();
+  })();
+  return mine.running;
+}
+
+async function showNow(mine) {
+  try {
+    const found = await mine.look();
+    if (listing !== mine.mine) return;
+    // Signed out.
+    if (!found) {
+      following = null;
+      return;
+    }
+    if (mine.hasFailed) say("");
+    mine.hasFailed = false;
+    mine.isSoon = mine.isBusy(found);
+    mine.show(found);
+  } catch (error) {
+    if (listing !== mine.mine) return;
+    mine.hasFailed = true;
+    say(`What you see may be old: ${error.message}. It is tried again.`, "wait");
+  }
+}
+
+// These must ask only for what does not count as use of the session.
+async function lookAtList() {
+  return ask("/api/systems");
+}
+
+async function lookAtSystem(path) {
+  const found = await Promise.all([ask(path), ask(`${path}/setup`)]);
+  return found.includes(null) ? null : found;
+}
+
+function isUnderWay(system) {
+  return UNDER_WAY.has(stateOf(system)) || system.step !== null;
+}
+
+// One that was just started and then shut out does not connect.
+function stateOf({ state, step, is_shut_out }) {
+  return state === "starting" && step === null && is_shut_out ? "unreachable" : state;
+}
+
+// One system
+
+function changeAndLook(method, path) {
+  return change(method, path).then(async (answer) => {
+    if (answer) await lookAgain();
+    return answer;
+  });
+}
+
+// What an owner can do about the state, or has to know.
+function advice({ state, size, is_shut_out }, isInList) {
+  const inSettings = isInList ? " in its settings" : " below";
+  switch (state) {
+    case "starting":
+      return "It connects by itself, usually in less than a minute.";
+    case "stopping":
+      return "It has some time to shut down by itself.";
+    case "stopped":
+      return "Its files are kept. Start it to use its terminals.";
+    case "rebuilding":
+      return "It goes on if you close this page.";
+    case "deleting":
+      return "Its machine and its data are being destroyed. It leaves the list when that is done.";
+    case "failed":
+      return `You can delete it${inSettings} and create another. If this happens again, ask an administrator.`;
+    case "unreachable":
+      if (is_shut_out) return `It was disconnected, and its machine is shut out. What you can do is${inSettings}.`;
+      return size
+        ? "It should be connected, and is not. It may come back by itself within some minutes. If not, stop it and start it again: its files are kept."
+        : "Its terminals are shown when it is connected.";
+    default:
+      return "";
+  }
+}
+
+function describeError({ state, step, error }) {
+  if (!error) return "";
+  if (state === "failed") return sentence(error);
+  if (step !== null && step !== "remove") return `It is tried again, because of this: ${sentence(error)}`;
+  return `The last thing done with it failed: ${sentence(error)}`;
+}
+
+function describeStep({ state, step }) {
+  const at = [...CREATION.keys()].indexOf(step);
+  if (step === null) return "Waiting for its turn.";
+  const text = CREATION.get(step) ?? OTHER_STEPS.get(step) ?? "Working on it";
+  return state === "creating" && at >= 0 ? `Step ${at + 1} of ${CREATION.size}: ${text}.` : `${text}.`;
+}
+
+function describeTime(created_at) {
+  const taken = Date.now() - new Date(created_at);
+  if (taken > LONG) return "This takes longer than usual. It goes on if you close this page.";
+  const minutes = Math.floor(taken / 60000);
+  const since = minutes < 1 ? "less than a minute ago" : `${minutes} min ago`;
+  return `This usually takes 2 to 3 minutes. It began ${since}, and goes on if you close this page.`;
+}
+
+// A system: what it does and what can be done with it, and its terminals. In
+// the list its name is the heading. Returns what shows it as it is later.
+function addSystem(place, first, heading = null) {
+  const path = `/api/systems/${encodeURIComponent(first.id)}`;
+  const section = added(place, "section", "", "system");
+  const about = added(section, "div", "", "about");
+  added(about, "h2", heading ?? first.name);
+  const state = added(about, "p", "", "state");
+  state.role = "status";
+  const size = added(about, "p", "", "seen");
+  const seen = added(about, "p", "", "seen");
+  const actions = added(about, "div", "", "actions");
+  const problem = addProblem(about);
+  let settings = null;
+
+  const side = added(section, "div", "", "terminals");
+  const error = added(side, "p", "", "problem");
+  const step = added(side, "p", "", "step");
+  const progress = added(side, "progress", "");
+  progress.max = CREATION.size;
+  progress.ariaLabel = `Creating ${first.name}`;
+  const hint = added(side, "p", "", "none");
+  const terminals = added(side, "div", "", "terminals");
+
+  const start = addedButton(actions, "Start", "", () =>
+    once(start, "Starting", problem, "It was not started", () => changeAndLook("POST", `${path}/start`)),
+  );
+  const stop = addedButton(actions, "Stop", "", () =>
+    confirmFirst({
+      title: `Stop ${first.name}?`,
+      texts: [
+        "Everything that runs in it ends, also what runs in its terminals. Its files are kept, and you can start it again at any time.",
+      ],
+      action: "Stop it",
+      doing: "Stopping",
+      run: () => changeAndLook("POST", `${path}/stop`),
+    }),
+  );
+  if (!heading) {
+    settings = added(actions, "a", "Settings", "button");
+    settings.href = `#system=${encodeURIComponent(first.id)}`;
+    settings.ariaLabel = `Settings of ${first.name}`;
+  }
+
+  let listAgain = null;
+  let lastStep = null;
+  const update = (now) => {
+    const system = { ...now, state: stateOf(now) };
+    const isCreating = system.state === "creating";
+    const isRunning = system.state === "running";
+    state.dataset.state = system.state;
+    setText(state, STATES.get(system.state) ?? system.state);
+    setText(size, system.size ? `${sizeInWords(system.size)}.` : "");
+    const wasSeen = system.last_seen && !system.connected;
+    setText(seen, wasSeen ? `Last connected ${moment(system.last_seen)}.` : "");
+    setText(error, describeError(system));
+
+    const hasSteps = isCreating || system.state === "rebuilding" || (isRunning && system.step === "set_up");
+    setText(step, hasSteps ? describeStep(system) : "");
+    progress.hidden = !isCreating || system.step === "remove";
+    progress.value = Math.max(0, [...CREATION.keys()].indexOf(system.step));
+    setText(hint, isCreating ? describeTime(system.created_at) : advice(system, !heading));
+
+    const hadFocus = [start, stop].includes(document.activeElement);
+    start.hidden = !system.size || system.state !== "stopped";
+    stop.hidden =
+      !system.size || !(["running", "unreachable"].includes(system.state) || (system.state === "starting" && !system.step));
+    if (hadFocus && document.activeElement.hidden) (settings ?? element("title")).focus();
+
+    if (!isRunning) {
+      terminals.replaceChildren();
+      listAgain = null;
+    } else if (!listAgain) {
+      listAgain = addTerminals(terminals, system);
+    } else if (lastStep === "set_up" && system.step === null) {
+      // There is one more.
+      listAgain();
+    }
+    lastStep = system.step;
+  };
+  update(first);
+  return { section, update };
+}
+
+// The list
+
+async function addNoSystems(place) {
+  const section = added(place, "section", "", "no-systems");
+  added(section, "h2", "You have no systems yet");
+  added(section, "p", "A system is a machine of your own that runs Claude Code and shell terminals. It goes on when you close this page.");
+  const mine = listing;
+  let sizes = null;
+  let allowance = null;
+  try {
+    // Once only, since this counts as use of the session.
+    [sizes, allowance] = await Promise.all([ask("/api/sizes"), ask("/api/me/limits")]);
+  } catch {
+    // The form says what is wrong.
+  }
+  if (listing !== mine) return;
+  if (sizes?.length === 0 && allowance) {
+    added(section, "p", noSizes(allowance));
+    return;
+  }
+  const create = added(section, "a", "Create your first system", "button primary");
+  create.href = "#new";
+}
+
+// Shows the systems as they are now. What is there already stays, with what
+// somebody is typing in it.
+function showSystems(place, cards, systems) {
+  element("new").hidden = systems.length === 0;
+  const none = place.querySelector(".no-systems");
+  if (systems.length === 0 && !none) addNoSystems(place);
+  if (systems.length > 0) none?.remove();
+  const ids = new Set(systems.map(({ id }) => id));
+  for (const [id, card] of cards) {
+    if (ids.has(id)) continue;
+    if (card.section.contains(document.activeElement)) element("title").focus();
+    card.section.remove();
+    cards.delete(id);
+  }
+  systems.forEach((system, index) => {
+    const card = cards.get(system.id) ?? addSystem(place, system);
+    if (cards.has(system.id)) card.update(system);
+    cards.set(system.id, card);
+    if (place.children[index] !== card.section) place.insertBefore(card.section, place.children[index]);
+  });
+}
+
+async function showList() {
+  const mine = begin("Systems", true);
+  say("Loading your systems.", "busy");
+  try {
+    const systems = await lookAtList();
+    if (listing !== mine || !systems) return;
+    say("");
+    const attention = added(element("systems"), "div", "");
+    const place = added(element("systems"), "div", "");
+    const cards = new Map();
+    const show = (found) => showSystems(place, cards, found);
+    show(systems);
+    follow(mine, lookAtList, show, (found) => found.some(isUnderWay));
+    following.isSoon = systems.some(isUnderWay);
+    planLook();
+    addAttention(attention, mine);
+  } catch (error) {
+    if (listing === mine) say(`The systems cannot be listed: ${error.message}.`, "stop");
+  }
+}
+
+// What an admin should look at. It only says what there is: a machine that
+// nobody here knows may well be somebody's.
+function attentionOf(platforms, systems) {
+  const named = new Map(systems.map(({ id, name, owner }) => [id, `${name} (${owner.label})`]));
+  const found = [];
+  for (const { name, unreachable_since, unreachable_node, unknown_guests, out_of_sight } of platforms) {
+    if (unreachable_since) {
+      const what = unreachable_node ? `Its node ${unreachable_node}` : "Proxmox";
+      found.push(`${name}: ${what} has not answered as it should since ${moment(unreachable_since)}.`);
+    }
+    for (const guest of unknown_guests ?? []) {
+      const what = guest.name ? `${guest.vmid} (${guest.name})` : guest.vmid;
+      const why = guest.reason ? `: ${guest.reason}` : "";
+      found.push(`${name}: no system here has the VM ${what}${why}. It may be somebody's.`);
+    }
+    for (const { system, vmid } of out_of_sight ?? []) {
+      found.push(
+        `${name}: the VM ${vmid} of ${named.get(system) ?? "a system"} cannot be seen. The token may have lost its rights, or the VM is no longer in the pool.`,
+      );
+    }
+  }
+  for (const { id, leftovers } of systems) {
+    for (const { volume, since, error } of leftovers ?? []) {
+      const why = error ? ` The last try failed: ${sentence(error)}` : "";
+      found.push(
+        `The old disk ${volume} of ${named.get(id)} is left since ${moment(since)}. The service removes it by itself.${why}`,
+      );
+    }
+  }
+  return found;
+}
+
+async function addAttention(place, mine) {
+  try {
+    const me = await ask("/api/me");
+    if (!me?.is_admin) return;
+    // Once only: these count as use of the session.
+    const [platforms, systems] = await Promise.all([ask("/api/platforms"), ask("/api/admin/systems")]);
+    if (listing !== mine || !platforms || !systems) return;
+    const found = attentionOf(platforms, systems);
+    if (found.length === 0) return;
+    const section = added(place, "section", "", "attention");
+    added(section, "h2", "For administrators: this needs a look");
+    const list = added(section, "ul", "");
+    for (const text of found) added(list, "li", text);
+  } catch (error) {
+    if (listing !== mine) return;
+    added(place, "p", `Whether a platform needs attention is not known: ${error.message}.`, "none");
+  }
+}
+
+// Which part is shown
+
+// Leaves what was shown. What is made for the new part has to belong to what
+// this returns, or is dropped.
+function begin(title, isList = false) {
+  leave();
+  const mine = {};
+  listing = mine;
+  following = null;
+  clearTimeout(nextLook);
+  // A question about something that is left.
+  document.querySelector("dialog")?.close();
+  element("title").textContent = title;
+  element("place").textContent = "";
+  element("list").textContent = isList ? "Refresh" : "All systems";
+  element("new").hidden = true;
+  document.title = `${title} - Triple-C`;
+  element("sign-in").hidden = true;
+  element("systems").replaceChildren();
+  return mine;
+}
+
+function goToList() {
+  if (location.hash) history.pushState(null, "", location.pathname);
+  const list = showList();
+  // After a question that was closed has given the focus back.
+  element("title").focus();
+  return list;
+}
+
+function showPart() {
+  const part = location.hash.slice(1);
+  if (part === "new") return showCreation();
+  if (part.startsWith("system=")) return showSettings(part.slice("system=".length));
+  return showList();
+}
+
+element("list").addEventListener("click", () => {
+  if (location.hash) history.pushState(null, "", location.pathname);
+  showList();
+});
+window.addEventListener("hashchange", () => {
+  showPart();
+  element("title").focus();
+});
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) clearTimeout(nextLook);
+  else lookAgain();
+});
+showPart();

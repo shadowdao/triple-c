@@ -1,7 +1,7 @@
 "use strict";
 
-// Lists the user's systems with their terminals, and creates and attaches to
-// one. Names, and all else that comes from the service or a system, are put into the
+// Attaches to terminals, and lists and creates those of a system. What the
+// other scripts of the page need too is here as well. Names, and all else that comes from the service or a system, are put into the
 // page as text only, never as HTML.
 
 // The service takes no larger message.
@@ -24,6 +24,8 @@ const KINDS = new Map([
   ["claude", "Claude Code"],
   ["bash", "Shell"],
 ]);
+// One that only the service starts.
+const SET_UP_KIND = "setup";
 // The longest name of a terminal that the service takes.
 const MAX_NAME = 80;
 
@@ -61,7 +63,8 @@ const encoder = new TextEncoder();
 // it goes. What belongs to one never uses this to find its connection: it may
 // be about another by then.
 let shown = null;
-// The list that is being made, if there is one. An older one is dropped.
+// The list or form that is shown, or being made, if there is one. What belongs
+// to an older one is dropped.
 let listing = null;
 
 // `tone` is how it looks: "ok", "busy", "wait" (it goes on by itself) or "stop"
@@ -258,6 +261,7 @@ function openTerminal(path, name, place = "") {
   element("title").textContent = name;
   element("place").textContent = place;
   element("list").textContent = "All systems";
+  element("new").hidden = true;
   document.title = `${name} - Triple-C`;
   element("systems").replaceChildren();
   box.hidden = false;
@@ -275,12 +279,27 @@ async function ask(path, options = {}) {
     signedOut();
     return null;
   }
-  // A proxy in between answers with something else.
-  const answer = await response.json().catch(() => null);
+  const text = await response.text().catch(() => null);
+  // Changes that go on after the answer, or have nothing to say.
+  if (text === "" && (response.status === 202 || response.status === 204)) return {};
+  let answer = null;
+  try {
+    answer = JSON.parse(text);
+  } catch {
+    // A proxy in between answers with something else.
+  }
   if (!response.ok || answer === null) {
-    throw new Error(answer?.error ?? `the service answered ${response.status}`);
+    const wait = response.status === 429 && Number(response.headers.get("retry-after"));
+    const when = wait ? ` (in ${wait} s)` : "";
+    throw new Error((answer?.error ?? `the service answered ${response.status}`) + when);
   }
   return answer;
+}
+
+function change(method, path, body) {
+  if (body === undefined) return ask(path, { method });
+  const headers = { "content-type": "application/json" };
+  return ask(path, { method, headers, body: JSON.stringify(body) });
 }
 
 function added(parent, tag, text, className = "") {
@@ -298,44 +317,64 @@ function addedButton(parent, text, className, onClick) {
   return button;
 }
 
-async function listTerminals(system, place) {
+function kindName(kind) {
+  return KINDS.get(kind) ?? (kind === SET_UP_KIND ? "Set-up" : kind);
+}
+
+// The terminals of a system that is connected, and the form for a new one.
+// Returns what lists them again.
+function addTerminals(place, system) {
   const path = `/api/systems/${encodeURIComponent(system.id)}/terminals`;
   const open = (id, kind, name) =>
     openTerminal(
       `${path}/${encodeURIComponent(id)}`,
       name ?? "Unnamed",
-      `${KINDS.get(kind) ?? kind} on ${system.name}`,
+      `${kindName(kind)} on ${system.name}`,
     );
-  const loading = added(place, "p", "Loading terminals.", "none");
-  try {
-    const terminals = await ask(path);
-    if (terminals?.length === 0) added(place, "p", "No terminals.", "none");
-    for (const { id, kind, name, attached } of terminals ?? []) {
-      const row = addedButton(place, "", "terminal-row", () => open(id, kind, name));
-      added(row, "span", name ?? "Unnamed", "name");
-      // The spaces are for those who hear it.
-      row.append(" ");
-      added(row, "span", KINDS.get(kind) ?? kind, "kind");
-      row.append(" ");
-      if (attached) added(row, "span", "Attached", "attached");
+  const rows = added(place, "div", "", "rows");
+  added(rows, "p", "Loading terminals.", "none");
+  const mine = listing;
+  let hasForm = false;
+  const load = async () => {
+    try {
+      const terminals = await ask(path);
+      if (!terminals || listing !== mine) return;
+      rows.replaceChildren();
+      if (terminals.length === 0) added(rows, "p", "No terminals.", "none");
+      for (const { id, kind, name, attached } of terminals) {
+        const row = addedButton(rows, "", "terminal-row", () => open(id, kind, name));
+        added(row, "span", name ?? "Unnamed", "name");
+        // The spaces are for those who hear it.
+        row.append(" ");
+        added(row, "span", kindName(kind), "kind");
+        row.append(" ");
+        if (attached) added(row, "span", "Attached", "attached");
+      }
+      if (!hasForm) addCreation(place, path, open, load);
+      hasForm = true;
+    } catch (error) {
+      rows.replaceChildren();
+      added(rows, "p", `The terminals cannot be listed: ${error.message}.`, "problem");
     }
-    if (terminals) addCreation(place, path, open);
-  } catch (error) {
-    added(place, "p", `The terminals cannot be listed: ${error.message}.`, "problem");
-  } finally {
-    loading.remove();
-  }
+  };
+  load();
+  return load;
 }
 
 // A button, and the form it opens.
-function addCreation(place, path, open) {
+function addCreation(place, path, open, load) {
   const form = document.createElement("form");
   const show = (isShown) => {
     form.hidden = !isShown;
     button.hidden = isShown;
     (isShown ? input : button).focus();
   };
-  const button = addedButton(place, "New terminal", "", () => show(true));
+  const button = addedButton(place, "New terminal", "", () => {
+    without.textContent = "";
+    show(true);
+  });
+  const without = added(place, "p", "", "problem");
+  without.role = "alert";
   form.className = "new-terminal";
   form.hidden = true;
 
@@ -372,13 +411,15 @@ function addCreation(place, path, open) {
     submit.disabled = true;
     submit.textContent = "Creating";
     try {
-      const created = await ask(path, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ kind, name }),
-      });
+      const created = await change("POST", path, { kind, name });
       // Not if the user has gone somewhere else meanwhile.
-      if (created && listing === mine) open(created.id, kind, name);
+      if (!created || listing !== mine) return;
+      if (!created.git_problem) return open(created.id, kind, name);
+      // In the terminal nobody would read it.
+      await load();
+      form.reset();
+      show(false);
+      without.textContent = `"${name}" was created, but without your git secrets: ${created.git_problem}.`;
     } catch (error) {
       problem.textContent = `The terminal was not created: ${error.message}.`;
     } finally {
@@ -387,55 +428,6 @@ function addCreation(place, path, open) {
     }
   });
   place.append(form);
-}
-
-function addSystem(place, system) {
-  const section = added(place, "section", "", "system");
-  const about = added(section, "div", "");
-  added(about, "h2", system.name);
-  added(about, "p", system.connected ? "Online" : "Offline", system.connected ? "state online" : "state");
-  const terminals = added(section, "div", "", "terminals");
-  if (system.connected) {
-    listTerminals(system, terminals);
-    return;
-  }
-  const seen = system.last_seen && new Date(system.last_seen);
-  const when = seen && seen.toLocaleString([], { dateStyle: "medium", timeStyle: "short" });
-  added(about, "p", when ? `Last online ${when}` : "Has never been online", "seen");
-  added(terminals, "p", "Its terminals are shown when it is online.", "none");
-}
-
-function addNoSystems(place) {
-  const section = added(place, "section", "", "no-systems");
-  added(section, "h2", "You have no systems yet");
-  added(
-    section,
-    "p",
-    "A system is a machine of yours that runs Claude Code and shell terminals. Machines cannot be added from here yet. One that is connected to your account appears here.",
-  );
-}
-
-async function showList() {
-  leave();
-  const mine = {};
-  listing = mine;
-  element("title").textContent = "Systems";
-  element("place").textContent = "";
-  element("list").textContent = "Refresh";
-  document.title = "Systems - Triple-C";
-  element("sign-in").hidden = true;
-  say("Loading your systems.", "busy");
-  const place = element("systems");
-  place.replaceChildren();
-  try {
-    const systems = await ask("/api/systems");
-    if (listing !== mine || !systems) return;
-    say("");
-    if (systems.length === 0) addNoSystems(place);
-    for (const system of systems) addSystem(place, system);
-  } catch (error) {
-    if (listing === mine) say(`The systems cannot be listed: ${error.message}.`, "stop");
-  }
 }
 
 // Ctrl+C copies what is selected, and otherwise goes to the terminal. Ctrl+V
@@ -460,10 +452,8 @@ new ResizeObserver(() => box.hidden || shown?.fit.fit()).observe(box);
 for (const kind of ["keydown", "paste", "compositionend", "pointerdown", "wheel"]) {
   box.addEventListener(kind, noteUse, { capture: true, passive: true });
 }
-element("list").addEventListener("click", showList);
 element("again").addEventListener("click", () => {
   say("Attaching.", "busy");
   attach(shown);
   shown.term.focus();
 });
-showList();

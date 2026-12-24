@@ -29,6 +29,8 @@ async fn the_page_and_its_script_are_served_with_their_types() {
         ("/shell.js", "text/javascript; charset=utf-8"),
         ("/terminal", "text/html; charset=utf-8"),
         ("/terminal.js", "text/javascript; charset=utf-8"),
+        ("/manage.js", "text/javascript; charset=utf-8"),
+        ("/systems.js", "text/javascript; charset=utf-8"),
         ("/xterm.js", "text/javascript; charset=utf-8"),
         ("/xterm-addon-fit.js", "text/javascript; charset=utf-8"),
         ("/xterm.css", "text/css; charset=utf-8"),
@@ -93,6 +95,8 @@ async fn the_pages_need_nothing_from_elsewhere() {
         "/shell.js",
         "/terminal",
         "/terminal.js",
+        "/manage.js",
+        "/systems.js",
         "/auth/callback",
     ] {
         let reply = get(path).await;
@@ -106,7 +110,13 @@ async fn the_pages_need_nothing_from_elsewhere() {
 /// What the provider, the service and a system say is only ever text.
 #[tokio::test]
 async fn the_scripts_make_no_html() {
-    for path in ["/app.js", "/shell.js", "/terminal.js"] {
+    for path in [
+        "/app.js",
+        "/shell.js",
+        "/terminal.js",
+        "/manage.js",
+        "/systems.js",
+    ] {
         let script = get(path).await;
         for unsafe_way in UNSAFE_WAYS {
             assert!(!script.text().contains(unsafe_way), "{path}: {unsafe_way}");
@@ -129,6 +139,57 @@ async fn the_page_says_why_it_is_not_attached() {
     }
 }
 
+/// An owner is told of a state in words, not in the API's.
+#[tokio::test]
+async fn the_page_has_words_for_every_state_and_step() {
+    use triple_c_web::machines::SystemState::*;
+    let script = get("/systems.js").await;
+    let has = |name: &str| script.text().contains(&format!("\n  [\"{name}\", "));
+    for state in [
+        Creating,
+        Starting,
+        Running,
+        Unreachable,
+        Stopping,
+        Stopped,
+        Rebuilding,
+        Deleting,
+        Failed,
+    ] {
+        assert!(has(state.as_str()), "{}", state.as_str());
+    }
+    // Up to the last of them. What follows is what a job notes.
+    let source = include_str!("../src/machines/create.rs");
+    let (names, _) = source.split_once("const ASKED").unwrap();
+    let steps: Vec<&str> = names
+        .lines()
+        .filter_map(|line| line.strip_prefix("const ")?.split('"').nth(1))
+        .collect();
+    assert_eq!(steps.len(), 9, "{steps:?}");
+    for step in steps {
+        assert!(has(step), "{step}");
+    }
+}
+
+/// Everything else counts as use of the session, which would then not end while
+/// the page is open.
+#[tokio::test]
+async fn the_page_asks_by_itself_only_for_what_is_no_use_of_the_session() {
+    let script = get("/systems.js").await;
+    let looks: Vec<&str> = script
+        .text()
+        .split("async function look")
+        .skip(1)
+        .map(|rest| rest.split_once("\n}\n").unwrap().0)
+        .collect();
+    assert_eq!(looks.len(), 2);
+    for call in looks.iter().flat_map(|look| look.split("ask(").skip(1)) {
+        let (path, _) = call.split_once(')').unwrap();
+        let paths = [r#""/api/systems""#, "path", "`${path}/setup`"];
+        assert!(paths.contains(&path), "{path}");
+    }
+}
+
 /// xterm.js puts its colours and sizes into style elements of its own.
 #[tokio::test]
 async fn only_the_terminal_page_allows_inline_styles_and_none_inline_scripts() {
@@ -141,6 +202,8 @@ async fn only_the_terminal_page_allows_inline_styles_and_none_inline_scripts() {
         "/auth/callback",
         "/terminal",
         "/terminal.js",
+        "/manage.js",
+        "/systems.js",
         "/terminal/",
         "/x",
     ] {
@@ -175,6 +238,8 @@ async fn the_terminal_page_has_its_scripts_and_nothing_inline() {
         "/xterm-addon-fit.js",
         "/shell.js",
         "/terminal.js",
+        "/manage.js",
+        "/systems.js",
     ];
     assert_eq!(page.matches("<script").count(), scripts.len());
     for script in scripts {

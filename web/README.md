@@ -3,9 +3,9 @@
 A multi-user version of Triple-C that runs in a browser. It is being built in stages. So far there
 is sign-in through your identity provider, users, teams, stored secrets, an activity log, and
 terminals on systems that connect to the service with the [connector](connector/README.md). It
-creates, starts, stops and deletes systems as VMs on Proxmox, but has no page for that yet. `/` is
-the sign-in page, and `/terminal` has your systems and their terminals; everything else is in the JSON
-API under `/api/`.
+creates, starts, stops and deletes systems as VMs on Proxmox. `/` is the sign-in page, and
+`/terminal` has your systems: creating and managing them, and their terminals. Everything else, such
+as platforms, limits and saving secrets, is in the JSON API under `/api/`.
 
 It is one container (`triple-c-web`) with a PostgreSQL database, behind your reverse proxy. It has
 no TLS of its own and writes no files.
@@ -785,3 +785,5 @@ needs `http://localhost:8080/auth/callback` as a redirect URI.
 The pages are plain files in `server/static/`, with no build step. `app.css` has the look of all of
 them, as custom properties that share their names with the desktop app's. `shell.js` is for the top of
 every page for signed-in users; a new part of the service gets a link in that page's `<nav>`.
+`/terminal` has three more, which share their names: `terminal.js` attaches to terminals, `systems.js`
+has the list of systems, and `manage.js` has the form for a new one and the settings of one.
