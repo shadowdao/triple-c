@@ -565,6 +565,7 @@ async fn delete_system(
     let revoked = systems::revoke_all(&mut tx, system.id).await?;
     let actor = Actor::from(user);
     let kind = JobKind::Delete;
+    set_up::go_ahead(&mut tx, system.id).await?;
     jobs::enqueue(&mut tx, system.id, kind, json!({}), actor.clone()).await?;
     let entry = Entry {
         actor,

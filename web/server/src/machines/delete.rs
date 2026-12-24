@@ -24,7 +24,7 @@ use super::work::{
     forget, internal, is_enough, is_unlocked, refused, unknown_disk, MachineWork, Place, Proven,
     Tried,
 };
-use super::Machine;
+use super::{set_up, Machine};
 use crate::jobs::{self, Job, JobKind, Next, Phase, Running, StepError, To};
 use crate::proxmox::{Change, NotOurs, Power};
 use crate::reconcile;
@@ -58,8 +58,8 @@ pub(super) fn limit(_: &Job) -> Option<Duration> {
 }
 
 /// Whether an admin may have the system forgotten, with whatever VM it has, or
-/// why not: if its deletion has failed and nothing but stops came after it. Or
-/// if one is unfinished, in any step, while Proxmox `is_away`: it may be gone
+/// why not: if its deletion has failed and only stops and set-ups came after it.
+/// Or if one is unfinished, in any step, while Proxmox `is_away`: it may be gone
 /// for good. **That deletion is given up here**, and so is a stop that nobody
 /// but the service asked for. Whoever runs it finds that it is not theirs any
 /// more, and changes nothing after that; but a call that was made before may
@@ -69,12 +69,14 @@ pub(crate) async fn may_be_forgotten(
     system: SystemId,
     is_away: bool,
 ) -> anyhow::Result<Result<(), String>> {
+    set_up::go_ahead(tx, system).await?;
     let job = jobs::unfinished(&mut **tx, system).await?;
     let is_being_deleted = job.as_ref().is_some_and(|job| job.kind == JobKind::Delete);
     if !is_being_deleted {
         let may: Option<bool> = sqlx::query_scalar(
             "SELECT kind = 'delete' AND state = 'failed'
-             FROM jobs WHERE system_id = $1 AND finished_at IS NOT NULL AND kind <> 'stop'
+             FROM jobs WHERE system_id = $1 AND finished_at IS NOT NULL
+                 AND kind NOT IN ('stop', 'setup')
              ORDER BY finished_at DESC LIMIT 1",
         )
         .bind(system)

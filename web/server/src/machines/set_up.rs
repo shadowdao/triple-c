@@ -19,7 +19,7 @@ use super::work::{internal, note, noted, MachineWork, Tried};
 use crate::activity::{self, Entry, Outcome};
 use crate::agent::AgentError;
 use crate::error::ApiError;
-use crate::jobs::{Job, JobKind, Next, Running, StepError, To};
+use crate::jobs::{self, Job, JobKind, Next, Running, StepError, To};
 use crate::systems::{System, SystemId};
 use crate::terminals::{self, Kind, TerminalId, MOST_PER_SYSTEM};
 use crate::{git_access, injection};
@@ -209,6 +209,19 @@ impl Last {
 /// Whether all that is left of the job is to start the set-up terminal.
 pub fn is_for(job: &Job) -> bool {
     job.kind == JobKind::SetUp || job.step == SET_UP
+}
+
+/// Lets something else begin on a system that only waits for its set-up
+/// terminal: that job ends here, and the machine is as ready as it was. A
+/// terminal whose start was asked for already may still appear. Call it before
+/// [`jobs::enqueue`], which refuses any other job. The caller has locked the
+/// system.
+pub(crate) async fn go_ahead(tx: &mut Transaction<'_, Postgres>, system: SystemId) -> Result<()> {
+    let job = jobs::unfinished(&mut **tx, system).await?;
+    match job.filter(is_for) {
+        Some(job) => jobs::end_early(tx, &job).await,
+        None => Ok(()),
+    }
 }
 
 /// Why there is no set-up terminal yet.

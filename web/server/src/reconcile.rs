@@ -25,7 +25,7 @@ use uuid::Uuid;
 use crate::activity::{self, Actor, Entry, Outcome};
 use crate::error::ApiError;
 use crate::jobs::{self, JobKind};
-use crate::machines::{self, power, Machine, Power};
+use crate::machines::{self, power, set_up, Machine, Power};
 use crate::platforms::{self, Platform};
 use crate::proxmox::{self, Listed, NodeName, Number, Proxmox, PveError, Vmid};
 use crate::systems::{self, System, SystemId};
@@ -475,13 +475,16 @@ async fn stop_blocked(state: &AppState) -> Result<()> {
          ) failed
          WHERE u.blocked AND m.vmid IS NOT NULL
              AND (m.wanted = 'running' OR m.power = 'running')
+             -- A set-up is no reason to wait: see `set_up::is_for`.
              AND NOT EXISTS (SELECT 1 FROM jobs j
-                 WHERE j.system_id = s.id AND j.state = 'waiting')
+                 WHERE j.system_id = s.id AND j.state = 'waiting'
+                     AND j.kind <> 'setup' AND j.step <> $3)
              AND (failed.count = 0 OR failed.last <= now() - make_interval(secs =>
                  least($1 * 2::float8 ^ least(failed.count - 1, 30), $2)))",
     )
     .bind(TRY_AGAIN.as_secs_f64())
     .bind(TRY_AGAIN_MOST.as_secs_f64())
+    .bind(set_up::SET_UP)
     .fetch_all(&state.pool)
     .await
     .context("cannot look for systems of blocked users")?;
@@ -529,13 +532,15 @@ async fn stop(state: &AppState, system: &System) -> Result<(), ApiError> {
     Ok(())
 }
 
-/// Adds the job and its entry. The caller has locked the system.
+/// Adds the job and its entry, ahead of a set-up that waits. The caller has
+/// locked the system.
 pub(crate) async fn request_stop(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     system: &System,
     actor: Actor,
     detail: serde_json::Value,
 ) -> Result<(), ApiError> {
+    set_up::go_ahead(tx, system.id).await?;
     jobs::enqueue(tx, system.id, JobKind::Stop, json!({}), actor.clone()).await?;
     let entry = Entry {
         actor,

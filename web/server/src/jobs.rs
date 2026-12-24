@@ -252,6 +252,29 @@ pub async fn enqueue(
     })
 }
 
+/// Ends a job that somebody may be running, as if it had just finished. Whoever
+/// runs it finds that it is not theirs any more, and saves nothing of its last
+/// step; but a call that was made before may still take effect. Changes nothing
+/// if the job has left this step or ended meanwhile. The caller has locked the
+/// system.
+pub(crate) async fn end_early(tx: &mut Transaction<'_, Postgres>, job: &Job) -> Result<()> {
+    let label: Option<String> = sqlx::query_scalar(
+        "UPDATE jobs SET state = 'done', error = NULL, finished_at = clock_timestamp(),
+             lease = NULL, lease_until = NULL
+         WHERE id = $1 AND step = $2 AND state = 'waiting'
+         RETURNING system_label",
+    )
+    .bind(job.id)
+    .bind(&job.step)
+    .fetch_optional(&mut **tx)
+    .await
+    .context("cannot end a job")?;
+    if let Some(label) = label {
+        activity::record(tx, finished(job, &label, None)).await?;
+    }
+    Ok(())
+}
+
 /// Whether the system has a job, or had one that finished after `since` by the
 /// database's clock: then nothing that was seen of it since is certain.
 pub async fn was_busy(
@@ -1137,7 +1160,8 @@ impl Worker {
             return Ok(Saved::Lost);
         };
         if place.then == Then::End {
-            activity::record(&mut tx, finished(job, row.error.as_deref())).await?;
+            let error = row.error.as_deref();
+            activity::record(&mut tx, finished(job, &job.system_label, error)).await?;
         }
         tx.commit().await.context("cannot save a job")?;
         Ok(self.saved(row, asked))
@@ -1169,7 +1193,7 @@ fn too_long(step: &str, last: Option<&str>) -> String {
 }
 
 /// The activity entry at the end of a job.
-fn finished(job: &Running, error: Option<&str>) -> Entry {
+fn finished(job: &Job, label: &str, error: Option<&str>) -> Entry {
     let (result, detail) = match job.phase {
         Phase::Forward => (Outcome::Ok, json!({})),
         Phase::Back => (Outcome::Failed, json!({ "error": error })),
@@ -1180,7 +1204,7 @@ fn finished(job: &Running, error: Option<&str>) -> Entry {
         target: Some(Target {
             kind: "system",
             id: Some(job.system.0),
-            label: job.system_label.clone(),
+            label: label.into(),
         }),
         result,
         detail,
