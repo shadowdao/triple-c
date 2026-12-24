@@ -645,9 +645,10 @@ async fn a_browser_from_which_nothing_comes_is_let_go() {
     assert!(pings >= 3, "{pings}");
     let start = Instant::now();
     while start.elapsed() < 2 * silent {
-        // Which this one is shown, too.
+        // Which this one is shown, too, though not each by itself.
         pasting.types("x").await;
-        answering.shows("x").await;
+        let shown = answering.next().await;
+        assert!(matches!(shown, Some(Message::Binary(_))), "{shown:?}");
         tokio::time::sleep(silent / 20).await;
     }
     assert_eq!(setup.fake.clients(terminal), Some(2));
@@ -737,7 +738,10 @@ async fn limits_answer_409() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     });
-    opened.await.shows("").await;
+    let _browser = opened.await;
+    // It is recorded by then.
+    let id = Uuid::parse_str(&id).unwrap();
+    until(|| fake.clients(id) == Some(1)).await;
     setup.finish().await;
 }
 
@@ -1150,6 +1154,9 @@ async fn attaching_again_is_not_recorded_again() {
         let mut browser = setup.attached(terminal).await;
         browser.types("x").await;
         browser.shows("x").await;
+        drop(browser);
+        // Or it would be taken for the next one.
+        until(|| setup.fake.clients(terminal) == Some(0)).await;
     }
 
     let activity = setup.activity().await;
