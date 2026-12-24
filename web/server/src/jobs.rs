@@ -24,6 +24,7 @@ use anyhow::{anyhow, Context, Result};
 use chrono::{DateTime, Utc};
 use futures_util::future::BoxFuture;
 use futures_util::FutureExt;
+use serde::Serialize;
 use serde_json::{json, Value};
 use sqlx::postgres::PgPoolOptions;
 use sqlx::{PgExecutor, PgPool, Postgres, Transaction};
@@ -49,7 +50,8 @@ const CONNECTIONS: u32 = 3;
 #[sqlx(transparent)]
 pub struct JobId(pub Uuid);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, sqlx::Type)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, sqlx::Type)]
+#[serde(rename_all = "snake_case")]
 #[sqlx(type_name = "text", rename_all = "lowercase")]
 pub enum JobKind {
     Create,

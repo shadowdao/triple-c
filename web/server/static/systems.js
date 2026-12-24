@@ -35,17 +35,24 @@ const CREATION = new Map([
   ["enrol", "Waiting for it to connect"],
   ["verify", "Checking that it works"],
 ]);
-// Those that are not a part of it, or of a rebuild.
-const OTHER_STEPS = new Map([
-  ["remove", "This did not work. What there is of the machine is being removed"],
-  ["set_up", "Starting its set-up"],
+// Those of a rebuild, and of the way back if it does not work.
+const REBUILD = new Map([
   ["prepare", "Checking that it can be rebuilt"],
   ["off", "Switching the old machine off"],
   ["replace", "Replacing its system disk"],
+  ["start", "Starting the new machine"],
+  ["enrol", "Waiting for it to connect"],
+  ["verify", "Checking that it works"],
   ["activate", "Changing over to the new machine"],
-  ["shut_out", "This did not work. The new machine is being shut out"],
-  ["restore", "This did not work. The old machine is being put back"],
-  ["restart", "This did not work. The old machine is being started again"],
+]);
+const GOING_BACK = new Map([
+  ["shut_out", "Going back: the new machine is being shut out"],
+  ["restore", "Going back: the machine from before is being put back"],
+  ["restart", "Going back: the machine from before is being started again"],
+]);
+const OTHER_STEPS = new Map([
+  ["remove", "This did not work. What there is of the machine is being removed"],
+  ["set_up", "Starting its set-up"],
 ]);
 // After this long a creation is slower than usual.
 const LONG = 5 * 60 * 1000;
@@ -109,7 +116,7 @@ async function showNow(mine) {
     mine.show(found);
   } catch (error) {
     if (listing !== mine.mine) return;
-    if (error.status === 404) return showGone();
+    if (isGone(error)) return showGone();
     mine.failures += 1;
     const text = `What you see may be old: ${error.message}. It is tried again.`;
     // Or it would be read out each time.
@@ -138,8 +145,8 @@ function stateOf({ state, step, is_shut_out }) {
 // One system
 
 // Resolves once what has changed is shown, so that nobody sends it twice.
-async function changeAndLook(method, path) {
-  const answer = await change(method, path);
+async function changeAndLook(method, path, body) {
+  const answer = await change(method, path, body);
   if (answer) await lookAgain();
   return answer;
 }
@@ -151,7 +158,10 @@ function advice({ state, size, is_shut_out, is_lost }, isInList) {
   if (is_lost && isStill) return LOST;
   if (is_shut_out && isStill && state !== "failed") {
     const start = state === "stopped" ? " Starting it does not change that." : "";
-    return `It was disconnected, and its machine is shut out.${start} What you can do is${inSettings}.`;
+    const then = size
+      ? `A rebuild lets it back in, with its files kept: see ${isInList ? "its settings" : "below"}.`
+      : `What you can do is${inSettings}.`;
+    return `It was disconnected, and its machine is shut out.${start} ${then}`;
   }
   switch (state) {
     case "starting":
@@ -161,7 +171,7 @@ function advice({ state, size, is_shut_out, is_lost }, isInList) {
     case "stopped":
       return "Its files are kept. Start it to use its terminals.";
     case "rebuilding":
-      return "It goes on if you close this page.";
+      return "It cannot be used until this is done, which usually takes some minutes. Its files are kept. It goes on if you close this page.";
     case "deleting":
       return "Its machine and its data are being destroyed. It leaves the list when that is done.";
     case "failed":
@@ -175,18 +185,29 @@ function advice({ state, size, is_shut_out, is_lost }, isInList) {
   }
 }
 
-function describeError({ state, step, error }) {
+function describeError({ state, step, error, error_of }) {
   if (!error) return "";
+  if (GOING_BACK.has(step)) return `The rebuild did not work: ${sentence(error)}`;
+  if (error_of === "rebuild") return `It was not rebuilt, and still has the machine from before: ${sentence(error)}`;
   if (state === "failed") return sentence(error);
   if (step !== null && step !== "remove") return `It is tried again, because of this: ${sentence(error)}`;
   return `The last thing done with it failed: ${sentence(error)}`;
 }
 
 function describeStep({ state, step }) {
-  const at = [...CREATION.keys()].indexOf(step);
   if (step === null) return "Waiting for its turn.";
-  const text = CREATION.get(step) ?? OTHER_STEPS.get(step) ?? "Working on it";
-  return state === "creating" && at >= 0 ? `Step ${at + 1} of ${CREATION.size}: ${text}.` : `${text}.`;
+  const steps = stepsOf(state);
+  if (steps.has(step)) return `Step ${numberOf(step, steps)} of ${steps.size}: ${steps.get(step)}.`;
+  return `${GOING_BACK.get(step) ?? OTHER_STEPS.get(step) ?? "Working on it"}.`;
+}
+
+function stepsOf(state) {
+  return state === "rebuilding" ? REBUILD : CREATION;
+}
+
+// Counted from one. Nothing if it is none of these.
+function numberOf(step, steps) {
+  return [...steps.keys()].indexOf(step) + 1;
 }
 
 function describeTime(created_at) {
@@ -217,8 +238,6 @@ function addSystem(place, first, heading = null) {
   const error = added(side, "p", "", "problem");
   const step = added(side, "p", "", "step");
   const progress = added(side, "progress", "");
-  progress.max = CREATION.size;
-  progress.ariaLabel = `Creating ${first.name}`;
   const hint = added(side, "p", "", "none");
   const terminals = added(side, "div", "", "terminals");
 
@@ -259,10 +278,15 @@ function addSystem(place, first, heading = null) {
     setText(seen, wasSeen ? `Last connected ${moment(system.last_seen)}.` : "");
     setText(error, describeError(system));
 
-    const hasSteps = isCreating || system.state === "rebuilding" || (isRunning && system.step === "set_up");
+    const isRebuilding = system.state === "rebuilding";
+    const hasSteps = isCreating || isRebuilding || (isRunning && system.step === "set_up");
     setText(step, hasSteps ? describeStep(system) : "");
-    progress.hidden = !isCreating || system.step === "remove";
-    progress.value = Math.max(0, [...CREATION.keys()].indexOf(system.step));
+    const steps = stepsOf(system.state);
+    // Not on the way back.
+    progress.hidden = !(isCreating || isRebuilding) || (system.step !== null && !steps.has(system.step));
+    progress.max = steps.size;
+    progress.value = Math.max(0, numberOf(system.step, steps) - 1);
+    progress.ariaLabel = `${isRebuilding ? "Rebuilding" : "Creating"} ${system.name}`;
     setText(hint, isCreating ? describeTime(system.created_at) : advice(system, !heading));
 
     // Before it is hidden, which takes the focus from it at once.
@@ -367,7 +391,7 @@ async function showList() {
 function attentionOf(platforms, systems) {
   const named = new Map(systems.map(({ id, name, owner }) => [id, `${name} (${owner.label})`]));
   const found = [];
-  for (const { name, unreachable_since, unreachable_node, unknown_guests, out_of_sight } of platforms) {
+  for (const { name, unreachable_since, unreachable_node, unknown_guests, out_of_sight, without_tags } of platforms) {
     if (unreachable_since) {
       const what = unreachable_node ? `Its node ${unreachable_node}` : "Proxmox";
       found.push(`${name}: ${what} has not answered as it should since ${moment(unreachable_since)}.`);
@@ -382,12 +406,24 @@ function attentionOf(platforms, systems) {
         `${name}: the VM ${vmid} of ${named.get(system) ?? "a system"} cannot be seen. The token may have lost its rights, or the VM is no longer in the pool.`,
       );
     }
+    for (const { system, vmid } of without_tags ?? []) {
+      found.push(
+        `${name}: the VM ${vmid} of ${named.get(system) ?? "a system"} does not have all of its tags. The service does nothing to it until they are back.`,
+      );
+    }
   }
-  for (const { id, leftovers } of systems) {
+  for (const { id, leftovers, unknown_disks } of systems) {
     for (const { volume, since, error } of leftovers ?? []) {
       const why = error ? ` The last try failed: ${sentence(error)}` : "";
       found.push(
-        `The old disk ${volume} of ${named.get(id)} is left since ${moment(since)}. The service tries to remove it.${why}`,
+        `${named.get(id)}: since ${moment(since)} the disk ${volume} is left of a rebuild. The service destroys it by itself, and the system can be used meanwhile.${why}`,
+      );
+    }
+    for (const { slot, volume } of unknown_disks ?? []) {
+      const which = volume ? `the disk ${volume}` : "a disk";
+      const cannot = /^unused\d+$/.test(slot) ? "rebuilt or deleted" : "started, rebuilt or deleted";
+      found.push(
+        `${named.get(id)}: its VM has ${which} in ${slot}, which the service does not know and does not touch. Somebody has to look whose it is. Until then the system cannot be ${cannot}.`,
       );
     }
   }
@@ -424,7 +460,7 @@ function begin(title, isList = false) {
   following = null;
   clearTimeout(nextLook);
   // A question about something that is left.
-  document.querySelector("dialog")?.close();
+  document.querySelector("dialog[open]")?.close();
   drafts = [];
   element("title").textContent = title;
   element("place").textContent = "";
@@ -465,6 +501,8 @@ window.addEventListener("hashchange", ({ oldURL, newURL }) => {
   if (!hasDraft()) return go();
   // The address has changed already. It goes with what is shown.
   history.pushState(null, "", oldURL);
+  // It is being asked already, or something else is.
+  if (document.querySelector("dialog[open]")) return;
   mayLeave(() => {
     history.pushState(null, "", newURL);
     go();

@@ -138,6 +138,8 @@ async fn an_image_that_does_not_start_goes_back() {
     assert_eq!(site.proxmox.destroyed().len(), 1);
     is_connected(&site, &before).await;
     assert_eq!(shown(&site, &before).await, ("running".into(), error));
+    // Which tells the owner that it is the machine from before.
+    assert_eq!(site.shown(system).await["error_of"], "rebuild");
 
     // The next one is not taken in by what is left, though its disk has the name
     // of the one that went.
@@ -147,6 +149,10 @@ async fn an_image_that_does_not_start_goes_back() {
     assert_kept(&site, &before, "");
     is_connected(&site, &before).await;
     assert_eq!(shown(&site, &before).await, ("running".into(), "".into()));
+    assert_eq!(
+        site.shown(system).await["error_of"],
+        serde_json::Value::Null
+    );
     assert_eq!(site.good_credentials(system).await, 1);
     site.finish().await;
 }
@@ -848,6 +854,9 @@ async fn a_vm_that_is_gone_ends_the_job() {
     let (state, error) = shown(&site, &before).await;
     assert_eq!(state, "failed");
     assert!(error.contains("no longer in Proxmox"), "{error}");
+    // There is no machine from before.
+    let shown = site.shown(before.system).await;
+    assert_eq!(shown["error_of"], serde_json::Value::Null);
     assert_eq!(guests(&site), [0; 0]);
     site.finish().await;
 }

@@ -81,6 +81,8 @@ function addProblem(place) {
 // first. What goes wrong is said there, where it can be tried again.
 function confirmFirst({ title, texts, action, doing, isDanger = false, name = null, run }) {
   const asker = document.activeElement;
+  // What it has asked for before is not shown yet.
+  if (asker.ariaDisabled === "true") return;
   const dialog = added(document.body, "dialog", "", "confirm");
   const form = added(dialog, "form", "");
   const heading = added(form, "h2", title);
@@ -115,15 +117,21 @@ function confirmFirst({ title, texts, action, doing, isDanger = false, name = nu
     cancel.ariaDisabled = null;
     if (!isDone) return;
     dialog.close();
-    // Not waited for: the change is made, whatever becomes of the look.
-    lookAgain();
+    // The dialog does not wait for this: the change is made, whatever becomes
+    // of the look. Only the button does, or it could be asked for twice.
+    const isOnPage = element("systems").contains(asker);
+    if (isOnPage) asker.ariaDisabled = "true";
+    await lookAgain();
+    if (isOnPage) asker.ariaDisabled = null;
   });
   dialog.addEventListener("close", () => {
     dialog.remove();
     // The button that asked may be gone by now, and the focus with it.
     if (document.activeElement !== document.body) return;
     const beside = asker.isConnected && asker.parentElement.querySelector(":scope > :is(a, button):not([hidden])");
-    (beside || element("title")).focus();
+    beside?.focus();
+    // Nor can one in a menu that has closed take it.
+    if (document.activeElement === document.body) element("title").focus();
   });
   dialog.showModal();
   (input ?? cancel).focus();
@@ -139,10 +147,15 @@ function mayLeave(go) {
     doing: "Leaving",
     run: () => {
       // First, since it gives the focus back.
-      document.querySelector("dialog").close();
+      document.querySelector("dialog[open]").close();
       go();
     },
   });
+}
+
+// Whatever was typed is given up.
+function dropDrafts() {
+  drafts = [];
 }
 
 // Calls `isChanged` with whether `value` gives something else than at first,
@@ -484,13 +497,14 @@ function addCreationForm(place, sizes, allowance, secrets, mine) {
     const systems = await ask("/api/systems").catch(() => null);
     if (listing !== mine) return;
     if (systems?.some((system) => system.name === wanted)) {
-      problem.textContent = `The answer did not arrive, but there is a system called "${wanted}" now. It has been created.`;
+      // It may be one from before.
+      problem.textContent = `The answer did not arrive. There is a system called "${wanted}": look whether it is the one that you wanted to create.`;
       submit.hidden = true;
       show.hidden = false;
       show.focus();
     } else if (error.isUnknown) {
       const now = systems ? "There is no system of this name yet." : "Look at the list of your systems, if you can.";
-      problem.textContent = `It is not known whether the system was created: ${error.message}. ${now} If you try again, it is not created twice.`;
+      problem.textContent = `It is not known whether the system was created: ${error.message}. ${now} If you try again with the same name, it is not created twice.`;
     }
   };
   form.addEventListener("submit", (event) => {
@@ -522,7 +536,7 @@ async function showSettings(id) {
     addSettings(element("systems"), system, path, mine);
   } catch (error) {
     if (listing !== mine) return;
-    if (error.status === 404) showGone();
+    if (isGone(error)) showGone();
     else say(`The system cannot be shown: ${error.message}.`, "stop");
   }
 }
@@ -550,8 +564,19 @@ function addSettings(place, system, path, mine) {
   planLook();
 }
 
-// Another tab may have deleted it, or an administrator.
+// A proxy may answer 404 too, while the service restarts.
+function isGone({ status, isOwn }) {
+  return status === 404 && isOwn;
+}
+
+// Another tab may have deleted it, or an administrator. What was typed stays:
+// somebody may want to copy it.
 function showGone() {
+  if (hasDraft()) {
+    following = null;
+    say("This system is gone: it was deleted, or it is not yours. What you have entered cannot be saved here any more, but you can still copy it.", "stop");
+    return;
+  }
   begin("This system is gone");
   say("");
   const place = element("systems");
@@ -563,11 +588,10 @@ function showGone() {
 
 // Somebody has saved something else since the form was made. What was entered
 // stays until the user wants the other instead.
-async function offerOther(problem, path, version, load) {
+async function offerOther(problem, path, version, load, but = "nothing was saved now. What you have entered is still here") {
   const now = await ask(path).catch(() => null);
   if (!now || now.version === version) return;
-  problem.textContent =
-    "This was changed meanwhile, in another window or by an earlier try, so nothing was saved now. What you have entered is still here. ";
+  problem.textContent = `This was changed meanwhile, in another window or by an earlier try, so ${but}. `;
   addedButton(problem, "Load what is saved", "", load);
 }
 
@@ -585,10 +609,29 @@ function addChosenSecrets(place, path, mine) {
       const problem = addProblem(part);
       const done = added(part, "p", "", "done");
       done.role = "status";
+      let { version } = given;
+      // A secret that is deleted leaves the choice too. Nobody has chosen
+      // something else then, so what is entered here may replace it.
+      const isOnlyLess = async () => {
+        const [there, now] = await Promise.all([ask("/api/secrets"), ask(`${path}/secrets`)]).catch(() => []);
+        if (!there || !now) return false;
+        const [before, left] = [given, now].map(({ secrets }) => secrets.filter((one) => one.chosen).map(({ id }) => id));
+        const isLost = (id) => !left.includes(id) && !there.some((secret) => secret.id === id);
+        const isSo = left.every((id) => before.includes(id)) && before.every((id) => left.includes(id) || isLost(id));
+        if (isSo) version = now.version;
+        return isSo;
+      };
+      const send = () => change("PUT", `${path}/secrets`, { secret_ids: chosen(), version });
+      const put = async () => {
+        try {
+          return await send();
+        } catch (error) {
+          if (error.status !== 409 || !(await isOnlyLess())) throw error;
+          return send();
+        }
+      };
       const save = addedButton(part, "Save secrets", "", async () => {
         done.textContent = "";
-        const { version } = given;
-        const put = () => change("PUT", `${path}/secrets`, { secret_ids: chosen(), version });
         const isSaved = await once(save, "Saving", problem, "The secrets were not saved", put, (error) => {
           if (error.status === 404) return sayWhichIsGone(problem, chosen(), [...given.secrets, ...usable]);
           if (error.status === 409) return offerOther(problem, `${path}/secrets`, version, loadOther);
@@ -631,12 +674,19 @@ function addSetUpSettings(place, path, mine) {
   last.role = "status";
   const buttons = added(part, "div", "", "actions");
   const problem = addProblem(part);
-  const run = addedButton(buttons, "Run set-up again", "", () =>
-    once(run, "Starting", problem, "The set-up was not started", () => changeAndLook("POST", `${path}/setup/run`)),
-  );
+  const run = addedButton(buttons, "Run set-up again", "", () => {
+    // What is on the screen, and nothing that another window has saved since.
+    const { version } = saved;
+    const start = () => changeAndLook("POST", `${path}/setup/run`, { version });
+    return once(run, "Starting", problem, "The set-up was not started", start, (error) => {
+      if (error.status !== 409) return;
+      return offerOther(problem, `${path}/setup`, version, () => load(form), "it was not started");
+    });
+  });
   // As they were seen last: the system, and what is saved to set it up with.
   let system = null;
   let saved = null;
+  let form = null;
   const open = addedButton(buttons, "Open its terminal", "", () =>
     mayLeave(() =>
       openTerminal(
@@ -661,7 +711,7 @@ function addSetUpSettings(place, path, mine) {
   };
 
   const addForm = () => {
-    const form = added(part, "form", "", "fields");
+    form = added(part, "form", "", "fields");
     const wanted = addSetUp(form, saved);
     const compareWith = watch(form, wanted, (isChanged) => {
       // It runs what is saved, which is not what the user sees.
@@ -699,14 +749,15 @@ function addSetUpSettings(place, path, mine) {
       const now = await ask(`${path}/setup`);
       if (listing !== mine || !now) return;
       saved = now;
+      problem.textContent = "";
       old.remove();
       const save = addForm();
       if (old.matches("form")) save.focus();
     } catch (error) {
       if (listing !== mine) return;
-      const problem = old.matches("form") ? old.querySelector("[role=alert]") : old;
-      problem.textContent = `What is saved cannot be loaded: ${error.message}. `;
-      addedButton(problem, "Try again", "", () => load(old));
+      const place = old.matches("form") ? old.querySelector("[role=alert]") : old;
+      place.textContent = `What is saved cannot be loaded: ${error.message}. `;
+      addedButton(place, "Try again", "", () => load(old));
     }
   };
   load(added(part, "p", "Loading.", "none"));
@@ -727,11 +778,17 @@ function whyNotNow({ state, step }) {
 function addWays(place, path, parts, mine) {
   // One that somebody enrolled by hand has no machine that is the service's.
   const isOurs = parts.system.size !== null;
-  const rebuild = addPart(place, "Rebuild", "Before it begins you are told what is kept and what is lost.");
+  const rebuild = addPart(place, "Rebuild", [
+    "Gives it a new machine with the same files, for example if something in it is broken, or it was disconnected.",
+    "Before it begins you are told what is kept and what is lost.",
+  ]);
   addedButton(rebuild, "Rebuild", "", () =>
     confirmFirst({
       title: `Rebuild ${parts.system.name}?`,
-      texts: [parts.system.rebuild_warning],
+      texts: [
+        parts.system.rebuild_warning,
+        "It is switched off meanwhile, usually for some minutes, and runs afterwards. If the new machine does not work, the one from before is put back.",
+      ],
       action: "Rebuild",
       doing: "Asking",
       isDanger: true,
@@ -800,22 +857,26 @@ function addWays(place, path, parts, mine) {
   return () => {
     const { rebuild_warning, state, is_shut_out, is_lost } = parts.system;
     const why = whyNotNow(parts.system);
+    const focused = document.activeElement;
     // Of one that was never ready there is nothing to rebuild.
     const wasReady = state !== "failed" || is_lost;
     rebuild.parentElement.hidden = !rebuild_warning || !wasReady || why !== "";
     // A new machine is let in at the end, and one that is deleted never again.
     const isPassing = ["creating", "rebuilding", "deleting"].includes(state);
-    setText(back, is_shut_out && !isPassing ? `It is shut out. ${wayBack(parts.system)}` : "");
+    setText(back, is_shut_out && !isPassing && wasReady ? `It is shut out. ${wayBack(parts.system)}` : "");
     cut.hidden = is_shut_out || state === "deleting";
     remove.hidden = why !== "";
     setText(lost, is_lost && state !== "deleting" ? LOST : "");
     setText(later, why);
+    // What was hidden would lose it.
+    if (place.contains(focused) && focused.closest("[hidden]")) element("title").focus();
   };
 }
 
 // How a system that was shut out can be used again.
-function wayBack({ rebuild_warning }) {
-  return rebuild_warning
-    ? "To use it again you have to rebuild it."
-    : "Only an administrator can help to use it again. You can also delete it.";
+function wayBack({ rebuild_warning, state, is_lost }) {
+  if (!rebuild_warning) return "Only an administrator can help to use it again. You can also delete it.";
+  if (state === "creating") return "Its creation ends, and all you can do with it then is delete it.";
+  if (is_lost) return "An administrator has to look at its machine first. After that, a rebuild lets it back in.";
+  return "To use it again, rebuild it: that keeps its files, and lets it back in.";
 }

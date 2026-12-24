@@ -8,6 +8,7 @@ use axum::Router;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use chrono::{DateTime, TimeDelta, Utc};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use triple_c_web::agent::AgentToken;
 use triple_c_web::auth::{session, Access, CurrentUser};
@@ -108,7 +109,15 @@ async fn fixture_for(
                 .replace("{id}", &system.0.to_string())
                 .replace("{terminal}", &terminal.to_string())
                 .replace("/attach", "/attach?cols=80&rows=24");
-            let body = json!({ "kind": "bash", "name": "work" });
+            let body = match path {
+                "/api/systems/{id}/setup/run" => {
+                    // Of a set-up that has only this script.
+                    let set_up = Sha256::digest(br#"[[],"make"]"#);
+                    let version: String = set_up.iter().map(|byte| format!("{byte:02x}")).collect();
+                    json!({ "version": version })
+                }
+                _ => json!({ "kind": "bash", "name": "work" }),
+            };
             return (url, body, live.ok());
         }
         "/api/systems/{id}"

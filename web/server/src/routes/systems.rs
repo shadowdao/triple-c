@@ -87,6 +87,7 @@ async fn describe(state: &AppState, systems: Vec<Listed>) -> Result<Vec<Value>, 
             "created_at": system.created_at.to_rfc3339(),
             "step": step.filter(|step| !step.is_empty()),
             "error": error(machine, job, finished.get(&system.id)),
+            "error_of": error_of(machine, job, finished.get(&system.id)),
         })
     });
     Ok(each.collect())
@@ -98,7 +99,7 @@ async fn describe(state: &AppState, systems: Vec<Listed>) -> Result<Vec<Value>, 
 fn is_lost(state: &AppState, machine: &Machine) -> bool {
     let is_out_of_sight = || {
         let seen = state.seen.of(machine.platform);
-        let mut machines = seen.out_of_sight.iter();
+        let mut machines = seen.out_of_sight.iter().chain(&seen.without_tags);
         machines.any(|seen| seen.system == machine.system.0)
     };
     // Of a machine that was ready once, only a deletion that failed says that it
@@ -162,6 +163,18 @@ fn error(machine: Option<&Machine>, job: Option<&Job>, last: Option<&Finished>) 
         // Jobs are not kept for ever.
         .or_else(|| machine?.failure.clone())
         .or_else(|| is_missing.then(missing))
+}
+
+/// What did not work, if that is over. Whoever reads `error` has to know which
+/// machine there is after a rebuild. Not if there is none any more.
+fn error_of(
+    machine: Option<&Machine>,
+    job: Option<&Job>,
+    last: Option<&Finished>,
+) -> Option<JobKind> {
+    let is_missing = machine.is_some_and(|machine| machine.power == Some(Power::Missing));
+    let failed = last.filter(|last| last.has_failed && job.is_none() && !is_missing);
+    failed.map(|last| last.job.kind)
 }
 
 #[derive(Deserialize)]
@@ -275,7 +288,7 @@ fn check_version(given: &str, now: &str) -> Result<(), ApiError> {
         true => Ok(()),
         false => Err(ApiError::Conflict(
             "this was changed meanwhile, in another window or by somebody else, so nothing was \
-             saved; look at it again first"
+             done; look at it again first"
                 .into(),
         )),
     }
@@ -434,21 +447,30 @@ async fn went(state: &AppState, system: SystemId) -> Result<Value, ApiError> {
     }))
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunSetUp {
+    /// That of the set-up that is to run.
+    version: String,
+}
+
 /// Starts another set-up terminal. Repositories that are there are left alone.
 pub async fn run_set_up(
     State(state): State<AppState>,
     user: CurrentUser,
     Id(id): Id,
+    ApiJson(wanted): ApiJson<RunSetUp>,
 ) -> Result<StatusCode, ApiError> {
     let context = "cannot set a system up again";
     let mut tx = state.pool.begin().await.context(context)?;
     let user = authorize_change(&mut tx, &user, Access::SignedIn, None).await?;
     let system = systems::find(&mut *tx, &user, SystemId(id)).await?;
     state.activity_limit.change(user.id, Instant::now())?;
-    let found = SetUp::find(&mut *tx, system.id).await?;
-    let (_, set_up) = found.ok_or(ApiError::NotFound)?;
     let actor = Actor::from(user);
     systems::lock(&mut tx, system.id).await?;
+    let found = SetUp::find(&mut *tx, system.id).await?;
+    let (_, set_up) = found.ok_or(ApiError::NotFound)?;
+    check_version(&wanted.version, &version_of_set_up(&set_up))?;
     jobs::enqueue(&mut tx, system.id, JobKind::SetUp, json!({}), actor.clone()).await?;
     if set_up.is_empty() {
         let reason = "the system has neither repositories nor a script to set it up with";

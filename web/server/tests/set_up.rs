@@ -279,8 +279,42 @@ async fn set_up(ann: &Client, system: SystemId) -> Value {
 }
 
 async fn run(ann: &Client, system: SystemId) -> Reply {
+    let path = format!("/api/systems/{}/setup", system.0);
+    let version = ann.get(&path).await.json()["version"].clone();
+    // Whoever does not see the system has none.
+    run_version(ann, system, version.as_str().unwrap_or_default()).await
+}
+
+async fn run_version(ann: &Client, system: SystemId, version: &str) -> Reply {
     let path = format!("/api/systems/{}/setup/run", system.0);
-    ann.send(Method::POST, &path, None).await
+    let body = json!({ "version": version });
+    ann.send(Method::POST, &path, Some(body)).await
+}
+
+/// Somebody else may have saved another script since they looked.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_the_set_up_that_was_seen_is_run_again() {
+    let (setup, system, _machine) = with_script(HOUR).await;
+    let ann = setup.ann().await;
+    let path = format!("/api/systems/{}/setup", system.0);
+    let seen = version(&ann, &path).await;
+    let body = json!({ "repos": [], "script": "make other", "version": seen });
+    let reply = ann.send(Method::PUT, &path, Some(body)).await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+
+    let reply = run_version(&ann, system, seen.as_str().unwrap()).await;
+    assert_eq!(reply.status, StatusCode::CONFLICT);
+    assert!(
+        reply.text().contains("changed meanwhile"),
+        "{}",
+        reply.text()
+    );
+    let path = format!("{path}/run");
+    let reply = ann.send(Method::POST, &path, Some(json!({}))).await;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST);
+    assert_eq!(set_up(&ann, system).await["is_starting"], false);
+    assert_eq!(run(&ann, system).await.status, StatusCode::ACCEPTED);
+    setup.finish().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

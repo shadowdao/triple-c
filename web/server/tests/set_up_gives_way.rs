@@ -18,7 +18,7 @@ use common::machine::{soon, until};
 use common::managed::*;
 use common::proxmox::{FIRST, POOL};
 use common::rebuild::{self, active, in_use, leftovers, NEW_IMAGE};
-use common::{process_id, wait_for_blocked, Reply};
+use common::{process_id, version, wait_for_blocked, Reply};
 
 async fn run(site: &Site, sql: &str) {
     let sql = sqlx::AssertSqlSafe(sql.to_owned());
@@ -94,8 +94,11 @@ impl By {
                 .await;
             }
             By::Owner => {
-                let path = format!("/api/systems/{}/setup/run", system.0);
-                let reply = post(&site.setup.ann().await, &path).await;
+                let ann = site.setup.ann().await;
+                let path = format!("/api/systems/{}/setup", system.0);
+                let body = json!({ "version": version(&ann, &path).await });
+                let path = format!("{path}/run");
+                let reply = ann.send(Method::POST, &path, Some(body)).await;
                 assert_eq!(reply.status, StatusCode::ACCEPTED, "{}", reply.text());
             }
         }

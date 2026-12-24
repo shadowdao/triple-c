@@ -296,7 +296,8 @@ runs there, in a terminal called `Setup`. The script is stored in the clear, so 
 it: it has those of the system as variables. `GET /api/systems/{id}/setup` says what became of the
 terminal, though not how the script ended, which only the terminal shows. If the system cannot be asked
 to start it for five minutes, the machine goes without. `POST /api/systems/{id}/setup/run` starts
-another; repositories that are there already are left alone.
+another, with the `version` that this answer has, as `{"version": "…"}`: if something else was saved
+since, nothing runs, and the answer has status 409. Repositories that are there already are left alone.
 
 **How many secrets.** 200 of their own for each user, 500 for each team and 500 global ones.
 
@@ -391,8 +392,10 @@ can be deleted too.
 `"marked": false` they do not even carry this service's tags, and may be somebody else's. One with a
 `reason` carries the tags of a system that has another VMID, as a copy of its VM does.
 `out_of_sight` are systems whose VMID is taken by something that the API token cannot see: the VM
-was taken out of the pool, or the token has lost its rights. `unreachable_since` says since when the
-platform cannot be looked at, and `unreachable_node` names its node if only that does not answer.
+was taken out of the pool, or the token has lost its rights. `without_tags` are systems whose VM does
+not have all of its tags any more: the service does nothing to it until they are back.
+`unreachable_since` says since when the platform cannot be looked at, and `unreachable_node` names its
+node if only that does not answer.
 
 ### What each user may have
 

@@ -79,6 +79,7 @@ async fn owners_see_their_systems_by_name() {
             "id": id.0, "name": name, "state": "unreachable", "connected": false,
             "last_seen": last_seen, "is_shut_out": false, "is_lost": false, "size": null,
             "platform": null, "created_at": null, "step": null, "error": null,
+            "error_of": null,
         })
     };
     let expected = json!([

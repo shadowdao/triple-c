@@ -367,6 +367,7 @@ pub fn table() -> Vec<Route> {
         },
         Route {
             object: true,
+            body_limit: JSON_BODY,
             ..route(
                 Method::POST,
                 "/api/systems/{id}/setup/run",

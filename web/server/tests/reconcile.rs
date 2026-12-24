@@ -214,6 +214,34 @@ async fn a_machine_that_left_the_pool_is_not_gone() {
     site.finish().await;
 }
 
+/// The service does nothing to a machine that it cannot recognise, so its owner is
+/// told before they delete it, and an admin what there is to put right.
+#[tokio::test]
+async fn a_machine_without_its_tags_is_told_of() {
+    let site = Site::new().await;
+    let system = site.created("box").await;
+    let tags = site.proxmox.config(FIRST)["tags"].clone();
+    let ours = format!("triple-c;tci-{}", site.state().installation);
+    for left in [None, Some(&*ours)] {
+        match left {
+            None => site.proxmox.unset(FIRST, "tags"),
+            Some(left) => site.proxmox.set(FIRST, "tags", left),
+        }
+        reconcile::once(site.state()).await;
+        let expected = json!([{ "system": system.0, "vmid": FIRST }]);
+        let shown = platform(&site).await;
+        assert_eq!(shown["without_tags"], expected, "{left:?}");
+        assert_eq!(shown["out_of_sight"], json!([]), "{left:?}");
+        assert_eq!(site.shown(system).await["is_lost"], true, "{left:?}");
+        assert_eq!(power(&site, system).await, RUNS, "{left:?}");
+        site.proxmox.set(FIRST, "tags", &tags);
+        reconcile::once(site.state()).await;
+        assert_eq!(platform(&site).await["without_tags"], json!([]));
+        assert_eq!(site.shown(system).await["is_lost"], false);
+    }
+    site.finish().await;
+}
+
 /// Somebody else's guest got the number, so ours is gone. The row keeps the
 /// number, since nobody has asked for more.
 #[tokio::test]

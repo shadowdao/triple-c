@@ -18,7 +18,7 @@ use common::machine::{soon, until};
 use common::managed::{does, done, is_there, is_waiting, Does};
 use common::proxmox::{vmid, FakeProxmox, How, FIRST, STORAGE};
 use common::rebuild::*;
-use common::{process_id, wait_for_blocked};
+use common::{process_id, version, wait_for_blocked};
 
 /// Ann's system has a new machine, and the old one's disk is still there.
 /// `calls` counts from now on.
@@ -1130,8 +1130,10 @@ async fn a_set_up_that_is_asked_for_has_the_system_locked() {
     systems::lock(&mut tx, before.system).await.unwrap();
     let holder = process_id(&mut tx).await;
     let ann = site.setup.ann().await;
-    let path = format!("/api/systems/{}/setup/run", before.system.0);
-    let asks = tokio::spawn(async move { ann.send(Method::POST, &path, None).await });
+    let path = format!("/api/systems/{}/setup", before.system.0);
+    let body = json!({ "version": version(&ann, &path).await });
+    let path = format!("{path}/run");
+    let asks = tokio::spawn(async move { ann.send(Method::POST, &path, Some(body)).await });
     wait_for_blocked(site.pool(), holder, 1).await;
     // As a clean-up takes it.
     sqlx::query(

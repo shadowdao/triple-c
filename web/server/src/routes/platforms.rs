@@ -45,6 +45,7 @@ pub async fn list(State(state): State<AppState>) -> Result<Json<Value>, ApiError
             shown["unreachable_node"] = json!(seen.unreachable_node);
             shown["unknown_guests"] = json!(seen.unknown_guests);
             shown["out_of_sight"] = json!(seen.out_of_sight);
+            shown["without_tags"] = json!(seen.without_tags);
             shown
         })
         .collect();

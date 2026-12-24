@@ -192,17 +192,37 @@ async fn the_page_has_words_for_every_state_and_step() {
     ] {
         assert!(has(state.as_str()), "{}", state.as_str());
     }
-    // Up to the last of them. What follows is what a job notes.
-    let source = include_str!("../src/machines/create.rs");
-    let (names, _) = source.split_once("const ASKED").unwrap();
-    let steps: Vec<&str> = names
-        .lines()
-        .filter_map(|line| line.strip_prefix("const ")?.split('"').nth(1))
-        .collect();
+    let steps = steps(include_str!("../src/machines/create.rs"), "const ASKED");
     assert_eq!(steps.len(), 9, "{steps:?}");
     for step in steps {
         assert!(has(step), "{step}");
     }
+    // It says which step of how many this is, so these are in their order.
+    let steps = self::steps(
+        include_str!("../src/machines/rebuild.rs"),
+        "// What is noted",
+    );
+    let named = |map: &str| -> Vec<&str> {
+        let (_, map) = script
+            .text()
+            .split_once(&format!("const {map} = new Map([\n"))
+            .unwrap();
+        let (map, _) = map.split_once("\n]);").unwrap();
+        map.lines()
+            .map(|line| line.split('"').nth(1).unwrap())
+            .collect()
+    };
+    assert_eq!([named("REBUILD"), named("GOING_BACK")].concat(), steps);
+    assert_eq!(named("GOING_BACK")[0], "shut_out");
+}
+
+/// Those that a job's source names, up to `end`: what follows is what it notes.
+fn steps(source: &'static str, end: &str) -> Vec<&'static str> {
+    let (names, _) = source.split_once(end).unwrap();
+    names
+        .lines()
+        .filter_map(|line| line.strip_prefix("const ")?.split('"').nth(1))
+        .collect()
 }
 
 /// Everything else counts as use of the session, which would then not end while

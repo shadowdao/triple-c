@@ -295,9 +295,9 @@ function openTerminal(path, name, place = "") {
 }
 
 // `isUnknown` says that nobody knows what became of the request: it may have
-// arrived.
-function failure(message, status, isUnknown) {
-  return Object.assign(new Error(message), { status, isUnknown });
+// arrived. `isOwn` says that it is the service that answered, and no proxy.
+function failure(message, status, isUnknown, isOwn = false) {
+  return Object.assign(new Error(message), { status, isUnknown, isOwn });
 }
 
 // A page that was open during an update has scripts of before it.
@@ -337,7 +337,9 @@ async function ask(path, options = {}) {
     const when = wait ? ` (in ${wait} s)` : "";
     // Those of a proxy, which got no answer itself.
     const isUnknown = [502, 504].includes(response.status) || (response.ok && answer === null);
-    throw failure((answer?.error ?? `the service answered ${response.status}`) + when, response.status, isUnknown);
+    const isOwn = typeof answer?.error === "string";
+    const message = isOwn ? answer.error : `the service answered ${response.status}`;
+    throw failure(message + when, response.status, isUnknown, isOwn);
   }
   return answer;
 }

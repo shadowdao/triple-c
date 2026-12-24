@@ -576,7 +576,7 @@ async fn a_change_to_what_a_system_gets_needs_authority_when_it_is_made() {
                 .unwrap();
             let body = match what {
                 "secrets" => json!({ "secret_ids": [secret], "version": NO_SECRETS }),
-                "setup/run" => json!(null),
+                "setup/run" => json!({ "version": NO_SET_UP }),
                 _ => json!({ "repos": [], "script": "make", "version": NO_SET_UP }),
             };
             let reply = pending.finish(body.to_string()).await;

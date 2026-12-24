@@ -505,11 +505,9 @@ async fn changing_what_a_system_gets_counts_as_a_change() {
     let reply = world.choose(&[]).await;
     assert_eq!(reply.status, StatusCode::TOO_MANY_REQUESTS);
     let run = format!("{set_up}/run");
-    for (method, path, body) in [
-        (Method::PUT, &set_up, Some(none)),
-        (Method::POST, &run, None),
-    ] {
-        let reply = world.ann.send(method, path, body).await;
+    let seen = json!({ "version": none["version"] });
+    for (method, path, body) in [(Method::PUT, &set_up, none), (Method::POST, &run, seen)] {
+        let reply = world.ann.send(method, path, Some(body)).await;
         assert_eq!(reply.status, StatusCode::TOO_MANY_REQUESTS);
     }
     world.setup.finish().await;

@@ -52,6 +52,9 @@ pub struct Seen {
     /// but the token does not see by what. It may have lost its rights, or
     /// somebody took the VM out of the pool.
     pub out_of_sight: Vec<OutOfSight>,
+    /// And for those whose VM does not have all of its tags any more. The service
+    /// does nothing to one that it cannot recognise.
+    pub without_tags: Vec<OutOfSight>,
     /// The platform's node, if only that is out of reach: the rest of its
     /// cluster still answers.
     pub unreachable_node: Option<NodeName>,
@@ -253,6 +256,7 @@ async fn look_with(
         }
     }
     let mut out_of_sight = Vec::new();
+    let mut without_tags = Vec::new();
     for machine in &machines::on_platform(pool, platform.id).await? {
         // What changes from now on is looked at the next time.
         if jobs::was_busy(pool, machine.system, begun).await? {
@@ -261,6 +265,10 @@ async fn look_with(
         match look_at(state, proxmox, machine, &guests).await {
             Ok(Found::Does(power)) => save(pool, machine, power, begun).await?,
             Ok(Found::OutOfSight(vmid)) => out_of_sight.push(OutOfSight {
+                system: machine.system.0,
+                vmid: vmid.get(),
+            }),
+            Ok(Found::WithoutTags(vmid)) => without_tags.push(OutOfSight {
                 system: machine.system.0,
                 vmid: vmid.get(),
             }),
@@ -304,6 +312,7 @@ async fn look_with(
         unreachable_node: None,
         unknown_guests: unknown,
         out_of_sight,
+        without_tags,
         away: None,
     })
 }
@@ -376,6 +385,8 @@ enum Found {
     Does(Power),
     /// Something has its VMID, and the token does not see what.
     OutOfSight(Vmid),
+    /// What has its VMID may be ours or not.
+    WithoutTags(Vmid),
     /// Or nothing that is certain.
     NothingNew,
 }
@@ -417,7 +428,10 @@ async fn look_at(
     // them may be ours or not, and tells nothing.
     let is_ours = marks.iter().all(|tag| guest.tags.contains(tag));
     let has_none = !guest.tags.iter().any(|tag| proxmox::is_mark(tag));
-    if !is_ours && (machine.data_ready || !has_none) {
+    if !is_ours && machine.data_ready {
+        return Ok(Found::WithoutTags(vmid));
+    }
+    if !is_ours && !has_none {
         return Ok(Found::NothingNew);
     }
     if read(guest.power).is_none_or(|power| is_saved(machine, power)) {
