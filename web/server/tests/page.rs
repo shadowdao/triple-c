@@ -34,6 +34,9 @@ async fn the_page_and_its_script_are_served_with_their_types() {
         ("/terminal.js", "text/javascript; charset=utf-8"),
         ("/manage.js", "text/javascript; charset=utf-8"),
         ("/systems.js", "text/javascript; charset=utf-8"),
+        ("/sign-in.js", "text/javascript; charset=utf-8"),
+        ("/finish", "text/html; charset=utf-8"),
+        ("/finish.js", "text/javascript; charset=utf-8"),
         ("/xterm.js", "text/javascript; charset=utf-8"),
         ("/xterm-addon-fit.js", "text/javascript; charset=utf-8"),
         ("/xterm.css", "text/css; charset=utf-8"),
@@ -131,6 +134,9 @@ async fn the_pages_need_nothing_from_elsewhere() {
         "/terminal.js",
         "/manage.js",
         "/systems.js",
+        "/sign-in.js",
+        "/finish",
+        "/finish.js",
         "/auth/callback",
     ] {
         let reply = get(path).await;
@@ -150,6 +156,8 @@ async fn the_scripts_make_no_html() {
         "/terminal.js",
         "/manage.js",
         "/systems.js",
+        "/sign-in.js",
+        "/finish.js",
     ] {
         let script = get(path).await;
         for unsafe_way in UNSAFE_WAYS {
@@ -258,6 +266,9 @@ async fn only_the_terminal_page_allows_inline_styles_and_none_inline_scripts() {
         "/terminal.js",
         "/manage.js",
         "/systems.js",
+        "/sign-in.js",
+        "/finish",
+        "/finish.js",
         "/terminal/",
         "/x",
     ] {
@@ -293,6 +304,7 @@ async fn the_terminal_page_has_its_scripts_and_nothing_inline() {
         "/shell.js",
         "/terminal.js",
         "/manage.js",
+        "/sign-in.js",
         "/systems.js",
     ];
     assert_eq!(page.matches("<script").count(), scripts.len());
@@ -304,6 +316,30 @@ async fn the_terminal_page_has_its_scripts_and_nothing_inline() {
     let script = get("/shell.js").await;
     let script = script.text();
     assert!(script.contains(r#"fetch("/api/sign-out", { method: "POST" })"#));
+}
+
+/// Nothing on the page may run before the address is out of the browser's own.
+#[tokio::test]
+async fn the_page_that_finishes_a_sign_in_takes_the_address_first() {
+    let page = get("/finish").await;
+    // The browser extension waits for exactly this, also without a session.
+    assert_eq!(page.status, StatusCode::OK);
+    let page = page.text();
+    assert!(has_nothing_inline(page));
+    let (before, _) = page
+        .split_once(r#"<script src="/finish.js"></script>"#)
+        .unwrap();
+    assert!(!before.contains("src=") && !before.contains("href="));
+    assert_eq!(page.matches("<script").count(), 3);
+    let script = get("/finish.js").await;
+    assert!(script.text().contains("history.replaceState(null"));
+    // Nothing keeps it.
+    for script in ["/finish.js", "/sign-in.js"] {
+        let script = get(script).await;
+        for place in ["Storage", "cookie", "console", "indexedDB", "caches"] {
+            assert!(!script.text().contains(place), "{place}");
+        }
+    }
 }
 
 /// They are as they came: see static/vendor/README.md.

@@ -16,7 +16,159 @@ const hasFocus = (page, ...wanted) =>
 // How often something was asked.
 const count = (way, method, path) => way.asked.filter((asked) => asked.method === method && asked.path === path).length;
 
+const bring = async ({ context, way }, address, hasClock = false) => {
+  const page = await context.newPage();
+  // Its time stands still, until it is told to go on.
+  if (hasClock) {
+    await page.clock.install({ time: 0 });
+    await page.clock.pauseAt(1000);
+  }
+  await page.goto(`${way.origin}/finish#${address}`);
+  return page;
+};
+const sent = (way) => way.asked.filter(({ path }) => path.endsWith("/sign-in"));
+
 const TESTS = {
+  async an_address_that_is_brought_waits_for_a_click(world) {
+    const { way, create } = world;
+    const [one, other] = [await create("box"), await create("<b>crate</b>")];
+    // As a provider writes it: nothing may be changed on its way.
+    const address = 'http://localhost:8250/oidc/callback?code=s3cret%20%22&state=a+b/c?d="e"#f%23';
+    const page = await bring(world, address.replaceAll('"', "%22"), true);
+    const choice = button(page, "Finish it on box, port 8250");
+    await choice.waitFor();
+    check((await page.evaluate(() => location.href)) === `${way.origin}/finish`, "the address is still shown");
+    await sees(page, "Go on only if you have just started this sign-in yourself.");
+    await button(page, "Finish it on <b>crate</b>, port 8250").waitFor();
+    // Neither a key nor a click that was meant for something before it.
+    await page.keyboard.press("Enter");
+    await choice.click();
+    await pause(200);
+    check(sent(way).length === 0, "it was sent without being asked for");
+    check(!way.asked.some(({ path }) => path.includes("s3cret")), "the address was asked for");
+
+    await page.clock.runFor(1000);
+    await choice.evaluate((shown) => {
+      shown.click();
+      shown.click();
+    });
+    await sees(page, "The program on box has the address now, and answered:");
+    await sees(page, "Signed in <img src=x onerror=alert(1)>");
+    await sees(page, "Look in its terminal whether you are signed in.");
+    check((await page.locator("main img, main b").count()) === 0, "an answer became HTML");
+    const [only, ...more] = sent(way);
+    check(more.length === 0 && only.path === `/api/systems/${one}/sign-in`, "it was sent elsewhere, or twice");
+    const got = JSON.parse(only.body).address;
+    check(got === address.replaceAll('"', "%22"), `sent: ${got}`);
+
+    // Another one, while the page is open, and one that is refused.
+    await page.evaluate(() => (location.hash = "#http://[::1]:41369/callback?code=s3cret"));
+    await button(page, "Finish it on <b>crate</b>, port 41369").waitFor();
+    check(!(await page.evaluate(() => location.href)).includes("#"), "the next address is still shown");
+    await page.clock.runFor(1000);
+    await button(page, "Finish it on <b>crate</b>, port 41369").click();
+    await sees(page, "answered with error 400:");
+    await sees(page, "Invalid state parameter");
+    check(sent(way)[1].path === `/api/systems/${other}/sign-in`, "it was sent elsewhere");
+    // Nothing is left to go back to.
+    await page.goBack();
+    await pause(300);
+    check(!page.url().includes("s3cret"), "it is in the history");
+    check(sent(way).length === 2, "it was sent again");
+  },
+
+  async an_address_that_leads_nowhere_is_not_sent(world) {
+    const { way, create } = world;
+    await create("box");
+    for (const [address, said] of [
+      ["", "There is no address of a sign-in here."],
+      ["https://localhost:8250/s3cret", "This is not the address of a sign-in on a system"],
+      ["http://id.example.com/s3cret", "This is not the address of a sign-in on a system"],
+      ["javascript:alert(1)", "This is not the address of a sign-in on a system"],
+      ["http://localhost:8251/s3cret", "None of your connected systems has a program that waits on port 8251."],
+    ]) {
+      const page = await bring(world, address);
+      await sees(page, said);
+      check(!page.url().includes("s3cret"), "the address is still shown");
+      await page.close();
+    }
+    way.meddle = ({ path }) => (path.endsWith("/ports") ? { status: 503, body: { error: "no" } } : undefined);
+    const page = await bring(world, "http://localhost:8250/s3cret");
+    await sees(page, "These could not be asked: box.");
+    way.meddle = () => undefined;
+    await button(page, "Look again").click();
+    await button(page, "Finish it on box, port 8250").waitFor();
+
+    // Without a session it says to start again, and has nothing to go on with.
+    way.meddle = ({ path }) => (path.startsWith("/api/") ? { status: 401, body: { error: "no" } } : undefined);
+    const out = await bring(world, "http://localhost:8250/s3cret");
+    await sees(out, "Then start the sign-in of your program again.");
+    const link = out.getByRole("link", { name: "Sign in", exact: true });
+    check((await link.getAttribute("href")) === "/auth/sign-in?return_to=/terminal", "it leads elsewhere");
+    way.meddle = ({ path }) => (path === "/sign-in.js" ? { status: 503 } : undefined);
+    await sees(await bring(world, "http://localhost:8250/s3cret"), "This page did not load completely");
+    check(sent(way).length === 0, "it was sent");
+    check(!way.asked.some(({ path }) => path.includes("s3cret")), "the address was asked for");
+  },
+
+  async a_sign_in_is_finished_where_the_program_runs({ open, way, create }) {
+    const id = await create("box");
+    const page = await open();
+    await isIn(page, "Running");
+    const ask = page.getByRole("button", { name: "Finish a sign-in on box" });
+    await ask.focus();
+    await page.keyboard.press("Enter");
+    await hasFocus(page, "INPUT");
+    const field = dialog(page).getByLabel("Address", { exact: true });
+    await page.keyboard.press("Enter");
+    await sees(page, "Paste the address first.");
+    await field.fill("  http://localhost:8250/callback?code=s3cret ");
+    way.meddle = ({ path }) => (path.endsWith("/sign-in") ? 300 : undefined);
+    await page.keyboard.press("Enter");
+    await until("the field is empty", async () => (await field.inputValue()) === "");
+    // Twice is once.
+    await page.keyboard.press("Enter");
+    await sees(page, "Signed in <img src=x onerror=alert(1)>");
+    check(sent(way).length === 1, "it was sent twice");
+    check(sent(way)[0].path === `/api/systems/${id}/sign-in`, "it was sent elsewhere");
+    check(JSON.parse(sent(way)[0].body).address === "http://localhost:8250/callback?code=s3cret", "it was changed");
+
+    await field.fill("http://localhost:9/s3cret");
+    await page.keyboard.press("Enter");
+    await sees(page, "nothing listens on that port of the system");
+    check(!(await page.getByText("Signed in <img").isVisible()), "the answer from before is still there");
+    way.meddle = ({ path }) => (path.endsWith("/sign-in") ? "lose" : undefined);
+    await field.fill("http://localhost:8250/s3cret");
+    await page.keyboard.press("Enter");
+    await sees(page, "It is not known whether the program has the address");
+    way.meddle = ({ path }) => (path.endsWith("/sign-in") ? { status: 401 } : undefined);
+    await field.fill("http://localhost:8250/s3cret");
+    await page.keyboard.press("Enter");
+    await dialog(page).getByRole("link", { name: "Sign in in a new tab" }).waitFor();
+    check(!(await page.content()).includes("s3cret"), "the page still has it");
+    way.meddle = () => undefined;
+    await page.keyboard.press("Escape");
+    await dialog(page).waitFor({ state: "detached" });
+    check((await page.evaluate(() => document.activeElement.ariaLabel)) === "Finish a sign-in on box", "the focus is lost");
+
+    // From its terminal, where the program is.
+    await button(page, "New terminal").click();
+    await nameField(page).fill("work");
+    await button(page, "Create terminal").click();
+    const finish = button(page, "Finish a sign-in");
+    await finish.waitFor();
+    await finish.click();
+    await dialog(page).getByRole("heading", { name: "Finish a sign-in on box" }).waitFor();
+    await field.fill("http://[::1]:41369/callback?code=s3cret");
+    await page.keyboard.press("Enter");
+    await sees(page, "Invalid state parameter");
+    await button(dialog(page), "Close").click();
+    await until("the terminal has the focus", () => page.evaluate(() => document.activeElement.closest("#terminal") !== null));
+    await button(page, "All systems").click();
+    await isAt(page, "Systems");
+    check(!(await finish.isVisible()), "it is asked for no system");
+  },
+
   async a_system_from_its_creation_to_its_end({ open, way }) {
     const page = await open();
     await page.getByRole("link", { name: "Create your first system" }).click();
@@ -559,7 +711,7 @@ const TESTS = {
     check((await nameField(page).inputValue()) === "next", "the page was reloaded by itself");
 
     // Each of them can be missing.
-    for (const name of ["/xterm.js", "/xterm-addon-fit.js", "/shell.js", "/terminal.js", "/manage.js", "/systems.js"]) {
+    for (const name of ["/xterm.js", "/xterm-addon-fit.js", "/shell.js", "/terminal.js", "/manage.js", "/sign-in.js", "/systems.js"]) {
       way.meddle = ({ path }) => (path === name ? { status: 503 } : undefined);
       const broken = await open();
       await broken.waitForLoadState();

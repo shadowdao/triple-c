@@ -241,16 +241,16 @@ pub async fn end(
 
 /// Does `what` to its end, even if the client hangs up meanwhile: otherwise
 /// something could be done and not recorded.
-async fn see_through<T: Send + 'static>(
+pub(super) async fn see_through<T: Send + 'static>(
     what: impl Future<Output = Result<T, ApiError>> + Send + 'static,
 ) -> Result<T, ApiError> {
     let done = tokio::spawn(what).await;
-    done.context("a change to a terminal broke off")?
+    done.context("what was done on a system broke off")?
 }
 
 /// Whether the user may do something to the system now. It is done after this:
 /// no transaction may wait for a system, which can take as long as it likes.
-async fn authorize(
+pub(super) async fn authorize(
     state: &AppState,
     user: &CurrentUser,
     system: SystemId,
@@ -281,7 +281,7 @@ fn entry(
     }
 }
 
-async fn record(state: &AppState, entry: Entry) -> Result<(), ApiError> {
+pub(super) async fn record(state: &AppState, entry: Entry) -> Result<(), ApiError> {
     let begin = state.pool.begin().await;
     let mut tx = begin.context("cannot record activity")?;
     activity::record(&mut tx, entry).await?;

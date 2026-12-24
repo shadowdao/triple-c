@@ -105,6 +105,36 @@ in_a_browser! {
     an_admin_is_told_what_needs_a_look
 }
 
+/// The same with programs on the systems that wait for a sign-in to be finished.
+async fn browse_with_programs(name: &'static str) {
+    let site = Site::with(|_| {}, |timing| timing.look = Duration::from_millis(20)).await;
+    let page = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n<title>Fake</title>\
+                <p>Signed in &lt;img src=x onerror=alert(1)&gt;";
+    site.setup.fake.listen(false, 8250, page);
+    let refusal = "HTTP/1.1 400 Bad Request\r\n\r\nInvalid state parameter";
+    site.setup.fake.listen(true, 41369, refusal);
+    browse_on(&site, name).await;
+    site.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a browser: run web/e2e/page/run.sh"]
+async fn an_address_that_is_brought_waits_for_a_click() {
+    browse_with_programs("an_address_that_is_brought_waits_for_a_click").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a browser: run web/e2e/page/run.sh"]
+async fn an_address_that_leads_nowhere_is_not_sent() {
+    browse_with_programs("an_address_that_leads_nowhere_is_not_sent").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a browser: run web/e2e/page/run.sh"]
+async fn a_sign_in_is_finished_where_the_program_runs() {
+    browse_with_programs("a_sign_in_is_finished_where_the_program_runs").await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs a browser: run web/e2e/page/run.sh"]
 async fn a_rebuild_keeps_the_files_and_lets_a_system_back_in() {

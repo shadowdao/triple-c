@@ -23,6 +23,7 @@ use crate::AppState;
 mod activity;
 pub(crate) mod connect;
 mod extract;
+mod finish;
 mod limit;
 mod limits;
 mod me;
@@ -127,6 +128,19 @@ pub fn table() -> Vec<Route> {
             "/systems.js",
             Access::Public,
             get(page::systems_script),
+        ),
+        route(
+            Method::GET,
+            "/sign-in.js",
+            Access::Public,
+            get(page::sign_in_script),
+        ),
+        route(Method::GET, "/finish", Access::Public, get(page::finish)),
+        route(
+            Method::GET,
+            "/finish.js",
+            Access::Public,
+            get(page::finish_script),
         ),
         route(Method::GET, "/xterm.js", Access::Public, get(page::xterm)),
         route(
@@ -441,6 +455,27 @@ pub fn table() -> Vec<Route> {
                 "/api/systems/{id}/terminals/{terminal}/attach",
                 Access::SignedIn,
                 get(terminals::attach),
+            )
+        },
+        // The page asks this by itself when it is opened with an address.
+        Route {
+            object: true,
+            is_use: false,
+            ..route(
+                Method::GET,
+                "/api/systems/{id}/ports",
+                Access::SignedIn,
+                get(finish::ports),
+            )
+        },
+        Route {
+            object: true,
+            body_limit: JSON_BODY,
+            ..route(
+                Method::POST,
+                "/api/systems/{id}/sign-in",
+                Access::SignedIn,
+                post(finish::finish),
             )
         },
         route(

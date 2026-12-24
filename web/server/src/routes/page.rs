@@ -26,6 +26,9 @@ const PAGE: &str = include_str!("../../static/terminal.html");
 const TERMINALS: &str = include_str!("../../static/terminal.js");
 const MANAGE: &str = include_str!("../../static/manage.js");
 const SYSTEMS: &str = include_str!("../../static/systems.js");
+const SIGN_IN: &str = include_str!("../../static/sign-in.js");
+const FINISH_PAGE: &str = include_str!("../../static/finish.html");
+const FINISH: &str = include_str!("../../static/finish.js");
 const XTERM: &str = include_str!("../../static/vendor/xterm/xterm.js");
 const XTERM_LOOK: &str = include_str!("../../static/vendor/xterm/xterm.css");
 const XTERM_FIT: &str = include_str!("../../static/vendor/addon-fit/addon-fit.js");
@@ -37,8 +40,21 @@ pub const VERSION_HEADER: HeaderName = HeaderName::from_static("x-page-version")
 pub fn version() -> &'static str {
     static VERSION: LazyLock<String> = LazyLock::new(|| {
         let files = [
-            INDEX, APP, LOOK, LOGO, SHELL, PAGE, TERMINALS, MANAGE, SYSTEMS, XTERM, XTERM_LOOK,
+            INDEX,
+            APP,
+            LOOK,
+            LOGO,
+            SHELL,
+            PAGE,
+            TERMINALS,
+            MANAGE,
+            SYSTEMS,
+            XTERM,
+            XTERM_LOOK,
             XTERM_FIT,
+            SIGN_IN,
+            FINISH_PAGE,
+            FINISH,
         ];
         let mut hash = Sha256::new();
         for file in files {
@@ -112,6 +128,21 @@ pub async fn manage_script(headers: HeaderMap) -> Response {
 /// The list of systems, and which part of the page is shown.
 pub async fn systems_script(headers: HeaderMap) -> Response {
     file(&headers, SCRIPT, SYSTEMS)
+}
+
+/// Finishing a sign-in, for both pages that do it.
+pub async fn sign_in_script(headers: HeaderMap) -> Response {
+    file(&headers, SCRIPT, SIGN_IN)
+}
+
+/// Where a browser is sent with the address of a sign-in in the fragment, which
+/// it does not send to the service.
+pub async fn finish(headers: HeaderMap) -> Response {
+    file(&headers, HTML, FINISH_PAGE)
+}
+
+pub async fn finish_script(headers: HeaderMap) -> Response {
+    file(&headers, SCRIPT, FINISH)
 }
 
 pub async fn xterm(headers: HeaderMap) -> Response {

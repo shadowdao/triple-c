@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use axum::extract::ws::{Message as AgentMessage, WebSocket, WebSocketUpgrade};
-use axum::extract::{Path, State};
+use axum::extract::{Path, RawQuery, State};
 use axum::http::{header, Method, StatusCode};
 use axum::response::Response;
 use axum::routing::{get, post};
@@ -91,8 +91,25 @@ pub struct Tmux {
     pub protocol: Option<u32>,
     /// How connecting to somewhere from there ends, if it is not refused.
     pub probe: Option<i64>,
+    /// What the kernel says about programs that listen.
+    pub listening: String,
+    /// The programs that are there when somebody calls, by whether that is at
+    /// `::1`, and their port.
+    pub programs: BTreeMap<(bool, u16), Program>,
+    /// What each of them was sent.
+    pub called: Vec<String>,
     /// The answer to the next command says that it is there, and waits.
     held: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
+}
+
+/// A program that waits for a browser, and what it says to one.
+#[derive(Clone, Default)]
+pub struct Program {
+    pub answer: Vec<u8>,
+    /// Whether it says the last part of it again and again.
+    pub floods: Option<Vec<u8>>,
+    /// Whether it then keeps the connection.
+    pub stays: bool,
 }
 
 /// An agent on a machine where tmux is the only program, but for what tells
@@ -118,6 +135,7 @@ impl Fake {
             .route("/v1/exec", post(exec))
             .route("/v1/exec/{id}/resize", post(resize))
             .route("/v1/attach", get(attach))
+            .route("/v1/tunnel", get(tunnel))
             .with_state(self.clone());
         serving(router)
     }
@@ -134,6 +152,27 @@ impl Fake {
             shown: broadcast::channel(ROOM).0,
         };
         self.tmux().sessions.insert(terminal.to_string(), session);
+    }
+
+    /// A program that listens on this port, at `::1` or at 127.0.0.1, and
+    /// answers like this.
+    pub fn listen(&self, is_v6: bool, port: u16, answer: &str) {
+        let program = Program {
+            answer: answer.into(),
+            ..Program::default()
+        };
+        self.run_program(is_v6, port, program);
+    }
+
+    pub fn run_program(&self, is_v6: bool, port: u16, program: Program) {
+        let mut tmux = self.tmux();
+        let address = match is_v6 {
+            true => "00000000000000000000000001000000",
+            false => "0100007F",
+        };
+        let nobody = "0".repeat(address.len());
+        tmux.listening += &format!(": {address}:{port:04X} {nobody}:0000 0A\n");
+        tmux.programs.insert((is_v6, port), program);
     }
 
     /// How many are attached to the terminal, or `None` if there is no such.
@@ -181,6 +220,10 @@ impl Fake {
         }
         let words: Vec<&str> = command.iter().map(String::as_str).collect();
         match words[..] {
+            ["grep", "-shoE", _, "/proc/net/tcp", "/proc/net/tcp6"] => {
+                let code = tmux.listening.is_empty().into();
+                return (tmux.listening.clone(), code);
+            }
             ["id", "-u"] => return (format!("{}\n", tmux.user_id.unwrap_or(1000)), 0),
             ["sh", "-c", script] if script.contains("mktemp") => {
                 assert!(script.contains("/workspace /home/claude"), "{script}");
@@ -302,6 +345,16 @@ async fn attach(State(fake): State<Fake>, upgrade: WebSocketUpgrade) -> Response
         };
         let spec: Value = serde_json::from_str(&spec).unwrap();
         let command: Vec<String> = serde_json::from_value(spec["cmd"].clone()).unwrap();
+        if command.iter().any(|word| word == "socat") {
+            assert_eq!(spec["tty"], false);
+            let to = command.last().unwrap();
+            let port = to.strip_prefix("TCP6:[::1]:").unwrap();
+            let port = port.split(',').next().unwrap().parse().unwrap();
+            fake.tmux().commands.push(("claude".into(), command));
+            let started = json!({ "type": "started", "exec_id": "relay" });
+            let _ = socket.send(text(started)).await;
+            return program(&fake, socket, true, port).await;
+        }
         let key = command[2].strip_prefix("triple-c-").unwrap().to_owned();
         assert_eq!(command.last().unwrap(), "attach-session");
         let (id, shown) = {
@@ -329,6 +382,73 @@ async fn attach(State(fake): State<Fake>, upgrade: WebSocketUpgrade) -> Response
         }
         fake.gone.fetch_add(1, Ordering::SeqCst);
     })
+}
+
+async fn tunnel(
+    State(fake): State<Fake>,
+    RawQuery(query): RawQuery,
+    upgrade: WebSocketUpgrade,
+) -> Response {
+    let query = query.unwrap();
+    let port = query.strip_prefix("port=").unwrap().parse().unwrap();
+    upgrade.on_upgrade(async move |socket| program(&fake, socket, false, port).await)
+}
+
+/// Joins somebody who calls to the program there, as the agent's tunnel does,
+/// or the program between it and `::1`.
+async fn program(fake: &Fake, mut socket: WebSocket, is_v6: bool, port: u16) {
+    let wrapped = |bytes: &[u8]| match is_v6 {
+        true => output(bytes),
+        false => AgentMessage::Binary(bytes.to_vec().into()),
+    };
+    let found = fake.tmux().programs.get(&(is_v6, port)).cloned();
+    let Some(program) = found else {
+        let error = match is_v6 {
+            true => {
+                let complaint = AgentMessage::Binary(b"\x02Connection refused".to_vec().into());
+                let _ = socket.send(complaint).await;
+                json!({ "type": "exit", "code": 1 })
+            }
+            false => json!({ "type": "error", "error": "Connection refused" }),
+        };
+        let _ = socket.send(text(error)).await;
+        let _ = socket.send(AgentMessage::Close(None)).await;
+        return;
+    };
+    let mut asked = Vec::new();
+    while !asked.ends_with(b"\r\n\r\n") {
+        match socket.recv().await {
+            Some(Ok(AgentMessage::Binary(bytes))) => asked.extend_from_slice(&bytes),
+            Some(Ok(_)) => {}
+            _ => return,
+        }
+    }
+    let asked = String::from_utf8(asked).unwrap();
+    fake.tmux().called.push(asked);
+    for piece in program.answer.chunks(16 * 1024) {
+        if socket.send(wrapped(piece)).await.is_err() {
+            return;
+        }
+    }
+    if let Some(piece) = program.floods {
+        // Until nobody takes it any more.
+        while fake.taken.fetch_add(piece.len(), Ordering::SeqCst) < FLOOD {
+            if socket.send(wrapped(&piece)).await.is_err() {
+                break;
+            }
+        }
+    }
+    if program.stays {
+        while let Some(Ok(_)) = socket.recv().await {}
+        fake.gone.fetch_add(1, Ordering::SeqCst);
+        return;
+    }
+    if is_v6 {
+        let _ = socket
+            .send(text(json!({ "type": "exit", "code": 0 })))
+            .await;
+    }
+    let _ = socket.send(AgentMessage::Close(None)).await;
 }
 
 /// One client of a terminal, until it goes or the terminal ends.

@@ -35,6 +35,7 @@ use hyper::{Method, Request};
 use hyper_util::rt::TokioIo;
 use serde::Deserialize;
 use serde_json::{json, Value};
+use tokio::io::{split, AsyncReadExt, AsyncWriteExt, DuplexStream};
 use tokio::sync::Semaphore;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
@@ -56,6 +57,12 @@ const COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
 const TIMEOUT: Duration = Duration::from_secs(15);
 /// The largest head of an answer, and the largest body of a small one.
 const MAX_SMALL: usize = 16 * 1024;
+/// The port on which the agent listens on a system. See
+/// `crate::machines::work`, which tells the machine.
+pub const AGENT_PORT: u16 = 47900;
+/// How long the program between the agent and `::1` may live. More than
+/// whoever asks for it waits, and only for when nobody can end it.
+const RELAY_SECONDS: &str = "90";
 /// The largest message of a terminal, either way. The agent sends up to 32 KiB.
 pub(crate) const MAX_PIECE: usize = 64 * 1024;
 
@@ -286,34 +293,8 @@ impl AgentClient {
         let more = json!({ "attach_stdin": true, "cols": cols, "rows": rows });
         let spec = Message::text(spec.to_json(true, more));
         within(TIMEOUT, async {
-            let mut request = "ws://localhost/v1/attach"
-                .into_client_request()
-                .map_err(|_| AgentError::Broken)?;
-            request.headers_mut().insert(AUTHORIZATION, self.token()?);
-            let config = WebSocketConfig::default()
-                .read_buffer_size(16 * 1024)
-                .write_buffer_size(0)
-                .max_write_buffer_size(4 * MAX_PIECE)
-                .max_message_size(Some(MAX_PIECE))
-                .max_frame_size(Some(MAX_PIECE));
-            let stream = self.stream(room).await?;
-            let (mut socket, _) = client_async_with_config(request, stream, Some(config))
-                .await
-                .map_err(|error| match error {
-                    tungstenite::Error::Http(answer) => {
-                        AgentError::Refused(answer.status().as_u16())
-                    }
-                    _ => self.broken(),
-                })?;
-            socket.send(spec).await.map_err(|_| self.broken())?;
-            let id = loop {
-                match next(&mut socket).await.ok_or_else(|| self.broken())? {
-                    Said::Started(id) => break ExecId::new(id).ok_or(AgentError::Broken)?,
-                    Said::Failed => return Err(AgentError::NotStarted),
-                    Said::Output(_) | Said::Exit(_) => return Err(AgentError::Broken),
-                    Said::Other => {}
-                }
-            };
+            let mut socket = self.socket(room, "/v1/attach").await?;
+            let id = self.start(&mut socket, spec).await?;
             let (input, output) = socket.split();
             Ok(Attached {
                 id,
@@ -322,6 +303,72 @@ impl AgentClient {
             })
         })
         .await
+    }
+
+    /// A way to what listens on `port` of the system's loopback. It takes the
+    /// room of a short call, and none of a terminal's.
+    ///
+    /// The agent only connects to 127.0.0.1. For `::1` it starts `socat`, which
+    /// is in the workspace image. The port is all that others on the system can
+    /// see of that: what is sent goes through its input.
+    pub async fn dial(&self, port: u16, at: Loopback) -> Result<Channel, AgentError> {
+        within(TIMEOUT, async {
+            let room = self.streams.take()?;
+            let is_relayed = at == Loopback::V6;
+            let socket = if is_relayed {
+                let mut socket = self.socket(room, "/v1/attach").await?;
+                let spec = relay(port).to_json(false, json!({ "attach_stdin": true }));
+                self.start(&mut socket, Message::text(spec)).await?;
+                socket
+            } else {
+                self.socket(room, &format!("/v1/tunnel?port={port}"))
+                    .await?
+            };
+            Ok(Channel { socket, is_relayed })
+        })
+        .await
+    }
+
+    /// Opens a WebSocket of the agent's.
+    async fn socket(
+        &self,
+        room: impl Send + Sync + 'static,
+        path: &str,
+    ) -> Result<WebSocketStream<MuxStream>, AgentError> {
+        let mut request = format!("ws://localhost{path}")
+            .into_client_request()
+            .map_err(|_| AgentError::Broken)?;
+        request.headers_mut().insert(AUTHORIZATION, self.token()?);
+        let config = WebSocketConfig::default()
+            .read_buffer_size(16 * 1024)
+            .write_buffer_size(0)
+            .max_write_buffer_size(4 * MAX_PIECE)
+            .max_message_size(Some(MAX_PIECE))
+            .max_frame_size(Some(MAX_PIECE));
+        let stream = self.stream(room).await?;
+        let opened = client_async_with_config(request, stream, Some(config)).await;
+        let (socket, _) = opened.map_err(|error| match error {
+            tungstenite::Error::Http(answer) => AgentError::Refused(answer.status().as_u16()),
+            _ => self.broken(),
+        })?;
+        Ok(socket)
+    }
+
+    /// Starts the command of an attach.
+    async fn start(
+        &self,
+        socket: &mut WebSocketStream<MuxStream>,
+        spec: Message,
+    ) -> Result<ExecId, AgentError> {
+        socket.send(spec).await.map_err(|_| self.broken())?;
+        loop {
+            match next(socket).await.ok_or_else(|| self.broken())? {
+                Said::Started(id) => return ExecId::new(id).ok_or(AgentError::Broken),
+                Said::Failed => return Err(AgentError::NotStarted),
+                Said::Output(_) | Said::Exit(_) => return Err(AgentError::Broken),
+                Said::Other => {}
+            }
+        }
     }
 
     /// Tells a terminal its new size.
@@ -460,6 +507,99 @@ fn read_result(answer: &[u8], limit: usize) -> Result<ExecResult, AgentError> {
     Ok(result)
 }
 
+/// Which of the system's own addresses something is reached at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Loopback {
+    /// 127.0.0.1
+    V4,
+    /// `::1`
+    V6,
+}
+
+/// Copies between its input and output and what listens there. The end of its
+/// input ends it, also if the other side goes on.
+fn relay(port: u16) -> ExecSpec {
+    let to = format!("TCP6:[::1]:{port},connect-timeout=10");
+    let command = ["timeout", "-k", "5", RELAY_SECONDS, "socat", "-", &to];
+    ExecSpec {
+        cmd: command.map(String::from).to_vec(),
+        user: "claude".into(),
+        working_dir: None,
+        env: Vec::new(),
+    }
+}
+
+/// A connection to a program on a system. Dropped, it is closed.
+pub struct Channel {
+    socket: WebSocketStream<MuxStream>,
+    /// Whether it goes through [`relay`].
+    is_relayed: bool,
+}
+
+/// How a [`Channel`] ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChannelEnd {
+    /// The program was not reached. From a relay that can also mean that it hung
+    /// up without a word.
+    Unreached,
+    /// It was closed, by whichever side.
+    Closed,
+}
+
+impl Channel {
+    /// Copies between the program and `pipe` until one of them ends.
+    pub async fn join(self, pipe: DuplexStream) -> ChannelEnd {
+        let (mut sink, mut stream) = self.socket.split();
+        let (mut given, mut taken) = split(pipe);
+        let sending = async {
+            let mut piece = vec![0; 16 * 1024];
+            while let Ok(count @ 1..) = given.read(&mut piece).await {
+                let message = Message::Binary(Bytes::copy_from_slice(&piece[..count]));
+                if sink.send(message).await.is_err() {
+                    // What came last says why.
+                    return pending().await;
+                }
+            }
+        };
+        let receiving = async {
+            let mut is_reached = false;
+            loop {
+                tokio::task::coop::consume_budget().await;
+                let data = match (stream.next().await, self.is_relayed) {
+                    (Some(Ok(Message::Binary(data))), false) => data,
+                    (Some(Ok(Message::Binary(mut data))), true) => match data.first() {
+                        Some(1) => data.split_off(1),
+                        // What `socat` complains about.
+                        _ => continue,
+                    },
+                    // The agent could not connect, or the relay has ended. If it
+                    // had connected, that is no error, whatever came then.
+                    (Some(Ok(Message::Text(text))), _) => match serde_json::from_str(&text) {
+                        Ok(Control::Error) if !is_reached => return ChannelEnd::Unreached,
+                        Ok(Control::Exit { code: 1.. }) if !is_reached => {
+                            return ChannelEnd::Unreached
+                        }
+                        Ok(Control::Error | Control::Exit { .. }) => return ChannelEnd::Closed,
+                        _ => continue,
+                    },
+                    (Some(Ok(Message::Ping(_) | Message::Pong(_) | Message::Frame(_))), _) => {
+                        continue
+                    }
+                    (Some(Ok(Message::Close(_)) | Err(_)) | None, _) => return ChannelEnd::Closed,
+                };
+                is_reached |= !data.is_empty();
+                if taken.write_all(&data).await.is_err() {
+                    return ChannelEnd::Closed;
+                }
+            }
+        };
+        tokio::select! {
+            () = sending => ChannelEnd::Closed,
+            end = receiving => end,
+        }
+    }
+}
+
 /// A command that runs on a terminal. If both ends are dropped, the agent hangs
 /// up on it.
 pub struct Attached {
@@ -516,19 +656,20 @@ enum Said {
     Other,
 }
 
+/// What the agent itself says, in a text message.
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+enum Control {
+    Started { exec_id: String },
+    Error,
+    Exit { code: i64 },
+}
+
 /// The next message, or `None` if there is none any more.
 async fn next<S>(socket: &mut S) -> Option<Said>
 where
     S: futures_util::Stream<Item = Result<Message, tungstenite::Error>> + Unpin,
 {
-    #[derive(Deserialize)]
-    #[serde(tag = "type", rename_all = "lowercase")]
-    enum Control {
-        Started { exec_id: String },
-        Error,
-        Exit { code: i64 },
-    }
-
     // An agent that sends without a pause must not keep the thread.
     tokio::task::coop::consume_budget().await;
     Some(match socket.next().await?.ok()? {
