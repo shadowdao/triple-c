@@ -263,7 +263,7 @@ function addSystem(place, first, heading = null) {
     lastStep = system.step;
   };
   update(first);
-  return { section, update };
+  return { section, update, listAgain: () => listAgain?.() };
 }
 
 // The list

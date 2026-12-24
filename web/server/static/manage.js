@@ -435,9 +435,14 @@ function addSettings(place, system, path, mine) {
   const setUp = addSetUpSettings(place, path, mine);
   const parts = { system };
   const showWays = addWays(place, path, parts);
+  let terminal;
   const show = ([now, itsSetUp]) => {
     parts.system = now;
     card.update(now);
+    // A set-up may begin and end between two looks.
+    const latest = itsSetUp.last?.terminal;
+    if (terminal !== undefined && latest !== terminal) card.listAgain();
+    terminal = latest ?? null;
     showWays();
     setUp.show(itsSetUp, now);
   };
