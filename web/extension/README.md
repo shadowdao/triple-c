@@ -1,0 +1,252 @@
+# Browser extension: finish a sign-in
+
+Some programs end a sign-in at an address like `http://localhost:8250/oidc/callback?code=...`. In a system of
+Triple-C Web the program is not on the computer of the person who signs in, so the browser finds nobody there. The
+address can be pasted into the service's page. With this extension that is not needed: press its button, sign in, and
+the browser goes to the service's `/finish` page with that address, where one click finishes the sign-in.
+
+One source for Chromium (Chrome, Edge, Brave and others, from version 121) and Firefox (from 142, on a computer).
+Nothing is published, and no address is built in.
+
+- [What it does and does not do](#what-it-does-and-does-not-do)
+- [Try it by hand](#try-it-by-hand)
+- [What was found out](#what-was-found-out)
+- [Permissions](#permissions)
+- [Give it to your users](#give-it-to-your-users)
+- [Tests](#tests)
+
+## What it does and does not do
+
+- It waits only after its button was pressed: for one sign-in, and five minutes at most. The icon says `ON` meanwhile.
+  It also ends when the browser is closed. If the computer sleeps meanwhile, it should end within a minute after it wakes.
+  If its clock is set back meanwhile, Chromium waits longer by as much, or until the popup is opened: its alarms go by
+  the clock.
+- It ends as soon as a tab was sent to the service, whatever the service answers. Only pages that are opened in the
+  very same moment can go there together.
+- While it waits, the next page that a tab opens on `http://localhost` or `http://127.0.0.1`, with any port, goes to
+  `https://SERVICE/finish#ADDRESS`. That is **any** page there, not only a sign-in: `/finish` shows what it was asked
+  to do and does nothing without a click.
+- In Chromium a page can end the waiting early: if it tells the browser to load a `localhost` address ahead
+  (`prefetch` or `prerender`), the extension cannot tell that from a visit. The address goes to your service at most,
+  never to that page. Press the button again.
+- The address comes after a `#`, which a browser does not send. The service's server and its logs do not get it; the
+  page `/finish` does. If `/finish` sent the browser on to another address, that one would get it. So an address is
+  only saved if its `/finish` answers itself, see [below](#a-proxy-with-a-sign-in-of-its-own).
+- It stores the address of the service and nothing else, and reads no page.
+- The service's own pages are never caught, also if the service runs on `localhost`. Then a program that uses the very
+  same host and port as the service cannot be told apart from it, and that sign-in has to be pasted.
+
+It does not catch:
+
+- **a form that is submitted to `localhost`** (`response_mode=form_post`), see [below](#a-submitted-form);
+- `http://[::1]`, `https://localhost`, names under `.localhost`, `localhost.` with a dot at the end, and addresses with
+  a name or password in front of the host, like `http://me@localhost`;
+- anything in a private window, unless the browser's settings allow the extension there.
+
+## Try it by hand
+
+You need this directory on your computer: `git clone` the repository, or copy `web/extension/src`.
+
+### Chrome, Edge and other Chromium browsers
+
+1. Open `chrome://extensions` (in Edge `edge://extensions`).
+2. Switch on **Developer mode**.
+3. Press **Load unpacked** and choose the directory `web/extension/src`. Chromium may note that it does not know
+   `background.scripts` or `browser_specific_settings`: those are for Firefox.
+4. Press the puzzle piece in the browser's bar and pin **Triple-C Sign-in**.
+
+It stays until you remove it. After a change in the files press the round arrow on its card.
+
+### Firefox
+
+1. Open `about:debugging#/runtime/this-firefox`.
+2. Press **Load Temporary Add-on...** and choose the file `web/extension/src/manifest.json`.
+3. Press the puzzle piece in the browser's bar. With the wheel beside **Triple-C Sign-in** it can be pinned.
+
+It is gone when Firefox closes, and its settings with it, because it is not signed.
+
+### Then, in both
+
+1. Press the icon, then **Set it up**. Enter the address of your service as you use it, and press **Save**.
+2. The browser may ask whether the extension may use that one site. Allow it: it is needed to look at the service once,
+   and is given back right after. Firefox asks at each save, Chrome usually only the first time.
+3. In a terminal of your system start a sign-in that ends at `localhost`, for example `bao login -method=oidc`.
+4. Press the icon, then **Wait for a sign-in**. The icon says `ON`.
+5. Open the address that the program shows, and sign in. You arrive at the service's `/finish` page, and the icon no
+   longer says `ON`.
+
+To see it without a program: press **Wait for a sign-in** and open `http://localhost:8250/test?code=1`. If the browser
+said that it cannot reach `localhost` before you pressed the button, press it and reload that page.
+
+## What was found out
+
+Tried on 2026-12-24 with Chromium 161 and Firefox 162, with a real program listening on the port. Both behave the same.
+
+| What opens `http://localhost:PORT/...` | What happens |
+| --- | --- |
+| The address typed into the address bar, a bookmark, a link, a reload | Goes to the service |
+| A 302 from another `https` site, as OIDC does | Goes to the service |
+| A 302 or 303 in answer to a login form, which is a POST | Goes to the service, as the browser then sends a GET |
+| A 307 in answer to a login form | Left alone: the browser sends the POST on |
+| A form that is submitted there (`form_post`) | Left alone |
+| A frame, image or script in a page | Left alone |
+
+A [`declarativeNetRequest`](https://developer.chrome.com/docs/extensions/reference/api/declarativeNetRequest) session
+rule does this. The browser itself changes the address before it sends a request, and the program on the port gets
+none. The address arrives exactly as it was, with every `%2F`, `+`, `=` and `|`, and with its own fragment if it has
+one. A `'` or `"` typed into the address bar is encoded by the browser, as it is without the extension.
+
+**A browser may still open a connection.** When an address is typed, both browsers sometimes connect to the port
+before they know what will be sent (up to two connections were seen). Nothing is sent over them.
+
+### A submitted form
+
+With `response_mode=form_post` the provider's page submits a form to `localhost`, and the code is in the body of that
+request. A rule could redirect it, but both browsers then send **the body, with the code in it, to the service**, where
+nobody expects it. So the rule is for GET only, and the form goes where it would go without the extension: to the
+person's own computer, where usually nobody listens. The extension keeps waiting. What is lost: such a sign-in can be
+finished neither with the extension nor by pasting, as the address has no code. The program has to be set to
+`response_mode=query`, which is the default for the code flow.
+
+### A proxy with a sign-in of its own
+
+A browser takes what is after the `#` along when a page sends it on. If a reverse proxy in front of the service asks
+for a sign-in of its own, and sends whoever has none to a provider, that provider's page gets the address with the
+code. The same happens with an address that only leads to another, like a bare domain that leads to `www`.
+
+So the extension asks for `SERVICE/finish` when the address is saved, without cookies, and refuses it if the answer is
+a redirect, an error, or none within ten seconds. If it is a 401 or 403, it says that something in front of the
+service asks for a sign-in. **Such a proxy has to let `/finish` through without its own sign-in.** The page itself is public and shows nothing without a session of the service. The extension does not ask
+again later: whoever puts such a proxy in front of a service that is in use already has to think of it.
+
+## Permissions
+
+| Permission | What for |
+| --- | --- |
+| `declarativeNetRequestWithHostAccess` | The rule. This variant can do nothing on sites without a permission of their own. |
+| `alarms` | The end of the five minutes, also if the browser ended the extension's background meanwhile. |
+| `storage` | The address of the service. |
+| `webRequest` | To be told that a tab is on its way to `localhost`, and so that a sign-in was caught. The extension listens for those two hosts only, and this permission cannot change a request. |
+| `http://localhost/*`, `http://127.0.0.1/*` | A redirect needs the permission for the address that is left. Permissions are for all ports. |
+| The service's origin, asked for when it is saved | To ask for `/finish` once and see whether it is a redirect. Given back right after, whatever the answer. |
+
+The last one is in the manifest as `optional_host_permissions: https://*/*`, because the address is not known before.
+It gives nothing by itself: the browser asks for the one site, each time an address is saved. Sending a sign-in there
+needs no permission for the service, so between two saves the extension has the two local hosts only.
+`tabs`, `webNavigation` and `<all_urls>` are not needed.
+
+**With `webRequest` the extension is told of every page that a tab opens on those two hosts, with its address, also
+when it does not wait.** It then does nothing with it and keeps nothing. Neither browser mentions this permission when the
+extension is installed: they only name the hosts.
+
+Firefox also says, when it is installed, that the extension wants to **"Share authentication information with extension
+developer"**. That is Firefox's fixed text for `authenticationInfo`. Here the sign-in goes to the service that the
+person entered, and nothing goes to whoever made the extension. Tell your users before they read it.
+
+Minimum versions, from MDN's
+[compatibility data](https://github.com/mdn/browser-compat-data): session rules exist from Chrome 90 and Firefox 113,
+`optional_host_permissions` from Chrome 102 and Firefox 128. Chrome refuses a manifest that has both `service_worker`
+and `scripts` [before 121](https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/manifest.json/background),
+and Firefox knows `data_collection_permissions`
+[from 140, on Android from 142](https://extensionworkshop.com/documentation/develop/firefox-builtin-data-consent/).
+Firefox for Android was not tried.
+
+## Give it to your users
+
+```bash
+web/extension/package.py DIRECTORY --firefox-id sign-in@your-domain.example \
+    --firefox-update-url https://your-domain.example/extension/updates.json
+```
+
+makes `triple-c-sign-in-VERSION-chromium.zip` and `triple-c-sign-in-VERSION-firefox.xpi` (not signed yet). Each
+service's owner publishes under an account of their own. Raise `version` in `src/manifest.json` for every upload. A file that is new in `src/` has to be named in the script.
+What follows was read on 2026-12-24; check it again before you pay or publish.
+
+Tell the service where they are, and it offers them to its users:
+[web/README.md](../README.md#the-browser-extension).
+
+**[STORES.md](STORES.md) goes through both forms step by step, with the texts to enter.**
+
+### Chrome Web Store, unlisted
+
+On Windows and macOS Chrome installs extensions only from its store; only on Linux
+[can they come from a server of your own](https://developer.chrome.com/docs/extensions/how-to/distribute/install-extensions).
+Organisations can also install them by policy.
+
+- **Account:** a [developer account](https://developer.chrome.com/docs/webstore/register) with an e-mail address that
+  cannot be changed later, a one-time fee (it was [5 US dollars](https://blog.chromium.org/2020/03/new-developer-dashboard-and.html);
+  the registration page names no amount), and
+  [2-step verification](https://developer.chrome.com/docs/webstore/program-policies/two-step-verification).
+- **Unlisted** means that whoever has the link can install it and nobody finds it in the store. It goes through
+  [the same review](https://developer.chrome.com/docs/webstore/cws-dashboard-distribution) as a public one, usually
+  [a few days, at times weeks](https://developer.chrome.com/docs/webstore/review-process). Patterns like `https://*/*`
+  can make it longer, so say that it is optional and why.
+- **Privacy:** the [privacy tab](https://developer.chrome.com/docs/webstore/cws-dashboard-privacy) asks for the single
+  purpose, a reason for each permission (the table above) and the data that is handled. The address of a sign-in has
+  its code in it, so choose authentication information. Handling such data
+  [needs a privacy policy](https://developer.chrome.com/docs/webstore/program-policies/user-data-faq) at an address of
+  yours, also if it stays on the device, and a disclosure in the extension itself before anybody agrees, which its set-up page has above the button.
+- **Updates** come from the store, each after a review.
+
+### Firefox, signed and hosted by you
+
+Firefox installs only what Mozilla signed. It need not be in Mozilla's catalogue.
+
+- **Account:** one at addons.mozilla.org. The documentation that was read names no fee.
+- **Signing:** upload the `.xpi` and choose to distribute it yourself. It is
+  [checked by a program, which can take up to 24 hours, and can be reviewed by people at any time after](https://extensionworkshop.com/documentation/publish/signing-and-distribution-overview/).
+  You get a signed `.xpi` back. [STORES.md](STORES.md#mozilla) says how to hand in the source.
+- **ID:** use one of your own with `--firefox-id`, and keep it: it is what updates go by.
+- **Hosting:** any `https` server, with
+  [`Content-Type: application/x-xpinstall`](https://extensionworkshop.com/documentation/publish/self-distribution/).
+  A click on a link to it installs it.
+- **Updates:** Firefox asks the address in `--firefox-update-url` for a
+  [list of versions](https://extensionworkshop.com/documentation/manage/updating-your-extension/). An installed copy
+  only knows the address it was made with.
+
+  ```json
+  {
+    "addons": {
+      "sign-in@your-domain.example": {
+        "updates": [
+          { "version": "1.0.1", "update_link": "https://your-domain.example/extension/triple-c-sign-in-1.0.1.xpi" }
+        ]
+      }
+    }
+  }
+  ```
+
+- **Privacy:** new extensions have to
+  [say in the manifest what data they hand on](https://extensionworkshop.com/documentation/develop/firefox-builtin-data-consent/),
+  and Firefox shows it when it is installed. This one says `authenticationInfo`, because it hands a sign-in to the
+  service. The [policies](https://extensionworkshop.com/documentation/publish/add-on-policies/) are for self-hosted
+  ones too.
+
+## Tests
+
+```bash
+web/extension/tests/run.sh EMPTY_DIRECTORY [PART_OF_A_NAME]
+```
+
+makes the packages and tries them in a real Chromium and a real Firefox, both without a window, with stand-ins for the
+provider, the service and a program on `localhost`. It needs `python3`, `openssl`, `curl`, `tar` and `xz`, and fetches the rest. The
+versions of Firefox and geckodriver, with their checksums, are in the script; that of Playwright is the one of
+[`web/e2e/page`](../e2e/page).
+
+With the PostgreSQL of `TCW_TEST_DATABASE_URL` (see [web/README.md](../README.md#development)) it then starts the service
+itself, and both browsers bring a sign-in through its `/finish` to a program on a system that is not real.
+
+What these tests cannot do:
+
+- In Chromium nothing can answer the browser's question for the permission or type into the address bar. The tested
+  copy has the permission for one service from the start, so that it is given back is only tested in Firefox. That a
+  sign-in is caught without it is tested in both, with a second service. Both were tried once by hand in a window,
+  with the real popup. In Firefox the tests do both.
+- In Firefox an extension that is not signed is gone after a restart, so what a restart does is only tested in
+  Chromium. Firefox [forgets session rules](https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/declarativeNetRequest)
+  when it ends too.
+- In Chromium the tests load the extension anew at each start, which clears the icon by itself. That the extension
+  clears it too, when it was installed for good, is not tested.
+- The popup is opened in a tab, not from the icon.
+- A clock that is set back was tried once by hand, in Chromium. A computer that sleeps was not tried.
+- Signing, the stores and updates were not tried.

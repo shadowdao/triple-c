@@ -142,6 +142,12 @@ pub fn table() -> Vec<Route> {
             Access::Public,
             get(page::finish_script),
         ),
+        route(
+            Method::GET,
+            "/extension/privacy",
+            Access::Public,
+            get(page::extension_privacy),
+        ),
         route(Method::GET, "/admin", Access::Public, get(page::admin)),
         route(
             Method::GET,

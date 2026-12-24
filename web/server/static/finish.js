@@ -114,6 +114,8 @@
         "There is no address of a sign-in here. If you have one, open your systems and choose \"Finish a sign-in\" at the system on which the program runs.",
       );
       addLink("Show my systems", "/terminal");
+      const extension = added(element("finish"), "p", "", "extension");
+      offerExtension(extension, "With the browser extension, your browser brings the address here by itself. ");
       return;
     }
     const port = portOf(address);

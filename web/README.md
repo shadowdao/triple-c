@@ -141,6 +141,8 @@ Setting both is an error, and an empty value counts as unset.
 | `TCW_LISTEN` | `0.0.0.0:8080` | Address and port to listen on. |
 | `TCW_SESSION_MAX_HOURS` | `24` | After how many hours everybody must sign in again, however active they are: a whole number from 1 to 168. |
 | `TCW_TRUSTED_PROXIES` | empty | Comma-separated CIDRs of your reverse proxy, whose `X-Forwarded-For` and `X-Forwarded-Proto` are believed. |
+| `TCW_EXTENSION_CHROMIUM_URL` | empty | Where people get [the browser extension](#the-browser-extension) for Chrome, Edge and other Chromium browsers: an `https` address. |
+| `TCW_EXTENSION_FIREFOX_URL` | empty | The same for Firefox. It may be the signed `.xpi` itself. |
 
 At least one of `TCW_ADMIN_GROUP` and `TCW_ADMIN_SUBJECT` must be set. Without
 `TCW_ALLOWED_GROUP` or `TCW_ALLOW_ALL_USERS=true`, only admins can sign in. **An allowed group
@@ -774,6 +776,49 @@ terminal: `bao` answers in the same way when it refuses.
   noted it before that.
 - Two can be finished at once on a system, and 10 a minute by a user, who has 30 changes in all.
 
+#### The browser extension
+
+With it nobody has to copy the address: the browser brings it to `/finish`. The service does not come with it. You
+publish it yourself, unlisted, or your users load it by hand: see [extension/README.md](extension/README.md) and, for the
+stores' forms, [extension/STORES.md](extension/STORES.md).
+
+Then put its addresses in `.env` and run `docker compose up -d`:
+
+```sh
+TCW_EXTENSION_CHROMIUM_URL=https://chromewebstore.google.com/detail/your-extension
+TCW_EXTENSION_FIREFOX_URL=https://files.example.com/triple-c/triple-c-sign-in-1.0.0.xpi
+```
+
+The page offers the one for the browser in use, where it asks for the address and in the account menu, with a link to
+what the extension does with data (`/extension/privacy`, which anybody can read and is always there). Other browsers,
+phones and tablets are offered nothing, and so is a browser whose setting is empty. A value that does not begin with
+`https://`, or has a user name or password in it, stops the service at the start.
+
+**The Firefox link may lead to a file that you host.** Mozilla signs it, and you put it on a web server of yours: the
+service has no place for files. It needs `https` with a certificate that your users' browsers accept, and the right type,
+or Firefox saves the file instead of installing it. In nginx, for a host of its own:
+
+```nginx
+server {
+    listen 443 ssl;
+    server_name files.example.com;
+    ssl_certificate     /etc/nginx/files.crt;
+    ssl_certificate_key /etc/nginx/files.key;
+    location /triple-c/ {
+        root /srv/files;    # /srv/files/triple-c/triple-c-sign-in-1.0.0.xpi
+        types {
+            application/x-xpinstall xpi;
+            application/json json;
+        }
+    }
+}
+```
+
+`updates.json`, from which Firefox learns of new versions, can be beside it:
+[extension/README.md](extension/README.md#firefox-signed-and-hosted-by-you) shows what is in it. After an update of the
+extension change the address in `.env` too. For Chrome a file of your own does not do, on Windows and macOS: there the
+link leads to the store.
+
 ## Rebuild a system
 
 A rebuild gives a system a new machine with the same files: for a new workspace image, a new
@@ -1379,7 +1424,7 @@ every page for signed-in users; a new part of the service gets a link in that pa
 `/terminal` has four more, which share their names: `terminal.js` attaches to terminals, `systems.js`
 has the list of systems, `manage.js` has the form for a new one and the settings of one, and
 `sign-in.js` finishes sign-ins. `/finish` uses that too; its `finish.js` runs before all else, to take
-the address out of the page's. `/admin` has `admin.js`, and uses the helpers of `terminal.js` and
+the address out of the page's. `/extension/privacy` has the text of `extension/STORES.md`, which a test compares. `/admin` has `admin.js`, and uses the helpers of `terminal.js` and
 `manage.js`, so it has every element that `terminal.js` looks for when it starts.
 
 Another page can lie in front of one of these and be gone at the first click of a double click, so that

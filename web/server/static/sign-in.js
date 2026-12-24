@@ -66,6 +66,8 @@ function askForAddress({ id, name }) {
     "p",
     "If a sign-in for a program on this system ends at a page that your browser cannot open, copy the whole address of that page, which begins with localhost or 127.0.0.1, and paste it here.",
   );
+  const extension = added(form, "p", "", "extension");
+  offerExtension(extension, "With the browser extension you need not copy it: your browser brings it to Triple-C. ");
   const input = addField(form, "Address", "input");
   // No history of the browser's, and no spelling service, is to get it.
   input.autocomplete = "off";

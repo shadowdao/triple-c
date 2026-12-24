@@ -32,7 +32,7 @@ export const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 // `way.meddle` may return, for a request: "hang" (it never arrives), "lose" (it
 // arrives, and its answer does not), a wait in ms, an answer `{ status, body }`,
 // or a function that changes the service's answer, or holds it back.
-async function startProxy(session) {
+export async function startProxy(session) {
   const way = { session, asked: [], meddle: () => undefined };
   const attached = new Set();
   const asTheProxy = (given) => {
@@ -119,25 +119,8 @@ function noteWhatIsNew() {
 export const isRead = (page) =>
   until("somebody has had time to read it", () => page.evaluate(() => performance.now() - globalThis.newSince >= 500));
 
-export async function start() {
-  const way = await startProxy(process.env.SESSION);
-  const browser = await chromium.launch({ executablePath: process.env.CHROMIUM || undefined });
-  const context = await browser.newContext();
-  context.setDefaultTimeout(10_000);
-  await context.addInitScript(noteWhatIsNew);
-  const problems = [];
-  // A new tab, on the list or on a part of the page. With `hasClock` its time
-  // only goes on when it is told to.
-  const open = async (part = "", hasClock = false, path = "/terminal") => {
-    const page = await context.newPage();
-    page.on("pageerror", (error) => problems.push(`error in the page: ${error.message}`));
-    page.on("console", (message) => {
-      if (/Content Security Policy/.test(message.text())) problems.push(message.text());
-    });
-    if (hasClock) await page.clock.install();
-    await page.goto(`${way.origin}${path}${part}`);
-    return page;
-  };
+// What can be done without the page.
+export function asked(way) {
   // As a program of the user's would ask.
   const api = async (method, path, body) => {
     const answer = await fetch(`http://${SERVICE.host}:${SERVICE.port}${path}`, {
@@ -159,6 +142,29 @@ export async function start() {
     });
     return id;
   };
+  return { api, create };
+}
+
+export async function start() {
+  const way = await startProxy(process.env.SESSION);
+  const browser = await chromium.launch({ executablePath: process.env.CHROMIUM || undefined });
+  const context = await browser.newContext();
+  context.setDefaultTimeout(10_000);
+  await context.addInitScript(noteWhatIsNew);
+  const problems = [];
+  // A new tab, on the list or on a part of the page. With `hasClock` its time
+  // only goes on when it is told to.
+  const open = async (part = "", hasClock = false, path = "/terminal") => {
+    const page = await context.newPage();
+    page.on("pageerror", (error) => problems.push(`error in the page: ${error.message}`));
+    page.on("console", (message) => {
+      if (/Content Security Policy/.test(message.text())) problems.push(message.text());
+    });
+    if (hasClock) await page.clock.install();
+    await page.goto(`${way.origin}${path}${part}`);
+    return page;
+  };
+  const { api, create } = asked(way);
   const stop = async () => {
     await browser.close();
     way.stop();
