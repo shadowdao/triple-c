@@ -1560,3 +1560,69 @@ async fn a_list_is_read_as_the_client_takes_it() {
     assert_eq!(rest, "]");
     setup.done().await;
 }
+
+/// If the rest cannot be read, nobody may take what came for all there is.
+#[tokio::test]
+async fn a_list_that_breaks_off_is_no_answer() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    let setup = setup().await;
+    let first = setup.global(&"n".repeat(60)).await;
+    // More than waits in all buffers for a client that does not read.
+    sqlx::query(
+        "INSERT INTO secrets (id, scope, kind, name, meta, sealed)
+         SELECT gen_random_uuid(), 'global', kind, name || n, meta, sealed
+         FROM secrets, generate_series(1, 9999) n WHERE id = $1",
+    )
+    .bind(first)
+    .execute(&setup.pool)
+    .await
+    .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let minute = std::time::Duration::from_secs(60);
+    let server = tokio::spawn(triple_c_web::serve::serve(
+        listener,
+        setup.router.clone(),
+        std::future::pending(),
+        std::future::ready(()),
+        minute,
+        minute,
+    ));
+    let token = setup.client(setup.admin).await.token.unwrap();
+    let ask = async || {
+        let mut stream = TcpStream::connect(address).await.unwrap();
+        let request = format!(
+            "GET /api/secrets HTTP/1.1\r\nHost: x\r\nCookie: {}={token}\r\nConnection: close\r\n\r\n",
+            common::COOKIE
+        );
+        stream.write_all(request.as_bytes()).await.unwrap();
+        // The answer has begun.
+        stream.read_u8().await.unwrap();
+        stream
+    };
+    let rest = async |mut stream: TcpStream| {
+        let mut rest = Vec::new();
+        let read = tokio::time::timeout(minute, stream.read_to_end(&mut rest));
+        let _ = read.await.expect("it goes on");
+        String::from_utf8(rest).unwrap()
+    };
+    // The last chunk says that the answer is whole.
+    const LAST: &str = "\r\n0\r\n\r\n";
+    let whole = rest(ask().await).await;
+    assert!(whole.ends_with(&format!("]{LAST}")));
+
+    let half = ask().await;
+    sqlx::query("ALTER TABLE secrets RENAME TO gone")
+        .execute(&setup.pool)
+        .await
+        .unwrap();
+    let half = rest(half).await;
+
+    assert!(half.starts_with("TTP/1.1 200"), "it had not begun");
+    assert!(half.len() < whole.len());
+    assert!(!half.ends_with(LAST), "it seems whole");
+    server.abort();
+    setup.done().await;
+}

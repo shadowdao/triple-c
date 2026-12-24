@@ -252,6 +252,11 @@ async fn keep(
         () = state.stopping.cancelled() => Some(STOPPING),
         close = join(&state, caller, key, token, Link(socket.clone())) => close,
     };
+    if close.is_none() {
+        // It is lost, and the other side does not close it any more. All of a
+        // user's could be lost together, and then each needs the place again.
+        return place.hurry();
+    }
     if close == Some(ENDED) && !state.hub.has_room(caller.owner) {
         // Another connection needs the place, perhaps the one that ended this.
         return place.hurry();
