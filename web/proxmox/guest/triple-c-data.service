@@ -1,0 +1,11 @@
+# Docker requires this. There must be no Condition here: systemd counts a unit
+# that was skipped as one that worked, and Docker would start without the disk.
+[Unit]
+Description=Triple-C data disk
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# Checking a large filesystem takes a while.
+TimeoutStartSec=infinity
+ExecStart=/usr/local/lib/triple-c/triple-c-guest data

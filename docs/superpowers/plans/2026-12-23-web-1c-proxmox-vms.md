@@ -358,11 +358,11 @@ A changed value reaches the next terminal. No restart is needed, and those alrea
 - `limits(user_id NULL → users ON DELETE CASCADE, max_systems, max_cores, max_memory_mib, sizes uuid[] NULL)`, unique with `NULLS NOT DISTINCT`. The row without a user is the default, made by the migration: 3 systems, 8 cores, 16384 MiB, all sizes.
 - `limits::of(tx, user: Uuid) -> anyhow::Result<Limits>`; `machines::admit` applies it. `authorize_change` has locked the owner's row by then, so two requests at once cannot both take the last place.
 - Admin: `GET /api/limits`, `PUT /api/limits` (the default), `PUT, DELETE /api/users/{id}/limits`. `SignedIn`: `GET /api/me/limits` → limits and use.
-- `Opener::open_with(Kind, OwnedSemaphorePermit) -> io::Result<MuxStream>`: the permit is given back when yamux has forgotten the stream, not when it is dropped.
+- `Opener::open_with(Kind, impl Send + Sync + 'static) -> io::Result<MuxStream>`: the permit is given back when yamux has forgotten the stream, not when it is dropped.
 
 **Rules:**
 - Stopped systems count as systems and not as cores or memory. A lower limit stops nothing; it refuses the next start. A size that is no longer allowed can still be started and rebuilt by who has it.
-- **Memory of the service.** One stream holds at most 960 KiB, also while it ends. So: at most 1000 open or ending streams over all users (940 MiB), 128 for one user, and 500 connections in all beside the 50 for one user, whose ping streams are at most 470 MiB. Together that stays under the 2 GiB of `compose.example.yml`. Without room `AgentClient` answers `Busy` (503) and `Hub::register` `Full`, as now. The bounds are constants, and the README has the sum.
+- **Memory of the service.** At most 640 open or ending streams over all users, 80 for one user, and 300 connections in all beside the 50 for one user: at most 1460 MiB of the 2 GiB of `compose.example.yml`, with the terminals' pipes, the answers of commands and the WebSocket buffers counted. (This plan first said 1000, 128 and 500, which left those out and came to about 2.3 GiB.) Without room `AgentClient` answers `Busy` (503) and `Hub::register` `Full`, as now. The bounds are constants, and the README has the sum.
 - **The activity log.** All routes that write an entry spend `ActivityLimit::change` (30 a minute for each user), also those for secrets, teams, platforms, sizes, limits, users and systems.
 
 - [ ] **Step 1: Write failing tests:** `the_last_place_is_given_once` (creating and starting, at the same time); `stopped_systems_free_cores_and_memory`; `a_lower_limit_stops_nothing`; `a_size_can_be_kept_from_a_user`; `the_default_applies_until_a_user_has_their_own`; `every_change_is_limited` (walks the table: every `SignedIn` or `Admin` route that is not `GET`, but for `/api/sign-out`, answers 429 after 30); in `web/mux`, `a_permit_is_held_until_the_stream_is_forgotten`; in `tests/memory.rs`, a binary of its own with a counting allocator as in `web/mux/tests/memory.rs`, `hostile_systems_of_many_users_stay_within_the_budget`; `one_user_cannot_use_up_the_streams_of_all`.
@@ -417,7 +417,7 @@ From documentation or memory; the fake is built on them. `a_vm_from_nothing` che
 | D9 | Git tokens are on tmpfs | After a restart git has them only once a terminal was created |
 | D10 | `claude` starts without permission flags, as in 1b | The user answers its questions |
 | D11 | Blocking a user stops their systems | Work that ran there is interrupted |
-| D12 | Limits: 3 systems, 8 cores, 16 GiB for each user; 1000 streams and 500 connections in all | An admin raises the first; the others need a new build |
+| D12 | Limits: 3 systems, 8 cores, 16 GiB for each user; 640 streams and 300 connections in all | An admin raises the first; the others need a new build |
 | D13 | Tools in the home folder are not updated by a rebuild; only Claude Code updates itself. The design wants them moved out of it, in a pull request of its own | Old systems have old Rust and npm tools |
 | D14 | A VM does not start by itself when its node restarts (`onboot` 0): the service decides what runs, and the limits count it | After a power cut people press start |
 | D15 | An owner waits until a job is finished: there is no cancelling, also not of a creation | Up to an hour and a half, if each step of a creation only just stays within its limit |

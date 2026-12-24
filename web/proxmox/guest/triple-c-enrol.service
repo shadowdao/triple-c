@@ -1,0 +1,15 @@
+[Unit]
+Description=Triple-C: take the enrolment file
+# Or, after too many failures, systemd would no longer watch for the file.
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/lib/triple-c/triple-c-guest enrol
+ExecStartPost=/usr/bin/systemctl --no-block start triple-c-workspace.service
+# The connector starts again, since it reads its configuration only then and
+# may be waiting for minutes after a token that was refused. Not without a new
+# token: a file that made no sense must not cut a connection that works.
+ExecStartPost=/bin/sh -c 'if [ -e /run/triple-c/token ]; then exec /usr/bin/systemctl --no-block restart triple-c-connect.service; fi'
+Restart=on-failure
+RestartSec=5

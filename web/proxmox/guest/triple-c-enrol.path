@@ -1,0 +1,8 @@
+[Unit]
+Description=Triple-C: wait for the enrolment file
+
+[Path]
+PathExists=/run/triple-c/enrol/enrol.json
+
+[Install]
+WantedBy=multi-user.target

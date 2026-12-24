@@ -2,9 +2,9 @@ name: Web Service
 
 # Format, lint and test the web service (web/server), the connector
 # (web/connector), the crate they share (web/mux) and the tests with the real
-# in-container agent (web/e2e), and build the service's image (web/Dockerfile)
-# and the connector's static binary (web/connector/Dockerfile). Neither is
-# published. The tests run against a real
+# in-container agent (web/e2e), test what sets up Proxmox (web/proxmox), and
+# build the service's image (web/Dockerfile) and the connector's static binary
+# (web/connector/Dockerfile). Neither is published. The tests run against a real
 # PostgreSQL, started here as a throwaway container. The tests that need a real
 # Authentik, or HAProxy and the workspace image, are ignored here.
 
@@ -157,6 +157,24 @@ jobs:
           if [ -n "$PG_NAME" ]; then
             docker rm -f -v "$PG_NAME"
           fi
+
+  # The script that builds the VM template, and the programs in the VM, with
+  # stand-ins for Proxmox and Docker.
+  proxmox:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # Nothing that is there already is touched: some runners are the machine.
+      - name: Install what the tests need
+        run: |
+          sudo env NEEDRESTART_SUSPEND=1 NEEDRESTART_MODE=l DEBIAN_FRONTEND=noninteractive apt-get update
+          sudo env NEEDRESTART_SUSPEND=1 NEEDRESTART_MODE=l DEBIAN_FRONTEND=noninteractive apt-get install -y \
+            --no-upgrade python3 shellcheck systemd e2fsprogs util-linux diffutils gpg
+
+      - name: Test
+        run: web/proxmox/tests/run.sh
 
   image:
     runs-on: ubuntu-latest
