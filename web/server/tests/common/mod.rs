@@ -17,6 +17,7 @@ use triple_c_web::config::Config;
 use triple_c_web::AppState;
 use uuid::Uuid;
 
+pub mod browser;
 pub mod cases;
 pub mod creation;
 pub mod docker;

@@ -37,6 +37,7 @@ async fn the_page_and_its_script_are_served_with_their_types() {
         ("/sign-in.js", "text/javascript; charset=utf-8"),
         ("/finish", "text/html; charset=utf-8"),
         ("/finish.js", "text/javascript; charset=utf-8"),
+        ("/extension/privacy", "text/html; charset=utf-8"),
         ("/admin", "text/html; charset=utf-8"),
         ("/admin.js", "text/javascript; charset=utf-8"),
         ("/xterm.js", "text/javascript; charset=utf-8"),
@@ -139,6 +140,7 @@ async fn the_pages_need_nothing_from_elsewhere() {
         "/sign-in.js",
         "/finish",
         "/finish.js",
+        "/extension/privacy",
         "/admin",
         "/admin.js",
         "/auth/callback",
@@ -274,6 +276,7 @@ async fn only_the_terminal_page_allows_inline_styles_and_none_inline_scripts() {
         "/sign-in.js",
         "/finish",
         "/finish.js",
+        "/extension/privacy",
         "/admin",
         "/admin.js",
         "/terminal/",
@@ -349,6 +352,40 @@ async fn the_page_that_finishes_a_sign_in_takes_the_address_first() {
             assert!(!script.text().contains(place), "{place}");
         }
     }
+}
+
+/// The stores' forms ask for its address, and people read it before they install
+/// the extension.
+#[tokio::test]
+async fn the_privacy_statement_of_the_extension_is_the_one_in_stores_md() {
+    let page = get("/extension/privacy").await;
+    let page = page.text();
+    assert!(has_nothing_inline(page) && !page.contains("<script"));
+    // The same for every operator, whose name is not in it.
+    assert!(!page.contains('{') && !page.contains(common::ORIGIN));
+
+    let (_, main) = page.split_once("<main").unwrap();
+    let (main, _) = main.split_once("</main>").unwrap();
+    // One line for each heading and paragraph.
+    let shown: Vec<&str> = main
+        .lines()
+        .skip(1)
+        .filter(|line| !line.is_empty())
+        .map(|line| {
+            let (_, text) = line.split_once('>').unwrap();
+            text.rsplit_once("</").unwrap().0
+        })
+        .collect();
+    assert!(!shown.iter().any(|line| line.contains(['<', '&'])));
+
+    let stores = concat!(env!("CARGO_MANIFEST_DIR"), "/../extension/STORES.md");
+    let stores = std::fs::read_to_string(stores).unwrap();
+    let (_, statement) = stores.split_once("\n## Privacy statement\n").unwrap();
+    let (_, statement) = statement.split_once("\n```text\n").unwrap();
+    let (statement, _) = statement.split_once("\n```\n").unwrap();
+    let written: Vec<&str> = statement.lines().filter(|line| !line.is_empty()).collect();
+    assert!(written.len() > 10);
+    assert_eq!(shown, written);
 }
 
 /// It has the helpers of the terminal page, and no terminals.

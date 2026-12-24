@@ -14,13 +14,16 @@ the extension as it is here: if you change it, read them again.
 - [Before you start](#before-you-start)
 - [Chrome Web Store](#chrome-web-store)
 - [Mozilla](#mozilla)
+- [Tell your users](#tell-your-users)
 - [An update](#an-update)
 - [Privacy statement](#privacy-statement)
 
 ## Before you start
 
-1. **Put the [privacy statement](#privacy-statement) on a page of yours**, for example
-   `https://your-domain.example/extension/privacy`. Chrome asks for its address.
+1. **Open `https://triple-c.your-domain.example/extension/privacy`.** Your service shows the
+   [privacy statement](#privacy-statement) there to anybody, and Chrome asks for its address. If your service cannot be
+   reached from the internet, or you want your name in it, put the text on a page of yours that can, and use that
+   address below.
 2. **Make the packages**, from a clean checkout:
 
    ```bash
@@ -148,7 +151,7 @@ Then tick all three below "I certify that the following disclosures are true". T
 This is your statement, under your account. It holds for the extension. If your service does something else with the
 sign-ins, it does not hold.
 
-**Privacy policy URL:** the page from [Before you start](#before-you-start).
+**Privacy policy URL:** `https://triple-c.your-domain.example/extension/privacy`, or your own page.
 
 ### Distribution
 
@@ -193,7 +196,7 @@ Open [the submission page](https://addons.mozilla.org/developers/addon/submit/) 
 
 On this way the form asks for **no** name, description, category, screenshots or privacy policy. Name, summary, icon and the kind
 of data (`authenticationInfo`) come from the package. If a field asks for a summary or description anyway, take the texts above.
-Your users should still be able to read the privacy statement: link it beside the download.
+Your users can read the privacy statement all the same: the service has a link to it beside the one to the extension.
 
 **The source,** from the same commit as the package:
 
@@ -230,6 +233,12 @@ To try it: enter https://triple-c.your-domain.example in the settings and save, 
 Source: attached, with BUILD.txt.
 ```
 
+## Tell your users
+
+Put the address of the store's page, or of the signed `.xpi`, in the settings `TCW_EXTENSION_CHROMIUM_URL` and
+`TCW_EXTENSION_FIREFOX_URL` of [the service](../README.md#the-browser-extension). It then offers the extension to
+those whose browser can use it.
+
 ## An update
 
 1. Raise `version` in `src/manifest.json`. Neither store takes the same number twice.
@@ -242,26 +251,33 @@ Source: attached, with BUILD.txt.
 
 ## Privacy statement
 
-Put your name and a way to reach you in the last paragraph.
+Every service shows this text at `/extension/privacy`, without a sign-in and without a name in it. A test of the service
+keeps the two the same: change `web/server/static/extension-privacy.html` too.
 
 ```text
-Privacy statement of the browser extension "Triple-C Sign-in"
+Triple-C Sign-in
+What this browser extension does with your data.
 
-What it is for: it hands a sign-in that ends at an address on your own computer ("localhost") to the Triple-C service whose address you entered.
+What it is for
+It hands a sign-in that ends at an address on your own computer (localhost) to the Triple-C service whose address you entered.
 
-What it stores: the address of your service, in your browser. It is not sent to anybody. It is gone when you remove the extension.
+What it stores
+The address of your service, in your browser. It is not sent to anybody, and is gone when you remove the extension.
 
-What it hands over: after you press its button, the address of the next page that opens on http://localhost or http://127.0.0.1, once. That address usually contains the code of the sign-in. It goes to your service only: your browser opens the service's page /finish with it. The extension waits for five minutes at most and then stops. Like every page you open, that one can be in your browser's history.
+What it hands over
+After you press its button, the address of the next page that opens on localhost or 127.0.0.1, once. That address usually contains the code of the sign-in. It goes to your service only: your browser opens the service's page /finish with it. The extension waits for five minutes at most and then stops. Like every page you open, that one can be in your browser's history.
 
-What it asks your service: when you save the address, it opens the service's page /finish once, without cookies, to check that the service answers there itself. As with every request, the service sees the network address that you come from.
+What it asks your service
+When you save the address, it opens the service's page /finish once, without cookies, to check that the service itself answers there. As with every request, the service sees the network address that you come from.
 
-What else it is told: your browser tells it about every page that opens on http://localhost or http://127.0.0.1, also when it is not waiting. It does not keep or send this.
+What else it is told
+Your browser tells it about every page that opens on localhost or 127.0.0.1, also when it is not waiting. It does not keep or send this.
 
-What it does not do: it does not read pages, does not count or track anything, has no advertising, and sends nothing to the people who made or published it. No data is sold, or used for anything but the purpose above. The use of data complies with the Chrome Web Store User Data Policy, including the Limited Use requirements.
+What it does not do
+It does not read pages, does not count or track anything, has no advertising, and sends nothing to the people who made or published it. No data is sold, or used for anything but what is said here. The use of data complies with the Chrome Web Store User Data Policy, including the Limited Use requirements.
 
-What your service does with the sign-in is up to the service. Ask whoever runs it.
-
-Published by: NAME, CONTACT. Date: DATE.
+What your service does
+What happens to the sign-in after that is up to the service. Ask whoever runs it.
 ```
 
 ## Sources

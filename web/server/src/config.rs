@@ -24,6 +24,9 @@ pub struct Config {
     /// A session this old has expired, however much it is used.
     pub session_max_age: TimeDelta,
     pub trusted_proxies: Vec<IpNet>,
+    /// Where people get the browser extension. The page leads there.
+    pub extension_chromium_url: Option<Url>,
+    pub extension_firefox_url: Option<Url>,
 }
 
 pub struct OidcConfig {
@@ -50,6 +53,14 @@ impl fmt::Debug for Config {
             .field("master_key", &REDACTED)
             .field("session_max_age", &self.session_max_age)
             .field("trusted_proxies", &self.trusted_proxies)
+            .field(
+                "extension_chromium_url",
+                &self.extension_chromium_url.as_ref().map(Url::as_str),
+            )
+            .field(
+                "extension_firefox_url",
+                &self.extension_firefox_url.as_ref().map(Url::as_str),
+            )
             .finish()
     }
 }
@@ -175,6 +186,8 @@ impl Config {
             master_key,
             session_max_age: TimeDelta::hours(session_hours.into()),
             trusted_proxies,
+            extension_chromium_url: vars.link("TCW_EXTENSION_CHROMIUM_URL")?,
+            extension_firefox_url: vars.link("TCW_EXTENSION_FIREFOX_URL")?,
         })
     }
 }
@@ -231,6 +244,23 @@ impl<F: Fn(&str) -> Option<String>> Vars<F> {
             ));
         }
         Ok((value, url))
+    }
+
+    /// An address that the page leads people to.
+    fn link(&self, name: &str) -> Result<Option<Url>, String> {
+        let Some(value) = self.optional(name)? else {
+            return Ok(None);
+        };
+        // Not quoted: it may be a secret put in the wrong variable.
+        Url::parse(&value)
+            .ok()
+            .filter(|url| url.scheme() == "https")
+            .filter(|url| url.username().is_empty() && url.password().is_none())
+            .map(Some)
+            .ok_or(format!(
+                "{name} must be an address that begins with https://, without a user name or \
+                 password in it"
+            ))
     }
 }
 
@@ -316,6 +346,39 @@ mod tests {
         assert!(c.trusted_proxies.is_empty());
         assert_eq!(c.session_max_age, TimeDelta::hours(24));
         assert_eq!(*c.master_key, [7u8; 32]);
+        assert_eq!(c.extension_chromium_url, None);
+        assert_eq!(c.extension_firefox_url, None);
+    }
+
+    #[test]
+    fn the_links_to_the_extension_are_https_only() {
+        let link = "https://store.example/detail/abc?hl=en";
+        let names = ["TCW_EXTENSION_CHROMIUM_URL", "TCW_EXTENSION_FIREFOX_URL"];
+        for name in names {
+            let c = load(&with(name, link)).unwrap();
+            let links = [c.extension_chromium_url, c.extension_firefox_url];
+            let given = links.map(|url| url.map(String::from));
+            let expected = names.map(|other| (other == name).then(|| link.to_owned()));
+            assert_eq!(given, expected);
+            for wrong in [
+                "http://store.example/x",
+                // Allowed for the service itself, but others are to open this.
+                "http://localhost/x",
+                "store.example/x",
+                "javascript:alert(1)",
+                "https://",
+                "https://ann@store.example/x",
+                "https://:s3cret@store.example/x",
+            ] {
+                let e = error(&with(name, wrong));
+                assert!(
+                    e.starts_with(name) && e.contains("https://"),
+                    "{wrong}: {e}"
+                );
+                // It may be a secret put in the wrong variable.
+                assert!(!e.contains("store.example"), "{e}");
+            }
+        }
     }
 
     #[test]

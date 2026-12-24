@@ -684,8 +684,20 @@ async fn me_shows_the_signed_in_user() {
         "email": "ann@example.com",
         "is_admin": true,
         "groups": ["admins", "ops"],
+        "extension": { "chromium": null, "firefox": null },
     });
     assert_eq!(reply.json(), expected);
+
+    // Each where the setting says.
+    let link = "https://store.example/chromium";
+    let settings = [("TCW_EXTENSION_CHROMIUM_URL", link)];
+    let router = triple_c_web::routes::router(common::state_with(pool.clone(), &settings));
+    let client = Client::signed_in(&router, &pool, id).await;
+    let me = client.get("/api/me").await.json();
+    assert_eq!(
+        me["extension"],
+        json!({ "chromium": link, "firefox": null })
+    );
 
     common::drop_test_db(pool).await;
 }

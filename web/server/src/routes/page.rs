@@ -29,6 +29,7 @@ const SYSTEMS: &str = include_str!("../../static/systems.js");
 const SIGN_IN: &str = include_str!("../../static/sign-in.js");
 const FINISH_PAGE: &str = include_str!("../../static/finish.html");
 const FINISH: &str = include_str!("../../static/finish.js");
+const EXTENSION_PRIVACY: &str = include_str!("../../static/extension-privacy.html");
 const ADMIN_PAGE: &str = include_str!("../../static/admin.html");
 const ADMIN: &str = include_str!("../../static/admin.js");
 const XTERM: &str = include_str!("../../static/vendor/xterm/xterm.js");
@@ -59,6 +60,7 @@ pub fn version() -> &'static str {
             SIGN_IN,
             FINISH_PAGE,
             FINISH,
+            EXTENSION_PRIVACY,
         ];
         let mut hash = Sha256::new();
         for file in files {
@@ -147,6 +149,12 @@ pub async fn finish(headers: HeaderMap) -> Response {
 
 pub async fn finish_script(headers: HeaderMap) -> Response {
     file(&headers, SCRIPT, FINISH)
+}
+
+/// What the browser extension does with data. The stores ask for its address, so
+/// it is there whether or not the service says where the extension is.
+pub async fn extension_privacy(headers: HeaderMap) -> Response {
+    file(&headers, HTML, EXTENSION_PRIVACY)
 }
 
 /// The page for admins. Anybody gets it: what it shows comes from the API, which

@@ -319,6 +319,68 @@ const TESTS = {
     check(!(await finish.isVisible()), "it is asked for no system");
   },
 
+  async the_extension_is_offered_where_it_runs(world) {
+    const { way, context, create } = world;
+    await create("box");
+    way.session = process.env.ADMIN_SESSION;
+    const agents = {
+      chromium: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/161.0.0.0 Safari/537.36",
+      firefox: "Mozilla/5.0 (X11; Linux x86_64; rv:162.0) Gecko/20100101 Firefox/162.0",
+      safari: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/19.0 Safari/605.1.15",
+      android: "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/161.0.0.0 Mobile Safari/537.36",
+      tablet: "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/161.0.0.0 Safari/537.36",
+      firefoxAndroid: "Mozilla/5.0 (Android 15; Mobile; rv:162.0) Gecko/162.0 Firefox/162.0",
+      iphone: "Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) CriOS/161.0.0.0 Mobile/15E148 Safari/604.1",
+    };
+    const links = { chromium: "https://store.example/chromium", firefox: "https://files.example/sign-in.xpi" };
+    const offer = (place) => place.getByRole("link", { name: "Get the browser extension" });
+    const isOffered = async (place, link) => {
+      const [get, privacy] = [offer(place), place.getByRole("link", { name: "What it does with your data" })];
+      if (!link) return check((await get.count()) + (await privacy.count()) === 0, "it is offered");
+      await get.waitFor();
+      check((await get.getAttribute("href")) === link, "it leads elsewhere");
+      check((await get.getAttribute("target")) === "_blank", "it takes the place of the page");
+      check((await privacy.getAttribute("href")) === "/extension/privacy", "that leads elsewhere");
+    };
+    const look = async (userAgent, link) => {
+      const own = await context.browser().newContext({ userAgent });
+      own.setDefaultTimeout(10_000);
+      for (const path of ["/terminal", "/admin", "/finish"]) {
+        const page = await own.newPage();
+        await page.goto(`${way.origin}${path}`);
+        // Then the page knows who this is, and what the service offers.
+        await page.locator("#account summary").click();
+        await page.locator("#me dd").first().waitFor();
+        await isOffered(page.locator("#account"), link);
+        await page.keyboard.press("Escape");
+        // The same words are in the menu, which is closed.
+        if (path === "/finish") await isOffered(page.locator("main"), link);
+        await page.close();
+      }
+      // At the question for the address.
+      way.session = process.env.SESSION;
+      const page = await own.newPage();
+      await page.goto(`${way.origin}/terminal`);
+      await page.getByRole("button", { name: "Finish a sign-in on box" }).click();
+      await page.locator("#me dd").first().waitFor({ state: "attached" });
+      await isOffered(dialog(page), link);
+      await hasFocus(page, "INPUT");
+      way.session = process.env.ADMIN_SESSION;
+      await own.close();
+    };
+    for (const [name, agent] of Object.entries(agents)) await look(agent, links[name]);
+    // Without its setting, whatever the other says.
+    const extension = { chromium: null, firefox: links.firefox };
+    way.meddle = ({ path }) => (path === "/api/me" ? (me) => JSON.stringify({ ...JSON.parse(me), extension }) : undefined);
+    await look(agents.chromium, null);
+    way.meddle = () => undefined;
+    // Anybody can read this, and it is all there is.
+    way.session = "";
+    const page = await context.newPage();
+    await page.goto(`${way.origin}/extension/privacy`);
+    await page.getByRole("heading", { level: 1, name: "Triple-C Sign-in" }).waitFor();
+  },
+
   async a_system_from_its_creation_to_its_end({ open, way }) {
     const page = await open();
     await page.getByRole("link", { name: "Create your first system" }).click();

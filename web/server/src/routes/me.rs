@@ -24,6 +24,11 @@ pub async fn show(
         "email": email,
         "is_admin": user.is_admin,
         "groups": user.groups,
+        // For the page, which knows the browser.
+        "extension": {
+            "chromium": state.config.extension_chromium_url,
+            "firefox": state.config.extension_firefox_url,
+        },
     })))
 }
 

@@ -96,9 +96,22 @@ impl Site {
         platform: impl FnOnce(&mut Value),
         timing: impl FnOnce(&mut MachineTiming),
     ) -> Site {
+        Site::with_settings(platform, timing, &[]).await
+    }
+
+    /// As [`Self::with`], of a service with these settings.
+    pub async fn with_settings(
+        platform: impl FnOnce(&mut Value),
+        timing: impl FnOnce(&mut MachineTiming),
+        settings: &[(&str, &str)],
+    ) -> Site {
         let mut quickly = patient();
         timing(&mut quickly);
-        let setup = Setup::empty(|state| state.machine_timing = quickly).await;
+        let setup = Setup::empty(|state| {
+            state.machine_timing = quickly;
+            state.config = super::state_with(state.pool.clone(), settings).config;
+        })
+        .await;
         // Only what the platform has is in the way, but in the tests of limits.
         sqlx::query(
             "UPDATE limits SET max_systems = 50, max_cores = 9999, max_memory_mib = 9999999",
