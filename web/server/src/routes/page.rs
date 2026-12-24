@@ -29,6 +29,8 @@ const SYSTEMS: &str = include_str!("../../static/systems.js");
 const SIGN_IN: &str = include_str!("../../static/sign-in.js");
 const FINISH_PAGE: &str = include_str!("../../static/finish.html");
 const FINISH: &str = include_str!("../../static/finish.js");
+const ADMIN_PAGE: &str = include_str!("../../static/admin.html");
+const ADMIN: &str = include_str!("../../static/admin.js");
 const XTERM: &str = include_str!("../../static/vendor/xterm/xterm.js");
 const XTERM_LOOK: &str = include_str!("../../static/vendor/xterm/xterm.css");
 const XTERM_FIT: &str = include_str!("../../static/vendor/addon-fit/addon-fit.js");
@@ -49,6 +51,8 @@ pub fn version() -> &'static str {
             TERMINALS,
             MANAGE,
             SYSTEMS,
+            ADMIN_PAGE,
+            ADMIN,
             XTERM,
             XTERM_LOOK,
             XTERM_FIT,
@@ -143,6 +147,18 @@ pub async fn finish(headers: HeaderMap) -> Response {
 
 pub async fn finish_script(headers: HeaderMap) -> Response {
     file(&headers, SCRIPT, FINISH)
+}
+
+/// The page for admins. Anybody gets it: what it shows comes from the API, which
+/// decides who may have it.
+pub async fn admin(headers: HeaderMap) -> Response {
+    static PAGE_NOW: LazyLock<String> =
+        LazyLock::new(|| ADMIN_PAGE.replace("{version}", version()));
+    file(&headers, HTML, &PAGE_NOW)
+}
+
+pub async fn admin_script(headers: HeaderMap) -> Response {
+    file(&headers, SCRIPT, ADMIN)
 }
 
 pub async fn xterm(headers: HeaderMap) -> Response {

@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<meta name="version" content="{version}">
+<title>Administration - Triple-C</title>
+<link rel="icon" type="image/svg+xml" href="/logo.svg">
+<link rel="stylesheet" href="/app.css">
+<script src="/shell.js" defer></script>
+<script src="/terminal.js" defer></script>
+<script src="/manage.js" defer></script>
+<script src="/admin.js" defer></script>
+</head>
+<body class="app-page">
+<header class="top">
+<a class="brand" href="/terminal"><img src="/logo.svg" alt="" width="28" height="28"><span>Triple-C</span></a>
+<nav aria-label="Main">
+<a href="/terminal">Systems</a>
+<a href="/admin" aria-current="page">Admin</a>
+</nav>
+<details id="account" hidden>
+<summary><span id="who"></span></summary>
+<div class="menu">
+<dl id="me"></dl>
+<button id="sign-out" type="button">Sign out</button>
+<p id="sign-out-status" role="status"></p>
+</div>
+</details>
+</header>
+<main>
+<nav id="parts" aria-label="Administration" hidden>
+<a href="#platforms">Platforms</a>
+<a href="#limits">Limits</a>
+<a href="#all-systems">All systems</a>
+</nav>
+<div class="bar">
+<button id="list" type="button">Refresh</button>
+<h1 id="title" tabindex="-1">Administration</h1>
+<a id="new" class="button primary" href="#platform=new" hidden>Add a platform</a>
+</div>
+<div id="notice">
+<p id="status" role="status"></p>
+<a id="sign-in" class="button primary" href="/auth/sign-in?return_to=/admin" hidden>Sign in</a>
+</div>
+<div id="old" role="status" hidden>
+<p>Triple-C was updated, and this page is still the one from before. Reload it when you have finished what you are entering: that would be lost.</p>
+<button id="reload" type="button">Reload the page</button>
+</div>
+<!-- Seen after some seconds, unless the scripts take it away. -->
+<div id="broken">
+<p>This page is still loading, or did not load completely. If this does not go away by itself, reload it. If that does not help, try again in some minutes.</p>
+<a class="button primary" href="/admin">Reload the page</a>
+</div>
+<noscript><p>This page needs JavaScript.</p></noscript>
+<div id="systems"></div>
+<!-- Never seen here: terminal.js, whose helpers this page has, looks for them. -->
+<div hidden>
+<p id="place"></p>
+<button id="finish" type="button">Finish a sign-in</button>
+<button id="again" type="button">Attach again</button>
+<div id="wait"></div>
+<div id="terminal" hidden></div>
+</div>
+</main>
+</body>
+</html>

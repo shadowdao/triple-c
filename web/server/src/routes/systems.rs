@@ -290,7 +290,7 @@ fn choice(actor: Actor, system: &System, chosen: &[SecretView]) -> Entry {
 
 /// Names a state, so that a change can say which one it was made from. Whoever
 /// has seen an older one would undo a change that they do not know of.
-fn version(state: &impl Serialize) -> String {
+pub(super) fn version(state: &impl Serialize) -> String {
     let state = serde_json::to_vec(state).expect("a state is plain data");
     in_hex(&Sha256::digest(state))
 }
@@ -304,7 +304,7 @@ fn version_of_set_up(set_up: &SetUp) -> String {
     version(&(&set_up.repos, &set_up.script))
 }
 
-fn check_version(given: &str, now: &str) -> Result<(), ApiError> {
+pub(super) fn check_version(given: &str, now: &str) -> Result<(), ApiError> {
     match given == now {
         true => Ok(()),
         false => Err(ApiError::Conflict(
@@ -850,6 +850,8 @@ pub async fn list_all(State(state): State<AppState>) -> Result<Json<Value>, ApiE
             "size": machine.map(size),
             "platform": machine.map(|machine| &machine.platform_name),
             "vmid": machine.and_then(|machine| machine.vmid).map(|vmid| vmid.get()),
+            // `null` if the network's DHCP server gives it one.
+            "address": machine.and_then(|machine| machine.address),
             "leftovers": left.collect::<Vec<_>>(),
             "unknown_disks": machine.map_or(json!([]), |machine| machine.unknown_disks.clone()),
             "error": error(machine, jobs.get(&id), finished.get(&id)),

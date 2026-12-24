@@ -128,7 +128,7 @@ function confirmFirst({ title, texts, action, doing, isDanger = false, name = nu
     dialog.remove();
     // The button that asked may be gone by now, and the focus with it.
     if (document.activeElement !== document.body) return;
-    const beside = asker.isConnected && asker.parentElement.querySelector(":scope > :is(a, button):not([hidden])");
+    const beside = asker.isConnected ? asker.parentElement.querySelector(":scope > :is(a, button):not([hidden])") : null;
     beside?.focus();
     // Nor can one in a menu that has closed take it.
     if (document.activeElement === document.body) element("title").focus();

@@ -103,12 +103,13 @@ jobs:
           export PATH="$HOME/.cargo/bin:$PATH"
           cargo clippy --locked --all-targets -- -D warnings
 
-      # All of it, so that one run names everything that fails.
+      # All of it, so that one run names everything that fails, and where a test
+      # that hangs was waiting.
       - name: Test
         working-directory: ./web/server
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"
-          cargo test --locked --no-fail-fast
+          RUST_BACKTRACE=1 cargo test --locked --no-fail-fast
 
       # In a browser. The versions are pinned in web/e2e/page, and the last step
       # removes what was fetched, whatever happened.

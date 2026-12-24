@@ -1625,13 +1625,15 @@ async fn a_page_test_that_fails_leaves_nothing() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs a browser: run web/e2e/page/run.sh"]
 async fn a_page_test_that_takes_too_long_leaves_nothing() {
-    let clicked = Clicked::new(Duration::from_secs(12), None, |_, _| {}).await;
-    assert!(
-        clicked.why().contains("it took too long"),
-        "{}",
-        clicked.why()
-    );
-    clicked.assert_nothing().await;
+    // On a slow machine nothing worth killing is there after the first of these.
+    for longest in [12, 30, 75] {
+        let clicked = Clicked::new(Duration::from_secs(longest), None, |_, _| {}).await;
+        let why = clicked.why();
+        assert!(why.contains("it took too long"), "{why}");
+        if !clicked.processes.is_empty() || longest == 75 {
+            return clicked.assert_nothing().await;
+        }
+    }
 }
 
 /// Of the script's processes only the browser, or the script itself.
