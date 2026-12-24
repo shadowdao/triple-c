@@ -77,8 +77,8 @@ async fn owners_see_their_systems_by_name() {
     let system = |id: SystemId, name: &str, last_seen: Value| {
         json!({
             "id": id.0, "name": name, "state": "unreachable", "connected": false,
-            "last_seen": last_seen, "size": null, "platform": null, "created_at": null,
-            "step": null, "error": null,
+            "last_seen": last_seen, "is_shut_out": false, "size": null, "platform": null,
+            "created_at": null, "step": null, "error": null,
         })
     };
     let expected = json!([
@@ -123,6 +123,29 @@ async fn a_name_is_unique_per_owner() {
         panic!("{again:?}")
     };
     assert_eq!(message, "there is already a system with this name");
+
+    common::drop_test_db(pool).await;
+}
+
+/// So that nobody waits for it to connect by itself.
+#[tokio::test]
+async fn an_owner_is_told_whether_a_system_was_shut_out() {
+    let pool = common::test_db().await;
+    let router = router(common::state(pool.clone()));
+    let ann = add_user(&pool, "ann", false, &[]).await;
+    let system = add_system(&pool, ann, "box").await;
+    let client = Client::signed_in(&router, &pool, ann).await;
+    let shown = async || client.get("/api/systems").await.json()[0]["is_shut_out"].clone();
+    assert_eq!(shown().await, false, "it was never enrolled");
+    enrol(&pool, system).await;
+    assert_eq!(shown().await, false, "it is enrolled");
+
+    let path = format!("/api/systems/{}/disconnect", system.0);
+    client.send(Method::POST, &path, None).await;
+
+    assert_eq!(shown().await, true);
+    new_token(&pool, system).await;
+    assert_eq!(shown().await, false, "it can be enrolled again");
 
     common::drop_test_db(pool).await;
 }

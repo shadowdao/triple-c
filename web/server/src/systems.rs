@@ -221,6 +221,9 @@ pub struct Listed {
     pub created_at: DateTime<Utc>,
     /// When a machine last proved to be this system.
     pub last_seen: Option<DateTime<Utc>>,
+    /// Whether it had a machine that is not let in any more, and nothing could
+    /// enrol as it now.
+    pub is_shut_out: bool,
 }
 
 /// The systems of `user`, by name, or `only` one of them. An admin too gets only
@@ -232,7 +235,13 @@ pub async fn list(
 ) -> Result<Vec<Listed>> {
     sqlx::query_as(
         "SELECT s.id, s.name, s.created_at,
-                (SELECT max(last_seen_at) FROM credentials WHERE system_id = s.id) AS last_seen
+                (SELECT max(last_seen_at) FROM credentials WHERE system_id = s.id) AS last_seen,
+                EXISTS (SELECT FROM credentials WHERE system_id = s.id)
+                AND NOT EXISTS (SELECT FROM credentials
+                                WHERE system_id = s.id AND state <> 'revoked')
+                AND NOT EXISTS (SELECT FROM enrolments
+                                WHERE system_id = s.id AND credential_id IS NULL
+                                AND expires_at > now()) AS is_shut_out
          FROM systems s
          WHERE s.owner_id = $1 AND ($2::uuid IS NULL OR s.id = $2)
          ORDER BY s.name, s.id",
