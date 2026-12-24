@@ -1,0 +1,21 @@
+[Unit]
+Description=Triple-C workspace container
+Wants=network-online.target
+After=network-online.target
+ConditionPathExists=/var/lib/triple-c/workspace.json
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# Docker, and the data disk that it requires, are started from here and are no
+# dependencies: when a dependency fails, systemd does not try a unit again.
+ExecStartPre=/usr/bin/systemctl start docker.service
+ExecStart=/usr/local/lib/triple-c/triple-c-guest up
+# The image is pulled the first time.
+TimeoutStartSec=30min
+Restart=on-failure
+RestartSec=15
+
+[Install]
+WantedBy=multi-user.target

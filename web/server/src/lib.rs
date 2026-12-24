@@ -7,8 +7,11 @@ use std::time::Duration;
 use anyhow::Result;
 use axum::Router;
 use sqlx::PgPool;
+use tokio::sync::Notify;
+use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
+use uuid::Uuid;
 
 pub mod activity;
 pub mod agent;
@@ -18,8 +21,17 @@ pub mod config;
 pub mod crypto;
 pub mod db;
 pub mod error;
+pub mod git_access;
 pub mod hub;
+pub mod injection;
+pub mod jobs;
+pub mod limits;
 pub mod log;
+pub mod machines;
+pub mod memory;
+pub mod platforms;
+pub mod proxmox;
+pub mod reconcile;
 pub mod routes;
 pub mod secrets;
 pub mod serve;
@@ -38,6 +50,11 @@ pub struct AppState {
     pub config: Arc<config::Config>,
     pub provider: Arc<auth::oidc::Provider>,
     pub secrets: secrets::DbSecretStore,
+    /// Seals what is stored, for all but [`secrets`].
+    pub sealer: Arc<crypto::Sealer>,
+    /// Marks this installation's guests; see [`platforms::installation`]. Nil,
+    /// which marks nobody's, until it is read.
+    pub installation: Uuid,
     pub sign_in_limit: Arc<routes::SignInLimit>,
     /// Sign-in callbacks refused since [`routes::report_turned_away`] last
     /// looked.
@@ -51,12 +68,29 @@ pub struct AppState {
     pub refused_connections: Arc<AtomicU64>,
     /// [`BODY_TIMEOUT`], except in tests.
     pub body_timeout: Duration,
+    /// The room for request bodies.
+    pub bodies: Arc<memory::Bodies>,
+    /// The room for terminals that are given many secrets.
+    pub large: Arc<memory::Large>,
     pub hub: hub::Hub,
     pub terminals: Arc<terminals::Places>,
     /// The defaults, except in tests.
     pub connect_timing: routes::ConnectTiming,
     /// The defaults, except in tests.
     pub terminal_timing: routes::TerminalTiming,
+    /// The defaults, except in tests.
+    pub machine_timing: machines::MachineTiming,
+    /// Told with `notify_one` once a transaction that added a job is committed.
+    pub wake_jobs: Arc<Notify>,
+    /// Told with `notify_one` when the platforms should be looked at now and not
+    /// only within a minute.
+    pub wake_reconcile: Arc<Notify>,
+    /// The same for the systems of blocked users, once one is blocked.
+    pub wake_stops: Arc<Notify>,
+    /// The same for what rebuilds have left, once one has ended.
+    pub wake_leftovers: Arc<Notify>,
+    /// What [`reconcile`] saw last.
+    pub seen: Arc<reconcile::Results>,
     /// Cancelled when the service stops. Every WebSocket must then close with
     /// 1001.
     pub stopping: CancellationToken,
@@ -66,9 +100,11 @@ pub struct AppState {
 
 impl AppState {
     pub fn new(pool: PgPool, config: config::Config) -> Result<AppState> {
-        let sealer = crypto::Sealer::new(&config.master_key);
+        let sealer = Arc::new(crypto::Sealer::new(&config.master_key));
         Ok(AppState {
-            secrets: secrets::DbSecretStore::new(pool.clone(), sealer),
+            secrets: secrets::DbSecretStore::new(pool.clone(), sealer.clone()),
+            sealer,
+            installation: Uuid::nil(),
             pool,
             provider: Arc::new(auth::oidc::Provider::new(&config.oidc)?),
             config: Arc::new(config),
@@ -78,10 +114,18 @@ impl AppState {
             activity_limit: Arc::default(),
             refused_connections: Arc::default(),
             body_timeout: BODY_TIMEOUT,
+            bodies: Arc::default(),
+            large: Arc::default(),
             hub: hub::Hub::default(),
             terminals: Arc::default(),
             connect_timing: routes::ConnectTiming::default(),
             terminal_timing: routes::TerminalTiming::default(),
+            machine_timing: machines::MachineTiming::default(),
+            wake_jobs: Arc::default(),
+            wake_reconcile: Arc::default(),
+            wake_stops: Arc::default(),
+            wake_leftovers: Arc::default(),
+            seen: Arc::default(),
             stopping: CancellationToken::new(),
             sockets: TaskTracker::new(),
         })
@@ -94,6 +138,12 @@ impl AppState {
         self.sockets.close();
         let limit = self.connect_timing.goodbye + Duration::from_secs(1);
         let _ = tokio::time::timeout(limit, self.sockets.wait()).await;
+    }
+
+    /// [`AppState::close_sockets`], and beside it waits for [`jobs::work`],
+    /// which must have been given `stopping`. It takes no longer than either.
+    pub async fn close(&self, jobs: JoinHandle<()>) {
+        let _ = tokio::join!(self.close_sockets(), jobs);
     }
 }
 

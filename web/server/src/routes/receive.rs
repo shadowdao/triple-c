@@ -1,33 +1,76 @@
-//! Reading a request's body before its handler runs, within a time limit, so
-//! that nobody can hold a request open.
+//! Reading a request's body before its handler runs, within bounds on its size,
+//! on the time it takes and on the memory of all bodies together, so that
+//! nobody can hold requests open or fill the service with them.
 
+use std::sync::Arc;
 use std::time::Duration;
 
-use axum::body::{Body, Bytes};
-use axum::extract::{FromRequest, Request, State};
-use axum::http::StatusCode;
+use axum::body::{Body, HttpBody};
+use axum::extract::{Request, State};
 use axum::middleware::Next;
 use axum::response::Response;
+use bytes::Bytes;
+use http_body_util::BodyExt;
 
+use crate::auth::CurrentUser;
 use crate::error::ApiError;
+use crate::memory::{Bodies, FullLog, NoPlace};
 
-/// Receives the whole body within `limit`. It is at most as long as the
-/// route's [`super::Route::body_limit`], and no more than that is buffered.
+/// What a body may be.
+#[derive(Clone)]
+pub struct Limits {
+    /// The route's [`super::Route::body_limit`].
+    pub most: usize,
+    pub time: Duration,
+    pub room: Arc<Bodies>,
+    pub full: FullLog,
+}
+
+/// Receives the whole body. It has its room, for as much as it may have, from
+/// before the first byte is read until the request is answered. Without room it
+/// is refused: a request that waited would take memory too.
 pub async fn body(
-    State(limit): State<Duration>,
+    State(limits): State<Limits>,
     request: Request,
     next: Next,
 ) -> Result<Response, ApiError> {
-    let (parts, body) = request.into_parts();
-    let whole = Bytes::from_request(Request::from_parts(parts.clone(), body), &());
-    let bytes = tokio::time::timeout(limit, whole)
-        .await
-        .map_err(|_| ApiError::Timeout)?
-        .map_err(|rejection| match rejection.status() {
-            StatusCode::PAYLOAD_TOO_LARGE => ApiError::TooLarge,
-            _ => ApiError::Invalid("the body cannot be read".into()),
+    if request.body().is_end_stream() {
+        return Ok(next.run(request).await);
+    }
+    if request.body().size_hint().lower() > limits.most as u64 {
+        return Err(ApiError::TooLarge);
+    }
+    let user = request.extensions().get().map(|user: &CurrentUser| user.id);
+    let _room = limits
+        .room
+        .take(user, limits.most)
+        .map_err(|why| match why {
+            NoPlace::OfUser => ApiError::TooMany(Duration::from_secs(1)),
+            NoPlace::AtAll => {
+                limits.full.note("request bodies");
+                ApiError::Full
+            }
         })?;
-    Ok(next
-        .run(Request::from_parts(parts, Body::from(bytes)))
-        .await)
+    let (parts, body) = request.into_parts();
+    let bytes = tokio::time::timeout(limits.time, whole(body, limits.most))
+        .await
+        .map_err(|_| ApiError::Timeout)??;
+    let request = Request::from_parts(parts, Body::from(bytes));
+    Ok(next.run(request).await)
+}
+
+/// Copies the pieces together: many tiny ones would take far more than what is
+/// in them.
+async fn whole(mut body: Body, most: usize) -> Result<Bytes, ApiError> {
+    let expected = usize::try_from(body.size_hint().lower()).unwrap_or(most);
+    let mut whole = Vec::with_capacity(expected.min(most));
+    while let Some(frame) = body.frame().await {
+        let frame = frame.map_err(|_| ApiError::Invalid("the body cannot be read".into()))?;
+        let data = frame.data_ref().map_or(&[][..], |data| data);
+        if whole.len() + data.len() > most {
+            return Err(ApiError::TooLarge);
+        }
+        whole.extend_from_slice(data);
+    }
+    Ok(whole.into())
 }

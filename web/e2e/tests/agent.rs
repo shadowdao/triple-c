@@ -1,48 +1,12 @@
 //! The service's client for the agent, against the real `triple-c-agent`.
 
-use std::path::PathBuf;
-
 use bytes::Bytes;
-use tokio::net::{TcpListener, TcpStream};
-use triple_c_agent::Config;
-use triple_c_web::agent::{AgentClient, AgentError, AgentToken, ExecSpec, Output, TerminalOutput};
-use triple_c_web::hub::{Hub, Registration};
-use triple_c_web::systems::{Caller, CredentialId, State, SystemId};
-use uuid::Uuid;
+use triple_c_web::agent::{AgentError, ExecSpec, Output, TerminalOutput};
 
-#[path = "../../server/tests/common/machine.rs"]
-mod machine;
+mod common;
 
-use machine::{agent, soon, wire, AGENT_TOKEN};
-
-/// The agent on a port of its own, and the service's way to it: a stream of the
-/// connection, which a connector joins to that port. The connection is there
-/// until the registration is dropped.
-async fn connect(agent_token: &str) -> (AgentClient, Registration) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let config = Config {
-        token: AGENT_TOKEN.into(),
-        default_cwd: PathBuf::from("/"),
-        base_env: vec![("PATH".into(), std::env::var_os("PATH").unwrap())],
-        ..Config::from_process(AGENT_TOKEN.into()).unwrap()
-    };
-    tokio::spawn(triple_c_agent::serve(listener, config));
-    let connector = agent(move |mut stream| async move {
-        let mut agent = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
-        let _ = tokio::io::copy_bidirectional(&mut stream, &mut agent).await;
-    });
-    let caller = Caller {
-        owner: Uuid::new_v4(),
-        system: SystemId(Uuid::new_v4()),
-        credential: CredentialId(Uuid::new_v4()),
-        state: State::Active,
-    };
-    let hub = Hub::default();
-    let token = AgentToken::new(agent_token).unwrap();
-    let registration = hub.register(caller, wire(connector), token).unwrap();
-    (hub.agent(caller.system).unwrap(), registration)
-}
+use common::connect;
+use common::machine::{soon, AGENT_TOKEN};
 
 /// `script` for a shell. It runs as whoever runs the tests: the agent is not
 /// root here, and then takes no other user.

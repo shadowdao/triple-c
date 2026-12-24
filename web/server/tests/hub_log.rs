@@ -49,10 +49,12 @@ async fn agent_token_is_in_no_log() {
     let bad = format!(r#"{{"version":1,"agent_token":"{AGENT_TOKEN}"}}"#);
     socket.send(Message::text(bad)).await.unwrap();
     closed(&mut socket).await;
+    drop(socket);
     let mut socket = dial(address, &authorization).await;
     let bad = hello(&format!("{AGENT_TOKEN}\n"));
     socket.send(bad).await.unwrap();
     closed(&mut socket).await;
+    drop(socket);
     let machine = Machine::connect(address, &authorization, stand_in("one")).await;
     let agent = state.hub.agent(system).unwrap();
     let spec = ExecSpec {

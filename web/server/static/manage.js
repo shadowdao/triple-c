@@ -1,0 +1,882 @@
+"use strict";
+
+// Creating a system, and the settings of one. As in the other scripts, all that
+// comes from the service is put into the page as text only.
+
+const KINDS_OF_SECRETS = new Map([
+  ["anthropic_api_key", "API key for Claude"],
+  ["bedrock", "AWS credential for Claude on Bedrock"],
+  ["git", "Git access"],
+  ["env", "Variable"],
+]);
+const SCOPES = new Map([
+  ["user", "yours"],
+  ["team", "from your team"],
+  ["global", "for everybody"],
+]);
+// Of a system that was ready once: see `is_lost` in the API.
+const LOST =
+  "Its machine cannot be found or recognised for sure. Ask an administrator before you delete it: your files may still be recoverable.";
+// What a secret is called that was chosen and is not the user's to see now.
+const NOT_SEEN = "A secret that you could use before";
+// What the service takes.
+const MAX_REPOS = 20;
+
+// What a size is, for people.
+function sizeInWords({ cores, memory_mib, data_gib }) {
+  return `${coresInWords(cores)}, ${gigabytes(memory_mib)} memory, ${data_gib} GB disk`;
+}
+
+function coresInWords(cores) {
+  return `${cores} processor ${cores === 1 ? "core" : "cores"}`;
+}
+
+function gigabytes(mib) {
+  return `${Number((mib / 1024).toFixed(1))} GB`;
+}
+
+function sentence(text) {
+  const whole = text.charAt(0).toUpperCase() + text.slice(1);
+  return /[.!?]$/.test(whole) ? whole : `${whole}.`;
+}
+
+function moment(time) {
+  return new Date(time).toLocaleString([], { dateStyle: "medium", timeStyle: "short" });
+}
+
+// Does something that must be sent once only. The button keeps the focus, which
+// one that is disabled would lose. Says whether it went well. `onError` can say
+// more of what went wrong.
+async function once(button, doing, problem, failed, run, onError = null) {
+  if (button.ariaDisabled === "true") return false;
+  const text = button.textContent;
+  button.ariaDisabled = "true";
+  button.textContent = doing;
+  problem.textContent = "";
+  try {
+    const answer = await run();
+    if (answer === null) askToSignIn(problem);
+    return answer !== null;
+  } catch (error) {
+    problem.textContent = `${failed}: ${error.message}.`;
+    if (error.isUnknown) {
+      problem.textContent = `It is not known whether this was done: ${error.message}. Look at what is shown now before you try again.`;
+      lookAgain();
+    }
+    await onError?.(error);
+    return false;
+  } finally {
+    button.ariaDisabled = null;
+    button.textContent = text;
+  }
+}
+
+function addProblem(place) {
+  const problem = added(place, "p", "", "problem");
+  problem.role = "alert";
+  return problem;
+}
+
+// Asks before something is done, and does it. With `name`, that has to be typed
+// first. What goes wrong is said there, where it can be tried again.
+function confirmFirst({ title, texts, action, doing, isDanger = false, name = null, run }) {
+  const asker = document.activeElement;
+  // What it has asked for before is not shown yet.
+  if (asker.ariaDisabled === "true") return;
+  const dialog = added(document.body, "dialog", "", "confirm");
+  const form = added(dialog, "form", "");
+  const heading = added(form, "h2", title);
+  heading.id = "confirm-title";
+  dialog.ariaLabelledByElements = [heading];
+  for (const text of texts) added(form, "p", text);
+  let input = null;
+  if (name !== null) {
+    input = addField(form, `Type its name, ${name}, to go on`, "input");
+    input.autocomplete = "off";
+    input.spellcheck = false;
+  }
+  const problem = addProblem(form);
+  const actions = added(form, "div", "", "actions");
+  const submit = added(actions, "button", action, isDanger ? "danger" : "primary");
+  // What is being sent cannot be taken back, so nothing may look as if it were.
+  const isSending = () => submit.ariaDisabled === "true";
+  const cancel = addedButton(actions, "Cancel", "", () => isSending() || dialog.close());
+  dialog.addEventListener("cancel", (event) => isSending() && event.preventDefault());
+  // A browser closes it at the second Escape, whatever was said to the first.
+  dialog.addEventListener("keydown", (event) => event.key === "Escape" && isSending() && event.preventDefault());
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    if (input && input.value !== name) {
+      problem.textContent = "That is not its name.";
+      input.focus();
+      return;
+    }
+    if (isSending()) return;
+    cancel.ariaDisabled = "true";
+    const isDone = await once(submit, doing, problem, "This was not done", () => run(input?.value));
+    cancel.ariaDisabled = null;
+    if (!isDone) return;
+    dialog.close();
+    // The dialog does not wait for this: the change is made, whatever becomes
+    // of the look. Only the button does, or it could be asked for twice.
+    const isOnPage = element("systems").contains(asker);
+    if (isOnPage) asker.ariaDisabled = "true";
+    await lookAgain();
+    if (isOnPage) asker.ariaDisabled = null;
+  });
+  dialog.addEventListener("close", () => {
+    dialog.remove();
+    // The button that asked may be gone by now, and the focus with it.
+    if (document.activeElement !== document.body) return;
+    const beside = asker.isConnected && asker.parentElement.querySelector(":scope > :is(a, button):not([hidden])");
+    beside?.focus();
+    // Nor can one in a menu that has closed take it.
+    if (document.activeElement === document.body) element("title").focus();
+  });
+  dialog.showModal();
+  (input ?? cancel).focus();
+}
+
+// Goes on to something else, once the user agrees to lose what they have typed.
+function mayLeave(go) {
+  if (!hasDraft()) return go();
+  confirmFirst({
+    title: "Leave without saving?",
+    texts: ["What you have entered on this page is not saved, and is lost if you leave."],
+    action: "Leave",
+    doing: "Leaving",
+    run: () => {
+      // First, since it gives the focus back.
+      document.querySelector("dialog[open]").close();
+      go();
+    },
+  });
+}
+
+// Whatever was typed is given up.
+function dropDrafts() {
+  drafts = [];
+}
+
+// Calls `isChanged` with whether `value` gives something else than at first,
+// now and whenever something is entered in `form`. Returns what makes the
+// present, or another, what it is compared with.
+function watch(form, value, isChanged = () => {}) {
+  let first = JSON.stringify(value());
+  const isTyped = () => JSON.stringify(value()) !== first;
+  drafts.push(() => form.isConnected && isTyped());
+  form.addEventListener("input", () => isChanged(isTyped()));
+  return (saved = value()) => {
+    first = JSON.stringify(saved);
+    isChanged(isTyped());
+  };
+}
+
+// A part of a form or of the settings: what it is about, and what is in it.
+function addPart(place, title, about) {
+  const part = added(place, "section", "", "part");
+  const left = added(part, "div", "");
+  added(left, "h2", title);
+  for (const text of [about].flat()) added(left, "p", text, "about");
+  return added(part, "div", "", "fields");
+}
+
+function addField(place, title, tag, hint = "") {
+  const label = added(place, "label", "", "field");
+  added(label, "span", title, "title");
+  const control = added(label, tag, "");
+  if (hint) {
+    // Not in the label, which would be read as the name.
+    added(place, "p", hint, "hint");
+    control.ariaDescription = hint;
+  }
+  return control;
+}
+
+// Something to choose, with what there is to know about it below. `why` says
+// why it cannot be chosen, or has no effect.
+function addChoice(place, type, title, about, why = "") {
+  const label = added(place, "label", "", "choice");
+  const input = added(label, "input", "");
+  input.type = type;
+  const words = added(label, "span", "");
+  added(words, "span", title, "title");
+  for (const [text, className] of [
+    [about, "about"],
+    [why, "why"],
+  ]) {
+    if (!text) continue;
+    words.append(" ");
+    added(words, "span", text, className);
+  }
+  return input;
+}
+
+// Secrets
+
+function describeSecret({ kind, scope, meta, variable }) {
+  const of = { env: variable ?? meta?.variable, git: meta?.host }[kind];
+  const what = KINDS_OF_SECRETS.get(kind) ?? kind;
+  return `${of ? `${what} ${kind === "git" ? `to ${of}` : of}` : what}, ${SCOPES.get(scope) ?? scope}.`;
+}
+
+// `usable` is what the user may choose from, and `listed` what a system has.
+// Returns what gives the IDs of those that are chosen.
+function addSecrets(place, usable, listed = []) {
+  const known = new Map(listed.map((secret) => [secret.id, secret]));
+  const all = [...listed, ...usable.filter(({ id }) => !known.has(id))];
+  all.sort((one, other) => (one.name ?? "\uffff").localeCompare(other.name ?? "\uffff"));
+  const chosen = new Map();
+  if (all.length === 0) {
+    added(
+      place,
+      "p",
+      "You have no secrets to choose from. They cannot be added on this page yet: ask an administrator how to add one.",
+      "none",
+    );
+  }
+  for (const secret of all) {
+    const { id, name, kind, scope, required, withheld, remark } = secret;
+    const isKept = secret.chosen === true;
+    const notes = [];
+    if (withheld) notes.push(`Not given to terminals: ${withheld}.`);
+    if (remark) notes.push(sentence(remark));
+    const isShared = kind === "bedrock" && scope !== "user";
+    if (isShared && !withheld) notes.push("A shared AWS credential is not given to systems.");
+    const about = [name && describeSecret(secret), required && "Every system is given it."].filter(Boolean).join(" ");
+    const input = addChoice(place, "checkbox", name ?? NOT_SEEN, about, notes.join(" "));
+    input.checked = isKept || Boolean(required);
+    // One that was chosen can always be left out.
+    input.disabled = Boolean(required) || (isShared && !isKept);
+    chosen.set(id, () => (required ? isKept : input.checked));
+  }
+  return () => [...chosen].filter(([, is]) => is()).map(([id]) => id);
+}
+
+// Says which of the chosen secrets it is that the service does not find.
+async function sayWhichIsGone(problem, chosen, all) {
+  const usable = await ask("/api/secrets").catch(() => null);
+  if (!usable) return;
+  const gone = chosen.filter((id) => !usable.some((secret) => secret.id === id));
+  if (gone.length === 0) return;
+  const names = gone.map((id) => `"${all.find((secret) => secret.id === id)?.name ?? NOT_SEEN}"`);
+  problem.textContent = `This was not done: you cannot use ${names.join(" and ")} any more. Untick what you cannot use, and try again.`;
+}
+
+// Repositories and the script
+
+// The folder that git would take.
+function folderOf(url) {
+  return url.replace(/\/+$/, "").replace(/\.git$/, "").split(/[/:]/).pop();
+}
+
+function addRepository(place, repo, onRemove) {
+  const row = added(place, "fieldset", "", "repository");
+  added(row, "legend", "Repository");
+  const field = (title, value, isRequired) => {
+    const input = addField(row, title, "input");
+    input.value = value ?? "";
+    input.required = isRequired;
+    input.autocomplete = "off";
+    input.spellcheck = false;
+    return input;
+  };
+  const url = field("Address", repo?.url, true);
+  url.inputMode = "url";
+  const branch = field("Branch (optional)", repo?.branch, false);
+  const folder = field("Folder in /workspace", repo?.folder, true);
+  url.addEventListener("input", (event) => {
+    if (folder.dataset.typed === "yes") return;
+    folder.value = folderOf(event.target.value.trim());
+  });
+  if (repo) folder.dataset.typed = "yes";
+  folder.addEventListener("input", () => {
+    folder.dataset.typed = folder.value ? "yes" : "";
+  });
+  const mine = {
+    row,
+    url,
+    value: () => ({
+      url: url.value.trim(),
+      branch: branch.value.trim() || null,
+      folder: folder.value.trim(),
+    }),
+  };
+  addedButton(row, "Remove this repository", "", () => onRemove(mine));
+  return mine;
+}
+
+// Returns what gives what was entered.
+function addSetUp(place, setUp = { repos: [], script: null }) {
+  const rows = added(place, "div", "", "rows");
+  let repos = [];
+  const show = () => {
+    more.hidden = repos.length >= MAX_REPOS;
+  };
+  const add = (repo) => {
+    const mine = addRepository(rows, repo, (gone) => {
+      gone.row.remove();
+      repos = repos.filter((other) => other !== gone);
+      show();
+      rows.dispatchEvent(new Event("input", { bubbles: true }));
+      more.focus();
+    });
+    repos.push(mine);
+    show();
+    return mine;
+  };
+  const more = addedButton(place, "Add a repository", "", () => add().url.focus());
+  setUp.repos.forEach(add);
+  const script = addField(
+    place,
+    "Set-up script (optional)",
+    "textarea",
+    "Shell commands, such as those that install what your project needs. They run once the repositories are there. The script is not kept secret: choose a secret instead of writing one here.",
+  );
+  script.rows = 6;
+  script.spellcheck = false;
+  script.value = setUp.script ?? "";
+  return () => ({ repos: repos.map((repo) => repo.value()), script: script.value.trim() ? script.value : null });
+}
+
+const REPOSITORIES =
+  "Cloned with git into /workspace. The address begins with https. A private repository also needs a git secret, chosen above.";
+
+// Creating
+
+// What the user may have besides what there is.
+function whatIsLeft({ limits, use }) {
+  const left = (most, used) => Math.max(0, most - used);
+  return {
+    systems: left(limits.max_systems, use.systems),
+    cores: left(limits.max_cores, use.cores),
+    memory_mib: left(limits.max_memory_mib, use.memory_mib),
+    data_gib: left(limits.max_data_gib, use.data_gib),
+  };
+}
+
+function addLeft(place, { limits }, left) {
+  const list = added(place, "dl", "", "left");
+  for (const [title, value, most] of [
+    ["Systems", left.systems, limits.max_systems],
+    ["Processor cores", left.cores, limits.max_cores],
+    ["Memory", gigabytes(left.memory_mib), gigabytes(limits.max_memory_mib)],
+    ["Disk", `${left.data_gib} GB`, `${limits.max_data_gib} GB`],
+  ]) {
+    const entry = added(list, "div", "");
+    added(entry, "dt", title);
+    added(entry, "dd", `${value} of ${most}`);
+  }
+  added(place, "p", "Processor cores and memory count only for systems that are running.", "hint");
+}
+
+// Why the user cannot have a system of this size now, or nothing.
+function whyNot(size, { limits }, left) {
+  if (size.cores > limits.max_cores || size.memory_mib > limits.max_memory_mib) {
+    return "It is larger than your limits allow.";
+  }
+  if (size.data_gib > limits.max_data_gib) return "Its disk is larger than your limits allow.";
+  if (size.data_gib > left.data_gib) {
+    return `It needs ${size.data_gib} GB of disk, and you have ${left.data_gib} GB left: delete a system first.`;
+  }
+  if (size.cores > left.cores) {
+    return `It needs ${coresInWords(size.cores)}, and you have ${left.cores} left: stop a running system first.`;
+  }
+  if (size.memory_mib > left.memory_mib) {
+    return `It needs ${gigabytes(size.memory_mib)} of memory, and you have ${gigabytes(left.memory_mib)} left: stop a running system first.`;
+  }
+  return "";
+}
+
+function addSizes(place, sizes, allowance, left) {
+  const choices = added(place, "fieldset", "", "choices");
+  added(choices, "legend", "Size", "title");
+  const hasSeveral = new Set(sizes.map((size) => size.platform)).size > 1;
+  let first = null;
+  for (const size of sizes) {
+    const why = whyNot(size, allowance, left);
+    const where = hasSeveral ? ` On ${size.platform}.` : "";
+    const input = addChoice(choices, "radio", size.name, `${sizeInWords(size)}.${where}`, why);
+    input.name = "size";
+    input.value = size.id;
+    input.required = true;
+    input.disabled = why !== "";
+    if (!why) first ??= input;
+  }
+  if (first) first.checked = true;
+  return first !== null;
+}
+
+function noSizes({ limits }) {
+  return limits.sizes === null
+    ? "No system can be created yet. An administrator has to set up a platform and a size first."
+    : "None of the sizes there are is open to you. An administrator can change that.";
+}
+
+async function showCreation() {
+  const mine = begin("New system");
+  say("Loading.", "busy");
+  try {
+    const loaded = await Promise.all(["/api/sizes", "/api/me/limits", "/api/secrets"].map((path) => ask(path)));
+    if (listing !== mine || loaded.includes(null)) return;
+    say("");
+    addCreationForm(element("systems"), ...loaded, mine);
+  } catch (error) {
+    if (listing === mine) say(`This page cannot be loaded: ${error.message}.`, "stop");
+  }
+}
+
+function addCreationForm(place, sizes, allowance, secrets, mine) {
+  const left = whatIsLeft(allowance);
+  const form = added(place, "form", "", "parts");
+  const basics = addPart(form, "Name and size", [
+    "A system is a machine of your own that runs Claude Code and shell terminals.",
+    "Its size cannot be changed later.",
+  ]);
+  if (sizes.length === 0) {
+    added(basics, "p", noSizes(allowance), "none");
+    return;
+  }
+  if (left.systems === 0) {
+    const most = allowance.limits.max_systems;
+    added(
+      basics,
+      "p",
+      most === 0
+        ? "You may not have any systems. An administrator can change that."
+        : `You may have ${most} ${most === 1 ? "system" : "systems"}, also counting those that are stopped or cannot be used. Delete one to create another.`,
+      "why",
+    );
+    addLeft(basics, allowance, left);
+    return;
+  }
+  const name = addField(basics, "Name", "input");
+  name.required = true;
+  name.maxLength = MAX_NAME;
+  name.autocomplete = "off";
+  const canCreate = addSizes(basics, sizes, allowance, left);
+  added(basics, "h3", "What you have left");
+  addLeft(basics, allowance, left);
+
+  const chosen = addSecrets(
+    addPart(form, "Secrets (optional)", "Keys and tokens that its terminals are given. You can change this later."),
+    secrets,
+  );
+  const setUp = addSetUp(addPart(form, "Repositories and set-up (optional)", REPOSITORIES));
+
+  const end = added(form, "div", "", "end");
+  const problem = addProblem(end);
+  const submit = added(end, "button", "Create system", "primary");
+  added(
+    end,
+    "p",
+    canCreate
+      ? "This usually takes 2 to 3 minutes. It cannot be interrupted, but the system can be deleted afterwards."
+      : "You have too little left for any size. The reasons are beside the sizes.",
+    "hint",
+  );
+  if (!canCreate) submit.disabled = true;
+  watch(form, () => [name.value, chosen(), setUp()]);
+  // The size cannot be changed later, so nothing but the button creates it.
+  form.addEventListener("keydown", (event) => {
+    if (event.key === "Enter" && event.target.tagName === "INPUT") event.preventDefault();
+  });
+  const show = addedButton(end, "Show my systems", "primary", () => goToList());
+  show.hidden = true;
+  name.addEventListener("input", () => {
+    show.hidden = true;
+    submit.hidden = false;
+  });
+  // Whether an answer was lost: then it may be there already.
+  let isUnknown = false;
+  const onError = async (error) => {
+    isUnknown ||= error.isUnknown;
+    if (error.status === 404) return sayWhichIsGone(problem, chosen(), secrets);
+    if (!error.isUnknown && !(isUnknown && error.status === 409)) return;
+    const wanted = name.value.trim();
+    const systems = await ask("/api/systems").catch(() => null);
+    if (listing !== mine) return;
+    if (systems?.some((system) => system.name === wanted)) {
+      // It may be one from before.
+      problem.textContent = `The answer did not arrive. There is a system called "${wanted}": look whether it is the one that you wanted to create.`;
+      submit.hidden = true;
+      show.hidden = false;
+      show.focus();
+    } else if (error.isUnknown) {
+      const now = systems ? "There is no system of this name yet." : "Look at the list of your systems, if you can.";
+      problem.textContent = `It is not known whether the system was created: ${error.message}. ${now} If you try again with the same name, it is not created twice.`;
+    }
+  };
+  form.addEventListener("submit", (event) => {
+    event.preventDefault();
+    const create = async () => {
+      const size_id = new FormData(form).get("size");
+      const wanted = { name: name.value, size_id, secret_ids: chosen(), ...setUp() };
+      const created = await change("POST", "/api/systems", wanted);
+      if (created && listing === mine) goToList();
+      return created;
+    };
+    once(submit, "Creating", problem, "The system was not created", create, onError);
+  });
+  name.focus();
+}
+
+// The settings of one system
+
+async function showSettings(id) {
+  const mine = begin("System");
+  const path = `/api/systems/${encodeURIComponent(id)}`;
+  say("Loading the system.", "busy");
+  try {
+    const system = await ask(path);
+    if (listing !== mine || !system) return;
+    say("");
+    element("title").textContent = system.name;
+    document.title = `${system.name} - Triple-C`;
+    addSettings(element("systems"), system, path, mine);
+  } catch (error) {
+    if (listing !== mine) return;
+    if (isGone(error)) showGone();
+    else say(`The system cannot be shown: ${error.message}.`, "stop");
+  }
+}
+
+function addSettings(place, system, path, mine) {
+  const card = addSystem(place, system, "State");
+  addChosenSecrets(place, path, mine);
+  const setUp = addSetUpSettings(place, path, mine);
+  const parts = { system };
+  const showWays = addWays(place, path, parts, mine);
+  let terminal;
+  const show = (now) => {
+    parts.system = now;
+    card.update(now);
+    // A set-up may begin and end between two looks.
+    const latest = now.setup.last?.terminal ?? null;
+    if (terminal !== undefined && latest !== terminal) card.listAgain();
+    terminal = latest;
+    showWays();
+    setUp.show(now);
+  };
+  show(system);
+  follow(mine, () => lookAtSystem(path), show, (now) => isUnderWay(now) || now.setup.is_starting);
+  following.isSoon = following.isBusy(system);
+  planLook();
+}
+
+// A proxy may answer 404 too, while the service restarts.
+function isGone({ status, isOwn }) {
+  return status === 404 && isOwn;
+}
+
+// Another tab may have deleted it, or an administrator. What was typed stays:
+// somebody may want to copy it.
+function showGone() {
+  if (hasDraft()) {
+    following = null;
+    say("This system is gone: it was deleted, or it is not yours. What you have entered cannot be saved here any more, but you can still copy it.", "stop");
+    return;
+  }
+  begin("This system is gone");
+  say("");
+  const place = element("systems");
+  added(place, "p", "It was deleted, or it is not yours.", "gone");
+  const list = added(place, "a", "Show my systems", "button primary");
+  list.href = "/terminal";
+  if (document.activeElement === document.body) element("title").focus();
+}
+
+// Somebody has saved something else since the form was made. What was entered
+// stays until the user wants the other instead.
+async function offerOther(problem, path, version, load, but = "nothing was saved now. What you have entered is still here") {
+  const now = await ask(path).catch(() => null);
+  if (!now || now.version === version) return;
+  problem.textContent = `This was changed meanwhile, in another window or by an earlier try, so ${but}. `;
+  addedButton(problem, "Load what is saved", "", load);
+}
+
+function addChosenSecrets(place, path, mine) {
+  const part = addPart(place, "Secrets", "Keys and tokens that its terminals are given.");
+  const load = async () => {
+    try {
+      const [usable, given] = await Promise.all([ask("/api/secrets"), ask(`${path}/secrets`)]);
+      if (listing !== mine || !usable || !given) return;
+      part.replaceChildren();
+      const choices = added(part, "div", "", "fields");
+      const chosen = addSecrets(choices, usable, given.secrets);
+      watch(choices, chosen);
+      added(part, "p", given.note, "hint");
+      const problem = addProblem(part);
+      const done = added(part, "p", "", "done");
+      done.role = "status";
+      let { version } = given;
+      // A secret that is deleted leaves the choice too. Nobody has chosen
+      // something else then, so what is entered here may replace it.
+      const isOnlyLess = async () => {
+        const [there, now] = await Promise.all([ask("/api/secrets"), ask(`${path}/secrets`)]).catch(() => []);
+        if (!there || !now) return false;
+        const [before, left] = [given, now].map(({ secrets }) => secrets.filter((one) => one.chosen).map(({ id }) => id));
+        const isLost = (id) => !left.includes(id) && !there.some((secret) => secret.id === id);
+        const isSo = left.every((id) => before.includes(id)) && before.every((id) => left.includes(id) || isLost(id));
+        if (isSo) version = now.version;
+        return isSo;
+      };
+      const send = () => change("PUT", `${path}/secrets`, { secret_ids: chosen(), version });
+      const put = async () => {
+        try {
+          return await send();
+        } catch (error) {
+          if (error.status !== 409 || !(await isOnlyLess())) throw error;
+          return send();
+        }
+      };
+      const save = addedButton(part, "Save secrets", "", async () => {
+        done.textContent = "";
+        const isSaved = await once(save, "Saving", problem, "The secrets were not saved", put, (error) => {
+          if (error.status === 404) return sayWhichIsGone(problem, chosen(), [...given.secrets, ...usable]);
+          if (error.status === 409) return offerOther(problem, `${path}/secrets`, version, loadOther);
+        });
+        if (!isSaved || listing !== mine) return;
+        // Which are withheld may be different now.
+        const again = await load();
+        if (!again) return;
+        again.done.textContent = "Saved.";
+        again.save.focus();
+      });
+      return { done, save };
+    } catch (error) {
+      if (listing !== mine) return;
+      part.replaceChildren();
+      added(part, "p", `The secrets cannot be shown: ${error.message}.`, "problem");
+    }
+  };
+  const loadOther = async () => (await load())?.save.focus();
+  added(part, "p", "Loading.", "none");
+  load();
+}
+
+// What became of the last set-up, for its owner.
+function describeLast({ is_starting, last }) {
+  if (is_starting) return "Its set-up terminal is being started.";
+  if (!last) return "It has not run yet.";
+  const when = moment(last.at);
+  if (!last.terminal) return `It could not be started on ${when}: ${last.problem ?? "nobody knows why"}.`;
+  const without = last.problem ? ` It went without your git secrets: ${last.problem}.` : "";
+  return `Started on ${when}.${without} How it went is only in its terminal.`;
+}
+
+function addSetUpSettings(place, path, mine) {
+  const part = addPart(place, "Repositories and set-up", [
+    REPOSITORIES,
+    "Running it again leaves alone what is there already, and runs the script once more.",
+  ]);
+  const last = added(part, "p", "Loading.");
+  last.role = "status";
+  const buttons = added(part, "div", "", "actions");
+  const problem = addProblem(part);
+  const run = addedButton(buttons, "Run set-up again", "", () => {
+    // What is on the screen, and nothing that another window has saved since.
+    const { version } = saved;
+    const start = () => changeAndLook("POST", `${path}/setup/run`, { version });
+    return once(run, "Starting", problem, "The set-up was not started", start, (error) => {
+      if (error.status !== 409) return;
+      return offerOther(problem, `${path}/setup`, version, () => load(form), "it was not started");
+    });
+  });
+  // As they were seen last: the system, and what is saved to set it up with.
+  let system = null;
+  let saved = null;
+  let form = null;
+  const open = addedButton(buttons, "Open its terminal", "", () =>
+    mayLeave(() =>
+      openTerminal(
+        `${path}/terminals/${encodeURIComponent(system.setup.last.terminal)}`,
+        "Setup",
+        `${kindName(SET_UP_KIND)} on ${system.name}`,
+      ),
+    ),
+  );
+  const saveFirst = added(part, "p", "", "why");
+  const showRun = () => {
+    const isRunning = system.state === "running";
+    const isEmpty = !saved || (saved.repos.length === 0 && saved.script === null);
+    run.hidden = isEmpty || system.setup.is_starting || !isRunning;
+    open.hidden = !system.setup.last?.terminal || !isRunning;
+    saveFirst.hidden = run.hidden || !run.disabled;
+  };
+  const show = (now) => {
+    system = now;
+    setText(last, describeLast(now.setup));
+    showRun();
+  };
+
+  const addForm = () => {
+    form = added(part, "form", "", "fields");
+    const wanted = addSetUp(form, saved);
+    const compareWith = watch(form, wanted, (isChanged) => {
+      // It runs what is saved, which is not what the user sees.
+      run.disabled = isChanged;
+      setText(saveFirst, isChanged ? "Save first: running it again uses what is saved." : "");
+      showRun();
+    });
+    compareWith();
+    const failed = addProblem(form);
+    const done = added(form, "p", "", "done");
+    done.role = "status";
+    const save = added(form, "button", "Save set-up");
+    form.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      done.textContent = "";
+      const sent = wanted();
+      const put = async () => {
+        const answer = await change("PUT", `${path}/setup`, { ...sent, version: saved.version });
+        saved = answer ?? saved;
+        return answer;
+      };
+      const isSaved = await once(save, "Saving", failed, "The set-up was not saved", put, (error) => {
+        if (error.status === 409) return offerOther(failed, `${path}/setup`, saved.version, () => load(form));
+      });
+      if (!isSaved || listing !== mine) return;
+      compareWith(sent);
+      done.textContent = "Saved. It is used when the set-up runs again.";
+    });
+    return save;
+  };
+  // Once only, or when the user asks for it: a later look must not undo what is
+  // being typed.
+  const load = async (old) => {
+    try {
+      const now = await ask(`${path}/setup`);
+      if (listing !== mine || !now) return;
+      saved = now;
+      problem.textContent = "";
+      old.remove();
+      const save = addForm();
+      if (old.matches("form")) save.focus();
+    } catch (error) {
+      if (listing !== mine) return;
+      const place = old.matches("form") ? old.querySelector("[role=alert]") : old;
+      place.textContent = `What is saved cannot be loaded: ${error.message}. `;
+      addedButton(place, "Try again", "", () => load(old));
+    }
+  };
+  load(added(part, "p", "Loading.", "none"));
+  return { show };
+}
+
+// Why nothing else can be begun with a system now, or nothing.
+function whyNotNow({ state, step }) {
+  if (state === "creating") return "Possible once it is created.";
+  if (state === "deleting") return "It is being deleted.";
+  // One that is starting without a step only has to connect.
+  const isOther = (step !== null && step !== "set_up") || ["stopping", "rebuilding"].includes(state);
+  return isOther ? "Possible once what is being done with it has ended." : "";
+}
+
+// What changes a system for good: a rebuild, shutting it out, deleting it.
+// `parts.system` is as it was seen last. Returns what shows them as they fit.
+function addWays(place, path, parts, mine) {
+  // One that somebody enrolled by hand has no machine that is the service's.
+  const isOurs = parts.system.size !== null;
+  const rebuild = addPart(place, "Rebuild", [
+    "Gives it a new machine with the same files, for example if something in it is broken, or it was disconnected.",
+    "Before it begins you are told what is kept and what is lost.",
+  ]);
+  addedButton(rebuild, "Rebuild", "", () =>
+    confirmFirst({
+      title: `Rebuild ${parts.system.name}?`,
+      texts: [
+        parts.system.rebuild_warning,
+        "It is switched off meanwhile, usually for some minutes, and runs afterwards. If the new machine does not work, the one from before is put back.",
+      ],
+      action: "Rebuild",
+      doing: "Asking",
+      isDanger: true,
+      run: () => change("POST", `${path}/rebuild`),
+    }),
+  );
+
+  const disconnect = addPart(place, "Emergency disconnect", [
+    "For when something harmful runs in it, or somebody else got in.",
+    isOurs && "This is not Stop: Stop switches it off, and you can start it again at any time.",
+  ].filter(Boolean));
+  added(
+    disconnect,
+    "p",
+    "Cuts all its connections at once and shuts its machine out: its terminals close, and it is given no more secrets. The machine itself goes on running, with what it has.",
+  );
+  const back = added(disconnect, "p", "");
+  const cut = addedButton(disconnect, "Disconnect now", "danger", () =>
+    confirmFirst({
+      title: `Disconnect ${parts.system.name}?`,
+      texts: [
+        "All its terminals close and its machine is shut out. It does not come back by itself, and starting it does not help.",
+        wayBack(parts.system),
+      ],
+      action: "Disconnect now",
+      doing: "Disconnecting",
+      isDanger: true,
+      run: () => change("POST", `${path}/disconnect`),
+    }),
+  );
+
+  const destroy = addPart(
+    place,
+    "Delete",
+    isOurs ? "All its data is destroyed for good." : "Its machine is shut out, and not touched otherwise.",
+  );
+  const lost = added(destroy, "p", "", "why");
+  added(
+    destroy,
+    "p",
+    isOurs
+      ? "Destroys the system and everything in it, also your files in /workspace. Nobody can bring them back."
+      : "Removes the system from this service. The machine was not made by the service: it goes on running, and keeps its files.",
+  );
+  const later = added(destroy, "p", "", "none");
+  const remove = addedButton(destroy, "Delete this system", "danger", () =>
+    confirmFirst({
+      title: `Delete ${parts.system.name}?`,
+      texts: [
+        parts.system.is_lost && LOST,
+        isOurs
+          ? "All its data is destroyed for good, also your files in /workspace. Nobody can bring it back. What you want to keep has to be pushed or copied elsewhere first."
+          : "It is removed from this service, and its terminals close. Its machine is not touched: it goes on running, and keeps its files.",
+      ].filter(Boolean),
+      action: isOurs ? "Delete for good" : "Delete",
+      doing: "Deleting",
+      isDanger: true,
+      name: parts.system.name,
+      run: async (name) => {
+        const answer = await change("DELETE", path, { name });
+        if (answer && listing === mine) goToList();
+        return answer;
+      },
+    }),
+  );
+  return () => {
+    const { rebuild_warning, state, is_shut_out, is_lost } = parts.system;
+    const why = whyNotNow(parts.system);
+    const focused = document.activeElement;
+    // Of one that was never ready there is nothing to rebuild.
+    const wasReady = state !== "failed" || is_lost;
+    rebuild.parentElement.hidden = !rebuild_warning || !wasReady || why !== "";
+    // A new machine is let in at the end, and one that is deleted never again.
+    const isPassing = ["creating", "rebuilding", "deleting"].includes(state);
+    setText(back, is_shut_out && !isPassing && wasReady ? `It is shut out. ${wayBack(parts.system)}` : "");
+    cut.hidden = is_shut_out || state === "deleting";
+    remove.hidden = why !== "";
+    setText(lost, is_lost && state !== "deleting" ? LOST : "");
+    setText(later, why);
+    // What was hidden would lose it.
+    if (place.contains(focused) && focused.closest("[hidden]")) element("title").focus();
+  };
+}
+
+// How a system that was shut out can be used again.
+function wayBack({ rebuild_warning, state, is_lost }) {
+  if (!rebuild_warning) return "Only an administrator can help to use it again. You can also delete it.";
+  if (state === "creating") return "Its creation ends, and all you can do with it then is delete it.";
+  if (is_lost) return "An administrator has to look at its machine first. After that, a rebuild lets it back in.";
+  return "To use it again, rebuild it: that keeps its files, and lets it back in.";
+}

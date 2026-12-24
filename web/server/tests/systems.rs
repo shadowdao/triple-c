@@ -6,7 +6,7 @@ use serde_json::{json, Value};
 use triple_c_web::auth::session;
 use triple_c_web::error::ApiError;
 use triple_c_web::routes::router;
-use triple_c_web::systems::{self, State};
+use triple_c_web::systems::{self, State, SystemId};
 use uuid::Uuid;
 
 mod common;
@@ -16,7 +16,7 @@ use common::enrol::{
     with_token,
 };
 use common::sign_in::{count, entries};
-use common::{add_user, Client};
+use common::{add_user, process_id, wait_for_blocked, Client};
 
 #[tokio::test]
 async fn others_systems_are_404_also_for_admins() {
@@ -73,12 +73,29 @@ async fn owners_see_their_systems_by_name() {
 
     let first = last_seen().await;
     assert!((Utc::now() - first).abs() < TimeDelta::seconds(30));
+    // Without a machine of the service's there is nothing to say about one.
+    let system = |id: SystemId, name: &str, last_seen: Value| {
+        json!({
+            "id": id.0, "name": name, "state": "unreachable", "connected": false,
+            "last_seen": last_seen, "is_shut_out": false, "is_lost": false, "size": null,
+            "platform": null, "created_at": null, "step": null, "error": null,
+            "error_of": null,
+        })
+    };
     let expected = json!([
-        { "id": old.0, "name": "box", "connected": false, "last_seen": first.to_rfc3339() },
-        { "id": new.0, "name": "new", "connected": false, "last_seen": null },
+        system(old, "box", json!(first.to_rfc3339())),
+        system(new, "new", Value::Null),
     ]);
     let mut shown: Value = client.get("/api/systems").await.json();
+    let mut one = client.get(&format!("/api/systems/{}", new.0)).await.json();
+    assert!(one.as_object_mut().unwrap().remove("setup").is_some());
+    assert_eq!(one, shown[1]);
     shown[0]["last_seen"] = json!(first.to_rfc3339());
+    for system in shown.as_array_mut().unwrap() {
+        let created = system["created_at"].take();
+        let created = DateTime::parse_from_rfc3339(created.as_str().unwrap()).unwrap();
+        assert!((Utc::now() - created.to_utc()).abs() < TimeDelta::seconds(30));
+    }
     assert_eq!(shown, expected);
 
     // Noted at most once a minute.
@@ -89,6 +106,48 @@ async fn owners_see_their_systems_by_name() {
         assert_eq!(last_seen().await - first, TimeDelta::seconds(noted));
     }
 
+    common::drop_test_db(pool).await;
+}
+
+/// Its job and its machine are gone then, and it would look like one that is
+/// not connected.
+#[tokio::test]
+async fn a_system_that_is_deleted_while_it_is_looked_up_is_gone() {
+    let pool = common::test_db().await;
+    let router = router(common::state(pool.clone()));
+    let root = add_user(&pool, "root", true, &[]).await;
+    let client = Client::signed_in(&router, &pool, root).await;
+    add_system(&pool, root, "stays").await;
+    for (path, status) in [
+        ("/api/systems", StatusCode::OK),
+        ("/api/systems/{id}", StatusCode::NOT_FOUND),
+        ("/api/admin/systems", StatusCode::OK),
+    ] {
+        let system = add_system(&pool, root, "goes").await;
+        let path = path.replace("{id}", &system.0.to_string());
+        let mut tx = pool.begin().await.unwrap();
+        // It has found the system by then.
+        sqlx::query("LOCK TABLE jobs IN ACCESS EXCLUSIVE MODE")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let holder = process_id(&mut tx).await;
+        let (reply, ()) = tokio::join!(client.get(&path), async {
+            wait_for_blocked(&pool, holder, 1).await;
+            sqlx::query("DELETE FROM systems WHERE id = $1")
+                .bind(system)
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+        });
+        assert_eq!(reply.status, status, "{path}: {}", reply.text());
+        if status == StatusCode::OK {
+            let shown = reply.json();
+            assert_eq!(shown.as_array().unwrap().len(), 1, "{path}: {shown}");
+            assert_eq!(shown[0]["name"], "stays", "{path}");
+        }
+    }
     common::drop_test_db(pool).await;
 }
 
@@ -108,6 +167,98 @@ async fn a_name_is_unique_per_owner() {
         panic!("{again:?}")
     };
     assert_eq!(message, "there is already a system with this name");
+
+    common::drop_test_db(pool).await;
+}
+
+/// Two people, or two tabs, that change the same. The second reads of the first
+/// instead of undoing it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_made_from_an_older_state_is_refused() {
+    let pool = common::test_db().await;
+    let router = router(common::state(pool.clone()));
+    let ann = add_user(&pool, "ann", false, &[]).await;
+    let system = add_system(&pool, ann, "box").await;
+    let ann = Client::signed_in(&router, &pool, ann).await;
+    let value = json!({ "env": { "variable": "A_TOKEN", "value": "x" } });
+    let secret = json!({ "scope": "user", "name": "a", "value": value });
+    let secret = ann.send(Method::POST, "/api/secrets", Some(secret)).await;
+    let secret = secret.json()["id"].clone();
+    for (what, one, other) in [
+        (
+            "secrets",
+            json!({ "secret_ids": [secret] }),
+            json!({ "secret_ids": [] }),
+        ),
+        (
+            "setup",
+            json!({ "repos": [], "script": "one" }),
+            json!({ "repos": [], "script": "other" }),
+        ),
+    ] {
+        let path = format!("/api/systems/{}/{what}", system.0);
+        let put = async |mut body: Value, version: Value| {
+            body["version"] = version;
+            ann.send(Method::PUT, &path, Some(body)).await
+        };
+        let first = common::version(&ann, &path).await;
+        let reply = put(one.clone(), first.clone()).await;
+        assert!(reply.status.is_success(), "{}", reply.text());
+        let state = ann.get(&path).await.json();
+        assert_ne!(state["version"], first, "{what}");
+
+        let reply = put(other.clone(), first.clone()).await;
+        assert_eq!(reply.status, StatusCode::CONFLICT, "{what}");
+        let error = reply.json()["error"].as_str().unwrap().to_owned();
+        assert!(error.contains("changed meanwhile"), "{what}: {error}");
+        assert_eq!(ann.get(&path).await.json(), state, "{what}");
+        let reply = ann.send(Method::PUT, &path, Some(other.clone())).await;
+        assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{what}");
+        assert_eq!(ann.get(&path).await.json(), state, "{what}");
+
+        // Of two at the same moment one wins.
+        let version = state["version"].clone();
+        let (a, b) = tokio::join!(put(other.clone(), version.clone()), put(other, version));
+        let is_refused = |reply: &common::Reply| reply.status == StatusCode::CONFLICT;
+        assert!(is_refused(&a) != is_refused(&b), "{what}");
+    }
+    common::drop_test_db(pool).await;
+}
+
+/// So that the page needs one question to follow a system.
+#[tokio::test]
+async fn one_system_is_shown_with_how_its_set_up_goes() {
+    let pool = common::test_db().await;
+    let router = router(common::state(pool.clone()));
+    let ann = add_user(&pool, "ann", false, &[]).await;
+    let system = add_system(&pool, ann, "box").await;
+    let ann = Client::signed_in(&router, &pool, ann).await;
+    let path = format!("/api/systems/{}", system.0);
+    let shown = ann.get(&path).await.json();
+    let expected = json!({ "is_starting": false, "last": null });
+    assert_eq!(shown["setup"], expected);
+    common::drop_test_db(pool).await;
+}
+
+/// So that nobody waits for it to connect by itself.
+#[tokio::test]
+async fn an_owner_is_told_whether_a_system_was_shut_out() {
+    let pool = common::test_db().await;
+    let router = router(common::state(pool.clone()));
+    let ann = add_user(&pool, "ann", false, &[]).await;
+    let system = add_system(&pool, ann, "box").await;
+    let client = Client::signed_in(&router, &pool, ann).await;
+    let shown = async || client.get("/api/systems").await.json()[0]["is_shut_out"].clone();
+    assert_eq!(shown().await, false, "it was never enrolled");
+    enrol(&pool, system).await;
+    assert_eq!(shown().await, false, "it is enrolled");
+
+    let path = format!("/api/systems/{}/disconnect", system.0);
+    client.send(Method::POST, &path, None).await;
+
+    assert_eq!(shown().await, true);
+    new_token(&pool, system).await;
+    assert_eq!(shown().await, false, "it can be enrolled again");
 
     common::drop_test_db(pool).await;
 }

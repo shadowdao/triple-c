@@ -13,6 +13,8 @@ use crate::error::ApiError;
 
 const MAX_BYTES: usize = 64 * 1024;
 const MAX_USERNAME: usize = 256;
+/// Those of the known hosts have less than 1 KiB.
+const MAX_TOKEN: usize = 4 * 1024;
 const MAX_VARIABLE: usize = 128;
 
 /// A secret's value. In JSON, both in requests and sealed, it is
@@ -123,7 +125,11 @@ impl SecretValue {
                         "username must be at most {MAX_USERNAME} characters"
                     ));
                 }
-                check_word("token", token)
+                check_word("token", token)?;
+                if token.len() > MAX_TOKEN {
+                    return invalid(format!("token must be at most {} KiB", MAX_TOKEN / 1024));
+                }
+                Ok(())
             }
             SecretValue::Env { variable, value } => {
                 check_variable(variable)?;
@@ -344,7 +350,8 @@ mod tests {
     fn sizes_are_1_byte_to_64_kib() {
         for secret in ["a".to_owned(), "é".repeat(MAX_BYTES / 2)] {
             for value in each(&secret) {
-                assert!(value.check().is_ok(), "{value:?}");
+                let is_long_token = value.kind() == "git" && secret.len() > MAX_TOKEN;
+                assert_eq!(value.check().is_ok(), !is_long_token, "{value:?}");
             }
         }
         for secret in [String::new(), "a".repeat(MAX_BYTES + 1)] {
@@ -353,6 +360,14 @@ mod tests {
                 assert!(error.ends_with("must be 1 byte to 64 KiB"), "{error}");
             }
         }
+    }
+
+    #[test]
+    fn a_git_token_is_at_most_4_kib() {
+        let git = |token: &str| each(token).into_iter().nth(2).unwrap();
+        assert!(git(&"é".repeat(2 * 1024)).check().is_ok());
+        let error = error(&git(&"a".repeat(4 * 1024 + 1)));
+        assert_eq!(error, "token must be at most 4 KiB");
     }
 
     #[test]

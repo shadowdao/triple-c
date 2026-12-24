@@ -13,14 +13,19 @@ use tokio::io::{copy, AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, watch};
 use tokio_tungstenite::tungstenite::Message;
+use triple_c_web::agent::AgentError;
+use triple_c_web::hub::MOST_TERMINALS_PER_USER;
+use triple_c_web::memory::{MORE_FROM_HERE, MOST_PLAIN};
 use triple_c_web::routes::TerminalTiming;
+use triple_c_web::serve::health;
+use triple_c_web::terminals::MOST_ATTACHED;
 use uuid::Uuid;
 
 mod common;
 
 use common::add_user;
-use common::enrol::add_system;
-use common::machine::{soon, until};
+use common::enrol::{add_system, enrol, with_credential};
+use common::machine::{dial, soon, until};
 use common::terminals::{Fake, Setup, FLOOD};
 
 const KIB: usize = 1024;
@@ -106,7 +111,7 @@ async fn a_claude_terminal_runs_claude() {
 
     assert_eq!(reply.status, StatusCode::CREATED);
     let id = reply.json()["id"].as_str().unwrap().to_owned();
-    assert_eq!(reply.json(), json!({ "id": id }));
+    assert_eq!(reply.json(), json!({ "id": id, "git_problem": null }));
     {
         let tmux = setup.fake.tmux();
         let session = &tmux.sessions[&id];
@@ -644,9 +649,13 @@ async fn a_browser_from_which_nothing_comes_is_let_go() {
     assert!(pings >= 3, "{pings}");
     let start = Instant::now();
     while start.elapsed() < 2 * silent {
-        // Which this one is shown, too.
+        // Which this one is shown, too, though not each by itself.
         pasting.types("x").await;
-        answering.shows("x").await;
+        let shown = answering.next().await;
+        let Some(Message::Binary(shown)) = shown else {
+            panic!("{shown:?}")
+        };
+        assert!(shown.iter().all(|byte| *byte == b'x'), "{shown:?}");
         tokio::time::sleep(silent / 20).await;
     }
     assert_eq!(setup.fake.clients(terminal), Some(2));
@@ -736,7 +745,10 @@ async fn limits_answer_409() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     });
-    opened.await.shows("").await;
+    let _browser = opened.await;
+    // It is recorded by then.
+    let id = Uuid::parse_str(&id).unwrap();
+    until(|| fake.clients(id) == Some(1)).await;
     setup.finish().await;
 }
 
@@ -827,6 +839,43 @@ async fn ending_a_terminal_tells_who_is_attached() {
     setup.finish().await;
 }
 
+/// Its page says nothing about what it has shown, so that the rest would wait
+/// for ever.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_browser_has_only_so_long_to_take_the_last_output() {
+    let stuck = Duration::from_millis(500);
+    let setup = Setup::with(TerminalTiming {
+        stuck,
+        ..TerminalTiming::default()
+    })
+    .await;
+    let terminal = setup.terminal().await;
+    let mut browser = setup.attached(terminal).await;
+    browser.confirms = false;
+    // More than may be on the way, but not more than fits in the service.
+    assert!(setup.fake.show(terminal, "x".repeat(400 * KIB)));
+    assert_eq!(browser.takes_all().await, 256 * KIB);
+    let ann = setup.ann().await;
+    let start = Instant::now();
+
+    let path = format!("{}/{terminal}", setup.path());
+    ann.send(Method::DELETE, &path, None).await;
+
+    // What it leaves in the service counts after the stream is gone, too.
+    let agent = setup.state.hub.agent(setup.system).unwrap();
+    let room = || {
+        let taken: Vec<_> = std::iter::from_fn(|| agent.terminal_room().ok()).collect();
+        taken.len()
+    };
+    until(|| setup.fake.gone.load(Ordering::SeqCst) == 1).await;
+    tokio::time::sleep(stuck / 5).await;
+    assert_eq!(room(), 59);
+    assert_eq!(browser.closed().await, 4404);
+    assert!(start.elapsed() >= stuck);
+    until(|| room() == 60).await;
+    setup.finish().await;
+}
+
 /// `tmux detach` in the shell ends the attachment as the end of the terminal
 /// does, but the browser may attach again.
 #[tokio::test(flavor = "multi_thread")]
@@ -893,6 +942,59 @@ async fn a_system_that_goes_away_closes_with_4503() {
         let expected = json!({ "error": "the system is not connected" });
         assert_eq!(reply.json(), expected);
     }
+    setup.finish().await;
+}
+
+/// That is not the same as a system that is gone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_full_service_says_so_and_still_answers_short_calls() {
+    let setup = Setup::new().await;
+    let terminal = setup.terminal().await;
+    let ann = setup.ann().await;
+    let agent = setup.state.hub.agent(setup.system).unwrap();
+    let is_refused = async |end: (u16, &str)| {
+        let mut browser = setup
+            .open(&ann, &setup.attach_path(terminal))
+            .await
+            .unwrap();
+        let end = Some((end.0, end.1.to_owned()));
+        assert_eq!(browser.rest().await, (vec![], vec![], end));
+        let listed = ann.get(&setup.path()).await;
+        assert_eq!(listed.status, StatusCode::OK, "{}", listed.text());
+    };
+
+    // First Ann's own terminals are too many, on whichever systems.
+    let mut taken = Vec::new();
+    while let Ok(room) = agent.terminal_room() {
+        taken.push(room);
+    }
+    assert_eq!(taken.len(), 60);
+    is_refused((4429, "too much is going on on your systems")).await;
+    taken.clear();
+
+    // Then those of the others.
+    let mut machines = Vec::new();
+    for n in 0..8 {
+        let user = add_user(&setup.pool, &format!("user-{n}"), false, &[]).await;
+        let (system, machine) = setup.system(user, "box", &setup.fake).await;
+        let agent = setup.state.hub.agent(system).unwrap();
+        while let Ok(room) = agent.terminal_room() {
+            taken.push(room);
+        }
+        machines.push(machine);
+    }
+    assert_eq!(taken.len(), 400);
+    is_refused((4513, "the service is full")).await;
+
+    // One place is enough.
+    taken.pop();
+    let mut browser = setup.attached(terminal).await;
+    browser.types("x").await;
+    browser.shows("x").await;
+    // It is taken until the browser is gone, not only the stream.
+    assert_eq!(agent.terminal_room().err(), Some(AgentError::Full));
+    drop(browser);
+    until(|| agent.terminal_room().is_ok()).await;
     setup.finish().await;
 }
 
@@ -1059,6 +1161,9 @@ async fn attaching_again_is_not_recorded_again() {
         let mut browser = setup.attached(terminal).await;
         browser.types("x").await;
         browser.shows("x").await;
+        drop(browser);
+        // Or it would be taken for the next one.
+        until(|| setup.fake.clients(terminal) == Some(0)).await;
     }
 
     let activity = setup.activity().await;
@@ -1150,5 +1255,102 @@ async fn a_user_makes_at_most_30_changes_a_minute() {
     let bob = setup.client(bob).await;
     let reply = bob.send(Method::POST, &disconnect(theirs.0), None).await;
     assert_eq!(reply.status, StatusCode::NO_CONTENT);
+    setup.finish().await;
+}
+
+/// How long a browser takes to close its end is up to it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_terminal_that_was_closed_counts_until_its_browser_is_gone() {
+    let setup = Setup::new().await;
+    let ann = setup.ann().await;
+    let agent = setup.state.hub.agent(setup.system).unwrap();
+    let rooms = || {
+        let mut rooms = Vec::new();
+        while let Ok(room) = agent.terminal_room() {
+            rooms.push(room);
+        }
+        rooms.len()
+    };
+    assert_eq!(rooms(), MOST_TERMINALS_PER_USER);
+
+    // There is no such terminal, and none of these answers when told so.
+    let mut open = Vec::new();
+    for _ in 0..MOST_ATTACHED {
+        let path = setup.attach_path(Uuid::new_v4());
+        open.push(setup.open(&ann, &path).await.unwrap());
+    }
+    // Longer than they are waited for to say goodbye.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let path = setup.attach_path(Uuid::new_v4());
+    let one_more = setup.open(&ann, &path).await;
+    assert_eq!(one_more.err(), Some(409));
+    assert_eq!(rooms(), MOST_TERMINALS_PER_USER - MOST_ATTACHED);
+
+    drop(open);
+    until(|| rooms() == MOST_TERMINALS_PER_USER).await;
+
+    // As little if it could not even ask for the terminal.
+    let system = add_system(&setup.pool, setup.ann, "off").await;
+    let path = format!(
+        "/api/systems/{}/terminals/{}/attach?cols=80&rows=24",
+        system.0,
+        Uuid::new_v4()
+    );
+    let mut open = Vec::new();
+    for _ in 0..MOST_ATTACHED {
+        open.push(setup.open(&ann, &path).await.unwrap());
+    }
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let one_more = setup.open(&ann, &path).await;
+    assert_eq!(one_more.err(), Some(409));
+    drop(open);
+    setup.finish().await;
+}
+
+/// Those have limits of their own. Whoever has not come that far yet counts
+/// with the requests, or nothing would bound how many there are.
+#[tokio::test(flavor = "multi_thread")]
+async fn systems_and_terminals_leave_the_connections_to_requests() {
+    let setup = Setup::new().await;
+    // With one more there is no room for the health check.
+    let some = MORE_FROM_HERE + 1;
+    let fill = async || {
+        let mut open = Vec::new();
+        for _ in 0..MOST_PLAIN {
+            open.push(TcpStream::connect(setup.address).await.unwrap());
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        open
+    };
+
+    let mut machines = Vec::new();
+    for n in 0..some {
+        let name = format!("box {n}");
+        let (_, machine) = setup.system(setup.ann, &name, &Fake::default()).await;
+        machines.push(machine);
+    }
+    let terminal = setup.terminal().await;
+    let mut browsers = Vec::new();
+    for _ in 0..some {
+        let mut browser = setup.attached(terminal).await;
+        browser.types("here").await;
+        browser.shows("here").await;
+        browsers.push(browser);
+    }
+    let open = fill().await;
+    health(setup.address).await.unwrap();
+    assert!(machines.iter().all(|machine| machine.is_connected()));
+    drop(open);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let mut unknown = Vec::new();
+    for n in 0..some {
+        let system = add_system(&setup.pool, setup.ann, &format!("quiet {n}")).await;
+        let (credential, ..) = enrol(&setup.pool, system).await;
+        unknown.push(dial(setup.address, &with_credential(&credential)).await);
+    }
+    let open = fill().await;
+    health(setup.address).await.unwrap_err();
+    drop((open, unknown, browsers, machines));
     setup.finish().await;
 }

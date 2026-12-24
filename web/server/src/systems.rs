@@ -9,6 +9,7 @@
 //! first, so that such changes take turns. A transaction that also locks users
 //! does so before that.
 
+use std::collections::HashSet;
 use std::fmt;
 use std::net::IpAddr;
 
@@ -149,7 +150,8 @@ impl Presented {
 }
 
 /// The system with this id, if it is `user`'s: not found otherwise, for admins
-/// too. **The only way to load a system for a request.**
+/// too. **The only way to load a system for a request**, but for what
+/// [`find_for_admin`] is for.
 pub async fn find(
     db: impl PgExecutor<'_>,
     user: &CurrentUser,
@@ -164,26 +166,106 @@ pub async fn find(
         .ok_or(ApiError::NotFound)
 }
 
+/// The system with this id, whoever owns it, for an admin who stops or deletes
+/// it, or has it forgotten. **For nothing else**: what is on a system is its owner's alone.
+pub async fn find_for_admin(
+    tx: &mut Transaction<'_, Postgres>,
+    admin: &CurrentUser,
+    id: SystemId,
+) -> Result<System, ApiError> {
+    if !admin.is_admin {
+        return Err(ApiError::Forbidden);
+    }
+    sqlx::query_as("SELECT id, owner_id, name FROM systems WHERE id = $1")
+        .bind(id)
+        .fetch_optional(&mut **tx)
+        .await
+        .context("cannot look up a system")?
+        .ok_or(ApiError::NotFound)
+}
+
+/// Every system there is, with its owner: no more than an admin needs to stop
+/// or delete one.
+pub async fn list_all(db: impl PgExecutor<'_>) -> Result<Vec<Owned>> {
+    sqlx::query_as(
+        "SELECT s.id, s.name, s.owner_id, u.subject, u.email, u.display_name
+         FROM systems s JOIN users u ON u.id = s.owner_id
+         ORDER BY s.name, s.id",
+    )
+    .fetch_all(db)
+    .await
+    .context("cannot list systems")
+}
+
+/// A system in the list of all.
+#[derive(Debug, sqlx::FromRow)]
+pub struct Owned {
+    pub id: SystemId,
+    pub name: String,
+    pub owner_id: Uuid,
+    subject: String,
+    email: Option<String>,
+    display_name: Option<String>,
+}
+
+impl Owned {
+    pub fn owner_label(self) -> String {
+        users::label(self.email, self.display_name, self.subject)
+    }
+}
+
 /// A system in its owner's list.
 #[derive(Debug, sqlx::FromRow)]
 pub struct Listed {
     pub id: SystemId,
     pub name: String,
+    pub created_at: DateTime<Utc>,
     /// When a machine last proved to be this system.
     pub last_seen: Option<DateTime<Utc>>,
+    /// Whether it had a machine that is not let in any more, and nothing could
+    /// enrol as it now.
+    pub is_shut_out: bool,
 }
 
-/// The systems of `user`, by name. An admin too gets only their own.
-pub async fn list(db: impl PgExecutor<'_>, user: &CurrentUser) -> Result<Vec<Listed>> {
+/// The systems of `user`, by name, or `only` one of them. An admin too gets only
+/// their own.
+pub async fn list(
+    db: impl PgExecutor<'_>,
+    user: &CurrentUser,
+    only: Option<SystemId>,
+) -> Result<Vec<Listed>> {
     sqlx::query_as(
-        "SELECT s.id, s.name,
-                (SELECT max(last_seen_at) FROM credentials WHERE system_id = s.id) AS last_seen
-         FROM systems s WHERE s.owner_id = $1 ORDER BY s.name, s.id",
+        "SELECT s.id, s.name, s.created_at,
+                (SELECT max(last_seen_at) FROM credentials WHERE system_id = s.id) AS last_seen,
+                EXISTS (SELECT FROM credentials WHERE system_id = s.id)
+                AND NOT EXISTS (SELECT FROM credentials
+                                WHERE system_id = s.id AND state <> 'revoked')
+                AND NOT EXISTS (SELECT FROM enrolments
+                                WHERE system_id = s.id AND credential_id IS NULL
+                                AND expires_at > now()) AS is_shut_out
+         FROM systems s
+         WHERE s.owner_id = $1 AND ($2::uuid IS NULL OR s.id = $2)
+         ORDER BY s.name, s.id",
     )
     .bind(user.id)
+    .bind(only)
     .fetch_all(db)
     .await
     .context("cannot list systems")
+}
+
+/// Which of these there still are.
+pub async fn those_left(
+    db: impl PgExecutor<'_>,
+    systems: &[SystemId],
+) -> Result<HashSet<SystemId>> {
+    let ids: Vec<Uuid> = systems.iter().map(|system| system.0).collect();
+    let left: Vec<SystemId> = sqlx::query_scalar("SELECT id FROM systems WHERE id = ANY($1)")
+        .bind(ids)
+        .fetch_all(db)
+        .await
+        .context("cannot look which systems there are")?;
+    Ok(left.into_iter().collect())
 }
 
 /// Fails as a conflict if the owner has a system with this name.
@@ -432,6 +514,25 @@ async fn enrol(
     Ok(Some(caller(id, state)))
 }
 
+/// The newest credential of the system that is not revoked, and is not `except`:
+/// that of the machine it has already, when another is to take its place.
+pub async fn enrolled(
+    db: impl PgExecutor<'_>,
+    system: SystemId,
+    except: Option<CredentialId>,
+) -> Result<Option<(CredentialId, State)>> {
+    sqlx::query_as(
+        "SELECT id, state FROM credentials
+         WHERE system_id = $1 AND state <> 'revoked' AND ($2::uuid IS NULL OR id <> $2)
+         ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(system)
+    .bind(except)
+    .fetch_optional(db)
+    .await
+    .context("cannot look up credentials")
+}
+
 /// Makes a pending credential the system's active one. Every other credential
 /// of the system is revoked, pending ones too, and its unused tokens are
 /// cancelled: they are left over from other attempts to replace the machine.
@@ -483,6 +584,89 @@ pub async fn activate(
     Ok(true)
 }
 
+/// Revokes the system's pending credentials and cancels its unused tokens, so
+/// that whoever enrols from now on is the machine that is made next. Says which
+/// were revoked: their connections are to be ended once `tx` is committed.
+pub async fn revoke_pending(
+    tx: &mut Transaction<'_, Postgres>,
+    system: SystemId,
+) -> Result<Vec<CredentialId>> {
+    lock(tx, system).await?;
+    sqlx::query("DELETE FROM enrolments WHERE system_id = $1 AND credential_id IS NULL")
+        .bind(system)
+        .execute(&mut **tx)
+        .await
+        .context("cannot cancel enrolments")?;
+    sqlx::query_scalar(
+        "UPDATE credentials SET state = 'revoked' WHERE system_id = $1 AND state = 'pending'
+         RETURNING id",
+    )
+    .bind(system)
+    .fetch_all(&mut **tx)
+    .await
+    .context("cannot revoke credentials")
+}
+
+/// Revokes this credential, whatever it is good for. Its connection is to be
+/// ended once `tx` is committed.
+pub async fn revoke(tx: &mut Transaction<'_, Postgres>, credential: CredentialId) -> Result<()> {
+    let system: Option<SystemId> =
+        sqlx::query_scalar("SELECT system_id FROM credentials WHERE id = $1")
+            .bind(credential)
+            .fetch_optional(&mut **tx)
+            .await
+            .context("cannot look up a credential")?;
+    let Some(system) = system else {
+        return Ok(());
+    };
+    lock(tx, system).await?;
+    sqlx::query("UPDATE credentials SET state = 'revoked' WHERE id = $1")
+        .bind(credential)
+        .execute(&mut **tx)
+        .await
+        .context("cannot revoke a credential")?;
+    Ok(())
+}
+
+pub async fn is_owner_blocked(db: impl PgExecutor<'_>, system: SystemId) -> Result<bool> {
+    let query = "SELECT u.blocked FROM systems s JOIN users u ON u.id = s.owner_id WHERE s.id = $1";
+    let is_blocked: Option<bool> = sqlx::query_scalar(query)
+        .bind(system)
+        .fetch_optional(db)
+        .await
+        .context("cannot look whether an owner is blocked")?;
+    Ok(is_blocked.unwrap_or(false))
+}
+
+/// Whether nobody shut the system out since it had `active` as its active
+/// credential. If it had none, a token was made for it then, used or not, and
+/// only [`revoke_all`] leaves a system without any.
+///
+/// So **whoever makes a token for a job asks this first, in the same transaction
+/// and with the system locked**. A token made later would hide that it was shut
+/// out.
+pub async fn is_let_in(
+    db: impl PgExecutor<'_>,
+    system: SystemId,
+    active: Option<CredentialId>,
+) -> Result<bool> {
+    let query = match active {
+        Some(_) => {
+            "SELECT EXISTS (SELECT 1 FROM credentials
+                            WHERE system_id = $1 AND id = $2 AND state = 'active')"
+        }
+        None => {
+            "SELECT EXISTS (SELECT 1 FROM enrolments WHERE system_id = $1 AND $2::uuid IS NULL)"
+        }
+    };
+    sqlx::query_scalar(query)
+        .bind(system)
+        .bind(active)
+        .fetch_one(db)
+        .await
+        .context("cannot look up credentials")
+}
+
 /// Revokes every credential of the system and removes its tokens. Says how
 /// many credentials were revoked.
 pub async fn revoke_all(tx: &mut Transaction<'_, Postgres>, system: SystemId) -> Result<u64> {
@@ -502,8 +686,20 @@ pub async fn revoke_all(tx: &mut Transaction<'_, Postgres>, system: SystemId) ->
     Ok(done.rows_affected())
 }
 
-/// Locks the system's row until `tx` ends.
-async fn lock(tx: &mut Transaction<'_, Postgres>, system: SystemId) -> Result<()> {
+/// Removes the system with its machine, credentials and tokens from the
+/// database. **Its VM must be gone**, unless an admin has it forgotten: nothing
+/// would say any more whose it is.
+pub(crate) async fn delete(tx: &mut Transaction<'_, Postgres>, system: SystemId) -> Result<()> {
+    sqlx::query("DELETE FROM systems WHERE id = $1")
+        .bind(system)
+        .execute(&mut **tx)
+        .await
+        .context("cannot remove a system")?;
+    Ok(())
+}
+
+/// Locks the system's row until `tx` ends. Nobody enrols as it meanwhile.
+pub async fn lock(tx: &mut Transaction<'_, Postgres>, system: SystemId) -> Result<()> {
     sqlx::query("SELECT 1 FROM systems WHERE id = $1 FOR UPDATE")
         .bind(system)
         .execute(&mut **tx)

@@ -1,0 +1,416 @@
+#!/usr/bin/python3 -I
+"""What the Triple-C service needs inside a VM. Run as root by systemd.
+
+  enrol  takes the file that the service sent, and keeps what is in it
+  data   mounts the data disk; formats it if it is new and blank
+  up     starts the workspace container
+
+Each can be killed at any point and run again. Nothing here prints a token.
+"""
+
+import json
+import os
+import re
+import secrets
+import shutil
+import subprocess
+import sys
+import time
+
+STATE = "/var/lib/triple-c"
+CONFIG = STATE + "/config.json"
+WORKSPACE = STATE + "/workspace.json"
+MACHINE = STATE + "/machine"
+AGENT_TOKEN = STATE + "/agent-token"
+# The container has this one mounted. STATE is the connector's alone.
+AGENT_TOKEN_COPY = "/var/lib/triple-c-agent/token"
+
+# On tmpfs: gone after a restart.
+ENROL = "/run/triple-c/enrol/enrol.json"
+TOKEN = "/run/triple-c/token"
+MAY_FORMAT = "/run/triple-c/may-format"
+
+PRODUCT_UUID = "/sys/class/dmi/id/product_uuid"
+# The slot of the disk in Proxmox, scsi1. It stays the same, unlike sdb.
+DISK = "/dev/disk/by-id/scsi-0QEMU_QEMU_HARDDISK_drive-scsi1"
+LABEL = "tc-data"
+DATA = "/data"
+OURS = DATA + "/.triple-c"
+SYSTEM = OURS + "/system"
+
+FILE_SECONDS = 10
+DISK_SECONDS = 30
+MIB = 1 << 20
+
+
+class Stop(Exception):
+    """It cannot go on. The text is for the log, and quotes nothing."""
+
+
+def say(text):
+    print(f"triple-c-guest: {text}", flush=True)
+
+
+# Files
+
+
+def read(path):
+    """What is in the file, or `None` if there is none."""
+    try:
+        with open(path, "rb") as file:
+            return file.read()
+    except FileNotFoundError:
+        return None
+
+
+def remove(path):
+    try:
+        os.remove(path)
+    except FileNotFoundError:
+        pass
+
+
+def sync_directory(path):
+    descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def save(path, content):
+    """Writes a file that only root can read. After a crash at any point it is
+    there as a whole or not at all, and once this returns it stays."""
+    directory = os.path.dirname(path)
+    os.makedirs(directory, mode=0o700, exist_ok=True)
+    temporary = path + ".new"
+    remove(temporary)  # left by a crash
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    with open(os.open(temporary, flags, 0o600), "wb") as file:
+        file.write(content)
+        file.flush()
+        os.fsync(file.fileno())
+    os.rename(temporary, path)
+    sync_directory(directory)
+
+
+# Commands
+
+
+def run(*command, quiet=False):
+    """Runs a command that has to work."""
+    code = ask(*command, quiet=quiet)
+    if code != 0:
+        raise Stop(f"{' '.join(command[:2])} failed ({code})")
+
+
+def ask(*command, quiet=False):
+    out = subprocess.DEVNULL if quiet else None
+    return subprocess.run(command, stdin=subprocess.DEVNULL, stdout=out, stderr=out).returncode
+
+
+def output(*command):
+    done = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
+    return done.returncode, done.stdout.decode(errors="replace")
+
+
+# enrol
+
+
+def enrol():
+    deadline = time.monotonic() + FILE_SECONDS
+    # Another file may arrive in place of the first at any time.
+    while (raw := read(ENROL)) is not None:
+        try:
+            file = json.loads(raw)
+        except ValueError:
+            # The guest agent opens, writes and closes it in three calls.
+            if time.monotonic() < deadline:
+                time.sleep(0.1)
+                continue
+            if forget(raw):
+                raise Stop("the enrolment file is not whole JSON") from None
+            continue
+        try:
+            take(file)
+        except Stop:
+            forget(raw)
+            raise
+        if forget(raw):
+            say("enrolment file taken")
+            return
+
+
+def forget(raw):
+    """Removes the enrolment file, unless it is another one by now."""
+    if read(ENROL) != raw:
+        return False
+    remove(ENROL)
+    return True
+
+
+def matches(pattern, value):
+    return isinstance(value, str) and re.fullmatch(pattern, value) is not None
+
+
+def take(file):
+    """Checks everything first, then writes. The token comes last: the connector
+    must find the rest when it sees it."""
+    try:
+        version, system, token = file["version"], file["system"], file["token"]
+        url, ca, agent = (file["connector"][key] for key in ("url", "ca", "agent"))
+        image, is_new = file["workspace"]["image"], file["data"]["new"]
+    except (KeyError, TypeError):
+        raise Stop("something is missing in the enrolment file") from None
+    if version != 1:
+        raise Stop("this template is not for that version of the enrolment file")
+    checks = {
+        "system": matches(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}", system),
+        "token": matches(r"[A-Za-z0-9_-]{43}", token),
+        "url": matches(r"wss://\S+", url),
+        "ca": ca is None or isinstance(ca, str),
+        "agent": isinstance(agent, str),
+        # Docker must not take it for an option.
+        "image": matches(r"[A-Za-z0-9][A-Za-z0-9._/:@-]*", image),
+        "new": isinstance(is_new, bool),
+    }
+    for name, is_good in checks.items():
+        if not is_good:
+            raise Stop(f"{name} in the enrolment file is not what it should be")
+    try:
+        before = workspace()
+    except Stop:
+        before = None  # damaged, and about to be written again
+    if before is not None and before["system"] != system:
+        raise Stop("this machine belongs to another system already")
+
+    save(CONFIG, json.dumps({"url": url, "ca": ca, "agent": agent}).encode())
+    save(WORKSPACE, json.dumps({"system": system, "image": image}).encode())
+    agent_token = read(AGENT_TOKEN)
+    if not agent_token:
+        agent_token = secrets.token_urlsafe(32).encode()
+        save(AGENT_TOKEN, agent_token)
+    # Not written again if it is right: a container has this very file mounted.
+    if read(AGENT_TOKEN_COPY) != agent_token:
+        save(AGENT_TOKEN_COPY, agent_token)
+    # The connector does not start on a copy of this machine; see connect.conf.
+    uuid = read(PRODUCT_UUID)
+    if not uuid:
+        raise Stop("this machine has no product_uuid")
+    save(MACHINE, uuid)
+    if is_new:
+        save(MAY_FORMAT, b"")
+    else:
+        remove(MAY_FORMAT)
+    save(TOKEN, token.encode())
+
+
+def workspace():
+    """What this machine is for, or `None` before it has enrolled."""
+    raw = read(WORKSPACE)
+    if raw is None:
+        return None
+    try:
+        settings = json.loads(raw)
+        return {key: str(settings[key]) for key in ("system", "image")}
+    except (ValueError, KeyError, TypeError):
+        raise Stop(f"{WORKSPACE} is damaged") from None
+
+
+def enrolled():
+    settings = workspace()
+    if settings is None:
+        raise Stop("this machine has not enrolled yet")
+    return settings
+
+
+# data
+
+
+def is_mounted():
+    return ask("mountpoint", "-q", DATA) == 0
+
+
+def data():
+    system = enrolled()["system"]
+    if not is_mounted():
+        disk = find_disk()
+        prepare(disk)
+        os.makedirs(DATA, exist_ok=True)
+        run("mount", "-t", "ext4", "-o", "noatime", disk, DATA)
+    try:
+        check_owner(system)
+    except Stop:
+        run("umount", DATA)
+        raise
+    remove(MAY_FORMAT)
+    say("the data disk is mounted")
+
+
+def find_disk():
+    deadline = time.monotonic() + DISK_SECONDS
+    while not os.path.exists(DISK):
+        if time.monotonic() > deadline:
+            raise Stop("there is no data disk")
+        time.sleep(0.2)
+    # Everything from here on is about this very device.
+    return os.path.realpath(DISK)
+
+
+def prepare(disk):
+    """Leaves a filesystem of ours on the disk, or stops. This is the only place
+    that formats, and it does so only if all three agree: the service called the
+    disk new since this machine started, blkid finds nothing on it, and it is
+    zero where filesystems and partition tables begin and end."""
+    code, text = output("blkid", "-p", "-o", "export", disk)
+    if code == 0:
+        found = dict(line.split("=", 1) for line in text.splitlines() if "=" in line)
+        if found.get("TYPE") != "ext4" or found.get("LABEL") != LABEL:
+            raise Stop("there is something else on the data disk; it is left as it is")
+        # 1: it repaired something.
+        if ask("fsck.ext4", "-p", disk) not in (0, 1):
+            raise Stop("the filesystem on the data disk needs somebody to repair it")
+        return
+    # 2: it recognised nothing. Anything else: it could not tell.
+    if code != 2:
+        raise Stop(f"blkid cannot tell what is on the data disk ({code})")
+    if not is_blank(disk):
+        raise Stop("there is something unknown on the data disk; it is left as it is")
+    if not os.path.exists(MAY_FORMAT):
+        raise Stop("the data disk is blank, but the service did not call it new")
+    say("formatting the data disk, which is new and blank")
+    run("mkfs.ext4", "-q", "-L", LABEL, "-m", "1", disk)
+
+
+def is_blank(disk):
+    """Whether the first 64 MiB and the last are zero."""
+    zeros = bytes(MIB)
+    with open(disk, "rb") as file:
+        size = file.seek(0, os.SEEK_END)
+        starts = [*range(0, min(size, 64 * MIB), MIB), max(size - MIB, 0)]
+        for start in starts:
+            file.seek(start)
+            block = file.read(MIB)
+            if not block or block != zeros[: len(block)]:
+                return False
+    return size > 0
+
+
+def check_owner(system):
+    """The disk says whose it is from right after it was formatted. A crash in
+    between leaves an empty one that names nobody."""
+    owner = read(SYSTEM)
+    if owner is None:
+        is_empty = set(os.listdir(DATA)) <= {"lost+found", os.path.basename(OURS)}
+        if not is_empty or not os.path.exists(MAY_FORMAT):
+            raise Stop("the data disk does not say which system it belongs to")
+        save(SYSTEM, system.encode())
+    elif owner != system.encode():
+        raise Stop("the data disk belongs to another system")
+
+
+# up
+
+
+def up():
+    settings = enrolled()
+    if not is_mounted() or read(SYSTEM) != settings["system"].encode():
+        raise Stop("the data disk of this system is not mounted")
+    image = settings["image"]
+    code, names = output("docker", "ps", "--all", "--format", "{{.Names}}")
+    if code != 0:
+        raise Stop("docker does not answer")
+    is_there = "workspace" in names.split()
+    if not os.path.lexists(DATA + "/home"):
+        pull(image)
+        seed_home(image)
+    if not os.path.lexists(DATA + "/workspace"):
+        make_workspace()
+    if is_there:
+        # Never replaced here: what is in it but not in the two folders is lost
+        # only when somebody asks for a rebuild.
+        _, made_from = output(
+            "docker", "container", "inspect", "--format", "{{.Config.Image}}", "workspace"
+        )
+        if made_from.strip() != image:
+            say("the container was made from another image than this system should have now")
+        run("docker", "start", "workspace", quiet=True)
+    else:
+        pull(image)
+        start_container(image)
+    say("the workspace is running")
+
+
+def pull(image):
+    if ask("docker", "image", "inspect", image, quiet=True) != 0:
+        say("pulling the image")
+        run("docker", "pull", "--quiet", image)
+
+
+def seed_home(image):
+    """Fills the home folder from the image. It gets its name once it is whole."""
+    seed = OURS + "/seed"
+    # If this was killed, that container may still be copying.
+    ask("docker", "rm", "--force", "--volumes", "workspace-seed", quiet=True)
+    if os.path.lexists(seed):
+        shutil.rmtree(seed)
+    os.mkdir(seed, 0o700)
+    say("filling the home folder")
+    run(
+        "docker", "run", "--rm", "--name", "workspace-seed", "--network", "none",
+        "--user", "0:0", "--entrypoint", "cp",
+        "--mount", f"type=bind,src={seed},dst=/seed",
+        image, "-a", "/home/claude", "/seed/home",
+    )  # fmt: skip
+    os.sync()
+    os.rename(seed + "/home", DATA + "/home")
+    sync_directory(DATA)
+    os.rmdir(seed)
+
+
+def make_workspace():
+    made = OURS + "/workspace"
+    os.makedirs(made, exist_ok=True)
+    os.chmod(made, 0o755)
+    os.chown(made, 1000, 1000)  # `claude` in the image
+    os.rename(made, DATA + "/workspace")
+    sync_directory(DATA)
+
+
+def start_container(image):
+    # The token goes in as a file: a variable would show in `docker inspect`.
+    # The agent listens on all addresses of the container, or Docker could not
+    # pass the port on, which on this machine is on loopback only.
+    run(
+        "docker", "run", "-d", "--init", "--name", "workspace",
+        "--hostname", os.uname().nodename, "--restart", "unless-stopped",
+        "--mount", f"type=bind,src={DATA}/home,dst=/home/claude",
+        "--mount", f"type=bind,src={DATA}/workspace,dst=/workspace",
+        "--mount", "type=bind,src=/var/run/docker.sock,dst=/var/run/docker.sock",
+        "--mount", f"type=bind,src={AGENT_TOKEN_COPY},dst=/run/triple-c-agent-token,readonly",
+        "-e", "TRIPLEC_AGENT_TOKEN_FILE=/run/triple-c-agent-token",
+        "-e", "TRIPLEC_AGENT_ADDR=0.0.0.0:47900",
+        "-p", "127.0.0.1:47900:47900",
+        image,
+    )  # fmt: skip
+
+
+def main():
+    verbs = {"enrol": enrol, "data": data, "up": up}
+    if len(sys.argv) != 2 or sys.argv[1] not in verbs:
+        say("usage: triple-c-guest enrol | data | up")
+        return 2
+    os.umask(0o077)
+    try:
+        verbs[sys.argv[1]]()
+    except Stop as stop:
+        say(stop)
+        return 1
+    except OSError as error:
+        say(f"{error.filename or sys.argv[1]}: {error.strerror}")
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

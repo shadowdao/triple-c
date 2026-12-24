@@ -2,11 +2,13 @@ name: Web Service
 
 # Format, lint and test the web service (web/server), the connector
 # (web/connector), the crate they share (web/mux) and the tests with the real
-# in-container agent (web/e2e), and build the service's image (web/Dockerfile)
-# and the connector's static binary (web/connector/Dockerfile). Neither is
-# published. The tests run against a real
-# PostgreSQL, started here as a throwaway container. The tests that need a real
-# Authentik, or HAProxy and the workspace image, are ignored here.
+# in-container agent (web/e2e), test what sets up Proxmox (web/proxmox), and
+# build the service's image (web/Dockerfile) and the connector's static binary
+# (web/connector/Dockerfile). Neither is published. The tests run against a real
+# PostgreSQL, started here as a throwaway container, and those of what a
+# terminal is given in a container of their own. The page is tested in a headless
+# Chromium, which is fetched into a directory that is removed. The tests that
+# need a real Authentik, a reverse proxy or the workspace image are ignored here.
 
 on:
   pull_request:
@@ -15,6 +17,8 @@ on:
       - "web/**"
       # web/e2e tests the service with it.
       - "container/triple-c-agent/**"
+      - "container/entrypoint-lib.sh"
+      - "container/triple-c-tmux.conf"
       - ".gitea/workflows/web.yml"
   workflow_dispatch:
 
@@ -74,7 +78,7 @@ jobs:
             2>/dev/null | head -n1 || true)
           docker run -d --name "$PG_NAME" --network "${NETWORK:-bridge}" \
             -e POSTGRES_USER=tcw -e POSTGRES_PASSWORD=tcw -e POSTGRES_DB=tcw \
-            postgres:18-alpine
+            postgres:18-alpine -c max_connections=300
           # Over TCP: the temporary server that runs while the database is
           # being initialised listens on the Unix socket only.
           for _ in $(seq 60); do
@@ -99,11 +103,23 @@ jobs:
           export PATH="$HOME/.cargo/bin:$PATH"
           cargo clippy --locked --all-targets -- -D warnings
 
+      # All of it, so that one run names everything that fails, and where a test
+      # that hangs was waiting.
       - name: Test
         working-directory: ./web/server
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"
-          cargo test --locked
+          RUST_BACKTRACE=1 cargo test --locked --no-fail-fast
+
+      # In a browser. The versions are pinned in web/e2e/page, and the last step
+      # removes what was fetched, whatever happened.
+      - name: Test the page
+        timeout-minutes: 12
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          PAGE_DIR=$(mktemp -d "${RUNNER_TEMP:-/tmp}/tcw-ci-page-XXXXXX")
+          echo "PAGE_DIR=$PAGE_DIR" >> "$GITHUB_ENV"
+          web/e2e/page/run.sh "$PAGE_DIR"
 
       # A crate of its own, because the service's image is built without the
       # agent. It needs no database.
@@ -114,6 +130,17 @@ jobs:
           cargo fmt --check
           cargo clippy --locked --all-targets -- -D warnings
           cargo test --locked
+
+      # Those that change the home of whoever runs them. The names of the image
+      # and the container are unique to this run, and the last step removes both
+      # if the script could not.
+      - name: Test what a terminal is given
+        working-directory: ./web/e2e
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          E2E_NAME="tcw-ci-e2e-${{ gitea.run_id }}-$(od -An -N4 -tx4 /dev/urandom | tr -d ' ')"
+          echo "E2E_NAME=$E2E_NAME" >> "$GITHUB_ENV"
+          ./disposable.sh "$E2E_NAME"
 
       # Against the service itself, so it needs the database too. The second run
       # is of what only builds for tests can do.
@@ -151,12 +178,45 @@ jobs:
           export PATH="$HOME/.cargo/bin:$PATH"
           cargo audit --deny warnings
 
+      - name: Remove the container of the terminals
+        if: always()
+        run: |
+          if [ -n "$E2E_NAME" ]; then
+            docker rm -f "$E2E_NAME" || true
+            docker rmi -f "$E2E_NAME" || true
+          fi
+
+      - name: Remove the browser
+        if: always()
+        run: |
+          if [ -n "$PAGE_DIR" ]; then
+            rm -rf "$PAGE_DIR" web/e2e/page/node_modules
+          fi
+
       - name: Remove PostgreSQL
         if: always()
         run: |
           if [ -n "$PG_NAME" ]; then
             docker rm -f -v "$PG_NAME"
           fi
+
+  # The script that builds the VM template, and the programs in the VM, with
+  # stand-ins for Proxmox and Docker.
+  proxmox:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # Nothing that is there already is touched: some runners are the machine.
+      - name: Install what the tests need
+        run: |
+          sudo env NEEDRESTART_SUSPEND=1 NEEDRESTART_MODE=l DEBIAN_FRONTEND=noninteractive apt-get update
+          sudo env NEEDRESTART_SUSPEND=1 NEEDRESTART_MODE=l DEBIAN_FRONTEND=noninteractive apt-get install -y \
+            --no-upgrade python3 shellcheck systemd e2fsprogs util-linux diffutils gpg
+
+      - name: Test
+        run: web/proxmox/tests/run.sh
 
   image:
     runs-on: ubuntu-latest

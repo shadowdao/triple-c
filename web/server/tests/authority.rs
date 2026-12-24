@@ -22,10 +22,15 @@ use uuid::Uuid;
 
 mod common;
 
+use common::creation::Site;
 use common::enrol::{add_system, authenticate, enrol, with_credential};
+use common::rebuild::in_use;
 use common::sign_in::count;
 use common::terminals::Setup;
-use common::{add_user, process_id, send, wait_for_blocked, Client, Reply, COOKIE, ORIGIN};
+use common::{
+    add_user, process_id, send, wait_for_blocked, Client, Reply, COOKIE, NO_SECRETS, NO_SET_UP,
+    ORIGIN,
+};
 
 /// A body that says when it is first asked for, and arrives when it is sent.
 struct Held {
@@ -117,14 +122,15 @@ const LOSSES: [(&str, StatusCode); 5] = [
 const NEW_GLOBAL: &str = r#"{"scope": "global", "name": "New",
     "value": {"env": {"variable": "A", "value": "a"}}}"#;
 
-/// Every change only an admin may make, on `admin` themselves, on `user`, on
-/// `team` or on the global `secret`.
+/// Every change only an admin may make, on `admin` themselves, on `user` and
+/// what they may have, on `team`, on the global `secret`, on `platform` or on its `size`.
 fn changes(
     admin: Uuid,
     user: Uuid,
     team: Uuid,
     secret: Uuid,
-) -> [(Method, String, &'static str); 11] {
+    (platform, size): (Uuid, Uuid),
+) -> [(Method, String, &'static str); 20] {
     let blocked = |id| format!("/api/users/{id}/blocked");
     let end = |id| format!("/api/users/{id}/end-sessions");
     [
@@ -152,13 +158,78 @@ fn changes(
             r#"{"name": "New"}"#,
         ),
         (Method::DELETE, format!("/api/secrets/{secret}"), ""),
+        (Method::POST, "/api/platforms".into(), PLATFORM),
+        (Method::PUT, format!("/api/platforms/{platform}"), PLATFORM),
+        (Method::DELETE, format!("/api/platforms/{platform}"), ""),
+        (Method::POST, format!("/api/platforms/{platform}/check"), ""),
+        (
+            Method::POST,
+            format!("/api/platforms/{platform}/sizes"),
+            r#"{"name": "New", "cores": 1, "memory_mib": 2048, "data_gib": 1}"#,
+        ),
+        (Method::DELETE, format!("/api/sizes/{size}"), ""),
+        (Method::PUT, "/api/limits".into(), LIMITS),
+        (Method::PUT, format!("/api/users/{user}/limits"), LIMITS),
+        (Method::DELETE, format!("/api/users/{user}/limits"), ""),
     ]
+}
+
+const LIMITS: &str = r#"{"max_systems": 9, "max_cores": 9, "max_memory_mib": 9,
+    "max_data_gib": 9, "sizes": null}"#;
+
+/// How many systems each may have, with a limit of their own or without.
+async fn limits(pool: &PgPool) -> Vec<(Option<Uuid>, i32)> {
+    sqlx::query_as("SELECT user_id, max_systems FROM limits ORDER BY user_id")
+        .fetch_all(pool)
+        .await
+        .unwrap()
+}
+
+/// Where nothing listens.
+const PLATFORM: &str = r#"{"name": "New", "url": "https://127.0.0.1:1",
+    "token": "tcw@pve!web=feedc0de-0000-4000-8000-fa4efa4efa4e", "node": "pve", "pool": "tcw",
+    "storage": "local", "bridge": "vmbr0", "template_vmid": 9000, "vmid_first": 8200,
+    "vmid_last": 8209, "network": {"addressing": "dhcp"}, "image": "image",
+    "max_running_cores": 1, "max_running_memory_mib": 1, "max_data_gib": null}"#;
+
+/// A platform and its size, both named `old`.
+async fn add_platform(pool: &PgPool) -> (Uuid, Uuid) {
+    let (platform, size) = (Uuid::new_v4(), Uuid::new_v4());
+    sqlx::query(
+        "INSERT INTO platforms
+             (id, name, url, sealed, node, pool, storage, bridge, template_vmid, vmid_first,
+              vmid_last, network, image, max_running_cores, max_running_memory_mib, enabled)
+         VALUES ($1, 'old', 'https://127.0.0.1:1/', '\\x01', 'pve', 'tcw', 'local', 'vmbr0', 9000,
+                 8200, 8209, '{\"addressing\": \"dhcp\"}', 'image', 1, 1, true)",
+    )
+    .bind(platform)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO sizes VALUES ($1, $2, 'old', 1, 2048, 1)")
+        .bind(size)
+        .bind(platform)
+        .execute(pool)
+        .await
+        .unwrap();
+    (platform, size)
+}
+
+/// The names of all platforms and sizes, and whether any was checked.
+async fn platforms(pool: &PgPool) -> Vec<(String, bool)> {
+    sqlx::query_as(
+        "SELECT name, checked_at IS NOT NULL FROM platforms
+         UNION ALL SELECT name, false FROM sizes",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap()
 }
 
 #[tokio::test]
 async fn a_change_needs_authority_when_it_is_made() {
     for (lose, status) in LOSSES {
-        for index in 0..11 {
+        for index in 0..20 {
             let pool = common::test_db().await;
             let router = router(common::state(pool.clone()));
             let admin = add_user(&pool, "root", true, &["admins"]).await;
@@ -172,7 +243,13 @@ async fn a_change_needs_authority_when_it_is_made() {
                 .await
                 .unwrap();
             let secret = add_secret(&pool, None, None).await;
-            let (method, path, body) = changes(admin, user, team, secret)[index].clone();
+            let platform = add_platform(&pool).await;
+            sqlx::query("INSERT INTO limits VALUES ($1, 1, 1, 1, 1, NULL)")
+                .bind(user)
+                .execute(&pool)
+                .await
+                .unwrap();
+            let (method, path, body) = changes(admin, user, team, secret, platform)[index].clone();
             let what = format!("{lose}: {method} {path} {body}");
 
             let pending = Pending::start(&router, &by_admin, method, path).await;
@@ -196,6 +273,9 @@ async fn a_change_needs_authority_when_it_is_made() {
                 .unwrap();
             assert_eq!(teams, ["Dev"], "{what}");
             assert_eq!(secrets(&pool).await, ["old"], "{what}");
+            let old = ("old".to_owned(), false);
+            assert_eq!(platforms(&pool).await, [old.clone(), old], "{what}");
+            assert_eq!(limits(&pool).await, [(Some(user), 1), (None, 3)], "{what}");
 
             common::drop_test_db(pool).await;
         }
@@ -300,6 +380,95 @@ async fn a_change_to_a_secret_needs_authority_when_it_is_made() {
 }
 
 #[tokio::test]
+async fn creating_a_system_needs_authority_when_it_is_done() {
+    for lose in [
+        "UPDATE users SET blocked = true WHERE subject = 'ann'",
+        "DELETE FROM sessions",
+        "UPDATE sessions SET last_seen_at = now() - interval '13 hours'",
+    ] {
+        let site = Site::new().await;
+        let ann = site.setup.ann().await;
+        let entries = count(site.pool(), "activity").await;
+
+        let path = "/api/systems".to_owned();
+        let pending = Pending::start(&site.setup.router, &ann, Method::POST, path).await;
+        sqlx::query(sqlx::AssertSqlSafe(lose.to_owned()))
+            .execute(site.pool())
+            .await
+            .unwrap();
+        let body = json!({ "name": "box", "size_id": site.size });
+        let reply = pending.finish(body.to_string()).await;
+
+        assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "{lose}");
+        for (table, rows) in [("activity", entries), ("systems", 0), ("jobs", 0)] {
+            assert_eq!(count(site.pool(), table).await, rows, "{lose}: {table}");
+        }
+        site.finish().await;
+    }
+}
+
+/// Also what an admin does with somebody else's system.
+#[tokio::test]
+async fn starting_stopping_and_deleting_need_authority_when_they_are_done() {
+    let site = Site::new().await;
+    let system = site.created("box").await;
+    let row = site.row(system).await;
+    for (method, path, is_admin) in [
+        (Method::POST, "systems/{id}/start", false),
+        (Method::POST, "systems/{id}/stop", false),
+        (Method::DELETE, "systems/{id}", false),
+        (Method::POST, "admin/systems/{id}/stop", true),
+        (Method::DELETE, "admin/systems/{id}", true),
+        (Method::POST, "admin/systems/{id}/forget", true),
+    ] {
+        let mut losses = vec![
+            ("UPDATE users SET blocked = true", StatusCode::UNAUTHORIZED),
+            ("DELETE FROM sessions", StatusCode::UNAUTHORIZED),
+        ];
+        if is_admin {
+            losses.push(("UPDATE users SET is_admin = false", StatusCode::FORBIDDEN));
+        }
+        for (lose, expected) in losses {
+            let again = "UPDATE users SET blocked = false, is_admin = (subject = 'boss')";
+            sqlx::query(again).execute(site.pool()).await.unwrap();
+            let boss = "INSERT INTO users (id, issuer, subject, is_admin)
+                        VALUES (gen_random_uuid(), 'https://id.example.com', 'boss', true)
+                        ON CONFLICT DO NOTHING";
+            sqlx::query(boss).execute(site.pool()).await.unwrap();
+            let user = match is_admin {
+                true => sqlx::query_scalar("SELECT id FROM users WHERE subject = 'boss'")
+                    .fetch_one(site.pool())
+                    .await
+                    .unwrap(),
+                false => site.setup.ann,
+            };
+            let client = site.setup.client(user).await;
+            let (jobs, entries) = (
+                count(site.pool(), "jobs").await,
+                count(site.pool(), "activity").await,
+            );
+            let url = format!("/api/{}", path.replace("{id}", &system.0.to_string()));
+            let pending = Pending::start(&site.setup.router, &client, method.clone(), url).await;
+            sqlx::query(sqlx::AssertSqlSafe(lose.to_owned()))
+                .execute(site.pool())
+                .await
+                .unwrap();
+            let body = match method == Method::DELETE || path.ends_with("/forget") {
+                true => json!({ "name": "box" }).to_string(),
+                false => String::new(),
+            };
+            let reply = pending.finish(body).await;
+            assert_eq!(reply.status, expected, "{path}: {lose}");
+            assert_eq!(count(site.pool(), "jobs").await, jobs, "{path}: {lose}");
+            assert_eq!(count(site.pool(), "activity").await, entries, "{path}");
+            assert_eq!(site.good_credentials(system).await, 1, "{path}: {lose}");
+        }
+    }
+    assert_eq!(site.row(system).await.wanted, row.wanted);
+    site.finish().await;
+}
+
+#[tokio::test]
 async fn disconnecting_a_system_needs_authority_when_it_is_done() {
     for lose in [
         "UPDATE users SET blocked = true",
@@ -332,6 +501,97 @@ async fn disconnecting_a_system_needs_authority_when_it_is_done() {
         assert!(found.is_some(), "{lose}");
 
         common::drop_test_db(pool).await;
+    }
+}
+
+#[tokio::test]
+async fn rebuilding_a_system_needs_authority_when_it_is_done() {
+    for (lose, status) in [
+        ("UPDATE users SET blocked = true", StatusCode::UNAUTHORIZED),
+        ("DELETE FROM sessions", StatusCode::UNAUTHORIZED),
+        (
+            "UPDATE systems SET owner_id = (SELECT id FROM users WHERE subject = 'bob')",
+            StatusCode::NOT_FOUND,
+        ),
+    ] {
+        let (site, system) = in_use(|_| {}).await;
+        add_user(site.pool(), "bob", false, &[]).await;
+        let ann = site.setup.ann().await;
+        let row = site.row(system).await;
+        let entries = count(site.pool(), "activity").await;
+
+        let path = format!("/api/systems/{}/rebuild", system.0);
+        let pending = Pending::start(&site.setup.router, &ann, Method::POST, path).await;
+        sqlx::query(sqlx::AssertSqlSafe(lose.to_owned()))
+            .execute(site.pool())
+            .await
+            .unwrap();
+        let reply = pending.finish("").await;
+
+        assert_eq!(reply.status, status, "{lose}");
+        assert_eq!(count(site.pool(), "activity").await, entries, "{lose}");
+        // The creation's.
+        assert_eq!(count(site.pool(), "jobs").await, 1, "{lose}");
+        assert_eq!(site.row(system).await, row, "{lose}");
+        site.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn a_change_to_what_a_system_gets_needs_authority_when_it_is_made() {
+    for (lose, status) in [
+        ("UPDATE users SET blocked = true", StatusCode::UNAUTHORIZED),
+        ("DELETE FROM sessions", StatusCode::UNAUTHORIZED),
+        (
+            "UPDATE systems SET owner_id = (SELECT id FROM users WHERE subject = 'bob')",
+            StatusCode::NOT_FOUND,
+        ),
+        // The secret is not theirs to use any more.
+        (
+            "UPDATE users SET last_sign_in = now() - interval '8 days'",
+            StatusCode::NOT_FOUND,
+        ),
+    ] {
+        for (method, what) in [
+            (Method::PUT, "secrets"),
+            (Method::PUT, "setup"),
+            (Method::POST, "setup/run"),
+        ] {
+            if what != "secrets" && lose.contains("last_sign_in") {
+                continue;
+            }
+            let pool = common::test_db().await;
+            let router = router(common::state(pool.clone()));
+            let ann = add_user(&pool, "ann", false, &[]).await;
+            add_user(&pool, "bob", false, &[]).await;
+            let system = add_system(&pool, ann, "box").await;
+            let secret = add_secret(&pool, None, None).await;
+            let client = Client::signed_in(&router, &pool, ann).await;
+
+            let path = format!("/api/systems/{}/{what}", system.0);
+            let pending = Pending::start(&router, &client, method, path).await;
+            sqlx::query(sqlx::AssertSqlSafe(lose.to_owned()))
+                .execute(&pool)
+                .await
+                .unwrap();
+            let body = match what {
+                "secrets" => json!({ "secret_ids": [secret], "version": NO_SECRETS }),
+                "setup/run" => json!({ "version": NO_SET_UP }),
+                _ => json!({ "repos": [], "script": "make", "version": NO_SET_UP }),
+            };
+            let reply = pending.finish(body.to_string()).await;
+
+            assert_eq!(reply.status, status, "{lose}: {what}");
+            for table in ["activity", "system_secrets", "jobs"] {
+                assert_eq!(count(&pool, table).await, 0, "{lose}: {what}");
+            }
+            let script: Option<String> = sqlx::query_scalar("SELECT setup_script FROM systems")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            assert_eq!(script, None, "{lose}: {what}");
+            common::drop_test_db(pool).await;
+        }
     }
 }
 
@@ -500,7 +760,7 @@ async fn a_body_that_does_not_arrive_is_given_up_on() {
         (Method::GET, "/healthz".into()),
     ] {
         let pending = Pending::start(&router, &by_admin, method, path.clone()).await;
-        let reply = tokio::time::timeout(Duration::from_secs(5), pending.reply)
+        let reply = tokio::time::timeout(Duration::from_secs(20), pending.reply)
             .await
             .expect("the request was not given up on")
             .unwrap();

@@ -2,9 +2,10 @@
 
 A multi-user version of Triple-C that runs in a browser. It is being built in stages. So far there
 is sign-in through your identity provider, users, teams, stored secrets, an activity log, and
-terminals on systems that connect to the service with the [connector](connector/README.md). It does
-not create systems yet, and machines cannot be added from its pages. `/` is the sign-in page, and
-`/terminal` has your systems and their terminals; everything else is in the JSON API under `/api/`.
+terminals on systems that connect to the service with the [connector](connector/README.md). It
+creates, starts, stops, [rebuilds](#rebuild-a-system) and deletes systems as VMs on Proxmox. `/` is
+the sign-in page, and `/terminal` has your systems: creating and managing them, and their terminals.
+Everything else, such as platforms, limits and saving secrets, is in the JSON API under `/api/`.
 
 It is one container (`triple-c-web`) with a PostgreSQL database, behind your reverse proxy. It has
 no TLS of its own and writes no files.
@@ -14,7 +15,9 @@ no TLS of its own and writes no files.
 - [Authentik](#authentik)
 - [Microsoft Entra ID](#microsoft-entra-id)
 - [Who may sign in, and what they may do](#who-may-sign-in-and-what-they-may-do)
+- [Systems on Proxmox](#systems-on-proxmox)
 - [Terminals](#terminals)
+- [Rebuild a system](#rebuild-a-system)
 - [Reverse proxy](#reverse-proxy)
 - [Private certificate authority](#private-certificate-authority)
 - [Backups](#backups)
@@ -98,8 +101,14 @@ not change it in the database.
 To update: [back up the database](#backups), get the new source, then
 `docker compose up -d --build`. With an image of your own for a
 [private certificate authority](#private-certificate-authority), that is not enough: follow the
-steps there instead. Sessions survive a restart. When the service is stopped, running requests get
-10 seconds to finish.
+steps there instead. With [TLS to the proxy](#tls-with-two-certificates), first compare
+`compose.tls.yml` with the new example: new versions of its HAProxy come only that way. Sessions
+survive a restart. When the service is stopped, running requests get 10 seconds to finish.
+
+**Behind a reverse proxy, check that `TCW_TRUSTED_PROXIES` names it** before you update from a version
+that worked without. All requests through a proxy that is not named count as those of one client, which
+can have 32 connections: with a few people the page then fails now and then, with status 503. The log
+says so: `sends X-Forwarded-For, and TCW_TRUSTED_PROXIES does not name it`.
 
 **An older version does not start on a database that a newer one has changed**: it stops with
 `migration 5 was previously applied but is missing`, or another number. The way back to it is the
@@ -146,13 +155,16 @@ listed can claim any address. The address is shown to admins, and limits failed 
 systems (`/connect`): after 30 in 10 minutes an address is refused until the 10 minutes are over,
 but for systems that were connected within the last hour. Without the setting that is the proxy's
 address, so a single stranger could keep every other system out, and after a restart of the service
-all of them. **The log keeps addresses for a year**, like the rest of each entry.
+all of them. And [all people together](#terminals) have the connections of one. If the log says that
+somebody `sends X-Forwarded-For`, and that is your proxy, add it here. If it is not, somebody reaches
+the service around your proxy. **The log keeps addresses for a year**, like the rest of each entry.
 
 `compose.yml` passes on the settings above that come from `.env`. It sets the three secrets as
 `_FILE` variables itself. Change `TCW_LISTEN` there only if you also change the published port.
 `TCW_BIND_ADDRESS` in `.env` is for Compose alone: the address of this machine on which the port is
 published, by default `127.0.0.1`. Read [A proxy on another machine](#a-proxy-on-another-machine)
-before you change it.
+before you change it. `TCW_TLS_BIND_ADDRESS` is the same for the port with
+[TLS to the proxy](#tls-with-two-certificates), and has no default.
 
 ## Authentik
 
@@ -261,8 +273,41 @@ ends in `_TOKEN`, `_KEY`, `_SECRET`, `_PASSWORD`, `_PASSPHRASE`, `_USERNAME` or 
 not one that programs are known to act on (for example anything starting with `AWS_`,
 `ANTHROPIC_`, `GIT_`, `SSH_`, `NODE_` or `DOCKER_`, or ending in `PROXY`). Every other name in a
 global or team secret needs an admin. In their own secrets people may use any name, except that
-nobody may set `PATH`, `HOME` or names starting with `LD_`, `TRIPLEC_` or `TRIPLE_C_`. The exact
-rules are in `server/src/secrets/variable.rs`.
+nobody may set `PATH`, `HOME`, `TERM`, `TMUX`, `TMUX_TMPDIR` or names starting with `LD_`,
+`TRIPLEC_` or `TRIPLE_C_`. The exact rules are in `server/src/secrets/variable.rs`.
+
+**Secrets on systems.** People choose secrets for each of their systems; required ones come by
+themselves. What a terminal gets is decided when it starts, by what its owner may use then:
+
+- API keys, Bedrock credentials and variables are in the environment of that terminal and of nothing
+  else. A changed or withdrawn secret reaches only terminals that are opened after it: **open ones
+  keep the old value** until they are ended.
+- Git tokens are for HTTPS, in a file in the system's memory (`/dev/shm/triple-c-git`), which is
+  written anew before each terminal. A withdrawn token is gone with the next one. A helper of the
+  user's own that saves passwords, such as `store` or `cache`, does not get them from git 2.46 or
+  later, which the workspace image has. It does if a program asks git for a token as user name and
+  password (`git credential fill`) and hands it back to be kept (`git credential approve`). Git LFS may
+  do that: it was not tried.
+- Claude Code may keep the last characters of an `ANTHROPIC_API_KEY` that the user approved in
+  `~/.claude.json`, on the system's disk.
+- **A terminal always opens.** What does not go together or does not fit is withheld: all secrets of
+  a terminal can be 256 KiB together, git tokens 96 KiB, and one token 4 KiB. The user's own come
+  first, then the global ones, then a team's. `GET /api/systems/{id}/secrets` says which are withheld,
+  and why. If git cannot be set up, the answer to the new terminal says why. Only if old git tokens
+  cannot be removed is a terminal refused, because a withdrawn one could be among them.
+- If another account on the system has taken `/dev/shm/triple-c-git`, git uses nothing from there, and
+  terminals open without git tokens and say why. Only that account or root can remove it; a restart does.
+- A variable in a team's secret that only an admin may set is withheld unless an admin set the value.
+  That is not known of values from before this version: an admin must save those again.
+- Bedrock credentials work only as a user's own.
+
+**Setting a system up.** For each new machine, repositories are cloned into `/workspace` and a script
+runs there, in a terminal called `Setup`. The script is stored in the clear, so no secrets belong in
+it: it has those of the system as variables. `GET /api/systems/{id}/setup` says what became of the
+terminal, though not how the script ended, which only the terminal shows. If the system cannot be asked
+to start it for five minutes, the machine goes without. `POST /api/systems/{id}/setup/run` starts
+another, with the `version` that this answer has, as `{"version": "…"}`: if something else was saved
+since, nothing runs, and the answer has status 409. Repositories that are there already are left alone.
 
 **How many secrets.** 200 of their own for each user, 500 for each team and 500 global ones.
 
@@ -289,8 +334,10 @@ tcw() {    # The cookie goes through a pipe, so that other users of this machine
 tcw "$TCW_URL/api/users"
 ```
 
-End the user's sessions, or block them, which also ends their sessions and the connections of
-their systems (these come back by themselves once the user is unblocked):
+End the user's sessions, or block them. Blocking also ends their sessions, disconnects their systems
+and shuts down the VMs that this service made for them. The VMs' disks are kept. Once the user is
+unblocked, those VMs stay off until the user starts them again; systems that were enrolled by hand
+connect again by themselves:
 
 ```sh
 TCW_USER=00000000-0000-0000-0000-000000000000    # the id from the list
@@ -306,6 +353,270 @@ The first answers `{"ended":1}`, with the number of sessions. The second answers
 worked; `false` instead of `true` unblocks. The `Origin` header is necessary: without it, changes
 are refused as `forbidden`. At the end, `unset TCW_COOKIE` and sign out on the page.
 
+### Forget a system that cannot be deleted
+
+The service removes a VM only if it is certain that it is the system's: in the platform's pool, with
+its tags, and with no other disks. Otherwise the deletion fails, and the VM, the system, its VMID
+and its address stay. `GET /api/admin/systems` shows the reason (`error`) and the `vmid`. While
+Proxmox is away or the VM is being backed up, a deletion waits, for days if it has to.
+
+If the VM can be made what it was, do that in Proxmox and delete the system again. If not, such as
+when the VM is gone and its VMID belongs to **somebody else's guest** by now, or when the whole
+Proxmox host is gone for good, an admin can make the service forget the system. That removes only
+what the database has of it, and **changes nothing in Proxmox**.
+
+**Look first whether the system's VM still runs**, by its VMID and its address in Proxmox. The
+address is free at once, and the next system can get it: with the old VM still running there would
+be two machines with one address. If you do not know whose a guest is, leave it alone: that it has
+the VMID does not make it the system's. If the deletion had begun, the VM may also **disappear by
+itself** later: Proxmox may have been asked to remove it before it stopped answering.
+
+It works only
+
+- once a deletion of the system has failed, or
+- while one is unfinished and Proxmox, or the platform's own node, has not answered for 10 minutes
+  without a break. The service looks about once a minute, and counts from its own start at the
+  earliest. The deletion is given up then.
+
+While both answer, an unfinished deletion cannot be given up, whatever it waits for: a backup, a
+lock, or rights that the token does not have. The refusal says what it is. A deletion that is stuck
+while it removes the VM goes on by itself after either of these:
+
+- Give the platform an API token that has the rights again.
+- Remove the VM yourself in Proxmox, but only **if you are certain that it is this system's**: its
+  tags name the system's id, and it has no disk that you do not know.
+
+With `tcw` as [above](#block-a-user):
+
+```sh
+TCW_SYSTEM=00000000-0000-0000-0000-000000000000    # the id from /api/admin/systems
+tcw -X POST -H 'Content-Type: application/json' -d '{"name": "its exact name"}' \
+    "$TCW_URL/api/admin/systems/$TCW_SYSTEM/forget"
+```
+
+The answer has the `platform`, `vmid` and `address` that the system had, and so has the activity
+log: a VM may be left there. Once all systems of a platform are deleted or forgotten, the platform
+can be deleted too.
+
+`GET /api/platforms` helps to find such cases. `unknown_guests` are guests that no system has; with
+`"marked": false` they do not even carry this service's tags, and may be somebody else's. One with a
+`reason` carries the tags of a system that has another VMID, as a copy of its VM does.
+`out_of_sight` are systems whose VMID is taken by something that the API token cannot see: the VM
+was taken out of the pool, or the token has lost its rights. `without_tags` are systems whose VM does
+not have all of its tags any more: the service does nothing to it until they are back.
+`unreachable_since` says since when the platform cannot be looked at, and `unreachable_node` names its
+node if only that does not answer.
+
+### What each user may have
+
+So much for all systems of a user together, unless an admin says otherwise:
+
+| | Default | Counts |
+|---|---|---|
+| `max_systems` | 3, at most 50 | all, also those that are stopped or failed |
+| `max_cores` | 8 | systems that run, or are to |
+| `max_memory_mib` | 16384 | the same |
+| `max_data_gib` | 200 | the data disks of all, also of those that are stopped or failed |
+| `sizes` | `null`: all | which sizes can be chosen for a new system |
+
+A lower limit stops nothing: it refuses the next system, or the next start. What a creation that
+failed left behind counts as running until its VM was seen to be off or gone. A size that is kept
+from somebody is not on their list; systems that have it already go on as before.
+
+With `tcw` from above, set the default for everybody, give one user limits of their own, or take
+those away again. All fields have to be there. `/api/sizes` lists the sizes with their IDs.
+
+```sh
+tcw "$TCW_URL/api/limits"
+tcw -X PUT -H 'Content-Type: application/json' "$TCW_URL/api/limits" -d \
+    '{"max_systems": 2, "max_cores": 4, "max_memory_mib": 8192, "max_data_gib": 100, "sizes": null}'
+tcw -X PUT -H 'Content-Type: application/json' "$TCW_URL/api/users/$TCW_USER/limits" -d \
+    '{"max_systems": 5, "max_cores": 16, "max_memory_mib": 32768, "max_data_gib": 400, "sizes": null}'
+tcw -X DELETE "$TCW_URL/api/users/$TCW_USER/limits"
+```
+
+A platform has limits for all its systems together: `max_running_cores`, `max_running_memory_mib`
+and `max_data_gib`, for the data disks of all of them. All three have to be there whenever a
+platform is created or changed. `"max_data_gib": null` means no limit but the storage itself.
+
+**Changes are limited to 30 a minute for each user**, admins too, since each is kept in the activity
+log: creating, changing and deleting of whatever sort. More are answered with status 429.
+
+### DNS on a platform with DHCP
+
+Systems cannot reach the networks that a platform blocks, by default all private ones. If the
+network's DHCP server gives out a DNS server in one of them, such as the router, name it, or names
+will not resolve in systems. Only port 53 of it is open then:
+
+```json
+"network": { "addressing": "dhcp", "dns": ["192.0.2.1"] }
+```
+
+This is for VMs that are created afterwards: the firewall of the others stays as it is.
+
+With DHCP, Proxmox also lets DHCP itself through before anything is blocked: UDP from port 68 to
+port 67 of any IPv4 address, and from 546 to 547 for IPv6. A platform that gives out fixed addresses
+does not have this hole.
+
+## Systems on Proxmox
+
+A system is a VM on a Proxmox node. This section is for the administrator of the service; everything
+here goes through the API so far, with `tcw` from [above](#block-a-user). `jq` is needed too.
+
+### Before anybody but you gets a system
+
+Whoever has a system is root in its VM, and the VM is in a network of yours. Two things must be so
+before you let others have one:
+
+1. **Systems are kept apart from the rest of your network. The recommended way is a network of their
+   own**, a VLAN or a VNet, whose router lets them reach the internet and the public URL of this
+   service, and nothing else.
+2. **Nobody can read or fake what passes between the reverse proxy and this service**, if they are on
+   different machines: see [A proxy on another machine](#a-proxy-on-another-machine). With a network
+   of their own, systems cannot get at that traffic either, but others on yours may.
+
+**The rules that the service sets for each VM have no effect while the datacenter's firewall is off in
+Proxmox, and it is off after installation.** Systems can then reach everything that is in their
+network: your other machines, each other, and the login page of Proxmox. Nothing fails, so you have to
+look. As root on a node:
+
+```sh
+pvesh get /cluster/firewall/options    # without "enable" 1, it is off
+pve-firewall status                    # "disabled/running" means off
+```
+
+or in the web interface under **Datacenter > Firewall > Options > Firewall**. **Turning it on concerns
+the whole cluster**, every node and every guest, not only the systems: first read
+[Keeping systems apart](proxmox/README.md#keeping-systems-apart).
+
+The service cannot look this up itself: Proxmox tells it only to a token with `Sys.Audit` on the whole
+datacenter, which this one should not have. What it does instead: each new system tries to connect to
+the Proxmox API. If one could, the next [check](#add-a-platform) of the platform warns that "a system
+could reach the Proxmox API". Without that warning, the API is out of reach from there; it does not
+say that anything else is.
+
+### Add a platform
+
+A platform is one node, with a pool, a storage, a bridge and a template. Prepare them as described in
+[Setting up Proxmox](proxmox/README.md), where you also get the API token and the certificate of the
+cluster's own authority, `/etc/pve/pve-root-ca.pem`. For a second node, add a second platform.
+
+Write the settings to a file, `platform.json`, without the token:
+
+```json
+{
+  "name": "Home",
+  "url": "https://192.0.2.30:8006",
+  "node": "pve1",
+  "pool": "triple-c-web",
+  "storage": "local-zfs",
+  "bridge": "vmbr0",
+  "template_vmid": 9000,
+  "vmid_first": 8000,
+  "vmid_last": 8099,
+  "network": {
+    "addressing": {
+      "first": "198.51.100.50",
+      "last": "198.51.100.99",
+      "prefix": 24,
+      "gateway": "198.51.100.1",
+      "dns": ["198.51.100.1"]
+    },
+    "allowed": [{ "net": "192.0.2.10/32", "port": 443 }]
+  },
+  "image": "ghcr.io/shadowdao/triple-c-sandbox:latest",
+  "max_running_cores": 16,
+  "max_running_memory_mib": 32768,
+  "max_data_gib": 500,
+  "enabled": false
+}
+```
+
+- `vmid_first` to `vmid_last` are the numbers that systems get, one each. Nothing else may use them.
+- `addressing` is a range of addresses that nothing else has, also not the DHCP server; `except` in it
+  is a list of those in between that are taken. With `"addressing": "dhcp"` your DHCP server gives the
+  addresses: then see [DNS on a platform with DHCP](#dns-on-a-platform-with-dhcp).
+- `blocked` are the networks that systems cannot reach. Without it, these are all private ones:
+  `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10` and `169.254.0.0/16`. `allowed` are
+  exceptions, each a network and one TCP port.
+- **Systems connect to `/connect` at the public URL, through your reverse proxy**, as browsers do. They
+  need no certificate for that, also not with [TLS](#tls-with-two-certificates) between the proxy and
+  the service, whose port they never use. If the name leads to a private address, `allowed` has to have
+  the proxy's, as here. If systems reach the proxy under another name, set `connect_url`, such as
+  `wss://triple-c.example.com/connect`. If a private authority signed its certificate, set
+  `connect_ca` to that authority's.
+
+Read the token without showing it (paste it and press Enter; it looks like
+`triple-c@pve!web=00000000-0000-0000-0000-000000000000`):
+
+```sh
+read -rs PVE_TOKEN
+```
+
+Then, with the cluster's certificate beside the file, create the platform and note its `id`:
+
+```sh
+(umask 077; PVE_TOKEN=$PVE_TOKEN jq --rawfile ca pve-root-ca.pem \
+    '.ca = $ca | .token = env.PVE_TOKEN' platform.json > with-token.json)
+tcw -X POST -H 'Content-Type: application/json' -d @with-token.json "$TCW_URL/api/platforms" | jq .id
+rm with-token.json; unset PVE_TOKEN
+```
+
+The token is stored encrypted, and the service never shows it again. Now let the service look at
+Proxmox. It changes nothing there and says what is wrong, `error` by `error`; repeat it until there are
+none, and read the warnings:
+
+```sh
+TCW_PLATFORM=00000000-0000-0000-0000-000000000000    # the id of the platform
+tcw -X POST "$TCW_URL/api/platforms/$TCW_PLATFORM/check" | jq
+```
+
+Users choose from sizes. `cores` and `memory_mib` are the VM's, `data_gib` is its disk for the home
+folder and `/workspace`. A size cannot be changed, only deleted and added anew; systems that have it
+stay as they are.
+
+```sh
+tcw -X POST -H 'Content-Type: application/json' "$TCW_URL/api/platforms/$TCW_PLATFORM/sizes" -d \
+    '{"name": "Small", "cores": 2, "memory_mib": 4096, "data_gib": 30}'
+tcw "$TCW_URL/api/sizes" | jq    # what you can choose from yourself: nothing until it is enabled
+```
+
+At last, open the platform to users: change `enabled` to `true` in `platform.json`, and send everything again.
+The token stays if it is left out, unless `url` or `ca` change. For the same reason `ca` has to be sent
+each time.
+
+```sh
+jq --rawfile ca pve-root-ca.pem '.ca = $ca' platform.json > with-ca.json
+tcw -X PUT -H 'Content-Type: application/json' -d @with-ca.json "$TCW_URL/api/platforms/$TCW_PLATFORM"
+```
+
+`tcw "$TCW_URL/api/platforms" | jq` shows all platforms with their sizes and what the last check found,
+`-X DELETE` on `/api/platforms/ID` or `/api/sizes/ID` removes one. A platform that has systems cannot
+be removed. How much each user may have, and a platform in all, is under
+[What each user may have](#what-each-user-may-have).
+
+### What is kept, and what is lost
+
+| | Files in the home folder and `/workspace` | Installed packages, other files | What runs, terminals |
+|---|---|---|---|
+| Stop and start, or a restart of the VM | kept | kept | lost |
+| The service or the proxy restarts, a connection is lost | kept | kept | kept |
+| [Rebuild](#rebuild-a-system) | kept | **lost** | lost |
+| Delete | **lost** | **lost** | lost |
+
+**Systems do not start by themselves after their node restarts**, such as after a power cut: they show
+as stopped, and their owners start them. The service decides what runs, so that the limits hold. Do
+not turn on *Start at boot* in Proxmox.
+
+**Deleting a system destroys its VM with both disks, at once and for good.** The service asks for the
+system's name first, and there is no waste bin. It removes a VM only if it is certain that it is the
+system's, with no disks but its own; if not, see
+[Forget a system that cannot be deleted](#forget-a-system-that-cannot-be-deleted).
+
+**The service makes no backups of systems.** Their files are on the VMs' disks in Proxmox, and not in
+the service's database. Include the VMs in a backup job of Proxmox if they matter, by the pool, so that
+new ones are in it. While a VM is backed up it is locked, and whatever is asked of it waits.
+
 ## Terminals
 
 `/terminal` lists your systems with their terminals, attaches to them and creates new ones, with
@@ -319,15 +630,132 @@ use one it takes every key; `Ctrl+Shift+Up` moves to the button that leads back 
 - The activity log records who created, ended and attached to which terminal, never its name or what
   is in it. Attaching to the same terminal again from the same address within 10 minutes is not
   recorded again, also when the page does it by itself after a lost connection.
-- Creating and ending terminals and disconnecting systems together are limited to 30 a minute for
-  each user; more are answered with status 429.
+- Creating and ending terminals counts as a change, of which each user can make 30 a minute; see
+  [What each user may have](#what-each-user-may-have).
 
-**Memory.** The service buffers what systems and browsers send, and a hostile system can make it
-hold at most 89 MiB for each connection. A user can have 50 of those, so the bound is about 4.3 GiB
-for each user; about 1 to 1.6 GiB of that is estimated to be reachable. `compose.example.yml`
-therefore limits the service to 2 GiB. If it reaches that, it is ended and started again: people are
-attached again by themselves, and nothing in the terminals is lost. If you made your `compose.yml`
-before that limit was in the example, add `mem_limit: 2g` to `web`.
+**Memory.** The service buffers what systems, browsers and other clients send and are sent, and a
+hostile one can make it hold as much as it allows. What it allows is bounded for all users together:
+
+| | At most | Each holds at most | Together |
+|---|---|---|---|
+| Requests to systems, among them attached terminals | 490 | 1600 KiB: 960 for its stream, 640 for a terminal's way to the browser | 766 MiB |
+| Connections of systems | 300 | 1568 KiB: 1104 for the connection, 464 for its WebSocket | 459 MiB |
+| Bodies of requests | 8 MiB, and 64 KiB without a session | four times its size, with what is made of it | 32 MiB |
+| Terminals that are given more than 16 KiB of secrets, while they start | 4 | 1344 KiB: five times the most there can be, and 64 | 5 MiB |
+| Other connections: those of requests, of whoever only connects, and of WebSockets that have not said what they are or are being closed | 128, and 4 for this machine itself | 176 KiB: 128 for a message in parts, 16 to read, 32 for its task. Headers and an answer on its way take less | 23 MiB |
+| Answers to commands while they are read | one for each processor, for up to 16 | 2 MiB | 32 MiB |
+| Reserve for fragmentation | | a quarter of all the above | 329 MiB |
+| What the kernel holds for the connections of systems, attached terminals and all others | 832 | 320 KiB: 192 to send, 128 received | 260 MiB |
+| Answers to other requests | 128 | 512 KiB, an estimate. A list of secrets can be larger, and is read and sent in parts | 64 MiB |
+| The program itself and its jobs | | an estimate | 64 MiB |
+| **All** | | | **2035 MiB** |
+
+That is below the 2 GiB to which `compose.example.yml` limits the service. It does not compile with
+bounds that add up to more: they are in `server/src/memory.rs` and `server/src/hub.rs`.
+
+- **Fragmentation** is memory that is free but cannot be used again or given back, because something
+  small next to it is still in use. A quarter is a reserve, not a bound: in a model of the worst case,
+  many small pieces that are mostly freed and then large ones, it was more than four fifths.
+- **Of the other connections one address can have 32**, or one /56 of IPv6, which is what many
+  providers give a customer. So a single slow or hostile client cannot keep others out; four addresses
+  together can. Behind a proxy the service knows the
+  address only from the request, so `TCW_TRUSTED_PROXIES` has to be right: without it, the proxy itself
+  is the one address that can have only 32. The log names an address that has too many, at most once a
+  minute. More are refused: a client of your proxy with 429, and with 503 whoever has too many without a
+  proxy, or if all are taken. Systems at the same address are not kept out by the first: `/connect` does
+  not count for it. Four connections are kept for the health check.
+- A connection has 10 seconds for the headers of a request. After 2 minutes it is closed, or once the
+  request that runs then is answered, for which it has 2 minutes more. That is not for WebSockets.
+- **A connection counts until it is closed on both sides**, also a terminal that has ended or a system
+  that has connected again. Whoever is told that a WebSocket is over has some seconds to close it too,
+  and is then cut off; at once, if a new system of the same user finds no room otherwise. **Whoever takes
+  nothing of an answer for a minute is cut off.** A slow client that always takes a little is not, until
+  the 2 and 2 minutes above are over.
+- A system that has connected must say hello within 10 seconds. Until then it counts as one of the other
+  connections: 2 for each credential, 8 for each user and 64 in all. More are told to come again in a
+  second. After a restart all 300 systems are back in about 10 seconds, longer over slow connections.
+- A request to a system counts until its connection has forgotten it. If the system takes nothing
+  more, that can be long after it was given up, but such a connection ends within a minute.
+
+One user can have 80 of the requests to systems at once, on all systems together, and 50 of the
+connections. At most 60 of the 80 can be terminals, which leaves 20 for short calls when 20 terminals
+are attached and as many old ones have not been forgotten yet. Of all 490, at most 400 can be
+terminals, which is 20 users with 20 each: the rest is kept for short calls, such as listing and ending
+terminals. A user's request bodies can have 1 MiB of the 8, each counted by the most that its route
+takes: 400 KiB for a secret, 256 KiB for a new system and for how one is set up, 64 KiB for everything
+else. Of the terminals with many secrets one can start at a time for each user.
+
+More are refused: requests with status 503, or 429 if it is only that user's bodies, and a system that
+finds no room tries again later. If it is the service that is full it says so, also on the page of a
+terminal, and logs it at most once a minute. So one user cannot keep others from their terminals,
+whatever they do. **Seven users together can**, and six can take all the connections, so that no
+further system connects. Eight can take all the room for request bodies, but have to send them again
+every 30 seconds.
+
+With its small network buffers, one connection carries about 2 MiB a second on a link where an answer
+takes 50 ms, and 1 MiB where it takes 100.
+
+If the service reaches its limit all the same, it is ended and started again: people are attached
+again by themselves, and nothing in the terminals is lost. If you made your `compose.yml` before that
+limit was in the example, add `mem_limit: 2g` to `web`.
+
+## Rebuild a system
+
+A rebuild gives a system a new machine with the same files: for a new workspace image, a new
+template, or a system that somebody has broken or disconnected.
+
+```sh
+TCW_SYSTEM=00000000-0000-0000-0000-000000000000    # the id from /api/systems
+tcw -X POST "$TCW_URL/api/systems/$TCW_SYSTEM/rebuild"
+```
+
+- **What is in the home folder and in `/workspace` is kept.** They are on a disk of their own, which
+  stays where it is.
+- **Everything else is lost:** installed packages, changes to the system, and every terminal with
+  what runs in it.
+- **So is all of Docker:** containers, images and named volumes, also a database that is in one, and
+  every folder that a container got from the VM's own file system with `-v` or a bind mount. **That
+  goes for `-v /workspace/...` too.** Docker runs on the VM and not in the workspace, and takes the
+  name for a folder of the VM, which has nothing to do with your `/workspace`. For Docker that is
+  `/data/workspace`, and the home folder is `/data/home`: `-v /data/workspace/db:/var/lib/db` is
+  kept, and shows up as `/workspace/db`. Save what you need before, for example with
+  `docker run --rm -v NAME:/from:ro alpine tar cz -C /from . > /workspace/NAME.tar.gz`.
+- The VM keeps its number and address. It gets a new copy of the platform's template and runs the
+  platform's image, both as they are at that time.
+
+The answer comes at once, with status 202, and `/api/systems` shows how far it is. If the new machine
+does not come up, the one from before is put back and started, and the system's `error` says why.
+What the new one did to the home folder or the workspace by then stays. A system that was stopped runs
+afterwards, so there must be room for it on its platform; one whose creation failed cannot be rebuilt.
+
+**A system whose VM has a snapshot is not rebuilt**, and nothing is changed: Proxmox keeps every
+disk that a snapshot has. An administrator removes the snapshot in Proxmox first.
+
+The disk with the machine that is not used any more is destroyed after the rebuild, while the system
+is in use. If Proxmox refuses that, the system is not affected and can be rebuilt again. The service
+tries again, at last once a day, and `/api/admin/systems` shows such disks as `leftovers`, with the
+reason. If the reason says that the VM is without its protection, it can be destroyed by mistake in
+Proxmox until that is put right.
+
+**If you remove a leftover by hand, add a disk to that VM only once `/api/admin/systems` no longer
+lists the leftover**, which takes about a minute. Proxmox gives the name of a disk that is gone to the
+next one, and until then the service takes a disk of that name for the leftover and destroys it.
+
+A disk that the service does not know is never destroyed. If it is not certain that a disk is still
+the leftover, it is not destroyed either. That is so if the service or Proxmox went away in the middle
+and came back only after more than five minutes, or if the VM was changed in between.
+`/api/admin/systems` shows such disks as `unknown_disks`, with their slot, and the log names them.
+While one is in an unused slot, the system can be started and stopped, but not rebuilt or deleted;
+with one in any other slot it is not started either. Look whose disk it is, and remove it from the VM
+in Proxmox.
+
+`POST /api/systems/ID/disconnect` works meanwhile too. It shuts out both machines, and only another
+rebuild lets the system in again.
+
+If the error says that **an administrator has to look at it**, a disk of the VM is not where the
+service left it, or the VM is out of its reach. The service changes nothing then, looks again every
+minute, and goes on by itself once that is put right. If the VM is gone from Proxmox, bring it back
+from a backup with the same number.
 
 ## Reverse proxy
 
@@ -337,9 +765,11 @@ The service expects a proxy that:
 - passes on **WebSockets**, which carry the terminals and the connections of systems: the `Upgrade`
   and `Connection` headers, over HTTP/1.1 to the service. It leaves `Origin` and `Cookie` as they
   are;
-- **keeps a WebSocket open for more than 60 seconds without traffic**, and does not buffer what goes
-  through it. Both kinds of connection carry something at least every 25 seconds, also when nobody
-  types. In HAProxy that is `timeout tunnel`, or without it `timeout client` and `timeout server`;
+- **keeps a WebSocket open for 60 seconds without traffic**, and does not buffer what goes
+  through it. Both kinds of connection carry something in both directions at least every 25 seconds, also
+  when nobody types. Much longer is no use: a client that is gone without a word would take up a
+  connection of the proxy for that long. In HAProxy that is `timeout tunnel`, or without it
+  `timeout client` and `timeout server`;
   in nginx `proxy_read_timeout` and `proxy_send_timeout`, which are 60 seconds by default;
 - lets every system reach **`/connect`** at the public URL. The systems dial out to it, and nothing
   has to reach them. If you put something in front of the service that asks people to sign in,
@@ -358,7 +788,8 @@ The service expects a proxy that:
   keeps systems from connecting but not people from signing in;
 - **limits how long a client may take to send its request headers**: the service's own limit, 10
   seconds, only sees the proxy's connections. It also closes connections that are idle for that
-  long, so the proxy should not keep them open for later requests. The examples do not;
+  long, and has [only so many](#terminals), so the proxy should not keep them open for later requests.
+  The examples do not;
 - sets **`X-Forwarded-For`**, and is listed in `TCW_TRUSTED_PROXIES`. A proxy on the Docker host
   reaches the container from the gateway of the compose network:
   `docker network inspect triple-c-web_default --format '{{(index .IPAM.Config 0).Gateway}}'`;
@@ -416,7 +847,7 @@ defaults
     timeout connect 5s
     timeout client 60s
     timeout server 60s
-    timeout tunnel 1h          # WebSockets
+    timeout tunnel 60s         # WebSockets, which carry something every 25 s
     timeout http-request 10s   # receiving the request headers
 
 frontend https
@@ -441,9 +872,239 @@ The service tells browsers to use only HTTPS for its host name, for a year
 
 In these examples the proxy is `192.0.2.10` and this machine is `192.0.2.20`.
 
-**The connection between the two is not encrypted.** Whoever can read the traffic there sees
-session cookies and every secret that somebody saves. Use a network that only these two machines
-are on, or an encrypted tunnel such as WireGuard, with the tunnel's addresses below.
+**Between the two machines nothing is encrypted unless you see to it**, and the service believes
+whatever comes from the proxy's address. Whoever can read that traffic, or pass for the proxy, has
+session cookies and every secret that somebody saves. So choose one of these:
+
+- [TLS with two certificates](#tls-with-two-certificates), one for each side. This is the choice if you
+  have no reason for another.
+- [WireGuard](#wireguard) between the two machines.
+- A network that only these two machines are on.
+
+**You need one of them, or a network of their own for the systems, before anybody but you gets a
+system.** Without either, every system is where it can try to listen and to pass for the proxy: whoever
+has one is root in it.
+
+In each case let [only the proxy reach the port](#let-only-the-proxy-reach-the-port).
+
+### TLS with two certificates
+
+HAProxy runs beside the service, in the same compose project. It takes TLS on port 8443 and **demands a
+certificate that only your proxy has**. The service's own port is no longer published, and only this
+HAProxy can say for whom a request is. Each certificate is its own authority: each side knows the other's
+and accepts no other. Private keys stay on the machine where they were made.
+
+1. **On this machine**, in `web/`, make the service's certificate:
+
+   ```sh
+   cp compose.tls.example.yml compose.tls.yml
+   openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -noenc -days 3650 \
+       -subj /CN=triple-c-web -addext subjectAltName=DNS:triple-c-web \
+       -keyout secrets/tls_service.key -out secrets/tls_service.crt
+   cat secrets/tls_service.crt secrets/tls_service.key | install -m 444 /dev/stdin secrets/tls_service
+   ```
+
+2. **On the proxy**, as root, make the proxy's:
+
+   ```sh
+   install -d -m 700 /etc/triple-c-proxy
+   cd /etc/triple-c-proxy
+   openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -noenc -days 3650 \
+       -subj /CN=triple-c-proxy -keyout proxy.key -out proxy.crt
+   cat proxy.crt proxy.key | install -m 400 /dev/stdin proxy.pem
+   ```
+
+3. Exchange the two `.crt` files, which are not secret, for example with `scp`:
+   `secrets/tls_service.crt` goes to `/etc/triple-c-proxy/service.crt` on the proxy, and `proxy.crt` to
+   this machine. **Nobody must have changed them on the way.** This prints the same on both machines:
+
+   ```sh
+   openssl x509 -noout -fingerprint -sha256 -in proxy.crt
+   ```
+
+   Then, on this machine:
+
+   ```sh
+   install -m 444 proxy.crt secrets/tls_proxy_cert
+   ```
+
+4. In `.env`, say where the port is published, on this machine's own address and not on `0.0.0.0`, and
+   that both files are used from now on, by every `docker compose` command:
+
+   ```sh
+   TCW_TLS_BIND_ADDRESS=192.0.2.20
+   COMPOSE_FILE=compose.yml:compose.tls.yml
+   ```
+
+   **Take out `TCW_BIND_ADDRESS` if it is there.** It publishes the port without TLS, which happens as
+   soon as a command is run without `compose.tls.yml`.
+
+   `TCW_TRUSTED_PROXIES` is set in `compose.tls.yml`, to the address of the HAProxy beside the service.
+   One in `.env` has no effect.
+
+5. Start it. `docker compose ps` then shows port 8443 at `tls`, and none that is published at `web`:
+
+   ```sh
+   docker compose up -d
+   docker compose ps
+   ```
+
+6. Tell the proxy. **For HAProxy**, this replaces the backend of the example above:
+
+   ```haproxy
+   backend triple_c
+       option http-server-close
+       server web 192.0.2.20:8443 ssl verify required verifyhost triple-c-web ca-file /etc/triple-c-proxy/service.crt crt /etc/triple-c-proxy/proxy.pem
+   ```
+
+   **For nginx**, change both `proxy_pass` lines to `proxy_pass https://192.0.2.20:8443;` and add this to
+   the `server` block. Without `proxy_ssl_verify` nginx checks nothing:
+
+   ```nginx
+   proxy_ssl_certificate         /etc/triple-c-proxy/proxy.pem;
+   proxy_ssl_certificate_key     /etc/triple-c-proxy/proxy.pem;
+   proxy_ssl_trusted_certificate /etc/triple-c-proxy/service.crt;
+   proxy_ssl_verify              on;
+   proxy_ssl_name                triple-c-web;
+   proxy_ssl_protocols           TLSv1.3;
+   ```
+
+   What the proxy says in `X-Forwarded-For` and `X-Forwarded-Proto` is passed on as it is, so it has to
+   set both, as the examples do.
+
+7. Check it. On the proxy, the first answers `{"status":"ok"}`. The second, without the certificate, must
+   fail with `certificate required`:
+
+   ```sh
+   cd /etc/triple-c-proxy
+   curl -sS --cacert service.crt --cert proxy.pem --connect-to triple-c-web:8443:192.0.2.20:8443 \
+       https://triple-c-web:8443/healthz
+   curl -sS --cacert service.crt --connect-to triple-c-web:8443:192.0.2.20:8443 \
+       https://triple-c-web:8443/healthz
+   ```
+
+**The certificates are good for ten years (`-days 3650`), and nothing renews them. Once one has expired
+the site is down**: the proxy answers 502 or 503. nginx names the certificate in its error log; the
+HAProxy of the example logs nothing, and neither does `docker compose logs tls`. This says until when
+each of them is good, and fails if that is less than 30 days away for any:
+
+```sh
+sh tls/check-certificates.sh secrets/tls_service secrets/tls_proxy_cert
+```
+
+Nobody remembers that in ten years, so let this machine look every day. As root, make
+`/etc/systemd/system/triple-c-web-certificates.service`, with the path of your `web/`:
+
+```ini
+[Unit]
+Description=The certificates between Triple-C and its proxy are good for 30 more days
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/triple-c/web
+ExecStart=/bin/sh tls/check-certificates.sh secrets/tls_service secrets/tls_proxy_cert
+```
+
+and `/etc/systemd/system/triple-c-web-certificates.timer`:
+
+```ini
+[Unit]
+Description=Looks at the certificates of Triple-C every day
+
+[Timer]
+OnCalendar=daily
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+```
+
+Then start it:
+
+```sh
+systemctl daemon-reload
+systemctl enable --now triple-c-web-certificates.timer
+systemctl start triple-c-web-certificates.service    # looks now, and fails if one is not good
+```
+
+If one is not good any more, `systemctl --failed` lists the service. To be told, have your monitoring
+look at that, or give the service an `OnFailure=` that sends you a message.
+
+To renew them, or if a key may be in the wrong hands, repeat the commands of steps 1 to 3 without the
+first `cp`, and then load the new files, on this machine and on the proxy (nginx: `systemctl reload
+nginx`). In between nobody gets through; terminals go on and are attached again by themselves:
+
+```sh
+docker compose restart tls
+```
+
+```sh
+systemctl reload haproxy
+```
+
+### WireGuard
+
+The two machines get a tunnel, and the service's port is published only on its address there. Install
+`wireguard-tools` on both. In this example the tunnel's addresses are `198.51.100.1` for the proxy and
+`198.51.100.2` for this machine: take two private ones that you do not use yet. On each machine, as root:
+
+```sh
+(umask 077; wg genkey > /etc/wireguard/tcw.key)
+wg pubkey < /etc/wireguard/tcw.key    # the other machine needs this
+```
+
+`/etc/wireguard/tcw.conf` on this machine, with the proxy's public key:
+
+```ini
+[Interface]
+Address = 198.51.100.2/30
+ListenPort = 51820
+PostUp = wg set %i private-key /etc/wireguard/tcw.key
+
+[Peer]
+PublicKey = <the proxy's public key>
+AllowedIPs = 198.51.100.1/32
+```
+
+and on the proxy, with this machine's:
+
+```ini
+[Interface]
+Address = 198.51.100.1/30
+PostUp = wg set %i private-key /etc/wireguard/tcw.key
+
+[Peer]
+PublicKey = <this machine's public key>
+AllowedIPs = 198.51.100.2/32
+Endpoint = 192.0.2.20:51820
+PersistentKeepalive = 25
+```
+
+If this machine has a firewall, let the proxy reach UDP port 51820. Then start it on both, now and after
+each restart:
+
+```sh
+systemctl enable --now wg-quick@tcw
+```
+
+On this machine Docker has to wait for it, or cannot publish the port after a restart. Make
+`/etc/systemd/system/docker.service.d/tcw.conf`, and run `systemctl daemon-reload`:
+
+```ini
+[Unit]
+Wants=wg-quick@tcw.service
+After=wg-quick@tcw.service
+```
+
+Then go on below, **with the tunnel's addresses** `198.51.100.1` and `198.51.100.2` instead of
+`192.0.2.10` and `192.0.2.20`. Do not leave out the rule for the port: without it, others in this
+machine's network could reach the tunnel's address through this machine.
+
+### Let only the proxy reach the port
+
+With [TLS](#tls-with-two-certificates), leave out the first step and use port `8443` instead of `8080`
+in the second. Nobody gets in without the certificate then, but whoever reaches the port could take up
+the connections and so keep the proxy out.
 
 1. In `.env`, publish the port on this machine's own address, not on `0.0.0.0`, and name the proxy:
 
@@ -503,7 +1164,10 @@ are on, or an encrypted tunnel such as WireGuard, with the tunnel's addresses be
    curl -m 5 http://192.0.2.20:8080/healthz
    ```
 
-4. In the proxy's configuration, use `192.0.2.20:8080` instead of `127.0.0.1:8080`.
+   With TLS, the commands for that are in step 7 there.
+
+4. In the proxy's configuration, use `192.0.2.20:8080` instead of `127.0.0.1:8080`, or with TLS what is
+   in step 6 there.
 
 ### Health check
 
@@ -551,6 +1215,9 @@ Back up two things, **and keep them apart**: together they reveal every stored s
 
 2. The master key, `secrets/master_key`, once: it does not change.
 
+**The files of systems are in neither.** They are on the disks of the VMs, which Proxmox has to
+[back up](#what-is-kept-and-what-is-lost).
+
 To restore, with the same master key, **replace the whole database**. First see that the backup can
 be read; this must print a list:
 
@@ -572,8 +1239,28 @@ Do not restore into the existing database with `pg_restore --clean`: it leaves t
 backup does not know, and after that a newer version does not start.
 
 **To go back to an older version**, use a backup from before the update, and instead of the last
-line get the older source and run `docker compose up -d --build`. What was saved since the backup is
+line get the older source and run `docker compose up -d --build`. The older image alone is not enough:
+it does not start on a database that the newer version has changed. What was saved since the backup is
 lost. The newer version can be started on the restored database at any time, and changes it again.
+
+**Never run a second service on a copy of the database**, such as to try out a backup while the first
+one runs. Both would believe that the same VMs are theirs: each starts, stops and deletes them, and both
+give the same VMIDs and addresses to new ones. To look into a backup, restore it into a database without
+a service, or run the service where it cannot reach Proxmox.
+
+**After restoring an older backup, look at the systems.** The database is as it was, and Proxmox is not:
+
+- **Systems made since the backup are missing**, and their VMs are still there. They run on, but nobody
+  can use them. `/api/platforms` shows them as `unknown_guests`, with `"marked": true`. The service never
+  removes them, and gives their VMIDs to nobody. **Their addresses it may give out again**, so shut them
+  down first, before anybody creates a system. Look in Proxmox whether there is anything on them that
+  somebody needs, and then remove them there.
+- **Systems deleted since the backup are back in the list**, without a VM. Their owners delete them
+  again.
+- **Systems rebuilt since the backup** cannot connect, and their VMs have another system disk than the
+  database says. The service changes nothing on a VM with disks that it does not know, so their files
+  have to be saved in Proxmox, from the disk `scsi1`.
+- Blocks, limits, secrets and platforms are as they were then. Set again what has changed.
 
 **A lost master key loses every stored secret.** A database without its key cannot be used with a
 new one; you would have to start with an empty database.
@@ -589,13 +1276,21 @@ cd server
 cargo test --locked
 ```
 
-`cargo test --locked -- --include-ignored` also runs two tests with the real things, which they
+`cargo test --locked -- --include-ignored` also runs three tests with the real things, which they
 start in containers and remove again. They need Docker on Linux, about 3.5 GB of free memory and
 some minutes:
 
 - `live_authentik` signs in through a real Authentik.
 - `live_connector` uses a terminal through HAProxy, set up as above, the connector and the workspace
   image, and cuts and restarts everything in between. It needs that image, and builds the connector.
+- `live_tls` tries certificates and forged addresses at the HAProxy of `compose.tls.example.yml`, also
+  through the examples for HAProxy and nginx above.
+
+They run on Docker's default bridge, where every other container can reach them. To keep them apart, run
+the tests in a container on a network of its own, and name that network in `TCW_TEST_NETWORK`.
+
+A fourth, `live_proxmox`, makes VMs on a real Proxmox. It does nothing unless it is told which: the top
+of `server/tests/live_proxmox.rs` says how, and which rules it keeps.
 
 To run the service on your machine, use `TCW_PUBLIC_URL=http://localhost:8080`; the provider then
 needs `http://localhost:8080/auth/callback` as a redirect URI.
@@ -603,3 +1298,5 @@ needs `http://localhost:8080/auth/callback` as a redirect URI.
 The pages are plain files in `server/static/`, with no build step. `app.css` has the look of all of
 them, as custom properties that share their names with the desktop app's. `shell.js` is for the top of
 every page for signed-in users; a new part of the service gets a link in that page's `<nav>`.
+`/terminal` has three more, which share their names: `terminal.js` attaches to terminals, `systems.js`
+has the list of systems, and `manage.js` has the form for a new one and the settings of one.

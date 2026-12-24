@@ -17,7 +17,10 @@ use tokio_tungstenite::tungstenite::Message;
 use triple_c_mux::{Timing, MAX_HELLO};
 use triple_c_web::agent::{AgentClient, AgentError, AgentToken, ExecSpec, Output};
 use triple_c_web::error::ApiError;
-use triple_c_web::hub::{Hub, Registration};
+use triple_c_web::hub::{
+    Hub, Registration, MOST_PER_USER, MOST_WAITING, MOST_WAITING_PER_CREDENTIAL,
+    MOST_WAITING_PER_USER,
+};
 use triple_c_web::routes::{router, ConnectTiming};
 use triple_c_web::serve::serve;
 use triple_c_web::systems::{self, Caller, CredentialId, State, SystemId};
@@ -28,7 +31,7 @@ mod common;
 
 use common::enrol::{add_system, connect, enrol, new_credential, with_credential, with_token};
 use common::machine::{
-    closed, dial, hello, soon, stand_in, try_dial, until, wire, Machine, AGENT_TOKEN,
+    closed, dial, hello, soon, stand_in, try_dial, until, wire, Machine, Socket, AGENT_TOKEN,
 };
 use common::{add_user, Client};
 
@@ -443,10 +446,12 @@ async fn activation_moves_the_live_connection_over() {
     let mut old = setup.machine(&active, "old").await;
     let new = setup.machine(&pending, "new").await;
     let agent = hub.pending_agent(system).unwrap();
+    assert_eq!(name(hub.agent_with(credential)).await, "new");
 
     setup.activate(system, credential).await;
 
     assert_eq!(name(hub.agent(system)).await, "new");
+    assert_eq!(name(hub.agent_with(credential)).await, "new");
     assert_not_connected(hub.pending_agent(system));
     assert_eq!(shown(&old.closed().await), ENDED);
     assert!(new.is_connected());
@@ -819,4 +824,121 @@ async fn shutdown_closes_connections_with_1001() {
     assert_eq!(shown(&closed(&mut deaf).await), STOPPING);
 
     common::drop_test_db(setup.pool).await;
+}
+
+/// Whether the service has closed this connection, whatever it sent before.
+async fn is_over(socket: &Socket) -> bool {
+    let stream = socket.get_ref();
+    let mut waste = [0; 1024];
+    loop {
+        match stream.try_read(&mut waste) {
+            Ok(1..) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => return false,
+            _ => return true,
+        }
+    }
+}
+
+/// The hub forgets a connection at once, and the machine may keep it: what it
+/// takes has to count until it is closed. And whoever has too many of them
+/// still gets a new one in.
+#[tokio::test(flavor = "multi_thread")]
+async fn connections_that_were_replaced_count_until_they_are_closed() {
+    let setup = Setup::new().await;
+    let mut systems = Vec::new();
+    for n in 0..8 {
+        systems.push(setup.system(&format!("box {n}")).await);
+    }
+    let mut open = Vec::new();
+    for _ in 0..9 {
+        for (_, authorization) in &systems {
+            let mut socket = dial(setup.address, authorization).await;
+            socket.send(hello(AGENT_TOKEN)).await.unwrap();
+            let first = soon(futures_util::StreamExt::next(&mut socket)).await;
+            assert!(matches!(first, Some(Ok(Message::Text(_)))), "{first:?}");
+            open.push(socket);
+        }
+    }
+    let mut left = 0;
+    for socket in &open {
+        left += usize::from(!is_over(socket).await);
+    }
+    assert!(open.len() > MOST_PER_USER);
+    assert!(left <= MOST_PER_USER, "{left}");
+    for (system, _) in systems {
+        assert!(setup.state.hub.is_connected(system));
+    }
+    setup.finish().await;
+}
+
+/// A machine calls again when it has lost its connection, which the service may
+/// not know yet. That is no reason to keep it out, however many others there
+/// are, as long as there is room without the lost one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_machine_of_a_user_with_all_connections_can_come_back() {
+    let setup = Setup::new().await;
+    let mut open = Vec::new();
+    let mut first = None;
+    for n in 0..MOST_PER_USER {
+        let (system, authorization) = setup.system(&format!("box {n}")).await;
+        open.push(setup.machine(&authorization, "old").await);
+        first.get_or_insert((system, authorization));
+    }
+    let (system, authorization) = first.unwrap();
+    let _back = setup.machine(&authorization, "back").await;
+    assert_eq!(name(setup.state.hub.agent(system)).await, "back");
+    assert!(open[1..].iter().all(Machine::is_connected));
+
+    // One more is too many, and nobody makes room for it.
+    let (_, another) = setup.system("one more").await;
+    let mut socket = dial(setup.address, &another).await;
+    socket.send(hello(AGENT_TOKEN)).await.unwrap();
+    assert_eq!(shown(&closed(&mut socket).await), FULL);
+    assert!(open[1..].iter().all(Machine::is_connected));
+    setup.finish().await;
+}
+
+/// They take the places of requests, and nobody has said who is there.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_so_many_connections_wait_for_a_hello() {
+    let setup = Setup::new().await;
+    let mut open = Vec::new();
+    for user in 0..=MOST_WAITING / MOST_WAITING_PER_USER {
+        let owner = add_user(&setup.pool, &format!("user {user}"), false, &[]).await;
+        let mut let_in = 0;
+        for n in 0..=MOST_WAITING_PER_USER / MOST_WAITING_PER_CREDENTIAL {
+            let system = add_system(&setup.pool, owner, &format!("box {n}")).await;
+            let (credential, ..) = enrol(&setup.pool, system).await;
+            let authorization = with_credential(&credential);
+            for attempt in 0..=MOST_WAITING_PER_CREDENTIAL {
+                match try_dial(setup.address, &authorization).await {
+                    Ok(socket) => {
+                        assert!(attempt < MOST_WAITING_PER_CREDENTIAL);
+                        open.push(socket);
+                        let_in += 1;
+                    }
+                    Err(status) => assert_eq!(status, 429),
+                }
+            }
+        }
+        let is_full = user == MOST_WAITING / MOST_WAITING_PER_USER;
+        assert_eq!(let_in, if is_full { 0 } else { MOST_WAITING_PER_USER });
+    }
+    assert_eq!(open.len(), MOST_WAITING);
+
+    // Whoever says hello, or goes, makes room.
+    let (_, authorization) = setup.system("box").await;
+    assert_eq!(
+        try_dial(setup.address, &authorization).await.err(),
+        Some(429)
+    );
+    let mut first = open.swap_remove(0);
+    first.send(hello(AGENT_TOKEN)).await.unwrap();
+    soon(futures_util::StreamExt::next(&mut first))
+        .await
+        .unwrap()
+        .unwrap();
+    let another = try_dial(setup.address, &authorization).await;
+    assert!(another.is_ok());
+    setup.finish().await;
 }

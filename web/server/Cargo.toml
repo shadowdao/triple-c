@@ -38,6 +38,8 @@ reqwest = { version = "0.13", default-features = false, features = ["rustls", "s
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = { version = "0.11", default-features = false }
+# For the size of a socket's buffers, and how long it waits for the other side.
+socket2 = { version = "0.6", features = ["all"] }
 sqlx = { version = "0.9", default-features = false, features = [
     "chrono",
     "json",
@@ -74,11 +76,14 @@ http-body = "1"
 log = "0.4"
 # The versions openidconnect uses, for the test provider's signing keys.
 rand = "0.8"
-# Makes the certificates of tests/live_connector.rs.
+# Makes the certificates of tests/live_connector.rs and tests/live_tls.rs.
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
 rsa = "0.9"
+# Raises the limit on open files, for tests that are a full service and all its
+# clients in one.
+rustix = { version = "1", default-features = false, features = ["process", "std"] }
 tempfile = "3"
-tokio = { version = "1", features = ["test-util"] }
+tokio = { version = "1", features = ["process", "test-util"] }
 # Its browser speaks TLS.
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
 tower = { version = "0.5", default-features = false, features = ["util"] }

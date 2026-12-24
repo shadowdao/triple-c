@@ -16,15 +16,21 @@
 //!   are.
 //! - A stream dropped after its writing end was closed is reset. yamux leaves
 //!   the other side waiting for ever if it still has something to send.
-//! - It is known whether a stream was ended or merely stopped.
+//! - It is known whether a stream was ended or merely stopped. yamux is not told
+//!   of either: then every stream it knows may still receive something, and
+//!   keeps the waker by which [`crate::Opener::open_with`] learns that yamux has
+//!   forgotten the stream. Nor does yamux see any frame for a stream that is
+//!   gone, which would make it let go of that waker.
 
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::task::{ready, Context, Poll};
+use std::task::{ready, Context, Poll, Wake};
 
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+
+use crate::{Last, Waiting};
 
 /// The most data in one frame. This side sends no larger ones.
 pub(crate) const MAX_FRAME: usize = 16 * 1024;
@@ -47,6 +53,10 @@ fn invalid(what: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, what)
 }
 
+fn overrun() -> io::Error {
+    invalid("the other side sent too many small pieces unread")
+}
+
 /// The start of a frame: version, tag, flags, stream and length.
 #[derive(Clone, Copy, Default)]
 struct Header([u8; HEADER]);
@@ -65,6 +75,16 @@ impl Header {
 
     fn has(&self, flag: u16) -> bool {
         u16::from_be_bytes([self.0[2], self.0[3]]) & flag != 0
+    }
+
+    fn clear(&mut self, flag: u16) {
+        let flags = u16::from_be_bytes([self.0[2], self.0[3]]) & !flag;
+        self.0[2..4].copy_from_slice(&flags.to_be_bytes());
+    }
+
+    fn set(&mut self, flag: u16) {
+        let flags = u16::from_be_bytes([self.0[2], self.0[3]]) | flag;
+        self.0[2..4].copy_from_slice(&flags.to_be_bytes());
     }
 
     fn number(&self, at: usize) -> u32 {
@@ -100,6 +120,14 @@ struct Entries {
     leaving: HashSet<u32>,
     /// Streams to reset now.
     resets: Vec<u32>,
+    /// Streams that yamux is about to reset, although nothing is lost: it had no
+    /// room to be told to end them. Their reset goes out as an end.
+    finishing: HashSet<u32>,
+    /// The stream whose frame yamux is being given.
+    current: Option<u32>,
+    /// That stream, if it was dropped meanwhile, and whether to end it rather
+    /// than reset it. yamux still puts the frame into it.
+    parked: Option<(Last, bool)>,
 }
 
 #[derive(Default)]
@@ -114,6 +142,9 @@ struct Entry {
     reset: bool,
     /// This side has said that it sends no more.
     end_sent: bool,
+    /// Who waits for the stream. Not known yet if its first frame is not
+    /// processed.
+    waiting: Option<Arc<Waiting>>,
 }
 
 impl Ledger {
@@ -122,16 +153,16 @@ impl Ledger {
     }
 
     /// Adds a stream. One that the other side opened is there already.
-    pub(crate) fn enter(&self, id: u32) {
-        self.entries().streams.entry(id).or_default();
+    pub(crate) fn enter(&self, id: u32, waiting: &Arc<Waiting>) {
+        let mut entries = self.entries();
+        let entry = entries.streams.entry(id).or_default();
+        entry.waiting = Some(waiting.clone());
     }
 
     /// Notes that one frame has been read.
     pub(crate) fn read(&self, id: u32) -> io::Result<()> {
         match self.entries().streams.get_mut(&id) {
-            Some(entry) if entry.overrun => {
-                Err(invalid("the other side sent too many small pieces unread"))
-            }
+            Some(entry) if entry.overrun => Err(overrun()),
             Some(entry) => {
                 entry.unread = entry.unread.saturating_sub(1);
                 Ok(())
@@ -140,27 +171,74 @@ impl Ledger {
         }
     }
 
-    /// Whether the other side ended the stream, rather than reset or lost it.
-    pub(crate) fn has_ended(&self, id: u32) -> bool {
-        self.entries()
-            .streams
-            .get(&id)
-            .is_some_and(|entry| entry.ended)
+    /// What a reader is told once yamux has nothing for it: how the other side
+    /// ended the stream, or `None` if it did not or a frame is still on its way.
+    pub(crate) fn end(&self, id: u32) -> Option<io::Result<()>> {
+        match self.entries().streams.get(&id)? {
+            entry if entry.overrun => Some(Err(overrun())),
+            entry if entry.unread > 0 => None,
+            entry if entry.ended => Some(Ok(())),
+            entry if entry.reset => Some(Err(io::ErrorKind::ConnectionReset.into())),
+            _ => None,
+        }
     }
 
-    /// Removes a stream. `is_shut_down` says that its writing end was closed.
-    /// If it was not, yamux resets the stream.
-    pub(crate) fn leave(&self, id: u32, is_shut_down: bool) {
+    /// Whether the other side has given up on the stream.
+    pub(crate) fn is_reset(&self, id: u32) -> bool {
+        let entries = self.entries();
+        entries.streams.get(&id).is_some_and(|entry| entry.reset)
+    }
+
+    /// Removes a stream and drops it. `is_shut_down` says that its writing end
+    /// was closed. If it was not, yamux resets the stream.
+    pub(crate) fn leave(&self, id: u32, is_shut_down: bool, last: Last) {
         let mut entries = self.entries();
-        let Some(entry) = entries.streams.remove(&id) else {
-            return;
-        };
-        if is_shut_down && !entry.ended && !entry.reset {
-            if entry.end_sent {
-                entries.resets.push(id);
-            } else {
-                entries.leaving.insert(id);
+        let mut finish = false;
+        if let Some(entry) = entries.streams.remove(&id) {
+            let is_over = entry.ended || entry.reset;
+            // The other side has said all it had to, and needs no reset.
+            finish = entry.ended && !entry.reset && !is_shut_down;
+            if is_shut_down && !is_over {
+                if entry.end_sent {
+                    entries.resets.push(id);
+                } else {
+                    entries.leaving.insert(id);
+                }
             }
+        }
+        if entries.current == Some(id) {
+            entries.parked = Some((last, finish));
+            return;
+        }
+        // It wakes the driver, which may want the ledger at once.
+        drop(entries);
+        last.let_go(finish.then_some(self));
+    }
+
+    /// Makes an end of the reset that yamux is about to send.
+    pub(crate) fn finish(&self, id: u32) {
+        self.entries().finishing.insert(id);
+    }
+
+    /// The end that is to go out instead of `header`, if it is such a reset.
+    fn as_end(&self, mut header: Header) -> Option<Header> {
+        let is_reset = header.tag() == DATA && header.has(RST);
+        if !is_reset || !self.entries().finishing.remove(&header.id()) {
+            return None;
+        }
+        header.clear(RST);
+        header.set(FIN);
+        Some(header)
+    }
+
+    /// Call when yamux has processed all it was given.
+    fn processed(&self) {
+        let mut entries = self.entries();
+        entries.current = None;
+        let parked = entries.parked.take();
+        drop(entries);
+        if let Some((last, finish)) = parked {
+            last.let_go(finish.then_some(self));
         }
     }
 
@@ -201,6 +279,14 @@ const NEXT: Inbound = Inbound::Header {
     filled: 0,
 };
 
+/// What to do with a frame.
+enum Verdict {
+    /// Give yamux the header, and the body if it is to be kept.
+    Deliver(Body),
+    /// Skip as many bytes.
+    Ignore(usize),
+}
+
 /// The byte stream that yamux runs over.
 pub(crate) struct Guard<T> {
     io: T,
@@ -211,6 +297,8 @@ pub(crate) struct Guard<T> {
     /// The header being sent, how much of it is out, and how much of the body
     /// is still to come.
     outbound: (Header, usize, usize),
+    /// What goes out instead of the header being sent.
+    instead: Option<Header>,
     /// A reset of our own being sent, and how much of it is out.
     resetting: Option<(Header, usize)>,
     /// yamux found that the other side broke a rule.
@@ -225,13 +313,14 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Guard<T> {
             accepts,
             inbound: NEXT,
             outbound: (Header::default(), 0, 0),
+            instead: None,
             resetting: None,
             is_broken: false,
         }
     }
 
-    /// Checks a header that has come in, and says what to do with its body.
-    fn check(&self, header: &mut Header) -> io::Result<Body> {
+    /// Checks a header that has come in, and says what to do with the frame.
+    fn check(&self, header: &mut Header) -> io::Result<Verdict> {
         let length = header.length();
         let body = Body {
             left: header.body(),
@@ -247,29 +336,48 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Guard<T> {
             return Err(invalid("the other side sent a window that is too large"));
         }
         if !matches!(header.tag(), DATA | WINDOW_UPDATE) {
-            return Ok(body);
+            return Ok(Verdict::Deliver(body));
         }
 
         let mut entries = self.ledger.entries();
         if opens && self.accepts {
             entries.streams.entry(header.id()).or_default();
         }
-        let keep = match entries.streams.get_mut(&header.id()) {
-            None => false,
+        let (keep, waiting) = match entries.streams.get_mut(&header.id()) {
+            // yamux says no, or lets the driver do it.
+            None if opens => (false, None),
+            None => return Ok(Verdict::Ignore(body.left)),
             Some(entry) => {
+                let before = (entry.ended, entry.reset);
+                let was_over = entry.ended || entry.reset;
                 entry.ended |= header.has(FIN);
                 entry.reset |= header.has(RST);
-                if body.left > 0 {
+                let is_news = before != (entry.ended, entry.reset);
+                let waiting = entry.waiting.clone().filter(|_| is_news);
+                if entry.reset {
+                    drop(entries);
+                    if let Some(waiting) = waiting {
+                        waiting.wake();
+                    }
+                    return Ok(Verdict::Ignore(body.left));
+                }
+                if body.left > 0 && !was_over {
                     entry.overrun |= entry.unread == MAX_UNREAD;
                     entry.unread += usize::from(!entry.overrun);
                 }
-                !entry.overrun
+                (!entry.overrun && !was_over, waiting)
             }
         };
+        entries.current = Some(header.id());
+        drop(entries);
+        header.clear(FIN);
         if header.tag() == DATA && !keep {
             header.0[8..].fill(0);
         }
-        Ok(Body { keep, ..body })
+        if let Some(waiting) = waiting {
+            waiting.wake();
+        }
+        Ok(Verdict::Deliver(Body { keep, ..body }))
     }
 
     /// Reads some bytes; 0 at the end.
@@ -330,6 +438,13 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Guard<T> {
     }
 }
 
+impl<T> Drop for Guard<T> {
+    fn drop(&mut self) {
+        // Streams can outlive the connection.
+        self.ledger.processed();
+    }
+}
+
 impl<T: AsyncRead + AsyncWrite + Unpin> futures_util::AsyncRead for Guard<T> {
     fn poll_read(
         self: Pin<&mut Self>,
@@ -346,6 +461,10 @@ impl<T: AsyncRead + AsyncWrite + Unpin> futures_util::AsyncRead for Guard<T> {
         loop {
             match this.inbound {
                 Inbound::Header { mut bytes, filled } => {
+                    if filled == 0 {
+                        // yamux asks for the next frame only after the last.
+                        this.ledger.processed();
+                    }
                     let n = ready!(this.poll_some(cx, &mut bytes[filled..]))?;
                     let filled = filled + n;
                     this.inbound = match n {
@@ -355,11 +474,13 @@ impl<T: AsyncRead + AsyncWrite + Unpin> futures_util::AsyncRead for Guard<T> {
                         _ if Header(bytes).tag() == PING => NEXT,
                         _ => {
                             let mut header = Header(bytes);
-                            let body = this.check(&mut header)?;
-                            Inbound::Deliver {
-                                header,
-                                given: 0,
-                                body,
+                            match this.check(&mut header)? {
+                                Verdict::Deliver(body) => Inbound::Deliver {
+                                    header,
+                                    given: 0,
+                                    body,
+                                },
+                                Verdict::Ignore(left) => Inbound::Body(Body { left, keep: false }),
                             }
                         }
                     };
@@ -409,6 +530,17 @@ impl<T: AsyncRead + AsyncWrite + Unpin> futures_util::AsyncWrite for Guard<T> {
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
         ready!(this.poll_resets(cx))?;
+        let (_, filled, body) = this.outbound;
+        if (filled, body) == (0, 0) {
+            // yamux writes each header by itself.
+            let header = bytes.first_chunk().copied().map(Header);
+            this.instead = header.and_then(|header| this.ledger.as_end(header));
+        }
+        let instead = this.instead;
+        let bytes = match &instead {
+            Some(header) if body == 0 => &header.0[filled..],
+            _ => bytes,
+        };
         let n = ready!(Pin::new(&mut this.io).poll_write(cx, bytes))?;
         this.sent(&bytes[..n]);
         Poll::Ready(Ok(n))

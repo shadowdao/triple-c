@@ -1,38 +1,518 @@
-//! What owners do with their systems.
+//! What owners do with their systems, and the little that admins do with those of
+//! others.
 
+use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
 use anyhow::Context;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::Json;
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use sqlx::{Postgres, Transaction};
+use uuid::Uuid;
 
-use super::commit_then;
-use super::extract::Id;
-use crate::activity::{self, Entry, Outcome};
+use super::extract::{name, ApiJson, Id};
+use super::{commit_then, in_hex};
+use crate::activity::{self, Actor, Entry, Outcome};
 use crate::auth::{authorize_change, Access, CurrentUser};
 use crate::error::ApiError;
-use crate::systems::{self, SystemId};
+use crate::hub::Hub;
+use crate::injection;
+use crate::jobs::{self, Finished, Job, JobKind};
+use crate::limits;
+use crate::machines::set_up::{self, Last, Repo, SetUp};
+use crate::machines::{self, leftover, Machine, Needs, Power, SystemState, Wanted};
+use crate::platforms;
+use crate::reconcile::request_stop;
+use crate::secrets::{Scope, SecretView};
+use crate::systems::{self, Listed, System, SystemId};
 use crate::AppState;
 
 pub async fn list(
     State(state): State<AppState>,
     user: CurrentUser,
 ) -> Result<Json<Value>, ApiError> {
-    let systems = systems::list(&state.pool, &user).await?;
-    let systems: Vec<Value> = systems
-        .into_iter()
-        .map(|system| {
-            json!({
-                "id": system.id.0,
-                "name": system.name,
-                "connected": state.hub.is_connected(system.id),
-                "last_seen": system.last_seen.map(|at| at.to_rfc3339()),
-            })
+    let systems = systems::list(&state.pool, &user, None).await?;
+    Ok(Json(describe(&state, systems).await?.into()))
+}
+
+pub async fn show(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Id(id): Id,
+) -> Result<Json<Value>, ApiError> {
+    let system = systems::find(&state.pool, &user, SystemId(id)).await?;
+    let systems = systems::list(&state.pool, &user, Some(system.id)).await?;
+    // Before the rest, for the same reason as in `describe`.
+    let set_up = went(&state, system.id).await?;
+    let mut shown = describe(&state, systems).await?;
+    let mut shown = shown.pop().ok_or(ApiError::NotFound)?;
+    // So that a page that follows one system needs no second question.
+    shown["setup"] = set_up;
+    // Only one with a machine can be rebuilt.
+    if !shown["platform"].is_null() {
+        shown["rebuild_warning"] = machines::rebuild::WARNING.into();
+    }
+    Ok(Json(shown))
+}
+
+/// What an owner is told about these systems of theirs.
+async fn describe(state: &AppState, systems: Vec<Listed>) -> Result<Vec<Value>, ApiError> {
+    let ids: Vec<SystemId> = systems.iter().map(|system| system.id).collect();
+    // The jobs first: one that ends in between has then left its result in the
+    // machine, and not the other way round.
+    let jobs = jobs::unfinished_of(&state.pool, &ids).await?;
+    let finished = jobs::last_finished_of(&state.pool, &ids).await?;
+    let machines = machines::find_all(&state.pool, &ids).await?;
+    let gone = deleted_meanwhile(state, &ids, &jobs, &machines).await?;
+    let now = Utc::now();
+    let there = systems.into_iter().filter(|one| !gone.contains(&one.id));
+    let each = there.map(|system| {
+        let connected = state.hub.is_connected(system.id);
+        let machine = machines.get(&system.id);
+        let job = jobs.get(&system.id);
+        let does = does(&state.hub, system.id, machine, job, now);
+        let step = job.map(|job| job.step.as_str());
+        json!({
+            "id": system.id.0,
+            "name": system.name,
+            "state": does.as_str(),
+            "connected": connected,
+            "last_seen": system.last_seen.map(|at| at.to_rfc3339()),
+            "is_shut_out": system.is_shut_out,
+            "is_lost": machine.is_some_and(|machine| is_lost(state, machine)),
+            "size": machine.map(size),
+            "platform": machine.map(|machine| &machine.platform_name),
+            "created_at": system.created_at.to_rfc3339(),
+            "step": step.filter(|step| !step.is_empty()),
+            "error": error(machine, job, finished.get(&system.id)),
+            "error_of": error_of(machine, job, finished.get(&system.id)),
         })
-        .collect();
-    Ok(Json(systems.into()))
+    });
+    Ok(each.collect())
+}
+
+/// Those of `systems` that were deleted after they were listed. They have neither
+/// a job nor a machine any more, as one that somebody enrolled by hand.
+async fn deleted_meanwhile(
+    state: &AppState,
+    systems: &[SystemId],
+    jobs: &HashMap<SystemId, Job>,
+    machines: &HashMap<SystemId, Machine>,
+) -> Result<HashSet<SystemId>, ApiError> {
+    let has_none = |id: &SystemId| !jobs.contains_key(id) && !machines.contains_key(id);
+    let mut bare: HashSet<SystemId> = systems.iter().copied().filter(has_none).collect();
+    if !bare.is_empty() {
+        let ids: Vec<SystemId> = bare.iter().copied().collect();
+        let left = systems::those_left(&state.pool, &ids).await?;
+        bare.retain(|id| !left.contains(id));
+    }
+    Ok(bare)
+}
+
+/// Whether there may be files on a machine that cannot be found now, or was not
+/// proven to be the system's when it was to be deleted. An admin may be able to
+/// bring them back, as long as nobody deletes the system.
+fn is_lost(state: &AppState, machine: &Machine) -> bool {
+    let is_out_of_sight = || {
+        let seen = state.seen.of(machine.platform);
+        let mut machines = seen.out_of_sight.iter().chain(&seen.without_tags);
+        machines.any(|seen| seen.system == machine.system.0)
+    };
+    // Of a machine that was ready once, only a deletion that failed says that it
+    // has failed.
+    let is_gone = machine.power == Some(Power::Missing) || machine.failure.is_some();
+    machine.data_ready && (is_gone || is_out_of_sight())
+}
+
+fn does(
+    hub: &Hub,
+    system: SystemId,
+    machine: Option<&Machine>,
+    job: Option<&Job>,
+    now: DateTime<Utc>,
+) -> SystemState {
+    let connected = hub.is_connected(system);
+    match (machine, job) {
+        (Some(machine), job) => machines::state(machine, job, connected, now),
+        (None, Some(job)) if job.kind == JobKind::Delete => SystemState::Deleting,
+        // One that somebody enrolled by hand.
+        (None, _) if connected => SystemState::Running,
+        (None, _) => SystemState::Unreachable,
+    }
+}
+
+fn size(machine: &Machine) -> Value {
+    json!({
+        "cores": machine.cores,
+        "memory_mib": machine.memory_mib,
+        "data_gib": machine.data_gib,
+    })
+}
+
+/// What went wrong last, if nothing has gone well since.
+fn error(machine: Option<&Machine>, job: Option<&Job>, last: Option<&Finished>) -> Option<String> {
+    if let Some(job) = job {
+        let error = job.error.clone();
+        return match machines::work::needs_admin(job) {
+            true if job.kind == JobKind::Rebuild => {
+                Some(machines::rebuild::stuck(error.as_deref()))
+            }
+            true => Some(machines::work::left(error.as_deref())),
+            false => error,
+        };
+    }
+    // Of a creation the machine knows more: whether something is left.
+    if last.is_some_and(|last| last.has_failed && last.job.kind == JobKind::Create) {
+        if let Some(failure) = machine.and_then(|machine| machine.failure.clone()) {
+            return Some(failure);
+        }
+    }
+    let failed = last.filter(|last| last.has_failed);
+    let is_missing = machine.is_some_and(|machine| machine.power == Some(Power::Missing));
+    let missing = || "its machine is no longer in Proxmox".to_owned();
+    // Why it was given up is of no use to somebody whose machine is gone.
+    if is_missing && failed.is_some_and(|last| last.job.kind == JobKind::Rebuild) {
+        return Some(missing());
+    }
+    failed
+        .and_then(|last| last.job.error.clone())
+        // Jobs are not kept for ever.
+        .or_else(|| machine?.failure.clone())
+        .or_else(|| is_missing.then(missing))
+}
+
+/// What did not work, if that is over. Whoever reads `error` has to know which
+/// machine there is after a rebuild. Not if there is none any more.
+fn error_of(
+    machine: Option<&Machine>,
+    job: Option<&Job>,
+    last: Option<&Finished>,
+) -> Option<JobKind> {
+    let is_missing = machine.is_some_and(|machine| machine.power == Some(Power::Missing));
+    let failed = last.filter(|last| last.has_failed && job.is_none() && !is_missing);
+    failed.map(|last| last.job.kind)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct New {
+    name: String,
+    size_id: Uuid,
+    #[serde(default)]
+    secret_ids: Vec<Uuid>,
+    #[serde(default)]
+    repos: Vec<Repo>,
+    script: Option<String>,
+}
+
+/// Answers before the machine is there: its state says how far it is.
+pub async fn create(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    ApiJson(new): ApiJson<New>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let name = name(&new.name)?;
+    let (repos, script) = (new.repos, new.script);
+    let set_up = SetUp { repos, script }.checked()?;
+    let begin = state.pool.begin().await;
+    let mut tx = begin.context("cannot create a system")?;
+    let user = authorize_change(&mut tx, &user, Access::SignedIn, None).await?;
+    state.activity_limit.change(user.id, Instant::now())?;
+    let chosen = injection::choose(&mut tx, user.id, &new.secret_ids, Utc::now()).await?;
+    let unknown = || ApiError::Invalid("there is no such size".into());
+    // One that is kept from the user is the same to them.
+    let limits = limits::of(&mut *tx, user.id).await?;
+    let size = platforms::find_size(&mut *tx, new.size_id).await?;
+    let size = size.filter(|size| limits.allows(size.id));
+    let size = size.ok_or_else(unknown)?;
+    let platform = platforms::find_for_update(&mut tx, size.platform_id).await?;
+    // As it is now that nobody else can change the platform or its sizes.
+    let size = platforms::find_size(&mut *tx, new.size_id).await?;
+    let size = size.ok_or_else(unknown)?;
+    let needs = Needs {
+        new_system: true,
+        cores: size.cores,
+        memory_mib: size.memory_mib,
+    };
+    machines::admit(&mut tx, platform.id, user.id, needs).await?;
+    machines::admit_data(&mut tx, &platform, user.id, size.data_gib).await?;
+    let system = systems::create(&mut tx, user.id, &name).await?;
+    machines::add(&mut tx, system.id, &platform, &size).await?;
+    injection::save(&mut tx, system.id, &chosen).await?;
+    set_up.save(&mut tx, system.id).await?;
+    let actor = Actor::from(user);
+    jobs::enqueue(
+        &mut tx,
+        system.id,
+        JobKind::Create,
+        json!({}),
+        actor.clone(),
+    )
+    .await?;
+    if !chosen.is_empty() {
+        activity::record(&mut tx, choice(actor.clone(), &system, &chosen)).await?;
+    }
+    let entry = Entry {
+        actor,
+        action: "create_system",
+        target: Some(system.target()),
+        result: Outcome::Ok,
+        detail: json!({ "platform": platform.name, "size": size.name }),
+    };
+    activity::record(&mut tx, entry).await?;
+    let wake = state.wake_jobs.clone();
+    commit_then(tx, move || wake.notify_one())
+        .await
+        .context("cannot create a system")?;
+    Ok((StatusCode::ACCEPTED, Json(json!({ "id": system.id.0 }))))
+}
+
+/// The entry about the secrets of a system. Admins read the log, and of a
+/// user's own secrets only the kind is for them.
+fn choice(actor: Actor, system: &System, chosen: &[SecretView]) -> Entry {
+    let is_own = |secret: &&SecretView| matches!(secret.scope, Scope::User(_));
+    let (own, shared): (Vec<_>, Vec<_>) = chosen.iter().partition(is_own);
+    let own: Vec<&str> = own.iter().map(|secret| &*secret.kind).collect();
+    let shared: Vec<Uuid> = shared.iter().map(|secret| secret.id).collect();
+    Entry {
+        actor,
+        action: "choose_secrets",
+        target: Some(system.target()),
+        result: Outcome::Ok,
+        detail: json!({ "own": own, "shared": shared }),
+    }
+}
+
+/// Names a state, so that a change can say which one it was made from. Whoever
+/// has seen an older one would undo a change that they do not know of.
+fn version(state: &impl Serialize) -> String {
+    let state = serde_json::to_vec(state).expect("a state is plain data");
+    in_hex(&Sha256::digest(state))
+}
+
+fn version_of_secrets(mut chosen: Vec<Uuid>) -> String {
+    chosen.sort_unstable();
+    version(&chosen)
+}
+
+fn version_of_set_up(set_up: &SetUp) -> String {
+    version(&(&set_up.repos, &set_up.script))
+}
+
+fn check_version(given: &str, now: &str) -> Result<(), ApiError> {
+    match given == now {
+        true => Ok(()),
+        false => Err(ApiError::Conflict(
+            "this was changed meanwhile, in another window or by somebody else, so nothing was \
+             done; look at it again first"
+                .into(),
+        )),
+    }
+}
+
+/// The secrets of a system: those that were chosen, and the required ones.
+pub async fn secrets(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Id(id): Id,
+) -> Result<Json<Value>, ApiError> {
+    let system = systems::find(&state.pool, &user, SystemId(id)).await?;
+    let listed = injection::listed(&state, user.id, system.id, Utc::now()).await?;
+    let each = listed.iter().map(|listed| {
+        let secret = listed.secret.as_ref();
+        let variables = secret.map(|s| injection::variables(&s.kind, &s.meta));
+        json!({
+            "id": listed.id,
+            "name": secret.map(|s| &s.name),
+            "kind": secret.map(|s| &s.kind),
+            "scope": secret.map(|s| s.scope.name()),
+            "team_id": secret.and_then(|s| s.scope.team_id()),
+            // Bedrock's four follow from its kind.
+            "variable": variables.filter(|names| names.len() == 1).map(|names| names[0]),
+            "value_set_by": secret.and_then(|s| s.value_set_by.as_ref()),
+            "required": secret.is_some_and(|s| s.required),
+            "chosen": listed.chosen,
+            "withheld": listed.withheld,
+            "remark": listed.remark,
+        })
+    });
+    let each: Vec<Value> = each.collect();
+    let chosen = listed.iter().filter(|listed| listed.chosen);
+    let chosen = chosen.map(|listed| listed.id).collect();
+    Ok(Json(json!({
+        "secrets": each,
+        "version": version_of_secrets(chosen),
+        "note": "A change reaches only terminals that are opened after it. Those that are open \
+                 keep what they were given.",
+    })))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Choice {
+    secret_ids: Vec<Uuid>,
+    /// That of the choice that this one replaces.
+    version: String,
+}
+
+/// Replaces what was chosen before.
+pub async fn choose_secrets(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Id(id): Id,
+    ApiJson(new): ApiJson<Choice>,
+) -> Result<StatusCode, ApiError> {
+    let context = "cannot change the secrets of a system";
+    let mut tx = state.pool.begin().await.context(context)?;
+    let user = authorize_change(&mut tx, &user, Access::SignedIn, None).await?;
+    let system = systems::find(&mut *tx, &user, SystemId(id)).await?;
+    state.activity_limit.change(user.id, Instant::now())?;
+    let chosen = injection::choose(&mut tx, user.id, &new.secret_ids, Utc::now()).await?;
+    systems::lock(&mut tx, system.id).await?;
+    let before = injection::chosen(&mut *tx, system.id).await?;
+    check_version(&new.version, &version_of_secrets(before))?;
+    injection::save(&mut tx, system.id, &chosen).await?;
+    activity::record(&mut tx, choice(user.into(), &system, &chosen)).await?;
+    tx.commit().await.context(context)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChangedSetUp {
+    repos: Vec<Repo>,
+    script: Option<String>,
+    /// That of the set-up that this one replaces.
+    version: String,
+}
+
+/// What the system's next machine begins with. The one that it has stays as it
+/// is.
+pub async fn change_set_up(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Id(id): Id,
+    ApiJson(new): ApiJson<ChangedSetUp>,
+) -> Result<Json<Value>, ApiError> {
+    let context = "cannot change how a system is set up";
+    let mut tx = state.pool.begin().await.context(context)?;
+    let user = authorize_change(&mut tx, &user, Access::SignedIn, None).await?;
+    let system = systems::find(&mut *tx, &user, SystemId(id)).await?;
+    let (repos, script, version) = (new.repos, new.script, new.version);
+    let new = SetUp { repos, script }.checked()?;
+    state.activity_limit.change(user.id, Instant::now())?;
+    systems::lock(&mut tx, system.id).await?;
+    let before = SetUp::find(&mut *tx, system.id).await?;
+    let (_, before) = before.ok_or(ApiError::NotFound)?;
+    check_version(&version, &version_of_set_up(&before))?;
+    new.save(&mut tx, system.id).await?;
+    let entry = Entry {
+        actor: user.into(),
+        action: "change_set_up",
+        target: Some(system.target()),
+        result: Outcome::Ok,
+        // Neither the script nor a URL: people put secrets in them.
+        detail: json!({ "repos": new.repos.len(), "script": new.script.is_some() }),
+    };
+    activity::record(&mut tx, entry).await?;
+    tx.commit().await.context(context)?;
+    // As it was saved, whatever somebody else has saved since.
+    shown_set_up(&state, system.id, new).await
+}
+
+/// What a new machine of the system begins with, and what became of the last
+/// time.
+pub async fn set_up(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Id(id): Id,
+) -> Result<Json<Value>, ApiError> {
+    let system = systems::find(&state.pool, &user, SystemId(id)).await?;
+    let found = SetUp::find(&state.pool, system.id).await?;
+    let (_, set_up) = found.ok_or(ApiError::NotFound)?;
+    shown_set_up(&state, system.id, set_up).await
+}
+
+async fn shown_set_up(
+    state: &AppState,
+    system: SystemId,
+    set_up: SetUp,
+) -> Result<Json<Value>, ApiError> {
+    let mut shown = went(state, system).await?;
+    shown["version"] = version_of_set_up(&set_up).into();
+    shown["repos"] = json!(set_up.repos);
+    shown["script"] = set_up.script.into();
+    shown["note"] = "The script is stored in the clear: put no secrets in it. Choose a secret for \
+                     the system instead, which the script then has as a variable."
+        .into();
+    Ok(Json(shown))
+}
+
+/// How setting the system up went, or whether that is still to come.
+async fn went(state: &AppState, system: SystemId) -> Result<Value, ApiError> {
+    // The job first: when it ends, what became of it is there.
+    let job = jobs::unfinished(&state.pool, system).await?;
+    let last = Last::find(&state.pool, system).await?;
+    Ok(json!({
+        "is_starting": job.is_some_and(|job| set_up::is_for(&job)),
+        "last": last.map(|last| json!({
+            "at": last.at.to_rfc3339(),
+            "terminal": last.terminal,
+            "problem": last.problem,
+        })),
+    }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunSetUp {
+    /// That of the set-up that is to run.
+    version: String,
+}
+
+/// Starts another set-up terminal. Repositories that are there are left alone.
+pub async fn run_set_up(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Id(id): Id,
+    ApiJson(wanted): ApiJson<RunSetUp>,
+) -> Result<StatusCode, ApiError> {
+    let context = "cannot set a system up again";
+    let mut tx = state.pool.begin().await.context(context)?;
+    let user = authorize_change(&mut tx, &user, Access::SignedIn, None).await?;
+    let system = systems::find(&mut *tx, &user, SystemId(id)).await?;
+    state.activity_limit.change(user.id, Instant::now())?;
+    let actor = Actor::from(user);
+    systems::lock(&mut tx, system.id).await?;
+    let found = SetUp::find(&mut *tx, system.id).await?;
+    let (_, set_up) = found.ok_or(ApiError::NotFound)?;
+    check_version(&wanted.version, &version_of_set_up(&set_up))?;
+    jobs::enqueue(&mut tx, system.id, JobKind::SetUp, json!({}), actor.clone()).await?;
+    if set_up.is_empty() {
+        let reason = "the system has neither repositories nor a script to set it up with";
+        return Err(ApiError::Conflict(reason.into()));
+    }
+    if !state.hub.is_connected(system.id) {
+        return Err(ApiError::Conflict("the system is not connected".into()));
+    }
+    let entry = Entry {
+        actor,
+        action: "run_set_up",
+        target: Some(system.target()),
+        result: Outcome::Ok,
+        detail: json!({}),
+    };
+    activity::record(&mut tx, entry).await?;
+    let wake = state.wake_jobs.clone();
+    commit_then(tx, move || wake.notify_one())
+        .await
+        .context(context)?;
+    Ok(StatusCode::ACCEPTED)
 }
 
 /// Shuts the system's machine out until it is enrolled again.
@@ -60,4 +540,320 @@ pub async fn disconnect(
         .await
         .context("cannot disconnect a system")?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// Gives the system a new machine with the same data: a new copy of the
+/// template, with the platform's image as it is now. **What is in the home and
+/// the workspace is kept. Whatever else was installed is lost, and so is all that
+/// runs.** Answers before that is done.
+pub async fn rebuild(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Id(id): Id,
+) -> Result<StatusCode, ApiError> {
+    let begin = state.pool.begin().await;
+    let mut tx = begin.context("cannot rebuild a system")?;
+    let user = authorize_change(&mut tx, &user, Access::SignedIn, None).await?;
+    let system = systems::find(&mut *tx, &user, SystemId(id)).await?;
+    state.activity_limit.change(user.id, Instant::now())?;
+    let actor = Actor::from(user);
+    let asked = machines::rebuild::ask(&mut tx, &system, actor.clone()).await?;
+    let entry = Entry {
+        actor,
+        action: "rebuild_system",
+        target: Some(system.target()),
+        result: Outcome::Ok,
+        detail: json!({ "platform": asked.platform }),
+    };
+    activity::record(&mut tx, entry).await?;
+    let (hub, wake) = (state.hub.clone(), state.wake_jobs.clone());
+    commit_then(tx, move || {
+        for credential in asked.revoked {
+            hub.disconnect(credential);
+        }
+        wake.notify_one();
+    })
+    .await
+    .context("cannot rebuild a system")?;
+    Ok(StatusCode::ACCEPTED)
+}
+
+/// Answers before the machine runs: its state says how far it is.
+pub async fn start(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Id(id): Id,
+) -> Result<StatusCode, ApiError> {
+    let begin = state.pool.begin().await;
+    let mut tx = begin.context("cannot start a system")?;
+    let user = authorize_change(&mut tx, &user, Access::SignedIn, None).await?;
+    let system = systems::find(&mut *tx, &user, SystemId(id)).await?;
+    state.activity_limit.change(user.id, Instant::now())?;
+    let machine = machines::find(&mut *tx, system.id).await?;
+    let platform = machine.ok_or_else(no_machine)?.platform;
+    // In this order everywhere. Then nobody else can take the last room, and what
+    // the machine does stays as it is read now.
+    platforms::find_for_update(&mut tx, platform).await?;
+    systems::lock(&mut tx, system.id).await?;
+    let system = systems::find(&mut *tx, &user, system.id).await?;
+    let machine = machines::find(&mut *tx, system.id).await?;
+    let machine = machine.ok_or_else(no_machine)?;
+    if machine.data_ready && machine.failure.is_some() {
+        return Err(ApiError::Conflict(
+            "this system cannot be started as it is; it can be rebuilt, or deleted".into(),
+        ));
+    }
+    if !machine.data_ready {
+        return Err(ApiError::Conflict(
+            "this system cannot be used, so it is not started".into(),
+        ));
+    }
+    if machine.wanted == Wanted::Stopped {
+        let needs = Needs {
+            new_system: false,
+            cores: machine.cores,
+            memory_mib: machine.memory_mib,
+        };
+        machines::admit(&mut tx, platform, user.id, needs).await?;
+    }
+    sqlx::query("UPDATE machines SET wanted = 'running' WHERE system_id = $1")
+        .bind(system.id)
+        .execute(&mut *tx)
+        .await
+        .context("cannot start a system")?;
+    let actor = Actor::from(user);
+    let kind = JobKind::Start;
+    jobs::enqueue(&mut tx, system.id, kind, json!({}), actor.clone()).await?;
+    let entry = Entry {
+        actor,
+        action: "start_system",
+        target: Some(system.target()),
+        result: Outcome::Ok,
+        detail: json!({}),
+    };
+    activity::record(&mut tx, entry).await?;
+    let wake = state.wake_jobs.clone();
+    commit_then(tx, move || wake.notify_one())
+        .await
+        .context("cannot start a system")?;
+    Ok(StatusCode::ACCEPTED)
+}
+
+fn no_machine() -> ApiError {
+    ApiError::Conflict("this system has no machine that this service could start or stop".into())
+}
+
+/// Its address and its disks stay.
+pub async fn stop(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Id(id): Id,
+) -> Result<StatusCode, ApiError> {
+    let begin = state.pool.begin().await;
+    let mut tx = begin.context("cannot stop a system")?;
+    let user = authorize_change(&mut tx, &user, Access::SignedIn, None).await?;
+    let system = systems::find(&mut *tx, &user, SystemId(id)).await?;
+    stop_system(&state, tx, user, system).await
+}
+
+/// As [`stop`], for an admin and anybody's system.
+pub async fn stop_any(
+    State(state): State<AppState>,
+    admin: CurrentUser,
+    Id(id): Id,
+) -> Result<StatusCode, ApiError> {
+    let begin = state.pool.begin().await;
+    let mut tx = begin.context("cannot stop a system")?;
+    let admin = authorize_change(&mut tx, &admin, Access::Admin, None).await?;
+    let system = systems::find_for_admin(&mut tx, &admin, SystemId(id)).await?;
+    stop_system(&state, tx, admin, system).await
+}
+
+async fn stop_system(
+    state: &AppState,
+    mut tx: Transaction<'static, Postgres>,
+    user: CurrentUser,
+    system: System,
+) -> Result<StatusCode, ApiError> {
+    state.activity_limit.change(user.id, Instant::now())?;
+    systems::lock(&mut tx, system.id).await?;
+    let machine = machines::find(&mut *tx, system.id).await?;
+    if machine.is_none_or(|machine| machine.vmid.is_none()) {
+        return Err(no_machine());
+    }
+    request_stop(&mut tx, &system, user.into(), json!({})).await?;
+    let wake = state.wake_jobs.clone();
+    commit_then(tx, move || wake.notify_one())
+        .await
+        .context("cannot stop a system")?;
+    Ok(StatusCode::ACCEPTED)
+}
+
+/// What somebody types to show that they mean this system.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Named {
+    name: String,
+}
+
+fn check_name(named: &Named, system: &System) -> Result<(), ApiError> {
+    match named.name == system.name {
+        true => Ok(()),
+        false => Err(ApiError::Invalid(
+            "name must be exactly that of the system".into(),
+        )),
+    }
+}
+
+/// Destroys the system with all its data. It is shut out at once.
+pub async fn delete(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Id(id): Id,
+    ApiJson(named): ApiJson<Named>,
+) -> Result<StatusCode, ApiError> {
+    let begin = state.pool.begin().await;
+    let mut tx = begin.context("cannot delete a system")?;
+    let user = authorize_change(&mut tx, &user, Access::SignedIn, None).await?;
+    let system = systems::find(&mut *tx, &user, SystemId(id)).await?;
+    delete_system(&state, tx, user, system, named).await
+}
+
+/// As [`delete`], for an admin and anybody's system.
+pub async fn delete_any(
+    State(state): State<AppState>,
+    admin: CurrentUser,
+    Id(id): Id,
+    ApiJson(named): ApiJson<Named>,
+) -> Result<StatusCode, ApiError> {
+    let begin = state.pool.begin().await;
+    let mut tx = begin.context("cannot delete a system")?;
+    let admin = authorize_change(&mut tx, &admin, Access::Admin, None).await?;
+    let system = systems::find_for_admin(&mut tx, &admin, SystemId(id)).await?;
+    delete_system(&state, tx, admin, system, named).await
+}
+
+async fn delete_system(
+    state: &AppState,
+    mut tx: Transaction<'static, Postgres>,
+    user: CurrentUser,
+    system: System,
+    named: Named,
+) -> Result<StatusCode, ApiError> {
+    check_name(&named, &system)?;
+    state.activity_limit.change(user.id, Instant::now())?;
+    let revoked = systems::revoke_all(&mut tx, system.id).await?;
+    let actor = Actor::from(user);
+    let kind = JobKind::Delete;
+    set_up::go_ahead(&mut tx, system.id).await?;
+    jobs::enqueue(&mut tx, system.id, kind, json!({}), actor.clone()).await?;
+    let entry = Entry {
+        actor,
+        action: "delete_system",
+        target: Some(system.target()),
+        result: Outcome::Ok,
+        detail: json!({ "revoked": revoked }),
+    };
+    activity::record(&mut tx, entry).await?;
+    let (hub, wake) = (state.hub.clone(), state.wake_jobs.clone());
+    let then = move || {
+        hub.disconnect_system(system.id);
+        wake.notify_one();
+    };
+    commit_then(tx, then)
+        .await
+        .context("cannot delete a system")?;
+    Ok(StatusCode::ACCEPTED)
+}
+
+/// Removes what the database has of a system that could not be deleted, and
+/// touches nothing in Proxmox. Its VM may be left, or its VMID may be somebody
+/// else's by now, so the answer says where to look.
+pub async fn forget(
+    State(state): State<AppState>,
+    admin: CurrentUser,
+    Id(id): Id,
+    ApiJson(named): ApiJson<Named>,
+) -> Result<Json<Value>, ApiError> {
+    let begin = state.pool.begin().await;
+    let mut tx = begin.context("cannot forget a system")?;
+    let admin = authorize_change(&mut tx, &admin, Access::Admin, None).await?;
+    let system = systems::find_for_admin(&mut tx, &admin, SystemId(id)).await?;
+    check_name(&named, &system)?;
+    state.activity_limit.change(admin.id, Instant::now())?;
+    systems::lock(&mut tx, system.id).await?;
+    let machine = machines::find(&mut *tx, system.id).await?;
+    let machine = machine.as_ref();
+    let is_away = machine.is_some_and(|machine| {
+        state.seen.away(machine.platform, Instant::now()) >= state.machine_timing.away
+    });
+    let may = machines::may_be_forgotten(&mut tx, system.id, is_away).await?;
+    may.map_err(ApiError::Conflict)?;
+    let left = json!({
+        "platform": machine.map(|machine| &machine.platform_name),
+        "vmid": machine.and_then(|machine| machine.vmid).map(|vmid| vmid.get()),
+        "address": machine.and_then(|machine| machine.address),
+    });
+    systems::delete(&mut tx, system.id).await?;
+    let entry = Entry {
+        actor: admin.into(),
+        action: "forget_system",
+        target: Some(system.target()),
+        result: Outcome::Ok,
+        detail: left.clone(),
+    };
+    activity::record(&mut tx, entry).await?;
+    let hub = state.hub.clone();
+    commit_then(tx, move || hub.disconnect_system(system.id))
+        .await
+        .context("cannot forget a system")?;
+    let mut told = left;
+    told["message"] = "the system is forgotten, and nothing was changed in Proxmox. Its machine \
+                       may still be there, with this VMID and address, and another system can get \
+                       the address now. It may also disappear by itself, if Proxmox was asked to \
+                       remove it before. What has the VMID may also be somebody else's: look whose \
+                       it is before you do anything to it"
+        .into();
+    Ok(Json(told))
+}
+
+/// Every system, for an admin: what it is and whose, and nothing of what is on
+/// it.
+pub async fn list_all(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
+    let systems = systems::list_all(&state.pool).await?;
+    let ids: Vec<SystemId> = systems.iter().map(|system| system.id).collect();
+    // In this order: see `describe`.
+    let jobs = jobs::unfinished_of(&state.pool, &ids).await?;
+    let finished = jobs::last_finished_of(&state.pool, &ids).await?;
+    let machines = machines::find_all(&state.pool, &ids).await?;
+    let gone = deleted_meanwhile(&state, &ids, &jobs, &machines).await?;
+    let mut leftovers = leftover::of(&state.pool, &ids).await?;
+    let now = Utc::now();
+    let there = systems.into_iter().filter(|one| !gone.contains(&one.id));
+    let each = there.map(|system| {
+        let id = system.id;
+        let left = leftovers.remove(&id).unwrap_or_default().into_iter();
+        let left = left.map(|left| {
+            json!({
+                "volume": left.volume,
+                "since": left.since.to_rfc3339(),
+                "error": left.error,
+            })
+        });
+        let machine = machines.get(&id);
+        let does = does(&state.hub, id, machine, jobs.get(&id), now);
+        json!({
+            "id": id.0,
+            "name": system.name.clone(),
+            "owner": { "id": system.owner_id, "label": system.owner_label() },
+            "state": does.as_str(),
+            "size": machine.map(size),
+            "platform": machine.map(|machine| &machine.platform_name),
+            "vmid": machine.and_then(|machine| machine.vmid).map(|vmid| vmid.get()),
+            "leftovers": left.collect::<Vec<_>>(),
+            "unknown_disks": machine.map_or(json!([]), |machine| machine.unknown_disks.clone()),
+            "error": error(machine, jobs.get(&id), finished.get(&id)),
+        })
+    });
+    Ok(Json(each.collect()))
 }

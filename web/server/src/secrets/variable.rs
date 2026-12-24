@@ -14,7 +14,8 @@ pub enum VariableRule {
     Nobody,
 }
 
-const NOBODY: [&str; 2] = ["PATH", "HOME"];
+/// `TMUX_TMPDIR` would hide a terminal from this service.
+const NOBODY: [&str; 5] = ["PATH", "HOME", "TERM", "TMUX", "TMUX_TMPDIR"];
 const NOBODY_PREFIXES: [&str; 3] = ["LD_", "TRIPLEC_", "TRIPLE_C_"];
 
 /// What the name of a variable must end in, after something else, for
@@ -128,7 +129,7 @@ mod tests {
         for (rule, names) in [
             (
                 VariableRule::Nobody,
-                "PATH HOME LD_PRELOAD LD_LIBRARY_PATH LD_ TRIPLEC_A TRIPLE_C_A",
+                "PATH HOME TERM TMUX TMUX_TMPDIR LD_PRELOAD LD_LIBRARY_PATH LD_ TRIPLEC_A TRIPLE_C_A",
             ),
             (
                 VariableRule::AdminIfShared,

@@ -22,12 +22,13 @@
 use std::convert::Infallible;
 use std::future::{pending, Future};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context;
 use axum::extract::ws::rejection::WebSocketUpgradeRejection;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{FromRequestParts, Path, RawQuery, State};
+use axum::extract::{Extension, FromRequestParts, Path, RawQuery, State};
 use axum::http::request::Parts;
 use axum::http::StatusCode;
 use axum::response::Response;
@@ -40,7 +41,9 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::io::{split, AsyncReadExt, AsyncWriteExt, DuplexStream, ReadHalf, WriteHalf};
 use tokio::sync::{oneshot, watch};
-use tokio::time::{interval_at, sleep_until, timeout, timeout_at, Instant, MissedTickBehavior};
+use tokio::time::{
+    interval_at, sleep, sleep_until, timeout, timeout_at, Instant, MissedTickBehavior,
+};
 use uuid::Uuid;
 
 use super::connect::{goodbye, Close, OWN_FAULT, STOPPING};
@@ -50,9 +53,14 @@ use crate::activity::{self, Actor, Entry, Outcome};
 use crate::agent::{AgentClient, AgentError, Attached, Output, TerminalOutput, MAX_PIECE};
 use crate::auth::{authorize_change, session, Access, CurrentUser};
 use crate::error::ApiError;
+use crate::hub::TerminalRoom;
+use crate::jobs::{self, JobKind};
+use crate::machines;
+use crate::serve::Place;
 use crate::systems::{self, System, SystemId};
 use crate::terminals::{self, Kind, TerminalId, MAX_NAME, MOST_ATTACHED, MOST_PER_SYSTEM};
 use crate::AppState;
+use crate::{git_access, injection};
 
 /// The largest message from a browser.
 const MAX_MESSAGE: usize = 64 * 1024;
@@ -78,6 +86,10 @@ const LOST: Close = (4503, "the system is not connected");
 const DETACHED: Close = (4410, "detached from the terminal");
 /// It may try again later.
 const BUSY: Close = (1013, "too many attempts");
+/// The same: the user has too much open already.
+const TOO_MUCH: Close = (4429, "too much is going on on your systems");
+/// The same: all users together have.
+const FULL: Close = (4513, "the service is full");
 
 /// How long the parts of an attached terminal may take.
 #[derive(Debug, Clone, Copy)]
@@ -86,11 +98,13 @@ pub struct TerminalTiming {
     pub check_every: Duration,
     /// How long a terminal goes on if nobody can say whether it may.
     pub unchecked: Duration,
-    /// How long it is from one ping to the browser to the next.
+    /// How long it is from one ping to the browser to the next. `timeout tunnel`
+    /// of the proxies depends on it: see `web/tls/haproxy.cfg`.
     pub ping_every: Duration,
     /// How long nothing may come from a browser, not even answers to pings.
     pub silent: Duration,
-    /// How long a browser may take nothing of what is sent to it.
+    /// How long a browser may take nothing of what is sent to it, and how long
+    /// it has for all that is left once the terminal has ended.
     pub stuck: Duration,
 }
 
@@ -145,6 +159,11 @@ pub async fn create(
     ApiJson(New { kind, name }): ApiJson<New>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     let system = systems::find(&state.pool, &user, SystemId(id)).await?;
+    // Until it is ready its disk is new, and may be destroyed.
+    let machine = machines::find(&state.pool, system.id).await?;
+    if machine.is_some_and(|machine| !machine.data_ready) {
+        return Err(ApiError::Conflict("the system is not ready yet".into()));
+    }
     check_text("name", &name, MAX_NAME)?;
     state
         .activity_limit
@@ -156,10 +175,15 @@ pub async fn create(
         let message = format!("there are already {MOST_PER_SYSTEM} terminals on this system");
         return Err(ApiError::Conflict(message));
     }
-    see_through(async move {
+    let git_problem = see_through(async move {
         let _turn = turn;
         let (actor, system) = authorize(&state, &user, system.id).await?;
-        let created = terminals::create(&agent, terminal, kind, &name).await;
+        // What they may use now, and not a moment longer than it takes.
+        let owner = system.owner_id;
+        let given = injection::for_terminal(&state, owner, system.id, Utc::now()).await?;
+        let git_problem = git_access::sync(&agent, &given.git).await?;
+        let created = terminals::create(&agent, terminal, kind, &name, &given).await;
+        drop(given);
         let result = match created {
             Ok(()) => Outcome::Ok,
             Err(_) => {
@@ -175,10 +199,12 @@ pub async fn create(
             let _ = terminals::end(&agent, terminal).await;
             return Err(error);
         }
-        Ok(created?)
-    })
-    .await?;
-    Ok((StatusCode::CREATED, Json(json!({ "id": terminal }))))
+        created?;
+        Ok(git_problem)
+    });
+    let git_problem = git_problem.await?;
+    let created = json!({ "id": terminal, "git_problem": git_problem });
+    Ok((StatusCode::CREATED, Json(created)))
 }
 
 pub async fn end(
@@ -310,6 +336,7 @@ pub async fn attach(
     user: CurrentUser,
     Named(system, terminal): Named,
     RawQuery(query): RawQuery,
+    place: Option<Extension<Place>>,
     upgrade: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
 ) -> Result<Response, ApiError> {
     // First, so that nobody else learns anything about it.
@@ -319,11 +346,14 @@ pub async fn attach(
     // A browser that leaves while it is being attached is noticed only after
     // that, and keeps its place until then: for up to about 35 seconds, if the
     // system does not answer.
-    let place = state.terminals.take(user.id).ok_or_else(|| {
+    let attached = state.terminals.take(user.id).ok_or_else(|| {
         ApiError::Conflict(format!(
             "you are already attached to {MOST_ATTACHED} terminals"
         ))
     })?;
+    let place = place.map(|Extension(place)| place).unwrap_or_default();
+    let attached = Arc::new(attached);
+    place.keep(attached.clone());
     let open = state.sockets.token();
     let upgrade = upgrade
         .max_message_size(MAX_MESSAGE)
@@ -340,10 +370,14 @@ pub async fn attach(
             size,
         };
         let (mut sink, mut stream) = socket.split();
-        let close = terminal.keep(&mut sink, &mut stream).await;
-        drop(place);
+        // Whatever it counts as, it does until its socket is closed: how long
+        // that takes is up to the browser.
+        let count = |room| place.becomes((room, attached));
+        let close = terminal.keep(&mut sink, &mut stream, count).await;
         if let (Some(close), Ok(socket)) = (close, sink.reunite(stream)) {
-            goodbye(socket, close, state.connect_timing.goodbye).await;
+            // On a slow link it may still be reading what was shown last: its
+            // socket has a little more time.
+            goodbye(socket, close, state.connect_timing.goodbye, || {}).await;
         }
         drop(open);
     }))
@@ -360,17 +394,29 @@ struct Wanted<'a> {
 
 impl Wanted<'_> {
     /// Sees an attached terminal through. Returns how to close the browser's
-    /// connection, or `None` if that is lost.
+    /// connection, or `None` if that is lost. The connection is one of requests
+    /// until there is room for a terminal, which is given to `count`.
     async fn keep(
         &self,
         sink: &mut SplitSink<WebSocket, Message>,
         stream: &mut SplitStream<WebSocket>,
+        count: impl FnOnce(TerminalRoom),
     ) -> Option<Close> {
         // When a person did something that the session does not know of yet.
         let used = watch::Sender::new(None);
         let attached = async {
-            match self.open().await {
-                Ok((agent, attached)) => self.join(agent, attached, sink, stream, &used).await,
+            // Kept to the end: what is still on its way to the browser when the
+            // stream is gone counts too.
+            let agent = self.state.hub.agent(self.system);
+            let room = agent.and_then(|agent| Ok((agent.terminal_room()?, agent)));
+            let (room, agent) = match room {
+                Ok(room) => room,
+                Err(ApiError::Unavailable(_)) => return Some(self.lost().await),
+                Err(error) => return Some(close_for(error)),
+            };
+            count(room.clone());
+            match self.open(&agent, room.clone()).await {
+                Ok(attached) => self.join(agent, attached, sink, stream, &used).await,
                 Err(ApiError::Unavailable(_)) => Some(self.lost().await),
                 Err(error) => Some(close_for(error)),
             }
@@ -427,17 +473,25 @@ impl Wanted<'_> {
     /// How to close when the system is gone. Blocking a user also ends the
     /// connections of their systems, and must not look like that.
     async fn lost(&self) -> Close {
-        match timeout(self.state.connect_timing.goodbye, self.check()).await {
+        match timeout(self.state.connect_timing.goodbye, self.check_lost()).await {
             Ok(Err(ApiError::Unauthenticated)) => OVER,
             Ok(Err(ApiError::NotFound)) => GONE,
             _ => LOST,
         }
     }
 
+    /// As [`Self::check`], and a system that is being deleted counts as gone.
+    async fn check_lost(&self) -> Result<(), ApiError> {
+        self.check().await?;
+        match jobs::unfinished(&self.state.pool, self.system).await? {
+            Some(job) if job.kind == JobKind::Delete => Err(ApiError::NotFound),
+            _ => Ok(()),
+        }
+    }
+
     /// Attaches to the terminal, if it is there.
-    async fn open(&self) -> Result<(AgentClient, Attached), ApiError> {
-        let agent = self.state.hub.agent(self.system)?;
-        let found = terminals::find(&agent, self.terminal).await?;
+    async fn open(&self, agent: &AgentClient, room: TerminalRoom) -> Result<Attached, ApiError> {
+        let found = terminals::find(agent, self.terminal).await?;
         let kind = found.ok_or(ApiError::NotFound)?;
         let (actor, system) = authorize(self.state, self.user, self.system).await?;
         // Not each time: a page attaches again by itself, and can do it as
@@ -451,8 +505,7 @@ impl Wanted<'_> {
             limit.attached(what, Instant::now().into_std());
         }
         let Size { cols, rows } = self.size;
-        let attached = terminals::attach(&agent, self.terminal, cols, rows).await?;
-        Ok((agent, attached))
+        Ok(terminals::attach(agent, room, self.terminal, cols, rows).await?)
     }
 
     /// Joins the terminal to the browser.
@@ -482,14 +535,17 @@ impl Wanted<'_> {
             let end = match terminals::find(&agent, self.terminal).await {
                 Ok(None) => Ok(code),
                 Ok(Some(_)) => Err(DETACHED),
-                Err(_) => match self.lost().await {
-                    LOST => Err(LOST),
+                Err(error) => match self.lost().await {
+                    // Or there was no room to ask.
+                    LOST => Err(close_for(error.into())),
                     close => return close,
                 },
             };
             // The browser first gets what still waits for it.
             let _ = exited.send(end);
-            pending().await
+            // But it could take for ever over that.
+            sleep(timing.stuck).await;
+            end.err().unwrap_or(GONE)
         };
         // Each goes on until all of them are dropped. So none is ever stopped
         // half-way in sending something and then started again.
@@ -508,6 +564,8 @@ fn close_for(error: ApiError) -> Close {
         ApiError::NotFound => GONE,
         ApiError::Unavailable(_) => LOST,
         ApiError::TooMany(_) => BUSY,
+        ApiError::Busy(_) => TOO_MUCH,
+        ApiError::Full => FULL,
         ApiError::Internal(cause) => {
             tracing::error!("cannot attach to a terminal: {cause:#}");
             OWN_FAULT

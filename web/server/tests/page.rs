@@ -12,10 +12,13 @@ use common::{send, Reply};
 
 /// Without a database: the page is the same for everybody.
 async fn get(path: &str) -> Reply {
+    ask(Request::get(path).body(Body::empty()).unwrap()).await
+}
+
+async fn ask(request: Request<Body>) -> Reply {
     let pool = PgPoolOptions::new()
         .connect_lazy("postgres://unused@127.0.0.1/unused")
         .unwrap();
-    let request = Request::get(path).body(Body::empty()).unwrap();
     send(&router(common::state(pool)), request).await
 }
 
@@ -29,6 +32,8 @@ async fn the_page_and_its_script_are_served_with_their_types() {
         ("/shell.js", "text/javascript; charset=utf-8"),
         ("/terminal", "text/html; charset=utf-8"),
         ("/terminal.js", "text/javascript; charset=utf-8"),
+        ("/manage.js", "text/javascript; charset=utf-8"),
+        ("/systems.js", "text/javascript; charset=utf-8"),
         ("/xterm.js", "text/javascript; charset=utf-8"),
         ("/xterm-addon-fit.js", "text/javascript; charset=utf-8"),
         ("/xterm.css", "text/css; charset=utf-8"),
@@ -39,6 +44,37 @@ async fn the_page_and_its_script_are_served_with_their_types() {
         let policy = &reply.headers[header::CONTENT_SECURITY_POLICY];
         assert!(policy.to_str().unwrap().contains("default-src 'self'"));
     }
+}
+
+/// Or a page that somebody opens after an update could run with a script of
+/// before it.
+#[tokio::test]
+async fn a_browser_asks_each_time_whether_its_copy_is_still_right() {
+    let mut tags = Vec::new();
+    for path in ["/", "/app.css", "/terminal", "/systems.js", "/xterm.js"] {
+        let reply = get(path).await;
+        assert_eq!(reply.headers[header::CACHE_CONTROL], "no-cache", "{path}");
+        let tag = reply.headers[header::ETAG].to_str().unwrap().to_owned();
+        for (known, status) in [
+            (tag.clone(), StatusCode::NOT_MODIFIED),
+            (format!("\"x\", W/{tag}"), StatusCode::NOT_MODIFIED),
+            ("\"x\"".into(), StatusCode::OK),
+        ] {
+            let request = Request::get(path).header(header::IF_NONE_MATCH, &known);
+            let reply = ask(request.body(Body::empty()).unwrap()).await;
+            assert_eq!(reply.status, status, "{path}: {known}");
+            assert_eq!(reply.body.is_empty(), status != StatusCode::OK);
+            assert_eq!(reply.headers[header::ETAG], tag);
+        }
+        tags.push(tag);
+    }
+    // Each answer of the API says the version that the page has.
+    let reply = get("/api/me").await;
+    let version = reply.headers["x-page-version"].to_str().unwrap();
+    assert_eq!(tags[0], format!("\"{version}\""));
+    let page = get("/terminal").await;
+    let meta = format!("<meta name=\"version\" content=\"{version}\">");
+    assert!(page.text().contains(&meta));
 }
 
 /// The ways to make HTML of a text, or to run it.
@@ -93,6 +129,8 @@ async fn the_pages_need_nothing_from_elsewhere() {
         "/shell.js",
         "/terminal",
         "/terminal.js",
+        "/manage.js",
+        "/systems.js",
         "/auth/callback",
     ] {
         let reply = get(path).await;
@@ -106,11 +144,103 @@ async fn the_pages_need_nothing_from_elsewhere() {
 /// What the provider, the service and a system say is only ever text.
 #[tokio::test]
 async fn the_scripts_make_no_html() {
-    for path in ["/app.js", "/shell.js", "/terminal.js"] {
+    for path in [
+        "/app.js",
+        "/shell.js",
+        "/terminal.js",
+        "/manage.js",
+        "/systems.js",
+    ] {
         let script = get(path).await;
         for unsafe_way in UNSAFE_WAYS {
             assert!(!script.text().contains(unsafe_way), "{path}: {unsafe_way}");
         }
+    }
+}
+
+/// Or it would say that the connection is lost, and ask whether the session is
+/// over.
+#[tokio::test]
+async fn the_page_says_why_it_is_not_attached() {
+    let script = get("/terminal.js").await;
+    for (code, text) in [
+        (4429, "Too much is going on on your systems."),
+        (4503, "The system is not connected."),
+        (4513, "The service is full."),
+    ] {
+        let case = format!("case {code}:\n      attachLater(mine, \"{text}\");");
+        assert!(script.text().contains(&case), "{code}");
+    }
+}
+
+/// An owner is told of a state in words, not in the API's.
+#[tokio::test]
+async fn the_page_has_words_for_every_state_and_step() {
+    use triple_c_web::machines::SystemState::*;
+    let script = get("/systems.js").await;
+    let has = |name: &str| script.text().contains(&format!("\n  [\"{name}\", "));
+    for state in [
+        Creating,
+        Starting,
+        Running,
+        Unreachable,
+        Stopping,
+        Stopped,
+        Rebuilding,
+        Deleting,
+        Failed,
+    ] {
+        assert!(has(state.as_str()), "{}", state.as_str());
+    }
+    let steps = steps(include_str!("../src/machines/create.rs"), "const ASKED");
+    assert_eq!(steps.len(), 9, "{steps:?}");
+    for step in steps {
+        assert!(has(step), "{step}");
+    }
+    // It says which step of how many this is, so these are in their order.
+    let steps = self::steps(
+        include_str!("../src/machines/rebuild.rs"),
+        "// What is noted",
+    );
+    let named = |map: &str| -> Vec<&str> {
+        let (_, map) = script
+            .text()
+            .split_once(&format!("const {map} = new Map([\n"))
+            .unwrap();
+        let (map, _) = map.split_once("\n]);").unwrap();
+        map.lines()
+            .map(|line| line.split('"').nth(1).unwrap())
+            .collect()
+    };
+    assert_eq!([named("REBUILD"), named("GOING_BACK")].concat(), steps);
+    assert_eq!(named("GOING_BACK")[0], "shut_out");
+}
+
+/// Those that a job's source names, up to `end`: what follows is what it notes.
+fn steps(source: &'static str, end: &str) -> Vec<&'static str> {
+    let (names, _) = source.split_once(end).unwrap();
+    names
+        .lines()
+        .filter_map(|line| line.strip_prefix("const ")?.split('"').nth(1))
+        .collect()
+}
+
+/// Everything else counts as use of the session, which would then not end while
+/// the page is open.
+#[tokio::test]
+async fn the_page_asks_by_itself_only_for_what_is_no_use_of_the_session() {
+    let script = get("/systems.js").await;
+    let looks: Vec<&str> = script
+        .text()
+        .split("async function look")
+        .skip(1)
+        .map(|rest| rest.split_once("\n}\n").unwrap().0)
+        .collect();
+    assert_eq!(looks.len(), 2);
+    for call in looks.iter().flat_map(|look| look.split("ask(").skip(1)) {
+        let (path, _) = call.split_once(')').unwrap();
+        let paths = [r#""/api/systems""#, "path"];
+        assert!(paths.contains(&path), "{path}");
     }
 }
 
@@ -126,6 +256,8 @@ async fn only_the_terminal_page_allows_inline_styles_and_none_inline_scripts() {
         "/auth/callback",
         "/terminal",
         "/terminal.js",
+        "/manage.js",
+        "/systems.js",
         "/terminal/",
         "/x",
     ] {
@@ -160,6 +292,8 @@ async fn the_terminal_page_has_its_scripts_and_nothing_inline() {
         "/xterm-addon-fit.js",
         "/shell.js",
         "/terminal.js",
+        "/manage.js",
+        "/systems.js",
     ];
     assert_eq!(page.matches("<script").count(), scripts.len());
     for script in scripts {

@@ -12,7 +12,9 @@
 //! 16 KiB for the head of its answer and 16 KiB for a small body, a terminal
 //! two messages of [`MAX_PIECE`], and a command about 2.5 MiB, if its answer is
 //! as long as it may be and made of empty chunks: that is why only
-//! [`MOST_COMMANDS`] run at once on a connection.
+//! [`MOST_COMMANDS`] run at once on a connection. Most of that is there only
+//! while the answer is read, which waits for nothing; until then it is 540 KiB.
+//! How many requests there can be at once is [`crate::hub`]'s to say.
 
 use std::borrow::Cow;
 use std::convert::Infallible;
@@ -41,6 +43,7 @@ use tokio_tungstenite::{client_async_with_config, WebSocketStream};
 use triple_c_mux::{Kind, MuxStream, Opener};
 
 use crate::error::ApiError;
+use crate::hub::{Streams, TerminalRoom};
 
 /// The most output of a command that [`AgentClient::exec`] takes, whatever its
 /// caller allows.
@@ -74,12 +77,17 @@ impl AgentToken {
 pub enum AgentError {
     /// The connection to the system has ended.
     NotConnected,
-    /// As many streams are open on the connection as there can be.
+    /// As many streams are open as there can be on the connection or for its
+    /// user.
     Busy,
+    /// As many are open as there can be in all, whoever's they are.
+    Full,
     TimedOut,
     TooMuchOutput,
     /// The agent answered with this status.
     Refused(u16),
+    /// Tokens that git had before are still there, so nothing may start.
+    OldTokens,
     /// The agent could not start a terminal's command.
     NotStarted,
     /// The answer broke off or makes no sense. That can also be the first sign
@@ -91,13 +99,26 @@ impl AgentError {
     fn message(self) -> &'static str {
         match self {
             AgentError::NotConnected => "the system is not connected",
-            AgentError::Busy => "too much is going on on the system; try again later",
+            AgentError::Busy => "too much is going on on your systems; try again later",
+            AgentError::Full => "the service is full; try again later",
             AgentError::TimedOut => "the system did not answer in time",
             AgentError::TooMuchOutput => "the system sent too much output",
             AgentError::Refused(_) => "the system refused the request",
+            AgentError::OldTokens => {
+                "the old git tokens could not be removed from the system; restart it and try again"
+            }
             AgentError::NotStarted => "the system could not start the command",
             AgentError::Broken => "the system did not answer as expected",
         }
+    }
+}
+
+impl AgentError {
+    /// Whether the agent could not be asked, or went away meanwhile: something
+    /// that time may change.
+    pub fn is_out_of_reach(self) -> bool {
+        use AgentError::{Busy, Full, NotConnected};
+        matches!(self, NotConnected | Busy | Full)
     }
 }
 
@@ -111,7 +132,11 @@ impl std::error::Error for AgentError {}
 
 impl From<AgentError> for ApiError {
     fn from(error: AgentError) -> ApiError {
-        ApiError::Unavailable(error.message())
+        match error {
+            AgentError::Busy => ApiError::Busy(error.message()),
+            AgentError::Full => ApiError::Full,
+            _ => ApiError::Unavailable(error.message()),
+        }
     }
 }
 
@@ -185,15 +210,17 @@ impl ExecId {
 #[derive(Clone)]
 pub struct AgentClient {
     opener: Opener,
+    streams: Streams,
     token: Weak<AgentToken>,
     commands: Arc<Semaphore>,
 }
 
 impl AgentClient {
     /// Of a new connection.
-    pub(crate) fn new(opener: Opener, token: &Arc<AgentToken>) -> AgentClient {
+    pub(crate) fn new(opener: Opener, token: &Arc<AgentToken>, streams: Streams) -> AgentClient {
         AgentClient {
             opener,
+            streams,
             token: Arc::downgrade(token),
             commands: Arc::new(Semaphore::new(MOST_COMMANDS)),
         }
@@ -231,9 +258,27 @@ impl AgentClient {
         within(COMMAND_TIMEOUT, run).await
     }
 
-    /// Starts a command on a terminal of its own.
+    /// Room for a terminal, for [`AgentClient::attach_in`].
+    pub fn terminal_room(&self) -> Result<TerminalRoom, AgentError> {
+        self.streams.take_terminal()
+    }
+
+    /// [`AgentClient::attach_in`], in room that lasts as long as the stream.
     pub async fn attach(
         &self,
+        spec: &ExecSpec,
+        cols: u16,
+        rows: u16,
+    ) -> Result<Attached, AgentError> {
+        self.attach_in(self.terminal_room()?, spec, cols, rows)
+            .await
+    }
+
+    /// Starts a command on a terminal of its own. `room` is taken for at least
+    /// as long as its stream holds anything.
+    pub async fn attach_in(
+        &self,
+        room: TerminalRoom,
         spec: &ExecSpec,
         cols: u16,
         rows: u16,
@@ -251,7 +296,7 @@ impl AgentClient {
                 .max_write_buffer_size(4 * MAX_PIECE)
                 .max_message_size(Some(MAX_PIECE))
                 .max_frame_size(Some(MAX_PIECE));
-            let stream = self.stream().await?;
+            let stream = self.stream(room).await?;
             let (mut socket, _) = client_async_with_config(request, stream, Some(config))
                 .await
                 .map_err(|error| match error {
@@ -292,8 +337,9 @@ impl AgentClient {
         Ok(token.0.clone())
     }
 
-    async fn stream(&self) -> Result<MuxStream, AgentError> {
-        self.opener.open(Kind::Agent).await.map_err(|error| {
+    async fn stream(&self, room: impl Send + Sync + 'static) -> Result<MuxStream, AgentError> {
+        let stream = self.opener.open_with(Kind::Agent, room).await;
+        stream.map_err(|error| {
             if error.kind() == std::io::ErrorKind::QuotaExceeded {
                 return AgentError::Busy;
             }
@@ -326,7 +372,7 @@ impl AgentClient {
             .header(AUTHORIZATION, self.token()?)
             .body(Full::new(Bytes::from(body)))
             .map_err(|_| AgentError::Broken)?;
-        let stream = TokioIo::new(self.stream().await?);
+        let stream = TokioIo::new(self.stream(self.streams.take()?).await?);
         let (mut sender, connection) = http1::Builder::new()
             .max_buf_size(MAX_SMALL)
             .handshake(stream)
@@ -340,7 +386,8 @@ impl AgentClient {
             }
             let mut body = pin!(answer.into_body());
             // Copied, since each of many tiny pieces would keep a whole buffer.
-            let mut received = Vec::new();
+            // At once as large as it can get, since growing it takes twice that.
+            let mut received = Vec::with_capacity(most);
             while let Some(frame) = body.frame().await {
                 let frame = frame.map_err(|_| self.broken())?;
                 let data = frame.data_ref().map_or(&[][..], |data| data);
@@ -498,4 +545,27 @@ where
         Message::Close(_) => return None,
         _ => Said::Other,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_what_time_may_change_is_out_of_reach() {
+        use AgentError::*;
+        for (error, is) in [
+            (NotConnected, true),
+            (Busy, true),
+            (Full, true),
+            (TimedOut, false),
+            (TooMuchOutput, false),
+            (Refused(500), false),
+            (OldTokens, false),
+            (NotStarted, false),
+            (Broken, false),
+        ] {
+            assert_eq!(error.is_out_of_reach(), is, "{error:?}");
+        }
+    }
 }

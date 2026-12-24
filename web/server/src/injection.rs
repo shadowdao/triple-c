@@ -1,0 +1,548 @@
+//! Which secrets a new terminal is given, and what becomes of them there.
+//!
+//! The owner chooses secrets for each system; required ones come by
+//! themselves. What was chosen is only a wish: at the start of each terminal
+//! the database is asked what the owner may use at that moment.
+//!
+//! **A value leaves this service in one way: in the environment of the request
+//! that starts a terminal**, or of the one that writes git's file. It is never
+//! part of a command, which everybody on a system can read.
+
+use std::collections::HashSet;
+use std::fmt;
+
+use anyhow::{anyhow, Context, Result};
+use chrono::{DateTime, Utc};
+use serde_json::Value;
+use sqlx::{PgExecutor, Postgres, Transaction};
+use uuid::Uuid;
+use zeroize::Zeroizing;
+
+use crate::agent::AgentError;
+use crate::error::ApiError;
+use crate::git_access::{self, GitLogin};
+use crate::memory::{NoPlace, Taken};
+use crate::secrets::{self, variable_rule, Scope, SecretStore, SecretValue, SecretView};
+use crate::secrets::{VariableRule, MAX_CHOSEN};
+use crate::systems::SystemId;
+use crate::AppState;
+
+/// The most that all values of a terminal can be together, as JSON writes them:
+/// that is how they are sent.
+pub const MOST: usize = 256 * 1024;
+/// More than this takes one of the few places in [`crate::memory::Large`].
+const SMALL: usize = 16 * 1024;
+
+/// What a terminal is given.
+#[derive(Default)]
+pub struct Injected {
+    /// `NAME=value`.
+    pub env: Vec<Zeroizing<String>>,
+    pub git: Vec<GitLogin>,
+    pub withheld: Vec<Withheld>,
+    /// Until this is dropped.
+    _room: Option<Taken>,
+}
+
+impl fmt::Debug for Injected {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Injected")
+            .field("env", &self.env.len())
+            .field("git", &self.git.len())
+            .field("withheld", &self.withheld)
+            .finish()
+    }
+}
+
+/// A secret that was chosen or is required, and is not given all the same.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Withheld {
+    pub secret: Uuid,
+    pub reason: &'static str,
+}
+
+/// A secret that was chosen for a system or is required.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Listed {
+    pub id: Uuid,
+    /// `None` if the owner may not use it now: then it is not for them to see
+    /// what it is.
+    pub secret: Option<SecretView>,
+    pub chosen: bool,
+    /// Why no terminal gets it, if none does.
+    pub withheld: Option<&'static str>,
+    /// What else there is to know about it.
+    pub remark: Option<&'static str>,
+}
+
+const NOT_USABLE: &str = "you cannot use it at the moment";
+const SHARED_BEDROCK: &str = "a shared AWS credential for Bedrock is not given to systems";
+const RESERVED: &str = "nobody may set its variable";
+const NEEDS_ADMIN: &str = "only an admin may set its variable: an admin must save its value again";
+const SAME_VARIABLE: &str = "another secret sets the same variable";
+const SAME_ACCOUNT: &str = "another secret signs Claude in";
+const SAME_LOGIN: &str = "another secret is for the same git host and user name";
+const NO_ROOM: &str = "there is no room for it: the secrets of a terminal can be 256 KiB \
+                       together, and git tokens 96 KiB";
+const CHANGED: &str = "it was being changed";
+const UNREADABLE: &str = "it cannot be read: save its value again";
+const SECOND_FOR_HOST: &str = "another secret for this git host comes first: git uses this one \
+                               only where the repository's URL has its user name";
+
+/// The variables that a secret of this kind and with this metadata sets.
+pub fn variables<'a>(kind: &str, meta: &'a Value) -> Vec<&'a str> {
+    match kind {
+        "anthropic_api_key" => vec!["ANTHROPIC_API_KEY"],
+        "bedrock" => vec![
+            "CLAUDE_CODE_USE_BEDROCK",
+            "AWS_ACCESS_KEY_ID",
+            "AWS_SECRET_ACCESS_KEY",
+            "AWS_REGION",
+        ],
+        "env" => meta["variable"].as_str().into_iter().collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Whether it is what Claude signs in with.
+fn signs_in(secret: &SecretView) -> bool {
+    matches!(&*secret.kind, "anthropic_api_key" | "bedrock")
+}
+
+/// Why no system may have this secret, whatever else there is.
+fn never(secret: &SecretView) -> Option<&'static str> {
+    if secret.kind == "bedrock" && !matches!(secret.scope, Scope::User(_)) {
+        return Some(SHARED_BEDROCK);
+    }
+    // Those of an API key or a Bedrock credential follow from its kind.
+    let variable = (secret.kind == "env").then(|| secret.meta["variable"].as_str())?;
+    let Some(variable) = variable else {
+        return Some(RESERVED);
+    };
+    match variable_rule(variable) {
+        VariableRule::Nobody => Some(RESERVED),
+        VariableRule::AdminIfShared
+            if matches!(secret.scope, Scope::Team(_)) && !secret.set_by_admin =>
+        {
+            Some(NEEDS_ADMIN)
+        }
+        _ => None,
+    }
+}
+
+/// How often everything is looked at again because a secret changed meanwhile.
+const ROUNDS: usize = 3;
+
+/// Where one comes among those that are in each other's way: the owner's own
+/// first, then a global one, then a team's, and among equals the first by name.
+fn rank(secret: &SecretView) -> (u8, &str, Uuid) {
+    let of_scope = match secret.scope {
+        Scope::User(_) => 0,
+        Scope::Global => 1,
+        Scope::Team(_) => 2,
+    };
+    (of_scope, &secret.name, secret.id)
+}
+
+/// Says of each secret that was chosen for a system of `owner` or is required
+/// whether a terminal gets it that starts at `now`, and gives those to `given`
+/// if there is one. Of values it holds one at a time otherwise.
+async fn judge(
+    state: &AppState,
+    owner: Uuid,
+    system: SystemId,
+    now: DateTime<Utc>,
+    mut given: Option<&mut Injected>,
+) -> Result<Vec<Listed>, ApiError> {
+    for round in 1.. {
+        let given = given.as_deref_mut();
+        let judged = judge_once(state, owner, system, now, given, round == ROUNDS).await?;
+        if let Some(listed) = judged {
+            return Ok(listed);
+        }
+    }
+    unreachable!("the last round always says something")
+}
+
+/// The secrets that were chosen for a system, also those that its owner may not
+/// use any more.
+pub async fn chosen(db: impl PgExecutor<'_>, system: SystemId) -> Result<Vec<Uuid>> {
+    sqlx::query_scalar(
+        "SELECT secret_id FROM system_secrets WHERE system_id = $1 ORDER BY secret_id",
+    )
+    .bind(system)
+    .fetch_all(db)
+    .await
+    .context("cannot look up the secrets of a system")
+}
+
+/// `None` if a secret changed meanwhile, unless this is the last round.
+async fn judge_once(
+    state: &AppState,
+    owner: Uuid,
+    system: SystemId,
+    now: DateTime<Utc>,
+    mut given: Option<&mut Injected>,
+    is_last: bool,
+) -> Result<Option<Vec<Listed>>, ApiError> {
+    if let Some(given) = given.as_deref_mut() {
+        *given = Injected::default();
+    }
+    let chosen = chosen(&state.pool, system).await?;
+    let mut wanted = secrets::usable_by(&state.pool, owner, now).await?;
+    wanted.retain(|secret| secret.required || chosen.contains(&secret.id));
+    wanted.sort_by(|a, b| rank(a).cmp(&rank(b)));
+
+    let mut listed = Vec::new();
+    // The variables, in capitals, and the logins for git so far.
+    let mut taken = HashSet::new();
+    let mut logins: Vec<(String, String)> = Vec::new();
+    let mut is_signed_in = false;
+    let (mut size, mut size_of_git) = (0, 0);
+    for secret in wanted {
+        let names = variables(&secret.kind, &secret.meta);
+        let names: Vec<String> = names.iter().map(|n| n.to_ascii_uppercase()).collect();
+        let login = git_login(&secret);
+        let mut withheld = never(&secret)
+            .or_else(|| (signs_in(&secret) && is_signed_in).then_some(SAME_ACCOUNT))
+            .or_else(|| {
+                let is_taken = names.iter().any(|name| taken.contains(name));
+                is_taken.then_some(SAME_VARIABLE)
+            })
+            .or_else(|| {
+                let is_taken = login.as_ref().is_some_and(|login| logins.contains(login));
+                is_taken.then_some(SAME_LOGIN)
+            });
+        let mut value = None;
+        if withheld.is_none() {
+            match read(state, &secret).await? {
+                Ok(read) => value = Some(read),
+                Err(_) if !is_last => return Ok(None),
+                Err(reason) => withheld = Some(reason),
+            }
+        }
+        if let Some(value) = value {
+            let (more, more_of_git) = sizes(&value);
+            if size + more > MOST || size_of_git + more_of_git > git_access::MOST {
+                withheld = Some(NO_ROOM);
+            } else {
+                size += more;
+                size_of_git += more_of_git;
+                if let Some(given) = given.as_deref_mut() {
+                    if size > SMALL && given._room.is_none() {
+                        given._room = Some(room(state, owner)?);
+                    }
+                    given.add(value);
+                }
+            }
+        }
+        let mut remark = None;
+        if let Some(reason) = withheld {
+            if let Some(given) = given.as_deref_mut() {
+                let secret = secret.id;
+                given.withheld.push(Withheld { secret, reason });
+            }
+        } else {
+            is_signed_in |= signs_in(&secret);
+            taken.extend(names);
+            if let Some(login) = login {
+                let is_second = logins.iter().any(|(host, _)| *host == login.0);
+                remark = is_second.then_some(SECOND_FOR_HOST);
+                logins.push(login);
+            }
+        }
+        listed.push(Listed {
+            id: secret.id,
+            chosen: chosen.contains(&secret.id),
+            secret: Some(secret),
+            withheld,
+            remark,
+        });
+    }
+    for id in chosen {
+        if listed.iter().all(|secret| secret.id != id) {
+            let reason = NOT_USABLE;
+            if let Some(given) = given.as_deref_mut() {
+                given.withheld.push(Withheld { secret: id, reason });
+            }
+            listed.push(Listed {
+                id,
+                secret: None,
+                chosen: true,
+                withheld: Some(reason),
+                remark: None,
+            });
+        }
+    }
+    Ok(Some(listed))
+}
+
+/// The value, or why there is none that belongs to what was judged.
+async fn read(
+    state: &AppState,
+    secret: &SecretView,
+) -> Result<Result<SecretValue, &'static str>, ApiError> {
+    match state.secrets.get(secret.id).await {
+        Ok(value) if value.meta() == secret.meta => Ok(Ok(value)),
+        Ok(_) => Ok(Err(CHANGED)),
+        // The database. Nothing is known of the secret.
+        Err(error) if error.is::<sqlx::Error>() => Err(error.into()),
+        // It was deleted, or cannot be opened.
+        Err(error) => {
+            tracing::warn!("a terminal goes without a secret: {error:#}");
+            Ok(Err(UNREADABLE))
+        }
+    }
+}
+
+/// The host as git asks for it, and the user name.
+fn git_login(secret: &SecretView) -> Option<(String, String)> {
+    let of = |field| secret.meta[field].as_str();
+    let is_git = secret.kind == "git";
+    let (host, username) = of("host").zip(of("username")).filter(|_| is_git)?;
+    Some((git_access::plain_host(host), username.into()))
+}
+
+/// How much of the room for all values this takes, and of that for git's.
+fn sizes(value: &SecretValue) -> (usize, usize) {
+    let pair = |name: &str, value: &str| name.len() + 1 + json_size(value);
+    match value {
+        SecretValue::AnthropicApiKey { key } => (pair("ANTHROPIC_API_KEY", key), 0),
+        SecretValue::Bedrock {
+            access_key_id,
+            secret_access_key,
+            region,
+        } => {
+            let size = pair("CLAUDE_CODE_USE_BEDROCK", "1")
+                + pair("AWS_ACCESS_KEY_ID", access_key_id)
+                + pair("AWS_SECRET_ACCESS_KEY", secret_access_key)
+                + pair("AWS_REGION", region);
+            (size, 0)
+        }
+        SecretValue::Env { variable, value } => (pair(variable, value), 0),
+        SecretValue::Git {
+            host,
+            username,
+            token,
+        } => {
+            let size = git_access::line_size(host, username, token);
+            (size, size)
+        }
+    }
+}
+
+/// The secrets that were chosen for a system of `owner`, and the required ones,
+/// with what would become of each in a terminal that starts at `now`.
+pub async fn listed(
+    state: &AppState,
+    owner: Uuid,
+    system: SystemId,
+    now: DateTime<Utc>,
+) -> Result<Vec<Listed>, ApiError> {
+    judge(state, owner, system, now, None).await
+}
+
+/// What a terminal on this system is given that starts at `now`. Ask right
+/// before it starts, and once for each. Not found if the system is not
+/// `owner`'s, and forbidden while they are blocked. What does not go together
+/// or does not fit is withheld: that never keeps a terminal from starting.
+pub async fn for_terminal(
+    state: &AppState,
+    owner: Uuid,
+    system: SystemId,
+    now: DateTime<Utc>,
+) -> Result<Injected, ApiError> {
+    let is_blocked: Option<bool> = sqlx::query_scalar(
+        "SELECT u.blocked FROM systems s JOIN users u ON u.id = s.owner_id
+         WHERE s.id = $1 AND s.owner_id = $2",
+    )
+    .bind(system)
+    .bind(owner)
+    .fetch_optional(&state.pool)
+    .await
+    .context("cannot look up a system's owner")?;
+    if is_blocked.ok_or(ApiError::NotFound)? {
+        return Err(ApiError::Forbidden);
+    }
+    let mut injected = Injected::default();
+    judge(state, owner, system, now, Some(&mut injected)).await?;
+    Ok(injected)
+}
+
+fn room(state: &AppState, owner: Uuid) -> Result<Taken, ApiError> {
+    state.large.take(owner).map_err(|why| match why {
+        NoPlace::OfUser => AgentError::Busy.into(),
+        NoPlace::AtAll => {
+            state.hub.full().note("terminals with many secrets");
+            ApiError::Full
+        }
+    })
+}
+
+impl Injected {
+    /// Adds what the value is for a terminal.
+    fn add(&mut self, value: SecretValue) {
+        match value {
+            SecretValue::AnthropicApiKey { key } => {
+                self.env.push(pair("ANTHROPIC_API_KEY", &key));
+            }
+            SecretValue::Bedrock {
+                access_key_id,
+                secret_access_key,
+                region,
+            } => self.env.extend([
+                pair("CLAUDE_CODE_USE_BEDROCK", "1"),
+                pair("AWS_ACCESS_KEY_ID", &access_key_id),
+                pair("AWS_SECRET_ACCESS_KEY", &secret_access_key),
+                pair("AWS_REGION", &region),
+            ]),
+            SecretValue::Env { variable, value } => self.env.push(pair(&variable, &value)),
+            SecretValue::Git {
+                host,
+                username,
+                token,
+            } => self.git.push(GitLogin {
+                host,
+                username,
+                token,
+            }),
+        }
+    }
+}
+
+/// `name=value`, without a copy left behind by a text that grew.
+fn pair(name: &str, value: &str) -> Zeroizing<String> {
+    let mut pair = Zeroizing::new(String::with_capacity(name.len() + 1 + value.len()));
+    pair.push_str(name);
+    pair.push('=');
+    pair.push_str(value);
+    pair
+}
+
+/// How many bytes JSON makes of a text.
+fn json_size(text: &str) -> usize {
+    let each = text.bytes().map(|byte| match byte {
+        b'"' | b'\\' | b'\n' | b'\r' | b'\t' | 8 | 12 => 2,
+        0..=31 => 6,
+        _ => 1,
+    });
+    each.sum()
+}
+
+/// The secrets with these IDs, if `owner` may choose them together for a system
+/// at `now`: not found if they cannot use one, and a conflict if two are in
+/// each other's way or none of their systems could have one.
+///
+/// Pass the transaction of the change, after
+/// [`crate::auth::authorize_change`] and before anything of the system is
+/// locked. Until it ends none of them can be deleted.
+pub async fn choose(
+    tx: &mut Transaction<'_, Postgres>,
+    owner: Uuid,
+    ids: &[Uuid],
+    now: DateTime<Utc>,
+) -> Result<Vec<SecretView>, ApiError> {
+    if ids.len() > MAX_CHOSEN {
+        let reason = format!("a system can have at most {MAX_CHOSEN} secrets");
+        return Err(ApiError::Invalid(reason));
+    }
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    sqlx::query("SELECT 1 FROM secrets WHERE id = ANY($1) ORDER BY id FOR KEY SHARE")
+        .bind(ids)
+        .execute(&mut **tx)
+        .await
+        .context("cannot lock secrets")?;
+    let mut chosen = secrets::usable_by(&mut **tx, owner, now).await?;
+    chosen.retain(|secret| ids.contains(&secret.id));
+    let is_missing = |id: &Uuid| chosen.iter().all(|secret| secret.id != *id);
+    if ids.iter().any(is_missing) {
+        return Err(ApiError::NotFound);
+    }
+    let shared = |secret: &&SecretView| never(secret) == Some(SHARED_BEDROCK);
+    if let Some(secret) = chosen.iter().find(shared) {
+        return Err(ApiError::Conflict(format!(
+            "\"{}\" cannot be chosen: {SHARED_BEDROCK}",
+            secret.name
+        )));
+    }
+    for (index, one) in chosen.iter().enumerate() {
+        for other in &chosen[index + 1..] {
+            if let Some(why) = clash(one, other) {
+                let (one, other) = (&one.name, &other.name);
+                return Err(ApiError::Conflict(format!(
+                    "\"{one}\" and \"{other}\" {why}; choose one of them"
+                )));
+            }
+        }
+    }
+    Ok(chosen)
+}
+
+/// What two secrets are in each other's way about.
+fn clash(one: &SecretView, other: &SecretView) -> Option<String> {
+    if signs_in(one) && signs_in(other) {
+        return Some("both sign Claude in".into());
+    }
+    let others = variables(&other.kind, &other.meta);
+    let same = variables(&one.kind, &one.meta)
+        .into_iter()
+        .find(|name| others.iter().any(|other| name.eq_ignore_ascii_case(other)))?;
+    Some(format!("both set the variable {same}"))
+}
+
+/// Makes `chosen` the secrets of the system, whose row must be locked or new.
+pub async fn save(
+    tx: &mut Transaction<'_, Postgres>,
+    system: SystemId,
+    chosen: &[SecretView],
+) -> Result<()> {
+    let ids: Vec<Uuid> = chosen.iter().map(|secret| secret.id).collect();
+    sqlx::query("DELETE FROM system_secrets WHERE system_id = $1 AND secret_id <> ALL($2)")
+        .bind(system)
+        .bind(&ids)
+        .execute(&mut **tx)
+        .await
+        .context("cannot change the secrets of a system")?;
+    sqlx::query(
+        "INSERT INTO system_secrets (system_id, secret_id) SELECT $1, unnest($2::uuid[])
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(system)
+    .bind(&ids)
+    .execute(&mut **tx)
+    .await
+    .map_err(|error| anyhow!(error).context("cannot save the secrets of a system"))?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_size_is_what_json_writes() {
+        let text: String = (0..=0x7f)
+            .map(char::from)
+            .chain("é\u{2028}😀".chars())
+            .collect();
+        let json = serde_json::to_string(&text).unwrap();
+        assert_eq!(json_size(&text), json.len() - 2);
+    }
+
+    #[test]
+    fn values_are_in_no_debug_text() {
+        let secret = || Zeroizing::new("marker".to_owned());
+        let mut injected = Injected::default();
+        injected.add(SecretValue::AnthropicApiKey { key: secret() });
+        injected.add(SecretValue::Git {
+            host: "git.example.com".into(),
+            username: "bot".into(),
+            token: secret(),
+        });
+        let debug = format!("{injected:?} {injected:#?} {:?}", injected.git);
+        assert!(debug.contains("git.example.com"), "{debug}");
+        assert!(!debug.contains("marker"), "{debug}");
+    }
+}

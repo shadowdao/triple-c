@@ -3322,6 +3322,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.3",
+ "socket2",
  "sqlx",
  "tokio",
  "tokio-tungstenite",
@@ -3351,6 +3352,7 @@ dependencies = [
  "triple-c-mux",
  "triple-c-web",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]

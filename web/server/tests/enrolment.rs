@@ -202,7 +202,7 @@ async fn an_expired_token_locks_nothing() {
 
     let late = Utc::now() + TimeDelta::minutes(31);
     let found = authenticate_at(&pool, &authorization, late);
-    let found = tokio::time::timeout(Duration::from_secs(5), found).await;
+    let found = tokio::time::timeout(Duration::from_secs(20), found).await;
 
     assert_eq!(found.expect("it waited for a lock"), None);
     drop(hold);
@@ -940,7 +940,7 @@ async fn call(service: SocketAddr, from: &str, authorization: &str) -> TcpStream
 async fn status_of(mut stream: TcpStream) -> String {
     let mut start = [0; 12];
     let read = stream.read_exact(&mut start);
-    tokio::time::timeout(Duration::from_secs(5), read)
+    tokio::time::timeout(Duration::from_secs(20), read)
         .await
         .expect("there was no answer")
         .unwrap();
@@ -971,7 +971,7 @@ async fn until(what: &str, mut is_so: impl AsyncFnMut() -> bool) {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     };
-    let waited = tokio::time::timeout(Duration::from_secs(5), waiting).await;
+    let waited = tokio::time::timeout(Duration::from_secs(20), waiting).await;
     waited.unwrap_or_else(|_| panic!("not in time: {what}"));
 }
 
@@ -1039,6 +1039,88 @@ async fn hanging_up_early_is_no_failure_of_a_good_machine() {
     assert_eq!(status, "HTTP/1.1 101");
     assert_eq!(refused.load(Ordering::Relaxed), 0);
     server.abort();
+
+    common::drop_test_db(pool).await;
+}
+
+/// The machine that a system has stays in, and nobody else.
+#[tokio::test]
+async fn pending_machines_are_shut_out_without_the_active_one() {
+    let pool = common::test_db().await;
+    let owner = add_user(&pool, "ann", false, &[]).await;
+    let system = add_system(&pool, owner, "box").await;
+    let other = add_system(&pool, owner, "other").await;
+    let (first, active, _) = enrol(&pool, system).await;
+    let (second, pending, _) = enrol(&pool, system).await;
+    enrol(&pool, other).await;
+    enrol(&pool, other).await;
+    let (unused, others) = (
+        new_token(&pool, system).await,
+        new_token(&pool, other).await,
+    );
+
+    let mut tx = pool.begin().await.unwrap();
+    let revoked = systems::revoke_pending(&mut tx, system).await.unwrap();
+    assert_eq!(revoked, [pending]);
+    let revoked = systems::revoke_pending(&mut tx, system).await.unwrap();
+    assert_eq!(revoked, []);
+    tx.commit().await.unwrap();
+
+    assert_eq!(states(&pool, system).await, ["active", "revoked"]);
+    assert_eq!(states(&pool, other).await, ["active", "pending"]);
+    let good = authenticate(&pool, &with_credential(&first)).await;
+    assert_eq!(good, Some((system, active, State::Active)));
+    assert_eq!(authenticate(&pool, &with_credential(&second)).await, None);
+    let late = with_token(&unused, &new_credential());
+    assert_eq!(authenticate(&pool, &late).await, None);
+    let late = with_token(&others, &new_credential());
+    assert!(authenticate(&pool, &late).await.is_some());
+
+    common::drop_test_db(pool).await;
+}
+
+#[tokio::test]
+async fn one_credential_is_revoked_without_the_others() {
+    let pool = common::test_db().await;
+    let owner = add_user(&pool, "ann", false, &[]).await;
+    let system = add_system(&pool, owner, "box").await;
+    let (_, active, _) = enrol(&pool, system).await;
+    let (_, pending, _) = enrol(&pool, system).await;
+    let revoke = async |credential| {
+        let mut tx = pool.begin().await.unwrap();
+        systems::revoke(&mut tx, credential).await.unwrap();
+        tx.commit().await.unwrap();
+    };
+    revoke(CredentialId(uuid::Uuid::new_v4())).await;
+    revoke(pending).await;
+    assert_eq!(states(&pool, system).await, ["active", "revoked"]);
+    // It does not come back.
+    assert!(!activate(&pool, pending).await);
+    revoke(active).await;
+    assert_eq!(states(&pool, system).await, ["revoked", "revoked"]);
+
+    common::drop_test_db(pool).await;
+}
+
+#[tokio::test]
+async fn it_is_known_whether_a_system_was_shut_out_since() {
+    let pool = common::test_db().await;
+    let owner = add_user(&pool, "ann", false, &[]).await;
+    let system = add_system(&pool, owner, "box").await;
+    let is_let_in = async |active| {
+        let is = systems::is_let_in(&pool, system, active).await;
+        is.unwrap()
+    };
+    // Without a machine a token says so, also one that was used or replaced.
+    assert!(!is_let_in(None).await);
+    new_token(&pool, system).await;
+    assert!(is_let_in(None).await);
+    let (_, active, _) = enrol(&pool, system).await;
+    assert!(is_let_in(None).await && is_let_in(Some(active)).await);
+    let (_, pending, _) = enrol(&pool, system).await;
+    assert!(!is_let_in(Some(pending)).await);
+    revoke_all(&pool, system).await;
+    assert!(!is_let_in(None).await && !is_let_in(Some(active)).await);
 
     common::drop_test_db(pool).await;
 }

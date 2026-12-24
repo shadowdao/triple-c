@@ -8,13 +8,14 @@ use axum::Router;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use chrono::{DateTime, TimeDelta, Utc};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use triple_c_web::agent::AgentToken;
 use triple_c_web::auth::{session, Access, CurrentUser};
 use triple_c_web::error::ApiError;
 use triple_c_web::hub::Registration;
 use triple_c_web::routes::{router, router_from, table, Route, NO_BODY};
-use triple_c_web::systems::{Caller, CredentialId, State as Standing};
+use triple_c_web::systems::{Caller, CredentialId, State as Standing, SystemId};
 use triple_c_web::AppState;
 use uuid::Uuid;
 
@@ -24,7 +25,7 @@ use common::enrol::{add_system, connect, enrol, with_credential, ADMITTED};
 use common::machine::{wire, AGENT_TOKEN};
 use common::provider::Provider;
 use common::terminals::Fake;
-use common::{add_user, send, Client, COOKIE, ORIGIN};
+use common::{add_user, send, Client, COOKIE, NO_SECRETS, NO_SET_UP, ORIGIN};
 
 const TEST_OBJECT: &str = "/api/test/objects/{id}";
 /// Its owner gets [`ADMITTED`]: these requests cannot become a WebSocket.
@@ -81,9 +82,18 @@ async fn fixture_for(
 ) -> (String, Value, Option<Registration>) {
     let pool = &state.pool;
     let (url, body) = match path {
-        "/api/systems/{id}/terminals" | "/api/systems/{id}/terminals/{terminal}" | ATTACH => {
+        "/api/systems/{id}/terminals"
+        | "/api/systems/{id}/terminals/{terminal}"
+        | "/api/systems/{id}/setup/run"
+        | ATTACH => {
             let name = Uuid::new_v4().to_string();
             let system = add_system(pool, owner, &name).await;
+            // For the one that sets it up.
+            sqlx::query("UPDATE systems SET setup_script = 'make' WHERE id = $1")
+                .bind(system)
+                .execute(pool)
+                .await
+                .unwrap();
             let fake = Fake::default();
             let terminal = Uuid::new_v4();
             fake.add(terminal);
@@ -99,11 +109,41 @@ async fn fixture_for(
                 .replace("{id}", &system.0.to_string())
                 .replace("{terminal}", &terminal.to_string())
                 .replace("/attach", "/attach?cols=80&rows=24");
-            let body = json!({ "kind": "bash", "name": "work" });
+            let body = match path {
+                "/api/systems/{id}/setup/run" => {
+                    // Of a set-up that has only this script.
+                    let set_up = Sha256::digest(br#"[[],"make"]"#);
+                    let version: String = set_up.iter().map(|byte| format!("{byte:02x}")).collect();
+                    json!({ "version": version })
+                }
+                _ => json!({ "kind": "bash", "name": "work" }),
+            };
             return (url, body, live.ok());
         }
-        "/api/systems/{id}/disconnect" => {
-            let system = add_system(pool, owner, "box").await;
+        "/api/systems/{id}"
+        | "/api/systems/{id}/disconnect"
+        | "/api/systems/{id}/secrets"
+        | "/api/systems/{id}/setup"
+        | "/api/admin/systems/{id}"
+        | "/api/admin/systems/{id}/stop"
+        | "/api/admin/systems/{id}/forget" => {
+            // A name can be used once.
+            let name = Uuid::new_v4().simple().to_string();
+            let system = add_system(pool, owner, &name).await;
+            let body = match path {
+                "/api/systems/{id}/secrets" => json!({ "secret_ids": [], "version": NO_SECRETS }),
+                "/api/systems/{id}/setup" => {
+                    json!({ "repos": [], "script": "make", "version": NO_SET_UP })
+                }
+                // What deleting and forgetting it ask for, and nobody else looks at.
+                _ => json!({ "name": name }),
+            };
+            (path.replace("{id}", &system.0.to_string()), body)
+        }
+        "/api/systems/{id}/start" | "/api/systems/{id}/stop" | "/api/systems/{id}/rebuild" => {
+            let name = Uuid::new_v4().simple().to_string();
+            let system = add_system(pool, owner, &name).await;
+            add_machine(pool, system).await;
             (path.replace("{id}", &system.0.to_string()), json!({}))
         }
         TEST_OBJECT | "/api/secrets/{id}" => {
@@ -123,6 +163,27 @@ async fn fixture_for(
         _ => panic!("no fixture for {path}: add one, so that its ownership check is tested"),
     };
     (url, body, None)
+}
+
+/// A machine for the system, on a platform of its own that nobody asks.
+async fn add_machine(pool: &PgPool, system: SystemId) {
+    sqlx::query(
+        "WITH platform AS (
+             INSERT INTO platforms
+                 (id, name, url, sealed, node, pool, storage, bridge, template_vmid, vmid_first,
+                  vmid_last, network, image, max_running_cores, max_running_memory_mib, enabled)
+             VALUES ($1, $1::text, 'https://127.0.0.1:1/', '\\x01', 'node1', 'tcw', 'local',
+                     'vmbr0', 9000, 8200, 8209, '{\"addressing\": \"dhcp\"}', 'image', 8, 8192, true)
+             RETURNING id)
+         INSERT INTO machines
+             (system_id, platform_id, cores, memory_mib, data_gib, image, vmid, data_ready, wanted)
+         SELECT $2, id, 1, 2048, 1, 'image', 8200, true, 'stopped' FROM platform",
+    )
+    .bind(Uuid::new_v4())
+    .bind(system)
+    .execute(pool)
+    .await
+    .unwrap();
 }
 
 /// `path` with every parameter replaced by a new id.
@@ -246,6 +307,116 @@ async fn every_object_route_hides_other_peoples_objects() {
     common::drop_test_db(pool).await;
 }
 
+/// A body that the route accepts, for those that name nobody's object.
+fn body_for(method: &Method, path: &str) -> Value {
+    match (method.as_str(), path) {
+        ("PUT", "/api/users/{id}/blocked") => json!({ "blocked": true }),
+        ("PUT", "/api/limits" | "/api/users/{id}/limits") => json!({
+            "max_systems": 1, "max_cores": 1, "max_memory_mib": 1, "max_data_gib": 1,
+            "sizes": null,
+        }),
+        ("POST" | "PUT", "/api/teams" | "/api/teams/{id}") => {
+            json!({ "name": "New", "oidc_group": "new" })
+        }
+        ("POST", "/api/secrets") => {
+            let value = json!({ "env": { "variable": "NOTE", "value": "a" } });
+            json!({ "scope": "user", "name": "New", "value": value })
+        }
+        ("POST", "/api/systems") => json!({ "name": "new", "size_id": Uuid::new_v4() }),
+        ("POST" | "PUT", "/api/platforms" | "/api/platforms/{id}") => json!({
+            "name": "New", "url": "https://127.0.0.1:1", "node": "pve", "pool": "tcw",
+            "token": "tcw@pve!web=feedc0de-0000-4000-8000-fa4efa4efa4e", "storage": "local",
+            "bridge": "vmbr0", "template_vmid": 9000, "vmid_first": 8200, "vmid_last": 8209,
+            "network": { "addressing": "dhcp" }, "image": "image", "max_running_cores": 1,
+            "max_running_memory_mib": 1, "max_data_gib": null,
+        }),
+        ("POST", "/api/platforms/{id}/sizes") => {
+            json!({ "name": "New", "cores": 1, "memory_mib": 2048, "data_gib": 1 })
+        }
+        _ => json!({}),
+    }
+}
+
+/// The routes that are not GET and do not spend the limit on changes.
+const NOT_LIMITED: [&str; 1] = [
+    // It ends the session that it needs, and sign-ins have a limit of their own.
+    "POST /api/sign-out",
+];
+
+/// Each adds to the activity log, which is kept for a year, or costs work.
+#[tokio::test]
+async fn every_change_is_limited() {
+    let pool = common::test_db().await;
+    let state = common::state(pool.clone());
+    let router = router_from(state.clone(), table());
+    let mut walked = 0;
+
+    for route in table() {
+        let name = format!("{} {}", route.method, route.path);
+        if route.method == Method::GET || NOT_LIMITED.contains(&&*name) {
+            continue;
+        }
+        assert!(
+            matches!(route.access, Access::SignedIn | Access::Admin),
+            "{name} changes something for somebody who is no user: limit it in another way, and \
+             name it in `NOT_LIMITED` with the reason"
+        );
+        // Everybody has a limit of their own.
+        let user = add_user(&pool, &name, true, &[]).await;
+        let client = Client::signed_in(&router, &pool, user).await;
+        let other = async || {
+            let path = format!("/api/users/{}/limits", Uuid::new_v4());
+            client.send(Method::DELETE, &path, None).await.status
+        };
+        let this = async || {
+            // Of theirs, and another each time, since it may be gone then.
+            let names_a_system = route.path.starts_with("/api/admin/systems/{id}");
+            let (url, body, _live) = match route.object || names_a_system {
+                true => fixture_for(&state, route.path, user).await,
+                false => {
+                    let body = body_for(&route.method, route.path);
+                    (any_url(route.path), body, None)
+                }
+            };
+            client.send(route.method.clone(), &url, Some(body)).await
+        };
+
+        for _ in 0..29 {
+            assert_eq!(other().await, StatusCode::NOT_FOUND, "{name}");
+        }
+        // The last one that is allowed: it has to be counted.
+        let reply = this().await;
+        assert_ne!(reply.status, StatusCode::TOO_MANY_REQUESTS, "{name}");
+        assert!(!reply.status.is_server_error(), "{name}: {}", reply.status);
+        assert_eq!(other().await, StatusCode::TOO_MANY_REQUESTS, "{name}");
+        let count = async || -> i64 {
+            let count = sqlx::query_scalar("SELECT count(*) FROM activity");
+            count.fetch_one(&pool).await.unwrap()
+        };
+        let recorded = count().await;
+        let reply = this().await;
+        assert_eq!(
+            reply.status,
+            StatusCode::TOO_MANY_REQUESTS,
+            "{name} does not spend `activity_limit.change`, or needs a body in `body_for`: {}",
+            reply.text()
+        );
+        assert!(reply.headers.contains_key(header::RETRY_AFTER), "{name}");
+        assert_eq!(count().await, recorded, "{name}");
+        walked += 1;
+    }
+    assert!(walked > 15, "{walked}");
+    let there: Vec<String> = table()
+        .iter()
+        .map(|route| format!("{} {}", route.method, route.path))
+        .collect();
+    for name in NOT_LIMITED {
+        assert!(there.iter().any(|route| route == name), "{name} is gone");
+    }
+
+    common::drop_test_db(pool).await;
+}
+
 #[tokio::test]
 async fn methods_on_one_path_keep_their_own_access() {
     let pool = common::test_db().await;
@@ -350,6 +521,9 @@ async fn exactly_these_routes_are_no_use_of_a_session() {
 
     let expected = [
         "GET /api/me",
+        "GET /api/systems",
+        "GET /api/systems/{id}",
+        "GET /api/systems/{id}/setup",
         "GET /api/systems/{id}/terminals",
         "GET /api/systems/{id}/terminals/{terminal}/attach",
     ];
@@ -802,12 +976,12 @@ async fn every_response_carries_the_security_headers() {
         assert_eq!(reply.status.as_u16(), status, "{case}");
         assert_security_headers(&reply.headers, &case);
         let cache = reply.headers.get(header::CACHE_CONTROL);
-        let is_api = path.starts_with("/api");
-        assert_eq!(
-            cache.map(|v| v.as_bytes()),
-            is_api.then_some(&b"no-store"[..]),
-            "{case}"
-        );
+        let expected = match path {
+            "/" => Some(&b"no-cache"[..]),
+            _ if path.starts_with("/api") => Some(&b"no-store"[..]),
+            _ => None,
+        };
+        assert_eq!(cache.map(|v| v.as_bytes()), expected, "{case}");
     }
     for request in [
         request(Method::GET, "/api/me", &[]),

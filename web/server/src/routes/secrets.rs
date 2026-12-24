@@ -3,10 +3,15 @@
 //! activity entry share a transaction, which locks the user, then the team,
 //! then the secret.
 
+use std::time::Instant;
+
 use anyhow::Context;
+use axum::body::Body;
 use axum::extract::State;
-use axum::http::StatusCode;
+use axum::http::{header, StatusCode};
+use axum::response::IntoResponse;
 use axum::Json;
+use futures_util::{stream, StreamExt};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use uuid::Uuid;
@@ -18,15 +23,73 @@ use crate::error::ApiError;
 use crate::secrets::{
     self, variable_rule, Scope, SecretValue, SecretView, VariableRule, CREDENTIAL_ENDINGS,
 };
+use crate::teams::{self, TeamView};
 use crate::AppState;
 
+/// How many secrets of a list are read at once.
+const PAGE: usize = 100;
+
+/// Who asked for a list, and how far it has got.
+struct Listing {
+    state: AppState,
+    user: CurrentUser,
+    teams: Vec<TeamView>,
+    last: Option<SecretView>,
+    is_done: bool,
+}
+
+impl Listing {
+    /// The next part of the list as JSON, or `None` after its end.
+    async fn next(&mut self) -> anyhow::Result<Option<String>> {
+        if self.is_done {
+            return Ok(None);
+        }
+        let Listing { user, teams, .. } = self;
+        let last = self.last.as_ref();
+        let page = secrets::for_user(&self.state.pool, user, teams, last, PAGE as i64).await?;
+        let mut text = String::new();
+        for (n, secret) in page.iter().enumerate() {
+            text.push(if n == 0 && last.is_none() { '[' } else { ',' });
+            text.push_str(&shown(secret).to_string());
+        }
+        self.is_done = page.len() < PAGE;
+        if self.is_done {
+            text.push_str(if text.is_empty() && last.is_none() {
+                "[]"
+            } else {
+                "]"
+            });
+        }
+        self.last = page.into_iter().last();
+        Ok(Some(text))
+    }
+}
+
+/// All secrets that the user can see: there can be thousands. The next part is
+/// read once the client has taken the one before, so that nobody can have the
+/// service hold them all. If that fails, the answer breaks off.
 pub async fn list(
     State(state): State<AppState>,
     user: CurrentUser,
-) -> Result<Json<Value>, ApiError> {
-    let secrets = secrets::for_user(&state.pool, &user).await?;
-    let secrets: Vec<Value> = secrets.iter().map(shown).collect();
-    Ok(Json(secrets.into()))
+) -> Result<impl IntoResponse, ApiError> {
+    let teams = teams::for_user(&state.pool, &user).await?;
+    let mut listing = Listing {
+        state,
+        user,
+        teams,
+        last: None,
+        is_done: false,
+    };
+    // Here a failure can still be told.
+    let first = listing.next().await?;
+    let rest = stream::try_unfold(listing, async |mut listing| {
+        let next = listing.next().await;
+        let next = next.inspect_err(|error| tracing::error!("a list broke off: {error:#}"))?;
+        anyhow::Ok(next.map(|text| (text, listing)))
+    });
+    let all = stream::iter(first.map(anyhow::Ok)).chain(rest);
+    let json = [(header::CONTENT_TYPE, "application/json")];
+    Ok((json, Body::from_stream(all)))
 }
 
 #[derive(Deserialize)]
@@ -75,6 +138,7 @@ pub async fn create(
         may_set_required(&actor, scope)?;
     }
     may_set_variable(&actor, scope, &new.value.meta())?;
+    state.activity_limit.change(actor.id, Instant::now())?;
     let secret = secrets::insert(
         &mut tx,
         &state.secrets,
@@ -135,10 +199,21 @@ pub async fn update(
     if value.is_some() {
         may_set_variable(&actor, old.scope, &old.meta)?;
         may_set_variable(&actor, old.scope, &meta)?;
+        // People get a required secret without choosing it, so what it is for
+        // was an admin's decision.
+        let is_for_other = ["variable", "host"]
+            .iter()
+            .any(|of| meta[of] != old.meta[of]);
+        if old.required && is_for_other && !actor.is_admin {
+            return Err(ApiError::Refused(
+                "an admin must change the variable or host of a required secret".into(),
+            ));
+        }
     }
     if value.is_none() && name == old.name && required == old.required {
         return Ok(StatusCode::NO_CONTENT);
     }
+    state.activity_limit.change(actor.id, Instant::now())?;
     secrets::update(
         &mut tx,
         &state.secrets,
@@ -173,6 +248,7 @@ pub async fn delete(
     let mut tx = state.pool.begin().await.context("cannot delete a secret")?;
     let actor = authorize_change(&mut tx, &user, Access::SignedIn, None).await?;
     let secret = secrets::find_for_change(&mut tx, &actor, id).await?;
+    state.activity_limit.change(actor.id, Instant::now())?;
     secrets::delete(&mut tx, id).await?;
     let detail = values(&secret);
     activity::record(&mut tx, entry(actor, "delete_secret", &secret, detail)).await?;

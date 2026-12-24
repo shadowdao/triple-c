@@ -38,11 +38,12 @@ use triple_c_mux::{
 
 pub const AGENT_TOKEN: &str = "stand-in-agent-token-0123456789abcdef";
 
-/// Longer than anything takes, unless it hangs.
+/// Longer than anything takes, unless it hangs, also on a slow and busy machine.
+pub const HANGS: Duration = Duration::from_secs(60);
+
+/// Gives up after [`HANGS`].
 pub async fn soon<T>(what: impl Future<Output = T>) -> T {
-    tokio::time::timeout(Duration::from_secs(20), what)
-        .await
-        .expect("it hangs")
+    tokio::time::timeout(HANGS, what).await.expect("it hangs")
 }
 
 /// Waits until `condition` holds.
@@ -214,13 +215,18 @@ impl Machine {
     }
 
     /// Goes on with `socket`, on which nothing has been said yet.
-    pub async fn on(mut socket: Socket, agent: Agent) -> Machine {
-        socket.send(hello(AGENT_TOKEN)).await.unwrap();
+    pub async fn on(socket: Socket, agent: Agent) -> Machine {
+        Machine::try_on(socket, agent).await.expect("no welcome")
+    }
+
+    /// `None` if the connection ends before the welcome.
+    pub async fn try_on(mut socket: Socket, agent: Agent) -> Option<Machine> {
+        socket.send(hello(AGENT_TOKEN)).await.ok()?;
         match soon(socket.next()).await {
             Some(Ok(Message::Text(welcome))) => {
                 assert_eq!(welcome.as_str(), format!("{{\"version\":{VERSION}}}"))
             }
-            other => panic!("no welcome: {other:?}"),
+            _ => return None,
         }
         let seen = Arc::<Mutex<_>>::default();
         let link = Link {
@@ -231,7 +237,7 @@ impl Machine {
             let on_stream = move |stream| agent(stream);
             drive_connector(MessageIo::new(link), Timing::default(), on_stream).await;
         });
-        Machine { task, seen }
+        Some(Machine { task, seen })
     }
 
     pub fn is_connected(&self) -> bool {

@@ -1,6 +1,8 @@
 //! Teams: listing them, and what an admin does with them. Each change and its
 //! activity entry share a transaction.
 
+use std::time::Instant;
+
 use anyhow::Context;
 use axum::extract::State;
 use axum::http::StatusCode;
@@ -66,6 +68,7 @@ pub async fn create(
     let team = fields.into_team(Uuid::new_v4())?;
     let mut tx = state.pool.begin().await.context("cannot create a team")?;
     let admin = authorize_change(&mut tx, &admin, Access::Admin, None).await?;
+    state.activity_limit.change(admin.id, Instant::now())?;
     teams::insert(&mut tx, &team).await?;
     let entry = entry(admin, "create_team", &team, values(&team));
     activity::record(&mut tx, entry).await?;
@@ -82,6 +85,7 @@ pub async fn update(
     let team = fields.into_team(id)?;
     let mut tx = state.pool.begin().await.context("cannot change a team")?;
     let admin = authorize_change(&mut tx, &admin, Access::Admin, None).await?;
+    state.activity_limit.change(admin.id, Instant::now())?;
     let old = teams::find_for_update(&mut tx, id)
         .await?
         .ok_or(ApiError::NotFound)?;
@@ -102,6 +106,7 @@ pub async fn delete(
 ) -> Result<StatusCode, ApiError> {
     let mut tx = state.pool.begin().await.context("cannot delete a team")?;
     let admin = authorize_change(&mut tx, &admin, Access::Admin, None).await?;
+    state.activity_limit.change(admin.id, Instant::now())?;
     // Locked before the count, so that the count stays true.
     let team = teams::find_for_update(&mut tx, id)
         .await?

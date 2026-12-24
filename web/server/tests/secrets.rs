@@ -509,6 +509,33 @@ async fn only_admin_sets_required() {
         assert_eq!(shown["required"], true);
     }
 
+    // But not what it is for: people get it without choosing it.
+    let env = |variable: &str| json!({ "env": { "variable": variable, "value": "x" } });
+    let git = |host: &str, token: &str| json!({ "git": { "host": host, "username": "u", "token": token } });
+    let host = "git.example.com";
+    let mut body = setup.team_body("git");
+    body["required"] = true.into();
+    body["value"] = git(host, "x");
+    let of_git = setup.create(setup.admin, body).await;
+    let (admin, manager) = (setup.admin, setup.manager);
+    for (by, id, value, status) in [
+        (admin, two, env("ONE_TOKEN"), StatusCode::NO_CONTENT),
+        (manager, two, env("ONE_TOKEN"), StatusCode::NO_CONTENT),
+        (manager, two, env("TWO_TOKEN"), StatusCode::FORBIDDEN),
+        (admin, two, env("TWO_TOKEN"), StatusCode::NO_CONTENT),
+        (manager, of_git, git(host, "y"), StatusCode::NO_CONTENT),
+        (
+            manager,
+            of_git,
+            git("example.org", "y"),
+            StatusCode::FORBIDDEN,
+        ),
+    ] {
+        let body = json!({ "name": format!("name of {id}"), "value": value });
+        let reply = setup.put(by, id, body).await;
+        assert_eq!(reply.status, status, "{value}: {}", reply.text());
+    }
+
     setup.done().await;
 }
 
@@ -792,10 +819,7 @@ async fn reserved_variables_are_refused() {
 
 #[tokio::test]
 async fn a_manager_sets_only_variables_known_to_be_harmless() {
-    let setup = setup().await;
-    let id = setup.team("plain").await;
-
-    for name in [
+    let names = [
         "NODE_OPTIONS",
         "bash_env",
         "Https_Proxy",
@@ -806,68 +830,74 @@ async fn a_manager_sets_only_variables_known_to_be_harmless() {
         "AWS_SECRET_ACCESS_KEY",
         "node_auth_token",
         "_TOKEN",
-    ] {
-        let value = variable(name, "s3cret");
-        let mut body = setup.team_body(name);
-        body["value"] = value.clone();
-        let change = json!({ "name": "plain", "value": value });
+    ];
+    // A site for each few: nobody may change so much in a minute.
+    for names in names.chunks(5) {
+        let setup = setup().await;
+        let id = setup.team("plain").await;
+        for name in names.iter().copied() {
+            let value = variable(name, "s3cret");
+            let mut body = setup.team_body(name);
+            body["value"] = value.clone();
+            let change = json!({ "name": "plain", "value": value });
 
-        // To a variable of this sort.
-        for reply in [
-            setup.post(setup.manager, body.clone()).await,
-            setup.put(setup.manager, id, change.clone()).await,
-        ] {
-            assert_eq!(reply.status, StatusCode::FORBIDDEN, "{name}");
-            let message = message(&reply);
-            let start = format!("an admin must set the variable {name}: ");
-            assert!(message.starts_with(&start), "{message}");
-            for ending in ENDINGS {
-                assert!(message.contains(ending), "{message}");
-            }
-            assert!(!message.contains("s3cret"), "{message}");
-        }
-        // An outsider learns nothing, and a member no more than before.
-        for (user, status) in [
-            (setup.outsider, StatusCode::NOT_FOUND),
-            (setup.member, StatusCode::FORBIDDEN),
-        ] {
+            // To a variable of this sort.
             for reply in [
-                setup.post(user, body.clone()).await,
-                setup.put(user, id, change.clone()).await,
+                setup.post(setup.manager, body.clone()).await,
+                setup.put(setup.manager, id, change.clone()).await,
             ] {
-                assert_eq!(reply.status, status, "{name}");
-                assert!(!reply.text().contains(name), "{}", reply.text());
+                assert_eq!(reply.status, StatusCode::FORBIDDEN, "{name}");
+                let message = message(&reply);
+                let start = format!("an admin must set the variable {name}: ");
+                assert!(message.starts_with(&start), "{message}");
+                for ending in ENDINGS {
+                    assert!(message.contains(ending), "{message}");
+                }
+                assert!(!message.contains("s3cret"), "{message}");
             }
-        }
-        assert_eq!(setup.value(id).await, MARKER);
+            // An outsider learns nothing, and a member no more than before.
+            for (user, status) in [
+                (setup.outsider, StatusCode::NOT_FOUND),
+                (setup.member, StatusCode::FORBIDDEN),
+            ] {
+                for reply in [
+                    setup.post(user, body.clone()).await,
+                    setup.put(user, id, change.clone()).await,
+                ] {
+                    assert_eq!(reply.status, status, "{name}");
+                    assert!(!reply.text().contains(name), "{}", reply.text());
+                }
+            }
+            assert_eq!(setup.value(id).await, MARKER);
 
-        let set = setup.create(setup.admin, body).await;
-        // From one: neither its value nor its variable, but all the rest.
-        for value in [variable(name, "other"), env("other")] {
-            let change = json!({ "name": name, "value": value });
-            let reply = setup.put(setup.manager, set, change).await;
-            assert_eq!(reply.status, StatusCode::FORBIDDEN, "{name}");
-            assert_eq!(setup.value(set).await, "s3cret");
-        }
-        let renamed = json!({ "name": format!("{name}-2") });
-        let reply = setup.put(setup.manager, set, renamed).await;
-        assert_eq!(reply.status, StatusCode::NO_CONTENT);
-        let change = json!({ "name": name, "value": variable(name, "other") });
-        let reply = setup.put(setup.admin, set, change).await;
-        assert_eq!(reply.status, StatusCode::NO_CONTENT);
-        assert_eq!(setup.value(set).await, "other");
-        let reply = setup.delete(setup.manager, set).await;
-        assert_eq!(reply.status, StatusCode::NO_CONTENT);
+            let set = setup.create(setup.admin, body).await;
+            // From one: neither its value nor its variable, but all the rest.
+            for value in [variable(name, "other"), env("other")] {
+                let change = json!({ "name": name, "value": value });
+                let reply = setup.put(setup.manager, set, change).await;
+                assert_eq!(reply.status, StatusCode::FORBIDDEN, "{name}");
+                assert_eq!(setup.value(set).await, "s3cret");
+            }
+            let renamed = json!({ "name": format!("{name}-2") });
+            let reply = setup.put(setup.manager, set, renamed).await;
+            assert_eq!(reply.status, StatusCode::NO_CONTENT);
+            let change = json!({ "name": name, "value": variable(name, "other") });
+            let reply = setup.put(setup.admin, set, change).await;
+            assert_eq!(reply.status, StatusCode::NO_CONTENT);
+            assert_eq!(setup.value(set).await, "other");
+            let reply = setup.delete(setup.manager, set).await;
+            assert_eq!(reply.status, StatusCode::NO_CONTENT);
 
-        // Their own reach nobody else.
-        let body = json!({ "scope": "user", "name": name, "value": variable(name, "a") });
-        let own = setup.create(setup.manager, body).await;
-        let change = json!({ "name": name, "value": variable(name, "b") });
-        let reply = setup.put(setup.manager, own, change).await;
-        assert_eq!(reply.status, StatusCode::NO_CONTENT);
+            // Their own reach nobody else.
+            let body = json!({ "scope": "user", "name": name, "value": variable(name, "a") });
+            let own = setup.create(setup.manager, body).await;
+            let change = json!({ "name": name, "value": variable(name, "b") });
+            let reply = setup.put(setup.manager, own, change).await;
+            assert_eq!(reply.status, StatusCode::NO_CONTENT);
+        }
+
+        setup.done().await;
     }
-
-    setup.done().await;
 }
 
 #[tokio::test]
@@ -1455,5 +1485,144 @@ async fn a_value_needs_its_row() {
     let error = setup.state.secrets.get(id).await.unwrap_err();
     assert!(error.to_string().contains(&id.to_string()));
 
+    setup.done().await;
+}
+
+/// It is read and sent in parts, which must not show.
+#[tokio::test]
+async fn a_long_list_is_whole_and_in_order() {
+    let setup = setup().await;
+    assert_eq!(setup.list(setup.admin).await, json!([]));
+    setup.global("name 0").await;
+    // Around once and twice what is read at once. Each odd one has the name of
+    // the one before, and is the team's.
+    for count in [99, 100, 101, 199, 200, 201, 250] {
+        sqlx::query(
+            "INSERT INTO secrets (id, scope, team_id, kind, name, meta, sealed)
+             SELECT gen_random_uuid(), CASE n % 2 WHEN 0 THEN 'global' ELSE 'team' END,
+                 CASE n % 2 WHEN 1 THEN $1 END, s.kind, 'name ' || n / 2, s.meta, s.sealed
+             FROM (SELECT * FROM secrets WHERE name = 'name 0' AND scope = 'global') s,
+                 generate_series((SELECT count(*) FROM secrets), $2 - 1) n",
+        )
+        .bind(setup.team)
+        .bind(count)
+        .execute(&setup.pool)
+        .await
+        .unwrap();
+        let expected: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM secrets ORDER BY name, id")
+            .fetch_all(&setup.pool)
+            .await
+            .unwrap();
+        let list = setup.list(setup.admin).await;
+        let list = list.as_array().unwrap().iter();
+        let list: Vec<Uuid> = list
+            .map(|item| item["id"].as_str().unwrap().parse().unwrap())
+            .collect();
+        assert_eq!(list.len() as i64, count);
+        assert_eq!(list, expected);
+    }
+    setup.done().await;
+}
+
+/// Nobody can have the service hold all that they may see.
+#[tokio::test]
+async fn a_list_is_read_as_the_client_takes_it() {
+    use axum::body::Body;
+    use axum::http::{header, Request};
+    use common::COOKIE;
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+
+    let setup = setup().await;
+    let first = setup.global("name 0").await;
+    sqlx::query(
+        "INSERT INTO secrets (id, scope, kind, name, meta, sealed)
+         SELECT gen_random_uuid(), 'global', kind, 'name ' || n, meta, sealed
+         FROM secrets, generate_series(1, 999) n WHERE id = $1",
+    )
+    .bind(first)
+    .execute(&setup.pool)
+    .await
+    .unwrap();
+    let token = setup.client(setup.admin).await.token.unwrap();
+    let request = Request::get("/api/secrets")
+        .header(header::COOKIE, format!("{COOKIE}={token}"))
+        .body(Body::empty());
+    let answer = setup.router.clone().oneshot(request.unwrap()).await;
+    let mut body = answer.unwrap().into_body();
+    let part = body.frame().await.unwrap().unwrap().into_data().unwrap();
+    sqlx::query("DELETE FROM secrets")
+        .execute(&setup.pool)
+        .await
+        .unwrap();
+    let rest = body.collect().await.unwrap().to_bytes();
+    assert!(part.len() < 100 * 1024, "{}", part.len());
+    assert_eq!(rest, "]");
+    setup.done().await;
+}
+
+/// If the rest cannot be read, nobody may take what came for all there is.
+#[tokio::test]
+async fn a_list_that_breaks_off_is_no_answer() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    let setup = setup().await;
+    let first = setup.global(&"n".repeat(60)).await;
+    // More than waits in all buffers for a client that does not read.
+    sqlx::query(
+        "INSERT INTO secrets (id, scope, kind, name, meta, sealed)
+         SELECT gen_random_uuid(), 'global', kind, name || n, meta, sealed
+         FROM secrets, generate_series(1, 9999) n WHERE id = $1",
+    )
+    .bind(first)
+    .execute(&setup.pool)
+    .await
+    .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let minute = std::time::Duration::from_secs(60);
+    let server = tokio::spawn(triple_c_web::serve::serve(
+        listener,
+        setup.router.clone(),
+        std::future::pending(),
+        std::future::ready(()),
+        minute,
+        minute,
+    ));
+    let token = setup.client(setup.admin).await.token.unwrap();
+    let ask = async || {
+        let mut stream = TcpStream::connect(address).await.unwrap();
+        let request = format!(
+            "GET /api/secrets HTTP/1.1\r\nHost: x\r\nCookie: {}={token}\r\nConnection: close\r\n\r\n",
+            common::COOKIE
+        );
+        stream.write_all(request.as_bytes()).await.unwrap();
+        // The answer has begun.
+        stream.read_u8().await.unwrap();
+        stream
+    };
+    let rest = async |mut stream: TcpStream| {
+        let mut rest = Vec::new();
+        let read = tokio::time::timeout(minute, stream.read_to_end(&mut rest));
+        let _ = read.await.expect("it goes on");
+        String::from_utf8(rest).unwrap()
+    };
+    // The last chunk says that the answer is whole.
+    const LAST: &str = "\r\n0\r\n\r\n";
+    let whole = rest(ask().await).await;
+    assert!(whole.ends_with(&format!("]{LAST}")));
+
+    let half = ask().await;
+    sqlx::query("ALTER TABLE secrets RENAME TO gone")
+        .execute(&setup.pool)
+        .await
+        .unwrap();
+    let half = rest(half).await;
+
+    assert!(half.starts_with("TTP/1.1 200"), "it had not begun");
+    assert!(half.len() < whole.len());
+    assert!(!half.ends_with(LAST), "it seems whole");
+    server.abort();
     setup.done().await;
 }

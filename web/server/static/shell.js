@@ -44,8 +44,9 @@
     account.hidden = false;
   }
 
-  async function signOut(event) {
-    const button = event.currentTarget;
+  const button = document.getElementById("sign-out");
+
+  async function signOut() {
     const status = document.getElementById("sign-out-status");
     button.disabled = true;
     status.textContent = "";
@@ -55,15 +56,23 @@
       if (!response.ok && response.status !== 401) {
         throw new Error(`/api/sign-out answered ${response.status}`);
       }
+      // The session is over, so the browser must not ask whether to stay.
+      globalThis.dropDrafts?.();
       location.assign("/#signed-out");
     } catch (error) {
       button.disabled = false;
       status.textContent = "You are still signed in: signing out failed. Try again.";
+      // A question before it has closed this.
+      account.open = true;
       console.error(error);
     }
   }
 
-  document.getElementById("sign-out").addEventListener("click", signOut);
+  button.addEventListener("click", () => {
+    // First, while there is a session to save with. Not every page has forms.
+    if (globalThis.mayLeave) mayLeave(signOut);
+    else signOut();
+  });
   account.addEventListener("keydown", (event) => {
     if (event.key !== "Escape" || !account.open) return;
     account.open = false;
@@ -75,5 +84,6 @@
       if (!account.contains(target)) account.open = false;
     });
   }
+  account.dataset.isReady = "yes";
   showAccount();
 })();

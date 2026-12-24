@@ -44,6 +44,9 @@ url = "2"
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
 # Makes the certificates of the tests.
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
+# Raises the limit on open files, for a test that is the service and all its
+# systems in one.
+rustix = { version = "1", default-features = false, features = ["process", "std"] }
 socket2 = "0.6"
 sqlx = { version = "0.9", default-features = false, features = ["postgres", "runtime-tokio", "uuid"] }
 tempfile = "3"

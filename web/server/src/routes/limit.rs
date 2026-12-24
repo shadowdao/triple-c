@@ -9,7 +9,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::hash::Hash;
-use std::net::{IpAddr, Ipv6Addr};
+use std::net::IpAddr;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -21,6 +21,7 @@ use uuid::Uuid;
 
 use super::sign_in;
 use crate::auth::CurrentUser;
+use crate::client_address::network;
 use crate::error::ApiError;
 use crate::systems::{CredentialKey, SystemId};
 use crate::terminals::TerminalId;
@@ -215,7 +216,8 @@ impl Attaching {
 
 /// The limit on what users do that is recorded, and that costs them nothing.
 pub struct ActivityLimit {
-    /// Terminals created and ended, and systems disconnected: 30 a minute.
+    /// Everything that is changed: 30 a minute. A route spends it once the user
+    /// is known to be allowed to, so that asking for what is not theirs is none.
     changes: Mutex<Counts<Uuid>>,
     /// Entries about attaching: 30 a minute. A system can claim to have any
     /// terminal, so that one entry for each is no limit by itself.
@@ -261,16 +263,12 @@ fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// What failures are counted by: the IPv4 address, or the /64 of an IPv6 one,
-/// which is what one customer has at least. Requests without an address count
+/// What failures are counted by: [`network`]. Requests without an address count
 /// together.
 type Origin = Option<IpAddr>;
 
 fn origin(address: Option<IpAddr>) -> Origin {
-    address.map(|address| match address {
-        IpAddr::V4(_) => address,
-        IpAddr::V6(v6) => Ipv6Addr::from_bits(v6.to_bits() & !u128::from(u64::MAX)).into(),
-    })
+    address.map(network)
 }
 
 /// How often each of many did something lately. Each is remembered for

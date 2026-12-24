@@ -2,6 +2,8 @@
 //! transaction, in which [`authorize_change`] locks the rows of the admin and
 //! the user, so that no sign-in can slip in between.
 
+use std::time::Instant;
+
 use anyhow::Context;
 use axum::extract::State;
 use axum::http::StatusCode;
@@ -43,6 +45,7 @@ pub async fn end_sessions(
 ) -> Result<Json<Value>, ApiError> {
     let mut tx = state.pool.begin().await.context("cannot end sessions")?;
     let admin = authorize_change(&mut tx, &admin, Access::Admin, Some(id)).await?;
+    state.activity_limit.change(admin.id, Instant::now())?;
     let user = users::find_for_update(&mut tx, id)
         .await?
         .ok_or(ApiError::NotFound)?;
@@ -67,6 +70,7 @@ pub async fn set_blocked(
 ) -> Result<StatusCode, ApiError> {
     let mut tx = state.pool.begin().await.context("cannot block a user")?;
     let admin = authorize_change(&mut tx, &admin, Access::Admin, Some(id)).await?;
+    state.activity_limit.change(admin.id, Instant::now())?;
     if blocked && id == admin.id {
         return Err(ApiError::Conflict("you cannot block yourself".into()));
     }
@@ -85,10 +89,12 @@ pub async fn set_blocked(
         "unblock"
     };
     activity::record(&mut tx, entry(admin, action, &user, json!({}))).await?;
-    let hub = state.hub.clone();
+    let (hub, wake) = (state.hub.clone(), state.wake_stops.clone());
     let disconnect = move || {
         if blocked {
             hub.disconnect_user(id);
+            // Which stops their systems.
+            wake.notify_one();
         }
     };
     commit_then(tx, disconnect)

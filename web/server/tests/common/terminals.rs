@@ -1,7 +1,7 @@
-//! The running service, a machine that only knows tmux, and browsers.
+//! The running service, a machine that knows little but tmux, and browsers.
 
 use std::collections::BTreeMap;
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -36,6 +36,8 @@ use super::{add_user, Client, COOKIE, ORIGIN};
 /// What a terminal prints when `flood` is typed: far more than may wait, but
 /// not without end.
 pub const FLOOD: usize = 64 * 1024 * 1024;
+/// How many pieces of output may wait in the machine.
+const ROOM: usize = 32 * 1024;
 /// The buffers of the browsers' connections, small to tell what waits where.
 const SOCKET_BUFFER: u32 = 16 * 1024;
 
@@ -45,6 +47,8 @@ pub struct Session {
     pub name: String,
     /// The command it runs.
     pub inner: Vec<String>,
+    /// What it was given when it started.
+    pub env: Vec<String>,
     pub typed: Vec<u8>,
     /// How many are attached.
     pub clients: usize,
@@ -63,6 +67,12 @@ pub struct Tmux {
     pub sessions: BTreeMap<String, Session>,
     /// Every command, with the user it was to run as.
     pub commands: Vec<(String, Vec<String>)>,
+    /// The environment of each of them.
+    pub environments: Vec<Vec<String>>,
+    /// What git's file holds, if there is one.
+    pub git: Option<String>,
+    /// How setting git up ends, if not well.
+    pub git_exit: Option<i64>,
     /// The first message of everybody who attached.
     pub attached: Vec<Value>,
     /// Who was resized, and to what.
@@ -73,11 +83,20 @@ pub struct Tmux {
     pub broken: Option<&'static str>,
     /// Commands with this word are run, but their answer makes no sense.
     pub lost: Option<&'static str>,
+    /// Whether `/workspace` cannot be written.
+    pub read_only: bool,
+    /// The user ID that commands run with, if it is not the usual one.
+    pub user_id: Option<u32>,
+    /// The version of the agent's protocol, if it is not the usual one.
+    pub protocol: Option<u32>,
+    /// How connecting to somewhere from there ends, if it is not refused.
+    pub probe: Option<i64>,
     /// The answer to the next command says that it is there, and waits.
     held: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
 }
 
-/// An agent on a machine where tmux is the only program. What is typed in a
+/// An agent on a machine where tmux is the only program, but for what tells
+/// whether the machine is well. What is typed in a
 /// terminal is shown to everybody attached to it, but for a few words.
 #[derive(Clone, Default)]
 pub struct Fake {
@@ -95,6 +114,7 @@ impl Fake {
 
     pub fn agent(&self) -> Agent {
         let router = Router::new()
+            .route("/v1/health", get(health))
             .route("/v1/exec", post(exec))
             .route("/v1/exec/{id}/resize", post(resize))
             .route("/v1/attach", get(attach))
@@ -108,9 +128,10 @@ impl Fake {
             kind: "bash".into(),
             name: "work".into(),
             inner: Vec::new(),
+            env: Vec::new(),
             typed: Vec::new(),
             clients: 0,
-            shown: broadcast::channel(4096).0,
+            shown: broadcast::channel(ROOM).0,
         };
         self.tmux().sessions.insert(terminal.to_string(), session);
     }
@@ -151,7 +172,7 @@ impl Fake {
     }
 
     /// Runs a command, and returns what it prints and its exit code.
-    fn run(&self, command: &[String]) -> (String, i64) {
+    fn run(&self, command: &[String], env: &[String]) -> (String, i64) {
         let mut tmux = self.tmux();
         if let Some(broken) = tmux.broken {
             if command.iter().any(|word| word == broken) {
@@ -159,6 +180,30 @@ impl Fake {
             }
         }
         let words: Vec<&str> = command.iter().map(String::as_str).collect();
+        match words[..] {
+            ["id", "-u"] => return (format!("{}\n", tmux.user_id.unwrap_or(1000)), 0),
+            ["sh", "-c", script] if script.contains("mktemp") => {
+                assert!(script.contains("/workspace /home/claude"), "{script}");
+                return (String::new(), tmux.read_only.into());
+            }
+            ["timeout", "3", "bash", "-c", _, _, _] => {
+                return (String::new(), tmux.probe.unwrap_or(1))
+            }
+            ["sh", "-c", script, "triple-c-git", _] if script.contains("TRIPLE_C_GIT") => {
+                if tmux.broken == Some("git") {
+                    return ("it is broken".into(), 1);
+                }
+                if let Some(code) = tmux.git_exit {
+                    return ("it is broken".into(), code);
+                }
+                let text = env
+                    .iter()
+                    .find_map(|pair| pair.strip_prefix("TRIPLE_C_GIT="));
+                tmux.git = text.filter(|text| !text.is_empty()).map(String::from);
+                return (String::new(), 0);
+            }
+            _ => {}
+        }
         if let ["sh", "-c", script] = words[..] {
             assert!(script.contains("display-message"), "not the listing");
             let line = |(key, session): (&String, &Session)| {
@@ -187,9 +232,10 @@ impl Fake {
                     kind: kind.to_string(),
                     name: name.into(),
                     inner: inner[..end].iter().map(|word| word.to_string()).collect(),
+                    env: env.to_vec(),
                     typed: Vec::new(),
                     clients: 0,
-                    shown: broadcast::channel(4096).0,
+                    shown: broadcast::channel(ROOM).0,
                 };
                 assert!(tmux.sessions.insert(key, session).is_none());
                 (String::new(), 0)
@@ -210,16 +256,23 @@ impl Fake {
     }
 }
 
+async fn health(State(fake): State<Fake>) -> Json<Value> {
+    let protocol = fake.tmux().protocol.unwrap_or(1);
+    Json(json!({ "agent": "fake", "version": "0.0.0", "protocol": protocol }))
+}
+
 async fn exec(
     State(fake): State<Fake>,
     Json(spec): Json<Value>,
 ) -> Result<Json<Value>, StatusCode> {
     let command: Vec<String> = serde_json::from_value(spec["cmd"].clone()).unwrap();
     let user = spec["user"].as_str().unwrap().to_owned();
-    let (output, code) = fake.run(&command);
+    let env: Vec<String> = serde_json::from_value(spec["env"].clone()).unwrap();
+    let (output, code) = fake.run(&command, &env);
     let lost = fake.tmux().lost;
     let is_lost = lost.is_some_and(|lost| command.iter().any(|word| word == lost));
     fake.tmux().commands.push((user, command));
+    fake.tmux().environments.push(env);
     let held = fake.tmux().held.take();
     if let Some((asked, may_go_on)) = held {
         let _ = asked.send(());
@@ -357,18 +410,32 @@ impl Setup {
     }
 
     pub async fn with(timing: TerminalTiming) -> Setup {
+        let mut setup = Setup::empty(|state| state.terminal_timing = timing).await;
+        let (system, machine) = setup.system(setup.ann, "box", &setup.fake).await;
+        (setup.system, setup.machine) = (system, Some(machine));
+        setup
+    }
+
+    /// Without a system. `change` has the last word on the service's state.
+    pub async fn empty(change: impl FnOnce(&mut AppState)) -> Setup {
+        Setup::empty_at(Ipv4Addr::LOCALHOST, change).await
+    }
+
+    /// As [`Self::empty`], at an address of this machine's.
+    pub async fn empty_at(ip: Ipv4Addr, change: impl FnOnce(&mut AppState)) -> Setup {
         let pool = super::test_db().await;
         let mut state = super::state(pool.clone());
-        state.terminal_timing = timing;
+        state.installation = triple_c_web::platforms::installation(&pool).await.unwrap();
         state.connect_timing = ConnectTiming {
             goodbye: Duration::from_millis(300),
             ..ConnectTiming::default()
         };
+        change(&mut state);
         let router = router(state.clone());
         let socket = TcpSocket::new_v4().unwrap();
         // Those it accepts have the same.
         socket.set_send_buffer_size(SOCKET_BUFFER).unwrap();
-        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        socket.bind((ip, 0).into()).unwrap();
         let listener = socket.listen(64).unwrap();
         let address = listener.local_addr().unwrap();
         let (stop, stopped) = oneshot::channel::<()>();
@@ -383,7 +450,7 @@ impl Setup {
         let server = serve(listener, router.clone(), stopped, closing, hour, hour);
         let server = tokio::spawn(server);
         let ann = add_user(&pool, "ann", false, &[]).await;
-        let mut setup = Setup {
+        Setup {
             pool,
             state,
             router,
@@ -394,10 +461,7 @@ impl Setup {
             machine: None,
             stop: Some(stop),
             server,
-        };
-        let (system, machine) = setup.system(ann, "box", &setup.fake).await;
-        (setup.system, setup.machine) = (system, Some(machine));
-        setup
+        }
     }
 
     /// A connected system of `owner`.

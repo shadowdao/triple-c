@@ -1572,8 +1572,19 @@ tests: `web/server` (the service), `web/connector` (runs on a system and dials o
   `CurrentUser` and decide it; 403 is for what the caller may see and not do.
 - **Secret values, tokens and keys never appear** in a response, log line, error or `Debug` output.
 - **Database tests fail, never skip, without `TCW_TEST_DATABASE_URL`** (a PostgreSQL server; each
-  test makes its own schema). `tests/live_authentik.rs` and `tests/live_connector.rs` (a terminal
-  through HAProxy, the connector and the workspace image) are ignored by default and need Docker.
+  test makes its own schema). `tests/live_authentik.rs`, `tests/live_connector.rs` (a terminal
+  through HAProxy, the connector and the workspace image) and `tests/live_tls.rs` (who gets through
+  `web/tls/haproxy.cfg`) are ignored by default and need Docker. The last two use the
+  README's HAProxy and nginx examples as they are, so run them after changing one.
+- **What users and machines can make the service hold has a bound**, and `src/memory.rs` adds all of
+  them up to `mem_limit` in `compose.example.yml`; it does not compile above that. README "Memory" has
+  the same numbers. Whatever is new and kept per connection, request or terminal belongs in that sum.
+  What a connection counts as belongs to its socket (`serve::Place`) and is given back only once that
+  is closed, also by the other side: a handler that has ended frees nothing. A WebSocket counts as a
+  request until `Place::becomes`.
+- **`compose.tls.example.yml` is the way to have the reverse proxy on another machine**: each side
+  has a self-signed certificate that only the other knows. The HAProxy there must never add to
+  `X-Forwarded-For`, or the service takes the proxy for every client.
 - **`static/vendor/` is unchanged from npm**, and `tests/page.rs` checks its `SHA256SUMS`. Only
   `/terminal` allows inline styles, which xterm.js needs; no page allows inline scripts.
 
@@ -1583,7 +1594,7 @@ export TCW_TEST_DATABASE_URL=postgres://postgres:tcw@127.0.0.1:5432/postgres
 cd web/server
 cargo fmt --check && cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked                       # what CI runs, also in ../mux, ../connector and ../e2e
-cargo test --locked -- --include-ignored  # plus the two live tests
+cargo test --locked -- --include-ignored  # plus the live tests, but for Proxmox
 docker build -t triple-c-web ..           # the image
 ```
 

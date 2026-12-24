@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, interactive-widget=resizes-content">
 <meta name="color-scheme" content="light dark">
+<meta name="version" content="{version}">
 <title>Systems - Triple-C</title>
 <link rel="icon" type="image/svg+xml" href="/logo.svg">
 <link rel="stylesheet" href="/xterm.css">
@@ -12,6 +13,8 @@
 <script src="/xterm-addon-fit.js" defer></script>
 <script src="/shell.js" defer></script>
 <script src="/terminal.js" defer></script>
+<script src="/manage.js" defer></script>
+<script src="/systems.js" defer></script>
 </head>
 <body class="app-page">
 <header class="top">
@@ -32,14 +35,24 @@
 <main>
 <div class="bar">
 <button id="list" type="button" aria-keyshortcuts="Control+Shift+ArrowUp">Refresh</button>
-<h1 id="title">Systems</h1>
+<h1 id="title" tabindex="-1">Systems</h1>
 <p id="place"></p>
+<a id="new" class="button primary" href="#new" hidden>New system</a>
 </div>
 <div id="notice">
 <p id="status" role="status"></p>
 <button id="again" type="button" hidden>Attach again</button>
 <a id="sign-in" class="button primary" href="/auth/sign-in?return_to=/terminal" hidden>Sign in</a>
 <div id="wait" aria-hidden="true"></div>
+</div>
+<div id="old" role="status" hidden>
+<p>Triple-C was updated, and this page is still the one from before. Reload it when you have finished what you are entering: that would be lost.</p>
+<button id="reload" type="button">Reload the page</button>
+</div>
+<!-- Seen after some seconds, unless the scripts take it away. -->
+<div id="broken">
+<p>This page is still loading, or did not load completely. If this does not go away by itself, reload it. If that does not help, try again in some minutes.</p>
+<a class="button primary" href="/terminal">Reload the page</a>
 </div>
 <noscript><p>This page needs JavaScript.</p></noscript>
 <div id="systems"></div>

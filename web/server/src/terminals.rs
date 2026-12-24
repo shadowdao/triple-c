@@ -14,8 +14,11 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::OwnedMutexGuard;
 use tokio::time::timeout;
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
 use crate::agent::{AgentClient, AgentError, Attached, ExecResult, ExecSpec};
+use crate::hub::TerminalRoom;
+use crate::injection::Injected;
 use crate::systems::SystemId;
 
 /// How many terminals a system can have.
@@ -46,6 +49,39 @@ const UPDATE_PRELUDE: &str = concat!(
     r#"timeout 60 claude update 2>&1 || echo "(update skipped — continuing)""#,
 );
 
+/// What the set-up terminal is to do, as variables: `repos` is a list in JSON,
+/// and each may be empty. No secret can have one of these names.
+const SET_UP_REPOS: &str = "TRIPLE_C_SETUP_REPOS";
+const SET_UP_SCRIPT: &str = "TRIPLE_C_SETUP_SCRIPT";
+
+/// Clones the repositories with the image's own `clone_repos`, which leaves a
+/// folder alone that is there, runs the script, and stays as a shell. Ctrl+C
+/// ends what runs, and not the terminal.
+const SET_UP: &str = r#"trap : INT
+repos=$TRIPLE_C_SETUP_REPOS
+script=$TRIPLE_C_SETUP_SCRIPT
+unset TRIPLE_C_SETUP_REPOS TRIPLE_C_SETUP_SCRIPT
+cd /workspace
+if [ -n "$repos" ]; then
+  . /usr/local/lib/triple-c/entrypoint-lib.sh && clone_repos "$repos" /workspace ||
+    echo "Triple-C: this image cannot clone the repositories"
+fi
+if [ -n "$script" ]; then
+  echo "Triple-C: running the set-up script"
+  file=$(mktemp) && printf '%s\n' "$script" > "$file" && bash -e "$file"
+  echo "Triple-C: the set-up script ended with code $?"
+  rm -f "$file"
+fi
+trap - INT
+exec bash -l
+"#;
+
+/// See [`Kind::Setup`]: to be added to what that terminal is given.
+pub(crate) fn set_up_variables(repos: &str, script: &str) -> [Zeroizing<String>; 2] {
+    let pair = |name, value| Zeroizing::new(format!("{name}={value}"));
+    [pair(SET_UP_REPOS, repos), pair(SET_UP_SCRIPT, script)]
+}
+
 /// Names a terminal among all there are. It is part of a command, and as a
 /// UUID it can do no harm there.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
@@ -64,20 +100,24 @@ impl TerminalId {
 pub enum Kind {
     Claude,
     Bash,
+    /// Sets a new machine up. Only this service starts one.
+    #[serde(skip_deserializing)]
+    Setup,
 }
 
 impl Kind {
+    const ALL: [Kind; 3] = [Kind::Claude, Kind::Bash, Kind::Setup];
+
     fn as_str(self) -> &'static str {
         match self {
             Kind::Claude => "claude",
             Kind::Bash => "bash",
+            Kind::Setup => "setup",
         }
     }
 
     fn parse(text: &str) -> Option<Kind> {
-        [Kind::Claude, Kind::Bash]
-            .into_iter()
-            .find(|kind| kind.as_str() == text)
+        Kind::ALL.into_iter().find(|kind| kind.as_str() == text)
     }
 
     fn command(self) -> Vec<String> {
@@ -89,6 +129,7 @@ impl Kind {
                 vec!["bash".into(), "-c".into(), script]
             }
             Kind::Bash => vec!["bash".into(), "-l".into()],
+            Kind::Setup => vec!["bash".into(), "-c".into(), SET_UP.into()],
         }
     }
 }
@@ -107,7 +148,7 @@ pub struct Terminal {
 
 /// The terminals of a system.
 pub async fn list(agent: &AgentClient) -> Result<Vec<Terminal>, AgentError> {
-    let listing = run(agent, list_command(), MAX_LISTING).await?;
+    let listing = run_for(agent, list_command(), &[], MAX_LISTING).await?;
     if listing.exit_code != 0 {
         return Err(AgentError::Broken);
     }
@@ -117,21 +158,27 @@ pub async fn list(agent: &AgentClient) -> Result<Vec<Terminal>, AgentError> {
 /// What a terminal runs, or `None` if there is no such terminal.
 pub async fn find(agent: &AgentClient, id: TerminalId) -> Result<Option<Kind>, AgentError> {
     let command = ["display-message", "-p", "#{session_name}"];
-    let found = run(agent, tmux(id, &command), MAX_SMALL).await?;
+    let found = run(agent, tmux(id, &command), &[]).await?;
     let name = String::from_utf8_lossy(&found.stdout);
     let kind = Kind::parse(name.trim_end());
     Ok(kind.filter(|_| found.exit_code == 0))
 }
 
 /// Starts a terminal. The id must be a new one.
+///
+/// `given` becomes the environment of the terminal's tmux server, which all in
+/// it inherits. Never pass it on in another way, such as with `tmux -e`: a
+/// command and its arguments can be read by everybody on the system. `given.git`
+/// is not for this: see [`crate::git_access::sync`].
 pub async fn create(
     agent: &AgentClient,
     id: TerminalId,
     kind: Kind,
     name: &str,
+    given: &Injected,
 ) -> Result<(), AgentError> {
     let command = create_command(id, kind, name);
-    match run(agent, command, MAX_SMALL).await?.exit_code {
+    match run(agent, command, &given.env).await?.exit_code {
         0 => Ok(()),
         _ => Err(AgentError::NotStarted),
     }
@@ -139,7 +186,7 @@ pub async fn create(
 
 /// Ends a terminal and all that runs in it. Says whether it was there.
 pub async fn end(agent: &AgentClient, id: TerminalId) -> Result<bool, AgentError> {
-    let ended = run(agent, tmux(id, &["kill-server"]), MAX_SMALL).await?;
+    let ended = run(agent, tmux(id, &["kill-server"]), &[]).await?;
     Ok(ended.exit_code == 0)
 }
 
@@ -147,29 +194,41 @@ pub async fn end(agent: &AgentClient, id: TerminalId) -> Result<bool, AgentError
 /// nothing.
 pub async fn attach(
     agent: &AgentClient,
+    room: TerminalRoom,
     id: TerminalId,
     cols: u16,
     rows: u16,
 ) -> Result<Attached, AgentError> {
     let command = tmux(id, &["-f", TMUX_CONF, "attach-session"]);
-    agent.attach(&spec(command), cols, rows).await
+    agent.attach_in(room, &spec(command, &[]), cols, rows).await
 }
 
-async fn run(
+/// Runs a command that has little to say, with `env` in its environment.
+pub(crate) async fn run(
     agent: &AgentClient,
     command: Vec<String>,
+    env: &[Zeroizing<String>],
+) -> Result<ExecResult, AgentError> {
+    run_for(agent, command, env, MAX_SMALL).await
+}
+
+async fn run_for(
+    agent: &AgentClient,
+    command: Vec<String>,
+    env: &[Zeroizing<String>],
     limit: usize,
 ) -> Result<ExecResult, AgentError> {
-    let done = timeout(COMMAND_TIMEOUT, agent.exec(&spec(command), limit)).await;
+    let done = timeout(COMMAND_TIMEOUT, agent.exec(&spec(command, env), limit)).await;
     done.unwrap_or(Err(AgentError::TimedOut))
 }
 
-fn spec(cmd: Vec<String>) -> ExecSpec {
+fn spec(cmd: Vec<String>, env: &[Zeroizing<String>]) -> ExecSpec {
+    let env = env.iter().map(|pair| pair.to_string());
     ExecSpec {
         cmd,
         user: "claude".into(),
         working_dir: None,
-        env: vec![OUTER_TERM.into()],
+        env: std::iter::once(OUTER_TERM.into()).chain(env).collect(),
     }
 }
 
@@ -339,7 +398,7 @@ mod tests {
     #[test]
     fn no_argument_but_the_separator_ends_in_a_semicolon() {
         let id = TerminalId(Uuid::from_u128(1));
-        for kind in [Kind::Claude, Kind::Bash] {
+        for kind in Kind::ALL {
             let command = create_command(id, kind, "x;");
             let ends = command.iter().filter(|word| word.ends_with(';'));
             assert_eq!(ends.collect::<Vec<_>>(), [";"]);

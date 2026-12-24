@@ -17,10 +17,22 @@ use triple_c_web::config::Config;
 use triple_c_web::AppState;
 use uuid::Uuid;
 
+pub mod cases;
+pub mod creation;
+pub mod docker;
 pub mod enrol;
+pub mod gate;
+pub mod https;
+pub mod jobs;
+pub mod journal;
 pub mod log;
 pub mod machine;
+pub mod managed;
+pub mod page;
 pub mod provider;
+pub mod proxmox;
+pub mod rebuild;
+pub mod service;
 pub mod sign_in;
 pub mod terminals;
 
@@ -71,10 +83,17 @@ pub async fn drop_test_db(pool: PgPool) {
         .await
         .expect("cannot read the schema name");
     assert!(schema.starts_with("tcw_test_"), "not a test schema");
-    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&pool)
-        .await
-        .expect("cannot drop the test schema");
+    // What the service still reads may stand in the way (40P01, a deadlock); it
+    // is over a moment later.
+    for tries_left in (0..10).rev() {
+        let drop = sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")));
+        match drop.execute(&pool).await {
+            Ok(_) => break,
+            Err(sqlx::Error::Database(error))
+                if tries_left > 0 && error.code().as_deref() == Some("40P01") => {}
+            Err(error) => panic!("cannot drop the test schema: {error:?}"),
+        }
+    }
     pool.close().await;
 }
 
@@ -151,7 +170,7 @@ pub async fn wait_for_blocked(pool: &PgPool, holder: i32, count: i64) {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     };
-    tokio::time::timeout(Duration::from_secs(10), waiting)
+    tokio::time::timeout(machine::HANGS, waiting)
         .await
         .expect("the sign-ins did not get stuck as expected");
 }
@@ -177,6 +196,18 @@ impl Reply {
     pub fn text(&self) -> &str {
         std::str::from_utf8(&self.body).expect("the body is not text")
     }
+}
+
+/// What a system's secrets and its set-up have as their version while there are
+/// none.
+pub const NO_SECRETS: &str = "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945";
+pub const NO_SET_UP: &str = "bb5bb1b3a77487eecdeb0af136abad36d6d9d84ba2480015de68f2e21a70372a";
+
+/// The version of what is at `path`, which a change has to name.
+pub async fn version(client: &Client, path: &str) -> Value {
+    let shown = client.get(path).await.json();
+    assert!(shown["version"].is_string(), "{shown}");
+    shown["version"].clone()
 }
 
 /// Sends `request` to the service as it is.

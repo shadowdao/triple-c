@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::extract::{DefaultBodyLimit, Request, State};
+use axum::extract::{Request, State};
 use axum::http::{header, HeaderName, HeaderValue, Method};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Redirect, Response};
@@ -24,8 +24,10 @@ mod activity;
 pub(crate) mod connect;
 mod extract;
 mod limit;
+mod limits;
 mod me;
 mod page;
+mod platforms;
 mod receive;
 mod secrets;
 mod sign_in;
@@ -43,8 +45,18 @@ pub use terminals::TerminalTiming;
 /// send anyway, such as `{}`.
 pub const NO_BODY: usize = 1024;
 
-/// The body limit of a route that reads JSON.
-pub const JSON_BODY: usize = 2 * 1024 * 1024;
+/// The body limit of a route that reads JSON. The largest is a platform, with
+/// two certificates of 16 KiB and little else.
+pub const JSON_BODY: usize = 64 * 1024;
+
+/// The body limit of a route that reads a secret. The store takes values of 64
+/// KiB, of which JSON can make six times that: a control character becomes
+/// `\u0001`. The rest is for the other fields.
+pub const SECRET_BODY: usize = (6 * 64 + 16) * 1024;
+
+/// The body limit of a route that reads a set-up script, of up to 32 KiB before
+/// JSON makes six times that of it, and up to 20 repositories.
+pub const SET_UP_BODY: usize = (6 * 32 + 64) * 1024;
 
 /// One method on one path.
 pub struct Route {
@@ -103,6 +115,18 @@ pub fn table() -> Vec<Route> {
             "/terminal.js",
             Access::Public,
             get(page::terminal_script),
+        ),
+        route(
+            Method::GET,
+            "/manage.js",
+            Access::Public,
+            get(page::manage_script),
+        ),
+        route(
+            Method::GET,
+            "/systems.js",
+            Access::Public,
+            get(page::systems_script),
         ),
         route(Method::GET, "/xterm.js", Access::Public, get(page::xterm)),
         route(
@@ -199,7 +223,7 @@ pub fn table() -> Vec<Route> {
             get(secrets::list),
         ),
         Route {
-            body_limit: JSON_BODY,
+            body_limit: SECRET_BODY,
             ..route(
                 Method::POST,
                 "/api/secrets",
@@ -209,7 +233,7 @@ pub fn table() -> Vec<Route> {
         },
         Route {
             object: true,
-            body_limit: JSON_BODY,
+            body_limit: SECRET_BODY,
             ..route(
                 Method::PUT,
                 "/api/secrets/{id}",
@@ -226,12 +250,93 @@ pub fn table() -> Vec<Route> {
                 delete(secrets::delete),
             )
         },
+        // The page asks these two by itself, to show what has changed.
+        Route {
+            is_use: false,
+            ..route(
+                Method::GET,
+                "/api/systems",
+                Access::SignedIn,
+                get(systems::list),
+            )
+        },
+        Route {
+            body_limit: SET_UP_BODY,
+            ..route(
+                Method::POST,
+                "/api/systems",
+                Access::SignedIn,
+                post(systems::create),
+            )
+        },
+        Route {
+            object: true,
+            is_use: false,
+            ..route(
+                Method::GET,
+                "/api/systems/{id}",
+                Access::SignedIn,
+                get(systems::show),
+            )
+        },
+        Route {
+            object: true,
+            body_limit: JSON_BODY,
+            ..route(
+                Method::DELETE,
+                "/api/systems/{id}",
+                Access::SignedIn,
+                delete(systems::delete),
+            )
+        },
+        Route {
+            object: true,
+            ..route(
+                Method::POST,
+                "/api/systems/{id}/start",
+                Access::SignedIn,
+                post(systems::start),
+            )
+        },
+        Route {
+            object: true,
+            ..route(
+                Method::POST,
+                "/api/systems/{id}/stop",
+                Access::SignedIn,
+                post(systems::stop),
+            )
+        },
         route(
             Method::GET,
-            "/api/systems",
-            Access::SignedIn,
-            get(systems::list),
+            "/api/admin/systems",
+            Access::Admin,
+            get(systems::list_all),
         ),
+        route(
+            Method::POST,
+            "/api/admin/systems/{id}/stop",
+            Access::Admin,
+            post(systems::stop_any),
+        ),
+        Route {
+            body_limit: JSON_BODY,
+            ..route(
+                Method::DELETE,
+                "/api/admin/systems/{id}",
+                Access::Admin,
+                delete(systems::delete_any),
+            )
+        },
+        Route {
+            body_limit: JSON_BODY,
+            ..route(
+                Method::POST,
+                "/api/admin/systems/{id}/forget",
+                Access::Admin,
+                post(systems::forget),
+            )
+        },
         Route {
             object: true,
             ..route(
@@ -239,6 +344,64 @@ pub fn table() -> Vec<Route> {
                 "/api/systems/{id}/disconnect",
                 Access::SignedIn,
                 post(systems::disconnect),
+            )
+        },
+        Route {
+            object: true,
+            ..route(
+                Method::POST,
+                "/api/systems/{id}/rebuild",
+                Access::SignedIn,
+                post(systems::rebuild),
+            )
+        },
+        Route {
+            object: true,
+            is_use: false,
+            ..route(
+                Method::GET,
+                "/api/systems/{id}/setup",
+                Access::SignedIn,
+                get(systems::set_up),
+            )
+        },
+        Route {
+            object: true,
+            body_limit: JSON_BODY,
+            ..route(
+                Method::POST,
+                "/api/systems/{id}/setup/run",
+                Access::SignedIn,
+                post(systems::run_set_up),
+            )
+        },
+        Route {
+            object: true,
+            ..route(
+                Method::GET,
+                "/api/systems/{id}/secrets",
+                Access::SignedIn,
+                get(systems::secrets),
+            )
+        },
+        Route {
+            object: true,
+            body_limit: JSON_BODY,
+            ..route(
+                Method::PUT,
+                "/api/systems/{id}/secrets",
+                Access::SignedIn,
+                put(systems::choose_secrets),
+            )
+        },
+        Route {
+            object: true,
+            body_limit: SET_UP_BODY,
+            ..route(
+                Method::PUT,
+                "/api/systems/{id}/setup",
+                Access::SignedIn,
+                put(systems::change_set_up),
             )
         },
         Route {
@@ -280,6 +443,94 @@ pub fn table() -> Vec<Route> {
                 get(terminals::attach),
             )
         },
+        route(
+            Method::GET,
+            "/api/platforms",
+            Access::Admin,
+            get(platforms::list),
+        ),
+        Route {
+            body_limit: JSON_BODY,
+            ..route(
+                Method::POST,
+                "/api/platforms",
+                Access::Admin,
+                post(platforms::create),
+            )
+        },
+        Route {
+            body_limit: JSON_BODY,
+            ..route(
+                Method::PUT,
+                "/api/platforms/{id}",
+                Access::Admin,
+                put(platforms::update),
+            )
+        },
+        route(
+            Method::DELETE,
+            "/api/platforms/{id}",
+            Access::Admin,
+            delete(platforms::delete),
+        ),
+        route(
+            Method::POST,
+            "/api/platforms/{id}/check",
+            Access::Admin,
+            post(platforms::check),
+        ),
+        Route {
+            body_limit: JSON_BODY,
+            ..route(
+                Method::POST,
+                "/api/platforms/{id}/sizes",
+                Access::Admin,
+                post(platforms::create_size),
+            )
+        },
+        route(
+            Method::GET,
+            "/api/sizes",
+            Access::SignedIn,
+            get(platforms::sizes),
+        ),
+        route(
+            Method::DELETE,
+            "/api/sizes/{id}",
+            Access::Admin,
+            delete(platforms::delete_size),
+        ),
+        route(
+            Method::GET,
+            "/api/me/limits",
+            Access::SignedIn,
+            get(limits::mine),
+        ),
+        route(Method::GET, "/api/limits", Access::Admin, get(limits::list)),
+        Route {
+            body_limit: JSON_BODY,
+            ..route(
+                Method::PUT,
+                "/api/limits",
+                Access::Admin,
+                put(limits::set_default),
+            )
+        },
+        Route {
+            body_limit: JSON_BODY,
+            ..route(
+                Method::PUT,
+                "/api/users/{id}/limits",
+                Access::Admin,
+                put(limits::set),
+            )
+        },
+        route(
+            Method::DELETE,
+            "/api/users/{id}/limits",
+            Access::Admin,
+            delete(limits::remove),
+        ),
         route(
             Method::GET,
             "/connect",
@@ -327,10 +578,14 @@ pub fn router_from(state: AppState, routes: Vec<Route>) -> Router {
         // also says how much of a body it takes.
         let handler = handler
             .layer::<_, Infallible>(middleware::from_fn_with_state(
-                state.body_timeout,
+                receive::Limits {
+                    most: route.body_limit,
+                    time: state.body_timeout,
+                    room: state.bodies.clone(),
+                    full: state.hub.full(),
+                },
                 receive::body,
             ))
-            .layer::<_, Infallible>(DefaultBodyLimit::max(route.body_limit))
             .layer(middleware::from_fn_with_state(rule, guard));
         router = router.route(route.path, handler);
     }
@@ -350,6 +605,10 @@ const POLICY: &str = "default-src 'self'; form-action 'self'; frame-ancestors 'n
 /// As [`POLICY`], and lets xterm.js make style elements of its own.
 const TERMINAL_POLICY: &str = "default-src 'self'; form-action 'self'; frame-ancestors 'none'; \
      base-uri 'none'; object-src 'none'; style-src 'self' 'unsafe-inline'";
+
+fn in_hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
 
 async fn security_headers(State(is_https): State<bool>, request: Request, next: Next) -> Response {
     let path = request.uri().path();
@@ -372,6 +631,8 @@ async fn security_headers(State(is_https): State<bool>, request: Request, next: 
     }
     if is_private {
         set(header::CACHE_CONTROL, "no-store");
+        // For a page that is older than the service.
+        set(page::VERSION_HEADER, page::version());
     }
     response
 }
