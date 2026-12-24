@@ -45,11 +45,17 @@ const isIdle = async (own) => {
 };
 const idle = (own) => until("it no longer waits", () => isIdle(own));
 
+// Presses Save, and lets the browser use the address if it asks. It asks each
+// time, as the permission is given back.
+async function save(browser, own, address) {
+  if (address) await own.fill("Address of the service", address);
+  await own.click("Save");
+  if (browser.answer && !address?.startsWith("http://localhost")) await browser.answer(true);
+}
+
 async function setUp(browser, servers, address = servers.service) {
   const own = await browser.openOwn("setup.html");
-  await own.fill("Address of the service", address);
-  await own.click("Save");
-  if (browser.answer && !address.startsWith("http://localhost")) await browser.answer(true);
+  await save(browser, own, address);
   await until("it is saved", async () => (await own.text()).includes("Saved."));
   // It asked whether the service is there.
   servers.asked.service.length = 0;
@@ -368,9 +374,7 @@ const TESTS = {
     const own = await setUp(browser, servers);
     const popup = await wait(browser);
     const refused = async (address, why) => {
-      await own.fill("Address of the service", address);
-      await own.click("Save");
-      // The permission for this host is there already, so nothing is asked.
+      await save(browser, own, address);
       await until(`it says "${why}"`, async () => (await own.text()).includes(why));
       const { stored, badge } = await stateOf(own);
       check(stored.service === servers.service, `${stored.service} was stored`);
@@ -380,14 +384,98 @@ const TESTS = {
     await refused(servers.service, "sends the browser on to another address");
     servers.way.finish = "missing";
     await refused(servers.service, "has no page to finish a sign-in");
+    servers.way.finish = "denied";
+    await refused(servers.service, "Something in front of it asks for a sign-in");
     // Nothing listens there.
     await refused("https://service.example:1023", "does not answer");
     servers.way.finish = "hang";
     await refused(servers.service, "does not answer");
     servers.way.finish = "page";
-    await own.click("Save");
+    await save(browser, own);
     await until("it is saved", async () => (await own.text()).includes("Saved."));
     await idle(popup);
+  },
+
+  async while_one_address_is_checked_no_other_is_saved({ browser, servers }) {
+    const own = await setUp(browser, servers);
+    // The page itself looks, in the moment that the check begins: nothing here
+    // has to be quicker than the check.
+    await own.evaluate(() => {
+      const message = document.getElementById("message");
+      window.form = () => ({
+        isOff: document.querySelector("button").disabled,
+        isFixed: document.getElementById("address").readOnly,
+        focus: document.activeElement.textContent,
+      });
+      new MutationObserver(() => {
+        if (window.during || !message.textContent.startsWith("Asking")) return;
+        window.during = window.form();
+        // Neither the button nor Enter in the field does this now. A page still can.
+        document.querySelector("form").requestSubmit();
+      }).observe(message, { childList: true });
+    });
+    servers.way.finish = "hang";
+    await save(browser, own);
+    // The button is on again last of all.
+    await until("it gives up", () => own.evaluate(() => window.during && !window.form().isOff));
+    const { isOff, isFixed } = await own.evaluate(() => window.during);
+    check(isOff && isFixed, "the form can still be used");
+    check(servers.asked.service.length === 1, "the service was asked twice");
+    check((await own.text()).includes("Not saved."), "it does not say so");
+    await until("the focus is on the button again", () => own.evaluate(() => window.form().focus === "Save"));
+    check(!(await own.evaluate(() => window.form().isFixed)), "the field stays off");
+    servers.way.finish = "page";
+    await save(browser, own);
+    await until("it is saved", async () => (await own.text()).includes("Saved."));
+  },
+
+  async a_service_needs_no_permission_when_a_sign_in_is_caught({ browser, servers, address }) {
+    const own = await browser.openOwn("setup.html");
+    // Saved, and nothing granted for it: the copy for Chromium has another one.
+    await own.evaluate((service) => chrome.storage.local.set({ service }), servers.other);
+    const isGranted = await own.evaluate(() => chrome.permissions.contains({ origins: ["https://other.example/*"] }));
+    check(!isGranted, "there is a permission");
+    const popup = await wait(browser);
+    const tab = await browser.open();
+    await tab.go(servers.provider("/sign-in", address));
+    await tab.click("Go");
+    await isGiven(tab, address);
+    check(new URL(await tab.url()).host === new URL(servers.other).host, "it went elsewhere");
+    check(servers.asked.local.length === 0, "the program on this computer heard of it");
+    await idle(popup);
+  },
+
+  async a_page_opened_before_the_click_does_not_undo_it({ browser, servers, address }) {
+    const own = await setUp(browser, servers);
+    const queued = (many) =>
+      until(`${many} wait for the lock`, () => own.evaluate(async (n) => (await navigator.locks.query()).pending.length >= n, many));
+    // The lock is held, as by a slow machine. The click comes, then a page on
+    // localhost, and only then is the lock free and the waiting begins.
+    await own.evaluate(async () => {
+      const { wait } = await import(chrome.runtime.getURL("waiting.js"));
+      await new Promise((resolve) => {
+        navigator.locks.request("waiting", () => new Promise((free) => {
+          window.free = free;
+          resolve();
+        }));
+      });
+      window.waits = wait();
+    });
+    await queued(1);
+    const tab = await browser.open();
+    await tab.go(address);
+    check((await tab.title()) === "Program", "it was caught before it waited");
+    await queued(2);
+    await own.evaluate(async () => {
+      window.free();
+      await window.waits;
+      // Whoever comes last has the lock when all others are done.
+      await navigator.locks.request("waiting", () => {});
+    });
+    check((await stateOf(own)).rules === 2, "the click was undone");
+    await tab.go(address);
+    await isGiven(tab, address);
+    await idle(own);
   },
 
   async what_is_handed_over_is_said_before_the_button({ browser }) {
@@ -411,24 +499,26 @@ const TESTS = {
     await until("it says so", async () => (await own.text()).includes("Not saved"));
     check(Object.keys((await stateOf(own)).stored).length === 0, "it was stored without the permission");
 
+    const isOnlyLocal = async (when) => {
+      const has = await origins(own);
+      check(JSON.stringify(has) === JSON.stringify(local), `${when} it has ${has}`);
+    };
+    // It is given back after the check, whatever came of it.
     await setUp(browser, servers);
-    check(JSON.stringify(await origins(own)) === JSON.stringify([...local, "https://service.example/*"]), `it has ${await origins(own)}`);
-    // A service that is refused does not keep its permission.
+    await isOnlyLocal("after it was saved");
     servers.way.finish = "redirect";
-    await own.fill("Address of the service", servers.other);
-    await own.click("Save");
-    await browser.answer(true);
+    await save(browser, own, servers.other);
     await until("it is refused", async () => (await own.text()).includes("another address"));
-    check(JSON.stringify(await origins(own)) === JSON.stringify([...local, "https://service.example/*"]), `after the refusal ${await origins(own)}`);
+    await isOnlyLocal("after a refusal");
     servers.way.finish = "page";
-    // Another service, while it waits: the first one's permission is given back.
+    // Another service, while it waits, is asked for again.
     await wait(browser);
     await setUp(browser, servers, servers.other);
-    check(JSON.stringify(await origins(own)) === JSON.stringify([...local, "https://other.example/*"]), `then ${await origins(own)}`);
+    await isOnlyLocal("after a change");
     await idle(own);
     // Taken away in the browser's settings, while it waits.
     const popup = await wait(browser);
-    await own.evaluate(() => chrome.permissions.remove({ origins: ["https://other.example/*"] }));
+    await own.evaluate(() => chrome.permissions.remove({ origins: ["http://localhost/*"] }));
     await idle(own);
     await popup.evaluate(() => location.reload());
     await until("the popup leads there", async () => (await popup.text()).includes("Set it up"));

@@ -78,7 +78,7 @@ async function end() {
 export const wait = () =>
   alone(async () => {
     const service = await getService();
-    if (!service || !(await isAllowed(service))) throw new Error("it is not set up");
+    if (!service || !(await isAllowed())) throw new Error("it is not set up");
     // The end first: a rule without one would stay.
     await chrome.alarms.create(ALARM, { when: Date.now() + MOST });
     await chrome.alarms.create(LOOK, { periodInMinutes: 1 });
@@ -89,6 +89,14 @@ export const wait = () =>
   });
 
 export const stop = () => alone(end);
+
+// The rule sent a request to the service. This may be told late: a request from
+// before the click has nothing to do with this waiting.
+export const caught = ({ timeStamp }) =>
+  alone(async () => {
+    const until = await waitsUntil();
+    if (until === null || timeStamp >= until - MOST) await end();
+  });
 
 // Makes the rule, its end and the icon agree, whatever happened before, and says
 // when it stops, or null if it does not wait.

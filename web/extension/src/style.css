@@ -8,6 +8,7 @@
   --border-control: #707c8c;
   --text-primary: #101822;
   --text-secondary: #475364;
+  --text-disabled: #6b7685;
   --accent: #0b57c4;
   --accent-emphasis: #1a66dd;
   --accent-emphasis-hover: #0f52bd;
@@ -22,6 +23,7 @@
     --border-control: #6e7681;
     --text-primary: #e6edf3;
     --text-secondary: #9aa4af;
+    --text-disabled: #7d8590;
     --accent: #58a6ff;
     --accent-emphasis: #1f6feb;
     --accent-emphasis-hover: #1a5fcc;
@@ -167,6 +169,12 @@ button {
 
 button:hover {
   background: var(--accent-emphasis-hover);
+}
+
+button:disabled {
+  background: var(--bg-tertiary);
+  color: var(--text-disabled);
+  cursor: default;
 }
 
 .popup button {

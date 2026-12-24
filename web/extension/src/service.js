@@ -1,5 +1,5 @@
-// The address of the service, which is all that is stored, and the permission
-// for it.
+// The address of the service, which is all that is stored, and what the browser
+// allows.
 
 const LOCAL_HOSTS = ["localhost", "127.0.0.1"];
 export const LOCAL_ORIGINS = LOCAL_HOSTS.map((host) => `http://${host}/*`);
@@ -31,21 +31,18 @@ export async function getService() {
   return service ?? null;
 }
 
-const origins = (service) => ({ origins: [...LOCAL_ORIGINS, permissionFor(service)] });
+// What a redirect needs. Firefox lets people take it away.
+export const isAllowed = () => chrome.permissions.contains({ origins: LOCAL_ORIGINS });
 
-export const isAllowed = (service) => chrome.permissions.contains(origins(service));
+// Only possible at once in answer to a click. What is there already is not asked
+// for again.
+export const askFor = (service) => chrome.permissions.request({ origins: [...LOCAL_ORIGINS, permissionFor(service)] });
 
-// Only possible at once in answer to a click. Those for `localhost` are asked
-// for too, because Firefox lets people take them away; what is there already is
-// not asked for again.
-export const askFor = (service) => chrome.permissions.request(origins(service));
-
-// Gives back the permission for `service`, unless `kept` needs it. If the browser
-// keeps it, it is in the browser's own list, where anybody can take it away.
-async function giveBack(service, kept) {
+// The permission for the service is only for `whyNot`. If the browser keeps it,
+// it is in the browser's own list, where anybody can take it away.
+export async function giveBack(service) {
   const permission = permissionFor(service);
-  if (LOCAL_ORIGINS.includes(permission) || (kept && permission === permissionFor(kept))) return;
-  await chrome.permissions.remove({ origins: [permission] }).catch(() => {});
+  if (!LOCAL_ORIGINS.includes(permission)) await chrome.permissions.remove({ origins: [permission] }).catch(() => {});
 }
 
 // Why this cannot be the service, or null if it can. A browser takes what is
@@ -69,13 +66,10 @@ export async function whyNot(service) {
       "Enter the address that you end up at, or ask whoever runs the service to let /finish through without a sign-in."
     );
   }
+  if (answer.status === 401 || answer.status === 403) {
+    return "Something in front of it asks for a sign-in. Ask whoever runs the service to let /finish through without one.";
+  }
   return answer.ok ? null : "It has no page to finish a sign-in. Is this the address of your Triple-C service?";
 }
 
-export const forget = async (service) => giveBack(service, await getService());
-
-export async function setService(service) {
-  const before = await getService();
-  await chrome.storage.local.set({ service });
-  if (before) await giveBack(before, service);
-}
+export const setService = (service) => chrome.storage.local.set({ service });

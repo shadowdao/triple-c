@@ -25,8 +25,8 @@ const escaped = (text) => text.replaceAll("&", "&amp;").replaceAll('"', "&quot;"
 export async function startServers(directory) {
   const tls = { key: fs.readFileSync(`${directory}/key.pem`), cert: fs.readFileSync(`${directory}/cert.pem`) };
   const asked = { service: [], local: [] };
-  // What the service does with `/finish`: "page", "redirect", "missing", or "hang",
-  // which never answers.
+  // What the service does with `/finish`: "page", "redirect", "missing",
+  // "denied", or "hang", which never answers.
   const way = { finish: "page" };
   const page = (response, title, body) => {
     response.setHeader("content-type", "text/html; charset=utf-8");
@@ -49,6 +49,11 @@ export async function startServers(directory) {
     if (isFinish && way.finish === "redirect") {
       // As a proxy does that asks for a sign-in of its own.
       response.writeHead(302, { location: `https://provider.example:${providerPort}/` });
+      return response.end();
+    }
+    if (isFinish && way.finish === "denied") {
+      // As a proxy does that asks for a password.
+      response.writeHead(401, { "www-authenticate": 'Basic realm="proxy"' });
       return response.end();
     }
     if (isFinish && way.finish === "missing") response.statusCode = 404;

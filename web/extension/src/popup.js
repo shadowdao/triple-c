@@ -29,7 +29,7 @@ function openSetup() {
 
 async function show() {
   const service = await getService();
-  const isSetUp = service !== null && (await isAllowed(service));
+  const isSetUp = service !== null && (await isAllowed());
   const until = isSetUp ? await settle() : null;
   const now = `${service} ${isSetUp} ${until}`;
   // What has not changed is not said again by a screen reader.
