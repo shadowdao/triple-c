@@ -76,7 +76,7 @@ http-body = "1"
 log = "0.4"
 # The versions openidconnect uses, for the test provider's signing keys.
 rand = "0.8"
-# Makes the certificates of tests/live_connector.rs.
+# Makes the certificates of tests/live_connector.rs and tests/live_tls.rs.
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
 rsa = "0.9"
 tempfile = "3"
