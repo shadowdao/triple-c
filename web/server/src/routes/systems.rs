@@ -322,6 +322,15 @@ pub struct Named {
     name: String,
 }
 
+fn check_name(named: &Named, system: &System) -> Result<(), ApiError> {
+    match named.name == system.name {
+        true => Ok(()),
+        false => Err(ApiError::Invalid(
+            "name must be exactly that of the system".into(),
+        )),
+    }
+}
+
 /// Destroys the system with all its data. It is shut out at once.
 pub async fn delete(
     State(state): State<AppState>,
@@ -357,11 +366,7 @@ async fn delete_system(
     system: System,
     named: Named,
 ) -> Result<StatusCode, ApiError> {
-    if named.name != system.name {
-        return Err(ApiError::Invalid(
-            "name must be exactly that of the system".into(),
-        ));
-    }
+    check_name(&named, &system)?;
     state.activity_limit.change(user.id, Instant::now())?;
     let revoked = systems::revoke_all(&mut tx, system.id).await?;
     let actor = Actor::from(user);
@@ -386,6 +391,58 @@ async fn delete_system(
     Ok(StatusCode::ACCEPTED)
 }
 
+/// Removes what the database has of a system that could not be deleted, and
+/// touches nothing in Proxmox. Its VM may be left, or its VMID may be somebody
+/// else's by now, so the answer says where to look.
+pub async fn forget(
+    State(state): State<AppState>,
+    admin: CurrentUser,
+    Id(id): Id,
+    ApiJson(named): ApiJson<Named>,
+) -> Result<Json<Value>, ApiError> {
+    let begin = state.pool.begin().await;
+    let mut tx = begin.context("cannot forget a system")?;
+    let admin = authorize_change(&mut tx, &admin, Access::Admin, None).await?;
+    let system = systems::find_for_admin(&mut tx, &admin, SystemId(id)).await?;
+    check_name(&named, &system)?;
+    state.activity_limit.change(admin.id, Instant::now())?;
+    systems::lock(&mut tx, system.id).await?;
+    if !machines::may_be_forgotten(&mut tx, system.id).await? {
+        return Err(ApiError::Conflict(
+            "a system can be forgotten only once its deletion has failed, or has waited for \
+             10 minutes to begin"
+                .into(),
+        ));
+    }
+    let machine = machines::find(&mut *tx, system.id).await?;
+    let machine = machine.as_ref();
+    let left = json!({
+        "platform": machine.map(|machine| &machine.platform_name),
+        "vmid": machine.and_then(|machine| machine.vmid).map(|vmid| vmid.get()),
+        "address": machine.and_then(|machine| machine.address),
+    });
+    systems::delete(&mut tx, system.id).await?;
+    let entry = Entry {
+        actor: admin.into(),
+        action: "forget_system",
+        target: Some(system.target()),
+        result: Outcome::Ok,
+        detail: left.clone(),
+    };
+    activity::record(&mut tx, entry).await?;
+    let hub = state.hub.clone();
+    commit_then(tx, move || hub.disconnect_system(system.id))
+        .await
+        .context("cannot forget a system")?;
+    let mut told = left;
+    told["message"] = "the system is forgotten, and nothing was changed in Proxmox. Its machine \
+                       may still be there, with this VMID and address, and another system can get \
+                       the address now. What has the VMID may also be somebody else's: look whose \
+                       it is before you do anything to it"
+        .into();
+    Ok(Json(told))
+}
+
 /// Every system, for an admin: what it is and whose, and nothing of what is on
 /// it.
 pub async fn list_all(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
@@ -393,6 +450,7 @@ pub async fn list_all(State(state): State<AppState>) -> Result<Json<Value>, ApiE
     let ids: Vec<SystemId> = systems.iter().map(|system| system.id).collect();
     // In this order: see `describe`.
     let jobs = jobs::unfinished_of(&state.pool, &ids).await?;
+    let finished = jobs::last_finished_of(&state.pool, &ids).await?;
     let machines = machines::find_all(&state.pool, &ids).await?;
     let now = Utc::now();
     let each = systems.into_iter().map(|system| {
@@ -406,6 +464,8 @@ pub async fn list_all(State(state): State<AppState>) -> Result<Json<Value>, ApiE
             "state": does.as_str(),
             "size": machine.map(size),
             "platform": machine.map(|machine| &machine.platform_name),
+            "vmid": machine.and_then(|machine| machine.vmid).map(|vmid| vmid.get()),
+            "error": error(machine, jobs.get(&id), finished.get(&id)),
         })
     });
     Ok(Json(each.collect()))

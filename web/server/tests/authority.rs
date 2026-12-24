@@ -395,6 +395,7 @@ async fn starting_stopping_and_deleting_need_authority_when_they_are_done() {
         (Method::DELETE, "systems/{id}", false),
         (Method::POST, "admin/systems/{id}/stop", true),
         (Method::DELETE, "admin/systems/{id}", true),
+        (Method::POST, "admin/systems/{id}/forget", true),
     ] {
         let mut losses = vec![
             ("UPDATE users SET blocked = true", StatusCode::UNAUTHORIZED),
@@ -428,9 +429,9 @@ async fn starting_stopping_and_deleting_need_authority_when_they_are_done() {
                 .execute(site.pool())
                 .await
                 .unwrap();
-            let body = match method {
-                Method::DELETE => json!({ "name": "box" }).to_string(),
-                _ => String::new(),
+            let body = match method == Method::DELETE || path.ends_with("/forget") {
+                true => json!({ "name": "box" }).to_string(),
+                false => String::new(),
             };
             let reply = pending.finish(body).await;
             assert_eq!(reply.status, expected, "{path}: {lose}");

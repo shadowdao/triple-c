@@ -10,13 +10,13 @@ use triple_c_web::reconcile;
 
 mod common;
 
-use common::add_user;
 use common::creation::Site;
-use common::enrol::add_system;
+use common::enrol::{add_system, enrol, with_credential};
 use common::jobs::{actor, age, ended, HOUR};
-use common::machine::{soon, until};
+use common::machine::{soon, stand_in, until, Machine};
 use common::managed::*;
-use common::proxmox::{How, FIRST};
+use common::proxmox::{How, FIRST, POOL};
+use common::{add_user, process_id, wait_for_blocked};
 
 #[tokio::test]
 async fn stop_and_start_keep_the_terminal_route_working() {
@@ -176,6 +176,169 @@ async fn a_start_that_fails_gives_its_room_back() {
     );
     assert_eq!(row.failure, None);
     assert_eq!(does(&site, Does::Start, system).await, done());
+    site.finish().await;
+}
+
+/// The VM is out of sight, so nothing else would ever say that it is off.
+#[tokio::test]
+async fn a_start_that_never_reached_proxmox_holds_no_room() {
+    let site = Site::with(|platform| platform["max_running_cores"] = json!(2), |_| {}).await;
+    let system = site.created("box").await;
+    assert_eq!(does(&site, Does::Stop, system).await, done());
+    site.proxmox.move_to_pool(FIRST, None);
+    assert_eq!(does(&site, Does::Start, system).await.0, "failed");
+    let row = site.row(system).await;
+    assert_eq!(
+        (row.wanted, row.power),
+        (Wanted::Stopped, Some(Power::Stopped))
+    );
+    let other = site.created("other").await;
+    // One that runs keeps its room.
+    site.proxmox.move_to_pool(FIRST + 1, None);
+    assert_eq!(does(&site, Does::Start, other).await.0, "failed");
+    assert_eq!(site.row(other).await.wanted, Wanted::Running);
+    site.proxmox.move_to_pool(FIRST + 1, Some(POOL));
+    site.finish().await;
+}
+
+/// The VM may run by now, though nobody heard so.
+#[tokio::test]
+async fn a_start_without_an_answer_keeps_its_room() {
+    let site = Site::new().await;
+    let system = site.created("box").await;
+    assert_eq!(does(&site, Does::Stop, system).await, done());
+    asks(&site, Does::Start, system).await;
+    site.proxmox.on_first(
+        |call| call.contains("/status/start"),
+        |proxmox, call| proxmox.fail_from(call, How::LoseAnswer),
+    );
+    let worker = site.worker();
+    until_it_waits(&site, system, "start").await;
+    age(site.pool(), system, HOUR).await;
+    assert_eq!(ended(site.pool(), system).await.0, "failed");
+    worker.stop().await;
+    assert_eq!(site.row(system).await.wanted, Wanted::Running);
+    assert!(site.proxmox.is_running(FIRST));
+    site.finish().await;
+}
+
+#[tokio::test]
+async fn starts_and_stops_are_not_tried_for_ever() {
+    for what in [Does::Stop, Does::Start] {
+        let site = Site::new().await;
+        let system = site.created("box").await;
+        asks(&site, what, system).await;
+        let next = site.proxmox.calls().len() + 1;
+        site.proxmox.fail_from(next, How::Refuse(595));
+        let worker = site.worker();
+        soon(async {
+            while reason(&site, system).await.is_none() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await;
+        assert!(is_waiting(&site, system).await, "{what:?}");
+        age(site.pool(), system, HOUR).await;
+        let (state, error) = ended(site.pool(), system).await;
+        assert_eq!(state, "failed", "{what:?}");
+        assert!(error.unwrap().contains("took too long"), "{what:?}");
+        worker.stop().await;
+        site.finish().await;
+    }
+}
+
+/// Such as one whose plug was pulled: its connection seems to live on.
+#[tokio::test]
+async fn a_stopped_system_is_disconnected() {
+    let site = Site::new().await;
+    let system = site.created("box").await;
+    assert_eq!(does(&site, Does::Stop, system).await, done());
+    // A machine that does not go off with the VM.
+    let revoke = "UPDATE credentials SET state = 'revoked'";
+    sqlx::query(revoke).execute(site.pool()).await.unwrap();
+    let (credential, ..) = enrol(site.pool(), system).await;
+    let authorization = with_credential(&credential);
+    let agent = stand_in("stays");
+    let mut machine = Machine::connect(site.setup.address, &authorization, agent).await;
+    until(|| site.state().hub.is_connected(system)).await;
+    assert_eq!(does(&site, Does::Stop, system).await, done());
+    soon(machine.closed()).await;
+    assert!(!site.state().hub.is_connected(system));
+    site.finish().await;
+}
+
+#[tokio::test]
+async fn power_since_says_when_the_power_changed() {
+    let site = Site::new().await;
+    let system = site.created("box").await;
+    let since = site.row(system).await.power_since;
+    assert!(since.is_some());
+    assert_eq!(does(&site, Does::Start, system).await, done());
+    assert_eq!(site.row(system).await.power_since, since);
+    assert_eq!(does(&site, Does::Stop, system).await, done());
+    let stopped = site.row(system).await.power_since;
+    assert!(stopped > since);
+    assert_eq!(does(&site, Does::Stop, system).await, done());
+    assert_eq!(site.row(system).await.power_since, stopped);
+    site.finish().await;
+}
+
+/// Not only within its minute.
+#[tokio::test]
+async fn a_start_that_failed_has_the_platform_looked_at() {
+    let site = Site::new().await;
+    let system = site.created("box").await;
+    assert_eq!(does(&site, Does::Stop, system).await, done());
+    let state = site.state().clone();
+    let run = tokio::spawn(reconcile::run(state.clone(), state.stopping.clone()));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let next = site.proxmox.calls().len() + 1;
+    site.proxmox.fail_from(next, How::FailTask);
+    assert_eq!(does(&site, Does::Start, system).await.0, "failed");
+    site.proxmox.recover();
+    soon(async {
+        while site.row(system).await.wanted != Wanted::Stopped {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    state.stopping.cancel();
+    soon(run).await.unwrap();
+    site.finish().await;
+}
+
+/// The platform's row, so that nobody else takes the last room, and the
+/// system's, so that what is read of it stays so.
+#[tokio::test]
+async fn a_start_waits_for_whoever_changes_the_platform_or_the_system() {
+    let site = Site::new().await;
+    let system = site.created("box").await;
+    assert_eq!(does(&site, Does::Stop, system).await, done());
+    let ann = site.setup.ann().await;
+    for row in [
+        "SELECT 1 FROM platforms FOR UPDATE",
+        "SELECT 1 FROM systems FOR UPDATE",
+    ] {
+        let mut tx = site.pool().begin().await.unwrap();
+        sqlx::query(row).execute(&mut *tx).await.unwrap();
+        let holder = process_id(&mut tx).await;
+        let start = Does::Start.ask(&ann, system);
+        let release = async {
+            wait_for_blocked(site.pool(), holder, 1).await;
+            // What it was told before does not count.
+            sqlx::query("UPDATE machines SET failure = 'since then'")
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+        };
+        let (reply, ()) = tokio::join!(start, release);
+        assert_eq!(reply.status, StatusCode::CONFLICT, "{row}");
+        sqlx::query("UPDATE machines SET failure = NULL")
+            .execute(site.pool())
+            .await
+            .unwrap();
+    }
     site.finish().await;
 }
 

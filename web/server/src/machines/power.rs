@@ -1,5 +1,6 @@
 //! Starts and stops the VM of a system. Neither changes a disk, and there is
-//! nothing to undo: going back only ends the job.
+//! hardly anything to undo: only a start that never reached Proxmox gives the
+//! room back that was taken for it.
 //!
 //! Whoever asks for a start has the platform's limits applied and sets
 //! `wanted` in the same transaction. After that `wanted` and `power` are saved
@@ -24,6 +25,9 @@ const END: &str = "end";
 
 /// Whether this job has started the VM already.
 const STARTED: &str = "started";
+/// Whether Proxmox may have been asked to start the VM, with or without an
+/// answer. Noted by [`MachineWork::runs`].
+pub(super) const START_CALLED: &str = "start called";
 
 pub(super) fn first_of_start(phase: Phase) -> &'static str {
     match phase {
@@ -57,7 +61,7 @@ impl MachineWork {
         match job.step.as_str() {
             PROVE => self.may_start(job).await,
             START => self.turn_on(job).await,
-            END => Ok(self.end()),
+            END => self.end_start(job).await,
             step => Err(StepError::Fail(format!("there is no step \"{step}\""))),
         }
     }
@@ -78,6 +82,31 @@ impl MachineWork {
             after: Some(Box::new(move || wake.notify_one())),
             ..To::Done.into()
         }
+    }
+
+    /// Without a call the VM does what it did before, which nobody may be able to
+    /// see now. After one, only Proxmox can say whether it runs.
+    async fn end_start(&self, job: &mut Running) -> Tried {
+        if noted(job, START_CALLED) == Some(true) {
+            return Ok(self.end());
+        }
+        let mut tx = self.begin().await?;
+        let locked = systems::lock(&mut tx, job.system).await;
+        locked.map_err(internal)?;
+        let machine = super::find(&mut *tx, job.system).await;
+        let power = machine.map_err(internal)?.and_then(|machine| machine.power);
+        if power != Some(Power::Running) {
+            sqlx::query("UPDATE machines SET wanted = 'stopped' WHERE system_id = $1")
+                .bind(job.system)
+                .execute(&mut *tx)
+                .await
+                .context("cannot save that a machine was not started")
+                .map_err(internal)?;
+        }
+        Ok(Next {
+            tx: Some(tx),
+            ..self.end()
+        })
     }
 
     async fn may_start(&self, job: &mut Running) -> Tried {

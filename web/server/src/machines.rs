@@ -24,6 +24,7 @@ mod delete;
 pub(crate) mod power;
 pub mod work;
 
+pub(crate) use delete::may_be_forgotten;
 pub use work::MachineWork;
 
 /// How long a machine that was started has to connect.

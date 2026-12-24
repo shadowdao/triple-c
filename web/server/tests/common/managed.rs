@@ -211,3 +211,29 @@ pub async fn assert_done(site: &Site, what: Does, system: SystemId, case: &str) 
         until_shown(site, system, "running").await;
     }
 }
+
+/// Why the system's last job waits or has failed.
+pub async fn reason(site: &Site, system: SystemId) -> Option<String> {
+    sqlx::query_scalar(
+        "SELECT error FROM jobs WHERE system_id = $1 ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(system)
+    .fetch_one(site.pool())
+    .await
+    .unwrap()
+}
+
+/// Waits until the last try of the system's job has failed, at this step.
+pub async fn until_it_waits(site: &Site, system: SystemId, step: &str) -> String {
+    soon(async {
+        loop {
+            if site.place(system).await.0 == step {
+                if let Some(reason) = reason(site, system).await {
+                    return reason;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+}

@@ -407,3 +407,142 @@ async fn a_deletion_that_hangs_asks_for_an_administrator() {
     assert_deleted(&site, system, "at last").await;
     site.finish().await;
 }
+
+/// Of a call whose answer was lost: what it began is not begun again.
+#[tokio::test]
+async fn a_deletion_waits_for_what_is_under_way() {
+    let site = Site::new().await;
+    let system = site.created("box").await;
+    let time = std::time::Duration::from_millis(500);
+    site.proxmox.lose_answer_to("/status/stop", time);
+    assert_eq!(does(&site, Does::Delete, system).await, done());
+    let changes = site.proxmox.changes();
+    let stops = changes.iter().filter(|call| call.contains("/status/stop"));
+    assert_eq!(stops.count(), 1, "{changes:#?}");
+    site.finish().await;
+}
+
+/// A listing can be wrong for a moment.
+#[tokio::test]
+async fn a_vm_that_is_out_of_sight_for_a_moment_is_still_deleted() {
+    let site = Site::new().await;
+    let system = site.created("box").await;
+    site.proxmox.move_to_pool(FIRST, None);
+    asks(&site, Does::Delete, system).await;
+    // Each look asks for tasks, for the guests and for the number.
+    let next = site.proxmox.calls().len() + 1;
+    site.proxmox
+        .meanwhile(next + 6, |proxmox| proxmox.move_to_pool(FIRST, Some(POOL)));
+    let worker = site.worker();
+    assert_eq!(ended(site.pool(), system).await, done());
+    worker.stop().await;
+    assert_deleted(&site, system, "seen again").await;
+    site.finish().await;
+}
+
+#[tokio::test]
+async fn a_vm_that_somebody_starts_meanwhile_is_turned_off_again() {
+    let site = Site::new().await;
+    let system = site.created("box").await;
+    site.proxmox.on_first(
+        |call| call.contains("protection=0"),
+        |proxmox, _| proxmox.power_on(FIRST),
+    );
+    assert_eq!(does(&site, Does::Delete, system).await, done());
+    assert_deleted(&site, system, "started").await;
+    site.finish().await;
+}
+
+/// It got its description with the clone, and its tags never.
+#[tokio::test]
+async fn what_a_failed_creation_left_is_known_by_its_description() {
+    let site = Site::new().await;
+    let system = site.created("box").await;
+    site.proxmox.unset(FIRST, "tags");
+    // A system that was ready had its tags.
+    assert_eq!(does(&site, Does::Delete, system).await.0, "failed");
+    sqlx::query("UPDATE machines SET data_ready = false, failure = 'left', wanted = 'stopped'")
+        .execute(site.pool())
+        .await
+        .unwrap();
+    assert_eq!(does(&site, Does::Delete, system).await, done());
+    assert_deleted(&site, system, "left").await;
+    site.finish().await;
+}
+
+/// For hours, before anything is removed. The owner is told so.
+#[tokio::test]
+async fn a_deletion_waits_as_long_as_proxmox_is_away_or_busy() {
+    for (step, is_away) in [
+        ("check", true),
+        ("check", false),
+        ("off", true),
+        ("off", false),
+    ] {
+        let case = format!("{step}, away: {is_away}");
+        let site = Site::new().await;
+        let system = site.created("box").await;
+        asks(&site, Does::Delete, system).await;
+        let begins = move |proxmox: &common::proxmox::FakeProxmox, call| match is_away {
+            true => proxmox.fail_from(call, How::Refuse(595)),
+            false => proxmox.set(FIRST, "lock", "backup"),
+        };
+        match step {
+            "check" => begins(&site.proxmox, site.proxmox.calls().len() + 1),
+            _ => site.proxmox.on_first(
+                |call| call.contains("/status/stop"),
+                move |proxmox, call| {
+                    begins(proxmox, call);
+                    // It is not turned off yet.
+                    proxmox.fail(call, How::Refuse(595));
+                },
+            ),
+        }
+        let worker = site.worker();
+        until_it_waits(&site, system, step).await;
+        age(site.pool(), system, HOUR).await;
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(is_waiting(&site, system).await, "{case}");
+        let shown = site.shown(system).await;
+        assert_eq!(shown["state"], "deleting", "{case}");
+        let error = shown["error"].as_str().unwrap();
+        assert!(
+            error.contains("waits and goes on by itself"),
+            "{case}: {error}"
+        );
+        let why = if is_away { "595" } else { "backup" };
+        assert!(error.contains(why), "{case}: {error}");
+        assert_eq!(site.proxmox.destroyed(), [""; 0], "{case}");
+        site.proxmox.recover();
+        site.proxmox.unset(FIRST, "lock");
+        assert_eq!(ended(site.pool(), system).await, done(), "{case}");
+        worker.stop().await;
+        assert_deleted(&site, system, &case).await;
+        site.finish().await;
+    }
+}
+
+/// Waiting does not give a token its rights back.
+#[tokio::test]
+async fn a_deletion_that_proxmox_forbids_fails_and_names_the_way_out() {
+    for status in [401, 403, 500] {
+        let site = Site::new().await;
+        let system = site.created("box").await;
+        let volumes = site.volumes();
+        let next = site.proxmox.calls().len() + 1;
+        site.proxmox.fail_from(next, How::Refuse(status));
+        let (state, error) = does(&site, Does::Delete, system).await;
+        assert_eq!(state, "failed", "{status}");
+        let error = error.unwrap();
+        for part in [
+            "nothing was removed",
+            "an administrator has to look at",
+            "deleted again",
+        ] {
+            assert!(error.contains(part), "{status}: {error}");
+        }
+        site.proxmox.recover();
+        assert_kept(&site, system, &volumes, "forbidden").await;
+        site.finish().await;
+    }
+}

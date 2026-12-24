@@ -312,6 +312,15 @@ pub fn table() -> Vec<Route> {
             )
         },
         Route {
+            body_limit: JSON_BODY,
+            ..route(
+                Method::POST,
+                "/api/admin/systems/{id}/forget",
+                Access::Admin,
+                post(systems::forget),
+            )
+        },
+        Route {
             object: true,
             ..route(
                 Method::POST,

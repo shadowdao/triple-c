@@ -20,6 +20,7 @@ use serde_json::{json, Value};
 use sqlx::{Postgres, Transaction};
 use zeroize::Zeroizing;
 
+use super::power::START_CALLED;
 use super::{create, delete, power, Machine};
 use crate::agent::{AgentClient, ExecSpec};
 use crate::error::ApiError;
@@ -403,6 +404,8 @@ impl MachineWork {
         if self.power(job, &proven).await? == Power::Running {
             return Ok(true);
         }
+        // Saved right before the call.
+        note(job, START_CALLED, &true);
         let call = proven.proxmox.start(&proven.owned);
         self.act(job, "starting the machine", &proven, call).await?;
         Ok(false)

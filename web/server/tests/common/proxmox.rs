@@ -637,6 +637,12 @@ impl FakeProxmox {
         self.lock().stop(vmid);
     }
 
+    /// Somebody turns it on at Proxmox. Nothing runs in it.
+    pub fn power_on(&self, vmid: u32) {
+        let mut state = self.lock();
+        state.guests.get_mut(&vmid).unwrap().off = Some(CancellationToken::new());
+    }
+
     pub fn guests(&self) -> Vec<u32> {
         self.lock().guests.keys().copied().collect()
     }

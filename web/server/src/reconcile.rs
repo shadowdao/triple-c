@@ -19,6 +19,7 @@ use serde::Serialize;
 use serde_json::json;
 use sqlx::PgPool;
 use tokio_util::sync::CancellationToken;
+use url::Url;
 use uuid::Uuid;
 
 use crate::activity::{self, Actor, Entry, Outcome};
@@ -26,14 +27,16 @@ use crate::error::ApiError;
 use crate::jobs::{self, JobKind};
 use crate::machines::{self, power, Machine, Power};
 use crate::platforms::{self, Platform};
-use crate::proxmox::{self, Listed, Number, Proxmox, PveError};
-use crate::systems::{self, System};
+use crate::proxmox::{self, Listed, Number, Proxmox, PveError, Vmid};
+use crate::systems::{self, System, SystemId};
 use crate::{users, AppState};
 
 const EVERY: Duration = Duration::from_secs(60);
 /// How long a system that could not be stopped for a blocked user is left
-/// before that is tried again.
+/// before that is tried again. Twice as long after each time that it fails
+/// again, up to a day: each time leaves two entries in the activity log.
 const TRY_AGAIN: Duration = Duration::from_secs(10 * 60);
+const TRY_AGAIN_MOST: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// What the last look at a platform found.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
@@ -42,13 +45,27 @@ pub struct Seen {
     pub unreachable_since: Option<DateTime<Utc>>,
     /// As they were when it answered last.
     pub unknown_guests: Vec<Unknown>,
+    /// The same for machines that nothing is known of: their VMIDs are taken,
+    /// but the token does not see by what. It may have lost its rights, or
+    /// somebody took the VM out of the pool.
+    pub out_of_sight: Vec<OutOfSight>,
 }
 
-/// A guest that carries this installation's tag, and that no system here has.
+/// A guest that no system here has.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Unknown {
     pub vmid: u32,
     pub name: Option<String>,
+    /// Whether it carries this installation's tag. If not, it carries nobody's,
+    /// and has one of the platform's VMIDs in its pool: a creation that failed
+    /// may have left it, or it is somebody else's.
+    pub marked: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct OutOfSight {
+    pub system: Uuid,
+    pub vmid: u32,
 }
 
 /// The last look at each platform, since the service was started.
@@ -70,7 +87,7 @@ impl Results {
 /// `AppState::wake_reconcile` is told, until `stopping`. It can be dropped at
 /// any time.
 pub async fn run(state: AppState, stopping: CancellationToken) {
-    let work = async {
+    let looks = async {
         loop {
             once(&state).await;
             tokio::select! {
@@ -79,16 +96,24 @@ pub async fn run(state: AppState, stopping: CancellationToken) {
             }
         }
     };
+    // On its own, so that a platform that is slow to answer holds nobody up.
+    let stops = async {
+        loop {
+            logged(stop_blocked(&state).await);
+            tokio::select! {
+                () = tokio::time::sleep(EVERY) => {}
+                () = state.wake_stops.notified() => {}
+            }
+        }
+    };
     tokio::select! {
         () = stopping.cancelled() => {}
-        () = work => {}
+        ((), ()) = async { tokio::join!(looks, stops) } => {}
     }
 }
 
 /// One look at everything. What fails is logged, and looked at the next time.
 pub async fn once(state: &AppState) {
-    // First, so that a platform that does not answer holds nobody up.
-    logged(stop_blocked(state).await);
     match platforms::list(&state.pool).await {
         Ok(platforms) => {
             let known: HashSet<Uuid> = platforms.iter().map(|platform| platform.id).collect();
@@ -97,7 +122,7 @@ pub async fn once(state: &AppState) {
         }
         Err(error) => tracing::error!("{error:#}"),
     }
-    // Once more, for those that were only now seen to run.
+    // Some were only now seen to run.
     logged(stop_blocked(state).await);
 }
 
@@ -132,11 +157,7 @@ async fn look(state: &AppState, platform: &Platform) {
         Err(error) => Err(anyhow::anyhow!("{error:?}").into()),
     };
     match looked {
-        Ok(unknown_guests) => {
-            let seen = Seen {
-                unreachable_since: None,
-                unknown_guests,
-            };
+        Ok(seen) => {
             let before = state.seen.lock().insert(platform.id, seen);
             if before.is_some_and(|before| before.unreachable_since.is_some()) {
                 tracing::info!("platform {:?} answers again", platform.name);
@@ -158,13 +179,13 @@ async fn look(state: &AppState, platform: &Platform) {
 }
 
 /// Saves what the platform's machines do, and returns the guests that nobody
-/// knows. If Proxmox fails on the way, what is saved by then is true all the
-/// same.
+/// knows and the machines that nobody sees. If Proxmox fails on the way, what is
+/// saved by then is true all the same.
 async fn look_with(
     state: &AppState,
     platform: &Platform,
     proxmox: &Proxmox,
-) -> Result<Vec<Unknown>, Failed> {
+) -> Result<Seen, Failed> {
     let pool = &state.pool;
     let begun: DateTime<Utc> = sqlx::query_scalar("SELECT clock_timestamp()")
         .fetch_one(pool)
@@ -172,68 +193,161 @@ async fn look_with(
         .context("cannot ask for the time")?;
     // A system can go while its guest is listed still, and may come after this:
     // so a guest is unknown only if no system had it before or has it after.
-    let before = machines::on_platform(pool, platform.id).await?;
+    let before = Known::now(state, platform).await?;
     let guests = proxmox.guests().await?;
-    let machines = machines::on_platform(pool, platform.id).await?;
-    for machine in &machines {
+    let after = Known::now(state, platform).await?;
+    let mut out_of_sight = Vec::new();
+    for machine in &machines::on_platform(pool, platform.id).await? {
         // What changes from now on is looked at the next time.
         if jobs::was_busy(pool, machine.system, begun).await? {
             continue;
         }
-        if let Some(power) = power_of(state, proxmox, machine, &guests).await? {
-            save(pool, machine, power, begun).await?;
+        match look_at(state, proxmox, machine, &guests).await {
+            Ok(Found::Does(power)) => save(pool, machine, power, begun).await?,
+            Ok(Found::OutOfSight(vmid)) => out_of_sight.push(OutOfSight {
+                system: machine.system.0,
+                vmid: vmid.get(),
+            }),
+            Ok(Found::NothingNew) => {}
+            // Then the others cannot be asked either.
+            Err(error @ PveError::Unreachable) => return Err(error.into()),
+            // It may have gone since it was listed.
+            Err(error) => tracing::warn!(
+                "platform {:?}: cannot look at the machine of system {}: {error}",
+                platform.name,
+                machine.system.0
+            ),
         }
     }
-    let known: HashSet<u32> = before.iter().chain(&machines).filter_map(vmid).collect();
     let mark = proxmox::installation_tag(state.installation);
-    let unknown = guests
-        .into_iter()
-        .filter(|guest| guest.tags.contains(&mark) && !known.contains(&guest.vmid.get()));
-    Ok(unknown
-        .map(|guest| Unknown {
+    let unknown = guests.into_iter().filter_map(|guest| {
+        let marked = guest.tags.contains(&mark);
+        let is_unknown =
+            (marked || may_be_left(platform, &guest)) && !before.has(&guest) && !after.has(&guest);
+        is_unknown.then(|| Unknown {
             vmid: guest.vmid.get(),
             name: guest.name,
+            marked,
         })
-        .collect())
+    });
+    Ok(Seen {
+        unreachable_since: None,
+        unknown_guests: unknown.collect(),
+        out_of_sight,
+    })
 }
 
-fn vmid(machine: &Machine) -> Option<u32> {
-    machine.vmid.map(|vmid| vmid.get())
+/// Whether this can be a clone that never got its tags.
+fn may_be_left(platform: &Platform, guest: &Listed) -> bool {
+    let is_marked = guest.tags.iter().any(|tag| proxmox::is_mark(tag));
+    let vmids = platform.vmid_first.get()..=platform.vmid_last.get();
+    !is_marked
+        && !guest.is_container
+        && vmids.contains(&guest.vmid.get())
+        && guest.node == platform.node
+        && guest.pool.as_ref() == Some(&platform.pool)
 }
 
-/// What the machine does, if that is certain and not in its row yet.
-async fn power_of(
+/// What says that a guest is a system's. The other platforms at the same host
+/// count too: they may be of the same cluster, and then each sees the guests of
+/// all.
+struct Known {
+    vmids: HashSet<u32>,
+    /// The tag of every system there is.
+    tags: HashSet<String>,
+}
+
+impl Known {
+    async fn now(state: &AppState, platform: &Platform) -> Result<Known> {
+        let context = "cannot look up which guests are known";
+        let vmids: Vec<(i32, String)> = sqlx::query_as(
+            "SELECT m.vmid, p.url FROM machines m JOIN platforms p ON p.id = m.platform_id
+             WHERE m.vmid IS NOT NULL",
+        )
+        .fetch_all(&state.pool)
+        .await
+        .context(context)?;
+        let systems: Vec<SystemId> = sqlx::query_scalar("SELECT id FROM systems")
+            .fetch_all(&state.pool)
+            .await
+            .context(context)?;
+        let is_here = |url: &str| {
+            let url = Url::parse(url);
+            url.is_ok_and(|url| url.host() == platform.url.host())
+        };
+        let here = vmids.into_iter().filter(|(_, url)| is_here(url));
+        let tags = systems.into_iter().map(|system| {
+            let [_, _, tag] = proxmox::tags(state.installation, system);
+            tag
+        });
+        Ok(Known {
+            vmids: here.map(|(vmid, _)| vmid as u32).collect(),
+            tags: tags.collect(),
+        })
+    }
+
+    fn has(&self, guest: &Listed) -> bool {
+        self.vmids.contains(&guest.vmid.get())
+            || guest.tags.iter().any(|tag| self.tags.contains(tag))
+    }
+}
+
+/// What a look at one machine came to.
+enum Found {
+    /// This is certain, and not in its row yet.
+    Does(Power),
+    /// Something has its VMID, and the token does not see what.
+    OutOfSight(Vmid),
+    /// Or nothing that is certain.
+    NothingNew,
+}
+
+async fn look_at(
     state: &AppState,
     proxmox: &Proxmox,
     machine: &Machine,
     guests: &[Listed],
-) -> Result<Option<Power>, PveError> {
+) -> Result<Found, PveError> {
     let Some(vmid) = machine.vmid else {
-        return Ok(None);
+        return Ok(Found::NothingNew);
+    };
+    let does = |power| match is_saved(machine, power) {
+        true => Found::NothingNew,
+        false => Found::Does(power),
     };
     let Some(guest) = guests.iter().find(|guest| guest.vmid == vmid) else {
         if is_saved(machine, Power::Missing) {
-            return Ok(None);
+            return Ok(Found::NothingNew);
         }
         // Somebody may have taken it out of the pool only: then it may run
         // still, and nothing is known of it.
-        let is_gone = proxmox.number(vmid).await? != Number::Taken;
-        return Ok(is_gone.then_some(Power::Missing));
+        return Ok(match proxmox.number(vmid).await? {
+            Number::Taken => Found::OutOfSight(vmid),
+            _ => Found::Does(Power::Missing),
+        });
     };
     let marks = proxmox::tags(state.installation, machine.system);
+    let [_, _, system] = &marks;
+    let mut of_others = guest.tags.iter();
+    let is_of_others = !guest.tags.contains(system)
+        && of_others.any(|tag| proxmox::is_mark(tag) && !marks.contains(tag));
+    // No two guests of a cluster have the same number, so ours is gone.
+    if guest.is_container || is_of_others {
+        return Ok(does(Power::Missing));
+    }
+    // What a failed creation left may not have its tags. Any other guest without
+    // them may be ours or not, and tells nothing.
     let is_ours = marks.iter().all(|tag| guest.tags.contains(tag));
-    // What a failed creation left may not have its tags. Another guest that has
-    // the number tells nothing about the machine.
-    let may_be_ours = !machine.data_ready && !guest.tags.iter().any(|tag| proxmox::is_mark(tag));
-    if guest.is_container || !(is_ours || may_be_ours) {
-        return Ok(None);
+    let has_none = !guest.tags.iter().any(|tag| proxmox::is_mark(tag));
+    if !is_ours && (machine.data_ready || !has_none) {
+        return Ok(Found::NothingNew);
     }
     if read(guest.power).is_none_or(|power| is_saved(machine, power)) {
-        return Ok(None);
+        return Ok(Found::NothingNew);
     }
     // The list is some seconds old, and may be from before a job that has ended.
     let now = read(proxmox.power(&guest.node, vmid).await?);
-    Ok(now.filter(|power| !is_saved(machine, *power)))
+    Ok(now.map_or(Found::NothingNew, does))
 }
 
 fn read(power: proxmox::Power) -> Option<Power> {
@@ -269,13 +383,27 @@ async fn stop_blocked(state: &AppState) -> Result<()> {
          FROM systems s
          JOIN users u ON u.id = s.owner_id
          JOIN machines m ON m.system_id = s.id
+         -- The stops that failed since anything went well, or the owner was last
+         -- let in.
+         CROSS JOIN LATERAL (
+             SELECT count(*) AS count, max(j.finished_at) AS last FROM jobs j
+             WHERE j.system_id = s.id AND j.kind = 'stop' AND j.state = 'failed'
+                 AND j.finished_at > greatest('-infinity',
+                     (SELECT max(d.finished_at) FROM jobs d
+                      WHERE d.system_id = s.id AND d.state = 'done'),
+                     (SELECT max(a.at) FROM activity a
+                      WHERE a.action = 'unblock' AND a.target_id = u.id
+                          AND a.at > now() - make_interval(secs => $2)))
+         ) failed
          WHERE u.blocked AND m.vmid IS NOT NULL
              AND (m.wanted = 'running' OR m.power = 'running')
-             AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.system_id = s.id
-                 AND (j.state = 'waiting' OR j.state = 'failed' AND j.kind = 'stop'
-                     AND j.finished_at > now() - make_interval(secs => $1)))",
+             AND NOT EXISTS (SELECT 1 FROM jobs j
+                 WHERE j.system_id = s.id AND j.state = 'waiting')
+             AND (failed.count = 0 OR failed.last <= now() - make_interval(secs =>
+                 least($1 * 2::float8 ^ least(failed.count - 1, 30), $2)))",
     )
     .bind(TRY_AGAIN.as_secs_f64())
+    .bind(TRY_AGAIN_MOST.as_secs_f64())
     .fetch_all(&state.pool)
     .await
     .context("cannot look for systems of blocked users")?;

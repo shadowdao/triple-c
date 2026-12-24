@@ -166,7 +166,7 @@ pub async fn find(
 }
 
 /// The system with this id, whoever owns it, for an admin who stops or deletes
-/// it. **For nothing else**: what is on a system is its owner's alone.
+/// it, or has it forgotten. **For nothing else**: what is on a system is its owner's alone.
 pub async fn find_for_admin(
     tx: &mut Transaction<'_, Postgres>,
     admin: &CurrentUser,
@@ -580,7 +580,8 @@ pub async fn revoke_all(tx: &mut Transaction<'_, Postgres>, system: SystemId) ->
 }
 
 /// Removes the system with its machine, credentials and tokens from the
-/// database. **Its VM must be gone**: nothing would say any more whose it is.
+/// database. **Its VM must be gone**, unless an admin has it forgotten: nothing
+/// would say any more whose it is.
 pub(crate) async fn delete(tx: &mut Transaction<'_, Postgres>, system: SystemId) -> Result<()> {
     sqlx::query("DELETE FROM systems WHERE id = $1")
         .bind(system)
