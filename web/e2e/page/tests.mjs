@@ -26,6 +26,25 @@ const bring = async ({ context, way }, address, hasClock = false) => {
   await page.goto(`${way.origin}/finish#${address}`);
   return page;
 };
+const SENT = "The address for the program on box was sent, and it is not known what came of it: ";
+const LOST = "lost";
+const LOOK = "Look in its terminal whether you are signed in. If not, start its sign-in again.";
+// The port, what happens to the request, and what is said then.
+const UNFINISHED = [
+  // The service's own answer to a program that does not speak HTTP.
+  [8300, undefined, `${SENT}the program's answer cannot be read.`, LOOK],
+  [8250, { status: 504, body: { error: "the program did not answer in time" } }, `${SENT}the program did not`, LOOK],
+  [8250, { status: 500, body: { error: "internal error" } }, `${SENT}internal error.`, LOOK],
+  [8250, { status: 503, body: "a proxy's" }, `${SENT}the service answered 503.`, LOOK],
+  // Not lost by `way`: Chromium would send it again and again by itself.
+  [8250, LOST, `${SENT}the service cannot be reached.`, LOOK],
+  [
+    8250,
+    { status: 503, body: { error: "the system is not connected" } },
+    "The address was not given to the program on box: the system is not connected.",
+    "If the program does not wait any more, start its sign-in again.",
+  ],
+];
 const sent = (way) => way.asked.filter(({ path }) => path.endsWith("/sign-in"));
 
 const TESTS = {
@@ -40,6 +59,16 @@ const TESTS = {
     check((await page.evaluate(() => location.href)) === `${way.origin}/finish`, "the address is still shown");
     await sees(page, "Go on only if you have just started this sign-in yourself.");
     await button(page, "Finish it on <b>crate</b>, port 8250").waitFor();
+    // No page that opened this one can lead it on.
+    const opener = await world.open();
+    const [opened] = await Promise.all([
+      world.context.waitForEvent("page"),
+      opener.evaluate(() => void window.open("/finish")),
+    ]);
+    await sees(opened, "There is no address of a sign-in here.");
+    check(await opened.evaluate(() => window.opener === null), "it still belongs to who opened it");
+    await opened.close();
+    await opener.close();
     // Neither a key nor a click that was meant for something before it.
     await page.keyboard.press("Enter");
     await choice.click();
@@ -47,12 +76,34 @@ const TESTS = {
     check(sent(way).length === 0, "it was sent without being asked for");
     check(!way.asked.some(({ path }) => path.includes("s3cret")), "the address was asked for");
 
+    // Nor one that was meant for what was in front of this until now, however
+    // long this was there below.
+    const inFront = (isInFront) =>
+      page.evaluate((value) => {
+        document.hasFocus = () => value;
+        window.dispatchEvent(new Event(value ? "focus" : "blur"));
+      }, isInFront);
+    await page.clock.runFor(1000);
+    await inFront(false);
+    await page.clock.runFor(5000);
+    await inFront(true);
+    await page.clock.runFor(300);
+    await choice.click();
+    await sees(page, "That click came too soon");
+    await setHidden(page, true);
+    await page.clock.runFor(5000);
+    await setHidden(page, false);
+    await page.clock.runFor(300);
+    await choice.click();
+    await pause(200);
+    check(sent(way).length === 0, "a click that was meant for another window sent it");
+
     await page.clock.runFor(1000);
     await choice.evaluate((shown) => {
       shown.click();
       shown.click();
     });
-    await sees(page, "The program on box has the address now, and answered:");
+    await sees(page, "The program on box was given the address, and answered:");
     await sees(page, "Signed in <img src=x onerror=alert(1)>");
     await sees(page, "Look in its terminal whether you are signed in.");
     check((await page.locator("main img, main b").count()) === 0, "an answer became HTML");
@@ -70,11 +121,35 @@ const TESTS = {
     await sees(page, "answered with error 400:");
     await sees(page, "Invalid state parameter");
     check(sent(way)[1].path === `/api/systems/${other}/sign-in`, "it was sent elsewhere");
+    // It is not known, or it was not given: in the words of the other page.
+    for (const [port, instead, ...said] of UNFINISHED) {
+      await page.evaluate((next) => (location.hash = next), `#http://localhost:${port}/s3cret`);
+      const again = button(page, `Finish it on box, port ${port}`);
+      await again.waitFor();
+      await page.clock.runFor(1000);
+      way.meddle = ({ path }) => (path.endsWith("/sign-in") && instead !== LOST ? instead : undefined);
+      if (instead === LOST) await page.route("**/sign-in", (route) => route.abort("connectionreset"));
+      await again.click();
+      for (const text of said) await sees(page, text);
+      await page.unroute("**/sign-in");
+      way.meddle = () => undefined;
+    }
+    // Nothing stays in a page that the browser keeps to go back to.
+    await page.evaluate(() => (location.hash = "#http://localhost:8250/s3cret"));
+    await choice.waitFor();
+    await page.clock.runFor(1000);
+    const before = sent(way).length;
+    await page.evaluate(() => window.dispatchEvent(new PageTransitionEvent("pagehide", { persisted: true })));
+    await choice.click();
+    await pause(200);
+    check(sent(way).length === before, "the page still had the address");
+    await page.evaluate(() => window.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true })));
+    await sees(page, "There is no address of a sign-in here.");
     // Nothing is left to go back to.
     await page.goBack();
     await pause(300);
     check(!page.url().includes("s3cret"), "it is in the history");
-    check(sent(way).length === 2, "it was sent again");
+    check(sent(way).length === before, "it was sent again");
   },
 
   async an_address_that_leads_nowhere_is_not_sent(world) {
@@ -138,10 +213,16 @@ const TESTS = {
     await page.keyboard.press("Enter");
     await sees(page, "nothing listens on that port of the system");
     check(!(await page.getByText("Signed in <img").isVisible()), "the answer from before is still there");
-    way.meddle = ({ path }) => (path.endsWith("/sign-in") ? "lose" : undefined);
-    await field.fill("http://localhost:8250/s3cret");
-    await page.keyboard.press("Enter");
-    await sees(page, "It is not known whether the program has the address");
+    for (const [port, instead, ...said] of UNFINISHED) {
+      way.meddle = ({ path }) => (path.endsWith("/sign-in") && instead !== LOST ? instead : undefined);
+      if (instead === LOST) await page.route("**/sign-in", (route) => route.abort("connectionreset"));
+      await field.fill(`http://localhost:${port}/s3cret`);
+      await page.keyboard.press("Enter");
+      for (const text of said) await sees(page, text);
+      await page.unroute("**/sign-in");
+      const said_both = await dialog(page).getByText("was not given").count();
+      check(said_both === 0 || !said[0].startsWith(SENT), "it says both");
+    }
     way.meddle = ({ path }) => (path.endsWith("/sign-in") ? { status: 401 } : undefined);
     await field.fill("http://localhost:8250/s3cret");
     await page.keyboard.press("Enter");
@@ -305,12 +386,19 @@ const TESTS = {
     // by itself: it would never end while the page is open.
     const allowed = ["/api/me", "/api/systems", path, `${path}/setup`, `${path}/terminals`];
     // Lets a minute pass, and says what was asked in it.
+    // Its clock waits for the answers, which take as long as they like.
     const minute = async (page) => {
       const from = way.asked.length;
+      const open = new Set();
+      const [begins, ends] = [(request) => open.add(request), (request) => open.delete(request)];
+      page.on("request", begins).on("requestfinished", ends).on("requestfailed", ends);
       for (let at = 0; at < 60; at += 1) {
         await page.clock.runFor(1000);
         await pause(15);
+        await until("all is answered", () => open.size === 0);
+        await pause(5);
       }
+      page.off("request", begins).off("requestfinished", ends).off("requestfailed", ends);
       const asked = way.asked.slice(from);
       const others = asked.filter((one) => one.method !== "GET" || !allowed.includes(one.path));
       check(others.length === 0, `asked by itself: ${JSON.stringify(others)}`);

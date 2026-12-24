@@ -113,6 +113,19 @@ async fn the_address_is_used_once_wherever_the_program_is() {
         assert_eq!(fake.tmux().called.len(), 1, "{answer:?}");
     }
 
+    // At ::1 too, where it is told apart by what socat complains about.
+    for is_v6 in [V4, V6] {
+        let resets = Program {
+            resets: true,
+            ..Program::default()
+        };
+        let fake = Fake::default();
+        fake.run_program(is_v6, 8250, resets);
+        let done = finish_on(&fake, ADDRESS).await;
+        assert_eq!(done, Err(Problem::Unreadable), "{is_v6}");
+        assert_eq!(fake.tmux().called.len(), 1);
+    }
+
     // The one at 127.0.0.1 has just gone.
     fake.tmux().called.clear();
     fake.tmux().programs.remove(&(V4, 8250));
@@ -177,6 +190,15 @@ async fn every_kind_of_answer_becomes_a_short_text() {
             "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\n\r\ngarbage".into(),
             (200, ""),
         ),
+        // Only HTML has tags.
+        (
+            "HTTP/1.1 400 x\r\nContent-Type: text/plain\r\n\r\nexpected <state>, got <none>".into(),
+            (400, "expected <state>, got <none>"),
+        ),
+        (
+            "HTTP/1.1 400 x\r\nContent-Type: application/json\r\n\r\n{\"error\":\"a<b\"}".into(),
+            (400, "{\"error\":\"a<b\"}"),
+        ),
         // Behind a logo as large as OpenBao's.
         (
             format!("HTTP/1.1 200 OK\r\n\r\n<svg>{}</svg><p>Login failed", &long[..45_000]),
@@ -240,6 +262,23 @@ async fn an_answer_that_never_ends_ends_here() {
     }
 }
 
+/// The page waits for a minute. Whatever it tries, the service is done before.
+#[tokio::test(start_paused = true)]
+async fn both_ways_together_take_no_longer_than_one() {
+    let fake = Fake::default();
+    let silent = Program {
+        stays: true,
+        ..Program::default()
+    };
+    fake.listen(V4, 8250, SIGNED_IN);
+    fake.run_program(V6, 8250, silent);
+    fake.tmux().programs.remove(&(V4, 8250));
+    fake.tmux().refuses_after = Duration::from_secs(20);
+    let start = tokio::time::Instant::now();
+    assert_eq!(finish_on(&fake, ADDRESS).await, Err(Problem::Silent));
+    assert_eq!(start.elapsed().as_secs(), 30);
+}
+
 #[tokio::test(start_paused = true)]
 async fn what_goes_through_the_relay_is_only_what_the_program_says() {
     let fake = Fake::default();
@@ -290,7 +329,7 @@ async fn send(client: &Client, path: &str, address: &str) -> Reply {
 async fn activity(setup: &Setup) -> Vec<(String, String, Value)> {
     let rows = triple_c_web::activity::list(&setup.pool, None, 200).await;
     let mut rows = rows.unwrap();
-    rows.retain(|row| row.action == "finish_sign_in");
+    rows.retain(|row| row.action == "send_sign_in_address");
     let rows = rows.into_iter().map(|row| {
         assert_eq!(row.target_id, Some(setup.system.0));
         assert_eq!(row.actor_id, Some(setup.ann));
@@ -342,17 +381,19 @@ async fn an_owner_finishes_a_sign_in_and_only_its_port_is_recorded() {
     assert_eq!(reply.json(), json!({ "status": 400, "text": "s3cret" }));
     setup.fake.listen(V4, 8250, "s3cret");
     let reply = send(&ann, &path(&setup), ADDRESS).await;
-    assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE);
+    // The program has it, so this is no 503.
+    assert_eq!(reply.status, StatusCode::BAD_GATEWAY);
     assert!(!reply.text().contains("s3cret"));
 
+    // Only whether the program got it, and never that it went well.
     let entry = |result: &str, port: u16| {
-        let detail = json!({ "port": port });
-        ("finish_sign_in".to_owned(), result.to_owned(), detail)
+        let detail = json!({ "port": port, "sent": result == "ok" });
+        ("send_sign_in_address".to_owned(), result.to_owned(), detail)
     };
     // The last first, and also the one that nothing listened for.
     let expected = [
-        entry("failed", 8250),
-        entry("failed", 8250),
+        entry("ok", 8250),
+        entry("ok", 8250),
         entry("ok", 8250),
         entry("failed", 1),
     ];
@@ -397,14 +438,21 @@ async fn two_at_a_time_on_a_system_and_none_takes_a_terminals_room() {
     let reply = send(&ann, &there, "http://localhost:8251/").await;
     assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
 
+    // Whoever hangs up does not end what they began, nor free its room.
+    hanging.pop().unwrap().abort();
+    for _ in 0..3 {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let reply = send(&ann, &path(&setup), "http://localhost:8251/").await;
+        assert!(reply.text().contains("two sign-ins"), "{}", reply.text());
+    }
+
     // Those that hang end with the connection, and leave their room. Whoever
     // has gone meanwhile is recorded all the same.
-    hanging.pop().unwrap().abort();
     setup.state.hub.disconnect_system(setup.system);
     let reply = soon(hanging.pop().unwrap()).await.unwrap();
-    assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(reply.status, StatusCode::BAD_GATEWAY);
     soon(async {
-        let count = "SELECT count(*) FROM activity WHERE result = 'failed'";
+        let count = "SELECT count(*) FROM activity WHERE action = 'send_sign_in_address'";
         while sqlx::query_scalar::<_, i64>(count)
             .fetch_one(&setup.pool)
             .await

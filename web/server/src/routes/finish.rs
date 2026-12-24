@@ -55,24 +55,23 @@ pub async fn finish(
         let _place = place;
         let (actor, system) = authorize(&state, &user, system).await?;
         let done = finishing::finish(&agent, &address, &found).await;
-        let is_done = matches!(&done, Ok(answer) if answer.status < 400);
-        // Nothing of the address but its port, and nothing of the answer.
+        let is_sent = done.as_ref().map_or_else(|why| why.is_given(), |_| true);
+        // Whether the program was given the address, and not whether that went
+        // well, which only the program knows. Nothing of the address but its
+        // port, and nothing of the answer.
         let entry = Entry {
             actor,
-            action: "finish_sign_in",
+            action: "send_sign_in_address",
             target: Some(system.target()),
-            result: if is_done {
+            result: if is_sent {
                 Outcome::Ok
             } else {
                 Outcome::Failed
             },
-            detail: json!({ "port": address.port() }),
+            detail: json!({ "port": address.port(), "sent": is_sent }),
         };
         if let Err(error) = record(&state, entry).await {
-            tracing::error!(
-                "a sign-in finished on system {} is not recorded",
-                system.id.0
-            );
+            tracing::error!("an address sent to system {} is not recorded", system.id.0);
             return Err(error);
         }
         Ok(Json(done?))

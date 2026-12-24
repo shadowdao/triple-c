@@ -539,8 +539,7 @@ pub struct Channel {
 /// How a [`Channel`] ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChannelEnd {
-    /// The program was not reached. From a relay that can also mean that it hung
-    /// up without a word.
+    /// The program was not reached: what was sent reached nobody.
     Unreached,
     /// It was closed, by whichever side.
     Closed,
@@ -562,22 +561,33 @@ impl Channel {
             }
         };
         let receiving = async {
+            // Of a relay that is only known once it says that it could not
+            // connect. If it ends in another way, the program may have hung up.
             let mut is_reached = false;
+            let mut is_refused = false;
             loop {
                 tokio::task::coop::consume_budget().await;
                 let data = match (stream.next().await, self.is_relayed) {
                     (Some(Ok(Message::Binary(data))), false) => data,
                     (Some(Ok(Message::Binary(mut data))), true) => match data.first() {
                         Some(1) => data.split_off(1),
-                        // What `socat` complains about.
-                        _ => continue,
+                        // What `socat` complains about, by the call that failed.
+                        _ => {
+                            is_refused |= data.windows(8).any(|part| part == b"connect(");
+                            continue;
+                        }
                     },
                     // The agent could not connect, or the relay has ended. If it
                     // had connected, that is no error, whatever came then.
                     (Some(Ok(Message::Text(text))), _) => match serde_json::from_str(&text) {
                         Ok(Control::Error) if !is_reached => return ChannelEnd::Unreached,
-                        Ok(Control::Exit { code: 1.. }) if !is_reached => {
-                            return ChannelEnd::Unreached
+                        // `timeout` ends with the others if there is no `socat`.
+                        Ok(Control::Exit { code }) if !is_reached => {
+                            let is_unreached = matches!(code, 125..=127) || is_refused && code != 0;
+                            return match is_unreached {
+                                true => ChannelEnd::Unreached,
+                                false => ChannelEnd::Closed,
+                            };
                         }
                         Ok(Control::Error | Control::Exit { .. }) => return ChannelEnd::Closed,
                         _ => continue,

@@ -652,6 +652,7 @@ async fn security_headers(State(is_https): State<bool>, request: Request, next: 
         page::TERMINAL => TERMINAL_POLICY,
         _ => POLICY,
     };
+    let is_finish = path == "/finish";
     let mut response = next.run(request).await;
     let mut set = |name: HeaderName, value| {
         response
@@ -661,6 +662,14 @@ async fn security_headers(State(is_https): State<bool>, request: Request, next: 
     set(header::CONTENT_SECURITY_POLICY, policy);
     set(header::X_CONTENT_TYPE_OPTIONS, "nosniff");
     set(header::REFERRER_POLICY, "same-origin");
+    if is_finish {
+        // Whoever opened the tab could otherwise bring an address to it at the
+        // moment of a click.
+        set(
+            HeaderName::from_static("cross-origin-opener-policy"),
+            "same-origin",
+        );
+    }
     if is_https {
         set(header::STRICT_TRANSPORT_SECURITY, "max-age=31536000");
     }

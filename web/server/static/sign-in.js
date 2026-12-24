@@ -5,28 +5,53 @@
 // it. It is kept nowhere, and shown only where somebody pastes it. What the
 // program answers is put into the page as text only.
 
+function sayOf(place, words, className = "") {
+  const line = document.createElement("p");
+  line.textContent = words;
+  line.className = className;
+  place.append(line);
+}
+
 // Shows what the program answered. Some say 200 and mean no, so nothing here
 // calls the user signed in.
 function showAnswer(place, { status, text }, name) {
-  const say = (words, className = "") => {
-    const line = document.createElement("p");
-    line.textContent = words;
-    line.className = className;
-    place.append(line);
-  };
   const isRefused = status >= 400;
   place.replaceChildren();
-  say(
+  sayOf(
+    place,
     isRefused
-      ? `The program on ${name} answered with error ${status}${text ? ":" : "."}`
-      : `The program on ${name} has the address now${text ? ", and answered:" : "."}`,
+      ? `The program on ${name} was given the address, and answered with error ${status}${text ? ":" : "."}`
+      : `The program on ${name} was given the address, and answered${text ? ":" : " without a text."}`,
     isRefused ? "problem" : "",
   );
-  if (text) say(text, "said");
-  say(
+  if (text) sayOf(place, text, "said");
+  sayOf(
+    place,
     isRefused
       ? "If you are not signed in there, start its sign-in again: an address is good for one try."
       : "Look in its terminal whether you are signed in.",
+  );
+}
+
+// Shows why there is no answer: either the program was not given the address, or
+// it is not known what came of it. The service says 503 while it has not given
+// it on, and 502 and 504 once it has. Of all others above 499, and of what is
+// lost or comes from a proxy, nobody knows.
+function showFailure(place, { status, isOwn, message }, name) {
+  const isNotGiven = (status >= 400 && status < 500) || (status === 503 && isOwn);
+  place.replaceChildren();
+  sayOf(
+    place,
+    isNotGiven
+      ? `The address was not given to the program on ${name}: ${message}.`
+      : `The address for the program on ${name} was sent, and it is not known what came of it: ${message}.`,
+    "problem",
+  );
+  sayOf(
+    place,
+    isNotGiven
+      ? "If the program does not wait any more, start its sign-in again."
+      : "Look in its terminal whether you are signed in. If not, start its sign-in again.",
   );
 }
 
@@ -73,16 +98,14 @@ function askForAddress({ id, name }) {
       if (answer) {
         showAnswer(result, answer, name);
       } else {
-        problem.textContent = "This was not done: you are not signed in any more. ";
+        problem.textContent = `The address was not given to the program on ${name}: you are not signed in any more. `;
         const link = added(problem, "a", "Sign in in a new tab");
         link.href = element("sign-in").href;
         link.target = "_blank";
         problem.append(", then come back and paste the address again.");
       }
     } catch (error) {
-      problem.textContent = error.isUnknown
-        ? `It is not known whether the program has the address: ${error.message}. Look in its terminal.`
-        : `The sign-in was not finished: ${error.message}.`;
+      showFailure(result, error, name);
     } finally {
       submit.ariaDisabled = null;
       submit.textContent = "Finish the sign-in";

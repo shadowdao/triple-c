@@ -8,21 +8,32 @@
 // It runs before the rest of the page is there, to take the address out of the
 // browser's history.
 (() => {
-  // A click that was meant for what was there before does not count.
+  // A click that was meant for what was there before does not count, be it on
+  // this page or in a window in front of it: a page can open one, and bring an
+  // address here below it. So this counts from when the page is in front.
   const TOO_SOON = 500;
   const LONGEST_LOOK = 25 * 1000;
+  // `PAGE_WAITS` in the service.
   const LONGEST_CHANGE = 60 * 1000;
 
   // As it came. In no place but this, and only until it is sent.
   let address = "";
   // What belongs to an address before this one is dropped.
   let current = null;
+  // Since when somebody can see this and use it.
+  let inFrontSince = Infinity;
 
   function take() {
     address = location.hash.slice(1);
     history.replaceState(null, "", location.pathname);
   }
   take();
+
+  function look() {
+    inFrontSince = !document.hidden && document.hasFocus() ? performance.now() : Infinity;
+  }
+  for (const kind of ["focus", "blur"]) window.addEventListener(kind, look);
+  document.addEventListener("visibilitychange", look);
 
   const element = (id) => document.getElementById(id);
 
@@ -61,13 +72,16 @@
   // The answer, or null if nobody is signed in.
   async function ask(path, most, options = {}) {
     const signal = AbortSignal.timeout(most);
+    const failure = (message, more) => Object.assign(new Error(message), more);
     const response = await fetch(path, { cache: "no-store", signal, ...options }).catch(() => {
-      throw new Error("the service cannot be reached");
+      throw failure("the service cannot be reached");
     });
     if (response.status === 401) return null;
     const answer = await response.json().catch(() => null);
     if (response.ok && answer !== null) return answer;
-    throw new Error(answer?.error ?? `the service answered ${response.status}`);
+    const isOwn = typeof answer?.error === "string";
+    const message = isOwn ? answer.error : `the service answered ${response.status}`;
+    throw failure(message, { status: response.status, isOwn });
   }
 
   function signedOut() {
@@ -154,13 +168,18 @@
       "Go on only if you have just started this sign-in yourself. If you came here by a link that somebody gave you, close this page: the program could be signed in to an account of theirs.",
     );
     if (unknown.length > 0) added(element("finish"), "p", `These systems could not be asked: ${unknown.join(", ")}.`);
-    const shownAt = performance.now();
+    const tooSoon = added(element("finish"), "p", "");
+    look();
     for (const system of listening) {
       const text = `Finish it on ${system.name}, port ${port}`;
       const button = added(element("choices"), "button", text, listening.length === 1 ? "primary" : "");
       button.type = "button";
       button.addEventListener("click", () => {
-        if (current === mine && performance.now() - shownAt >= TOO_SOON) send(system);
+        if (current !== mine) return;
+        // By now it is in front, also if the browser did not say so.
+        if (inFrontSince === Infinity) look();
+        if (performance.now() - inFrontSince >= TOO_SOON) return send(system);
+        tooSoon.textContent = "That click came too soon after this page came to the front. Read what it says, then click again.";
       });
     }
     addLink("Do not finish it", "/terminal");
@@ -185,10 +204,7 @@
       showAnswer(element("finish"), answer, name);
     } catch (error) {
       if (current !== mine) return;
-      say(
-        `The sign-in on ${name} was not finished, as far as is known: ${error.message}.`,
-        "Look in the program's terminal. If you are not signed in there, start its sign-in again.",
-      );
+      showFailure(element("finish"), error, name);
     }
     addLink("Show my systems", "/terminal");
   }

@@ -44,21 +44,29 @@ const MAX_ANSWER: usize = 96 * 1024;
 /// The largest head of an answer, and what waits on its way in each direction.
 const MAX_HEAD: usize = 16 * 1024;
 /// How long listing the ports may take.
-const LISTING_TIMEOUT: Duration = Duration::from_secs(20);
-/// How long the program has to answer. It may ask the provider first.
+const LISTING_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long it may take to reach the program, wherever it is, and for it to
+/// answer. It may ask the provider first.
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long the rest of the answer may take after its head. What is there by
 /// then will do.
 const REST_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long the pages wait: `LONGEST_CHANGE` in `static/`.
+const PAGE_WAITS: Duration = Duration::from_secs(60);
+const _: () = assert!(
+    LISTING_TIMEOUT.as_secs() + ANSWER_TIMEOUT.as_secs() + REST_TIMEOUT.as_secs() + 5
+        <= PAGE_WAITS.as_secs(),
+    "a page may give up before the service does"
+);
 /// The most output of [`listeners`] that is read: some 700 ports.
 const MAX_LISTING: usize = 64 * 1024;
 
 /// The most that one of these holds beside its stream: of the WebSocket a
 /// message in two parts and its buffer; both directions of the pipe, a piece on
 /// its way, and the head; the answer, as it came, as UTF-8, and its text; the
-/// address, as it came and in parts.
+/// address, as it came, in parts, and in the request and what is written of it.
 pub(crate) const HELD: usize =
-    2 * 64 * 1024 + 16 * 1024 + 4 * MAX_HEAD + 3 * MAX_ANSWER + 4 * MAX_ADDRESS;
+    2 * 64 * 1024 + 16 * 1024 + 4 * MAX_HEAD + 3 * MAX_ANSWER + 5 * MAX_ADDRESS;
 
 /// Which addresses of the system something listens on, of those that
 /// `localhost` can mean.
@@ -190,6 +198,11 @@ impl Address {
             Some(port @ 1..) => port,
             _ => return Err("the address has no port that a program can listen on"),
         };
+        // What a browser encodes takes three times the room.
+        let target = &url[url::Position::BeforePath..url::Position::AfterQuery];
+        if target.len() > MAX_ADDRESS {
+            return Err("the address is longer than 16 KiB");
+        }
         let mut host = url.host_str().ok_or(ELSEWHERE)?.to_owned();
         if port != 80 {
             host = format!("{host}:{port}");
@@ -199,9 +212,7 @@ impl Address {
             only,
             port,
             // Without the fragment, which no browser sends.
-            target: Zeroizing::new(
-                url[url::Position::BeforePath..url::Position::AfterQuery].into(),
-            ),
+            target: Zeroizing::new(target.into()),
         })
     }
 
@@ -251,6 +262,13 @@ pub enum Problem {
     Unreadable,
 }
 
+impl Problem {
+    /// Whether the program was given the address, and its code may be spent.
+    pub fn is_given(self) -> bool {
+        matches!(self, Problem::Silent | Problem::Unreadable)
+    }
+}
+
 impl From<Problem> for ApiError {
     fn from(problem: Problem) -> ApiError {
         match problem {
@@ -265,14 +283,8 @@ impl From<Problem> for ApiError {
                  sign-in again"
                     .into(),
             ),
-            Problem::Silent => ApiError::Unavailable(
-                "the program was given the address and did not answer in time; look in its \
-                 terminal whether it is signed in",
-            ),
-            Problem::Unreadable => ApiError::Unavailable(
-                "the program was given the address, but its answer cannot be read; look in its \
-                 terminal whether it is signed in",
-            ),
+            Problem::Silent => ApiError::TooSlow("the program did not answer in time"),
+            Problem::Unreadable => ApiError::Unknown("the program's answer cannot be read"),
         }
     }
 }
@@ -286,8 +298,9 @@ pub async fn finish(
 ) -> Result<Answer, Problem> {
     let reach = found.get(&address.port).copied().unwrap_or_default();
     let mut problem = Problem::NothingListens;
+    let until = Instant::now() + ANSWER_TIMEOUT;
     for way in address.ways(reach) {
-        let done = call(agent, address, way).await;
+        let done = call(agent, address, way, until).await;
         // Only then does the program not have it.
         if done != Err(Problem::Unreached) {
             return done;
@@ -297,11 +310,18 @@ pub async fn finish(
     Err(problem)
 }
 
-async fn call(agent: &AgentClient, address: &Address, at: Loopback) -> Result<Answer, Problem> {
-    let channel = agent.dial(address.port, at).await.map_err(Problem::Agent)?;
+async fn call(
+    agent: &AgentClient,
+    address: &Address,
+    at: Loopback,
+    until: Instant,
+) -> Result<Answer, Problem> {
+    let channel = timeout_at(until, agent.dial(address.port, at)).await;
+    let channel = channel.unwrap_or(Err(AgentError::TimedOut));
+    let channel = channel.map_err(Problem::Agent)?;
     let (near, far) = tokio::io::duplex(MAX_HEAD);
     let mut joined = pin!(channel.join(far));
-    let mut exchange = pin!(exchange(near, address));
+    let mut exchange = pin!(exchange(near, address, until));
     let mut end = None;
     let done = loop {
         tokio::select! {
@@ -317,7 +337,11 @@ async fn call(agent: &AgentClient, address: &Address, at: Loopback) -> Result<An
 }
 
 /// One request, with nothing of the user's but the address.
-async fn exchange(pipe: DuplexStream, address: &Address) -> Result<Answer, Problem> {
+async fn exchange(
+    pipe: DuplexStream,
+    address: &Address,
+    until: Instant,
+) -> Result<Answer, Problem> {
     let request = Request::get(address.target.as_str())
         .header(HOST, &address.host)
         .header(ACCEPT, "text/html, text/plain, */*;q=0.1")
@@ -330,7 +354,7 @@ async fn exchange(pipe: DuplexStream, address: &Address) -> Result<Answer, Probl
         .await
         .map_err(|_| Problem::Unreadable)?;
     let answer = async {
-        let head = timeout(ANSWER_TIMEOUT, sender.send_request(request)).await;
+        let head = timeout_at(until, sender.send_request(request)).await;
         let head = head.map_err(|_| Problem::Silent)?;
         Ok(read(head.map_err(|_| Problem::Unreadable)?).await)
     };
@@ -366,9 +390,15 @@ async fn read(answer: Response<Incoming>) -> Answer {
     let kind = header(CONTENT_TYPE).unwrap_or("text/").to_ascii_lowercase();
     let is_text = ["text/", "application/json", "application/xhtml+xml"];
     let is_text = is_text.iter().any(|text| kind.starts_with(text));
+    // Without a type it may be HTML.
+    let has_tags = kind == "text/" || kind.contains("html");
     let mut text = String::new();
     if is_text && !is_packed {
-        text = plain_text(&as_utf8(&read_body(answer).await));
+        let body = as_utf8(&read_body(answer).await);
+        text = match has_tags {
+            true => plain_text(&body),
+            false => tidy(&body),
+        };
     }
     Answer { status, text }
 }
@@ -430,11 +460,13 @@ fn plain_text(page: &str) -> String {
         let end = name.find(|c: char| !c.is_ascii_alphanumeric());
         let name = name[..end.unwrap_or(name.len())].to_ascii_lowercase();
         let is_end = rest.starts_with("</");
+        let tag = rest;
         rest = after_tag(rest);
+        let closes_itself = tag[..tag.len() - rest.len()].ends_with("/>");
         if !IN_LINE.contains(&&*name) {
             text.push('\n');
         }
-        if !is_end && NOT_READ.contains(&&*name) {
+        if !is_end && !closes_itself && NOT_READ.contains(&&*name) {
             rest = after_element(rest, &name);
         }
     }
@@ -507,8 +539,13 @@ fn character(entity: &str) -> Option<char> {
 fn tidy(text: &str) -> String {
     let is_hidden = |c: char| {
         let is_format = matches!(c, '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
-            | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}');
-        is_format || (c.is_control() && !c.is_whitespace())
+            | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}'
+            | '\u{fff9}'..='\u{fffb}' | '\u{e0000}'..='\u{e0fff}');
+        // Letters and marks that have no look of their own.
+        let is_blank = matches!(c, '\u{34f}' | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}'
+            | '\u{180b}'..='\u{180f}' | '\u{2800}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}'
+            | '\u{ffa0}');
+        is_format || is_blank || (c.is_control() && !c.is_whitespace())
     };
     let mut tidied = String::with_capacity(MAX_TEXT);
     let lines = text.lines().map(|line| line.split_whitespace());
@@ -672,6 +709,9 @@ mod tests {
         assert_eq!(longest.len(), MAX_ADDRESS);
         assert!(Address::parse(&longest).is_ok());
         assert!(Address::parse(&(longest + "x")).is_err());
+        // What is sent of it can be three times as long.
+        let quotes = format!("http://localhost/{}", "\"".repeat(MAX_ADDRESS / 2));
+        assert!(Address::parse(&quotes).is_err());
     }
 
     #[test]
@@ -718,6 +758,8 @@ mod tests {
                 "<b> &lt; \"'A x &no; &#xD800; &",
             ),
             ("a\u{202e}b\u{200b}c\u{1b}[1m\u{9b}d\0\u{feff}", "abc[1md"),
+            ("<svg width=1/><p>Login failed", "Login failed"),
+            ("a\u{e0041}\u{fff9}\u{3164}\u{115f}\u{34f}\u{2800}b", "ab"),
             ("<script>never ends", ""),
             ("a<!-- never ends", "a"),
             ("a<b title='never ends>", "a"),
@@ -766,8 +808,8 @@ mod tests {
         for (problem, status) in [
             (Problem::NothingListens, 409),
             (Problem::Unreached, 409),
-            (Problem::Silent, 503),
-            (Problem::Unreadable, 503),
+            (Problem::Silent, 504),
+            (Problem::Unreadable, 502),
             (Problem::Agent(AgentError::NotConnected), 503),
         ] {
             use axum::response::IntoResponse;

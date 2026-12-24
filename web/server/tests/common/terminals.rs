@@ -96,6 +96,8 @@ pub struct Tmux {
     /// The programs that are there when somebody calls, by whether that is at
     /// `::1`, and their port.
     pub programs: BTreeMap<(bool, u16), Program>,
+    /// How long it takes to say that nobody is there.
+    pub refuses_after: Duration,
     /// What each of them was sent.
     pub called: Vec<String>,
     /// The answer to the next command says that it is there, and waits.
@@ -110,6 +112,8 @@ pub struct Program {
     pub floods: Option<Vec<u8>>,
     /// Whether it then keeps the connection.
     pub stays: bool,
+    /// Whether it breaks off without a word instead of answering.
+    pub resets: bool,
 }
 
 /// An agent on a machine where tmux is the only program, but for what tells
@@ -403,9 +407,15 @@ async fn program(fake: &Fake, mut socket: WebSocket, is_v6: bool, port: u16) {
     };
     let found = fake.tmux().programs.get(&(is_v6, port)).cloned();
     let Some(program) = found else {
+        let wait = fake.tmux().refuses_after;
+        tokio::time::sleep(wait).await;
         let error = match is_v6 {
             true => {
-                let complaint = AgentMessage::Binary(b"\x02Connection refused".to_vec().into());
+                let complaint = AgentMessage::Binary(
+                    b"\x02W connect(5, AF=10 [::1]:5): Connection refused"
+                        .to_vec()
+                        .into(),
+                );
                 let _ = socket.send(complaint).await;
                 json!({ "type": "exit", "code": 1 })
             }
@@ -425,6 +435,17 @@ async fn program(fake: &Fake, mut socket: WebSocket, is_v6: bool, port: u16) {
     }
     let asked = String::from_utf8(asked).unwrap();
     fake.tmux().called.push(asked);
+    if program.resets {
+        if is_v6 {
+            // As socat does.
+            let complaint = b"\x02E read(5): Connection reset by peer".to_vec();
+            let _ = socket.send(AgentMessage::Binary(complaint.into())).await;
+            let exit = json!({ "type": "exit", "code": 1 });
+            let _ = socket.send(text(exit)).await;
+        }
+        let _ = socket.send(AgentMessage::Close(None)).await;
+        return;
+    }
     for piece in program.answer.chunks(16 * 1024) {
         if socket.send(wrapped(piece)).await.is_err() {
             return;

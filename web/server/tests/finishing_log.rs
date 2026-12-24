@@ -52,7 +52,7 @@ async fn neither_the_address_nor_the_answer_is_in_the_log_or_the_database() {
     assert_eq!(kept.len(), 8 + 1);
     assert!(!kept.concat().contains("s3cret"), "{kept:?}");
     // What was done and could not be recorded is told by its system.
-    sqlx::query("ALTER TABLE activity ADD CHECK (action <> 'finish_sign_in') NOT VALID")
+    sqlx::query("ALTER TABLE activity ADD CHECK (action <> 'send_sign_in_address') NOT VALID")
         .execute(&setup.pool)
         .await
         .unwrap();
@@ -64,7 +64,7 @@ async fn neither_the_address_nor_the_answer_is_in_the_log_or_the_database() {
 
     let text = log.take();
     let system = setup.system.0;
-    let expected = format!("a sign-in finished on system {system} is not recorded");
+    let expected = format!("an address sent to system {system} is not recorded");
     let line = text.lines().find(|line| line.contains(&expected));
     assert!(line.is_some_and(|line| line.contains("ERROR")));
     assert!(text.contains("DEBUG") && text.contains("TRACE"));

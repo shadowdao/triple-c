@@ -322,6 +322,8 @@ async fn the_terminal_page_has_its_scripts_and_nothing_inline() {
 #[tokio::test]
 async fn the_page_that_finishes_a_sign_in_takes_the_address_first() {
     let page = get("/finish").await;
+    // So that whoever opened the tab cannot lead it on.
+    assert_eq!(page.headers["cross-origin-opener-policy"], "same-origin");
     // The browser extension waits for exactly this, also without a session.
     assert_eq!(page.status, StatusCode::OK);
     let page = page.text();

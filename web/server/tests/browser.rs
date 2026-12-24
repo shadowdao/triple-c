@@ -111,6 +111,7 @@ async fn browse_with_programs(name: &'static str) {
     let page = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n<title>Fake</title>\
                 <p>Signed in &lt;img src=x onerror=alert(1)&gt;";
     site.setup.fake.listen(false, 8250, page);
+    site.setup.fake.listen(false, 8300, "garbage\r\n\r\n");
     let refusal = "HTTP/1.1 400 Bad Request\r\n\r\nInvalid state parameter";
     site.setup.fake.listen(true, 41369, refusal);
     browse_on(&site, name).await;

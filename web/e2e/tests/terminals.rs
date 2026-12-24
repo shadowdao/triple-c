@@ -666,6 +666,23 @@ async fn a_sign_in_is_finished_wherever_its_program_listens() {
         let found = soon(finishing::listeners(&client)).await.unwrap();
         assert_eq!(found, none, "{address}");
     }
+    // One that takes the address and breaks off has it all the same.
+    let script = LISTENER.replace(
+        "caller.sendall(",
+        "caller.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, bytes([1, 0, 0, 0] + [0] * 4)); \
+         sys.exit(caller.close()); caller.sendall(",
+    );
+    for (address, port) in [("127.0.0.1", 8253), ("::1", 8254)] {
+        let start = format!(
+            "python3 -c '{script}' {address} {port} > /tmp/listens-{port} 2>&1 &
+             until grep -q listens /tmp/listens-{port}; do sleep 0.1; done"
+        );
+        says(&client, &start).await;
+        let found = soon(finishing::listeners(&client)).await.unwrap();
+        let given = Address::parse(&format!("http://localhost:{port}/callback")).unwrap();
+        let done = soon(finishing::finish(&client, &given, &found)).await;
+        assert_eq!(done, Err(Problem::Unreadable), "{address}");
+    }
     // Nothing stays behind of the way to ::1.
     says(&client, "while pgrep socat; do sleep 0.1; done").await;
 }

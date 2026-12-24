@@ -711,12 +711,13 @@ terminal: `bao` answers in the same way when it refuses.
 - Only `http` to `localhost`, `127.0.0.1` or `[::1]` is called, on a port where something listens, and
   only for the owner of the system. Nothing of your browser goes with it, and no redirect is followed.
 - **The address has a code in it that signs in whoever has it**, for a short time and mostly once. The
-  service does not log or store it. The activity log records the system, the port and whether it went
-  well, as "failed" also for an answer of 400 and above.
+  service does not log or store it. The activity log records that it was sent to the system, or could not
+  be, and the port. It does not say whether you were signed in: the service cannot tell.
 - `/finish#ADDRESS` takes an address as it is, and asks on which system to finish it. It sends nothing
-  before a click. Go on only if you began that sign-in: anybody can make such a link, and it could sign
-  your program in to an account of theirs. The page takes the address out of the browser's history, but
-  a browser may have noted it before that.
+  before a click, and a click within half a second after the page came to the front does not count. Go on
+  only if you began that sign-in: anybody can make such a link, and it could sign your program in to an
+  account of theirs. The page takes the address out of the browser's history, but a browser may have
+  noted it before that.
 - Two can be finished at once on a system, and 10 a minute by a user, who has 30 changes in all.
 
 ## Rebuild a system
