@@ -13,6 +13,16 @@ use uuid::Uuid;
 /// How long the service may take to end.
 const PATIENCE: Duration = Duration::from_secs(90);
 
+/// The Docker network that this machine is on, by its name: the default bridge,
+/// or the one in `TCW_TEST_NETWORK`. On a shared machine every container on the
+/// default bridge can reach what these tests start there. With a network of its
+/// own nobody else can, if the test itself runs in a container on that network.
+fn network() -> String {
+    let named = std::env::var("TCW_TEST_NETWORK").ok();
+    let named = named.filter(|name| !name.is_empty());
+    named.unwrap_or_else(|| "bridge".into())
+}
+
 /// A test's containers and networks. Those that this run made are removed when
 /// this is dropped, also by a panic.
 pub struct Containers {
@@ -58,12 +68,17 @@ impl Containers {
         self.note(true, part, id);
     }
 
-    /// Makes a container, without starting it, with `memory` and no more.
+    /// Makes a container, without starting it, with `memory` and no more. It is
+    /// on this machine's network, unless `options` say otherwise.
     pub fn make(&self, part: &str, memory: &str, options: &[&str], image: &str, command: &[&str]) {
         let name = self.name(part);
         let mut args = vec!["create", "--name", &name];
         args.extend(["--memory", memory, "--memory-swap", memory]);
         args.extend(["--pids-limit", "1024"]);
+        let network = network();
+        if !options.contains(&"--network") {
+            args.extend(["--network", &network]);
+        }
         args.extend(options);
         args.push(image);
         args.extend(command);
@@ -147,20 +162,21 @@ pub fn put(container: &str, files: &[(&str, &[u8])]) {
     assert!(copied.status.success(), "docker cp: {error}");
 }
 
-/// Something about Docker's default bridge.
+/// Something about this machine's network.
 pub fn bridge(what: &str) -> String {
     let format = format!("{{{{(index .IPAM.Config 0).{what}}}}}");
-    docker(&["network", "inspect", "bridge", "--format", &format])
+    docker(&["network", "inspect", &network(), "--format", &format])
 }
 
-/// The address of a container on that bridge. It may be another after a restart.
+/// The address of a container on it. It may be another after a restart.
 pub fn address(container: &str) -> IpAddr {
-    let format = "{{.NetworkSettings.Networks.bridge.IPAddress}}";
-    let address = docker(&["inspect", "--format", format, container]);
+    let network = network();
+    let format = format!("{{{{(index .NetworkSettings.Networks {network:?}).IPAddress}}}}");
+    let address = docker(&["inspect", "--format", &format, container]);
     address.parse().expect("the container has no address")
 }
 
-/// This machine's own address on that bridge.
+/// This machine's own address on it.
 pub fn own_address() -> IpAddr {
     let socket = UdpSocket::bind("0.0.0.0:0").unwrap();
     // Sends nothing, and only chooses the way there.

@@ -11,7 +11,7 @@
 //! network: so it is outside the workspace, as on a VM. The proxy is reached at
 //! its address on Docker's default bridge, and reaches the service at this
 //! machine's, so the test must run on Linux, on the Docker host or in a
-//! container of its default bridge.
+//! container of its default bridge, or of the network in `TCW_TEST_NETWORK`.
 //!
 //! A run that is killed leaves its containers and its network behind. List
 //! them, and remove those that no other run is using, by name:

@@ -670,7 +670,7 @@ bounds that add up to more: they are in `server/src/memory.rs` and `server/src/h
   the 2 and 2 minutes above are over.
 - A system that has connected must say hello within 10 seconds. Until then it counts as one of the other
   connections: 2 for each credential, 8 for each user and 64 in all. More are told to come again in a
-  second. After a restart all 300 systems are back in about 10 seconds.
+  second. After a restart all 300 systems are back in about 10 seconds, longer over slow connections.
 - A request to a system counts until its connection has forgotten it. If the system takes nothing
   more, that can be long after it was given up, but such a connection ends within a minute.
 
@@ -983,11 +983,10 @@ and accepts no other. Private keys stay on the machine where they were made.
 **The certificates are good for ten years (`-days 3650`), and nothing renews them. Once one has expired
 the site is down**: the proxy answers 502 or 503. nginx names the certificate in its error log; the
 HAProxy of the example logs nothing, and neither does `docker compose logs tls`. This says until when
-one is good, and fails if that is less than 30 days away:
+each of them is good, and fails if that is less than 30 days away for any:
 
 ```sh
-openssl x509 -noout -enddate -checkend 2592000 -in secrets/tls_service.crt
-openssl x509 -noout -enddate -checkend 2592000 -in secrets/tls_proxy_cert
+sh tls/check-certificates.sh secrets/tls_service secrets/tls_proxy_cert
 ```
 
 Nobody remembers that in ten years, so let this machine look every day. As root, make
@@ -1000,8 +999,7 @@ Description=The certificates between Triple-C and its proxy are good for 30 more
 [Service]
 Type=oneshot
 WorkingDirectory=/opt/triple-c/web
-ExecStart=/usr/bin/openssl x509 -noout -enddate -checkend 2592000 -in secrets/tls_service.crt
-ExecStart=/usr/bin/openssl x509 -noout -enddate -checkend 2592000 -in secrets/tls_proxy_cert
+ExecStart=/bin/sh tls/check-certificates.sh secrets/tls_service secrets/tls_proxy_cert
 ```
 
 and `/etc/systemd/system/triple-c-web-certificates.timer`:
@@ -1284,6 +1282,9 @@ some minutes:
   image, and cuts and restarts everything in between. It needs that image, and builds the connector.
 - `live_tls` tries certificates and forged addresses at the HAProxy of `compose.tls.example.yml`, also
   through the examples for HAProxy and nginx above.
+
+They run on Docker's default bridge, where every other container can reach them. To keep them apart, run
+the tests in a container on a network of its own, and name that network in `TCW_TEST_NETWORK`.
 
 A fourth, `live_proxmox`, makes VMs on a real Proxmox. It does nothing unless it is told which: the top
 of `server/tests/live_proxmox.rs` says how, and which rules it keeps.

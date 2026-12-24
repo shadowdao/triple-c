@@ -7,7 +7,7 @@
 //! ```
 //!
 //! As `live_connector`, it must run on Linux, on the Docker host or in a
-//! container of its default bridge. What a killed run leaves behind has names
+//! container of its default bridge, or of the network in `TCW_TEST_NETWORK`. What a killed run leaves behind has names
 //! that begin with `tcw-test-tls-`.
 
 use std::net::SocketAddr;
@@ -15,7 +15,7 @@ use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
 
-use chrono::Utc;
+use chrono::{Datelike, Utc};
 use futures_util::{SinkExt, StreamExt};
 use rcgen::{date_time_ymd, CertificateParams, DnType, KeyPair};
 use serde_json::json;
@@ -462,6 +462,52 @@ async fn certificates() {
 
     drop((containers, service));
     common::drop_test_db(pool).await;
+}
+
+/// The README has a machine run this every day.
+#[test]
+#[ignore = "needs openssl"]
+fn the_daily_check_looks_at_every_certificate() {
+    let ends = |day: chrono::NaiveDate| {
+        let mut parameters = CertificateParams::new(["x".to_owned()]).unwrap();
+        parameters.not_before = date_time_ymd(2020, 1, 1);
+        let (month, of_month) = (day.month() as u8, day.day() as u8);
+        parameters.not_after = date_time_ymd(day.year(), month, of_month);
+        let key = KeyPair::generate().unwrap();
+        let certificate = parameters.self_signed(&key).unwrap().pem();
+        format!("{certificate}{}", key.serialize_pem())
+    };
+    let directory = tempfile::tempdir().unwrap();
+    let passes = |files: &[&str]| {
+        let mut check = Command::new("sh");
+        check.arg(format!(
+            "{}/../tls/check-certificates.sh",
+            env!("CARGO_MANIFEST_DIR")
+        ));
+        for (n, content) in files.iter().enumerate() {
+            let path = directory.path().join(n.to_string());
+            std::fs::write(&path, content).unwrap();
+            check.arg(path);
+        }
+        check.status().unwrap().success()
+    };
+    let today = Utc::now().date_naive();
+    let good = &*ends(today + chrono::Days::new(40));
+    let bad = &*ends(today + chrono::Days::new(20));
+
+    assert!(passes(&[good]));
+    assert!(passes(&[good, &format!("{good}{good}")]));
+    for (what, files) in [
+        ("the only one", vec![bad]),
+        ("the second file", vec![good, bad]),
+        ("the first file", vec![bad, good]),
+        ("the second in a file", vec![&*format!("{good}{bad}")]),
+        ("the first in a file", vec![&*format!("{bad}{good}")]),
+        ("a file without any", vec![good, "nothing"]),
+        ("no file", vec![]),
+    ] {
+        assert!(!passes(&files), "{what}");
+    }
 }
 
 /// These files as Compose reads them, with these settings in `.env`.
