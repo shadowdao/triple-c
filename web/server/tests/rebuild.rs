@@ -1,7 +1,7 @@
 //! Rebuilding a system: another machine with the same data. What happens if a
 //! call goes wrong is in the other files named `rebuild_….rs`.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::http::{Method, StatusCode};
 use serde_json::json;
@@ -429,6 +429,35 @@ async fn a_hub_that_was_not_told_is_put_right() {
     site.finish().await;
 }
 
+/// It is not in any more once the job goes back, though it still runs.
+#[tokio::test]
+async fn a_machine_that_is_given_up_is_shut_out_at_once() {
+    for was_shut_out in [false, true] {
+        let (site, system) = in_use(|_| {}).await;
+        if was_shut_out {
+            disconnect(&site, system).await;
+        }
+        let before = asks(&site, system).await;
+        site.setup.fake.tmux().read_only = true;
+        let worker = site.worker();
+        reaches(&site, &before, "verify").await;
+        let new = credential(&site, system).await.unwrap();
+        let hub = &site.state().hub;
+        until(|| hub.agent_with(new).is_ok()).await;
+        site.proxmox.refuse("/status/", usize::MAX);
+        common::jobs::age(site.pool(), system, common::jobs::HOUR).await;
+        reaches(&site, &before, "restore").await;
+        until(|| hub.agent_with(new).is_err()).await;
+        assert!(site.proxmox.is_running(FIRST), "{was_shut_out}");
+        assert_eq!(credential(&site, system).await, before.credential);
+        site.proxmox.recover();
+        assert_eq!(ended(site.pool(), system).await.0, "failed");
+        worker.stop().await;
+        assert_old(&site, &before, "").await;
+        site.finish().await;
+    }
+}
+
 /// The new machine works from then on, whatever becomes of the old disk.
 #[tokio::test]
 async fn a_disk_that_cannot_be_dropped_does_not_undo_the_rebuild() {
@@ -778,7 +807,10 @@ async fn a_vm_that_is_gone_ends_the_job() {
     let (site, before) = about_to_go_back().await;
     site.proxmox.remove(FIRST);
     let calls = site.proxmox.changes().len();
+    let begun = Instant::now();
     fails(&site, &before).await;
+    // A listing can be wrong for a moment.
+    assert!(begun.elapsed() >= site.state().machine_timing.unproven);
     assert_eq!(site.proxmox.changes().len(), calls);
     let row = site.row(before.system).await;
     assert_eq!(

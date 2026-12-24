@@ -415,11 +415,9 @@ impl MachineWork {
         let mut tx = self.begin().await?;
         let revoked = systems::revoke_pending(&mut tx, job.system).await;
         let mut revoked = revoked.map_err(internal)?;
-        // The only one that a system has is active at once.
-        while let Some((credential, _)) = systems::enrolled(&mut *tx, job.system, old)
-            .await
-            .map_err(internal)?
-        {
+        // Without an old one the new one was active at once.
+        let active = systems::enrolled(&mut *tx, job.system, old).await;
+        if let Some((credential, _)) = active.map_err(internal)? {
             let done = systems::revoke(&mut tx, credential).await;
             done.map_err(internal)?;
             revoked.push(credential);
