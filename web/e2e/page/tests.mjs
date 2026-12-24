@@ -209,7 +209,18 @@ const TESTS = {
     await dialog(stuck).waitFor({ state: "detached", timeout: 5000 });
     await until("the list goes on", async () => (await state(stuck)) === "Stopped", 20_000);
     way.meddle = () => undefined;
+    await button(stuck, "Start").click();
+    await isIn(stuck, "Running");
+    // Until the page shows what came of it, Stop cannot be asked for twice.
+    way.meddle = (asked) => (asked.path === "/api/systems" && asked.method === "GET" ? "hang" : undefined);
+    await button(stuck, "Stop").click();
+    await button(dialog(stuck), "Stop it").click();
+    await dialog(stuck).waitFor({ state: "detached" });
+    await button(stuck, "Stop").click({ force: true });
+    check((await dialog(stuck).count()) === 0, "it is asked again");
+    way.meddle = () => undefined;
     await stuck.close();
+    await until("it has stopped", async () => (await api("GET", path)).state === "stopped");
 
     // One that another tab has deleted is not asked for again.
     const gone = await open(settingsOf(id), true);
@@ -266,6 +277,22 @@ const TESTS = {
     check((await script(other).inputValue()) === "echo other", "what was typed is gone");
     await button(other, "Load what is saved").click();
     await until("the other script is seen", async () => (await script(other).inputValue()) === "echo one more");
+
+    // The first shows a script that is not the one that is saved now.
+    await script(other).fill("echo other");
+    await button(other, "Save set-up").click();
+    await until("the other script is saved", async () => (await saved()) === "echo other");
+    const last = async () => (await api("GET", `${path}/setup`)).last?.terminal ?? null;
+    const before = await last();
+    await run.click();
+    await sees(one, "This was changed meanwhile");
+    check((await last()) === before, "a script ran that nobody saw here");
+    check((await script(one).inputValue()) === "echo one more", "it was replaced without a question");
+    await button(one, "Load what is saved").click();
+    await until("the script is seen", async () => (await script(one).inputValue()) === "echo other");
+    check(!(await one.getByText("This was changed meanwhile").isVisible()), "it is still said");
+    await button(one, "Run set-up again").click();
+    await until("it runs", async () => (await last()) !== before);
   },
 
   async a_name_is_only_text({ open, create }) {
@@ -312,6 +339,59 @@ const TESTS = {
     await button(dialog(page), "Leave").click();
     await isAt(page, "box");
     check(page.url().endsWith(settingsOf(id)), "the address is not of what is shown");
+    // Going back twice asks once.
+    await script(page).fill("make");
+    for (let at = 0; at < 2; at += 1) {
+      await page.evaluate(() => (location.hash = "#new"));
+      await pause(100);
+    }
+    check((await dialog(page).count()) === 1, "it is asked twice");
+    await button(dialog(page), "Cancel").click();
+
+    // A proxy says that there is nothing, and later the service.
+    const path = `/api/systems/${id}`;
+    way.meddle = (asked) => (asked.path === path ? { status: 404 } : undefined);
+    await setHidden(page, false);
+    await sees(page, "What you see may be old");
+    const isKept = async (when) => {
+      check((await script(page).inputValue()) === "make", `the script is gone ${when}`);
+      await isAt(page, "box");
+    };
+    await isKept("after what a proxy said");
+    way.meddle = (asked) => (asked.path === path ? { status: 404, body: { error: "not found" } } : undefined);
+    await setHidden(page, false);
+    await sees(page, "This system is gone");
+    await isKept("with the system");
+    way.meddle = () => undefined;
+
+    // Signing out is asked about while there is a session to save with.
+    const signOut = async () => {
+      await page.locator("#who").click();
+      await button(page, "Sign out").click();
+      await sees(page, "Leave without saving?");
+    };
+    await signOut();
+    check(count(way, "POST", "/api/sign-out") === 0, "it was signed out before the question");
+    await button(dialog(page), "Cancel").click();
+    await hasFocus(page, "title");
+    await signOut();
+    // And the browser does not ask again.
+    const second = [];
+    page.on("dialog", (question) => {
+      second.push(question.type());
+      question.dismiss();
+    });
+    way.meddle = (asked) => (asked.path === "/api/sign-out" ? { status: 200 } : undefined);
+    await button(dialog(page), "Leave").click();
+    await until("the page is left", () => count(way, "GET", "/") > 0);
+    // The session is there still, so it leads back.
+    await page.waitForURL(`${way.origin}/terminal`);
+    check(second.length === 0, "the browser asked once more");
+    page.removeAllListeners("dialog");
+    way.meddle = () => undefined;
+    await page.goto(`${way.origin}/terminal${settingsOf(id)}`);
+    await isAt(page, "box");
+
     // Nothing is typed there, so nothing is asked.
     await script(page).waitFor();
     await list.click();
@@ -351,14 +431,15 @@ const TESTS = {
     await nameField(page).fill("box");
     way.meddle = ({ method, path }) => (method === "POST" && path === "/api/systems" ? "lose" : undefined);
     await button(page, "Create system").click();
-    await sees(page, "It has been created.");
+    await sees(page, 'There is a system called "box": look whether it is the one');
+    check(!(await page.getByText("has been created").isVisible()), "it says what nobody knows");
     check(!(await button(page, "Create system").isVisible()), "it can be sent again");
     // It never arrived.
     await nameField(page).fill("other");
     way.meddle = ({ method, path }) => (method === "POST" && path === "/api/systems" ? { status: 502 } : undefined);
     await button(page, "Create system").click();
     await sees(page, "It is not known whether the system was created");
-    await sees(page, "There is no system of this name yet.");
+    await sees(page, "There is no system of this name yet. If you try again with the same name, it is not created twice.");
     way.meddle = () => undefined;
     await button(page, "Create system").click();
     await isAt(page, "Systems");
@@ -388,6 +469,21 @@ const TESTS = {
     await api("DELETE", `/api/secrets/${first.id}`);
     await button(page, "Save secrets").click();
     await sees(page, 'you cannot use "First" any more. Untick');
+    // Which works.
+    await page.getByRole("checkbox", { name: "First" }).uncheck();
+    await page.getByRole("checkbox", { name: "Second" }).check();
+    await button(page, "Save secrets").click();
+    await sees(page, "Saved.");
+    const chosen = (await api("GET", `/api/systems/${kept}/secrets`)).secrets.map(({ name }) => name);
+    check(chosen.join() === "Second", `saved: ${chosen}`);
+    // The same for one that was saved, and that nobody unticks after an error.
+    const [second] = (await api("GET", "/api/secrets")).filter(({ name }) => name === "Second");
+    await page.getByRole("checkbox", { name: "Second" }).uncheck();
+    await api("DELETE", `/api/secrets/${second.id}`);
+    const puts = () => count(way, "PUT", `/api/systems/${kept}/secrets`);
+    const before = puts();
+    await button(page, "Save secrets").click();
+    await until("it is saved", async () => puts() === before + 2 && (await page.getByText("Saved.").isVisible()));
   },
 
   async a_system_that_is_shut_out_or_lost_gets_honest_advice({ open, way, create, api }) {
@@ -397,7 +493,7 @@ const TESTS = {
     await until("it is stopped", async () => (await api("GET", path)).state === "stopped");
     await api("POST", `${path}/disconnect`);
     const page = await open();
-    await sees(page, "Starting it does not change that.");
+    await sees(page, "Starting it does not change that. A rebuild lets it back in");
     check(!(await button(page, "Start").isVisible()), "it can be started, which does not help");
     await page.close();
 
@@ -474,11 +570,115 @@ const TESTS = {
     problems.length = 0;
     way.meddle = ({ path }) => (path === "/manage.js" ? { status: 503 } : undefined);
     const broken = await open();
-    await until("it says so", () => broken.getByText("This page did not load completely").isVisible(), 12_000);
+    await until("it says so", () => broken.getByText("This page is still loading, or did not load completely").isVisible(), 12_000);
     way.meddle = () => undefined;
     await broken.getByRole("link", { name: "Reload the page" }).click();
     await sees(broken, "You have no systems yet");
     check((await broken.locator("#broken").count()) === 0, "it is still said");
+  },
+
+  async a_rebuild_keeps_the_files_and_lets_a_system_back_in({ open, api }) {
+    const [{ id }] = await api("GET", "/api/systems");
+    const path = `/api/systems/${id}`;
+    const { version } = await api("GET", `${path}/setup`);
+    await api("PUT", `${path}/setup`, { repos: [], script: "make", version });
+    await api("POST", `${path}/disconnect`);
+    const page = await open(settingsOf(id));
+    await sees(page, "It is shut out. To use it again, rebuild it");
+    await button(page, "Rebuild").click();
+    await hasFocus(page, "Cancel");
+    // What is lost, before anything is.
+    await dialog(page).getByText("A rebuild keeps what is in /home/claude and /workspace, and nothing else.").waitFor();
+    await dialog(page).getByText("the one from before is put back").waitFor();
+    check((await api("GET", path)).state !== "rebuilding", "it began before the answer");
+    await button(dialog(page), "Rebuild").click();
+    await isIn(page, "Being rebuilt");
+    await hasFocus(page, "title");
+    const step = await page.locator(".step").first().textContent();
+    check(/^(Step [1-7] of 7: |Waiting for its turn)/.test(step), `the step is "${step}"`);
+    for (const name of ["Rebuild", "Delete this system", "Start", "Stop", "New terminal"]) {
+      check(!(await button(page, name).isVisible()), `${name} can be pressed meanwhile`);
+    }
+    await until("it runs", async () => (await state(page)) === "Running", 25_000);
+    // Its set-up runs at the end, in a terminal of the new machine.
+    await until("its set-up is there", () => page.locator(".terminal-row", { hasText: "Setup" }).isVisible(), 15_000);
+    check(!(await page.getByText("It is shut out.").isVisible()), "it is still called shut out");
+    const { is_shut_out, error } = await api("GET", path);
+    check(!is_shut_out && error === null, `shut out: ${is_shut_out}, error: ${error}`);
+    await button(page, "Rebuild").waitFor();
+  },
+
+  async a_rebuild_that_goes_back_says_so({ open, way, api }) {
+    const [{ id }] = await api("GET", "/api/systems");
+    const path = `/api/systems/${id}`;
+    const page = await open(settingsOf(id));
+    await button(page, "Rebuild").click();
+    await button(dialog(page), "Rebuild").click();
+    await isIn(page, "Being rebuilt");
+    await until("it runs again", async () => (await state(page)) === "Running", 25_000);
+    await sees(page, "It was not rebuilt, and still has the machine from before: The machine's workspace did not come up");
+    await button(page, "New terminal").waitFor();
+
+    // On its way back, which may be over between two looks.
+    way.meddle = (asked) =>
+      asked.path === path
+        ? (body) => JSON.stringify({ ...JSON.parse(body), state: "rebuilding", step: "restore", error: "it broke" })
+        : undefined;
+    await setHidden(page, false);
+    await sees(page, "The rebuild did not work: It broke.");
+    await sees(page, "Going back: the machine from before is being put back.");
+    check(!(await page.getByRole("progressbar").isVisible()), "it seems to go forward");
+  },
+
+  async a_snapshot_keeps_a_system_from_being_rebuilt({ open, api }) {
+    const [{ id }] = await api("GET", "/api/systems");
+    const page = await open(settingsOf(id));
+    await button(page, "Rebuild").click();
+    await button(dialog(page), "Rebuild").click();
+    await sees(page, "still has the machine from before: Nothing was changed: the machine has a snapshot");
+    await isIn(page, "Running");
+  },
+
+  async an_admin_is_told_what_needs_a_look({ open, way, create }) {
+    const id = await create("box");
+    const since = "2026-01-02T03:04:05Z";
+    const platform = {
+      name: "Home",
+      unreachable_since: null,
+      unreachable_node: null,
+      unknown_guests: [],
+      out_of_sight: [],
+      without_tags: [{ system: id, vmid: 100 }],
+    };
+    const system = {
+      id,
+      name: "box",
+      owner: { id: "x", label: "Ann" },
+      leftovers: [{ volume: "disks:vm-100-disk-0", since, error: "it is in use" }],
+      unknown_disks: [
+        { slot: "unused1", volume: "disks:<b>7</b>" },
+        { slot: "scsi2", volume: null },
+      ],
+    };
+    way.meddle = ({ path }) =>
+      ({
+        "/api/me": { status: 200, body: { is_admin: true } },
+        "/api/platforms": { status: 200, body: [platform] },
+        "/api/admin/systems": { status: 200, body: [system] },
+      })[path];
+    const page = await open();
+    const notice = page.locator(".attention");
+    await notice.waitFor();
+    const items = await notice.locator("li").allTextContents();
+    check(items.length === 4, `there are ${items.length}`);
+    const [tags, left, unused, used] = items;
+    check(tags.includes("VM 100 of box (Ann) does not have all of its tags"), tags);
+    check(left.includes("disks:vm-100-disk-0") && left.includes("by itself") && left.includes("It is in use."), left);
+    check(unused.includes("disks:<b>7</b> in unused1") && unused.includes("cannot be rebuilt or deleted"), unused);
+    check(used.includes("a disk in scsi2") && used.includes("cannot be started, rebuilt or deleted"), used);
+    for (const text of [unused, used]) check(text.includes("Somebody has to look whose it is."), text);
+    // It may be somebody's.
+    for (const text of items) check(!/\b(remove|delete|destroy|detach) (it|the|them)\b/i.test(text), `advice: ${text}`);
   },
 };
 

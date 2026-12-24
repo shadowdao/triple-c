@@ -11,11 +11,35 @@ use triple_c_web::reconcile;
 
 mod common;
 
-use common::creation::Site;
+use common::creation::{Site, NO_IMAGE};
+use common::proxmox::FIRST;
+use common::rebuild::{in_use, set_image, WORK};
 
 /// Does what is called `name` in `tests.mjs`, which has to end well.
 async fn browse(name: &'static str) {
     let site = Site::with(|_| {}, |timing| timing.look = Duration::from_millis(20)).await;
+    browse_on(&site, name).await;
+    site.finish().await;
+}
+
+/// The same with a system called `box` that has work on its disk, which has to be
+/// there afterwards. `before` makes the rebuild go as it should.
+async fn browse_in_use(name: &'static str, before: impl AsyncFnOnce(&Site)) {
+    let (site, _) = in_use(|timing| {
+        timing.look = Duration::from_millis(20);
+        timing.workspace = Duration::from_millis(500);
+    })
+    .await;
+    let data = site.proxmox.volume(FIRST, "scsi1").unwrap();
+    before(&site).await;
+    browse_on(&site, name).await;
+    assert_eq!(site.proxmox.not_kept(), [""; 0]);
+    assert_eq!(site.proxmox.volume(FIRST, "scsi1").as_ref(), Some(&data));
+    assert_eq!(site.proxmox.read(&data).as_deref(), Some(WORK));
+    site.finish().await;
+}
+
+async fn browse_on(site: &Site, name: &'static str) {
     // Long enough for the page to show the steps, and no longer.
     site.proxmox.tasks_take(Duration::from_millis(150));
     let ann = site.setup.ann().await;
@@ -55,7 +79,6 @@ async fn browse(name: &'static str) {
 
     looks.abort();
     worker.stop().await;
-    site.finish().await;
 }
 
 macro_rules! in_a_browser {
@@ -79,4 +102,34 @@ in_a_browser! {
     a_lost_answer_is_not_taken_for_a_no
     a_system_that_is_shut_out_or_lost_gets_honest_advice
     a_page_that_is_old_or_incomplete_says_so
+    an_admin_is_told_what_needs_a_look
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a browser: run web/e2e/page/run.sh"]
+async fn a_rebuild_keeps_the_files_and_lets_a_system_back_in() {
+    browse_in_use(
+        "a_rebuild_keeps_the_files_and_lets_a_system_back_in",
+        async |_| {},
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a browser: run web/e2e/page/run.sh"]
+async fn a_rebuild_that_goes_back_says_so() {
+    browse_in_use("a_rebuild_that_goes_back_says_so", async |site| {
+        set_image(site, &format!("registry.example.com/{NO_IMAGE}:1")).await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a browser: run web/e2e/page/run.sh"]
+async fn a_snapshot_keeps_a_system_from_being_rebuilt() {
+    browse_in_use(
+        "a_snapshot_keeps_a_system_from_being_rebuilt",
+        async |site| site.proxmox.take_snapshot(FIRST, "before"),
+    )
+    .await;
 }
