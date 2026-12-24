@@ -81,9 +81,18 @@ async fn fixture_for(
 ) -> (String, Value, Option<Registration>) {
     let pool = &state.pool;
     let (url, body) = match path {
-        "/api/systems/{id}/terminals" | "/api/systems/{id}/terminals/{terminal}" | ATTACH => {
+        "/api/systems/{id}/terminals"
+        | "/api/systems/{id}/terminals/{terminal}"
+        | "/api/systems/{id}/setup/run"
+        | ATTACH => {
             let name = Uuid::new_v4().to_string();
             let system = add_system(pool, owner, &name).await;
+            // For the one that sets it up.
+            sqlx::query("UPDATE systems SET setup_script = 'make' WHERE id = $1")
+                .bind(system)
+                .execute(pool)
+                .await
+                .unwrap();
             let fake = Fake::default();
             let terminal = Uuid::new_v4();
             fake.add(terminal);
@@ -362,6 +371,7 @@ async fn exactly_these_routes_are_no_use_of_a_session() {
         "GET /api/me",
         "GET /api/systems",
         "GET /api/systems/{id}",
+        "GET /api/systems/{id}/setup",
         "GET /api/systems/{id}/terminals",
         "GET /api/systems/{id}/terminals/{terminal}/attach",
     ];

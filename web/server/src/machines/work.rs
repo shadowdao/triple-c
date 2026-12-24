@@ -20,6 +20,7 @@ use serde_json::{json, Value};
 use sqlx::{Postgres, Transaction};
 use zeroize::Zeroizing;
 
+use super::set_up::SET_UP;
 use super::{create, Machine};
 use crate::agent::{AgentClient, ExecSpec};
 use crate::error::ApiError;
@@ -60,6 +61,7 @@ impl Work for MachineWork {
     fn first(&self, kind: JobKind, phase: Phase) -> &'static str {
         match kind {
             JobKind::Create => create::first(phase),
+            JobKind::SetUp => SET_UP,
             _ => NOT_YET,
         }
     }
@@ -76,6 +78,7 @@ impl Work for MachineWork {
             let is_back = job.phase == Phase::Back;
             let tried = match job.kind {
                 JobKind::Create => self.create(job).await,
+                JobKind::SetUp => self.set_up(job, To::Done).await,
                 _ if is_back => Ok(To::Done.into()),
                 _ => Err(StepError::Fail("this cannot be done yet".into())),
             };

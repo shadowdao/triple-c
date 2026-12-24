@@ -6,14 +6,14 @@
 //!
 //! git asks for them with a helper beside those that the user has. It only ever
 //! reads: git would otherwise add to the file what the user types, and take out
-//! what a server refuses.
+//! what a server refuses. And it marks its answers, so that git gives them to no
+//! other helper, which would write them to the disk: see `git_access/helper.sh`.
 
 use std::fmt::{self, Write};
 
 use zeroize::Zeroizing;
 
-use crate::agent::AgentClient;
-use crate::error::ApiError;
+use crate::agent::{AgentClient, AgentError};
 use crate::terminals;
 
 /// The longest text for the file. It goes in as one variable, for which Linux
@@ -38,44 +38,49 @@ impl fmt::Debug for GitLogin {
 /// Holds the file's text. Nobody may name a variable like this in a secret.
 const TEXT: &str = "TRIPLE_C_GIT";
 
-/// `printf` is part of the shell, so the text is no program's argument.
-const WRITE: &str = r#"set -eu
-umask 077
-text=${TRIPLE_C_GIT-}
-unset TRIPLE_C_GIT
-d=/dev/shm/triple-c-git
-if [ -z "$text" ]; then
-  rm -f "$d/credentials" "$d/credentials.new"
-  exit 0
-fi
-mkdir "$d" 2>/dev/null || true
-# Somebody else may have made something of that name.
-if [ -L "$d" ] || [ ! -d "$d" ] || [ ! -O "$d" ]; then exit 1; fi
-chmod 700 "$d"
-rm -f "$d/credentials.new"
-printf '%s' "$text" > "$d/credentials.new"
-mv -fT "$d/credentials.new" "$d/credentials"
-helper='!f() { test "$1" != get || git credential-store --file /dev/shm/triple-c-git/credentials get; }; f'
-if [ "$(git config --global --get-all credential.helper triple-c-git || true)" != "$helper" ]; then
-  git config --global --replace-all credential.helper "$helper" triple-c-git
-fi
-"#;
+/// Lies beside the tokens. Not a secret.
+const HELPER: &str = include_str!("git_access/helper.sh");
+/// Writes both and tells git, or removes them if there is no token.
+const WRITE: &str = include_str!("git_access/write.sh");
 
 /// Makes `logins` all that git gets from this service on the system. The first
-/// for a host comes first.
-pub async fn sync(agent: &AgentClient, logins: &[GitLogin]) -> Result<(), ApiError> {
+/// for a host comes first. Says why if git does not have them: a terminal can
+/// start without. It fails if older ones may still be there.
+pub async fn sync(
+    agent: &AgentClient,
+    logins: &[GitLogin],
+) -> Result<Option<&'static str>, AgentError> {
     let text = text(logins);
     let mut variable = Zeroizing::new(String::with_capacity(TEXT.len() + 1 + text.len()));
     variable.push_str(TEXT);
     variable.push('=');
     variable.push_str(&text);
-    let command = ["sh", "-c", WRITE].map(String::from).to_vec();
-    match terminals::run(agent, command, &[variable]).await?.exit_code {
-        0 => Ok(()),
-        _ => Err(ApiError::Unavailable(
-            "the system could not take the git tokens",
+    let command = ["sh", "-c", WRITE, "triple-c-git", HELPER].map(String::from);
+    let done = terminals::run(agent, command.to_vec(), &[variable]).await?;
+    match done.exit_code {
+        0 => Ok(None),
+        3 => Ok(Some(
+            "git access could not be set up: git cannot read or change ~/.gitconfig; repair it \
+             and open another terminal",
         )),
+        4 => Ok(Some(
+            "git access could not be set up: ~/.gitconfig is locked; if no git is running, delete \
+             ~/.gitconfig.lock and open another terminal",
+        )),
+        5 => Ok(Some(
+            "git access could not be set up: there is no git on the system",
+        )),
+        6 => Ok(Some(
+            "git access could not be set up: /dev/shm on the system cannot be written",
+        )),
+        _ => Err(AgentError::OldTokens),
     }
+}
+
+/// The host as git asks for it: in lower case, and without the usual port.
+pub(crate) fn plain_host(host: &str) -> String {
+    let host = host.to_ascii_lowercase();
+    host.strip_suffix(":443").map(String::from).unwrap_or(host)
 }
 
 /// The file: a URL on each line, as `git credential-store` reads it.
@@ -91,19 +96,31 @@ pub(crate) fn text(logins: &[GitLogin]) -> Zeroizing<String> {
         text.push(':');
         encode(&mut text, &login.token);
         text.push('@');
-        text.push_str(&login.host);
+        text.push_str(&plain_host(&login.host));
         text.push('\n');
     }
     text
 }
 
+/// The size of its line in [`text`].
+pub(crate) fn line_size(host: &str, username: &str, token: &str) -> usize {
+    let encoded = |part: &str| -> usize {
+        part.bytes()
+            .map(|byte| if is_plain(byte) { 1 } else { 3 })
+            .sum()
+    };
+    "https://:@\n".len() + encoded(username) + encoded(token) + plain_host(host).len()
+}
+
+fn is_plain(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || b"-._~".contains(&byte)
+}
+
 fn encode(text: &mut String, part: &str) {
     for byte in part.bytes() {
-        match byte {
-            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
-                text.push(byte.into());
-            }
-            _ => write!(text, "%{byte:02X}").expect("a text takes all"),
+        match is_plain(byte) {
+            true => text.push(byte.into()),
+            false => write!(text, "%{byte:02X}").expect("a text takes all"),
         }
     }
 }
@@ -122,13 +139,19 @@ mod tests {
         let logins = [
             login("git.example.com:8443", "a@b:c", "x/y@z%\u{e9}"),
             login("[2001:db8::1]", "bot", "plain-1._~"),
+            login("Git.Example.ORG:443", "bot", "x"),
         ];
+        let sizes = logins
+            .iter()
+            .map(|login| line_size(&login.host, &login.username, &login.token));
         let text = text(&logins);
         assert_eq!(
             *text,
             "https://a%40b%3Ac:x%2Fy%40z%25%C3%A9@git.example.com:8443\n\
-             https://bot:plain-1._~@[2001:db8::1]\n"
+             https://bot:plain-1._~@[2001:db8::1]\n\
+             https://bot:x@git.example.org\n"
         );
+        assert_eq!(sizes.sum::<usize>(), text.len());
         assert_eq!(*super::text(&[]), "");
     }
 

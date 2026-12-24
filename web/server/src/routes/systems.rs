@@ -18,7 +18,7 @@ use crate::auth::{authorize_change, Access, CurrentUser};
 use crate::error::ApiError;
 use crate::injection;
 use crate::jobs::{self, Finished, Job, JobKind};
-use crate::machines::set_up::{Repo, SetUp};
+use crate::machines::set_up::{self, Last, Repo, SetUp};
 use crate::machines::{self, Machine, Needs, Power, SystemState};
 use crate::platforms;
 use crate::secrets::{Scope, SecretView};
@@ -201,7 +201,7 @@ pub async fn secrets(
     Id(id): Id,
 ) -> Result<Json<Value>, ApiError> {
     let system = systems::find(&state.pool, &user, SystemId(id)).await?;
-    let listed = injection::listed(&state.pool, user.id, system.id, Utc::now()).await?;
+    let listed = injection::listed(&state, user.id, system.id, Utc::now()).await?;
     let each = listed.iter().map(|listed| {
         let secret = listed.secret.as_ref();
         let variables = secret.map(|s| injection::variables(&s.kind, &s.meta));
@@ -217,6 +217,7 @@ pub async fn secrets(
             "required": secret.is_some_and(|s| s.required),
             "chosen": listed.chosen,
             "withheld": listed.withheld,
+            "remark": listed.remark,
         })
     });
     let each: Vec<Value> = each.collect();
@@ -267,7 +268,6 @@ pub async fn change_set_up(
     let system = systems::find(&mut *tx, &user, SystemId(id)).await?;
     let new = new.checked()?;
     state.activity_limit.change(user.id, Instant::now())?;
-    systems::lock(&mut tx, system.id).await?;
     new.save(&mut tx, system.id).await?;
     let entry = Entry {
         actor: user.into(),
@@ -279,12 +279,76 @@ pub async fn change_set_up(
     };
     activity::record(&mut tx, entry).await?;
     tx.commit().await.context(context)?;
+    shown_set_up(&state, system.id).await
+}
+
+/// What a new machine of the system begins with, and what became of the last
+/// time.
+pub async fn set_up(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Id(id): Id,
+) -> Result<Json<Value>, ApiError> {
+    let system = systems::find(&state.pool, &user, SystemId(id)).await?;
+    shown_set_up(&state, system.id).await
+}
+
+async fn shown_set_up(state: &AppState, system: SystemId) -> Result<Json<Value>, ApiError> {
+    // The job first: when it ends, what became of it is there.
+    let job = jobs::unfinished(&state.pool, system).await?;
+    let found = SetUp::find(&state.pool, system).await?;
+    let (_, set_up) = found.ok_or(ApiError::NotFound)?;
+    let last = Last::find(&state.pool, system).await?;
+    let is_waiting = job.is_some_and(|job| set_up::is_for(&job));
     Ok(Json(json!({
-        "repos": new.repos,
-        "script": new.script,
+        "repos": set_up.repos,
+        "script": set_up.script,
+        "is_starting": is_waiting,
+        "last": last.map(|last| json!({
+            "at": last.at.to_rfc3339(),
+            "terminal": last.terminal,
+            "problem": last.problem,
+        })),
         "note": "The script is stored in the clear: put no secrets in it. Choose a secret for \
                  the system instead, which the script then has as a variable.",
     })))
+}
+
+/// Starts another set-up terminal. Repositories that are there are left alone.
+pub async fn run_set_up(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Id(id): Id,
+) -> Result<StatusCode, ApiError> {
+    let context = "cannot set a system up again";
+    let mut tx = state.pool.begin().await.context(context)?;
+    let user = authorize_change(&mut tx, &user, Access::SignedIn, None).await?;
+    let system = systems::find(&mut *tx, &user, SystemId(id)).await?;
+    state.activity_limit.change(user.id, Instant::now())?;
+    let found = SetUp::find(&mut *tx, system.id).await?;
+    let (_, set_up) = found.ok_or(ApiError::NotFound)?;
+    let actor = Actor::from(user);
+    jobs::enqueue(&mut tx, system.id, JobKind::SetUp, json!({}), actor.clone()).await?;
+    if set_up.is_empty() {
+        let reason = "the system has neither repositories nor a script to set it up with";
+        return Err(ApiError::Conflict(reason.into()));
+    }
+    if !state.hub.is_connected(system.id) {
+        return Err(ApiError::Conflict("the system is not connected".into()));
+    }
+    let entry = Entry {
+        actor,
+        action: "run_set_up",
+        target: Some(system.target()),
+        result: Outcome::Ok,
+        detail: json!({}),
+    };
+    activity::record(&mut tx, entry).await?;
+    let wake = state.wake_jobs.clone();
+    commit_then(tx, move || wake.notify_one())
+        .await
+        .context(context)?;
+    Ok(StatusCode::ACCEPTED)
 }
 
 /// Shuts the system's machine out until it is enrolled again.

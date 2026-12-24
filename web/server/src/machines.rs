@@ -269,6 +269,8 @@ pub fn state(
     connected: bool,
     now: DateTime<Utc>,
 ) -> SystemState {
+    // It can be used while it is being set up.
+    let job = job.filter(|job| !set_up::is_for(job));
     if let Some(job) = job {
         return match job.kind {
             JobKind::Create => SystemState::Creating,
@@ -276,6 +278,7 @@ pub fn state(
             JobKind::Stop => SystemState::Stopping,
             JobKind::Rebuild => SystemState::Rebuilding,
             JobKind::Delete => SystemState::Deleting,
+            JobKind::SetUp => SystemState::Running,
         };
     }
     let is_new = machine
@@ -309,6 +312,9 @@ pub struct MachineTiming {
     pub enrol: Duration,
     /// How long the workspace may take to come up. Its image is pulled then.
     pub workspace: Duration,
+    /// How long the set-up terminal is waited for while the system cannot be
+    /// asked for it.
+    pub set_up: Duration,
     /// How long a VM that is to be removed may be out of sight, or not as it was
     /// left, before it is left alone.
     pub unproven: Duration,
@@ -327,6 +333,7 @@ impl Default for MachineTiming {
             // than that the step took too long.
             enrol: minutes(9),
             workspace: minutes(19),
+            set_up: minutes(5),
             unproven: minutes(10),
         }
     }

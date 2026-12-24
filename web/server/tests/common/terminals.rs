@@ -36,6 +36,8 @@ use super::{add_user, Client, COOKIE, ORIGIN};
 /// What a terminal prints when `flood` is typed: far more than may wait, but
 /// not without end.
 pub const FLOOD: usize = 64 * 1024 * 1024;
+/// How many pieces of output may wait in the machine.
+const ROOM: usize = 32 * 1024;
 /// The buffers of the browsers' connections, small to tell what waits where.
 const SOCKET_BUFFER: u32 = 16 * 1024;
 
@@ -69,6 +71,8 @@ pub struct Tmux {
     pub environments: Vec<Vec<String>>,
     /// What git's file holds, if there is one.
     pub git: Option<String>,
+    /// How setting git up ends, if not well.
+    pub git_exit: Option<i64>,
     /// The first message of everybody who attached.
     pub attached: Vec<Value>,
     /// Who was resized, and to what.
@@ -127,7 +131,7 @@ impl Fake {
             env: Vec::new(),
             typed: Vec::new(),
             clients: 0,
-            shown: broadcast::channel(4096).0,
+            shown: broadcast::channel(ROOM).0,
         };
         self.tmux().sessions.insert(terminal.to_string(), session);
     }
@@ -185,9 +189,12 @@ impl Fake {
             ["timeout", "3", "bash", "-c", _, _, _] => {
                 return (String::new(), tmux.probe.unwrap_or(1))
             }
-            ["sh", "-c", script] if script.contains("triple-c-git") => {
+            ["sh", "-c", script, "triple-c-git", _] if script.contains("TRIPLE_C_GIT") => {
                 if tmux.broken == Some("git") {
                     return ("it is broken".into(), 1);
+                }
+                if let Some(code) = tmux.git_exit {
+                    return ("it is broken".into(), code);
                 }
                 let text = env
                     .iter()
@@ -228,7 +235,7 @@ impl Fake {
                     env: env.to_vec(),
                     typed: Vec::new(),
                     clients: 0,
-                    shown: broadcast::channel(4096).0,
+                    shown: broadcast::channel(ROOM).0,
                 };
                 assert!(tmux.sessions.insert(key, session).is_none());
                 (String::new(), 0)

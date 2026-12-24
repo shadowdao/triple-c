@@ -272,17 +272,28 @@ themselves. What a terminal gets is decided when it starts, by what its owner ma
   else. A changed or withdrawn secret reaches only terminals that are opened after it: **open ones
   keep the old value** until they are ended.
 - Git tokens are for HTTPS, in a file in the system's memory (`/dev/shm/triple-c-git`), which is
-  written anew before each terminal. A withdrawn token is gone with the next one. If the user has a
-  helper of their own that saves passwords, such as `store`, git also hands it the tokens it used.
-- If two secrets set the same variable, the user's own comes first, then the global one, then a
-  team's. `GET /api/systems/{id}/secrets` says which are withheld, and why.
+  written anew before each terminal. A withdrawn token is gone with the next one. A helper of the
+  user's own that saves passwords, such as `store` or `cache`, does not get them from git 2.46 or
+  later, which the workspace image has. It does if a program asks git for a token as user name and
+  password (`git credential fill`) and hands it back to be kept (`git credential approve`). Git LFS may
+  do that: it was not tried.
+- Claude Code may keep the last characters of an `ANTHROPIC_API_KEY` that the user approved in
+  `~/.claude.json`, on the system's disk.
+- **A terminal always opens.** What does not go together or does not fit is withheld: all secrets of
+  a terminal can be 256 KiB together, git tokens 96 KiB, and one token 4 KiB. The user's own come
+  first, then the global ones, then a team's. `GET /api/systems/{id}/secrets` says which are withheld,
+  and why. If git cannot be set up, the answer to the new terminal says why. Only if old git tokens
+  cannot be removed is a terminal refused, because a withdrawn one could be among them.
 - A variable in a team's secret that only an admin may set is withheld unless an admin set the value.
-  That is not known of values from before this version: an admin has to save those again.
+  That is not known of values from before this version: an admin must save those again.
 - Bedrock credentials work only as a user's own.
 
 **Setting a system up.** For each new machine, repositories are cloned into `/workspace` and a script
 runs there, in a terminal called `Setup`. The script is stored in the clear, so no secrets belong in
-it: it has those of the system as variables.
+it: it has those of the system as variables. `GET /api/systems/{id}/setup` says what became of the
+terminal, though not how the script ended, which only the terminal shows. If the system cannot be asked
+to start it for five minutes, the machine goes without. `POST /api/systems/{id}/setup/run` starts
+another; repositories that are there already are left alone.
 
 **How many secrets.** 200 of their own for each user, 500 for each team and 500 global ones.
 
@@ -350,12 +361,12 @@ hostile one can make it hold as much as it allows. What it allows is bounded for
 | Requests to systems, among them attached terminals | 540 | 1600 KiB: 960 for its stream, 640 for a terminal's way to the browser | 844 MiB |
 | Connections of systems | 300 | 1568 KiB: 1104 for the connection, 464 for its WebSocket | 459 MiB |
 | Bodies of requests | 8 MiB, and 64 KiB without a session | four times its size, with what is made of it | 32 MiB |
-| Terminals that are given more than 16 KiB of secrets, while they start | 8 | 1280 KiB: five times the most there can be | 10 MiB |
+| Terminals that are given more than 16 KiB of secrets, while they start | 4 | 1344 KiB: five times the most there can be, and 64 | 5 MiB |
 | Answers to commands while they are read | one for each processor, for up to 16 | 2 MiB | 32 MiB |
-| Reserve for fragmentation | | a quarter of all the above | 344 MiB |
+| Reserve for fragmentation | | a quarter of all the above | 343 MiB |
 | What the kernel holds for the connections of systems and attached terminals | 720 | 320 KiB: 192 to send, 128 received | 225 MiB |
 | The program itself, jobs and other requests | | | 96 MiB |
-| **All** | | | **2042 MiB** |
+| **All** | | | **2036 MiB** |
 
 That is below the 2 GiB to which `compose.example.yml` limits the service. It does not compile with
 bounds that add up to more: they are in `server/src/memory.rs` and `server/src/hub.rs`.

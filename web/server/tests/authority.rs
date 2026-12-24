@@ -434,8 +434,12 @@ async fn a_change_to_what_a_system_gets_needs_authority_when_it_is_made() {
             StatusCode::NOT_FOUND,
         ),
     ] {
-        for what in ["secrets", "setup"] {
-            if what == "setup" && lose.contains("last_sign_in") {
+        for (method, what) in [
+            (Method::PUT, "secrets"),
+            (Method::PUT, "setup"),
+            (Method::POST, "setup/run"),
+        ] {
+            if what != "secrets" && lose.contains("last_sign_in") {
                 continue;
             }
             let pool = common::test_db().await;
@@ -447,19 +451,20 @@ async fn a_change_to_what_a_system_gets_needs_authority_when_it_is_made() {
             let client = Client::signed_in(&router, &pool, ann).await;
 
             let path = format!("/api/systems/{}/{what}", system.0);
-            let pending = Pending::start(&router, &client, Method::PUT, path).await;
+            let pending = Pending::start(&router, &client, method, path).await;
             sqlx::query(sqlx::AssertSqlSafe(lose.to_owned()))
                 .execute(&pool)
                 .await
                 .unwrap();
             let body = match what {
                 "secrets" => json!({ "secret_ids": [secret] }),
+                "setup/run" => json!(null),
                 _ => json!({ "repos": [], "script": "make" }),
             };
             let reply = pending.finish(body.to_string()).await;
 
             assert_eq!(reply.status, status, "{lose}: {what}");
-            for table in ["activity", "system_secrets"] {
+            for table in ["activity", "system_secrets", "jobs"] {
                 assert_eq!(count(&pool, table).await, 0, "{lose}: {what}");
             }
             let script: Option<String> = sqlx::query_scalar("SELECT setup_script FROM systems")

@@ -86,6 +86,8 @@ pub enum AgentError {
     TooMuchOutput,
     /// The agent answered with this status.
     Refused(u16),
+    /// Tokens that git had before are still there, so nothing may start.
+    OldTokens,
     /// The agent could not start a terminal's command.
     NotStarted,
     /// The answer broke off or makes no sense. That can also be the first sign
@@ -102,9 +104,21 @@ impl AgentError {
             AgentError::TimedOut => "the system did not answer in time",
             AgentError::TooMuchOutput => "the system sent too much output",
             AgentError::Refused(_) => "the system refused the request",
+            AgentError::OldTokens => {
+                "the old git tokens could not be removed from the system; restart it and try again"
+            }
             AgentError::NotStarted => "the system could not start the command",
             AgentError::Broken => "the system did not answer as expected",
         }
+    }
+}
+
+impl AgentError {
+    /// Whether the agent could not be asked, or went away meanwhile: something
+    /// that time may change.
+    pub fn is_out_of_reach(self) -> bool {
+        use AgentError::{Busy, Full, NotConnected};
+        matches!(self, NotConnected | Busy | Full)
     }
 }
 

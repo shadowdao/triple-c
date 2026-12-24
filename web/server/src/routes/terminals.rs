@@ -171,13 +171,13 @@ pub async fn create(
         let message = format!("there are already {MOST_PER_SYSTEM} terminals on this system");
         return Err(ApiError::Conflict(message));
     }
-    see_through(async move {
+    let git_problem = see_through(async move {
         let _turn = turn;
         let (actor, system) = authorize(&state, &user, system.id).await?;
         // What they may use now, and not a moment longer than it takes.
         let owner = system.owner_id;
         let given = injection::for_terminal(&state, owner, system.id, Utc::now()).await?;
-        git_access::sync(&agent, &given.git).await?;
+        let git_problem = git_access::sync(&agent, &given.git).await?;
         let created = terminals::create(&agent, terminal, kind, &name, &given).await;
         drop(given);
         let result = match created {
@@ -195,10 +195,12 @@ pub async fn create(
             let _ = terminals::end(&agent, terminal).await;
             return Err(error);
         }
-        Ok(created?)
-    })
-    .await?;
-    Ok((StatusCode::CREATED, Json(json!({ "id": terminal }))))
+        created?;
+        Ok(git_problem)
+    });
+    let git_problem = git_problem.await?;
+    let created = json!({ "id": terminal, "git_problem": git_problem });
+    Ok((StatusCode::CREATED, Json(created)))
 }
 
 pub async fn end(

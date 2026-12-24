@@ -277,6 +277,25 @@ pub fn table() -> Vec<Route> {
         },
         Route {
             object: true,
+            is_use: false,
+            ..route(
+                Method::GET,
+                "/api/systems/{id}/setup",
+                Access::SignedIn,
+                get(systems::set_up),
+            )
+        },
+        Route {
+            object: true,
+            ..route(
+                Method::POST,
+                "/api/systems/{id}/setup/run",
+                Access::SignedIn,
+                post(systems::run_set_up),
+            )
+        },
+        Route {
+            object: true,
             ..route(
                 Method::GET,
                 "/api/systems/{id}/secrets",

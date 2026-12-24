@@ -52,10 +52,11 @@ pub const BODY: usize = 4;
 
 /// How many terminals can be on their way to a system with more than 16 KiB of
 /// secrets.
-const MOST_LARGE: usize = 8;
+const MOST_LARGE: usize = 4;
 /// What each takes beside its stream: up to 256 KiB of secrets, as they are
 /// read, in the command, and twice as its JSON is made, which may have grown.
-const LARGE: usize = 5 * 256 * KIB;
+/// 1300 KiB were measured.
+const LARGE: usize = (5 * 256 + 64) * KIB;
 
 /// What reading the answers to commands takes: 2 MiB for each processor, up to
 /// 16 of them.

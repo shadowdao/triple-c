@@ -107,7 +107,7 @@ async fn a_claude_terminal_runs_claude() {
 
     assert_eq!(reply.status, StatusCode::CREATED);
     let id = reply.json()["id"].as_str().unwrap().to_owned();
-    assert_eq!(reply.json(), json!({ "id": id }));
+    assert_eq!(reply.json(), json!({ "id": id, "git_problem": null }));
     {
         let tmux = setup.fake.tmux();
         let session = &tmux.sessions[&id];
@@ -648,7 +648,10 @@ async fn a_browser_from_which_nothing_comes_is_let_go() {
         // Which this one is shown, too, though not each by itself.
         pasting.types("x").await;
         let shown = answering.next().await;
-        assert!(matches!(shown, Some(Message::Binary(_))), "{shown:?}");
+        let Some(Message::Binary(shown)) = shown else {
+            panic!("{shown:?}")
+        };
+        assert!(shown.iter().all(|byte| *byte == b'x'), "{shown:?}");
         tokio::time::sleep(silent / 20).await;
     }
     assert_eq!(setup.fake.clients(terminal), Some(2));

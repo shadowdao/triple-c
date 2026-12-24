@@ -1,20 +1,24 @@
 //! The terminal that sets a new machine up, and that a machine is ready
 //! whatever becomes of it.
 
+use std::sync::Arc;
+use std::time::Duration;
+
 use axum::http::{Method, StatusCode};
 use serde_json::{json, Value};
+use triple_c_web::machines::{MachineTiming, MachineWork};
 use triple_c_web::systems::SystemId;
 use uuid::Uuid;
 
 mod common;
 
-use common::creation::Site;
-use common::enrol::add_system;
-use common::jobs::{ended, expire_leases};
-use common::machine::until;
+use common::creation::{patient, Site};
+use common::enrol::{add_system, enrol, with_credential};
+use common::jobs::{ended, expire_leases, quick, Worker, HOUR};
+use common::machine::{soon, until, Machine};
 use common::proxmox::FIRST;
 use common::terminals::Setup;
-use common::Client;
+use common::{Client, Reply};
 
 const SCRIPT: &str = "echo 'hello $USER'\nmake\n";
 
@@ -83,6 +87,12 @@ async fn a_new_machine_is_set_up_with_its_secrets() {
     assert_eq!(ended(site.pool(), system).await, ("done".into(), None));
 
     assert_set_up(&site, system).await;
+    let chosen: Value =
+        sqlx::query_scalar("SELECT detail FROM activity WHERE action = 'choose_secrets'")
+            .fetch_one(site.pool())
+            .await
+            .unwrap();
+    assert_eq!(chosen, json!({ "own": ["env", "git"], "shared": [] }));
     {
         let tmux = site.setup.fake.tmux();
         let session = tmux.sessions.values().next().unwrap();
@@ -167,38 +177,341 @@ async fn set_up_runs_once_for_each_machine() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_machine_is_ready_also_without_its_set_up() {
-    // The last one fails before anything is changed on the system.
-    for broken in ["new-session", "git", "its secrets"] {
+    for (broken, problem) in [
+        ("new-session", "could not start"),
+        ("git", "old git tokens"),
+    ] {
         let site = Site::new().await;
         let ann = site.setup.ann().await;
         site.setup.fake.tmux().broken = Some(broken);
-        let value = json!({ "env": { "variable": "MINE", "value": "x" } });
-        let secret = json!({ "scope": "user", "name": "mine", "value": value });
-        let secret = ann.send(Method::POST, "/api/secrets", Some(secret)).await;
-        if broken == "its secrets" {
-            // Not what its value says.
-            sqlx::query(r#"UPDATE secrets SET meta = '{"variable": "OTHER"}'"#)
-                .execute(site.pool())
-                .await
-                .unwrap();
-        }
-        let ids = [&secret.json()["id"]];
-        let more = json!({ "repos": repos(), "secret_ids": ids });
-        let system = create(&site, &ann, more).await;
+        let system = create(&site, &ann, json!({ "repos": repos() })).await;
         let worker = site.worker();
         assert_eq!(ended(site.pool(), system).await, ("done".into(), None));
         worker.stop().await;
         let tries = if broken == "new-session" { 3 } else { 0 };
         assert_eq!(starts(&site), tries, "{broken}");
+        assert_eq!(asked(&site.setup, "triple-c-git"), 3, "{broken}");
         site.assert_whole(system, FIRST, broken).await;
         let shown = site.shown(system).await;
         assert_eq!(
             (&shown["state"], &shown["error"]),
             (&json!("running"), &Value::Null)
         );
-        assert_eq!(recorded(&site).await, [Value::Null; 0]);
+        // The owner sees that there is none, and why.
+        let none = json!({ "terminal": null, "kind": "setup" });
+        assert_eq!(recorded(&site).await, [none]);
+        let result: String =
+            sqlx::query_scalar("SELECT result FROM activity WHERE action = 'create_terminal'")
+                .fetch_one(site.pool())
+                .await
+                .unwrap();
+        assert_eq!(result, "failed");
+        let shown = set_up(&ann, system).await;
+        assert_eq!(shown["is_starting"], false);
+        assert_eq!(shown["last"]["terminal"], Value::Null);
+        let why = shown["last"]["problem"].as_str().unwrap();
+        assert!(why.contains(problem), "{why}");
         site.finish().await;
     }
+}
+
+/// What does not reach it is no reason to go without.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_set_up_goes_without_what_it_cannot_have() {
+    let site = Site::new().await;
+    let ann = site.setup.ann().await;
+    let value = json!({ "env": { "variable": "MINE", "value": "x" } });
+    let secret = json!({ "scope": "user", "name": "mine", "value": value });
+    let secret = ann.send(Method::POST, "/api/secrets", Some(secret)).await;
+    sqlx::query("UPDATE secrets SET sealed = '\\x01'")
+        .execute(site.pool())
+        .await
+        .unwrap();
+    site.setup.fake.tmux().git_exit = Some(4);
+    let ids = [&secret.json()["id"]];
+    let more = json!({ "script": SCRIPT, "secret_ids": ids });
+    let system = create(&site, &ann, more).await;
+    let worker = site.worker();
+    assert_eq!(ended(site.pool(), system).await, ("done".into(), None));
+    worker.stop().await;
+    assert_set_up(&site, system).await;
+    let last = set_up(&ann, system).await["last"].clone();
+    assert!(last["terminal"].is_string(), "{last}");
+    let problem = last["problem"].as_str().unwrap();
+    assert!(problem.contains(".gitconfig.lock"), "{problem}");
+    site.finish().await;
+}
+
+/// Ann's connected system with a script, and a worker for its jobs.
+async fn with_script(set_up: Duration) -> (Setup, SystemId, Machine) {
+    let timing = MachineTiming {
+        set_up,
+        ..patient()
+    };
+    let setup = Setup::empty(|state| state.machine_timing = timing).await;
+    let (system, machine) = setup.system(setup.ann, "box", &setup.fake).await;
+    sqlx::query("UPDATE systems SET setup_script = $1")
+        .bind(SCRIPT)
+        .execute(&setup.pool)
+        .await
+        .unwrap();
+    (setup, system, machine)
+}
+
+fn worker(setup: &Setup) -> Worker {
+    let work = Arc::new(MachineWork(setup.state.clone()));
+    Worker::start(&setup.pool, work, quick())
+}
+
+/// The commands with this word that the machine was asked to run.
+fn asked(setup: &Setup, word: &str) -> usize {
+    let tmux = setup.fake.tmux();
+    let each = tmux.commands.iter();
+    each.filter(|(_, command)| command.iter().any(|of| of == word))
+        .count()
+}
+
+/// What the owner sees of it.
+async fn set_up(ann: &Client, system: SystemId) -> Value {
+    let reply = ann.get(&format!("/api/systems/{}/setup", system.0)).await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+    reply.json()
+}
+
+async fn run(ann: &Client, system: SystemId) -> Reply {
+    let path = format!("/api/systems/{}/setup/run", system.0);
+    ann.send(Method::POST, &path, None).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_owner_can_run_the_set_up_again() {
+    let (setup, system, machine) = with_script(HOUR).await;
+    let ann = setup.ann().await;
+    assert_eq!(set_up(&ann, system).await["last"], Value::Null);
+    let mut before = Vec::new();
+    for count in 1..=2 {
+        assert_eq!(run(&ann, system).await.status, StatusCode::ACCEPTED);
+        let shown = set_up(&ann, system).await;
+        assert_eq!(shown["is_starting"], true);
+        // Nobody has to wait for it to use the system.
+        let path = format!("/api/systems/{}", system.0);
+        assert_eq!(ann.get(&path).await.json()["state"], "running");
+        assert_eq!(run(&ann, system).await.status, StatusCode::CONFLICT);
+        let worker = worker(&setup);
+        assert_eq!(ended(&setup.pool, system).await, ("done".into(), None));
+        worker.stop().await;
+        // A new one, beside the one of before.
+        let mut there: Vec<String> = setup.fake.tmux().sessions.keys().cloned().collect();
+        assert_eq!(there.len(), count);
+        there.retain(|id| !before.contains(id));
+        let shown = set_up(&ann, system).await;
+        assert_eq!(shown["is_starting"], false);
+        assert_eq!(shown["last"]["terminal"], there[0]);
+        assert_eq!(shown["last"]["problem"], Value::Null);
+        assert_eq!(shown["script"], SCRIPT);
+        before.extend(there);
+    }
+    let actions: Vec<String> =
+        sqlx::query_scalar("SELECT action FROM activity WHERE action LIKE '%set_up%' ORDER BY id")
+            .fetch_all(&setup.pool)
+            .await
+            .unwrap();
+    let once = ["run_set_up", "set_up_finished"];
+    assert_eq!(actions, [once, once].concat());
+
+    // Nor is it anybody else's.
+    let bob = common::add_user(&setup.pool, "bob", true, &[]).await;
+    let bob = setup.client(bob).await;
+    assert_eq!(run(&bob, system).await.status, StatusCode::NOT_FOUND);
+
+    drop(machine);
+    until(|| !setup.state.hub.is_connected(system)).await;
+    let reply = run(&ann, system).await;
+    assert_eq!(reply.status, StatusCode::CONFLICT);
+    assert!(reply.text().contains("not connected"), "{}", reply.text());
+    sqlx::query("UPDATE systems SET setup_script = NULL")
+        .execute(&setup.pool)
+        .await
+        .unwrap();
+    let reply = run(&ann, system).await;
+    assert_eq!(reply.status, StatusCode::CONFLICT);
+    assert!(reply.text().contains("neither"), "{}", reply.text());
+    setup.finish().await;
+}
+
+/// Tries that could not be made do not count, however many they are.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_set_up_waits_until_there_is_room() {
+    let (setup, system, _machine) = with_script(HOUR).await;
+    let ann = setup.ann().await;
+    let there: Vec<Uuid> = (0..20).map(|_| Uuid::new_v4()).collect();
+    there.iter().for_each(|terminal| setup.fake.add(*terminal));
+    run(&ann, system).await;
+    let worker = worker(&setup);
+    until(|| setup.fake.tmux().commands.len() > 5).await;
+    assert_eq!(asked(&setup, "new-session"), 0);
+    assert_eq!(set_up(&ann, system).await["is_starting"], true);
+    setup.fake.tmux().sessions.remove(&there[0].to_string());
+    assert_eq!(ended(&setup.pool, system).await, ("done".into(), None));
+    worker.stop().await;
+    assert_eq!(asked(&setup, "new-session"), 1);
+    setup.finish().await;
+}
+
+/// The connection ends in the middle of each try.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_set_up_waits_for_the_system_to_come_back() {
+    let (setup, _, _machine) = with_script(HOUR).await;
+    let ann = setup.ann().await;
+    let system = add_system(&setup.pool, setup.ann, "second").await;
+    sqlx::query("UPDATE systems SET setup_script = $1")
+        .bind(SCRIPT)
+        .execute(&setup.pool)
+        .await
+        .unwrap();
+    let (credential, ..) = enrol(&setup.pool, system).await;
+    let authorization = with_credential(&credential);
+    let connect = || Machine::connect(setup.address, &authorization, setup.fake.agent());
+    let is_connected = || setup.state.hub.is_connected(system);
+
+    let machine = connect().await;
+    run(&ann, system).await;
+    drop(machine);
+    until(|| !is_connected()).await;
+    let worker = worker(&setup);
+    for _ in 0..4 {
+        let (listing, go_on) = setup.fake.hold();
+        let machine = connect().await;
+        soon(listing).await.unwrap();
+        let (git, stays) = setup.fake.hold();
+        go_on.send(()).unwrap();
+        soon(git).await.unwrap();
+        drop(machine);
+        until(|| !is_connected()).await;
+        drop(stays);
+    }
+    let _machine = connect().await;
+    assert_eq!(ended(&setup.pool, system).await, ("done".into(), None));
+    worker.stop().await;
+    assert_eq!(asked(&setup, "new-session"), 1);
+    assert!(set_up(&ann, system).await["last"]["terminal"].is_string());
+    setup.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_set_up_that_cannot_be_started_is_given_up_after_a_while() {
+    let (setup, system, _machine) = with_script(Duration::from_millis(100)).await;
+    let ann = setup.ann().await;
+    (0..20).for_each(|_| setup.fake.add(Uuid::new_v4()));
+    run(&ann, system).await;
+    let worker = worker(&setup);
+    assert_eq!(ended(&setup.pool, system).await, ("done".into(), None));
+    worker.stop().await;
+    let last = set_up(&ann, system).await["last"].clone();
+    assert_eq!(last["terminal"], Value::Null);
+    let problem = last["problem"].as_str().unwrap();
+    assert!(problem.contains("already 20 terminals"), "{problem}");
+    setup.finish().await;
+}
+
+/// The answer to the last try is lost, but not what it did.
+#[tokio::test(flavor = "multi_thread")]
+async fn after_the_last_try_there_is_a_last_look() {
+    let (setup, system, _machine) = with_script(HOUR).await;
+    let ann = setup.ann().await;
+    let worker = worker(&setup);
+    // One from before, which is not the one that is looked for.
+    run(&ann, system).await;
+    assert_eq!(ended(&setup.pool, system).await, ("done".into(), None));
+    let old = setup.fake.tmux().sessions.keys().next().unwrap().clone();
+    setup.fake.tmux().commands.clear();
+    setup.fake.tmux().broken = Some("new-session");
+    run(&ann, system).await;
+    until(|| {
+        let mut tmux = setup.fake.tmux();
+        let tries = tmux.commands.iter();
+        let is_try =
+            |(_, command): &&(String, Vec<String>)| command.contains(&"new-session".into());
+        if tries.filter(is_try).count() < 2 {
+            return false;
+        }
+        (tmux.broken, tmux.lost) = (None, Some("new-session"));
+        true
+    })
+    .await;
+    assert_eq!(ended(&setup.pool, system).await, ("done".into(), None));
+    worker.stop().await;
+    let mut there: Vec<String> = setup.fake.tmux().sessions.keys().cloned().collect();
+    there.retain(|id| *id != old);
+    assert_eq!(
+        set_up(&ann, system).await["last"]["terminal"],
+        json!(there[0])
+    );
+    setup.finish().await;
+}
+
+/// Another copy of the service took the job over while the system was slow.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_who_has_the_job_changes_anything() {
+    for (before, git) in [("the tokens", 0), ("the terminal", 1)] {
+        let (setup, system, _machine) = with_script(HOUR).await;
+        let ann = setup.ann().await;
+        let (mut asked_for, mut go_on) = setup.fake.hold();
+        run(&ann, system).await;
+        let worker = worker(&setup);
+        asked_for.await.unwrap();
+        if before == "the terminal" {
+            let next = setup.fake.hold();
+            go_on.send(()).unwrap();
+            (asked_for, go_on) = next;
+            asked_for.await.unwrap();
+        }
+        sqlx::query(
+            "UPDATE jobs SET lease = gen_random_uuid(), lease_until = now() + interval '1 day'",
+        )
+        .execute(&setup.pool)
+        .await
+        .unwrap();
+        go_on.send(()).unwrap();
+        // Time to do what it must not.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        worker.stop().await;
+        assert_eq!(asked(&setup, "triple-c-git"), git, "{before}");
+        assert_eq!(asked(&setup, "new-session"), 0, "{before}");
+        setup.finish().await;
+    }
+}
+
+/// Otherwise both would count one too few.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_set_up_takes_turns_with_other_new_terminals() {
+    let (setup, system, _machine) = with_script(HOUR).await;
+    let ann = setup.ann().await;
+    let turn = setup.state.terminals.turn(system).await;
+    run(&ann, system).await;
+    let worker = worker(&setup);
+    until_leased(&setup).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(setup.fake.tmux().commands.len(), 0);
+    drop(turn);
+    assert_eq!(ended(&setup.pool, system).await, ("done".into(), None));
+    worker.stop().await;
+    setup.finish().await;
+}
+
+async fn until_leased(setup: &Setup) {
+    soon(async {
+        let leased = "SELECT count(*) FROM jobs WHERE lease IS NOT NULL";
+        while sqlx::query_scalar::<_, i64>(leased)
+            .fetch_one(&setup.pool)
+            .await
+            .unwrap()
+            == 0
+        {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await;
 }
 
 /// While it is under way the machine is in use, and nothing goes back.

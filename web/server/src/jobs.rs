@@ -57,6 +57,9 @@ pub enum JobKind {
     Stop,
     Rebuild,
     Delete,
+    /// Runs the owner's repositories and script again.
+    #[sqlx(rename = "setup")]
+    SetUp,
 }
 
 impl JobKind {
@@ -68,6 +71,7 @@ impl JobKind {
             JobKind::Stop => "stop_finished",
             JobKind::Rebuild => "rebuild_finished",
             JobKind::Delete => "delete_finished",
+            JobKind::SetUp => "set_up_finished",
         }
     }
 }

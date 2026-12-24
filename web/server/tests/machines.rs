@@ -94,11 +94,21 @@ fn states_are_told_apart() {
             (JobKind::Stop, Stopping),
             (JobKind::Rebuild, Rebuilding),
             (JobKind::Delete, Deleting),
+            // As if there was none.
+            (
+                JobKind::SetUp,
+                machines::state(&machine, None, connected, now),
+            ),
         ] {
             for phase in [Phase::Forward, Phase::Back] {
                 let job = || Some(job(kind, phase));
                 assert_eq!(state(&machine, job()), expected, "{kind:?}");
-                assert_eq!(state(&broken, job()), expected, "{kind:?}");
+                let of_broken = if kind == JobKind::SetUp {
+                    Failed
+                } else {
+                    expected
+                };
+                assert_eq!(state(&broken, job()), of_broken, "{kind:?}");
             }
         }
     }

@@ -14,4 +14,10 @@ ALTER TABLE secrets ADD COLUMN set_by_admin boolean NOT NULL DEFAULT false;
 -- What a new machine begins with: src/machines/set_up.rs. No secrets.
 ALTER TABLE systems
     ADD COLUMN repos jsonb NOT NULL DEFAULT '[]',
-    ADD COLUMN setup_script text;
+    ADD COLUMN setup_script text,
+    -- What became of the last set-up terminal: `Last` in the same file.
+    ADD COLUMN setup_last jsonb;
+
+ALTER TABLE jobs DROP CONSTRAINT jobs_kind_check;
+ALTER TABLE jobs ADD CONSTRAINT jobs_kind_check
+    CHECK (kind IN ('create', 'start', 'stop', 'rebuild', 'delete', 'setup'));

@@ -6,21 +6,22 @@
 
 use std::collections::HashSet;
 
-use anyhow::Context;
-use chrono::Utc;
+use anyhow::{anyhow, Context, Result};
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sqlx::types::Json;
-use sqlx::{PgPool, Postgres, Transaction};
+use sqlx::{PgExecutor, Postgres, Transaction};
 use url::Url;
 use uuid::Uuid;
 
 use super::work::{internal, note, noted, MachineWork, Tried};
 use crate::activity::{self, Entry, Outcome};
+use crate::agent::AgentError;
 use crate::error::ApiError;
-use crate::jobs::{Next, Running, StepError, To};
+use crate::jobs::{Job, JobKind, Next, Running, StepError, To};
 use crate::systems::{System, SystemId};
-use crate::terminals::{self, Kind, TerminalId};
+use crate::terminals::{self, Kind, TerminalId, MOST_PER_SYSTEM};
 use crate::{git_access, injection};
 
 /// The step's name.
@@ -31,6 +32,10 @@ const NAME: &str = "Setup";
 const MOST_TRIES: u32 = 3;
 /// How many tries there were, in the job.
 const TRIES: &str = "set_up_tries";
+/// The terminal that they were to start.
+const TERMINAL: &str = "set_up_terminal";
+/// Why the last of them failed.
+const PROBLEM: &str = "set_up_problem";
 
 /// The longest script, in bytes.
 pub const MAX_SCRIPT: usize = 32 * 1024;
@@ -82,15 +87,11 @@ impl SetUp {
         Ok(self)
     }
 
-    fn is_empty(&self) -> bool {
+    pub fn is_empty(&self) -> bool {
         self.repos.is_empty() && self.script.is_none()
     }
 
-    pub async fn save(
-        &self,
-        tx: &mut Transaction<'_, Postgres>,
-        system: SystemId,
-    ) -> anyhow::Result<()> {
+    pub async fn save(&self, tx: &mut Transaction<'_, Postgres>, system: SystemId) -> Result<()> {
         sqlx::query("UPDATE systems SET repos = $2, setup_script = $3 WHERE id = $1")
             .bind(system)
             .bind(Json(&self.repos))
@@ -102,12 +103,15 @@ impl SetUp {
     }
 
     /// `None` if there is no such system.
-    async fn find(pool: &PgPool, system: SystemId) -> anyhow::Result<Option<(System, SetUp)>> {
+    pub async fn find(
+        db: impl PgExecutor<'_>,
+        system: SystemId,
+    ) -> Result<Option<(System, SetUp)>> {
         type Row = (Uuid, String, Json<Vec<Repo>>, Option<String>);
         let row: Option<Row> =
             sqlx::query_as("SELECT owner_id, name, repos, setup_script FROM systems WHERE id = $1")
                 .bind(system)
-                .fetch_optional(pool)
+                .fetch_optional(db)
                 .await
                 .context("cannot look up how a system is set up")?;
         Ok(row.map(|(owner_id, name, Json(repos), script)| {
@@ -136,11 +140,12 @@ impl Repo {
                 && url.password().is_none()
         });
         // The parser forgives much that git takes otherwise.
-        let is_whole = self.url.starts_with("https://") && !self.url.contains(['\\', '@']);
+        let is_whole =
+            self.url.starts_with("https://") && !self.url.contains(['\\', '@', '?', '#']);
         if url.is_none() || !is_whole || !is_plain(&self.url, MAX_URL) {
             return invalid(
-                "a repository's url must begin with https:// and hold no user name or password: \
-                 choose a git secret for the system instead",
+                "a repository's url must begin with https:// and hold no user name, password or \
+                 query: choose a git secret for the system instead",
             );
         }
         if let Some(branch) = &self.branch {
@@ -166,11 +171,94 @@ fn invalid<T>(message: impl Into<String>) -> Result<T, ApiError> {
     Err(ApiError::Invalid(message.into()))
 }
 
+/// What is known of the last set-up terminal. How its commands ended is only
+/// in the terminal.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Last {
+    pub at: DateTime<Utc>,
+    /// The one that was started. `None` if it was given up.
+    pub terminal: Option<Uuid>,
+    /// Why it was given up, or what it goes without.
+    pub problem: Option<String>,
+}
+
+impl Last {
+    async fn save(&self, tx: &mut Transaction<'_, Postgres>, system: SystemId) -> Result<()> {
+        sqlx::query("UPDATE systems SET setup_last = $2 WHERE id = $1")
+            .bind(system)
+            .bind(Json(self))
+            .execute(&mut **tx)
+            .await
+            .context("cannot save what became of a set-up")?;
+        Ok(())
+    }
+
+    pub async fn find(db: impl PgExecutor<'_>, system: SystemId) -> Result<Option<Last>> {
+        let last: Option<Option<Json<Last>>> =
+            sqlx::query_scalar("SELECT setup_last FROM systems WHERE id = $1")
+                .bind(system)
+                .fetch_optional(db)
+                .await
+                .context("cannot look up what became of a set-up")?;
+        Ok(last.flatten().map(|Json(last)| last))
+    }
+}
+
+/// Whether all that is left of the job is to start the set-up terminal.
+pub fn is_for(job: &Job) -> bool {
+    job.kind == JobKind::SetUp || job.step == SET_UP
+}
+
+/// Why there is no set-up terminal yet.
+struct NotYet {
+    /// Whether the try counts. One that did not reach the system does not.
+    counts: bool,
+    /// Whether something may still take effect there, so that the next try has
+    /// to look first.
+    is_open: bool,
+    /// Whether there was a last look after the last try.
+    is_last: bool,
+    error: ApiError,
+}
+
+impl NotYet {
+    /// Nothing was changed on the system.
+    fn unsent(error: impl Into<ApiError>) -> NotYet {
+        NotYet {
+            counts: false,
+            is_open: false,
+            is_last: false,
+            error: error.into(),
+        }
+    }
+
+    fn asked(error: AgentError) -> NotYet {
+        NotYet {
+            counts: !error.is_out_of_reach(),
+            is_open: true,
+            is_last: false,
+            error: error.into(),
+        }
+    }
+
+    /// For the owner.
+    fn reason(&self) -> String {
+        match &self.error {
+            ApiError::Unavailable(reason) | ApiError::Busy(reason) => (*reason).into(),
+            ApiError::Conflict(reason) => reason.clone(),
+            ApiError::Full => "the service is full".into(),
+            _ => "the terminal could not be started".into(),
+        }
+    }
+}
+
 impl MachineWork {
     /// Starts the set-up terminal, if the system has anything to set up, and
     /// goes on with `next`. For a machine that is ready, after the commit that
     /// says so, and only past the point of no return ([`To::StepForGood`]).
-    /// It never fails for good: after a few tries the job goes on without.
+    /// It never fails for good: after a few tries, or some minutes in which the
+    /// system could not be asked, the job goes on without, and the owner is
+    /// told.
     pub(super) async fn set_up(&self, job: &mut Running, next: To) -> Tried {
         let found = SetUp::find(&self.state().pool, job.system).await;
         let Some((system, wanted)) = found.map_err(internal)? else {
@@ -179,28 +267,51 @@ impl MachineWork {
         if wanted.is_empty() {
             return Ok(next.into());
         }
-        let tries = 1 + noted(job, TRIES).unwrap_or(0);
-        if tries > MOST_TRIES {
-            let (job, system) = (job.id.0, job.system.0);
-            tracing::warn!("job {job}: system {system} goes without its set-up terminal");
-            return Ok(next.into());
-        }
-        // Before the try: it may end in the middle of it.
-        note(job, TRIES, &tries);
-        job.save().await?;
-        let terminal = self.start_set_up(job, &system, &wanted).await;
-        let terminal = terminal.map_err(|error| match error {
-            ApiError::Internal(_) => internal(error),
-            _ => StepError::Retry("the set-up terminal could not be started yet".into()),
-        })?;
+        let tries: u32 = noted(job, TRIES).unwrap_or(0);
+        let (terminal, problem) = match self.start_set_up(job, &system, &wanted).await {
+            Ok((terminal, problem)) => (Some(terminal), problem.map(String::from)),
+            Err(why) => {
+                let timing = self.state().machine_timing;
+                let mut reason = why.reason();
+                if why.is_last {
+                    reason = noted(job, PROBLEM).unwrap_or(reason);
+                } else if why.counts {
+                    note(job, PROBLEM, &reason);
+                } else {
+                    note(job, TRIES, &tries);
+                }
+                // Those that count are few, whatever the time.
+                let is_over = why.is_last || !why.counts && job.step_age() >= timing.set_up;
+                if !is_over {
+                    job.save().await?;
+                    return match why.error {
+                        ApiError::Internal(_) => Err(internal(why.error)),
+                        _ if why.is_open => Err(StepError::Retry(reason)),
+                        _ => Ok(To::Again(timing.look).into()),
+                    };
+                }
+                let (job, system) = (job.id.0, job.system.0);
+                tracing::warn!("job {job}: system {system} goes without its set-up terminal");
+                (None, Some(reason))
+            }
+        };
         let entry = Entry {
             actor: job.actor.clone(),
             action: "create_terminal",
             target: Some(system.target()),
-            result: Outcome::Ok,
+            result: match terminal {
+                Some(_) => Outcome::Ok,
+                None => Outcome::Failed,
+            },
             detail: json!({ "terminal": terminal, "kind": Kind::Setup }),
         };
+        let last = Last {
+            at: Utc::now(),
+            terminal: terminal.map(|terminal| terminal.0),
+            problem,
+        };
         let mut tx = self.begin().await?;
+        last.save(&mut tx, system.id).await.map_err(internal)?;
         let recorded = activity::record(&mut tx, entry).await;
         recorded.map_err(internal)?;
         Ok(Next {
@@ -210,38 +321,57 @@ impl MachineWork {
     }
 
     /// The set-up terminal, which an earlier try may have started without an
-    /// answer.
+    /// answer, and what it goes without.
     async fn start_set_up(
         &self,
         job: &mut Running,
         system: &System,
         wanted: &SetUp,
-    ) -> Result<TerminalId, ApiError> {
+    ) -> Result<(TerminalId, Option<&'static str>), NotYet> {
         let state = self.state();
         let _turn = state.terminals.turn(system.id).await;
-        let agent = state.hub.agent(system.id)?;
-        let there = terminals::list(&agent).await?;
-        if let Some(earlier) = there.iter().find(|terminal| terminal.kind == Kind::Setup) {
-            return Ok(earlier.id);
+        let agent = state.hub.agent(system.id).map_err(NotYet::unsent)?;
+        let there = terminals::list(&agent).await.map_err(NotYet::unsent)?;
+        let earlier: Option<Uuid> = noted(job, TERMINAL);
+        if let Some(earlier) = earlier.map(TerminalId) {
+            if there.iter().any(|terminal| terminal.id == earlier) {
+                return Ok((earlier, None));
+            }
         }
-        let mut given =
-            injection::for_terminal(state, system.owner_id, system.id, Utc::now()).await?;
+        let tries: u32 = noted(job, TRIES).unwrap_or(0);
+        if tries >= MOST_TRIES {
+            return Err(NotYet {
+                is_last: true,
+                ..NotYet::unsent(AgentError::NotStarted)
+            });
+        }
+        if there.len() >= MOST_PER_SYSTEM {
+            let reason = format!("there are already {MOST_PER_SYSTEM} terminals on this system");
+            return Err(NotYet::unsent(ApiError::Conflict(reason)));
+        }
+        let given = injection::for_terminal(state, system.owner_id, system.id, Utc::now()).await;
+        let mut given = given.map_err(NotYet::unsent)?;
         let repos = match wanted.repos.is_empty() {
             true => String::new(),
             false => json!(wanted.repos).to_string(),
         };
         let script = wanted.script.as_deref().unwrap_or_default();
-        given
-            .env
-            .extend(terminals::set_up_variables(&repos, script));
-        let lost = |_| ApiError::Unavailable("the job is somebody else's");
+        let variables = terminals::set_up_variables(&repos, script);
+        given.env.extend(variables);
+        // Before the try: it may end in the middle of it.
+        let terminal = TerminalId(earlier.unwrap_or_else(Uuid::new_v4));
+        note(job, TERMINAL, &terminal);
+        note(job, TRIES, &(tries + 1));
+        // The job may be somebody else's.
+        let lost = |_| NotYet::unsent(ApiError::Internal(anyhow!("a job's lease is gone")));
         job.act_now().await.map_err(lost)?;
-        git_access::sync(&agent, &given.git).await?;
+        let problem = git_access::sync(&agent, &given.git).await;
+        let problem = problem.map_err(NotYet::asked)?;
         job.act_now().await.map_err(lost)?;
-        let terminal = TerminalId(Uuid::new_v4());
-        terminals::create(&agent, terminal, Kind::Setup, NAME, &given).await?;
+        let created = terminals::create(&agent, terminal, Kind::Setup, NAME, &given).await;
+        created.map_err(NotYet::asked)?;
         job.answered();
-        Ok(terminal)
+        Ok((terminal, problem))
     }
 }
 
@@ -278,6 +408,8 @@ mod tests {
             (false, repo("https://@git.example.com/app", None, "app")),
             (false, repo("https://git.example.com/a b", None, "app")),
             (false, repo("https://git.example.com/a\n", None, "app")),
+            (false, repo("https://git.example.com/a?t=x", None, "app")),
+            (false, repo("https://git.example.com/a#x", None, "app")),
             (false, repo("", None, "app")),
             (false, repo(url, Some(""), "app")),
             (false, repo(url, Some("--upload-pack=x"), "app")),

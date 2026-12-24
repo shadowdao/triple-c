@@ -365,7 +365,7 @@ async fn a_managers_variable_that_needs_an_admin_is_withheld() {
 
     world.sql("UPDATE secrets SET set_by_admin = false").await;
     assert_eq!(world.given().await, [""; 0]);
-    let reason = "its variable must be set by an admin, and its value was not";
+    let reason = "only an admin may set its variable: an admin must save its value again";
     assert_eq!(world.listed().await, [(id, Some(reason.into()))]);
     // In a secret of their own everybody may.
     let own = world.own("mine", env("BASH_ENV", "y")).await;
@@ -385,7 +385,89 @@ async fn a_value_that_is_not_the_one_that_was_judged_is_not_given() {
         .await;
     let (state, ann, system) = (&world.setup.state, world.setup.ann, world.setup.system);
     let given = injection::for_terminal(state, ann, system, Utc::now()).await;
-    assert!(matches!(given, Err(ApiError::Conflict(_))), "{given:?}");
+    let given = given.unwrap();
+    assert!(given.env.is_empty(), "{given:?}");
+    assert_eq!(given.withheld.len(), 1);
+    assert_eq!(given.withheld[0].reason, "it was being changed");
+    world.setup.finish().await;
+}
+
+/// Others are given all the same.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_value_that_cannot_be_opened_is_withheld() {
+    let world = World::new().await;
+    let bad = world.own("bad", env("BAD", MARKER)).await;
+    let good = world.own("good", env("GOOD", "x")).await;
+    world.chooses(&[bad, good]).await;
+    let query = format!("UPDATE secrets SET sealed = '\\x01' WHERE id = '{bad}'");
+    world.sql(&query).await;
+    assert_eq!(world.given().await, ["GOOD=x"]);
+    let reason = "it cannot be read: save its value again".to_owned();
+    assert_eq!(world.listed().await, [(bad, Some(reason)), (good, None)]);
+    world.setup.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_is_withheld_is_in_nobodys_way() {
+    let world = World::new().await;
+    let first = world.required("team", "a", env("BASH_ENV", "a")).await;
+    let second = world.required("team", "b", env("BASH_ENV", "b")).await;
+    world
+        .sql("UPDATE secrets SET set_by_admin = false WHERE name = 'a'")
+        .await;
+    assert_eq!(world.given().await, ["BASH_ENV=b"]);
+    let listed = world.listed().await;
+    assert!(listed[0].0 == first && listed[0].1.is_some(), "{listed:?}");
+    assert_eq!(listed[1], (second, None));
+    world.setup.finish().await;
+}
+
+/// Two choices at once would mix.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_choice_waits_for_another_for_the_same_system() {
+    let world = World::new().await;
+    let id = world.own("mine", key(MARKER)).await;
+    let mut tx = world.setup.pool.begin().await.unwrap();
+    // What only another of these waits for, and nothing that refers to it.
+    sqlx::query("SELECT 1 FROM systems FOR NO KEY UPDATE")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let holder = process_id(&mut tx).await;
+    let ids = [id];
+    let (reply, ()) = tokio::join!(world.choose(&ids), async {
+        wait_for_blocked(&world.setup.pool, holder, 1).await;
+        tx.commit().await.unwrap();
+    });
+    assert_eq!(reply.status, StatusCode::NO_CONTENT);
+    world.setup.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn changing_what_a_system_gets_counts_as_a_change() {
+    let world = World::new().await;
+    let set_up = format!("/api/systems/{}/setup", world.setup.system.0);
+    let none = json!({ "repos": [], "script": null });
+    for number in 0..30 {
+        let reply = match number % 2 {
+            0 => world.choose(&[]).await,
+            _ => {
+                let body = Some(none.clone());
+                world.ann.send(Method::PUT, &set_up, body).await
+            }
+        };
+        assert!(reply.status.is_success(), "{number}: {}", reply.text());
+    }
+    let reply = world.choose(&[]).await;
+    assert_eq!(reply.status, StatusCode::TOO_MANY_REQUESTS);
+    let run = format!("{set_up}/run");
+    for (method, path, body) in [
+        (Method::PUT, &set_up, Some(none)),
+        (Method::POST, &run, None),
+    ] {
+        let reply = world.ann.send(method, path, body).await;
+        assert_eq!(reply.status, StatusCode::TOO_MANY_REQUESTS);
+    }
     world.setup.finish().await;
 }
 
@@ -581,16 +663,56 @@ async fn all_values_together_have_a_limit() {
     // The room that they took is free again.
     assert_eq!(world.given().await.len(), 4);
 
-    ids.push(world.own("last", env("LAST", "1234")).await);
+    // Neither fits, and the third does.
+    let git = json!({ "git": { "host": "h", "username": "u", "token": "t" } });
+    let git = world.own("a git token", git).await;
+    let last = world.own("last", env("LAST", "1234")).await;
+    let small = world.own("small", env("S", "123456")).await;
+    ids.extend([git, last, small]);
     world.chooses(&ids).await;
-    let body = json!({ "kind": "bash", "name": "work" });
-    let commands = world.setup.fake.tmux().commands.len();
-    let path = world.setup.path();
-    let reply = world.ann.send(Method::POST, &path, Some(body)).await;
-    assert_eq!(reply.status, StatusCode::CONFLICT);
-    assert!(error(&reply).contains("256 KiB"), "{}", error(&reply));
-    // Only the listing.
-    assert_eq!(world.setup.fake.tmux().commands.len(), commands + 1);
+    let given = world.given().await;
+    assert_eq!((given.len(), &*given[4]), (5, "S=123456"));
+    assert_eq!(world.setup.fake.tmux().git, None);
+    let mut withheld = world.listed().await;
+    withheld.retain(|(_, reason)| reason.is_some());
+    let reason = withheld[0].1.clone().unwrap();
+    assert!(reason.contains("256 KiB"), "{reason}");
+    let expected = [git, last].map(|id| (id, Some(reason.clone())));
+    assert_eq!(withheld, expected);
+    world.setup.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn four_terminals_with_many_secrets_start_at_a_time() {
+    let world = World::new().await;
+    let state = &world.setup.state;
+    let mut systems = Vec::new();
+    for name in ["a", "b", "c", "d", "e"] {
+        let user = add_user(&state.pool, name, false, &[]).await;
+        let client = world.setup.client(user).await;
+        let value = env("BIG", &"x".repeat(17 * 1024));
+        let body = json!({ "scope": "user", "name": "big", "value": value });
+        let id = world.secret(&client, body).await;
+        let system = add_system(&state.pool, user, name).await;
+        sqlx::query("INSERT INTO system_secrets VALUES ($1, $2)")
+            .bind(system)
+            .bind(id)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        systems.push((user, system));
+    }
+    let given =
+        async |(user, system)| injection::for_terminal(state, user, system, Utc::now()).await;
+    let mut held = Vec::new();
+    for one in &systems[..4] {
+        held.push(given(*one).await.unwrap());
+    }
+    let fifth = given(systems[4]).await;
+    assert!(matches!(fifth, Err(ApiError::Full)), "{fifth:?}");
+    held.pop();
+    assert!(given(systems[4]).await.is_ok());
+    drop(held);
     world.setup.finish().await;
 }
 
@@ -628,10 +750,10 @@ async fn a_system_shows_what_it_gets_and_who_set_it() {
     let expected = json!([
         { "id": git, "name": "git", "kind": "git", "scope": "user", "team_id": null,
           "variable": null, "value_set_by": "ann@example.com", "required": false,
-          "chosen": true, "withheld": null },
+          "chosen": true, "withheld": null, "remark": null },
         { "id": id, "name": "ours", "kind": "env", "scope": "team", "team_id": world.team,
           "variable": "APP_TOKEN", "value_set_by": "lea@example.com", "required": false,
-          "chosen": true, "withheld": null },
+          "chosen": true, "withheld": null, "remark": null },
     ]);
     assert_eq!(shown["secrets"], expected);
     let note = shown["note"].as_str().unwrap();
