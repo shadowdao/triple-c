@@ -102,11 +102,19 @@ async fn fixture_for(
             let body = json!({ "kind": "bash", "name": "work" });
             return (url, body, live.ok());
         }
-        "/api/systems/{id}" | "/api/systems/{id}/disconnect" => {
+        "/api/systems/{id}"
+        | "/api/systems/{id}/disconnect"
+        | "/api/systems/{id}/secrets"
+        | "/api/systems/{id}/setup" => {
             // A name can be used once.
             let name = Uuid::new_v4().simple().to_string();
             let system = add_system(pool, owner, &name).await;
-            (path.replace("{id}", &system.0.to_string()), json!({}))
+            let body = match path {
+                "/api/systems/{id}/secrets" => json!({ "secret_ids": [] }),
+                "/api/systems/{id}/setup" => json!({ "repos": [], "script": "make" }),
+                _ => json!({}),
+            };
+            (path.replace("{id}", &system.0.to_string()), body)
         }
         TEST_OBJECT | "/api/secrets/{id}" => {
             let id = Uuid::new_v4();

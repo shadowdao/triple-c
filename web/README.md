@@ -262,8 +262,27 @@ ends in `_TOKEN`, `_KEY`, `_SECRET`, `_PASSWORD`, `_PASSPHRASE`, `_USERNAME` or 
 not one that programs are known to act on (for example anything starting with `AWS_`,
 `ANTHROPIC_`, `GIT_`, `SSH_`, `NODE_` or `DOCKER_`, or ending in `PROXY`). Every other name in a
 global or team secret needs an admin. In their own secrets people may use any name, except that
-nobody may set `PATH`, `HOME` or names starting with `LD_`, `TRIPLEC_` or `TRIPLE_C_`. The exact
-rules are in `server/src/secrets/variable.rs`.
+nobody may set `PATH`, `HOME`, `TERM`, `TMUX`, `TMUX_TMPDIR` or names starting with `LD_`,
+`TRIPLEC_` or `TRIPLE_C_`. The exact rules are in `server/src/secrets/variable.rs`.
+
+**Secrets on systems.** People choose secrets for each of their systems; required ones come by
+themselves. What a terminal gets is decided when it starts, by what its owner may use then:
+
+- API keys, Bedrock credentials and variables are in the environment of that terminal and of nothing
+  else. A changed or withdrawn secret reaches only terminals that are opened after it: **open ones
+  keep the old value** until they are ended.
+- Git tokens are for HTTPS, in a file in the system's memory (`/dev/shm/triple-c-git`), which is
+  written anew before each terminal. A withdrawn token is gone with the next one. If the user has a
+  helper of their own that saves passwords, such as `store`, git also hands it the tokens it used.
+- If two secrets set the same variable, the user's own comes first, then the global one, then a
+  team's. `GET /api/systems/{id}/secrets` says which are withheld, and why.
+- A variable in a team's secret that only an admin may set is withheld unless an admin set the value.
+  That is not known of values from before this version: an admin has to save those again.
+- Bedrock credentials work only as a user's own.
+
+**Setting a system up.** For each new machine, repositories are cloned into `/workspace` and a script
+runs there, in a terminal called `Setup`. The script is stored in the clear, so no secrets belong in
+it: it has those of the system as variables.
 
 **How many secrets.** 200 of their own for each user, 500 for each team and 500 global ones.
 
@@ -331,11 +350,12 @@ hostile one can make it hold as much as it allows. What it allows is bounded for
 | Requests to systems, among them attached terminals | 540 | 1600 KiB: 960 for its stream, 640 for a terminal's way to the browser | 844 MiB |
 | Connections of systems | 300 | 1568 KiB: 1104 for the connection, 464 for its WebSocket | 459 MiB |
 | Bodies of requests | 8 MiB, and 64 KiB without a session | four times its size, with what is made of it | 32 MiB |
+| Terminals that are given more than 16 KiB of secrets, while they start | 8 | 1280 KiB: five times the most there can be | 10 MiB |
 | Answers to commands while they are read | one for each processor, for up to 16 | 2 MiB | 32 MiB |
-| Reserve for fragmentation | | a quarter of all the above | 342 MiB |
+| Reserve for fragmentation | | a quarter of all the above | 344 MiB |
 | What the kernel holds for the connections of systems and attached terminals | 720 | 320 KiB: 192 to send, 128 received | 225 MiB |
 | The program itself, jobs and other requests | | | 96 MiB |
-| **All** | | | **2030 MiB** |
+| **All** | | | **2042 MiB** |
 
 That is below the 2 GiB to which `compose.example.yml` limits the service. It does not compile with
 bounds that add up to more: they are in `server/src/memory.rs` and `server/src/hub.rs`.
@@ -353,7 +373,8 @@ connections. At most 60 of the 80 can be terminals, which leaves 20 for short ca
 are attached and as many old ones have not been forgotten yet. Of all 540, at most 420 can be
 terminals, which is 21 users with 20 each: the rest is kept for short calls, such as listing and ending
 terminals. A user's request bodies can have 1 MiB of the 8, each counted by the most that its route
-takes: 400 KiB for a secret, 64 KiB for everything else.
+takes: 400 KiB for a secret, 256 KiB for a new system and for how one is set up, 64 KiB for everything
+else. Of the terminals with many secrets one can start at a time for each user.
 
 More are refused: requests with status 503, or 429 if it is only that user's bodies, and a system that
 finds no room tries again later. If it is the service that is full it says so, also on the page of a

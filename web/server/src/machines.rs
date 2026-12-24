@@ -20,6 +20,7 @@ use crate::proxmox::{Vmid, VolumeId};
 use crate::systems::SystemId;
 
 mod create;
+pub mod set_up;
 pub mod work;
 
 pub use work::MachineWork;

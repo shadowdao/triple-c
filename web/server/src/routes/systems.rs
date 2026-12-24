@@ -16,10 +16,13 @@ use super::extract::{name, ApiJson, Id};
 use crate::activity::{self, Actor, Entry, Outcome};
 use crate::auth::{authorize_change, Access, CurrentUser};
 use crate::error::ApiError;
+use crate::injection;
 use crate::jobs::{self, Finished, Job, JobKind};
+use crate::machines::set_up::{Repo, SetUp};
 use crate::machines::{self, Machine, Needs, Power, SystemState};
 use crate::platforms;
-use crate::systems::{self, Listed, SystemId};
+use crate::secrets::{Scope, SecretView};
+use crate::systems::{self, Listed, System, SystemId};
 use crate::AppState;
 
 pub async fn list(
@@ -110,6 +113,11 @@ fn error(machine: Option<&Machine>, job: Option<&Job>, last: Option<&Finished>) 
 pub struct New {
     name: String,
     size_id: Uuid,
+    #[serde(default)]
+    secret_ids: Vec<Uuid>,
+    #[serde(default)]
+    repos: Vec<Repo>,
+    script: Option<String>,
 }
 
 /// Answers before the machine is there: its state says how far it is.
@@ -119,10 +127,13 @@ pub async fn create(
     ApiJson(new): ApiJson<New>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     let name = name(&new.name)?;
+    let (repos, script) = (new.repos, new.script);
+    let set_up = SetUp { repos, script }.checked()?;
     let begin = state.pool.begin().await;
     let mut tx = begin.context("cannot create a system")?;
     let user = authorize_change(&mut tx, &user, Access::SignedIn, None).await?;
     state.activity_limit.change(user.id, Instant::now())?;
+    let chosen = injection::choose(&mut tx, user.id, &new.secret_ids, Utc::now()).await?;
     let unknown = || ApiError::Invalid("there is no such size".into());
     let size = platforms::find_size(&mut *tx, new.size_id).await?;
     let size = size.ok_or_else(unknown)?;
@@ -138,6 +149,8 @@ pub async fn create(
     machines::admit(&mut tx, platform.id, user.id, needs).await?;
     let system = systems::create(&mut tx, user.id, &name).await?;
     machines::add(&mut tx, system.id, &platform, &size).await?;
+    injection::save(&mut tx, system.id, &chosen).await?;
+    set_up.save(&mut tx, system.id).await?;
     let actor = Actor::from(user);
     jobs::enqueue(
         &mut tx,
@@ -147,6 +160,9 @@ pub async fn create(
         actor.clone(),
     )
     .await?;
+    if !chosen.is_empty() {
+        activity::record(&mut tx, choice(actor.clone(), &system, &chosen)).await?;
+    }
     let entry = Entry {
         actor,
         action: "create_system",
@@ -160,6 +176,115 @@ pub async fn create(
         .await
         .context("cannot create a system")?;
     Ok((StatusCode::ACCEPTED, Json(json!({ "id": system.id.0 }))))
+}
+
+/// The entry about the secrets of a system. Admins read the log, and of a
+/// user's own secrets only the kind is for them.
+fn choice(actor: Actor, system: &System, chosen: &[SecretView]) -> Entry {
+    let is_own = |secret: &&SecretView| matches!(secret.scope, Scope::User(_));
+    let (own, shared): (Vec<_>, Vec<_>) = chosen.iter().partition(is_own);
+    let own: Vec<&str> = own.iter().map(|secret| &*secret.kind).collect();
+    let shared: Vec<Uuid> = shared.iter().map(|secret| secret.id).collect();
+    Entry {
+        actor,
+        action: "choose_secrets",
+        target: Some(system.target()),
+        result: Outcome::Ok,
+        detail: json!({ "own": own, "shared": shared }),
+    }
+}
+
+/// The secrets of a system: those that were chosen, and the required ones.
+pub async fn secrets(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Id(id): Id,
+) -> Result<Json<Value>, ApiError> {
+    let system = systems::find(&state.pool, &user, SystemId(id)).await?;
+    let listed = injection::listed(&state.pool, user.id, system.id, Utc::now()).await?;
+    let each = listed.iter().map(|listed| {
+        let secret = listed.secret.as_ref();
+        let variables = secret.map(|s| injection::variables(&s.kind, &s.meta));
+        json!({
+            "id": listed.id,
+            "name": secret.map(|s| &s.name),
+            "kind": secret.map(|s| &s.kind),
+            "scope": secret.map(|s| s.scope.name()),
+            "team_id": secret.and_then(|s| s.scope.team_id()),
+            // Bedrock's four follow from its kind.
+            "variable": variables.filter(|names| names.len() == 1).map(|names| names[0]),
+            "value_set_by": secret.and_then(|s| s.value_set_by.as_ref()),
+            "required": secret.is_some_and(|s| s.required),
+            "chosen": listed.chosen,
+            "withheld": listed.withheld,
+        })
+    });
+    let each: Vec<Value> = each.collect();
+    Ok(Json(json!({
+        "secrets": each,
+        "note": "A change reaches only terminals that are opened after it. Those that are open \
+                 keep what they were given.",
+    })))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Choice {
+    secret_ids: Vec<Uuid>,
+}
+
+/// Replaces what was chosen before.
+pub async fn choose_secrets(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Id(id): Id,
+    ApiJson(Choice { secret_ids }): ApiJson<Choice>,
+) -> Result<StatusCode, ApiError> {
+    let context = "cannot change the secrets of a system";
+    let mut tx = state.pool.begin().await.context(context)?;
+    let user = authorize_change(&mut tx, &user, Access::SignedIn, None).await?;
+    let system = systems::find(&mut *tx, &user, SystemId(id)).await?;
+    state.activity_limit.change(user.id, Instant::now())?;
+    let chosen = injection::choose(&mut tx, user.id, &secret_ids, Utc::now()).await?;
+    systems::lock(&mut tx, system.id).await?;
+    injection::save(&mut tx, system.id, &chosen).await?;
+    activity::record(&mut tx, choice(user.into(), &system, &chosen)).await?;
+    tx.commit().await.context(context)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// What the system's next machine begins with. The one that it has stays as it
+/// is.
+pub async fn change_set_up(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Id(id): Id,
+    ApiJson(new): ApiJson<SetUp>,
+) -> Result<Json<Value>, ApiError> {
+    let context = "cannot change how a system is set up";
+    let mut tx = state.pool.begin().await.context(context)?;
+    let user = authorize_change(&mut tx, &user, Access::SignedIn, None).await?;
+    let system = systems::find(&mut *tx, &user, SystemId(id)).await?;
+    let new = new.checked()?;
+    state.activity_limit.change(user.id, Instant::now())?;
+    systems::lock(&mut tx, system.id).await?;
+    new.save(&mut tx, system.id).await?;
+    let entry = Entry {
+        actor: user.into(),
+        action: "change_set_up",
+        target: Some(system.target()),
+        result: Outcome::Ok,
+        // Neither the script nor a URL: people put secrets in them.
+        detail: json!({ "repos": new.repos.len(), "script": new.script.is_some() }),
+    };
+    activity::record(&mut tx, entry).await?;
+    tx.commit().await.context(context)?;
+    Ok(Json(json!({
+        "repos": new.repos,
+        "script": new.script,
+        "note": "The script is stored in the clear: put no secrets in it. Choose a secret for \
+                 the system instead, which the script then has as a variable.",
+    })))
 }
 
 /// Shuts the system's machine out until it is enrolled again.

@@ -53,6 +53,10 @@ pub const JSON_BODY: usize = 64 * 1024;
 /// `\u0001`. The rest is for the other fields.
 pub const SECRET_BODY: usize = (6 * 64 + 16) * 1024;
 
+/// The body limit of a route that reads a set-up script, of up to 32 KiB before
+/// JSON makes six times that of it, and up to 20 repositories.
+pub const SET_UP_BODY: usize = (6 * 32 + 64) * 1024;
+
 /// One method on one path.
 pub struct Route {
     /// The only method served, whatever else `handler` answers. GET includes
@@ -244,7 +248,7 @@ pub fn table() -> Vec<Route> {
             )
         },
         Route {
-            body_limit: JSON_BODY,
+            body_limit: SET_UP_BODY,
             ..route(
                 Method::POST,
                 "/api/systems",
@@ -269,6 +273,35 @@ pub fn table() -> Vec<Route> {
                 "/api/systems/{id}/disconnect",
                 Access::SignedIn,
                 post(systems::disconnect),
+            )
+        },
+        Route {
+            object: true,
+            ..route(
+                Method::GET,
+                "/api/systems/{id}/secrets",
+                Access::SignedIn,
+                get(systems::secrets),
+            )
+        },
+        Route {
+            object: true,
+            body_limit: JSON_BODY,
+            ..route(
+                Method::PUT,
+                "/api/systems/{id}/secrets",
+                Access::SignedIn,
+                put(systems::choose_secrets),
+            )
+        },
+        Route {
+            object: true,
+            body_limit: SET_UP_BODY,
+            ..route(
+                Method::PUT,
+                "/api/systems/{id}/setup",
+                Access::SignedIn,
+                put(systems::change_set_up),
             )
         },
         Route {

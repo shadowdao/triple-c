@@ -419,6 +419,59 @@ async fn disconnecting_a_system_needs_authority_when_it_is_done() {
     }
 }
 
+#[tokio::test]
+async fn a_change_to_what_a_system_gets_needs_authority_when_it_is_made() {
+    for (lose, status) in [
+        ("UPDATE users SET blocked = true", StatusCode::UNAUTHORIZED),
+        ("DELETE FROM sessions", StatusCode::UNAUTHORIZED),
+        (
+            "UPDATE systems SET owner_id = (SELECT id FROM users WHERE subject = 'bob')",
+            StatusCode::NOT_FOUND,
+        ),
+        // The secret is not theirs to use any more.
+        (
+            "UPDATE users SET last_sign_in = now() - interval '8 days'",
+            StatusCode::NOT_FOUND,
+        ),
+    ] {
+        for what in ["secrets", "setup"] {
+            if what == "setup" && lose.contains("last_sign_in") {
+                continue;
+            }
+            let pool = common::test_db().await;
+            let router = router(common::state(pool.clone()));
+            let ann = add_user(&pool, "ann", false, &[]).await;
+            add_user(&pool, "bob", false, &[]).await;
+            let system = add_system(&pool, ann, "box").await;
+            let secret = add_secret(&pool, None, None).await;
+            let client = Client::signed_in(&router, &pool, ann).await;
+
+            let path = format!("/api/systems/{}/{what}", system.0);
+            let pending = Pending::start(&router, &client, Method::PUT, path).await;
+            sqlx::query(sqlx::AssertSqlSafe(lose.to_owned()))
+                .execute(&pool)
+                .await
+                .unwrap();
+            let body = match what {
+                "secrets" => json!({ "secret_ids": [secret] }),
+                _ => json!({ "repos": [], "script": "make" }),
+            };
+            let reply = pending.finish(body.to_string()).await;
+
+            assert_eq!(reply.status, status, "{lose}: {what}");
+            for table in ["activity", "system_secrets"] {
+                assert_eq!(count(&pool, table).await, 0, "{lose}: {what}");
+            }
+            let script: Option<String> = sqlx::query_scalar("SELECT setup_script FROM systems")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            assert_eq!(script, None, "{lose}: {what}");
+            common::drop_test_db(pool).await;
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_change_to_a_terminal_needs_authority_when_it_is_made() {
     for (lose, status) in [

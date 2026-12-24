@@ -13,7 +13,7 @@ use http_body::Frame;
 use serde_json::json;
 use tokio::task::JoinSet;
 use triple_c_web::auth::Access;
-use triple_c_web::routes::{router, table, JSON_BODY, NO_BODY, SECRET_BODY};
+use triple_c_web::routes::{router, table, JSON_BODY, NO_BODY, SECRET_BODY, SET_UP_BODY};
 use uuid::Uuid;
 
 mod common;
@@ -23,13 +23,15 @@ use common::machine::soon;
 use common::{add_user, send, Client, Reply, COOKIE, ORIGIN};
 
 /// The routes that take a body, each of which says so in the table.
-const WITH_A_BODY: [(Method, &str); 10] = [
+const WITH_A_BODY: [(Method, &str); 12] = [
     (Method::PUT, "/api/users/{id}/blocked"),
     (Method::POST, "/api/teams"),
     (Method::PUT, "/api/teams/{id}"),
     (Method::POST, "/api/secrets"),
     (Method::PUT, "/api/secrets/{id}"),
     (Method::POST, "/api/systems"),
+    (Method::PUT, "/api/systems/{id}/secrets"),
+    (Method::PUT, "/api/systems/{id}/setup"),
     (Method::POST, "/api/systems/{id}/terminals"),
     (Method::POST, "/api/platforms"),
     (Method::PUT, "/api/platforms/{id}"),
@@ -43,6 +45,9 @@ fn only_the_routes_that_take_a_body_have_room_for_one() {
         let takes_one = WITH_A_BODY.contains(&(route.method.clone(), route.path));
         let expected = match takes_one {
             true if route.path.starts_with("/api/secrets") => SECRET_BODY,
+            true if ["/api/systems", "/api/systems/{id}/setup"].contains(&route.path) => {
+                SET_UP_BODY
+            }
             true => JSON_BODY,
             false => NO_BODY,
         };

@@ -50,6 +50,13 @@ pub const MOST_OF_BODIES_OF_NOBODY: usize = 64 * KIB;
 /// How many times its size a body takes at most, with what is made of it.
 pub const BODY: usize = 4;
 
+/// How many terminals can be on their way to a system with more than 16 KiB of
+/// secrets.
+const MOST_LARGE: usize = 8;
+/// What each takes beside its stream: up to 256 KiB of secrets, as they are
+/// read, in the command, and twice as its JSON is made, which may have grown.
+const LARGE: usize = 5 * 256 * KIB;
+
 /// What reading the answers to commands takes: 2 MiB for each processor, up to
 /// 16 of them.
 const ANSWERS: usize = 32 * MIB;
@@ -61,6 +68,7 @@ const REST: usize = 96 * MIB;
 const HEAP: usize = MOST_STREAMS * (STREAM + REQUEST)
     + MOST_CONNECTIONS * (CONNECTION + WEBSOCKET)
     + BODY * (MOST_OF_BODIES + MOST_OF_BODIES_OF_NOBODY)
+    + MOST_LARGE * LARGE
     + ANSWERS;
 /// What the allocator cannot give back or use again, because something small is
 /// still in use between what is free. No bound follows from anything: this is a
@@ -186,6 +194,22 @@ impl Bodies {
                 taken.map(|taken| vec![taken]).map_err(|_| NoPlace::OfUser)
             }
         }
+    }
+}
+
+/// The room for terminals with more than 16 KiB of secrets: one at a time for
+/// each user.
+pub struct Large(Places);
+
+impl Default for Large {
+    fn default() -> Large {
+        Large(Places::new(MOST_LARGE, 1))
+    }
+}
+
+impl Large {
+    pub(crate) fn take(&self, user: Uuid) -> Result<Taken, NoPlace> {
+        self.0.of(user).take(1)
     }
 }
 

@@ -7,7 +7,7 @@ use std::sync::Arc;
 use anyhow::{anyhow, bail, Context, Result};
 use chrono::{DateTime, TimeDelta, Utc};
 use serde_json::Value;
-use sqlx::{PgPool, Postgres, Transaction};
+use sqlx::{PgExecutor, PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
 use crate::auth::CurrentUser;
@@ -29,6 +29,9 @@ const SHARED_FOR: TimeDelta = TimeDelta::days(7);
 pub const MAX_OWN: i64 = 200;
 /// The most secrets a team may have, and the most global ones.
 pub const MAX_SHARED: i64 = 500;
+
+/// The most secrets that can be chosen for a system.
+pub const MAX_CHOSEN: usize = 100;
 
 /// Whose secret it is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,6 +83,8 @@ pub struct SecretView {
     /// The label of whoever set the value, as it was then. A new name or
     /// `required` does not change it.
     pub value_set_by: Option<String>,
+    /// Whether that was an admin.
+    pub set_by_admin: bool,
     pub can_manage: bool,
 }
 
@@ -87,7 +92,7 @@ pub struct SecretView {
 macro_rules! columns {
     () => {
         "s.id, s.team_id, s.user_id, s.kind, s.name, s.meta, s.required, s.version, s.updated_at, \
-         s.value_set_by"
+         s.value_set_by, s.set_by_admin"
     };
 }
 
@@ -103,6 +108,7 @@ struct Row {
     version: i32,
     updated_at: DateTime<Utc>,
     value_set_by: Option<String>,
+    set_by_admin: bool,
 }
 
 impl Row {
@@ -126,6 +132,7 @@ impl Row {
             version: self.version,
             updated_at: self.updated_at,
             value_set_by: self.value_set_by,
+            set_by_admin: self.set_by_admin,
             can_manage,
         }
     }
@@ -249,7 +256,7 @@ struct Usable {
 /// user is blocked or last signed in 7 days ago or longer. All of it is what
 /// the database says at this moment, whatever a session says.
 pub async fn usable_by(
-    pool: &PgPool,
+    db: impl PgExecutor<'_>,
     user_id: Uuid,
     now: DateTime<Utc>,
 ) -> Result<Vec<SecretView>> {
@@ -267,7 +274,7 @@ pub async fn usable_by(
     ))
     .bind(user_id)
     .bind(now - SHARED_FOR)
-    .fetch_all(pool)
+    .fetch_all(db)
     .await
     .context("cannot list a user's secrets")?;
     Ok(rows
@@ -401,8 +408,8 @@ pub async fn insert(
     let row: Row = sqlx::query_as(concat!(
         "INSERT INTO secrets AS s
              (id, scope, team_id, user_id, kind, name, meta, required, value_set_by,
-              updated_at, sealed)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, clock_timestamp(), '')
+              set_by_admin, updated_at, sealed)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, clock_timestamp(), '')
          RETURNING ",
         columns!()
     ))
@@ -415,6 +422,7 @@ pub async fn insert(
     .bind(value.meta())
     .bind(required)
     .bind(&actor.label)
+    .bind(actor.is_admin)
     .fetch_one(&mut **tx)
     .await
     .map_err(|error| refused(error, "cannot create a secret"))?;
@@ -437,6 +445,7 @@ pub async fn update(
     sqlx::query(
         "UPDATE secrets SET name = $2, required = $3, meta = coalesce($4, meta),
              version = version + $5, value_set_by = coalesce($6, value_set_by),
+             set_by_admin = coalesce($7, set_by_admin),
              updated_at = clock_timestamp()
          WHERE id = $1",
     )
@@ -446,6 +455,7 @@ pub async fn update(
     .bind(value.map(SecretValue::meta))
     .bind(i32::from(value.is_some()))
     .bind(value.map(|_| &actor.label))
+    .bind(value.map(|_| actor.is_admin))
     .execute(&mut **tx)
     .await
     .map_err(|error| refused(error, "cannot change a secret"))?;
