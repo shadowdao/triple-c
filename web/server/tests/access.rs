@@ -114,14 +114,17 @@ async fn fixture_for(
         "/api/systems/{id}"
         | "/api/systems/{id}/disconnect"
         | "/api/systems/{id}/secrets"
-        | "/api/systems/{id}/setup" => {
+        | "/api/systems/{id}/setup"
+        | "/api/admin/systems/{id}"
+        | "/api/admin/systems/{id}/stop"
+        | "/api/admin/systems/{id}/forget" => {
             // A name can be used once.
             let name = Uuid::new_v4().simple().to_string();
             let system = add_system(pool, owner, &name).await;
             let body = match path {
                 "/api/systems/{id}/secrets" => json!({ "secret_ids": [] }),
                 "/api/systems/{id}/setup" => json!({ "repos": [], "script": "make" }),
-                // What deleting it asks for, and nobody else looks at.
+                // What deleting and forgetting it ask for, and nobody else looks at.
                 _ => json!({ "name": name }),
             };
             (path.replace("{id}", &system.0.to_string()), body)
@@ -289,6 +292,116 @@ async fn every_object_route_hides_other_peoples_objects() {
         walked += 1;
     }
     assert!(walked > 0);
+
+    common::drop_test_db(pool).await;
+}
+
+/// A body that the route accepts, for those that name nobody's object.
+fn body_for(method: &Method, path: &str) -> Value {
+    match (method.as_str(), path) {
+        ("PUT", "/api/users/{id}/blocked") => json!({ "blocked": true }),
+        ("PUT", "/api/limits" | "/api/users/{id}/limits") => json!({
+            "max_systems": 1, "max_cores": 1, "max_memory_mib": 1, "max_data_gib": 1,
+            "sizes": null,
+        }),
+        ("POST" | "PUT", "/api/teams" | "/api/teams/{id}") => {
+            json!({ "name": "New", "oidc_group": "new" })
+        }
+        ("POST", "/api/secrets") => {
+            let value = json!({ "env": { "variable": "NOTE", "value": "a" } });
+            json!({ "scope": "user", "name": "New", "value": value })
+        }
+        ("POST", "/api/systems") => json!({ "name": "new", "size_id": Uuid::new_v4() }),
+        ("POST" | "PUT", "/api/platforms" | "/api/platforms/{id}") => json!({
+            "name": "New", "url": "https://127.0.0.1:1", "node": "pve", "pool": "tcw",
+            "token": "tcw@pve!web=feedc0de-0000-4000-8000-fa4efa4efa4e", "storage": "local",
+            "bridge": "vmbr0", "template_vmid": 9000, "vmid_first": 8200, "vmid_last": 8209,
+            "network": { "addressing": "dhcp" }, "image": "image", "max_running_cores": 1,
+            "max_running_memory_mib": 1, "max_data_gib": null,
+        }),
+        ("POST", "/api/platforms/{id}/sizes") => {
+            json!({ "name": "New", "cores": 1, "memory_mib": 2048, "data_gib": 1 })
+        }
+        _ => json!({}),
+    }
+}
+
+/// The routes that are not GET and do not spend the limit on changes.
+const NOT_LIMITED: [&str; 1] = [
+    // It ends the session that it needs, and sign-ins have a limit of their own.
+    "POST /api/sign-out",
+];
+
+/// Each adds to the activity log, which is kept for a year, or costs work.
+#[tokio::test]
+async fn every_change_is_limited() {
+    let pool = common::test_db().await;
+    let state = common::state(pool.clone());
+    let router = router_from(state.clone(), table());
+    let mut walked = 0;
+
+    for route in table() {
+        let name = format!("{} {}", route.method, route.path);
+        if route.method == Method::GET || NOT_LIMITED.contains(&&*name) {
+            continue;
+        }
+        assert!(
+            matches!(route.access, Access::SignedIn | Access::Admin),
+            "{name} changes something for somebody who is no user: limit it in another way, and \
+             name it in `NOT_LIMITED` with the reason"
+        );
+        // Everybody has a limit of their own.
+        let user = add_user(&pool, &name, true, &[]).await;
+        let client = Client::signed_in(&router, &pool, user).await;
+        let other = async || {
+            let path = format!("/api/users/{}/limits", Uuid::new_v4());
+            client.send(Method::DELETE, &path, None).await.status
+        };
+        let this = async || {
+            // Of theirs, and another each time, since it may be gone then.
+            let names_a_system = route.path.starts_with("/api/admin/systems/{id}");
+            let (url, body, _live) = match route.object || names_a_system {
+                true => fixture_for(&state, route.path, user).await,
+                false => {
+                    let body = body_for(&route.method, route.path);
+                    (any_url(route.path), body, None)
+                }
+            };
+            client.send(route.method.clone(), &url, Some(body)).await
+        };
+
+        for _ in 0..29 {
+            assert_eq!(other().await, StatusCode::NOT_FOUND, "{name}");
+        }
+        // The last one that is allowed: it has to be counted.
+        let reply = this().await;
+        assert_ne!(reply.status, StatusCode::TOO_MANY_REQUESTS, "{name}");
+        assert!(!reply.status.is_server_error(), "{name}: {}", reply.status);
+        assert_eq!(other().await, StatusCode::TOO_MANY_REQUESTS, "{name}");
+        let count = async || -> i64 {
+            let count = sqlx::query_scalar("SELECT count(*) FROM activity");
+            count.fetch_one(&pool).await.unwrap()
+        };
+        let recorded = count().await;
+        let reply = this().await;
+        assert_eq!(
+            reply.status,
+            StatusCode::TOO_MANY_REQUESTS,
+            "{name} does not spend `activity_limit.change`, or needs a body in `body_for`: {}",
+            reply.text()
+        );
+        assert!(reply.headers.contains_key(header::RETRY_AFTER), "{name}");
+        assert_eq!(count().await, recorded, "{name}");
+        walked += 1;
+    }
+    assert!(walked > 15, "{walked}");
+    let there: Vec<String> = table()
+        .iter()
+        .map(|route| format!("{} {}", route.method, route.path))
+        .collect();
+    for name in NOT_LIMITED {
+        assert!(there.iter().any(|route| route == name), "{name} is gone");
+    }
 
     common::drop_test_db(pool).await;
 }

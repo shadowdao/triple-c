@@ -118,15 +118,15 @@ const LOSSES: [(&str, StatusCode); 5] = [
 const NEW_GLOBAL: &str = r#"{"scope": "global", "name": "New",
     "value": {"env": {"variable": "A", "value": "a"}}}"#;
 
-/// Every change only an admin may make, on `admin` themselves, on `user`, on
-/// `team`, on the global `secret`, on `platform` or on its `size`.
+/// Every change only an admin may make, on `admin` themselves, on `user` and
+/// what they may have, on `team`, on the global `secret`, on `platform` or on its `size`.
 fn changes(
     admin: Uuid,
     user: Uuid,
     team: Uuid,
     secret: Uuid,
     (platform, size): (Uuid, Uuid),
-) -> [(Method, String, &'static str); 17] {
+) -> [(Method, String, &'static str); 20] {
     let blocked = |id| format!("/api/users/{id}/blocked");
     let end = |id| format!("/api/users/{id}/end-sessions");
     [
@@ -164,7 +164,21 @@ fn changes(
             r#"{"name": "New", "cores": 1, "memory_mib": 2048, "data_gib": 1}"#,
         ),
         (Method::DELETE, format!("/api/sizes/{size}"), ""),
+        (Method::PUT, "/api/limits".into(), LIMITS),
+        (Method::PUT, format!("/api/users/{user}/limits"), LIMITS),
+        (Method::DELETE, format!("/api/users/{user}/limits"), ""),
     ]
+}
+
+const LIMITS: &str = r#"{"max_systems": 9, "max_cores": 9, "max_memory_mib": 9,
+    "max_data_gib": 9, "sizes": null}"#;
+
+/// How many systems each may have, with a limit of their own or without.
+async fn limits(pool: &PgPool) -> Vec<(Option<Uuid>, i32)> {
+    sqlx::query_as("SELECT user_id, max_systems FROM limits ORDER BY user_id")
+        .fetch_all(pool)
+        .await
+        .unwrap()
 }
 
 /// Where nothing listens.
@@ -172,7 +186,7 @@ const PLATFORM: &str = r#"{"name": "New", "url": "https://127.0.0.1:1",
     "token": "tcw@pve!web=feedc0de-0000-4000-8000-fa4efa4efa4e", "node": "pve", "pool": "tcw",
     "storage": "local", "bridge": "vmbr0", "template_vmid": 9000, "vmid_first": 8200,
     "vmid_last": 8209, "network": {"addressing": "dhcp"}, "image": "image",
-    "max_running_cores": 1, "max_running_memory_mib": 1}"#;
+    "max_running_cores": 1, "max_running_memory_mib": 1, "max_data_gib": null}"#;
 
 /// A platform and its size, both named `old`.
 async fn add_platform(pool: &PgPool) -> (Uuid, Uuid) {
@@ -211,7 +225,7 @@ async fn platforms(pool: &PgPool) -> Vec<(String, bool)> {
 #[tokio::test]
 async fn a_change_needs_authority_when_it_is_made() {
     for (lose, status) in LOSSES {
-        for index in 0..17 {
+        for index in 0..20 {
             let pool = common::test_db().await;
             let router = router(common::state(pool.clone()));
             let admin = add_user(&pool, "root", true, &["admins"]).await;
@@ -226,6 +240,11 @@ async fn a_change_needs_authority_when_it_is_made() {
                 .unwrap();
             let secret = add_secret(&pool, None, None).await;
             let platform = add_platform(&pool).await;
+            sqlx::query("INSERT INTO limits VALUES ($1, 1, 1, 1, 1, NULL)")
+                .bind(user)
+                .execute(&pool)
+                .await
+                .unwrap();
             let (method, path, body) = changes(admin, user, team, secret, platform)[index].clone();
             let what = format!("{lose}: {method} {path} {body}");
 
@@ -252,6 +271,7 @@ async fn a_change_needs_authority_when_it_is_made() {
             assert_eq!(secrets(&pool).await, ["old"], "{what}");
             let old = ("old".to_owned(), false);
             assert_eq!(platforms(&pool).await, [old.clone(), old], "{what}");
+            assert_eq!(limits(&pool).await, [(Some(user), 1), (None, 3)], "{what}");
 
             common::drop_test_db(pool).await;
         }

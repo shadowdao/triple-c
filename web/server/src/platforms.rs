@@ -75,6 +75,8 @@ pub struct Platform {
     /// For all running systems together.
     pub max_running_cores: i32,
     pub max_running_memory_mib: i32,
+    /// For the data disks of all systems, stopped ones too. `None`: no limit.
+    pub max_data_gib: Option<i32>,
     /// Whether users can create systems on it.
     pub enabled: bool,
     /// When these settings were last checked, and what was found.
@@ -117,6 +119,7 @@ impl<'r> FromRow<'r, PgRow> for Platform {
             connect_ca: row.try_get("connect_ca")?,
             max_running_cores: row.try_get("max_running_cores")?,
             max_running_memory_mib: row.try_get("max_running_memory_mib")?,
+            max_data_gib: row.try_get("max_data_gib")?,
             enabled: row.try_get("enabled")?,
             checked_at: row.try_get("checked_at")?,
             findings,
@@ -266,9 +269,9 @@ pub async fn save(tx: &mut Transaction<'_, Postgres>, platform: &Platform) -> Re
         "INSERT INTO platforms (id, created_at,
              name, url, ca, sealed, node, pool, storage, bridge, template_vmid, vmid_first,
              vmid_last, network, image, connect_url, connect_ca, max_running_cores,
-             max_running_memory_mib, enabled, checked_at, findings, api_reachable)
+             max_running_memory_mib, enabled, checked_at, findings, api_reachable, max_data_gib)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18,
-                 $19, $20, $21, $22, $23)
+                 $19, $20, $21, $22, $23, $24)
          ON CONFLICT (id) DO UPDATE SET
              name = excluded.name, url = excluded.url, ca = excluded.ca,
              sealed = excluded.sealed, node = excluded.node, pool = excluded.pool,
@@ -279,7 +282,8 @@ pub async fn save(tx: &mut Transaction<'_, Postgres>, platform: &Platform) -> Re
              max_running_cores = excluded.max_running_cores,
              max_running_memory_mib = excluded.max_running_memory_mib,
              enabled = excluded.enabled, checked_at = excluded.checked_at,
-             findings = excluded.findings, api_reachable = excluded.api_reachable",
+             findings = excluded.findings, api_reachable = excluded.api_reachable,
+             max_data_gib = excluded.max_data_gib",
     )
     .bind(platform.id)
     .bind(platform.created_at)
@@ -304,6 +308,7 @@ pub async fn save(tx: &mut Transaction<'_, Postgres>, platform: &Platform) -> Re
     .bind(platform.checked_at)
     .bind(Json(&platform.findings))
     .bind(platform.api_reachable)
+    .bind(platform.max_data_gib)
     .execute(&mut **tx)
     .await
     .map_err(|error| refused(error, "cannot save a platform"))?;

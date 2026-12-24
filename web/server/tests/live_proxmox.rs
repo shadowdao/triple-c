@@ -196,6 +196,7 @@ impl Given {
             "image": get("TCW_LIVE_IMAGE").unwrap_or(IMAGE.into()),
             "max_running_cores": 4,
             "max_running_memory_mib": 8192,
+            "max_data_gib": null,
             "enabled": true,
         });
         Ok(Given {

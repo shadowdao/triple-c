@@ -387,12 +387,14 @@ impl FakeProxmox {
             "template_vmid": TEMPLATE,
             "vmid_first": FIRST,
             "vmid_last": LAST,
-            "network": { "addressing": "dhcp" },
+            // A DNS server of a network that nobody has.
+            "network": { "addressing": "dhcp", "dns": ["203.0.113.53"] },
             "image": "registry.example.com/workspace:1",
             // Of a network that nobody has, and that is not blocked.
             "connect_url": "wss://203.0.113.10/connect",
             "max_running_cores": 16,
             "max_running_memory_mib": 32768,
+            "max_data_gib": null,
             "enabled": true,
         })
     }

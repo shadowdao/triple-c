@@ -25,6 +25,7 @@ pub mod git_access;
 pub mod hub;
 pub mod injection;
 pub mod jobs;
+pub mod limits;
 pub mod log;
 pub mod machines;
 pub mod memory;
