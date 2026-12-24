@@ -121,6 +121,8 @@ jobs:
           PAGE_DIR=$(mktemp -d "${RUNNER_TEMP:-/tmp}/tcw-ci-page-XXXXXX")
           echo "PAGE_DIR=$PAGE_DIR" >> "$GITHUB_ENV"
           web/e2e/page/run.sh "$PAGE_DIR"
+          # The next step fetches browsers of its own, and disks have run full.
+          rm -rf "$PAGE_DIR"
 
       # In a Chromium that knows extensions, and in Firefox. The versions are
       # pinned in the script and in web/e2e/page, and the last step removes what
@@ -131,7 +133,9 @@ jobs:
           export PATH="$HOME/.cargo/bin:$PATH"
           EXTENSION_DIR=$(mktemp -d "${RUNNER_TEMP:-/tmp}/tcw-ci-extension-XXXXXX")
           echo "EXTENSION_DIR=$EXTENSION_DIR" >> "$GITHUB_ENV"
+          df -h . "$EXTENSION_DIR" /usr
           web/extension/tests/run.sh "$EXTENSION_DIR"
+          rm -rf "$EXTENSION_DIR"
 
       # A crate of its own, because the service's image is built without the
       # agent. It needs no database.
