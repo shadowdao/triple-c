@@ -27,11 +27,14 @@ use crate::error::ApiError;
 use crate::jobs::{self, JobKind};
 use crate::machines::{self, power, Machine, Power};
 use crate::platforms::{self, Platform};
-use crate::proxmox::{self, Listed, Number, Proxmox, PveError, Vmid};
+use crate::proxmox::{self, Listed, NodeName, Number, Proxmox, PveError, Vmid};
 use crate::systems::{self, System, SystemId};
 use crate::{users, AppState};
 
 const EVERY: Duration = Duration::from_secs(60);
+/// How old a look may be to say that Proxmox is out of reach. The next one can
+/// take longer than [`EVERY`], since all platforms are looked at together.
+const LATELY: Duration = Duration::from_secs(3 * 60);
 /// How long a system that could not be stopped for a blocked user is left
 /// before that is tried again. Twice as long after each time that it fails
 /// again, up to a day: each time leaves two entries in the activity log.
@@ -49,8 +52,11 @@ pub struct Seen {
     /// but the token does not see by what. It may have lost its rights, or
     /// somebody took the VM out of the pool.
     pub out_of_sight: Vec<OutOfSight>,
-    /// Since when, and until which look, Proxmox gave no answer at all when it
-    /// was asked for its guests.
+    /// The platform's node, if only that is out of reach: the rest of its
+    /// cluster still answers.
+    pub unreachable_node: Option<NodeName>,
+    /// Since when, and until which look, Proxmox or the platform's node gave no
+    /// answer at all to a question that is not about one guest.
     #[serde(skip)]
     away: Option<(Instant, Instant)>,
 }
@@ -90,10 +96,13 @@ impl Results {
         self.lock().get(&platform).cloned().unwrap_or_default()
     }
 
-    /// How long Proxmox has been out of reach, without a break, by the last
-    /// look. A refusal is an answer, and so is one that makes no sense.
-    pub fn away(&self, platform: Uuid) -> Duration {
+    /// How long Proxmox, or the platform's node, has been out of reach at `now`:
+    /// from the first look that found it so to the last one. Nothing if that is
+    /// too long ago to say anything. A refusal is an answer, and so is one that
+    /// makes no sense. If it answered only between two looks, nobody knows.
+    pub fn away(&self, platform: Uuid, now: Instant) -> Duration {
         let away = self.lock().get(&platform).and_then(|seen| seen.away);
+        let away = away.filter(|(_, until)| now.saturating_duration_since(*until) < LATELY);
         away.map_or(Duration::ZERO, |(since, until)| until - since)
     }
 }
@@ -151,6 +160,8 @@ fn logged(done: Result<()>) {
 enum Failed {
     /// It did not even answer.
     Away(PveError),
+    /// It did, but the platform's node does not.
+    NodeAway(PveError),
     Proxmox(PveError),
     Here(anyhow::Error),
 }
@@ -183,15 +194,24 @@ async fn look(state: &AppState, platform: &Platform) {
         Err(Failed::Here(error)) => {
             tracing::error!("cannot look at platform {:?}: {error:#}", platform.name);
         }
-        Err(failed @ (Failed::Away(error) | Failed::Proxmox(error))) => {
+        Err(failed @ (Failed::Away(error) | Failed::NodeAway(error) | Failed::Proxmox(error))) => {
             let mut all = state.seen.lock();
             let seen = all.entry(platform.id).or_default();
             let now = Instant::now();
             let since = seen.away.map_or(now, |(since, _)| since);
-            seen.away = matches!(failed, Failed::Away(_)).then_some((since, now));
+            seen.away = (!matches!(failed, Failed::Proxmox(_))).then_some((since, now));
+            let node = matches!(failed, Failed::NodeAway(_)).then(|| platform.node.clone());
+            let is_other = seen.unreachable_node != node;
+            seen.unreachable_node = node;
             // Once, not every minute.
+            if seen.unreachable_since.is_none() || is_other {
+                let what = match &seen.unreachable_node {
+                    Some(node) => format!("node {:?} of platform", node.as_str()),
+                    None => "platform".into(),
+                };
+                tracing::warn!("{what} {:?} cannot be looked at: {error}", platform.name);
+            }
             if seen.unreachable_since.is_none() {
-                tracing::warn!("platform {:?} cannot be looked at: {error}", platform.name);
                 seen.unreachable_since = Some(Utc::now());
             }
         }
@@ -223,6 +243,15 @@ async fn look_with(
         failed(error)
     })?;
     let after = Known::now(state, platform).await?;
+    // Any member of the cluster has the list. This is for the node itself, and
+    // the template is only there since a VMID has to be named. A refusal is an
+    // answer too, and matters to nobody here.
+    let asked = proxmox.running_tasks(&platform.node, platform.template_vmid);
+    if let Err(error) = asked.await {
+        if error.is_transient() {
+            return Err(Failed::NodeAway(error));
+        }
+    }
     let mut out_of_sight = Vec::new();
     for machine in &machines::on_platform(pool, platform.id).await? {
         // What changes from now on is looked at the next time.
@@ -272,6 +301,7 @@ async fn look_with(
     }
     Ok(Seen {
         unreachable_since: None,
+        unreachable_node: None,
         unknown_guests: unknown,
         out_of_sight,
         away: None,
@@ -467,6 +497,13 @@ async fn stop_blocked(state: &AppState) -> Result<()> {
     Ok(())
 }
 
+/// Who asks for these stops. No user is called that: they have addresses.
+const SERVICE: &str = "the service";
+
+pub(crate) fn is_service(actor: &Actor) -> bool {
+    actor.id.is_none() && actor.label == SERVICE
+}
+
 async fn stop(state: &AppState, system: &System) -> Result<(), ApiError> {
     let begin = state.pool.begin().await;
     let mut tx = begin.context("cannot stop a system")?;
@@ -477,7 +514,7 @@ async fn stop(state: &AppState, system: &System) -> Result<(), ApiError> {
     systems::lock(&mut tx, system.id).await?;
     let actor = Actor {
         id: None,
-        label: "the service".into(),
+        label: SERVICE.into(),
         address: None,
     };
     request_stop(

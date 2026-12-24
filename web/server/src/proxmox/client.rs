@@ -433,7 +433,8 @@ impl Proxmox {
     }
 
     /// The same, but only if `may` still says so after the configuration was
-    /// read: that can take a while.
+    /// read: that can take a while. `may` must not: what happens to the VM
+    /// meanwhile is not seen.
     pub async fn destroy_if(
         &self,
         owned: &Owned,
@@ -450,7 +451,9 @@ impl Proxmox {
             tracing::warn!("Proxmox: {} was changed after it was proven", expected.vmid);
             return Err(PveError::TimedOut.into());
         }
-        if !may.await {
+        // The answer may have taken long, or the reading: then it has to be proven
+        // again, which is not this one's to do.
+        if !may.await || owned.check(self).is_err() {
             return Err(PveError::TimedOut.into());
         }
         let vmid = expected.vmid.to_string();

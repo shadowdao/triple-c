@@ -194,6 +194,7 @@ struct State {
     failures: BTreeMap<usize, How>,
     fail_from: Option<(usize, How)>,
     away_until: Option<Instant>,
+    node_is_dead: bool,
     /// The answer to the first call with this in it is lost, and its task takes
     /// so long.
     lose_answer_to: Option<(&'static str, Duration)>,
@@ -304,6 +305,7 @@ impl FakeProxmox {
                 failures: BTreeMap::new(),
                 fail_from: None,
                 away_until: None,
+                node_is_dead: false,
                 lose_answer_to: None,
                 refuse: Vec::new(),
                 task_time: Duration::from_millis(10),
@@ -425,6 +427,11 @@ impl FakeProxmox {
         state.failures.clear();
         state.fail_from = None;
         state.away_until = None;
+    }
+
+    /// The node is gone, while another member of its cluster answers.
+    pub fn kill_node(&self) {
+        self.lock().node_is_dead = true;
     }
 
     /// Something that happens just before the `call`-th call is done.
@@ -788,6 +795,9 @@ impl FakeProxmox {
             if let Some((_, times)) = refused.find(|(text, n)| *n > 0 && call.contains(text)) {
                 *times -= 1;
                 how = Some(How::Refuse(500));
+            }
+            if state.node_is_dead && path.starts_with(&format!("/nodes/{NODE}/")) {
+                how = Some(How::Refuse(595));
             }
             (number, how, is_lasting, state.answer.clone(), meanwhile)
         };

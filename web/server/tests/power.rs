@@ -201,6 +201,30 @@ async fn a_start_that_never_reached_proxmox_holds_no_room() {
     site.finish().await;
 }
 
+/// A look at the platform saves just now that it runs after all.
+#[tokio::test]
+async fn a_start_that_failed_does_not_undo_what_was_just_seen() {
+    let site = Site::new().await;
+    let system = site.created("box").await;
+    assert_eq!(does(&site, Does::Stop, system).await, done());
+    site.proxmox.move_to_pool(FIRST, None);
+    asks(&site, Does::Start, system).await;
+    let mut tx = site.pool().begin().await.unwrap();
+    triple_c_web::systems::lock(&mut tx, system).await.unwrap();
+    sqlx::query("UPDATE machines SET power = 'running', wanted = 'running'")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let holder = process_id(&mut tx).await;
+    let worker = site.worker();
+    wait_for_blocked(site.pool(), holder, 1).await;
+    tx.commit().await.unwrap();
+    assert_eq!(ended(site.pool(), system).await.0, "failed");
+    worker.stop().await;
+    assert_eq!(site.row(system).await.wanted, Wanted::Running);
+    site.finish().await;
+}
+
 /// The VM may run by now, though nobody heard so.
 #[tokio::test]
 async fn a_start_without_an_answer_keeps_its_room() {

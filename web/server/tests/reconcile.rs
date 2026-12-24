@@ -469,8 +469,8 @@ async fn a_platform_that_goes_away_during_a_look_is_unreachable() {
     let site = Site::new().await;
     let system = site.created("box").await;
     site.proxmox.power_off(FIRST);
-    // The list still comes.
-    let next = site.proxmox.calls().len() + 2;
+    // The list still comes, and the node answers.
+    let next = site.proxmox.calls().len() + 3;
     site.proxmox
         .fail(next, How::Away(Duration::from_millis(50)));
     reconcile::once(site.state()).await;

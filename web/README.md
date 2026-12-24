@@ -330,11 +330,17 @@ itself** later: Proxmox may have been asked to remove it before it stopped answe
 It works only
 
 - once a deletion of the system has failed, or
-- while one is unfinished and Proxmox has not answered for 10 minutes without a break. That counts
-  from the start of the service at the earliest. The deletion is given up then.
+- while one is unfinished and Proxmox, or the platform's own node, has not answered for 10 minutes
+  without a break. The service looks about once a minute, and counts from its own start at the
+  earliest. The deletion is given up then.
 
-While Proxmox answers, an unfinished deletion cannot be given up, whatever it waits for: a backup, a
-lock, or rights that the token does not have. The refusal says what it is.
+While both answer, an unfinished deletion cannot be given up, whatever it waits for: a backup, a
+lock, or rights that the token does not have. The refusal says what it is. A deletion that is stuck
+while it removes the VM goes on by itself after either of these:
+
+- Give the platform an API token that has the rights again.
+- Remove the VM yourself in Proxmox, but only **if you are certain that it is this system's**: its
+  tags name the system's id, and it has no disk that you do not know.
 
 With `tcw` as [above](#block-a-user):
 
@@ -352,7 +358,8 @@ can be deleted too.
 `"marked": false` they do not even carry this service's tags, and may be somebody else's. One with a
 `reason` carries the tags of a system that has another VMID, as a copy of its VM does.
 `out_of_sight` are systems whose VMID is taken by something that the API token cannot see: the VM
-was taken out of the pool, or the token has lost its rights.
+was taken out of the pool, or the token has lost its rights. `unreachable_since` says since when the
+platform cannot be looked at, and `unreachable_node` names its node if only that does not answer.
 
 ## Terminals
 

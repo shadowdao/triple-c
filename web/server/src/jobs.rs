@@ -494,6 +494,9 @@ impl Lease {
     }
 }
 
+/// How long [`Running::still_ours`] may take.
+const STILL_OURS: Duration = Duration::from_secs(2);
+
 /// A job whose step is being run. Of what a step changes in it, only `data`
 /// is ever saved.
 pub struct Running {
@@ -555,10 +558,12 @@ impl Running {
 
     /// For a call that looks at something first: whether it may still be made,
     /// as [`Running::act_now`] says it, but at the moment when this is awaited.
+    /// A database that is slow to answer, or does not, means no.
     pub fn still_ours(&self) -> impl Future<Output = bool> + Send + 'static {
         let lease = self.lease.clone();
         async move {
-            match lease.renew(None).await {
+            let asked = timeout(STILL_OURS, lease.renew(None)).await;
+            match asked.context("the database takes too long").flatten() {
                 Ok(true) => {
                     lease.times().acted = Some(Instant::now());
                     true

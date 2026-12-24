@@ -9,7 +9,7 @@
 //! one key for each thing, so that no kind of job needs to know the others'.
 
 use std::future::Future;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use chrono::{DateTime, Utc};
@@ -46,6 +46,8 @@ const MAX_SMALL: usize = 1024;
 /// How often a step may be refused something before it gives up. In between
 /// are the waits that jobs make.
 const MOST_REFUSALS: u32 = 4;
+/// What is said while a task takes longer than a job waits for it at a time.
+const STILL_BUSY: &str = "a task of the machine is still running at Proxmox";
 /// How long going back may be in somebody's way before that counts as stuck.
 const STUCK: Duration = Duration::from_secs(10 * 60);
 /// Whether going back needs an admin.
@@ -218,10 +220,14 @@ impl MachineWork {
         proxmox: &Proxmox,
         expected: &Expected,
     ) -> Result<(), StepError> {
+        let begun = Instant::now();
         loop {
             let tasks = proxmox.running_tasks(&expected.node, expected.vmid);
             match tasks.await {
                 Ok(tasks) if tasks.is_empty() => return Ok(()),
+                Ok(_) if begun.elapsed() >= self.0.machine_timing.task_most => {
+                    return Err(StepError::Retry(STILL_BUSY.into()))
+                }
                 Ok(_) => tokio::time::sleep(self.0.machine_timing.task).await,
                 Err(error) => return Err(refused(job, error.into()).await),
             }
@@ -279,17 +285,36 @@ impl MachineWork {
         proven: &Proven,
         task: &Upid,
     ) -> Result<(), StepError> {
+        let longest = self.0.machine_timing.task_most;
+        match self.ended(job, proven, task, longest).await? {
+            TaskState::Failed { transient: true } => {
+                Err(StepError::Retry(PveError::TimedOut.to_string()))
+            }
+            TaskState::Failed { transient: false } => {
+                Err(failed(job, format!("{name} failed at Proxmox")).await)
+            }
+            TaskState::Ok | TaskState::Running => Ok(()),
+        }
+    }
+
+    /// How a task ended. If it takes `longest`, the job is tried again later, and
+    /// [`Self::settle`] waits for the task then.
+    async fn ended(
+        &self,
+        job: &mut Running,
+        proven: &Proven,
+        task: &Upid,
+        longest: Duration,
+    ) -> Result<TaskState, StepError> {
         let node = &proven.owned.expected().node;
+        let begun = Instant::now();
         loop {
             match proven.proxmox.task(node, task).await {
+                Ok(TaskState::Running) if begun.elapsed() >= longest => {
+                    return Err(StepError::Retry(STILL_BUSY.into()))
+                }
                 Ok(TaskState::Running) => tokio::time::sleep(self.0.machine_timing.task).await,
-                Ok(TaskState::Ok) => return Ok(()),
-                Ok(TaskState::Failed { transient: true }) => {
-                    return Err(StepError::Retry(PveError::TimedOut.to_string()))
-                }
-                Ok(TaskState::Failed { transient: false }) => {
-                    return Err(failed(job, format!("{name} failed at Proxmox")).await)
-                }
+                Ok(ended) => return Ok(ended),
                 Err(error) => return Err(refused(job, error.into()).await),
             }
         }
@@ -347,21 +372,13 @@ impl MachineWork {
                 .proxmox
                 .shutdown(&proven.owned, left.max(Duration::from_secs(1)));
             let task = self.call(job, call).await?;
-            let node = &proven.owned.expected().node;
-            loop {
-                match proven.proxmox.task(node, &task).await {
-                    Ok(TaskState::Running) => {
-                        tokio::time::sleep(self.0.machine_timing.task).await;
-                    }
-                    Ok(TaskState::Failed { transient: true }) => {
-                        return Err(StepError::Retry(PveError::TimedOut.to_string()))
-                    }
-                    // Failing is the usual way for it to say that the time was
-                    // not enough. Whether it was shows above.
-                    Ok(TaskState::Ok | TaskState::Failed { transient: false }) => break,
-                    Err(error) => return Err(refused(job, error.into()).await),
-                }
+            let longest = left + self.0.machine_timing.task_most;
+            let ended = self.ended(job, &proven, &task, longest).await?;
+            if ended == (TaskState::Failed { transient: true }) {
+                return Err(StepError::Retry(PveError::TimedOut.to_string()));
             }
+            // Failing otherwise is the usual way for it to say that the time was
+            // not enough. Whether it was shows above.
             tokio::time::sleep(self.0.machine_timing.look.min(left)).await;
         }
     }

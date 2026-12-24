@@ -1,7 +1,7 @@
 //! An admin makes the service forget a system whose VM it cannot remove.
 //! Nothing at Proxmox is touched.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::http::{Method, StatusCode};
 use serde_json::{json, Value};
@@ -14,10 +14,10 @@ mod common;
 use common::cases::{self, At};
 use common::creation::{with_addresses, Site, AWAY};
 use common::jobs::{age, ended, HOUR};
-use common::machine::soon;
+use common::machine::{soon, until};
 use common::managed::*;
 use common::proxmox::{How, FIRST, POOL, STORAGE};
-use common::{Client, Reply};
+use common::{process_id, wait_for_blocked, Client, Reply};
 
 async fn forget(client: &Client, system: SystemId, name: &str) -> Reply {
     let path = format!("/api/admin/systems/{}/forget", system.0);
@@ -314,7 +314,7 @@ async fn proxmox_must_be_out_of_reach_for_long_enough() {
     let system = site.created("box").await;
     asks(&site, Does::Delete, system).await;
     away(&site, How::LoseAnswer).await;
-    assert!(site.state().seen.away(site.platform) >= AWAY);
+    assert!(site.state().seen.away(site.platform, Instant::now()) >= AWAY);
     let reply = forget(&site.admin, system, "box").await;
     assert_eq!(reply.status, StatusCode::CONFLICT);
     assert!(is_waiting(&site, system).await);
@@ -347,12 +347,12 @@ async fn only_a_proxmox_that_does_not_answer_is_out_of_reach() {
         away(&site, how).await;
         refused(&format!("{how:?}")).await;
     }
-    // The list comes, and then nothing about the other's VM.
+    // The list comes, and the node answers, but nothing about the other's VM.
     site.proxmox
         .power_off(site.row(other).await.vmid.unwrap().get());
     for _ in 0..2 {
         site.proxmox.recover();
-        let next = site.proxmox.calls().len() + 2;
+        let next = site.proxmox.calls().len() + 3;
         site.proxmox.fail_from(next, How::LoseAnswer);
         reconcile::once(site.state()).await;
         tokio::time::sleep(AWAY).await;
@@ -396,5 +396,138 @@ async fn a_system_that_nobody_deletes_is_not_forgotten_while_proxmox_is_away() {
         assert_eq!(is_waiting(&site, system).await, is_stopped);
         assert!(is_there(&site, system).await);
     }
+    site.finish().await;
+}
+
+/// The platform's address leads to another member of the cluster.
+#[tokio::test]
+async fn a_platform_whose_node_is_dead_can_be_deleted() {
+    for step in ["check", "destroy"] {
+        let site = Site::new().await;
+        let system = site.created("box").await;
+        asks(&site, Does::Delete, system).await;
+        if step == "check" {
+            site.proxmox.kill_node();
+        } else {
+            let is_it = |call: &str| call.contains("DELETE");
+            site.proxmox
+                .on_first(is_it, |proxmox, _| proxmox.kill_node());
+        }
+        let worker = site.worker();
+        until_it_waits(&site, system, step).await;
+        reconcile::once(site.state()).await;
+        let shown = site.admin.get("/api/platforms").await.json()[0].clone();
+        assert!(shown["unreachable_since"].is_string(), "{step}: {shown}");
+        assert_eq!(shown["unreachable_node"], "node1", "{step}: {shown}");
+        let reply = forget(&site.admin, system, "box").await;
+        assert_eq!(reply.status, StatusCode::CONFLICT, "{step}");
+
+        looks(&site).await;
+        let reply = forget(&site.admin, system, "box").await;
+        assert_eq!(reply.status, StatusCode::OK, "{step}: {}", reply.text());
+        worker.stop().await;
+        let platform = format!("/api/platforms/{}", site.platform);
+        let reply = site.admin.send(Method::DELETE, &platform, None).await;
+        assert_eq!(reply.status, StatusCode::NO_CONTENT, "{step}");
+        site.finish().await;
+    }
+}
+
+/// Nobody has looked since, so it may answer again.
+#[tokio::test]
+async fn an_old_look_does_not_say_that_proxmox_is_out_of_reach() {
+    let site = Site::new().await;
+    away(&site, How::LoseAnswer).await;
+    let away = |later: u64| {
+        let now = Instant::now() + Duration::from_secs(later);
+        site.state().seen.away(site.platform, now)
+    };
+    assert!(away(0) >= AWAY);
+    assert!(away(170) >= AWAY);
+    assert_eq!(away(181), Duration::ZERO);
+    site.finish().await;
+}
+
+/// The service tries to stop it as long as its owner is blocked.
+#[tokio::test]
+async fn a_stop_that_the_service_asked_for_is_not_in_the_way() {
+    let site = Site::new().await;
+    let system = site.created("box").await;
+    replace(&site);
+    assert_eq!(does(&site, Does::Delete, system).await.0, "failed");
+    run(&site, "UPDATE users SET blocked = true WHERE NOT is_admin").await;
+    run(&site, "UPDATE machines SET wanted = 'running'").await;
+    reconcile::once(site.state()).await;
+    assert!(is_waiting(&site, system).await);
+    // Somebody else's is.
+    run(
+        &site,
+        "UPDATE jobs SET actor_label = 'ann' WHERE state = 'waiting'",
+    )
+    .await;
+    let reply = forget(&site.admin, system, "box").await;
+    assert_eq!(reply.status, StatusCode::CONFLICT);
+    assert!(
+        reply.text().contains("something else is being done"),
+        "{}",
+        reply.text()
+    );
+    run(
+        &site,
+        "UPDATE jobs SET actor_label = 'the service' WHERE state = 'waiting'",
+    )
+    .await;
+    let changes = site.proxmox.changes().len();
+    let reply = forget(&site.admin, system, "box").await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+    assert!(!is_waiting(&site, system).await);
+    let worker = site.worker();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    worker.stop().await;
+    assert_eq!(site.proxmox.changes().len(), changes);
+    site.finish().await;
+}
+
+const FAILED: &str =
+    "INSERT INTO jobs (id, system_id, system_label, kind, data, actor_label, state,
+        finished_at)
+    SELECT gen_random_uuid(), id, 'box', 'delete', '{}', 'ann', 'failed', clock_timestamp()
+    FROM systems";
+
+#[tokio::test]
+async fn a_system_that_is_forgotten_is_disconnected() {
+    let site = Site::new().await;
+    let system = site.created("box").await;
+    let hub = &site.state().hub;
+    until(|| hub.is_connected(system)).await;
+    run(&site, FAILED).await;
+    let reply = forget(&site.admin, system, "box").await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+    assert!(!hub.is_connected(system));
+    site.finish().await;
+}
+
+/// Whoever begins something has the system locked until it is saved.
+#[tokio::test]
+async fn what_is_begun_at_the_same_moment_is_seen() {
+    let site = Site::new().await;
+    let system = site.created("box").await;
+    run(&site, FAILED).await;
+    let mut tx = site.pool().begin().await.unwrap();
+    triple_c_web::systems::lock(&mut tx, system).await.unwrap();
+    let holder = process_id(&mut tx).await;
+    let begins = async {
+        wait_for_blocked(site.pool(), holder, 1).await;
+        let begun = FAILED.replace("'failed', clock_timestamp()", "'waiting', NULL");
+        let begun = begun.replace("'delete'", "'start'");
+        sqlx::query(sqlx::AssertSqlSafe(begun))
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+    };
+    let (reply, ()) = tokio::join!(forget(&site.admin, system, "box"), begins);
+    assert_eq!(reply.status, StatusCode::CONFLICT, "{}", reply.text());
+    assert!(is_there(&site, system).await);
     site.finish().await;
 }

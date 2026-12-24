@@ -334,6 +334,9 @@ pub struct MachineTiming {
     /// How long Proxmox must have been out of reach, without a break, before an
     /// admin can have a system forgotten that is still being deleted.
     pub away: Duration,
+    /// How long a job keeps its place among those that run while it waits for a
+    /// task at Proxmox. Then it lets others go first, and looks again later.
+    pub task_most: Duration,
 }
 
 impl Default for MachineTiming {
@@ -352,6 +355,7 @@ impl Default for MachineTiming {
             workspace: minutes(19),
             unproven: minutes(10),
             away: minutes(10),
+            task_most: minutes(1),
         }
     }
 }

@@ -27,6 +27,7 @@ use super::work::{
 use super::Machine;
 use crate::jobs::{self, Job, JobKind, Next, Phase, Running, StepError, To};
 use crate::proxmox::{Change, NotOurs, Power};
+use crate::reconcile;
 use crate::systems::{self, SystemId};
 
 const CHECK: &str = "check";
@@ -59,49 +60,57 @@ pub(super) fn limit(_: &Job) -> Option<Duration> {
 /// Whether an admin may have the system forgotten, with whatever VM it has, or
 /// why not: if its deletion has failed and nothing but stops came after it. Or
 /// if one is unfinished, in any step, while Proxmox `is_away`: it may be gone
-/// for good. **That deletion is given up here.** Whoever runs it finds that it
-/// is not theirs any more, and changes nothing after that; but a call that was
-/// made before may still take effect. The caller has locked the system.
+/// for good. **That deletion is given up here**, and so is a stop that nobody
+/// but the service asked for. Whoever runs it finds that it is not theirs any
+/// more, and changes nothing after that; but a call that was made before may
+/// still take effect. The caller has locked the system.
 pub(crate) async fn may_be_forgotten(
     tx: &mut Transaction<'_, Postgres>,
     system: SystemId,
     is_away: bool,
 ) -> anyhow::Result<Result<(), String>> {
     let job = jobs::unfinished(&mut **tx, system).await?;
-    if let Some(job) = job.filter(|job| job.kind == JobKind::Delete) {
-        if !is_away {
-            let waits = job.error.as_deref();
-            return Ok(Err(format!(
-                "the system is still being deleted. It can be forgotten only if that fails, or \
-                 if Proxmox does not answer for 10 minutes. So far: {}",
-                waits.unwrap_or("nothing has gone wrong")
-            )));
-        }
-        sqlx::query(
-            "UPDATE jobs SET state = 'failed', finished_at = clock_timestamp(), lease = NULL,
-                 lease_until = NULL
-             WHERE id = $1 AND state = 'waiting'",
+    let is_being_deleted = job.as_ref().is_some_and(|job| job.kind == JobKind::Delete);
+    if !is_being_deleted {
+        let may: Option<bool> = sqlx::query_scalar(
+            "SELECT kind = 'delete' AND state = 'failed'
+             FROM jobs WHERE system_id = $1 AND finished_at IS NOT NULL AND kind <> 'stop'
+             ORDER BY finished_at DESC LIMIT 1",
         )
-        .bind(job.id)
-        .execute(&mut **tx)
+        .bind(system)
+        .fetch_optional(&mut **tx)
         .await
-        .context("cannot give up a deletion")?;
-        return Ok(Ok(()));
+        .context("cannot look up a deletion")?;
+        if may != Some(true) {
+            let why = "a system can be forgotten only once its deletion has failed";
+            return Ok(Err(why.into()));
+        }
     }
-    let may: Option<bool> = sqlx::query_scalar(
-        "SELECT kind = 'delete' AND state = 'failed'
-             AND NOT EXISTS (SELECT 1 FROM jobs WHERE system_id = $1 AND state = 'waiting')
-         FROM jobs WHERE system_id = $1 AND finished_at IS NOT NULL AND kind <> 'stop'
-         ORDER BY finished_at DESC LIMIT 1",
+    let Some(job) = job else {
+        return Ok(Ok(()));
+    };
+    if is_being_deleted && !is_away {
+        let waits = job.error.as_deref();
+        return Ok(Err(format!(
+            "the system is still being deleted. It can be forgotten only if that fails, or if \
+             Proxmox or the platform's node does not answer for 10 minutes. So far: {}",
+            waits.unwrap_or("nothing has gone wrong")
+        )));
+    }
+    if !is_being_deleted && !(job.kind == JobKind::Stop && reconcile::is_service(&job.actor)) {
+        let why = "something else is being done with the system: wait until that has ended";
+        return Ok(Err(why.into()));
+    }
+    sqlx::query(
+        "UPDATE jobs SET state = 'failed', finished_at = clock_timestamp(), lease = NULL,
+             lease_until = NULL
+         WHERE id = $1 AND state = 'waiting'",
     )
-    .bind(system)
-    .fetch_optional(&mut **tx)
+    .bind(job.id)
+    .execute(&mut **tx)
     .await
-    .context("cannot look up a deletion")?;
-    Ok(match may {
-        Some(true) => Ok(()),
-        _ => Err("a system can be forgotten only once its deletion has failed".into()),
-    })
+    .context("cannot give up a job")?;
+    Ok(Ok(()))
 }
 
 /// What there is of the system's VM.

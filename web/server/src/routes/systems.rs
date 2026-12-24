@@ -409,8 +409,9 @@ pub async fn forget(
     systems::lock(&mut tx, system.id).await?;
     let machine = machines::find(&mut *tx, system.id).await?;
     let machine = machine.as_ref();
-    let is_away = machine
-        .is_some_and(|machine| state.seen.away(machine.platform) >= state.machine_timing.away);
+    let is_away = machine.is_some_and(|machine| {
+        state.seen.away(machine.platform, Instant::now()) >= state.machine_timing.away
+    });
     let may = machines::may_be_forgotten(&mut tx, system.id, is_away).await?;
     may.map_err(ApiError::Conflict)?;
     let left = json!({

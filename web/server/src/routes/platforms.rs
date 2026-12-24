@@ -39,6 +39,7 @@ pub async fn list(State(state): State<AppState>) -> Result<Json<Value>, ApiError
             let mut shown = shown(platform, &sizes);
             let seen = state.seen.of(platform.id);
             shown["unreachable_since"] = json!(seen.unreachable_since);
+            shown["unreachable_node"] = json!(seen.unreachable_node);
             shown["unknown_guests"] = json!(seen.unknown_guests);
             shown["out_of_sight"] = json!(seen.out_of_sight);
             shown

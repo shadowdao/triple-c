@@ -44,6 +44,7 @@ pub fn patient() -> MachineTiming {
         // For what is left of a clone that was killed.
         unproven: Duration::from_millis(500),
         away: AWAY,
+        task_most: NEVER,
     }
 }
 
