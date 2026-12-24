@@ -9,6 +9,7 @@
 //! first, so that such changes take turns. A transaction that also locks users
 //! does so before that.
 
+use std::collections::HashSet;
 use std::fmt;
 use std::net::IpAddr;
 
@@ -251,6 +252,20 @@ pub async fn list(
     .fetch_all(db)
     .await
     .context("cannot list systems")
+}
+
+/// Which of these there still are.
+pub async fn those_left(
+    db: impl PgExecutor<'_>,
+    systems: &[SystemId],
+) -> Result<HashSet<SystemId>> {
+    let ids: Vec<Uuid> = systems.iter().map(|system| system.0).collect();
+    let left: Vec<SystemId> = sqlx::query_scalar("SELECT id FROM systems WHERE id = ANY($1)")
+        .bind(ids)
+        .fetch_all(db)
+        .await
+        .context("cannot look which systems there are")?;
+    Ok(left.into_iter().collect())
 }
 
 /// Fails as a conflict if the owner has a system with this name.

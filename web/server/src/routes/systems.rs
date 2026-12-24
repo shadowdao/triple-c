@@ -1,6 +1,7 @@
 //! What owners do with their systems, and the little that admins do with those of
 //! others.
 
+use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
 use anyhow::Context;
@@ -67,8 +68,10 @@ async fn describe(state: &AppState, systems: Vec<Listed>) -> Result<Vec<Value>, 
     let jobs = jobs::unfinished_of(&state.pool, &ids).await?;
     let finished = jobs::last_finished_of(&state.pool, &ids).await?;
     let machines = machines::find_all(&state.pool, &ids).await?;
+    let gone = deleted_meanwhile(state, &ids, &jobs, &machines).await?;
     let now = Utc::now();
-    let each = systems.into_iter().map(|system| {
+    let there = systems.into_iter().filter(|one| !gone.contains(&one.id));
+    let each = there.map(|system| {
         let connected = state.hub.is_connected(system.id);
         let machine = machines.get(&system.id);
         let job = jobs.get(&system.id);
@@ -91,6 +94,24 @@ async fn describe(state: &AppState, systems: Vec<Listed>) -> Result<Vec<Value>, 
         })
     });
     Ok(each.collect())
+}
+
+/// Those of `systems` that were deleted after they were listed. They have neither
+/// a job nor a machine any more, as one that somebody enrolled by hand.
+async fn deleted_meanwhile(
+    state: &AppState,
+    systems: &[SystemId],
+    jobs: &HashMap<SystemId, Job>,
+    machines: &HashMap<SystemId, Machine>,
+) -> Result<HashSet<SystemId>, ApiError> {
+    let has_none = |id: &SystemId| !jobs.contains_key(id) && !machines.contains_key(id);
+    let mut bare: HashSet<SystemId> = systems.iter().copied().filter(has_none).collect();
+    if !bare.is_empty() {
+        let ids: Vec<SystemId> = bare.iter().copied().collect();
+        let left = systems::those_left(&state.pool, &ids).await?;
+        bare.retain(|id| !left.contains(id));
+    }
+    Ok(bare)
 }
 
 /// Whether there may be files on a machine that cannot be found now, or was not
@@ -805,9 +826,11 @@ pub async fn list_all(State(state): State<AppState>) -> Result<Json<Value>, ApiE
     let jobs = jobs::unfinished_of(&state.pool, &ids).await?;
     let finished = jobs::last_finished_of(&state.pool, &ids).await?;
     let machines = machines::find_all(&state.pool, &ids).await?;
+    let gone = deleted_meanwhile(&state, &ids, &jobs, &machines).await?;
     let mut leftovers = leftover::of(&state.pool, &ids).await?;
     let now = Utc::now();
-    let each = systems.into_iter().map(|system| {
+    let there = systems.into_iter().filter(|one| !gone.contains(&one.id));
+    let each = there.map(|system| {
         let id = system.id;
         let left = leftovers.remove(&id).unwrap_or_default().into_iter();
         let left = left.map(|left| {

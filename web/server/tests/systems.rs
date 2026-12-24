@@ -16,7 +16,7 @@ use common::enrol::{
     with_token,
 };
 use common::sign_in::{count, entries};
-use common::{add_user, Client};
+use common::{add_user, process_id, wait_for_blocked, Client};
 
 #[tokio::test]
 async fn others_systems_are_404_also_for_admins() {
@@ -106,6 +106,48 @@ async fn owners_see_their_systems_by_name() {
         assert_eq!(last_seen().await - first, TimeDelta::seconds(noted));
     }
 
+    common::drop_test_db(pool).await;
+}
+
+/// Its job and its machine are gone then, and it would look like one that is
+/// not connected.
+#[tokio::test]
+async fn a_system_that_is_deleted_while_it_is_looked_up_is_gone() {
+    let pool = common::test_db().await;
+    let router = router(common::state(pool.clone()));
+    let root = add_user(&pool, "root", true, &[]).await;
+    let client = Client::signed_in(&router, &pool, root).await;
+    add_system(&pool, root, "stays").await;
+    for (path, status) in [
+        ("/api/systems", StatusCode::OK),
+        ("/api/systems/{id}", StatusCode::NOT_FOUND),
+        ("/api/admin/systems", StatusCode::OK),
+    ] {
+        let system = add_system(&pool, root, "goes").await;
+        let path = path.replace("{id}", &system.0.to_string());
+        let mut tx = pool.begin().await.unwrap();
+        // It has found the system by then.
+        sqlx::query("LOCK TABLE jobs IN ACCESS EXCLUSIVE MODE")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let holder = process_id(&mut tx).await;
+        let (reply, ()) = tokio::join!(client.get(&path), async {
+            wait_for_blocked(&pool, holder, 1).await;
+            sqlx::query("DELETE FROM systems WHERE id = $1")
+                .bind(system)
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+        });
+        assert_eq!(reply.status, status, "{path}: {}", reply.text());
+        if status == StatusCode::OK {
+            let shown = reply.json();
+            assert_eq!(shown.as_array().unwrap().len(), 1, "{path}: {shown}");
+            assert_eq!(shown[0]["name"], "stays", "{path}");
+        }
+    }
     common::drop_test_db(pool).await;
 }
 
