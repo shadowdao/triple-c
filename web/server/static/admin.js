@@ -104,9 +104,9 @@ function isOther() {
 }
 
 // Offers what is saved now instead of what was entered.
-function offerSaved(error, problem, load, why = error.message) {
+function offerSaved(error, problem, load, why = error.message, rest = "What you have entered is still here.") {
   if (!error.isOther) return;
-  problem.textContent = `Nothing was saved: ${why}. What you have entered is still here. `;
+  problem.textContent = `Nothing was saved: ${why}. ${rest} `;
   addedButton(problem, "Load what is saved", "", load);
 }
 
@@ -601,7 +601,7 @@ function setOpen(platform) {
       const shown = current;
       // For the form on this page, which has to know that this was not somebody
       // else. Before it is sent, since the answer may be lost.
-      if (shown) shown.opened = !enabled;
+      if (shown) shown.opened = { enabled: !enabled, version: platform.version };
       let answer = null;
       try {
         answer = await replaceSettings(platform, () => ({ ...settingsOf(platform), enabled: !enabled }));
@@ -852,6 +852,7 @@ function addPlatformForm(place, platform, send, onSaved, onOther, isTokenLost = 
   const form = added(place, "form", "", "parts");
   const { settings, token, keep, name, enabled, isUnblocking } = addPlatformFields(form, platform);
   let hadToken = false;
+  const withoutToken = `The API token is not kept here: enter it again${platform ? ", or choose to keep the present one" : ""}.`;
   // Whether what was sent from here may be what is saved now.
   let mayBeOurs = false;
   // Without the token that was meant, saving must not look as if it were taken.
@@ -924,7 +925,8 @@ function addPlatformForm(place, platform, send, onSaved, onOther, isTokenLost = 
     if (error.isUnknown) mayBeOurs = true;
     if (error.isOther) {
       const why = mayBeOurs ? "it is not as it was, perhaps because your last try was saved after all" : error.message;
-      return offerSaved(error, problem, () => onOther(isTokenLost), why);
+      const rest = hadToken ? `What else you have entered is still here. ${withoutToken}` : undefined;
+      return offerSaved(error, problem, () => onOther(isTokenLost), why, rest);
     }
     if (error.isUnknown && !platform) {
       problem.textContent = `It is not known whether the platform was added: ${error.message}. Look at the list of platforms before you try again.`;
@@ -933,7 +935,7 @@ function addPlatformForm(place, platform, send, onSaved, onOther, isTokenLost = 
   form.addEventListener("notsaved", () => {
     if (!hadToken) return;
     loseToken();
-    parts.problem.append(` The API token is not kept here: enter it again${platform ? ", or choose to keep the present one" : ""}.`);
+    if (!parts.problem.textContent.includes(withoutToken)) parts.problem.append(` ${withoutToken}`);
   });
   end.append(parts.problem, parts.done, parts.button);
   added(end, "p", "It is checked at once. A check changes nothing in Proxmox.", "hint");
@@ -941,8 +943,10 @@ function addPlatformForm(place, platform, send, onSaved, onOther, isTokenLost = 
   const first = value();
   const remember = watch(form, value);
   // Takes in that somebody has opened or closed it here, if nothing else is
-  // different. Then the rest of the form is as good as before.
-  const follow = (now) => {
+  // different. Then the rest of the form is as good as before. `version` is what
+  // that was made from: another token does not show in the settings.
+  const follow = (now, version) => {
+    if (from.version !== version) return;
     if (!isSame({ ...settingsOf(from), enabled: now.enabled }, settingsOf(now))) return;
     from = now;
     enabled.checked = now.enabled;
@@ -1013,9 +1017,9 @@ function showPlatform(id) {
     return ({ platform: now, systems }) => {
       if (!now) return showGonePlatform();
       entitle(now.name);
-      if (now.enabled === current.opened) {
+      if (now.enabled === current.opened?.enabled) {
+        form.follow(now, current.opened.version);
         current.opened = null;
-        form.follow(now);
       }
       showState(now, systems, checks.get(id));
       sizes(now.sizes);

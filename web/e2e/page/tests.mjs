@@ -1598,6 +1598,26 @@ const TESTS = {
     await button(page, "Save settings").click();
     await sees(page, "Nothing was saved: it was changed meanwhile");
     check((await now()).max_running_memory_mib === memory - 1024, "the other change was undone");
+
+    // Nor is another token, which nobody is shown.
+    await page.reload();
+    await isIn(page, "Closed");
+    await field(form, "API token").fill(PLATFORM.token);
+    const { name, max_running_cores: cores } = await now();
+    const { version } = await now();
+    const newer = { ...PLATFORM, name, max_running_cores: cores, max_running_memory_mib: memory - 1024, enabled: false };
+    await api("PUT", path, newer);
+    check((await now()).version !== version, "the token is the same");
+    await button(page, "Refresh").click();
+    await until("the page has seen it", async () => (await page.evaluate(() => current.found.platform.version)) !== version);
+    await press("Open Home to users", "Open it", "Open to users");
+    await settled(page);
+    const puts = count(way, "PUT", path);
+    await button(page, "Save settings").click();
+    // The checkbox still says what it said, so nothing is asked.
+    await until("it is sent", () => count(way, "PUT", path) > puts);
+    await sees(page, "Nothing was saved: it was changed meanwhile, in another window or by somebody else. What else you have entered is still here.");
+    await sees(page, "The API token is not kept here: enter it again, or choose to keep the present one.");
   },
 
   async a_token_that_was_not_taken_is_not_forgotten(world) {
