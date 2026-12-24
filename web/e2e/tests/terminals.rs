@@ -11,6 +11,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use triple_c_web::agent::{AgentClient, AgentError, ExecSpec};
+use triple_c_web::finishing::{self, Address, Problem};
 use triple_c_web::git_access::{self, GitLogin};
 use triple_c_web::injection::Injected;
 use triple_c_web::terminals::{self, Kind, TerminalId};
@@ -595,4 +596,76 @@ async fn a_machine_is_set_up_in_a_terminal_that_stays() {
         (Kind::Setup, Some("Setup"))
     );
     assert!(soon(terminals::end(&client, id)).await.unwrap());
+}
+
+/// Answers one request like a program that waits for a browser, writes what it
+/// was sent to `/tmp/asked-PORT`, and ends.
+const LISTENER: &str = r#"
+import socket, sys
+address, port = sys.argv[1], int(sys.argv[2])
+family = socket.AF_INET6 if ":" in address else socket.AF_INET
+with socket.socket(family) as listening:
+    listening.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    listening.bind((address, port))
+    listening.listen()
+    print("listens", flush=True)
+    caller = listening.accept()[0]
+    asked = b""
+    while not asked.endswith(b"\r\n\r\n"):
+        asked += caller.recv(4096)
+    open(f"/tmp/asked-{port}", "wb").write(asked)
+    caller.sendall(b"HTTP/1.1 200 OK\r\n\r\n<p>" + b"Signed in. " * 5000)
+    caller.close()
+"#;
+
+/// Wherever a program listens, and nobody on the system sees the address.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a container of its own, see the top of the file"]
+async fn a_sign_in_is_finished_wherever_its_program_listens() {
+    assert_disposable();
+    let (client, _live) = connect(AGENT_TOKEN).await;
+    let none = soon(finishing::listeners(&client)).await.unwrap();
+    for (address, port) in [("127.0.0.1", 8250), ("::1", 8251), ("0.0.0.0", 8252)] {
+        let start = format!(
+            "python3 -c '{LISTENER}' {address} {port} > /tmp/listens-{port} 2>&1 &
+             until grep -q listens /tmp/listens-{port}; do sleep 0.1; done"
+        );
+        says(&client, &start).await;
+        let found = soon(finishing::listeners(&client)).await.unwrap();
+        let new: Vec<_> = found.keys().filter(|p| !none.contains_key(p)).collect();
+        assert_eq!(new, [&port], "{address}");
+
+        let given = format!("http://localhost:{port}/callback?code={MARKER}");
+        let given = Address::parse(&given).unwrap();
+        let watch = Watch::start();
+        let done = soon(finishing::finish(&client, &given, &found)).await;
+        let answer = done.unwrap_or_else(|problem| panic!("{address}: {problem:?}"));
+        assert_eq!(answer.status, 200);
+        assert!(
+            answer.text.starts_with("Signed in. Signed in."),
+            "{address}"
+        );
+        let expected = if address == "::1" {
+            "socat"
+        } else {
+            "terminals"
+        };
+        watch.assert_never(MARKER, expected);
+
+        let asked = says(&client, &format!("cat /tmp/asked-{port}")).await;
+        let start = format!("GET /callback?code={MARKER} HTTP/1.1\r\n");
+        assert!(asked.starts_with(&start), "{asked}");
+        // It has ended, so nothing listens. From then on neither way hangs.
+        says(
+            &client,
+            &format!("while pgrep -f 'asked-.* {port}$'; do sleep 0.1; done"),
+        )
+        .await;
+        let done = soon(finishing::finish(&client, &given, &found)).await;
+        assert_eq!(done, Err(Problem::Unreached), "{address}");
+        let found = soon(finishing::listeners(&client)).await.unwrap();
+        assert_eq!(found, none, "{address}");
+    }
+    // Nothing stays behind of the way to ::1.
+    says(&client, "while pgrep socat; do sleep 0.1; done").await;
 }

@@ -1585,6 +1585,10 @@ tests: `web/server` (the service), `web/connector` (runs on a system and dials o
 - **`compose.tls.example.yml` is the way to have the reverse proxy on another machine**: each side
   has a self-signed certificate that only the other knows. The HAProxy there must never add to
   `X-Forwarded-For`, or the service takes the proxy for every client.
+- **The address of a sign-in (`src/finishing.rs`) is a secret with a code in it**: never in a log, error,
+  `Debug` output, the database or a command on the system, and `/finish` sends nothing without a click.
+  `bao` and Claude Code listen on 127.0.0.1, which the agent's `/v1/tunnel` reaches; what listens on
+  `::1` only is reached by a `socat` that the agent runs.
 - **`static/vendor/` is unchanged from npm**, and `tests/page.rs` checks its `SHA256SUMS`. Only
   `/terminal` allows inline styles, which xterm.js needs; no page allows inline scripts.
 

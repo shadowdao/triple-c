@@ -699,6 +699,26 @@ If the service reaches its limit all the same, it is ended and started again: pe
 again by themselves, and nothing in the terminals is lost. If you made your `compose.yml` before that
 limit was in the example, add `mem_limit: 2g` to `web`.
 
+### Finish a sign-in
+
+Some programs sign in through the browser and wait for it on their own machine: `bao login -method=oidc`
+at `http://localhost:8250/oidc/callback`, Claude Code at a port that changes. On a system your browser
+cannot reach that, and ends at a page that it cannot open. Copy the whole address of that page, choose
+"Finish a sign-in" at the system or in its terminal, and paste it. The service calls the address on the
+system, once, and shows what the program answered. Whether you are signed in is said in the program's
+terminal: `bao` answers in the same way when it refuses.
+
+- Only `http` to `localhost`, `127.0.0.1` or `[::1]` is called, on a port where something listens, and
+  only for the owner of the system. Nothing of your browser goes with it, and no redirect is followed.
+- **The address has a code in it that signs in whoever has it**, for a short time and mostly once. The
+  service does not log or store it. The activity log records the system, the port and whether it went
+  well, as "failed" also for an answer of 400 and above.
+- `/finish#ADDRESS` takes an address as it is, and asks on which system to finish it. It sends nothing
+  before a click. Go on only if you began that sign-in: anybody can make such a link, and it could sign
+  your program in to an account of theirs. The page takes the address out of the browser's history, but
+  a browser may have noted it before that.
+- Two can be finished at once on a system, and 10 a minute by a user, who has 30 changes in all.
+
 ## Rebuild a system
 
 A rebuild gives a system a new machine with the same files: for a new workspace image, a new
@@ -1292,11 +1312,16 @@ the tests in a container on a network of its own, and name that network in `TCW_
 A fourth, `live_proxmox`, makes VMs on a real Proxmox. It does nothing unless it is told which: the top
 of `server/tests/live_proxmox.rs` says how, and which rules it keeps.
 
+`e2e/tests/sign_in.rs` finishes a real `bao login` in a container of the workspace image, and calls the
+listener of Claude Code. It is run by hand: the top of the file says how.
+
 To run the service on your machine, use `TCW_PUBLIC_URL=http://localhost:8080`; the provider then
 needs `http://localhost:8080/auth/callback` as a redirect URI.
 
 The pages are plain files in `server/static/`, with no build step. `app.css` has the look of all of
 them, as custom properties that share their names with the desktop app's. `shell.js` is for the top of
 every page for signed-in users; a new part of the service gets a link in that page's `<nav>`.
-`/terminal` has three more, which share their names: `terminal.js` attaches to terminals, `systems.js`
-has the list of systems, and `manage.js` has the form for a new one and the settings of one.
+`/terminal` has four more, which share their names: `terminal.js` attaches to terminals, `systems.js`
+has the list of systems, `manage.js` has the form for a new one and the settings of one, and
+`sign-in.js` finishes sign-ins. `/finish` uses that too; its `finish.js` runs before all else, to take
+the address out of the page's.
