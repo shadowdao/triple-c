@@ -11,7 +11,7 @@ use std::time::Duration;
 use anyhow::Context;
 use sqlx::{Postgres, Transaction};
 
-use super::work::{failed, internal, note, noted, MachineWork, Off, Tried};
+use super::work::{failed, internal, note, noted, MachineWork, Off, Tried, Unused};
 use super::{Machine, Power, Wanted};
 use crate::jobs::{Job, Next, Phase, Running, StepError, To};
 use crate::proxmox::Marks;
@@ -124,7 +124,7 @@ impl MachineWork {
         let machine = self.machine(job.system).await?;
         let os = machine.os_volume.as_ref();
         let os = os.ok_or_else(|| StepError::Fail("the machine has no OS disk".into()))?;
-        if self.runs(job, &machine, os, None).await? {
+        if self.runs(job, &machine, os, Unused::Any).await? {
             let tx = self.saved(job.system, Power::Running).await?;
             return Ok(Next {
                 tx: Some(tx),

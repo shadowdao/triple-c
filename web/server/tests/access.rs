@@ -129,7 +129,7 @@ async fn fixture_for(
             };
             (path.replace("{id}", &system.0.to_string()), body)
         }
-        "/api/systems/{id}/start" | "/api/systems/{id}/stop" => {
+        "/api/systems/{id}/start" | "/api/systems/{id}/stop" | "/api/systems/{id}/rebuild" => {
             let name = Uuid::new_v4().simple().to_string();
             let system = add_system(pool, owner, &name).await;
             add_machine(pool, system).await;

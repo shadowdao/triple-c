@@ -9,6 +9,7 @@ use serde_json::{json, Value};
 use triple_c_web::jobs::{enqueue, JobKind};
 use triple_c_web::machines::MachineTiming;
 use triple_c_web::platforms;
+use triple_c_web::systems;
 
 mod common;
 
@@ -19,7 +20,7 @@ use common::jobs::{actor, ended, expire_leases};
 use common::machine::{soon, until};
 use common::proxmox::{How, BRIDGE, FIRST, POOL, STORAGE, TEMPLATE};
 use common::sign_in::entries;
-use common::{add_user, Client};
+use common::{add_user, process_id, wait_for_blocked, Client};
 
 const SHORT: Duration = Duration::from_millis(50);
 /// The number of the call, among those of a job, that asks for the clone.
@@ -45,7 +46,7 @@ async fn a_user_creates_a_vm_and_types_in_its_terminal() {
     let worker = site.worker();
     assert_eq!(ended(site.pool(), system).await, ("done".into(), None));
 
-    let shown = site.shown(system).await;
+    let mut shown = site.shown(system).await;
     assert_eq!(
         (&shown["state"], &shown["connected"]),
         (&json!("running"), &json!(true))
@@ -55,6 +56,8 @@ async fn a_user_creates_a_vm_and_types_in_its_terminal() {
         (&Value::Null, &Value::Null)
     );
     let list = ann.get("/api/systems").await.json();
+    // Only for whoever looks at one.
+    shown.as_object_mut().unwrap().remove("rebuild_warning");
     assert_eq!(list, json!([shown]));
     site.assert_whole(system, FIRST, "").await;
     let config = site.proxmox.config(FIRST);
@@ -743,6 +746,57 @@ async fn a_machine_that_does_not_come_up_is_removed_and_says_why() {
         assert_eq!(site.row(system).await.failure, Some(error));
         site.finish().await;
     }
+}
+
+/// Whether that is before the job makes a token, or while it does.
+#[tokio::test]
+async fn a_disconnect_wins_over_the_token_of_a_creation() {
+    for is_at_work in [false, true] {
+        let site = Site::new().await;
+        let system = site.create("box").await;
+        let mut tx = site.pool().begin().await.unwrap();
+        let holder = process_id(&mut tx).await;
+        systems::revoke_all(&mut tx, system).await.unwrap();
+        let worker = match is_at_work {
+            true => {
+                let worker = site.worker();
+                // It waits for the lock to make a token.
+                wait_for_blocked(site.pool(), holder, 1).await;
+                tx.commit().await.unwrap();
+                worker
+            }
+            false => {
+                tx.commit().await.unwrap();
+                site.worker()
+            }
+        };
+        let (state, error) = ended(site.pool(), system).await;
+        worker.stop().await;
+        assert_eq!(state, "failed", "{is_at_work}");
+        assert!(error.unwrap().contains("disconnected"), "{is_at_work}");
+        assert_eq!(site.inside.lock().unwrap().files.len(), 0);
+        site.assert_nothing(system, "disconnected").await;
+        site.finish().await;
+    }
+}
+
+/// Not only when the VM would get another token.
+#[tokio::test]
+async fn a_creation_that_waits_for_its_machine_ends_with_a_disconnect() {
+    let site = Site::new().await;
+    site.inside.lock().unwrap().ignores = usize::MAX;
+    let system = site.create("box").await;
+    let worker = site.worker();
+    until(|| !site.inside.lock().unwrap().files.is_empty()).await;
+    let path = format!("/api/systems/{}/disconnect", system.0);
+    let reply = site.setup.ann().await.send(Method::POST, &path, None).await;
+    assert_eq!(reply.status, StatusCode::NO_CONTENT);
+    let (state, error) = ended(site.pool(), system).await;
+    worker.stop().await;
+    assert_eq!(state, "failed");
+    assert!(error.unwrap().contains("disconnected"));
+    site.assert_nothing(system, "").await;
+    site.finish().await;
 }
 
 #[tokio::test]

@@ -30,6 +30,7 @@ pub mod machine;
 pub mod managed;
 pub mod provider;
 pub mod proxmox;
+pub mod rebuild;
 pub mod sign_in;
 pub mod terminals;
 

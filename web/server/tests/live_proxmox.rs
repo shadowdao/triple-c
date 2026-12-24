@@ -1,6 +1,7 @@
 //! A VM from nothing on a real Proxmox: checks what the plan only assumes of
-//! Proxmox, creates a system, works in its terminal, stops, starts and deletes
-//! the system, and removes everything else. It runs only when asked for, and only with leave of
+//! Proxmox, creates a system, works in its terminal, stops and starts it, rebuilds
+//! it twice, of which the second time cannot work, deletes it, and removes
+//! everything else. It runs only when asked for, and only with leave of
 //! whoever owns the Proxmox:
 //!
 //! ```sh
@@ -74,14 +75,15 @@ use std::time::{Duration, Instant};
 use axum::http::{Method, StatusCode};
 use futures_util::FutureExt;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use tokio::time::sleep;
 use tokio_tungstenite::tungstenite::Message;
 use triple_c_web::jobs::JobTiming;
-use triple_c_web::machines::{self, MachineTiming, MachineWork};
+use triple_c_web::machines::{self, leftover, MachineTiming, MachineWork};
 use triple_c_web::platforms::{self, Platform, REQUIRED_ON_POOL};
 use triple_c_web::proxmox::{
     self, ApiToken, Change, Expected, Marks, NodeName, NotOurs, Number, Power, Proxmox, PveError,
-    TaskState, Upid, Vmid,
+    TaskState, Upid, Vmid, VolumeId,
 };
 use triple_c_web::systems::SystemId;
 use url::Url;
@@ -91,7 +93,7 @@ mod common;
 
 use common::creation::{patient, run_vms};
 use common::gate::{Behind, Gate, Rules, RULES};
-use common::jobs::{quick, Worker};
+use common::jobs::{age, quick, Worker};
 use common::journal::{Entry, Journal, MADE};
 use common::proxmox::{vmid, FakeProxmox, API_TOKEN, BRIDGE, NODE, POOL, STORAGE, TEMPLATE};
 use common::terminals::Setup;
@@ -101,6 +103,11 @@ const IMAGE: &str = "ghcr.io/shadowdao/triple-c-sandbox:latest";
 const PROXY_IMAGE: &str = "haproxy:3.2";
 /// More than the steps of a creation may take together.
 const CREATION: Duration = Duration::from_secs(60 * 60);
+/// More than those of a rebuild, and of going back, may take.
+const REBUILD: Duration = Duration::from_secs(80 * 60);
+/// What the files in the workspace and in the home go up to.
+const WORKSPACE: u32 = 2_000_000;
+const HOME: u32 = 300_000;
 /// Then the test has failed, and cleans up.
 const LONGEST: Duration = Duration::from_secs(2 * 60 * 60);
 /// How long anything else may take.
@@ -413,6 +420,133 @@ impl Live {
         self.says(what);
     }
 
+    async fn machine(&self, system: SystemId) -> machines::Machine {
+        let machine = machines::find(&self.setup.pool, system).await;
+        machine.unwrap().unwrap()
+    }
+
+    /// The disk that a rebuild has left is destroyed, as the service does it by
+    /// itself. A second try is due after a minute.
+    async fn clean_up(&self, system: SystemId) {
+        let state = &self.setup.state;
+        let is_gone = async || {
+            leftover::once(state).await;
+            let left = leftover::of(&state.pool, &[system]).await.unwrap();
+            left.is_empty()
+        };
+        self.until("what the rebuild has left is gone", is_gone)
+            .await;
+    }
+
+    /// The disks that the VM has, that none is in a slot where nobody expects it,
+    /// and that the VM is protected.
+    async fn disks(&self, system: SystemId) -> [VolumeId; 2] {
+        let machine = self.machine(system).await;
+        let node = &self.platform.node;
+        let config = self.proxmox.config(node, machine.vmid.unwrap()).await;
+        let config = config.unwrap();
+        let disks = ["scsi0", "scsi1"].map(|slot| config.volume(slot).cloned().unwrap());
+        assert_eq!(config.unused.len(), 0, "{:?}", config.unused);
+        assert!(!config.has_pending_disk() && config.is_protected);
+        assert_eq!(machine.os_volume.as_ref(), Some(&disks[0]));
+        assert_eq!(machine.data_volume.as_ref(), Some(&disks[1]));
+        disks
+    }
+
+    /// Asks for a rebuild, and waits until it is over. If `gives_up`, the new
+    /// machine gets all the time that it has, but nobody waits for that. Says
+    /// what the owner is told.
+    async fn rebuild(&self, ann: &Client, system: SystemId, gives_up: bool) -> Value {
+        let path = format!("/api/systems/{}", system.0);
+        let rebuild = format!("{path}/rebuild");
+        let reply = ann.send(Method::POST, &rebuild, None).await;
+        assert_eq!(reply.status, StatusCode::ACCEPTED, "{}", reply.text());
+        let (start, mut last, mut looked) = (Instant::now(), String::new(), 0);
+        loop {
+            let shown = ann.get(&path).await.json();
+            let now = format!("{} {}", shown["state"], shown["step"]);
+            if now != last {
+                self.says(&now);
+                last = now;
+            }
+            if shown["state"] != "rebuilding" {
+                return shown;
+            }
+            assert!(start.elapsed() < REBUILD, "it takes too long");
+            if gives_up && shown["step"] == "verify" {
+                looked += 1;
+                // It has tried to get its image by then.
+                if looked == 60 {
+                    let time = self.setup.state.machine_timing.workspace;
+                    age(&self.setup.pool, system, time).await;
+                }
+            }
+            sleep(self.timing.poll).await;
+        }
+    }
+
+    /// Whether the files in the workspace and the home are what
+    /// [`Self::write_files`] wrote.
+    async fn has_its_files(&self, ann: &Client, system: SystemId, echoes: bool) {
+        // Shown without the file's name, so that it is not what was typed.
+        let sums = "sha256sum < /workspace/data; sha256sum < ~/data";
+        let (first, second) = (sum(WORKSPACE), sum(HOME));
+        for answer in [first, second] {
+            let answer = if echoes { sums.into() } else { answer };
+            self.work(ann, system, sums, &answer).await;
+        }
+    }
+
+    async fn write_files(&self, ann: &Client, system: SystemId, echoes: bool) {
+        let command =
+            format!("seq {WORKSPACE} > /workspace/data; seq {HOME} > ~/data; echo is-$((40+2))");
+        let answer = if echoes { "seq" } else { "is-42" };
+        self.work(ann, system, &command, answer).await;
+    }
+
+    async fn is_up(&self, ann: &Client, system: SystemId) {
+        let path = format!("/api/systems/{}/terminals", system.0);
+        let is_up = async || ann.get(&path).await.status == StatusCode::OK;
+        self.until("its workspace is up", is_up).await;
+    }
+
+    /// Another machine with the same files, and then one that never comes up, so
+    /// that the one before it is put back.
+    async fn rebuild_twice(&self, ann: &Client, system: SystemId, echoes: bool) {
+        self.write_files(ann, system, echoes).await;
+        self.has_its_files(ann, system, echoes).await;
+        let first = self.disks(system).await;
+
+        let shown = self.rebuild(ann, system, false).await;
+        assert_eq!(shown["state"], "running", "{}", shown["error"]);
+        assert_eq!(shown["error"], Value::Null);
+        self.is_up(ann, system).await;
+        let left = leftover::of(&self.setup.pool, &[system]).await.unwrap();
+        assert_eq!(left[&system].len(), 1);
+        assert_eq!(left[&system][0].volume, first[0].as_str());
+        self.clean_up(system).await;
+        let second = self.disks(system).await;
+        assert_ne!(first[0], second[0]);
+        assert_eq!(first[1], second[1]);
+        self.has_its_files(ann, system, echoes).await;
+        self.says("it is rebuilt, and has its files");
+
+        let image = format!("{}-does-not-exist", self.platform.image);
+        sqlx::query("UPDATE platforms SET image = $1")
+            .bind(image)
+            .execute(&self.setup.pool)
+            .await
+            .unwrap();
+        let shown = self.rebuild(ann, system, true).await;
+        let error = shown["error"].as_str().unwrap_or_default();
+        assert!(error.contains("workspace did not come up"), "{error}");
+        self.is_up(ann, system).await;
+        self.clean_up(system).await;
+        assert_eq!(self.disks(system).await, second);
+        self.has_its_files(ann, system, echoes).await;
+        self.says("it is as before the rebuild that failed, and has its files");
+    }
+
     /// Ann asks for something to be done with her system.
     async fn ask(&self, ann: &Client, method: Method, path: &str, body: Option<Value>) {
         let reply = ann.send(method, path, body).await;
@@ -486,13 +620,10 @@ impl Live {
         self.says("a terminal works");
         self.restart(&ann, system).await;
         let (command, answer) = answers("echo again-$(cat /workspace/kept)", "again-live-42");
-        let is_up = async || {
-            let path = format!("/api/systems/{}/terminals", system.0);
-            ann.get(&path).await.status == StatusCode::OK
-        };
-        self.until("its workspace is up", is_up).await;
+        self.is_up(&ann, system).await;
         self.work(&ann, system, command, answer).await;
         self.says("and still has its files");
+        self.rebuild_twice(&ann, system, echoes).await;
         self.delete(&ann, system).await;
         facts
     }
@@ -628,6 +759,16 @@ impl Cleaner {
         });
         Ok(ours.map(|guest| guest.vmid.get()).collect())
     }
+}
+
+/// The checksum of what `seq` writes.
+fn sum(last: u32) -> String {
+    let mut sum = Sha256::new();
+    for number in 1..=last {
+        sum.update(format!("{number}\n"));
+    }
+    let bytes = sum.finalize();
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 async fn add(admin: &Client, path: &str, fields: Value) -> Uuid {

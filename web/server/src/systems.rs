@@ -560,6 +560,89 @@ pub async fn activate(
     Ok(true)
 }
 
+/// Revokes the system's pending credentials and cancels its unused tokens, so
+/// that whoever enrols from now on is the machine that is made next. Says which
+/// were revoked: their connections are to be ended once `tx` is committed.
+pub async fn revoke_pending(
+    tx: &mut Transaction<'_, Postgres>,
+    system: SystemId,
+) -> Result<Vec<CredentialId>> {
+    lock(tx, system).await?;
+    sqlx::query("DELETE FROM enrolments WHERE system_id = $1 AND credential_id IS NULL")
+        .bind(system)
+        .execute(&mut **tx)
+        .await
+        .context("cannot cancel enrolments")?;
+    sqlx::query_scalar(
+        "UPDATE credentials SET state = 'revoked' WHERE system_id = $1 AND state = 'pending'
+         RETURNING id",
+    )
+    .bind(system)
+    .fetch_all(&mut **tx)
+    .await
+    .context("cannot revoke credentials")
+}
+
+/// Revokes this credential, whatever it is good for. Its connection is to be
+/// ended once `tx` is committed.
+pub async fn revoke(tx: &mut Transaction<'_, Postgres>, credential: CredentialId) -> Result<()> {
+    let system: Option<SystemId> =
+        sqlx::query_scalar("SELECT system_id FROM credentials WHERE id = $1")
+            .bind(credential)
+            .fetch_optional(&mut **tx)
+            .await
+            .context("cannot look up a credential")?;
+    let Some(system) = system else {
+        return Ok(());
+    };
+    lock(tx, system).await?;
+    sqlx::query("UPDATE credentials SET state = 'revoked' WHERE id = $1")
+        .bind(credential)
+        .execute(&mut **tx)
+        .await
+        .context("cannot revoke a credential")?;
+    Ok(())
+}
+
+pub async fn is_owner_blocked(db: impl PgExecutor<'_>, system: SystemId) -> Result<bool> {
+    let query = "SELECT u.blocked FROM systems s JOIN users u ON u.id = s.owner_id WHERE s.id = $1";
+    let is_blocked: Option<bool> = sqlx::query_scalar(query)
+        .bind(system)
+        .fetch_optional(db)
+        .await
+        .context("cannot look whether an owner is blocked")?;
+    Ok(is_blocked.unwrap_or(false))
+}
+
+/// Whether nobody shut the system out since it had `active` as its active
+/// credential. If it had none, a token was made for it then, used or not, and
+/// only [`revoke_all`] leaves a system without any.
+///
+/// So **whoever makes a token for a job asks this first, in the same transaction
+/// and with the system locked**. A token made later would hide that it was shut
+/// out.
+pub async fn is_let_in(
+    db: impl PgExecutor<'_>,
+    system: SystemId,
+    active: Option<CredentialId>,
+) -> Result<bool> {
+    let query = match active {
+        Some(_) => {
+            "SELECT EXISTS (SELECT 1 FROM credentials
+                            WHERE system_id = $1 AND id = $2 AND state = 'active')"
+        }
+        None => {
+            "SELECT EXISTS (SELECT 1 FROM enrolments WHERE system_id = $1 AND $2::uuid IS NULL)"
+        }
+    };
+    sqlx::query_scalar(query)
+        .bind(system)
+        .bind(active)
+        .fetch_one(db)
+        .await
+        .context("cannot look up credentials")
+}
+
 /// Revokes every credential of the system and removes its tokens. Says how
 /// many credentials were revoked.
 pub async fn revoke_all(tx: &mut Transaction<'_, Postgres>, system: SystemId) -> Result<u64> {

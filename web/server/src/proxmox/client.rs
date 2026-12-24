@@ -207,6 +207,22 @@ impl Proxmox {
         Err(PveError::TimedOut)
     }
 
+    /// Whether there is any snapshot of the VM: Proxmox destroys no volume that
+    /// one has. The `parent` in the configuration does not tell, since it is gone
+    /// once the first of several is deleted.
+    pub async fn has_snapshots(&self, owned: &Owned) -> Result<bool, PveError> {
+        let expected = owned.expected();
+        let vmid = expected.vmid.to_string();
+        let path = ["nodes", expected.node.as_str(), "qemu", &vmid, "snapshot"];
+        let answer = self.get(&path, &[]).await?;
+        let listed = answer.as_array().ok_or_else(|| broken("the snapshots"))?;
+        // The VM as it is now is always among them.
+        match listed.iter().any(|one| one["name"] == "current") {
+            true => Ok(listed.len() > 1),
+            false => Err(broken("the snapshots")),
+        }
+    }
+
     /// Whether the VM runs at this moment.
     pub async fn power(&self, node: &NodeName, vmid: Vmid) -> Result<Power, PveError> {
         let vmid = vmid.to_string();

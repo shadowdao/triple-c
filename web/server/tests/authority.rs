@@ -24,6 +24,7 @@ mod common;
 
 use common::creation::Site;
 use common::enrol::{add_system, authenticate, enrol, with_credential};
+use common::rebuild::in_use;
 use common::sign_in::count;
 use common::terminals::Setup;
 use common::{add_user, process_id, send, wait_for_blocked, Client, Reply, COOKIE, ORIGIN};
@@ -497,6 +498,39 @@ async fn disconnecting_a_system_needs_authority_when_it_is_done() {
         assert!(found.is_some(), "{lose}");
 
         common::drop_test_db(pool).await;
+    }
+}
+
+#[tokio::test]
+async fn rebuilding_a_system_needs_authority_when_it_is_done() {
+    for (lose, status) in [
+        ("UPDATE users SET blocked = true", StatusCode::UNAUTHORIZED),
+        ("DELETE FROM sessions", StatusCode::UNAUTHORIZED),
+        (
+            "UPDATE systems SET owner_id = (SELECT id FROM users WHERE subject = 'bob')",
+            StatusCode::NOT_FOUND,
+        ),
+    ] {
+        let (site, system) = in_use(|_| {}).await;
+        add_user(site.pool(), "bob", false, &[]).await;
+        let ann = site.setup.ann().await;
+        let row = site.row(system).await;
+        let entries = count(site.pool(), "activity").await;
+
+        let path = format!("/api/systems/{}/rebuild", system.0);
+        let pending = Pending::start(&site.setup.router, &ann, Method::POST, path).await;
+        sqlx::query(sqlx::AssertSqlSafe(lose.to_owned()))
+            .execute(site.pool())
+            .await
+            .unwrap();
+        let reply = pending.finish("").await;
+
+        assert_eq!(reply.status, status, "{lose}");
+        assert_eq!(count(site.pool(), "activity").await, entries, "{lose}");
+        // The creation's.
+        assert_eq!(count(site.pool(), "jobs").await, 1, "{lose}");
+        assert_eq!(site.row(system).await, row, "{lose}");
+        site.finish().await;
     }
 }
 

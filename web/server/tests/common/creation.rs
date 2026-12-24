@@ -1,12 +1,12 @@
 //! A platform where users create systems: the running service, a Proxmox whose
 //! VMs do what the template's programs do, and workers for the jobs.
 
-use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::http::{Method, StatusCode};
+use axum::Router;
 use serde_json::{json, Value};
 use sqlx::PgPool;
 use triple_c_web::jobs::JobTiming;
@@ -17,12 +17,16 @@ use uuid::Uuid;
 
 use super::enrol::{new_credential, with_credential, with_token};
 use super::jobs::{ended, quick, Worker};
-use super::machine::{try_dial, Agent, Machine};
+use super::machine::{serving, try_dial, Agent, Machine};
 use super::proxmox::{FakeProxmox, Started, FIRST, STORAGE, TEMPLATE};
 use super::terminals::Setup;
 use super::{add_user, Client, Reply};
 
+/// What an image has in its name that VMs do not find.
+pub const NO_IMAGE: &str = "does-not-exist";
 pub const ENROL_FILE: &str = "/run/triple-c/enrol/enrol.json";
+/// Where the connector keeps its credential, on the OS disk.
+const CREDENTIAL_FILE: &str = "/var/lib/triple-c/credential";
 /// Longer than any test, and than what tests let pass.
 const NEVER: Duration = Duration::from_secs(7 * 24 * 3600);
 
@@ -40,6 +44,8 @@ pub fn patient() -> MachineTiming {
         token: NEVER,
         enrol: NEVER,
         shutdown: Duration::from_secs(90),
+        unanswered: Duration::ZERO,
+        clean_up: Duration::from_secs(120),
         workspace: NEVER,
         set_up: NEVER,
         // For what is left of a clone that was killed.
@@ -60,8 +66,6 @@ pub fn with_addresses(platform: &mut Value) {
 /// What the VMs have, and what is wrong with them.
 #[derive(Default)]
 pub struct Inside {
-    /// The credential on each OS disk.
-    credentials: BTreeMap<String, String>,
     /// Every `enrol.json` that a VM has read.
     pub files: Vec<Value>,
     /// So many files are deleted without a word, as if they were bad.
@@ -295,13 +299,12 @@ pub fn run_vms(proxmox: &FakeProxmox, setup: &Setup) -> Arc<Mutex<Inside>> {
 /// What the template's programs do in a VM: enrol with each file that comes, and
 /// stay connected with the credential, which is on the OS disk. A connection
 /// that ends is made again, and a token that is refused is left out.
-async fn run_vm(started: Started, address: SocketAddr, agent: Agent, inside: Arc<Mutex<Inside>>) {
+async fn run_vm(started: Started, address: SocketAddr, well: Agent, inside: Arc<Mutex<Inside>>) {
     let off = started.off.clone();
     let work = async {
-        let Some(disk) = started.proxmox.volume(started.vmid, "scsi0") else {
-            return;
-        };
-        let known = inside.lock().unwrap().credentials.get(&disk).cloned();
+        let known = started.proxmox.file(started.vmid, CREDENTIAL_FILE);
+        // The workspace goes with the VM, and is the image of the last file.
+        let mut agent = in_workspace(&started, &well);
         let mut last = None;
         if known.is_some() {
             last = started.proxmox.file(started.vmid, ENROL_FILE);
@@ -320,6 +323,10 @@ async fn run_vm(started: Started, address: SocketAddr, agent: Agent, inside: Arc
             }
             tokio::time::sleep(Duration::from_millis(2)).await;
             let file = started.proxmox.file(started.vmid, ENROL_FILE);
+            // It may be from another disk that the VM has got since.
+            if started.off.is_cancelled() {
+                return;
+            }
             if file == last {
                 continue;
             }
@@ -339,15 +346,16 @@ async fn run_vm(started: Started, address: SocketAddr, agent: Agent, inside: Arc
                 tokio::time::sleep(Duration::from_millis(1)).await;
             }
             drop(machine.take());
-            let saved = inside.lock().unwrap().credentials.get(&disk).cloned();
+            agent = in_workspace(&started, &well);
+            let saved = started.proxmox.file(started.vmid, CREDENTIAL_FILE);
             let mine = saved.clone().filter(|_| !forgets);
             let mine = mine.unwrap_or_else(new_credential);
             let authorization = with_token(file["token"].as_str().unwrap(), &mine);
             credential = match connect(address, &authorization, &agent).await {
                 Ok(new) => {
                     machine = new;
-                    let mut inside = inside.lock().unwrap();
-                    inside.credentials.insert(disk.clone(), mine.clone());
+                    let proxmox = &started.proxmox;
+                    proxmox.put_file(started.vmid, CREDENTIAL_FILE, &mine);
                     Some(mine)
                 }
                 Err(Refused) => saved,
@@ -357,6 +365,15 @@ async fn run_vm(started: Started, address: SocketAddr, agent: Agent, inside: Arc
     tokio::select! {
         () = off.cancelled() => {}
         () = work => {}
+    }
+}
+
+/// `well`, unless the image that the VM was told to run does not exist.
+fn in_workspace(started: &Started, well: &Agent) -> Agent {
+    let file = started.proxmox.file(started.vmid, ENROL_FILE);
+    match file.is_some_and(|file| file.contains(NO_IMAGE)) {
+        true => serving(Router::new()),
+        false => well.clone(),
     }
 }
 
