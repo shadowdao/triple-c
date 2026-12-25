@@ -189,6 +189,9 @@ const isSecret = async (page, input) => {
   check((await input.inputValue()) === "", "it stays in a page that is left");
 };
 
+// The version of some limits is no other's.
+const noVersion = ({ version, ...limits }) => limits;
+
 // Of API tokens.
 const levelOf = (page, area) => page.getByRole("combobox", { name: area, exact: true });
 const tokenIn = (page) => page.locator("code").textContent();
@@ -2542,7 +2545,7 @@ const TESTS = {
     };
     const isNow = async (...all) => {
       const { groups } = await api("GET", "/api/limits");
-      check(JSON.stringify(inOrder(groups)) === JSON.stringify(inOrder(all)), JSON.stringify(groups));
+      check(JSON.stringify(inOrder(groups.map(noVersion))) === JSON.stringify(inOrder(all)), JSON.stringify(groups));
     };
     await isNow(wanted);
     await sees(page, "5 systems, 16 processor cores, 32 GB memory, 400 GB disks, 1 size. Group developers.");
@@ -2638,7 +2641,7 @@ const TESTS = {
     const { way, api } = world;
     way.session = process.env.ADMIN_SESSION;
     const ann = (await api("GET", "/api/users")).find(({ label }) => label === "ann@example.com").id;
-    const usual = (await api("GET", "/api/limits")).default;
+    const usual = noVersion((await api("GET", "/api/limits")).default);
     const cores = async (page, wanted) =>
       check((await field(page, "Processor cores").inputValue()) === String(wanted), `not ${wanted} cores`);
     const open = async (text) => {
@@ -2683,7 +2686,7 @@ const TESTS = {
     const { way, api } = world;
     const page = await openAsAdmin(world, "#limits");
     const long = "x".repeat(100);
-    const usual = (await api("GET", "/api/limits")).default;
+    const usual = noVersion((await api("GET", "/api/limits")).default);
     for (const group of ["developers", `cn=${long}`]) {
       await api("PUT", `/api/limits/groups?group=${encodeURIComponent(group)}`, { ...usual, name: group === "developers" ? long : null });
     }
@@ -2752,7 +2755,7 @@ const TESTS = {
       ["/api/limits/groups?group=developers", "developers", { name: null }],
       [`/api/users/${ann}/limits`, "ann@example.com", {}],
     ]) {
-      const set = (more) => api("PUT", path, { ...before.default, max_systems: 2, ...own, ...more });
+      const set = (more) => api("PUT", path, { ...noVersion(before.default), max_systems: 2, ...own, ...more });
       const saved = async () => {
         const { groups, users } = await api("GET", "/api/limits");
         return [...groups, ...users];
