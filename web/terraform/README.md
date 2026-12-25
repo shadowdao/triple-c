@@ -74,6 +74,12 @@ locals {
   sizes = { for size in flatten(data.triplec_platforms.all.platforms[*].sizes) : size.name => size.id... }
 }
 
+# They are always there. With this, a change on the page after the plan is refused rather than replaced.
+import {
+  to = triplec_default_limits.everybody
+  id = "default"
+}
+
 resource "triplec_default_limits" "everybody" {
   max_systems    = 1
   max_cores      = 2

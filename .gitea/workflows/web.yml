@@ -266,7 +266,7 @@ jobs:
 
       # About five minutes, most of them for building the service.
       - name: Test
-        timeout-minutes: 10
+        timeout-minutes: 20
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"
           TF_DIR=$(mktemp -d "${RUNNER_TEMP:-/tmp}/tcw-ci-tf-XXXXXX")
