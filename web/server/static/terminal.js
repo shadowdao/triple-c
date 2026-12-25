@@ -195,6 +195,7 @@ function connect(mine) {
       mine.failures = 0;
       say("Attached.", "ok");
       noteSeen();
+      if (mine.lookUp) sayLater(mine);
     }
     draw(new Uint8Array(data));
   };
@@ -204,6 +205,25 @@ function connect(mine) {
     mine.works = false;
     afterClose(mine, code);
   };
+}
+
+async function sayLater(mine) {
+  const found = await mine.lookUp().catch(() => null);
+  if (shown !== mine || !found?.kind) return;
+  mine.lookUp = null;
+  sayTerminal(found);
+}
+
+// Somebody may have signed in again in another tab.
+async function comeBack() {
+  const [mine, was] = [shown, listing];
+  const signal = AbortSignal.timeout(LONGEST_CHECK);
+  const response = await fetch("/api/me", { cache: "no-store", signal }).catch(() => null);
+  if (!response?.ok || shown !== mine || listing !== was || element("sign-in").hidden) return;
+  element("sign-in").hidden = true;
+  if (!mine) return showPart();
+  say("Attaching.", "busy");
+  attach(mine);
 }
 
 function afterClose(mine, code) {
@@ -301,21 +321,85 @@ function hasDraft() {
   return drafts.some((isTyped) => isTyped());
 }
 
-function openTerminal(path, name, place, system) {
+// Where a terminal is shown
+
+// The part of the page's address that is a terminal. A tab that is loaded again
+// shows it again.
+const partOf = (system, id) => `terminal=${encodeURIComponent(system)}/${encodeURIComponent(id)}`;
+const isAtTerminal = () => location.hash.startsWith("#terminal=");
+// A tab with a terminal has a name of its own, by which a press finds it again.
+const TAB = "triple-c ";
+// Not in the installed app, and not where a screen shows one thing at a time.
+const hasTabs = () => !isInstalled() && !isNarrow.matches;
+// The browser does it by itself: in a new tab, a new window, or as a file.
+const isForBrowser = ({ button, ctrlKey, metaKey, shiftKey, altKey }) => button === 1 || ctrlKey || metaKey || shiftKey || altKey;
+
+// What lists the terminals of a system again, and those systems of which one was
+// opened elsewhere: what is said of them here is old once somebody comes back.
+const listsOf = new Map();
+const openedElsewhere = new Set();
+function listOpenedAgain() {
+  for (const id of openedElsewhere) listsOf.get(id)?.();
+}
+
+function addTerminalLink(place, system, id, className) {
+  const link = added(place, "a", "", `button ${className}`);
+  link.href = `/terminal#${partOf(system, id)}`;
+  // Or a pointer that slips a little would drag it, and that is no press.
+  link.draggable = false;
+  return link;
+}
+
+// Only in a press itself, or browsers take it for a pop-up. Null if one does all
+// the same. The tab with this name is used again if there is one that this page,
+// or one that it came from, has opened: browsers find no others.
+function openTab(address, name) {
+  const tab = window.open(address, name);
+  if (!tab || tab.closed) return null;
+  tab.focus();
+  return tab;
+}
+
+// Opens the terminal that somebody has pressed. `system` has at least an ID and a
+// name.
+function goToTerminal(terminal) {
+  const { id, system } = terminal;
+  const part = partOf(system.id, id);
+  if (hasTabs() && openTab(`/terminal#${part}`, TAB + part)) {
+    openedElsewhere.add(system.id);
+    return;
+  }
+  mayLeave(() => {
+    if (location.hash !== `#${part}`) history.pushState(null, "", `#${part}`);
+    openTerminal(terminal);
+  });
+}
+
+function sayTerminal({ name, kind, backend, system }) {
+  const what = kind ? `${kindName(kind)}${withBackend(backend)} on ` : "On ";
+  element("title").textContent = name ?? "Unnamed";
+  element("place").textContent = `${what}${system.name}`;
+  setTitle(name ?? "Unnamed");
+}
+
+// `lookUp` gives what is not known yet, once the system is there.
+function openTerminal(terminal, lookUp = null) {
+  const { id, system } = terminal;
   leave();
   listing = null;
   drafts = [];
-  element("title").textContent = name;
-  element("place").textContent = place;
+  window.name = TAB + partOf(system.id, id);
+  sayTerminal(terminal);
   element("list").textContent = "All systems";
   element("new").hidden = true;
   element("finish").hidden = false;
-  setTitle(name);
   element("systems").replaceChildren();
   box.hidden = false;
   say("Attaching.", "busy");
-  shown = newTerminal(path);
+  shown = newTerminal(`/api/systems/${encodeURIComponent(system.id)}/terminals/${encodeURIComponent(id)}`);
   shown.system = system;
+  shown.lookUp = lookUp;
+  showAgents();
   attach(shown);
   shown.term.focus();
 }
@@ -400,27 +484,29 @@ function kindName(kind) {
 // `latest` gives the system as it was seen last. Returns what lists them again.
 function addTerminals(place, system, latest) {
   const path = `/api/systems/${encodeURIComponent(system.id)}/terminals`;
-  const open = (id, kind, name, backend) =>
-    mayLeave(() =>
-      openTerminal(
-        `${path}/${encodeURIComponent(id)}`,
-        name ?? "Unnamed",
-        `${kindName(kind)}${withBackend(backend)} on ${system.name}`,
-        system,
-      ),
-    );
   const rows = added(place, "div", "", "rows");
   added(rows, "p", "Loading terminals.", "none");
   const mine = listing;
   let hasForm = false;
+  let before = null;
   const load = async () => {
+    if (listing !== mine) return;
     try {
       const terminals = await ask(path);
       if (!terminals || listing !== mine) return;
+      const now = JSON.stringify(terminals);
+      if (now === before) return;
+      before = now;
+      const focused = rows.contains(document.activeElement) && document.activeElement.href;
       rows.replaceChildren();
       if (terminals.length === 0) added(rows, "p", "No terminals.", "none");
       for (const { id, kind, name, backend, attached } of terminals) {
-        const row = addedButton(rows, "", "terminal-row", () => open(id, kind, name, backend));
+        const row = addTerminalLink(rows, system.id, id, "terminal-row");
+        row.addEventListener("click", (event) => {
+          if (isForBrowser(event)) return;
+          event.preventDefault();
+          goToTerminal({ id, kind, name, backend, system });
+        });
         added(row, "span", name ?? "Unnamed", "name");
         // The spaces are for those who hear it.
         row.append(" ");
@@ -429,13 +515,17 @@ function addTerminals(place, system, latest) {
         row.append(" ");
         if (attached) added(row, "span", "Attached", "attached");
       }
-      if (!hasForm) addCreation(place, path, open, load, latest);
+      if (focused) [...rows.children].find(({ href }) => href === focused)?.focus();
+      if (!hasForm) addCreation(place, path, system, load, latest);
       hasForm = true;
     } catch (error) {
+      if (listing !== mine) return;
+      before = null;
       rows.replaceChildren();
       added(rows, "p", `The terminals cannot be listed: ${error.message}.`, "problem");
     }
   };
+  listsOf.set(system.id, load);
   load();
   return load;
 }
@@ -444,8 +534,38 @@ function withBackend(name) {
   return name ? ` with ${name}` : "";
 }
 
+// A tab for a terminal that is being created: it has to be opened by the press
+// that asks for one, before there is an address. Null if there is to be none.
+function openEmptyTab(name) {
+  const tab = hasTabs() ? openTab("", "") : null;
+  if (!tab) return null;
+  const { document: page } = tab;
+  page.documentElement.lang = "en";
+  page.documentElement.style.colorScheme = "light dark";
+  page.documentElement.style.fontFamily = "sans-serif";
+  page.title = `${name} - Triple-C`;
+  added(page.body, "p", `"${name}" is being created.`);
+  // Nobody would send it on any more.
+  const close = () => tab.close();
+  window.addEventListener("pagehide", close);
+  const isOver = () => window.removeEventListener("pagehide", close);
+  return {
+    // Whether it is still there to show it.
+    show: (part) => {
+      isOver();
+      if (tab.closed) return;
+      tab.name = TAB + part;
+      tab.location.replace(`/terminal#${part}`);
+    },
+    close: () => {
+      isOver();
+      close();
+    },
+  };
+}
+
 // A button, and the form it opens.
-function addCreation(place, path, open, load, latest) {
+function addCreation(place, path, system, load, latest) {
   const ofSystem = path.replace(/\/terminals$/, "");
   const form = document.createElement("form");
   const show = (isShown) => {
@@ -520,13 +640,25 @@ function addCreation(place, path, open, load, latest) {
     problem.textContent = "";
     submit.disabled = true;
     submit.textContent = "Creating";
+    let tab = openEmptyTab(name);
     try {
       const created = await change("POST", path, wanted);
+      const { git_problem, backend_problem, settings_problem } = created ?? {};
+      const isFine = created && !git_problem && !backend_problem && !settings_problem;
+      const hasTab = tab !== null;
+      if (isFine && tab) {
+        tab.show(partOf(system.id, created.id));
+        openedElsewhere.add(system.id);
+        tab = null;
+      }
       // Not if the user has gone somewhere else meanwhile.
       if (listing !== mine) return;
       if (!created) return askToSignIn(problem);
-      const { git_problem, backend_problem, settings_problem } = created;
-      if (!git_problem && !backend_problem && !settings_problem && !hasDraft()) return open(created.id, kind, name, nameOfBackend);
+      if (isFine && !hasTab && !hasDraft()) {
+        const part = partOf(system.id, created.id);
+        history.pushState(null, "", `#${part}`);
+        return openTerminal({ id: created.id, kind, name, backend: nameOfBackend, system });
+      }
       await load();
       form.reset();
       show(false);
@@ -550,6 +682,8 @@ function addCreation(place, path, open, load, latest) {
       // An admin may allow less than before.
       if ([403, 409].includes(error.status)) await mode.load(ofSystem);
     } finally {
+      // There is something to read here.
+      tab?.close();
       submit.disabled = false;
       submit.textContent = "Create terminal";
     }

@@ -1031,7 +1031,15 @@ use one it takes every key; `Ctrl+Shift+Up` moves to the button that leads back 
 - **What scrolled away while you were not attached is not shown.** Attaching, also after a lost
   connection, shows what is on the terminal's screen at that moment, and what is printed from then
   on.
-- You can be attached to 20 terminals at once, and a system can have 20.
+- You can be attached to 20 terminals at once, and a system can have 20. Each tab with a terminal is one.
+- **In a browser each terminal opens in a tab of its own**, so that Claude Code and a shell can be side by
+  side. The list stays where it is. A second press goes to the tab that is open already. The browser finds
+  only tabs that were opened by a press here: one that came from a middle click, a notification or an address,
+  or that has been to your provider to sign in, is not found, and a second one is attached beside it.
+- In the installed app, in a window narrower than 640 pixels, and where the browser blocks the new tab, the
+  terminal is shown in the same window. Going back leads to the list.
+- A terminal has an address, `/terminal#terminal=SYSTEM/TERMINAL`, which works only for its owner. Loading the
+  tab again, or signing in again in it, leads to the same terminal.
 - The activity log records who created, ended and attached to which terminal, never its name or what
   is in it. Attaching to the same terminal again from the same address within 10 minutes is not
   recorded again, also when the page does it by itself after a lost connection.
@@ -1112,7 +1120,8 @@ limit was in the example, add `mem_limit: 2g` to `web`.
 
 Above your systems, `/terminal` has one line for each of your Claude terminals, those first that need
 somebody. A press opens the terminal. The number in the title of the browser's tab says how many need you,
-or have something that you have not seen yet.
+or have something that you have not seen yet. A tab with a terminal does not have that number: its title
+begins with the terminal's name. It also asks how the others are doing only while you have it before you.
 
 | State | When |
 |---|---|
@@ -1166,8 +1175,8 @@ while the service can be reached: no page is kept on the device.
 
 Under **Settings** > **This device** each person can turn on notifications for the browser they are using,
 and choose what for: that an agent needs them, and that one is done or has failed. **Send a test** shows
-whether they arrive. A press on a notification opens that terminal. On an iPhone or iPad they work only in
-the installed app.
+whether they arrive. A press on a notification goes to the tab with that terminal, or opens one. On an iPhone
+or iPad they work only in the installed app.
 
 - An agent has to be in that state for 10 seconds, and nobody is told twice of the same. What comes within
   30 seconds comes together: "3 agents need you".

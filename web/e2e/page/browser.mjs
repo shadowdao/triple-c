@@ -147,21 +147,26 @@ export function asked(way) {
   return { api, create };
 }
 
-export async function start() {
+// With `opensTabs` the page may open tabs. Otherwise a blocker is in the browser,
+// and terminals are shown in the page itself, where most tests look at them.
+export async function start({ opensTabs = false } = {}) {
   const way = await startProxy(process.env.SESSION);
   const browser = await chromium.launch({ executablePath: process.env.CHROMIUM || undefined });
   const context = await browser.newContext();
   context.setDefaultTimeout(10_000);
   await context.addInitScript(noteWhatIsNew);
+  if (!opensTabs) await context.addInitScript(() => (window.open = () => null));
   const problems = [];
   // A new tab, on the list or on a part of the page. With `hasClock` its time
   // only goes on when it is told to.
-  const open = async (part = "", hasClock = false, path = "/terminal") => {
-    const page = await context.newPage();
+  context.on("page", (page) => {
     page.on("pageerror", (error) => problems.push(`error in the page: ${error.message}`));
     page.on("console", (message) => {
       if (/Content Security Policy/.test(message.text())) problems.push(message.text());
     });
+  });
+  const open = async (part = "", hasClock = false, path = "/terminal") => {
+    const page = await context.newPage();
     if (hasClock) await page.clock.install();
     await page.goto(`${way.origin}${path}${part}`);
     return page;

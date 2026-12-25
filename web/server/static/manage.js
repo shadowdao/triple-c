@@ -776,14 +776,7 @@ function addSetUpSettings(place, path, mine) {
   let saved = null;
   let form = null;
   const open = addedButton(buttons, "Open its terminal", "", () =>
-    mayLeave(() =>
-      openTerminal(
-        `${path}/terminals/${encodeURIComponent(system.setup.last.terminal)}`,
-        "Setup",
-        `${kindName(SET_UP_KIND)} on ${system.name}`,
-        system,
-      ),
-    ),
+    goToTerminal({ id: system.setup.last.terminal, name: "Setup", kind: SET_UP_KIND, system }),
   );
   const saveFirst = added(part, "p", "", "why");
   const showRun = () => {

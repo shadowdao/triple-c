@@ -226,7 +226,9 @@ if (CAN_NOTIFY) {
   noteVisit().catch(() => {});
   // From worker.js, when somebody pressed a notification.
   navigator.serviceWorker.addEventListener("message", ({ data, ports }) => {
-    if (data?.type === "are-you-there") ports[0].postMessage("yes");
+    if (data?.type === "what-do-you-show") {
+      ports[0].postMessage({ part: location.hash.slice(1), isList: isWithSystems(), hasTabs: hasTabs() });
+    }
     if (data?.type === "open") openPart(String(data.part));
   });
   navigator.serviceWorker.startMessages();

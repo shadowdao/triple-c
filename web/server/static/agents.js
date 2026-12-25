@@ -60,7 +60,8 @@ function ageInWords(since) {
 // For how long after somebody last did something here they are taken to be there. A
 // page can stay open in front of nobody.
 const STILL_THERE = 2 * 60 * 1000;
-let lastInput = -Infinity;
+// Whoever has just gone to this page is there; not so if it was loaded again.
+let lastInput = performance.getEntriesByType("navigation")[0]?.type === "navigate" ? performance.now() : -Infinity;
 const noteInput = ({ isTrusted }) => isTrusted && (lastInput = performance.now());
 for (const kind of ["pointerdown", "pointermove", "wheel", "keydown", "focus"]) {
   window.addEventListener(kind, noteInput, { capture: true, passive: true });
@@ -68,10 +69,15 @@ for (const kind of ["pointerdown", "pointermove", "wheel", "keydown", "focus"]) 
 
 // Asking
 
+const isSomebodyThere = () => !document.hidden && document.hasFocus() && performance.now() - lastInput < STILL_THERE;
+
+// A tab with a terminal shows nothing of the others. It asks only while somebody
+// has it before them, so that they get no notification of it: many can be open.
+const needsAgents = () => !isAtTerminal() || isSomebodyThere();
+
 // Tells the service what somebody has before them, who needs no notification of it.
 function whatIsInFront() {
-  const isThere = !document.hidden && document.hasFocus() && performance.now() - lastInput < STILL_THERE;
-  if (!isThere) return {};
+  if (!isSomebodyThere()) return {};
   const [, system, terminal] = shown?.path.match(/^\/api\/systems\/([^/]+)\/terminals\/([^/]+)$/) ?? [];
   if (terminal) return { "x-in-front": `${system}/${terminal}` };
   return isWithSystems() ? { "x-in-front": "overview" } : {};
@@ -99,7 +105,7 @@ function planAgents() {
   clearTimeout(agentTimer);
   const usual = document.hidden ? AGENTS_LATER : AGENTS_SOON;
   const wait = Math.min(AGENTS_LONGEST, usual * 2 ** agentFailures);
-  const look = () => (isSignedOut() ? planAgents() : askForAgents());
+  const look = () => (isSignedOut() || !needsAgents() ? planAgents() : askForAgents());
   agentTimer = setTimeout(look, wait * (0.75 + Math.random() / 2));
 }
 
@@ -133,7 +139,10 @@ function showAgents() {
   const open = shown && all.find((agent) => keyOfAgent(agent) === shown.path);
   if (open && open.state !== "needs_you" && isWanted(open)) noteSeen();
   const others = all.filter((agent) => agent.counts && !isWanted(agent)).length;
-  setTitleCount(Math.max(0, (agents?.count ?? 0) - others));
+  // Only on the pages that lead to them. The title of a terminal's tab begins with
+  // its name, by which it is found among others: the same number before each would
+  // say nothing about it.
+  setTitleCount(isAtTerminal() ? 0 : Math.max(0, (agents?.count ?? 0) - others));
   if (isWithSystems()) overview.show();
 }
 
@@ -148,20 +157,13 @@ function agentIsSeen(path) {
 // The overview
 
 function openAgent({ system, system_name, terminal, name }) {
-  mayLeave(() =>
-    openTerminal(
-      `/api/systems/${encodeURIComponent(system)}/terminals/${encodeURIComponent(terminal)}`,
-      name ?? "Unnamed",
-      `${kindName("claude")} on ${system_name}`,
-      { id: system, name: system_name },
-    ),
-  );
+  goToTerminal({ id: terminal, name, kind: "claude", system: { id: system, name: system_name } });
 }
 
-function addAgentRow() {
+function addAgentRow({ system: id, terminal }) {
   const item = document.createElement("li");
   // What a press does is said for the whole list: see `addOverview`.
-  const row = addedButton(item, "", "agent-row", () => {});
+  const row = addTerminalLink(item, id, terminal, "agent-row");
   item.row = row;
   // The spaces are for those who hear it. A name can be in any script, and must
   // not turn round what is beside it.
@@ -246,21 +248,34 @@ function addOverview(place, mine) {
     const item = target.closest("li");
     pressed = item && { agent: item.agent, item, clientX, clientY, at: performance.now() };
   });
-  list.addEventListener("click", ({ target, detail, clientX, clientY }) => {
+  const agentOf = ({ target, type, detail, clientX, clientY }) => {
     const item = target.closest("li");
     const press = pressed;
     pressed = null;
     // A key, for the row that has the focus wherever it is.
-    if (detail === 0) return item && openAgent(item.agent);
+    if (type === "click" && detail === 0) return item?.agent;
     // One without a press comes from a program that helps somebody to click.
     const { agent, at } = press ?? { agent: item?.agent, at: performance.now() };
-    if (!agent) return;
+    if (!agent) return null;
     // Whoever goes elsewhere before letting go has thought better of it.
     const isElsewhere = press && Math.hypot(clientX - press.clientX, clientY - press.clientY) > SLIP;
-    if (isElsewhere && item !== press.item) return;
+    if (isElsewhere && item !== press.item) return null;
     // What moved after the press was no reason for it.
-    if (at >= movedAt && at - movedAt < MOVED && isTooSoon(item?.row ?? list, performance.now())) return;
-    openAgent(agent);
+    if (at >= movedAt && at - movedAt < MOVED && isTooSoon(item?.row ?? list, performance.now())) return null;
+    return agent;
+  };
+  list.addEventListener("click", (event) => {
+    const agent = agentOf(event);
+    // It would open the link that is there now, which has to be the one.
+    if (isForBrowser(event) && agent && agent === event.target.closest("li")?.agent) return;
+    event.preventDefault();
+    if (agent && !isForBrowser(event)) openAgent(agent);
+  });
+  // The middle button. For the right one there is a menu, and no press.
+  list.addEventListener("auxclick", (event) => {
+    if (event.button !== 1) return (pressed = null);
+    const agent = agentOf(event);
+    if (!agent || agent !== event.target.closest("li")?.agent) event.preventDefault();
   });
 
   // While a pointer is on the list nothing changes its place: what is new comes
@@ -281,7 +296,7 @@ function addOverview(place, mine) {
     }
     found.forEach((agent, index) => {
       const key = keyOfAgent(agent);
-      const one = rows.get(key) ?? addAgentRow();
+      const one = rows.get(key) ?? addAgentRow(agent);
       rows.set(key, one);
       one.update(agent);
       if (!one.item.parentNode) list.append(one.item);

@@ -12,7 +12,7 @@ An agent that waits for an answer waits until somebody looks at the page. A phon
 - **An app:** "Add to Home Screen" or "Install" makes Triple-C a window of its own with its icon, on phones and computers. It opens at the overview.
 - **Notifications, for each device by itself:** Settings > This device: "Notify me here", with two choices: when an agent needs me (on), when one is done or has failed (on).
   A button sends a test. The list shows one's other devices and removes them.
-- **A press on a notification** opens the terminal it is about, in the window that is open already if there is one.
+- **A press on a notification** goes to the tab that shows the terminal it is about. Without one it opens a tab; the installed app and phones use the window that is there.
 - If somebody has the overview or that terminal in front of them, nothing is sent (mine).
 
 ## What a notification says
@@ -47,6 +47,19 @@ The names of the terminal and the system, never a word of the agent, never why. 
 - the phone rings for something that is answered already, or ten times for one thing,
 - a slow push service holds up looks at agents or anything else,
 - the service worker shows an old page after an update.
+
+## Terminals in tabs of their own
+
+Wish of the user, 2026-12-25: Claude and a shell side by side.
+
+- A press on a terminal, in a system's list or the overview, opens a tab; the list stays. The address is `#terminal=SYSTEM/TERMINAL`, for shells too. What the title and the line say is looked up in the system's list of terminals, and later if the system is away.
+- The rows are links: middle click, Ctrl+click and "copy address" are the browser's. A press in the overview still counts only for the row that was under it when it began, and not right after rows have moved.
+- **One tab for each terminal,** by a window name made of the IDs. No `noopener`: with it the browser would never find the tab again. Instead each tab gives up its `opener` itself, so nothing that it leads to later, such as the provider, gets at the list. No header is changed. A browser does not find a tab that it opened by itself (middle click, notification) or that has been at the provider; then a second one is attached, which does no harm.
+- "Create terminal" opens the tab in the press itself, or it would be blocked as a pop-up, and sends it on once there is an ID. It is closed if creation fails, if there is something to read first, or if the page that waits is left.
+- Installed app, narrow window (as the page's other rules, 40rem) or blocked tab: in the same window as before, but with the address, so that reloading and going back work.
+- **The number of agents that need somebody is only in the title of the list and the other parts,** not in that of a terminal: the same number before each name would say nothing about the tab, and hide the name.
+- So a tab with a terminal needs nothing of the overview. It asks for the agents only while somebody has it before them, which keeps notifications of it away; hidden or left alone it asks nothing. Its version is compared with the same answers.
+- After signing in again the tab returns to what it showed: the part of the address is kept in the tab's `sessionStorage` meanwhile, since the provider drops it. Another tab that was signed out goes on once somebody comes to it.
 
 ## Not now
 

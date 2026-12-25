@@ -37,28 +37,34 @@ self.addEventListener("push", (event) => {
 // Where on the page it is: only ever a terminal, or the list.
 function partOf(open) {
   const isPlace = ID.test(open?.system) && ID.test(open?.terminal);
-  return isPlace ? `#terminal=${open.system}/${open.terminal}` : "";
+  return isPlace ? `terminal=${open.system}/${open.terminal}` : "";
 }
 
-function isThere(page) {
+// Null if it does not say.
+function whatShows(page) {
   return new Promise((resolve) => {
     const { port1, port2 } = new MessageChannel();
-    port1.onmessage = () => resolve(true);
-    setTimeout(resolve, LONGEST_WAIT, false);
-    page.postMessage({ type: "are-you-there" }, [port2]);
+    port1.onmessage = ({ data }) => resolve(data);
+    setTimeout(resolve, LONGEST_WAIT, null);
+    page.postMessage({ type: "what-do-you-show" }, [port2]);
   });
 }
 
 async function open(part) {
   const all = await self.clients.matchAll({ type: "window" });
+  // The one that somebody used last is the first.
   const pages = all.filter((page) => new URL(page.url).pathname === "/terminal");
-  const there = await Promise.all(pages.map(isThere));
-  // The one that somebody used last is the first. Browsers allow only one of both
-  // for each press, so it is known by now that it will do.
-  const page = pages.find((_, index) => there[index]);
-  if (!page) return self.clients.openWindow(`/terminal${part}`);
-  page.postMessage({ type: "open", part });
-  return page.focus();
+  const said = await Promise.all(pages.map(whatShows));
+  const find = (isIt) => pages.find((_, index) => said[index] && isIt(said[index]));
+  // Browsers allow only one of both for each press, so it is known by now that
+  // the page will do.
+  const there = find((one) => (part ? one.part === part : one.isList));
+  if (there) return there.focus();
+  // Others keep what they show, unless there is only one window for all.
+  const only = find(({ hasTabs }) => !hasTabs);
+  if (!only) return self.clients.openWindow(part ? `/terminal#${part}` : "/terminal");
+  only.postMessage({ type: "open", part });
+  return only.focus();
 }
 
 self.addEventListener("notificationclick", (event) => {
