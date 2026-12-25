@@ -842,6 +842,37 @@ async fn what_another_agent_wrote_is_kept_however_soon_it_is_overwritten() {
     common::drop_test_db(pool).await;
 }
 
+/// Its text was not the first that was replaced in that hour.
+#[tokio::test]
+async fn two_that_take_turns_do_not_push_out_what_another_agent_wrote() {
+    let (pool, router) = service().await;
+    let ann = add_user(&pool, "ann", false, &[]).await;
+    let good = Agent::new(&router, &pool, ann).await;
+    let hostile = [
+        Agent::new(&router, &pool, ann).await,
+        Agent::new(&router, &pool, ann).await,
+    ];
+    for (title, between) in [
+        ("quickly", TimeDelta::zero()),
+        ("each hour", TimeDelta::minutes(61)),
+        ("each day", TimeDelta::days(1)),
+    ] {
+        let id = good.afresh(&pool).write(title, "first").await;
+        earlier(&pool, id, TimeDelta::days(1)).await;
+        write_next(&good, &pool, id, "good").await;
+        for n in 0..45 {
+            write_next(&hostile[n % 2], &pool, id, &format!("in turn {n}")).await;
+            earlier(&pool, id, between).await;
+        }
+        let kept = texts(&pool, id).await;
+        assert_eq!(kept.len(), 20, "{title}");
+        assert_eq!(kept[..2], ["first", "good"], "{title}: {kept:?}");
+        assert_eq!(kept[19], "in turn 43", "{title}");
+    }
+
+    common::drop_test_db(pool).await;
+}
+
 #[tokio::test]
 async fn hourly_changes_for_three_days_leave_something_of_each_day() {
     let (pool, router) = service().await;
