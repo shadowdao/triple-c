@@ -33,6 +33,7 @@ pub mod managed;
 pub mod page;
 pub mod provider;
 pub mod proxmox;
+pub mod push;
 pub mod rebuild;
 pub mod service;
 pub mod sign_in;
@@ -121,7 +122,10 @@ pub fn state_with(pool: PgPool, settings: &[(&str, &str)]) -> AppState {
         Some(value.into())
     })
     .expect("the test configuration is valid");
-    AppState::new(pool, config).expect("cannot set up the service")
+    let mut state = AppState::new(pool, config).expect("cannot set up the service");
+    // No test sends anything to the push service of a browser's maker.
+    state.push = push::to_nobody();
+    state
 }
 
 pub fn state_at(pool: PgPool, public_url: &str) -> AppState {

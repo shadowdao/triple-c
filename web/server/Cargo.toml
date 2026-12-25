@@ -27,6 +27,8 @@ bytes = "1"
 chrono = { version = "0.4", default-features = false, features = ["now", "serde", "std"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 getrandom = "0.4"
+# Notifications in a browser: see `src/push/crypt.rs`.
+hkdf = "0.13"
 http-body-util = "0.1"
 # What axum serves with, for the time limit that axum::serve does not have; and
 # the client for a system's agent.
@@ -34,6 +36,7 @@ hyper = { version = "1", features = ["client", "http1", "server"] }
 hyper-util = { version = "0.1", features = ["service", "tokio"] }
 ipnet = "2"
 openidconnect = { version = "4.1", default-features = false }
+p256 = { version = "0.14", default-features = false, features = ["ecdh", "ecdsa", "std"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "system-proxy"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

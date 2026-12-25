@@ -74,6 +74,16 @@ const SETTINGS = new Map([
       values: ON_OFF,
     },
   ],
+  [
+    "notification_names",
+    {
+      title: "Names in notifications",
+      about:
+        "A notification says that an agent needs you or is done, and in which terminal of which system. Whoever sees your locked screen can read that. Turning this off leaves the names out, at once.",
+      nobody: "So they are said.",
+      values: ON_OFF,
+    },
+  ],
 ]);
 const MOST_OF = "Most that is allowed";
 const ONLY_LATER = "A change applies to terminals that are opened after it.";
@@ -190,6 +200,7 @@ const GROUPS = [
   ["Options of Claude Code", ["tui", "effort", "auto_scroll", "focus_view", "thinking_summaries", "recap", "prompt_caching_1h"]],
   ["Git and time", ["git_name", "git_email", "time_zone"]],
   ["Overview of your terminals", ["agent_messages"]],
+  ["Notifications", ["notification_names"]],
 ];
 const ABOUT_GROUPS = new Map([
   ["What Claude may do", "Without asking first, in the terminals that Claude Code runs in."],
@@ -402,6 +413,8 @@ async function addMySettings(place, mine) {
     "How Claude Code works in the terminals of all your systems. A system can have settings of its own, which count more.",
     "gone",
   );
+  await addDevice(place, mine);
+  if (listing !== mine) return null;
   const area = added(place, "div", "");
   const read = () => ask(path);
   const show = (found) => addOwnSettings(area, path, found, "all your systems", { mine, changeFor: change, read, show });

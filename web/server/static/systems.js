@@ -3,7 +3,9 @@
 // The list of the user's systems, and which part of the page is shown: the list,
 // creating a system (#new), the settings of one (#system=ID), the user's
 // backends (#backends, #backend=ID, #new-backend=WHOSE), or how Claude Code works
-// for them (#settings), or their variables and secrets (variables.js). As in the other scripts, all that comes from the service is put into the page as text only.
+// for them (#settings), their variables and secrets (variables.js), or a terminal
+// (#terminal=SYSTEM/ID). As in the other scripts, all that comes from the service is
+// put into the page as text only.
 
 // How often what is shown is looked at again: while something is under way, and
 // otherwise. Not at all while nobody sees the page. The waits are spread by a
@@ -389,7 +391,7 @@ async function showList() {
     const cards = new Map();
     const show = (found) => {
       overview.systemsAre(found.length > 0);
-      showSystems(place, cards, found);
+      noteMoves(() => showSystems(place, cards, found));
     };
     show(first);
     follow(mine, lookAtList, show, (found) => found.some(isUnderWay));
@@ -445,6 +447,53 @@ async function showMySettings() {
   }
 }
 
+// A terminal
+
+// What there is to say about it. Null if nobody is signed in. Without its name and
+// kind if the system cannot say them now: attaching waits for it.
+async function findTerminal(system, id) {
+  const path = `/api/systems/${encodeURIComponent(system)}`;
+  const [about, all] = await Promise.all([ask(path), ask(`${path}/terminals`).catch((error) => error)]);
+  if (!about || !all) return null;
+  if (all instanceof Error) {
+    if (isGone(all)) throw all;
+    return { id, name: "Terminal", system: about };
+  }
+  const found = all.find((one) => one.id === id);
+  if (!found) throw failure("there is no such terminal", 404, false, true);
+  return { ...found, system: about };
+}
+
+// For whoever comes by its address: a new tab, one that is loaded again, a
+// notification, or going back.
+async function showTerminal(part) {
+  const mine = begin("Terminal");
+  say("Loading.", "busy");
+  let [system, id, find] = ["", "", null];
+  try {
+    [system = "", id = ""] = part.slice("terminal=".length).split("/").map(decodeURIComponent);
+    find = () => findTerminal(system, id);
+    const found = await find();
+    if (listing !== mine || !found) return;
+    openTerminal(found, found.kind ? null : find);
+  } catch (error) {
+    if (listing !== mine) return;
+    // It may work in a moment. Attaching is tried again and again, and says why.
+    if (error.isUnknown || error.status === 429 || error.status >= 500) {
+      return openTerminal({ id, name: "Terminal", system: { id: system, name: "its system" } }, find);
+    }
+    const isOver = isGone(error) || error instanceof URIError;
+    say(isOver ? "This terminal is not there any more: it has ended." : `The terminal cannot be shown: ${error.message}.`, "stop");
+  }
+}
+
+// Shows that part, as if somebody had gone there on the page.
+function openPart(part) {
+  if (!canRun) return;
+  if (part) location.hash = part;
+  else if (location.hash) mayLeave(goToList);
+}
+
 // What an admin should look at. It only says what there is: a machine that
 // nobody here knows may well be somebody's.
 function attentionOf(platforms, systems) {
@@ -498,13 +547,15 @@ async function addAttention(place, mine) {
     if (listing !== mine || !platforms || !systems) return;
     const found = attentionOf(platforms, systems);
     if (found.length === 0) return;
-    const section = added(place, "section", "", "attention");
-    added(section, "h2", "For administrators: this needs a look");
-    const list = added(section, "ul", "");
-    for (const text of found) added(list, "li", text);
+    noteMoves(() => {
+      const section = added(place, "section", "", "attention");
+      added(section, "h2", "For administrators: this needs a look");
+      const list = added(section, "ul", "");
+      for (const text of found) added(list, "li", text);
+    });
   } catch (error) {
     if (listing !== mine) return;
-    added(place, "p", `Whether a platform needs attention is not known: ${error.message}.`, "none");
+    noteMoves(() => added(place, "p", `Whether a platform needs attention is not known: ${error.message}.`, "none"));
   }
 }
 
@@ -514,8 +565,11 @@ async function addAttention(place, mine) {
 // this returns, or is dropped.
 function begin(title, isList = false) {
   leave();
+  // It is not that terminal's tab any more.
+  if (window.name.startsWith(TAB)) window.name = "";
   const mine = {};
   listing = mine;
+  showAgents();
   following = null;
   clearTimeout(nextLook);
   // A question about something that is left.
@@ -554,6 +608,7 @@ function showPart() {
   if (part.startsWith("new-backend=")) return showBackend({ key: part.slice("new-backend=".length) });
   if (part === "settings") return showMySettings();
   if (isPartWithVariables(part)) return showMyVariables(part);
+  if (part.startsWith("terminal=")) return showTerminal(part);
   if (part === "new") return showCreation();
   if (part.startsWith("system=")) return showSettings(part.slice("system=".length));
   return showList();
@@ -583,14 +638,27 @@ window.addEventListener("hashchange", ({ oldURL, newURL }) => {
 window.addEventListener("beforeunload", (event) => {
   if (hasDraft()) event.preventDefault();
 });
-element("sign-in").addEventListener("click", ({ currentTarget }) => {
+// The provider brings one back to the page without the part of the address that
+// says what was shown. Only this tab keeps it, and only until then.
+const BACK = "back";
+element("sign-in").addEventListener("click", (event) => {
+  // This tab stays where it is.
+  if (isForBrowser(event)) return;
+  const { currentTarget } = event;
   const isTyping = hasDraft() || element("systems").querySelector(".new-terminal:not([hidden])");
   currentTarget.target = isTyping ? "_blank" : "";
+  if (!isTyping) sessionStorage.setItem(BACK, location.hash);
 });
+function takeBack() {
+  const back = sessionStorage.getItem(BACK);
+  sessionStorage.removeItem(BACK);
+  if (back && !location.hash) history.replaceState(null, "", back);
+}
 element("reload").addEventListener("click", () => location.reload());
 document.addEventListener("visibilitychange", () => {
-  if (document.hidden) clearTimeout(nextLook);
-  else lookAgain();
+  if (document.hidden) return clearTimeout(nextLook);
+  lookAgain();
+  listOpenedAgain();
 });
 
 // A browser may keep the page as it is, to go back to it.
@@ -599,7 +667,9 @@ window.addEventListener("pagehide", () => {
 });
 
 // Signed in again in another window, and this one was seen all the time.
-window.addEventListener("focus", () => isSignedOut() && lookAgain());
+window.addEventListener("focus", () => {
+  if (isSignedOut()) isAtTerminal() ? comeBack() : lookAgain();
+});
 
 // Whether each of the other scripts is there: terminal.js is, or nothing of this
 // one would have run up to here. If one is missing, the sentence in the page
@@ -613,8 +683,14 @@ const canRun =
   typeof showMyVariables === "function" &&
   typeof askForAddress === "function" &&
   typeof addOverview === "function" &&
+  typeof addDevice === "function" &&
   typeof setTitle === "function";
-if (canRun) showPart();
-// For the title, on the other parts too.
-if (canRun && !agentLook) askForAgents();
+// Whatever a tab leads to later must not get at the page that opened it.
+window.opener = null;
+if (canRun) {
+  takeBack();
+  showPart();
+  // For the title, on the other parts too.
+  if (!agentLook) needsAgents() ? askForAgents() : planAgents();
+}
 if (canRun && element("account").dataset.isReady) element("broken").remove();

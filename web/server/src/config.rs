@@ -11,6 +11,8 @@ use ipnet::IpNet;
 use url::Url;
 use zeroize::Zeroizing;
 
+use crate::push::hosts;
+
 const REDACTED: &str = "<redacted>";
 /// How long a session lasts unless `TCW_SESSION_MAX_HOURS` says otherwise.
 const SESSION_HOURS: u32 = 24;
@@ -31,6 +33,8 @@ pub struct Config {
     /// Where people get the browser extension. The page leads there.
     pub extension_chromium_url: Option<Url>,
     pub extension_firefox_url: Option<Url>,
+    /// Hosts that notifications may be sent to beside those of the browsers' makers.
+    pub push_hosts: Vec<String>,
 }
 
 pub struct OidcConfig {
@@ -66,6 +70,7 @@ impl fmt::Debug for Config {
                 "extension_firefox_url",
                 &self.extension_firefox_url.as_ref().map(Url::as_str),
             )
+            .field("push_hosts", &self.push_hosts)
             .finish()
     }
 }
@@ -212,6 +217,7 @@ impl Config {
             trusted_proxies,
             extension_chromium_url: vars.link("TCW_EXTENSION_CHROMIUM_URL")?,
             extension_firefox_url: vars.link("TCW_EXTENSION_FIREFOX_URL")?,
+            push_hosts: push_hosts(vars.optional("TCW_PUSH_HOSTS")?)?,
         })
     }
 }
@@ -301,6 +307,25 @@ fn canonical(net: IpNet) -> Option<IpNet> {
     }
 }
 
+fn push_hosts(given: Option<String>) -> Result<Vec<String>, String> {
+    let given = given.unwrap_or_default();
+    let names = given.split(',').map(str::trim).filter(|s| !s.is_empty());
+    let mut hosts: Vec<String> = Vec::new();
+    for name in names {
+        // Not quoted: it may be a secret put in the wrong variable.
+        let host = hosts::added(name);
+        let host = host.ok_or("TCW_PUSH_HOSTS must be a list of names such as push.example.org")?;
+        if !hosts.contains(&host) {
+            hosts.push(host);
+        }
+    }
+    if hosts.len() > hosts::MOST_ADDED {
+        let most = hosts::MOST_ADDED;
+        return Err(format!("TCW_PUSH_HOSTS can have {most} hosts at most"));
+    }
+    Ok(hosts)
+}
+
 /// Decodes the base64 master key. The decoder's own error is dropped because
 /// it quotes bytes of the key.
 fn master_key(encoded: &str) -> Result<Zeroizing<[u8; 32]>, String> {
@@ -372,6 +397,33 @@ mod tests {
         assert_eq!(*c.master_key, [7u8; 32]);
         assert_eq!(c.extension_chromium_url, None);
         assert_eq!(c.extension_firefox_url, None);
+    }
+
+    #[test]
+    fn hosts_for_notifications_are_names_and_few() {
+        assert!(load(&vars()).unwrap().push_hosts.is_empty());
+        let c = load(&with(
+            "TCW_PUSH_HOSTS",
+            " push.example.org, Two.example.org,,push.example.org",
+        ));
+        assert_eq!(
+            c.unwrap().push_hosts,
+            ["push.example.org", "two.example.org"]
+        );
+        let many = (0..5)
+            .map(|n| format!("p{n}.example.org"))
+            .collect::<Vec<_>>()
+            .join(",");
+        for wrong in [
+            "s3cret",
+            "192.0.2.1",
+            "https://push.example.org",
+            "*.example.org",
+            &many,
+        ] {
+            let e = error(&with("TCW_PUSH_HOSTS", wrong));
+            assert!(e.starts_with("TCW_PUSH_HOSTS") && !e.contains(wrong), "{e}");
+        }
     }
 
     #[test]

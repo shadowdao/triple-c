@@ -280,7 +280,8 @@ async fn no_response_contains_a_value() {
 
     assert_eq!(setup.listed(setup.member).await.len(), 12);
     for reply in &replies {
-        let text = reply.text();
+        // Not all of them are text.
+        let text = String::from_utf8_lossy(&reply.body);
         assert!(!text.contains(MARKER), "{text}");
     }
 

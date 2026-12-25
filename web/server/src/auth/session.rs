@@ -48,6 +48,13 @@ pub(crate) struct FoundSession {
     max_age: TimeDelta,
 }
 
+impl FoundSession {
+    /// What the database knows it by.
+    pub(crate) fn known_by(&self) -> &[u8] {
+        &self.hash
+    }
+}
+
 impl fmt::Debug for FoundSession {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("FoundSession(<redacted>)")
@@ -235,23 +242,38 @@ pub(crate) async fn hold(
     Ok(found.is_some())
 }
 
-/// Ends one session, and says whether it was still there.
-pub async fn end(db: impl PgExecutor<'_>, token: &SessionToken) -> Result<bool> {
+/// Ends one session, and says whether it was still there. The browser that had it
+/// is told nothing any more.
+///
+/// The devices go in a statement of their own after the sessions: whoever is adding
+/// one holds the session, so what this waited for is there to be seen by then.
+pub async fn end(tx: &mut Transaction<'_, Postgres>, token: &SessionToken) -> Result<bool> {
     let done = sqlx::query("DELETE FROM sessions WHERE token_hash = $1")
         .bind(token.hash())
-        .execute(db)
+        .execute(&mut **tx)
         .await
         .context("cannot end a session")?;
+    sqlx::query("DELETE FROM devices WHERE session_hash = $1")
+        .bind(token.hash())
+        .execute(&mut **tx)
+        .await
+        .context("cannot remove the device of a session")?;
     Ok(done.rows_affected() > 0)
 }
 
-/// Ends every session of a user, and says how many there were.
-pub async fn end_all(db: impl PgExecutor<'_>, user_id: Uuid) -> Result<u64> {
+/// Ends every session of a user, and says how many there were. None of their
+/// devices is told anything any more.
+pub async fn end_all(tx: &mut Transaction<'_, Postgres>, user_id: Uuid) -> Result<u64> {
     let done = sqlx::query("DELETE FROM sessions WHERE user_id = $1")
         .bind(user_id)
-        .execute(db)
+        .execute(&mut **tx)
         .await
         .context("cannot end a user's sessions")?;
+    sqlx::query("DELETE FROM devices WHERE user_id = $1")
+        .bind(user_id)
+        .execute(&mut **tx)
+        .await
+        .context("cannot remove a user's devices")?;
     Ok(done.rows_affected())
 }
 

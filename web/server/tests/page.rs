@@ -36,6 +36,14 @@ async fn the_page_and_its_script_are_served_with_their_types() {
         ("/backends.js", "text/javascript; charset=utf-8"),
         ("/settings.js", "text/javascript; charset=utf-8"),
         ("/agents.js", "text/javascript; charset=utf-8"),
+        ("/device.js", "text/javascript; charset=utf-8"),
+        ("/worker.js", "text/javascript; charset=utf-8"),
+        ("/manifest.webmanifest", "application/manifest+json"),
+        ("/icon-192.png", "image/png"),
+        ("/icon-512.png", "image/png"),
+        ("/icon-maskable.png", "image/png"),
+        ("/icon-apple.png", "image/png"),
+        ("/badge.png", "image/png"),
         ("/systems.js", "text/javascript; charset=utf-8"),
         ("/sign-in.js", "text/javascript; charset=utf-8"),
         ("/finish", "text/html; charset=utf-8"),
@@ -60,7 +68,16 @@ async fn the_page_and_its_script_are_served_with_their_types() {
 #[tokio::test]
 async fn a_browser_asks_each_time_whether_its_copy_is_still_right() {
     let mut tags = Vec::new();
-    for path in ["/", "/app.css", "/terminal", "/systems.js", "/xterm.js"] {
+    for path in [
+        "/",
+        "/app.css",
+        "/terminal",
+        "/systems.js",
+        "/xterm.js",
+        "/worker.js",
+        "/manifest.webmanifest",
+        "/badge.png",
+    ] {
         let reply = get(path).await;
         assert_eq!(reply.headers[header::CACHE_CONTROL], "no-cache", "{path}");
         let tag = reply.headers[header::ETAG].to_str().unwrap().to_owned();
@@ -143,6 +160,8 @@ async fn the_pages_need_nothing_from_elsewhere() {
         "/settings.js",
         "/variables.js",
         "/agents.js",
+        "/device.js",
+        "/worker.js",
         "/systems.js",
         "/sign-in.js",
         "/finish",
@@ -172,6 +191,8 @@ async fn the_scripts_make_no_html() {
         "/settings.js",
         "/variables.js",
         "/agents.js",
+        "/device.js",
+        "/worker.js",
         "/systems.js",
         "/sign-in.js",
         "/finish.js",
@@ -298,6 +319,47 @@ async fn the_overview_asks_for_nothing_else_and_has_words_for_every_state() {
     }
 }
 
+/// Whoever installs it gets the page, with pictures that are there.
+#[tokio::test]
+async fn the_page_can_be_installed() {
+    let manifest = get("/manifest.webmanifest").await.json();
+    assert_eq!(manifest["start_url"], "/terminal");
+    assert_eq!(manifest["display"], "standalone");
+    let icons = manifest["icons"].as_array().unwrap();
+    assert_eq!(icons.len(), 3);
+    for icon in icons {
+        let picture = get(icon["src"].as_str().unwrap()).await;
+        let part = |at: usize| u32::from_be_bytes(picture.body[at..at + 4].try_into().unwrap());
+        assert_eq!(icon["sizes"], format!("{}x{}", part(16), part(20)));
+    }
+    for page in ["/", "/terminal", "/admin"] {
+        let page = get(page).await;
+        assert!(page
+            .text()
+            .contains(r#"<link rel="manifest" href="/manifest.webmanifest">"#));
+        assert!(page.text().contains(r#"href="/icon-apple.png""#));
+    }
+}
+
+/// It could give somebody a page of before an update, or of whoever was signed in
+/// before.
+#[tokio::test]
+async fn the_worker_has_no_part_in_how_pages_are_loaded_and_keeps_nothing() {
+    let worker = get("/worker.js").await;
+    for part in [
+        "\"fetch\"",
+        "caches",
+        "indexedDB",
+        "importScripts",
+        "fetch(",
+    ] {
+        assert!(!worker.text().contains(part), "{part}");
+    }
+    assert!(worker.text().contains("skipWaiting()"));
+    let script = get("/device.js").await;
+    assert!(script.text().contains(r#"updateViaCache: "none""#));
+}
+
 /// xterm.js puts its colours and sizes into style elements of its own.
 #[tokio::test]
 async fn only_the_terminal_page_allows_inline_styles_and_none_inline_scripts() {
@@ -315,6 +377,8 @@ async fn only_the_terminal_page_allows_inline_styles_and_none_inline_scripts() {
         "/settings.js",
         "/variables.js",
         "/agents.js",
+        "/device.js",
+        "/worker.js",
         "/systems.js",
         "/sign-in.js",
         "/finish",
@@ -362,6 +426,7 @@ async fn the_terminal_page_has_its_scripts_and_nothing_inline() {
         "/settings.js",
         "/variables.js",
         "/agents.js",
+        "/device.js",
         "/systems.js",
     ];
     assert_eq!(page.matches("<script").count(), scripts.len());

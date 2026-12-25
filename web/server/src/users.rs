@@ -201,7 +201,7 @@ pub async fn withdraw(
         .execute(&mut **tx)
         .await
         .context("cannot update a user")?;
-    session::end_all(&mut **tx, id).await?;
+    session::end_all(tx, id).await?;
     token::revoke_all(tx, id).await
 }
 

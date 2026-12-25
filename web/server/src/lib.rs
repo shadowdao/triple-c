@@ -33,6 +33,7 @@ pub mod machines;
 pub mod memory;
 pub mod platforms;
 pub mod proxmox;
+pub mod push;
 pub mod reconcile;
 pub mod reports;
 pub mod routes;
@@ -103,6 +104,8 @@ pub struct AppState {
     pub seen: Arc<reconcile::Results>,
     /// How the agents in the terminals are doing. Never in the database.
     pub reports: Arc<reports::Reports>,
+    /// Tells people of it on their devices.
+    pub push: Arc<push::Push>,
     /// Cancelled when the service stops. Every WebSocket must then close with
     /// 1001.
     pub stopping: CancellationToken,
@@ -113,6 +116,7 @@ pub struct AppState {
 impl AppState {
     pub fn new(pool: PgPool, config: config::Config) -> Result<AppState> {
         let sealer = Arc::new(crypto::Sealer::new(&config.master_key));
+        let push = Arc::new(push::Push::new(config.push_hosts.clone())?);
         Ok(AppState {
             secrets: secrets::DbSecretStore::new(pool.clone(), sealer.clone()),
             sealer,
@@ -142,6 +146,7 @@ impl AppState {
             wake_leftovers: Arc::default(),
             seen: Arc::default(),
             reports: Arc::default(),
+            push,
             stopping: CancellationToken::new(),
             sockets: TaskTracker::new(),
         })

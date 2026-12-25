@@ -50,7 +50,7 @@ pub async fn end_sessions(
         .await?
         .ok_or(ApiError::NotFound)?;
     may_act_on(&admin, &user)?;
-    let ended = session::end_all(&mut *tx, id).await?;
+    let ended = session::end_all(&mut tx, id).await?;
     let entry = entry(admin, "end_sessions", &user, json!({ "ended": ended }));
     activity::record(&mut tx, entry).await?;
     tx.commit().await.context("cannot end sessions")?;
@@ -95,7 +95,7 @@ pub async fn set_blocked(
     let mut detail = json!({});
     let action = if blocked {
         // Ended, not only refused: unblocking must not bring them back.
-        session::end_all(&mut *tx, id).await?;
+        session::end_all(&mut tx, id).await?;
         let revoked = token::revoke_all(&mut tx, id).await?;
         if revoked > 0 {
             detail = json!({ "revoked_tokens": revoked });

@@ -24,6 +24,7 @@ mod activity;
 mod agents;
 mod backends;
 pub(crate) mod connect;
+mod devices;
 mod extract;
 mod finish;
 mod limit;
@@ -159,6 +160,49 @@ pub fn table() -> Vec<Route> {
         ),
         route(
             Method::GET,
+            "/device.js",
+            Access::Public,
+            get(page::device_script),
+        ),
+        route(Method::GET, "/worker.js", Access::Public, get(page::worker)),
+        route(
+            Method::GET,
+            "/manifest.webmanifest",
+            Access::Public,
+            get(page::manifest),
+        ),
+        route(
+            Method::GET,
+            "/icon-192.png",
+            Access::Public,
+            get(page::picture),
+        ),
+        route(
+            Method::GET,
+            "/icon-512.png",
+            Access::Public,
+            get(page::picture),
+        ),
+        route(
+            Method::GET,
+            "/icon-maskable.png",
+            Access::Public,
+            get(page::picture),
+        ),
+        route(
+            Method::GET,
+            "/icon-apple.png",
+            Access::Public,
+            get(page::picture),
+        ),
+        route(
+            Method::GET,
+            "/badge.png",
+            Access::Public,
+            get(page::picture),
+        ),
+        route(
+            Method::GET,
             "/systems.js",
             Access::Public,
             get(page::systems_script),
@@ -218,9 +262,64 @@ pub fn table() -> Vec<Route> {
             )
         },
         route(
+            Method::GET,
+            "/api/me/devices",
+            Access::SignedIn,
+            get(devices::list),
+        ),
+        Route {
+            body_limit: JSON_BODY,
+            ..route(
+                Method::POST,
+                "/api/me/devices",
+                Access::SignedIn,
+                post(devices::add),
+            )
+        },
+        // Each page sends this by itself.
+        Route {
+            body_limit: JSON_BODY,
+            is_use: false,
+            ..route(
+                Method::POST,
+                "/api/me/devices/visit",
+                Access::SignedIn,
+                post(devices::visit),
+            )
+        },
+        Route {
+            object: true,
+            body_limit: JSON_BODY,
+            ..route(
+                Method::PUT,
+                "/api/me/devices/{id}",
+                Access::SignedIn,
+                put(devices::choose),
+            )
+        },
+        Route {
+            object: true,
+            ..route(
+                Method::DELETE,
+                "/api/me/devices/{id}",
+                Access::SignedIn,
+                delete(devices::remove),
+            )
+        },
+        Route {
+            object: true,
+            ..route(
+                Method::POST,
+                "/api/me/devices/{id}/test",
+                Access::SignedIn,
+                post(devices::test),
+            )
+        },
+        // Also for whoever has a session that is over.
+        route(
             Method::POST,
             "/api/sign-out",
-            Access::SignedIn,
+            Access::Public,
             post(me::sign_out),
         ),
         Route {

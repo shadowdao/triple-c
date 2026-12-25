@@ -3,7 +3,7 @@
 
 use std::sync::LazyLock;
 
-use axum::http::{header, HeaderMap, HeaderName, StatusCode};
+use axum::http::{header, HeaderMap, HeaderName, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use sha2::{Digest, Sha256};
 
@@ -17,6 +17,8 @@ const HTML: &str = "text/html; charset=utf-8";
 const SCRIPT: &str = "text/javascript; charset=utf-8";
 const STYLE: &str = "text/css; charset=utf-8";
 const IMAGE: &str = "image/svg+xml";
+const PICTURE: &str = "image/png";
+const MANIFEST: &str = "application/manifest+json";
 
 const INDEX: &str = include_str!("../../static/index.html");
 const APP: &str = include_str!("../../static/app.js");
@@ -34,6 +36,9 @@ static VARIABLES: LazyLock<String> = LazyLock::new(|| {
     format!("{file}\nconst VARIABLE_RULES = {};\n", secrets::rules())
 });
 const AGENTS: &str = include_str!("../../static/agents.js");
+const DEVICE: &str = include_str!("../../static/device.js");
+const WORKER: &str = include_str!("../../static/worker.js");
+const APP_MANIFEST: &str = include_str!("../../static/manifest.webmanifest");
 const SYSTEMS: &str = include_str!("../../static/systems.js");
 const SIGN_IN: &str = include_str!("../../static/sign-in.js");
 const FINISH_PAGE: &str = include_str!("../../static/finish.html");
@@ -44,6 +49,21 @@ const ADMIN: &str = include_str!("../../static/admin.js");
 const XTERM: &str = include_str!("../../static/vendor/xterm/xterm.js");
 const XTERM_LOOK: &str = include_str!("../../static/vendor/xterm/xterm.css");
 const XTERM_FIT: &str = include_str!("../../static/vendor/addon-fit/addon-fit.js");
+
+/// For whoever installs the page as an app, and for notifications.
+const PICTURES: [(&str, &[u8]); 5] = [
+    ("/icon-192.png", include_bytes!("../../static/icon-192.png")),
+    ("/icon-512.png", include_bytes!("../../static/icon-512.png")),
+    (
+        "/icon-maskable.png",
+        include_bytes!("../../static/icon-maskable.png"),
+    ),
+    (
+        "/icon-apple.png",
+        include_bytes!("../../static/icon-apple.png"),
+    ),
+    ("/badge.png", include_bytes!("../../static/badge.png")),
+];
 
 /// Says with each answer of the API which version of the pages goes with it.
 pub const VERSION_HEADER: HeaderName = HeaderName::from_static("x-page-version");
@@ -64,6 +84,9 @@ pub fn version() -> &'static str {
             SETTINGS,
             &VARIABLES,
             AGENTS,
+            DEVICE,
+            WORKER,
+            APP_MANIFEST,
             SYSTEMS,
             ADMIN_PAGE,
             ADMIN,
@@ -79,6 +102,9 @@ pub fn version() -> &'static str {
         for file in files {
             hash.update(Sha256::digest(file));
         }
+        for (_, picture) in PICTURES {
+            hash.update(Sha256::digest(picture));
+        }
         in_hex(&hash.finalize()[..16])
     });
     &VERSION
@@ -86,7 +112,7 @@ pub fn version() -> &'static str {
 
 /// A browser may keep it, but asks each time whether it is still right. If not,
 /// a page could get a script of another version.
-fn file(headers: &HeaderMap, kind: &'static str, content: &'static str) -> Response {
+fn file(headers: &HeaderMap, kind: &'static str, content: impl IntoResponse) -> Response {
     let tag = format!("\"{}\"", version());
     // A proxy that compresses makes a weak tag of it.
     let has_it = headers
@@ -132,7 +158,7 @@ pub async fn shell_script(headers: HeaderMap) -> Response {
 pub async fn terminal(headers: HeaderMap) -> Response {
     // So that its scripts know which version they are of.
     static PAGE_NOW: LazyLock<String> = LazyLock::new(|| PAGE.replace("{version}", version()));
-    file(&headers, HTML, &PAGE_NOW)
+    file(&headers, HTML, PAGE_NOW.as_str())
 }
 
 pub async fn terminal_script(headers: HeaderMap) -> Response {
@@ -155,12 +181,35 @@ pub async fn settings_script(headers: HeaderMap) -> Response {
 
 /// Variables and secrets, for both pages that have them.
 pub async fn variables_script(headers: HeaderMap) -> Response {
-    file(&headers, SCRIPT, &VARIABLES)
+    file(&headers, SCRIPT, VARIABLES.as_str())
 }
 
 /// How the user's agents are doing.
 pub async fn agents_script(headers: HeaderMap) -> Response {
     file(&headers, SCRIPT, AGENTS)
+}
+
+/// Notifications in this browser.
+pub async fn device_script(headers: HeaderMap) -> Response {
+    file(&headers, SCRIPT, DEVICE)
+}
+
+/// What shows them while no page is open. It is at the top, or it could not be for
+/// all pages.
+pub async fn worker(headers: HeaderMap) -> Response {
+    file(&headers, SCRIPT, WORKER)
+}
+
+/// What makes an app of the page.
+pub async fn manifest(headers: HeaderMap) -> Response {
+    file(&headers, MANIFEST, APP_MANIFEST)
+}
+
+pub async fn picture(uri: Uri, headers: HeaderMap) -> Response {
+    match PICTURES.iter().find(|(path, _)| *path == uri.path()) {
+        Some((_, picture)) => file(&headers, PICTURE, *picture),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
 }
 
 /// The list of systems, and which part of the page is shown.
@@ -194,7 +243,7 @@ pub async fn extension_privacy(headers: HeaderMap) -> Response {
 pub async fn admin(headers: HeaderMap) -> Response {
     static PAGE_NOW: LazyLock<String> =
         LazyLock::new(|| ADMIN_PAGE.replace("{version}", version()));
-    file(&headers, HTML, &PAGE_NOW)
+    file(&headers, HTML, PAGE_NOW.as_str())
 }
 
 pub async fn admin_script(headers: HeaderMap) -> Response {

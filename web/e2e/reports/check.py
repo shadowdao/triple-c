@@ -79,7 +79,7 @@ def look(messages="as before", **more):
     found, processes, code = {}, {}, None
     for line in done.stdout.splitlines():
         kind, *parts = line.split("\t")
-        if kind == "Q":
+        if kind in ("Q", "L"):
             found[parts[0]] = {"how": "stuck"}
         elif kind == "P":
             found.setdefault(parts[0], {"how": parts[2], "name": parts[5]})
@@ -214,6 +214,21 @@ def main():
     look("on")
     say(3, "hello")
     expect("until it may again", 3, status="idle", event="Stop", message="All links checked, 3 fixed.")
+
+    # Somebody else has made the folder: nobody writes there, and all else is told.
+    others = Path(f"{REPORTS}-of-others")
+    for made, folder in (("mkdir -m 777 {0}", REPORTS), ("mkdir -m 777 {1}; ln -s {1} {0}", others)):
+        run("sudo", "rm", "-rf", str(REPORTS), str(others))
+        run("sudo", "-u", "nobody", "sh", "-c", made.format(REPORTS, others))
+        say(3, "hello")
+        time.sleep(4)
+        is_true("a folder of somebody else is not used", list(folder.iterdir()) == [])
+        found = look("off")[0]
+        is_true("nor by a look, which tells the rest", found[terminal(3)]["how"] == "there")
+        is_true("and leaves nothing there", list(folder.iterdir()) == [])
+    run("sudo", "rm", "-rf", str(REPORTS), str(others))
+    say(3, "hello")
+    expect("without it all is as before", 3, status="idle", event="Stop", message="All links checked, 3 fixed.")
 
     mark = HERE / "mark"
     mark.touch()
