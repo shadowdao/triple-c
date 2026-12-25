@@ -51,13 +51,18 @@ fn rules(set: Value, enforced: &[&str], most: Option<&str>) -> Value {
     all
 }
 
-/// Takes out of the arguments what tells how an agent is doing, which is always
-/// there.
+/// Takes out of the arguments what tells how an agent is doing, and what is for the
+/// shared memory: both are always there.
 fn without_hooks(arguments: &mut Vec<String>) {
     let text = arguments.pop().unwrap();
     let mut settings: Value = serde_json::from_str(&text).unwrap();
     let hooks = settings.as_object_mut().unwrap().remove("hooks").unwrap();
     assert_eq!(hooks.as_object().unwrap().len(), 4);
+    let rules = settings.as_object_mut().unwrap().remove("permissions");
+    let at = arguments.iter().position(|one| one == "--mcp-config");
+    let at = at.expect("without the shared memory");
+    arguments.drain(at..at + 2);
+    assert!(rules.unwrap()["allow"].is_array());
     match settings.as_object().unwrap().is_empty() {
         true => assert_eq!(arguments.pop().unwrap(), "--settings"),
         false => arguments.push(settings.to_string()),
@@ -132,7 +137,7 @@ impl World {
         if session.kind == "claude" {
             without_hooks(&mut arguments);
         }
-        (arguments, session.env[1..].to_vec())
+        (arguments, session.given())
     }
 
     /// What root's file on the system holds.
@@ -475,8 +480,9 @@ async fn no_terminal_opens_without_what_is_enforced() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_rule_that_comes_while_a_terminal_opens_counts() {
     let world = World::new().await;
-    // It is held up at each of its commands: the list, git, the settings, tmux.
-    for at in 0..4 {
+    // It is held up at each of its commands: the list, git, the
+    // settings, what the shared memory needs to know, tmux.
+    for at in 0..5 {
         world.enforce(rules(json!({}), &[], None)).await;
         let (mut asked, mut go_on) = world.setup.fake.hold();
         let change = async {
@@ -505,7 +511,13 @@ async fn a_rule_that_comes_while_a_terminal_opens_counts() {
     let created = entries(&world.setup.pool).await;
     let results = created.iter().filter(|e| e.action == "create_terminal");
     let results: Vec<&str> = results.map(|entry| &*entry.result).collect();
-    assert_eq!(results, ["failed"; 3]);
+    assert_eq!(results, ["failed"; 4]);
+    let credentials = "SELECT count(*) FROM terminal_credentials";
+    let credentials: i64 = sqlx::query_scalar(credentials)
+        .fetch_one(&world.setup.pool)
+        .await
+        .unwrap();
+    assert_eq!(credentials, 0);
     world.setup.finish().await;
 }
 

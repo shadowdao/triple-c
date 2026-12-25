@@ -57,6 +57,19 @@ pub struct Session {
     shown: broadcast::Sender<Shown>,
 }
 
+impl Session {
+    /// What it was given, but for the credential for the shared memory, which each
+    /// terminal of Claude has.
+    pub fn given(&self) -> Vec<String> {
+        assert_eq!(self.env[0], "TERM=xterm-256color");
+        let is_other = |pair: &&String| !pair.starts_with("TRIPLE_C_MEMORY_TOKEN=");
+        let others: Vec<String> = self.env[1..].iter().filter(is_other).cloned().collect();
+        let count = self.env.len() - 1 - others.len();
+        assert_eq!(count, usize::from(self.kind == "claude"));
+        others
+    }
+}
+
 #[derive(Clone)]
 enum Shown {
     Output(Bytes),
@@ -79,6 +92,8 @@ pub struct Tmux {
     pub settings: Option<String>,
     /// How writing it ends, if not well.
     pub settings_exit: Option<i64>,
+    /// How looking for a list of servers that somebody else made ends, if not with none.
+    pub managed_servers: Option<i64>,
     /// Whether the agent is no root there, and so can do nothing as root.
     pub is_not_root: bool,
     /// The first message of everybody who attached.
@@ -250,6 +265,12 @@ impl Fake {
         self.tmux().agents.insert(terminal.to_string(), says);
     }
 
+    /// Somebody on the system types this.
+    pub fn runs(&self, command: &[&str]) {
+        let command: Vec<String> = command.iter().map(|word| word.to_string()).collect();
+        assert_eq!(self.run(&command, &[]).1, 0, "{command:?}");
+    }
+
     /// Runs a command, and returns what it prints and its exit code.
     fn run(&self, command: &[String], env: &[String]) -> (String, i64) {
         let mut tmux = self.tmux();
@@ -265,6 +286,9 @@ impl Fake {
                 return (tmux.listening.clone(), code);
             }
             ["id", "-u"] => return (format!("{}\n", tmux.user_id.unwrap_or(1000)), 0),
+            ["test", "-e", "/etc/claude-code/managed-mcp.json"] => {
+                return (String::new(), tmux.managed_servers.unwrap_or(1));
+            }
             ["sh", "-c", script] if script.contains("mktemp") => {
                 assert!(script.contains("/workspace /home/claude"), "{script}");
                 return (String::new(), tmux.read_only.into());

@@ -19,6 +19,7 @@ use super::extract::present;
 use crate::auth::CurrentTerminal;
 use crate::error::ApiError;
 use crate::notes;
+use crate::settings;
 use crate::AppState;
 
 mod tools;
@@ -213,7 +214,7 @@ fn initialized(asked: Option<Initialize>) -> Value {
     json!({
         "protocolVersion": version,
         "capabilities": { "tools": {} },
-        "serverInfo": { "name": "triple-c-memory", "version": env!("CARGO_PKG_VERSION") },
+        "serverInfo": { "name": settings::MEMORY, "version": env!("CARGO_PKG_VERSION") },
         "instructions": tools::INSTRUCTIONS,
     })
 }

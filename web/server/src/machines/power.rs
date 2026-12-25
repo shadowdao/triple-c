@@ -13,6 +13,7 @@ use sqlx::{Postgres, Transaction};
 
 use super::work::{failed, internal, note, noted, MachineWork, Off, Tried, Unused};
 use super::{Machine, Power, Wanted};
+use crate::auth::terminal;
 use crate::jobs::{Job, Next, Phase, Running, StepError, To};
 use crate::proxmox::Marks;
 use crate::systems::{self, SystemId};
@@ -205,5 +206,9 @@ pub(crate) async fn save(
     .execute(&mut **tx)
     .await
     .context("cannot save whether a machine runs")?;
+    if power == Power::Stopped {
+        // No terminal outlives that.
+        terminal::withdraw_all(&mut **tx, system).await?;
+    }
     Ok(())
 }

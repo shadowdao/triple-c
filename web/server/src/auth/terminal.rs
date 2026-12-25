@@ -30,6 +30,9 @@ use crate::AppState;
 const PREFIX: &str = "tcwm_";
 /// How long one counts at most.
 const LASTS: TimeDelta = TimeDelta::days(30);
+/// How long a terminal may take to be there after its credential was made: more than
+/// the service waits for it.
+const STARTS: TimeDelta = TimeDelta::minutes(1);
 
 /// The secret itself. It is never stored or logged.
 pub struct TerminalCredential(Zeroizing<String>);
@@ -269,6 +272,46 @@ pub async fn withdraw(
         .execute(db)
         .await
         .context("cannot withdraw the credential of a terminal")?;
+    Ok(())
+}
+
+/// [`withdraw`] for a terminal that is gone. If that fails, the next look at its system
+/// makes up for it: see [`withdraw_others`].
+pub async fn ended(pool: &PgPool, system: SystemId, terminal: TerminalId) {
+    if let Err(error) = withdraw(pool, system, terminal).await {
+        tracing::error!("terminal {} is gone: {error:#}", terminal.0);
+    }
+}
+
+/// The same for all terminals of a system, which was turned off.
+pub async fn withdraw_all(db: impl PgExecutor<'_>, system: SystemId) -> Result<()> {
+    sqlx::query("DELETE FROM terminal_credentials WHERE system_id = $1")
+        .bind(system)
+        .execute(db)
+        .await
+        .context("cannot withdraw the credentials of a system's terminals")?;
+    Ok(())
+}
+
+/// The same for those of a system that are not `there`, of which it was asked at
+/// `asked`. One that is opened then has its credential first, so what is new stays.
+pub async fn withdraw_others(
+    db: impl PgExecutor<'_>,
+    system: SystemId,
+    there: &[TerminalId],
+    asked: DateTime<Utc>,
+) -> Result<()> {
+    let there: Vec<Uuid> = there.iter().map(|terminal| terminal.0).collect();
+    sqlx::query(
+        "DELETE FROM terminal_credentials
+         WHERE system_id = $1 AND made_at < $2 AND terminal <> ALL($3)",
+    )
+    .bind(system)
+    .bind(asked - STARTS)
+    .bind(there)
+    .execute(db)
+    .await
+    .context("cannot withdraw the credentials of terminals that are gone")?;
     Ok(())
 }
 

@@ -25,11 +25,13 @@ mod history;
 pub mod project;
 mod room;
 mod search;
+mod start;
 mod text;
 
 pub(crate) use room::{busy_or, to_the_end};
 pub use room::{Room, Work};
 pub use search::{search, Found, NoSearch, MOST};
+pub(crate) use start::{give, VARIABLE};
 pub use text::MAX_TEXT;
 
 /// What the notes of one person may take, with old versions and deleted ones.

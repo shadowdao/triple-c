@@ -51,12 +51,13 @@ use super::extract::{check_text, parameters, ApiJson, Id};
 use super::limit::Attaching;
 use crate::activity::{self, Actor, Entry, Outcome};
 use crate::agent::{AgentClient, AgentError, Attached, Output, TerminalOutput, MAX_PIECE};
-use crate::auth::{authorize_change, session, Access, CurrentUser};
+use crate::auth::{self, authorize_change, session, Access, CurrentUser};
 use crate::error::ApiError;
 use crate::hub::TerminalRoom;
 use crate::injection::Choice;
 use crate::jobs::{self, JobKind};
 use crate::machines;
+use crate::notes;
 use crate::serve::Place;
 use crate::settings::Mode;
 use crate::systems::{self, System, SystemId};
@@ -192,60 +193,71 @@ pub async fn create(
         let message = format!("there are already {MOST_PER_SYSTEM} terminals on this system");
         return Err(ApiError::Conflict(message));
     }
-    let (git_problem, backend_problem, settings_problem) = see_through(async move {
-        let _turn = turn;
-        let (actor, system) = authorize(&state, &user, system.id).await?;
-        // What they may use now, and not a moment longer than it takes.
-        let owner = system.owner_id;
-        let now = Utc::now();
-        let given = injection::for_terminal(
-            &state,
-            owner,
-            system.id,
-            kind,
-            backend,
-            permission_mode,
-            now,
-        );
-        let mut given = given.await?;
-        let backend_problem = given.backend_problem;
-        let git_problem = git_access::sync(&agent, &given.git).await?;
-        let settings_problem = given.settings.put(&agent, &mut given.env).await?;
-        if kind == Kind::Claude {
+    let (git_problem, backend_problem, settings_problem, memory_problem) =
+        see_through(async move {
+            let _turn = turn;
+            let (actor, system) = authorize(&state, &user, system.id).await?;
+            // What they may use now, and not a moment longer than it takes.
+            let owner = system.owner_id;
             let now = Utc::now();
-            state.reports.opens(system.id, terminal, &name, now);
-        }
-        let created = terminals::create(&agent, terminal, kind, &name, &given).await;
-        // An admin may have changed the rules since they were looked up.
-        let created = match created {
-            Ok(()) => given.settings.check_still(&state.pool).await,
-            Err(error) => Err(error.into()),
-        };
-        drop(given);
-        let result = match created {
-            Ok(()) => Outcome::Ok,
-            Err(_) => {
-                // It may run all the same, if only the answer was lost.
-                let _ = terminals::end(&agent, terminal).await;
-                Outcome::Failed
+            let given = injection::for_terminal(
+                &state,
+                owner,
+                system.id,
+                kind,
+                backend,
+                permission_mode,
+                now,
+            );
+            let mut given = given.await?;
+            let backend_problem = given.backend_problem;
+            let git_problem = git_access::sync(&agent, &given.git).await?;
+            let settings_problem = given.settings.put(&agent, &mut given.env).await?;
+            let mut memory_problem = None;
+            if kind == Kind::Claude {
+                memory_problem = notes::give(&state, &agent, &system, terminal, &mut given).await?;
+                let now = Utc::now();
+                state.reports.opens(system.id, terminal, &name, now);
             }
-        };
-        let entry = entry(actor, "create_terminal", &system, terminal, kind, result);
-        if let Err(error) = record(&state, entry).await {
-            tracing::error!("the creation of terminal {} is not recorded", terminal.0);
-            // The log must know of every terminal there is.
-            let _ = terminals::end(&agent, terminal).await;
-            return Err(error);
-        }
-        created?;
-        Ok((git_problem, backend_problem, settings_problem))
-    })
-    .await?;
+            let created = terminals::create(&agent, terminal, kind, &name, &given).await;
+            // An admin may have changed the rules since they were looked up.
+            let created = match created {
+                Ok(()) => given.settings.check_still(&state.pool).await,
+                Err(error) => Err(error.into()),
+            };
+            drop(given);
+            let result = match created {
+                Ok(()) => Outcome::Ok,
+                Err(_) => {
+                    // It may run all the same, if only the answer was lost.
+                    let _ = terminals::end(&agent, terminal).await;
+                    auth::terminal::ended(&state.pool, system.id, terminal).await;
+                    Outcome::Failed
+                }
+            };
+            let entry = entry(actor, "create_terminal", &system, terminal, kind, result);
+            if let Err(error) = record(&state, entry).await {
+                tracing::error!("the creation of terminal {} is not recorded", terminal.0);
+                // The log must know of every terminal there is.
+                let _ = terminals::end(&agent, terminal).await;
+                auth::terminal::ended(&state.pool, system.id, terminal).await;
+                return Err(error);
+            }
+            created?;
+            Ok((
+                git_problem,
+                backend_problem,
+                settings_problem,
+                memory_problem,
+            ))
+        })
+        .await?;
     let created = json!({
         "id": terminal,
         "git_problem": git_problem,
         "backend_problem": backend_problem,
         "settings_problem": settings_problem,
+        "memory_problem": memory_problem,
     });
     Ok((StatusCode::CREATED, Json(created)))
 }
@@ -266,7 +278,7 @@ pub async fn end(
         let (actor, system) = authorize(&state, &user, system.id).await?;
         let ended = terminals::end(&agent, terminal).await;
         if ended.is_ok() {
-            state.reports.closed(system.id, terminal);
+            gone(&state, system.id, terminal).await;
         }
         let result = match ended {
             Ok(true) => Outcome::Ok,
@@ -283,6 +295,12 @@ pub async fn end(
         Ok(StatusCode::NO_CONTENT)
     })
     .await
+}
+
+/// What there is to do once a terminal has ended.
+async fn gone(state: &AppState, system: SystemId, terminal: TerminalId) {
+    state.reports.closed(system, terminal);
+    auth::terminal::ended(&state.pool, system, terminal).await;
 }
 
 /// Does `what` to its end, even if the client hangs up meanwhile: otherwise
@@ -541,10 +559,10 @@ impl Wanted<'_> {
     /// Attaches to the terminal, if it is there.
     async fn open(&self, agent: &AgentClient, room: TerminalRoom) -> Result<Attached, ApiError> {
         let found = terminals::find(agent, self.terminal).await?;
-        let kind = found.ok_or_else(|| {
-            self.state.reports.closed(self.system, self.terminal);
-            ApiError::NotFound
-        })?;
+        let Some(kind) = found else {
+            gone(self.state, self.system, self.terminal).await;
+            return Err(ApiError::NotFound);
+        };
         let (actor, system) = authorize(self.state, self.user, self.system).await?;
         // Not each time: a page attaches again by itself, and can do it as
         // often as it likes.
@@ -591,7 +609,7 @@ impl Wanted<'_> {
             let end = match terminals::find(&agent, self.terminal).await {
                 Ok(None) => {
                     // Whoever is attached is told.
-                    self.state.reports.closed(self.system, self.terminal);
+                    gone(self.state, self.system, self.terminal).await;
                     Ok(code)
                 }
                 Ok(Some(_)) => Err(DETACHED),

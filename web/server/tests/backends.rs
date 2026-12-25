@@ -173,9 +173,7 @@ impl World {
     fn given_to(&self, opened: &Reply) -> Vec<String> {
         let terminal = id(opened).to_string();
         let tmux = self.setup.fake.tmux();
-        let env = &tmux.sessions[&terminal].env;
-        assert_eq!(env[0], "TERM=xterm-256color");
-        env[1..].to_vec()
+        tmux.sessions[&terminal].given()
     }
 
     /// The same for one of Claude Code, with the system's backend.

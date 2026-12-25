@@ -107,7 +107,19 @@ async fn values_are_in_no_log_error_or_debug_text() {
         .concat()
         .join(" ")
         .contains(MARKER));
+    // Those for the shared memory, too, of which each terminal has its own.
+    let environments = site.setup.fake.tmux().environments.concat();
+    let of_memory = environments
+        .iter()
+        .filter_map(|pair| pair.strip_prefix("TRIPLE_C_MEMORY_TOKEN=tcwm_"));
+    let of_memory: Vec<&str> = of_memory.collect();
+    assert_eq!(of_memory.len(), 3);
+    let has_one = |text: &str| of_memory.iter().any(|secret| text.contains(secret));
+    let commands = format!("{:?}", site.setup.fake.tmux().commands);
+    assert!(!has_one(&commands), "it is in a command");
+    assert!(!has_one(&answers), "{answers}");
     let text = log.take();
+    assert!(!has_one(&text), "it is in the log");
     assert!(text.contains("Injected"), "nothing was logged");
     assert!(text.contains("cannot open backend"), "nothing was logged");
     assert!(!text.contains(MARKER), "it is in the log");
@@ -120,6 +132,7 @@ async fn values_are_in_no_log_error_or_debug_text() {
         "secrets",
         "backends",
         "machines",
+        "terminal_credentials",
     ] {
         let rows = format!("SELECT coalesce(jsonb_agg(to_jsonb(t)), '[]') FROM {table} t");
         let rows: Value = sqlx::query_scalar(sqlx::AssertSqlSafe(rows))
@@ -127,6 +140,7 @@ async fn values_are_in_no_log_error_or_debug_text() {
             .await
             .unwrap();
         assert!(!rows.to_string().contains(MARKER), "{table}");
+        assert!(!has_one(&rows.to_string()), "{table}");
     }
     site.finish().await;
 }

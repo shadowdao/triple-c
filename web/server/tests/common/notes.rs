@@ -49,6 +49,23 @@ impl Agent {
         }
     }
 
+    /// In a terminal that the service started with this credential.
+    pub fn started(
+        router: &Router,
+        owner: Uuid,
+        system: SystemId,
+        terminal: TerminalId,
+        credential: &str,
+    ) -> Agent {
+        Agent {
+            router: router.clone(),
+            owner,
+            system,
+            terminal,
+            credential: credential.into(),
+        }
+    }
+
     pub fn request(&self, body: impl Into<Body>) -> Request<Body> {
         mcp(&format!("Bearer {}", self.credential), body)
     }
