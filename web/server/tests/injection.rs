@@ -262,7 +262,8 @@ async fn seven_days_without_a_sign_in_withhold_shared_ones() {
         (last + week + TimeDelta::seconds(1), 1),
     ] {
         let given =
-            injection::for_terminal(state, ann, system, Kind::Bash, Choice::OfSystem, at).await;
+            injection::for_terminal(state, ann, system, Kind::Bash, Choice::OfSystem, None, at)
+                .await;
         let given = given.unwrap();
         assert_eq!(given.env.len(), count);
         let withheld: Vec<Uuid> = given.withheld.iter().map(|w| w.secret).collect();
@@ -286,16 +287,16 @@ async fn nobody_else_and_no_blocked_owner_is_given_anything() {
     let bob = add_user(&state.pool, "bob", false, &[]).await;
     let now = Utc::now();
     let of_bob =
-        injection::for_terminal(state, bob, system, Kind::Bash, Choice::OfSystem, now).await;
+        injection::for_terminal(state, bob, system, Kind::Bash, Choice::OfSystem, None, now).await;
     assert!(matches!(of_bob, Err(ApiError::NotFound)), "{of_bob:?}");
     let nowhere = SystemId(Uuid::new_v4());
     let nowhere =
-        injection::for_terminal(state, ann, nowhere, Kind::Bash, Choice::OfSystem, now).await;
+        injection::for_terminal(state, ann, nowhere, Kind::Bash, Choice::OfSystem, None, now).await;
     assert!(matches!(nowhere, Err(ApiError::NotFound)));
 
     world.sql("UPDATE users SET blocked = true").await;
     let blocked =
-        injection::for_terminal(state, ann, system, Kind::Bash, Choice::OfSystem, now).await;
+        injection::for_terminal(state, ann, system, Kind::Bash, Choice::OfSystem, None, now).await;
     assert!(matches!(blocked, Err(ApiError::Forbidden)), "{blocked:?}");
     world.setup.finish().await;
 }
@@ -390,8 +391,16 @@ async fn a_value_that_is_not_the_one_that_was_judged_is_not_given() {
         .sql(r#"UPDATE secrets SET meta = '{"variable": "GOOD"}'"#)
         .await;
     let (state, ann, system) = (&world.setup.state, world.setup.ann, world.setup.system);
-    let given =
-        injection::for_terminal(state, ann, system, Kind::Bash, Choice::OfSystem, Utc::now()).await;
+    let given = injection::for_terminal(
+        state,
+        ann,
+        system,
+        Kind::Bash,
+        Choice::OfSystem,
+        None,
+        Utc::now(),
+    )
+    .await;
     let given = given.unwrap();
     assert!(given.env.is_empty(), "{given:?}");
     assert_eq!(given.withheld.len(), 1);
@@ -757,6 +766,7 @@ async fn four_terminals_with_many_secrets_start_at_a_time() {
             system,
             Kind::Bash,
             Choice::OfSystem,
+            None,
             Utc::now(),
         )
         .await
@@ -787,6 +797,7 @@ async fn a_user_starts_one_terminal_with_many_secrets_at_a_time() {
             world.setup.system,
             Kind::Bash,
             Choice::OfSystem,
+            None,
             Utc::now(),
         )
     };

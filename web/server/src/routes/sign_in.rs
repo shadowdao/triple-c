@@ -10,14 +10,14 @@ use axum::extract::{RawQuery, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{AppendHeaders, Html, IntoResponse, Redirect, Response};
 use chrono::{DateTime, TimeDelta, Utc};
-use serde_json::json;
+use serde_json::{json, Value};
 use sqlx::{PgPool, Postgres, Transaction};
 
 use super::extract::parameters;
 use crate::activity::{self, Actor, Entry, Outcome};
 use crate::auth::oidc::{Denied, Groups, Person, Refusal, Started};
 use crate::auth::policy::{self, Decision};
-use crate::auth::session;
+use crate::auth::{session, token};
 use crate::client_address::ClientAddress;
 use crate::error::ApiError;
 use crate::{users, AppState};
@@ -107,6 +107,7 @@ pub async fn finish(
                 id: None,
                 label: "unknown".into(),
                 address,
+                token_of: None,
             };
             refuse(&state, unknown, None, refusal).await
         }
@@ -140,6 +141,7 @@ async fn admit(
             subject.clone(),
         ),
         address,
+        token_of: None,
     };
     let decide = |groups: &[String]| policy::decide(&state.config.oidc, &subject, groups);
     // Unknown groups are not "no groups". They matter to everyone except the
@@ -170,11 +172,17 @@ async fn admit(
     let mut tx = state.pool.begin().await.context("cannot sign in")?;
     let mut known = users::lock(&mut tx, &identity.issuer, &subject).await?;
     let groups = identity.groups.clone();
+    // Of whoever is no admin any more.
+    let mut revoked = 0;
     let admitted = match decision {
         _ if known.as_ref().is_some_and(|user| user.blocked) => Err(blocked()),
         Err(refusal) => Err(refusal),
         Ok(is_admin) => {
             let user = users::upsert(&mut tx, identity, is_admin).await?;
+            if !is_admin {
+                // For good: nobody would remember them when the person is one again.
+                revoked = token::revoke_all(&mut tx, user.id).await?;
+            }
             // The row may be one that `lock` did not see.
             let admitted = match user.blocked {
                 true => Err(blocked()),
@@ -188,10 +196,10 @@ async fn admit(
         Ok(id) => id,
         Err(refusal) => {
             if let Some(user) = known {
-                users::withdraw(&mut tx, user.id, &groups).await?;
+                revoked += users::withdraw(&mut tx, user.id, &groups).await?;
                 actor.id = Some(user.id);
             }
-            record_refusal(&mut tx, actor, Some(&subject), &refusal).await?;
+            record_refusal(&mut tx, actor, Some(&subject), &refusal, revoked).await?;
             tx.commit().await.context("cannot refuse a sign-in")?;
             return Ok(page(&refusal));
         }
@@ -204,7 +212,7 @@ async fn admit(
         action: "sign_in",
         target: None,
         result: Outcome::Ok,
-        detail: json!({}),
+        detail: with_revoked(json!({}), revoked),
     };
     activity::record(&mut tx, entry).await?;
     tx.commit().await.context("cannot sign in")?;
@@ -256,7 +264,7 @@ async fn refuse(
         .begin()
         .await
         .context("cannot record a refusal")?;
-    record_refusal(&mut tx, actor, subject, &refusal).await?;
+    record_refusal(&mut tx, actor, subject, &refusal, 0).await?;
     tx.commit().await.context("cannot record a refusal")?;
     Ok(page(&refusal))
 }
@@ -266,6 +274,7 @@ async fn record_refusal(
     actor: Actor,
     subject: Option<&str>,
     refusal: &Refusal,
+    revoked: u64,
 ) -> Result<()> {
     let shown = subject.unwrap_or("unknown");
     tracing::warn!("sign-in refused: {} ({shown:?})", refusal.reason);
@@ -275,9 +284,20 @@ async fn record_refusal(
         target: None,
         result: refusal.outcome,
         // The subject is what TCW_ADMIN_SUBJECT is compared with.
-        detail: json!({ "reason": refusal.reason, "subject": subject }),
+        detail: with_revoked(
+            json!({ "reason": refusal.reason, "subject": subject }),
+            revoked,
+        ),
     };
     activity::record(tx, entry).await
+}
+
+/// So that the activity log says why a program has stopped.
+fn with_revoked(mut detail: Value, revoked: u64) -> Value {
+    if revoked > 0 {
+        detail["revoked_tokens"] = revoked.into();
+    }
+    detail
 }
 
 fn forbidden(message: &'static str, reason: &'static str) -> Refusal {

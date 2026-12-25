@@ -15,21 +15,18 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-use super::extract::{name, present, ApiJson, Id};
+use super::extract::{name, present, ApiJson, Id, Seen};
 use super::secrets::{scope, ScopeName};
 use super::systems::check_version;
 use crate::activity::{self, Entry, Outcome, Target};
-use crate::auth::{authorize_change, Access, CurrentUser};
+use crate::auth::{authorize_change_in_area, Access, Principal};
 use crate::backends::{self, Backend, Fields, KeyChange, Kind};
 use crate::error::ApiError;
 use crate::secrets::Scope;
 use crate::teams;
 use crate::AppState;
 
-pub async fn list(
-    State(state): State<AppState>,
-    user: CurrentUser,
-) -> Result<Json<Value>, ApiError> {
+pub async fn list(State(state): State<AppState>, user: Principal) -> Result<Json<Value>, ApiError> {
     let teams = teams::for_user(&state.pool, &user).await?;
     let listed = backends::for_user(&state.pool, &user, &teams, Utc::now()).await?;
     let each = listed
@@ -41,6 +38,8 @@ pub async fn list(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct New {
+    /// Whoever sends the request again, because no answer came, makes no second one.
+    id: Option<Uuid>,
     scope: ScopeName,
     team_id: Option<Uuid>,
     kind: Kind,
@@ -53,25 +52,32 @@ pub struct New {
 
 pub async fn create(
     State(state): State<AppState>,
-    user: CurrentUser,
+    user: Principal,
     ApiJson(new): ApiJson<New>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     let context = "cannot create a backend";
-    let scope = scope(new.scope, new.team_id, user.id)?;
+    let scope = scope(new.scope, new.team_id, &user)?;
     let (name, address) = (name(&new.name)?, new.address.as_deref());
     let fields = Fields::checked(new.kind, name, address, new.model, new.small_model)?;
     let mut tx = state.pool.begin().await.context(context)?;
-    let actor = authorize_change(&mut tx, &user, Access::SignedIn, None).await?;
+    let actor = authorize_change_in_area(&mut tx, &user, Access::SignedIn, None).await?;
     backends::require_writer(&mut tx, &actor, scope, fields.kind).await?;
-    state.activity_limit.change(actor.id, Instant::now())?;
+    state.activity_limit.change(actor.id(), Instant::now())?;
     let key = new.key.as_ref().map(|key| key.as_str());
-    let backend = backends::insert(&mut tx, &state.sealer, scope, &fields, key).await?;
+    let id = new.id.unwrap_or_else(Uuid::new_v4);
+    let backend = backends::insert(&mut tx, &state.sealer, id, scope, &fields, key).await?;
     // Who may add one for a team need not be in it.
-    let usable = backends::usable_by(&mut *tx, actor.id, Utc::now(), Some(backend.id)).await?;
+    let can_use = match actor.user_id() {
+        Some(user) => {
+            let usable = backends::usable_by(&mut *tx, user, Utc::now(), Some(backend.id)).await?;
+            !usable.is_empty()
+        }
+        None => false,
+    };
     let detail = values(scope, &fields);
     activity::record(&mut tx, entry(actor, "create_backend", &backend, detail)).await?;
     tx.commit().await.context(context)?;
-    let shown = shown(&backend, !usable.is_empty(), true);
+    let shown = shown(&backend, can_use, true);
     Ok((StatusCode::CREATED, Json(shown)))
 }
 
@@ -98,14 +104,14 @@ pub struct Change {
 
 pub async fn update(
     State(state): State<AppState>,
-    user: CurrentUser,
+    user: Principal,
     Id(id): Id,
     ApiJson(change): ApiJson<Change>,
 ) -> Result<StatusCode, ApiError> {
     let context = "cannot change a backend";
     let scope_name = change.scope.or(change.team_id.map(|_| ScopeName::Team));
     let scope = scope_name
-        .map(|scope_name| scope(scope_name, change.team_id, user.id))
+        .map(|scope_name| scope(scope_name, change.team_id, &user))
         .transpose()?;
     let (name, address) = (name(&change.name)?, change.address.as_deref());
     let fields = Fields::checked(change.kind, name, address, change.model, change.small_model)?;
@@ -115,7 +121,7 @@ pub async fn update(
         Some(Some(key)) => KeyChange::Set(key),
     };
     let mut tx = state.pool.begin().await.context(context)?;
-    let actor = authorize_change(&mut tx, &user, Access::SignedIn, None).await?;
+    let actor = authorize_change_in_area(&mut tx, &user, Access::SignedIn, None).await?;
     let old = backends::find_for_change(&mut tx, &actor, id).await?;
     if scope.is_some_and(|scope| scope != old.scope()) {
         return Err(ApiError::Conflict("a backend's scope cannot change".into()));
@@ -128,7 +134,7 @@ pub async fn update(
     if is_kept && fields == old.fields() {
         return Ok(StatusCode::NO_CONTENT);
     }
-    state.activity_limit.change(actor.id, Instant::now())?;
+    state.activity_limit.change(actor.id(), Instant::now())?;
     backends::update(&mut tx, &state.sealer, &old, &fields, &key).await?;
     let detail = json!({
         "old": values(old.scope(), &old.fields()),
@@ -142,28 +148,21 @@ pub async fn update(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// What may be said of a backend that is to be deleted.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Seen {
-    version: Option<String>,
-}
-
 /// Systems that have it keep it as their choice, and say that it is gone.
 pub async fn delete(
     State(state): State<AppState>,
-    user: CurrentUser,
+    user: Principal,
     Id(id): Id,
     seen: Option<ApiJson<Seen>>,
 ) -> Result<StatusCode, ApiError> {
     let context = "cannot delete a backend";
     let mut tx = state.pool.begin().await.context(context)?;
-    let actor = authorize_change(&mut tx, &user, Access::SignedIn, None).await?;
+    let actor = authorize_change_in_area(&mut tx, &user, Access::SignedIn, None).await?;
     let backend = backends::find_for_change(&mut tx, &actor, id).await?;
-    if let Some(given) = seen.and_then(|ApiJson(seen)| seen.version) {
+    if let Some(given) = Seen::version(seen) {
         check_version(&given, &backend.version.to_string())?;
     }
-    state.activity_limit.change(actor.id, Instant::now())?;
+    state.activity_limit.change(actor.id(), Instant::now())?;
     backends::delete(&mut tx, id).await?;
     let detail = values(backend.scope(), &backend.fields());
     activity::record(&mut tx, entry(actor, "delete_backend", &backend, detail)).await?;
@@ -205,7 +204,7 @@ fn values(scope: Scope, fields: &Fields) -> Value {
 }
 
 /// The entry for something `actor` did to `backend`.
-fn entry(actor: CurrentUser, action: &'static str, backend: &Backend, detail: Value) -> Entry {
+fn entry(actor: Principal, action: &'static str, backend: &Backend, detail: Value) -> Entry {
     let label = match backend.scope() {
         Scope::User(_) => "a user's own backend".into(),
         Scope::Global | Scope::Team(_) => backend.name.clone(),

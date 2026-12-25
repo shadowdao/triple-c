@@ -59,6 +59,7 @@ fn job(kind: JobKind, phase: Phase) -> Job {
             id: None,
             label: "ann".into(),
             address: None,
+            token_of: None,
         },
     }
 }

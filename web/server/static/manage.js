@@ -230,6 +230,7 @@ const CAN_HIDE = CSS.supports("-webkit-text-security", "disc");
 // field for passwords as a login, whatever is said to them. So it is one for
 // text that shows only dots, with nothing that would pass the text on. Where a
 // browser cannot do that, it is one for passwords: hidden is what counts.
+// The price: a screen reader may say what is typed. What is stored is never here.
 function hideWhatIsIn(input) {
   input.classList.add("secret");
   Object.assign(input, {
@@ -596,12 +597,14 @@ async function showSettings(id) {
   const path = `/api/systems/${encodeURIComponent(id)}`;
   say("Loading the system.", "busy");
   try {
-    const system = await ask(path);
-    if (listing !== mine || !system) return;
+    // Together, or what is below the settings would move under a click. Without
+    // them there is still the rest.
+    const [system, settings] = await Promise.all([ask(path), ask(`${path}/settings`).catch((error) => error)]);
+    if (listing !== mine || !system || !settings) return;
     say("");
     element("title").textContent = system.name;
     document.title = `${system.name} - Triple-C`;
-    addSettings(element("systems"), system, path, mine);
+    addSettings(element("systems"), system, settings, path, mine);
   } catch (error) {
     if (listing !== mine) return;
     if (isGone(error)) showGone();
@@ -609,13 +612,15 @@ async function showSettings(id) {
   }
 }
 
-function addSettings(place, system, path, mine) {
+function addSettings(place, system, settings, path, mine) {
   const card = addSystem(place, system, "State");
   // Which secrets are withheld goes with the backend.
   addBackendSettings(place, path, mine, () => {
     secrets.loadAgain();
     return lookAgain();
   });
+  // Nor do some secrets go with some settings.
+  addSystemSettings(place, path, settings, mine, () => secrets.loadAgain());
   const secrets = addChosenSecrets(place, path, mine);
   const setUp = addSetUpSettings(place, path, mine);
   const parts = { system };
@@ -743,7 +748,8 @@ function describeLast({ is_starting, last }) {
   const instead = last.backend_problem
     ? ` It went without its backend: ${last.backend_problem}. If the script starts claude, ${ANY_LOGIN}.`
     : "";
-  return `Started on ${when}.${without}${instead} How it went is only in its terminal.`;
+  const unset = last.settings_problem ? ` Not all settings are in place: ${last.settings_problem}.` : "";
+  return `Started on ${when}.${without}${instead}${unset} How it went is only in its terminal.`;
 }
 
 function addSetUpSettings(place, path, mine) {

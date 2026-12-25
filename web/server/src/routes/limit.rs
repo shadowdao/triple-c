@@ -5,7 +5,8 @@
 //! for each credential, and for each address from which they fail to prove
 //! which system they are.
 //!
-//! And how much a user can add to the activity log, which is kept for a year.
+//! And how often somebody can come with a wrong API token, and how much a user or
+//! a token can add to the activity log, which is kept for a year.
 
 use std::collections::{HashMap, VecDeque};
 use std::hash::Hash;
@@ -192,6 +193,47 @@ impl ConnectLimit {
     }
 }
 
+/// The limit on wrong API tokens: 30 in 10 minutes for each address, and for
+/// everybody together as [`SignInLimit`]. A token that was good within the hour is
+/// not held up by others at its address, nor by strangers.
+pub struct TokenLimit(ConnectLimit);
+
+impl Default for TokenLimit {
+    fn default() -> TokenLimit {
+        TokenLimit(ConnectLimit::new(20, 60, 16))
+    }
+}
+
+impl TokenLimit {
+    /// As [`ConnectLimit::admit`], without a limit for each token, and with no
+    /// place for one that was good lately. `token` is `None` if what was sent is
+    /// none.
+    pub(crate) fn admit(
+        &self,
+        address: Option<IpAddr>,
+        token: Option<CredentialKey>,
+        now: Instant,
+    ) -> Result<Option<OwnedSemaphorePermit>, Duration> {
+        if token.is_some_and(|key| self.0.was_good(key, now)) {
+            return Ok(None);
+        }
+        self.0.admit(address, None, now).map(Some)
+    }
+
+    pub(crate) fn failed(
+        &self,
+        address: Option<IpAddr>,
+        token: Option<CredentialKey>,
+        now: Instant,
+    ) {
+        self.0.failed(address, token, now);
+    }
+
+    pub(crate) fn is_good(&self, token: CredentialKey, now: Instant) {
+        self.0.is_good(token, now);
+    }
+}
+
 /// Who attaches to what. The machine chooses which terminals it says it has, so
 /// the same one on two systems is not the same; and somebody elsewhere may be
 /// somebody else.
@@ -216,8 +258,9 @@ impl Attaching {
 
 /// The limit on what users do that is recorded, and that costs them nothing.
 pub struct ActivityLimit {
-    /// Everything that is changed: 30 a minute. A route spends it once the user
-    /// is known to be allowed to, so that asking for what is not theirs is none.
+    /// Everything that is changed: 30 a minute, for each user and each API token. A
+    /// route spends it once they are known to be allowed to, so that asking for
+    /// what is not theirs is none.
     changes: Mutex<Counts<Uuid>>,
     /// Entries about attaching: 30 a minute. A system can claim to have any
     /// terminal, so that one entry for each is no limit by itself.
@@ -240,7 +283,8 @@ impl Default for ActivityLimit {
 }
 
 impl ActivityLimit {
-    /// Counts a change that `user` is about to make, if they may.
+    /// Counts a change that `user`, or the token with this ID, is about to make, if
+    /// they may.
     pub(super) fn change(&self, user: Uuid, now: Instant) -> Result<(), ApiError> {
         let spent = locked(&self.changes).spend(user, now);
         spent.map_err(ApiError::TooMany)
@@ -574,6 +618,24 @@ mod tests {
         assert!(limit.admit(None, Some(key(0)), later).is_ok());
         assert_eq!(locked(&limit.good).len(), 1);
         assert_eq!(locked(&limit.attempts).counts.len(), 1);
+    }
+
+    #[test]
+    fn wrong_tokens_have_a_burst_of_60_then_20_a_second_and_16_places() {
+        let limit = TokenLimit::default();
+        let start = Instant::now();
+        let places: Vec<_> = (0..100).map(|_| limit.admit(None, None, start)).collect();
+        assert_eq!(places.iter().filter(|place| place.is_ok()).count(), 16);
+        drop(places);
+        let admitted = |now| {
+            let places = (0..1000).filter(|_| limit.admit(None, Some(key(1)), now).is_ok());
+            places.count()
+        };
+        assert_eq!(admitted(start), 60 - 16);
+        assert_eq!(admitted(start + Duration::from_secs(1)), 20);
+        // One that was good lately has a place all the same.
+        limit.is_good(key(2), start);
+        assert!(limit.admit(None, Some(key(2)), start).is_ok());
     }
 
     #[test]

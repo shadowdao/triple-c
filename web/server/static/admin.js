@@ -3,7 +3,9 @@
 // The page for admins: the platforms, one of them with its settings and sizes
 // (#platform=ID, #platform=new), what users may have (#limits, #limits=ID,
 // #limits-group=GROUP), the backends for everybody and for teams (#backends,
-// #backend=ID, #new-backend=WHOSE), and the systems of everybody (#all-systems).
+// #backend=ID, #new-backend=WHOSE), the systems of everybody (#all-systems), and
+// API tokens (#tokens, #new-token). The settings for Claude Code (#settings) are
+// in settings.js.
 // The API decides who is an admin. What Proxmox, users and the service say is put
 // into the page as text only. The helpers of terminal.js, manage.js and
 // backends.js are used here too.
@@ -138,6 +140,7 @@ function begin(title, part) {
   const mine = {};
   listing = mine;
   current = null;
+  dropToken();
   clearTimeout(nextLook);
   document.querySelector("dialog[open]")?.close();
   drafts = [];
@@ -1486,6 +1489,12 @@ function showBackend(which) {
   return showView("Backend", "#backends", loadSharedBackends, draw);
 }
 
+function showSharedSettings() {
+  const load = () => askAdmin("/api/settings");
+  const draw = (place, found, mine) => addSharedSettings(place, found, mine, load, changeAsAdmin);
+  return showView("Settings", "#settings", load, draw);
+}
+
 // The systems of everybody
 
 // What the service says of one that it has forgotten, until the page is left.
@@ -1613,6 +1622,193 @@ function showAllSystems() {
   return showView("All systems", "#all-systems", () => askAll("/api/admin/systems"), draw, isBusy);
 }
 
+// API tokens
+
+// What each area reaches, as far as its name does not say it.
+const AREAS = new Map([
+  ["teams", ["Teams", "Which group each team is for and who manages it, and so who gets its secrets and backends."]],
+  ["limits", ["Limits", "How much everybody, each group and each user may have."]],
+  ["backends", ["Backends", "The backends for everybody and for teams, and so where other people's prompts go."]],
+  ["secrets", ["Secrets", "The secrets for everybody and for teams: their values cannot be read, but new ones can make programs on other people's systems run something."]],
+  ["platforms", ["Platforms", "What runs on new and rebuilt systems and where they connect to, and so also their owners' files and own secrets."]],
+  ["users", ["Users", "Everybody's email address and groups, and with change also to block and sign out whoever is no administrator, but to unblock nobody."]],
+  ["activity", ["Activity", "The whole log, with people's email and IP addresses, the groups of teams, and the addresses of backends, also of people's own."]],
+]);
+// The service takes no change of it.
+const ONLY_READ = new Set(["activity"]);
+const DAYS_OF_A_TOKEN = 90;
+const SOON = 14 * 24 * 3600 * 1000;
+
+const nameOfArea = (area) => AREAS.get(area)?.[0].toLowerCase() ?? area;
+
+function areasInWords(areas) {
+  const of = (isChange) => areas.filter(({ change }) => change === isChange).map(({ area }) => nameOfArea(area));
+  const words = [
+    ["change", of(true)],
+    ["read", of(false)],
+  ];
+  return words.filter(([, names]) => names.length > 0).map(([what, names]) => `Can ${what} ${inARow(names)}.`).join(" ");
+}
+
+// How long a token works, or why it does not, and whether that needs a look.
+function howLong({ works, works_until, ends_at, made_by }) {
+  const left = Date.parse(works_until) - Date.now();
+  const until = moment(works_until);
+  if (works) {
+    const isLonger = Date.parse(ends_at) > Date.parse(works_until);
+    return [`Works until ${until}${isLonger ? `, and longer if ${made_by.label} signs in again` : ""}.`, left < SOON];
+  }
+  if (Date.parse(ends_at) <= Date.now()) return [`Ended on ${moment(ends_at)}.`, true];
+  return [`Has not worked since ${until}: ${made_by.label} has not signed in for too long. It works again after a sign-in.`, true];
+}
+
+function addTokenRow(rows, token) {
+  const { id, name, areas, made_by, created_at, last_used_at, last_used_from } = token;
+  const row = added(rows, "li", "", "row");
+  const words = added(row, "div", "");
+  added(words, "span", name, "title");
+  added(words, "p", areasInWords(areas), "seen");
+  const from = last_used_from ? ` from ${last_used_from}` : "";
+  // The answer with its value may have been lost, or nobody was there to see it.
+  const use = last_used_at ? `Last used on ${moment(last_used_at)}${from}.` : "Never used. If nobody has its value, revoke it and make another.";
+  added(words, "p", `Made by ${made_by.label} on ${moment(created_at)}. ${use}`, "seen");
+  const [until, needsALook] = howLong(token);
+  added(words, "p", until, needsALook ? "until why" : "until seen");
+  const actions = added(row, "div", "", "actions");
+  addKeyed(actions, "Revoke", "danger", `revoke:${id}`, () => revokeToken(token)).ariaLabel = `Revoke ${name}`;
+}
+
+function revokeToken({ id, name }) {
+  confirmFirst({
+    title: `Revoke ${name}?`,
+    texts: ["Whatever uses it is refused from then on. It cannot be brought back, but you can make another."],
+    action: "Revoke it",
+    doing: "Revoking",
+    isDanger: true,
+    run: async () => {
+      try {
+        return await changeAsAdmin("DELETE", `/api/tokens/${encodeURIComponent(id)}`);
+      } catch (error) {
+        // Somebody else was quicker.
+        if (isGone(error)) return true;
+        throw error;
+      }
+    },
+  });
+}
+
+function showTokens() {
+  const draw = (place) => {
+    const part = addPart(place, "Tokens for programs", [
+      "With one, a program such as Terraform manages a part of what administrators manage, without a sign-in of its own.",
+      "A token works only while whoever made it is an administrator and signs in now and then.",
+    ]);
+    const show = addArea(part, (area, tokens) => {
+      area.className = "fields";
+      if (tokens.length === 0) added(area, "p", "There are none yet.", "none");
+      const rows = added(area, "ul", "", "rows");
+      for (const token of tokens) addTokenRow(rows, token);
+    });
+    added(part, "a", "Make a token", "button").href = "#new-token";
+    return ([tokens]) => show(tokens);
+  };
+  return showView("API tokens", "#tokens", () => askAll("/api/tokens"), draw);
+}
+
+function showNewToken() {
+  const draw = (place, first, mine) => {
+    const form = added(place, "form", "", "parts");
+    const basics = addPart(form, "Token", "For one program, so that it can be revoked alone.");
+    const name = addInput(basics, "Name", "", "What uses it. The activity log names it too.", { maxLength: 100 });
+    const days = addNumber(
+      basics,
+      "Days",
+      DAYS_OF_A_TOKEN,
+      "After so many it ends for good, 365 at most. It stops sooner if you do not sign in for too long: the list says when.",
+      1,
+      { max: 365 },
+    );
+    const reach = addPart(form, "What it may do", "As little as the program needs. Whoever has the token can do all of it.");
+    const levels = [...AREAS].map(([area, [title, about]]) => {
+      const select = addField(reach, title, "select", about);
+      added(select, "option", "Nothing").value = "";
+      added(select, "option", "Read").value = "read";
+      if (!ONLY_READ.has(area)) added(select, "option", "Read and change").value = "change";
+      return [area, select];
+    });
+    watch(form, entered(form));
+    let made = null;
+    // Of one attempt, however often it is sent: a browser does that by itself when
+    // the connection ends before the answer. The service makes one token for it.
+    let attempt = crypto.randomUUID();
+    const save = async () => {
+      const chosen = levels.filter(([, { value }]) => value !== "");
+      if (chosen.length === 0) throw new Error("choose what it may do, in one area at least");
+      const areas = chosen.map(([area, { value }]) => ({ area, change: value === "change" }));
+      const answer = await changeAsAdmin("POST", "/api/tokens", { id: attempt, name: name.value, areas, days: Number(days.value) });
+      if (listing === mine) made = answer;
+      // Whoever has left for the list finds it there. What is on its way to the
+      // page may be from before.
+      else if (location.hash === "#tokens") (current ? lookAgain : showTokens)();
+      return answer;
+    };
+    const onSaved = () => {
+      place.replaceChildren();
+      showMade(place, made);
+      made = null;
+    };
+    const onError = (error, problem) => {
+      if (error.status === 409 && error.isOwn) {
+        attempt = crypto.randomUUID();
+        // It was in the first answer, and is nowhere else.
+        problem.textContent = "The token was made, but its value did not arrive here. Revoke it in the list, and make another. ";
+      } else if (error.isUnknown) {
+        problem.textContent = `It is not known whether the token was made: ${error.message}. Try again: no second one is made. `;
+      } else return;
+      added(problem, "a", "Show the tokens").href = "#tokens";
+    };
+    const end = added(form, "div", "", "end");
+    const { button, done, problem } = addSave(form, "Make the token", save, "The token was not made", onSaved, onError);
+    end.append(problem, done, button);
+    return () => {};
+  };
+  return showView("New API token", "#tokens", () => askAll("/api/tokens"), draw);
+}
+
+// Takes the value of a token out of the page, if there is one.
+let dropToken = () => {};
+
+// The only time that the value of a token is seen.
+function showMade(place, { name, token }) {
+  const part = addPart(place, `${name} was made`, [
+    "This is its value. It is shown only now: the service does not keep it.",
+    "Put it where the program reads its secrets, and nowhere else.",
+  ]);
+  const value = added(part, "code", token, "token");
+  const said = added(part, "p", "", "done");
+  said.role = "status";
+  const actions = added(part, "div", "", "actions");
+  const copy = addedButton(actions, "Copy", "primary", async () => {
+    said.textContent = "";
+    try {
+      await navigator.clipboard.writeText(value.textContent);
+      said.textContent = "Copied.";
+    } catch {
+      getSelection().selectAllChildren(value);
+      said.textContent = "It could not be copied. It is selected now: copy it with the keys or the menu of your browser.";
+    }
+  });
+  added(actions, "a", "Show the tokens", "button").href = "#tokens";
+  dropToken = () => {
+    dropToken = () => {};
+    value.remove();
+    value.textContent = "";
+    copy.hidden = true;
+    said.textContent = "It is not shown any more. If you have not kept it, revoke this token and make another.";
+  };
+  copy.focus();
+}
+
 // Which part is shown
 
 function showPart() {
@@ -1624,7 +1820,10 @@ function showPart() {
   if (part === "backends") return showBackends();
   if (part === "backend" && id) return showBackend({ id });
   if (part === "new-backend" && id) return showBackend({ key: id });
+  if (part === "settings") return showSharedSettings();
   if (part === "all-systems") return showAllSystems();
+  if (part === "tokens") return showTokens();
+  if (part === "new-token") return showNewToken();
   return showPlatforms();
 }
 
@@ -1656,6 +1855,7 @@ window.addEventListener("beforeunload", (event) => {
 });
 // A browser may keep the page as it is, to go back to it.
 window.addEventListener("pagehide", () => {
+  dropToken();
   for (const field of secretFields()) {
     if (field.value === "") continue;
     field.value = "";
@@ -1673,6 +1873,7 @@ document.addEventListener("visibilitychange", () => {
 
 // As in systems.js: whether each of the other scripts is there.
 const canRun =
-  typeof element === "function" && typeof confirmFirst === "function" && typeof addBackends === "function";
+  typeof element === "function" && typeof confirmFirst === "function" && typeof addBackends === "function" &&
+  typeof addSharedSettings === "function";
 if (canRun) showPart();
 if (canRun && element("account").dataset.isReady) element("broken").remove();

@@ -34,6 +34,7 @@ async fn the_page_and_its_script_are_served_with_their_types() {
         ("/terminal.js", "text/javascript; charset=utf-8"),
         ("/manage.js", "text/javascript; charset=utf-8"),
         ("/backends.js", "text/javascript; charset=utf-8"),
+        ("/settings.js", "text/javascript; charset=utf-8"),
         ("/systems.js", "text/javascript; charset=utf-8"),
         ("/sign-in.js", "text/javascript; charset=utf-8"),
         ("/finish", "text/html; charset=utf-8"),
@@ -138,6 +139,7 @@ async fn the_pages_need_nothing_from_elsewhere() {
         "/terminal.js",
         "/manage.js",
         "/backends.js",
+        "/settings.js",
         "/systems.js",
         "/sign-in.js",
         "/finish",
@@ -164,6 +166,7 @@ async fn the_scripts_make_no_html() {
         "/terminal.js",
         "/manage.js",
         "/backends.js",
+        "/settings.js",
         "/systems.js",
         "/sign-in.js",
         "/finish.js",
@@ -276,6 +279,7 @@ async fn only_the_terminal_page_allows_inline_styles_and_none_inline_scripts() {
         "/terminal.js",
         "/manage.js",
         "/backends.js",
+        "/settings.js",
         "/systems.js",
         "/sign-in.js",
         "/finish",
@@ -320,6 +324,7 @@ async fn the_terminal_page_has_its_scripts_and_nothing_inline() {
         "/manage.js",
         "/sign-in.js",
         "/backends.js",
+        "/settings.js",
         "/systems.js",
     ];
     assert_eq!(page.matches("<script").count(), scripts.len());
@@ -404,6 +409,7 @@ async fn the_admin_page_has_its_scripts_and_nothing_inline() {
         "/terminal.js",
         "/manage.js",
         "/backends.js",
+        "/settings.js",
         "/admin.js",
     ];
     assert_eq!(page.matches("<script").count(), scripts.len());
@@ -433,6 +439,55 @@ async fn the_admin_page_has_words_for_every_state() {
     ] {
         let name = format!("\n  [\"{}\", ", state.as_str());
         assert!(script.text().contains(&name), "{}", state.as_str());
+    }
+}
+
+#[tokio::test]
+async fn the_pages_have_words_for_every_setting_and_mode() {
+    use triple_c_web::settings::{Mode, Values};
+    let script = get("/settings.js").await;
+    let part = |start: &str| {
+        let (_, rest) = script.text().split_once(start).unwrap();
+        rest.split_once("\n]);").unwrap().0
+    };
+    let names = Values::default().to_map();
+    let settings = part("const SETTINGS = new Map([");
+    for name in names.keys() {
+        assert!(settings.contains(&format!("\"{name}\"")), "{name}");
+    }
+    // From the one that lets Claude do least, as the service has them.
+    let named = part("const MODES = new Map([\n").lines();
+    // Refusals of the service call them the same.
+    let named: Vec<(&str, &str)> = named
+        .map(|line| {
+            let mut texts = line.split('"').skip(1).step_by(2);
+            (texts.next().unwrap(), texts.next().unwrap())
+        })
+        .collect();
+    let modes = [
+        Mode::Plan,
+        Mode::DontAsk,
+        Mode::Default,
+        Mode::AcceptEdits,
+        Mode::Auto,
+        Mode::BypassPermissions,
+    ];
+    assert!(modes.is_sorted());
+    assert_eq!(named, modes.map(|mode| (mode.as_str(), mode.title())));
+}
+
+#[tokio::test]
+async fn the_admin_page_has_words_for_every_area_of_a_token() {
+    use triple_c_web::auth::Area::*;
+    let script = get("/admin.js").await;
+    for area in [Teams, Limits, Backends, Secrets, Platforms, Users, Activity] {
+        // Whoever adds one has to say here what it reaches.
+        match area {
+            Teams | Limits | Backends | Secrets | Platforms | Users | Activity => {}
+        }
+        let name = serde_json::to_value(area).unwrap();
+        let entry = format!("\n  [{name}, [");
+        assert!(script.text().contains(&entry), "{name}");
     }
 }
 

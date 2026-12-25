@@ -284,18 +284,30 @@ pub(super) fn from_headers(headers: &HeaderMap, public_url: &Url) -> Option<Sess
     read_cookie(COOKIE, headers, public_url).map(SessionToken)
 }
 
-/// The value of the cookie `name`. Two of them are as good as none: one may
-/// have been planted.
-pub(crate) fn read_cookie(name: &str, headers: &HeaderMap, public_url: &Url) -> Option<String> {
-    let name = cookie_name(name, public_url);
-    let mut values = headers
+/// Whether a request has a session cookie at all, good or not.
+pub(super) fn has_cookie(headers: &HeaderMap, public_url: &Url) -> bool {
+    cookies(&cookie_name(COOKIE, public_url), headers)
+        .next()
+        .is_some()
+}
+
+/// The values of the cookies with this full name.
+fn cookies<'a>(name: &'a str, headers: &'a HeaderMap) -> impl Iterator<Item = &'a [u8]> {
+    headers
         .get_all(header::COOKIE)
         .iter()
         .flat_map(|header| header.as_bytes().split(|byte| *byte == b';'))
         .filter_map(|pair| {
             let rest = pair.trim_ascii().strip_prefix(name.as_bytes())?;
             rest.strip_prefix(b"=")
-        });
+        })
+}
+
+/// The value of the cookie `name`. Two of them are as good as none: one may
+/// have been planted.
+pub(crate) fn read_cookie(name: &str, headers: &HeaderMap, public_url: &Url) -> Option<String> {
+    let name = cookie_name(name, public_url);
+    let mut values = cookies(&name, headers);
     match (values.next(), values.next()) {
         (Some(value), None) => String::from_utf8(value.to_vec()).ok(),
         _ => None,

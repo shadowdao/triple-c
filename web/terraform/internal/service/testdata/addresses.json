@@ -1,0 +1,12 @@
+{
+  "http://ollama.example.com:11434": "http://ollama.example.com:11434",
+  "http://ollama.example.com:11434/": "http://ollama.example.com:11434",
+  "https://LiteLLM.Example.com:443/": "https://litellm.example.com",
+  "http://litellm.example.com:80/a/B//": "http://litellm.example.com/a/B",
+  "https://litellm.example.com:80": "https://litellm.example.com:80",
+  "https://litellm.example.com:/a%2fb": "https://litellm.example.com/a%2fb",
+  "http://192.0.2.7:11434//a": "http://192.0.2.7:11434//a",
+  "http://[2001:DB8:0:0::7]:11434/": "http://[2001:db8::7]:11434",
+  "http://ollama": "http://ollama",
+  "http://ollama.example.com./a.b/..c": "http://ollama.example.com./a.b/..c"
+}

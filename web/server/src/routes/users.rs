@@ -1,5 +1,5 @@
 //! What an admin does with users. Each change and its activity entry share a
-//! transaction, in which [`authorize_change`] locks the rows of the admin and
+//! transaction, in which [`authorize_change_in_area`] locks the rows of the admin and
 //! the user, so that no sign-in can slip in between.
 
 use std::time::Instant;
@@ -14,7 +14,7 @@ use serde_json::{json, Value};
 use super::commit_then;
 use super::extract::{ApiJson, Id};
 use crate::activity::{self, Entry, Outcome, Target};
-use crate::auth::{authorize_change, session, Access, CurrentUser};
+use crate::auth::{authorize_change_in_area, session, token, Access, Principal};
 use crate::error::ApiError;
 use crate::users::{self, Account};
 use crate::AppState;
@@ -40,15 +40,16 @@ pub async fn list(State(state): State<AppState>) -> Result<Json<Value>, ApiError
 
 pub async fn end_sessions(
     State(state): State<AppState>,
-    admin: CurrentUser,
+    admin: Principal,
     Id(id): Id,
 ) -> Result<Json<Value>, ApiError> {
     let mut tx = state.pool.begin().await.context("cannot end sessions")?;
-    let admin = authorize_change(&mut tx, &admin, Access::Admin, Some(id)).await?;
-    state.activity_limit.change(admin.id, Instant::now())?;
+    let admin = authorize_change_in_area(&mut tx, &admin, Access::Admin, Some(id)).await?;
+    state.activity_limit.change(admin.id(), Instant::now())?;
     let user = users::find_for_update(&mut tx, id)
         .await?
         .ok_or(ApiError::NotFound)?;
+    may_act_on(&admin, &user)?;
     let ended = session::end_all(&mut *tx, id).await?;
     let entry = entry(admin, "end_sessions", &user, json!({ "ended": ended }));
     activity::record(&mut tx, entry).await?;
@@ -64,31 +65,46 @@ pub struct Blocked {
 
 pub async fn set_blocked(
     State(state): State<AppState>,
-    admin: CurrentUser,
+    admin: Principal,
     Id(id): Id,
     ApiJson(Blocked { blocked }): ApiJson<Blocked>,
 ) -> Result<StatusCode, ApiError> {
     let mut tx = state.pool.begin().await.context("cannot block a user")?;
-    let admin = authorize_change(&mut tx, &admin, Access::Admin, Some(id)).await?;
-    state.activity_limit.change(admin.id, Instant::now())?;
-    if blocked && id == admin.id {
+    let admin = authorize_change_in_area(&mut tx, &admin, Access::Admin, Some(id)).await?;
+    // Whether somebody who is blocked would be an admin is known only at their next
+    // sign-in.
+    if !blocked && matches!(admin, Principal::Token(_)) {
+        return Err(ApiError::Refused(
+            "an API token cannot unblock anybody".into(),
+        ));
+    }
+    let user = users::find_for_update(&mut tx, id).await?;
+    if let Some(user) = &user {
+        may_act_on(&admin, user)?;
+        if blocked == user.blocked {
+            return Ok(StatusCode::NO_CONTENT);
+        }
+    }
+    state.activity_limit.change(admin.id(), Instant::now())?;
+    let user = user.ok_or(ApiError::NotFound)?;
+    // So that there is always an admin left who can take it back.
+    if blocked && Some(id) == admin.user_id() {
         return Err(ApiError::Conflict("you cannot block yourself".into()));
     }
-    let user = users::find_for_update(&mut tx, id)
-        .await?
-        .ok_or(ApiError::NotFound)?;
-    if user.blocked == blocked {
-        return Ok(StatusCode::NO_CONTENT);
-    }
     users::set_blocked(&mut tx, id, blocked).await?;
+    let mut detail = json!({});
     let action = if blocked {
         // Ended, not only refused: unblocking must not bring them back.
         session::end_all(&mut *tx, id).await?;
+        let revoked = token::revoke_all(&mut tx, id).await?;
+        if revoked > 0 {
+            detail = json!({ "revoked_tokens": revoked });
+        }
         "block"
     } else {
         "unblock"
     };
-    activity::record(&mut tx, entry(admin, action, &user, json!({}))).await?;
+    activity::record(&mut tx, entry(admin, action, &user, detail)).await?;
     let (hub, wake) = (state.hub.clone(), state.wake_stops.clone());
     let disconnect = move || {
         if blocked {
@@ -103,8 +119,19 @@ pub async fn set_blocked(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// Only admins do something to an admin. Else a token that was stolen could keep
+/// everybody from revoking it.
+fn may_act_on(actor: &Principal, user: &Account) -> Result<(), ApiError> {
+    match actor {
+        Principal::Token(_) if user.is_admin => Err(ApiError::Refused(
+            "an API token cannot block or sign out an admin".into(),
+        )),
+        _ => Ok(()),
+    }
+}
+
 /// The entry for something `admin` did to `user`.
-fn entry(admin: CurrentUser, action: &'static str, user: &Account, detail: Value) -> Entry {
+fn entry(admin: Principal, action: &'static str, user: &Account, detail: Value) -> Entry {
     Entry {
         actor: admin.into(),
         action,

@@ -5,7 +5,7 @@ use axum::Router;
 use chrono::{TimeDelta, Utc};
 use serde_json::{json, Value};
 use sqlx::PgPool;
-use triple_c_web::auth::{session, CurrentUser};
+use triple_c_web::auth::{session, Principal};
 use triple_c_web::error::ApiError;
 use triple_c_web::routes::router;
 use triple_c_web::teams::{self, Team};
@@ -48,16 +48,14 @@ impl Setup {
     }
 
     /// `id` as a handler would get them.
-    async fn current(&self, id: Uuid) -> CurrentUser {
+    async fn current(&self, id: Uuid) -> Principal {
         let token = session::create(&self.pool, id, Utc::now()).await.unwrap();
-        session::lookup(&self.pool, &token, TimeDelta::hours(24), Utc::now())
-            .await
-            .unwrap()
-            .unwrap()
+        let user = session::lookup(&self.pool, &token, TimeDelta::hours(24), Utc::now()).await;
+        user.unwrap().unwrap().into()
     }
 
     /// In a transaction of its own, which ends with the answer.
-    async fn require_manager(&self, user: &CurrentUser, id: Uuid) -> Result<Team, ApiError> {
+    async fn require_manager(&self, user: &Principal, id: Uuid) -> Result<Team, ApiError> {
         let mut tx = self.pool.begin().await.unwrap();
         teams::require_manager(&mut tx, user, id).await
     }
@@ -118,11 +116,12 @@ async fn member_sees_only_their_teams() {
     let reply = setup.client(eve).await.get("/api/teams").await;
     assert_eq!(reply.json(), json!([]));
     let reply = setup.admin.get("/api/teams").await;
+    let version = |n: usize| reply.json()[n]["version"].clone();
     let expected = json!([
         { "id": dev, "name": "Dev", "can_manage": true,
-          "oidc_group": "dev", "manager_group": "dev-leads" },
+          "oidc_group": "dev", "manager_group": "dev-leads", "version": version(0) },
         { "id": ops, "name": "Ops", "can_manage": true,
-          "oidc_group": "ops", "manager_group": null },
+          "oidc_group": "ops", "manager_group": null, "version": version(1) },
     ]);
     assert_eq!(reply.json(), expected);
 
@@ -260,7 +259,7 @@ async fn every_change_is_recorded_with_old_and_new_values() {
     let id: Uuid = reply.json()["id"].as_str().unwrap().parse().unwrap();
     let expected = json!({
         "id": id, "name": "Dev", "can_manage": true,
-        "oidc_group": "dev", "manager_group": "leads",
+        "oidc_group": "dev", "manager_group": "leads", "version": reply.json()["version"],
     });
     assert_eq!(reply.json(), expected);
 
@@ -270,7 +269,7 @@ async fn every_change_is_recorded_with_old_and_new_values() {
     let listed = setup.admin.get("/api/teams").await.json();
     let expected = json!([{
         "id": id, "name": "Developers", "can_manage": true,
-        "oidc_group": "dev-2", "manager_group": null,
+        "oidc_group": "dev-2", "manager_group": null, "version": listed[0]["version"],
     }]);
     assert_eq!(listed, expected);
     // Nothing differs, so nothing is recorded.
@@ -396,6 +395,31 @@ async fn duplicate_group_is_refused() {
             assert_eq!(reply.json(), json!({ "error": message }), "{body}");
         }
     }
+    assert_eq!(count(&setup.pool, "teams").await, 2);
+    assert_eq!(count(&setup.pool, "activity").await, 2);
+
+    common::drop_test_db(setup.pool).await;
+}
+
+/// Somebody who gets no answer can ask again and makes no second one.
+#[tokio::test]
+async fn a_team_is_made_once_with_its_id() {
+    let setup = setup().await;
+    let id = Uuid::new_v4();
+    let body = |name: &str| json!({ "id": id, "name": name, "oidc_group": name });
+    let made = setup.create(body("dev")).await;
+    assert_eq!(made.status, StatusCode::CREATED, "{}", made.text());
+    assert_eq!(made.json()["id"], json!(id));
+
+    let taken = json!({ "error": "a team with this id was already made" });
+    for name in ["dev", "ops"] {
+        let again = setup.create(body(name)).await;
+        assert_eq!(again.status, StatusCode::CONFLICT, "{name}");
+        assert_eq!(again.json(), taken, "{name}");
+    }
+    let other = setup.team("other", "other", None).await;
+    let reply = setup.update(other, body("ops")).await;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{}", reply.text());
     assert_eq!(count(&setup.pool, "teams").await, 2);
     assert_eq!(count(&setup.pool, "activity").await, 2);
 

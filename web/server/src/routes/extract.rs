@@ -63,6 +63,20 @@ impl<S: Send + Sync, T: DeserializeOwned> OptionalFromRequest<S> for ApiJson<T> 
     }
 }
 
+/// What may be said of something that is to be deleted.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Seen {
+    version: Option<String>,
+}
+
+impl Seen {
+    /// Which state of it was seen. Without that it is deleted whatever it is now.
+    pub fn version(seen: Option<ApiJson<Seen>>) -> Option<String> {
+        seen.and_then(|ApiJson(seen)| seen.version)
+    }
+}
+
 fn refused(rejection: &JsonRejection) -> ApiError {
     ApiError::Invalid(
         match rejection {

@@ -77,7 +77,10 @@ async fn typing_reaches_the_terminal_and_output_returns() {
 
     {
         let tmux = setup.fake.tmux();
-        assert!(tmux.commands.iter().all(|(user, _)| user == "claude"));
+        // But for the file with the settings.
+        let is_of_settings = |command: &[String]| command.last().unwrap() == "triple-c-settings";
+        let mut commands = tmux.commands.iter();
+        assert!(commands.all(|(user, command)| user == "claude" || is_of_settings(command)));
         let [spec] = &tmux.attached[..] else { panic!() };
         assert_eq!(
             (&spec["user"], &spec["tty"]),
@@ -114,14 +117,14 @@ async fn a_claude_terminal_runs_claude() {
     let id = reply.json()["id"].as_str().unwrap().to_owned();
     assert_eq!(
         reply.json(),
-        json!({ "id": id, "git_problem": null, "backend_problem": null })
+        json!({ "id": id, "git_problem": null, "backend_problem": null, "settings_problem": null })
     );
     {
         let tmux = setup.fake.tmux();
         let session = &tmux.sessions[&id];
         assert_eq!((&*session.kind, &*session.name), ("claude", "$(id) 'x'"));
         assert_eq!(session.inner[..2], ["bash", "-c"]);
-        assert!(session.inner[2].ends_with("\nexec claude\n"));
+        assert!(session.inner[2].ends_with("\nexec claude \"$@\"\n"));
         assert!(!session.inner[2].contains("$(id)"));
     }
     for body in [

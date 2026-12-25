@@ -129,8 +129,9 @@ impl Kind {
             // Ends in a line end, because tmux would take a last `;` for the
             // end of its own command.
             Kind::Claude => {
-                let script = format!("{UPDATE_PRELUDE}\nexec claude\n");
-                vec!["bash".into(), "-c".into(), script]
+                let script = format!("{UPDATE_PRELUDE}\nexec claude \"$@\"\n");
+                // The last is what the script itself is called.
+                vec!["bash".into(), "-c".into(), script, "claude".into()]
             }
             Kind::Bash => vec!["bash".into(), "-l".into()],
             Kind::Setup => vec!["bash".into(), "-c".into(), SET_UP.into()],
@@ -176,7 +177,9 @@ pub async fn find(agent: &AgentClient, id: TerminalId) -> Result<Option<Kind>, A
 /// `given` becomes the environment of the terminal's tmux server, which all in
 /// it inherits. Never pass it on in another way, such as with `tmux -e`: a
 /// command and its arguments can be read by everybody on the system. `given.git`
-/// is not for this: see [`crate::git_access::sync`].
+/// is not for this: see [`crate::git_access::sync`]. Nor is the file of the
+/// settings, which has to be there first: see [`crate::settings::Prepared::put`].
+/// Of `given.settings` this takes how `claude` starts.
 pub async fn create(
     agent: &AgentClient,
     id: TerminalId,
@@ -184,7 +187,11 @@ pub async fn create(
     name: &str,
     given: &Injected,
 ) -> Result<(), AgentError> {
-    let command = create_command(id, kind, name, given.backend.as_deref());
+    let arguments = match kind {
+        Kind::Claude => given.settings.start.arguments(),
+        Kind::Bash | Kind::Setup => Vec::new(),
+    };
+    let command = create_command(id, kind, &arguments, name, given.backend.as_deref());
     match run(agent, command, &given.env).await?.exit_code {
         0 => Ok(()),
         _ => Err(AgentError::NotStarted),
@@ -219,13 +226,33 @@ pub(crate) async fn run(
     run_for(agent, command, env, MAX_SMALL).await
 }
 
+/// The same as root, for what the user of the system is not to change by
+/// accident. An agent that is not root itself refuses it.
+pub(crate) async fn run_as_root(
+    agent: &AgentClient,
+    command: Vec<String>,
+    env: &[Zeroizing<String>],
+) -> Result<ExecResult, AgentError> {
+    let mut spec = spec(command, env);
+    spec.user = "root".into();
+    run_spec(agent, &spec, MAX_SMALL).await
+}
+
 async fn run_for(
     agent: &AgentClient,
     command: Vec<String>,
     env: &[Zeroizing<String>],
     limit: usize,
 ) -> Result<ExecResult, AgentError> {
-    let done = timeout(COMMAND_TIMEOUT, agent.exec(&spec(command, env), limit)).await;
+    run_spec(agent, &spec(command, env), limit).await
+}
+
+async fn run_spec(
+    agent: &AgentClient,
+    spec: &ExecSpec,
+    limit: usize,
+) -> Result<ExecResult, AgentError> {
+    let done = timeout(COMMAND_TIMEOUT, agent.exec(spec, limit)).await;
     done.unwrap_or(Err(AgentError::TimedOut))
 }
 
@@ -246,11 +273,20 @@ fn tmux(id: TerminalId, arguments: &[&str]) -> Vec<String> {
     command
 }
 
-fn create_command(id: TerminalId, kind: Kind, name: &str, backend: Option<&str>) -> Vec<String> {
+/// `arguments` are those of `claude`, from closed lists: everybody on the system
+/// can read them. None may end in a `;`, as for all here.
+fn create_command(
+    id: TerminalId,
+    kind: Kind,
+    arguments: &[String],
+    name: &str,
+    backend: Option<&str>,
+) -> Vec<String> {
     let start = ["-f", TMUX_CONF, "new-session", "-d", "-s", kind.as_str()];
     let mut command = tmux(id, &start);
     command.push("--".into());
     command.extend(kind.command());
+    command.extend_from_slice(arguments);
     let mut set = |option: &str, value: String| {
         command.extend([";", "set-option", "-q", option].map(String::from));
         command.push(value);
@@ -412,14 +448,14 @@ mod tests {
     fn no_argument_but_the_separator_ends_in_a_semicolon() {
         let id = TerminalId(Uuid::from_u128(1));
         for kind in Kind::ALL {
-            let command = create_command(id, kind, "x;", Some("y;"));
+            let command = create_command(id, kind, &[], "x;", Some("y;"));
             let ends = command.iter().filter(|word| word.ends_with(';'));
             assert_eq!(ends.collect::<Vec<_>>(), [";", ";"]);
-            let command = create_command(id, kind, ";", None);
+            let command = create_command(id, kind, &[], ";", None);
             assert!(!command.contains(&NAME_OPTION.to_string()));
             assert!(!command.contains(&BACKEND_OPTION.to_string()));
             // It must not pass for Claude.
-            let command = create_command(id, kind, "x", Some(";"));
+            let command = create_command(id, kind, &[], "x", Some(";"));
             assert_eq!(command[command.len() - 2..], [BACKEND_OPTION, "?"]);
         }
     }

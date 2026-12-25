@@ -112,7 +112,8 @@ says so: `sends X-Forwarded-For, and TCW_TRUSTED_PROXIES does not name it`.
 
 **An older version does not start on a database that a newer one has changed**: it stops with
 `migration 5 was previously applied but is missing`, or another number. The way back to it is the
-[backup](#backups) from before the update.
+[backup](#backups) from before the update. What the newer version has written to systems stays there: see
+[settings for Claude Code](#settings-for-claude-code).
 
 The log is in `docker compose logs web`, and Docker keeps at most 50 MB of it for each container.
 Sign-in callbacks that anybody could have made up are only counted there, once a minute. To see why
@@ -140,6 +141,7 @@ Setting both is an error, and an empty value counts as unset.
 | `TCW_OIDC_GROUPS_CLAIM` | `groups` | The claim that lists a user's groups. |
 | `TCW_LISTEN` | `0.0.0.0:8080` | Address and port to listen on. |
 | `TCW_SESSION_MAX_HOURS` | `24` | After how many hours everybody must sign in again, however active they are: a whole number from 1 to 168. |
+| `TCW_TOKEN_SIGN_IN_DAYS` | `30` | An [API token](#api-tokens-for-programs) works only while the admin who made it has signed in within this many days: a whole number from 1 to 365, and no shorter than `TCW_SESSION_MAX_HOURS`. |
 | `TCW_TRUSTED_PROXIES` | empty | Comma-separated CIDRs of your reverse proxy, whose `X-Forwarded-For` and `X-Forwarded-Proto` are believed. |
 | `TCW_EXTENSION_CHROMIUM_URL` | empty | Where people get [the browser extension](#the-browser-extension) for Chrome, Edge and other Chromium browsers: an `https` address. |
 | `TCW_EXTENSION_FIREFOX_URL` | empty | The same for Firefox. It may be the signed `.xpi` itself. |
@@ -257,13 +259,17 @@ browser then never comes back here with an answer, so the service is not told, a
   secrets count as theirs to use for 7 days after it.
 
 Ending the sessions stops the first at once, and is enough if the provider refuses the next
-sign-in. Blocking stops both, whatever the provider says. See [below](#block-a-user) for how.
+sign-in, but for an admin who made [API tokens](#api-tokens-for-programs): those go on for up to
+`TCW_TOKEN_SIGN_IN_DAYS` after the last sign-in. Blocking stops all of it, whatever the provider says. See
+[below](#block-a-user) for how.
 
 What the service does by itself:
 
 - A sign-in that is refused (not in the allowed group, too many groups, or blocked) also ends all
-  of that user's sessions and takes away their admin rights.
-- Blocking a user ends their sessions, and they cannot sign in until unblocked.
+  of that user's sessions, takes away their admin rights and deletes the
+  [API tokens](#api-tokens-for-programs) that they made.
+- Blocking a user does the same, and they cannot sign in until unblocked.
+- A sign-in as an ordinary user of somebody who was an admin also deletes their API tokens.
 - A sign-in that fails for another reason, such as a provider that cannot be reached, changes
   nothing.
 
@@ -394,6 +400,123 @@ tcw -X DELETE "$TCW_URL/api/backends/$TCW_BACKEND"
 is, and `null` removes it. To keep a new key out of the shell's history and the list of processes, write
 the body to a file that only you can read and send it with `-d @file`.
 
+### Settings for Claude Code
+
+How Claude Code works in terminals can be set at three levels: for everybody (an admin), for a user and
+for one system. The narrower one wins, but for instructions, which add up from wide to narrow.
+
+| Setting | Values |
+|---|---|
+| `permission_mode` | `plan`, `dontAsk`, `default`, `acceptEdits`, `auto`, `bypassPermissions`: Claude Code's own modes, from the one that lets it do least. The pages and refusals call them Plan, Don't ask, Manual, Accept edits, Auto and Bypass |
+| `instructions` | text that is added to what Claude is told, 32 KiB at each level |
+| `tui` | `default`, `fullscreen` |
+| `effort` | `low`, `medium`, `high`, `xhigh`, as far as the model knows it |
+| `auto_scroll`, `focus_view`, `thinking_summaries`, `recap`, `prompt_caching_1h` | `true`, `false` |
+| `git_name`, `git_email` | for commits |
+| `time_zone` | a name such as `Europe/Berlin` that the system knows |
+
+One terminal can also be opened with another permission mode. What nobody set is left to Claude Code; its
+newer versions start in `auto`. `bypassPermissions` is never on unless somebody chooses it: Claude then does
+everything without asking, on a system that holds git tokens and keys and reaches the internet.
+
+**An admin can enforce** each setting for everybody. Then it wins at every level, and nobody can save or
+choose another. Enforced instructions come first, and people can still add their own. With
+`max_permission_mode` an admin sets only the *most* that a permission mode may allow, such as `auto` for "no
+bypass"; people choose freely below it. An enforced permission mode is also the most: in a terminal that is
+open, somebody can still change to a stricter one.
+
+How it reaches a system:
+
+- Before each terminal opens, the service writes what is enforced to
+  `/etc/claude-code/managed-settings.d/zz-triple-c.json`, and all instructions to
+  `zz-triple-c-instructions.json` beside it. They belong to root, and Claude Code ranks them above its command
+  line and the user's files, so a `claude` that somebody types in a shell follows them too. Nothing in the
+  home folder is changed.
+- Managed settings of your own on the systems, such as in their template, stay. Hooks and other lists add up;
+  where a file of yours sets the same value, that of Triple-C counts.
+- **Instructions of your own there stay too.** Of several `claudeMd` Claude Code takes only the last, so if a
+  file of yours has one, Triple-C puts its own into `/etc/claude-code/.claude/rules/zz-triple-c.md` instead.
+  Claude is then told both, yours first. That Claude Code reads this place is not in its documentation; it was
+  tried with 2.1.346 and 2.1.358. A `/etc/claude-code/CLAUDE.md` is read in any case.
+  **If a later Claude Code stops reading that place, your file's instructions still apply, and all of
+  Triple-C's are gone, also enforced ones. Nobody is told**: terminals open, and the pages show them as
+  before. Claude Code updates itself on the systems, so this can happen without a change here. If enforced
+  instructions matter, leave `claudeMd` out of your own managed files and set the text in Triple-C instead.
+- The rest are arguments of the `claude` that a terminal starts. They rank above `~/.claude/settings.json`. A
+  `claude` typed in a shell does not get them.
+- Git's name and the time zone are variables of all terminals. They rank above `~/.gitconfig`.
+- Secrets that set a variable about the same thing are withheld, and the list of a system's secrets says so.
+- **A change reaches terminals that are opened after it.** In those that are
+  open, a stricter limit on the permission mode holds as soon as another terminal opens on the same system,
+  because Claude Code reads the file again.
+
+If something that is enforced cannot be put in place, no terminal opens, and the answer says why. The same if
+an admin changes the settings while one opens: then try again. If a mere default cannot, the terminal opens
+and says what it goes without (`settings_problem`). A time zone that the system does not know keeps a terminal
+from opening only if the time zone is enforced: use names such as `Asia/Kolkata`, and not older ones such as
+`Asia/Calcutta`.
+
+**What enforcing does not do.** It keeps honest people within the rules, and does not stop somebody who wants
+to break them: whoever uses a system can become root there and undo it. Besides:
+
+- Claude Code has no setting that forbids `acceptEdits`, `default` or `dontAsk`. If less is allowed than one of
+  them, a hook refuses each tool in it. **If that hook itself fails, or takes longer than 10 seconds, Claude
+  Code goes on** and uses the tool.
+- `claude --bare` and `claude --safe-mode` start without any instructions, also enforced ones. The permission
+  mode and the options stay enforced.
+- If people sign in with an account of an organisation that has server-managed settings at Anthropic,
+  Claude Code takes those instead of the file, but for its variables.
+- The file is there from the first terminal on. What starts by itself before, on a new or rebuilt system, does
+  not have it.
+- An enforced name for git counts in terminals and for Claude, until somebody sets the variables or uses
+  `git -c` in a shell.
+
+**Going back to a version without these settings.** With the [backup](#backups) from before the update, all
+that was saved since is lost, not only settings. To keep the rest, stop the service, and in the database run
+`DROP TABLE settings; DELETE FROM _sqlx_migrations WHERE version = 16;`. Then all settings of this section are
+lost, and the version before starts. That works only while no later migration was applied. In both cases **what
+is enforced, and all instructions, stay on the systems** as they were last written, and the older version
+neither changes nor removes them. To take them away, first remove all settings here, those of users too, and
+open a terminal on each system before you go back, or delete these files there as root:
+
+```sh
+rm -f /etc/claude-code/managed-settings.d/zz-triple-c.json \
+    /etc/claude-code/managed-settings.d/zz-triple-c-instructions.json \
+    /etc/claude-code/.claude/rules/zz-triple-c.md
+```
+
+Admins see in the activity log that somebody changed their own settings, which ones, and the permission mode.
+What instructions say is never in it.
+
+**Where it is set.** Admins do it under **Admin** > **Settings**, where each setting is a default or enforced.
+Everybody else finds **Settings** in the menu of their account for all their systems, and **Claude Code** in
+the settings of one system. Each value says where it comes from, and what is enforced is shown and cannot be
+changed. "New terminal" asks for the permission mode of that terminal.
+
+In the API, `PUT` takes all settings, with `null` for those that are not
+set, and the `version` of what the change was made from: with an older one it answers 409 and does nothing.
+With `tcw` from [below](#block-a-user), in a file `settings.json` for everybody:
+
+```json
+{"version": "1", "max_permission_mode": "auto", "settings": {
+    "permission_mode": {"value": "acceptEdits", "mode": "default"},
+    "instructions": {"value": "Write tests first.", "mode": "enforced"},
+    "tui": null, "effort": null, "auto_scroll": null, "focus_view": null, "thinking_summaries": null,
+    "recap": null, "prompt_caching_1h": null, "git_name": null, "git_email": null, "time_zone": null}}
+```
+
+```sh
+tcw "$TCW_URL/api/settings"
+tcw -X PUT -H 'Content-Type: application/json' "$TCW_URL/api/settings" -d @settings.json
+```
+
+A user's own are at `/api/me/settings`, and those of a system at `/api/systems/{id}/settings`. There each
+setting is only its value, and there is no `max_permission_mode`. Each `GET` also says what applies
+(`effective`): the value, where it comes from (`limit` if it is only what the most that is allowed leaves),
+and whether it is enforced. `inherited` is the same without what
+is set at this place. A new terminal takes a
+`permission_mode` beside its `kind` and `name`.
+
 ### Block a user
 
 The page has no buttons for this yet, also not [the one for admins](#the-page-for-admins), so an admin
@@ -438,13 +561,16 @@ are refused as `forbidden`. At the end, `unset TCW_COOKIE` and sign out on the p
 
 ### The page for admins
 
-Admins have a link **Admin** at the top of the page, which leads to `/admin`. It has four parts:
+Admins have a link **Admin** at the top of the page, which leads to `/admin`. It has six parts:
 
 - **Platforms**: how each is set up and used, whether Proxmox answers, what the last check found, and
   what needs a look. Platforms and their sizes are added, changed and deleted here.
 - **Limits**: what users may have, for everybody, for the members of a group and for one user.
 - **Backends**: those [for everybody and for teams](#backends-ollama-and-litellm-instead-of-claude).
+- **Settings**: how [Claude Code works](#settings-for-claude-code) in everybody's terminals, by default or enforced.
 - **All systems**: whose they are and what they do, with *Stop*, *Delete* and *Forget*.
+- **API tokens**: those of [programs](#api-tokens-for-programs), with who made each, what it may do, its last
+  use and how long it works, which is marked when it is less than 14 days. They are made and revoked here.
 
 Whoever is no admin is only told that the page is for admins: the API decides that, not the page. The
 page looks again by itself only while something is under way, and for some minutes at most, because
@@ -452,6 +578,106 @@ that counts as use of the session. **Refresh** shows what there is now.
 
 Everything on it can also be done through the API, with `tcw` from [above](#block-a-user). Users are
 blocked, and secrets and teams managed, only there so far.
+
+### API tokens for programs
+
+A program, such as Terraform, can manage a part of what admins manage, with a token instead of a
+session. An admin gives the token areas, each to read only or to change too:
+
+| Area | What it reaches |
+| --- | --- |
+| `teams` | Teams: name, group and manager group |
+| `limits` | Limits for everybody, groups and users |
+| `backends` | Backends for everybody and of teams |
+| `secrets` | Secrets for everybody and of teams. Values can be set and never read |
+| `platforms` | Platforms and sizes, and so what new and rebuilt systems run |
+| `users` | List users. Block them and end their sessions, but never an admin's, and unblock nobody |
+| `activity` | Read the activity log, with all that is in it about people |
+
+In no area, and so for no token: systems and terminals, also those of others, anybody's own secrets
+and backends, the [settings for Claude Code](#settings-for-claude-code) at every level, and tokens
+themselves. What is not in a token's areas is refused with status 403 and
+`"code": "not_in_area"`.
+
+**Some areas reach further than their name says:**
+
+- `teams` decides which groups a team is for and who manages it, and so who gets the team's secrets
+  and backends.
+- With `secrets`, variables can be set that make programs on other people's systems run something. With
+  `backends`, a server can be named that everybody's prompts go to.
+- `platforms` reaches people's own things. Its `image` is what runs in new **and in rebuilt** systems, with
+  the owner's files, their own secrets and the shared ones. Its `connect_url` says where systems connect
+  to, and they send the token there that lets them in. It also decides what systems can reach.
+- `activity` shows people's email and IP addresses, the groups of teams, and the addresses of backends,
+  also of users' own.
+- `users` shows everybody's email address and groups. A token cannot block or sign out an admin,
+  so nobody with a stolen one can keep the admins from revoking it. A token cannot unblock anybody: only an
+  admin can.
+
+Tokens are made in **Admin > API tokens**, for 1 to 365 days. The value is shown once, with *Copy*, and is
+gone when you leave the page. Or with `tcw` from [above](#block-a-user):
+
+```sh
+tcw -X POST -H 'Content-Type: application/json' "$TCW_URL/api/tokens" -d \
+    '{"name": "terraform", "days": 90, "areas": [
+        {"area": "teams", "change": true}, {"area": "activity", "change": false}]}'
+```
+
+The answer has the `token`, which begins with `tcwt_`. **It is shown only this once**; the service
+keeps no more than its hash. `tcw "$TCW_URL/api/tokens"` lists all tokens, with who made each, when it
+was last used and from which address (noted once a minute at most), whether it `works`, and until when
+at most (`works_until`).
+`-X DELETE` on `/api/tokens/ID` revokes one at once. Any admin can do that.
+
+With an `"id"` in the body, a new UUID, the token gets this ID, and the request can be sent again if its answer was
+lost: a second one with the same ID is answered 409 and makes nothing. The value of the first is lost
+then, so revoke it and make another.
+
+The program sends the token with each request, and neither a cookie nor an `Origin`. A session and a
+token together are refused:
+
+```sh
+read -rs TCW_TOKEN    # paste it, and press Enter
+printf 'Authorization: Bearer %s\n' "$TCW_TOKEN" | curl -sS --fail-with-body -H @- "$TCW_URL/api/token"
+```
+
+That answers what the token may do, and with `works_until` how long. For the rest:
+
+- **A token works only while whoever made it is an admin, is not blocked, and has signed in within the last
+  30 days** (`TCW_TOKEN_SIGN_IN_DAYS`). So a pipeline needs an admin who signs in now and then:
+  `works_until` is when the token ends or that time is over, whichever is sooner, and each sign-in moves
+  it. After it, the next sign-in makes the token work again, if it has not ended.
+- The service learns only at a sign-in that somebody is no admin any more, or gone from the provider.
+  **Until then, or until that time is over, their tokens go on, also after their sessions have ended.** So
+  block whoever leaves, or revoke their tokens.
+- **Whoever is blocked, is refused at a sign-in, or signs in and is no admin any more, loses their tokens for
+  good**, also if they are an admin again later. The activity log has the number, as `revoked_tokens`.
+  Mind this when you change the provider: if it leaves out the groups claim only for a moment, every
+  admin by group who signs in then is an ordinary user, and their tokens are gone.
+- A token that is refused gets the same answer whatever the reason.
+- The activity log names the token and who made it.
+- A token can make [30 changes a minute](#what-each-user-may-have), like a user. A `PUT` of what is
+  there already changes nothing, is not in the activity log and is none of the 30. One with a secret's
+  value, a backend's key or a platform's token always is a change, so leave these out unless they are to
+  be set.
+- Teams, limits, secrets, backends and platforms have a `version` in the answer to `GET`. With it in the body
+  of a `PUT` or `DELETE`, the service does nothing and answers 409 if somebody has changed the thing since.
+  Without it, whatever is there is replaced or deleted. A platform and its sizes have it for `PUT` only.
+  Compare a `version` only for whether it is the same. That of a user's own limits is in
+  `GET /api/users/ID/limits`, also if they have none.
+  `version_of_none` in `GET /api/limits` is that of a group or user without limits: with it, a `PUT` replaces
+  none that somebody else has set meanwhile.
+- A new team or backend takes an `id` of your own, a UUID. If no answer came, look for that ID, or send
+  the same again: if it was made, that is answered with 409, whoever made it. So is the ID of a
+  backend that was deleted: systems may still have it as their choice. Without an `id` the service makes one.
+- After 30 wrong tokens in 10 minutes an address is answered with status 429. A token that was good
+  within the last hour still works from there.
+- Unless the token may read `users` too, `GET /api/limits` leaves out what users are called and which groups
+  there are, and `GET /api/users/ID/limits` has only the user's own limits, or `null`, and not what holds for
+  them by a group.
+
+For Terraform and OpenTofu there is [a provider](terraform/README.md), which manages teams, limits and shared
+backends.
 
 ### Forget a system that cannot be deleted
 
@@ -580,7 +806,7 @@ in use, counted as the limits count it; in `GET /api/platforms` that is `in_use`
 `running_cores`, `running_memory_mib` and `data_gib`. Through the API, all three limits have to be
 there whenever a platform is created or changed. `"max_data_gib": null` means no limit but the storage itself.
 
-**Changes are limited to 30 a minute for each user**, admins too, since each is kept in the activity
+**Changes are limited to 30 a minute for each user**, admins too, and for each API token, since each is kept in the activity
 log: creating, changing and deleting of whatever sort. More are answered with status 429.
 
 ### DNS on a platform with DHCP
@@ -1017,7 +1243,10 @@ The service expects a proxy that:
   keeps one connection open, and all reconnect when the service restarts. One address or one system
   cannot use up the service's limit for everybody (20 attempts a second after a burst of 200, and 32
   in progress). Many addresses, or many systems with good credentials, together still can, which
-  keeps systems from connecting but not people from signing in;
+  keeps systems from connecting but not people from signing in.
+  Programs send their [API tokens](#api-tokens-for-programs) in it too, on all other paths. The proxy
+  must not add one of its own, such as for a password that it asks for: the service refuses whatever
+  comes with an `Authorization` that is no token of its own;
 - **limits how long a client may take to send its request headers**: the service's own limit, 10
   seconds, only sees the proxy's connections. It also closes connections that are idle for that
   long, and has [only so many](#terminals), so the proxy should not keep them open for later requests.
@@ -1493,6 +1722,8 @@ a service, or run the service where it cannot reach Proxmox.
   database says. The service changes nothing on a VM with disks that it does not know, so their files
   have to be saved in Proxmox, from the disk `scsi1`.
 - Blocks, limits, secrets and platforms are as they were then. Set again what has changed.
+- **API tokens revoked since the backup work again**, until they end or their maker's last sign-in is too
+  long ago. Revoke them once more.
 
 **A lost master key loses every stored secret.** A database without its key cannot be used with a
 new one; you would have to start with an empty database.

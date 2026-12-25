@@ -58,6 +58,7 @@ use crate::injection::Choice;
 use crate::jobs::{self, JobKind};
 use crate::machines;
 use crate::serve::Place;
+use crate::settings::Mode;
 use crate::systems::{self, System, SystemId};
 use crate::terminals::{self, Kind, TerminalId, MAX_NAME, MOST_ATTACHED, MOST_PER_SYSTEM};
 use crate::AppState;
@@ -154,6 +155,8 @@ pub struct New {
     /// The system's if absent.
     #[serde(default)]
     backend: Choice,
+    /// What the settings say if absent. Only for Claude Code.
+    permission_mode: Option<Mode>,
 }
 
 pub async fn create(
@@ -166,7 +169,12 @@ pub async fn create(
         kind,
         name,
         backend,
+        permission_mode,
     } = new;
+    if permission_mode.is_some() && kind != Kind::Claude {
+        let reason = "permission_mode is only for a terminal of Claude Code";
+        return Err(ApiError::Invalid(reason.into()));
+    }
     let system = systems::find(&state.pool, &user, SystemId(id)).await?;
     // Until it is ready its disk is new, and may be destroyed.
     let machine = machines::find(&state.pool, system.id).await?;
@@ -184,16 +192,31 @@ pub async fn create(
         let message = format!("there are already {MOST_PER_SYSTEM} terminals on this system");
         return Err(ApiError::Conflict(message));
     }
-    let (git_problem, backend_problem) = see_through(async move {
+    let (git_problem, backend_problem, settings_problem) = see_through(async move {
         let _turn = turn;
         let (actor, system) = authorize(&state, &user, system.id).await?;
         // What they may use now, and not a moment longer than it takes.
         let owner = system.owner_id;
         let now = Utc::now();
-        let given = injection::for_terminal(&state, owner, system.id, kind, backend, now).await?;
+        let given = injection::for_terminal(
+            &state,
+            owner,
+            system.id,
+            kind,
+            backend,
+            permission_mode,
+            now,
+        );
+        let mut given = given.await?;
         let backend_problem = given.backend_problem;
         let git_problem = git_access::sync(&agent, &given.git).await?;
+        let settings_problem = given.settings.put(&agent, &mut given.env).await?;
         let created = terminals::create(&agent, terminal, kind, &name, &given).await;
+        // An admin may have changed the rules since they were looked up.
+        let created = match created {
+            Ok(()) => given.settings.check_still(&state.pool).await,
+            Err(error) => Err(error.into()),
+        };
         drop(given);
         let result = match created {
             Ok(()) => Outcome::Ok,
@@ -211,13 +234,14 @@ pub async fn create(
             return Err(error);
         }
         created?;
-        Ok((git_problem, backend_problem))
+        Ok((git_problem, backend_problem, settings_problem))
     })
     .await?;
     let created = json!({
         "id": terminal,
         "git_problem": git_problem,
         "backend_problem": backend_problem,
+        "settings_problem": settings_problem,
     });
     Ok((StatusCode::CREATED, Json(created)))
 }

@@ -14,7 +14,7 @@ use axum::{Json, Router};
 use sqlx::{Postgres, Transaction};
 
 use crate::auth::session::is_secure;
-use crate::auth::{guard, Access, Rule};
+use crate::auth::{guard, Access, Area, Rule};
 use crate::client_address;
 use crate::error::ApiError;
 use crate::serve::Peer;
@@ -32,14 +32,16 @@ mod page;
 mod platforms;
 mod receive;
 mod secrets;
+mod settings;
 mod sign_in;
 mod systems;
 mod teams;
 mod terminals;
+mod tokens;
 mod users;
 
 pub use connect::{report_refused as report_refused_connections, ConnectTiming};
-pub use limit::{ActivityLimit, ConnectLimit, SignInLimit};
+pub use limit::{ActivityLimit, ConnectLimit, SignInLimit, TokenLimit};
 pub use sign_in::{prune as prune_sign_ins, report_turned_away};
 pub use terminals::TerminalTiming;
 
@@ -57,7 +59,8 @@ pub const JSON_BODY: usize = 64 * 1024;
 pub const SECRET_BODY: usize = (6 * 64 + 16) * 1024;
 
 /// The body limit of a route that reads a set-up script, of up to 32 KiB before
-/// JSON makes six times that of it, and up to 20 repositories.
+/// JSON makes six times that of it, and up to 20 repositories. Also of one that
+/// reads settings, with instructions of the same length.
 pub const SET_UP_BODY: usize = (6 * 32 + 64) * 1024;
 
 /// One method on one path.
@@ -67,6 +70,10 @@ pub struct Route {
     pub method: Method,
     pub path: &'static str,
     pub access: Access,
+    /// What the route is about, if it is something that admins manage. An API token
+    /// for that area may use it: GET if it may read, and all else only if it may
+    /// change. Without an area no token may.
+    pub area: Option<Area>,
     /// Whether the path names an object someone can own. `tests/access.rs`
     /// checks that such a route hides it from everybody else.
     pub object: bool,
@@ -88,6 +95,7 @@ pub fn table() -> Vec<Route> {
         method,
         path,
         access,
+        area: None,
         object: false,
         body_limit: NO_BODY,
         sign_in_limit: false,
@@ -129,6 +137,12 @@ pub fn table() -> Vec<Route> {
             "/backends.js",
             Access::Public,
             get(page::backends_script),
+        ),
+        route(
+            Method::GET,
+            "/settings.js",
+            Access::Public,
+            get(page::settings_script),
         ),
         route(
             Method::GET,
@@ -204,14 +218,21 @@ pub fn table() -> Vec<Route> {
                 get(sign_in::finish),
             )
         },
-        route(Method::GET, "/api/users", Access::Admin, get(users::list)),
-        route(
-            Method::POST,
-            "/api/users/{id}/end-sessions",
-            Access::Admin,
-            post(users::end_sessions),
-        ),
         Route {
+            area: Some(Area::Users),
+            ..route(Method::GET, "/api/users", Access::Admin, get(users::list))
+        },
+        Route {
+            area: Some(Area::Users),
+            ..route(
+                Method::POST,
+                "/api/users/{id}/end-sessions",
+                Access::Admin,
+                post(users::end_sessions),
+            )
+        },
+        Route {
+            area: Some(Area::Users),
             body_limit: JSON_BODY,
             ..route(
                 Method::PUT,
@@ -220,13 +241,17 @@ pub fn table() -> Vec<Route> {
                 put(users::set_blocked),
             )
         },
-        route(
-            Method::GET,
-            "/api/teams",
-            Access::SignedIn,
-            get(teams::list),
-        ),
         Route {
+            area: Some(Area::Teams),
+            ..route(
+                Method::GET,
+                "/api/teams",
+                Access::SignedIn,
+                get(teams::list),
+            )
+        },
+        Route {
+            area: Some(Area::Teams),
             body_limit: JSON_BODY,
             ..route(
                 Method::POST,
@@ -236,6 +261,7 @@ pub fn table() -> Vec<Route> {
             )
         },
         Route {
+            area: Some(Area::Teams),
             body_limit: JSON_BODY,
             ..route(
                 Method::PUT,
@@ -244,19 +270,27 @@ pub fn table() -> Vec<Route> {
                 put(teams::update),
             )
         },
-        route(
-            Method::DELETE,
-            "/api/teams/{id}",
-            Access::Admin,
-            delete(teams::delete),
-        ),
-        route(
-            Method::GET,
-            "/api/secrets",
-            Access::SignedIn,
-            get(secrets::list),
-        ),
         Route {
+            body_limit: JSON_BODY,
+            area: Some(Area::Teams),
+            ..route(
+                Method::DELETE,
+                "/api/teams/{id}",
+                Access::Admin,
+                delete(teams::delete),
+            )
+        },
+        Route {
+            area: Some(Area::Secrets),
+            ..route(
+                Method::GET,
+                "/api/secrets",
+                Access::SignedIn,
+                get(secrets::list),
+            )
+        },
+        Route {
+            area: Some(Area::Secrets),
             body_limit: SECRET_BODY,
             ..route(
                 Method::POST,
@@ -266,6 +300,7 @@ pub fn table() -> Vec<Route> {
             )
         },
         Route {
+            area: Some(Area::Secrets),
             object: true,
             body_limit: SECRET_BODY,
             ..route(
@@ -276,6 +311,8 @@ pub fn table() -> Vec<Route> {
             )
         },
         Route {
+            body_limit: JSON_BODY,
+            area: Some(Area::Secrets),
             object: true,
             ..route(
                 Method::DELETE,
@@ -284,13 +321,17 @@ pub fn table() -> Vec<Route> {
                 delete(secrets::delete),
             )
         },
-        route(
-            Method::GET,
-            "/api/backends",
-            Access::SignedIn,
-            get(backends::list),
-        ),
         Route {
+            area: Some(Area::Backends),
+            ..route(
+                Method::GET,
+                "/api/backends",
+                Access::SignedIn,
+                get(backends::list),
+            )
+        },
+        Route {
+            area: Some(Area::Backends),
             body_limit: JSON_BODY,
             ..route(
                 Method::POST,
@@ -300,6 +341,7 @@ pub fn table() -> Vec<Route> {
             )
         },
         Route {
+            area: Some(Area::Backends),
             object: true,
             body_limit: JSON_BODY,
             ..route(
@@ -310,6 +352,7 @@ pub fn table() -> Vec<Route> {
             )
         },
         Route {
+            area: Some(Area::Backends),
             object: true,
             body_limit: JSON_BODY,
             ..route(
@@ -317,6 +360,55 @@ pub fn table() -> Vec<Route> {
                 "/api/backends/{id}",
                 Access::SignedIn,
                 delete(backends::delete),
+            )
+        },
+        route(
+            Method::GET,
+            "/api/settings",
+            Access::Admin,
+            get(settings::of_everybody),
+        ),
+        Route {
+            body_limit: SET_UP_BODY,
+            ..route(
+                Method::PUT,
+                "/api/settings",
+                Access::Admin,
+                put(settings::set_for_everybody),
+            )
+        },
+        route(
+            Method::GET,
+            "/api/me/settings",
+            Access::SignedIn,
+            get(settings::mine),
+        ),
+        Route {
+            body_limit: SET_UP_BODY,
+            ..route(
+                Method::PUT,
+                "/api/me/settings",
+                Access::SignedIn,
+                put(settings::set_mine),
+            )
+        },
+        Route {
+            object: true,
+            ..route(
+                Method::GET,
+                "/api/systems/{id}/settings",
+                Access::SignedIn,
+                get(settings::of_system),
+            )
+        },
+        Route {
+            object: true,
+            body_limit: SET_UP_BODY,
+            ..route(
+                Method::PUT,
+                "/api/systems/{id}/settings",
+                Access::SignedIn,
+                put(settings::set_for_system),
             )
         },
         // The page asks these two by itself, to show what has changed.
@@ -543,13 +635,17 @@ pub fn table() -> Vec<Route> {
                 post(finish::finish),
             )
         },
-        route(
-            Method::GET,
-            "/api/platforms",
-            Access::Admin,
-            get(platforms::list),
-        ),
         Route {
+            area: Some(Area::Platforms),
+            ..route(
+                Method::GET,
+                "/api/platforms",
+                Access::Admin,
+                get(platforms::list),
+            )
+        },
+        Route {
+            area: Some(Area::Platforms),
             body_limit: JSON_BODY,
             ..route(
                 Method::POST,
@@ -559,6 +655,7 @@ pub fn table() -> Vec<Route> {
             )
         },
         Route {
+            area: Some(Area::Platforms),
             body_limit: JSON_BODY,
             ..route(
                 Method::PUT,
@@ -567,19 +664,26 @@ pub fn table() -> Vec<Route> {
                 put(platforms::update),
             )
         },
-        route(
-            Method::DELETE,
-            "/api/platforms/{id}",
-            Access::Admin,
-            delete(platforms::delete),
-        ),
-        route(
-            Method::POST,
-            "/api/platforms/{id}/check",
-            Access::Admin,
-            post(platforms::check),
-        ),
         Route {
+            area: Some(Area::Platforms),
+            ..route(
+                Method::DELETE,
+                "/api/platforms/{id}",
+                Access::Admin,
+                delete(platforms::delete),
+            )
+        },
+        Route {
+            area: Some(Area::Platforms),
+            ..route(
+                Method::POST,
+                "/api/platforms/{id}/check",
+                Access::Admin,
+                post(platforms::check),
+            )
+        },
+        Route {
+            area: Some(Area::Platforms),
             body_limit: JSON_BODY,
             ..route(
                 Method::POST,
@@ -588,26 +692,36 @@ pub fn table() -> Vec<Route> {
                 post(platforms::create_size),
             )
         },
-        route(
-            Method::GET,
-            "/api/sizes",
-            Access::SignedIn,
-            get(platforms::sizes),
-        ),
-        route(
-            Method::DELETE,
-            "/api/sizes/{id}",
-            Access::Admin,
-            delete(platforms::delete_size),
-        ),
+        Route {
+            area: Some(Area::Platforms),
+            ..route(
+                Method::GET,
+                "/api/sizes",
+                Access::SignedIn,
+                get(platforms::sizes),
+            )
+        },
+        Route {
+            area: Some(Area::Platforms),
+            ..route(
+                Method::DELETE,
+                "/api/sizes/{id}",
+                Access::Admin,
+                delete(platforms::delete_size),
+            )
+        },
         route(
             Method::GET,
             "/api/me/limits",
             Access::SignedIn,
             get(limits::mine),
         ),
-        route(Method::GET, "/api/limits", Access::Admin, get(limits::list)),
         Route {
+            area: Some(Area::Limits),
+            ..route(Method::GET, "/api/limits", Access::Admin, get(limits::list))
+        },
+        Route {
+            area: Some(Area::Limits),
             body_limit: JSON_BODY,
             ..route(
                 Method::PUT,
@@ -617,6 +731,7 @@ pub fn table() -> Vec<Route> {
             )
         },
         Route {
+            area: Some(Area::Limits),
             body_limit: JSON_BODY,
             ..route(
                 Method::PUT,
@@ -625,19 +740,27 @@ pub fn table() -> Vec<Route> {
                 put(limits::set_group),
             )
         },
-        route(
-            Method::DELETE,
-            "/api/limits/groups",
-            Access::Admin,
-            delete(limits::remove_group),
-        ),
-        route(
-            Method::GET,
-            "/api/users/{id}/limits",
-            Access::Admin,
-            get(limits::of_one),
-        ),
         Route {
+            body_limit: JSON_BODY,
+            area: Some(Area::Limits),
+            ..route(
+                Method::DELETE,
+                "/api/limits/groups",
+                Access::Admin,
+                delete(limits::remove_group),
+            )
+        },
+        Route {
+            area: Some(Area::Limits),
+            ..route(
+                Method::GET,
+                "/api/users/{id}/limits",
+                Access::Admin,
+                get(limits::of_one),
+            )
+        },
+        Route {
+            area: Some(Area::Limits),
             body_limit: JSON_BODY,
             ..route(
                 Method::PUT,
@@ -646,24 +769,48 @@ pub fn table() -> Vec<Route> {
                 put(limits::set),
             )
         },
-        route(
-            Method::DELETE,
-            "/api/users/{id}/limits",
-            Access::Admin,
-            delete(limits::remove),
-        ),
+        Route {
+            body_limit: JSON_BODY,
+            area: Some(Area::Limits),
+            ..route(
+                Method::DELETE,
+                "/api/users/{id}/limits",
+                Access::Admin,
+                delete(limits::remove),
+            )
+        },
         route(
             Method::GET,
             "/connect",
             Access::Connector,
             get(connect::connect),
         ),
+        Route {
+            area: Some(Area::Activity),
+            ..route(
+                Method::GET,
+                "/api/activity",
+                Access::Admin,
+                get(activity::list),
+            )
+        },
+        route(Method::GET, "/api/tokens", Access::Admin, get(tokens::list)),
+        Route {
+            body_limit: JSON_BODY,
+            ..route(
+                Method::POST,
+                "/api/tokens",
+                Access::Admin,
+                post(tokens::create),
+            )
+        },
         route(
-            Method::GET,
-            "/api/activity",
+            Method::DELETE,
+            "/api/tokens/{id}",
             Access::Admin,
-            get(activity::list),
+            delete(tokens::revoke),
         ),
+        route(Method::GET, "/api/token", Access::Token, get(tokens::show)),
     ]
 }
 
@@ -682,6 +829,7 @@ pub fn router_from(state: AppState, routes: Vec<Route>) -> Router {
             state: state.clone(),
             method: route.method,
             access: route.access,
+            area: route.area,
             is_use: route.is_use,
         };
         let mut handler = route.handler;
