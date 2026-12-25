@@ -22,12 +22,12 @@ It goes through the browser maker's service (Google, Apple, Mozilla, Microsoft),
     An agent needs you
     "review" on notebook
 
-The names of the terminal and the system, never a word of the agent, never why. A switch leaves the names out too; admins can enforce that, like other settings. When the switch is off, not even these companies' encrypted data holds a name.
+The names of the terminal and the system, never a word of the agent, never why. The name of a terminal is the one that the service opened it with. What tmux says could be from the agent, so after a restart of the service it is only "A terminal on notebook". A switch leaves the names out too; admins can enforce that, like other settings. When the switch is off, not even these companies' encrypted data holds a name.
 
 ## How it works
 
 1. **The place that sees every change of state** (`reports`) tells a sender. A state must hold for 10 seconds before it counts (mine), so that a question that was answered at once notifies nobody.
-2. **Several at once become one:** at most one notification in 30 seconds for each person; the next says "3 agents need you". One for the same terminal replaces the older one.
+2. **Several at once become one:** at most one notification in 30 seconds for each person; the next says "3 agents need you". One for the same terminal replaces the older one, and one about several the older one about several: so it counts all that wait and were not seen, not only the new ones. A single new one is told alone.
 3. **Standards only:** Web Push with VAPID and `aes128gcm`, made by the service itself. The key pair is made at the first start and is stored sealed like other secrets. No account at a push company, no program of theirs on the page.
 4. **A small service worker** shows notifications and opens the terminal. It stores nothing and answers no requests: Triple-C without a connection is of no use, and an old page from a store is worse than none (mine).
 5. **iPhone and iPad** allow notifications only for an app on the Home Screen and only after a press on a button. The page says so there instead of offering what does not work. A notification that arrives is always shown, because Safari takes the permission away otherwise.
@@ -35,8 +35,8 @@ The names of the terminal and the system, never a word of the agent, never why. 
 ## Security
 
 - **The address to send to comes from the browser,** so it could be any. Only `https`, port 443, and hosts of the known push services, compared after parsing the address, never as text; no redirects; short time limits; the answer is not read or shown. Admins can add a host.
-- A subscription belongs to a session of a user. Signing out on that device, "Sign out everywhere", blocking and removing a user end it. It ends too when the push service says that it is gone, and after 60 days without a visit from that device (mine).
-- At most 10 devices for each user. API tokens do not reach any of it. The activity log names adding and removing a device, without its address.
+- A subscription belongs to a session of a user. Signing out on that device, also with a session that has run out, "Sign out everywhere", blocking and removing a user end it. It ends too when the push service says that it is gone, and after 60 days without a visit from that device (mine).
+- At most 10 devices for each user. API tokens do not reach any of it. The activity log names adding and removing a device, without its address, and says of whoever loses one to another user of the browser that they did.
 - The address and keys of a device are sealed in the database.
 - The Content Security Policy stays as it is: its `default-src 'self'` covers the worker and the manifest.
 

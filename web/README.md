@@ -1057,10 +1057,10 @@ hostile one can make it hold as much as it allows. What it allows is bounded for
 | Terminals that are given more than 16 KiB of secrets, while they start | 4 | 1344 KiB: five times the most there can be, and 64 | 5 MiB |
 | Other connections: those of requests, of whoever only connects, and of WebSockets that have not said what they are or are being closed | 128, and 4 for this machine itself | 176 KiB: 128 for a message in parts, 16 to read, 32 for its task. Headers and an answer on its way take less | 23 MiB |
 | Answers to commands while they are read | one for each processor, for up to 16 | 2 MiB | 32 MiB |
-| What is known of [how the Claude terminals are doing](#how-the-claude-terminals-are-doing) | 5000 terminals | 1.6 KiB | 8 MiB |
+| What is known of [how the Claude terminals are doing](#how-the-claude-terminals-are-doing) | 5000 terminals, and the names of 500 that were just opened | 1.6 KiB, and half a KiB | 8 MiB |
 | Looks at them, until they are judged | 8 | 256 KiB | 2 MiB |
 | [Notifications](#an-app-and-notifications) while they are sent | 12 | 512 KiB: TLS, and the headers of the answer. Nothing else is read of it | 6 MiB |
-| Notifications that wait, and the devices of 16 people while they are looked up | 500 for each of 8 push services | about 100 bytes: neither text nor address. 6 KiB for each device | 1 MiB |
+| Notifications that wait, and the devices of 16 people while they are looked up | 500 for each of 8 push services | about 100 bytes: neither text nor address. 7 KiB for each device | 1 MiB |
 | Reserve for fragmentation | | a quarter of all the above | 330 MiB |
 | What the kernel holds for the connections of systems, attached terminals, push services and all others | 844 | 320 KiB: 192 to send, 128 received | 264 MiB |
 | Answers to other requests | 128 | 512 KiB, an estimate. A list of secrets can be larger, and is read and sent in parts | 64 MiB |
@@ -1151,8 +1151,10 @@ down, and what they wrote before is taken out of the system's memory. Terminals 
 was off have no message until they are opened anew.
 
 - What the hooks write is in `/dev/shm/triple-c-reports`, which only your account on the system can read. If
-  another account there has taken that name, hooks write nothing and the service reads nothing from it: there
-  is a state, but no message and no reason, until that is removed.
+  another account there has taken that name, or if the folder is yours but others may read it, hooks write
+  nothing and the service reads nothing from it: there is a state, but no message and no reason, until that
+  is removed. `ls -ld /dev/shm/triple-c-reports` has to say `drwx------` and your account; if not, remove the
+  folder, and the next hook makes a new one.
 - Terminals from before this version of the service have a state, but no message, and a failure in them looks
   like "Done". Open new ones for both. Systems need no rebuild. After a restart of the service such a terminal
   is "Ready", since nobody saw it at work.
@@ -1179,7 +1181,8 @@ whether they arrive. A press on a notification goes to the tab with that termina
 or iPad they work only in the installed app.
 
 - An agent has to be in that state for 10 seconds, and nobody is told twice of the same. What comes within
-  30 seconds comes together: "3 agents need you".
+  30 seconds comes together: "3 agents need you". That counts all that wait and that you have not seen, also
+  those of the notification before, whose place it takes. One that comes alone is told alone.
 - Nothing comes of a terminal that you have before you: the page is visible and in front, and was used within
   the last 2 minutes.
 - **A notification passes through the push service of the browser's maker**, such as Google, Apple, Mozilla
@@ -1188,16 +1191,25 @@ or iPad they work only in the installed app.
   same for all from here.
 - **It says that an agent needs you or is done, and which one, but never why, nor what Claude said.** A name
   can be too much for a locked screen as well. **Settings** > **Names in notifications** leaves out the names
-  of terminals and systems, and an admin can enforce that for everybody.
+  of terminals and systems, and an admin can enforce that for everybody. A terminal is called what it was
+  named when it was opened, whatever renames it on the system. The service forgets that when it restarts:
+  of terminals that were open then it says "A terminal on notebook". Open a new one to have its name again.
 - **Whoever signs out is told nothing more in that browser**, also of what was on its way in the service.
-  The same goes for all devices of somebody whom an admin signs out or blocks, or who is gone. A session that
-  only runs out ends nothing: that would be every night. Without a visit from that browser it ends after 60
-  days. What the push service has already cannot be taken back; it keeps it for 10 minutes at most.
+  The same goes for all devices of somebody whom an admin signs out or blocks, or whose account here is
+  deleted. A session that only runs out ends nothing: that would be every night. Signing out ends it also
+  then, as long as the browser has the cookie of that session, which proves that it is no stranger.
+  Without it only the browser itself gives up its address, and the service forgets it when the push service
+  next says so. Without a visit from that browser it ends after 60 days. What the push service has already
+  cannot be taken back; it keeps it for 10 minutes at most.
+- **Block whoever leaves your organisation.** The service hears from the provider only when somebody signs in.
+  Until you [block them](#block-a-user), their devices are told for up to 60 days after their last
+  visit, with the names of their terminals and systems, though they cannot sign in any more.
 - Each person can have 10 devices, and sees and removes them there. An admin sees in the activity log that
-  somebody added or removed one, but not which.
+  somebody added or removed one, but not which. If somebody else uses that browser with an account of their
+  own, it is told only of theirs: the log then has `lose_device` for whoever had it, and not who has it now.
 - The addresses of browsers are in the database, encrypted with the master key, and so is the key that push
-  services know this service by. With another master key, or if the table `push_key` is lost, everybody has
-  to turn notifications on again.
+  services know this service by. If the table `push_key` is lost, everybody has to turn notifications on
+  again. With another master key the service does not start at all.
 
 **The service must reach the push services by HTTPS.** It uses no proxy for that. It sends only to these,
 whatever address a browser gives, only to port 443, never to an address in a private network, and follows no
@@ -1216,6 +1228,7 @@ host with `TCW_PUSH_HOSTS`. Chromium builds that are not of the stable channel, 
 uses such a browser: add only what you trust. It too must have an address on the internet.
 
 If a push service fails, it is asked twice more within a few minutes, and then the notification is dropped.
+If it says how long to wait, it is not asked sooner, but for an hour at most.
 A restart of the service drops those that wait. So look at the page if it matters. The log names the push
 service and its answer, never a device.
 
