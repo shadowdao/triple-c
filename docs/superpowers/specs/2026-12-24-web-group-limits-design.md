@@ -1,6 +1,6 @@
 # Limits for groups
 
-Status: for approval. A small change to the web service.
+Status: approved by the user on 2026-12-24. A small change to the web service.
 
 ## Why
 
