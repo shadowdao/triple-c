@@ -7,14 +7,17 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use axum::body::{Body, Bytes};
+use axum::extract::State;
 use axum::http::{header, Method, StatusCode};
+use axum::routing::post;
 use axum::Router;
 use chrono::{TimeDelta, Utc};
 use http_body::Frame;
 use serde_json::{json, Value};
 use sqlx::PgPool;
 use triple_c_web::auth::{terminal, Access};
-use triple_c_web::routes::{router, table};
+use triple_c_web::routes::{router, router_from, table};
+use triple_c_web::AppState;
 use uuid::Uuid;
 
 mod common;
@@ -130,6 +133,105 @@ async fn what_is_no_single_request_is_refused_and_not_quoted() {
     let long = format!("{}{}", " ".repeat(64 * 1024), ping);
     let reply = agent.send(long).await;
     assert_eq!(reply.status, StatusCode::PAYLOAD_TOO_LARGE);
+
+    common::drop_test_db(pool).await;
+}
+
+/// The answer repeats an ID, so it is only what can be repeated as it was.
+#[tokio::test]
+async fn an_id_is_a_short_text_or_a_whole_number() {
+    let (pool, router) = service().await;
+    let ann = add_user(&pool, "ann", false, &[]).await;
+    let agent = Agent::new(&router, &pool, ann).await;
+    let ping = |id: &str| format!(r#"{{"jsonrpc":"2.0","id":{id},"method":"ping"}}"#);
+
+    let longest = format!("\"{}\"", "a".repeat(200));
+    let most = i64::MAX.to_string();
+    for id in [
+        "0",
+        "-3",
+        &most,
+        "\"\"",
+        "\"a\\\"\\n\"",
+        r#""\ud83d\ude00""#,
+        &longest,
+    ] {
+        let reply = agent.send(ping(id)).await;
+        assert_served(&reply);
+        let expected: Value = serde_json::from_str(id).unwrap();
+        assert_eq!(reply.json()["id"], expected, "{id}");
+    }
+
+    let long_text = format!("\"{}\"", "a".repeat(201));
+    let long_number = "9".repeat(5000);
+    let too_much = "9".repeat(20);
+    let twice = ping("1,\"id\":2");
+    for id in [
+        "1e999",
+        "-1e999",
+        "1.5",
+        "1e3",
+        &too_much,
+        &long_number,
+        r#""\ud800""#,
+        r#""\udc00a""#,
+        &long_text,
+        "null",
+        "true",
+        "{}",
+        "{\"a\":1}",
+        "[]",
+        "[1]",
+        "1,\"id\":2",
+    ] {
+        let reply = agent.send(ping(id)).await;
+        assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{id:.20}");
+        let said = reply.json();
+        assert_eq!(said["error"]["code"], -32600, "{id:.20}");
+        assert_eq!(said.get("id"), Some(&Value::Null), "{id:.20}");
+    }
+    let reply = agent
+        .send(twice.replace("\"method\":\"ping\"", "\"method\":\"tools/list\""))
+        .await;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST);
+    // Without one it is a notification, which has no answer.
+    let reply = agent.send(r#"{"jsonrpc":"2.0","method":"ping"}"#).await;
+    assert_eq!((reply.status, reply.body.len()), (StatusCode::ACCEPTED, 0));
+
+    common::drop_test_db(pool).await;
+}
+
+/// A place is given back also if whatever had it did not come to its end.
+#[tokio::test]
+async fn a_panic_keeps_no_place() {
+    async fn panics(State(state): State<AppState>) -> StatusCode {
+        let _work = state.notes_room.begin(&state.pool).await.unwrap();
+        panic!("as the test wants it");
+    }
+    let pool = common::test_db().await;
+    let state = common::state(pool.clone());
+    let broken = table().into_iter().map(|mut route| {
+        if route.access == Access::Terminal {
+            route.handler = post(panics);
+        }
+        route
+    });
+    let broken = router_from(state.clone(), broken.collect());
+    // The same places.
+    let router = router(state);
+    let ann = add_user(&pool, "ann", false, &[]).await;
+    let agent = Agent::new(&router, &pool, ann).await;
+
+    // More than there are, for a person, in all, and in the database.
+    for _ in 0..10 {
+        let request = agent.request("{}");
+        let broken = broken.clone();
+        let request = tokio::spawn(async move { send(&broken, request).await });
+        assert!(request.await.err().expect("it did not panic").is_panic());
+    }
+    for _ in 0..3 {
+        assert_served(&ping(&agent).await);
+    }
 
     common::drop_test_db(pool).await;
 }

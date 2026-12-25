@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use serde_json::{json, Value};
 
+use super::extract::present;
 use crate::auth::CurrentTerminal;
 use crate::error::ApiError;
 use crate::AppState;
@@ -28,7 +29,7 @@ pub(super) const BODY_TIME: Duration = Duration::from_secs(5);
 const VERSION: &str = "2025-11-25";
 const OLDER: &str = "2025-06-18";
 
-/// The longest ID of a request: the answer repeats it.
+/// How many characters the ID of a request can have: the answer repeats it.
 const MAX_ID: usize = 200;
 
 /// Codes of JSON-RPC.
@@ -67,10 +68,30 @@ pub(super) fn finish(response: &mut Response) {
 struct Message<'a> {
     #[serde(borrow)]
     jsonrpc: Cow<'a, str>,
-    #[serde(borrow, default)]
+    /// `None` only if there is none: `null` is an ID, and a wrong one.
+    #[serde(borrow, default, deserialize_with = "present")]
     id: Option<&'a RawValue>,
     #[serde(borrow)]
     method: Cow<'a, str>,
+}
+
+/// What the protocol allows. Anything else could not be repeated as it was: a number
+/// may be too large for every type, and a text may be none.
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum Id {
+    Number(i64),
+    Text(String),
+}
+
+impl Id {
+    fn read(raw: &RawValue) -> Option<Id> {
+        let id = serde_json::from_str(raw.get()).ok()?;
+        match &id {
+            Id::Text(text) if text.chars().count() > MAX_ID => None,
+            _ => Some(id),
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -85,9 +106,9 @@ struct InitializeParams {
 }
 
 #[derive(Serialize)]
-struct Answer<'a> {
+struct Answer {
     jsonrpc: &'static str,
-    id: Option<&'a RawValue>,
+    id: Option<Id>,
     #[serde(flatten)]
     outcome: Outcome,
 }
@@ -116,15 +137,12 @@ pub(super) async fn answer(
         }
         Err(_) => return Ok(refused(NOT_JSON, "the body is not JSON")),
     };
-    let is_id = |id: &RawValue| {
-        let first = id.get().as_bytes()[0];
-        id.get().len() <= MAX_ID && matches!(first, b'"' | b'-' | b'0'..=b'9')
-    };
-    if message.jsonrpc != "2.0" || !message.id.is_none_or(is_id) {
+    let id = message.id.map(Id::read);
+    if message.jsonrpc != "2.0" || matches!(id, Some(None)) {
         return Ok(refused(NO_REQUEST, "this is not one request of JSON-RPC"));
     }
     // Nobody waits for an answer to a notification, so nothing is done for one.
-    let Some(id) = message.id else {
+    let Some(Some(id)) = id else {
         return Ok(StatusCode::ACCEPTED.into_response());
     };
     let outcome = match &*message.method {
@@ -142,12 +160,12 @@ pub(super) async fn answer(
     Ok(reply(Some(id), outcome).into_response())
 }
 
-fn reply(id: Option<&RawValue>, outcome: Outcome) -> impl IntoResponse + use<> {
-    Json(json!(Answer {
+fn reply(id: Option<Id>, outcome: Outcome) -> Json<Answer> {
+    Json(Answer {
         jsonrpc: "2.0",
         id,
         outcome,
-    }))
+    })
 }
 
 fn initialized(asked: Option<Initialize>) -> Value {

@@ -59,7 +59,7 @@ impl Room {
     }
 
     /// Every use of the database by an agent goes through this.
-    pub(crate) async fn begin(&self, pool: &PgPool) -> Result<Work, ApiError> {
+    pub async fn begin(&self, pool: &PgPool) -> Result<Work, ApiError> {
         let busy = |_| ApiError::Busy(BUSY);
         let place = timeout(WAIT, self.database.clone().acquire_owned());
         let place = place
