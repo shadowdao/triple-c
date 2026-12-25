@@ -73,8 +73,8 @@ def say(number, text):
 
 # What a look says: of each terminal how its process is, its state and what it
 # waits for, and the event, kind and message of its hook.
-def look():
-    done = run("timeout", "-k", "1", "8", "sh", "-c", LOOK, "triple-c-look")
+def look(messages="as before", **more):
+    done = run("timeout", "-k", "1", "6", "sh", "-c", LOOK, "triple-c-look", messages, **more)
     assert done.returncode == 0 and done.stderr == "", done
     found, processes, code = {}, {}, None
     for line in done.stdout.splitlines():
@@ -89,6 +89,9 @@ def look():
             for one in json.loads(parts[1]) if code == 0 else []:
                 state = {"status": one["status"], "waits": one["waitingFor"]}
                 found[processes[one["pid"]]].update(state)
+        elif kind == "W":
+            for one in json.loads(parts[0]):
+                found[processes[one["pid"]]]["since"] = one["at"]
         elif kind == "R":
             for one in json.loads(parts[0]):
                 state = {"event": one["event"], "kind": one["kind"], "message": one["message"]}
@@ -132,12 +135,12 @@ def main():
     print(run("claude", "--version").stdout.strip(), flush=True)
 
     is_true("without a terminal there is nothing", look() == ({}, None))
-    for number in range(1, 9):
+    for number in [*range(1, 9), 12]:
         begin(number)
     begin(9, settings(9, 0))
     begin(10, CLAUDE_CONFIG_DIR="/tmp/try/elsewhere")
     begin(11, {"disableAllHooks": True, **settings(11)})
-    for number in [*range(1, 10), 11]:
+    for number in [*range(1, 10), 11, 12]:
         expect(f"{number} is ready", number, status="idle", how="there", name=f"name {number}")
     expect("one with its things elsewhere is not found", 10, how="elsewhere")
 
@@ -153,6 +156,17 @@ def main():
     expect("and is done when it has it", 3, status="idle", event="Stop")
     say(4, "DO:agent")
     expect("an agent of its own asks, after it stopped itself", 4, status="waiting", waits="permission prompt")
+    # One question right after another, between two looks.
+    say(12, "DO:bash:touch_/tmp/try/first")
+    expect("another asks", 12, status="waiting", waits="permission prompt")
+    first = look()[0][terminal(12)]["since"]
+    is_true("it is said since when", abs(time.time() * 1000 - first) < 60_000)
+    time.sleep(1.1)
+    is_true("which stays the same", look()[0][terminal(12)]["since"] == first)
+    allow(12)
+    say(12, "DO:bash:touch_/tmp/try/second")
+    expect("and asks again", 12, status="waiting", waits="permission prompt")
+    is_true("which is seen", look()[0][terminal(12)]["since"] > first)
     say(5, "DO:slow:60")
     expect("it works", 5, status="busy", event="UserPromptSubmit")
     time.sleep(1)
@@ -179,6 +193,25 @@ def main():
     is_true("one that ended is gone", terminal(1) not in look()[0])
     is_true("and its report too", not (REPORTS / terminal(1)).exists())
 
+    # Whatever keeps tmux from answering, nothing ends by that.
+    slow = HERE / "slow"
+    slow.mkdir()
+    (slow / "tmux").write_text("#!/bin/sh\nexec sleep 3\n")
+    (slow / "tmux").chmod(0o755)
+    paths = {**os.environ, "PATH": f"{slow}:{os.environ['PATH']}"}
+    found = look(env=paths)[0]
+    is_true("with a slow tmux all are still there", all(found[terminal(n)]["how"] == "stuck" for n in range(2, 13)))
+    is_true("and their reports", all((REPORTS / terminal(n)).exists() for n in (2, 3, 7, 9)))
+
+    # Messages are turned off while it is open.
+    look("off")
+    say(3, "hello")
+    expect("what says nothing any more is still done", 3, status="idle", event="Stop", message="")
+    is_true("and nothing is written down", json.loads((REPORTS / terminal(3)).read_text())["message"] == "")
+    look("on")
+    say(3, "hello")
+    expect("until it may again", 3, status="idle", event="Stop", message="All links checked, 3 fixed.")
+
     mark = HERE / "mark"
     mark.touch()
     time.sleep(1.1)
@@ -188,7 +221,7 @@ def main():
     print(f"        a look takes {(time.monotonic() - began) * 200:.0f} ms")
     reports = run("find", "/dev/shm", "-newer", str(mark), "-type", "f").stdout
     is_true(f"a look writes nothing {reports}", reports == "")
-    for number in range(2, 12):
+    for number in range(2, 13):
         tmux(number, "kill-server")
     sys.exit(failures > 0)
 

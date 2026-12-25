@@ -104,7 +104,7 @@ async fn only_the_owner_is_told_and_no_word_is_in_the_database() {
     let ann = setup.ann().await;
     assert_eq!(
         ann.get(PATH).await.json(),
-        json!({ "agents": [], "all": 0, "count": 0 })
+        json!({ "agents": [], "all": 0, "count": 0, "left_out": 0 })
     );
     let terminal = Uuid::new_v4();
     setup.fake.add_agent(
@@ -126,7 +126,10 @@ async fn only_the_owner_is_told_and_no_word_is_in_the_database() {
     for user in [root, bob] {
         let client = setup.client(user).await;
         let told = client.get(PATH).await.json();
-        assert_eq!(told, json!({ "agents": [], "all": 0, "count": 0 }));
+        assert_eq!(
+            told,
+            json!({ "agents": [], "all": 0, "count": 0, "left_out": 0 })
+        );
     }
     // Not even a token of theirs, for whatever it may be.
     let (_, program) = Client::program(&setup.router, &setup.pool, root, &ALL_AREAS).await;
@@ -189,7 +192,7 @@ async fn messages_can_be_turned_off_at_once_and_an_admin_can_enforce_it() {
         let session = &fake.sessions[given];
         let settings: Value = serde_json::from_str(session.inner.last().unwrap()).unwrap();
         let command = &settings["hooks"]["Stop"][0]["hooks"][0]["command"];
-        command.as_str().unwrap().contains("text(0)")
+        command.as_str().unwrap().contains("n=0; ")
     };
     let open = async || {
         let body = json!({ "kind": "claude", "name": "new" });
@@ -220,9 +223,12 @@ async fn messages_can_be_turned_off_at_once_and_an_admin_can_enforce_it() {
             );
             looked(&setup.fake).await;
         }
+        // The hooks of terminals that are open are told too.
+        assert!(setup.fake.tmux().is_quiet, "{path}");
         assert!(is_silent(&open().await), "{path}");
         set(client, path, on).await;
         told(&ann, |told| told.to_string().contains(MARKER)).await;
+        assert!(!setup.fake.tmux().is_quiet, "{path}");
     }
     finish(setup, looks).await;
 }
@@ -280,7 +286,7 @@ async fn a_terminal_that_its_owner_ends_is_gone_at_once() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_system_that_floods_or_hangs_is_unknown_and_harms_no_other() {
-    let (setup, looks) = setup(|timing| timing.look = Duration::from_millis(300)).await;
+    let (setup, looks) = setup(|timing| timing.look = Duration::from_secs(3)).await;
     let ann = setup.ann().await;
     let bad = Uuid::new_v4();
     setup

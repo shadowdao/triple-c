@@ -112,6 +112,8 @@ pub struct Tmux {
     /// nothing: `status`, `waitingFor`, and as `hook` what is in its file, with
     /// how many seconds ago as `ago`.
     pub agents: BTreeMap<String, Value>,
+    /// Whether the hooks there must not write what Claude says.
+    pub is_quiet: bool,
     /// How asking for that ends, if not well, and what it prints instead.
     pub look: Option<(i64, String)>,
     /// How often that was asked, and how often as something that is no use of the
@@ -234,6 +236,7 @@ impl Fake {
 
     /// Adds a terminal of Claude that was there before, of which this is said.
     pub fn add_agent(&self, terminal: Uuid, name: &str, says: Value) {
+        let says = at_its_time(says);
         self.add(terminal);
         let mut tmux = self.tmux();
         let session = tmux.sessions.get_mut(&terminal.to_string()).unwrap();
@@ -243,6 +246,7 @@ impl Fake {
 
     /// From now on this is said of it.
     pub fn says(&self, terminal: Uuid, says: Value) {
+        let says = at_its_time(says);
         self.tmux().agents.insert(terminal.to_string(), says);
     }
 
@@ -265,7 +269,13 @@ impl Fake {
                 assert!(script.contains("/workspace /home/claude"), "{script}");
                 return (String::new(), tmux.read_only.into());
             }
-            ["timeout", "-k", "1", "8", "sh", "-c", script, "triple-c-look"] => {
+            ["timeout", "-k", "1", "6", "sh", "-c", script, "triple-c-look", messages] => {
+                match messages {
+                    "on" => tmux.is_quiet = false,
+                    "off" => tmux.is_quiet = true,
+                    "as before" => {}
+                    _ => panic!("{messages}"),
+                }
                 assert!(script.contains("claude agents --json"), "{script}");
                 tmux.looks.0 += 1;
                 return match &tmux.look {
@@ -374,6 +384,17 @@ impl Fake {
     }
 }
 
+/// The same with the time of its hook, which is `ago` seconds, instead of that: it
+/// must not be another one at each look.
+fn at_its_time(mut says: Value) -> Value {
+    if let Some(hook) = says["hook"].as_object_mut() {
+        let ago = hook.remove("ago").and_then(|ago| ago.as_i64()).unwrap_or(0);
+        let at = chrono::Utc::now().timestamp_millis() - ago * 1000;
+        hook.insert("at".into(), json!(at));
+    }
+    says
+}
+
 /// What `src/reports/look.sh` prints of these terminals.
 fn look(tmux: &Tmux) -> String {
     let now = chrono::Utc::now().timestamp_millis();
@@ -391,12 +412,7 @@ fn look(tmux: &Tmux) -> String {
         }
         if let Some(hook) = says["hook"].as_object() {
             let mut hook = hook.clone();
-            let ago = hook.remove("ago").and_then(|ago| ago.as_i64()).unwrap_or(0);
-            hook.extend([
-                ("id".into(), json!(key)),
-                ("v".into(), json!(1)),
-                ("at".into(), json!(now - ago * 1000)),
-            ]);
+            hook.extend([("id".into(), json!(key)), ("v".into(), json!(1))]);
             hooks.push(hook);
         }
     }

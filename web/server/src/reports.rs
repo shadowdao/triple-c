@@ -24,7 +24,7 @@ use chrono::{DateTime, TimeDelta, Utc};
 use serde::Serialize;
 use serde_json::{json, Map, Value};
 use tokio::task::JoinSet;
-use tokio::time::{interval, MissedTickBehavior};
+use tokio::time::{interval, Instant, MissedTickBehavior};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -37,10 +37,17 @@ use look::{Answer, Event, Hook, Look, Process};
 
 /// What a hook writes of a message: more than is shown, since some is left out.
 const MESSAGE_READ: usize = 1000;
-/// The most looks at once, and at the systems of one user, so that systems that
-/// never answer do not keep the others waiting.
-const MOST_LOOKS: usize = 8;
-const MOST_LOOKS_PER_USER: usize = 2;
+/// The most looks at once.
+pub const MOST_LOOKS: usize = 8;
+/// How many of these can be at systems of owners of whom one was slow lately, or
+/// of whom nothing is known yet, and at the systems of one of them. So whatever
+/// they do, there are places that they do not take.
+const MOST_SLOW: usize = 3;
+const MOST_SLOW_PER_USER: usize = 1;
+/// How many can be at the systems of one of all others.
+const MOST_QUICK_PER_USER: usize = 2;
+/// What is kept of each until it is judged.
+pub const LOOK: usize = look::LOOK;
 /// How many looks in a row may bring nothing before that is said.
 const MISSES: u32 = 3;
 /// The most terminals that are remembered of a system, with those that ended.
@@ -66,6 +73,11 @@ pub struct ReportTiming {
     pub page: Duration,
     /// How long a look may take. The system gives up before that.
     pub look: Duration,
+    /// A look that takes longer is slow: its system is looked at less often, and
+    /// its owner's have their turn with those of others whose are.
+    pub quick: Duration,
+    /// For how long after the last slow look that is so.
+    pub slow: Duration,
     /// How old an answer may be before the state is unknown, for whatever reason
     /// there was no newer one.
     pub stale: Duration,
@@ -89,7 +101,9 @@ impl Default for ReportTiming {
             seldom: Duration::from_secs(30),
             longest: Duration::from_secs(120),
             page: Duration::from_secs(20),
-            look: Duration::from_secs(12),
+            look: Duration::from_secs(8),
+            quick: Duration::from_secs(2),
+            slow: Duration::from_secs(10 * 60),
             stale: Duration::from_secs(180),
             start: Duration::from_secs(180),
             ended: Duration::from_secs(60 * 60),
@@ -110,7 +124,7 @@ pub enum State {
     NeedsYou,
     Done,
     Failed,
-    /// It was never asked for anything, or interrupted.
+    /// Nothing says that it was ever asked for anything, or it was interrupted.
     Ready,
     /// Its terminal is gone, or its Claude Code is.
     Ended,
@@ -123,6 +137,7 @@ const QUESTION: &str = "asks a question";
 const WAITS: &str = "waits for you";
 const NOT_STARTED: &str = "not started yet: open it, it may have a first question";
 const NO_ANSWER: &str = "the system does not answer";
+const IS_LATE: &str = "Claude Code did not say in time how it is doing: the system may be busy";
 const DOES_NOT_TELL: &str = "Claude Code does not say how it is doing: it is too old, or its \
                              agent view is turned off. A new terminal updates it";
 const ELSEWHERE: &str = "Claude Code does not say how it is doing, because a secret sets \
@@ -173,6 +188,9 @@ pub struct Overview {
     pub all: usize,
     /// How many of all somebody should look at.
     pub count: usize,
+    /// How many more there are of which nothing is known, because the service
+    /// remembers no more.
+    pub left_out: usize,
 }
 
 /// What is remembered of a terminal.
@@ -184,10 +202,13 @@ struct Known {
     message: Option<String>,
     since: DateTime<Utc>,
     change: i64,
-    /// When the system says that the turn ended which this state is about.
+    /// When the system says that the turn ended, or the question was asked, which
+    /// this state is about.
     turn: Option<i64>,
     /// When it was last seen at work, or waiting for somebody.
     worked: Option<DateTime<Utc>>,
+    /// When it was first found idle after that, without a report of its end.
+    stopped: Option<DateTime<Utc>>,
     /// When its owner last had it before them.
     seen: Option<DateTime<Utc>>,
     /// The process that Claude Code listed.
@@ -207,13 +228,42 @@ struct OfSystem {
     closed: HashSet<TerminalId>,
     answered: DateTime<Utc>,
     looked: DateTime<Utc>,
+    /// How long that look took.
+    took: Duration,
     is_looking: bool,
     misses: u32,
+    /// How many of its terminals there was no room for.
+    left_out: usize,
+}
+
+/// Whose turn it is to be looked at goes by owner, so that nobody's many or slow
+/// systems are at the cost of others.
+struct Owner {
+    /// The number of the last look at a system of theirs.
+    turn: u64,
+    /// Whether all their systems have answered quickly lately.
+    is_quick: bool,
+    slow_until: DateTime<Utc>,
+}
+
+impl Owner {
+    fn new() -> Owner {
+        Owner {
+            turn: 0,
+            is_quick: false,
+            slow_until: DateTime::<Utc>::MIN_UTC,
+        }
+    }
 }
 
 #[derive(Default)]
 struct Kept {
     systems: HashMap<SystemId, OfSystem>,
+    owners: HashMap<Uuid, Owner>,
+    /// How many looks there were.
+    turns: u64,
+    /// When the service began to look.
+    began: Option<DateTime<Utc>>,
     /// When a page of each user last asked.
     asked: HashMap<Uuid, DateTime<Utc>>,
 }
@@ -280,6 +330,12 @@ pub fn add_hooks(settings: &mut Map<String, Value>, terminal: TerminalId, with_m
     }
 }
 
+/// How long after a prompt Claude Code may still say that it is idle, in ms.
+const BEGINS: i64 = 3000;
+/// Work that is seen this long after an interruption is not what was interrupted:
+/// a look and its answer are not at one moment.
+const AFTERWARDS: TimeDelta = TimeDelta::seconds(15);
+
 /// What a look says of one terminal.
 #[derive(Debug, PartialEq, Eq)]
 enum Verdict {
@@ -288,13 +344,17 @@ enum Verdict {
     Nothing(&'static str),
 }
 
-/// `before` is the state it was in and the process that was listed for it.
-fn judge(
-    look: &Look,
-    terminal: TerminalId,
-    before: Option<(State, Option<i64>)>,
-    slow: TimeDelta,
-) -> Verdict {
+/// What was known of a terminal before a look.
+#[derive(Debug, Clone, Copy)]
+struct Before {
+    state: State,
+    /// The process that was listed for it.
+    listed: Option<i64>,
+    /// Whether it was seen at work after what its hooks said last.
+    has_worked: bool,
+}
+
+fn judge(look: &Look, terminal: TerminalId, before: Option<Before>, slow: TimeDelta) -> Verdict {
     use Verdict::{Is, Nothing};
     let Some(seen) = look.terminals.get(&terminal) else {
         return match look.stuck.contains(&terminal) {
@@ -325,21 +385,21 @@ fn judge(
     }
     let is_idle = |answer: &&Answer| matches!(&*answer.status, "idle" | "waiting");
     if answers.iter().any(is_idle) {
-        let was_busy = matches!(
-            before,
-            Some((State::Working | State::NeedsYou | State::Done, _))
-        );
-        return match hook {
-            Some(hook) => match hook.event {
-                Event::Stop => Is(State::Done, None),
-                Event::StopFailure => Is(State::Failed, Some(hook.failure())),
-                // It came after Claude Code was asked.
-                Event::UserPromptSubmit if hook.at >= look.at => Is(State::Working, None),
-                Event::UserPromptSubmit | Event::Interrupt => Is(State::Ready, None),
-            },
-            // Opened before there were hooks, or they are turned off.
-            None if was_busy => Is(State::Done, None),
-            None => Is(State::Ready, None),
+        let has_worked = before.is_some_and(|before| before.has_worked);
+        return match hook.map(|hook| (hook.event, hook)) {
+            Some((Event::Stop, _)) => Is(State::Done, None),
+            Some((Event::StopFailure, hook)) => Is(State::Failed, Some(hook.failure())),
+            // Claude Code may not have begun when it was asked how it is doing.
+            Some((Event::UserPromptSubmit, hook)) if hook.at >= look.at - BEGINS => {
+                Is(State::Working, None)
+            }
+            // It was asked for something and is over, and the hook that says how
+            // was cut short. That it was interrupted would be said too.
+            Some((Event::UserPromptSubmit, _)) => Is(State::Done, None),
+            // Opened before there were hooks, or they are turned off or were cut
+            // short: then only this service saw it at work.
+            _ if has_worked => Is(State::Done, None),
+            Some((Event::Interrupt, _)) | None => Is(State::Ready, None),
         };
     }
     if seen.processes.iter().any(|process| process.is_elsewhere) {
@@ -347,12 +407,15 @@ fn judge(
     }
     let is_slow = look.at - seen.opened >= slow.num_milliseconds();
     // While Claude Code is brought up to date it can say nothing.
-    let is_new = before.is_none_or(|(state, _)| state == State::Starting) && !is_slow;
+    let is_new = before.is_none_or(|before| before.state == State::Starting) && !is_slow;
+    if look.is_late && !is_new {
+        return Nothing(IS_LATE);
+    }
     if !answers.is_empty() || look.answers.is_none() && !is_new {
         return Nothing(DOES_NOT_TELL);
     }
     let is_there = |pid| seen.processes.iter().any(|p| p.pid == pid && !p.is_gone);
-    match before.and_then(|(_, listed)| listed) {
+    match before.and_then(|before| before.listed) {
         Some(pid) if !is_there(pid) => Is(State::Ended, None),
         Some(_) => Nothing(DOES_NOT_TELL),
         None if seen.processes.iter().all(|process| process.is_gone) => Is(State::Ended, None),
@@ -372,6 +435,7 @@ impl Known {
             change: 0,
             turn: None,
             worked: None,
+            stopped: None,
             seen,
             listed: None,
             misses: 0,
@@ -420,18 +484,35 @@ impl Known {
 
 impl OfSystem {
     /// When it is to be looked at again: less and less often if it does not
-    /// answer.
+    /// answer, and less often if that takes long.
     fn due(&self, id: SystemId, is_open: bool, timing: &ReportTiming) -> DateTime<Utc> {
         let every = if is_open { timing.often } else { timing.seldom };
-        let every = (every * (1 << self.misses.min(10))).min(timing.longest.max(every));
+        let pause = every * (1 << self.misses.min(10));
+        // One that takes long is asked for a tenth of the time at most.
+        let is_slow = self.took > timing.quick;
+        let pause = pause
+            + if is_slow {
+                self.took * 10
+            } else {
+                Duration::ZERO
+            };
+        let every = pause.min(timing.longest.max(every));
         // A little sooner for some, so that those that called together, after a
         // restart of the service, do not stay together.
         self.looked + delta(every - every / 1000 * (id.0.as_u128() % 125) as u32)
     }
 
-    fn take(&mut self, look: &Look, keeps: bool, room: usize, now: DateTime<Utc>, slow: Duration) {
+    fn take(
+        &mut self,
+        look: &Look,
+        keeps: bool,
+        room: usize,
+        (began, now): (DateTime<Utc>, DateTime<Utc>),
+        slow: Duration,
+    ) {
         let closed = std::mem::take(&mut self.closed);
         let mut room = room;
+        self.left_out = 0;
         for (id, seen) in &look.terminals {
             if let Some(known) = self.terminals.get_mut(id) {
                 known.name.clone_from(&seen.name);
@@ -441,18 +522,31 @@ impl OfSystem {
                 self.forget_ended();
             }
             let is_full = room == 0 || self.terminals.len() >= MOST_OF_SYSTEM;
-            if is_full || closed.contains(id) {
+            if closed.contains(id) {
+                continue;
+            }
+            if is_full {
+                self.left_out += 1;
                 continue;
             }
             room -= 1;
             let opened = look.time(seen.opened, now);
-            // Before the service started again they may have seen it already.
+            // Before the service started again they may have seen it already. Pages
+            // that nobody looks at attach again by themselves after that, so what
+            // is later says nothing. tmux knows whole seconds.
             let attached = seen.attached.map(|at| look.time(at, now));
+            let attached = attached.filter(|at| *at < began - TimeDelta::seconds(1));
             let known = Known::new(seen.name.clone(), opened, attached);
             self.terminals.insert(*id, known);
         }
         for (id, known) in &mut self.terminals {
-            let before = (known.change > 0).then_some((known.state, known.listed));
+            let hook = look.hooks.get(id);
+            let said = hook.map(|hook| look.time(hook.at, now) + AFTERWARDS);
+            let before = (known.change > 0).then_some(Before {
+                state: known.state,
+                listed: known.listed,
+                has_worked: known.worked.is_some() && known.worked > said,
+            });
             let verdict = judge(look, *id, before, delta(slow));
             let (state, reason) = match verdict {
                 Verdict::Is(state, reason) => (state, reason),
@@ -465,24 +559,35 @@ impl OfSystem {
                 }
             };
             known.misses = 0;
-            if let Some(seen) = look.terminals.get(id) {
-                let mut listed = look.answers.iter().flatten().map(|answer| answer.pid);
-                let own = listed.find(|pid| seen.processes.iter().any(|p| p.pid == *pid));
-                known.listed = own.or(known.listed);
-            }
-            let hook = look.hooks.get(id);
-            let hook = hook.filter(|_| matches!(state, State::Done | State::Failed));
-            let since = match (hook, state) {
-                (Some(hook), _) => known.ended_at(hook, look, now),
-                (None, State::Starting) => known.opened,
-                (None, State::Ready) if known.change == 0 => known.opened,
-                _ => now,
-            };
-            known.becomes(state, reason, hook.map(|hook| hook.at), since, now);
             if matches!(state, State::Working | State::NeedsYou) {
-                known.worked = Some(now);
+                (known.worked, known.stopped) = (Some(now), None);
             }
-            let message = hook.filter(|_| keeps && state == State::Done);
+            let mut asked = None;
+            if let Some(seen) = look.terminals.get(id) {
+                let is_own = |answer: &&Answer| seen.processes.iter().any(|p| p.pid == answer.pid);
+                let mut own = look.answers.iter().flatten().filter(is_own);
+                known.listed = own.clone().next().map(|one| one.pid).or(known.listed);
+                asked = own.find_map(|one| one.waits_since);
+            }
+            let is_end = |hook: &&Hook| matches!(hook.event, Event::Stop | Event::StopFailure);
+            let end = hook.filter(is_end);
+            let end = end.filter(|_| matches!(state, State::Done | State::Failed));
+            let (turn, since) = match (state, end) {
+                (_, Some(hook)) => (Some(hook.at), known.ended_at(hook, look, now)),
+                // Another question than before, also if nobody saw it answered. A
+                // look that does not say when this one was asked changes nothing.
+                (State::NeedsYou, _) => match asked {
+                    Some(at) => (asked, look.time(at, now).max(known.opened)),
+                    None if known.state == State::NeedsYou => (known.turn, known.since),
+                    None => (None, now),
+                },
+                (State::Done, _) => (None, *known.stopped.get_or_insert(now)),
+                (State::Starting, _) => (None, known.opened),
+                (State::Ready, _) if known.change == 0 => (None, known.opened),
+                _ => (None, now),
+            };
+            known.becomes(state, reason, turn, since, now);
+            let message = end.filter(|_| keeps && state == State::Done);
             known.message = message.and_then(|hook| excerpt::of(hook.message.as_deref()?));
         }
     }
@@ -523,14 +628,13 @@ impl Reports {
         timing: &ReportTiming,
     ) -> Vec<Connected> {
         let kept = &mut *self.lock();
-        let looking = kept.systems.values().filter(|system| system.is_looking);
-        let mut each: HashMap<Uuid, usize> = HashMap::new();
-        let mut all = 0;
-        for system in looking {
-            *each.entry(system.owner).or_default() += 1;
-            all += 1;
+        kept.began.get_or_insert(now);
+        // Of each owner how many are being looked at, and who is waiting.
+        let mut looking: HashMap<Uuid, usize> = HashMap::new();
+        for system in kept.systems.values().filter(|system| system.is_looking) {
+            *looking.entry(system.owner).or_default() += 1;
         }
-        let mut due = Vec::new();
+        let mut waiting: HashMap<Uuid, Vec<(DateTime<Utc>, Connected)>> = HashMap::new();
         for one in connected {
             let asked = kept.asked.get(&one.owner);
             let is_open = asked.is_some_and(|at| now - *at < delta(timing.page));
@@ -543,18 +647,50 @@ impl Reports {
                 _ => DateTime::<Utc>::MIN_UTC,
             };
             if when <= now {
-                due.push((when, *one));
+                waiting.entry(one.owner).or_default().push((when, *one));
             }
         }
-        due.sort_by_key(|(when, one)| (*when, one.system.0));
+        for systems in waiting.values_mut() {
+            // The last is the first.
+            systems.sort_by_key(|(when, one)| std::cmp::Reverse((*when, one.system.0)));
+        }
         let mut chosen = Vec::new();
-        for (_, one) in due {
-            let of_owner = each.entry(one.owner).or_default();
-            if all >= MOST_LOOKS || *of_owner >= MOST_LOOKS_PER_USER {
-                continue;
+        for (is_quick, most, most_of_owner) in [
+            // First those who can have few places: they wait for one of the others
+            // to be over, which is soon.
+            (false, MOST_SLOW, MOST_SLOW_PER_USER),
+            (true, MOST_LOOKS, MOST_QUICK_PER_USER),
+        ] {
+            let owners = &mut kept.owners;
+            let of_these = |id: &Uuid, owners: &HashMap<Uuid, Owner>| {
+                owners.get(id).is_some_and(|owner| owner.is_quick) == is_quick
+            };
+            let these = looking.iter().filter(|(id, _)| of_these(id, owners));
+            let free = most.saturating_sub(these.map(|(_, count)| count).sum());
+            let mut free = free.min(MOST_LOOKS.saturating_sub(looking.values().sum()));
+            let mut these: Vec<Uuid> = waiting.keys().copied().collect();
+            these.retain(|id| of_these(id, owners));
+            // Whoever had a turn last comes last.
+            while free > 0 {
+                these.retain(|id| {
+                    let count = looking.get(id).copied().unwrap_or_default();
+                    count < most_of_owner && !waiting[id].is_empty()
+                });
+                let turn = |id: &&Uuid| (owners.get(id).map_or(0, |owner| owner.turn), **id);
+                let Some(id) = these.iter().min_by_key(turn).copied() else {
+                    break;
+                };
+                let Some((_, one)) = waiting.get_mut(&id).and_then(Vec::pop) else {
+                    break;
+                };
+                free -= 1;
+                kept.turns += 1;
+                owners.entry(id).or_insert_with(Owner::new).turn = kept.turns;
+                *looking.entry(id).or_default() += 1;
+                chosen.push(one);
             }
-            all += 1;
-            *of_owner += 1;
+        }
+        for one in &chosen {
             let system = kept.systems.entry(one.system).or_insert_with(|| OfSystem {
                 owner: one.owner,
                 connection: one.connection,
@@ -563,24 +699,26 @@ impl Reports {
                 closed: HashSet::new(),
                 answered: now,
                 looked: now,
+                took: Duration::ZERO,
                 is_looking: false,
                 misses: 0,
+                left_out: 0,
             });
             if system.connection != one.connection {
                 (system.connection, system.misses) = (one.connection, 0);
                 system.is_known = false;
             }
             system.is_looking = true;
-            chosen.push(one);
         }
         chosen
     }
 
-    /// What a look brought, and whether messages may be kept.
+    /// What a look brought, whether messages may be kept, and how long it took.
     fn looked(
         &self,
         id: SystemId,
         result: Result<(Look, bool), AgentError>,
+        took: Duration,
         now: DateTime<Utc>,
         timing: &ReportTiming,
     ) {
@@ -590,7 +728,13 @@ impl Reports {
         let Some(system) = kept.systems.get_mut(&id) else {
             return;
         };
-        (system.is_looking, system.looked) = (false, now);
+        (system.is_looking, system.looked, system.took) = (false, now, took);
+        let owner = kept.owners.entry(system.owner).or_insert_with(Owner::new);
+        if took > timing.quick {
+            (owner.is_quick, owner.slow_until) = (false, now + delta(timing.slow));
+        } else if now >= owner.slow_until {
+            owner.is_quick = true;
+        }
         if result.is_err() {
             system.closed.clear();
         }
@@ -598,7 +742,8 @@ impl Reports {
             Ok((look, keeps)) => {
                 (system.answered, system.misses, system.is_known) = (now, 0, true);
                 let room = MOST_KEPT.saturating_sub(all);
-                system.take(&look, keeps, room, now, timing.start);
+                let began = kept.began.unwrap_or(now);
+                system.take(&look, keeps, room, (began, now), timing.start);
             }
             // Nobody asked it.
             Err(error) if error.is_out_of_reach() => {}
@@ -621,6 +766,10 @@ impl Reports {
             let is_new = now - system.answered < delta(timing.kept);
             system.is_looking || is_new && is_there(*id, system.owner)
         });
+        // Nobody is taken for a new one by being away.
+        let has_systems: HashSet<Uuid> = kept.systems.values().map(|s| s.owner).collect();
+        kept.owners
+            .retain(|id, owner| has_systems.contains(id) || now < owner.slow_until);
         for system in kept.systems.values_mut() {
             system.terminals.retain(|_, known| {
                 known.state != State::Ended || now - known.since < delta(timing.ended)
@@ -696,6 +845,7 @@ impl Reports {
         let own = own.filter_map(|(id, system)| Some((id, names.get(id)?, system)));
         // Without the texts, since not all may be told.
         let mut found = Vec::new();
+        let mut left_out = 0;
         for (id, system_name, system) in own {
             let is_same = connection(*id) == Some(system.connection);
             let is_stale = now - system.answered >= delta(timing.stale);
@@ -707,6 +857,9 @@ impl Reports {
             } else {
                 None
             };
+            if instead.is_none() {
+                left_out += system.left_out;
+            }
             for (terminal, known) in &system.terminals {
                 let is_over = known.state == State::Ended;
                 if is_over && now - known.since >= delta(timing.ended) {
@@ -750,6 +903,7 @@ impl Reports {
             agents: agents.collect(),
             all,
             count,
+            left_out,
         }
     }
 }
@@ -765,17 +919,19 @@ pub async fn run(state: AppState, stopping: CancellationToken) {
         tokio::select! {
             () = stopping.cancelled() => return,
             _ = ticks.tick() => {}
+            // Another may begin.
+            Some(_) = looks.join_next() => {}
         }
-        while looks.try_join_next().is_some() {}
         let now = Utc::now();
         for one in state.reports.due(&state.hub.connected(), now, &timing) {
             let state = state.clone();
             looks.spawn(async move {
                 // So that one that breaks down is over too.
                 let result = tokio::spawn(look_at(state.clone(), one)).await;
-                let result = result.unwrap_or(Err(AgentError::Broken));
+                let (result, took) = result.unwrap_or((Err(AgentError::Broken), Duration::ZERO));
                 let timing = &state.report_timing;
-                state.reports.looked(one.system, result, Utc::now(), timing);
+                let reports = &state.reports;
+                reports.looked(one.system, result, took, Utc::now(), timing);
             });
         }
         if now - tidied >= delta(timing.tidy) {
@@ -787,15 +943,28 @@ pub async fn run(state: AppState, stopping: CancellationToken) {
     }
 }
 
-async fn look_at(state: AppState, one: Connected) -> Result<(Look, bool), AgentError> {
-    let agent = state.hub.agent(one.system);
-    let agent = agent.map_err(|_| AgentError::NotConnected)?;
-    let look = tokio::time::timeout(state.report_timing.look, look::take(&agent)).await;
-    let look = look.unwrap_or(Err(AgentError::TimedOut))?;
-    // If nobody can say whether they may be kept, they are not.
-    let showing = settings::showing_messages(&state.pool, one.owner, &[one.system]).await;
-    let keeps = showing.is_ok_and(|showing| showing.contains(&one.system));
-    Ok((look, keeps))
+/// What it brought, and how long the system took for that: not the database, which
+/// would make all of them slow at once.
+async fn look_at(state: AppState, one: Connected) -> (Result<(Look, bool), AgentError>, Duration) {
+    let Ok(agent) = state.hub.agent(one.system) else {
+        return (Err(AgentError::NotConnected), Duration::ZERO);
+    };
+    let showing = async || {
+        let showing = settings::showing_messages(&state.pool, one.owner, &[one.system]).await;
+        Some(showing.ok()?.contains(&one.system))
+    };
+    let messages = showing().await;
+    let began = Instant::now();
+    let look = tokio::time::timeout(state.report_timing.look, look::take(&agent, messages)).await;
+    let took = began.elapsed();
+    let look = match look.unwrap_or(Err(AgentError::TimedOut)) {
+        Ok(look) => look,
+        Err(error) => return (Err(error), took),
+    };
+    // It may have been turned off meanwhile. If nobody can say whether they may be
+    // kept, they are not.
+    let keeps = messages == Some(true) && showing().await == Some(true);
+    (Ok((look, keeps)), took)
 }
 
 /// Forgets what this user's agents said where that is turned off now.

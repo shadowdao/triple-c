@@ -23,8 +23,8 @@ A press opens the terminal. The browser's tab shows how many need somebody or ha
 | Starting | Opened, and Claude Code is not listed yet. After 3 minutes: "Not started yet: open it", because its first questions are not reported |
 | Working | `busy`, also while only background work goes on (mine) |
 | Needs you | `waiting`, except for a dialog that the person opened |
-| Done, Failed, Ready | `idle`; which of them, the last hook says. Ready: never asked, or interrupted |
-| Ended | The terminal is gone, or its Claude is |
+| Done, Failed, Ready | `idle`; which of them, the last hook says. If it says nothing of an end, but there was a prompt or the service saw it at work: Done, without a message. Ready: nothing speaks for work, or it was interrupted |
+| Ended | tmux says clearly that the terminal is gone, or its Claude is. A tmux that is slow or fails is a look without an answer |
 | Unknown | Three looks in a row had no answer, or Claude Code does not tell |
 | Not connected | The system is off or out of reach |
 
@@ -35,13 +35,25 @@ A press opens the terminal. The browser's tab shows how many need somebody or ha
 2. **Hooks add only** the reason of a failure (its kind, never the server's text) and the beginning of the last message. The command stands in the settings that the service passes, holds the terminal's
    ID, writes one small file in the system's memory, prints nothing, always ends well, and has 2 seconds.
 3. **One function builds the one `--settings`** from settings and hooks: given twice, the last replaces the first without a word.
-4. **The service looks at intervals (mine):** every 10 seconds while the owner has a page open, otherwise every 30; spread out, at most 8 looks at once and one for each system, each with a time limit
-   inside the system too. Looks do not count as activity. Pages read what the service knows and never cause a look.
+4. **The service looks at intervals (mine):** every 10 seconds while the owner has a page open, otherwise every 30; spread out, at most 8 looks at once and one for each system. A look has 6 seconds inside the system
+   and 8 in all. Looks do not count as activity. Pages read what the service knows and never cause a look.
 5. **All of it stays in the service's memory.** No word of an agent is in the database, a backup or a log. After a restart it is read again. A message goes when its terminal or system does,
    or after 24 hours without contact.
 
+### Whose turn it is
+
+An owner is "quick" once a look at a system of theirs took at most 2 seconds, and until one takes longer. After that they are not for 10 minutes.
+
+- Of the 8 places, owners who are not quick, or of whom nothing is known yet, get 3 at most, and each of them 1. Quick owners get all others, and each of them 2.
+- Among those who wait, the owner whose last turn is longest ago comes first, however many systems anybody has.
+- A system that took longer than 2 seconds is left alone for ten times as long as it took, beside the usual pause, up to 2 minutes. One that does not answer is asked at half the rate each time.
+
+So for a quick owner, at least 5 places are free of whatever slow owners do, and at least 3 of those whatever one owner does who was quick until now. That one can take 2 places for 8 seconds, once in 10
+minutes. What remains: several owners who turn slow at the same moment can take all places for 8 seconds each time, and more than about 400 systems with open pages, at 0.2 seconds a look, are asked less often than
+every 10 seconds, all owners alike. `reports/tests.rs` plays this through with a clock of its own.
+
 **The message:** code, tables and links are dropped, then at most 200 characters are kept, cleaned of control, invisible and direction-changing characters. Only its owner sees it. A switch turns messages off,
-at once and for terminals that are open; it says that a message can name a customer or a password.
+at once and for terminals that are open, whose hooks are told with the next look; it says that a message can name a customer or a password.
 
 ## A system is not trusted
 

@@ -69,7 +69,7 @@ const SETTINGS = new Map([
     {
       title: "Messages in the overview",
       about:
-        "The list of your systems shows how each Claude terminal is doing, with the beginning of what Claude said last. Only you see it. But such a message can name a customer or a password, for whoever sees your screen. Turning this off applies at once, also to terminals that are open.",
+        "The list of your systems shows how each Claude terminal is doing, with the beginning of what Claude said last. Only you see it. But such a message can name a customer or a password, for whoever sees your screen. Turning this off applies at once, also to terminals that are open: nothing is shown any more, and they stop writing it down when the service next looks at them.",
       nobody: "So they are shown.",
       values: ON_OFF,
     },

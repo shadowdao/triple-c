@@ -1,4 +1,5 @@
 use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use super::*;
@@ -59,6 +60,11 @@ const BUSY: &str = r#"0	[{"pid":7,"status":"busy"}]"#;
 const ASKS: &str = r#"0	[{"pid":7,"status":"waiting","waitingFor":"permission prompt"}]"#;
 
 fn state_of(look: &Look, before: Option<(State, Option<i64>)>) -> Verdict {
+    let before = before.map(|(state, listed)| Before {
+        state,
+        listed,
+        has_worked: matches!(state, State::Working | State::NeedsYou | State::Done),
+    });
     judge(look, id(1), before, TimeDelta::seconds(180))
 }
 
@@ -73,15 +79,16 @@ fn the_state_follows_from_what_claude_code_says_and_not_from_the_hooks_alone() {
         (IDLE, stop, Verdict::Is(Done, None)),
         (IDLE, None, Verdict::Is(Ready, None)),
         (IDLE, Some(("Interrupt", -5)), Verdict::Is(Ready, None)),
+        // The hook that says how it ended was cut short.
         (
             IDLE,
             Some(("UserPromptSubmit", -5)),
-            Verdict::Is(Ready, None),
+            Verdict::Is(Done, None),
         ),
         // It was asked for something right after Claude Code had answered.
         (
             IDLE,
-            Some(("UserPromptSubmit", 0)),
+            Some(("UserPromptSubmit", -2)),
             Verdict::Is(Working, None),
         ),
         (
@@ -124,6 +131,7 @@ fn the_state_follows_from_what_claude_code_says_and_not_from_the_hooks_alone() {
             Verdict::Nothing(DOES_NOT_TELL),
         ),
         ("1	", stop, Verdict::Nothing(DOES_NOT_TELL)),
+        ("124	", stop, Verdict::Nothing(IS_LATE)),
         ("0	nonsense", stop, Verdict::Nothing(DOES_NOT_TELL)),
     ] {
         assert_eq!(
@@ -299,6 +307,8 @@ struct World {
 }
 
 const OWNER: Uuid = Uuid::from_u128(77);
+/// How long a look takes that nothing holds up.
+const QUICKLY: Duration = Duration::from_millis(200);
 
 impl World {
     fn new() -> World {
@@ -321,7 +331,7 @@ impl World {
         let due = self.reports.due(&[one], after(at), &self.timing);
         assert_eq!(due.len(), 1);
         self.reports
-            .looked(one.system, result, after(at), &self.timing);
+            .looked(one.system, result, QUICKLY, after(at), &self.timing);
     }
 
     fn overview(&self, at: i64) -> Overview {
@@ -478,7 +488,7 @@ fn a_system_that_is_away_is_not_connected_at_once_and_until_it_has_answered() {
     let look = (says(1, ASKS, None), true);
     world
         .reports
-        .looked(system(1), Ok(look), after(1), &world.timing);
+        .looked(system(1), Ok(look), QUICKLY, after(1), &world.timing);
     assert_eq!(state(Some(2), 1), (State::NeedsYou, 1));
 }
 
@@ -512,7 +522,7 @@ fn a_terminal_that_was_closed_does_not_come_back_with_a_look_that_began_before()
     let looked = |at| {
         world
             .reports
-            .looked(system(1), look(), after(at), &world.timing)
+            .looked(system(1), look(), QUICKLY, after(at), &world.timing)
     };
     looked(41);
     assert!(world.overview(41).agents.is_empty());
@@ -569,33 +579,171 @@ fn nobody_is_told_of_the_systems_of_others() {
     assert_eq!(of(OWNER, &HashMap::new()), 0);
 }
 
-#[test]
-fn looks_are_few_at_once_and_none_is_forgotten() {
+/// Which systems there are in [`simulate`]: their owner, and how long a look at
+/// them takes, by how many there were before.
+struct There {
+    owner: u128,
+    takes: fn(usize) -> Duration,
+}
+
+fn some(owners: std::ops::Range<u128>, each: usize, takes: fn(usize) -> Duration) -> Vec<There> {
+    let all = owners.flat_map(|owner| (0..each).map(move |_| There { owner, takes }));
+    all.collect()
+}
+
+/// Lets the service look at them for so many seconds, by a clock of its own, while
+/// each owner has a page open. Returns of each system when it was looked at, in ms.
+fn simulate(there: &[There], seconds: i64) -> Vec<Vec<i64>> {
     let world = World::new();
-    let all: Vec<Connected> = (0..30)
-        .map(|n| connected(n, Uuid::from_u128(n / 3), 1))
+    let ms = |at: i64| time(NOW + at);
+    let all: Vec<Connected> = (0..)
+        .zip(there)
+        .map(|(n, one)| connected(n, Uuid::from_u128(one.owner), 1))
         .collect();
-    let mut seen = HashSet::new();
-    for _ in 0..10 {
-        let due = world.reports.due(&all, after(0), &world.timing);
-        assert!(due.len() <= MOST_LOOKS);
-        for owner in 0..10 {
-            let of_owner = due.iter().filter(|one| one.owner == Uuid::from_u128(owner));
-            assert!(of_owner.count() <= MOST_LOOKS_PER_USER);
+    let mut looks = vec![Vec::new(); there.len()];
+    // When each ends that is on its way, and how long it took.
+    let mut ends: Vec<(i64, usize, Duration)> = Vec::new();
+    let mut now = 0;
+    while now < seconds * 1000 {
+        for one in &all {
+            world.reports.page_asked(one.owner, ms(now));
         }
-        // None begins a second time, or beside these.
-        if due.len() == MOST_LOOKS {
-            assert!(world.reports.due(&all, after(0), &world.timing).is_empty());
+        ends.retain(|(end, n, took)| {
+            if *end > now {
+                return true;
+            }
+            let result = match *took >= world.timing.look {
+                true => Err(AgentError::TimedOut),
+                false => Ok((look::read(&format!("N\t{NOW}\n")).unwrap(), true)),
+            };
+            let reports = &world.reports;
+            reports.looked(all[*n].system, result, *took, ms(now), &world.timing);
+            false
+        });
+        for one in world.reports.due(&all, ms(now), &world.timing) {
+            let n = one.system.0.as_u128() as usize;
+            let took = (there[n].takes)(looks[n].len()).min(world.timing.look);
+            looks[n].push(now);
+            ends.push((now + took.as_millis() as i64, n, took));
         }
-        for one in due {
-            assert!(seen.insert(one.system));
-            let look = look::read(&format!("N\t{NOW}\n")).unwrap();
-            world
-                .reports
-                .looked(one.system, Ok((look, true)), after(0), &world.timing);
+        assert!(ends.len() <= MOST_LOOKS);
+        for (at, (_, n, _)) in ends.iter().enumerate() {
+            let is_same = |other: &&(i64, usize, Duration)| other.1 == *n;
+            assert!(!ends[at + 1..].iter().any(|other| is_same(&other)));
+            let of_owner =
+                |(_, other, _): &&(i64, usize, Duration)| there[*other].owner == there[*n].owner;
+            assert!(ends.iter().filter(of_owner).count() <= MOST_QUICK_PER_USER);
+        }
+        // The next tick, or the next end.
+        let tick = (now / 1000 + 1) * 1000;
+        now = ends.iter().map(|(end, ..)| *end).fold(tick, i64::min);
+    }
+    looks
+}
+
+/// The longest that any of these systems waited from one look to the next, or for
+/// the first, in seconds.
+fn longest(looks: &[Vec<i64>], seconds: i64) -> i64 {
+    let of = |one: &Vec<i64>| {
+        let from = [0].iter().chain(one);
+        let to = one.iter().chain(&[]).copied().chain([seconds * 1000]);
+        from.zip(to).map(|(from, to)| to - from).max().unwrap()
+    };
+    (looks.iter().map(of).max().unwrap() + 999) / 1000
+}
+
+const HANGS: fn(usize) -> Duration = |_| Duration::from_secs(3600);
+
+/// What the design promises, whatever the systems of others do.
+#[test]
+fn nobody_s_slow_systems_hold_up_the_looks_at_those_of_others() {
+    let answers: fn(usize) -> Duration = |_| QUICKLY;
+    // 25 users with 4 systems each, and nobody else.
+    let honest = || some(0..25, 4, answers);
+    let alone = longest(&simulate(&honest(), 300), 300);
+    assert!(alone <= 13, "{alone}");
+    let nearly: fn(usize) -> Duration = |_| Duration::from_millis(7900);
+    // So that its owner has a good name when it begins.
+    let sly: fn(usize) -> Duration = |n| match n % 2 {
+        0 => QUICKLY,
+        _ => Duration::from_secs(8),
+    };
+    for (what, owners, takes, seconds, most) in [
+        ("one never answers", 1, HANGS, 300, alone + 1),
+        ("one answers late", 1, nearly, 300, alone + 1),
+        ("one is slow at times", 1, sly, 1500, alone + 1),
+        ("ten never answer", 10, HANGS, 300, alone + 2),
+        ("ten answer late", 10, nearly, 300, alone + 2),
+        // Two looks of each, five at once, and that once in ten minutes.
+        ("ten are slow at times", 10, sly, 1500, alone + 4 * 8),
+    ] {
+        let mut there = honest();
+        let of_honest = there.len();
+        there.extend(some(100..100 + owners, 20, takes));
+        let looks = simulate(&there, seconds);
+        let waited = longest(&looks[..of_honest], seconds);
+        println!("{what}: {waited} s, and {alone} s without them");
+        assert!(waited <= most, "{what}: {waited} s");
+        // They have their turn too.
+        for own in looks[of_honest..].chunks(20) {
+            assert!(own.iter().map(Vec::len).sum::<usize>() > 1, "{what}");
         }
     }
-    assert_eq!(seen.len(), 30);
+}
+
+#[test]
+fn whoever_has_many_systems_keeps_others_waiting_no_longer_than_whoever_has_one() {
+    // More than can be looked at every 10 s: each owner has a fair share.
+    let slowish: fn(usize) -> Duration = |_| Duration::from_secs(1);
+    let mut there = some(0..10, 1, slowish);
+    there.extend(some(100..104, 50, slowish));
+    let looks = simulate(&there, 1800);
+    let few = longest(&looks[..10], 1800);
+    assert!(few <= 12, "{few}");
+    let many = longest(&looks[10..], 1800);
+    assert!((25..60).contains(&many), "{many}");
+}
+
+#[test]
+fn a_slow_system_is_asked_less_often_and_its_owner_s_others_go_on() {
+    let mut there = some(0..1, 1, |_| Duration::from_secs(5));
+    there.extend(some(0..1, 3, |_| QUICKLY));
+    let looks = simulate(&there, 3600);
+    // The usual pause, and ten times what it took.
+    let slow = looks[0].len();
+    assert!((3600 / 67..=3600 / 60).contains(&(slow as i64)), "{slow}");
+    let others = longest(&looks[1..], 3600);
+    assert!(others <= 17, "{others}");
+}
+
+#[test]
+fn somebody_new_does_not_wait_for_all_who_are_slow() {
+    let world = World::new();
+    let slow: Vec<Connected> = (0..20)
+        .map(|n| connected(n, Uuid::from_u128(n), 1))
+        .collect();
+    let mut at = 0;
+    for _ in 0..3 {
+        let due = world.reports.due(&slow, after(at), &world.timing);
+        assert_eq!(due.len(), MOST_SLOW);
+        at += 8;
+        for one in due {
+            let late = Err(AgentError::TimedOut);
+            let took = Duration::from_secs(8);
+            world
+                .reports
+                .looked(one.system, late, took, after(at), &world.timing);
+        }
+    }
+    let mut all = slow;
+    all.push(connected(99, OWNER, 1));
+    // Of those who never had a turn. Among them it goes by the ID.
+    let due = world.reports.due(&all, after(at), &world.timing);
+    assert!(due.iter().all(|one| one.system.0.as_u128() >= 9));
+    // Whoever is slow does not become new by having no system for a while.
+    world.reports.tidy(|_, _| false, after(at), &world.timing);
+    let kept = world.reports.lock();
+    assert!(kept.owners.contains_key(&Uuid::from_u128(0)));
 }
 
 #[test]
@@ -631,7 +779,7 @@ fn a_system_is_looked_at_more_often_while_a_page_is_open_and_less_if_it_is_silen
     let answer = |at, result| {
         world
             .reports
-            .looked(one.system, result, after(at), &world.timing);
+            .looked(one.system, result, QUICKLY, after(at), &world.timing);
         at
     };
     let good = || Ok((look::read(&format!("N\t{NOW}\n")).unwrap(), true));
@@ -672,9 +820,13 @@ fn the_memory_has_an_end_and_the_silent_go_first() {
     let look = |n: u128, at: i64, look: Look| {
         let one = connected(n, Uuid::from_u128(n), 1);
         assert_eq!(world.reports.due(&[one], after(at), &world.timing).len(), 1);
-        world
-            .reports
-            .looked(one.system, Ok((look, true)), after(at), &world.timing);
+        world.reports.looked(
+            one.system,
+            Ok((look, true)),
+            QUICKLY,
+            after(at),
+            &world.timing,
+        );
     };
     // Always other terminals: those of before have ended.
     for round in 0..10 {
@@ -694,6 +846,14 @@ fn the_memory_has_an_end_and_the_silent_go_first() {
     for n in 400..800 {
         look(n, 1400, flood(n * 1000));
     }
+    // And its owner hears of it.
+    let names = HashMap::from([(system(799), "box".to_owned())]);
+    let owner = Uuid::from_u128(799);
+    let timing = &world.timing;
+    let told = world
+        .reports
+        .of(owner, &names, |_| Some(1), after(1400), timing);
+    assert_eq!((told.all, told.left_out), (0, 20));
     let kept = world.reports.lock();
     assert!(kept.count() <= MOST_KEPT);
     assert!(kept.systems[&system(799)].terminals.is_empty());
@@ -745,6 +905,16 @@ fn a_message_is_one_line_of_words() {
         ),
         ("Before\n```\nnever closed", "Before"),
         ("~~~\n```\nx\n~~~\nAfter", "After"),
+        // One within another, and what only looks like an end.
+        ("````\na\n```\nsecret\n```\nb\n````\nAfter", "After"),
+        ("```\na\n``` b\nsecret\n```\nAfter", "After"),
+        ("```\nsecret\n`````\nAfter", "After"),
+        ("```x``` is code", "\u{2026} is code"),
+        ("See:\n\n    secret\n\n    more\n\nAfter", "See: After"),
+        ("\tsecret\nAfter", "After"),
+        // This is none.
+        ("So\n    it goes on", "So it goes on"),
+        ("- one\n\n    still one\n\nAfter", "one still one After"),
         (
             "See:\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\nThat is it.",
             "See: That is it.",
@@ -803,6 +973,246 @@ fn a_message_is_one_line_of_words() {
 }
 
 #[test]
+fn an_end_that_no_hook_told_of_is_done_if_it_was_seen_at_work() {
+    // The hook was cut short: what it wrote at the prompt, or before that, stays.
+    for hook in [
+        None,
+        Some(("UserPromptSubmit", -300)),
+        Some(("Interrupt", -300)),
+    ] {
+        let world = World::new();
+        world.look(0, says(0, BUSY, hook));
+        world.look(10, says(10, IDLE, hook));
+        let done = world.only(10);
+        let expected = (State::Done, None, after(10), true);
+        assert_eq!(
+            (done.state, done.message.clone(), done.since, done.counts),
+            expected
+        );
+        world.reports.seen(system(1), id(1), after(11));
+        // Nor after a while without an answer, and it is not told as new then.
+        for at in 12..16 {
+            world.result(at, Err(AgentError::TimedOut));
+        }
+        assert_eq!(world.only(16).state, State::Unknown);
+        world.look(20, says(20, IDLE, hook));
+        let again = world.only(20);
+        assert_eq!(
+            (again.state, again.counts),
+            (State::Done, false),
+            "{hook:?}"
+        );
+    }
+    // An interruption that is told of is none, also if the look before was late.
+    let world = World::new();
+    world.look(0, says(0, BUSY, None));
+    world.look(10, says(10, IDLE, Some(("Interrupt", -1))));
+    assert_eq!(world.only(10).state, State::Ready);
+}
+
+#[test]
+fn another_question_is_new_also_if_nobody_saw_the_first_answered() {
+    let asks = |at: i64, since: Option<i64>| {
+        let mut text = Says {
+            at,
+            answers: ASKS,
+            hook: None,
+        }
+        .text();
+        if let Some(since) = since {
+            let since = NOW - 3_600_000 + since * 1000;
+            text += &format!("W\t[{{\"pid\":7,\"at\":{since}}}]\n");
+        }
+        look::read(&text).unwrap()
+    };
+    let world = World::new();
+    world.look(0, asks(0, Some(-5)));
+    let first = world.only(0);
+    assert_eq!((first.state, first.since), (State::NeedsYou, after(-5)));
+    // The same, also if it is not said since when.
+    world.look(10, asks(10, Some(-5)));
+    world.look(20, asks(20, None));
+    world.look(30, asks(30, Some(-5)));
+    assert_eq!(world.only(30), first);
+    world.look(40, asks(40, Some(38)));
+    let second = world.only(40);
+    assert_eq!(second.since, after(38));
+    assert!(second.change > first.change);
+}
+
+#[test]
+fn attaching_after_the_service_began_does_not_count_as_seen() {
+    for (attached, counts) in [(-100, false), (5, true)] {
+        let world = World::new();
+        // It began at 0, and the system calls after that.
+        assert!(world.reports.due(&[], after(0), &world.timing).is_empty());
+        let clock = |at: i64| NOW / 1000 + at;
+        let text = says_text_attached(clock(attached));
+        world.look(10, look::read(&text).unwrap());
+        let done = world.only(10);
+        assert_eq!(
+            (done.state, done.counts),
+            (State::Done, counts),
+            "{attached}"
+        );
+    }
+}
+
+/// Done 200 s before [`NOW`], and looked at 10 s after it.
+fn says_text_attached(attached: i64) -> String {
+    let hook = json!([{ "id": id(1).0, "v": 1, "event": "Stop", "at": NOW - 200_000 }]);
+    format!(
+        "N\t{}\nP\t{}\t7\tthere\t1766500000\t{attached}\tx\nA\t{IDLE}\nR\t{hook}\n",
+        NOW + 10_000,
+        id(1).0
+    )
+}
+
+#[test]
+fn an_answer_takes_little_more_than_its_size() {
+    let of = |answers: &str, hooks: &str| {
+        let text = format!(
+            "N\t{NOW}\nP\t{}\t7\tthere\t1766500000\t\tx\nA\t0\t{answers}\nR\t{hooks}\n",
+            id(1).0
+        );
+        look::read(&text).unwrap()
+    };
+    // Of any JSON each entry takes at least 32 bytes, and here of 3.
+    let lists = format!("[{}0]", "{},".repeat(20_000));
+    assert_eq!(of(&lists, "[]").answers, Some(vec![]));
+    let many = vec![json!({ "pid": 7, "status": "idle" }); 2000];
+    let look = of(&json!(many).to_string(), "[]");
+    let answers = look.answers.unwrap();
+    assert_eq!(answers.len(), 400);
+    assert!(answers.capacity() * size_of::<Answer>() < LOOK / 4);
+    // Whatever is where a text or a number should be.
+    let odd = json!([{ "pid": 7, "status": [[], {}, "x"], "waitingFor": { "a": [1.5] }, "more": 1 },
+                     { "pid": "7" }, { "pid": 1.5 }, { "pid": u64::MAX }, {}]);
+    let answers = of(&odd.to_string(), "[]").answers.unwrap();
+    assert_eq!(answers.len(), 1);
+    assert_eq!((&*answers[0].status, &answers[0].waits_for), ("", &None));
+    let deep = format!("[{{\"pid\":{}", "[".repeat(60_000));
+    assert_eq!(of(&deep, &deep).answers, None);
+}
+
+const REPORTS: &str = "/dev/shm/triple-c-reports";
+
+/// A folder that goes with it.
+struct Folder(PathBuf);
+
+impl Folder {
+    fn new() -> Folder {
+        let path = std::env::temp_dir().join(format!("tcw-look-{}", Uuid::new_v4().simple()));
+        std::fs::create_dir(&path).unwrap();
+        Folder(path)
+    }
+}
+
+impl Drop for Folder {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// The script with a `tmux` that does this, for terminals 1 and 2, of which each
+/// has left a report. What it printed, and whose reports are still there.
+fn look_with(tmux: &str, messages: &str) -> (Option<String>, Vec<u128>) {
+    let folder = Folder::new();
+    let path = |name: &str| folder.0.join(name);
+    for name in ["bin", "reports", "tmp"] {
+        std::fs::create_dir(path(name)).unwrap();
+    }
+    let user = Command::new("id").arg("-u").output().unwrap().stdout;
+    let sockets = path("tmp").join(format!("tmux-{}", String::from_utf8(user).unwrap().trim()));
+    std::fs::create_dir(&sockets).unwrap();
+    let mut bound = Vec::new();
+    for n in [1, 2] {
+        let socket = sockets.join(format!("triple-c-{}", id(n).0));
+        bound.push(std::os::unix::net::UnixListener::bind(socket).unwrap());
+    }
+    for n in [1, 2, 3] {
+        std::fs::write(path("reports").join(id(n).0.to_string()), "").unwrap();
+    }
+    for (name, does) in [("tmux", tmux), ("claude", "echo '[]'")] {
+        std::fs::write(path("bin").join(name), format!("#!/bin/sh\n{does}\n")).unwrap();
+        let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+        std::fs::set_permissions(path("bin").join(name), mode).unwrap();
+    }
+    let script = include_str!("look.sh").replace(REPORTS, path("reports").to_str().unwrap());
+    let paths = format!("{}:/usr/bin:/bin", path("bin").display());
+    let done = Command::new("sh")
+        .args(["-c", &script, "triple-c-look", messages])
+        .env("PATH", paths)
+        .env("TMUX_TMPDIR", path("tmp"))
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&done.stderr), "");
+    if messages == "off" {
+        assert!(path("reports").join("off").exists());
+    }
+    let is_there = |n: &u128| path("reports").join(id(*n).0.to_string()).exists();
+    let said = String::from_utf8(done.stdout).unwrap();
+    let said = done.status.success().then_some(said);
+    (said, [1, 2, 3].into_iter().filter(is_there).collect())
+}
+
+/// Only what tmux says clearly, and in time, is the end of a terminal: the look
+/// says "Q" of one, and its report stays, if there is any doubt.
+#[test]
+fn a_terminal_ends_only_if_tmux_says_so() {
+    let line = "printf 'claude\\t1\\t1766500000\\t\\tx\\n'";
+    for (what, tmux) in [
+        ("it hangs", "exec sleep 30".to_owned()),
+        ("it hangs after it began", format!("{line}; exec sleep 30")),
+        // Its server has the pipe too, and goes on.
+        ("its server hangs", "sleep 30 & exec sleep 30".to_owned()),
+        ("it is killed", "kill -9 $$".to_owned()),
+        ("it breaks down", "exit 1".to_owned()),
+        ("it cannot start", "exit 127".to_owned()),
+        (
+            "the server goes while it asks",
+            "echo 'server exited unexpectedly' >&2; exit 1".to_owned(),
+        ),
+        (
+            "it may not",
+            "echo 'error connecting to /x (Permission denied)' >&2; exit 1".to_owned(),
+        ),
+        (
+            "the end of a line is missing",
+            "printf 'claude\\t1'; exit 3".to_owned(),
+        ),
+    ] {
+        let began = std::time::Instant::now();
+        let (said, reports) = look_with(&tmux, "as before");
+        let look = look::read(&said.unwrap()).unwrap();
+        assert_eq!(look.stuck, HashSet::from([id(1), id(2)]), "{what}");
+        assert!(look.terminals.is_empty(), "{what}");
+        // The third has no socket any more.
+        assert_eq!(reports, [1, 2], "{what}");
+        assert!(began.elapsed() < Duration::from_secs(25), "{what}");
+    }
+    for gone in [
+        "echo \"no server running on /x\" >&2; exit 1",
+        "echo \"error connecting to /x (No such file or directory)\" >&2; exit 1",
+    ] {
+        let one = format!("case $2 in *1) {gone} ;; esac; {line}");
+        // On a busy machine either can take more than its second.
+        let mut looks = (0..60).map(|_| look_with(&one, "off"));
+        let look = looks.find_map(|(said, reports)| {
+            let look = look::read(&said?)?;
+            look.stuck.is_empty().then_some((look, reports))
+        });
+        let (look, reports) = look.unwrap();
+        assert_eq!(
+            look.terminals.into_keys().collect::<Vec<_>>(),
+            [id(2)],
+            "{gone}"
+        );
+        assert_eq!(reports, [2], "{gone}");
+    }
+}
+
+#[test]
 fn hooks_come_beside_those_that_are_there() {
     let mut settings = Map::new();
     let other = json!([{ "hooks": [{ "type": "command", "command": "mine" }] }]);
@@ -831,13 +1241,19 @@ fn hooks_come_beside_those_that_are_there() {
 }
 
 /// The command as Claude Code runs it, with this on its input: what it printed,
-/// its code, and what it left.
-fn run_hook(terminal: TerminalId, with_messages: bool, input: &str) -> (String, i32, Value) {
+/// its code, and what it left. `d` is a folder of its own.
+fn run_hook(
+    d: &Path,
+    terminal: TerminalId,
+    with_messages: bool,
+    input: &str,
+) -> (String, i32, Value) {
     let mut settings = Map::new();
     add_hooks(&mut settings, terminal, with_messages);
     let command = &settings["hooks"]["Stop"][0]["hooks"][0]["command"];
+    let command = command.as_str().unwrap();
     let mut hook = Command::new("/bin/sh")
-        .args(["-c", command.as_str().unwrap()])
+        .args(["-c", &command.replace(REPORTS, d.to_str().unwrap())])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -847,9 +1263,7 @@ fn run_hook(terminal: TerminalId, with_messages: bool, input: &str) -> (String, 
     let _ = hook.stdin.take().unwrap().write_all(input.as_bytes());
     let done = hook.wait_with_output().unwrap();
     let said = [done.stdout, done.stderr].concat();
-    let file = format!("/dev/shm/triple-c-reports/{}", terminal.0);
-    let left = std::fs::read(&file).unwrap_or_default();
-    let _ = std::fs::remove_file(file);
+    let left = std::fs::read(d.join(terminal.0.to_string())).unwrap_or_default();
     let left = serde_json::from_slice(&left).unwrap_or_default();
     let said = String::from_utf8(said).unwrap();
     (said, done.status.code().unwrap(), left)
@@ -859,7 +1273,8 @@ fn run_hook(terminal: TerminalId, with_messages: bool, input: &str) -> (String, 
 /// terminal, or make Claude go on, which is paid for.
 #[test]
 fn a_hook_prints_nothing_and_always_ends_well() {
-    let has_jq = std::path::Path::new("/usr/bin/jq").exists();
+    let folder = Folder::new();
+    let has_jq = Path::new("/usr/bin/jq").exists();
     let terminal = TerminalId(Uuid::new_v4());
     let long = json!({ "hook_event_name": "Stop", "last_assistant_message": "é".repeat(150_000) });
     let failure = json!({ "hook_event_name": "StopFailure", "error": "rate_limit",
@@ -871,7 +1286,7 @@ fn a_hook_prints_nothing_and_always_ends_well() {
         "{\"hook_event_name\":5}",
         &long.to_string(),
     ] {
-        let (said, code, _) = run_hook(terminal, true, input);
+        let (said, code, _) = run_hook(&folder.0, terminal, true, input);
         assert_eq!((&*said, code), ("", 0), "{input:.40}");
     }
     // Without the program the rest is the workspace image's to have: see
@@ -879,17 +1294,26 @@ fn a_hook_prints_nothing_and_always_ends_well() {
     if !has_jq {
         return;
     }
-    let (.., left) = run_hook(terminal, true, &long.to_string());
+    // On a busy machine it gives up after a second, and leaves nothing.
+    let left = |with_messages, input: &Value| {
+        let mut each =
+            (0..60).map(|_| run_hook(&folder.0, terminal, with_messages, &input.to_string()).2);
+        each.find(|left| !left.is_null()).unwrap()
+    };
+    let before = Utc::now().timestamp_millis();
+    let all = left(true, &long);
     assert_eq!(
-        left["message"].as_str().unwrap().chars().count(),
+        all["message"].as_str().unwrap().chars().count(),
         MESSAGE_READ
     );
-    assert_eq!((&left["v"], &left["event"]), (&json!(1), &json!("Stop")));
-    let ago = Utc::now().timestamp_millis() - left["at"].as_i64().unwrap();
-    assert!((0..60_000).contains(&ago), "{ago}");
-    let (.., left) = run_hook(terminal, false, &long.to_string());
-    assert_eq!(left["message"], "");
-    let (.., left) = run_hook(terminal, true, &failure.to_string());
-    assert_eq!(left["kind"], "rate_limit");
-    assert!(!left.to_string().contains("SERVER"), "{left}");
+    assert_eq!((&all["v"], &all["event"]), (&json!(1), &json!("Stop")));
+    let at = all["at"].as_i64().unwrap();
+    assert!((before..=Utc::now().timestamp_millis()).contains(&at));
+    assert_eq!(left(false, &long)["message"], "");
+    let failed = left(true, &failure);
+    assert_eq!(failed["kind"], "rate_limit");
+    assert!(!failed.to_string().contains("SERVER"), "{failed}");
+    // Turned off since the terminal was opened.
+    std::fs::write(folder.0.join("off"), "").unwrap();
+    assert_eq!(left(true, &long)["message"], "");
 }

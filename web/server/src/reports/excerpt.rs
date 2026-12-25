@@ -7,6 +7,7 @@ use crate::backends::is_unseen;
 pub(super) const LONGEST: usize = 200;
 /// Instead of what is left out.
 const LEFT_OUT: char = '\u{2026}';
+const ITEMS: [&str; 3] = ["- ", "* ", "+ "];
 
 /// Without code, tables and addresses, which say little in one line and are where
 /// a password is most likely. `None` if nothing is left.
@@ -17,21 +18,36 @@ pub(super) fn of(message: &str) -> Option<String> {
         .collect();
     let mut words = String::new();
     let mut fence: Option<&str> = None;
+    // Lines that begin far to the right are code after an empty line, unless they
+    // belong to a list.
+    let mut is_after_empty = true;
+    let mut is_in_list = false;
+    let mut is_code = false;
     let mut lines = message.lines().peekable();
     let mut is_table = false;
     while let Some(line) = lines.next() {
+        let is_far = line.starts_with("    ") || line.starts_with('\t');
         let line = line.trim_start_matches([' ', '\t', '>']);
-        let mark = ["```", "~~~"]
-            .into_iter()
-            .find(|mark| line.starts_with(mark));
-        match (fence, mark) {
-            (Some(open), Some(mark)) if open == mark => fence = None,
-            (None, Some(mark)) => fence = Some(mark),
-            _ => {}
-        }
-        if fence.is_some() || mark.is_some() {
+        if let Some(open) = fence {
+            if closes(line, open) {
+                fence = None;
+            }
             continue;
         }
+        fence = opens(line);
+        if fence.is_some() {
+            continue;
+        }
+        if line.is_empty() {
+            is_after_empty = true;
+            continue;
+        }
+        is_code = is_far && !is_in_list && (is_after_empty || is_code);
+        is_after_empty = false;
+        if is_code {
+            continue;
+        }
+        is_in_list = is_item(line) || is_in_list && is_far;
         // The line under the head of a table says that it is one.
         is_table = line.contains('|') && (is_table || lines.peek().is_some_and(|l| is_rule(l)));
         if is_table || line.starts_with('|') || is_rule(line) {
@@ -55,6 +71,31 @@ pub(super) fn of(message: &str) -> Option<String> {
     Some(short)
 }
 
+/// The signs that a block of code begins with, if this line does. What comes after
+/// them says what it is, and has none of them: else it is code within a line.
+fn opens(line: &str) -> Option<&str> {
+    let sign = line.chars().next().filter(|c| "`~".contains(*c))?;
+    let rest = line.trim_start_matches(sign);
+    let marks = &line[..line.len() - rest.len()];
+    let is_one = marks.len() >= 3 && !(sign == '`' && rest.contains('`'));
+    is_one.then_some(marks)
+}
+
+/// Whether it ends the block that began with `open`: with as many of the same
+/// signs at least, and nothing after them.
+fn closes(line: &str, open: &str) -> bool {
+    let line = line.trim_end();
+    let sign = &open[..1];
+    line.len() >= open.len() && line.trim_start_matches(sign).is_empty()
+}
+
+/// Such as `- one` or `2. two`.
+fn is_item(line: &str) -> bool {
+    let number = line.trim_start_matches(|c: char| c.is_ascii_digit());
+    let is_numbered = number.len() < line.len() && number.starts_with([')', '.']);
+    is_numbered || ITEMS.iter().any(|mark| line.starts_with(mark))
+}
+
 /// Such as `|---|:-:|`, or `---`.
 fn is_rule(line: &str) -> bool {
     let line = line.trim();
@@ -64,8 +105,7 @@ fn is_rule(line: &str) -> bool {
 /// A line without the signs of Markdown.
 fn plain(line: &str) -> String {
     let line = line.trim_start_matches('#').trim_start();
-    let item = ["- ", "* ", "+ "];
-    let line = item
+    let line = ITEMS
         .iter()
         .find_map(|mark| line.strip_prefix(mark))
         .unwrap_or(line);

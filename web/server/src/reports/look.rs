@@ -2,10 +2,13 @@
 //! what does not read as it should is left out.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt;
+use std::marker::PhantomData;
 use std::time::Duration;
 
 use chrono::{DateTime, TimeDelta, Utc};
-use serde_json::Value;
+use serde::de::{DeserializeOwned, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer};
 use uuid::Uuid;
 
 use crate::agent::{AgentClient, AgentError, MAX_OUTPUT};
@@ -13,11 +16,18 @@ use crate::backends::is_unseen;
 use crate::terminals::{self, TerminalId, MAX_NAME, MOST_PER_SYSTEM};
 
 const SCRIPT: &str = include_str!("look.sh");
-/// How long the system lets it take. Asking Claude Code has its own limit, with
-/// which it stays below this.
-const LIMIT: &str = "8";
+/// How long the system lets it take. Asking Claude Code and each tmux has its own
+/// limit, with which it stays below this.
+const LIMIT: &str = "6";
+/// How long it may take as a whole, with the way there and back.
+const LONGEST: Duration = Duration::from_secs(8);
 /// The most processes of a terminal that are looked at.
 const MOST_PROCESSES: usize = 20;
+/// The most entries of a list that are kept.
+const MOST_LISTED: usize = MOST_PER_SYSTEM * MOST_PROCESSES;
+/// What the service keeps of a look at most until it is judged: the texts, which
+/// are part of the answer, and the lists around them.
+pub(super) const LOOK: usize = 2 * MAX_OUTPUT + 128 * 1024;
 /// The version of what the hooks write.
 const VERSION: i64 = 1;
 
@@ -102,6 +112,8 @@ pub(super) struct Answer {
     /// Empty if it does not say.
     pub status: String,
     pub waits_for: Option<String>,
+    /// Since when it waits, by the system's clock, in ms, if that is known.
+    pub waits_since: Option<i64>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -113,6 +125,8 @@ pub(super) struct Look {
     pub stuck: HashSet<TerminalId>,
     /// `None` if Claude Code does not tell.
     pub answers: Option<Vec<Answer>>,
+    /// Whether it does not tell because it took too long.
+    pub is_late: bool,
     pub hooks: HashMap<TerminalId, Hook>,
 }
 
@@ -126,7 +140,9 @@ impl Look {
     }
 }
 
-pub(super) async fn take(agent: &AgentClient) -> Result<Look, AgentError> {
+/// `messages` says whether the hooks there may write what Claude says. `None`
+/// leaves it as it is.
+pub(super) async fn take(agent: &AgentClient, messages: Option<bool>) -> Result<Look, AgentError> {
     let command = [
         "timeout",
         "-k",
@@ -136,10 +152,14 @@ pub(super) async fn take(agent: &AgentClient) -> Result<Look, AgentError> {
         "-c",
         SCRIPT,
         "triple-c-look",
+        match messages {
+            Some(true) => "on",
+            Some(false) => "off",
+            None => "as before",
+        },
     ];
     let command = command.map(String::from).to_vec();
-    let limit = Duration::from_secs(15);
-    let done = terminals::run_in_background(agent, command, MAX_OUTPUT, limit).await?;
+    let done = terminals::run_in_background(agent, command, MAX_OUTPUT, LONGEST).await?;
     match done.exit_code {
         0 => read(&String::from_utf8_lossy(&done.stdout)).ok_or(AgentError::Broken),
         // Cut short, it could say that terminals are gone.
@@ -156,6 +176,7 @@ pub(super) fn read(text: &str) -> Option<Look> {
         terminals: BTreeMap::new(),
         stuck: HashSet::new(),
         answers: None,
+        is_late: false,
         hooks: HashMap::new(),
     };
     for line in lines {
@@ -166,7 +187,8 @@ pub(super) fn read(text: &str) -> Option<Look> {
             Some(("P", rest)) => {
                 look.add_process(rest);
             }
-            Some(("A", rest)) => look.answers = answers(rest),
+            Some(("A", rest)) => look.add_answers(rest),
+            Some(("W", rest)) => look.add_waiting(rest),
             Some(("R", rest)) => look.add_hooks(rest),
             _ => {}
         }
@@ -202,44 +224,181 @@ impl Look {
         Some(())
     }
 
+    fn add_answers(&mut self, line: &str) {
+        let (code, list) = line.split_once('\t').unwrap_or((line, ""));
+        self.is_late = matches!(code, "124" | "137");
+        let list: Option<Vec<Said>> = (code == "0").then(|| listed(list)).flatten();
+        self.answers = list.map(|list| {
+            let each = list.into_iter().filter_map(|one| {
+                Some(Answer {
+                    pid: one.pid.number()?,
+                    status: one.status.text().unwrap_or_default(),
+                    waits_for: one.waiting_for.text(),
+                    waits_since: None,
+                })
+            });
+            // Not where the longer ones were.
+            let mut answers = Vec::new();
+            answers.extend(each);
+            answers
+        });
+    }
+
+    fn add_waiting(&mut self, list: &str) {
+        for one in listed::<Said>(list).unwrap_or_default() {
+            let (pid, at) = (one.pid.number(), one.at.number());
+            for answer in self.answers.iter_mut().flatten() {
+                if Some(answer.pid) == pid {
+                    answer.waits_since = at.filter(|at| is_time(*at));
+                }
+            }
+        }
+    }
+
     fn add_hooks(&mut self, list: &str) {
-        let list: Vec<Value> = serde_json::from_str(list).unwrap_or_default();
-        for one in list {
-            let Some(id) = one["id"].as_str().and_then(id) else {
-                continue;
-            };
-            let event = one["event"].as_str().unwrap_or_default();
+        for one in listed::<Said>(list).unwrap_or_default() {
+            let event = one.event.text().unwrap_or_default();
             let event = Event::ALL.into_iter().find(|known| known.name() == event);
-            let at = one["at"].as_i64().filter(|at| is_time(*at));
-            let (Some(event), Some(at)) = (event, at) else {
+            let at = one.at.number().filter(|at| is_time(*at));
+            let id = one.id.text().and_then(|text| id(&text));
+            let (Some(id), Some(event), Some(at)) = (id, event, at) else {
                 continue;
             };
-            if one["v"] != VERSION || !self.terminals.contains_key(&id) {
+            if one.v.number() != Some(VERSION) || !self.terminals.contains_key(&id) {
                 continue;
             }
-            let text = |name: &str| one[name].as_str().map(String::from);
+            let (kind, message) = (one.kind.text(), one.message.text());
             let hook = Hook {
                 event,
                 at,
-                kind: text("kind"),
-                message: text("message"),
+                kind,
+                message,
             };
             self.hooks.insert(id, hook);
         }
     }
 }
 
-fn answers(line: &str) -> Option<Vec<Answer>> {
-    let list: Vec<Value> = serde_json::from_str(line.strip_prefix("0\t")?).ok()?;
-    let each = list.iter().filter_map(|one| {
-        let text = |name: &str| one[name].as_str().map(String::from);
-        Some(Answer {
-            pid: one["pid"].as_i64()?,
-            status: text("status").unwrap_or_default(),
-            waits_for: text("waitingFor"),
-        })
-    });
-    Some(each.take(MOST_PER_SYSTEM * MOST_PROCESSES).collect())
+/// Whatever is said of a process or by a hook. It is read into this and not into
+/// any JSON there can be, which would take a hundred times its size.
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct Said {
+    pid: Loose,
+    status: Loose,
+    #[serde(rename = "waitingFor")]
+    waiting_for: Loose,
+    id: Loose,
+    v: Loose,
+    event: Loose,
+    at: Loose,
+    kind: Loose,
+    message: Loose,
+}
+
+/// A text or a whole number. Anything else that is there is not kept.
+#[derive(Default)]
+enum Loose {
+    #[default]
+    Nothing,
+    Text(String),
+    Number(i64),
+}
+
+impl Loose {
+    fn text(self) -> Option<String> {
+        match self {
+            Loose::Text(text) => Some(text),
+            _ => None,
+        }
+    }
+
+    fn number(&self) -> Option<i64> {
+        match self {
+            Loose::Number(number) => Some(*number),
+            _ => None,
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Loose {
+    fn deserialize<D: Deserializer<'de>>(from: D) -> Result<Loose, D::Error> {
+        struct Any;
+
+        impl<'de> Visitor<'de> for Any {
+            type Value = Loose;
+
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("anything")
+            }
+
+            fn visit_str<E>(self, text: &str) -> Result<Loose, E> {
+                Ok(Loose::Text(text.to_owned()))
+            }
+
+            fn visit_i64<E>(self, number: i64) -> Result<Loose, E> {
+                Ok(Loose::Number(number))
+            }
+
+            fn visit_u64<E>(self, number: u64) -> Result<Loose, E> {
+                Ok(i64::try_from(number).map_or(Loose::Nothing, Loose::Number))
+            }
+
+            fn visit_f64<E>(self, _: f64) -> Result<Loose, E> {
+                Ok(Loose::Nothing)
+            }
+
+            fn visit_bool<E>(self, _: bool) -> Result<Loose, E> {
+                Ok(Loose::Nothing)
+            }
+
+            fn visit_unit<E>(self) -> Result<Loose, E> {
+                Ok(Loose::Nothing)
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut list: A) -> Result<Loose, A::Error> {
+                while list.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(Loose::Nothing)
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Loose, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(Loose::Nothing)
+            }
+        }
+
+        from.deserialize_any(Any)
+    }
+}
+
+/// The first [`MOST_LISTED`] entries of a list. `None` if it is none, or has
+/// something in it that is no object.
+fn listed<T: DeserializeOwned>(json: &str) -> Option<Vec<T>> {
+    struct First<T>(PhantomData<T>);
+
+    impl<'de, T: Deserialize<'de>> Visitor<'de> for First<T> {
+        type Value = Vec<T>;
+
+        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            f.write_str("a list")
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut list: A) -> Result<Vec<T>, A::Error> {
+            let mut first = Vec::new();
+            while first.len() < MOST_LISTED {
+                match list.next_element()? {
+                    Some(one) => first.push(one),
+                    None => return Ok(first),
+                }
+            }
+            while list.next_element::<IgnoredAny>()?.is_some() {}
+            Ok(first)
+        }
+    }
+
+    let mut from = serde_json::Deserializer::from_str(json);
+    let list = from.deserialize_seq(First(PhantomData)).ok()?;
+    from.end().is_ok().then_some(list)
 }
 
 /// Only as this service writes them.
