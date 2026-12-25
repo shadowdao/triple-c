@@ -23,7 +23,7 @@ async fn browse(name: &'static str) {
 async fn browse_in_use(name: &'static str, before: impl AsyncFnOnce(&Site)) {
     let (site, _) = in_use(|timing| {
         timing.look = Duration::from_millis(20);
-        timing.workspace = Duration::from_millis(500);
+        timing.workspace = Duration::from_secs(3);
     })
     .await;
     let data = site.proxmox.volume(FIRST, "scsi1").unwrap();
