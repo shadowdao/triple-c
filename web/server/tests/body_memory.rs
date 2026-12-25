@@ -67,9 +67,13 @@ impl http_body::Body for Pieces {
 #[tokio::test]
 async fn a_body_takes_no_more_than_was_counted_for_it() {
     let pool = common::test_db().await;
-    let mut state = common::state(pool.clone());
-    state.body_timeout = Duration::from_secs(1);
-    let router = router(state);
+    // Only the body that never ends may run into its time.
+    let with_time = |seconds| {
+        let mut state = common::state(pool.clone());
+        state.body_timeout = Duration::from_secs(seconds);
+        router(state)
+    };
+    let (impatient, router) = (with_time(5), with_time(600));
     let ann = add_user(&pool, "ann", false, &[]).await;
     let ann = Client::signed_in(&router, &pool, ann).await;
     let token = ann.token.as_deref().unwrap();
@@ -122,7 +126,7 @@ async fn a_body_takes_no_more_than_was_counted_for_it() {
         let before = HELD.load(Relaxed);
         PEAK.store(before, Relaxed);
 
-        let reply = send(&router, request).await;
+        let reply = send(if ends { &router } else { &impatient }, request).await;
 
         let peak = PEAK.load(Relaxed) - before;
         assert_eq!(reply.status, expected, "{}", reply.text());
