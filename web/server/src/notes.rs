@@ -495,24 +495,39 @@ pub async fn propose(
         .into_iter()
         .map(|(id, name)| (id, text::shown(&name)))
         .collect();
-    let asked = team.trim().to_lowercase();
-    let mut named = teams
-        .iter()
-        .filter(|(_, name)| name.to_lowercase() == asked);
-    let (team, name) =
-        match (named.next(), named.next()) {
-            (Some(team), None) => team,
-            _ if teams.is_empty() => return because(
-                "Your person is in no team now. Somebody who is in one may have to sign in again.",
-            ),
-            _ => {
-                let names: Vec<&str> = teams.iter().map(|(_, name)| &**name).take(20).collect();
-                return because(format!(
-                    "Your person is in no team of that name. Theirs are: {}.",
-                    names.join(", ")
-                ));
-            }
-        };
+    if teams.is_empty() {
+        return because(
+            "Your person is in no team now. Somebody who is in one may have to sign in again.",
+        );
+    }
+    let asked = team.trim();
+    let list = |teams: &[&(Uuid, String)]| {
+        let names: Vec<&str> = teams.iter().map(|(_, name)| &**name).take(20).collect();
+        names.join(", ")
+    };
+    let mut named: Vec<_> = teams.iter().filter(|(_, name)| name == asked).collect();
+    if named.is_empty() {
+        let lower = asked.to_lowercase();
+        let is_named = |name: &str| name.to_lowercase() == lower;
+        named = teams.iter().filter(|(_, name)| is_named(name)).collect();
+    }
+    let (team, name) = match named[..] {
+        [team] => team,
+        [] => {
+            let all: Vec<_> = teams.iter().collect();
+            return because(format!(
+                "Your person is in no team of that name. Theirs are: {}.",
+                list(&all)
+            ));
+        }
+        _ => {
+            return because(format!(
+                "More than one team of your person has that name. Give it exactly as it is \
+                 written here: {}. If they are the same, an admin has to rename one.",
+                list(&named)
+            ));
+        }
+    };
     if row
         .proposed_for
         .as_ref()

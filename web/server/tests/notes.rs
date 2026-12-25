@@ -334,6 +334,53 @@ async fn no_agent_changes_or_publishes_anything_of_a_team() {
 }
 
 #[tokio::test]
+async fn teams_of_nearly_the_same_name_are_told_apart() {
+    let (pool, router) = service().await;
+    for (name, group) in [("Dev", "dev"), ("DEV", "ops"), ("Other", "other")] {
+        add_team(&pool, name, group, None).await;
+    }
+    let ann = add_user(&pool, "ann", false, &["dev", "ops", "other"]).await;
+    let agent = Agent::new(&router, &pool, ann).await;
+    let id = agent.write("Note", "text").await;
+    let propose = async |team: &str| {
+        let arguments = json!({ "id": id, "team": team });
+        agent.tool("propose_note", arguments).await
+    };
+    let why = propose("dev").await.refused();
+    assert!(
+        why.contains("More than one") && !why.contains("Other"),
+        "{why}"
+    );
+    assert!(why.contains("Dev") && why.contains("DEV"), "{why}");
+    for exact in ["DEV", "Dev"] {
+        assert_eq!(propose(exact).await.done()["proposed_for"], exact);
+    }
+    assert_eq!(propose("other").await.done()["proposed_for"], "Other");
+
+    common::drop_test_db(pool).await;
+}
+
+#[tokio::test]
+async fn whoever_did_not_sign_in_for_7_days_proposes_nothing() {
+    let (pool, router) = service().await;
+    add_team(&pool, "Dev", "dev", None).await;
+    let ann = add_user(&pool, "ann", false, &["dev"]).await;
+    let agent = Agent::new(&router, &pool, ann).await;
+    let id = agent.write("Note", "text").await;
+    let propose = async || {
+        let arguments = json!({ "id": id, "team": "Dev" });
+        agent.tool("propose_note", arguments).await
+    };
+    signed_in_ago(&pool, ann, TimeDelta::days(8)).await;
+    let why = propose().await.refused();
+    assert!(why.contains("in no team now"), "{why}");
+    signed_in_ago(&pool, ann, TimeDelta::days(6)).await;
+    propose().await.done();
+
+    common::drop_test_db(pool).await;
+}
+
+#[tokio::test]
 async fn at_most_20_proposals_wait() {
     let (pool, router) = service().await;
     add_team(&pool, "Dev", "dev", None).await;
@@ -1153,6 +1200,75 @@ async fn claude_is_told_what_there_is_and_what_does_not_belong_there() {
             "propose_note"
         ]
     );
+
+    common::drop_test_db(pool).await;
+}
+
+/// The words of each title were made anew for each word that was asked for.
+#[tokio::test]
+async fn many_short_notes_that_all_have_the_words_are_searched_in_time() {
+    let (pool, router) = service().await;
+    let ann = add_user(&pool, "ann", false, &[]).await;
+    let agent = Agent::new(&router, &pool, ann).await;
+    let words: Vec<_> = (0..16).map(|n| format!("word{n:02}")).collect();
+    let words = words.join(" ");
+    sqlx::query(
+        "INSERT INTO notes (id, user_id, title, text, by_user, by_agent, created_at, changed_at)
+         SELECT gen_random_uuid(), $1, n || ' ' || $2, 'a', $1, true, now(), now()
+         FROM generate_series(1, 15000) n",
+    )
+    .bind(ann)
+    .bind(&words)
+    .execute(&pool)
+    .await
+    .unwrap();
+    // It took more than the 2 s that a statement has.
+    assert_eq!(agent.search(&words).await.len(), notes::MOST);
+
+    common::drop_test_db(pool).await;
+}
+
+#[tokio::test]
+async fn one_person_has_one_of_the_two_places_in_the_database() {
+    let (pool, router) = service().await;
+    let ann = add_user(&pool, "ann", false, &[]).await;
+    let bob = add_user(&pool, "bob", false, &[]).await;
+    let one = Agent::new(&router, &pool, ann).await;
+    let two = Agent::new(&router, &pool, ann).await;
+    let other = Agent::new(&router, &pool, bob).await;
+    let id = one.write("Note", "text").await;
+    let mut lock = pool.begin().await.unwrap();
+    let holder = common::process_id(&mut lock).await;
+    sqlx::query("SELECT FROM notes WHERE id = $1 FOR UPDATE")
+        .bind(id)
+        .execute(&mut *lock)
+        .await
+        .unwrap();
+    // Neither can go on: each would hold its place for 2 s.
+    let change = json!({ "id": id, "old": "text", "new": "other" });
+    let slow = async {
+        let (one, two) = (
+            one.call("change_note", change.clone()),
+            two.call("change_note", change.clone()),
+        );
+        tokio::join!(one, two)
+    };
+    let other = async {
+        wait_for_blocked(&pool, holder, 1).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let of_agents: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_stat_activity
+             WHERE application_name = current_setting('application_name') AND state <> 'idle'
+                 AND wait_event_type = 'Lock'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        (of_agents, other.search("").await)
+    };
+    let (_, (of_agents, found)) = tokio::join!(slow, other);
+    assert_eq!((of_agents, found), (1, vec![]));
+    drop(lock);
 
     common::drop_test_db(pool).await;
 }

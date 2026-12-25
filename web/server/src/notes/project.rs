@@ -1,6 +1,8 @@
 //! What a note is about, as a label that is the same on every system. It is never a
 //! permission: anybody can name any.
 
+use std::net::Ipv6Addr;
+
 use super::text;
 
 const MAX: usize = 200;
@@ -39,8 +41,16 @@ fn is_path(given: &str) -> bool {
         || !given.contains(['/', ':', '@'])
 }
 
-/// By the last part of its path alone: the rest can say who somebody is.
+/// By the last part of its path alone: the rest can say who somebody is. Not if it looks
+/// like a remote, since that part can then have a password.
 fn folder(given: &str) -> Option<String> {
+    let has_drive = matches!(given.as_bytes(), [letter, b':', b'\\' | b'/', ..] if letter.is_ascii_alphabetic());
+    let rest = if has_drive { &given[2..] } else { given };
+    let rest = rest.strip_prefix("file:").unwrap_or(rest).to_lowercase();
+    let has = |signs: [&str; 2]| signs.iter().any(|sign| rest.contains(sign));
+    if rest.contains("://") || has(["@", "%40"]) && has([":", "%3a"]) {
+        return None;
+    }
     let path = given.trim_end_matches(['/', '\\']);
     let name = path.rsplit(['/', '\\']).next()?.trim();
     let is_name = !name.is_empty() && !name.chars().all(|c| matches!(c, '.' | '~'));
@@ -56,13 +66,24 @@ fn remote(given: &str) -> Option<String> {
     let (host, path) = match has_scheme {
         true => {
             let (authority, path) = rest.split_once('/')?;
-            (without_port(without_user(authority))?, path)
+            let authority = without_user(authority);
+            match after_address(authority) {
+                Some((address, port)) if is_port(port) => (address, path),
+                Some(_) => return None,
+                None => (without_port(authority)?.into(), path),
+            }
         }
         // `git@host:path`, or a label.
         false => {
             let first = rest.split('/').next()?;
             let rest = &rest[first.len() - without_user(first).len()..];
-            rest.split_once([':', '/'])?
+            match after_address(rest) {
+                Some((address, path)) => (address, path.strip_prefix([':', '/'])?),
+                None => {
+                    let (host, path) = rest.split_once([':', '/'])?;
+                    (host.into(), path)
+                }
+            }
         }
     };
     let parts: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).collect();
@@ -73,7 +94,8 @@ fn remote(given: &str) -> Option<String> {
     let is_clear = !host.is_empty()
         && !path.is_empty()
         && !path.contains(['@', ':', '\\'])
-        && !host.contains(['@', ':', '\\'])
+        // With a `%` it could be anything that was written in another way.
+        && (after_address(&host).is_some() || !host.contains(['@', ':', '\\', '%', '[', ']']))
         && !given.contains(char::is_whitespace)
         && !parts.contains(&"..");
     // Nor may anything be cut off that had one.
@@ -91,13 +113,25 @@ fn without_user(authority: &str) -> &str {
     }
 }
 
+/// The IPv6 address in brackets that `rest` begins with, always written the same, and
+/// what follows it.
+fn after_address(rest: &str) -> Option<(String, &str)> {
+    let (address, after) = rest.strip_prefix('[')?.split_once(']')?;
+    let address: Ipv6Addr = address.parse().ok()?;
+    Some((format!("[{address}]"), after))
+}
+
 /// `None` if what follows the host is no port.
 fn without_port(authority: &str) -> Option<&str> {
-    match authority.split_once(':') {
-        Some((host, port)) if port.bytes().all(|b| b.is_ascii_digit()) => Some(host),
-        Some(_) => None,
-        None => Some(authority),
-    }
+    let at = authority.find(':').unwrap_or(authority.len());
+    let (host, port) = authority.split_at(at);
+    is_port(port).then_some(host)
+}
+
+/// Whether it is a port with its colon, or nothing.
+fn is_port(rest: &str) -> bool {
+    let port = rest.strip_prefix(':');
+    rest.is_empty() || port.is_some_and(|port| port.bytes().all(|b| b.is_ascii_digit()))
 }
 
 #[cfg(test)]
@@ -129,6 +163,25 @@ mod tests {
     }
 
     #[test]
+    fn a_host_can_be_an_address() {
+        for remote in [
+            "https://[2001:db8::1]:8443/g/app.git",
+            "https://[2001:DB8:0:0::1]/g/app",
+            "https://user:marker@[2001:db8::1]/g/app.git",
+            "ssh://git@[2001:db8::1]:2222/g/app.git",
+            "git@[2001:db8::1]:g/app.git",
+            "[2001:db8::1]/g/app",
+        ] {
+            let expected = "[2001:db8::1]/g/app";
+            assert_eq!(label(remote).as_deref(), Ok(expected), "{remote}");
+        }
+        assert_eq!(
+            label("https://192.0.2.1:8443/g/app").as_deref(),
+            Ok("192.0.2.1/g/app")
+        );
+    }
+
+    #[test]
     fn a_folder_is_its_name_alone() {
         for (given, expected) in [
             ("folder:App", "folder:app"),
@@ -138,6 +191,8 @@ mod tests {
             ("file:///srv/marker/app", "folder:app"),
             ("C:\\marker\\App", "folder:app"),
             ("folder:/home/marker/app", "folder:app"),
+            ("C:\\marker\\me@home", "folder:me@home"),
+            ("/home/marker/100%", "folder:100%"),
         ] {
             assert_eq!(label(given).as_deref(), Ok(expected), "{given}");
         }
@@ -162,6 +217,20 @@ mod tests {
             "https://git.example.com:marker/app",
             "git@git.example.com:marker@app",
             "git.example.com/mar ker",
+            "folder:user:marker@box:app",
+            "folder:u:marker@box",
+            "folder:https://user:marker@box",
+            "folder:https://user:mar/ker@box",
+            "folder:https://box/app?token=marker",
+            "./user:marker@host",
+            "./user%3Amarker%40host",
+            "https://user%3Amarker%40git.example.com/app",
+            "https://[2001:db8::1%25marker]/app",
+            "https://[marker]/app",
+            "https://[2001:db8::1]marker/app",
+            "https://[2001:db8::1]:marker/app",
+            "https://[2001:db8::1/marker",
+            "https://user:marker@[2001:db8::1]",
         ] {
             let why = label(given).unwrap_err();
             assert!(!why.contains("marker") && !why.contains("ker@"), "{why}");

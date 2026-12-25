@@ -64,6 +64,8 @@ pub async fn search(
             latest.bind(project).bind(most).fetch_all(&mut **tx).await
         }
         false => {
+            // The words of the title have the weight A in the index.
+            //
             // Each word is looked up in the index by itself. One query for all of them would
             // need the words of each note again, to count them: 1 s for 13,000 long notes
             // that have the words, and not 75 ms.
@@ -87,7 +89,7 @@ pub async fn search(
                 super::joins!(),
                 " ORDER BY coalesce(n.project = $3, false) DESC, found.count DESC,
                      (SELECT count(*) FROM words w
-                      WHERE to_tsvector('simple'::regconfig, translate(n.title, $6, $7)) @@ w.q) DESC,
+                      WHERE ts_filter(n.search, '{a}') @@ w.q) DESC,
                      n.changed_at DESC, n.id
                  LIMIT $4"
             ));
@@ -96,10 +98,7 @@ pub async fn search(
                 return Err(NoSearch::NoWord);
             }
             let query = query.bind(user).bind(now - SHARED_FOR).bind(project);
-            let query = query.bind(most).bind(words);
-            // As in the migration.
-            let query = query.bind(PUNCTUATION).bind(" ".repeat(PUNCTUATION.len()));
-            query.fetch_all(&mut **tx).await
+            query.bind(most).bind(words).fetch_all(&mut **tx).await
         }
     };
     let mut rows = rows
@@ -118,6 +117,7 @@ pub async fn search(
     Ok(Found { notes, are_more })
 }
 
+/// As in the migration.
 const PUNCTUATION: &str = r##"!"#$%&'()*+,-./:;<=>?@[\]^_`{|}~"##;
 
 /// The words with spaces for ASCII's punctuation, which `notes.search` has none of, and

@@ -138,7 +138,7 @@ const OURS: &str = "a credential of Triple-C";
 
 /// Those of `scripts/scan-secrets.sh`, and some more. What has no shape of its own,
 /// such as a password, is not found.
-const SHAPES: [Shape; 29] = [
+const SHAPES: [Shape; 32] = [
     shape("ghp_", letters, 20, GITHUB),
     shape("gho_", letters, 20, GITHUB),
     shape("ghu_", letters, 20, GITHUB),
@@ -151,8 +151,11 @@ const SHAPES: [Shape; 29] = [
     shape("xoxp-", words, 10, "a token of Slack"),
     shape("xoxr-", words, 10, "a token of Slack"),
     shape("xoxs-", words, 10, "a token of Slack"),
+    shape("xapp-", words, 10, "a token of Slack"),
     shape("sk-ant-", words, 20, "a key of Anthropic"),
     shape("sk-proj-", words, 20, "a key of OpenAI"),
+    shape("sk-svcacct-", words, 20, "a key of OpenAI"),
+    shape("sk-admin-", words, 20, "a key of OpenAI"),
     shape("sk-", letters, 32, "a key of a model provider"),
     shape("sk_live_", letters, 16, STRIPE),
     shape("rk_live_", letters, 16, STRIPE),
