@@ -593,19 +593,30 @@ function addCreationForm(place, sizes, allowance, secrets, mine) {
 
 // The settings of one system
 
+// How long the page of a system waits for its terminals, which the system itself has to
+// list. Then it is shown without them.
+const FOR_TERMINALS = 2000;
+
 async function showSettings(id) {
   const mine = begin("System");
   const path = `/api/systems/${encodeURIComponent(id)}`;
   say("Loading the system.", "busy");
   try {
-    // Together, or what is below the settings would move under a click. Without
-    // them there is still the rest.
-    const [system, settings] = await Promise.all([ask(path), ask(`${path}/settings`).catch((error) => error)]);
-    if (listing !== mine || !system || !settings) return;
+    // Together, or what is below would move under a click. Without what goes with
+    // the system there is still the rest.
+    const terminals = ask(`${path}/terminals`);
+    const areListed = terminals.catch(() => null);
+    const isLongEnough = new Promise((resolve) => setTimeout(resolve, FOR_TERMINALS));
+    const [system, ...more] = await Promise.all([
+      ask(path),
+      ...[ask(`${path}/settings`), askForSecrets(path), readBackends()].map((one) => one.catch((error) => error)),
+    ]);
+    await Promise.race([areListed, isLongEnough]);
+    if (listing !== mine || !system || more.includes(null)) return;
     say("");
     element("title").textContent = system.name;
     setTitle(system.name);
-    addSettings(element("systems"), system, settings, path, mine);
+    addSettings(element("systems"), system, more, terminals, path, mine);
   } catch (error) {
     if (listing !== mine) return;
     if (isGone(error)) showGone();
@@ -613,16 +624,23 @@ async function showSettings(id) {
   }
 }
 
-function addSettings(place, system, settings, path, mine) {
-  const card = addSystem(place, system, "State");
+// What a system can be given and is given, or null for one who is signed out.
+async function askForSecrets(path) {
+  const found = await Promise.all([ask("/api/secrets"), ask(`${path}/secrets`)]);
+  return found.includes(null) ? null : found;
+}
+
+// Of `settings`, `chosen` and `backends` each can be an error instead.
+function addSettings(place, system, [settings, chosen, backends], terminals, path, mine) {
+  const card = addSystem(place, system, "State", terminals);
   // Which secrets are withheld goes with the backend.
-  addBackendSettings(place, path, mine, () => {
+  addBackendSettings(place, path, mine, [system, backends], () => {
     secrets.loadAgain();
     return lookAgain();
   });
   // Nor do some secrets go with some settings.
   addSystemSettings(place, path, settings, mine, () => secrets.loadAgain());
-  const secrets = addChosenSecrets(place, path, mine);
+  const secrets = addChosenSecrets(place, path, mine, chosen);
   const setUp = addSetUpSettings(place, path, mine);
   const parts = { system };
   const showWays = addWays(place, path, parts, mine);
@@ -674,13 +692,17 @@ async function offerOther(problem, path, version, load, but = "nothing was saved
   addedButton(problem, "Load what is saved", "", load);
 }
 
-function addChosenSecrets(place, path, mine) {
+// `first` is what there is already.
+function addChosenSecrets(place, path, mine, first) {
   const part = addPart(place, "Secrets", "Keys and tokens that its terminals are given.");
   let hasChanges = false;
   const load = async () => {
     try {
-      const [usable, given] = await Promise.all([ask("/api/secrets"), ask(`${path}/secrets`)]);
-      if (listing !== mine || !usable || !given) return;
+      const found = first ?? (await askForSecrets(path));
+      first = null;
+      if (found instanceof Error) throw found;
+      if (listing !== mine || !found) return;
+      const [usable, given] = found;
       part.replaceChildren();
       const choices = added(part, "div", "", "fields");
       const chosen = addSecrets(choices, usable, given.secrets);

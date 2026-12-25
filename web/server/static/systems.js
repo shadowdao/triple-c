@@ -221,7 +221,7 @@ function describeTime(created_at) {
 
 // A system: what it does and what can be done with it, and its terminals. In
 // the list its name is the heading. Returns what shows it as it is later.
-function addSystem(place, first, heading = null) {
+function addSystem(place, first, heading = null, asked = null) {
   const path = `/api/systems/${encodeURIComponent(first.id)}`;
   const section = added(place, "section", "", "system");
   const about = added(section, "div", "", "about");
@@ -313,7 +313,7 @@ function addSystem(place, first, heading = null) {
     } else if (wasAway) {
       listAgain();
     } else if (!listAgain) {
-      listAgain = addTerminals(terminals, system, () => latest);
+      listAgain = addTerminals(terminals, system, () => latest, asked);
     } else if (lastStep === "set_up" && system.step === null) {
       // There is one more.
       listAgain();
@@ -321,6 +321,7 @@ function addSystem(place, first, heading = null) {
     lastStep = system.step;
   };
   update(first);
+  asked = null;
   return { section, update, listAgain: () => listAgain?.() };
 }
 

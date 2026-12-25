@@ -397,8 +397,9 @@ function kindName(kind) {
 }
 
 // The terminals of a system that is connected, and the form for a new one.
-// `latest` gives the system as it was seen last. Returns what lists them again.
-function addTerminals(place, system, latest) {
+// `latest` gives the system as it was seen last, and `asked` is what they were asked for
+// with already. Returns what lists them again.
+function addTerminals(place, system, latest, asked = null) {
   const path = `/api/systems/${encodeURIComponent(system.id)}/terminals`;
   const open = (id, kind, name, backend) =>
     mayLeave(() =>
@@ -415,7 +416,9 @@ function addTerminals(place, system, latest) {
   let hasForm = false;
   const load = async () => {
     try {
-      const terminals = await ask(path);
+      const answer = asked ?? ask(path);
+      asked = null;
+      const terminals = await answer;
       if (!terminals || listing !== mine) return;
       rows.replaceChildren();
       if (terminals.length === 0) added(rows, "p", "No terminals.", "none");

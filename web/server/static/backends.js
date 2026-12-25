@@ -421,8 +421,9 @@ async function sayBackendIsGone(problem, choice) {
 }
 
 // What the terminals of a system use, in its settings. `onSaved` is called once
-// another one is saved.
-function addBackendSettings(place, path, mine, onSaved) {
+// another one is saved. `first` is what there is already: the system, and the backends
+// or an error.
+function addBackendSettings(place, path, mine, first, onSaved) {
   const part = addPart(place, "Backend", [
     "Where Claude Code in its terminals gets its answers from.",
     "Another one can be taken for one terminal, when it is opened.",
@@ -432,7 +433,9 @@ function addBackendSettings(place, path, mine, onSaved) {
   section.hidden = true;
   const load = async () => {
     try {
-      const [now] = await Promise.all([ask(path), readBackends()]);
+      const [now, backends] = first ?? (await Promise.all([ask(path), readBackends()]));
+      first = null;
+      if (backends instanceof Error) throw backends;
       if (listing !== mine || !now) return null;
       return draw(now.backend?.id ?? null);
     } catch (error) {
