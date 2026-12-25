@@ -83,6 +83,42 @@ in_a_browser! {
     the_form_asks_before_it_opens_a_platform_or_blocks_nothing
 }
 
+/// The same with a user who is in groups.
+async fn browse_in_groups(name: &'static str) {
+    let site = Site::with(|_| {}, |timing| timing.look = Duration::from_millis(20)).await;
+    sqlx::query("UPDATE users SET groups = '{qa,developers}' WHERE id = $1")
+        .bind(site.setup.ann)
+        .execute(site.pool())
+        .await
+        .unwrap();
+    browse_on(&site, name).await;
+    site.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a browser: run web/e2e/page/run.sh"]
+async fn limits_of_a_group_are_set_changed_and_removed() {
+    browse_in_groups("limits_of_a_group_are_set_changed_and_removed").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a browser: run web/e2e/page/run.sh"]
+async fn a_group_can_be_typed_that_nobody_has_yet_with_any_character() {
+    browse_in_groups("a_group_can_be_typed_that_nobody_has_yet_with_any_character").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a browser: run web/e2e/page/run.sh"]
+async fn limits_of_a_group_that_somebody_else_changed_are_not_overwritten() {
+    browse_in_groups("limits_of_a_group_that_somebody_else_changed_are_not_overwritten").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a browser: run web/e2e/page/run.sh"]
+async fn a_users_page_says_where_the_limits_come_from() {
+    browse_in_groups("a_users_page_says_where_the_limits_come_from").await;
+}
+
 /// The same with programs on the systems that wait for a sign-in to be finished.
 async fn browse_with_programs(name: &'static str) {
     let site = Site::with(|_| {}, |timing| timing.look = Duration::from_millis(20)).await;

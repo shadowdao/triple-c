@@ -361,7 +361,7 @@ Admins have a link **Admin** at the top of the page, which leads to `/admin`. It
 
 - **Platforms**: how each is set up and used, whether Proxmox answers, what the last check found, and
   what needs a look. Platforms and their sizes are added, changed and deleted here.
-- **Limits**: what users may have, for everybody and for one user.
+- **Limits**: what users may have, for everybody, for the members of a group and for one user.
 - **All systems**: whose they are and what they do, with *Stop*, *Delete* and *Forget*.
 
 Whoever is no admin is only told that the page is for admins: the API decides that, not the page. The
@@ -459,8 +459,11 @@ Groups are those of the sign-in provider, compared exactly, as for teams. They a
 signs in: **who is added to a group has its limits after signing in again**. A group's limits are what
 each member may have, not what the group shares.
 
-**Admin > Limits** sets them for everybody, gives one user limits of their own, or takes those away
-again. If somebody else has changed them since you opened the page, it saves nothing and says so. It
+**Admin > Limits** sets them for everybody, gives a group or one user limits of their own, or takes those
+away again. Groups that users have are suggested, and any other can be typed. A group's limits stay while
+nobody is in it. The page of a user says where their limits come from.
+
+If somebody else has changed the limits since you opened the page, it saves nothing and says so. It
 looks just before it saves: of two admins who save at the same moment, the later one still wins.
 
 The same with `tcw` from above. All fields have to be there. `/api/sizes` lists the sizes with their IDs.

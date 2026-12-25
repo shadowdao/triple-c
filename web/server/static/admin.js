@@ -1,8 +1,8 @@
 "use strict";
 
 // The page for admins: the platforms, one of them with its settings and sizes
-// (#platform=ID, #platform=new), what users may have (#limits, #limits=ID), and
-// the systems of everybody (#all-systems). The API decides who is an admin. What
+// (#platform=ID, #platform=new), what users may have (#limits, #limits=ID,
+// #limits-group=GROUP), and the systems of everybody (#all-systems). The API decides who is an admin. What
 // Proxmox, users and the service say is put into the page as text only. The
 // helpers of terminal.js and manage.js are used here too.
 
@@ -1134,10 +1134,12 @@ function limitsInWords({ max_systems, max_cores, max_memory_mib, max_data_gib, s
   return `${count(max_systems, "system")}, ${coresInWords(max_cores)}, ${gigabytes(max_memory_mib)} memory, ${max_data_gib} GB disks, ${chosen}.`;
 }
 
-// `path` is where they are saved. `find` gives them from a new answer of
-// `/api/limits`: nobody undoes a change that they have not seen.
-function addLimitsForm(place, limits, platforms, path, find, onSaved, onOther) {
+// `path` is where they are saved. `was` is what `find` made of the answer at
+// `from` that the form is about: nobody undoes a change that they have not seen.
+// `addFirst` adds fields of its own, and gives what is sent of them.
+function addLimitsForm(place, limits, platforms, { path, from = path, find, was, addFirst = () => () => ({}) }, onSaved, onOther) {
   const form = added(place, "form", "", "fields");
+  const more = addFirst(form);
   const pair = addPair(form);
   const systems = addNumber(pair, "Systems", limits.max_systems, `All, also stopped and failed ones. At most ${MOST_SYSTEMS}.`, 0, {
     max: MOST_SYSTEMS,
@@ -1173,10 +1175,11 @@ function addLimitsForm(place, limits, platforms, path, find, onSaved, onOther) {
   choices.addEventListener("change", showSome);
   showSome();
   const save = async () => {
-    const now = await askAdmin("/api/limits");
+    const now = await askAdmin(from);
     if (!now) return null;
-    if (!isSame(find(now), limits)) throw isOther();
+    if (!isSame(find(now), was)) throw isOther();
     return changeAsAdmin("PUT", path, {
+      ...more(),
       max_systems: Number(systems.value),
       max_cores: Number(cores.value),
       max_memory_mib: Number(memory.value),
@@ -1207,9 +1210,98 @@ function userInWords({ label, email }) {
   return email && email !== label ? `${label} (${email})` : label;
 }
 
+// What admins call a group, if they gave it a name, and the group itself.
+const nameOf = ({ group, name }) => name ?? group;
+
+function groupInWords({ group, name }) {
+  return name && name !== group ? `${name} (${group})` : group;
+}
+
+const inARow = (words) => (words.length > 1 ? `${words.slice(0, -1).join(", ")} and ${words.at(-1)}` : words.join());
+
+// Whose limits these are, what they are, and what can be done about them.
+function addLimitsRow(rows, title, name, limits, more, hash, key, onRemove) {
+  const row = added(rows, "li", "", "row");
+  const words = added(row, "div", "");
+  added(words, "span", title, "title");
+  added(words, "span", limitsInWords(limits) + more, "seen");
+  const actions = added(row, "div", "", "actions");
+  const link = added(actions, "a", "Change", "button");
+  link.href = hash;
+  link.ariaLabel = `Change the limits of ${name}`;
+  link.dataset.key = `limits:${key}`;
+  const remove = addKeyed(actions, "Remove", "", `remove:${key}`, onRemove);
+  remove.ariaLabel = `Remove the limits of ${name}`;
+}
+
+const pathOfGroup = (group) => `/api/limits/groups?group=${encodeURIComponent(group)}`;
+
+// What was entered with a group on the way to its form.
+let named = null;
+
+function addGroupsPart(place) {
+  const part = addPart(place, "For groups", [
+    "What each member may have, instead of the limits for everybody. Of several groups the highest of each counts.",
+    "Who is added to a group has them after signing in again.",
+  ]);
+  const showRows = addArea(part, (area, groups) => {
+    area.className = "fields";
+    if (groups.length === 0) added(area, "p", "No group has limits.", "none");
+    const rows = added(area, "ul", "", "rows");
+    for (const one of groups) {
+      const more = groupInWords(one) === one.group ? "" : ` Group ${one.group}.`;
+      const hash = `#limits-group=${encodeURIComponent(one.group)}`;
+      addLimitsRow(rows, nameOf(one), groupInWords(one), one, more, hash, one.group, () => removeGroupLimits(one));
+    }
+  });
+  // Not drawn anew, or what is typed would be lost.
+  const form = added(part, "form", "", "fields");
+  const pair = addPair(form);
+  const cell = added(pair, "div", "");
+  const label = added(cell, "label", "", "field");
+  added(label, "span", "Group", "title");
+  const group = element("group").content.firstElementChild.cloneNode();
+  const hint = "Exactly as the sign-in provider writes it. Those that users have are suggested.";
+  Object.assign(group, { required: true, spellcheck: false, pattern: ".*\\S.*", title: "Not only spaces", ariaDescription: hint });
+  label.append(group);
+  added(cell, "p", hint, "hint");
+  const name = addInput(pair, "Name (optional)", "", NAME_OF_A_GROUP, { required: false, maxLength: 100 });
+  const suggestions = added(form, "datalist", "");
+  suggestions.id = "known-groups";
+  added(form, "button", "Set limits for this group");
+  form.addEventListener("submit", (event) => {
+    event.preventDefault();
+    mayLeave(() => {
+      named = { group: group.value, name: name.value };
+      go(`#limits-group=${encodeURIComponent(group.value)}`);
+    });
+  });
+  return ({ groups, known_groups }) => {
+    showRows(groups);
+    const has = new Set(groups.map((one) => one.group));
+    suggestions.replaceChildren();
+    for (const known of known_groups) if (!has.has(known)) added(suggestions, "option", "").value = known;
+  };
+}
+
+const NAME_OF_A_GROUP = "Only for reading, if the provider sends IDs.";
+
+function removeGroupLimits(one) {
+  confirmFirst({
+    title: `Remove the limits of ${groupInWords(one)}?`,
+    texts: [
+      "Its members have those of their other groups, or else the ones for everybody. Who has limits of their own keeps them.",
+      "Systems that they have stay as they are.",
+    ],
+    action: "Remove them",
+    doing: "Removing",
+    run: () => changeAsAdmin("DELETE", pathOfGroup(one.group)),
+  });
+}
+
 function showLimits() {
   const draw = (place, first, mine) => {
-    const part = addPart(place, "For everybody", [...ABOUT_LIMITS, "Users with limits of their own have those instead."]);
+    const part = addPart(place, "For everybody", [...ABOUT_LIMITS, "Groups and users with limits of their own have those instead."]);
     const holder = added(part, "div", "", "fields");
     const addForm = ({ limits, platforms }) => {
       holder.replaceChildren();
@@ -1227,11 +1319,13 @@ function showLimits() {
         if (!(await again("Saved.")) && listing === mine) sayUnread(form.done, load);
       };
       const find = (now) => limitsOf(now.default);
-      const form = addLimitsForm(holder, find(limits), platforms, "/api/limits", find, onSaved, load);
+      const was = find(limits);
+      const form = addLimitsForm(holder, was, platforms, { path: "/api/limits", find, was }, onSaved, load);
       return form;
     };
     addForm(first);
-    const own = addPart(place, "For one user", "Limits of their own, instead of those for everybody.");
+    const showGroups = addGroupsPart(place);
+    const own = addPart(place, "For one user", "Limits of their own, instead of those for groups and for everybody.");
     // Who was chosen, also when the list is drawn anew.
     let chosen = null;
     const show = addArea(own, (area, limits, users) => {
@@ -1241,17 +1335,8 @@ function showLimits() {
       const rows = added(area, "ul", "", "rows");
       for (const user of limits.users) {
         const name = userInWords(known.get(user.user) ?? user);
-        const row = added(rows, "li", "", "row");
-        const words = added(row, "div", "");
-        added(words, "span", name, "title");
-        added(words, "span", limitsInWords(user), "seen");
-        const actions = added(row, "div", "", "actions");
-        const link = added(actions, "a", "Change", "button");
-        link.href = `#limits=${encodeURIComponent(user.user)}`;
-        link.ariaLabel = `Change the limits of ${name}`;
-        link.dataset.key = `limits:${user.user}`;
-        const remove = addKeyed(actions, "Remove", "", `remove:${user.user}`, () => removeLimits(user.user, name));
-        remove.ariaLabel = `Remove the limits of ${name}`;
+        const hash = `#limits=${encodeURIComponent(user.user)}`;
+        addLimitsRow(rows, name, name, user, "", hash, user.user, () => removeLimits(user.user, name));
       }
       const has = new Set(limits.users.map(({ user }) => user));
       const others = users.filter(({ id }) => !has.has(id));
@@ -1265,7 +1350,10 @@ function showLimits() {
         mayLeave(() => go(`#limits=${encodeURIComponent(select.value)}`));
       });
     });
-    return ({ limits, users }) => show(limits, users);
+    return ({ limits, users }) => {
+      showGroups(limits);
+      show(limits, users);
+    };
   };
   return showView("Limits", "#limits", loadLimits, draw);
 }
@@ -1273,46 +1361,99 @@ function showLimits() {
 function removeLimits(id, name) {
   confirmFirst({
     title: `Remove the limits of ${name}?`,
-    texts: ["The limits for everybody are theirs again. Systems that they have stay as they are."],
+    texts: ["Those of their groups are theirs again, or else the ones for everybody. Systems that they have stay as they are."],
     action: "Remove them",
     doing: "Removing",
     run: () => changeAsAdmin("DELETE", `/api/users/${encodeURIComponent(id)}/limits`),
   });
 }
 
+// The form for the limits of one user or group. `addAbout` adds the part that it
+// is in, and `limitsNow` and `formOf` say what is in it and how it is saved, all
+// from what is known now.
+function addOwnLimits(place, first, mine, addAbout, limitsNow, formOf) {
+  const about = added(place, "div", "");
+  const addForm = (found) => {
+    about.replaceChildren();
+    const onOther = async () => {
+      const isNew = await lookAgain();
+      if (listing === mine && isNew) addForm(current.found).button.focus();
+    };
+    const part = addAbout(about, found);
+    return addLimitsForm(part, limitsNow(found), found.platforms, formOf(found), () => go("#limits", true), onOther);
+  };
+  addForm(first);
+  return () => {};
+}
+
+function showLimitsOfGroup(id) {
+  let group;
+  try {
+    group = decodeURIComponent(id);
+  } catch {
+    return go("#limits", true);
+  }
+  // Gone with a reload or on the way back, as whatever else is typed.
+  const typed = named?.group === group ? named.name.trim() : "";
+  named = null;
+  const find = (limits) => limits.groups.find((one) => one.group === group) ?? null;
+  const draw = (place, first, mine) => {
+    entitle(`Limits of ${typed || nameOf(find(first.limits) ?? { group })}`);
+    let isFirst = true;
+    const addAbout = (about, { limits }) =>
+      addPart(about, "Limits", [
+        "So much each member may have, on all platforms together. Of several groups the highest of each counts.",
+        ABOUT_LIMITS[1],
+        `The group: ${group}`,
+        find(limits) ? "These are the group's." : "It has none yet: these are the ones for everybody.",
+        !limits.known_groups.includes(group) && "Nobody had this group when they last signed in. Look whether it is written as the provider writes it.",
+      ].filter(Boolean));
+    const formOf = ({ limits }) => {
+      const was = find(limits);
+      const given = (isFirst && typed) || (was?.name ?? "");
+      isFirst = false;
+      const addFirst = (form) => {
+        const name = addInput(addPair(form), "Name (optional)", given, NAME_OF_A_GROUP, { required: false, maxLength: 100 });
+        return () => ({ name: name.value.trim() || null });
+      };
+      return { path: pathOfGroup(group), from: "/api/limits", find, was, addFirst };
+    };
+    const limitsNow = ({ limits }) => limitsOf(find(limits) ?? limits.default);
+    return addOwnLimits(place, first, mine, addAbout, limitsNow, formOf);
+  };
+  return showView("Limits of a group", "#limits", loadLimits, draw);
+}
+
 function showLimitsOf(id) {
-  // Nothing if the user has none of their own.
-  const find = (now) => {
-    const own = now.users.find(({ user }) => user === id);
-    return limitsOf(own ?? now.default);
+  const path = `/api/users/${encodeURIComponent(id)}/limits`;
+  // What holds for the user, and why. The names of groups say nothing about that.
+  const find = ({ limits, from }) => ({ limits, kind: from.kind });
+  const load = async () => {
+    const holds = askAdmin(path).catch((error) => {
+      if (error.status === 404) return "nobody";
+      throw error;
+    });
+    const [found, own] = await Promise.all([loadLimits(), holds]);
+    return found && own && { ...found, own };
+  };
+  const whence = ({ kind, groups }) => {
+    if (kind === "user") return "These are the user's own.";
+    if (kind === "everybody") return "The user has none of their own: these are the ones for everybody.";
+    return `The user has none of their own: these come from the ${groups.length === 1 ? "group" : "groups"} ${inARow(groups)}.`;
   };
   const draw = (place, first, mine) => {
     const user = first.users.find((one) => one.id === id);
-    if (!user) {
+    if (!user || first.own === "nobody") {
       added(place, "p", "There is no such user.", "gone");
       return () => {};
     }
     const name = userInWords(user);
     entitle(`Limits of ${name}`);
-    const about = added(place, "div", "");
-    const addForm = ({ limits, platforms }) => {
-      about.replaceChildren();
-      const hasOwn = limits.users.some((one) => one.user === id);
-      const part = addPart(about, "Limits", [
-        ...ABOUT_LIMITS,
-        hasOwn ? "These are the user's own." : "The user has none of their own yet: these are the ones for everybody.",
-      ]);
-      const path = `/api/users/${encodeURIComponent(id)}/limits`;
-      const onOther = async () => {
-        const isNew = await lookAgain();
-        if (listing === mine && isNew) addForm(current.found).button.focus();
-      };
-      return addLimitsForm(part, find(limits), platforms, path, find, () => go("#limits", true), onOther);
-    };
-    addForm(first);
-    return () => {};
+    const addAbout = (about, { own }) => addPart(about, "Limits", [...ABOUT_LIMITS, whence(own.from)]);
+    const formOf = ({ own }) => ({ path, find, was: find(own) });
+    return addOwnLimits(place, first, mine, addAbout, ({ own }) => own.limits, formOf);
   };
-  return showView("Limits of a user", "#limits", loadLimits, draw);
+  return showView("Limits of a user", "#limits", load, draw);
 }
 
 // The systems of everybody
@@ -1448,6 +1589,7 @@ function showPart() {
   const [part, id] = location.hash.slice(1).split("=");
   if (part === "platform" && id === "new") return showNewPlatform();
   if (part === "platform" && id) return showPlatform(id);
+  if (part === "limits-group" && id) return showLimitsOfGroup(id);
   if (part === "limits") return id ? showLimitsOf(id) : showLimits();
   if (part === "all-systems") return showAllSystems();
   return showPlatforms();

@@ -512,7 +512,7 @@ async fn of_several_groups_the_highest_of_each_counts() {
     let set = async |group: &str, name: Value, limits: Value| {
         put(&admin, &of_group(group), with(limits, "name", name)).await;
     };
-    set("a", json!("Zoo"), limits(5, 4, 2048, 10, json!([large]))).await;
+    set("a", json!("zoo"), limits(5, 4, 2048, 10, json!([large]))).await;
     set(
         "b",
         Value::Null,
@@ -530,7 +530,7 @@ async fn of_several_groups_the_highest_of_each_counts() {
     let shown = mine(&ann).await;
     assert_eq!(shown["limits"], limits(5, 16, 2048, 20, json!(both)));
     // As shown, and sorted as such.
-    assert_eq!(shown["from"], from("groups", &["Zoo", "b"]));
+    assert_eq!(shown["from"], from("groups", &["b", "zoo"]));
     is_in(pool, site.setup.ann, &["a", "b", "c"]).await;
     let all = limits(5, 16, 2048, 20, Value::Null);
     assert_eq!(mine(&ann).await["limits"], all);

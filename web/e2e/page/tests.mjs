@@ -1890,7 +1890,7 @@ const TESTS = {
       return way.asked.slice(from);
     };
     // Each question counts as use of the session, which has to end some time.
-    for (const part of ["", "#limits", "#all-systems"]) {
+    for (const part of ["", "#limits", "#limits-group=qa", "#all-systems"]) {
       const page = await openAsAdmin(world, part, true);
       await isThere(page);
       const asked = await asks(page, 12);
@@ -2401,6 +2401,190 @@ const TESTS = {
     await field(form, "Processor cores").fill("9");
     await save.click();
     await until("it is saved", async () => (await now()).max_running_cores === 9);
+  },
+  async limits_of_a_group_are_set_changed_and_removed(world) {
+    const { way, api } = world;
+    const page = await openAsAdmin(world, "#limits");
+    await isAt(page, "Limits");
+    await sees(page, "No group has limits.");
+    const group = field(page, "Group");
+    const suggested = () => page.evaluate(() => [...document.querySelector("input[list]").list.options].map(({ value }) => value));
+    const names = async (...wanted) => {
+      const found = await suggested();
+      check(JSON.stringify(found) === JSON.stringify(wanted), `suggested are ${found}`);
+    };
+    await names("developers", "qa");
+    // Nothing is chosen yet.
+    await button(page, "Set limits for this group").click();
+    await mustFill(group);
+    // What is typed here stays while something else is done.
+    await group.fill("developers");
+    await field(page, "Name (optional)").fill("Developers");
+    await field(page, "Disks in GB").fill("100");
+    await button(page, "Save limits").click();
+    await sees(page, "Saved.");
+    check((await group.inputValue()) === "developers", "what was typed is gone");
+    await group.press("Enter");
+    await isAt(page, "Limits of Developers");
+    await hasFocus(page, "title");
+    check((await page.title()) === "Limits of Developers - Triple-C", await page.title());
+    await sees(page, "It has none yet: these are the ones for everybody.");
+    check((await field(page, "Name (optional)").inputValue()) === "Developers", "the name has to be typed again");
+    check((await field(page, "Disks in GB").inputValue()) === "100", "it does not begin with those for everybody");
+    await fill(page, { Systems: 5, "Processor cores": 16, "Memory in MiB": 32768, "Disks in GB": 400 });
+    await page.getByRole("radio", { name: "Only these" }).check();
+    await page.getByRole("checkbox", { name: "Small" }).check();
+    const path = "/api/limits/groups?group=developers";
+    check(count(way, "PUT", path) === 0, "it was saved without a click on the button");
+    await button(page, "Save limits").click();
+    await isAt(page, "Limits");
+    const [home] = await api("GET", "/api/platforms");
+    const wanted = {
+      group: "developers",
+      name: "Developers",
+      max_systems: 5,
+      max_cores: 16,
+      max_memory_mib: 32768,
+      max_data_gib: 400,
+      sizes: [home.sizes[0].id],
+    };
+    const isNow = async (...all) => {
+      const { groups } = await api("GET", "/api/limits");
+      check(JSON.stringify(inOrder(groups)) === JSON.stringify(inOrder(all)), JSON.stringify(groups));
+    };
+    await isNow(wanted);
+    await sees(page, "5 systems, 16 processor cores, 32 GB memory, 400 GB disks, 1 size. Group developers.");
+    await names("qa");
+
+    await page.getByRole("link", { name: "Change the limits of Developers (developers)" }).click();
+    await isAt(page, "Limits of Developers");
+    await sees(page, "These are the group's.");
+    check(await page.getByRole("checkbox", { name: "Small" }).isChecked(), "the size is not chosen");
+    await field(page, "Name (optional)").fill("");
+    await field(page, "Systems").fill("1");
+    await button(page, "Save limits").click();
+    await isAt(page, "Limits");
+    await isNow({ ...wanted, name: null, max_systems: 1 });
+    await button(page, "Remove the limits of developers").click();
+    await sees(page, "Its members have those of their other groups, or else the ones for everybody.");
+    await button(dialog(page), "Cancel").click();
+    await isNow({ ...wanted, name: null, max_systems: 1 });
+    await button(page, "Remove the limits of developers").click();
+    await button(dialog(page), "Remove them").click();
+    await sees(page, "No group has limits.");
+    await isNow();
+    await names("developers", "qa");
+  },
+
+  async a_group_can_be_typed_that_nobody_has_yet_with_any_character(world) {
+    const { api } = world;
+    const page = await openAsAdmin(world, "#limits");
+    await isAt(page, "Limits");
+    const save = button(page, "Save limits");
+    const names = ["/realm/a%2Fb?x=1&group=other#=top", "100% \u00fc \u4e2d \u{1f600}", `<img src=x onerror="document.title='run'">`, " x "];
+    for (const [at, name] of names.entries()) {
+      await field(page, "Group").fill(name);
+      await button(page, "Set limits for this group").click();
+      // One of these is not all seen: spaces around it.
+      await until("it is there", async () => (await page.locator("#title").textContent()) === `Limits of ${name}`);
+      await sees(page, "Nobody had this group when they last signed in.");
+      await field(page, "Systems").fill(String(at));
+      // The address is enough to come back.
+      await page.reload();
+      await until("it is there", async () => (await page.locator("#title").textContent()) === `Limits of ${name}`);
+      await field(page, "Systems").fill(String(at + 1));
+      await save.click();
+      await isAt(page, "Limits");
+      const { groups } = await api("GET", "/api/limits");
+      const saved = groups.find(({ group }) => group === name);
+      check(groups.length === at + 1 && saved?.max_systems === at + 1, JSON.stringify(groups));
+    }
+    check((await page.locator("#systems img").count()) === 0 && (await page.title()) !== "run", "a group made elements");
+    for (const name of names.slice(0, 3)) {
+      await button(page, `Remove the limits of ${name}`).click();
+      await button(dialog(page), "Remove them").click();
+      await until("it is gone", async () => !(await api("GET", "/api/limits")).groups.some(({ group }) => group === name));
+    }
+    // An address that says nothing.
+    const broken = await openAsAdmin(world, "#limits-group=%E0%A4%A");
+    await isAt(broken, "Limits");
+  },
+
+  async limits_of_a_group_that_somebody_else_changed_are_not_overwritten(world) {
+    const { api } = world;
+    const path = "/api/limits/groups?group=developers";
+    const page = await openAsAdmin(world, "#limits-group=developers");
+    await isAt(page, "Limits of developers");
+    const save = button(page, "Save limits");
+    const cores = field(page, "Processor cores");
+    const theirs = { name: "Developers", max_systems: 5, max_cores: 7, max_memory_mib: 4096, max_data_gib: 50, sizes: null };
+    const group = async () => (await api("GET", "/api/limits")).groups[0];
+    // Set for the first time, changed, only named, and removed.
+    for (const [change, seen] of [
+      [() => api("PUT", path, theirs), "7"],
+      [() => api("PUT", path, { ...theirs, max_cores: 8 }), "8"],
+      [() => api("PUT", path, { ...theirs, max_cores: 8, name: "Others" }), "8"],
+      [() => api("DELETE", path), String((await api("GET", "/api/limits")).default.max_cores)],
+    ]) {
+      await cores.fill("3");
+      await change();
+      const before = JSON.stringify(await group());
+      await save.click();
+      await sees(page, "Nothing was saved: it was changed meanwhile");
+      check(JSON.stringify(await group()) === before, "the other change was undone");
+      check((await cores.inputValue()) === "3", "what was entered is gone");
+      await button(page, "Load what is saved").click();
+      await until("the other is seen", async () => (await cores.inputValue()) === seen);
+    }
+    await cores.fill("4");
+    await save.click();
+    await isAt(page, "Limits");
+    check((await group()).max_cores === 4, "it cannot be saved afterwards");
+  },
+
+  async a_users_page_says_where_the_limits_come_from(world) {
+    const { way, api } = world;
+    way.session = process.env.ADMIN_SESSION;
+    const ann = (await api("GET", "/api/users")).find(({ label }) => label === "ann@example.com").id;
+    const usual = (await api("GET", "/api/limits")).default;
+    const cores = async (page, wanted) =>
+      check((await field(page, "Processor cores").inputValue()) === String(wanted), `not ${wanted} cores`);
+    const open = async (text) => {
+      const page = await openAsAdmin(world, `#limits=${ann}`);
+      await isAt(page, "Limits of ann@example.com");
+      await sees(page, text);
+      return page;
+    };
+    const first = await open("The user has none of their own: these are the ones for everybody.");
+    await cores(first, usual.max_cores);
+    const set = (group, more) => api("PUT", `/api/limits/groups?group=${group}`, { ...usual, name: null, ...more });
+    // The same limits, but they come from elsewhere now.
+    await set("qa", {});
+    await field(first, "Systems").fill("7");
+    await button(first, "Save limits").click();
+    await sees(first, "Nothing was saved: it was changed meanwhile");
+    await set("qa", { max_cores: 5, name: "<b>QA</b>" });
+    await cores(await open("The user has none of their own: these come from the group <b>QA</b>."), 5);
+    await set("developers", { max_cores: 6, max_systems: 1, name: "Developers" });
+    const page = await open("The user has none of their own: these come from the groups <b>QA</b> and Developers.");
+    await cores(page, 6);
+    // Another group's limits, from now on.
+    await field(page, "Systems").fill("2");
+    await set("developers", { max_cores: 7, max_systems: 1, name: "Developers" });
+    await button(page, "Save limits").click();
+    await sees(page, "Nothing was saved: it was changed meanwhile");
+    await button(page, "Load what is saved").click();
+    await until("the other is seen", async () => (await field(page, "Processor cores").inputValue()) === "7");
+    await field(page, "Systems").fill("2");
+    await button(page, "Save limits").click();
+    await isAt(page, "Limits");
+    await cores(await open("These are the user's own."), 7);
+    await button(page, "Remove the limits of ann@example.com").click();
+    await sees(page, "Those of their groups are theirs again, or else the ones for everybody.");
+    await button(dialog(page), "Remove them").click();
+    await until("they are gone", async () => (await api("GET", `/api/users/${ann}/limits`)).from.kind === "groups");
+    const nobody = await openAsAdmin(world, "#limits=00000000-0000-4000-8000-000000000000");
+    await sees(nobody, "There is no such user.");
   },
 };
 
