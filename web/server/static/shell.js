@@ -176,6 +176,11 @@
     if (subscription && !(await subscription.unsubscribe())) await registration.unregister();
   }
 
+  // The other tabs of this browser forget what is hidden in their fields, and the page
+  // goes on: whatever else was typed there may be copied.
+  const tabs = new BroadcastChannel("signed-out");
+  tabs.onmessage = () => window.dispatchEvent(new Event("signedout"));
+
   const button = document.getElementById("sign-out");
 
   async function signOut() {
@@ -188,6 +193,7 @@
       if (!response.ok && response.status !== 401) {
         throw new Error(`/api/sign-out answered ${response.status}`);
       }
+      tabs.postMessage("");
       const isLate = new Promise((resolve) => setTimeout(resolve, LONGEST_END));
       await Promise.race([endNotifications().catch(console.error), isLate]);
       // The session is over, so the browser must not ask whether to stay.

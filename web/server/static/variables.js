@@ -816,8 +816,10 @@ function addPastePage(place, found, { key, isForAdmins }, mine, changeFor, onSav
   for (const input of [field, visible]) input.addEventListener("input", show);
   // A browser may keep the page as it is when it is left. The field is emptied then, and
   // nothing may be kept of it here either.
-  const forget = () => (form.isConnected ? show() : window.removeEventListener("pagehide", forget));
-  window.addEventListener("pagehide", forget);
+  for (const kind of ["pagehide", "signedout"]) {
+    const forget = () => (form.isConnected ? show() : window.removeEventListener(kind, forget));
+    window.addEventListener(kind, forget);
+  }
   show();
   watch(form, () => [visible.checked ? field.value : field.value !== "", visible.checked, forAll()]);
   form.addEventListener("submit", async (event) => {

@@ -104,6 +104,7 @@ in_a_browser! {
     a_variable_is_added_seen_changed_and_deleted
     credentials_of_each_kind_are_entered_and_kept
     a_hidden_value_is_typed_where_no_browser_keeps_it
+    signing_out_in_one_tab_empties_what_is_hidden_in_the_others
     pasted_lines_are_shown_as_they_are_understood
     several_variables_are_pasted_and_none_is_lost_without_a_word
     a_variable_that_somebody_else_changed_is_not_overwritten

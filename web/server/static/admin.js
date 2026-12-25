@@ -1855,14 +1855,17 @@ window.addEventListener("beforeunload", (event) => {
   if (hasDraft()) event.preventDefault();
 });
 // A browser may keep the page as it is, to go back to it.
-window.addEventListener("pagehide", () => {
+function forgetSecrets() {
   dropToken();
   for (const field of secretFields()) {
     if (field.value === "") continue;
     field.value = "";
     field.dispatchEvent(new Event("emptied"));
   }
-});
+}
+window.addEventListener("pagehide", forgetSecrets);
+// In another tab.
+window.addEventListener("signedout", forgetSecrets);
 element("sign-in").addEventListener("click", ({ currentTarget }) => {
   currentTarget.target = hasDraft() ? "_blank" : "";
 });

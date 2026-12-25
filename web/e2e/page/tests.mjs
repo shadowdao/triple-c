@@ -4721,6 +4721,48 @@ const TESTS = {
     check(colour === "rgba(0, 0, 0, 0)", `it is seen, in ${colour}`);
   },
 
+  async signing_out_in_one_tab_empties_what_is_hidden_in_the_others(world) {
+    const { way, open, context } = world;
+    const form = await open("#new-variable=own");
+    await field(form, "Name of the variable").fill("A_TOKEN");
+    await field(form, "Value").fill(HIDDEN);
+    const paste = await open("#paste-variables=own");
+    await field(paste, "Lines").fill(`A_TOKEN=${HIDDEN}`);
+    await sees(paste, "1 variable understood.");
+    const backend = await open("#new-backend=own");
+    await field(backend, "Key").fill(HIDDEN);
+    const finish = await context.newPage();
+    await finish.goto(`${way.origin}/finish#http://localhost:7/callback?code=${HIDDEN}`);
+    await sees(finish, "None of your connected systems has a program that waits on port 7.");
+    const own = way.session;
+    way.session = process.env.ADMIN_SESSION;
+    const admin = await openAsAdmin(world, "#platform=new");
+    await field(admin, "API token").fill(HIDDEN);
+    way.session = own;
+
+    const page = await open();
+    await until("who it is", async () => (await page.locator("#who").textContent()) !== "");
+    const signOut = async () => {
+      await page.locator("#account summary").click();
+      await button(page, "Sign out").click();
+    };
+    // Not if it fails.
+    way.meddle = ({ path }) => (path === "/api/sign-out" ? { status: 503 } : undefined);
+    await signOut();
+    await sees(page, "You are still signed in");
+    check((await field(form, "Value").inputValue()) === HIDDEN, "it is gone though nobody has signed out");
+    way.meddle = () => undefined;
+    await button(page, "Sign out").click();
+    await page.waitForURL("**/#signed-out");
+    for (const [tab, name] of [[form, "Value"], [paste, "Lines"], [backend, "Key"], [admin, "API token"]]) {
+      await until(`"${name}" is empty`, async () => (await field(tab, name).inputValue()) === "");
+    }
+    await sees(paste, "Nothing yet.");
+    await sees(finish, "You are not signed in to Triple-C");
+    // The rest can still be copied.
+    check((await field(form, "Name of the variable").inputValue()) === "A_TOKEN", "what is no secret is gone");
+  },
+
   async pasted_lines_are_shown_as_they_are_understood({ open }) {
     const page = await open("#paste-variables=own");
     await isAt(page, "Variables and secrets");

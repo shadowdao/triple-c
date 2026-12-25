@@ -661,10 +661,12 @@ document.addEventListener("visibilitychange", () => {
   listOpenedAgain();
 });
 
-// A browser may keep the page as it is, to go back to it.
-window.addEventListener("pagehide", () => {
-  for (const field of secretFields()) field.value = "";
-});
+// A browser may keep the page as it is, to go back to it. Another tab may have signed out.
+for (const kind of ["pagehide", "signedout"]) {
+  window.addEventListener(kind, () => {
+    for (const field of secretFields()) field.value = "";
+  });
+}
 
 // Signed in again in another window, and this one was seen all the time.
 window.addEventListener("focus", () => {
