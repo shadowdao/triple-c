@@ -20,6 +20,8 @@ use crate::auth::CurrentTerminal;
 use crate::error::ApiError;
 use crate::AppState;
 
+mod tools;
+
 pub(super) const PATH: &str = "/mcp";
 /// How long a request's body may take to arrive.
 pub(super) const BODY_TIME: Duration = Duration::from_secs(5);
@@ -36,6 +38,7 @@ const MAX_ID: usize = 200;
 const NOT_JSON: i32 = -32700;
 const NO_REQUEST: i32 = -32600;
 const NO_METHOD: i32 = -32601;
+const NO_PARAMS: i32 = -32602;
 
 /// Lets a request in if there is a place for it, after its credential was checked and
 /// before its body is read.
@@ -105,6 +108,20 @@ struct InitializeParams {
     version: String,
 }
 
+#[derive(Deserialize)]
+struct Call<'a> {
+    #[serde(borrow)]
+    params: CallParams<'a>,
+}
+
+#[derive(Deserialize)]
+struct CallParams<'a> {
+    #[serde(borrow)]
+    name: Cow<'a, str>,
+    #[serde(borrow, default)]
+    arguments: Option<&'a RawValue>,
+}
+
 #[derive(Serialize)]
 struct Answer {
     jsonrpc: &'static str,
@@ -122,8 +139,8 @@ enum Outcome {
 
 /// Answers one message. What is wrong with it is said without quoting it.
 pub(super) async fn answer(
-    State(_state): State<AppState>,
-    _terminal: CurrentTerminal,
+    State(state): State<AppState>,
+    terminal: CurrentTerminal,
     body: Bytes,
 ) -> Result<Response, ApiError> {
     let refused = |code, message| {
@@ -151,7 +168,20 @@ pub(super) async fn answer(
             Outcome::Result(initialized(asked))
         }
         "ping" => Outcome::Result(json!({})),
-        "tools/list" => Outcome::Result(json!({ "tools": [] })),
+        "tools/list" => Outcome::Result(json!({ "tools": tools::list() })),
+        "tools/call" => {
+            let result = match serde_json::from_slice::<Call>(&body) {
+                Ok(Call { params }) => {
+                    tools::call(&state, &terminal, &params.name, params.arguments).await?
+                }
+                Err(_) => None,
+            };
+            let unknown = Outcome::Error {
+                code: NO_PARAMS,
+                message: "there is no such tool here",
+            };
+            result.map_or(unknown, Outcome::Result)
+        }
         _ => Outcome::Error {
             code: NO_METHOD,
             message: "there is no such method here",
@@ -177,5 +207,6 @@ fn initialized(asked: Option<Initialize>) -> Value {
         "protocolVersion": version,
         "capabilities": { "tools": {} },
         "serverInfo": { "name": "triple-c-memory", "version": env!("CARGO_PKG_VERSION") },
+        "instructions": tools::INSTRUCTIONS,
     })
 }

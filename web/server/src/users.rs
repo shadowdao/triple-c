@@ -205,6 +205,22 @@ pub async fn withdraw(
     token::revoke_all(tx, id).await
 }
 
+/// The same as [`label`] in a query, of the user with this name in it.
+macro_rules! called {
+    ($user:literal) => {
+        concat!(
+            "coalesce(nullif(",
+            $user,
+            ".email, ''), nullif(",
+            $user,
+            ".display_name, ''), ",
+            $user,
+            ".subject)"
+        )
+    };
+}
+pub(crate) use called;
+
 /// What a user is called on screen and in the activity log.
 pub fn label(email: Option<String>, display_name: Option<String>, subject: String) -> String {
     [email, display_name]

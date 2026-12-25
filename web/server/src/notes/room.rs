@@ -48,6 +48,14 @@ pub struct Work {
     _place: OwnedSemaphorePermit,
 }
 
+impl Work {
+    /// Saves what was done. If the database does not say that it did, nobody knows.
+    pub async fn commit(self) -> Result<(), ApiError> {
+        let done = self.tx.commit().await.context("cannot save a note");
+        done.map_err(busy_or)
+    }
+}
+
 impl Room {
     /// A place for a request of `owner`'s agents, until this is dropped.
     pub(crate) async fn enter(&self, owner: Uuid) -> Result<Taken, ApiError> {

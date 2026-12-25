@@ -193,9 +193,13 @@ macro_rules! columns {
 /// after `$2`: the same rule as in [`secrets::usable_by`].
 macro_rules! usable {
     () => {
-        "coalesce(b.user_id = u.id
-             OR (NOT u.blocked AND u.last_sign_in > $2
-                 AND (b.scope = 'global' OR t.oidc_group = ANY(u.groups))), false)"
+        concat!(
+            "coalesce(b.user_id = u.id OR (",
+            $crate::teams::may_share!("$2"),
+            " AND (b.scope = 'global' OR ",
+            $crate::teams::is_member!(),
+            ")), false)"
+        )
     };
 }
 

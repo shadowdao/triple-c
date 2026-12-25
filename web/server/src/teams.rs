@@ -9,6 +9,21 @@ use uuid::Uuid;
 use crate::auth::Principal;
 use crate::error::ApiError;
 
+/// Whether the user `u` is in the team `t`.
+macro_rules! is_member {
+    () => {
+        "(t.oidc_group = ANY(u.groups))"
+    };
+}
+/// Whether the user `u` may use anything at all that is shared, if they signed in after
+/// the parameter that is named: see [`crate::secrets::SHARED_FOR`].
+macro_rules! may_share {
+    ($after:literal) => {
+        concat!("(NOT u.blocked AND u.last_sign_in > ", $after, ")")
+    };
+}
+pub(crate) use {is_member, may_share};
+
 #[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
 pub struct Team {
     pub id: Uuid,

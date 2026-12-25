@@ -236,6 +236,9 @@ impl TokenLimit {
 
 /// The limit on what a person's agents ask at `/mcp`, all of them together.
 pub struct NotesLimit {
+    /// Uses of a tool: 60 a minute, of which 20 can be changes.
+    calls: Mutex<Counts<Uuid>>,
+    changes: Mutex<Counts<Uuid>>,
     /// Requests of whatever sort: 300 a minute. Each terminal that opens sends about
     /// five before anything is asked for.
     requests: Mutex<Counts<Uuid>>,
@@ -245,6 +248,8 @@ impl Default for NotesLimit {
     fn default() -> NotesLimit {
         NotesLimit {
             requests: Mutex::new(Counts::new(300, MINUTE)),
+            calls: Mutex::new(Counts::new(60, MINUTE)),
+            changes: Mutex::new(Counts::new(20, MINUTE)),
         }
     }
 }
@@ -253,6 +258,20 @@ impl NotesLimit {
     /// Counts a request, or says how long to wait.
     pub(super) fn request(&self, owner: Uuid, now: Instant) -> Result<(), Duration> {
         locked(&self.requests).spend(owner, now)
+    }
+
+    /// The same for the use of a tool. One that is refused does not count.
+    pub(super) fn call(&self, owner: Uuid, is_change: bool, now: Instant) -> Result<(), Duration> {
+        // Held to the end, or two at once could both be the last.
+        let mut changes = locked(&self.changes);
+        if let Some(wait) = changes.wait(&owner, now).filter(|_| is_change) {
+            return Err(wait);
+        }
+        locked(&self.calls).spend(owner, now)?;
+        if is_change {
+            changes.add(owner, now);
+        }
+        Ok(())
     }
 }
 
