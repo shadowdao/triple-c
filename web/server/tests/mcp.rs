@@ -15,8 +15,11 @@ use chrono::{TimeDelta, Utc};
 use http_body::Frame;
 use serde_json::{json, Value};
 use sqlx::PgPool;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
 use triple_c_web::auth::{terminal, Access};
 use triple_c_web::routes::{router, router_from, table};
+use triple_c_web::serve::serve;
 use triple_c_web::AppState;
 use uuid::Uuid;
 
@@ -197,6 +200,49 @@ async fn an_id_is_a_short_text_or_a_whole_number() {
     // Without one it is a notification, which has no answer.
     let reply = agent.send(r#"{"jsonrpc":"2.0","method":"ping"}"#).await;
     assert_eq!((reply.status, reply.body.len()), (StatusCode::ACCEPTED, 0));
+
+    common::drop_test_db(pool).await;
+}
+
+/// Idle agents would else hold the places that one address has.
+#[tokio::test]
+async fn the_connection_is_closed_after_each_answer() {
+    let pool = common::test_db().await;
+    let router = router(common::state_at(pool.clone(), "http://localhost"));
+    let ann = add_user(&pool, "ann", false, &[]).await;
+    let agent = Agent::new(&router, &pool, ann).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(serve(
+        listener,
+        router,
+        std::future::pending(),
+        std::future::ready(()),
+        // Longer than anything here takes: it is not what ends the connection.
+        Duration::from_secs(60),
+        Duration::ZERO,
+    ));
+    let body = message("ping", json!({})).to_string();
+    let right = format!("Bearer {}", agent.credential);
+    for (authorization, status) in [(&*right, "200 OK"), ("Bearer no", "401 Unauthorized")] {
+        let mut stream = TcpStream::connect(address).await.unwrap();
+        let request = format!(
+            "POST /mcp HTTP/1.1\r\nHost: localhost\r\nAuthorization: {authorization}\r\n\
+             Content-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut answer = String::new();
+        let closed = stream.read_to_string(&mut answer);
+        let closed = tokio::time::timeout(Duration::from_secs(20), closed).await;
+        closed.expect("it is still connected").unwrap();
+        assert!(
+            answer.starts_with(&format!("HTTP/1.1 {status}")),
+            "{answer}"
+        );
+        assert!(answer.contains("\r\nconnection: close\r\n"), "{answer}");
+    }
+    server.abort();
 
     common::drop_test_db(pool).await;
 }

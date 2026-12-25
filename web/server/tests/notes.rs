@@ -825,6 +825,78 @@ async fn a_persons_agents_share_60_calls_a_minute_and_20_changes() {
     common::drop_test_db(pool).await;
 }
 
+/// 20 terminals of four people, on notes that all match, while the pages are used.
+#[tokio::test]
+async fn twenty_terminals_at_once_leave_room_for_the_pages() {
+    let (pool, router) = service().await;
+    let dev = add_team(&pool, "Dev", "dev", None).await;
+    let mut agents = Vec::new();
+    let mut people = Vec::new();
+    for n in 0..4 {
+        let user = add_user(&pool, &format!("user {n}"), false, &["dev"]).await;
+        for _ in 0..5 {
+            agents.push(Agent::new(&router, &pool, user).await);
+        }
+        people.push(user);
+    }
+    sqlx::query(
+        "INSERT INTO notes (id, team_id, title, text, by_agent, created_at, changed_at)
+         SELECT gen_random_uuid(), $1, 'server ' || n, repeat('server config error ', 800), true,
+             now(), now()
+         FROM generate_series(1, 300) n",
+    )
+    .bind(dev)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let words = json!({ "words": "server config error" });
+    let searches = agents.iter().map(|agent| async {
+        let mut found = 0;
+        for _ in 0..3 {
+            let reply = agent.call("search_notes", words.clone()).await;
+            match reply.status {
+                StatusCode::OK => {
+                    assert_eq!(told(&reply).found().len(), notes::MOST);
+                    found += 1;
+                }
+                // On a machine that is slow. Whoever is not served is told to come back.
+                StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE => {
+                    assert!(reply.headers.contains_key(header::RETRY_AFTER));
+                }
+                status => panic!("{status}: {}", reply.text()),
+            }
+        }
+        found
+    });
+    let session = common::Client::signed_in(&router, &pool, people[0]).await;
+    let pages = async {
+        let mut in_use = 0;
+        for _ in 0..30 {
+            assert_eq!(session.get("/api/me").await.status, StatusCode::OK);
+            let of_agents: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM pg_stat_activity
+                 WHERE application_name = current_setting('application_name')
+                     AND query LIKE 'WITH words%' AND state <> 'idle'",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            in_use = in_use.max(of_agents);
+        }
+        in_use
+    };
+    let searches = futures_util::future::join_all(searches);
+    let (found, in_use) = tokio::join!(searches, pages);
+    assert!(found.iter().sum::<i32>() > 0);
+    assert!(
+        in_use <= 2,
+        "agents have {in_use} connections to the database"
+    );
+
+    common::drop_test_db(pool).await;
+}
+
 /// As bytes, with what takes the most of them.
 #[tokio::test]
 async fn the_largest_answers_are_at_most_128_kib() {

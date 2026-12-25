@@ -12,10 +12,11 @@ use axum::body::{Body, Bytes};
 use axum::http::{header, Method, Request, StatusCode};
 use http_body::Frame;
 use triple_c_web::memory::BODY;
-use triple_c_web::routes::{router, SECRET_BODY};
+use triple_c_web::routes::{router, JSON_BODY, SECRET_BODY};
 
 mod common;
 
+use common::notes::Agent;
 use common::{add_user, send, Client, COOKIE, ORIGIN};
 
 static HELD: AtomicUsize = AtomicUsize::new(0);
@@ -133,5 +134,42 @@ async fn a_body_takes_no_more_than_was_counted_for_it() {
         eprintln!("{path} {expected}: {} KiB", peak / 1024);
         assert!(peak < BODY * SECRET_BODY, "{path} {expected}: {peak}");
     }
+
+    // The same for an agent's, with the answer: the note as it is now, which is as large.
+    let agent = ann_agent(&router, &pool).await;
+    let text = "\"\\".repeat(8 * 1024);
+    let note = serde_json::json!({ "title": "note", "text": text });
+    let id = agent.tool("write_note", note).await.done()["id"].clone();
+    let escaped: String = "ä"
+        .repeat(8 * 1024)
+        .encode_utf16()
+        .map(|c| format!("\\u{c:04x}"))
+        .collect();
+    let body = format!(
+        r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"write_note","arguments":{{"id":{id},"version":9,"text":"{escaped}"}}}}}}"#
+    );
+    let shortest = format!("[{}0]", "0,".repeat(JSON_BODY / 2 - 2));
+    for (body, expected) in [(body, StatusCode::OK), (shortest, StatusCode::BAD_REQUEST)] {
+        assert!(body.len() <= JSON_BODY);
+        let body = Pieces {
+            rest: body.into(),
+            size: 1000,
+            ends: true,
+        };
+        let request = agent.request(Body::new(body));
+        let before = HELD.load(Relaxed);
+        PEAK.store(before, Relaxed);
+        let reply = send(&router, request).await;
+        let peak = PEAK.load(Relaxed) - before;
+        assert_eq!(reply.status, expected, "{}", reply.text());
+        eprintln!("/mcp {expected}: {} KiB", peak / 1024);
+        // The body's room, and that of an answer.
+        assert!(peak < BODY * JSON_BODY + 512 * 1024, "{expected}: {peak}");
+    }
     common::drop_test_db(pool).await;
+}
+
+async fn ann_agent(router: &axum::Router, pool: &sqlx::PgPool) -> Agent {
+    let owner = add_user(pool, "agents", false, &[]).await;
+    Agent::new(router, pool, owner).await
 }
