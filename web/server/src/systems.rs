@@ -225,6 +225,8 @@ pub struct Listed {
     /// Whether it had a machine that is not let in any more, and nothing could
     /// enrol as it now.
     pub is_shut_out: bool,
+    /// What was chosen for its terminals, which may be gone. `None` for Claude.
+    pub backend_id: Option<Uuid>,
 }
 
 /// The systems of `user`, by name, or `only` one of them. An admin too gets only
@@ -235,7 +237,7 @@ pub async fn list(
     only: Option<SystemId>,
 ) -> Result<Vec<Listed>> {
     sqlx::query_as(
-        "SELECT s.id, s.name, s.created_at,
+        "SELECT s.id, s.name, s.created_at, s.backend_id,
                 (SELECT max(last_seen_at) FROM credentials WHERE system_id = s.id) AS last_seen,
                 EXISTS (SELECT FROM credentials WHERE system_id = s.id)
                 AND NOT EXISTS (SELECT FROM credentials
@@ -292,6 +294,21 @@ pub async fn create(
             .context("cannot create a system")
             .into()
     })
+}
+
+/// Chooses the backend of the system's terminals, or Claude.
+pub async fn set_backend(
+    tx: &mut Transaction<'_, Postgres>,
+    system: SystemId,
+    backend: Option<Uuid>,
+) -> Result<()> {
+    sqlx::query("UPDATE systems SET backend_id = $2 WHERE id = $1")
+        .bind(system)
+        .bind(backend)
+        .execute(&mut **tx)
+        .await
+        .context("cannot choose a system's backend")?;
+    Ok(())
 }
 
 /// Makes a token that lets one machine enrol as this system, and cancels the

@@ -6,7 +6,8 @@ use axum::http::{Method, StatusCode};
 use chrono::Utc;
 use serde_json::{json, Value};
 use tracing::Level;
-use triple_c_web::injection;
+use triple_c_web::injection::{self, Choice};
+use triple_c_web::terminals::Kind;
 use uuid::Uuid;
 
 mod common;
@@ -38,7 +39,16 @@ async fn values_are_in_no_log_error_or_debug_text() {
         let reply = ann.send(Method::POST, "/api/secrets", Some(body)).await;
         ids.push(serde_json::from_value(reply.json()["id"].clone()).unwrap());
     }
-    let new = json!({ "name": "box", "size_id": site.size, "secret_ids": ids, "script": "make" });
+    let backend = json!({
+        "scope": "user", "kind": "ollama_cloud", "name": "cloud", "model": "m",
+        "key": format!("{MARKER}-backend"),
+    });
+    let backend = ann.send(Method::POST, "/api/backends", Some(backend));
+    let backend = backend.await.json()["id"].clone();
+    let new = json!({
+        "name": "box", "size_id": site.size, "secret_ids": ids, "script": "make",
+        "backend_id": backend,
+    });
     // The set-up terminal is tried in vain, too.
     site.setup.fake.tmux().broken = Some("new-session");
     let reply = ann.send(Method::POST, "/api/systems", Some(new)).await;
@@ -65,11 +75,28 @@ async fn values_are_in_no_log_error_or_debug_text() {
         assert_eq!(reply.status, status);
         answers += reply.text();
     }
-    let given = injection::for_terminal(site.state(), site.setup.ann, system, Utc::now()).await;
+    let given = injection::for_terminal(
+        site.state(),
+        site.setup.ann,
+        system,
+        Kind::Bash,
+        Choice::OfSystem,
+        Utc::now(),
+    )
+    .await;
     let given = given.unwrap();
-    assert!(given.env.iter().any(|pair| pair.contains(MARKER)));
+    let key = format!("ANTHROPIC_AUTH_TOKEN={MARKER}-backend");
+    assert!(given.env.iter().any(|pair| **pair == key));
     tracing::info!("{given:?} {given:#?}");
     answers += ann.get(&format!("/api/systems/{id}/secrets")).await.text();
+    // A key that cannot be opened is reported.
+    sqlx::query("UPDATE backends SET address = 'https://192.0.2.7', kind = 'ollama'")
+        .execute(site.pool())
+        .await
+        .unwrap();
+    let reply = ann.send(Method::POST, &path, Some(terminal)).await;
+    assert_eq!(reply.status, StatusCode::CONFLICT);
+    answers += reply.text();
 
     assert!(site
         .setup
@@ -81,6 +108,7 @@ async fn values_are_in_no_log_error_or_debug_text() {
         .contains(MARKER));
     let text = log.take();
     assert!(text.contains("Injected"), "nothing was logged");
+    assert!(text.contains("cannot open backend"), "nothing was logged");
     assert!(!text.contains(MARKER), "it is in the log");
     assert!(!answers.contains(MARKER), "{answers}");
     for table in [
@@ -89,6 +117,7 @@ async fn values_are_in_no_log_error_or_debug_text() {
         "systems",
         "system_secrets",
         "secrets",
+        "backends",
         "machines",
     ] {
         let rows = format!("SELECT coalesce(jsonb_agg(to_jsonb(t)), '[]') FROM {table} t");

@@ -7,6 +7,7 @@ use axum::extract::{FromRequest, FromRequestParts, Path, Request};
 use axum::http::request::Parts;
 use axum::Json;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Deserializer};
 use uuid::Uuid;
 
 use crate::error::ApiError;
@@ -54,6 +55,14 @@ fn refused(rejection: &JsonRejection) -> ApiError {
     )
 }
 
+/// For a field that may be `null` or left out, which are not the same: with
+/// `default` beside it, `None` is one that was left out.
+pub fn present<'de, T: Deserialize<'de>, D: Deserializer<'de>>(
+    field: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(field).map(Some)
+}
+
 /// The parameters of a query string. Of two with one name, the last counts.
 pub fn parameters(query: Option<String>) -> HashMap<String, String> {
     url::form_urlencoded::parse(query.unwrap_or_default().as_bytes())
@@ -63,7 +72,7 @@ pub fn parameters(query: Option<String>) -> HashMap<String, String> {
 
 const MAX_NAME: usize = 100;
 
-/// The name of a team or a secret, without the spaces around it, so that two
+/// The name of a team, a secret or a backend, without the spaces around it, so that two
 /// names that look the same are the same.
 pub fn name(given: &str) -> Result<String, ApiError> {
     // Control characters stay, to be refused.

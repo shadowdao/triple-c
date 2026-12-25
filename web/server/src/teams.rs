@@ -88,8 +88,8 @@ pub async fn require_manager(
     Ok(team)
 }
 
-/// The team with this id, whose row stays locked until `tx` ends: no secret
-/// can be added to it in the meantime.
+/// The team with this id, whose row stays locked until `tx` ends: no secret or
+/// backend can be added to it in the meantime.
 pub async fn find_for_update(tx: &mut Transaction<'_, Postgres>, id: Uuid) -> Result<Option<Team>> {
     sqlx::query_as("SELECT id, name, oidc_group, manager_group FROM teams WHERE id = $1 FOR UPDATE")
         .bind(id)
@@ -133,7 +133,16 @@ pub async fn secrets(tx: &mut Transaction<'_, Postgres>, id: Uuid) -> Result<i64
         .context("cannot count a team's secrets")
 }
 
-/// The database refuses to delete a team that has secrets.
+/// How many backends the team has.
+pub async fn backends(tx: &mut Transaction<'_, Postgres>, id: Uuid) -> Result<i64> {
+    sqlx::query_scalar("SELECT count(*) FROM backends WHERE team_id = $1")
+        .bind(id)
+        .fetch_one(&mut **tx)
+        .await
+        .context("cannot count a team's backends")
+}
+
+/// The database refuses to delete a team that has secrets or backends.
 pub async fn delete(tx: &mut Transaction<'_, Postgres>, id: Uuid) -> Result<()> {
     sqlx::query("DELETE FROM teams WHERE id = $1")
         .bind(id)

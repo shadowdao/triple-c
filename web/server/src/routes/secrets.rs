@@ -94,14 +94,18 @@ pub async fn list(
 
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum ScopeName {
+pub(super) enum ScopeName {
     Global,
     Team,
     /// Always the caller: a request cannot name another user.
     User,
 }
 
-fn scope(name: ScopeName, team_id: Option<Uuid>, caller: Uuid) -> Result<Scope, ApiError> {
+pub(super) fn scope(
+    name: ScopeName,
+    team_id: Option<Uuid>,
+    caller: Uuid,
+) -> Result<Scope, ApiError> {
     match (name, team_id) {
         (ScopeName::Global, None) => Ok(Scope::Global),
         (ScopeName::Team, Some(id)) => Ok(Scope::Team(id)),

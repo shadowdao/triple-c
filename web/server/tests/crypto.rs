@@ -91,6 +91,36 @@ async fn check_key_refuses_secrets_without_a_key_check() {
     common::drop_test_db(pool).await;
 }
 
+/// Without keys there is nothing that another master key could not open.
+#[tokio::test]
+async fn check_key_refuses_keys_of_backends_without_a_key_check() {
+    let pool = common::test_db().await;
+    sqlx::query(
+        "INSERT INTO backends (id, scope, kind, name, address, model)
+         VALUES (gen_random_uuid(), 'global', 'ollama', 'one', 'http://127.0.0.1:1', 'm')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let sealer = Sealer::new(&[7; 32]);
+    check_key(&pool, &sealer).await.unwrap();
+    for query in [
+        "DELETE FROM key_check",
+        "UPDATE backends SET sealed = '\\x01'",
+    ] {
+        sqlx::query(query).execute(&pool).await.unwrap();
+    }
+
+    let error = refusal(&pool, &sealer).await;
+
+    assert!(
+        error.contains("TCW_MASTER_KEY cannot be verified"),
+        "{error}"
+    );
+    assert_eq!(stored_check(&pool).await, None);
+    common::drop_test_db(pool).await;
+}
+
 /// The service's port is taken, so a check made only after listening, or not
 /// made at all, shows up as a failure to listen instead of serving forever.
 #[tokio::test]

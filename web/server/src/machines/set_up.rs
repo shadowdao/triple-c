@@ -19,10 +19,11 @@ use super::work::{internal, note, noted, MachineWork, Tried};
 use crate::activity::{self, Entry, Outcome};
 use crate::agent::AgentError;
 use crate::error::ApiError;
+use crate::git_access;
+use crate::injection::{self, Choice};
 use crate::jobs::{self, Job, JobKind, Next, Running, StepError, To};
 use crate::systems::{System, SystemId};
 use crate::terminals::{self, Kind, TerminalId, MOST_PER_SYSTEM};
-use crate::{git_access, injection};
 
 /// The step's name.
 pub const SET_UP: &str = "set_up";
@@ -36,6 +37,7 @@ const TRIES: &str = "set_up_tries";
 const TERMINAL: &str = "set_up_terminal";
 /// What it goes without, for the case that the answer to its start is lost.
 const GIT_PROBLEM: &str = "set_up_git_problem";
+const BACKEND_PROBLEM: &str = "set_up_backend_problem";
 /// What the log of activity says of one that was not waited for.
 const GAVE_WAY: &str = "something else was asked for, so the set-up was not waited for";
 /// Why the last of them failed.
@@ -181,8 +183,11 @@ pub struct Last {
     pub at: DateTime<Utc>,
     /// The one that was started. `None` if it was given up.
     pub terminal: Option<Uuid>,
-    /// Why it was given up, or what it goes without.
+    /// Why it was given up, or why it goes without the git secrets.
     pub problem: Option<String>,
+    /// Why it goes without the system's backend.
+    #[serde(default)]
+    pub backend_problem: Option<String>,
 }
 
 impl Last {
@@ -237,6 +242,13 @@ struct NotYet {
     error: ApiError,
 }
 
+/// The set-up terminal, and why it goes without the git secrets or the backend.
+struct Started {
+    terminal: TerminalId,
+    git: Option<String>,
+    backend: Option<String>,
+}
+
 impl NotYet {
     /// Nothing was changed on the system.
     fn unsent(error: impl Into<ApiError>) -> NotYet {
@@ -284,33 +296,34 @@ impl MachineWork {
             return Ok(next.into());
         }
         let tries: u32 = noted(job, TRIES).unwrap_or(0);
-        let (terminal, problem) = match self.start_set_up(job, &system, &wanted).await {
-            Ok((terminal, problem)) => (Some(terminal), problem),
-            Err(why) => {
-                let timing = self.state().machine_timing;
-                let mut reason = why.reason();
-                if why.is_last {
-                    reason = noted(job, PROBLEM).unwrap_or(reason);
-                } else if why.counts {
-                    note(job, PROBLEM, &reason);
-                } else {
-                    note(job, TRIES, &tries);
+        let (terminal, problem, backend_problem) =
+            match self.start_set_up(job, &system, &wanted).await {
+                Ok(started) => (Some(started.terminal), started.git, started.backend),
+                Err(why) => {
+                    let timing = self.state().machine_timing;
+                    let mut reason = why.reason();
+                    if why.is_last {
+                        reason = noted(job, PROBLEM).unwrap_or(reason);
+                    } else if why.counts {
+                        note(job, PROBLEM, &reason);
+                    } else {
+                        note(job, TRIES, &tries);
+                    }
+                    // Those that count are few, whatever the time.
+                    let is_over = why.is_last || !why.counts && job.step_age() >= timing.set_up;
+                    if !is_over {
+                        job.save().await?;
+                        return match why.error {
+                            ApiError::Internal(_) => Err(internal(why.error)),
+                            _ if why.is_open => Err(StepError::Retry(reason)),
+                            _ => Ok(To::Again(timing.look).into()),
+                        };
+                    }
+                    let (job, system) = (job.id.0, job.system.0);
+                    tracing::warn!("job {job}: system {system} goes without its set-up terminal");
+                    (None, Some(reason), None)
                 }
-                // Those that count are few, whatever the time.
-                let is_over = why.is_last || !why.counts && job.step_age() >= timing.set_up;
-                if !is_over {
-                    job.save().await?;
-                    return match why.error {
-                        ApiError::Internal(_) => Err(internal(why.error)),
-                        _ if why.is_open => Err(StepError::Retry(reason)),
-                        _ => Ok(To::Again(timing.look).into()),
-                    };
-                }
-                let (job, system) = (job.id.0, job.system.0);
-                tracing::warn!("job {job}: system {system} goes without its set-up terminal");
-                (None, Some(reason))
-            }
-        };
+            };
         let entry = Entry {
             actor: job.actor.clone(),
             action: "create_terminal",
@@ -325,6 +338,7 @@ impl MachineWork {
             at: Utc::now(),
             terminal: terminal.map(|terminal| terminal.0),
             problem,
+            backend_problem,
         };
         let mut tx = self.begin().await?;
         last.save(&mut tx, system.id).await.map_err(internal)?;
@@ -343,7 +357,7 @@ impl MachineWork {
         job: &mut Running,
         system: &System,
         wanted: &SetUp,
-    ) -> Result<(TerminalId, Option<String>), NotYet> {
+    ) -> Result<Started, NotYet> {
         let state = self.state();
         let _turn = state.terminals.turn(system.id).await;
         let agent = state.hub.agent(system.id).map_err(NotYet::unsent)?;
@@ -351,7 +365,11 @@ impl MachineWork {
         let earlier: Option<Uuid> = noted(job, TERMINAL);
         if let Some(earlier) = earlier.map(TerminalId) {
             if there.iter().any(|terminal| terminal.id == earlier) {
-                return Ok((earlier, noted(job, GIT_PROBLEM)));
+                return Ok(Started {
+                    terminal: earlier,
+                    git: noted(job, GIT_PROBLEM),
+                    backend: noted(job, BACKEND_PROBLEM),
+                });
             }
         }
         let tries: u32 = noted(job, TRIES).unwrap_or(0);
@@ -365,7 +383,9 @@ impl MachineWork {
             let reason = format!("there are already {MOST_PER_SYSTEM} terminals on this system");
             return Err(NotYet::unsent(ApiError::Conflict(reason)));
         }
-        let given = injection::for_terminal(state, system.owner_id, system.id, Utc::now()).await;
+        let (owner, kind, now) = (system.owner_id, Kind::Setup, Utc::now());
+        let given =
+            injection::for_terminal(state, owner, system.id, kind, Choice::OfSystem, now).await;
         let mut given = given.map_err(NotYet::unsent)?;
         let repos = match wanted.repos.is_empty() {
             true => String::new(),
@@ -384,11 +404,17 @@ impl MachineWork {
         let problem = git_access::sync(&agent, &given.git).await;
         let problem = problem.map_err(NotYet::asked)?.map(String::from);
         note(job, GIT_PROBLEM, &problem);
+        let backend = given.backend_problem.map(String::from);
+        note(job, BACKEND_PROBLEM, &backend);
         job.act_now().await.map_err(lost)?;
         let created = terminals::create(&agent, terminal, Kind::Setup, NAME, &given).await;
         created.map_err(NotYet::asked)?;
         job.answered();
-        Ok((terminal, problem))
+        Ok(Started {
+            terminal,
+            git: problem,
+            backend,
+        })
     }
 }
 

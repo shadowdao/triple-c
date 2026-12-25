@@ -21,9 +21,9 @@ mod variable;
 pub use value::SecretValue;
 pub use variable::{variable_rule, VariableRule, CREDENTIAL_ENDINGS};
 
-/// How long after signing in a user may use shared secrets: their groups are
+/// How long after signing in a user may use shared secrets and backends: their groups are
 /// read at sign-in alone, so they may have left since.
-const SHARED_FOR: TimeDelta = TimeDelta::days(7);
+pub(crate) const SHARED_FOR: TimeDelta = TimeDelta::days(7);
 
 /// The most secrets a user may have of their own.
 pub const MAX_OWN: i64 = 200;
@@ -58,7 +58,7 @@ impl Scope {
         }
     }
 
-    fn user_id(self) -> Option<Uuid> {
+    pub(crate) fn user_id(self) -> Option<Uuid> {
         match self {
             Scope::User(id) => Some(id),
             _ => None,

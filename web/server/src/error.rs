@@ -17,6 +17,9 @@ pub enum ApiError {
     Unauthenticated,
     Invalid(String),
     Conflict(String),
+    /// A terminal's backend cannot be used, for this reason. With a code, so that
+    /// a page can offer another.
+    BackendUnavailable(&'static str),
     TooLarge,
     Timeout,
     /// Over a limit that has room again after this long.
@@ -61,6 +64,10 @@ impl IntoResponse for ApiError {
             ApiError::TooMany(wait) => Some(wait.as_secs_f64().ceil().max(1.0) as u64),
             _ => None,
         };
+        let code = match self {
+            ApiError::BackendUnavailable(_) => Some("backend_unavailable"),
+            _ => None,
+        };
         let (status, message) = match self {
             ApiError::NotFound => (StatusCode::NOT_FOUND, "not found".into()),
             ApiError::Forbidden => (StatusCode::FORBIDDEN, "forbidden".into()),
@@ -68,6 +75,7 @@ impl IntoResponse for ApiError {
             ApiError::Unauthenticated => (StatusCode::UNAUTHORIZED, "not signed in".into()),
             ApiError::Invalid(message) => (StatusCode::BAD_REQUEST, message),
             ApiError::Conflict(message) => (StatusCode::CONFLICT, message),
+            ApiError::BackendUnavailable(message) => (StatusCode::CONFLICT, message.into()),
             ApiError::TooLarge => (
                 StatusCode::PAYLOAD_TOO_LARGE,
                 "the request is too large".into(),
@@ -95,7 +103,11 @@ impl IntoResponse for ApiError {
             }
         };
         let wait = wait.map(|seconds| [(header::RETRY_AFTER, seconds.to_string())]);
-        (status, wait, Json(serde_json::json!({ "error": message }))).into_response()
+        let mut body = serde_json::json!({ "error": message });
+        if let Some(code) = code {
+            body["code"] = code.into();
+        }
+        (status, wait, Json(body)).into_response()
     }
 }
 

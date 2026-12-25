@@ -2,7 +2,8 @@
 //!
 //! The owner chooses secrets for each system; required ones come by
 //! themselves. What was chosen is only a wish: at the start of each terminal
-//! the database is asked what the owner may use at that moment.
+//! the database is asked what the owner may use at that moment. The same holds
+//! for the backend, which decides whether what signs Claude in is given at all.
 //!
 //! **A value leaves this service in one way: in the environment of the request
 //! that starts a terminal**, or of the one that writes git's file. It is never
@@ -13,18 +14,21 @@ use std::fmt;
 
 use anyhow::{anyhow, Context, Result};
 use chrono::{DateTime, Utc};
+use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 use sqlx::{PgExecutor, Postgres, Transaction};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::agent::AgentError;
+use crate::backends;
 use crate::error::ApiError;
 use crate::git_access::{self, GitLogin};
 use crate::memory::{NoPlace, Taken};
 use crate::secrets::{self, variable_rule, Scope, SecretStore, SecretValue, SecretView};
 use crate::secrets::{VariableRule, MAX_CHOSEN};
 use crate::systems::SystemId;
+use crate::terminals::Kind;
 use crate::AppState;
 
 /// The most that all values of a terminal can be together, as JSON writes them:
@@ -40,6 +44,10 @@ pub struct Injected {
     pub env: Vec<Zeroizing<String>>,
     pub git: Vec<GitLogin>,
     pub withheld: Vec<Withheld>,
+    /// What the backend is called. `None` for Claude.
+    pub backend: Option<String>,
+    /// Why the one that was chosen is not given.
+    pub backend_problem: Option<&'static str>,
     /// Until this is dropped.
     _room: Option<Taken>,
 }
@@ -50,6 +58,7 @@ impl fmt::Debug for Injected {
             .field("env", &self.env.len())
             .field("git", &self.git.len())
             .field("withheld", &self.withheld)
+            .field("backend_problem", &self.backend_problem)
             .finish()
     }
 }
@@ -75,6 +84,72 @@ pub struct Listed {
     pub remark: Option<&'static str>,
 }
 
+/// Which backend a new terminal is to have.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Choice {
+    #[default]
+    OfSystem,
+    Claude,
+    Is(Uuid),
+}
+
+/// `"claude"`, or an ID. No `null`, which elsewhere is Claude: here it could be
+/// meant for the system's.
+impl<'de> Deserialize<'de> for Choice {
+    fn deserialize<D: Deserializer<'de>>(text: D) -> Result<Choice, D::Error> {
+        match &*String::deserialize(text)? {
+            "claude" => Ok(Choice::Claude),
+            id => Uuid::parse_str(id)
+                .map(Choice::Is)
+                .map_err(serde::de::Error::custom),
+        }
+    }
+}
+
+/// The backend that was chosen, as it is now.
+enum Backend {
+    Claude,
+    Other {
+        name: String,
+        variables: Vec<(&'static str, Zeroizing<String>)>,
+    },
+    /// It cannot be used, for this reason. Nothing takes its place.
+    Gone(&'static str),
+}
+
+/// What no secret may set in a terminal with another backend than Claude: all
+/// that a backend sets, and what would sign in somewhere else, or send the
+/// backend's key or the user's code there. In capitals; the case does not count.
+pub const RESERVED_BY_BACKEND: [&str; 20] = [
+    "ANTHROPIC_BASE_URL",
+    "ANTHROPIC_AUTH_TOKEN",
+    "ANTHROPIC_MODEL",
+    "ANTHROPIC_DEFAULT_OPUS_MODEL",
+    "ANTHROPIC_DEFAULT_SONNET_MODEL",
+    "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+    "ANTHROPIC_DEFAULT_FABLE_MODEL",
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_CUSTOM_HEADERS",
+    "ANTHROPIC_UNIX_SOCKET",
+    "CLAUDE_CODE_API_BASE_URL",
+    "CLAUDE_CODE_OAUTH_TOKEN",
+    "CLAUDE_CODE_USE_ANTHROPIC_AWS",
+    "CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD",
+    "CLAUDE_CODE_USE_BEDROCK",
+    "CLAUDE_CODE_USE_FOUNDRY",
+    "CLAUDE_CODE_USE_GATEWAY",
+    "CLAUDE_CODE_USE_GATEWAY_AUTH",
+    "CLAUDE_CODE_USE_MANTLE",
+    "CLAUDE_CODE_USE_VERTEX",
+];
+
+/// The same whether there never was one, it was removed, or it is not for this
+/// user: that is not for them to know.
+const NO_BACKEND: &str = "the backend that was chosen was removed, or you cannot use it at the \
+                          moment; choose another";
+const UNREADABLE_BACKEND: &str =
+    "the key of the backend cannot be read: save it again, or choose another backend";
+const NOT_CLAUDE: &str = "another backend than Claude is chosen";
 const NOT_USABLE: &str = "you cannot use it at the moment";
 const SHARED_BEDROCK: &str = "a shared AWS credential for Bedrock is not given to systems";
 const RESERVED: &str = "nobody may set its variable";
@@ -145,19 +220,21 @@ fn rank(secret: &SecretView) -> (u8, &str, Uuid) {
 }
 
 /// Says of each secret that was chosen for a system of `owner` or is required
-/// whether a terminal gets it that starts at `now`, and gives those to `given`
+/// whether a terminal with this backend gets it that starts at `now`, and gives those to `given`
 /// if there is one. Of values it holds one at a time otherwise.
 async fn judge(
     state: &AppState,
     owner: Uuid,
     system: SystemId,
     now: DateTime<Utc>,
+    backend: &Backend,
     mut given: Option<&mut Injected>,
 ) -> Result<Vec<Listed>, ApiError> {
     for round in 1.. {
         let given = given.as_deref_mut();
-        let judged = judge_once(state, owner, system, now, given, round == ROUNDS).await?;
-        if let Some(listed) = judged {
+        let is_last = round == ROUNDS;
+        let judged = judge_once(state, owner, system, now, backend, given, is_last);
+        if let Some(listed) = judged.await? {
             return Ok(listed);
         }
     }
@@ -182,6 +259,7 @@ async fn judge_once(
     owner: Uuid,
     system: SystemId,
     now: DateTime<Utc>,
+    backend: &Backend,
     mut given: Option<&mut Injected>,
     is_last: bool,
 ) -> Result<Option<Vec<Listed>>, ApiError> {
@@ -198,12 +276,13 @@ async fn judge_once(
     let mut taken = HashSet::new();
     let mut logins: Vec<(String, String)> = Vec::new();
     let mut is_signed_in = false;
-    let (mut size, mut size_of_git) = (0, 0);
+    let (mut size, mut size_of_git) = (backend.size(), 0);
     for secret in wanted {
         let names = variables(&secret.kind, &secret.meta);
         let names: Vec<String> = names.iter().map(|n| n.to_ascii_uppercase()).collect();
         let login = git_login(&secret);
         let mut withheld = never(&secret)
+            .or_else(|| backend.keeps_out(&names).then_some(NOT_CLAUDE))
             .or_else(|| (signs_in(&secret) && is_signed_in).then_some(SAME_ACCOUNT))
             .or_else(|| {
                 let is_taken = names.iter().any(|name| taken.contains(name));
@@ -339,21 +418,20 @@ pub async fn listed(
     system: SystemId,
     now: DateTime<Utc>,
 ) -> Result<Vec<Listed>, ApiError> {
-    judge(state, owner, system, now, None).await
+    let (_, chosen) = owned(state, owner, system).await?;
+    let backend = find_backend(state, owner, chosen, now).await?;
+    judge(state, owner, system, now, &backend, None).await
 }
 
-/// What a terminal on this system is given that starts at `now`. Ask right
-/// before it starts, and once for each. Not found if the system is not
-/// `owner`'s, and forbidden while they are blocked. What does not go together
-/// or does not fit is withheld: that never keeps a terminal from starting.
-pub async fn for_terminal(
+/// Whether the owner of the system is blocked, and which backend it has. Not
+/// found if it is not `owner`'s.
+async fn owned(
     state: &AppState,
     owner: Uuid,
     system: SystemId,
-    now: DateTime<Utc>,
-) -> Result<Injected, ApiError> {
-    let is_blocked: Option<bool> = sqlx::query_scalar(
-        "SELECT u.blocked FROM systems s JOIN users u ON u.id = s.owner_id
+) -> Result<(bool, Option<Uuid>), ApiError> {
+    let found: Option<(bool, Option<Uuid>)> = sqlx::query_as(
+        "SELECT u.blocked, s.backend_id FROM systems s JOIN users u ON u.id = s.owner_id
          WHERE s.id = $1 AND s.owner_id = $2",
     )
     .bind(system)
@@ -361,11 +439,96 @@ pub async fn for_terminal(
     .fetch_optional(&state.pool)
     .await
     .context("cannot look up a system's owner")?;
-    if is_blocked.ok_or(ApiError::NotFound)? {
+    found.ok_or(ApiError::NotFound)
+}
+
+/// What becomes of the choice for a terminal of `owner` that starts at `now`.
+async fn find_backend(
+    state: &AppState,
+    owner: Uuid,
+    chosen: Option<Uuid>,
+    now: DateTime<Utc>,
+) -> Result<Backend, ApiError> {
+    let Some(id) = chosen else {
+        return Ok(Backend::Claude);
+    };
+    // In one look, so that key and address belong together.
+    let found = backends::usable_by(&state.pool, owner, now, Some(id)).await?;
+    let Some(usable) = found.into_iter().next() else {
+        return Ok(Backend::Gone(NO_BACKEND));
+    };
+    match usable.variables(&state.sealer) {
+        Ok(variables) => Ok(Backend::Other {
+            name: usable.backend.name,
+            variables,
+        }),
+        Err(error) => {
+            tracing::warn!("a terminal goes without its backend: {error:#}");
+            Ok(Backend::Gone(UNREADABLE_BACKEND))
+        }
+    }
+}
+
+impl Backend {
+    /// How much of the room for all values it takes.
+    fn size(&self) -> usize {
+        let Backend::Other { variables, .. } = self else {
+            return 0;
+        };
+        let each = variables.iter();
+        each.map(|(name, value)| name.len() + 1 + json_size(value))
+            .sum()
+    }
+
+    /// Whether a terminal goes without the secret that sets these variables, in
+    /// capitals, because of this backend. What signs Claude in sets some of them.
+    /// Also if the backend is gone: then Claude must not take its place.
+    fn keeps_out(&self, names: &[String]) -> bool {
+        let is_reserved = |name: &String| RESERVED_BY_BACKEND.contains(&&**name);
+        !matches!(self, Backend::Claude) && names.iter().any(is_reserved)
+    }
+}
+
+/// What a terminal on this system is given that starts at `now`. Ask right
+/// before it starts, and once for each. Not found if the system is not
+/// `owner`'s, and forbidden while they are blocked. What does not go together
+/// or does not fit is withheld: that never keeps a terminal from starting.
+///
+/// A backend that cannot be used does, if it is to run Claude: anything else
+/// would send the user's code where they did not choose. Others start without,
+/// and with [`Injected::backend_problem`].
+pub async fn for_terminal(
+    state: &AppState,
+    owner: Uuid,
+    system: SystemId,
+    kind: Kind,
+    choice: Choice,
+    now: DateTime<Utc>,
+) -> Result<Injected, ApiError> {
+    let (is_blocked, of_system) = owned(state, owner, system).await?;
+    if is_blocked {
         return Err(ApiError::Forbidden);
     }
+    let chosen = match choice {
+        Choice::OfSystem => of_system,
+        Choice::Claude => None,
+        Choice::Is(id) => Some(id),
+    };
+    let backend = find_backend(state, owner, chosen, now).await?;
+    if let (Backend::Gone(reason), Kind::Claude) = (&backend, kind) {
+        return Err(ApiError::BackendUnavailable(reason));
+    }
     let mut injected = Injected::default();
-    judge(state, owner, system, now, Some(&mut injected)).await?;
+    judge(state, owner, system, now, &backend, Some(&mut injected)).await?;
+    match backend {
+        Backend::Claude => {}
+        Backend::Other { name, variables } => {
+            let pairs = variables.iter().map(|(name, value)| pair(name, value));
+            injected.env.extend(pairs);
+            injected.backend = Some(name);
+        }
+        Backend::Gone(reason) => injected.backend_problem = Some(reason),
+    }
     Ok(injected)
 }
 

@@ -21,6 +21,7 @@ use crate::serve::Peer;
 use crate::AppState;
 
 mod activity;
+mod backends;
 pub(crate) mod connect;
 mod extract;
 mod finish;
@@ -277,6 +278,40 @@ pub fn table() -> Vec<Route> {
                 delete(secrets::delete),
             )
         },
+        route(
+            Method::GET,
+            "/api/backends",
+            Access::SignedIn,
+            get(backends::list),
+        ),
+        Route {
+            body_limit: JSON_BODY,
+            ..route(
+                Method::POST,
+                "/api/backends",
+                Access::SignedIn,
+                post(backends::create),
+            )
+        },
+        Route {
+            object: true,
+            body_limit: JSON_BODY,
+            ..route(
+                Method::PUT,
+                "/api/backends/{id}",
+                Access::SignedIn,
+                put(backends::update),
+            )
+        },
+        Route {
+            object: true,
+            ..route(
+                Method::DELETE,
+                "/api/backends/{id}",
+                Access::SignedIn,
+                delete(backends::delete),
+            )
+        },
         // The page asks these two by itself, to show what has changed.
         Route {
             is_use: false,
@@ -419,6 +454,16 @@ pub fn table() -> Vec<Route> {
                 "/api/systems/{id}/secrets",
                 Access::SignedIn,
                 put(systems::choose_secrets),
+            )
+        },
+        Route {
+            object: true,
+            body_limit: JSON_BODY,
+            ..route(
+                Method::PUT,
+                "/api/systems/{id}/backend",
+                Access::SignedIn,
+                put(systems::choose_backend),
             )
         },
         Route {
