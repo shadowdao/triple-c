@@ -873,6 +873,36 @@ async fn two_that_take_turns_do_not_push_out_what_another_agent_wrote() {
     common::drop_test_db(pool).await;
 }
 
+/// The price of the test before this one: whoever has the most loses the first. The
+/// alternatives that were tried would have cost another agent its only good text.
+#[tokio::test]
+async fn an_agent_with_many_versions_is_thinned_out_to_as_many_as_the_others_have() {
+    let (pool, router) = service().await;
+    let ann = add_user(&pool, "ann", false, &[]).await;
+    let many = Agent::new(&router, &pool, ann).await;
+    let others = [
+        Agent::new(&router, &pool, ann).await,
+        Agent::new(&router, &pool, ann).await,
+    ];
+    let id = many.write("Note", "of many 0").await;
+    for n in 1..20 {
+        earlier(&pool, id, TimeDelta::days(1)).await;
+        write_next(&many, &pool, id, &format!("of many {n}")).await;
+    }
+    earlier(&pool, id, TimeDelta::days(1)).await;
+
+    for n in 0..50 {
+        write_next(&others[n % 2], &pool, id, &format!("in turn {n}")).await;
+    }
+    let kept = texts(&pool, id).await;
+    assert_eq!(kept.len(), 20);
+    let of_many: Vec<_> = kept.iter().filter(|t| t.starts_with("of many")).collect();
+    assert_eq!(of_many.len(), 7, "{kept:?}");
+    assert_eq!(of_many[6], "of many 19");
+
+    common::drop_test_db(pool).await;
+}
+
 #[tokio::test]
 async fn hourly_changes_for_three_days_leave_something_of_each_day() {
     let (pool, router) = service().await;

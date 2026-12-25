@@ -25,6 +25,8 @@ const SPANS: [i64; 3] = [60 * 60, 24 * 60 * 60, 7 * 24 * 60 * 60];
 /// 1. Of the terminal that wrote the most of them, or of all that wrote as many. So one
 ///    or a few that write often push out only what they wrote themselves. About twenty
 ///    that write once each can still push out what another agent wrote.
+///    And who wrote many is thinned out until it has about as many as each of the
+///    others, however long ago it wrote them. Its newest stays.
 ///    1. Of the hour in which the most of these were replaced, the oldest but the first.
 ///    2. If each hour has only one, the same with days, and then with weeks.
 ///    3. The oldest.

@@ -101,7 +101,7 @@ with other words. If it comes, only with a server that an admin sets up.
   for each person's agents, 20 of them changes; 20 open proposals.
 - **History:** 20 versions, for 90 days, with who, which terminal and when. Changes from one terminal within an hour keep only the version before the first. Of more than 20, those of the terminal that
   wrote the most are thinned out: first within the hour that has the most, then within a day, then a week. So an agent, or a few that take turns, push out only what they wrote themselves. About twenty different terminals that
-  each change the note can still push out what another agent wrote; that seems acceptable. What the note said before the present agent began goes only after all other agents' versions, and what a person wrote only if nothing else is left. If all 20 are a person's, what agents write between is not kept, and only a further change by the person removes the oldest.
+  each change the note can still push out what another agent wrote; that seems acceptable. And an agent that wrote many versions is thinned out to about as many as each of the others has, its newest among them: of 20 from separate days about 7 stay once two others take turns. What the note said before the present agent began goes only after all other agents' versions, and what a person wrote only if nothing else is left. If all 20 are a person's, what agents write between is not kept, and only a further change by the person removes the oldest.
 - **The activity log** has publishing, changing and deleting of a team's notes, deleting for good and export, with IDs and never a title or text. What agents write is in the notes' history.
 - What Claude reads goes to the backend of that terminal, as everything else there does.
 
