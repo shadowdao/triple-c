@@ -188,6 +188,25 @@ pub(crate) async fn guard(
     Ok(next.run(request).await)
 }
 
+/// The session that a request to a public route comes with, and its user unless it
+/// is over. `None` without one.
+pub(crate) async fn whoever_it_is(
+    state: &AppState,
+    request: &Parts,
+) -> Result<Option<(SessionToken, Option<CurrentUser>)>, ApiError> {
+    let config = &state.config;
+    let Some(token) = session::from_headers(&request.headers, &config.public_url) else {
+        return Ok(None);
+    };
+    let max_age = config.session_max_age;
+    let mut user = session::peek(&state.pool, &token, max_age, Utc::now()).await?;
+    if let Some(user) = &mut user {
+        let proxies = &config.trusted_proxies;
+        user.address = client_address::from_request(&request.extensions, &request.headers, proxies);
+    }
+    Ok(Some((token, user)))
+}
+
 /// Whether another site could do harm by making a browser send this.
 fn needs_origin(request: &Request) -> bool {
     asks_for_websocket(request.headers())

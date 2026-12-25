@@ -49,14 +49,25 @@ pub(super) struct Receiver {
 }
 
 impl Receiver {
-    /// `None` if these are no such keys.
+    /// `None` if these are no such keys: 65 and 16 bytes, filled up with `=` as they
+    /// should be or not at all.
     pub(super) fn new(key: &str, auth: &str) -> Option<Receiver> {
-        let read = |text: &str| URL_SAFE_NO_PAD.decode(text.trim_end_matches('=')).ok();
-        let key = read(key).filter(|key| key.len() == 65)?;
+        fn read(text: &str, fill: &str, length: usize) -> Option<Vec<u8>> {
+            let bytes = text.strip_suffix(fill).unwrap_or(text);
+            let bytes = (bytes.len() == length).then_some(bytes)?;
+            URL_SAFE_NO_PAD.decode(bytes).ok()
+        }
         Some(Receiver {
-            key: PublicKey::from_sec1_bytes(&key).ok()?,
-            auth: read(auth)?.try_into().ok()?,
+            key: PublicKey::from_sec1_bytes(&read(key, "=", 87)?).ok()?,
+            auth: read(auth, "==", 22)?.try_into().ok()?,
         })
+    }
+
+    /// The two that it was made of, always written in the same way.
+    pub(super) fn keys(&self) -> (String, String) {
+        let key = self.key.to_sec1_point(false);
+        let write = |bytes: &[u8]| URL_SAFE_NO_PAD.encode(bytes);
+        (write(key.as_bytes()), write(&self.auth))
     }
 
     /// `text`, for this browser alone.
@@ -225,6 +236,34 @@ mod tests {
             .unwrap();
         let cipher = Aes128Gcm::new((&key).into());
         cipher.decrypt((&nonce).into(), encrypted).unwrap()
+    }
+
+    #[test]
+    fn keys_are_taken_as_browsers_write_them_and_no_longer() {
+        let secret = new_secret().unwrap();
+        let point = secret.public_key().to_sec1_point(false);
+        let key = URL_SAFE_NO_PAD.encode(point.as_bytes());
+        let auth = URL_SAFE_NO_PAD.encode([9; 16]);
+        for (more, and) in [("", ""), ("=", "=="), ("", "=="), ("=", "")] {
+            let one = Receiver::new(&format!("{key}{more}"), &format!("{auth}{and}"));
+            assert_eq!(one.unwrap().keys(), (key.clone(), auth.clone()));
+        }
+        let many = "=".repeat(60_000);
+        for (more, and) in [
+            ("==", ""),
+            ("", "="),
+            ("", "==="),
+            ("A", ""),
+            ("", "AA"),
+            (&*many, ""),
+            ("", &*many),
+        ] {
+            let one = Receiver::new(&format!("{key}{more}"), &format!("{auth}{and}"));
+            assert!(one.is_none(), "{more:.5} {and:.5}");
+        }
+        assert!(Receiver::new("", "").is_none());
+        // Not cut between two characters.
+        assert!(Receiver::new(&"é".repeat(44), &auth).is_none());
     }
 
     #[test]

@@ -379,7 +379,7 @@ fn read_line(line: &str) -> Option<Terminal> {
 /// A name without control characters, no longer than `max`, and without a `;`
 /// or `\` at its end: tmux takes an argument that ends in `;` for the end of a
 /// command.
-fn clean_name(name: &str, max: usize) -> Option<String> {
+pub(crate) fn clean_name(name: &str, max: usize) -> Option<String> {
     let name: String = name.chars().filter(|c| !c.is_control()).take(max).collect();
     let is_end = |c: char| c == ';' || c == '\\' || c.is_whitespace();
     let name = name.trim_start().trim_end_matches(is_end);

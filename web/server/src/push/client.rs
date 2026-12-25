@@ -14,11 +14,12 @@ use super::devices::Target;
 use super::hosts::Finder;
 use super::words::Message;
 
-/// How long the whole of it may take.
-const LIMIT: Duration = Duration::from_secs(10);
 /// How long a push service keeps it for a browser that it cannot reach. Later
 /// nobody wants to hear of it.
 const GOOD_FOR: Duration = Duration::from_secs(10 * 60);
+/// The longest that a push service can have it wait. What is new meanwhile waits
+/// too.
+const LONGEST_PAUSE: Duration = Duration::from_secs(60 * 60);
 
 const TTL: HeaderName = HeaderName::from_static("ttl");
 const URGENCY: HeaderName = HeaderName::from_static("urgency");
@@ -38,10 +39,10 @@ pub(super) enum Answer {
 pub(super) struct Client(reqwest::Client);
 
 impl Client {
-    /// `ca` is only for tests.
-    pub(super) fn new(finder: Finder, ca: Option<&str>) -> Result<Client> {
+    /// `limit` is how long the whole of one may take. `ca` is only for tests.
+    pub(super) fn new(finder: Finder, ca: Option<&str>, limit: Duration) -> Result<Client> {
         let mut http = reqwest::Client::builder()
-            .timeout(LIMIT)
+            .timeout(limit)
             .https_only(true)
             // It would look up the address itself, and could be any.
             .no_proxy()
@@ -99,7 +100,7 @@ impl Client {
 /// How long to wait, if it was said in seconds.
 fn wait(header: Option<&header::HeaderValue>) -> Duration {
     let seconds = header.and_then(|value| value.to_str().ok()?.parse::<u32>().ok());
-    Duration::from_secs(seconds.unwrap_or(0).into())
+    Duration::from_secs(seconds.unwrap_or(0).into()).min(LONGEST_PAUSE)
 }
 
 /// What makes the push service replace one that has not arrived yet. It can be
@@ -107,4 +108,26 @@ fn wait(header: Option<&header::HeaderValue>) -> Duration {
 fn topic(device: Uuid, tag: &str) -> String {
     let hash = Sha256::digest(format!("{device}:{tag}"));
     URL_SAFE_NO_PAD.encode(&hash[..24])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_push_service_can_have_it_wait_for_an_hour_at_most() {
+        for (said, expected) in [
+            ("0", 0),
+            ("120", 120),
+            ("3600", 3600),
+            ("3601", 3600),
+            ("4294967295", 3600),
+            ("99999999999", 0),
+            ("Fri, 25 Dec 2026 00:00:00 GMT", 0),
+        ] {
+            let header = header::HeaderValue::from_static(said);
+            assert_eq!(wait(Some(&header)).as_secs(), expected, "{said}");
+        }
+        assert_eq!(wait(None), Duration::ZERO);
+    }
 }

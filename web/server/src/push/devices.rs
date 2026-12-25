@@ -14,11 +14,16 @@ use super::hosts::{self, Service};
 use crate::auth::CurrentUser;
 use crate::crypto::Sealer;
 use crate::error::ApiError;
+use crate::users;
 
 /// The most that a user can have.
 pub const MOST_PER_USER: i64 = 10;
 /// How long a browser is told that nobody has opened a page in.
 const KEPT: TimeDelta = TimeDelta::days(60);
+
+/// What one takes as it is looked up: sealed, where some characters of its address
+/// take two, and the address once more as it was read.
+pub(super) const SIZE: usize = 3 * hosts::LONGEST_ADDRESS + 1024;
 
 /// What a browser gives to whoever may send to it.
 #[derive(Clone, Serialize, Deserialize)]
@@ -49,7 +54,7 @@ impl Subscription {
     }
 
     /// Says which of its parts is wrong, and never what it was.
-    pub fn check(&self, added: &[String]) -> Result<(), ApiError> {
+    pub fn check(&self, added: &[String]) -> Result<Checked, ApiError> {
         if hosts::service(&self.endpoint, added).is_none() {
             return Err(ApiError::Invalid(
                 "this browser's push service is not one that this service sends to; an admin can \
@@ -57,14 +62,23 @@ impl Subscription {
                     .into(),
             ));
         }
-        if self.target(added).is_none() {
+        let Some(target) = self.target(added) else {
             return Err(ApiError::Invalid(
                 "p256dh and auth must be the keys that the browser gave".into(),
             ));
-        }
-        Ok(())
+        };
+        let (p256dh, auth) = target.receiver.keys();
+        Ok(Checked(Subscription {
+            endpoint: target.url.into(),
+            p256dh,
+            auth,
+        }))
     }
 }
+
+/// One that may be kept: written anew from what was read, so that the same browser
+/// is always the same, and no longer than it has to be.
+pub struct Checked(Subscription);
 
 fn hash(endpoint: &str) -> Vec<u8> {
     Sha256::digest(endpoint.as_bytes()).to_vec()
@@ -105,10 +119,50 @@ pub async fn list(pool: &PgPool, user: Uuid, now: DateTime<Utc>) -> Result<Vec<L
     .context("cannot list devices")
 }
 
-/// Whether [`add`] made another one.
+/// Whether [`add`] made another one, and who had this browser before.
 pub struct Added {
     pub id: Uuid,
     pub is_new: bool,
+    pub lost: Option<Lost>,
+}
+
+/// Somebody whose device it was until somebody else used that browser.
+pub struct Lost {
+    pub device: Uuid,
+    pub user: Uuid,
+    pub label: String,
+}
+
+#[derive(sqlx::FromRow)]
+struct Before {
+    device: Uuid,
+    id: Uuid,
+    email: Option<String>,
+    display_name: Option<String>,
+    subject: String,
+}
+
+/// Takes the browser from everybody but `user`.
+async fn take_from_others(
+    tx: &mut Transaction<'_, Postgres>,
+    endpoint: &[u8],
+    user: Uuid,
+) -> Result<Option<Lost>> {
+    let before: Option<Before> = sqlx::query_as(
+        "DELETE FROM devices d USING users u
+         WHERE d.endpoint_hash = $1 AND d.user_id <> $2 AND u.id = d.user_id
+         RETURNING d.id AS device, u.id, u.email, u.display_name, u.subject",
+    )
+    .bind(endpoint)
+    .bind(user)
+    .fetch_optional(&mut **tx)
+    .await
+    .context("cannot take a device from somebody")?;
+    Ok(before.map(|one| Lost {
+        device: one.device,
+        user: one.id,
+        label: users::label(one.email, one.display_name, one.subject),
+    }))
 }
 
 /// Adds the browser that `user` asks with, or changes what it was added with.
@@ -118,7 +172,7 @@ pub async fn add(
     tx: &mut Transaction<'_, Postgres>,
     sealer: &Sealer,
     user: &CurrentUser,
-    subscription: &Subscription,
+    Checked(subscription): &Checked,
     name: &str,
     choices: Choices,
     now: DateTime<Utc>,
@@ -127,17 +181,14 @@ pub async fn add(
     let plain = serde_json::to_vec(subscription).context("cannot seal a device")?;
     let plain = Zeroizing::new(plain);
     // A browser is one person's: whoever used it before is not told there any more.
-    // And what is too old makes room.
-    sqlx::query(
-        "DELETE FROM devices
-         WHERE endpoint_hash = $1 AND user_id <> $2 OR user_id = $2 AND visited_at <= $3",
-    )
-    .bind(&endpoint)
-    .bind(user.id)
-    .bind(now - KEPT)
-    .execute(&mut **tx)
-    .await
-    .context("cannot make room for a device")?;
+    let lost = take_from_others(tx, &endpoint, user.id).await?;
+    // What is too old makes room.
+    sqlx::query("DELETE FROM devices WHERE user_id = $1 AND visited_at <= $2")
+        .bind(user.id)
+        .bind(now - KEPT)
+        .execute(&mut **tx)
+        .await
+        .context("cannot make room for a device")?;
     let own: Vec<(Uuid, Vec<u8>)> =
         sqlx::query_as("SELECT id, endpoint_hash FROM devices WHERE user_id = $1")
             .bind(user.id)
@@ -179,6 +230,7 @@ pub async fn add(
     Ok(Added {
         id,
         is_new: known.is_none(),
+        lost,
     })
 }
 
@@ -186,7 +238,7 @@ pub async fn add(
 pub enum Visit {
     Known(Uuid),
     /// It was another user's, who is not told here any more.
-    OfAnother,
+    OfAnother(Lost),
     Unknown,
 }
 
@@ -198,7 +250,7 @@ pub async fn visit(
     endpoint: &str,
     now: DateTime<Utc>,
 ) -> Result<Visit> {
-    let endpoint = hash(endpoint);
+    let endpoint = Url::parse(endpoint).map_or_else(|_| hash(endpoint), |url| hash(url.as_str()));
     let known: Option<Uuid> = sqlx::query_scalar(
         "UPDATE devices SET session_hash = $3, visited_at = $4
          WHERE endpoint_hash = $1 AND user_id = $2 AND visited_at > $5 RETURNING id",
@@ -214,15 +266,14 @@ pub async fn visit(
     if let Some(id) = known {
         return Ok(Visit::Known(id));
     }
-    let gone = sqlx::query("DELETE FROM devices WHERE endpoint_hash = $1")
+    let lost = take_from_others(tx, &endpoint, user.id).await?;
+    // Their own, if it is too old.
+    sqlx::query("DELETE FROM devices WHERE endpoint_hash = $1")
         .bind(&endpoint)
         .execute(&mut **tx)
         .await
         .context("cannot remove a device")?;
-    Ok(match gone.rows_affected() {
-        0 => Visit::Unknown,
-        _ => Visit::OfAnother,
-    })
+    Ok(lost.map_or(Visit::Unknown, Visit::OfAnother))
 }
 
 /// Whether this user has such a device, which now wants that.
@@ -374,7 +425,35 @@ pub fn name(agent: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use base64::Engine;
+
     use super::*;
+
+    /// The bound on memory counts on it.
+    #[test]
+    fn a_device_takes_no_more_than_is_counted() {
+        let keys = |c: u8| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([c; 16]);
+        let secret = super::super::crypt::new_secret().unwrap();
+        let point =
+            p256::elliptic_curve::sec1::ToSec1Point::to_sec1_point(&secret.public_key(), false);
+        let key = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(point.as_bytes());
+        // Written in JSON each of these takes two.
+        let start = "https://fcm.googleapis.com/?";
+        let endpoint = format!(
+            "{start}{}",
+            "\\".repeat(hosts::LONGEST_ADDRESS - start.len())
+        );
+        let one = Subscription {
+            endpoint,
+            p256dh: key,
+            auth: keys(1),
+        };
+        let Checked(kept) = one.check(&[]).ok().unwrap();
+        let written = serde_json::to_vec(&kept).unwrap().len();
+        assert!(written > 2 * hosts::LONGEST_ADDRESS - 100);
+        let sealed = written + 100;
+        assert!(sealed + kept.endpoint.len() + size_of::<Device>() + size_of::<Row>() <= SIZE);
+    }
 
     #[test]
     fn a_device_is_called_by_its_browser_and_system() {

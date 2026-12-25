@@ -18,7 +18,7 @@ use uuid::Uuid;
 
 use crate::hub::{MOST_CONNECTIONS, MOST_STREAMS, MOST_TERMINALS};
 use crate::push::{MOST_SENT, SENT, WAITING};
-use crate::reports::{KEPT, LOOK, MOST_KEPT, MOST_LOOKS};
+use crate::reports::{JUST_OPENED, KEPT, LOOK, MOST_KEPT, MOST_LOOKS};
 use crate::systems::SystemId;
 
 const KIB: usize = 1 << 10;
@@ -101,6 +101,7 @@ const HEAP: usize = MOST_STREAMS * (STREAM + REQUEST)
     + MOST_LARGE * LARGE
     + (MOST_PLAIN + MORE_FROM_HERE) * PLAIN
     + MOST_KEPT * KEPT
+    + JUST_OPENED
     + MOST_LOOKS * LOOK
     + MOST_SENT * SENT
     + WAITING

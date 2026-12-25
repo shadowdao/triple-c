@@ -123,16 +123,28 @@ impl Known {
         self.news.note(what, self.since, is_new, now, hold);
     }
 
-    /// What is so now and is to be told, or was in one of these batches.
-    fn news(&self, batches: Option<&RangeInclusive<u64>>) -> Option<Kind> {
+    /// What is so now and held for long enough, and with which batch it was told if
+    /// it was.
+    fn now(&self) -> Option<(Kind, Option<u64>)> {
         let last = self.news.last.as_ref()?;
-        let is_asked = match (batches, last.batch) {
-            (None, None) => true,
-            (Some(batches), Some(batch)) => batches.contains(&batch),
-            _ => false,
-        };
         let is_so = !last.is_over && last.is_ripe && Kind::of(self.state) == Some(last.kind);
-        (is_asked && is_so).then_some(last.kind)
+        is_so.then_some((last.kind, last.batch))
+    }
+
+    /// What is so now and is to be told.
+    fn news(&self) -> Option<Kind> {
+        let (kind, batch) = self.now()?;
+        batch.is_none().then_some(kind)
+    }
+
+    /// What was told and is still so, and whether that was in one of these batches.
+    /// Nothing that its owner has seen since.
+    fn told(&self, batches: &RangeInclusive<u64>) -> Option<(Kind, bool)> {
+        let (kind, batch) = self.now()?;
+        let batch = batch.filter(|batch| *batch != NOBODY)?;
+        let is_new = batches.contains(&batch);
+        let is_seen = self.seen.is_some_and(|seen| seen >= self.since);
+        (is_new || !is_seen).then_some((kind, is_new))
     }
 }
 
@@ -140,10 +152,17 @@ impl OfSystem {
     /// When it is to be looked at for the sake of news, if that is sooner: once
     /// more before anything is told, and often as long as that has to wait.
     pub(super) fn due_for_news(&self, timing: &ReportTiming) -> Option<DateTime<Utc>> {
-        let untold = self.terminals.values().filter_map(|t| t.news.untold());
-        let each = untold.map(|thing| match thing.is_ripe {
-            true => self.looked + delta(timing.often),
-            false => (thing.noted + delta(timing.hold)).max(self.looked + delta(timing.tick)),
+        let each = self.terminals.values().filter_map(|known| {
+            let thing = known.news.untold()?;
+            let holds = thing.noted + delta(timing.hold);
+            match thing.is_ripe {
+                // Nobody is told of what is not so any more, or not known.
+                true if Kind::of(known.state) != Some(thing.kind) => None,
+                true => Some(self.looked + delta(timing.often)),
+                // That one look could not say how it is: the next has time.
+                false if self.looked >= holds => None,
+                false => Some(holds.max(self.looked + delta(timing.tick))),
+            }
         });
         each.min()
     }
@@ -203,7 +222,10 @@ pub struct Item {
     pub kind: Kind,
     pub system: SystemId,
     pub terminal: TerminalId,
+    /// `None` also if only the system says it, where the agent can change it.
     pub name: Option<String>,
+    /// Whether it is of these batches. If not, it was told before.
+    pub is_new: bool,
 }
 
 impl Kept {
@@ -264,7 +286,7 @@ impl Reports {
             }
             let has_any = system.terminals.iter().any(|(terminal, known)| {
                 let place = (*id, *terminal);
-                known.news(None).is_some() && !kept.may_be_seen(owner, place, now, timing)
+                known.news().is_some() && !kept.may_be_seen(owner, place, now, timing)
             });
             if has_any {
                 owners.push(owner);
@@ -292,7 +314,7 @@ impl Reports {
             }
             for (terminal, known) in &system.terminals {
                 let place = (*id, *terminal);
-                let news = known.news(None);
+                let news = known.news();
                 let news = news.filter(|_| !kept.may_be_seen(owner, place, now, timing));
                 taken.extend(news.map(|kind| (place, kind)));
             }
@@ -320,7 +342,8 @@ impl Reports {
         is_told.then_some(batch)
     }
 
-    /// What of these batches is still so, those first that need somebody.
+    /// What was told and is still so, of these batches and before: those first that
+    /// need somebody, and of those what is new. Nothing if nothing is new.
     pub fn still(
         &self,
         owner: Uuid,
@@ -336,17 +359,21 @@ impl Reports {
                 continue;
             }
             for (terminal, known) in &system.terminals {
-                let Some(kind) = known.news(Some(batches)) else {
+                let Some((kind, is_new)) = known.told(batches) else {
                     continue;
                 };
                 let item = Item {
                     kind,
                     system: *id,
                     terminal: *terminal,
-                    name: known.name.clone(),
+                    name: known.name.clone().filter(|_| known.is_named_here),
+                    is_new,
                 };
-                found.push(((kind, known.since, terminal.0), item));
+                found.push(((kind, !is_new, known.since, terminal.0), item));
             }
+        }
+        if !found.iter().any(|(_, item)| item.is_new) {
+            return Vec::new();
         }
         found.sort_unstable_by_key(|(order, _)| *order);
         found.into_iter().map(|(_, item)| item).collect()

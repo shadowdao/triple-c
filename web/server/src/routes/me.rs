@@ -2,14 +2,14 @@
 
 use anyhow::Context;
 use axum::extract::State;
+use axum::http::request::Parts;
 use axum::http::{header, StatusCode};
 use axum::response::{AppendHeaders, IntoResponse};
-use axum::{Extension, Json};
+use axum::Json;
 use serde_json::json;
 
 use crate::activity::{self, Entry, Outcome};
-use crate::auth::session::{self, SessionToken};
-use crate::auth::CurrentUser;
+use crate::auth::{self, session, CurrentUser};
 use crate::error::ApiError;
 use crate::{users, AppState};
 
@@ -32,14 +32,25 @@ pub async fn show(
     })))
 }
 
+/// Works also with a session that is over by itself: then the browser that had it
+/// is still told of agents, which has to end. The cookie proves that it is that
+/// browser, and nobody else can end anything here.
 pub async fn sign_out(
     State(state): State<AppState>,
-    user: CurrentUser,
-    Extension(token): Extension<SessionToken>,
+    request: Parts,
 ) -> Result<impl IntoResponse, ApiError> {
+    let cookie = session::clear_cookie(&state.config.public_url);
+    let done = (
+        StatusCode::NO_CONTENT,
+        AppendHeaders([(header::SET_COOKIE, cookie)]),
+    );
+    let Some((token, user)) = auth::whoever_it_is(&state, &request).await? else {
+        return Ok(done);
+    };
     let mut tx = state.pool.begin().await.context("cannot sign out")?;
     // Another request may have ended it since the check, and recorded that.
-    if session::end(&mut tx, &token).await? {
+    let is_ended = session::end(&mut tx, &token).await?;
+    if let Some(user) = user.filter(|_| is_ended) {
         let entry = Entry {
             actor: user.into(),
             action: "sign_out",
@@ -50,9 +61,5 @@ pub async fn sign_out(
         activity::record(&mut tx, entry).await?;
     }
     tx.commit().await.context("cannot sign out")?;
-    let cookie = session::clear_cookie(&state.config.public_url);
-    Ok((
-        StatusCode::NO_CONTENT,
-        AppendHeaders([(header::SET_COOKIE, cookie)]),
-    ))
+    Ok(done)
 }

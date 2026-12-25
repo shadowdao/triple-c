@@ -51,11 +51,10 @@ pub const MOST_SENT: usize = 4 * MOST_AT_ONCE + hosts::MOST_ADDED * MOST_AT_ONCE
 /// What each takes beside its socket: TLS, the notification, and the headers of
 /// the answer, of which 400 KiB are read at most. Nothing else is read of it.
 pub const SENT: usize = 512 * 1024;
-/// For how many people devices are looked up at once. Each has 10 at most, of up to
-/// 6 KiB as they are read and opened.
+/// For how many people devices are looked up at once. Each has 10 at most.
 const MOST_OWNERS: usize = 16;
 /// What that takes, with what waits to be sent.
-pub const WAITING: usize = QUEUE + MOST_OWNERS * devices::MOST_PER_USER as usize * 6 * 1024;
+pub const WAITING: usize = QUEUE + MOST_OWNERS * devices::MOST_PER_USER as usize * devices::SIZE;
 /// How long the database may take before a notification is given up.
 const LONGEST_QUESTION: Duration = Duration::from_secs(10);
 /// How long a test waits for its turn.
@@ -69,6 +68,8 @@ pub struct PushTiming {
     pub tick: Duration,
     /// How long after each failure it is tried again. After the last it is not.
     pub again: [Duration; 2],
+    /// How long a push service may take.
+    pub limit: Duration,
 }
 
 impl Default for PushTiming {
@@ -76,6 +77,7 @@ impl Default for PushTiming {
         PushTiming {
             tick: Duration::from_secs(1),
             again: [Duration::from_secs(30), Duration::from_secs(120)],
+            limit: Duration::from_secs(10),
         }
     }
 }
@@ -127,7 +129,7 @@ impl Push {
         };
         Ok(Push {
             added,
-            client: Client::new(finder, ca)?,
+            client: Client::new(finder, ca, timing.limit)?,
             sender: OnceCell::new(),
             queue: Queue::default(),
             lanes: std::array::from_fn(|lane| Arc::new(Semaphore::new(places(lane)))),

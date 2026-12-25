@@ -32,7 +32,7 @@ use uuid::Uuid;
 use crate::agent::AgentError;
 use crate::settings;
 use crate::systems::SystemId;
-use crate::terminals::{TerminalId, MOST_PER_SYSTEM};
+use crate::terminals::{self, TerminalId, MAX_NAME, MOST_PER_SYSTEM};
 use crate::AppState;
 use look::{Answer, Event, Hook, Look, Process};
 pub use news::{Batch, Front, Item, Kind};
@@ -58,6 +58,12 @@ const MOST_OF_SYSTEM: usize = 2 * MOST_PER_SYSTEM;
 /// message, and little more.
 pub const MOST_KEPT: usize = 5000;
 pub const KEPT: usize = 1600;
+/// How many are remembered that were opened and not seen yet, which the next look
+/// does, and for how long.
+const MOST_OPENED: usize = 500;
+const OPENED: TimeDelta = TimeDelta::minutes(10);
+/// What they take.
+pub const JUST_OPENED: usize = MOST_OPENED * 512;
 /// The most that a page is told of at once.
 const MOST_SHOWN: usize = 200;
 
@@ -205,6 +211,9 @@ pub struct Overview {
 /// What is remembered of a terminal.
 struct Known {
     name: Option<String>,
+    /// Whether this service gave it that name. Else the system says so, where the
+    /// agent can change it.
+    is_named_here: bool,
     opened: DateTime<Utc>,
     state: State,
     reason: Option<&'static str>,
@@ -285,6 +294,8 @@ struct Kept {
     /// there were with all.
     told: HashMap<Uuid, DateTime<Utc>>,
     batches: u64,
+    /// The names of terminals that were opened and that no look has seen yet.
+    opened: HashMap<(SystemId, TerminalId), (String, DateTime<Utc>)>,
 }
 
 impl Kept {
@@ -446,6 +457,7 @@ impl Known {
     fn new(name: Option<String>, opened: DateTime<Utc>, seen: Option<DateTime<Utc>>) -> Known {
         Known {
             name,
+            is_named_here: false,
             opened,
             state: State::Starting,
             reason: None,
@@ -527,6 +539,7 @@ impl OfSystem {
     fn take(
         &mut self,
         look: &Look,
+        mut name_of: impl FnMut(TerminalId) -> Option<String>,
         keeps: bool,
         room: usize,
         (began, now): (DateTime<Utc>, DateTime<Utc>),
@@ -540,8 +553,8 @@ impl OfSystem {
         self.hung.extend(&look.hung);
         for (id, seen) in &look.terminals {
             if let Some(known) = self.terminals.get_mut(id) {
-                // The service names it once. Whatever changes it later is something
-                // on the system, and could have it say what it likes.
+                // Whatever changes it later is something on the system, and could
+                // have it say what it likes.
                 if known.name.is_none() {
                     known.name.clone_from(&seen.name);
                 }
@@ -565,7 +578,14 @@ impl OfSystem {
             // is later says nothing. tmux knows whole seconds.
             let attached = seen.attached.map(|at| look.time(at, now));
             let attached = attached.filter(|at| *at < began - TimeDelta::seconds(1));
-            let known = Known::new(seen.name.clone(), opened, attached);
+            let given = name_of(*id);
+            let is_named_here = given.is_some();
+            let name = given.or_else(|| seen.name.clone());
+            let known = Known::new(name, opened, attached);
+            let known = Known {
+                is_named_here,
+                ..known
+            };
             self.terminals.insert(*id, known);
         }
         for (id, known) in &mut self.terminals {
@@ -781,7 +801,9 @@ impl Reports {
                 (system.answered, system.misses, system.is_known) = (now, 0, true);
                 let room = MOST_KEPT.saturating_sub(all);
                 let began = kept.began.unwrap_or(now);
-                system.take(&look, keeps, room, (began, now), timing);
+                let opened = &mut kept.opened;
+                let name_of = |terminal| opened.remove(&(id, terminal)).map(|(name, _)| name);
+                system.take(&look, name_of, keeps, room, (began, now), timing);
             }
             // Nobody asked it.
             Err(error) if error.is_out_of_reach() => {}
@@ -804,6 +826,8 @@ impl Reports {
             fronts.retain(|(_, at)| now - *at < delta(timing.page));
             !fronts.is_empty()
         });
+        kept.opened
+            .retain(|_, (_, at)| now - *at < OPENED && *at <= now);
         kept.told
             .retain(|_, at| now - *at < delta(timing.rest) && *at <= now);
         kept.systems.retain(|id, system| {
@@ -863,9 +887,23 @@ impl Reports {
         }
     }
 
+    /// This service opens a terminal, and so knows what it is called whatever the
+    /// system says later. To be told before it is there.
+    pub fn opens(&self, system: SystemId, terminal: TerminalId, name: &str, now: DateTime<Utc>) {
+        let Some(name) = terminals::clean_name(name, MAX_NAME) else {
+            return;
+        };
+        let opened = &mut self.lock().opened;
+        if opened.len() < MOST_OPENED {
+            opened.insert((system, terminal), (name, now));
+        }
+    }
+
     /// The terminal has ended, and its owner knows.
     pub fn closed(&self, system: SystemId, terminal: TerminalId) {
-        if let Some(system) = self.lock().systems.get_mut(&system) {
+        let kept = &mut *self.lock();
+        kept.opened.remove(&(system, terminal));
+        if let Some(system) = kept.systems.get_mut(&system) {
             system.terminals.remove(&terminal);
             // More than that are not there at once.
             if system.is_looking && system.closed.len() < MOST_OF_SYSTEM {

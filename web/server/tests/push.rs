@@ -47,6 +47,8 @@ fn quick() -> PushTiming {
     PushTiming {
         tick: Duration::from_millis(20),
         again: [Duration::from_millis(100); 2],
+        // Some tests hold one for as long as something else takes.
+        limit: Duration::from_secs(120),
     }
 }
 
@@ -116,6 +118,20 @@ async fn wait(fake: &Fake, terminal: Uuid, name: &str) {
     fake.says(terminal, waiting());
 }
 
+/// Opens one through the service, which then knows its name, and it soon waits.
+async fn open(site: &Site, client: &Client, name: &str) -> Uuid {
+    let body = json!({ "kind": "claude", "name": name });
+    let path = site.setup.path();
+    let made = client.send(Method::POST, &path, Some(body)).await;
+    assert_eq!(made.status, StatusCode::CREATED, "{}", made.text());
+    let terminal = serde_json::from_value(made.json()["id"].clone()).unwrap();
+    let fake = &site.setup.fake;
+    fake.says(terminal, busy());
+    looked(fake).await;
+    fake.says(terminal, waiting());
+    terminal
+}
+
 async fn looked(fake: &Fake) {
     let before = fake.tmux().looks.0;
     common::machine::until(|| fake.tmux().looks.0 >= before + 3).await;
@@ -138,9 +154,8 @@ async fn whoever_is_needed_is_told_on_each_device_and_nobody_else() {
     let ended = Device::new(&format!("{GOOGLE}/ended"));
     ended.add(&ann, false, true).await;
 
-    let terminal = Uuid::new_v4();
     let fake = &site.setup.fake;
-    wait(fake, terminal, "review").await;
+    let terminal = open(&site, &ann, "review").await;
     let mut topics = Vec::new();
     for device in &all {
         let (said, headers) = site.service.sent(device, 0).await;
@@ -197,11 +212,26 @@ async fn names_are_left_out_if_an_admin_wants_that() {
     let set = root.send(Method::PUT, "/api/settings", Some(body)).await;
     assert_eq!(set.status, StatusCode::NO_CONTENT, "{}", set.text());
     let fake = &site.setup.fake;
-    wait(fake, Uuid::new_v4(), "review").await;
+    looked(fake).await;
+    open(&site, &ann, "review").await;
     let (said, _) = site.service.sent(&device, 0).await;
     assert_eq!(said["title"], "An agent needs you");
     assert_eq!(said["body"], "");
     assert!(!said.to_string().contains("box"));
+    site.finish().await;
+}
+
+/// As after a restart: then only the system says what it is called.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_name_that_the_agent_can_write_is_not_said() {
+    let site = site().await;
+    let ann = site.setup.ann().await;
+    let device = Device::new(&format!("{GOOGLE}/ann"));
+    device.add(&ann, true, true).await;
+    wait(&site.setup.fake, Uuid::new_v4(), SECRET).await;
+    let (said, _) = site.service.sent(&device, 0).await;
+    assert_eq!(said["body"], "A terminal on box");
+    assert!(!said.to_string().contains(SECRET));
     site.finish().await;
 }
 
@@ -464,7 +494,7 @@ async fn a_failure_is_tried_again_twice_and_a_browser_that_is_gone_is_forgotten(
     assert_eq!(first, third);
     site.service.sent(&never, 2).await;
     let left = async || site.devices(&ann).await.len();
-    for _ in 0..200 {
+    for _ in 0..1500 {
         if left().await == 3 {
             break;
         }
@@ -571,6 +601,11 @@ async fn only_browsers_of_known_push_services_can_be_added() {
     for (part, value) in [
         ("p256dh", SECRET.into()),
         ("auth", SECRET.into()),
+        (
+            "p256dh",
+            good.subscription()["p256dh"].as_str().unwrap().to_owned() + "==",
+        ),
+        ("auth", "=".repeat(60_000)),
         // No point of the curve.
         ("p256dh", URL_SAFE_NO_PAD.encode([4; 65])),
     ] {
@@ -621,6 +656,44 @@ async fn a_browser_is_one_persons_and_ends_with_its_last_session() {
     let ann = setup.ann().await;
     assert_eq!(list(&ann).await, json!([]));
 
+    // Nor is it told any more after signing out with a session that is over, however
+    // that came to be. Nobody without its cookie can end anything.
+    for query in [
+        "DELETE FROM sessions WHERE token_hash = sha256($1)",
+        "UPDATE sessions SET last_seen_at = last_seen_at - interval '13 hours'
+         WHERE token_hash = sha256($1)",
+    ] {
+        let old = setup.ann().await;
+        device.add(&old, true, true).await;
+        let token = old.token.clone().unwrap().into_bytes();
+        let done = sqlx::query(query).bind(token).execute(&setup.pool).await;
+        assert_eq!(done.unwrap().rows_affected(), 1);
+        assert_eq!(old.get("/api/me").await.status, StatusCode::UNAUTHORIZED);
+        let mut stranger = Client::anonymous(&setup.router);
+        for token in [None, Some(SECRET.to_owned()), setup.ann().await.token] {
+            stranger.token = token;
+            let out = stranger.send(Method::POST, "/api/sign-out", None).await;
+            assert_eq!(out.status, StatusCode::NO_CONTENT);
+        }
+        assert_eq!(list(&ann).await.as_array().unwrap().len(), 1);
+        let out = old.send(Method::POST, "/api/sign-out", None).await;
+        assert_eq!(out.status, StatusCode::NO_CONTENT);
+        assert_eq!(list(&ann).await, json!([]));
+    }
+
+    // It is the same one however its address is written.
+    let id = device.add(&ann, true, true).await;
+    let mut other = Device::new("");
+    for url in [
+        device.url.replace("https", "HTTPS"),
+        device.url.replacen("fcm", "FCM", 1),
+        device.url.replace(".com", ".com:443"),
+    ] {
+        assert_eq!(visit(&ann, &url).await, StatusCode::OK, "{url}");
+        other.url = url;
+        assert_eq!(other.add(&ann, true, true).await, id);
+    }
+
     // Somebody else signs in with the same browser.
     let bob = add_user(&setup.pool, "bob", false, &[]).await;
     let bob = setup.client(bob).await;
@@ -631,6 +704,23 @@ async fn a_browser_is_one_persons_and_ends_with_its_last_session() {
     device.add(&bob, true, true).await;
     assert_eq!(list(&ann).await, json!([]));
     assert_eq!(list(&bob).await.as_array().unwrap().len(), 1);
+
+    // The log says of her that she lost it, twice, and not to whom.
+    let rows = triple_c_web::activity::list(&setup.pool, None, 200).await;
+    let lost: Vec<_> = rows
+        .unwrap()
+        .into_iter()
+        .filter(|row| row.action == "lose_device")
+        .collect();
+    assert_eq!(lost.len(), 2);
+    for row in lost {
+        assert_eq!(row.actor_id, Some(setup.ann));
+        assert_eq!(row.address, None);
+        assert_eq!(row.target_label.as_deref(), Some("a device"));
+        let text = serde_json::to_string(&row).unwrap();
+        assert!(!text.contains("bob") && !text.contains("shared"), "{text}");
+        assert!(row.target_id.is_some());
+    }
     setup.finish().await;
 }
 

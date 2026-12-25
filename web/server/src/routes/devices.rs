@@ -13,10 +13,10 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 
 use super::extract::{ApiJson, Id};
-use crate::activity::{self, Entry, Outcome, Target};
+use crate::activity::{self, Actor, Entry, Outcome, Target};
 use crate::auth::{authorize_change, Access, CurrentUser};
 use crate::error::ApiError;
-use crate::push::devices::{self, Choices, Subscription, Visit};
+use crate::push::devices::{self, Choices, Lost, Subscription, Visit};
 use crate::push::{self, Tested};
 use crate::AppState;
 
@@ -47,7 +47,7 @@ pub async fn add(
     headers: HeaderMap,
     ApiJson(new): ApiJson<New>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
-    new.subscription.check(state.push.added())?;
+    let subscription = new.subscription.check(state.push.added())?;
     let agent = headers.get(header::USER_AGENT);
     let agent = agent.and_then(|agent| agent.to_str().ok());
     let name = devices::name(agent.unwrap_or_default());
@@ -58,17 +58,19 @@ pub async fn add(
         needs_you: new.needs_you,
         ended: new.ended,
     };
-    let subscription = &new.subscription;
     let added = devices::add(
         &mut tx,
         &state.sealer,
         &user,
-        subscription,
+        &subscription,
         &name,
         choices,
         Utc::now(),
     );
     let added = added.await?;
+    if let Some(lost) = added.lost {
+        activity::record(&mut tx, lost_entry(lost)).await?;
+    }
     if added.is_new {
         activity::record(&mut tx, entry(user, "add_device", Some(added.id))).await?;
     }
@@ -97,14 +99,18 @@ pub async fn visit(
     let mut tx = state.pool.begin().await.context("cannot note a visit")?;
     let user = authorize_change(&mut tx, &user, Access::SignedIn, None).await?;
     let found = devices::visit(&mut tx, &user, &endpoint, Utc::now()).await?;
-    if let Visit::OfAnother = found {
-        activity::record(&mut tx, entry(user, "remove_device", None)).await?;
-    }
+    let id = match found {
+        Visit::Known(id) => Some(id),
+        Visit::OfAnother(lost) => {
+            activity::record(&mut tx, entry(user, "remove_device", None)).await?;
+            activity::record(&mut tx, lost_entry(lost)).await?;
+            None
+        }
+        Visit::Unknown => None,
+    };
     tx.commit().await.context("cannot note a visit")?;
-    match found {
-        Visit::Known(id) => Ok(Json(json!({ "id": id }))),
-        Visit::OfAnother | Visit::Unknown => Err(ApiError::NotFound),
-    }
+    let id = id.ok_or(ApiError::NotFound)?;
+    Ok(Json(json!({ "id": id })))
 }
 
 pub async fn choose(
@@ -161,6 +167,27 @@ pub async fn test(
         Tested::Busy => Err(ApiError::Unavailable(
             "the push service of the browser is slow just now; try again later",
         )),
+    }
+}
+
+/// For whoever is not told any more in a browser that somebody else uses now. It
+/// says neither who that is nor from where.
+fn lost_entry(lost: Lost) -> Entry {
+    Entry {
+        actor: Actor {
+            id: Some(lost.user),
+            label: lost.label,
+            address: None,
+            token_of: None,
+        },
+        action: "lose_device",
+        target: Some(Target {
+            kind: "device",
+            id: Some(lost.device),
+            label: "a device".into(),
+        }),
+        result: Outcome::Ok,
+        detail: json!({ "reason": "somebody else uses that browser now" }),
     }
 }
 

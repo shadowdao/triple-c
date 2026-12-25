@@ -56,6 +56,10 @@ pub fn service(address: &str, added: &[String]) -> Option<(Url, Service)> {
         return None;
     }
     let url = Url::parse(address).ok()?;
+    // Some characters become three.
+    if url.as_str().len() > LONGEST_ADDRESS {
+        return None;
+    }
     let has_user = !url.username().is_empty() || url.password().is_some();
     // One that is given is never the usual one, or parsing has taken it out.
     if url.scheme() != "https" || url.port().is_some() || has_user || url.fragment().is_some() {
@@ -194,6 +198,17 @@ impl Resolve for Finder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_address_is_as_long_as_it_may_be_also_once_it_is_read() {
+        let long = |c: &str, count| format!("https://fcm.googleapis.com/{}", c.repeat(count));
+        let room = LONGEST_ADDRESS - long("", 0).len();
+        assert!(service(&long("a", room), &[]).is_some());
+        assert!(service(&long("a", room + 1), &[]).is_none());
+        // Each of these becomes three.
+        assert!(service(&long("\"", room / 3), &[]).is_some());
+        assert!(service(&long("\"", room / 3 + 1), &[]).is_none());
+    }
 
     #[test]
     fn only_the_push_services_of_browsers_are_sent_to() {

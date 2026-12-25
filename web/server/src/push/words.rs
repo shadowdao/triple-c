@@ -69,17 +69,23 @@ fn cut(name: &str) -> String {
     }
 }
 
-/// What is said of `items`, of which there is at least one. `systems` are the names
-/// of those that are still this user's, and `named` those that may be named.
+/// What is said of `items`. `systems` are the names of those that are still this
+/// user's, and `named` those that may be named.
+///
+/// One that is new comes alone. Several take the place of the several before them,
+/// so they are all that wait, also those that were told already.
 pub(super) fn of(
     items: &[Item],
     systems: &HashMap<SystemId, String>,
     named: &HashSet<SystemId>,
 ) -> Option<Message> {
-    let items: Vec<&Item> = items
+    let mut items: Vec<&Item> = items
         .iter()
         .filter(|item| systems.contains_key(&item.system))
         .collect();
+    if items.iter().filter(|item| item.is_new).count() < 2 {
+        items.retain(|item| item.is_new);
+    }
     let mut title: Vec<String> = Vec::new();
     for kind in [Kind::NeedsYou, Kind::Failed, Kind::Done] {
         let of_kind = items.iter().filter(|item| item.kind == kind).count();
@@ -127,6 +133,14 @@ mod tests {
             system: SystemId(Uuid::from_u128(1 + n / 10)),
             terminal: TerminalId(Uuid::from_u128(n)),
             name: name.map(Into::into),
+            is_new: true,
+        }
+    }
+
+    fn old(kind: Kind, n: u128, name: Option<&str>) -> Item {
+        Item {
+            is_new: false,
+            ..item(kind, n, name)
         }
     }
 
@@ -182,6 +196,26 @@ mod tests {
             said(&mixed[1..], &[1]).unwrap()["title"],
             "An agent has failed, 2 are done"
         );
+    }
+
+    /// "Several" takes the place of the one before it.
+    #[test]
+    fn several_are_all_that_wait_and_one_is_said_alone() {
+        let mut all = vec![
+            item(Kind::NeedsYou, 1, Some("a")),
+            old(Kind::NeedsYou, 2, Some("b")),
+            old(Kind::Done, 3, Some("c")),
+        ];
+        let one = said(&all, &[1]).unwrap();
+        assert_eq!(one["title"], "An agent needs you");
+        assert_eq!(one["body"], "\"a\" on notebook");
+        assert_eq!(one["tag"], json!(Uuid::from_u128(1)));
+        all.insert(1, item(Kind::NeedsYou, 4, Some("d")));
+        let more = said(&all, &[1]).unwrap();
+        assert_eq!(more["title"], "3 agents need you, 1 is done");
+        let body = "\"a\" on notebook\n\"d\" on notebook\n\"b\" on notebook\nand 1 more";
+        assert_eq!(more["body"], body);
+        assert_eq!(said(&all[2..], &[1]), None);
     }
 
     #[test]

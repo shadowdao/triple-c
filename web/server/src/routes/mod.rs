@@ -309,10 +309,11 @@ pub fn table() -> Vec<Route> {
                 post(devices::test),
             )
         },
+        // Also for whoever has a session that is over.
         route(
             Method::POST,
             "/api/sign-out",
-            Access::SignedIn,
+            Access::Public,
             post(me::sign_out),
         ),
         Route {

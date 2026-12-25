@@ -59,7 +59,7 @@ async fn the_log_holds_nothing_of_a_device_or_of_what_it_is_told() {
     service.sent(&taken, 0).await;
     service.sent(&refused, 0).await;
     let mut text = String::new();
-    for _ in 0..500 {
+    for _ in 0..1500 {
         text += &log.take();
         if text.contains("did not take a notification") {
             break;

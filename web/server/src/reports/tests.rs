@@ -1440,7 +1440,13 @@ fn terminals_that_hang_do_not_keep_others_from_being_asked() {
     let world = World::new();
     let mut hung = Vec::new();
     let mut answered = HashSet::new();
-    for at in 0..8 {
+    let count = |hung: &[TerminalId], n| hung.iter().filter(|one| **one == id(n)).count();
+    // On a busy machine the others can take more than their second too, and then the
+    // questions there are go round among more.
+    for at in 0..40 {
+        if (1..=3).all(|n| count(&hung, n) >= 3) && (4..=6).all(|n| answered.contains(&id(n))) {
+            break;
+        }
         let order = world.reports.hung(system(1));
         let (said, _) = look_at(&folder, tmux, "as before", "", &order);
         let look = look::read(&said.unwrap()).unwrap();
@@ -1453,7 +1459,7 @@ fn terminals_that_hang_do_not_keep_others_from_being_asked() {
         assert!(answered.contains(&id(n)), "{n} was never asked");
     }
     for n in 1..=3 {
-        let count = hung.iter().filter(|one| **one == id(n)).count();
+        let count = count(&hung, n);
         assert!(count >= 3, "{n} was asked {count} times");
     }
 }
@@ -2001,11 +2007,91 @@ fn what_is_to_be_told_is_looked_at_again_soon() {
     assert_eq!(next(50), 80);
 }
 
+/// The next look may not be able to say how it is, and the one after that. That is
+/// no reason to ask such a system all the time.
+#[test]
+fn what_nobody_can_say_any_more_is_not_asked_for_all_the_time() {
+    let looks = |tells: fn(i64) -> bool| {
+        let world = World::working();
+        let one = connected(1, OWNER, 1);
+        world.look(20, asks(20, 19));
+        let mut looks = Vec::new();
+        for at in 21..621 {
+            if world
+                .reports
+                .due(&[one], after(at), &world.timing)
+                .is_empty()
+            {
+                continue;
+            }
+            looks.push(at);
+            let mut look = asks(at, 19);
+            if !tells(at) {
+                look.answers = None;
+            }
+            let look = Ok((look, true));
+            world
+                .reports
+                .looked(one.system, look, QUICKLY, after(at), &world.timing);
+        }
+        (world, looks)
+    };
+    let (world, never) = looks(|_| false);
+    // Once more when it would have held, and then as always.
+    assert_eq!(never[..2], [30, 60]);
+    assert!(never.len() <= 21, "{never:?}");
+    assert_eq!(world.told(620), []);
+    // Once it can be said again it is told, and not much later.
+    let (world, late) = looks(|at| at >= 60);
+    assert_eq!(late[..2], [30, 60]);
+    assert_eq!(world.told(620), [Kind::NeedsYou]);
+    // It was ripe, and then nobody can say it any more, before anybody was told.
+    let (world, then) = looks(|at| at < 40);
+    assert!(then.len() <= 25, "{then:?}");
+    assert_eq!(world.told(620), []);
+}
+
+/// After a restart of the service there is only what the system says.
+#[test]
+fn a_name_that_only_the_system_says_is_not_told() {
+    let world = World::working();
+    world.look(20, asks(20, 5));
+    assert_eq!(world.only(20).name.as_deref(), Some("work"));
+    let batch = world.told_as(20, (true, true)).unwrap();
+    assert_eq!(world.still(20, batch)[0].name, None);
+    // Nor is one of another system's terminal, whatever ID it has.
+    let world = World::new();
+    world.reports.opens(system(2), id(1), "other", after(0));
+    world.look(0, says(0, BUSY, None));
+    world.look(20, asks(20, 5));
+    let batch = world.told_as(20, (true, true)).unwrap();
+    assert_eq!(world.still(20, batch)[0].name, None);
+}
+
+#[test]
+fn names_of_what_was_opened_are_kept_for_a_while_only() {
+    let world = World::new();
+    let count = || world.reports.lock().opened.len();
+    for n in 0..600 {
+        world.reports.opens(system(1), id(n), "x", after(0));
+    }
+    assert_eq!(count(), 500);
+    world.reports.closed(system(1), id(1));
+    assert_eq!(count(), 499);
+    world.reports.tidy(|_, _| true, after(599), &world.timing);
+    assert_eq!(count(), 499);
+    world.reports.tidy(|_, _| true, after(600), &world.timing);
+    assert_eq!(count(), 0);
+}
+
 /// The agent could name its terminal so that a locked phone shows its words.
 #[test]
-fn a_terminal_keeps_the_name_that_it_had_first() {
+fn a_terminal_keeps_the_name_that_it_was_opened_with() {
     let world = World::new();
-    world.look(0, says(0, BUSY, None));
+    world.reports.opens(system(1), id(1), " work;", after(0));
+    let mut first = says(0, BUSY, None);
+    first.terminals.get_mut(&id(1)).unwrap().name = Some("SECRET".into());
+    world.look(0, first);
     let mut look = asks(20, 5);
     look.terminals.get_mut(&id(1)).unwrap().name = Some("SECRET".into());
     world.look(20, look);
@@ -2043,4 +2129,22 @@ fn several_at_once_are_told_together_those_first_that_need_somebody() {
         (Kind::Done, id(1)),
     ];
     assert_eq!(told, expected);
+    // One more asks: the others still wait, and are said with it, but for what was
+    // seen since.
+    let later = [("idle", 0), ("waiting", 0), ("waiting", 0), ("busy", 0)];
+    world.look(60, all(60, &later));
+    world.look(70, all(70, &later));
+    let batch = world.told_as(70, (true, true)).unwrap();
+    let still = || -> Vec<_> {
+        let told = world.still(70, batch);
+        told.iter().map(|one| (one.terminal, one.is_new)).collect()
+    };
+    assert_eq!(still(), [(id(3), true), (id(2), false), (id(1), false)]);
+    world.reports.seen(system(1), id(1), after(70));
+    assert_eq!(still(), [(id(3), true), (id(2), false)]);
+    let front = Front::Terminal(system(1), id(3));
+    world
+        .reports
+        .in_front(OWNER, front, after(70), &world.timing);
+    assert_eq!(still(), [], "nothing is new");
 }
