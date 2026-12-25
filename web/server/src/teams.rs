@@ -6,7 +6,7 @@ use anyhow::{Context, Result};
 use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
-use crate::auth::CurrentUser;
+use crate::auth::Principal;
 use crate::error::ApiError;
 
 #[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
@@ -21,13 +21,13 @@ pub struct Team {
 }
 
 impl Team {
-    fn managed_by(&self, user: &CurrentUser) -> bool {
-        manages(user.is_admin, &user.groups, self.manager_group.as_ref())
+    fn managed_by(&self, user: &Principal) -> bool {
+        manages(user.is_admin(), user.groups(), self.manager_group.as_ref())
     }
 
     /// Whether `user` may know that the team exists.
-    fn seen_by(&self, user: &CurrentUser) -> bool {
-        self.managed_by(user) || user.groups.contains(&self.oidc_group)
+    fn seen_by(&self, user: &Principal) -> bool {
+        user.sees_all() || self.managed_by(user) || user.groups().contains(&self.oidc_group)
     }
 }
 
@@ -44,8 +44,9 @@ pub struct TeamView {
     pub can_manage: bool,
 }
 
-/// The teams `user` is in or manages, by name. An admin gets all of them.
-pub async fn for_user(pool: &PgPool, user: &CurrentUser) -> Result<Vec<TeamView>> {
+/// The teams `user` is in or manages, by name. An admin gets all of them, and a
+/// token.
+pub async fn for_user(pool: &PgPool, user: &Principal) -> Result<Vec<TeamView>> {
     let teams: Vec<Team> =
         sqlx::query_as("SELECT id, name, oidc_group, manager_group FROM teams ORDER BY name, id")
             .fetch_all(pool)
@@ -65,11 +66,11 @@ pub async fn for_user(pool: &PgPool, user: &CurrentUser) -> Result<Vec<TeamView>
 /// and forbidden if they are only a member.
 ///
 /// Pass the transaction of the change this allows, after
-/// [`crate::auth::authorize_change`] and with the user it returned: the team
+/// [`crate::auth::authorize_change_in_area`] and with the user it returned: the team
 /// can then be neither deleted nor given other groups until the change ends.
 pub async fn require_manager(
     tx: &mut Transaction<'_, Postgres>,
-    user: &CurrentUser,
+    user: &Principal,
     team_id: Uuid,
 ) -> Result<Team, ApiError> {
     let team: Option<Team> = sqlx::query_as(

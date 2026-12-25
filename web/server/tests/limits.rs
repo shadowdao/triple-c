@@ -46,6 +46,23 @@ async fn put(admin: &Client, path: &str, limits: Value) {
     assert_eq!(reply.status, StatusCode::NO_CONTENT, "{}", reply.text());
 }
 
+/// What `/api/limits` answers, without what names each state.
+async fn all(admin: &Client) -> Value {
+    fn without_versions(shown: &mut Value) {
+        match shown {
+            Value::Object(fields) => {
+                fields.remove("version");
+                fields.values_mut().for_each(without_versions);
+            }
+            Value::Array(each) => each.iter_mut().for_each(without_versions),
+            _ => {}
+        }
+    }
+    let mut shown = admin.get("/api/limits").await.json();
+    without_versions(&mut shown);
+    shown
+}
+
 /// A site where the usual limits are the default, unlike in other tests.
 async fn site() -> (Site, Client) {
     let site = Site::new().await;
@@ -148,7 +165,7 @@ async fn the_default_applies_until_a_user_has_their_own() {
     let more = own.as_object().unwrap().clone();
     expected.as_object_mut().unwrap().extend(more);
     assert_eq!(
-        admin.get("/api/limits").await.json(),
+        all(&admin).await,
         json!({ "default": lower, "groups": [], "known_groups": [], "users": [expected] })
     );
 
@@ -438,7 +455,7 @@ async fn is_in(pool: &PgPool, user: Uuid, groups: &[&str]) {
 
 /// The limits of groups, as an admin sees them.
 async fn groups(admin: &Client) -> Value {
-    admin.get("/api/limits").await.json()["groups"].clone()
+    all(admin).await["groups"].clone()
 }
 
 #[tokio::test]
@@ -594,7 +611,8 @@ async fn a_users_own_limits_come_before_those_of_a_group() {
     let for_admin = async || {
         let reply = admin.get(&of_ann).await;
         assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
-        reply.json()
+        let shown = reply.json();
+        json!({ "limits": shown["limits"], "from": shown["from"] })
     };
     for (limits, from) in [
         (own, from("user", &[])),
@@ -641,7 +659,7 @@ async fn without_a_group_that_has_limits_those_for_everybody_hold() {
     tx.commit().await.unwrap();
     everybody(mine(&site.setup.ann().await).await);
     // Nobody is in it now. It keeps its limits, which can still be changed.
-    let shown = admin.get("/api/limits").await.json();
+    let shown = all(&admin).await;
     assert_eq!(shown["known_groups"], json!([]));
     assert_eq!(
         shown["groups"],
@@ -686,7 +704,7 @@ async fn a_groups_name_can_hold_any_character() {
         )
         .await;
     }
-    let shown = admin.get("/api/limits").await.json();
+    let shown = all(&admin).await;
     let mut sorted = names;
     sorted.sort_unstable();
     let listed: Vec<&Value> = shown["groups"].as_array().unwrap().iter().collect();

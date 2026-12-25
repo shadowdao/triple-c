@@ -990,6 +990,18 @@ progress::-moz-progress-bar {
   width: 100%;
 }
 
+/* Shown once. One click selects all of it, where it cannot be copied. */
+.token {
+  max-width: 100%;
+  padding: var(--space-3);
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-control);
+  background: var(--bg-secondary);
+  font-family: ui-monospace, Menlo, Consolas, monospace;
+  overflow-wrap: anywhere;
+  user-select: all;
+}
+
 /* A choice of backends, with what there is to know about the chosen one. */
 .backend > p {
   max-width: 65ch;
@@ -1467,7 +1479,7 @@ main:has(#terminal:not([hidden])) #notice:is([data-tone="ok"], [data-tone="busy"
     padding-left: 0;
   }
 
-  /* All in one line, if the letters are not large. */
+  /* Two lines on the smallest, one on the others, if the letters are not large. */
   #parts a {
     padding: var(--space-2) var(--space-1);
   }

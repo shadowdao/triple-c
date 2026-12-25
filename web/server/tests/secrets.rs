@@ -212,7 +212,7 @@ async fn each_kind_is_stored_and_read_back() {
         let shown = reply.json();
         let expected = json!({
             "id": shown["id"], "scope": "global", "team_id": null, "kind": kind, "name": kind,
-            "meta": meta, "required": false, "version": 1, "updated_at": shown["updated_at"],
+            "meta": meta, "required": false, "version": "1", "updated_at": shown["updated_at"],
             "can_manage": true,
         });
         assert_eq!(shown, expected);
@@ -561,7 +561,7 @@ async fn user_secret_cannot_be_required() {
 }
 
 #[tokio::test]
-async fn rename_keeps_version_and_value_change_raises_it() {
+async fn every_change_raises_the_version() {
     let setup = setup().await;
     let id = setup.global("one").await;
     let before = setup.shown(id).await;
@@ -571,14 +571,14 @@ async fn rename_keeps_version_and_value_change_raises_it() {
     let shown = setup.shown(id).await;
     assert_eq!(
         (&shown["name"], &shown["version"]),
-        (&json!("two"), &json!(1))
+        (&json!("two"), &json!("2"))
     );
     assert_ne!(shown["updated_at"], before["updated_at"]);
     assert_eq!(setup.value(id).await, MARKER);
 
     // Also the metadata follows the value, and an identical one counts.
     let value = json!({ "env": { "variable": "OTHER", "value": "second" } });
-    for version in [2, 3] {
+    for version in ["3", "4"] {
         let body = json!({ "name": "two", "value": value });
         let reply = setup.put(setup.admin, id, body).await;
         assert_eq!(reply.status, StatusCode::NO_CONTENT);
@@ -1239,7 +1239,7 @@ async fn simultaneous_changes_each_raise_the_version() {
     for change in changes {
         assert_eq!(change.await.unwrap(), StatusCode::NO_CONTENT);
     }
-    assert_eq!(setup.shown(id).await["version"], 3);
+    assert_eq!(setup.shown(id).await["version"], "3");
     // In turn: the later one saw what the first had made of it.
     let entries = entries(&setup.pool).await;
     let [_, first, last] = &entries[..] else {

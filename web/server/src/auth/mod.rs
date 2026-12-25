@@ -3,6 +3,9 @@
 //! [`guard`] wraps every route and runs before its handler. Whether the user
 //! may see the object a route names is the data functions' decision: they
 //! take the [`CurrentUser`] and answer "not found" for what is not theirs.
+//!
+//! A program comes with an API token instead of a session. It is let in to the
+//! routes of its areas alone, and is a [`CurrentToken`] there and never a user.
 
 use std::net::IpAddr;
 
@@ -22,12 +25,19 @@ use crate::error::ApiError;
 use crate::routes::connect;
 use crate::AppState;
 
+mod area;
 mod authority;
 pub mod oidc;
 pub mod policy;
+mod principal;
 pub mod session;
+pub mod token;
 
-pub use authority::authorize_change;
+pub use area::{Area, Areas, Grant};
+pub use authority::{authorize_change, authorize_change_in_area};
+pub use principal::Principal;
+pub use token::CurrentToken;
+
 use session::{FoundSession, SessionToken};
 
 /// Who may use a route.
@@ -39,6 +49,8 @@ pub enum Access {
     /// A system's connector, which proves itself with a credential of its own
     /// and never with a session. A browser is refused.
     Connector,
+    /// An API token of whatever areas, and nobody with a session.
+    Token,
 }
 
 /// The signed-in user. As an extractor it works only on routes that need
@@ -61,6 +73,7 @@ impl From<CurrentUser> for Actor {
             id: Some(user.id),
             label: user.label,
             address: user.address,
+            token_of: None,
         }
     }
 }
@@ -83,20 +96,42 @@ pub(crate) struct Rule {
     pub state: AppState,
     pub method: Method,
     pub access: Access,
+    pub area: Option<Area>,
     pub is_use: bool,
+}
+
+impl Rule {
+    /// Whether the token may use the route.
+    fn lets_in(&self, token: &CurrentToken) -> bool {
+        match (self.access, self.area) {
+            (Access::Token, _) => true,
+            (Access::SignedIn | Access::Admin, Some(area)) => match self.method {
+                Method::GET => token.areas.may_read(area),
+                _ => token.areas.may_change(area),
+            },
+            _ => false,
+        }
+    }
 }
 
 /// Lets a request through to its handler only if it follows the route's
 /// rule. The handler finds the [`CurrentUser`] and [`SessionToken`] in the
-/// request's extensions, or on an [`Access::Connector`] route what
-/// [`crate::systems::authenticate`] found.
+/// request's extensions, or the [`CurrentToken`], or on an [`Access::Connector`]
+/// route what [`crate::systems::authenticate`] found.
+///
+/// Except on that, a request with an `Authorization` header comes with a token or
+/// is refused, on public routes too.
 pub(crate) async fn guard(
     State(rule): State<Rule>,
     mut request: Request,
     next: Next,
 ) -> Result<Response, ApiError> {
-    // A connector has no origin to name, and is refused if it does.
+    let has_token =
+        rule.access != Access::Connector && request.headers().contains_key(header::AUTHORIZATION);
+    // A connector has no origin to name, and is refused if it does. Nor has a
+    // program with a token, which no browser sends by itself.
     if rule.access != Access::Connector
+        && !has_token
         && needs_origin(&request)
         && !same_origin(request.headers(), &rule.state.config.public_url)
     {
@@ -118,6 +153,21 @@ pub(crate) async fn guard(
             connect::admit(&rule.state, request.method(), request.headers(), address).await?;
         request.extensions_mut().insert(caller);
         request.extensions_mut().insert(key);
+    } else if has_token {
+        // One of them would be left out without a word.
+        if session::has_cookie(request.headers(), &rule.state.config.public_url) {
+            return Err(ApiError::Invalid(
+                "a request has either a session or an API token, not both".into(),
+            ));
+        }
+        let mut token = token::admit(&rule.state, request.headers(), address).await?;
+        if !rule.lets_in(&token) || asks_for_websocket(request.headers()) {
+            return Err(ApiError::NotInArea);
+        }
+        token.area = rule.area;
+        request.extensions_mut().insert::<CurrentToken>(token);
+    } else if rule.access == Access::Token {
+        return Err(ApiError::Unauthenticated);
     } else if rule.access != Access::Public {
         let token = session::from_headers(request.headers(), &rule.state.config.public_url)
             .ok_or(ApiError::Unauthenticated)?;
@@ -140,15 +190,15 @@ pub(crate) async fn guard(
 
 /// Whether another site could do harm by making a browser send this.
 fn needs_origin(request: &Request) -> bool {
-    let is_websocket = request
-        .headers()
-        .get_all(header::UPGRADE)
-        .iter()
-        .any(|value| {
-            let value = value.as_bytes().to_ascii_lowercase();
-            value.windows(9).any(|part| part == b"websocket")
-        });
-    is_websocket || !matches!(*request.method(), Method::GET | Method::HEAD)
+    asks_for_websocket(request.headers())
+        || !matches!(*request.method(), Method::GET | Method::HEAD)
+}
+
+fn asks_for_websocket(headers: &HeaderMap) -> bool {
+    headers.get_all(header::UPGRADE).iter().any(|value| {
+        let value = value.as_bytes().to_ascii_lowercase();
+        value.windows(9).any(|part| part == b"websocket")
+    })
 }
 
 /// Whether the one `Origin` header is the public URL's origin, written as

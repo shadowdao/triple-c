@@ -14,6 +14,9 @@ pub enum ApiError {
     Forbidden,
     /// With a reason, for someone who may know that what they asked for exists.
     Refused(String),
+    /// An API token asked for what is in none of its areas. With a code, so that a
+    /// program can tell it from other refusals.
+    NotInArea,
     Unauthenticated,
     Invalid(String),
     Conflict(String),
@@ -66,12 +69,17 @@ impl IntoResponse for ApiError {
         };
         let code = match self {
             ApiError::BackendUnavailable(_) => Some("backend_unavailable"),
+            ApiError::NotInArea => Some("not_in_area"),
             _ => None,
         };
         let (status, message) = match self {
             ApiError::NotFound => (StatusCode::NOT_FOUND, "not found".into()),
             ApiError::Forbidden => (StatusCode::FORBIDDEN, "forbidden".into()),
             ApiError::Refused(message) => (StatusCode::FORBIDDEN, message),
+            ApiError::NotInArea => (
+                StatusCode::FORBIDDEN,
+                "this is in no area that the API token was given".into(),
+            ),
             ApiError::Unauthenticated => (StatusCode::UNAUTHORIZED, "not signed in".into()),
             ApiError::Invalid(message) => (StatusCode::BAD_REQUEST, message),
             ApiError::Conflict(message) => (StatusCode::CONFLICT, message),
