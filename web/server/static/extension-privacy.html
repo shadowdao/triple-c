@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Triple-C Sign-in: your data</title>
+<link rel="icon" type="image/svg+xml" href="/logo.svg">
+<link rel="stylesheet" href="/app.css">
+</head>
+<body class="sign-in-page">
+<!-- The same text as in web/extension/STORES.md, one line for each paragraph. -->
+<main class="frame long">
+<h1>Triple-C Sign-in</h1>
+<p>What this browser extension does with your data.</p>
+<h2>What it is for</h2>
+<p>It hands a sign-in that ends at an address on your own computer (localhost) to the Triple-C service whose address you entered.</p>
+<h2>What it stores</h2>
+<p>The address of your service, in your browser. It is not sent to anybody, and is gone when you remove the extension.</p>
+<h2>What it hands over</h2>
+<p>After you press its button, the address of the next page that opens on localhost or 127.0.0.1, once. That address usually contains the code of the sign-in. It goes to your service only: your browser opens the service's page /finish with it. The extension waits for five minutes at most and then stops. Like every page you open, that one can be in your browser's history.</p>
+<h2>What it asks your service</h2>
+<p>When you save the address, it opens the service's page /finish once, without cookies, to check that the service itself answers there. As with every request, the service sees the network address that you come from.</p>
+<h2>What else it is told</h2>
+<p>Your browser tells it about every page that opens on localhost or 127.0.0.1, also when it is not waiting. It does not keep or send this.</p>
+<h2>How it is updated</h2>
+<p>Your browser looks for new versions by itself, at the store or at the address that the publisher of your copy has set for it. As with every request, whoever runs that place sees the network address that you come from.</p>
+<h2>What it does not do</h2>
+<p>It does not read pages, does not count or track anything, has no advertising, and sends nothing to the people who made or published it. No data is sold, or used for anything but what is said here. The use of data complies with the Chrome Web Store User Data Policy, including the Limited Use requirements.</p>
+<h2>What your service does</h2>
+<p>What happens to the sign-in after that is up to the service. Ask whoever runs it.</p>
+</main>
+</body>
+</html>

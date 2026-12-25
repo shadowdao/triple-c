@@ -724,7 +724,8 @@ async fn changes_that_contradict_each_other_are_refused() {
 #[tokio::test]
 async fn a_clone_is_hidden_until_it_is_ours() {
     let setup = Setup::new().await;
-    setup.fake.tasks_take(Duration::from_millis(300));
+    // It runs until the second clone is asked for.
+    setup.fake.next_task_waits_for("/clone ");
     let expected = &setup.expected;
     let described = description(expected.installation, expected.system);
     let clone = async |new: u32| {
@@ -1325,7 +1326,9 @@ async fn a_template_is_known_by_its_configuration() {
 #[tokio::test]
 async fn a_vm_that_is_being_destroyed_is_hidden_and_then_gone() {
     let setup = Setup::with_vm().await;
-    setup.fake.tasks_take(Duration::from_millis(100));
+    // Long enough for what is looked at in between, also on a slow machine.
+    let part = Duration::from_secs(1);
+    setup.fake.tasks_take(part);
     let owned = setup.prove().await.unwrap();
     let volumes = owned.config().volumes();
     let task = setup.proxmox.destroy(&owned, &volumes).await.unwrap();
@@ -1334,7 +1337,7 @@ async fn a_vm_that_is_being_destroyed_is_hidden_and_then_gone() {
     // First still in the pool, with nothing that shows whose it was.
     assert_eq!(setup.fake.config(VM)["lock"], "destroyed");
     assert!(matches!(setup.prove().await, Err(NotOurs::Hidden)));
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    tokio::time::sleep(part + part / 10).await;
     assert!(matches!(setup.prove().await, Err(NotOurs::Hidden)));
     assert_eq!(setup.fake.guests(), [VM, TEMPLATE]);
 

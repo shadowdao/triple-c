@@ -258,6 +258,8 @@ function addSystem(place, first, heading = null) {
       run: () => change("POST", `${path}/stop`),
     }),
   );
+  const finish = addedButton(actions, "Finish a sign-in", "", () => askForAddress(first));
+  finish.ariaLabel = `Finish a sign-in on ${first.name}`;
   if (!heading) {
     settings = added(actions, "a", "Settings", "button");
     settings.href = `#system=${encodeURIComponent(first.id)}`;
@@ -290,10 +292,11 @@ function addSystem(place, first, heading = null) {
     setText(hint, isCreating ? describeTime(system.created_at) : advice(system, !heading));
 
     // Before it is hidden, which takes the focus from it at once.
-    const focused = [start, stop].find((button) => button === document.activeElement);
+    const focused = [start, stop, finish].find((button) => button === document.activeElement);
     start.hidden = !system.size || system.state !== "stopped" || system.is_shut_out || system.is_lost;
     stop.hidden =
       !system.size || !(["running", "unreachable"].includes(system.state) || (system.state === "starting" && !system.step));
+    finish.hidden = !system.connected || !isRunning;
     if (focused?.hidden) ([start, stop].find((button) => !button.hidden) ?? settings ?? element("title")).focus();
 
     // It may be back in a moment, so what somebody types for a new terminal stays.
@@ -527,6 +530,10 @@ window.addEventListener("focus", () => isSignedOut() && lookAgain());
 // Whether each of the other scripts is there: terminal.js is, or nothing of this
 // one would have run up to here. If one is missing, the sentence in the page
 // stays, with its button.
-const canRun = typeof Terminal === "function" && typeof FitAddon === "object" && typeof addSettings === "function";
+const canRun =
+  typeof Terminal === "function" &&
+  typeof FitAddon === "object" &&
+  typeof addSettings === "function" &&
+  typeof askForAddress === "function";
 if (canRun) showPart();
 if (canRun && element("account").dataset.isReady) element("broken").remove();

@@ -255,6 +255,7 @@ function leave() {
   left?.socket?.close();
   left?.term.dispose();
   element("again").hidden = true;
+  element("finish").hidden = true;
   box.hidden = true;
 }
 
@@ -277,7 +278,7 @@ function hasDraft() {
   return drafts.some((isTyped) => isTyped());
 }
 
-function openTerminal(path, name, place = "") {
+function openTerminal(path, name, place, system) {
   leave();
   listing = null;
   drafts = [];
@@ -285,11 +286,13 @@ function openTerminal(path, name, place = "") {
   element("place").textContent = place;
   element("list").textContent = "All systems";
   element("new").hidden = true;
+  element("finish").hidden = false;
   document.title = `${name} - Triple-C`;
   element("systems").replaceChildren();
   box.hidden = false;
   say("Attaching.", "busy");
   shown = newTerminal(path);
+  shown.system = system;
   attach(shown);
   shown.term.focus();
 }
@@ -379,6 +382,7 @@ function addTerminals(place, system) {
         `${path}/${encodeURIComponent(id)}`,
         name ?? "Unnamed",
         `${kindName(kind)} on ${system.name}`,
+        system,
       ),
     );
   const rows = added(place, "div", "", "rows");
@@ -509,6 +513,7 @@ new ResizeObserver(() => box.hidden || shown?.fit.fit()).observe(box);
 for (const kind of ["keydown", "paste", "compositionend", "pointerdown", "wheel"]) {
   box.addEventListener(kind, noteUse, { capture: true, passive: true });
 }
+element("finish").addEventListener("click", () => askForAddress(shown.system));
 element("again").addEventListener("click", () => {
   say("Attaching.", "busy");
   attach(shown);

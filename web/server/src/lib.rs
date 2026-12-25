@@ -21,6 +21,7 @@ pub mod config;
 pub mod crypto;
 pub mod db;
 pub mod error;
+pub mod finishing;
 pub mod git_access;
 pub mod hub;
 pub mod injection;
@@ -72,6 +73,8 @@ pub struct AppState {
     pub bodies: Arc<memory::Bodies>,
     /// The room for terminals that are given many secrets.
     pub large: Arc<memory::Large>,
+    /// The room for sign-ins that are being finished.
+    pub finishing: Arc<memory::Finishing>,
     pub hub: hub::Hub,
     pub terminals: Arc<terminals::Places>,
     /// The defaults, except in tests.
@@ -116,6 +119,7 @@ impl AppState {
             body_timeout: BODY_TIMEOUT,
             bodies: Arc::default(),
             large: Arc::default(),
+            finishing: Arc::default(),
             hub: hub::Hub::default(),
             terminals: Arc::default(),
             connect_timing: routes::ConnectTiming::default(),

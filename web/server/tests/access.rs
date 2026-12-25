@@ -85,6 +85,8 @@ async fn fixture_for(
         "/api/systems/{id}/terminals"
         | "/api/systems/{id}/terminals/{terminal}"
         | "/api/systems/{id}/setup/run"
+        | "/api/systems/{id}/ports"
+        | "/api/systems/{id}/sign-in"
         | ATTACH => {
             let name = Uuid::new_v4().to_string();
             let system = add_system(pool, owner, &name).await;
@@ -97,6 +99,7 @@ async fn fixture_for(
             let fake = Fake::default();
             let terminal = Uuid::new_v4();
             fake.add(terminal);
+            fake.listen(false, 8250, "HTTP/1.1 200 OK\r\n\r\nSigned in");
             let caller = Caller {
                 owner,
                 system,
@@ -115,6 +118,9 @@ async fn fixture_for(
                     let set_up = Sha256::digest(br#"[[],"make"]"#);
                     let version: String = set_up.iter().map(|byte| format!("{byte:02x}")).collect();
                     json!({ "version": version })
+                }
+                "/api/systems/{id}/sign-in" => {
+                    json!({ "address": "http://localhost:8250/oidc/callback?code=fake" })
                 }
                 _ => json!({ "kind": "bash", "name": "work" }),
             };
@@ -526,6 +532,7 @@ async fn exactly_these_routes_are_no_use_of_a_session() {
         "GET /api/systems/{id}/setup",
         "GET /api/systems/{id}/terminals",
         "GET /api/systems/{id}/terminals/{terminal}/attach",
+        "GET /api/systems/{id}/ports",
     ];
     assert_eq!(no_use, expected);
     common::drop_test_db(pool).await;
@@ -677,8 +684,20 @@ async fn me_shows_the_signed_in_user() {
         "email": "ann@example.com",
         "is_admin": true,
         "groups": ["admins", "ops"],
+        "extension": { "chromium": null, "firefox": null },
     });
     assert_eq!(reply.json(), expected);
+
+    // Each where the setting says.
+    let link = "https://store.example/chromium";
+    let settings = [("TCW_EXTENSION_CHROMIUM_URL", link)];
+    let router = triple_c_web::routes::router(common::state_with(pool.clone(), &settings));
+    let client = Client::signed_in(&router, &pool, id).await;
+    let me = client.get("/api/me").await.json();
+    assert_eq!(
+        me["extension"],
+        json!({ "chromium": link, "firefox": null })
+    );
 
     common::drop_test_db(pool).await;
 }

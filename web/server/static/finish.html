@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<!-- First, and at once: it takes the address out of the browser's. -->
+<script src="/finish.js"></script>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Finish a sign-in - Triple-C</title>
+<link rel="icon" type="image/svg+xml" href="/logo.svg">
+<link rel="stylesheet" href="/app.css">
+<script src="/shell.js" defer></script>
+<script src="/sign-in.js" defer></script>
+</head>
+<body class="app-page">
+<header class="top">
+<a class="brand" href="/terminal"><img src="/logo.svg" alt="" width="28" height="28"><span>Triple-C</span></a>
+<nav aria-label="Main">
+<a href="/terminal">Systems</a>
+</nav>
+<details id="account" hidden>
+<summary><span id="who"></span></summary>
+<div class="menu">
+<dl id="me"></dl>
+<button id="sign-out" type="button">Sign out</button>
+<p id="sign-out-status" role="status"></p>
+</div>
+</details>
+</header>
+<main>
+<div class="bar">
+<h1 id="title" tabindex="-1">Finish a sign-in</h1>
+</div>
+<noscript><p>This page needs JavaScript.</p></noscript>
+<div id="finish" class="finish" role="status"></div>
+<div id="choices"></div>
+<!-- Below the buttons, which must not move away from under the next click. -->
+<div id="too-soon" class="finish" role="status"></div>
+</main>
+</body>
+</html>

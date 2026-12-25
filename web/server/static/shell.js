@@ -15,6 +15,38 @@
 
   const account = document.getElementById("account");
 
+  // The part of the browser extension for this browser, by its name in /api/me.
+  // Not for a phone or a tablet, where it was not tried.
+  function kindOfBrowser() {
+    const { userAgent } = navigator;
+    if (/Android|Mobile/.test(userAgent)) return null;
+    if (/Firefox\//.test(userAgent)) return "firefox";
+    return /Chrome\//.test(userAgent) ? "chromium" : null;
+  }
+
+  // Where to get the browser extension, once that is known. Null if the service
+  // does not say, or there is none for this browser.
+  let tellExtension;
+  const extension = new Promise((resolve) => (tellExtension = resolve));
+
+  // Says it in `place`, after `text`. Otherwise `place` stays empty.
+  globalThis.offerExtension = async (place, text = "") => {
+    const address = await extension;
+    if (!address) return;
+    const addLink = (words, href) => {
+      const link = document.createElement("a");
+      link.textContent = words;
+      link.href = href;
+      // Something may be typed here, or a terminal attached.
+      link.target = "_blank";
+      place.append(link);
+    };
+    place.append(text);
+    addLink("Get the browser extension", address);
+    place.append(" ");
+    addLink("What it does with your data", "/extension/privacy");
+  };
+
   function shown(value) {
     if (Array.isArray(value)) return value.join(", ") || "none";
     if (typeof value === "boolean") return value ? "yes" : "no";
@@ -37,6 +69,7 @@
       }
       document.getElementById("who").textContent = shown(me.label);
       if (me.is_admin) addAdminLink();
+      tellExtension(me.extension[kindOfBrowser()]);
     } catch (error) {
       // Signing out must be possible all the same.
       document.getElementById("who").textContent = "Account";
@@ -95,6 +128,10 @@
       if (!account.contains(target)) account.open = false;
     });
   }
+  const offer = document.createElement("p");
+  offer.className = "extension";
+  document.getElementById("me").after(offer);
+  offerExtension(offer);
   account.dataset.isReady = "yes";
   showAccount();
 })();

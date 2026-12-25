@@ -1,0 +1,103 @@
+// Chromium with the extension. Its question for a permission is a window of the
+// browser's own, which nothing here can answer: the copy that is tested has the
+// permission for `service.example` from the start.
+
+import fs from "node:fs";
+import { createRequire } from "node:module";
+import { NAMES } from "./servers.mjs";
+
+const require = createRequire(new URL("../../e2e/page/", import.meta.url));
+
+export async function startChromium({ extension, directory, options = {} }) {
+  const { chromium } = require("playwright-core");
+  const copy = `${directory}/chromium-extension`;
+  fs.cpSync(extension, copy, { recursive: true });
+  const manifest = JSON.parse(fs.readFileSync(`${copy}/manifest.json`));
+  manifest.host_permissions.push("https://service.example/*");
+  fs.writeFileSync(`${copy}/manifest.json`, JSON.stringify(manifest));
+
+  let context;
+  let id;
+  const launch = async () => {
+    context = await chromium.launchPersistentContext(`${directory}/chromium-profile`, {
+      channel: "chromium",
+      executablePath: process.env.CHROMIUM || undefined,
+      viewport: { width: 420, height: 640 },
+      ...options,
+      args: [
+        // Playwright's own option forgets it after a redirect by a rule.
+        "--ignore-certificate-errors",
+        `--disable-extensions-except=${copy}`,
+        `--load-extension=${copy}`,
+        `--host-resolver-rules=${NAMES.map((name) => `MAP ${name} 127.0.0.1`).join(",")}`,
+      ],
+    });
+    context.setDefaultTimeout(120_000);
+    // The worker may have started and stopped before anybody looked.
+    const worker = context.serviceWorkers()[0] ?? (await context.waitForEvent("serviceworker"));
+    id = new URL(worker.url()).host;
+  };
+  await launch();
+
+  const tab = (page) => ({
+    page,
+    go: (url) => page.goto(url).catch((error) => error),
+    reload: () => page.reload().catch((error) => error),
+    click: (name) => page.getByRole("button", { name, exact: true }).click(),
+    fill: (label, text) => page.getByLabel(label, { exact: true }).fill(text),
+    text: () => page.locator("body").innerText(),
+    title: () => page.title(),
+    url: () => page.url(),
+    given: () => page.evaluate(() => window.given),
+    evaluate: (run, argument) => page.evaluate(run, argument),
+    close: () => page.close(),
+  });
+  const open = async () => tab(await context.newPage());
+  return {
+    name: "Chromium",
+    version: () => context.browser()?.version() ?? "",
+    open,
+    async openOwn(path) {
+      const own = await open();
+      await own.page.goto(`chrome-extension://${id}/${path}`);
+      return own;
+    },
+    // Its storage answers only when the page is told `letStorageAnswer()`.
+    async openSlow(path) {
+      const own = await open();
+      await own.page.addInitScript(() => {
+        const get = chrome.storage.local.get.bind(chrome.storage.local);
+        const isTold = new Promise((resolve) => (window.letStorageAnswer = resolve));
+        chrome.storage.local.get = async (...keys) => {
+          await isTold;
+          return get(...keys);
+        };
+      });
+      await own.page.goto(`chrome-extension://${id}/${path}`, { waitUntil: "commit" });
+      return own;
+    },
+    // As the browser does it after half a minute of nothing.
+    async stopBackground() {
+      const page = await context.newPage();
+      await page.goto(`chrome-extension://${id}/manifest.json`);
+      const session = await context.newCDPSession(page);
+      const versions = new Map();
+      session.on("ServiceWorker.workerVersionUpdated", (event) => {
+        for (const version of event.versions) versions.set(version.versionId, version.runningStatus);
+      });
+      await session.send("ServiceWorker.enable");
+      await session.send("ServiceWorker.stopAllWorkers");
+      const end = Date.now() + 120_000;
+      while (versions.size === 0 || [...versions.values()].some((status) => status !== "stopped")) {
+        if (Date.now() > end) throw new Error("the worker does not stop");
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+      await page.close();
+    },
+    async restart() {
+      await context.close();
+      await launch();
+    },
+    stop: () => context.close(),
+  };
+}

@@ -141,6 +141,8 @@ Setting both is an error, and an empty value counts as unset.
 | `TCW_LISTEN` | `0.0.0.0:8080` | Address and port to listen on. |
 | `TCW_SESSION_MAX_HOURS` | `24` | After how many hours everybody must sign in again, however active they are: a whole number from 1 to 168. |
 | `TCW_TRUSTED_PROXIES` | empty | Comma-separated CIDRs of your reverse proxy, whose `X-Forwarded-For` and `X-Forwarded-Proto` are believed. |
+| `TCW_EXTENSION_CHROMIUM_URL` | empty | Where people get [the browser extension](#the-browser-extension) for Chrome, Edge and other Chromium browsers: an `https` address. |
+| `TCW_EXTENSION_FIREFOX_URL` | empty | The same for Firefox. It may be the signed `.xpi` itself. |
 
 At least one of `TCW_ADMIN_GROUP` and `TCW_ADMIN_SUBJECT` must be set. Without
 `TCW_ALLOWED_GROUP` or `TCW_ALLOW_ALL_USERS=true`, only admins can sign in. **An allowed group
@@ -753,6 +755,70 @@ If the service reaches its limit all the same, it is ended and started again: pe
 again by themselves, and nothing in the terminals is lost. If you made your `compose.yml` before that
 limit was in the example, add `mem_limit: 2g` to `web`.
 
+### Finish a sign-in
+
+Some programs sign in through the browser and wait for it on their own machine: `bao login -method=oidc`
+at `http://localhost:8250/oidc/callback`, Claude Code at a port that changes. On a system your browser
+cannot reach that, and ends at a page that it cannot open. Copy the whole address of that page, choose
+"Finish a sign-in" at the system or in its terminal, and paste it. The service calls the address on the
+system, once, and shows what the program answered. Whether you are signed in is said in the program's
+terminal: `bao` answers in the same way when it refuses.
+
+- Only `http` to `localhost`, `127.0.0.1` or `[::1]` is called, on a port where something listens, and
+  only for the owner of the system. Nothing of your browser goes with it, and no redirect is followed.
+- **The address has a code in it that signs in whoever has it**, for a short time and mostly once. The
+  service does not log or store it. The activity log records that it was sent to the system, or could not
+  be, and the port. It does not say whether you were signed in: the service cannot tell.
+- `/finish#ADDRESS` takes an address as it is, and asks on which system to finish it. It sends nothing
+  before a click, and a click within half a second after the page came to the front does not count. Go on
+  only if you began that sign-in: anybody can make such a link, and it could sign your program in to an
+  account of theirs. The page takes the address out of the browser's history, but a browser may have
+  noted it before that.
+- Two can be finished at once on a system, and 10 a minute by a user, who has 30 changes in all.
+
+#### The browser extension
+
+With it nobody has to copy the address: the browser brings it to `/finish`. The service does not come with it. You
+publish it yourself, unlisted, or your users load it by hand: see [extension/README.md](extension/README.md) and, for the
+stores' forms, [extension/STORES.md](extension/STORES.md).
+
+Then put its addresses in `.env` and run `docker compose up -d`:
+
+```sh
+TCW_EXTENSION_CHROMIUM_URL=https://chromewebstore.google.com/detail/your-extension
+TCW_EXTENSION_FIREFOX_URL=https://files.example.com/triple-c/triple-c-sign-in-1.0.0.xpi
+```
+
+The page offers the one for the browser in use, where it asks for the address and in the account menu, with a link to
+what the extension does with data (`/extension/privacy`, which anybody can read and is always there). Other browsers,
+phones and tablets are offered nothing, and so is a browser whose setting is empty. A value that does not begin with
+`https://`, or has a user name or password in it, stops the service at the start.
+
+**The Firefox link may lead to a file that you host.** Mozilla signs it, and you put it on a web server of yours: the
+service has no place for files. It needs `https` with a certificate that your users' browsers accept, and the right type,
+or Firefox saves the file instead of installing it. In nginx, for a host of its own:
+
+```nginx
+server {
+    listen 443 ssl;
+    server_name files.example.com;
+    ssl_certificate     /etc/nginx/files.crt;
+    ssl_certificate_key /etc/nginx/files.key;
+    location /triple-c/ {
+        root /srv/files;    # /srv/files/triple-c/triple-c-sign-in-1.0.0.xpi
+        types {
+            application/x-xpinstall xpi;
+            application/json json;
+        }
+    }
+}
+```
+
+`updates.json`, from which Firefox learns of new versions, can be beside it:
+[extension/README.md](extension/README.md#firefox-signed-and-hosted-by-you) shows what is in it. After an update of the
+extension change the address in `.env` too. For Chrome a file of your own does not do, on Windows and macOS: there the
+link leads to the store.
+
 ## Rebuild a system
 
 A rebuild gives a system a new machine with the same files: for a new workspace image, a new
@@ -1346,12 +1412,17 @@ the tests in a container on a network of its own, and name that network in `TCW_
 A fourth, `live_proxmox`, makes VMs on a real Proxmox. It does nothing unless it is told which: the top
 of `server/tests/live_proxmox.rs` says how, and which rules it keeps.
 
+`e2e/tests/sign_in.rs` finishes a real `bao login` in a container of the workspace image, and calls the
+listener of Claude Code. It is run by hand: the top of the file says how.
+
 To run the service on your machine, use `TCW_PUBLIC_URL=http://localhost:8080`; the provider then
 needs `http://localhost:8080/auth/callback` as a redirect URI.
 
 The pages are plain files in `server/static/`, with no build step. `app.css` has the look of all of
 them, as custom properties that share their names with the desktop app's. `shell.js` is for the top of
 every page for signed-in users; a new part of the service gets a link in that page's `<nav>`.
-`/terminal` has three more, which share their names: `terminal.js` attaches to terminals, `systems.js`
-has the list of systems, and `manage.js` has the form for a new one and the settings of one. `/admin`
-has `admin.js`, and uses the helpers of `terminal.js` and `manage.js`.
+`/terminal` has four more, which share their names: `terminal.js` attaches to terminals, `systems.js`
+has the list of systems, `manage.js` has the form for a new one and the settings of one, and
+`sign-in.js` finishes sign-ins. `/finish` uses that too; its `finish.js` runs before all else, to take
+the address out of the page's. `/extension/privacy` has the text of `extension/STORES.md`, which a test compares. `/admin` has `admin.js`, and uses the helpers of `terminal.js` and
+`manage.js`, so it has every element that `terminal.js` looks for when it starts.

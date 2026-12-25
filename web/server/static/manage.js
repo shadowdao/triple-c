@@ -693,6 +693,7 @@ function addSetUpSettings(place, path, mine) {
         `${path}/terminals/${encodeURIComponent(system.setup.last.terminal)}`,
         "Setup",
         `${kindName(SET_UP_KIND)} on ${system.name}`,
+        system,
       ),
     ),
   );

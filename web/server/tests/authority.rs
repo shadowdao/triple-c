@@ -595,6 +595,45 @@ async fn a_change_to_what_a_system_gets_needs_authority_when_it_is_made() {
     }
 }
 
+/// Its code is good for one time, and must not be spent for somebody who may
+/// not use the system any more.
+#[tokio::test(flavor = "multi_thread")]
+async fn finishing_a_sign_in_needs_authority_when_it_is_done() {
+    for (lose, status) in [
+        ("UPDATE users SET blocked = true", StatusCode::UNAUTHORIZED),
+        ("DELETE FROM sessions", StatusCode::UNAUTHORIZED),
+        (
+            "UPDATE systems SET owner_id = (SELECT id FROM users WHERE subject = 'bob')",
+            StatusCode::NOT_FOUND,
+        ),
+    ] {
+        let setup = Setup::new().await;
+        add_user(&setup.pool, "bob", false, &[]).await;
+        let answer = "HTTP/1.1 200 OK\r\n\r\nSigned in";
+        setup.fake.listen(false, 8250, answer);
+        let path = format!("/api/systems/{}/sign-in", setup.system.0);
+        let body = json!({ "address": "http://localhost:8250/callback?code=fake" });
+        let client = setup.ann().await;
+        let entries = count(&setup.pool, "activity").await;
+
+        // Held up at the machine, which is asked for its ports first.
+        let (asked, go_on) = setup.fake.hold();
+        let reply = tokio::spawn(async move { client.send(Method::POST, &path, Some(body)).await });
+        asked.await.unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(lose.to_owned()))
+            .execute(&setup.pool)
+            .await
+            .unwrap();
+        go_on.send(()).unwrap();
+        let reply = reply.await.unwrap();
+
+        assert_eq!(reply.status, status, "{lose}: {}", reply.text());
+        assert!(setup.fake.tmux().called.is_empty(), "{lose}");
+        assert_eq!(count(&setup.pool, "activity").await, entries, "{lose}");
+        setup.finish().await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_change_to_a_terminal_needs_authority_when_it_is_made() {
     for (lose, status) in [

@@ -6,7 +6,7 @@ FROM ubuntu:26.04
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-        ca-certificates git openssl procps python3 sudo tmux \
+        ca-certificates git openssl procps python3 socat sudo tmux \
     && rm -rf /var/lib/apt/lists/*
 
 COPY triple-c-tmux.conf /etc/triple-c/tmux.conf

@@ -1,0 +1,25 @@
+{
+  "manifest_version": 3,
+  "name": "Triple-C Sign-in",
+  "version": "1.0.0",
+  "description": "Hands a sign-in that ends at localhost to your Triple-C service, once and only when you ask for it.",
+  "icons": { "16": "icons/16.png", "32": "icons/32.png", "48": "icons/48.png", "128": "icons/128.png" },
+  "action": {
+    "default_title": "Triple-C Sign-in",
+    "default_popup": "popup.html",
+    "default_icon": { "16": "icons/16.png", "32": "icons/32.png", "48": "icons/48.png" }
+  },
+  "options_ui": { "page": "setup.html", "open_in_tab": true },
+  "background": { "service_worker": "background.js", "scripts": ["background.js"], "type": "module" },
+  "permissions": ["declarativeNetRequestWithHostAccess", "alarms", "storage", "webRequest"],
+  "host_permissions": ["http://localhost/*", "http://127.0.0.1/*"],
+  "optional_host_permissions": ["https://*/*"],
+  "minimum_chrome_version": "121",
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "sign-in@triple-c.example",
+      "strict_min_version": "142.0",
+      "data_collection_permissions": { "required": ["authenticationInfo"] }
+    }
+  }
+}

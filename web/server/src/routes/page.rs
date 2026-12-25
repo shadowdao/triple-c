@@ -26,6 +26,10 @@ const PAGE: &str = include_str!("../../static/terminal.html");
 const TERMINALS: &str = include_str!("../../static/terminal.js");
 const MANAGE: &str = include_str!("../../static/manage.js");
 const SYSTEMS: &str = include_str!("../../static/systems.js");
+const SIGN_IN: &str = include_str!("../../static/sign-in.js");
+const FINISH_PAGE: &str = include_str!("../../static/finish.html");
+const FINISH: &str = include_str!("../../static/finish.js");
+const EXTENSION_PRIVACY: &str = include_str!("../../static/extension-privacy.html");
 const ADMIN_PAGE: &str = include_str!("../../static/admin.html");
 const ADMIN: &str = include_str!("../../static/admin.js");
 const XTERM: &str = include_str!("../../static/vendor/xterm/xterm.js");
@@ -39,8 +43,24 @@ pub const VERSION_HEADER: HeaderName = HeaderName::from_static("x-page-version")
 pub fn version() -> &'static str {
     static VERSION: LazyLock<String> = LazyLock::new(|| {
         let files = [
-            INDEX, APP, LOOK, LOGO, SHELL, PAGE, TERMINALS, MANAGE, SYSTEMS, ADMIN_PAGE, ADMIN,
-            XTERM, XTERM_LOOK, XTERM_FIT,
+            INDEX,
+            APP,
+            LOOK,
+            LOGO,
+            SHELL,
+            PAGE,
+            TERMINALS,
+            MANAGE,
+            SYSTEMS,
+            ADMIN_PAGE,
+            ADMIN,
+            XTERM,
+            XTERM_LOOK,
+            XTERM_FIT,
+            SIGN_IN,
+            FINISH_PAGE,
+            FINISH,
+            EXTENSION_PRIVACY,
         ];
         let mut hash = Sha256::new();
         for file in files {
@@ -114,6 +134,27 @@ pub async fn manage_script(headers: HeaderMap) -> Response {
 /// The list of systems, and which part of the page is shown.
 pub async fn systems_script(headers: HeaderMap) -> Response {
     file(&headers, SCRIPT, SYSTEMS)
+}
+
+/// Finishing a sign-in, for both pages that do it.
+pub async fn sign_in_script(headers: HeaderMap) -> Response {
+    file(&headers, SCRIPT, SIGN_IN)
+}
+
+/// Where a browser is sent with the address of a sign-in in the fragment, which
+/// it does not send to the service.
+pub async fn finish(headers: HeaderMap) -> Response {
+    file(&headers, HTML, FINISH_PAGE)
+}
+
+pub async fn finish_script(headers: HeaderMap) -> Response {
+    file(&headers, SCRIPT, FINISH)
+}
+
+/// What the browser extension does with data. The stores ask for its address, so
+/// it is there whether or not the service says where the extension is.
+pub async fn extension_privacy(headers: HeaderMap) -> Response {
+    file(&headers, HTML, EXTENSION_PRIVACY)
 }
 
 /// The page for admins. Anybody gets it: what it shows comes from the API, which

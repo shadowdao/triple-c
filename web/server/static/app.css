@@ -229,6 +229,29 @@ button[aria-disabled="true"] {
   margin-top: var(--space-6);
 }
 
+/* More than some words: then the frame is wide, and its gap as high as ever. */
+
+.frame.long {
+  width: min(100%, 48rem);
+}
+
+.frame.long::after {
+  height: 8rem;
+}
+
+.frame.long h1 {
+  font-size: var(--text-title);
+}
+
+.frame.long h2 {
+  margin: var(--space-6) 0 var(--space-1);
+  font-size: var(--text-large);
+}
+
+.frame.long p {
+  max-width: 65ch;
+}
+
 /* The logo's chevron. */
 .prompt::before {
   content: "";
@@ -400,6 +423,21 @@ button[aria-disabled="true"] {
 
 .menu button {
   width: 100%;
+}
+
+/* Where to get the browser extension, if the service says so. */
+.extension:empty {
+  display: none;
+}
+
+.extension a {
+  display: inline-block;
+  margin-right: var(--space-3);
+  color: var(--accent);
+}
+
+.menu .extension {
+  margin-bottom: var(--space-4);
 }
 
 #sign-out-status:not(:empty) {
@@ -1045,6 +1083,51 @@ ul.rows {
   overflow-wrap: anywhere;
 }
 
+/* Finishing a sign-in, on its own page and in a question. */
+
+.finish p {
+  max-width: 65ch;
+  margin-top: var(--space-4);
+  overflow-wrap: anywhere;
+  text-wrap: pretty;
+}
+
+#choices {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  margin-top: var(--space-6);
+}
+
+#choices :is(button, .button) {
+  max-width: 100%;
+  min-height: 2.5rem;
+  padding: var(--space-2) var(--space-3);
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+
+.answer {
+  display: grid;
+  gap: var(--space-3);
+}
+
+.answer:empty {
+  display: none;
+}
+
+/* What a program on a system says, and not this page. */
+.said {
+  max-height: 14rem;
+  padding: var(--space-2) var(--space-3);
+  border-left: 3px solid var(--border-control);
+  background: var(--bg-tertiary);
+  font-size: var(--text-small);
+  overflow-wrap: anywhere;
+  overflow-y: auto;
+  white-space: pre-line;
+}
+
 .rows {
   display: flex;
   flex-direction: column;
@@ -1208,6 +1291,17 @@ main:has(#terminal:not([hidden])) #list {
   white-space: nowrap;
 }
 
+main:has(#terminal:not([hidden])) #finish {
+  flex: none;
+  order: 3;
+  min-height: 2rem;
+  margin-left: auto;
+}
+
+#finish .short {
+  display: none;
+}
+
 main:has(#terminal:not([hidden])) #notice {
   position: absolute;
   z-index: 10;
@@ -1285,8 +1379,17 @@ main:has(#terminal:not([hidden])) #notice:is([data-tone="ok"], [data-tone="busy"
   }
 
   .brand span,
+  #finish .whole,
   main:has(#terminal:not([hidden])) #place {
     display: none;
+  }
+
+  #finish .short {
+    display: inline;
+  }
+
+  main:has(#terminal:not([hidden])) #finish {
+    margin-right: var(--space-3);
   }
 
   .app-page main {
