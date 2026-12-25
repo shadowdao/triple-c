@@ -1,23 +1,29 @@
 //! The way in for the agents of terminals: whose credential counts, for how long and
 //! for what, and how much of the service they get.
 
+use std::cell::Cell;
 use std::convert::Infallible;
+use std::net::SocketAddr;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use axum::body::{Body, Bytes};
 use axum::extract::State;
-use axum::http::{header, Method, StatusCode};
+use axum::http::{header, Method, Request, StatusCode};
+use axum::middleware::map_request;
 use axum::routing::post;
 use axum::Router;
 use chrono::{TimeDelta, Utc};
 use http_body::Frame;
 use serde_json::{json, Value};
-use sqlx::PgPool;
+use sqlx::{Connection, PgConnection, PgPool};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use triple_c_web::auth::{terminal, Access};
+use tokio::sync::Semaphore;
+use tokio_util::task::AbortOnDropHandle;
+use triple_c_web::auth::{terminal, Access, CurrentTerminal};
 use triple_c_web::error::ApiError;
 use triple_c_web::routes::{router, router_from, table};
 use triple_c_web::serve::serve;
@@ -206,6 +212,32 @@ async fn an_id_is_a_short_text_or_a_whole_number() {
     common::drop_test_db(pool).await;
 }
 
+/// The service behind real connections, and where it is.
+async fn served(router: Router) -> (SocketAddr, AbortOnDropHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let never = std::future::pending();
+        // Longer than anything here takes: it is not what ends a connection.
+        let time = Duration::from_secs(60);
+        let ready = std::future::ready(());
+        let _ = serve(listener, router, never, ready, time, Duration::ZERO).await;
+    });
+    (address, AbortOnDropHandle::new(server))
+}
+
+/// Sends a request on a connection of its own, and does not wait for the answer.
+async fn connect(address: SocketAddr, authorization: &str, body: &str) -> TcpStream {
+    let mut stream = TcpStream::connect(address).await.unwrap();
+    let request = format!(
+        "POST /mcp HTTP/1.1\r\nHost: localhost\r\nAuthorization: {authorization}\r\n\
+         Content-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(request.as_bytes()).await.unwrap();
+    stream
+}
+
 /// Idle agents would else hold the places that one address has.
 #[tokio::test]
 async fn the_connection_is_closed_after_each_answer() {
@@ -213,27 +245,11 @@ async fn the_connection_is_closed_after_each_answer() {
     let router = router(common::state_at(pool.clone(), "http://localhost"));
     let ann = add_user(&pool, "ann", false, &[]).await;
     let agent = Agent::new(&router, &pool, ann).await;
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let server = tokio::spawn(serve(
-        listener,
-        router,
-        std::future::pending(),
-        std::future::ready(()),
-        // Longer than anything here takes: it is not what ends the connection.
-        Duration::from_secs(60),
-        Duration::ZERO,
-    ));
+    let (address, _server) = served(router).await;
     let body = message("ping", json!({})).to_string();
     let right = format!("Bearer {}", agent.credential);
     for (authorization, status) in [(&*right, "200 OK"), ("Bearer no", "401 Unauthorized")] {
-        let mut stream = TcpStream::connect(address).await.unwrap();
-        let request = format!(
-            "POST /mcp HTTP/1.1\r\nHost: localhost\r\nAuthorization: {authorization}\r\n\
-             Content-Length: {}\r\n\r\n{body}",
-            body.len()
-        );
-        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut stream = connect(address, authorization, &body).await;
         let mut answer = String::new();
         let closed = stream.read_to_string(&mut answer);
         let closed = tokio::time::timeout(Duration::from_secs(20), closed).await;
@@ -244,16 +260,141 @@ async fn the_connection_is_closed_after_each_answer() {
         );
         assert!(answer.contains("\r\nconnection: close\r\n"), "{answer}");
     }
-    server.abort();
 
     common::drop_test_db(pool).await;
 }
 
-/// A place is given back also if whatever had it did not come to its end.
+/// The database works on, also if whoever asked has gone.
+#[tokio::test]
+async fn agents_that_close_their_connections_take_no_more_of_the_database() {
+    let pool = common::test_db().await;
+    let router = router(common::state_at(pool.clone(), "http://localhost"));
+    let mut agents = Vec::new();
+    for n in 0..6 {
+        let user = add_user(&pool, &format!("user {n}"), false, &[]).await;
+        agents.push(Agent::new(&router, &pool, user).await);
+    }
+    let (address, _server) = served(router).await;
+    // Not of the service's own connections.
+    let options = pool.connect_options();
+    let mut watch = PgConnection::connect_with(&options).await.unwrap();
+    let mut lock = PgConnection::connect_with(&options).await.unwrap();
+
+    // Each of the two that a request asks: for its credential, and for the notes.
+    for table in ["terminal_credentials", "notes"] {
+        let mut lock = lock.begin().await.unwrap();
+        let holder = common::process_id(&mut lock).await;
+        let sql = format!("LOCK TABLE {table} IN ACCESS EXCLUSIVE MODE");
+        sqlx::query(sqlx::AssertSqlSafe(sql))
+            .execute(&mut *lock)
+            .await
+            .unwrap();
+        let is_over = Cell::new(false);
+        let ask = async {
+            let body = json!({ "name": "search_notes", "arguments": {} });
+            let body = message("tools/call", body).to_string();
+            for _ in 0..3 {
+                for agent in &agents {
+                    let right = format!("Bearer {}", agent.credential);
+                    let stream = connect(address, &right, &body).await;
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                    drop(stream);
+                }
+            }
+            is_over.set(true);
+        };
+        let look = async {
+            let (mut most, mut slowest) = (0, Duration::ZERO);
+            loop {
+                let of_agents: i64 = sqlx::query_scalar(
+                    "SELECT count(*) FROM pg_stat_activity
+                     WHERE application_name = current_setting('application_name')
+                         AND $1 = ANY(pg_blocking_pids(pid))",
+                )
+                .bind(holder)
+                .fetch_one(&mut watch)
+                .await
+                .unwrap();
+                most = most.max(of_agents);
+                let began = Instant::now();
+                sqlx::query("SELECT 1").execute(&pool).await.unwrap();
+                slowest = slowest.max(began.elapsed());
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                if is_over.get() {
+                    return (most, slowest);
+                }
+            }
+        };
+        let ((), (most, slowest)) = tokio::join!(ask, look);
+        assert!(
+            (1..=2).contains(&most),
+            "{table}: {most} statements at once"
+        );
+        assert!(slowest < Duration::from_secs(2), "{table}: {slowest:?}");
+        lock.rollback().await.unwrap();
+    }
+
+    common::drop_test_db(pool).await;
+}
+
+/// Its agent does not know whether it was saved, and sends it again.
+#[tokio::test]
+async fn a_change_whose_client_has_gone_can_be_sent_again() {
+    let pool = common::test_db().await;
+    let router = router(common::state_at(pool.clone(), "http://localhost"));
+    let ann = add_user(&pool, "ann", false, &[]).await;
+    let agent = Agent::new(&router, &pool, ann).await;
+    let id = agent.write("Note", "first").await;
+    let (address, _server) = served(router).await;
+
+    let mut lock = pool.begin().await.unwrap();
+    let holder = common::process_id(&mut lock).await;
+    sqlx::query("SELECT FROM notes WHERE id = $1 FOR UPDATE")
+        .bind(id)
+        .execute(&mut *lock)
+        .await
+        .unwrap();
+    let change = json!({ "id": id, "version": 1, "text": "second" });
+    let call = json!({ "name": "write_note", "arguments": change });
+    let body = message("tools/call", call).to_string();
+    let right = format!("Bearer {}", agent.credential);
+    let stream = connect(address, &right, &body).await;
+    common::wait_for_blocked(&pool, holder, 1).await;
+    drop(stream);
+    // For the service to see it.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    lock.commit().await.unwrap();
+
+    let saved = async {
+        let version = "SELECT version FROM notes WHERE id = $1";
+        let version = async || {
+            let version = sqlx::query_scalar::<_, i32>(version).bind(id);
+            version.fetch_one(&pool).await.unwrap()
+        };
+        while version().await != 2 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let saved = tokio::time::timeout(Duration::from_secs(20), saved).await;
+    saved.expect("it was given up halfway");
+    let again = agent.tool("write_note", change).await.done();
+    assert_eq!(
+        (&again["unchanged"], &again["version"]),
+        (&json!(true), &json!(2))
+    );
+    let other = json!({ "id": id, "version": 1, "text": "third" });
+    let conflict = agent.tool("write_note", other).await;
+    assert!(conflict.is_error, "{}", conflict.said);
+    assert_eq!(conflict.said["note"]["text"], "second");
+
+    common::drop_test_db(pool).await;
+}
+
+/// Whatever had them did not come to its end, and is answered all the same.
 #[tokio::test]
 async fn a_panic_keeps_no_place() {
     async fn panics(State(state): State<AppState>) -> StatusCode {
-        let _work = state.notes_room.begin(&state.pool).await.unwrap();
+        let _work = state.notes_room.begin(&state.pool, None).await.unwrap();
         panic!("as the test wants it");
     }
     let pool = common::test_db().await;
@@ -272,10 +413,9 @@ async fn a_panic_keeps_no_place() {
 
     // More than there are, for a person, in all, and in the database.
     for _ in 0..10 {
-        let request = agent.request("{}");
-        let broken = broken.clone();
-        let request = tokio::spawn(async move { send(&broken, request).await });
-        assert!(request.await.err().expect("it did not panic").is_panic());
+        let reply = send(&broken, agent.request("{}")).await;
+        assert_eq!(reply.status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(!reply.text().contains("as the test"), "{}", reply.text());
     }
     for _ in 0..3 {
         assert_served(&ping(&agent).await);
@@ -505,12 +645,167 @@ async fn wrong_credentials_are_limited_and_do_not_shut_out_right_ones() {
     let refused = refused.expect("one may try as often as one likes");
     assert!(refused.headers.contains_key(header::RETRY_AFTER));
     assert_served(&ping(&agent).await);
+    // Those of API tokens are counted elsewhere.
+    let root = add_user(&pool, "root", true, &[]).await;
+    let (_, program) = Client::program(&router, &pool, root, &ALL_AREAS).await;
+    assert_eq!(program.get("/api/users").await.status, StatusCode::OK);
+
+    common::drop_test_db(pool).await;
+}
+
+/// Its Claude goes on, and does not know better.
+#[tokio::test]
+async fn a_terminal_that_ended_shuts_out_nobody_at_its_address() {
+    let (pool, router) = service().await;
+    let root = add_user(&pool, "root", true, &[]).await;
+    let ended = Agent::new(&router, &pool, root).await;
+    terminal::withdraw(&pool, ended.system, ended.terminal)
+        .await
+        .unwrap();
+    let mut refused = 0;
+    for _ in 0..100 {
+        match ping(&ended).await.status {
+            StatusCode::UNAUTHORIZED => refused += 1,
+            // It alone.
+            status => assert_eq!(status, StatusCode::TOO_MANY_REQUESTS),
+        }
+        // What is no credential at all costs nothing.
+        assert_refused(&send(&router, mcp("Bearer ${TOKEN}", "{}")).await, "none");
+    }
+    assert!((1..100).contains(&refused), "{refused}");
+
+    let new = Agent::new(&router, &pool, root).await;
+    assert_served(&ping(&new).await);
+    let (_, program) = Client::program(&router, &pool, root, &ALL_AREAS).await;
+    assert_eq!(program.get("/api/users").await.status, StatusCode::OK);
+
+    common::drop_test_db(pool).await;
+}
+
+/// The database is not even asked whose it is.
+#[tokio::test]
+async fn one_credential_is_looked_up_300_times_a_minute() {
+    let (pool, router) = service().await;
+    let ann = add_user(&pool, "ann", false, &[]).await;
+    let agent = Agent::new(&router, &pool, ann).await;
+    let began = Instant::now();
+    for _ in 0..300 {
+        assert_served(&ping(&agent).await);
+    }
+    let mut lock = pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE terminal_credentials IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *lock)
+        .await
+        .unwrap();
+    let reply = ping(&agent).await;
+    if began.elapsed() < Duration::from_secs(55) {
+        assert_eq!(reply.status, StatusCode::TOO_MANY_REQUESTS);
+        assert!(reply.headers.contains_key(header::RETRY_AFTER));
+    }
+    drop(lock);
+
+    common::drop_test_db(pool).await;
+}
+
+/// New terminals wait for the database, and API tokens do not wait for them.
+#[tokio::test]
+async fn agents_take_no_place_of_an_api_token() {
+    let (pool, router) = service().await;
+    let root = add_user(&pool, "root", true, &[]).await;
+    let mut agents = Vec::new();
+    for _ in 0..20 {
+        agents.push(Agent::new(&router, &pool, root).await);
+    }
+    let (_, program) = Client::program(&router, &pool, root, &ALL_AREAS).await;
+    let mut lock = pool.begin().await.unwrap();
+    let holder = common::process_id(&mut lock).await;
+    sqlx::query("LOCK TABLE terminal_credentials IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *lock)
+        .await
+        .unwrap();
+    let asked = futures_util::future::join_all(agents.iter().map(ping));
+    let of_program = async {
+        common::wait_for_blocked(&pool, holder, 2).await;
+        program.get("/api/users").await.status
+    };
+    let (_, of_program) = tokio::join!(asked, of_program);
+    assert_eq!(of_program, StatusCode::OK);
+    drop(lock);
+
+    common::drop_test_db(pool).await;
+}
+
+/// What the setting says when something is changed counts, and not what it said when
+/// the request came.
+#[tokio::test]
+async fn whether_an_agent_may_write_is_asked_when_it_does() {
+    let pool = common::test_db().await;
+    let state = common::state(pool.clone());
+    let table = table().into_iter().map(|mut route| {
+        if route.access == Access::Terminal {
+            let before = |mut request: Request<Body>| async {
+                let terminal = request.extensions_mut().get_mut::<CurrentTerminal>();
+                terminal.unwrap().may_write = false;
+                request
+            };
+            route.handler = route.handler.layer(map_request(before));
+        }
+        route
+    });
+    let router = router_from(state, table.collect());
+    let ann = add_user(&pool, "ann", false, &[]).await;
+    let agent = Agent::new(&router, &pool, ann).await;
+    agent.write("Note", "text").await;
 
     common::drop_test_db(pool).await;
 }
 
 /// A body of which the end never comes.
 struct Endless;
+
+/// The same, and says when somebody waits for it.
+struct Waited(Option<Arc<Semaphore>>);
+
+impl http_body::Body for Waited {
+    type Data = Bytes;
+    type Error = Infallible;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
+        if let Some(waiting) = self.0.take() {
+            waiting.add_permits(1);
+        }
+        Poll::Pending
+    }
+}
+
+#[tokio::test]
+async fn eight_requests_are_handled_at_once() {
+    let (pool, router) = service().await;
+    let mut agents = Vec::new();
+    for n in 0..5 {
+        let user = add_user(&pool, &format!("user {n}"), false, &[]).await;
+        agents.push(Agent::new(&router, &pool, user).await);
+    }
+    let last = agents.pop().unwrap();
+    let waiting = Arc::new(Semaphore::new(0));
+    let slow = (0..8).map(|n| agents[n / 2].send(Body::new(Waited(Some(waiting.clone())))));
+    let ninth = async {
+        let _all = waiting.acquire_many(8).await.unwrap();
+        ping(&last).await
+    };
+    let (slow, ninth) = tokio::join!(futures_util::future::join_all(slow), ninth);
+    for reply in slow {
+        assert_eq!(reply.status, StatusCode::REQUEST_TIMEOUT);
+    }
+    assert_eq!(ninth.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(ninth.headers.contains_key(header::RETRY_AFTER));
+    assert_served(&ping(&last).await);
+
+    common::drop_test_db(pool).await;
+}
 
 impl http_body::Body for Endless {
     type Data = Bytes;

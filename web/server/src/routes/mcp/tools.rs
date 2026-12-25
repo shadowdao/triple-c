@@ -265,19 +265,23 @@ pub(super) async fn call(
         Err(Unclear::NoTool) => return Ok(None),
         Err(Unclear::Arguments(takes)) => return Ok(Some(refused(takes))),
     };
-    if tool.is_change && !terminal.may_write {
-        return Ok(Some(refused(
-            "The shared memory is set to reading only for this system.",
-        )));
-    }
     let limit = &state.notes_limit;
     let counted = limit.call(terminal.owner, tool.is_change, Instant::now());
     counted.map_err(ApiError::TooMany)?;
 
     let now = Utc::now();
-    let mut work = state.notes_room.begin(&state.pool).await?;
+    let mut work = state
+        .notes_room
+        .begin(&state.pool, Some(terminal.owner))
+        .await?;
     let terminal = terminal.again(&mut work.tx, tool.is_change, now).await;
     let terminal = terminal.map_err(notes::busy_or)?;
+    // As it is now, and not as it was when the request came.
+    if tool.is_change && !terminal.may_write {
+        return Ok(Some(refused(
+            "The shared memory is set to reading only for this system.",
+        )));
+    }
     match work_on(&mut work, &terminal, tool.call, now).await {
         Ok(said) => {
             if tool.is_change {

@@ -71,6 +71,8 @@ pub struct AppState {
     pub activity_limit: Arc<routes::ActivityLimit>,
     /// For wrong API tokens.
     pub token_limit: Arc<routes::TokenLimit>,
+    /// For the credentials of agents at `/mcp`.
+    pub agent_limit: Arc<routes::AgentLimit>,
     /// For what agents ask at `/mcp`.
     pub notes_limit: Arc<routes::NotesLimit>,
     /// The room for that.
@@ -134,6 +136,7 @@ impl AppState {
             connect_limit: Arc::default(),
             activity_limit: Arc::default(),
             token_limit: Arc::default(),
+            agent_limit: Arc::default(),
             notes_limit: Arc::default(),
             notes_room: Arc::default(),
             refused_connections: Arc::default(),

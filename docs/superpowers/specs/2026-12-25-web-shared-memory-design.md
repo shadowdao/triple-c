@@ -40,7 +40,7 @@ system, each costs 1.6 MiB, and the other direction needs a new protocol and new
 
 - Every request stands alone: no session, no open stream, answers as plain JSON, `GET` is refused with 405. The real Claude Code is content with that.
 - **Memory costs nothing new.** The sum in `memory.rs` already pays for 128 ordinary connections with an answer of 512 KiB each, and for 8 MiB of bodies. A request is at most 64 KiB, an answer 128 KiB, and
-  at most 8 are handled at once, 2 for each person; more wait for a moment. Two at a time may use the database, for 2 seconds each: it has 5 connections in all, and the pages need them.
+  at most 8 are handled at once, 2 for each person; more wait for a moment. Two at a time may use the database, one for each person, for 2 seconds each: it has 5 connections in all, and the pages need them.
 - The service closes the connection after each answer, so that idle agents do not hold the 32 places of an address, which people behind it need for their pages.
 
 **The credential is for one Claude terminal.** It is 32 random bytes with a prefix of its own. The service stores only the hash, with terminal, system and owner. It opens `/mcp` and nothing else, and nothing else opens `/mcp`.

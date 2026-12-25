@@ -44,7 +44,7 @@ mod tokens;
 mod users;
 
 pub use connect::{report_refused as report_refused_connections, ConnectTiming};
-pub use limit::{ActivityLimit, ConnectLimit, NotesLimit, SignInLimit, TokenLimit};
+pub use limit::{ActivityLimit, AgentLimit, ConnectLimit, NotesLimit, SignInLimit, TokenLimit};
 pub use sign_in::{prune as prune_sign_ins, report_turned_away};
 pub use terminals::TerminalTiming;
 

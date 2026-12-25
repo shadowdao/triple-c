@@ -18,6 +18,7 @@ use serde_json::{json, Value};
 use super::extract::present;
 use crate::auth::CurrentTerminal;
 use crate::error::ApiError;
+use crate::notes;
 use crate::AppState;
 
 mod tools;
@@ -41,17 +42,22 @@ const NO_METHOD: i32 = -32601;
 const NO_PARAMS: i32 = -32602;
 
 /// Lets a request in if there is a place for it, after its credential was checked and
-/// before its body is read.
+/// before its body is read. From here it is worked on to its end, with its places and
+/// those of its body, whether its client stays or not.
 pub(super) async fn enter(
     State(state): State<AppState>,
     terminal: CurrentTerminal,
     request: Request,
     next: Next,
 ) -> Result<Response, ApiError> {
-    let _place = state.notes_room.enter(terminal.owner).await?;
+    let place = state.notes_room.enter(terminal.owner).await?;
     let limit = state.notes_limit.request(terminal.owner, Instant::now());
     limit.map_err(ApiError::TooMany)?;
-    Ok(next.run(request).await)
+    let work = async move {
+        let _place = place;
+        Ok(next.run(request).await)
+    };
+    notes::to_the_end(work).await
 }
 
 /// What every answer at [`PATH`] has, refusals too.

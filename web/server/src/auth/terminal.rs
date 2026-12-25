@@ -90,7 +90,7 @@ impl<S: Sync> FromRequestParts<S> for CurrentTerminal {
 
 /// The terminal that a request comes from. A browser is refused, and so are a session
 /// and an API token: whatever is wrong, the refusal is the same, but for what is over
-/// the limit on wrong ones, which is that of API tokens.
+/// [`crate::routes::AgentLimit`].
 ///
 /// If the database does not answer, that is no refusal: Claude Code gives a server up
 /// that refuses its credential at the start, and tries again otherwise.
@@ -108,31 +108,30 @@ pub(super) async fn admit(
         (Some(only), None) => only.to_str().ok().and_then(TerminalCredential::parse),
         _ => None,
     };
-    let key = credential
-        .as_ref()
-        .map(|one| CredentialKey::of(one.expose()));
-    let limit = &state.token_limit;
-    let _place = limit
-        .admit(address, key, Instant::now())
-        .map_err(ApiError::TooMany)?;
-    let found = match &credential {
-        Some(credential) => {
-            let mut work = state.notes_room.begin(&state.pool).await?;
-            let found = find(&mut work.tx, &hash(credential.expose()), false, Utc::now()).await;
-            found.map_err(notes::busy_or)?
+    // Without one there is nothing to look up, and nothing to limit.
+    let credential = credential.ok_or(ApiError::Unauthenticated)?;
+    let key = CredentialKey::of(credential.expose());
+    let place = state.agent_limit.admit(address, key, Instant::now());
+    let place = place.map_err(ApiError::TooMany)?;
+    let state = state.clone();
+    // Counted there too, or who does not wait for the answer could try without end.
+    notes::to_the_end(async move {
+        let _place = place;
+        let mut work = state.notes_room.begin(&state.pool, None).await?;
+        let found = find(&mut work.tx, &hash(credential.expose()), false, Utc::now()).await;
+        let limit = &state.agent_limit;
+        match found.map_err(notes::busy_or)? {
+            Some(terminal) => {
+                limit.is_good(key, Instant::now());
+                Ok(terminal)
+            }
+            None => {
+                limit.failed(address, key, Instant::now());
+                Err(ApiError::Unauthenticated)
+            }
         }
-        None => None,
-    };
-    match (found, key) {
-        (Some(terminal), Some(key)) => {
-            limit.is_good(key, Instant::now());
-            Ok(terminal)
-        }
-        _ => {
-            limit.failed(address, key, Instant::now());
-            Err(ApiError::Unauthenticated)
-        }
-    }
+    })
+    .await
 }
 
 impl CurrentTerminal {

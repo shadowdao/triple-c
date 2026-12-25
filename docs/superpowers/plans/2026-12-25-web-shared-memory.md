@@ -32,7 +32,12 @@ Migration `0019_notes.sql`:
   back to `initialize`. Lists of requests are refused. No `Mcp-Session-Id`. `Cache-Control: no-store`, `Connection: close`.
 - What a tool refuses is a result with `isError` and a sentence that says what to do. HTTP 401 only for the credential, 429 and 503 with `Retry-After`.
 - Order: credential, place for the owner (2), place in all (8), rate, body (within 5 seconds), work. Each place is waited for up to 2 seconds. Every use of the database, the credential's too, takes one of 2 places there and has a
-  `statement_timeout` of 2 seconds. Wrong credentials count as wrong API tokens do.
+  `statement_timeout` of 2 seconds. A person has at most one of the 2; only looking up a credential, before it is known whose it is, does not count there.
+- Work that began goes on to its end if the client goes away, and holds its places until then: the database works on in any case. So a change can be saved without its agent knowing, and sending it again does no harm.
+- Credentials have a limit of their own, apart from that on API tokens, so that neither shuts out the other: looked up 300 times a minute each, and for those not good within the hour 20 a second, 60 at once and 16 in progress.
+  A wrong one counts once in 10 minutes for its address, however often it comes, and 30 different ones shut out others that are new there. It is refused itself after 10 times a minute. What has not the form of a credential is refused without
+  counting. Of 2,000 credentials and addresses at most is anything remembered.
+- Whether the agent may write is asked in the transaction of the change, not when the request came.
 - Title, project and text of a call together, or both passages of `change_note`, are at most 16 KiB and a little, so that they fit into 64 KiB also when every character is escaped.
 
 For the page, with a session only: `GET /api/notes` (search, filters, 50 at a time), `GET|PUT|DELETE /api/notes/{id}`, `POST /api/notes`, `GET /api/notes/{id}/versions`, `POST /api/notes/{id}/{restore,publish,decline}`,

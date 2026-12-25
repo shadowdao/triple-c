@@ -177,6 +177,16 @@ impl Places {
             of_all: self.of_all.clone(),
         }
     }
+
+    /// One place for whoever it is, if there is one within `time`.
+    pub(crate) async fn wait_for_any(
+        &self,
+        time: Duration,
+    ) -> Result<OwnedSemaphorePermit, NoPlace> {
+        let place = tokio::time::timeout(time, self.of_all.clone().acquire_owned());
+        let place = place.await.ok().and_then(Result::ok);
+        place.ok_or(NoPlace::AtAll)
+    }
 }
 
 /// The places that one user may still take.
