@@ -4952,7 +4952,7 @@ const TESTS = {
     await drops();
     await row(page, "c").focus();
     await listAgain(page, [one("c"), one("new")]);
-    check((await focused(page)).includes("c"), `the focus is on ${await focused(page)}`);
+    check(await row(page, "c").evaluate((one) => one === document.activeElement), "it has lost the focus");
     await drops();
     await listAgain(page, [one("a")]);
     await drops();
