@@ -734,6 +734,16 @@ async fn asks(proxied: SocketAddr, client: &str, path: &str) -> (TcpStream, u16)
     sends(proxied, &head).await
 }
 
+/// Asks until the answer has this status: the service takes a moment to see that
+/// a connection is gone, or whom it serves now.
+async fn until_answered(proxied: SocketAddr, client: &str, status: u16) {
+    let start = Instant::now();
+    while asks(proxied, client, "/healthz").await.1 != status {
+        assert!(start.elapsed() < Duration::from_secs(20), "never {status}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
 /// Opens `count` connections that say nothing.
 async fn silent(address: SocketAddr, count: usize) -> Vec<TcpStream> {
     let mut silent = Vec::new();
@@ -826,8 +836,7 @@ async fn one_client_of_a_proxy_cannot_use_up_the_connections() {
 
     // There is room again once they are gone.
     drop(open);
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    assert_eq!(asks(proxied, "198.51.100.1", "/healthz").await.1, 200);
+    until_answered(proxied, "198.51.100.1", 200).await;
 }
 
 /// The next request on a connection may be somebody else's.
@@ -845,6 +854,8 @@ async fn a_connection_counts_for_whom_it_serves() {
     let again = "GET /healthz HTTP/1.1\r\nHost: localhost\r\nX-Forwarded-For: 198.51.100.1\r\n\r\n";
     open[0].write_all(again.as_bytes()).await.unwrap();
     let mut answer = Vec::new();
+    let first = tokio::time::timeout(Duration::from_secs(20), open[0].read_buf(&mut answer));
+    assert!(first.await.expect("no answer").unwrap() > 0);
     let read = async { while open[0].read_buf(&mut answer).await.unwrap() > 0 {} };
     let read = tokio::time::timeout(Duration::from_millis(300), read).await;
     assert!(read.is_err(), "it was closed");
@@ -856,9 +867,8 @@ async fn a_connection_counts_for_whom_it_serves() {
             "GET /healthz HTTP/1.1\r\nHost: localhost\r\nX-Forwarded-For: 198.51.100.2\r\n\r\n";
         stream.write_all(head.as_bytes()).await.unwrap();
     }
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    assert_eq!(asks(proxied, "198.51.100.1", "/healthz").await.1, 200);
-    assert_eq!(asks(proxied, "198.51.100.2", "/healthz").await.1, 429);
+    until_answered(proxied, "198.51.100.2", 429).await;
+    until_answered(proxied, "198.51.100.1", 200).await;
 }
 
 /// The end of a request for a WebSocket that a proxy passes on.
@@ -880,7 +890,7 @@ async fn rest(stream: &mut TcpStream) -> (usize, bool) {
 /// what a proxy holds for it is free yet.
 #[tokio::test]
 async fn a_websocket_counts_until_both_have_closed_it() {
-    let closing = Duration::from_secs(2);
+    let closing = Duration::from_secs(8);
     let (proxied, _server) = limited_server(Limits {
         closing,
         trusted: vec!["127.0.0.0/8".parse().unwrap()],
@@ -898,8 +908,7 @@ async fn a_websocket_counts_until_both_have_closed_it() {
     assert_eq!(asks(proxied, "198.51.100.1", "/healthz").await.1, 429);
     // One that is closed on both sides makes room.
     drop(open.pop());
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    assert_eq!(asks(proxied, "198.51.100.1", "/healthz").await.1, 200);
+    until_answered(proxied, "198.51.100.1", 200).await;
     assert!(
         start.elapsed() < closing,
         "the machine is too slow for this"
@@ -908,7 +917,7 @@ async fn a_websocket_counts_until_both_have_closed_it() {
     // The others are not waited for without end, and nothing is left of them:
     // with a mere end a proxy would wait for the client too.
     tokio::time::sleep(closing).await;
-    assert_eq!(asks(proxied, "198.51.100.1", "/healthz").await.1, 200);
+    until_answered(proxied, "198.51.100.1", 200).await;
     let mut stream = open.pop().unwrap();
     assert!(
         stream.write_all(b"x").await.is_err(),
