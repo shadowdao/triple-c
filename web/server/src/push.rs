@@ -350,10 +350,13 @@ async fn deliver(state: AppState, lane: usize, delivery: Delivery, _place: Owned
         Ok(Err(_)) | Err(_) => Some(Duration::ZERO),
     };
     let Some(wait) = wait else { return };
-    if let Some(again) = push.timing.again.get(delivery.tries) {
-        let delivery = delivery.again(wait.max(*again), Instant::now());
-        push.queue.add(lane, delivery);
-    }
+    let now = Instant::now();
+    let delivery = match push.timing.again.get(delivery.tries) {
+        Some(again) => delivery.again(wait.max(*again), now),
+        None if wait > Duration::ZERO => delivery.over(wait, now),
+        None => return,
+    };
+    push.queue.add(lane, delivery);
 }
 
 /// Whether the device may still be told, and what: nothing of what it was when it

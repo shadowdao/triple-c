@@ -1259,7 +1259,8 @@ host with `TCW_PUSH_HOSTS`. Chromium builds that are not of the stable channel, 
 uses such a browser: add only what you trust. It too must have an address on the internet.
 
 If a push service fails, it is asked twice more within a few minutes, and then the notification is dropped.
-If it says how long to wait, it is not asked sooner, but for an hour at most.
+If it says how long to wait, it is not asked sooner for that device, but for an hour at most. What is new by then
+is told after it. Only a test that somebody sends is sent at once.
 A restart of the service drops those that wait. So look at the page if it matters. The log names the push
 service and its answer, never a device.
 
