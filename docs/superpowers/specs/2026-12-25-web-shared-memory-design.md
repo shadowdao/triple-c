@@ -46,9 +46,9 @@ system, each costs 1.6 MiB, and the other direction needs a new protocol and new
 **The credential is for one Claude terminal.** It is 32 random bytes with a prefix of its own. The service stores only the hash, with terminal, system and owner. It opens `/mcp` and nothing else, and nothing else opens `/mcp`.
 Each request asks the database whether it still counts. It does not once
 
-- the terminal was ended, or was seen to have ended by itself, or 30 days have passed (mine),
+- the terminal was ended, or was seen to have ended by itself, or its machine was seen turned off, or 30 days have passed (mine),
 - the system was deleted or belongs to somebody else, or the owner is blocked,
-- the setting is off.
+- the setting is off. The answer is then 401 as well, but it does not count as a wrong credential: the terminal cannot know, and its attempts must not shut out others.
 
 It is in the terminal's environment, so **every program in that terminal can use it**, as with secrets. Whoever gets into one system of a person can read all their notes and their teams'. For a system that should
 not, the setting can be off there.
@@ -67,7 +67,8 @@ A change counts at once, also in open terminals. Only one that was opened while 
 
 A terminal opens without memory, and says why, if
 - the system has `/etc/claude-code/managed-mcp.json`: Claude Code would refuse to start with an additional server,
-- the platform has its own authority for the service's certificate (`connect_ca`): the workspace does not know it. That comes second.
+- the platform has its own authority for the service's certificate (`connect_ca`): the workspace does not know it. That comes second,
+- the system does not say whether it has that file.
 
 Shells, and a `claude` typed in one, have no memory. The README says so.
 
