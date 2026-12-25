@@ -242,6 +242,23 @@ pub(crate) async fn hold(
     Ok(found.is_some())
 }
 
+/// Whether [`end`] would end anything: a session, also one that is over, or the device
+/// of one that is not there any more. In one statement: a device that is being added is
+/// not seen yet, but its session is.
+pub(super) async fn has_something_to_end(pool: &PgPool, token: &SessionToken) -> Result<bool> {
+    if !is_token(&token.0) {
+        return Ok(false);
+    }
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT FROM sessions WHERE token_hash = $1)
+             OR EXISTS (SELECT FROM devices WHERE session_hash = $1)",
+    )
+    .bind(token.hash())
+    .fetch_one(pool)
+    .await
+    .context("cannot look for a session")
+}
+
 /// Ends one session, and says whether it was still there. The browser that had it
 /// is told nothing any more.
 ///

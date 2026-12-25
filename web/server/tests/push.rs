@@ -681,6 +681,40 @@ async fn a_browser_is_one_persons_and_ends_with_its_last_session() {
         assert_eq!(list(&ann).await, json!([]));
     }
 
+    // What cannot be a cookie of this service is not even looked for, and nothing is
+    // begun for one that nobody has. The answer tells no difference.
+    let old = setup.ann().await;
+    device.add(&old, true, true).await;
+    let mut answers = Vec::new();
+    let mut stranger = Client::anonymous(&setup.router);
+    let random = "A".repeat(43);
+    for token in ["x", "", &random[1..], &random, &old.token.clone().unwrap()] {
+        stranger.token = Some(token.to_owned());
+        let out = stranger.send(Method::POST, "/api/sign-out", None).await;
+        answers.push((
+            out.status,
+            format!("{:?}", out.headers),
+            out.text().to_owned(),
+        ));
+    }
+    // Nothing is deleted for them: that would wait here.
+    let mut held = setup.pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE sessions, devices IN SHARE MODE")
+        .execute(&mut *held)
+        .await
+        .unwrap();
+    for token in ["x", &random] {
+        stranger.token = Some(token.to_owned());
+        let out = stranger.send(Method::POST, "/api/sign-out", None);
+        let out = tokio::time::timeout(Duration::from_secs(10), out).await;
+        assert_eq!(out.unwrap().status, StatusCode::NO_CONTENT);
+    }
+    held.rollback().await.unwrap();
+    answers.dedup();
+    assert_eq!(answers.len(), 1, "{answers:?}");
+    assert_eq!(answers[0].0, StatusCode::NO_CONTENT);
+    assert_eq!(list(&ann).await, json!([]));
+
     // It is the same one however its address is written.
     let id = device.add(&ann, true, true).await;
     let mut other = Device::new("");

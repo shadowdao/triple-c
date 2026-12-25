@@ -189,7 +189,8 @@ pub(crate) async fn guard(
 }
 
 /// The session that a request to a public route comes with, and its user unless it
-/// is over. `None` without one.
+/// is over. `None` without one, and if there is nothing to end with it: strangers can
+/// send any cookie, which costs one question at most.
 pub(crate) async fn whoever_it_is(
     state: &AppState,
     request: &Parts,
@@ -198,6 +199,9 @@ pub(crate) async fn whoever_it_is(
     let Some(token) = session::from_headers(&request.headers, &config.public_url) else {
         return Ok(None);
     };
+    if !session::has_something_to_end(&state.pool, &token).await? {
+        return Ok(None);
+    }
     let max_age = config.session_max_age;
     let mut user = session::peek(&state.pool, &token, max_age, Utc::now()).await?;
     if let Some(user) = &mut user {
