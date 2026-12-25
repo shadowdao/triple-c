@@ -1040,7 +1040,7 @@ hostile one can make it hold as much as it allows. What it allows is bounded for
 
 | | At most | Each holds at most | Together |
 |---|---|---|---|
-| Requests to systems, among them attached terminals | 490 | 1600 KiB: 960 for its stream, 640 for a terminal's way to the browser | 766 MiB |
+| Requests to systems, among them attached terminals | 482 | 1600 KiB: 960 for its stream, 640 for a terminal's way to the browser | 753 MiB |
 | Connections of systems | 300 | 1568 KiB: 1104 for the connection, 464 for its WebSocket | 459 MiB |
 | Bodies of requests | 8 MiB, and 64 KiB without a session | four times its size, with what is made of it | 32 MiB |
 | Terminals that are given more than 16 KiB of secrets, while they start | 4 | 1344 KiB: five times the most there can be, and 64 | 5 MiB |
@@ -1048,11 +1048,11 @@ hostile one can make it hold as much as it allows. What it allows is bounded for
 | Answers to commands while they are read | one for each processor, for up to 16 | 2 MiB | 32 MiB |
 | What is known of [how the Claude terminals are doing](#how-the-claude-terminals-are-doing) | 5000 terminals | 1.5 KiB | 7 MiB |
 | Looks at them, until they are judged | 8 | 256 KiB | 2 MiB |
-| Reserve for fragmentation | | a quarter of all the above | 332 MiB |
+| Reserve for fragmentation | | a quarter of all the above | 329 MiB |
 | What the kernel holds for the connections of systems, attached terminals and all others | 832 | 320 KiB: 192 to send, 128 received | 260 MiB |
 | Answers to other requests | 128 | 512 KiB, an estimate. A list of secrets can be larger, and is read and sent in parts | 64 MiB |
 | The program itself and its jobs | | an estimate | 64 MiB |
-| **All** | | | **2046 MiB** |
+| **All** | | | **2030 MiB** |
 
 That is below the 2 GiB to which `compose.example.yml` limits the service. It does not compile with
 bounds that add up to more: they are in `server/src/memory.rs` and `server/src/hub.rs`.
@@ -1083,7 +1083,7 @@ bounds that add up to more: they are in `server/src/memory.rs` and `server/src/h
 
 One user can have 80 of the requests to systems at once, on all systems together, and 50 of the
 connections. At most 60 of the 80 can be terminals, which leaves 20 for short calls when 20 terminals
-are attached and as many old ones have not been forgotten yet. Of all 490, at most 400 can be
+are attached and as many old ones have not been forgotten yet. Of all 482, at most 400 can be
 terminals, which is 20 users with 20 each: the rest is kept for short calls, such as listing and ending
 terminals. A user's request bodies can have 1 MiB of the 8, each counted by the most that its route
 takes: 400 KiB for a secret, 256 KiB for a new system and for how one is set up, 64 KiB for everything
