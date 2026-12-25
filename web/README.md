@@ -1132,9 +1132,9 @@ characters without blocks of code, tables and links, and only in the memory of t
 the database, a backup, a log or the activity log. It goes with the terminal, or after 24 hours without
 contact with the system. It can still name a customer or a password, for whoever sees your screen: turn it
 off under **Settings** > **Messages in the overview**, or for everybody as an admin. From then on nothing is
-shown or kept by the service. Terminals that are open stop writing it down when the service next looks at the
-system; what one wrote before stays in the system's memory until Claude's next turn there, or the end of the
-terminal. Terminals that were opened while it was off have no message until they are opened anew.
+shown or kept by the service. When it next looks at the system, terminals that are open stop writing it
+down, and what they wrote before is taken out of the system's memory. Terminals that were opened while it
+was off have no message until they are opened anew.
 
 - Terminals from before this version of the service have a state, but no message, and a failure in them looks
   like "Done". Open new ones for both. Systems need no rebuild. After a restart of the service such a terminal

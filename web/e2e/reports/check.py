@@ -205,6 +205,9 @@ def main():
 
     # Messages are turned off while it is open.
     look("off")
+    written = "".join(one.read_text() for one in REPORTS.iterdir() if one.name != "off")
+    is_true("what was written before is gone", "message" in written and "links checked" not in written)
+    is_true("and the reports are only the user's", all(one.stat().st_mode & 0o777 == 0o600 for one in REPORTS.iterdir()))
     say(3, "hello")
     expect("what says nothing any more is still done", 3, status="idle", event="Stop", message="")
     is_true("and nothing is written down", json.loads((REPORTS / terminal(3)).read_text())["message"] == "")

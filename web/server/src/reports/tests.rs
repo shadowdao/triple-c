@@ -1117,10 +1117,19 @@ impl Drop for Folder {
 /// The script with a `tmux` that does this, for terminals 1 and 2, of which each
 /// has left a report. What it printed, and whose reports are still there.
 fn look_with(tmux: &str, messages: &str) -> (Option<String>, Vec<u128>) {
-    let folder = Folder::new();
+    look_in(&Folder::new(), tmux, messages, "")
+}
+
+/// The same in this folder, where each report says `report`.
+fn look_in(
+    folder: &Folder,
+    tmux: &str,
+    messages: &str,
+    report: &str,
+) -> (Option<String>, Vec<u128>) {
     let path = |name: &str| folder.0.join(name);
     for name in ["bin", "reports", "tmp"] {
-        std::fs::create_dir(path(name)).unwrap();
+        std::fs::create_dir_all(path(name)).unwrap();
     }
     let user = Command::new("id").arg("-u").output().unwrap().stdout;
     let sockets = path("tmp").join(format!("tmux-{}", String::from_utf8(user).unwrap().trim()));
@@ -1131,7 +1140,7 @@ fn look_with(tmux: &str, messages: &str) -> (Option<String>, Vec<u128>) {
         bound.push(std::os::unix::net::UnixListener::bind(socket).unwrap());
     }
     for n in [1, 2, 3] {
-        std::fs::write(path("reports").join(id(n).0.to_string()), "").unwrap();
+        std::fs::write(path("reports").join(id(n).0.to_string()), report).unwrap();
     }
     for (name, does) in [("tmux", tmux), ("claude", "echo '[]'")] {
         std::fs::write(path("bin").join(name), format!("#!/bin/sh\n{does}\n")).unwrap();
@@ -1154,6 +1163,68 @@ fn look_with(tmux: &str, messages: &str) -> (Option<String>, Vec<u128>) {
     let said = String::from_utf8(done.stdout).unwrap();
     let said = done.status.success().then_some(said);
     (said, [1, 2, 3].into_iter().filter(is_there).collect())
+}
+
+/// What the script itself prints and leaves: that the service would show nothing
+/// of it is not enough.
+#[test]
+fn no_message_leaves_a_system_or_stays_there_when_they_are_off() {
+    if !Path::new("/usr/bin/jq").exists() {
+        return;
+    }
+    // Of a hook that began before they were turned off.
+    let report =
+        r#"{"v":1,"event":"Stop","at":1766600000000,"kind":null,"message":"\"SECRET\" words"}"#;
+    let tmux = "printf 'claude\\t1\\t1766500000\\t\\tx\\n'";
+    for (messages, is_told) in [("on", true), ("off", false), ("as before", true)] {
+        // On a busy machine tmux can take more than its second.
+        let mut looks = (0..60).map(|_| {
+            let folder = Folder::new();
+            let (said, _) = look_in(&folder, tmux, messages, &format!("{report}\n"));
+            (folder, said.unwrap())
+        });
+        let is_whole =
+            |(_, said): &(Folder, String)| said.contains("\nR\t") && !said.contains("\nQ\t");
+        let (folder, said) = looks.find(is_whole).unwrap();
+        assert_eq!(said.contains("SECRET"), is_told, "{messages}: {said}");
+        // All else is still told.
+        let look = look::read(&said).unwrap();
+        assert_eq!(look.hooks.len(), 2, "{messages}: {said}");
+        assert!(look.hooks.values().all(|hook| hook.event == Event::Stop));
+        for n in [1, 2] {
+            let left = folder.0.join("reports").join(id(n).0.to_string());
+            let left = std::fs::read_to_string(left).unwrap();
+            assert_eq!(left.contains("SECRET"), is_told, "{messages}: {left}");
+            let left: Value = serde_json::from_str(&left).unwrap();
+            assert_eq!(left["at"], 1_766_600_000_000_i64);
+        }
+    }
+}
+
+/// What a hook says at the same moment is newer than what is being cleaned.
+#[test]
+fn taking_messages_out_does_not_undo_what_a_hook_says_meanwhile() {
+    if !Path::new("/usr/bin/jq").exists() {
+        return;
+    }
+    let folder = Folder::new();
+    let reports = folder.0.join("reports");
+    let bin = folder.0.join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    // Before the script has its answer, a hook has put another file there.
+    let hook = format!(
+        "#!/bin/sh\nif [ \"$2\" = '.message = \"\"' ]; then cd {}; echo '{{\"at\":2}}' > .new; \
+         mv .new {}; fi\nexec /usr/bin/jq \"$@\"\n",
+        reports.display(),
+        id(1).0
+    );
+    std::fs::write(bin.join("jq"), hook).unwrap();
+    let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+    std::fs::set_permissions(bin.join("jq"), mode).unwrap();
+    look_in(&folder, "exit 1", "off", "{\"at\":1,\"message\":\"x\"}\n");
+    let left = |n| std::fs::read_to_string(reports.join(id(n).0.to_string())).unwrap();
+    assert_eq!(left(1), "{\"at\":2}\n");
+    assert_eq!(left(2), "{\"at\":1,\"message\":\"\"}\n");
 }
 
 /// Only what tmux says clearly, and in time, is the end of a terminal: the look
@@ -1179,7 +1250,7 @@ fn a_terminal_ends_only_if_tmux_says_so() {
         ),
         (
             "the end of a line is missing",
-            "printf 'claude\\t1'; exit 3".to_owned(),
+            "sleep 30 & printf 'claude\\t1'; exit 3".to_owned(),
         ),
     ] {
         let began = std::time::Instant::now();

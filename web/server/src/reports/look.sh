@@ -16,13 +16,15 @@
 # finding that out makes it a "Q", or the whole script fail.
 #
 # $1 is "off" if the hooks must not write what Claude says, "on" if they may, and
-# anything else changes nothing.
+# anything else changes nothing. "off" also takes out what they have written.
 #
 # What Claude Code says comes before what the hooks said: so the report is there
 # that belongs to its answer.
 # Also what the shell itself says of a program that was killed.
 exec 2> /dev/null
 export LC_ALL=C.UTF-8
+# Under a name of its own: "set" below takes the arguments.
+messages=$1
 user=$(id -u) && [ -n "$user" ] || exit 1
 sockets=${TMUX_TMPDIR:-/tmp}/tmux-$user
 reports=/dev/shm/triple-c-reports
@@ -32,7 +34,7 @@ command -v tmux > /dev/null || exit 1
 
 # The hooks of terminals that are open see it too.
 if [ ! -L "$reports" ]; then
-    case $1 in
+    case $messages in
     off) [ -e "$reports/off" ] || (umask 077 && mkdir -p "$reports" && : > "$reports/off") ;;
     on) [ ! -e "$reports/off" ] || rm -f "$reports/off" ;;
     esac
@@ -119,6 +121,15 @@ if [ -d "$reports" ] && [ ! -L "$reports" ]; then
         esac
         rm -f "$file"
     done
+    # A hook puts a new file in the place of the old one. This writes into the one
+    # that it has read, so it never undoes that.
+    [ "$messages" != off ] || for file in "$reports"/*; do
+        grep -qs '"message":"[^"]' "$file" || continue
+        exec 3< "$file"
+        without=$(jq -c '.message = ""' <&3) && [ -n "$without" ] &&
+            printf '%s\n' "$without" > /proc/self/fd/3
+        exec 3<&-
+    done
 fi
 [ -n "$pids" ] || exit 0
 
@@ -145,7 +156,7 @@ for id in $ids; do
 done
 [ $# -gt 0 ] || exit 0
 # In lines, so that a broken one does not cost the others.
-jq -cRn --arg messages "$1" '[inputs | . as $line | input_filename as $file | try ($line | fromjson) catch empty
+jq -cRn --arg messages "$messages" '[inputs | . as $line | input_filename as $file | try ($line | fromjson) catch empty
     | objects | {id: ($file | sub(".*/"; "")), v, event, at, kind, message}]
     | if $messages == "off" then map(.message = null) else . end
     | if (tojson | utf8bytelength) > 40000
