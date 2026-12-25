@@ -1660,3 +1660,387 @@ fn a_hook_prints_nothing_and_always_ends_well() {
     std::fs::write(folder.0.join("off"), "").unwrap();
     assert_eq!(left(true, &long)["message"], "");
 }
+
+impl World {
+    /// What its owner is told now, by batches.
+    fn told_as(&self, at: i64, wants: (bool, bool)) -> Option<Batch> {
+        let all = [connected(1, OWNER, 1)];
+        let with_news = self.reports.with_news(&all, after(at), &self.timing);
+        assert!(with_news.is_empty() || with_news == [OWNER]);
+        let told = self
+            .reports
+            .tell(OWNER, wants, &all, after(at), &self.timing);
+        assert!(told.is_none() || !with_news.is_empty());
+        told
+    }
+
+    fn still(&self, at: i64, batch: Batch) -> Vec<Item> {
+        let all = [connected(1, OWNER, 1)];
+        let batches = batch.number..=batch.number;
+        self.reports
+            .still(OWNER, &batches, &all, after(at), &self.timing)
+    }
+
+    fn told(&self, at: i64) -> Vec<Kind> {
+        let all = [connected(1, OWNER, 1)];
+        // As the sender does it, which asks first who is to be told anything.
+        if self
+            .reports
+            .with_news(&all, after(at), &self.timing)
+            .is_empty()
+        {
+            return Vec::new();
+        }
+        let batch = self.told_as(at, (true, true)).unwrap();
+        self.still(at, batch).iter().map(|item| item.kind).collect()
+    }
+
+    fn working() -> World {
+        let world = World::new();
+        world.look(0, says(0, BUSY, None));
+        world
+    }
+}
+
+/// One that asks since `since`.
+fn asks(at: i64, since: i64) -> Look {
+    let mut look = says(at, ASKS, None);
+    let since = NOW - 3_600_000 + since * 1000;
+    look.answers.as_mut().unwrap()[0].waits_since = Some(since);
+    look
+}
+
+#[test]
+fn a_question_that_holds_is_told_once() {
+    let world = World::working();
+    world.look(20, asks(20, 19));
+    assert_eq!(world.told(20), []);
+    // Time alone does not say that it holds.
+    assert_eq!(world.told(35), []);
+    world.look(30, asks(30, 19));
+    assert_eq!(world.told(30), [Kind::NeedsYou]);
+    for at in [31, 70, 300] {
+        world.look(at, asks(at, 19));
+        assert_eq!(world.told(at), [], "{at}");
+    }
+    // A look that does not say since when is no other question.
+    world.look(310, says(310, ASKS, None));
+    world.look(330, says(330, ASKS, None));
+    assert_eq!(world.told(330), []);
+    // Another one is, also if nobody saw the first answered.
+    world.look(400, asks(400, 385));
+    assert_eq!(world.told(400), [Kind::NeedsYou]);
+}
+
+#[test]
+fn a_question_that_is_answered_at_once_is_not_told() {
+    let world = World::working();
+    world.look(20, asks(20, 19));
+    world.look(28, says(28, BUSY, None));
+    world.look(38, says(38, BUSY, None));
+    assert_eq!(world.told(38), []);
+    // Nor is what was told before if a look sees it again.
+    world.look(40, asks(40, 30));
+    assert_eq!(world.told(40), [Kind::NeedsYou]);
+    world.look(80, says(80, BUSY, None));
+    world.look(90, asks(90, 30));
+    world.look(110, asks(110, 30));
+    assert_eq!(world.told(110), []);
+}
+
+/// It may be answered while its notification waits to be sent.
+#[test]
+fn what_is_over_is_not_sent_any_more() {
+    let world = World::working();
+    let batch = |at: i64| {
+        world.look(at, asks(at, at - 15));
+        let batch = world.told_as(at, (true, true)).unwrap();
+        assert_eq!(world.still(at, batch).len(), 1);
+        batch
+    };
+    let first = batch(20);
+    world.look(25, says(25, BUSY, None));
+    assert_eq!(world.still(25, first), []);
+    // Another question is another thing to tell.
+    let second = batch(100);
+    assert_eq!(world.still(100, first), []);
+    // Nobody knows how it is.
+    for at in [110, 120, 130] {
+        world.result(at, Err(AgentError::TimedOut));
+    }
+    assert_eq!(world.still(130, second), []);
+    let third = batch(200);
+    assert_eq!(world.still(100 + 1000, third), [], "an old answer");
+    // It is on another connection now, on which nobody has asked it.
+    let other = [connected(1, OWNER, 2)];
+    let batches = third.number..=third.number;
+    let still = |all: &[Connected]| {
+        world
+            .reports
+            .still(OWNER, &batches, all, after(201), &world.timing)
+    };
+    assert_eq!(still(&other), []);
+    assert_eq!(still(&[]), []);
+    assert_eq!(still(&[connected(1, OWNER, 1)]).len(), 1);
+    // Not for anybody else.
+    let all = [connected(1, OWNER, 1)];
+    let other = world.reports.still(
+        Uuid::from_u128(5),
+        &batches,
+        &all,
+        after(201),
+        &world.timing,
+    );
+    assert_eq!(other, []);
+    // The terminal is gone.
+    world.look(210, look::read(&format!("N\t{NOW}\n")).unwrap());
+    assert_eq!(world.still(210, third), []);
+    let last = batch(300);
+    world.reports.closed(system(1), id(1));
+    assert_eq!(world.still(300, last), []);
+}
+
+#[test]
+fn an_end_is_told_whether_or_not_hooks_say_how_it_was() {
+    for (event, expected) in [
+        (Some("Stop"), Kind::Done),
+        (Some("StopFailure"), Kind::Failed),
+        (None, Kind::Done),
+    ] {
+        let world = World::working();
+        let hook = event.map(|event| (event, 5));
+        world.look(10, says(10, IDLE, hook));
+        world.look(20, says(20, IDLE, hook));
+        assert_eq!(world.told(20), [expected], "{event:?}");
+        // The hook of a busy system comes later.
+        world.look(60, says(60, IDLE, hook.or(Some(("Stop", 5)))));
+        world.look(80, says(80, IDLE, hook.or(Some(("Stop", 5)))));
+        assert_eq!(world.told(80), [], "{event:?}");
+    }
+}
+
+/// Whoever is not needed is not told: it was interrupted, or is at work.
+#[test]
+fn nothing_else_is_told() {
+    let world = World::working();
+    for at in [10, 20, 30] {
+        world.look(at, says(at, IDLE, Some(("Interrupt", 5))));
+        assert_eq!(world.told(at), []);
+    }
+    for at in [40, 50] {
+        world.look(at, says(at, BUSY, None));
+        assert_eq!(world.told(at), []);
+    }
+}
+
+/// The service before this one has told of it.
+#[test]
+fn after_a_restart_nothing_old_is_told() {
+    let fresh = |first: Look, second: Look| {
+        let world = World::new();
+        world.look(0, first);
+        world.look(20, second);
+        world.told(20)
+    };
+    let done = |at, ended| says(at, IDLE, Some(("Stop", ended)));
+    assert_eq!(fresh(done(0, -5), done(20, -5)), []);
+    assert_eq!(fresh(asks(0, -5), asks(20, -5)), []);
+    // Nobody knows since when.
+    assert_eq!(fresh(says(0, ASKS, None), says(20, ASKS, None)), []);
+    assert_eq!(fresh(done(0, -5), done(20, 6)), [Kind::Done]);
+    // The first look said nothing: that does not make it new.
+    let late = "124	";
+    let world = World::new();
+    world.look(0, says(0, late, None));
+    world.look(20, asks(20, -5));
+    world.look(40, asks(40, -5));
+    assert_eq!(world.told(40), []);
+    // It is seen for the first time, and has ended since the service began.
+    let world = World::new();
+    world.result(0, Err(AgentError::TimedOut));
+    world.look(20, done(20, 5));
+    assert_eq!(world.told(20), [Kind::Done]);
+    // And that a long time ago: it may have been told before the system was away.
+    let world = World::new();
+    world.result(0, Err(AgentError::TimedOut));
+    world.look(2000, done(2000, 5));
+    world.look(2020, done(2020, 5));
+    assert_eq!(world.told(2020), []);
+}
+
+#[test]
+fn whoever_has_it_before_them_is_not_told() {
+    let here = Front::Terminal(system(1), id(1));
+    let elsewhere = [
+        Front::Terminal(system(1), id(2)),
+        Front::Terminal(system(2), id(1)),
+    ];
+    let front = |world: &World, at, front| {
+        world
+            .reports
+            .in_front(OWNER, front, after(at), &world.timing);
+    };
+    for seen in [Front::Overview, here] {
+        // While it was so.
+        let world = World::working();
+        world.look(20, asks(20, 15));
+        front(&world, 22, seen);
+        world.look(60, asks(60, 15));
+        assert_eq!(world.told(60), [], "{seen:?}");
+        // Another page of theirs does not change that.
+        let world = World::working();
+        front(&world, 19, seen);
+        world.look(20, asks(20, 5));
+        front(&world, 20, elsewhere[0]);
+        // Before: they may still be there, until the page says so no more.
+        assert_eq!(world.told(21), [], "{seen:?}");
+        world.look(38, asks(38, 5));
+        assert_eq!(world.told(38), [], "{seen:?}");
+        world.look(39, asks(39, 5));
+        assert_eq!(world.told(39), [Kind::NeedsYou], "{seen:?}");
+        // While it waited to be sent.
+        let world = World::working();
+        world.look(20, asks(20, 5));
+        let batch = world.told_as(20, (true, true)).unwrap();
+        front(&world, 21, seen);
+        assert_eq!(world.still(21, batch), []);
+        // That is over with the next question.
+        world.look(100, asks(100, 80));
+        assert_eq!(world.told(100), [Kind::NeedsYou]);
+    }
+    for other in elsewhere {
+        let world = World::working();
+        front(&world, 19, other);
+        world.look(20, asks(20, 5));
+        front(&world, 20, other);
+        assert_eq!(world.told(20), [Kind::NeedsYou], "{other:?}");
+    }
+    // Somebody else's page.
+    let world = World::working();
+    world.look(20, asks(20, 5));
+    let other = Uuid::from_u128(5);
+    world
+        .reports
+        .in_front(other, Front::Overview, after(20), &world.timing);
+    assert_eq!(world.told(20), [Kind::NeedsYou]);
+}
+
+#[test]
+fn what_is_before_somebody_is_read_strictly() {
+    let (one, two) = (system(1).0, id(2).0);
+    assert_eq!(Front::read("overview"), Some(Front::Overview));
+    let expected = Front::Terminal(system(1), id(2));
+    assert_eq!(Front::read(&format!("{one}/{two}")), Some(expected));
+    for text in [
+        "",
+        "/",
+        "Overview",
+        "x/y",
+        &one.to_string(),
+        &format!("{one}/{two}/"),
+    ] {
+        assert_eq!(Front::read(text), None, "{text}");
+    }
+}
+
+/// A system that changes all the time cannot make a phone ring all the time.
+#[test]
+fn nobody_is_told_more_often_than_every_half_minute() {
+    let world = World::working();
+    let mut told = Vec::new();
+    for at in 10..310 {
+        // Another question each second, and each since long.
+        world.look(at, asks(at, at - 20));
+        if !world.told(at).is_empty() {
+            told.push(at);
+        }
+    }
+    assert_eq!(told.len(), 10);
+    assert!(told.windows(2).all(|two| two[1] - two[0] == 30), "{told:?}");
+}
+
+/// The one that nobody wants to hear of does not use up the half minute.
+#[test]
+fn only_what_a_device_wants_is_told() {
+    let world = World::working();
+    world.look(20, says(20, IDLE, Some(("Stop", 5))));
+    assert_eq!(world.told_as(20, (true, false)), None);
+    // It is not told later either, when somebody turns that on.
+    assert_eq!(world.told_as(21, (true, true)), None);
+    world.look(40, asks(40, 25));
+    let batch = world.told_as(40, (true, false)).unwrap();
+    assert_eq!((batch.needs_you, batch.ended), (true, false));
+}
+
+#[test]
+fn what_is_to_be_told_is_looked_at_again_soon() {
+    let world = World::working();
+    let one = connected(1, OWNER, 1);
+    let next = |from: i64| {
+        let is_due = |at: &i64| {
+            let due = world.reports.due(&[one], after(*at), &world.timing);
+            !due.is_empty()
+        };
+        (from..from + 1000).find(is_due).unwrap()
+    };
+    let answer = |at, look| {
+        let result = Ok((look, true));
+        world
+            .reports
+            .looked(one.system, result, QUICKLY, after(at), &world.timing);
+    };
+    assert_eq!(next(0), 30);
+    answer(30, asks(30, 29));
+    // Once it can be told.
+    assert_eq!(next(30), 40);
+    answer(40, asks(40, 29));
+    // While it waits, since it could be answered.
+    assert_eq!(next(40), 50);
+    answer(50, asks(50, 29));
+    assert_eq!(world.told(50), [Kind::NeedsYou]);
+    assert_eq!(next(50), 80);
+}
+
+/// The agent could name its terminal so that a locked phone shows its words.
+#[test]
+fn a_terminal_keeps_the_name_that_it_had_first() {
+    let world = World::new();
+    world.look(0, says(0, BUSY, None));
+    let mut look = asks(20, 5);
+    look.terminals.get_mut(&id(1)).unwrap().name = Some("SECRET".into());
+    world.look(20, look);
+    assert_eq!(world.only(20).name.as_deref(), Some("work"));
+    let batch = world.told_as(20, (true, true)).unwrap();
+    assert_eq!(world.still(20, batch)[0].name.as_deref(), Some("work"));
+}
+
+#[test]
+fn several_at_once_are_told_together_those_first_that_need_somebody() {
+    let world = World::new();
+    let all = |at: i64, states: &[(&str, i64)]| {
+        let clock = |at: i64| NOW + at * 1000;
+        let mut text = format!("N\t{}\n", clock(at));
+        let mut answers = Vec::new();
+        for (n, (state, _)) in (1..).zip(states) {
+            let opened = clock(-1000) / 1000;
+            text += &format!("P\t{}\t{n}\tthere\t{opened}\t\tt{n}\n", id(n).0);
+            answers.push(json!({ "pid": n, "status": state }));
+        }
+        text += &format!("A\t0\t{}\n", json!(answers));
+        look::read(&text).unwrap()
+    };
+    world.look(0, all(0, &[("busy", 0); 4]));
+    let then = [("idle", 0), ("waiting", 0), ("busy", 0), ("waiting", 0)];
+    world.look(20, all(20, &then));
+    world.look(30, all(30, &then));
+    let batch = world.told_as(30, (true, true)).unwrap();
+    assert!(batch.needs_you && batch.ended);
+    let told = world.still(30, batch);
+    let told: Vec<_> = told.iter().map(|one| (one.kind, one.terminal)).collect();
+    let expected = [
+        (Kind::NeedsYou, id(2)),
+        (Kind::NeedsYou, id(4)),
+        (Kind::Done, id(1)),
+    ];
+    assert_eq!(told, expected);
+}

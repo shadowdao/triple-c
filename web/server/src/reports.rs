@@ -12,6 +12,7 @@
 
 mod excerpt;
 mod look;
+mod news;
 #[cfg(test)]
 mod tests;
 
@@ -34,6 +35,7 @@ use crate::systems::SystemId;
 use crate::terminals::{TerminalId, MOST_PER_SYSTEM};
 use crate::AppState;
 use look::{Answer, Event, Hook, Look, Process};
+pub use news::{Batch, Front, Item, Kind};
 
 /// What a hook writes of a message: more than is shown, since some is left out.
 const MESSAGE_READ: usize = 1000;
@@ -55,7 +57,7 @@ const MOST_OF_SYSTEM: usize = 2 * MOST_PER_SYSTEM;
 /// And on all systems together. Each takes up to 1120 bytes for its name and its
 /// message, and little more.
 pub const MOST_KEPT: usize = 5000;
-pub const KEPT: usize = 1536;
+pub const KEPT: usize = 1600;
 /// The most that a page is told of at once.
 const MOST_SHOWN: usize = 200;
 
@@ -92,6 +94,11 @@ pub struct ReportTiming {
     pub tidy: Duration,
     /// How often it is seen what is due.
     pub tick: Duration,
+    /// How long an agent must have needed somebody, or be done, before anybody is
+    /// told on their devices.
+    pub hold: Duration,
+    /// How long it is from one time that somebody is told to the next.
+    pub rest: Duration,
 }
 
 impl Default for ReportTiming {
@@ -110,6 +117,8 @@ impl Default for ReportTiming {
             kept: Duration::from_secs(24 * 60 * 60),
             tidy: Duration::from_secs(60),
             tick: Duration::from_secs(1),
+            hold: Duration::from_secs(10),
+            rest: Duration::from_secs(30),
         }
     }
 }
@@ -214,6 +223,7 @@ struct Known {
     /// The process that Claude Code listed.
     listed: Option<i64>,
     misses: u32,
+    news: news::News,
 }
 
 struct OfSystem {
@@ -269,6 +279,12 @@ struct Kept {
     began: Option<DateTime<Utc>>,
     /// When a page of each user last asked.
     asked: HashMap<Uuid, DateTime<Utc>>,
+    /// What each user had before them, and when a page last said so.
+    fronts: HashMap<Uuid, Vec<(Front, DateTime<Utc>)>>,
+    /// When each user was last told something on their devices, and how many times
+    /// there were with all.
+    told: HashMap<Uuid, DateTime<Utc>>,
+    batches: u64,
 }
 
 impl Kept {
@@ -442,11 +458,11 @@ impl Known {
             seen,
             listed: None,
             misses: 0,
+            news: news::News::default(),
         }
     }
 
-    /// Every change of a state is made here, and nowhere else. What is to be told
-    /// of one later, as a notification, begins here.
+    /// Every change of a state is made here, and nowhere else.
     fn becomes(
         &mut self,
         state: State,
@@ -502,7 +518,10 @@ impl OfSystem {
         let every = pause.min(timing.longest.max(every));
         // A little sooner for some, so that those that called together, after a
         // restart of the service, do not stay together.
-        self.looked + delta(every - every / 1000 * (id.0.as_u128() % 125) as u32)
+        let usual = self.looked + delta(every - every / 1000 * (id.0.as_u128() % 125) as u32);
+        let sooner = self.due_for_news(timing);
+        let sooner = sooner.filter(|_| self.misses == 0 && !is_slow);
+        sooner.map_or(usual, |sooner| sooner.min(usual))
     }
 
     fn take(
@@ -511,7 +530,7 @@ impl OfSystem {
         keeps: bool,
         room: usize,
         (began, now): (DateTime<Utc>, DateTime<Utc>),
-        slow: Duration,
+        timing: &ReportTiming,
     ) {
         let closed = std::mem::take(&mut self.closed);
         let mut room = room;
@@ -521,7 +540,11 @@ impl OfSystem {
         self.hung.extend(&look.hung);
         for (id, seen) in &look.terminals {
             if let Some(known) = self.terminals.get_mut(id) {
-                known.name.clone_from(&seen.name);
+                // The service names it once. Whatever changes it later is something
+                // on the system, and could have it say what it likes.
+                if known.name.is_none() {
+                    known.name.clone_from(&seen.name);
+                }
                 continue;
             }
             if self.terminals.len() >= MOST_OF_SYSTEM {
@@ -553,7 +576,7 @@ impl OfSystem {
                 listed: known.listed,
                 has_worked: known.worked.is_some() && known.worked > said,
             });
-            let verdict = judge(look, *id, before, delta(slow));
+            let verdict = judge(look, *id, before, delta(timing.start));
             let (state, reason) = match verdict {
                 Verdict::Is(state, reason) => (state, reason),
                 Verdict::Nothing(why) => {
@@ -593,6 +616,7 @@ impl OfSystem {
                 _ => (None, now),
             };
             known.becomes(state, reason, turn, since, now);
+            known.note(began, now, delta(timing.hold));
             let message = end.filter(|_| keeps && state == State::Done);
             known.message = message.and_then(|hook| excerpt::of(hook.message.as_deref()?));
         }
@@ -757,7 +781,7 @@ impl Reports {
                 (system.answered, system.misses, system.is_known) = (now, 0, true);
                 let room = MOST_KEPT.saturating_sub(all);
                 let began = kept.began.unwrap_or(now);
-                system.take(&look, keeps, room, (began, now), timing.start);
+                system.take(&look, keeps, room, (began, now), timing);
             }
             // Nobody asked it.
             Err(error) if error.is_out_of_reach() => {}
@@ -776,6 +800,12 @@ impl Reports {
         let kept = &mut *self.lock();
         kept.asked
             .retain(|_, at| now - *at < delta(timing.page) && *at <= now);
+        kept.fronts.retain(|_, fronts| {
+            fronts.retain(|(_, at)| now - *at < delta(timing.page));
+            !fronts.is_empty()
+        });
+        kept.told
+            .retain(|_, at| now - *at < delta(timing.rest) && *at <= now);
         kept.systems.retain(|id, system| {
             let is_new = now - system.answered < delta(timing.kept);
             system.is_looking || is_new && is_there(*id, system.owner)
