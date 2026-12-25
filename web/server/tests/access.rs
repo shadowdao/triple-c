@@ -25,7 +25,7 @@ use common::enrol::{add_system, connect, enrol, with_credential, ADMITTED};
 use common::machine::{wire, AGENT_TOKEN};
 use common::provider::Provider;
 use common::terminals::Fake;
-use common::{add_user, send, Client, COOKIE, NO_SECRETS, NO_SET_UP, ORIGIN};
+use common::{add_user, send, Client, ALL_AREAS, COOKIE, NO_SECRETS, NO_SET_UP, ORIGIN};
 
 const TEST_OBJECT: &str = "/api/test/objects/{id}";
 /// Its owner gets [`ADMITTED`]: these requests cannot become a WebSocket.
@@ -53,6 +53,7 @@ fn routes() -> Vec<Route> {
         method: Method::GET,
         path: "/api/test/admin",
         access: Access::Admin,
+        area: None,
         object: false,
         body_limit: NO_BODY,
         sign_in_limit: false,
@@ -63,6 +64,7 @@ fn routes() -> Vec<Route> {
         method: Method::GET,
         path: TEST_OBJECT,
         access: Access::SignedIn,
+        area: None,
         object: true,
         body_limit: NO_BODY,
         sign_in_limit: false,
@@ -241,6 +243,8 @@ async fn every_route_enforces_its_access() {
     let system = add_system(&pool, user, "box").await;
     let (credential, ..) = enrol(&pool, system).await;
     let (mut public, mut signed_in, mut admins, mut connectors) = (0, 0, 0, 0);
+    let (_, program) = Client::program(&router, &pool, admin, &ALL_AREAS).await;
+    let mut in_areas = 0;
 
     for route in routes() {
         let name = format!("{} {}", route.method, route.path);
@@ -298,13 +302,34 @@ async fn every_route_enforces_its_access() {
                 assert!(served(machine), "{name}: {machine}");
                 connectors += 1;
             }
+            Access::Token => {
+                assert_eq!(anonymous, StatusCode::UNAUTHORIZED, "{name}");
+                assert_eq!(user, StatusCode::UNAUTHORIZED, "{name}");
+                let admin = status(by_admin).await;
+                assert_eq!(admin, StatusCode::UNAUTHORIZED, "{name}");
+            }
+        }
+        // A token of all areas is let in where there is one, and the handler can
+        // do with it. `tests/tokens.rs` says which area each route is in.
+        let mut body = body.clone();
+        if body["scope"] == "user" {
+            body["scope"] = "global".into();
+        }
+        let reply = program.send(route.method.clone(), &url, Some(body)).await;
+        match route.area.is_some() || route.access == Access::Token {
+            true => {
+                assert!(served(reply.status), "{name}: {}", reply.text());
+                assert_ne!(reply.status, StatusCode::TOO_MANY_REQUESTS, "{name}");
+                in_areas += 1;
+            }
+            false => assert!(!served(reply.status), "{name}: {}", reply.status),
         }
         assert!(
             route.object || route.access == Access::Admin || !route.path.contains('{'),
             "{name} names something: mark it `object`, so that its ownership check is tested"
         );
     }
-    assert!(public > 0 && signed_in > 0 && admins > 0 && connectors > 0);
+    assert!(public > 0 && signed_in > 0 && admins > 0 && connectors > 0 && in_areas > 30);
 
     common::drop_test_db(pool).await;
 }
@@ -364,6 +389,9 @@ fn body_for(method: &Method, path: &str) -> Value {
         ("POST", "/api/backends") => json!({
             "scope": "user", "kind": "ollama", "name": "New", "address": "http://127.0.0.1:1",
             "model": "m",
+        }),
+        ("POST", "/api/tokens") => json!({
+            "name": "New", "areas": [{ "area": "teams", "change": true }], "days": 1,
         }),
         ("POST", "/api/systems") => json!({ "name": "new", "size_id": Uuid::new_v4() }),
         ("POST" | "PUT", "/api/platforms" | "/api/platforms/{id}") => json!({
@@ -467,6 +495,7 @@ async fn methods_on_one_path_keep_their_own_access() {
         method,
         path: "/api/things",
         access,
+        area: None,
         object: false,
         body_limit: NO_BODY,
         sign_in_limit: false,
@@ -984,6 +1013,7 @@ async fn every_response_carries_the_security_headers() {
         method: Method::GET,
         path: "/test/redirect",
         access: Access::Public,
+        area: None,
         object: false,
         body_limit: NO_BODY,
         sign_in_limit: false,
@@ -994,6 +1024,7 @@ async fn every_response_carries_the_security_headers() {
         method: Method::GET,
         path: "/test/public-with-user",
         access: Access::Public,
+        area: None,
         object: false,
         body_limit: NO_BODY,
         sign_in_limit: false,

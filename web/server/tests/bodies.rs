@@ -23,7 +23,7 @@ use common::machine::soon;
 use common::{add_user, send, Client, Reply, COOKIE, ORIGIN};
 
 /// The routes that take a body, each of which says so in the table.
-const WITH_A_BODY: [(Method, &str); 24] = [
+const WITH_A_BODY: [(Method, &str); 25] = [
     (Method::PUT, "/api/users/{id}/blocked"),
     (Method::POST, "/api/teams"),
     (Method::PUT, "/api/teams/{id}"),
@@ -48,6 +48,7 @@ const WITH_A_BODY: [(Method, &str); 24] = [
     (Method::PUT, "/api/limits"),
     (Method::PUT, "/api/limits/groups"),
     (Method::PUT, "/api/users/{id}/limits"),
+    (Method::POST, "/api/tokens"),
 ];
 
 #[test]
@@ -116,6 +117,11 @@ async fn a_route_without_a_body_takes_at_most_a_kilobyte() {
                         request.header(name, value)
                     });
                     request.header(header::AUTHORIZATION, with_credential(&credential))
+                }
+                Access::Token => {
+                    let areas = [("teams", false)];
+                    let program = Client::program(&router, &pool, admin, &areas).await.1;
+                    program.request(route.method.clone(), &url)
                 }
                 _ => request
                     .header(header::ORIGIN, ORIGIN)
@@ -295,6 +301,12 @@ async fn bodies_of_nobody_are_limited_apart_from_those_of_users() {
     let reply = ann
         .send(Method::POST, "/api/secrets", Some(a_secret("x")))
         .await;
+    assert_eq!(reply.status, StatusCode::CREATED);
+    // Nor a program with a token, which has room as a user has.
+    let root = add_user(&pool, "root", true, &[]).await;
+    let (_, program) = Client::program(&router, &pool, root, &[("teams", true)]).await;
+    let team = json!({ "name": "Dev", "oidc_group": "dev" });
+    let reply = program.send(Method::POST, "/api/teams", Some(team)).await;
     assert_eq!(reply.status, StatusCode::CREATED);
 
     drop(requests);

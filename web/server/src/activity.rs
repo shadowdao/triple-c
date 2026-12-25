@@ -21,6 +21,15 @@ pub struct Actor {
     pub label: String,
     /// Where their request came from. `None` if no request caused the entry.
     pub address: Option<IpAddr>,
+    /// Whose API token it was, if that acted: `id` and `label` are the token's.
+    pub token_of: Option<Maker>,
+}
+
+/// Who had made a token.
+#[derive(Debug, Clone)]
+pub struct Maker {
+    pub id: Uuid,
+    pub label: String,
 }
 
 /// What was acted on.
@@ -67,6 +76,11 @@ pub struct Row {
     pub at: DateTime<Utc>,
     pub actor_id: Option<Uuid>,
     pub actor_label: String,
+    /// `token`, or `None` for a person and for the service itself.
+    pub actor_kind: Option<String>,
+    /// Who had made the token.
+    pub token_maker_id: Option<Uuid>,
+    pub token_maker_label: Option<String>,
     pub action: String,
     pub target_kind: Option<String>,
     pub target_id: Option<Uuid>,
@@ -83,11 +97,12 @@ pub async fn record(tx: &mut Transaction<'_, Postgres>, entry: Entry) -> Result<
         Some(target) => (Some(target.kind), target.id, Some(target.label)),
         None => (None, None, None),
     };
+    let (maker_id, maker_label) = entry.actor.token_of.map(|of| (of.id, of.label)).unzip();
     sqlx::query(
         "INSERT INTO activity
              (actor_id, actor_label, action, target_kind, target_id, target_label, result, detail,
-              address)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+              address, actor_kind, token_maker_id, token_maker_label)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
     )
     .bind(entry.actor.id)
     .bind(entry.actor.label)
@@ -98,6 +113,9 @@ pub async fn record(tx: &mut Transaction<'_, Postgres>, entry: Entry) -> Result<
     .bind(entry.result.as_str())
     .bind(entry.detail)
     .bind(entry.actor.address.map(|address| address.to_string()))
+    .bind(maker_id.map(|_| "token"))
+    .bind(maker_id)
+    .bind(maker_label)
     .execute(&mut **tx)
     .await
     .context("cannot record activity")?;
@@ -108,8 +126,8 @@ pub async fn record(tx: &mut Transaction<'_, Postgres>, entry: Entry) -> Result<
 /// already seen.
 pub async fn list(pool: &PgPool, before: Option<i64>, limit: u32) -> Result<Vec<Row>> {
     sqlx::query_as(
-        "SELECT id, at, actor_id, actor_label, action, target_kind, target_id, target_label,
-                result, detail, address
+        "SELECT id, at, actor_id, actor_label, actor_kind, token_maker_id, token_maker_label,
+                action, target_kind, target_id, target_label, result, detail, address
          FROM activity
          WHERE $1::bigint IS NULL OR id < $1
          ORDER BY id DESC

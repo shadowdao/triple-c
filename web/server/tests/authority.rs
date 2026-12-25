@@ -7,7 +7,7 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use axum::body::{Body, Bytes};
-use axum::http::{header, Method, Request, StatusCode};
+use axum::http::{header, Method, StatusCode};
 use axum::Router;
 use chrono::{TimeDelta, Utc};
 use http_body::Frame;
@@ -28,8 +28,7 @@ use common::rebuild::in_use;
 use common::sign_in::count;
 use common::terminals::Setup;
 use common::{
-    add_user, process_id, send, wait_for_blocked, Client, Reply, COOKIE, NO_SECRETS, NO_SET_UP,
-    ORIGIN,
+    add_user, process_id, send, wait_for_blocked, Client, Reply, ALL_AREAS, NO_SECRETS, NO_SET_UP,
 };
 
 /// A body that says when it is first asked for, and arrives when it is sent.
@@ -72,12 +71,8 @@ impl Pending {
             asked: Some(asked),
             rest: Some(rest),
         };
-        let token = client.token.as_deref().unwrap();
-        let request = Request::builder()
-            .method(method)
-            .uri(path)
-            .header(header::ORIGIN, ORIGIN)
-            .header(header::COOKIE, format!("{COOKIE}={token}"))
+        let request = client
+            .request(method, &path)
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::new(held))
             .unwrap();
@@ -119,6 +114,32 @@ const LOSSES: [(&str, StatusCode); 5] = [
     ),
 ];
 
+/// What can happen to a token of an admin's in that time.
+const LOSSES_OF_A_TOKEN: [(&str, StatusCode); 5] = [
+    (
+        "UPDATE users SET blocked = true WHERE id = $1",
+        StatusCode::UNAUTHORIZED,
+    ),
+    (
+        "UPDATE users SET is_admin = false WHERE id = $1",
+        StatusCode::UNAUTHORIZED,
+    ),
+    (
+        "DELETE FROM api_tokens WHERE made_by = $1",
+        StatusCode::UNAUTHORIZED,
+    ),
+    (
+        "UPDATE api_tokens SET ends_at = now() WHERE made_by = $1",
+        StatusCode::UNAUTHORIZED,
+    ),
+    // Nothing does that, but the change asks again all the same.
+    (
+        "UPDATE api_tokens SET areas = replace(areas::text, 'true', 'false')::jsonb
+         WHERE made_by = $1",
+        StatusCode::FORBIDDEN,
+    ),
+];
+
 const NEW_GLOBAL: &str = r#"{"scope": "global", "name": "New",
     "value": {"env": {"variable": "A", "value": "a"}}}"#;
 
@@ -130,7 +151,7 @@ fn changes(
     team: Uuid,
     (secret, backend): (Uuid, Uuid),
     (platform, size): (Uuid, Uuid),
-) -> [(Method, String, &'static str); 25] {
+) -> [(Method, String, &'static str); 27] {
     let blocked = |id| format!("/api/users/{id}/blocked");
     let end = |id| format!("/api/users/{id}/end-sessions");
     [
@@ -185,6 +206,17 @@ fn changes(
             GROUP_LIMITS,
         ),
         (Method::DELETE, "/api/limits/groups?group=old".into(), ""),
+        // These two are for no token.
+        (
+            Method::POST,
+            "/api/tokens".into(),
+            r#"{"name": "a", "areas": [{"area": "teams", "change": true}], "days": 1}"#,
+        ),
+        (
+            Method::DELETE,
+            format!("/api/tokens/{}", Uuid::new_v4()),
+            "",
+        ),
     ]
 }
 
@@ -247,13 +279,31 @@ async fn platforms(pool: &PgPool) -> Vec<(String, bool)> {
 
 #[tokio::test]
 async fn a_change_needs_authority_when_it_is_made() {
-    for (lose, status) in LOSSES {
-        for index in 0..25 {
+    changes_need_authority(LOSSES, false).await;
+}
+
+#[tokio::test]
+async fn a_change_with_a_token_needs_authority_when_it_is_made() {
+    changes_need_authority(LOSSES_OF_A_TOKEN, true).await;
+}
+
+async fn changes_need_authority(losses: [(&str, StatusCode); 5], with_token: bool) {
+    for (n, (lose, status)) in losses.into_iter().enumerate() {
+        // Every change asks the same function: that each does shows with one loss.
+        let indexes = match (with_token, n) {
+            (true, 0) => 0..25,
+            (true, _) => 5..6,
+            (false, _) => 0..27,
+        };
+        for index in indexes {
             let pool = common::test_db().await;
             let router = router(common::state(pool.clone()));
             let admin = add_user(&pool, "root", true, &["admins"]).await;
             let user = add_user(&pool, "ann", false, &["staff"]).await;
-            let by_admin = Client::signed_in(&router, &pool, admin).await;
+            let by_admin = match with_token {
+                true => Client::program(&router, &pool, admin, &ALL_AREAS).await.1,
+                false => Client::signed_in(&router, &pool, admin).await,
+            };
             Client::signed_in(&router, &pool, user).await;
             let team = Uuid::new_v4();
             sqlx::query("INSERT INTO teams (id, name, oidc_group) VALUES ($1, 'Dev', 'dev')")

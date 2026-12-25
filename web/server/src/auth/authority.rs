@@ -8,9 +8,10 @@ use chrono::Utc;
 use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
 
-use super::{session, Access, CurrentUser};
+use super::{session, token, Access, CurrentToken, CurrentUser, Principal};
+use crate::activity::Maker;
 use crate::error::ApiError;
-use crate::users;
+use crate::users::{self, Standing};
 
 /// Call in the transaction of every change to state, before anything is read
 /// or changed.
@@ -28,13 +29,7 @@ pub async fn authorize_change(
     needs: Access,
     target: Option<Uuid>,
 ) -> Result<CurrentUser, ApiError> {
-    let ids: Vec<Uuid> = [Some(actor.id), target].into_iter().flatten().collect();
-    let found = users::lock_rows(tx, &ids).await?;
-    let now = found
-        .into_iter()
-        .find(|row| row.id == actor.id)
-        .filter(|row| !row.blocked)
-        .ok_or(ApiError::Unauthenticated)?;
+    let now = lock(tx, actor.id, target).await?;
     if !session::hold(tx, &actor.session, actor.id, Utc::now()).await? {
         return Err(ApiError::Unauthenticated);
     }
@@ -49,4 +44,59 @@ pub async fn authorize_change(
         address: actor.address,
         session: actor.session.clone(),
     })
+}
+
+/// [`authorize_change`] for what is in an area, which a token may change too. What
+/// is said there of the actor holds for whoever made the token. `needs` is for
+/// people: a token must be allowed to change the area of the route.
+///
+/// Fails as unauthenticated if the token has ended or was revoked, or its maker is
+/// blocked or no admin any more. Until `tx` ends, none of that can happen but the
+/// token's end.
+pub async fn authorize_change_in_area(
+    tx: &mut Transaction<'_, Postgres>,
+    actor: &Principal,
+    needs: Access,
+    target: Option<Uuid>,
+) -> Result<Principal, ApiError> {
+    let token = match actor {
+        Principal::User(user) => {
+            let user = authorize_change(tx, user, needs, target).await?;
+            return Ok(Principal::User(user));
+        }
+        Principal::Token(token) => token,
+    };
+    let maker = lock(tx, token.maker.id, target).await?;
+    if !maker.is_admin {
+        return Err(ApiError::Unauthenticated);
+    }
+    let areas = token::hold(tx, token.id, Utc::now()).await?;
+    let now = CurrentToken {
+        areas: areas.ok_or(ApiError::Unauthenticated)?,
+        maker: Maker {
+            id: maker.id,
+            label: users::label(maker.email, maker.display_name, maker.subject),
+        },
+        ..token.clone()
+    };
+    if !now.may_change() {
+        return Err(ApiError::NotInArea);
+    }
+    Ok(Principal::Token(now))
+}
+
+/// Locks these two as [`authorize_change`] says, and gives the row of `actor`, who
+/// must not be blocked.
+async fn lock(
+    tx: &mut Transaction<'_, Postgres>,
+    actor: Uuid,
+    target: Option<Uuid>,
+) -> Result<Standing, ApiError> {
+    let ids: Vec<Uuid> = [Some(actor), target].into_iter().flatten().collect();
+    let found = users::lock_rows(tx, &ids).await?;
+    found
+        .into_iter()
+        .find(|row| row.id == actor)
+        .filter(|row| !row.blocked)
+        .ok_or(ApiError::Unauthenticated)
 }

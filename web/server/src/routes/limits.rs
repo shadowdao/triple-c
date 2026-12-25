@@ -16,7 +16,7 @@ use uuid::Uuid;
 use super::extract::{check_text, name, parameters, ApiJson, Id};
 use super::teams::MAX_GROUP;
 use crate::activity::{self, Entry, Outcome, Target};
-use crate::auth::{authorize_change, Access, CurrentUser};
+use crate::auth::{authorize_change_in_area, Access, Area, CurrentUser, Principal};
 use crate::error::ApiError;
 use crate::hub::MOST_PER_USER;
 use crate::limits::{self, GroupLimits, Limits, Source};
@@ -55,8 +55,13 @@ fn from(source: Source) -> Value {
 }
 
 /// The default, the groups with limits, and the users who have limits of their
-/// own. Also the groups that users have, to choose from.
-pub async fn list(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
+/// own. Also the groups that users have, to choose from. What users are called and
+/// which groups they have is kept from a token that may not read the area `users`.
+pub async fn list(
+    State(state): State<AppState>,
+    admin: Principal,
+) -> Result<Json<Value>, ApiError> {
+    let sees_users = admin.may_read(Area::Users);
     let rows = limits::list(&state.pool).await?;
     let mut default = None;
     let mut own: HashMap<Uuid, Limits> = HashMap::new();
@@ -68,14 +73,17 @@ pub async fn list(State(state): State<AppState>) -> Result<Json<Value>, ApiError
     }
     let groups = limits::groups(&state.pool).await?;
     let users = users::list(&state.pool).await?;
-    let known: BTreeSet<&String> = users.iter().flat_map(|user| &user.groups).collect();
+    let known: BTreeSet<&String> = match sees_users {
+        true => users.iter().flat_map(|user| &user.groups).collect(),
+        false => BTreeSet::new(),
+    };
     let users: Vec<Value> = users
         .iter()
         .filter_map(|user| Some((user, own.get(&user.id)?)))
         .map(|(user, limits)| {
             json!({
                 "user": user.id,
-                "label": user.label(),
+                "label": sees_users.then(|| user.label()),
                 "max_systems": limits.max_systems,
                 "max_cores": limits.max_cores,
                 "max_memory_mib": limits.max_memory_mib,
@@ -94,14 +102,14 @@ pub async fn list(State(state): State<AppState>) -> Result<Json<Value>, ApiError
 
 pub async fn set_default(
     State(state): State<AppState>,
-    admin: CurrentUser,
+    admin: Principal,
     ApiJson(new): ApiJson<Limits>,
 ) -> Result<StatusCode, ApiError> {
     let new = checked(new)?;
     let context = "cannot change the limits";
     let mut tx = state.pool.begin().await.context(context)?;
-    let admin = authorize_change(&mut tx, &admin, Access::Admin, None).await?;
-    state.activity_limit.change(admin.id, Instant::now())?;
+    let admin = authorize_change_in_area(&mut tx, &admin, Access::Admin, None).await?;
+    state.activity_limit.change(admin.id(), Instant::now())?;
     let target = Target {
         kind: "limits",
         id: None,
@@ -114,7 +122,7 @@ pub async fn set_default(
 
 pub async fn set(
     State(state): State<AppState>,
-    admin: CurrentUser,
+    admin: Principal,
     Id(id): Id,
     ApiJson(new): ApiJson<Limits>,
 ) -> Result<StatusCode, ApiError> {
@@ -124,7 +132,7 @@ pub async fn set(
 /// The default is for the user again.
 pub async fn remove(
     State(state): State<AppState>,
-    admin: CurrentUser,
+    admin: Principal,
     Id(id): Id,
 ) -> Result<StatusCode, ApiError> {
     of_user(&state, &admin, id, None).await
@@ -171,7 +179,7 @@ fn group(query: Option<String>) -> Result<String, ApiError> {
 
 pub async fn set_group(
     State(state): State<AppState>,
-    admin: CurrentUser,
+    admin: Principal,
     RawQuery(query): RawQuery,
     ApiJson(new): ApiJson<GroupFields>,
 ) -> Result<StatusCode, ApiError> {
@@ -181,7 +189,7 @@ pub async fn set_group(
 /// Its members have other limits again: see [`limits::of`].
 pub async fn remove_group(
     State(state): State<AppState>,
-    admin: CurrentUser,
+    admin: Principal,
     RawQuery(query): RawQuery,
 ) -> Result<StatusCode, ApiError> {
     of_group(&state, &admin, group(query)?, None).await
@@ -191,14 +199,14 @@ pub async fn remove_group(
 /// is no change.
 async fn of_group(
     state: &AppState,
-    admin: &CurrentUser,
+    admin: &Principal,
     group: String,
     new: Option<GroupLimits>,
 ) -> Result<StatusCode, ApiError> {
     let context = "cannot change a group's limits";
     let mut tx = state.pool.begin().await.context(context)?;
-    let admin = authorize_change(&mut tx, admin, Access::Admin, None).await?;
-    state.activity_limit.change(admin.id, Instant::now())?;
+    let admin = authorize_change_in_area(&mut tx, admin, Access::Admin, None).await?;
+    state.activity_limit.change(admin.id(), Instant::now())?;
     check_sizes(&mut tx, new.as_ref().map(|new| &new.limits)).await?;
     let old = limits::find_group_for_update(&mut tx, &group).await?;
     if old == new {
@@ -228,15 +236,15 @@ async fn of_group(
 
 async fn of_user(
     state: &AppState,
-    admin: &CurrentUser,
+    admin: &Principal,
     id: Uuid,
     new: Option<Limits>,
 ) -> Result<StatusCode, ApiError> {
     let context = "cannot change a user's limits";
     let mut tx = state.pool.begin().await.context(context)?;
     // Locks the user too: nothing is given to them meanwhile.
-    let admin = authorize_change(&mut tx, admin, Access::Admin, Some(id)).await?;
-    state.activity_limit.change(admin.id, Instant::now())?;
+    let admin = authorize_change_in_area(&mut tx, admin, Access::Admin, Some(id)).await?;
+    state.activity_limit.change(admin.id(), Instant::now())?;
     let user = users::find_for_update(&mut tx, id).await?;
     let user = user.ok_or(ApiError::NotFound)?;
     let target = Target {
@@ -253,7 +261,7 @@ async fn of_user(
 /// it has no ID, and records that. The same as before is no change.
 async fn change(
     tx: &mut Transaction<'_, Postgres>,
-    admin: CurrentUser,
+    admin: Principal,
     target: Target,
     new: Option<Limits>,
 ) -> Result<(), ApiError> {

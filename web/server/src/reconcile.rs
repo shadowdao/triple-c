@@ -533,6 +533,7 @@ async fn stop(state: &AppState, system: &System) -> Result<(), ApiError> {
         id: None,
         label: SERVICE.into(),
         address: None,
+        token_of: None,
     };
     request_stop(
         &mut tx,

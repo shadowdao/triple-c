@@ -107,6 +107,7 @@ pub async fn finish(
                 id: None,
                 label: "unknown".into(),
                 address,
+                token_of: None,
             };
             refuse(&state, unknown, None, refusal).await
         }
@@ -140,6 +141,7 @@ async fn admit(
             subject.clone(),
         ),
         address,
+        token_of: None,
     };
     let decide = |groups: &[String]| policy::decide(&state.config.oidc, &subject, groups);
     // Unknown groups are not "no groups". They matter to everyone except the

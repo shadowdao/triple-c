@@ -430,6 +430,7 @@ impl Row {
                 id: self.actor_id,
                 label: self.actor_label,
                 address: self.address.and_then(|text| text.parse::<IpAddr>().ok()),
+                token_of: None,
             },
         }
     }

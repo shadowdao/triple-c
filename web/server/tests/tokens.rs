@@ -1,0 +1,996 @@
+//! API tokens: what each may do and no more, how they end, and what is said of
+//! them.
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+use axum::body::Body;
+use axum::http::{header, Method, Request, StatusCode};
+use axum::routing::{on, post};
+use axum::Router;
+use chrono::{DateTime, TimeDelta, Utc};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use sqlx::PgPool;
+use tokio::sync::Notify;
+use triple_c_web::auth::{authorize_change_in_area, Access, Area, Principal};
+use triple_c_web::routes::{router, router_from, table, Route, NO_BODY};
+use triple_c_web::serve::Peer;
+use uuid::Uuid;
+
+mod common;
+
+use common::machine::soon;
+use common::sign_in::count;
+use common::{
+    add_user, process_id, send, wait_for_blocked, Client, Reply, ALL_AREAS, COOKIE, ORIGIN,
+};
+
+/// Every route that a token may use, by the area that lets it in. Said here once
+/// more: whoever adds a route to an area has to mean it.
+const OF_AREAS: [(&str, &[&str]); 7] = [
+    (
+        "teams",
+        &[
+            "GET /api/teams",
+            "POST /api/teams",
+            "PUT /api/teams/{id}",
+            "DELETE /api/teams/{id}",
+        ],
+    ),
+    (
+        "limits",
+        &[
+            "GET /api/limits",
+            "PUT /api/limits",
+            "PUT /api/limits/groups",
+            "DELETE /api/limits/groups",
+            "GET /api/users/{id}/limits",
+            "PUT /api/users/{id}/limits",
+            "DELETE /api/users/{id}/limits",
+        ],
+    ),
+    (
+        "backends",
+        &[
+            "GET /api/backends",
+            "POST /api/backends",
+            "PUT /api/backends/{id}",
+            "DELETE /api/backends/{id}",
+        ],
+    ),
+    (
+        "secrets",
+        &[
+            "GET /api/secrets",
+            "POST /api/secrets",
+            "PUT /api/secrets/{id}",
+            "DELETE /api/secrets/{id}",
+        ],
+    ),
+    (
+        "platforms",
+        &[
+            "GET /api/platforms",
+            "POST /api/platforms",
+            "PUT /api/platforms/{id}",
+            "DELETE /api/platforms/{id}",
+            "POST /api/platforms/{id}/check",
+            "POST /api/platforms/{id}/sizes",
+            "GET /api/sizes",
+            "DELETE /api/sizes/{id}",
+        ],
+    ),
+    (
+        "users",
+        &[
+            "GET /api/users",
+            "POST /api/users/{id}/end-sessions",
+            "PUT /api/users/{id}/blocked",
+        ],
+    ),
+    ("activity", &["GET /api/activity"]),
+];
+
+/// Whether a token with these areas may do this.
+fn may(areas: &[(&str, bool)], route: &str) -> bool {
+    route == "GET /api/token"
+        || areas.iter().any(|(area, change)| {
+            let (_, routes) = OF_AREAS.iter().find(|(name, _)| name == area).unwrap();
+            routes.contains(&route) && (*change || route.starts_with("GET "))
+        })
+}
+
+fn assert_not_in_area(reply: &Reply, what: &str) {
+    assert_eq!(reply.status, StatusCode::FORBIDDEN, "{what}");
+    assert_eq!(reply.json()["code"], "not_in_area", "{what}");
+}
+
+fn id_of(reply: &Reply) -> Uuid {
+    assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.text());
+    reply.json()["id"].as_str().unwrap().parse().unwrap()
+}
+
+#[tokio::test]
+async fn a_token_gets_to_the_routes_of_its_areas_and_no_other() {
+    let pool = common::test_db().await;
+    let root = add_user(&pool, "root", true, &["admins"]).await;
+    let mut routes = table();
+    let named: Vec<String> = routes
+        .iter()
+        .map(|route| format!("{} {}", route.method, route.path))
+        .collect();
+    for (area, listed) in OF_AREAS {
+        for route in listed {
+            assert!(named.iter().any(|name| name == route), "{area}: {route}");
+        }
+    }
+    let mut paths: Vec<&str> = routes.iter().map(|route| route.path).collect();
+    paths.sort_unstable();
+    paths.dedup();
+    for route in &mut routes {
+        // Only what is done before the handler is of interest.
+        let method = route.method.clone().try_into().unwrap();
+        route.handler = on(method, || async { StatusCode::OK });
+    }
+    let router = router_from(common::state(pool.clone()), routes);
+    let mut kinds: Vec<Vec<(&str, bool)>> = Vec::new();
+    for (area, _) in OF_AREAS {
+        kinds.push(vec![(area, false)]);
+        if area != "activity" {
+            kinds.push(vec![(area, true)]);
+        }
+    }
+    // One area does not spill over to another.
+    kinds.push(vec![("limits", true), ("teams", false)]);
+    let (mut let_in, mut kept_out) = (0, 0);
+
+    for areas in kinds {
+        let (_, program) = Client::program(&router, &pool, root, &areas).await;
+        for path in &paths {
+            for method in ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"] {
+                let what = format!("{areas:?}: {method} {path}");
+                let url = path
+                    .replace("{id}", &Uuid::new_v4().to_string())
+                    .replace("{terminal}", &Uuid::new_v4().to_string());
+                let method = Method::from_bytes(method.as_bytes()).unwrap();
+                let reply = program.send(method.clone(), &url, None).await;
+                let meant = match method {
+                    Method::HEAD => "GET",
+                    _ => method.as_str(),
+                };
+                let route = format!("{meant} {path}");
+                if !named.contains(&route) {
+                    assert_eq!(reply.status, StatusCode::METHOD_NOT_ALLOWED, "{what}");
+                } else if *path == "/connect" {
+                    assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "{what}");
+                } else if may(&areas, &route) {
+                    assert_eq!(reply.status, StatusCode::OK, "{what}");
+                    let_in += 1;
+                } else if meant != method.as_str() {
+                    // An answer to HEAD has no body to say why.
+                    assert_eq!(reply.status, StatusCode::FORBIDDEN, "{what}");
+                } else {
+                    assert_not_in_area(&reply, &what);
+                    kept_out += 1;
+                }
+            }
+        }
+    }
+    assert!(let_in > 60 && kept_out > 900, "{let_in}, {kept_out}");
+
+    // No WebSocket, wherever it is asked for.
+    let (_, program) = Client::program(&router, &pool, root, &ALL_AREAS).await;
+    for path in ["/api/systems/a/terminals/b/attach", "/api/teams"] {
+        for upgrade in ["websocket", "h2c, WebSocket"] {
+            let request = program
+                .request(Method::GET, path)
+                .header(header::CONNECTION, "upgrade")
+                .header(header::UPGRADE, upgrade)
+                .header(header::ORIGIN, ORIGIN);
+            let reply = send(&router, request.body(Body::empty()).unwrap()).await;
+            assert_not_in_area(&reply, path);
+        }
+    }
+    let nowhere = program.get("/api/nowhere").await;
+    assert_eq!(nowhere.status, StatusCode::NOT_FOUND);
+
+    common::drop_test_db(pool).await;
+}
+
+struct Setup {
+    pool: PgPool,
+    router: Router,
+    root: Uuid,
+    admin: Client,
+}
+
+impl Setup {
+    async fn new() -> Setup {
+        let pool = common::test_db().await;
+        let router = router(common::state(pool.clone()));
+        let root = add_user(&pool, "root", true, &["admins", "dev"]).await;
+        Setup {
+            admin: Client::signed_in(&router, &pool, root).await,
+            router,
+            root,
+            pool,
+        }
+    }
+
+    /// A program with a token that `root` made.
+    async fn program(&self, areas: &[(&str, bool)]) -> Client {
+        Client::program(&self.router, &self.pool, self.root, areas)
+            .await
+            .1
+    }
+
+    async fn sql(&self, sql: &str) {
+        sqlx::query(sqlx::AssertSqlSafe(sql.to_owned()))
+            .execute(&self.pool)
+            .await
+            .unwrap();
+    }
+
+    async fn team(&self) -> Uuid {
+        let team = json!({ "name": "Dev", "oidc_group": "dev", "manager_group": "leads" });
+        id_of(
+            &self
+                .admin
+                .send(Method::POST, "/api/teams", Some(team))
+                .await,
+        )
+    }
+
+    async fn last_entry(&self) -> Value {
+        let entries = triple_c_web::activity::list(&self.pool, None, 1).await;
+        json!(entries.unwrap()[0])
+    }
+
+    async fn finish(self) {
+        common::drop_test_db(self.pool).await;
+    }
+}
+
+fn wanted() -> Value {
+    let areas =
+        json!([{ "area": "teams", "change": true }, { "area": "activity", "change": false }]);
+    json!({ "name": "terraform", "areas": areas, "days": 90 })
+}
+
+#[tokio::test]
+async fn an_admin_makes_a_token_whose_value_is_shown_once_and_revokes_it() {
+    let setup = Setup::new().await;
+    let before = Utc::now();
+
+    let made = setup
+        .admin
+        .send(Method::POST, "/api/tokens", Some(wanted()))
+        .await;
+
+    let id = id_of(&made);
+    let made = made.json();
+    let value = made["token"].as_str().unwrap().to_owned();
+    assert!(value.starts_with("tcwt_") && value.len() == 5 + 43);
+    let ends_at: DateTime<Utc> = made["ends_at"].as_str().unwrap().parse().unwrap();
+    let lasts = ends_at - before - TimeDelta::days(90);
+    assert!(lasts.abs() < TimeDelta::minutes(1), "{lasts}");
+    let entry = setup.last_entry().await;
+    assert_eq!(entry["action"], "create_token");
+    assert_eq!(entry["actor_id"], json!(setup.root));
+    assert_eq!(entry["actor_kind"], Value::Null);
+    assert_eq!(entry["target_kind"], "token");
+    assert_eq!(entry["target_id"], json!(id));
+    assert_eq!(entry["target_label"], "terraform");
+    let detail = json!({ "areas": wanted()["areas"], "ends_at": made["ends_at"] });
+    assert_eq!(entry["detail"], detail);
+
+    // Only the hash is stored, and the value is nowhere else.
+    let listed = setup.admin.get("/api/tokens").await;
+    let expected = json!([{
+        "id": id, "name": "terraform", "areas": wanted()["areas"],
+        "made_by": { "id": setup.root, "label": "root@example.com" },
+        "created_at": listed.json()[0]["created_at"], "ends_at": made["ends_at"],
+        "last_used_at": null, "last_used_from": null, "works": true,
+    }]);
+    assert_eq!(listed.json(), expected);
+    let hash: Vec<u8> = sqlx::query_scalar("SELECT token_hash FROM api_tokens")
+        .fetch_one(&setup.pool)
+        .await
+        .unwrap();
+    assert_eq!(hash, Sha256::digest(value.as_bytes()).to_vec());
+    for table in ["api_tokens", "activity"] {
+        let rows = format!("SELECT string_agg(t::text, ' ') FROM {table} t");
+        let rows: String = sqlx::query_scalar(sqlx::AssertSqlSafe(rows))
+            .fetch_one(&setup.pool)
+            .await
+            .unwrap();
+        assert!(!rows.contains(&value[5..]), "{table}");
+    }
+
+    let mut program = Client::anonymous(&setup.router);
+    program.api_token = Some(value);
+    let shown = program.get("/api/token").await;
+    let expected = json!({
+        "name": "terraform", "areas": wanted()["areas"], "ends_at": made["ends_at"],
+    });
+    assert_eq!((shown.status, shown.json()), (StatusCode::OK, expected));
+
+    let path = format!("/api/tokens/{id}");
+    let revoked = setup.admin.send(Method::DELETE, &path, None).await;
+    assert_eq!(revoked.status, StatusCode::NO_CONTENT);
+    let entry = setup.last_entry().await;
+    assert_eq!(entry["action"], "revoke_token");
+    assert_eq!(entry["target_label"], "terraform");
+    let refused = program.get("/api/token").await;
+    assert_eq!(refused.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(setup.admin.get("/api/tokens").await.json(), json!([]));
+    let again = setup.admin.send(Method::DELETE, &path, None).await;
+    assert_eq!(again.status, StatusCode::NOT_FOUND);
+    assert_eq!(count(&setup.pool, "activity").await, 2);
+
+    setup.finish().await;
+}
+
+#[tokio::test]
+async fn a_token_that_makes_no_sense_is_not_made() {
+    let setup = Setup::new().await;
+    let grant = |area: &str, change: bool| json!({ "area": area, "change": change });
+    for (field, value) in [
+        ("name", json!("")),
+        ("name", json!("a\nb")),
+        ("name", json!("a".repeat(101))),
+        ("days", json!(0)),
+        ("days", json!(-1)),
+        ("days", json!(366)),
+        ("days", json!(i64::MAX)),
+        ("days", json!(null)),
+        ("areas", json!([])),
+        ("areas", json!([grant("tokens", true)])),
+        ("areas", json!([grant("activity", true)])),
+        (
+            "areas",
+            json!([grant("teams", false), grant("teams", true)]),
+        ),
+        ("areas", json!([{ "area": "teams" }])),
+        (
+            "areas",
+            json!([{ "area": "teams", "change": true, "x": 1 }]),
+        ),
+        ("more", json!(1)),
+    ] {
+        let mut body = wanted();
+        body[field] = value.clone();
+        let reply = setup
+            .admin
+            .send(Method::POST, "/api/tokens", Some(body))
+            .await;
+        assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{field}: {value}");
+    }
+    assert_eq!(count(&setup.pool, "api_tokens").await, 0);
+    for days in [1, 365] {
+        let mut body = wanted();
+        body["days"] = days.into();
+        id_of(
+            &setup
+                .admin
+                .send(Method::POST, "/api/tokens", Some(body))
+                .await,
+        );
+    }
+    setup.finish().await;
+}
+
+#[tokio::test]
+async fn a_token_that_is_over_is_refused_like_one_that_never_was() {
+    let setup = Setup::new().await;
+    let mut unknown = Client::anonymous(&setup.router);
+    unknown.api_token = Some(format!("tcwt_{}", "a".repeat(43)));
+    let expected = unknown.get("/api/teams").await;
+    assert_eq!(expected.status, StatusCode::UNAUTHORIZED);
+
+    for (over, again) in [
+        (
+            "UPDATE users SET blocked = true",
+            "UPDATE users SET blocked = false",
+        ),
+        (
+            "UPDATE users SET is_admin = false",
+            "UPDATE users SET is_admin = true",
+        ),
+        (
+            "UPDATE api_tokens SET ends_at = now()",
+            "UPDATE api_tokens SET ends_at = now() + interval '1 day'",
+        ),
+        ("DELETE FROM api_tokens", ""),
+    ] {
+        let program = setup.program(&[("teams", true)]).await;
+        assert_eq!(program.get("/api/teams").await.status, StatusCode::OK);
+        setup.sql(over).await;
+        for path in ["/api/teams", "/api/token", "/api/users", "/"] {
+            let reply = program.get(path).await;
+            assert_eq!(reply.status, expected.status, "{over}: {path}");
+            assert_eq!(reply.body, expected.body, "{over}: {path}");
+        }
+        if !again.is_empty() {
+            let root = add_user(&setup.pool, &Uuid::new_v4().to_string(), true, &[]).await;
+            let other = Client::signed_in(&setup.router, &setup.pool, root).await;
+            let listed = other.get("/api/tokens").await.json();
+            assert!(listed
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|t| t["works"] == false));
+            setup.sql(again).await;
+            assert_eq!(program.get("/api/teams").await.status, StatusCode::OK);
+        }
+    }
+    setup.finish().await;
+}
+
+#[tokio::test]
+async fn a_session_and_a_token_together_are_refused_whichever_is_good() {
+    let setup = Setup::new().await;
+    let good_token = setup.program(&[("teams", true)]).await.api_token.unwrap();
+    let good_session = setup.admin.token.clone().unwrap();
+    let team = json!({ "name": "Dev", "oidc_group": "dev" }).to_string();
+
+    for authorization in [
+        &*format!("Bearer {good_token}"),
+        "Bearer x",
+        "Basic eDp5",
+        "",
+    ] {
+        for cookies in [
+            vec![format!("{COOKIE}={good_session}")],
+            vec![format!("a=1; {COOKIE}=x")],
+            vec![format!("{COOKIE}={good_session}"), format!("{COOKIE}=x")],
+        ] {
+            for (method, path) in [
+                (Method::POST, "/api/teams"),
+                (Method::GET, "/api/teams"),
+                (Method::GET, "/api/me"),
+                (Method::GET, "/"),
+            ] {
+                let mut request = Request::builder()
+                    .method(&method)
+                    .uri(path)
+                    .header(header::ORIGIN, ORIGIN)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::AUTHORIZATION, authorization);
+                for cookie in &cookies {
+                    request = request.header(header::COOKIE, cookie);
+                }
+                let request = request.body(Body::from(team.clone())).unwrap();
+                let reply = send(&setup.router, request).await;
+                let what = format!("{authorization} {cookies:?} {method} {path}");
+                assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{what}");
+                assert!(reply.text().contains("not both"), "{what}");
+            }
+        }
+    }
+    assert_eq!(count(&setup.pool, "teams").await, 0);
+    // Any other cookie is no session.
+    let request = Request::get("/api/teams")
+        .header(header::AUTHORIZATION, format!("Bearer {good_token}"))
+        .header(header::COOKIE, "theme=dark");
+    let reply = send(&setup.router, request.body(Body::empty()).unwrap()).await;
+    assert_eq!(reply.status, StatusCode::OK);
+
+    setup.finish().await;
+}
+
+/// A GET of `path` from `address` with exactly these `Authorization` headers.
+async fn ask(router: &Router, address: &str, path: &str, authorization: &[String]) -> Reply {
+    let mut request = Request::get(path);
+    for value in authorization {
+        request = request.header(header::AUTHORIZATION, value.as_bytes());
+    }
+    let mut request = request.body(Body::empty()).unwrap();
+    let peer = Peer(SocketAddr::new(address.parse().unwrap(), 40000));
+    request.extensions_mut().insert(peer);
+    send(router, request).await
+}
+
+#[tokio::test]
+async fn whatever_is_no_token_is_refused_alike() {
+    let setup = Setup::new().await;
+    let token = setup.program(&[("teams", true)]).await.api_token.unwrap();
+    let good = format!("Bearer {token}");
+    let hash = Sha256::digest(token.as_bytes());
+    let hash: String = hash.iter().map(|byte| format!("{byte:02x}")).collect();
+    let session = setup.admin.token.clone().unwrap();
+    let ask =
+        async |headers: &[String]| ask(&setup.router, "192.0.2.7", "/api/teams", headers).await;
+
+    let expected = ask(&[format!("Bearer tcwt_{}", "a".repeat(43))]).await;
+    assert_eq!(expected.status, StatusCode::UNAUTHORIZED);
+    for headers in [
+        vec!["".into()],
+        vec!["Bearer".into()],
+        vec!["Bearer ".into()],
+        vec![token.clone()],
+        vec![format!("Basic {token}")],
+        vec![format!("Triple-C {token}")],
+        vec![format!("Bearer {session}")],
+        vec![format!("Bearer tcwt_{session}")],
+        vec![format!("Bearer {hash}")],
+        vec![format!("{good}x")],
+        vec![format!("{good}, {good}")],
+        vec![format!("Bearer {}", token.to_uppercase())],
+        vec![format!("Bearer tcwt_{}", "a".repeat(1 << 20))],
+        vec!["Bearer tcwt_\u{e9}".into()],
+        vec![good.clone(), good.clone()],
+        vec!["Basic eDp5".into(), good.clone()],
+    ] {
+        let reply = ask(&headers).await;
+        let what: String = format!("{headers:?}").chars().take(100).collect();
+        assert_eq!(reply.status, expected.status, "{what}");
+        assert_eq!(reply.body, expected.body, "{what}");
+    }
+    assert_eq!(ask(&[good]).await.status, StatusCode::OK);
+    // A token is no session either.
+    let mut client = Client::anonymous(&setup.router);
+    client.token = Some(token);
+    let reply = client.get("/api/teams").await;
+    assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
+
+    setup.finish().await;
+}
+
+#[tokio::test]
+async fn wrong_tokens_are_slowed_down_and_hold_up_no_good_one() {
+    let setup = Setup::new().await;
+    let good = async || {
+        let program = setup.program(&[("teams", false)]).await;
+        [format!("Bearer {}", program.api_token.unwrap())]
+    };
+    let (known, new) = (good().await, good().await);
+    let get = async |address: &str, headers: &[String]| {
+        ask(&setup.router, address, "/api/teams", headers).await
+    };
+    assert_eq!(get("192.0.2.7", &known).await.status, StatusCode::OK);
+
+    // Those that are not even in the right form count too, and on any route.
+    for n in 0..30 {
+        let wrong = match n % 2 {
+            0 => format!("Bearer tcwt_{n:043}"),
+            _ => "nonsense".into(),
+        };
+        let path = ["/api/teams", "/", "/api/token"][n % 3];
+        let reply = ask(&setup.router, "192.0.2.7", path, &[wrong]).await;
+        assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "{n}");
+    }
+
+    let wrong = [format!("Bearer tcwt_{:043}", 31)];
+    for headers in [&wrong, &new] {
+        let reply = get("192.0.2.7", headers).await;
+        assert_eq!(reply.status, StatusCode::TOO_MANY_REQUESTS);
+        assert!(reply.headers.contains_key(header::RETRY_AFTER));
+    }
+    assert_eq!(get("192.0.2.7", &known).await.status, StatusCode::OK);
+    assert_eq!(get("192.0.2.8", &new).await.status, StatusCode::OK);
+    let me = setup.admin.get("/api/me").await;
+    assert_eq!(me.status, StatusCode::OK);
+
+    // One that was good and is not any more is a wrong one like others.
+    setup.sql("DELETE FROM api_tokens").await;
+    let reply = get("192.0.2.7", &known).await;
+    assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
+    let reply = get("192.0.2.7", &known).await;
+    assert_eq!(reply.status, StatusCode::TOO_MANY_REQUESTS);
+
+    setup.finish().await;
+}
+
+#[tokio::test]
+async fn the_last_use_is_noted_with_its_address_at_most_once_a_minute() {
+    let setup = Setup::new().await;
+    let program = setup.program(&[("teams", false)]).await;
+    let good = [format!("Bearer {}", program.api_token.unwrap())];
+    let last = async || {
+        let token = setup.admin.get("/api/tokens").await.json()[0].clone();
+        let from = token["last_used_from"].as_str().map(str::to_owned);
+        (token["last_used_at"].clone(), from)
+    };
+    assert_eq!(last().await, (Value::Null, None));
+
+    // Also where it is not let in: that is what an admin wants to know of.
+    ask(&setup.router, "192.0.2.7", "/api/users", &good).await;
+    let first = last().await;
+    assert!(first.0.is_string());
+    assert_eq!(first.1.as_deref(), Some("192.0.2.7"));
+    ask(&setup.router, "192.0.2.8", "/api/teams", &good).await;
+    assert_eq!(last().await, first);
+
+    setup
+        .sql("UPDATE api_tokens SET last_used_at = last_used_at - interval '61 seconds'")
+        .await;
+    ask(&setup.router, "192.0.2.8", "/api/teams", &good).await;
+    assert_eq!(last().await.1.as_deref(), Some("192.0.2.8"));
+    assert_eq!(count(&setup.pool, "activity").await, 0);
+
+    setup.finish().await;
+}
+
+const SERVER: &str = "http://127.0.0.1:1";
+
+fn secret(scope: &str, team: Option<Uuid>, name: &str, variable: &str) -> Value {
+    let value = json!({ "env": { "variable": variable, "value": "a" } });
+    json!({ "scope": scope, "team_id": team, "name": name, "value": value })
+}
+
+fn backend(scope: &str, team: Option<Uuid>, name: &str) -> Value {
+    json!({
+        "scope": scope, "team_id": team, "kind": "compatible", "name": name, "address": SERVER,
+        "model": "m", "small_model": null,
+    })
+}
+
+/// Neither whoever made the token nor anybody else has something of their own that
+/// it can see, change or add to.
+#[tokio::test]
+async fn a_token_has_to_do_with_what_is_shared_only() {
+    let setup = Setup::new().await;
+    let team = setup.team().await;
+    let ann = add_user(&setup.pool, "ann", false, &[]).await;
+    let ann = Client::signed_in(&setup.router, &setup.pool, ann).await;
+    let program = setup.program(&ALL_AREAS).await;
+    let reader = setup
+        .program(&[("secrets", false), ("backends", false), ("teams", false)])
+        .await;
+
+    for (path, make) in [
+        (
+            "/api/secrets",
+            (|scope, team, name| secret(scope, team, name, "NOTE")) as fn(_, _, &str) -> _,
+        ),
+        ("/api/backends", backend),
+    ] {
+        let mut own = Vec::new();
+        for client in [&setup.admin, &ann] {
+            let body = Some(make("user", None, "own"));
+            own.push(id_of(&client.send(Method::POST, path, body).await));
+        }
+        for (scope, team) in [("global", None), ("team", Some(team))] {
+            let body = Some(make(scope, team, scope));
+            id_of(&setup.admin.send(Method::POST, path, body).await);
+        }
+        for (client, can_manage) in [(&program, true), (&reader, false)] {
+            let listed = client.get(path).await.json();
+            let listed = listed.as_array().unwrap();
+            let scopes: Vec<_> = listed.iter().map(|one| one["scope"].clone()).collect();
+            assert_eq!(scopes, ["global", "team"], "{path}");
+            for one in listed {
+                assert_eq!(one["can_manage"], can_manage, "{path}");
+                if path == "/api/backends" {
+                    assert_eq!(one["can_use"], false);
+                }
+            }
+        }
+
+        let entries = count(&setup.pool, "activity").await;
+        for id in own {
+            let url = format!("{path}/{id}");
+            let mut change = make("global", None, "new");
+            if path == "/api/secrets" {
+                change = json!({ "name": "new" });
+            } else {
+                change.as_object_mut().unwrap().remove("scope");
+            }
+            let reply = program.send(Method::PUT, &url, Some(change.clone())).await;
+            assert_eq!(
+                reply.status,
+                StatusCode::NOT_FOUND,
+                "{url}: {}",
+                reply.text()
+            );
+            change["scope"] = "user".into();
+            let reply = program.send(Method::PUT, &url, Some(change)).await;
+            assert_not_in_area(&reply, &url);
+            let reply = program.send(Method::DELETE, &url, None).await;
+            assert_eq!(reply.status, StatusCode::NOT_FOUND, "{url}");
+        }
+        let body = Some(make("user", None, "another"));
+        let reply = program.send(Method::POST, path, body).await;
+        assert_not_in_area(&reply, path);
+        assert_eq!(count(&setup.pool, "activity").await, entries, "{path}");
+    }
+    let teams = reader.get("/api/teams").await.json();
+    let expected = json!([{
+        "id": team, "name": "Dev", "can_manage": false, "oidc_group": "dev",
+        "manager_group": "leads",
+    }]);
+    assert_eq!(teams, expected);
+
+    setup.finish().await;
+}
+
+/// Where others would need an admin, whoever made the token was one, and gave it
+/// the area.
+#[tokio::test]
+async fn a_token_may_do_in_its_area_what_an_admin_may() {
+    let setup = Setup::new().await;
+    let team = setup.team().await;
+    let (id, program) = Client::program(
+        &setup.router,
+        &setup.pool,
+        setup.root,
+        &[("secrets", true), ("backends", true)],
+    )
+    .await;
+
+    // No manager may set this variable, nor that everybody gets it.
+    for (scope, team) in [("team", Some(team)), ("global", None)] {
+        let mut body = secret(scope, team, "path", "NODE_OPTIONS");
+        body["required"] = true.into();
+        let made = program.send(Method::POST, "/api/secrets", Some(body)).await;
+        let path = format!("/api/secrets/{}", id_of(&made));
+        let value = json!({ "env": { "variable": "GIT_ASKPASS", "value": "b" } });
+        let change = json!({ "name": "path", "required": false, "value": value });
+        let reply = program.send(Method::PUT, &path, Some(change)).await;
+        assert_eq!(reply.status, StatusCode::NO_CONTENT, "{}", reply.text());
+        let body = Some(backend(scope, team, "server"));
+        let made = program.send(Method::POST, "/api/backends", body).await;
+        assert_eq!(made.json()["can_use"], false);
+        let path = format!("/api/backends/{}", id_of(&made));
+        let mut change = backend(scope, team, "server");
+        change["address"] = "http://127.0.0.1:2".into();
+        let reply = program.send(Method::PUT, &path, Some(change)).await;
+        assert_eq!(reply.status, StatusCode::NO_CONTENT, "{}", reply.text());
+        let entry = setup.last_entry().await;
+        assert_eq!(entry["actor_kind"], "token");
+        assert_eq!(entry["actor_id"], json!(id));
+        assert_eq!(entry["actor_label"], "terraform");
+        assert_eq!(entry["token_maker_id"], json!(setup.root));
+        assert_eq!(entry["token_maker_label"], "root@example.com");
+        let reply = program.send(Method::DELETE, &path, None).await;
+        assert_eq!(reply.status, StatusCode::NO_CONTENT);
+    }
+    // Without that a terminal would go without a team's.
+    let set_by: Vec<(String, bool)> =
+        sqlx::query_as("SELECT value_set_by, set_by_admin FROM secrets")
+            .fetch_all(&setup.pool)
+            .await
+            .unwrap();
+    assert_eq!(set_by, vec![("API token terraform".to_owned(), true); 2]);
+
+    setup.finish().await;
+}
+
+/// Terraform sends everything again whenever it likes. A value or key that is given
+/// is always a change: whether it is the same as before must not show.
+#[tokio::test]
+async fn the_same_again_changes_nothing_and_is_not_recorded() {
+    let setup = Setup::new().await;
+    let program = setup.program(&ALL_AREAS).await;
+    let ann = add_user(&setup.pool, "ann", false, &[]).await;
+    let platform = json!({
+        "name": "Home", "url": "https://127.0.0.1:1", "node": "pve", "pool": "tcw",
+        "token": "tcw@pve!web=feedc0de-0000-4000-8000-fa4efa4efa4e", "storage": "local",
+        "bridge": "vmbr0", "template_vmid": 9000, "vmid_first": 8200, "vmid_last": 8209,
+        "network": { "addressing": "dhcp" }, "image": "image", "max_running_cores": 1,
+        "max_running_memory_mib": 1, "max_data_gib": null,
+    });
+    let make = async |path: &str, body: &Value| {
+        let reply = program.send(Method::POST, path, Some(body.clone())).await;
+        format!("{path}/{}", id_of(&reply))
+    };
+    let team = json!({ "name": "Dev", "oidc_group": "dev", "manager_group": null });
+    let teams = make("/api/teams", &team).await;
+    let secrets = make("/api/secrets", &secret("global", None, "a", "NOTE")).await;
+    let mut server = backend("global", None, "a");
+    server["key"] = "k".into();
+    let backends = make("/api/backends", &server).await;
+    let platforms = make("/api/platforms", &platform).await;
+    setup
+        .sql("UPDATE platforms SET checked_at = now(), api_reachable = false")
+        .await;
+    let limits = json!({
+        "max_systems": 9, "max_cores": 9, "max_memory_mib": 9, "max_data_gib": 9, "sizes": null,
+    });
+    let of_group = {
+        let mut limits = limits.clone();
+        limits["name"] = "Developers".into();
+        limits
+    };
+    server.as_object_mut().unwrap().remove("key");
+    let mut without_token = platform.clone();
+    without_token.as_object_mut().unwrap().remove("token");
+    let changes = [
+        (teams, team),
+        (secrets, json!({ "name": "a", "required": false })),
+        (backends, server),
+        (platforms.clone(), without_token),
+        ("/api/limits".into(), limits.clone()),
+        ("/api/limits/groups?group=dev".into(), of_group),
+        (format!("/api/users/{ann}/limits"), limits),
+        (
+            format!("/api/users/{ann}/blocked"),
+            json!({ "blocked": true }),
+        ),
+    ];
+    let put = async |path: &str, body: &Value| {
+        let reply = program.send(Method::PUT, path, Some(body.clone())).await;
+        assert_eq!(
+            reply.status,
+            StatusCode::NO_CONTENT,
+            "{path}: {}",
+            reply.text()
+        );
+    };
+    let state = async || {
+        let mut all = Vec::new();
+        for path in [
+            "teams",
+            "secrets",
+            "backends",
+            "platforms",
+            "limits",
+            "users",
+        ] {
+            all.push(program.get(&format!("/api/{path}")).await.json());
+        }
+        all
+    };
+    for (path, body) in &changes {
+        put(path, body).await;
+    }
+    let (entries, before) = (count(&setup.pool, "activity").await, state().await);
+    assert!(before[3][0]["checked_at"].is_string(), "{}", before[3]);
+
+    for (path, body) in &changes {
+        put(path, body).await;
+    }
+
+    assert_eq!(count(&setup.pool, "activity").await, entries);
+    assert_eq!(state().await, before);
+    // With a token it is one, though the token is the same.
+    put(&platforms, &platform).await;
+    assert_eq!(count(&setup.pool, "activity").await, entries + 1);
+
+    setup.finish().await;
+}
+
+/// Else a mistake in a program could leave nobody who can take it back.
+#[tokio::test]
+async fn a_token_cannot_block_whoever_made_it() {
+    let setup = Setup::new().await;
+    let other = add_user(&setup.pool, "other", true, &[]).await;
+    let program = setup.program(&[("users", true)]).await;
+    let block = async |id: Uuid, blocked: bool| {
+        let path = format!("/api/users/{id}/blocked");
+        let body = Some(json!({ "blocked": blocked }));
+        program.send(Method::PUT, &path, body).await
+    };
+
+    let reply = block(setup.root, true).await;
+    assert_eq!(reply.status, StatusCode::CONFLICT);
+    assert!(reply.text().contains("whoever made it"), "{}", reply.text());
+    assert_eq!(count(&setup.pool, "activity").await, 0);
+    let reply = block(setup.root, false).await;
+    assert_eq!(reply.status, StatusCode::NO_CONTENT);
+
+    // Whom it can block loses their tokens, for good as their sessions.
+    let (_, of_other) = Client::program(&setup.router, &setup.pool, other, &ALL_AREAS).await;
+    assert_eq!(of_other.get("/api/teams").await.status, StatusCode::OK);
+    let reply = block(other, true).await;
+    assert_eq!(reply.status, StatusCode::NO_CONTENT);
+    let entry = setup.last_entry().await;
+    assert_eq!(entry["detail"], json!({ "revoked_tokens": 1 }));
+    let reply = block(other, false).await;
+    assert_eq!(reply.status, StatusCode::NO_CONTENT);
+    let reply = of_other.get("/api/teams").await;
+    assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(count(&setup.pool, "api_tokens").await, 1);
+
+    setup.finish().await;
+}
+
+#[tokio::test]
+async fn limits_say_who_users_are_only_to_a_token_that_may_know() {
+    let setup = Setup::new().await;
+    let limits = json!({
+        "max_systems": 1, "max_cores": 1, "max_memory_mib": 1, "max_data_gib": 1, "sizes": null,
+    });
+    let path = format!("/api/users/{}/limits", setup.root);
+    let limiter = setup.program(&[("limits", true)]).await;
+    let reply = limiter.send(Method::PUT, &path, Some(limits)).await;
+    assert_eq!(reply.status, StatusCode::NO_CONTENT);
+    let both = setup.program(&[("limits", false), ("users", false)]).await;
+    let label = json!("root@example.com");
+
+    for (client, label, known) in [
+        (&setup.admin, label.clone(), json!(["admins", "dev"])),
+        (&both, label, json!(["admins", "dev"])),
+        (&limiter, Value::Null, json!([])),
+    ] {
+        let listed = client.get("/api/limits").await.json();
+        assert_eq!(listed["users"][0]["user"], json!(setup.root));
+        assert_eq!(listed["users"][0]["label"], label);
+        assert_eq!(listed["known_groups"], known);
+    }
+    setup.finish().await;
+}
+
+/// The limits of whoever made it are none of the token's.
+#[tokio::test]
+async fn a_token_sees_all_sizes() {
+    let setup = Setup::new().await;
+    setup
+        .sql(
+            "WITH platform AS (
+                 INSERT INTO platforms
+                     (id, name, url, sealed, node, pool, storage, bridge, template_vmid, vmid_first,
+                      vmid_last, network, image, max_running_cores, max_running_memory_mib, enabled)
+                 VALUES (gen_random_uuid(), 'a', 'https://127.0.0.1:1/', '\\x01', 'pve', 'tcw',
+                         'local', 'vmbr0', 9000, 8200, 8209, '{\"addressing\": \"dhcp\"}', 'image',
+                         1, 1, false)
+                 RETURNING id)
+             INSERT INTO sizes SELECT gen_random_uuid(), id, 'S', 1, 2048, 1 FROM platform",
+        )
+        .await;
+    let program = setup.program(&[("platforms", false)]).await;
+    let names = async |client: &Client| {
+        let sizes = client.get("/api/sizes").await.json();
+        sizes.as_array().unwrap().len()
+    };
+    assert_eq!((names(&program).await, names(&setup.admin).await), (1, 0));
+    setup.finish().await;
+}
+
+/// So that nothing changes any more once an admin was told that it is revoked.
+#[tokio::test]
+async fn revoking_waits_for_a_change_that_is_under_way() {
+    let pool = common::test_db().await;
+    let (begun, go_on) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let mut hold = pool.acquire().await.unwrap();
+    let holder = process_id(&mut hold).await;
+    let hold = Arc::new(tokio::sync::Mutex::new(hold));
+    let handler = {
+        let (begun, go_on) = (begun.clone(), go_on.clone());
+        move |who: Principal| async move {
+            use sqlx::Connection;
+            let mut connection = hold.lock().await;
+            let mut tx = connection.begin().await.unwrap();
+            let who = authorize_change_in_area(&mut tx, &who, Access::Admin, None).await;
+            begun.notify_one();
+            go_on.notified().await;
+            tx.commit().await.unwrap();
+            who.map(|_| StatusCode::OK)
+        }
+    };
+    let mut routes = table();
+    routes.push(Route {
+        method: Method::POST,
+        path: "/api/test/change",
+        access: Access::Admin,
+        area: Some(Area::Teams),
+        object: false,
+        body_limit: NO_BODY,
+        sign_in_limit: false,
+        is_use: true,
+        handler: post(handler),
+    });
+    let router = router_from(common::state(pool.clone()), routes);
+    let root = add_user(&pool, "root", true, &[]).await;
+    // Another admin: the row of whoever made it is locked too.
+    let other = add_user(&pool, "other", true, &[]).await;
+    let (id, program) = Client::program(&router, &pool, root, &[("teams", true)]).await;
+    let other = Client::signed_in(&router, &pool, other).await;
+
+    let change =
+        tokio::spawn(async move { program.send(Method::POST, "/api/test/change", None).await });
+    soon(begun.notified()).await;
+    let path = format!("/api/tokens/{id}");
+    let revoke = tokio::spawn(async move { other.send(Method::DELETE, &path, None).await });
+    wait_for_blocked(&pool, holder, 1).await;
+    go_on.notify_one();
+
+    assert_eq!(soon(change).await.unwrap().status, StatusCode::OK);
+    let revoked = soon(revoke).await.unwrap();
+    assert_eq!(revoked.status, StatusCode::NO_CONTENT);
+    // It has the connection of the handler.
+    drop(router);
+    common::drop_test_db(pool).await;
+}

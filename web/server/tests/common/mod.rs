@@ -6,13 +6,14 @@
 use std::time::Duration;
 
 use axum::body::{to_bytes, Body};
+use axum::http::request::Builder;
 use axum::http::{header, HeaderMap, Method, Request, StatusCode};
 use axum::Router;
-use chrono::Utc;
+use chrono::{TimeDelta, Utc};
 use serde_json::Value;
 use sqlx::{Connection, PgConnection, PgPool};
 use tower::ServiceExt;
-use triple_c_web::auth::session;
+use triple_c_web::auth::{session, token, Areas};
 use triple_c_web::config::Config;
 use triple_c_web::AppState;
 use uuid::Uuid;
@@ -229,19 +230,61 @@ pub async fn send(router: &Router, request: Request<Body>) -> Reply {
     }
 }
 
-/// A browser on the service's own page, signed in or not.
+/// A browser on the service's own page, signed in or not, or a program with an
+/// API token.
 pub struct Client {
     router: Router,
     /// The session cookie's value.
     pub token: Option<String>,
+    /// The API token, instead of a session.
+    pub api_token: Option<String>,
 }
+
+/// All areas, to change where that can be.
+pub const ALL_AREAS: [(&str, bool); 7] = [
+    ("teams", true),
+    ("limits", true),
+    ("backends", true),
+    ("secrets", true),
+    ("platforms", true),
+    ("users", true),
+    ("activity", false),
+];
 
 impl Client {
     pub fn anonymous(router: &Router) -> Client {
         Client {
             router: router.clone(),
             token: None,
+            api_token: None,
         }
+    }
+
+    /// With a new API token called `terraform` that `maker` has made, for a day,
+    /// for `areas`: each with whether it may be changed. Its ID comes too.
+    pub async fn program(
+        router: &Router,
+        pool: &PgPool,
+        maker: Uuid,
+        areas: &[(&str, bool)],
+    ) -> (Uuid, Client) {
+        let grants = areas.iter().map(|(area, change)| {
+            let grant = serde_json::json!({ "area": area, "change": change });
+            serde_json::from_value(grant).unwrap()
+        });
+        let areas = Areas::checked(grants.collect()).unwrap();
+        let mut tx = pool.begin().await.unwrap();
+        let day = TimeDelta::days(1);
+        let (id, _, value) = token::create(&mut tx, maker, "terraform", &areas, day, Utc::now())
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        let client = Client {
+            router: router.clone(),
+            token: None,
+            api_token: Some(value.expose().into()),
+        };
+        (id, client)
     }
 
     /// A new session of `user`, on each call.
@@ -252,17 +295,25 @@ impl Client {
         Client {
             router: router.clone(),
             token: Some(token.expose().into()),
+            api_token: None,
+        }
+    }
+
+    /// A request with what proves who it is from. Only a browser names its origin.
+    pub fn request(&self, method: Method, path: &str) -> Builder {
+        let request = Request::builder().method(method).uri(path);
+        if let Some(token) = &self.api_token {
+            return request.header(header::AUTHORIZATION, format!("Bearer {token}"));
+        }
+        let request = request.header(header::ORIGIN, ORIGIN);
+        match &self.token {
+            Some(token) => request.header(header::COOKIE, format!("{COOKIE}={token}")),
+            None => request,
         }
     }
 
     pub async fn send(&self, method: Method, path: &str, body: Option<Value>) -> Reply {
-        let mut request = Request::builder()
-            .method(method)
-            .uri(path)
-            .header(header::ORIGIN, ORIGIN);
-        if let Some(token) = &self.token {
-            request = request.header(header::COOKIE, format!("{COOKIE}={token}"));
-        }
+        let mut request = self.request(method, path);
         let body = match body {
             Some(json) => {
                 request = request.header(header::CONTENT_TYPE, "application/json");

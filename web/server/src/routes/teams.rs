@@ -13,21 +13,18 @@ use uuid::Uuid;
 
 use super::extract::{check_text, name, ApiJson, Id};
 use crate::activity::{self, Entry, Outcome, Target};
-use crate::auth::{authorize_change, Access, CurrentUser};
+use crate::auth::{authorize_change_in_area, Access, Principal};
 use crate::error::ApiError;
 use crate::teams::{self, Team};
 use crate::AppState;
 
 pub(super) const MAX_GROUP: usize = 256;
 
-pub async fn list(
-    State(state): State<AppState>,
-    user: CurrentUser,
-) -> Result<Json<Value>, ApiError> {
+pub async fn list(State(state): State<AppState>, user: Principal) -> Result<Json<Value>, ApiError> {
     let teams = teams::for_user(&state.pool, &user).await?;
     let teams: Vec<Value> = teams
         .into_iter()
-        .map(|view| shown(&view.team, view.can_manage, user.is_admin))
+        .map(|view| shown(&view.team, view.can_manage, user.sees_all()))
         .collect();
     Ok(Json(teams.into()))
 }
@@ -62,13 +59,13 @@ impl Fields {
 
 pub async fn create(
     State(state): State<AppState>,
-    admin: CurrentUser,
+    admin: Principal,
     ApiJson(fields): ApiJson<Fields>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     let team = fields.into_team(Uuid::new_v4())?;
     let mut tx = state.pool.begin().await.context("cannot create a team")?;
-    let admin = authorize_change(&mut tx, &admin, Access::Admin, None).await?;
-    state.activity_limit.change(admin.id, Instant::now())?;
+    let admin = authorize_change_in_area(&mut tx, &admin, Access::Admin, None).await?;
+    state.activity_limit.change(admin.id(), Instant::now())?;
     teams::insert(&mut tx, &team).await?;
     let entry = entry(admin, "create_team", &team, values(&team));
     activity::record(&mut tx, entry).await?;
@@ -78,14 +75,14 @@ pub async fn create(
 
 pub async fn update(
     State(state): State<AppState>,
-    admin: CurrentUser,
+    admin: Principal,
     Id(id): Id,
     ApiJson(fields): ApiJson<Fields>,
 ) -> Result<StatusCode, ApiError> {
     let team = fields.into_team(id)?;
     let mut tx = state.pool.begin().await.context("cannot change a team")?;
-    let admin = authorize_change(&mut tx, &admin, Access::Admin, None).await?;
-    state.activity_limit.change(admin.id, Instant::now())?;
+    let admin = authorize_change_in_area(&mut tx, &admin, Access::Admin, None).await?;
+    state.activity_limit.change(admin.id(), Instant::now())?;
     let old = teams::find_for_update(&mut tx, id)
         .await?
         .ok_or(ApiError::NotFound)?;
@@ -101,12 +98,12 @@ pub async fn update(
 
 pub async fn delete(
     State(state): State<AppState>,
-    admin: CurrentUser,
+    admin: Principal,
     Id(id): Id,
 ) -> Result<StatusCode, ApiError> {
     let mut tx = state.pool.begin().await.context("cannot delete a team")?;
-    let admin = authorize_change(&mut tx, &admin, Access::Admin, None).await?;
-    state.activity_limit.change(admin.id, Instant::now())?;
+    let admin = authorize_change_in_area(&mut tx, &admin, Access::Admin, None).await?;
+    state.activity_limit.change(admin.id(), Instant::now())?;
     // Locked before the count, so that the count stays true.
     let team = teams::find_for_update(&mut tx, id)
         .await?
@@ -132,7 +129,8 @@ pub async fn delete(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// A team in a response. The provider's group names are for admins alone.
+/// A team in a response. The provider's group names are for admins alone, and for
+/// tokens.
 fn shown(team: &Team, can_manage: bool, to_admin: bool) -> Value {
     let mut shown = json!({ "id": team.id, "name": team.name, "can_manage": can_manage });
     if to_admin {
@@ -152,7 +150,7 @@ fn values(team: &Team) -> Value {
 }
 
 /// The entry for something `admin` did to `team`.
-fn entry(admin: CurrentUser, action: &'static str, team: &Team, detail: Value) -> Entry {
+fn entry(admin: Principal, action: &'static str, team: &Team, detail: Value) -> Entry {
     Entry {
         actor: admin.into(),
         action,

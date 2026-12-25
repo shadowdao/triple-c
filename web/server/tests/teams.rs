@@ -5,7 +5,7 @@ use axum::Router;
 use chrono::{TimeDelta, Utc};
 use serde_json::{json, Value};
 use sqlx::PgPool;
-use triple_c_web::auth::{session, CurrentUser};
+use triple_c_web::auth::{session, Principal};
 use triple_c_web::error::ApiError;
 use triple_c_web::routes::router;
 use triple_c_web::teams::{self, Team};
@@ -48,16 +48,14 @@ impl Setup {
     }
 
     /// `id` as a handler would get them.
-    async fn current(&self, id: Uuid) -> CurrentUser {
+    async fn current(&self, id: Uuid) -> Principal {
         let token = session::create(&self.pool, id, Utc::now()).await.unwrap();
-        session::lookup(&self.pool, &token, TimeDelta::hours(24), Utc::now())
-            .await
-            .unwrap()
-            .unwrap()
+        let user = session::lookup(&self.pool, &token, TimeDelta::hours(24), Utc::now()).await;
+        user.unwrap().unwrap().into()
     }
 
     /// In a transaction of its own, which ends with the answer.
-    async fn require_manager(&self, user: &CurrentUser, id: Uuid) -> Result<Team, ApiError> {
+    async fn require_manager(&self, user: &Principal, id: Uuid) -> Result<Team, ApiError> {
         let mut tx = self.pool.begin().await.unwrap();
         teams::require_manager(&mut tx, user, id).await
     }
