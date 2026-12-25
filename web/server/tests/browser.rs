@@ -131,6 +131,30 @@ async fn a_users_page_says_where_the_limits_come_from() {
     browse_in_groups("a_users_page_says_where_the_limits_come_from").await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a browser: run web/e2e/page/run.sh"]
+async fn a_shared_backend_is_added_changed_and_removed() {
+    browse_in_groups("a_shared_backend_is_added_changed_and_removed").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a browser: run web/e2e/page/run.sh"]
+async fn an_own_backend_is_added_and_used_for_a_new_terminal() {
+    browse_in_groups("an_own_backend_is_added_and_used_for_a_new_terminal").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a browser: run web/e2e/page/run.sh"]
+async fn a_systems_backend_is_chosen_and_another_for_one_terminal() {
+    browse_in_groups("a_systems_backend_is_chosen_and_another_for_one_terminal").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a browser: run web/e2e/page/run.sh"]
+async fn a_backend_that_is_gone_says_so_and_another_can_be_chosen() {
+    browse_in_groups("a_backend_that_is_gone_says_so_and_another_can_be_chosen").await;
+}
+
 /// The same with programs on the systems that wait for a sign-in to be finished.
 async fn browse_with_programs(name: &'static str) {
     let site = Site::with(|_| {}, |timing| timing.look = Duration::from_millis(20)).await;

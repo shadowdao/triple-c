@@ -364,6 +364,13 @@ to know:
   an address looks like one of a private network (`is_private`), which a system elsewhere cannot reach.
 - Claude Code adds `/v1/messages` to the address itself, so the address must not end in `/v1`.
 
+**On the pages.** People manage their own backends, and those of teams that they manage, under
+**Backends** in the menu of their account. Admins find those for everybody and for all teams under
+**Admin > Backends**. As soon as somebody can use one, there is a choice between Claude and the backends
+where they create a system, in its settings, and in "New terminal" for Claude Code. The list of terminals
+says which backend each was opened with. If two people change a backend at once, the page does not save
+over what it has not shown; the API itself does not check that.
+
 There can be 50 of their own for each user, 100 for each team and 100 for everybody. With `tcw` from
 [below](#block-a-user):
 
@@ -427,11 +434,12 @@ are refused as `forbidden`. At the end, `unset TCW_COOKIE` and sign out on the p
 
 ### The page for admins
 
-Admins have a link **Admin** at the top of the page, which leads to `/admin`. It has three parts:
+Admins have a link **Admin** at the top of the page, which leads to `/admin`. It has four parts:
 
 - **Platforms**: how each is set up and used, whether Proxmox answers, what the last check found, and
   what needs a look. Platforms and their sizes are added, changed and deleted here.
 - **Limits**: what users may have, for everybody, for the members of a group and for one user.
+- **Backends**: those [for everybody and for teams](#backends-ollama-and-litellm-instead-of-claude).
 - **All systems**: whose they are and what they do, with *Stop*, *Delete* and *Forget*.
 
 Whoever is no admin is only told that the page is for admins: the API decides that, not the page. The
