@@ -292,10 +292,11 @@ themselves. What a terminal gets is decided when it starts, by what its owner ma
   do that: it was not tried.
 - Claude Code may keep the last characters of an `ANTHROPIC_API_KEY` that the user approved in
   `~/.claude.json`, on the system's disk.
-- **A terminal always opens.** What does not go together or does not fit is withheld: all secrets of
-  a terminal can be 256 KiB together, git tokens 96 KiB, and one token 4 KiB. The user's own come
-  first, then the global ones, then a team's. `GET /api/systems/{id}/secrets` says which are withheld,
-  and why. If git cannot be set up, the answer to the new terminal says why. Only if old git tokens
+- **A secret never keeps a terminal from opening**, but for the last case here. (A backend does: see
+  [below](#backends-ollama-and-litellm-instead-of-claude).) What does not go together or does not fit
+  is withheld: all secrets of a terminal can be 256 KiB together, git tokens 96 KiB, and one token
+  4 KiB. The user's own come first, then the global ones, then a team's.
+  `GET /api/systems/{id}/secrets` says which are withheld, and why. If git cannot be set up, the answer to the new terminal says why. Only if old git tokens
   cannot be removed is a terminal refused, because a withdrawn one could be among them.
 - If another account on the system has taken `/dev/shm/triple-c-git`, git uses nothing from there, and
   terminals open without git tokens and say why. Only that account or root can remove it; a restart does.
@@ -347,12 +348,21 @@ to know:
   `RESERVED_BY_BACKEND` in `server/src/injection.rs`. What programs on the system set by themselves,
   such as `~/.claude/settings.json` or `~/.bashrc`, is not looked at.
 - If the backend was removed or is not for the user any more, Claude Code does not open in its place with
-  another one or with Claude: the user has to choose. Shells and the set-up terminal open without it, and
-  say so.
+  another one or with Claude: the user has to choose, or to sign in again if only that is too long ago.
+  Shells and the set-up terminal open without it, and say so. `claude` in such a shell uses whatever login
+  is on the system.
+- **Background sessions do not follow the terminal.** Claude Code runs those of `/background` and
+  `claude --bg` in one process for all terminals of a system, which keeps the environment of the terminal
+  that started it first, also its key and after it was closed. From a terminal with another address such a
+  session is refused. From one with the same address and another key it runs **with the first one's key**,
+  without a word. `claude daemon stop --any` ends the process, and the next one takes the environment of
+  its own terminal. Claude Code may propose to write `ANTHROPIC_BASE_URL` to `~/.claude/settings.json`: do
+  not, because that sends all terminals of the system there, also those with Claude.
 - The service never calls a backend itself, so it cannot say whether an address or key is right. The
   address has to be reachable **from the system**, not from the service: `localhost` is the system itself.
 - With `http://` the key, prompts and code travel unencrypted. The list says so (`is_plain`), and whether
   an address looks like one of a private network (`is_private`), which a system elsewhere cannot reach.
+- Claude Code adds `/v1/messages` to the address itself, so the address must not end in `/v1`.
 
 There can be 50 of their own for each user, 100 for each team and 100 for everybody. With `tcw` from
 [below](#block-a-user):

@@ -74,7 +74,8 @@ pub struct Fields {
 }
 
 impl Fields {
-    /// `name` has been checked. An error names the field and does not quote it.
+    /// `name` has been checked, but for what nobody sees. An error names the
+    /// field and does not quote it.
     pub fn checked(
         kind: Kind,
         name: String,
@@ -91,6 +92,9 @@ impl Fields {
             }
             (_, address) => checked_address(address.unwrap_or_default())?,
         };
+        if name.contains(is_unseen) {
+            return invalid("name must not have invisible characters");
+        }
         check_model("model", &model)?;
         if let Some(model) = &small_model {
             check_model("small_model", model)?;
@@ -109,11 +113,23 @@ fn invalid<T>(message: impl Into<String>) -> Result<T, ApiError> {
     Err(ApiError::Invalid(message.into()))
 }
 
+/// Characters that show nothing or turn the text around them: with one, a name
+/// can look like another.
+fn is_unseen(c: char) -> bool {
+    matches!(c,
+        '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}'..='\u{1160}' | '\u{17b4}'..='\u{17b5}'
+        | '\u{180b}'..='\u{180f}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}'
+        | '\u{feff}' | '\u{ffa0}' | '\u{fff0}'..='\u{fffb}' | '\u{1bca0}'..='\u{1bca3}'
+        | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e0fff}')
+}
+
 fn check_model(field: &str, model: &str) -> Result<(), ApiError> {
-    let is_odd = |c: char| c.is_control() || c.is_whitespace();
+    let is_odd = |c: char| c.is_control() || c.is_whitespace() || is_unseen(c);
     if !(1..=MAX_MODEL).contains(&model.chars().count()) || model.contains(is_odd) {
         return invalid(format!(
-            "{field} must be 1 to {MAX_MODEL} characters, without spaces and control characters"
+            "{field} must be 1 to {MAX_MODEL} characters, without spaces, control characters and \
+             invisible ones"
         ));
     }
     Ok(())
@@ -208,17 +224,25 @@ impl Backend {
 
     /// Whether the address looks like one of a private network.
     pub fn is_private(&self) -> bool {
-        let is_private = |ip: Ipv4Addr| ip.is_private() || ip.is_loopback() || ip.is_link_local();
+        let is_private = |ip: Ipv4Addr| {
+            // Of providers and of networks such as Tailscale's: 100.64.0.0/10.
+            let is_shared = ip.octets()[0] == 100 && ip.octets()[1] & 0xc0 == 64;
+            let is_here = ip.is_loopback() || ip.is_unspecified();
+            is_here || is_shared || ip.is_private() || ip.is_link_local()
+        };
         let url = Url::parse(&self.address).ok();
         match url.as_ref().and_then(Url::host) {
             Some(Host::Ipv4(ip)) => is_private(ip),
             Some(Host::Ipv6(ip)) => match ip.to_ipv4_mapped() {
                 Some(ip) => is_private(ip),
-                None => ip.is_loopback() || ip.is_unique_local() || ip.is_unicast_link_local(),
+                None => {
+                    let is_here = ip.is_loopback() || ip.is_unspecified();
+                    is_here || ip.is_unique_local() || ip.is_unicast_link_local()
+                }
             },
             Some(Host::Domain(name)) => {
                 let name = name.strip_suffix('.').unwrap_or(name);
-                let endings = [".local", ".lan", ".internal", ".home.arpa"];
+                let endings = [".local", ".lan", ".internal", ".home.arpa", ".localhost"];
                 !name.contains('.') || endings.iter().any(|ending| name.ends_with(ending))
             }
             None => false,
@@ -356,6 +380,17 @@ pub async fn usable_by(
     .fetch_all(db)
     .await
     .context("cannot list a user's backends")
+}
+
+/// Whether signing in again would let `user` use this backend: it is for them by
+/// the groups of their last sign-in, which only was too long ago.
+pub async fn is_only_late(pool: &PgPool, user: Uuid, id: Uuid) -> Result<bool> {
+    let last: DateTime<Utc> = sqlx::query_scalar("SELECT last_sign_in FROM users WHERE id = $1")
+        .bind(user)
+        .fetch_one(pool)
+        .await
+        .context("cannot look up a user's last sign-in")?;
+    Ok(!usable_by(pool, user, last, Some(id)).await?.is_empty())
 }
 
 /// The backend, if `owner` may choose it for a system at `now`. One that is not

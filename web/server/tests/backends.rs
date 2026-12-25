@@ -424,40 +424,124 @@ async fn a_key_goes_nowhere_but_to_its_own_server() {
     world.setup.finish().await;
 }
 
-/// Changed again and again while terminals open: each has the key of its address.
+/// The change of a backend comes between any two looks at it: address and key
+/// belong together only if a terminal takes both from one.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_change_meanwhile_mixes_nothing() {
     let world = World::new().await;
-    let state = &world.setup.state;
     let of = |n: usize| format!("http://192.0.2.{n}");
     let body = with(server("user", "ollama", "x", &of(1)), "key", json!("key-1"));
     let backend = world.added(&world.ann, body).await;
-    let changing = async {
-        for round in 0..60 {
-            let n = round % 2 + 1;
-            let body = change("ollama", "x", Some(&of(n)));
-            let body = with(body, "key", json!(format!("key-{n}")));
-            let reply = world.change(&world.ann, backend, body).await;
-            // There is a limit on how much one user changes.
-            if reply.status == StatusCode::TOO_MANY_REQUESTS {
-                break;
-            }
-            assert_eq!(reply.status, StatusCode::NO_CONTENT, "{}", reply.text());
-        }
+    world
+        .sql("CREATE TABLE versions AS SELECT * FROM backends")
+        .await;
+    let body = with(change("ollama", "x", Some(&of(2))), "key", json!("key-2"));
+    let reply = world.change(&world.ann, backend, body).await;
+    assert_eq!(reply.status, StatusCode::NO_CONTENT, "{}", reply.text());
+    // From here on each statement finds the other of the two versions.
+    for query in [
+        "INSERT INTO versions SELECT * FROM backends",
+        "ALTER TABLE backends RENAME TO only_the_last",
+        "CREATE SEQUENCE looks",
+        "CREATE VIEW backends AS
+             WITH look AS MATERIALIZED (SELECT nextval('looks') AS number)
+             SELECT versions.* FROM versions, look WHERE version % 2 = number % 2",
+    ] {
+        world.sql(query).await;
+    }
+    let state = &world.setup.state;
+    let (ann, system) = (world.setup.ann, world.setup.system);
+    let mut seen: Vec<Vec<String>> = Vec::new();
+    for _ in 0..2 {
+        let choice = Choice::Is(backend);
+        let given = injection::for_terminal(state, ann, system, Kind::Claude, choice, Utc::now());
+        let given = given.await.unwrap();
+        seen.push(given.env.iter().map(|pair| pair.to_string()).collect());
+    }
+    seen.sort();
+    let both = [1, 2].map(|n| expected(&of(n), &format!("key-{n}"), "m", "m"));
+    assert_eq!(seen, both);
+    world.setup.finish().await;
+}
+
+/// Whoever writes to the database cannot pass a key off as another backend's.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_key_opens_only_for_its_own_backend_and_kind() {
+    let world = World::new().await;
+    let keyed = |name: &str, key: &str| {
+        let body = server("user", "ollama", name, ELSEWHERE);
+        with(body, "key", json!(key))
     };
-    let opening = async {
-        for _ in 0..200 {
-            let (ann, system) = (world.setup.ann, world.setup.system);
-            let choice = Choice::Is(backend);
-            let now = Utc::now();
-            let given = injection::for_terminal(state, ann, system, Kind::Claude, choice, now);
-            let given = given.await.unwrap();
-            let value = |index: usize| given.env[index].split_once('=').unwrap().1;
-            let n = value(0).strip_prefix("http://192.0.2.").unwrap();
-            assert_eq!(value(1), format!("key-{n}"));
+    let one = world.added(&world.ann, keyed("one", "key-1")).await;
+    world.added(&world.ann, keyed("two", "key-2")).await;
+    world.chooses(one).await;
+    let sealed_of = |name: &str| format!("(SELECT sealed FROM kept WHERE name = '{name}')");
+    world
+        .sql("CREATE TABLE kept AS SELECT name, sealed FROM backends")
+        .await;
+    for (kind, sealed, opens) in [
+        ("ollama", sealed_of("one"), true),
+        ("ollama", sealed_of("two"), false),
+        ("compatible", sealed_of("one"), false),
+        ("ollama", sealed_of("one"), true),
+    ] {
+        world
+            .sql(&format!(
+                "UPDATE backends SET kind = '{kind}', sealed = {sealed} WHERE name = 'one'"
+            ))
+            .await;
+        if opens {
+            assert_eq!(world.given().await, expected(ELSEWHERE, "key-1", "m", "m"));
+            continue;
         }
-    };
-    tokio::join!(changing, opening);
+        let reply = world.open("claude", None).await;
+        assert_eq!(reply.status, StatusCode::CONFLICT, "{kind} {sealed}");
+        assert!(error(&reply).contains("cannot be read"), "{}", reply.text());
+    }
+    world.setup.finish().await;
+}
+
+/// Written out here, so that none leaves the list without a word.
+#[tokio::test(flavor = "multi_thread")]
+async fn nothing_that_a_backend_reserves_is_given() {
+    let world = World::new().await;
+    let names = [
+        "ANTHROPIC_BASE_URL",
+        "ANTHROPIC_AUTH_TOKEN",
+        "ANTHROPIC_MODEL",
+        "ANTHROPIC_DEFAULT_OPUS_MODEL",
+        "ANTHROPIC_DEFAULT_SONNET_MODEL",
+        "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+        "ANTHROPIC_DEFAULT_FABLE_MODEL",
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_CUSTOM_HEADERS",
+        "ANTHROPIC_UNIX_SOCKET",
+        "CLAUDE_CODE_API_BASE_URL",
+        "CLAUDE_CODE_OAUTH_TOKEN",
+        "CLAUDE_CODE_USE_ANTHROPIC_AWS",
+        "CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD",
+        "CLAUDE_CODE_USE_BEDROCK",
+        "CLAUDE_CODE_USE_FOUNDRY",
+        "CLAUDE_CODE_USE_GATEWAY",
+        "CLAUDE_CODE_USE_GATEWAY_AUTH",
+        "CLAUDE_CODE_USE_MANTLE",
+        "CLAUDE_CODE_USE_VERTEX",
+    ];
+    assert_eq!(names, injection::RESERVED_BY_BACKEND);
+    for (index, name) in names.into_iter().enumerate() {
+        let written = match index % 2 {
+            0 => name.to_owned(),
+            _ => name.to_ascii_lowercase(),
+        };
+        let value = env(&written, "x");
+        world.secret(&world.ann, "user", name, value).await;
+    }
+    let without = world.open("claude", Some(json!("claude"))).await;
+    assert_eq!(world.given_to(&without).len(), names.len());
+    let own = server("user", "ollama", "own", ELSEWHERE);
+    let own = world.added(&world.ann, own).await;
+    world.chooses(own).await;
+    assert_eq!(world.given().await, expected(ELSEWHERE, "ollama", "m", "m"));
     world.setup.finish().await;
 }
 
@@ -493,7 +577,7 @@ async fn claude_is_not_opened_with_a_backend_that_is_gone() {
             let shell = world.open("bash", backend).await;
             assert_eq!(world.given_to(&shell), [""; 0], "{lose}");
             let problem = shell.json()["backend_problem"].clone();
-            assert_eq!(problem, answers[0]["error"]);
+            assert_eq!(problem, answers.last().unwrap()["error"]);
         }
         let listed = world.ann.get(&format!("{}/secrets", world.system())).await;
         let listed = listed.json()["secrets"][0].clone();
@@ -515,8 +599,31 @@ async fn claude_is_not_opened_with_a_backend_that_is_gone() {
             assert_eq!(world.given().await.len(), 7, "{lose}");
         }
     }
-    // The answer does not say which it was.
+    // The answer does not say which it was, but to whom signing in again helps.
+    let late = [answers.remove(2), answers.remove(2)];
     assert!(answers.iter().all(|one| *one == answers[0]), "{answers:?}");
+    let is_late = |one: &Value| one["error"].as_str().unwrap().contains("sign in again");
+    assert!(late.iter().all(is_late), "{late:?}");
+    assert!(!is_late(&answers[0]), "{answers:?}");
+    // It would not help who has left the team too, nor is that said of others'.
+    world
+        .sql("UPDATE users SET groups = '{leads}' WHERE subject = 'lea'")
+        .await;
+    let team = world.added(&world.lea, cloud("team", "new", MARKER)).await;
+    let own = world.added(&world.lea, cloud("user", "own", MARKER)).await;
+    world
+        .sql(
+            "UPDATE users SET groups = '{}', last_sign_in = now() - interval '8 days'
+             WHERE subject = 'ann'",
+        )
+        .await;
+    for id in [team, own, Uuid::new_v4()] {
+        let reply = world.open("claude", Some(json!(id))).await;
+        assert_eq!(reply.json(), answers[0]);
+    }
+    world
+        .sql("UPDATE users SET last_sign_in = now() WHERE subject = 'ann'")
+        .await;
     assert_eq!(
         world.choose(Value::Null).await.status,
         StatusCode::NO_CONTENT
@@ -815,6 +922,13 @@ async fn an_address_is_taken_for_what_it_is() {
             true,
         ),
         ("http://box:11434", "http://box:11434", true, true),
+        ("http://a.localhost", "http://a.localhost", true, true),
+        ("http://0.0.0.0", "http://0.0.0.0", true, true),
+        ("http://[::]", "http://[::]", true, true),
+        ("http://100.63.255.1", "http://100.63.255.1", false, true),
+        ("http://100.64.0.1", "http://100.64.0.1", true, true),
+        ("http://100.127.0.1", "http://100.127.0.1", true, true),
+        ("http://100.128.0.1", "http://100.128.0.1", false, true),
         ("http://box.local", "http://box.local", true, true),
         ("https://a.lan.", "https://a.lan.", true, false),
         ("https://a.internal", "https://a.internal", true, false),
@@ -891,6 +1005,12 @@ async fn an_address_is_taken_for_what_it_is() {
         ("model", json!("a b")),
         ("model", json!("a\u{7}")),
         ("model", json!("m".repeat(201))),
+        ("model", json!("big\u{200b}")),
+        ("model", json!("\u{202e}gib")),
+        ("model", json!("\u{feff}")),
+        ("small_model", json!("a\u{ad}b")),
+        ("name", json!("a\u{2060}b")),
+        ("name", json!("\u{3164}")),
         ("small_model", json!("")),
         ("small_model", json!("a\nb")),
         ("key", json!("")),

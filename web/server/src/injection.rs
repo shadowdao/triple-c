@@ -144,9 +144,12 @@ pub const RESERVED_BY_BACKEND: [&str; 20] = [
 ];
 
 /// The same whether there never was one, it was removed, or it is not for this
-/// user: that is not for them to know.
+/// user: that is not for them to know. Only who would have it after signing in
+/// again is told that.
 const NO_BACKEND: &str = "the backend that was chosen was removed, or you cannot use it at the \
                           moment; choose another";
+const LATE_FOR_BACKEND: &str = "you signed in too long ago to use the backend that was chosen: \
+                                sign in again, or choose another";
 const UNREADABLE_BACKEND: &str =
     "the key of the backend cannot be read: save it again, or choose another backend";
 const NOT_CLAUDE: &str = "another backend than Claude is chosen";
@@ -220,8 +223,8 @@ fn rank(secret: &SecretView) -> (u8, &str, Uuid) {
 }
 
 /// Says of each secret that was chosen for a system of `owner` or is required
-/// whether a terminal with this backend gets it that starts at `now`, and gives those to `given`
-/// if there is one. Of values it holds one at a time otherwise.
+/// whether a terminal with this backend gets it that starts at `now`, and gives
+/// those to `given` if there is one. Of values it holds one at a time otherwise.
 async fn judge(
     state: &AppState,
     owner: Uuid,
@@ -455,7 +458,11 @@ async fn find_backend(
     // In one look, so that key and address belong together.
     let found = backends::usable_by(&state.pool, owner, now, Some(id)).await?;
     let Some(usable) = found.into_iter().next() else {
-        return Ok(Backend::Gone(NO_BACKEND));
+        let is_late = backends::is_only_late(&state.pool, owner, id).await?;
+        return Ok(Backend::Gone(match is_late {
+            true => LATE_FOR_BACKEND,
+            false => NO_BACKEND,
+        }));
     };
     match usable.variables(&state.sealer) {
         Ok(variables) => Ok(Backend::Other {
