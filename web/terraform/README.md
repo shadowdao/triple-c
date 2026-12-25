@@ -1,0 +1,195 @@
+# Terraform provider for the Triple-C web service
+
+Manages teams, limits and shared backends of the [web service](../README.md) with Terraform or OpenTofu. It
+uses the service's public API with an API token, and nothing else.
+
+Who may sign in, and who is an admin, stays with the settings of the service. Groups stay with the sign-in
+provider, whose own Terraform provider can make them: see [below](#the-groups-too).
+
+It needs **Terraform 1.11 or OpenTofu 1.11** for keys of backends, because older ones cannot keep a value out of the
+state. They refuse a configuration with a `key`.
+
+## Install
+
+It is in no registry. Build it with Go (the version in `go.mod`) and put it where Terraform and OpenTofu look:
+
+```sh
+cd web/terraform
+VERSION=0.1.0
+PLATFORM=$(go env GOOS)_$(go env GOARCH)
+DIRECTORY=~/.terraform.d/plugins/terraform.local/triple-c/triplec/$VERSION/$PLATFORM
+CGO_ENABLED=0 go build -trimpath -ldflags "-X main.version=$VERSION" \
+    -o "$DIRECTORY/terraform-provider-triplec_v$VERSION" .
+```
+
+`terraform init` then finds it as `terraform.local/triple-c/triplec`. Its hash gets into
+`.terraform.lock.hcl`, so everybody who uses the configuration needs the same file, or their platform's hash there too.
+
+## The token
+
+An admin makes it in **Admin > API tokens** with the areas that the configuration needs, each to read and
+change: `teams`, `limits`, `backends`. The data sources need `teams`, `users` or `platforms` to read. What
+each area reaches is in the [service's README](../README.md#api-tokens-for-programs).
+
+```sh
+read -rs TRIPLEC_TOKEN && export TRIPLEC_TOKEN    # paste it, and press Enter
+```
+
+Keep it there rather than in `token`: what the configuration holds, and the value of an ordinary variable, is
+in every saved plan. The provider sends the token to `url` only, follows no redirect, and writes it into no log.
+
+It works until it ends, and only while the admin who made it signs in to the service now and then. When less than 14
+days are left, each plan says so.
+
+## Example
+
+```hcl
+terraform {
+  required_version = ">= 1.11"
+  required_providers {
+    triplec = {
+      source  = "terraform.local/triple-c/triplec"
+      version = "~> 0.1"
+    }
+  }
+}
+
+provider "triplec" {
+  url = "https://triple-c.example.com"
+  # ca_file = "ca.pem" # for a certificate of your own authority
+}
+
+variable "litellm_key" {
+  type      = string
+  ephemeral = true # in no plan
+}
+
+data "triplec_platforms" "all" {}
+
+locals {
+  # Sizes by their names, of all platforms.
+  sizes = { for size in flatten(data.triplec_platforms.all.platforms[*].sizes) : size.name => size.id... }
+}
+
+resource "triplec_default_limits" "everybody" {
+  max_systems    = 1
+  max_cores      = 2
+  max_memory_mib = 8192
+  max_data_gib   = 50
+  sizes          = local.sizes["small"]
+}
+
+resource "triplec_team" "developers" {
+  name          = "Developers"
+  oidc_group    = local.developers
+  manager_group = local.leads
+}
+
+resource "triplec_group_limits" "developers" {
+  group          = local.developers
+  name           = "Developers"
+  max_systems    = 5
+  max_cores      = 16
+  max_memory_mib = 32768
+  max_data_gib   = 400
+  # Without sizes: all of them.
+}
+
+resource "triplec_backend" "litellm" {
+  scope       = "team"
+  team_id     = triplec_team.developers.id
+  kind        = "compatible"
+  name        = "LiteLLM"
+  address     = "https://litellm.example.com"
+  model       = "large"
+  small_model = "small"
+  key         = var.litellm_key
+  key_version = "1" # another one sends the key again
+}
+```
+
+`local.developers` and `local.leads` are the groups as the sign-in provider sends them. They come from the next
+section, or are written out.
+
+### The groups too
+
+**Not tried**: these two are written from the documentation of the providers. Membership can be managed there too.
+A new group works for somebody after they sign in to the service again.
+
+Microsoft Entra ID sends the object IDs of groups. The app registration has to send the groups claim, as in the
+[service's README](../README.md#microsoft-entra-id):
+
+```hcl
+data "azuread_client_config" "current" {}
+
+resource "azuread_group" "triplec" {
+  for_each         = toset(["developers", "leads"])
+  display_name     = "triple-c-${each.key}"
+  owners           = [data.azuread_client_config.current.object_id]
+  security_enabled = true
+}
+
+locals {
+  developers = azuread_group.triplec["developers"].object_id
+  leads      = azuread_group.triplec["leads"].object_id
+}
+```
+
+Authentik sends their names:
+
+```hcl
+resource "authentik_group" "triplec" {
+  for_each = toset(["developers", "leads"])
+  name     = "triple-c-${each.key}"
+}
+
+locals {
+  developers = authentik_group.triplec["developers"].name
+  leads      = authentik_group.triplec["leads"].name
+}
+```
+
+## What there is
+
+| Resource | Attributes | Import by |
+|---|---|---|
+| `triplec_team` | `name`, `oidc_group`; optional `manager_group` | ID |
+| `triplec_default_limits` | the limits | `default` |
+| `triplec_group_limits` | `group`, the limits; optional `name` | the group |
+| `triplec_user_limits` | `user_id`, the limits | the user's ID |
+| `triplec_backend` | `scope` (`team` or `global`), `kind` (`ollama_cloud`, `ollama` or `compatible`), `name`, `model`; `team_id` for a team; `address` for all kinds but `ollama_cloud`; optional `small_model`, `key` with `key_version` | ID |
+
+The limits are `max_systems`, `max_cores`, `max_memory_mib` and `max_data_gib`, which all have to be there, and `sizes`.
+**Without `sizes`, or with `null`, all sizes can be chosen; with `[]` none.** 0 is a limit like any other: nothing.
+
+| Data source | What it has | Area |
+|---|---|---|
+| `triplec_teams` | `teams`: `id`, `name`, `oidc_group`, `manager_group` | `teams` |
+| `triplec_users` | `users`: `id`, `label`, `email`, `is_admin`, `groups`, `blocked`. All of that gets into the state | `users` |
+| `triplec_platforms` | `platforms`: `id`, `name`, `enabled`, `sizes` with `id`, `name`, `cores`, `memory_mib`, `data_gib` | `platforms` |
+| `triplec_token` | `name`, `areas`, `ends_at`, `works_until` | none |
+
+## What to know
+
+- **If somebody changes the same thing on the page**, the next plan shows it and the next apply changes it back. If that
+  happens between plan and apply, the apply changes nothing there and says so. What was deleted on the page is made again.
+- Something that is there already is not taken over: import it. Only the limits for everybody are always there; the first
+  plan says what they were. Destroying them leaves them as they are.
+- **A key** is sent when `key_version` changes, and only then. With another `kind` or `address` it has to be sent again, so
+  change `key_version` too. The service never tells what a key is: after any change of the backend on the page, the
+  provider plans to send the key again. After an import it does so once.
+- Without `key` and `key_version`, a key that somebody entered on the page stays, and `has_key` says that there is one.
+- A team cannot be deleted while it has secrets, or backends that Terraform does not manage.
+- The service allows 30 changes a minute for each token. The provider waits for its turn, so 100 new things take some
+  minutes. It also waits up to two minutes for a service that restarts, and sends nothing twice that must not be.
+- Names of teams, and of backends in one place, are unique. To swap two names, give one of them another name first.
+
+## Development
+
+```sh
+go test ./...                          # without a service
+./test.sh "$(mktemp -d)"               # with one, and with OpenTofu and Terraform: needs Docker and Rust
+```
+
+`test.sh` fetches Go, OpenTofu and Terraform in fixed versions into that directory, which you remove afterwards. Terraform is
+under the Business Source License, which allows this use; nothing here contains it.
