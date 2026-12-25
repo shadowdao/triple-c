@@ -449,7 +449,7 @@ async function showMySettings() {
 
 // What there is to say about it. Null if nobody is signed in. Without its name and
 // kind if the system cannot say them now: attaching waits for it.
-async function lookUpTerminal(system, id) {
+async function findTerminal(system, id) {
   const path = `/api/systems/${encodeURIComponent(system)}`;
   const [about, all] = await Promise.all([ask(path), ask(`${path}/terminals`).catch((error) => error)]);
   if (!about || !all) return null;
@@ -469,10 +469,10 @@ async function showTerminal(part) {
   say("Loading.", "busy");
   try {
     const [system = "", id = ""] = part.slice("terminal=".length).split("/").map(decodeURIComponent);
-    const lookUp = () => lookUpTerminal(system, id);
-    const found = await lookUp();
+    const find = () => findTerminal(system, id);
+    const found = await find();
     if (listing !== mine || !found) return;
-    openTerminal(found, found.kind ? null : lookUp);
+    openTerminal(found, found.kind ? null : find);
   } catch (error) {
     if (listing !== mine) return;
     const isOver = isGone(error) || error instanceof URIError;

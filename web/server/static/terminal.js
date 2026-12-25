@@ -195,7 +195,7 @@ function connect(mine) {
       mine.failures = 0;
       say("Attached.", "ok");
       noteSeen();
-      if (mine.lookUp) sayLater(mine);
+      if (mine.find) sayLater(mine);
     }
     draw(new Uint8Array(data));
   };
@@ -208,9 +208,9 @@ function connect(mine) {
 }
 
 async function sayLater(mine) {
-  const found = await mine.lookUp().catch(() => null);
+  const found = await mine.find().catch(() => null);
   if (shown !== mine || !found?.kind) return;
-  mine.lookUp = null;
+  mine.find = null;
   sayTerminal(found);
 }
 
@@ -382,8 +382,8 @@ function sayTerminal({ name, kind, backend, system }) {
   setTitle(name ?? "Unnamed");
 }
 
-// `lookUp` gives what is not known yet, once the system is there.
-function openTerminal(terminal, lookUp = null) {
+// `find` gives what is not known yet, once the system is there.
+function openTerminal(terminal, find = null) {
   const { id, system } = terminal;
   leave();
   listing = null;
@@ -398,7 +398,7 @@ function openTerminal(terminal, lookUp = null) {
   say("Attaching.", "busy");
   shown = newTerminal(`/api/systems/${encodeURIComponent(system.id)}/terminals/${encodeURIComponent(id)}`);
   shown.system = system;
-  shown.lookUp = lookUp;
+  shown.find = find;
   showAgents();
   attach(shown);
   shown.term.focus();
