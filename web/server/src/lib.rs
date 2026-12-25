@@ -116,7 +116,8 @@ pub struct AppState {
     /// Cancelled when the service stops. Every WebSocket must then close with
     /// 1001.
     pub stopping: CancellationToken,
-    /// Has a token of every WebSocket until it is closed.
+    /// Has a token of every WebSocket until it is closed, and what is still to be done
+    /// for agents that ask for notes.
     pub sockets: TaskTracker,
 }
 
@@ -163,7 +164,8 @@ impl AppState {
     }
 
     /// Tells every WebSocket that the service stops, and waits until each has
-    /// told its client, or for a little longer than that may take.
+    /// told its client, or for a little longer than that may take. So does what an
+    /// agent asked for, whether its client waits for it or not.
     pub async fn close_sockets(&self) {
         self.stopping.cancel();
         self.sockets.close();

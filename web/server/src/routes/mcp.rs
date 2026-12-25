@@ -53,11 +53,12 @@ pub(super) async fn enter(
     let place = state.notes_room.enter(terminal.owner).await?;
     let limit = state.notes_limit.request(terminal.owner, Instant::now());
     limit.map_err(ApiError::TooMany)?;
+    let running = state.sockets.clone();
     let work = async move {
         let _place = place;
         Ok(next.run(request).await)
     };
-    notes::to_the_end(work).await
+    notes::to_the_end(&running, work).await
 }
 
 /// What every answer at [`PATH`] has, refusals too.

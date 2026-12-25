@@ -9,6 +9,7 @@ use anyhow::Context;
 use sqlx::{PgPool, Postgres, Transaction};
 use tokio::sync::OwnedSemaphorePermit;
 use tokio::time::timeout;
+use tokio_util::task::TaskTracker;
 use uuid::Uuid;
 
 use crate::error::ApiError;
@@ -96,7 +97,8 @@ impl Room {
 }
 
 /// Does `work` to its end, also if whoever waits for it goes away: a request is dropped
-/// once its client has closed the connection. The database would work on, and the places
+/// once its client has closed the connection. A service that stops waits for what
+/// `running` has, as [`crate::AppState::close_sockets`] says. The database would work on, and the places
 /// would be free all the same. So `work` has to own its places.
 ///
 /// A change can therefore be saved without its agent knowing. That does no harm if it is
@@ -104,9 +106,10 @@ impl Room {
 /// conflict, and so is a new note whose title is taken. If `work` panics, that is a failure
 /// like others.
 pub(crate) async fn to_the_end<T: Send + 'static>(
+    running: &TaskTracker,
     work: impl Future<Output = Result<T, ApiError>> + Send + 'static,
 ) -> Result<T, ApiError> {
-    let done = tokio::spawn(work).await;
+    let done = running.spawn(work).await;
     done.context("what an agent asked for did not come to its end")?
 }
 

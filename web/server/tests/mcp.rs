@@ -3,6 +3,7 @@
 
 use std::cell::Cell;
 use std::convert::Infallible;
+use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -27,6 +28,7 @@ use triple_c_web::auth::{terminal, Access, CurrentTerminal};
 use triple_c_web::error::ApiError;
 use triple_c_web::routes::{router, router_from, table};
 use triple_c_web::serve::serve;
+use triple_c_web::settings::{self, Everybody, Key, SharedMemory, Values, Whose};
 use triple_c_web::terminals::TerminalId;
 use triple_c_web::AppState;
 use uuid::Uuid;
@@ -34,7 +36,7 @@ use uuid::Uuid;
 mod common;
 
 use common::enrol::{add_system, enrol, with_credential};
-use common::notes::{mcp, message, Agent};
+use common::notes::{mcp, message, told, Agent};
 use common::{add_user, send, Client, Reply, ALL_AREAS, COOKIE, ORIGIN};
 
 async fn service() -> (PgPool, Router) {
@@ -341,7 +343,8 @@ async fn agents_that_close_their_connections_take_no_more_of_the_database() {
 #[tokio::test]
 async fn a_change_whose_client_has_gone_can_be_sent_again() {
     let pool = common::test_db().await;
-    let router = router(common::state_at(pool.clone(), "http://localhost"));
+    let state = common::state_at(pool.clone(), "http://localhost");
+    let router = router(state.clone());
     let ann = add_user(&pool, "ann", false, &[]).await;
     let agent = Agent::new(&router, &pool, ann).await;
     let id = agent.write("Note", "first").await;
@@ -361,22 +364,15 @@ async fn a_change_whose_client_has_gone_can_be_sent_again() {
     let stream = connect(address, &right, &body).await;
     common::wait_for_blocked(&pool, holder, 1).await;
     drop(stream);
-    // For the service to see it.
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    // For the service to see it. It stops then, and waits for what is not at its end.
+    let mut stops = tokio::spawn(async move { state.close_sockets().await });
+    let early = tokio::time::timeout(Duration::from_millis(200), &mut stops).await;
+    assert!(early.is_err(), "it did not wait");
     lock.commit().await.unwrap();
-
-    let saved = async {
-        let version = "SELECT version FROM notes WHERE id = $1";
-        let version = async || {
-            let version = sqlx::query_scalar::<_, i32>(version).bind(id);
-            version.fetch_one(&pool).await.unwrap()
-        };
-        while version().await != 2 {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    };
-    let saved = tokio::time::timeout(Duration::from_secs(20), saved).await;
-    saved.expect("it was given up halfway");
+    stops.await.unwrap();
+    let version = sqlx::query_scalar::<_, i32>("SELECT version FROM notes WHERE id = $1");
+    let version = version.bind(id).fetch_one(&pool).await.unwrap();
+    assert_eq!(version, 2, "it was given up halfway");
     let again = agent.tool("write_note", change).await.done();
     assert_eq!(
         (&again["unchanged"], &again["version"]),
@@ -534,7 +530,7 @@ async fn the_credential_of_a_terminal_opens_nothing_else() {
     common::drop_test_db(pool).await;
 }
 
-/// Each case the design lists, but for the setting, which does not exist yet.
+/// Each case the design lists, but for the setting: see [`what_is_set_counts_at_each_request`].
 #[tokio::test]
 async fn a_credential_stops_counting_at_once() {
     let (pool, router) = service().await;
@@ -764,6 +760,177 @@ async fn whether_an_agent_may_write_is_asked_when_it_does() {
     let ann = add_user(&pool, "ann", false, &[]).await;
     let agent = Agent::new(&router, &pool, ann).await;
     agent.write("Note", "text").await;
+
+    common::drop_test_db(pool).await;
+}
+
+fn memory(shared_memory: Option<SharedMemory>) -> Values {
+    Values {
+        shared_memory,
+        ..Values::default()
+    }
+}
+
+async fn set(pool: &PgPool, whose: Whose, what: Option<SharedMemory>) {
+    let mut tx = pool.begin().await.unwrap();
+    settings::save(&mut tx, whose, &memory(what)).await.unwrap();
+    tx.commit().await.unwrap();
+}
+
+async fn set_for_everybody(pool: &PgPool, what: Option<SharedMemory>, is_enforced: bool) {
+    let new = Everybody {
+        values: memory(what),
+        enforced: is_enforced
+            .then_some(Key::SharedMemory)
+            .into_iter()
+            .collect(),
+        max_permission_mode: None,
+    };
+    let mut tx = pool.begin().await.unwrap();
+    settings::save_everybody(&mut tx, &new).await.unwrap();
+    tx.commit().await.unwrap();
+}
+
+const READ_ONLY: &str = "The shared memory is set to reading only for this system.";
+
+#[tokio::test]
+async fn what_is_set_counts_at_each_request() {
+    use SharedMemory::{Off, Read, Write};
+    let (pool, router) = service().await;
+    let ann = add_user(&pool, "ann", false, &[]).await;
+    let agent = Agent::new(&router, &pool, ann).await;
+    let id = agent.write("Note", "text").await;
+    let system = Whose::System(agent.system);
+    let mut n = 0;
+    let mut check = async |what: SharedMemory, why: &str| {
+        n += 1;
+        let read = agent.call("read_note", json!({ "id": id })).await;
+        let new = json!({ "title": format!("Note {n}"), "text": "text" });
+        let written = agent.call("write_note", new).await;
+        if what == Off {
+            assert_refused(&read, why);
+            return assert_refused(&written, why);
+        }
+        told(&read).done();
+        match what {
+            Read => assert_eq!(told(&written).refused(), READ_ONLY, "{why}"),
+            _ => drop(told(&written).done()),
+        }
+    };
+    check(Write, "nobody chose").await;
+    set_for_everybody(&pool, Some(Read), false).await;
+    check(Read, "for everybody").await;
+    set(&pool, Whose::User(ann), Some(Off)).await;
+    check(Off, "of the account").await;
+    set(&pool, system, Some(Write)).await;
+    check(Write, "of the system").await;
+    set_for_everybody(&pool, Some(Off), true).await;
+    check(Off, "enforced").await;
+    // The same credential, once it is on again.
+    set_for_everybody(&pool, None, false).await;
+    check(Write, "on again").await;
+
+    // Of all tools that change something, none does.
+    set(&pool, system, Some(Read)).await;
+    for (tool, arguments) in [
+        (
+            "write_note",
+            json!({ "id": id, "version": 1, "text": "new" }),
+        ),
+        (
+            "change_note",
+            json!({ "id": id, "old": "text", "new": "new" }),
+        ),
+        ("delete_note", json!({ "id": id, "version": 1 })),
+        ("propose_note", json!({ "id": id, "team": "dev" })),
+    ] {
+        assert_eq!(agent.tool(tool, arguments).await.refused(), READ_ONLY);
+    }
+    assert!(agent.search("text").await.contains(&id));
+    let note = agent.tool("read_note", json!({ "id": id })).await.done();
+    assert_eq!(
+        (&note["text"], &note["version"]),
+        (&json!("text"), &json!(1))
+    );
+
+    common::drop_test_db(pool).await;
+}
+
+/// Or a few busy terminals would use up what everybody's new ones need.
+#[tokio::test]
+async fn a_memory_that_is_off_is_no_wrong_credential() {
+    let (pool, router) = service().await;
+    let ann = add_user(&pool, "ann", false, &[]).await;
+    let system = add_system(&pool, ann, "box").await;
+    set(&pool, Whose::System(system), Some(SharedMemory::Off)).await;
+    // More than the 30 wrong ones that an address may have.
+    for _ in 0..40 {
+        let agent = Agent::on(&router, &pool, ann, system, Utc::now()).await;
+        assert_refused(&ping(&agent).await, "off");
+    }
+    assert_served(&ping(&Agent::new(&router, &pool, ann).await).await);
+
+    common::drop_test_db(pool).await;
+}
+
+/// The rest of it comes when it is told to.
+struct InTwo {
+    parts: Vec<Bytes>,
+    waiting: Arc<Semaphore>,
+    rest: Pin<Box<dyn Future<Output = ()> + Send>>,
+}
+
+impl http_body::Body for InTwo {
+    type Data = Bytes;
+    type Error = Infallible;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
+        if self.parts.len() == 1 {
+            self.waiting.add_permits(1);
+            std::task::ready!(self.rest.as_mut().poll(context));
+        }
+        Poll::Ready(self.parts.pop().map(|part| Ok(Frame::data(part))))
+    }
+}
+
+#[tokio::test]
+async fn what_is_set_while_a_request_arrives_counts_for_it() {
+    let (pool, router) = service().await;
+    let ann = add_user(&pool, "ann", false, &[]).await;
+    let agent = Agent::new(&router, &pool, ann).await;
+    for what in [SharedMemory::Read, SharedMemory::Off] {
+        set(&pool, Whose::User(ann), None).await;
+        let call = json!({ "name": "write_note", "arguments": { "title": "New", "text": "text" } });
+        let mut first = Bytes::from(message("tools/call", call).to_string());
+        let second = first.split_off(20);
+        let (waiting, go_on) = (Arc::new(Semaphore::new(0)), Arc::new(Semaphore::new(0)));
+        let body = InTwo {
+            parts: vec![second, first],
+            waiting: waiting.clone(),
+            rest: {
+                let go_on = go_on.clone();
+                Box::pin(async move { go_on.acquire().await.unwrap().forget() })
+            },
+        };
+        let change = async {
+            waiting.acquire().await.unwrap().forget();
+            set(&pool, Whose::User(ann), Some(what)).await;
+            go_on.add_permits(1);
+        };
+        let (reply, ()) = tokio::join!(agent.send(Body::new(body)), change);
+        match what {
+            SharedMemory::Off => assert_refused(&reply, "off"),
+            _ => assert_eq!(told(&reply).refused(), READ_ONLY),
+        }
+    }
+    let notes: i64 = sqlx::query_scalar("SELECT count(*) FROM notes")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(notes, 0);
 
     common::drop_test_db(pool).await;
 }

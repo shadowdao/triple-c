@@ -97,6 +97,15 @@ pub enum Tui {
     Fullscreen,
 }
 
+/// What agents may do with the shared memory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SharedMemory {
+    Off,
+    Read,
+    Write,
+}
+
 /// The name of a setting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -116,6 +125,7 @@ pub enum Key {
     TimeZone,
     AgentMessages,
     NotificationNames,
+    SharedMemory,
 }
 
 /// What is set at one level. `None` leaves it to the next wider one.
@@ -138,6 +148,8 @@ pub struct Values {
     pub agent_messages: Option<bool>,
     /// Whether a notification says which terminal and system it is about.
     pub notification_names: Option<bool>,
+    /// Asked at each use too, so a change applies to terminals that are open.
+    pub shared_memory: Option<SharedMemory>,
 }
 
 fn invalid<T>(message: impl Into<String>) -> Result<T, ApiError> {
@@ -327,6 +339,7 @@ fn key_name(key: Key) -> &'static str {
         Key::TimeZone => "time_zone",
         Key::AgentMessages => "agent_messages",
         Key::NotificationNames => "notification_names",
+        Key::SharedMemory => "shared_memory",
     }
 }
 
@@ -374,6 +387,7 @@ pub struct Effective {
     pub time_zone: Applied<Option<String>>,
     pub agent_messages: Applied<Option<bool>>,
     pub notification_names: Applied<Option<bool>>,
+    pub shared_memory: Applied<Option<SharedMemory>>,
 }
 
 /// Decides what applies, and nothing else does: pages show this, and terminals
@@ -459,6 +473,9 @@ pub fn decide(
         }),
         notification_names: pick(&levels, is_enforced(Key::NotificationNames), |v| {
             &v.notification_names
+        }),
+        shared_memory: pick(&levels, is_enforced(Key::SharedMemory), |v| {
+            &v.shared_memory
         }),
     }
 }
@@ -584,6 +601,12 @@ impl Effective {
     /// if nobody says anything about it.
     pub fn shows_messages(&self) -> bool {
         self.agent_messages.value.unwrap_or(true)
+    }
+
+    /// What agents may do with the shared memory: all if nobody says anything about
+    /// it. No terminal has to be told, since the service asks this at each use.
+    pub fn shared_memory(&self) -> SharedMemory {
+        self.shared_memory.value.unwrap_or(SharedMemory::Write)
     }
 
     /// Whether any of it may not be missing in a terminal.
