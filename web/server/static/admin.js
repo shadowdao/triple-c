@@ -1239,7 +1239,7 @@ function addLimitsRow(rows, title, name, limits, more, hash, key, onRemove) {
 // what somebody else has changed since then is said, and only then removed.
 function confirmRemoval(name, texts, path, find, seen) {
   const others = (now) => {
-    if (!now) return "somebody else has removed them, or you in another window";
+    if (!now) return "they are removed already";
     const platforms = current?.found.platforms ?? [];
     const names = new Map(platforms.flatMap(({ sizes }) => sizes.map((size) => [size.id, size.name])));
     const words = limitsInWords(now, (sizes) => `only ${inARow(sizes.map((id) => names.get(id) ?? "one that is new"))}`);

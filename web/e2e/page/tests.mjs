@@ -2626,6 +2626,21 @@ const TESTS = {
       await isInside(`the question at ${width}`);
       await button(dialog(page), "Cancel").click();
     }
+    // Where there are buttons beside it, a title is not broken inside a word.
+    const [{ id: size_id }] = await api("GET", "/api/sizes");
+    await api("POST", "/api/systems", { name: "box", size_id });
+    for (const width of [320, 350]) {
+      await page.setViewportSize({ width, height: 900 });
+      await page.goto(`${way.origin}/terminal`);
+      await isAt(page, "Systems");
+      await page.getByRole("link", { name: "New system" }).waitFor();
+      const lines = await page.evaluate(() => {
+        const range = document.createRange();
+        range.selectNodeContents(document.querySelector("h1"));
+        return new Set([...range.getClientRects()].map(({ top }) => top)).size;
+      });
+      check(lines === 1, `"Systems" takes ${lines} lines at ${width}`);
+    }
   },
 
   async limits_that_somebody_else_changed_are_not_removed(world) {
@@ -2700,7 +2715,7 @@ const TESTS = {
       await ask();
       await api("DELETE", path);
       await remove.click();
-      await isSaid("This was not done: somebody else has removed them, or you in another window.");
+      await isSaid("This was not done: they are removed already.");
       await remove.click();
       await until("the question is gone", async () => (await dialog(page).count()) === 0);
       check(removals() === 1, "asked to remove what is not there");

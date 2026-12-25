@@ -1441,7 +1441,7 @@ main:has(#terminal:not([hidden])) #notice:is([data-tone="ok"], [data-tone="busy"
   }
 
   /* Two buttons do not fit beside every title. */
-  #parts ~ .bar h1 {
+  .bar h1 {
     flex-basis: auto;
   }
 
