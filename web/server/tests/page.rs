@@ -399,7 +399,13 @@ async fn the_admin_page_has_its_scripts_and_nothing_inline() {
     let page = get("/admin").await;
     let page = page.text();
     assert!(has_nothing_inline(page));
-    let scripts = ["/shell.js", "/terminal.js", "/manage.js", "/admin.js"];
+    let scripts = [
+        "/shell.js",
+        "/terminal.js",
+        "/manage.js",
+        "/backends.js",
+        "/admin.js",
+    ];
     assert_eq!(page.matches("<script").count(), scripts.len());
     for script in scripts {
         let tag = format!(r#"<script src="{script}" defer></script>"#);
