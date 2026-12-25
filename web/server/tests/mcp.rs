@@ -1,0 +1,457 @@
+//! The way in for the agents of terminals: whose credential counts, for how long and
+//! for what, and how much of the service they get.
+
+use std::convert::Infallible;
+use std::pin::Pin;
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
+
+use axum::body::{Body, Bytes};
+use axum::http::{header, Method, StatusCode};
+use axum::Router;
+use chrono::{TimeDelta, Utc};
+use http_body::Frame;
+use serde_json::{json, Value};
+use sqlx::PgPool;
+use triple_c_web::auth::{terminal, Access};
+use triple_c_web::routes::{router, table};
+use uuid::Uuid;
+
+mod common;
+
+use common::enrol::{add_system, enrol, with_credential};
+use common::notes::{mcp, message, Agent};
+use common::{add_user, send, Client, Reply, ALL_AREAS, COOKIE, ORIGIN};
+
+async fn service() -> (PgPool, Router) {
+    let pool = common::test_db().await;
+    let router = router(common::state(pool.clone()));
+    (pool, router)
+}
+
+fn assert_served(reply: &Reply) {
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+}
+
+fn assert_refused(reply: &Reply, why: &str) {
+    assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "{why}");
+    // The same whatever is wrong.
+    assert_eq!(reply.json(), json!({ "error": "not signed in" }), "{why}");
+}
+
+async fn ping(agent: &Agent) -> Reply {
+    agent.ask("ping", json!({})).await
+}
+
+#[tokio::test]
+async fn claude_code_is_answered_as_it_expects() {
+    let (pool, router) = service().await;
+    let ann = add_user(&pool, "ann", false, &[]).await;
+    let agent = Agent::new(&router, &pool, ann).await;
+
+    // The order in which it asks.
+    let reply = agent.ask("server/discover", json!({})).await;
+    assert_served(&reply);
+    assert_eq!(reply.json()["error"]["code"], -32601);
+    assert_eq!(reply.json()["id"], 7);
+    for (asked, answered) in [
+        ("2025-11-25", "2025-11-25"),
+        ("2025-06-18", "2025-06-18"),
+        ("2026-07-28", "2025-11-25"),
+    ] {
+        let params = json!({
+            "protocolVersion": asked,
+            "capabilities": { "roots": { "listChanged": true } },
+            "clientInfo": { "name": "claude-code", "version": "2.1.358" },
+        });
+        let reply = agent.ask("initialize", params).await;
+        assert_served(&reply);
+        let result = &reply.json()["result"];
+        assert_eq!(result["protocolVersion"], answered);
+        assert_eq!(result["capabilities"], json!({ "tools": {} }));
+        assert!(!reply.headers.contains_key("mcp-session-id"));
+        assert_eq!(reply.headers[header::CACHE_CONTROL], "no-store");
+        assert_eq!(reply.headers[header::CONNECTION], "close");
+        assert_eq!(reply.headers[header::CONTENT_TYPE], "application/json");
+    }
+    let initialized = json!({ "jsonrpc": "2.0", "method": "notifications/initialized" });
+    let reply = agent.send(initialized.to_string()).await;
+    assert_eq!((reply.status, reply.body.len()), (StatusCode::ACCEPTED, 0));
+    let reply = agent.ask("tools/list", json!({})).await;
+    assert!(reply.json()["result"]["tools"].is_array());
+    assert_eq!(ping(&agent).await.json()["result"], json!({}));
+    for id in [json!("a-1"), json!(-3)] {
+        let body = json!({ "jsonrpc": "2.0", "id": id, "method": "ping" });
+        assert_eq!(agent.send(body.to_string()).await.json()["id"], id);
+    }
+
+    common::drop_test_db(pool).await;
+}
+
+#[tokio::test]
+async fn what_is_no_single_request_is_refused_and_not_quoted() {
+    let (pool, router) = service().await;
+    let ann = add_user(&pool, "ann", false, &[]).await;
+    let agent = Agent::new(&router, &pool, ann).await;
+
+    let ping = message("ping", json!({}));
+    let with = |key: &str, value: Value| {
+        let mut message = ping.clone();
+        message[key] = value;
+        message.to_string()
+    };
+    for (body, code) in [
+        ("marker".into(), -32700),
+        (String::new(), -32700),
+        (json!([ping]).to_string(), -32600),
+        ("[]".into(), -32600),
+        ("\"marker\"".into(), -32600),
+        (
+            json!({ "jsonrpc": "2.0", "id": 1, "result": {} }).to_string(),
+            -32600,
+        ),
+        (with("jsonrpc", json!("marker")), -32600),
+        (with("method", json!(["marker"])), -32600),
+        (with("id", json!({ "marker": 1 })), -32600),
+        (with("id", json!("marker".repeat(100))), -32600),
+    ] {
+        let reply = agent.send(body.clone()).await;
+        assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(reply.json()["error"]["code"], code, "{body}");
+        assert!(!reply.text().contains("marker"), "{}", reply.text());
+    }
+    let reply = agent.ask("marker", json!({})).await;
+    assert!(!reply.text().contains("marker"), "{}", reply.text());
+    // Without an ID nobody waits for it, whatever it asks for.
+    let unasked = json!({ "jsonrpc": "2.0", "method": "tools/call", "params": {} });
+    let reply = agent.send(unasked.to_string()).await;
+    assert_eq!(reply.status, StatusCode::ACCEPTED);
+
+    let long = format!("{}{}", " ".repeat(64 * 1024), ping);
+    let reply = agent.send(long).await;
+    assert_eq!(reply.status, StatusCode::PAYLOAD_TOO_LARGE);
+
+    common::drop_test_db(pool).await;
+}
+
+#[tokio::test]
+async fn nothing_but_the_credential_of_a_terminal_opens_it() {
+    let (pool, router) = service().await;
+    let root = add_user(&pool, "root", true, &[]).await;
+    let agent = Agent::new(&router, &pool, root).await;
+    assert_served(&ping(&agent).await);
+    let (of_system, ..) = enrol(&pool, agent.system).await;
+    let session = Client::signed_in(&router, &pool, root).await;
+    let (_, program) = Client::program(&router, &pool, root, &ALL_AREAS).await;
+    let api_token = program.api_token.clone().unwrap();
+
+    let ping = || message("ping", json!({})).to_string();
+    let unknown = format!("Bearer tcwm_{}", "A".repeat(43));
+    let same_part = format!("Bearer tcwt_{}", &agent.credential["tcwm_".len()..]);
+    for (what, authorization) in [
+        ("an API token", format!("Bearer {api_token}")),
+        ("a system's credential", with_credential(&of_system)),
+        (
+            "one of a terminal in its form",
+            format!("Triple-C {}", agent.credential),
+        ),
+        ("an unknown one", unknown),
+        ("the prefix of an API token", same_part),
+        (
+            "a variable that was not set",
+            "Bearer ${TRIPLE_C_MEMORY_TOKEN}".into(),
+        ),
+        ("nothing", String::new()),
+    ] {
+        assert_refused(&send(&router, mcp(&authorization, ping())).await, what);
+    }
+    let mut twice = agent.request(ping());
+    let again = twice.headers()[header::AUTHORIZATION].clone();
+    twice.headers_mut().append(header::AUTHORIZATION, again);
+    assert_refused(&send(&router, twice).await, "two credentials");
+    let mut without = agent.request(ping());
+    without.headers_mut().remove(header::AUTHORIZATION);
+    assert_refused(&send(&router, without).await, "no credential");
+
+    // A browser is refused, also with a credential that is right.
+    let cookie = format!("{COOKIE}={}", session.token.as_deref().unwrap());
+    for (name, value) in [
+        (header::ORIGIN, ORIGIN),
+        (header::ORIGIN, "https://other.example.com"),
+        (header::COOKIE, &cookie),
+    ] {
+        let mut request = agent.request(ping());
+        request.headers_mut().insert(&name, value.parse().unwrap());
+        let reply = send(&router, request).await;
+        assert_eq!(reply.status, StatusCode::FORBIDDEN, "{name}: {value}");
+    }
+    let reply = session.send(Method::POST, "/mcp", Some(json!({}))).await;
+    assert_eq!(reply.status, StatusCode::FORBIDDEN);
+
+    // Only POST, and it says so without an open stream.
+    for method in [Method::GET, Method::DELETE, Method::HEAD] {
+        let mut request = agent.request(Body::empty());
+        *request.method_mut() = method.clone();
+        let reply = send(&router, request).await;
+        assert_eq!(reply.status, StatusCode::METHOD_NOT_ALLOWED, "{method}");
+    }
+
+    common::drop_test_db(pool).await;
+}
+
+#[tokio::test]
+async fn the_credential_of_a_terminal_opens_nothing_else() {
+    let (pool, router) = service().await;
+    // Whoever may do everything, so that nothing else is what refuses it.
+    let root = add_user(&pool, "root", true, &[]).await;
+    let agent = Agent::new(&router, &pool, root).await;
+    let mut walked = 0;
+
+    for route in table().into_iter().filter(|r| r.access != Access::Terminal) {
+        let name = format!("{} {}", route.method, route.path);
+        let id = Uuid::new_v4().to_string();
+        let path = route.path.replace("{id}", &id).replace("{terminal}", &id);
+        // A new one each time, or the limit on wrong ones would answer.
+        let router = common::router_on(&pool);
+        for scheme in ["Bearer", "Triple-C"] {
+            for upgrade in [false, true] {
+                let mut request = agent.request(Body::empty());
+                *request.method_mut() = route.method.clone();
+                *request.uri_mut() = path.parse().unwrap();
+                let headers = request.headers_mut();
+                let value = format!("{scheme} {}", agent.credential);
+                headers.insert(header::AUTHORIZATION, value.parse().unwrap());
+                if upgrade {
+                    headers.insert(header::UPGRADE, "websocket".parse().unwrap());
+                    headers.insert(header::CONNECTION, "upgrade".parse().unwrap());
+                    headers.insert(header::SEC_WEBSOCKET_VERSION, "13".parse().unwrap());
+                    let key = "dGhlIHNhbXBsZSBub25jZQ==";
+                    headers.insert(header::SEC_WEBSOCKET_KEY, key.parse().unwrap());
+                }
+                let reply = send(&router, request).await;
+                assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "{name}");
+            }
+        }
+        walked += 1;
+    }
+    assert!(walked > 60, "{walked}");
+    // In a cookie or in the address it is nothing either.
+    let mut as_session = Client::anonymous(&router);
+    as_session.token = Some(agent.credential.clone());
+    let reply = as_session.get("/api/me").await;
+    assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
+
+    common::drop_test_db(pool).await;
+}
+
+/// Each case the design lists, but for the setting, which does not exist yet.
+#[tokio::test]
+async fn a_credential_stops_counting_at_once() {
+    let (pool, router) = service().await;
+    let bob = add_user(&pool, "bob", false, &[]).await;
+    let run = async |sql: &'static str, id: Uuid| {
+        let done = sqlx::query(sql).bind(id).execute(&pool).await.unwrap();
+        assert_eq!(done.rows_affected(), 1, "{sql}");
+    };
+    for what in ["ended", "deleted", "handed over", "blocked", "too old"] {
+        let ann = add_user(&pool, what, false, &[]).await;
+        let agent = Agent::new(&router, &pool, ann).await;
+        // On the same system, and the owner's on another.
+        let beside = Agent::on(&router, &pool, ann, agent.system, Utc::now()).await;
+        let elsewhere = Agent::new(&router, &pool, ann).await;
+        assert_served(&ping(&agent).await);
+        let system = agent.system.0;
+        match what {
+            "ended" => terminal::withdraw(&pool, agent.system, agent.terminal)
+                .await
+                .unwrap(),
+            "deleted" => run("DELETE FROM systems WHERE id = $1", system).await,
+            "handed over" => {
+                sqlx::query("UPDATE systems SET owner_id = $2 WHERE id = $1")
+                    .bind(system)
+                    .bind(bob)
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+            }
+            "blocked" => run("UPDATE users SET blocked = true WHERE id = $1", ann).await,
+            _ => {
+                let old = "UPDATE terminal_credentials SET made_at = now() - interval '30 days'
+                           WHERE terminal = $1";
+                run(old, agent.terminal.0).await;
+            }
+        }
+        assert_refused(&ping(&agent).await, what);
+        // And no more than that stops.
+        let still = |counts: bool| match counts {
+            true => StatusCode::OK,
+            false => StatusCode::UNAUTHORIZED,
+        };
+        let beside_counts = ["ended", "too old"].contains(&what);
+        assert_eq!(ping(&beside).await.status, still(beside_counts), "{what}");
+        let elsewhere_counts = what != "blocked";
+        assert_eq!(
+            ping(&elsewhere).await.status,
+            still(elsewhere_counts),
+            "{what}"
+        );
+    }
+
+    common::drop_test_db(pool).await;
+}
+
+#[tokio::test]
+async fn a_credential_is_made_for_ones_own_system_only_and_stored_as_a_hash() {
+    let (pool, router) = service().await;
+    let ann = add_user(&pool, "ann", false, &[]).await;
+    let bob = add_user(&pool, "bob", false, &[]).await;
+    let system = add_system(&pool, ann, "box").await;
+    let agent = Agent::on(&router, &pool, ann, system, Utc::now()).await;
+    let made = terminal::create(&pool, bob, system, agent.terminal, Utc::now()).await;
+    assert!(made.is_err(), "somebody else's system");
+
+    assert_eq!(agent.credential.len(), "tcwm_".len() + 43);
+    let row: String = sqlx::query_scalar("SELECT t::text FROM terminal_credentials t")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert!(!row.contains(&agent.credential["tcwm_".len()..]));
+
+    let old = Agent::on(
+        &router,
+        &pool,
+        ann,
+        system,
+        Utc::now() - TimeDelta::days(30),
+    )
+    .await;
+    assert_refused(&ping(&old).await, "too old");
+    assert_eq!(terminal::prune(&pool, Utc::now()).await.unwrap(), 1);
+    assert_eq!(terminal::prune(&pool, Utc::now()).await.unwrap(), 0);
+    assert_served(&ping(&agent).await);
+
+    common::drop_test_db(pool).await;
+}
+
+#[tokio::test]
+async fn wrong_credentials_are_limited_and_do_not_shut_out_right_ones() {
+    let (pool, router) = service().await;
+    let ann = add_user(&pool, "ann", false, &[]).await;
+    let agent = Agent::new(&router, &pool, ann).await;
+    // Known to be right by now.
+    assert_served(&ping(&agent).await);
+
+    let mut refused = None;
+    for n in 0..500 {
+        let wrong = format!("Bearer tcwm_{n:0>43}");
+        let reply = send(&router, mcp(&wrong, "{}")).await;
+        if reply.status == StatusCode::TOO_MANY_REQUESTS {
+            refused = Some(reply);
+            break;
+        }
+        assert_refused(&reply, "wrong");
+    }
+    let refused = refused.expect("one may try as often as one likes");
+    assert!(refused.headers.contains_key(header::RETRY_AFTER));
+    assert_served(&ping(&agent).await);
+
+    common::drop_test_db(pool).await;
+}
+
+/// A body of which the end never comes.
+struct Endless;
+
+impl http_body::Body for Endless {
+    type Data = Bytes;
+    type Error = Infallible;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
+        Poll::Pending
+    }
+}
+
+#[tokio::test]
+async fn slow_bodies_take_the_places_of_nobody_else_and_not_for_long() {
+    let (pool, router) = service().await;
+    let ann = add_user(&pool, "ann", false, &[]).await;
+    let bob = add_user(&pool, "bob", false, &[]).await;
+    let slow = Agent::new(&router, &pool, ann).await;
+    let other = Agent::new(&router, &pool, bob).await;
+
+    let began = Instant::now();
+    let hang = async || slow.send(Body::new(Endless)).await.status;
+    let third = async {
+        // Only once the other two have their places.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let theirs = ping(&other).await.status;
+        (theirs, ping(&slow).await)
+    };
+    let (first, second, (theirs, third)) = tokio::join!(hang(), hang(), third);
+    assert_eq!(first, StatusCode::REQUEST_TIMEOUT);
+    assert_eq!(second, StatusCode::REQUEST_TIMEOUT);
+    assert!(began.elapsed() >= Duration::from_secs(5));
+    assert_eq!(theirs, StatusCode::OK);
+    // It waited for a place, and was told to come back.
+    assert_eq!(third.status, StatusCode::TOO_MANY_REQUESTS);
+    assert!(third.headers.contains_key(header::RETRY_AFTER));
+    assert_served(&ping(&slow).await);
+
+    common::drop_test_db(pool).await;
+}
+
+#[tokio::test]
+async fn a_database_that_is_busy_is_no_wrong_credential() {
+    let (pool, router) = service().await;
+    let ann = add_user(&pool, "ann", false, &[]).await;
+    let agent = Agent::new(&router, &pool, ann).await;
+    let mut lock = pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE terminal_credentials IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *lock)
+        .await
+        .unwrap();
+
+    // More than there are places, and the pages still get their connections.
+    let all = (0..6).map(|_| ping(&agent));
+    let all = futures_util::future::join_all(all);
+    let session = Client::signed_in(&router, &pool, ann).await;
+    let page = async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        session.get("/api/me").await.status
+    };
+    let (all, page) = tokio::join!(all, page);
+    assert_eq!(page, StatusCode::OK);
+    for reply in all {
+        assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(reply.headers.contains_key(header::RETRY_AFTER));
+        assert!(reply.text().contains("try again"), "{}", reply.text());
+    }
+    drop(lock);
+    assert_served(&ping(&agent).await);
+
+    common::drop_test_db(pool).await;
+}
+
+#[tokio::test]
+async fn a_persons_agents_share_a_limit_on_requests() {
+    let (pool, router) = service().await;
+    let ann = add_user(&pool, "ann", false, &[]).await;
+    let bob = add_user(&pool, "bob", false, &[]).await;
+    let (one, two) = (
+        Agent::new(&router, &pool, ann).await,
+        Agent::new(&router, &pool, ann).await,
+    );
+    for n in 0..300 {
+        assert_served(&ping(if n % 2 == 0 { &one } else { &two }).await);
+    }
+    for agent in [&one, &two] {
+        let reply = ping(agent).await;
+        assert_eq!(reply.status, StatusCode::TOO_MANY_REQUESTS);
+        assert!(reply.headers.contains_key(header::RETRY_AFTER));
+    }
+    assert_served(&ping(&Agent::new(&router, &pool, bob).await).await);
+
+    common::drop_test_db(pool).await;
+}

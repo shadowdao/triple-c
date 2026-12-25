@@ -12,7 +12,7 @@ use axum::response::Response;
 use bytes::Bytes;
 use http_body_util::BodyExt;
 
-use crate::auth::{CurrentToken, CurrentUser};
+use crate::auth::{CurrentTerminal, CurrentToken, CurrentUser};
 use crate::error::ApiError;
 use crate::memory::{Bodies, FullLog, NoPlace};
 
@@ -44,6 +44,8 @@ pub async fn body(
     // A token has room of its own, as if it were a user.
     let token = request.extensions().get();
     let user = user.or(token.map(|token: &CurrentToken| token.id));
+    let terminal = request.extensions().get();
+    let user = user.or(terminal.map(|terminal: &CurrentTerminal| terminal.owner));
     let _room = limits
         .room
         .take(user, limits.most)

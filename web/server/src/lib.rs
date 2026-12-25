@@ -31,6 +31,7 @@ pub mod limits;
 pub mod log;
 pub mod machines;
 pub mod memory;
+pub mod notes;
 pub mod platforms;
 pub mod proxmox;
 pub mod push;
@@ -70,6 +71,10 @@ pub struct AppState {
     pub activity_limit: Arc<routes::ActivityLimit>,
     /// For wrong API tokens.
     pub token_limit: Arc<routes::TokenLimit>,
+    /// For what agents ask at `/mcp`.
+    pub notes_limit: Arc<routes::NotesLimit>,
+    /// The room for that.
+    pub notes_room: Arc<notes::Room>,
     /// Connections refused since [`routes::report_refused_connections`] last
     /// looked.
     pub refused_connections: Arc<AtomicU64>,
@@ -129,6 +134,8 @@ impl AppState {
             connect_limit: Arc::default(),
             activity_limit: Arc::default(),
             token_limit: Arc::default(),
+            notes_limit: Arc::default(),
+            notes_room: Arc::default(),
             refused_connections: Arc::default(),
             body_timeout: BODY_TIMEOUT,
             bodies: Arc::default(),

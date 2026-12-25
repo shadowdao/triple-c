@@ -31,11 +31,13 @@ pub mod oidc;
 pub mod policy;
 mod principal;
 pub mod session;
+pub mod terminal;
 pub mod token;
 
 pub use area::{Area, Areas, Grant};
 pub use authority::{authorize_change, authorize_change_in_area};
 pub use principal::Principal;
+pub use terminal::CurrentTerminal;
 pub use token::CurrentToken;
 
 use session::{FoundSession, SessionToken};
@@ -51,6 +53,9 @@ pub enum Access {
     Connector,
     /// An API token of whatever areas, and nobody with a session.
     Token,
+    /// The agent in a terminal, with the credential of that terminal, which is good
+    /// for nothing else. Nobody with a session or an API token.
+    Terminal,
 }
 
 /// The signed-in user. As an extractor it works only on routes that need
@@ -117,20 +122,22 @@ impl Rule {
 /// Lets a request through to its handler only if it follows the route's
 /// rule. The handler finds the [`CurrentUser`] and [`SessionToken`] in the
 /// request's extensions, or the [`CurrentToken`], or on an [`Access::Connector`]
-/// route what [`crate::systems::authenticate`] found.
+/// route what [`crate::systems::authenticate`] found, or on an [`Access::Terminal`] one
+/// the [`CurrentTerminal`].
 ///
-/// Except on that, a request with an `Authorization` header comes with a token or
+/// Except on those two, a request with an `Authorization` header comes with a token or
 /// is refused, on public routes too.
 pub(crate) async fn guard(
     State(rule): State<Rule>,
     mut request: Request,
     next: Next,
 ) -> Result<Response, ApiError> {
-    let has_token =
-        rule.access != Access::Connector && request.headers().contains_key(header::AUTHORIZATION);
-    // A connector has no origin to name, and is refused if it does. Nor has a
-    // program with a token, which no browser sends by itself.
-    if rule.access != Access::Connector
+    let has_its_own = matches!(rule.access, Access::Connector | Access::Terminal);
+    let has_token = !has_its_own && request.headers().contains_key(header::AUTHORIZATION);
+    // A connector has no origin to name, and is refused if it does. The same holds for
+    // a terminal's agent. Nor has a program with a token, which no browser sends by
+    // itself.
+    if !has_its_own
         && !has_token
         && needs_origin(&request)
         && !same_origin(request.headers(), &rule.state.config.public_url)
@@ -148,7 +155,10 @@ pub(crate) async fn guard(
         request.headers(),
         &rule.state.config.trusted_proxies,
     );
-    if rule.access == Access::Connector {
+    if rule.access == Access::Terminal {
+        let terminal = terminal::admit(&rule.state, request.headers(), address).await?;
+        request.extensions_mut().insert::<CurrentTerminal>(terminal);
+    } else if rule.access == Access::Connector {
         let (caller, key) =
             connect::admit(&rule.state, request.method(), request.headers(), address).await?;
         request.extensions_mut().insert(caller);

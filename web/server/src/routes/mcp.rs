@@ -1,0 +1,163 @@
+//! What the agent in a terminal asks for at `/mcp`, in the Model Context Protocol over
+//! HTTP. Every request stands alone: there is no session and no open stream, and the
+//! connection is closed after the answer, so that idle agents take no place.
+
+use std::borrow::Cow;
+use std::time::{Duration, Instant};
+
+use axum::body::Bytes;
+use axum::extract::{Request, State};
+use axum::http::{header, HeaderValue, StatusCode};
+use axum::middleware::Next;
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
+use serde_json::{json, Value};
+
+use crate::auth::CurrentTerminal;
+use crate::error::ApiError;
+use crate::AppState;
+
+pub(super) const PATH: &str = "/mcp";
+/// How long a request's body may take to arrive.
+pub(super) const BODY_TIME: Duration = Duration::from_secs(5);
+
+/// The version of the protocol that is spoken, and an older one that is the same for
+/// what is done here.
+const VERSION: &str = "2025-11-25";
+const OLDER: &str = "2025-06-18";
+
+/// The longest ID of a request: the answer repeats it.
+const MAX_ID: usize = 200;
+
+/// Codes of JSON-RPC.
+const NOT_JSON: i32 = -32700;
+const NO_REQUEST: i32 = -32600;
+const NO_METHOD: i32 = -32601;
+
+/// Lets a request in if there is a place for it, after its credential was checked and
+/// before its body is read.
+pub(super) async fn enter(
+    State(state): State<AppState>,
+    terminal: CurrentTerminal,
+    request: Request,
+    next: Next,
+) -> Result<Response, ApiError> {
+    let _place = state.notes_room.enter(terminal.owner).await?;
+    let limit = state.notes_limit.request(terminal.owner, Instant::now());
+    limit.map_err(ApiError::TooMany)?;
+    Ok(next.run(request).await)
+}
+
+/// What every answer at [`PATH`] has, refusals too.
+pub(super) fn finish(response: &mut Response) {
+    let is_busy = response.status() == StatusCode::SERVICE_UNAVAILABLE;
+    let headers = response.headers_mut();
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(header::CONNECTION, HeaderValue::from_static("close"));
+    if is_busy {
+        let wait = HeaderValue::from_static("5");
+        headers.entry(header::RETRY_AFTER).or_insert(wait);
+    }
+}
+
+/// A request, or a notification if it has no ID. The rest is not looked at.
+#[derive(Deserialize)]
+struct Message<'a> {
+    #[serde(borrow)]
+    jsonrpc: Cow<'a, str>,
+    #[serde(borrow, default)]
+    id: Option<&'a RawValue>,
+    #[serde(borrow)]
+    method: Cow<'a, str>,
+}
+
+#[derive(Deserialize)]
+struct Initialize {
+    params: InitializeParams,
+}
+
+#[derive(Deserialize)]
+struct InitializeParams {
+    #[serde(rename = "protocolVersion")]
+    version: String,
+}
+
+#[derive(Serialize)]
+struct Answer<'a> {
+    jsonrpc: &'static str,
+    id: Option<&'a RawValue>,
+    #[serde(flatten)]
+    outcome: Outcome,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "lowercase")]
+enum Outcome {
+    Result(Value),
+    Error { code: i32, message: &'static str },
+}
+
+/// Answers one message. What is wrong with it is said without quoting it.
+pub(super) async fn answer(
+    State(_state): State<AppState>,
+    _terminal: CurrentTerminal,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    let refused = |code, message| {
+        let outcome = Outcome::Error { code, message };
+        (StatusCode::BAD_REQUEST, reply(None, outcome)).into_response()
+    };
+    let message: Message = match serde_json::from_slice(&body) {
+        Ok(message) => message,
+        Err(e) if e.is_data() => {
+            return Ok(refused(NO_REQUEST, "this is not one request of JSON-RPC"))
+        }
+        Err(_) => return Ok(refused(NOT_JSON, "the body is not JSON")),
+    };
+    let is_id = |id: &RawValue| {
+        let first = id.get().as_bytes()[0];
+        id.get().len() <= MAX_ID && matches!(first, b'"' | b'-' | b'0'..=b'9')
+    };
+    if message.jsonrpc != "2.0" || !message.id.is_none_or(is_id) {
+        return Ok(refused(NO_REQUEST, "this is not one request of JSON-RPC"));
+    }
+    // Nobody waits for an answer to a notification, so nothing is done for one.
+    let Some(id) = message.id else {
+        return Ok(StatusCode::ACCEPTED.into_response());
+    };
+    let outcome = match &*message.method {
+        "initialize" => {
+            let asked = serde_json::from_slice(&body).ok();
+            Outcome::Result(initialized(asked))
+        }
+        "ping" => Outcome::Result(json!({})),
+        "tools/list" => Outcome::Result(json!({ "tools": [] })),
+        _ => Outcome::Error {
+            code: NO_METHOD,
+            message: "there is no such method here",
+        },
+    };
+    Ok(reply(Some(id), outcome).into_response())
+}
+
+fn reply(id: Option<&RawValue>, outcome: Outcome) -> impl IntoResponse + use<> {
+    Json(json!(Answer {
+        jsonrpc: "2.0",
+        id,
+        outcome,
+    }))
+}
+
+fn initialized(asked: Option<Initialize>) -> Value {
+    let version = match asked {
+        Some(asked) if asked.params.version == OLDER => OLDER,
+        _ => VERSION,
+    };
+    json!({
+        "protocolVersion": version,
+        "capabilities": { "tools": {} },
+        "serverInfo": { "name": "triple-c-memory", "version": env!("CARGO_PKG_VERSION") },
+    })
+}

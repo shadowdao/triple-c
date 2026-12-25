@@ -26,6 +26,7 @@ mod common;
 
 use common::enrol::{add_system, connect, enrol, with_credential, ADMITTED};
 use common::machine::{wire, AGENT_TOKEN};
+use common::notes::Agent;
 use common::provider::Provider;
 use common::terminals::Fake;
 use common::{add_user, send, Client, ALL_AREAS, COOKIE, NO_SECRETS, NO_SET_UP, ORIGIN};
@@ -257,7 +258,8 @@ async fn every_route_enforces_its_access() {
     let (credential, ..) = enrol(&pool, system).await;
     let (mut public, mut signed_in, mut admins, mut connectors) = (0, 0, 0, 0);
     let (_, program) = Client::program(&router, &pool, admin, &ALL_AREAS).await;
-    let mut in_areas = 0;
+    let (mut in_areas, mut terminals) = (0, 0);
+    let user_id = user;
 
     for route in routes() {
         let name = format!("{} {}", route.method, route.path);
@@ -315,6 +317,16 @@ async fn every_route_enforces_its_access() {
                 assert!(served(machine), "{name}: {machine}");
                 connectors += 1;
             }
+            Access::Terminal => {
+                // More of it in `tests/mcp.rs`. A browser is refused as one.
+                assert_eq!(anonymous, StatusCode::FORBIDDEN, "{name}");
+                assert_eq!(user, StatusCode::FORBIDDEN, "{name}");
+                assert_eq!((&route.method, &*url), (&Method::POST, "/mcp"));
+                let agent = Agent::on(&router, &pool, user_id, system, Utc::now()).await;
+                let agent = agent.ask("ping", json!({})).await.status;
+                assert!(served(agent), "{name}: {agent}");
+                terminals += 1;
+            }
             Access::Token => {
                 assert_eq!(anonymous, StatusCode::UNAUTHORIZED, "{name}");
                 assert_eq!(user, StatusCode::UNAUTHORIZED, "{name}");
@@ -342,6 +354,7 @@ async fn every_route_enforces_its_access() {
             "{name} names something: mark it `object`, so that its ownership check is tested"
         );
     }
+    assert_eq!(terminals, 1);
     assert!(public > 0 && signed_in > 0 && admins > 0 && connectors > 0 && in_areas > 30);
 
     common::drop_test_db(pool).await;
@@ -441,7 +454,10 @@ fn body_for(method: &Method, path: &str) -> Value {
 }
 
 /// The routes that are not GET and do not spend the limit on changes.
-const NOT_LIMITED: [&str; 2] = [
+const NOT_LIMITED: [&str; 3] = [
+    // An agent in a terminal is no user, and has the limits in `NotesLimit`: see
+    // `tests/mcp.rs` and `tests/notes.rs`.
+    "POST /mcp",
     // Every page sends it, and it changes when a device was seen. It adds to the log
     // only as it removes a device of somebody else, which spent the limit.
     "POST /api/me/devices/visit",

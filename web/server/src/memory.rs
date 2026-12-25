@@ -203,6 +203,18 @@ impl UserPlaces {
         Some([of_user, of_all])
     }
 
+    /// The same, and why there was none within `time`. Each of the two is waited for
+    /// so long.
+    pub(crate) async fn wait_for(&self, time: Duration) -> Result<Taken, NoPlace> {
+        let wait = async |places: &Arc<Semaphore>| {
+            let place = tokio::time::timeout(time, places.clone().acquire_owned());
+            place.await.ok()?.ok()
+        };
+        let of_user = wait(&self.of_user).await.ok_or(NoPlace::OfUser)?;
+        let of_all = wait(&self.of_all).await.ok_or(NoPlace::AtAll)?;
+        Ok([of_user, of_all])
+    }
+
     pub(crate) fn is_any_left(&self) -> bool {
         self.of_user.available_permits() > 0 && self.of_all.available_permits() > 0
     }

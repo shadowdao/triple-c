@@ -5,7 +5,7 @@
 //! for each credential, and for each address from which they fail to prove
 //! which system they are.
 //!
-//! And how often somebody can come with a wrong API token, and how much a user or
+//! And how often agents ask for notes, how often somebody can come with a wrong API token, and how much a user or
 //! a token can add to the activity log, which is kept for a year.
 
 use std::collections::{HashMap, VecDeque};
@@ -231,6 +231,28 @@ impl TokenLimit {
 
     pub(crate) fn is_good(&self, token: CredentialKey, now: Instant) {
         self.0.is_good(token, now);
+    }
+}
+
+/// The limit on what a person's agents ask at `/mcp`, all of them together.
+pub struct NotesLimit {
+    /// Requests of whatever sort: 300 a minute. Each terminal that opens sends about
+    /// five before anything is asked for.
+    requests: Mutex<Counts<Uuid>>,
+}
+
+impl Default for NotesLimit {
+    fn default() -> NotesLimit {
+        NotesLimit {
+            requests: Mutex::new(Counts::new(300, MINUTE)),
+        }
+    }
+}
+
+impl NotesLimit {
+    /// Counts a request, or says how long to wait.
+    pub(super) fn request(&self, owner: Uuid, now: Instant) -> Result<(), Duration> {
+        locked(&self.requests).spend(owner, now)
     }
 }
 
