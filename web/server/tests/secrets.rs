@@ -1032,29 +1032,56 @@ async fn a_deadlock_asks_to_try_again() {
     let setup = setup().await;
     let one = setup.global("one").await;
     let two = setup.global("two").await;
+    // Stops the change once it has its row.
+    sqlx::raw_sql(
+        "CREATE FUNCTION stop() RETURNS trigger LANGUAGE plpgsql AS
+             $$ BEGIN PERFORM pg_advisory_xact_lock(1); RETURN NEW; END $$;
+         CREATE TRIGGER stop BEFORE UPDATE ON secrets
+             FOR EACH ROW WHEN (NEW.name = 'two') EXECUTE FUNCTION stop()",
+    )
+    .execute(&setup.pool)
+    .await
+    .unwrap();
+    let mut gate = setup.pool.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock(1)")
+        .execute(&mut *gate)
+        .await
+        .unwrap();
+    let keeper = process_id(&mut gate).await;
+
+    // Never looks for a deadlock itself, so that only the change can notice.
     let mut hold = setup.pool.begin().await.unwrap();
+    sqlx::query("SET LOCAL deadlock_timeout = '1h'")
+        .execute(&mut *hold)
+        .await
+        .unwrap();
     sqlx::query("UPDATE secrets SET name = 'free' WHERE id = $1")
         .bind(two)
         .execute(&mut *hold)
         .await
         .unwrap();
-    let holder = process_id(&mut hold).await;
-    // Has the first row, and waits to hear whether the name is free.
+
     let client = setup.client(setup.admin).await;
     let change = tokio::spawn(async move {
         let path = format!("/api/secrets/{one}");
         let body = json!({ "name": "two" });
         client.send(Method::PUT, &path, Some(body)).await
     });
-    wait_for_blocked(&setup.pool, holder, 1).await;
+    wait_for_blocked(&setup.pool, keeper, 1).await;
+    let held = tokio::spawn(async move {
+        sqlx::query("SELECT 1 FROM secrets WHERE id = $1 FOR UPDATE")
+            .bind(one)
+            .execute(&mut *hold)
+            .await
+            .unwrap();
+        hold.rollback().await.unwrap();
+    });
+    wait_for_blocked(&setup.pool, keeper, 2).await;
 
-    // Now each waits for the other. The one that waited first notices first.
-    sqlx::query("SELECT 1 FROM secrets WHERE id = $1 FOR UPDATE")
-        .bind(one)
-        .execute(&mut *hold)
-        .await
-        .unwrap();
-    hold.rollback().await.unwrap();
+    // Now the change goes on, to hear whether the name is free: each waits for
+    // the other.
+    gate.commit().await.unwrap();
+    held.await.unwrap();
 
     let reply = change.await.unwrap();
     assert_eq!(reply.status, StatusCode::CONFLICT, "{}", reply.text());
