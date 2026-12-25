@@ -10,7 +10,7 @@ mod common;
 
 use common::provider::{Fault, Provider, ADMINS_ID, STAFF_ID};
 use common::sign_in::{count, entries, refused, service, Browser};
-use common::{process_id, wait_for_blocked, COOKIE};
+use common::{add_user, process_id, wait_for_blocked, Client, COOKIE};
 
 const OVERAGE: &str = "your provider sent too many groups to list; ask your admin to limit the \
                        groups sent to this application or use app roles";
@@ -447,6 +447,52 @@ async fn a_group_overage_ends_what_the_user_had() {
     provider.claim("_claim_names", json!({ "groups": "src1" }));
     withdrawn(&pool, &router, &provider, signed_in, OVERAGE).await;
     assert_eq!(standing(&pool).await, (false, vec![]));
+
+    common::drop_test_db(pool).await;
+}
+
+/// With their admin rights their API tokens go for good, and the log says why a
+/// program stopped.
+#[tokio::test]
+async fn whoever_is_no_admin_any_more_loses_their_tokens() {
+    let pool = common::test_db().await;
+    let provider = Provider::authentik().await;
+    let router = service(&pool, &provider, &[]);
+    let other = add_user(&pool, "other", true, &[]).await;
+    let (_, of_other) = Client::program(&router, &pool, other, &[("teams", false)]).await;
+    for (groups, status, revoked) in [
+        (json!(["admins", "staff"]), StatusCode::SEE_OTHER, 0),
+        (json!(["staff"]), StatusCode::SEE_OTHER, 2),
+        (json!(["family"]), StatusCode::FORBIDDEN, 2),
+    ] {
+        let (_, id) = admin(&router, &provider).await;
+        let (_, first) = Client::program(&router, &pool, id, &[("teams", true)]).await;
+        let (_, second) = Client::program(&router, &pool, id, &[("users", false)]).await;
+        provider.claim("groups", groups.clone());
+
+        let reply = Browser::new(&router).sign_in(&provider).await;
+
+        assert_eq!(reply.status, status, "{groups}");
+        let entry = entries(&pool).await.pop().unwrap();
+        assert_eq!((entry.actor_id, &*entry.action), (Some(id), "sign_in"));
+        let said = entry.detail.get("revoked_tokens").cloned();
+        assert_eq!(said, (revoked > 0).then(|| json!(revoked)), "{groups}");
+        // Nor do they come back when the person is an admin again.
+        admin(&router, &provider).await;
+        for program in [&first, &second] {
+            let status = match revoked {
+                0 => StatusCode::OK,
+                _ => StatusCode::UNAUTHORIZED,
+            };
+            assert_eq!(program.get("/api/token").await.status, status, "{groups}");
+        }
+        sqlx::query("DELETE FROM api_tokens WHERE made_by = $1")
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    assert_eq!(of_other.get("/api/token").await.status, StatusCode::OK);
 
     common::drop_test_db(pool).await;
 }

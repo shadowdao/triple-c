@@ -86,6 +86,11 @@ in_a_browser! {
     an_admin_sets_and_enforces_settings
     own_settings_say_where_each_value_comes_from
     a_permission_mode_is_chosen_for_one_terminal
+    an_api_token_is_made_shown_once_and_revoked
+    an_api_token_is_made_once_whatever_becomes_of_the_answer
+    the_list_of_api_tokens_says_how_long_each_works
+    a_request_that_is_sent_again_makes_no_second_api_token
+    an_api_token_that_is_made_after_its_form_was_left_is_in_the_list
 }
 
 /// The same with a user who is in groups.

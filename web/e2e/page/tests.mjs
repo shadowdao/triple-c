@@ -189,6 +189,24 @@ const isSecret = async (page, input) => {
   check((await input.inputValue()) === "", "it stays in a page that is left");
 };
 
+// The version of some limits is no other's.
+const noVersion = ({ version, ...limits }) => limits;
+
+// Of API tokens.
+const levelOf = (page, area) => page.getByRole("combobox", { name: area, exact: true });
+const tokenIn = (page) => page.locator("code").textContent();
+// What a program with this token is answered, which has no session.
+const useToken = async (token, path = "/api/token") => {
+  const { SERVICE_HOST: host = "127.0.0.1", SERVICE_PORT: port } = process.env;
+  const answer = await fetch(`http://${host}:${port}${path}`, { headers: { authorization: `Bearer ${token}` } });
+  return { status: answer.status, body: await answer.json() };
+};
+// Nothing sticks out at the sides.
+const fitsIn = async (page, width) => {
+  const wide = await page.evaluate(() => document.documentElement.scrollWidth);
+  check(wide <= width, `the page is ${wide} wide, and the screen ${width}`);
+};
+
 const formWith = (page, name) => page.locator("form", { has: button(page, name) });
 const fill = async (place, values) => {
   for (const [name, value] of Object.entries(values)) await field(place, name).fill(String(value));
@@ -1935,6 +1953,12 @@ const TESTS = {
     await sees(ofClaude, "This page is for administrators, and you are not one.");
     check((await ofClaude.locator("#systems form").count()) === 0, "it shows settings");
     await ofClaude.close();
+    for (const part of ["#tokens", "#new-token"]) {
+      const tokens = await open(part, false, "/admin");
+      await sees(tokens, "This page is for administrators, and you are not one.");
+      check((await tokens.locator("#systems form, #systems .part").count()) === 0, `${part} shows something`);
+      await tokens.close();
+    }
     // Nor is the form for a new platform there, not even for a moment.
     const isEmpty = async (one, what) => {
       check((await one.locator("#systems form").count()) === 0, `${what} has a form`);
@@ -2557,7 +2581,7 @@ const TESTS = {
     };
     const isNow = async (...all) => {
       const { groups } = await api("GET", "/api/limits");
-      check(JSON.stringify(inOrder(groups)) === JSON.stringify(inOrder(all)), JSON.stringify(groups));
+      check(JSON.stringify(inOrder(groups.map(noVersion))) === JSON.stringify(inOrder(all)), JSON.stringify(groups));
     };
     await isNow(wanted);
     await sees(page, "5 systems, 16 processor cores, 32 GB memory, 400 GB disks, 1 size. Group developers.");
@@ -2653,7 +2677,7 @@ const TESTS = {
     const { way, api } = world;
     way.session = process.env.ADMIN_SESSION;
     const ann = (await api("GET", "/api/users")).find(({ label }) => label === "ann@example.com").id;
-    const usual = (await api("GET", "/api/limits")).default;
+    const usual = noVersion((await api("GET", "/api/limits")).default);
     const cores = async (page, wanted) =>
       check((await field(page, "Processor cores").inputValue()) === String(wanted), `not ${wanted} cores`);
     const open = async (text) => {
@@ -2698,7 +2722,7 @@ const TESTS = {
     const { way, api } = world;
     const page = await openAsAdmin(world, "#limits");
     const long = "x".repeat(100);
-    const usual = (await api("GET", "/api/limits")).default;
+    const usual = noVersion((await api("GET", "/api/limits")).default);
     for (const group of ["developers", `cn=${long}`]) {
       await api("PUT", `/api/limits/groups?group=${encodeURIComponent(group)}`, { ...usual, name: group === "developers" ? long : null });
     }
@@ -2767,7 +2791,7 @@ const TESTS = {
       ["/api/limits/groups?group=developers", "developers", { name: null }],
       [`/api/users/${ann}/limits`, "ann@example.com", {}],
     ]) {
-      const set = (more) => api("PUT", path, { ...before.default, max_systems: 2, ...own, ...more });
+      const set = (more) => api("PUT", path, { ...noVersion(before.default), max_systems: 2, ...own, ...more });
       const saved = async () => {
         const { groups, users } = await api("GET", "/api/limits");
         return [...groups, ...users];
@@ -3062,11 +3086,6 @@ const TESTS = {
     const page = await openAsAdmin(world, "#limits");
     await isAt(page, "Limits");
     const links = page.locator("#parts a");
-    // There is room for one more.
-    await page.locator("#parts").evaluate((menu) => {
-      menu.append(menu.lastElementChild.cloneNode());
-      menu.lastElementChild.textContent = "API tokens";
-    });
     // Also for somebody who reads larger letters.
     for (const [width, size] of [
       [320, ""],
@@ -3085,6 +3104,101 @@ const TESTS = {
       const tops = await links.evaluateAll((all) => new Set(all.map((one) => one.offsetTop)).size);
       check(size !== "" || tops <= 2, `the menu takes ${tops} lines at ${width}`);
     }
+    const first = await rowOf("a").textContent();
+    check(/Can change secrets and users\. Can read limits\./.test(first), first);
+    check(/Made by Lea on .*Last used on .* from 192\.0\.2\.7\./.test(first), first);
+    const NOT_SEEN = "Never used. If nobody has its value, revoke it and make another.";
+    check((await rowOf("bb").textContent()).includes(NOT_SEEN), "it is not said what to do");
+    check(!(await rowOf("a").textContent()).includes("If nobody has"), "it is said of one that was used");
+    for (const part of ["#tokens", "#new-token"]) {
+      await page.goto(`${way.origin}/admin${part}`);
+      await isAt(page, part === "#tokens" ? "API tokens" : "New API token");
+      for (const [width, size] of [[320, ""], [390, ""], [320, "200%"]]) {
+        await page.setViewportSize({ width, height: 800 });
+        await page.evaluate((value) => (document.documentElement.style.fontSize = value), size);
+        await fitsIn(page, width);
+      }
+    }
+  },
+
+  async a_request_that_is_sent_again_makes_no_second_api_token(world) {
+    const { way, api } = world;
+    const page = await openAsAdmin(world, "#new-token");
+    await isAt(page, "New API token");
+    await field(page, "Name").fill("pipeline");
+    await levelOf(page, "Users").selectOption("Read");
+    let left = 1;
+    // It arrives, and the connection ends before the answer. Chromium sends it
+    // again by itself then, if the connection was not a new one.
+    way.meddle = ({ method, path }) => (method === "POST" && path === "/api/tokens" && left-- > 0 ? "lose" : undefined);
+    const save = button(page, "Make the token");
+    await save.click();
+    const lost = page.getByText("The token was made, but its value did not arrive here");
+    const unknown = page.getByText("It is not known whether the token was made");
+    await until("it says what became of it", async () => (await lost.isVisible()) || (await unknown.isVisible()));
+    if (await unknown.isVisible()) await save.click();
+    await sees(page, "The token was made, but its value did not arrive here. Revoke it in the list, and make another.");
+    check((await api("GET", "/api/tokens")).length === 1, "there is not one token");
+    // The next click is another attempt.
+    await save.click();
+    await sees(page, "pipeline was made");
+    check((await api("GET", "/api/tokens")).length === 2, "there are not two tokens");
+  },
+
+  async an_api_token_that_is_made_after_its_form_was_left_is_in_the_list(world) {
+    const { way, api } = world;
+    const page = await openAsAdmin(world, "#new-token");
+    await isAt(page, "New API token");
+    await field(page, "Name").fill("pipeline");
+    await levelOf(page, "Users").selectOption("Read");
+    let made;
+    const goesOn = new Promise((resolve) => (made = resolve));
+    // The list is asked for before the token is made, and also comes before that.
+    const { origin } = way;
+    await page.route(`${origin}/api/tokens`, async (route) => {
+      if (route.request().method() !== "POST") return route.continue();
+      await goesOn;
+      return route.continue();
+    });
+    await button(page, "Make the token").click();
+    await page.locator("#parts").getByRole("link", { name: "API tokens" }).click();
+    await button(dialog(page), "Leave").click();
+    await isAt(page, "API tokens");
+    await sees(page, "There are none yet.");
+    made();
+    await button(page, "Revoke pipeline").waitFor();
+    await sees(page, "Never used. If nobody has its value, revoke it and make another.");
+    check((await page.locator("code").count()) === 0, "its value is shown somewhere");
+
+    // The same while the list is still on its way.
+    const [{ id }] = await api("GET", "/api/tokens");
+    await api("DELETE", `/api/tokens/${id}`);
+    await page.goto(`${origin}/admin#new-token`);
+    await page.reload();
+    await isAt(page, "New API token");
+    await field(page, "Name").fill("second");
+    await levelOf(page, "Users").selectOption("Read");
+    let answer, list;
+    const isMade = new Promise((resolve) => (answer = resolve));
+    const isListed = new Promise((resolve) => (list = resolve));
+    let isFirst = true;
+    way.meddle = ({ method, path }) => {
+      if (path !== "/api/tokens") return undefined;
+      if (method === "POST") return (body) => isMade.then(() => body);
+      if (!isFirst) return undefined;
+      isFirst = false;
+      // As it was before.
+      return () => isListed.then(() => "[]");
+    };
+    await button(page, "Make the token").click();
+    await page.locator("#parts").getByRole("link", { name: "API tokens" }).click();
+    await button(dialog(page), "Leave").click();
+    await until("the list is asked for", () => !isFirst);
+    const isAnswered = page.waitForResponse((one) => one.request().method() === "POST" && one.url().endsWith("/api/tokens"));
+    answer();
+    await (await isAnswered).finished();
+    list();
+    await button(page, "Revoke second").waitFor();
   },
 
   async an_own_backend_is_added_and_used_for_a_new_terminal(world) {

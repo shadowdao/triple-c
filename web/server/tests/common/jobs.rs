@@ -95,6 +95,7 @@ pub fn actor() -> Actor {
         id: None,
         label: "ann@example.com".into(),
         address: Some("192.0.2.7".parse().unwrap()),
+        token_of: None,
     }
 }
 

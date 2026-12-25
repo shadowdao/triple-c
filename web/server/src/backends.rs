@@ -15,7 +15,7 @@ use url::{Host, Url};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-use crate::auth::CurrentUser;
+use crate::auth::Principal;
 use crate::crypto::Sealer;
 use crate::error::ApiError;
 use crate::secrets::{self, Scope, SHARED_FOR};
@@ -260,10 +260,11 @@ pub struct Listed {
 }
 
 /// The backends that `user` can use at `now` or manage, by name. `teams` are
-/// those that they see. Not even an admin gets another user's.
+/// those that they see. Not even an admin gets another user's. A token can use none,
+/// and gets all shared ones.
 pub async fn for_user(
     pool: &PgPool,
-    user: &CurrentUser,
+    user: &Principal,
     teams: &[TeamView],
     now: DateTime<Utc>,
 ) -> Result<Vec<Listed>> {
@@ -280,18 +281,18 @@ pub async fn for_user(
         ", ",
         usable!(),
         " AS can_use
-         FROM users u CROSS JOIN backends b LEFT JOIN teams t ON t.id = b.team_id
-         WHERE u.id = $1 AND (b.scope = 'global' OR b.team_id = ANY($3) OR b.user_id = u.id)
+         FROM backends b LEFT JOIN users u ON u.id = $1 LEFT JOIN teams t ON t.id = b.team_id
+         WHERE b.scope = 'global' OR b.team_id = ANY($3) OR b.user_id = $1
          ORDER BY b.name, b.id"
     ))
-    .bind(user.id)
+    .bind(user.user_id())
     .bind(now - SHARED_FOR)
     .bind(ids)
     .fetch_all(pool)
     .await
     .context("cannot list backends")?;
     let manages = |backend: &Backend| match backend.scope() {
-        Scope::Global => user.is_admin,
+        Scope::Global => user.is_admin(),
         Scope::Team(id) => {
             let mut teams = teams.iter();
             teams.any(|view| view.team.id == id && view.can_manage)
@@ -304,7 +305,8 @@ pub async fn for_user(
         can_use: row.can_use,
         backend: row.backend,
     });
-    Ok(each.filter(|one| one.can_use || one.can_manage).collect())
+    let is_seen = |one: &Listed| one.can_use || one.can_manage || user.sees_all();
+    Ok(each.filter(is_seen).collect())
 }
 
 /// A backend that somebody can use, with its key.
@@ -410,8 +412,8 @@ pub async fn choose(
 /// Whether `actor` may add, change or remove one of this kind there, given that
 /// they manage the place. Whoever chooses a server sends it all their prompts
 /// and code, so for others an admin names it.
-fn check_kind(actor: &CurrentUser, scope: Scope, kind: Kind) -> Result<(), ApiError> {
-    if matches!(scope, Scope::Team(_)) && !actor.is_admin && kind != Kind::OllamaCloud {
+fn check_kind(actor: &Principal, scope: Scope, kind: Kind) -> Result<(), ApiError> {
+    if matches!(scope, Scope::Team(_)) && !actor.is_admin() && kind != Kind::OllamaCloud {
         return Err(ApiError::Refused(
             "a team's manager may manage backends of Ollama Cloud only: an admin must do it".into(),
         ));
@@ -423,7 +425,7 @@ fn check_kind(actor: &CurrentUser, scope: Scope, kind: Kind) -> Result<(), ApiEr
 /// and locks as [`secrets::require_writer`] does.
 pub async fn require_writer(
     tx: &mut Transaction<'_, Postgres>,
-    actor: &CurrentUser,
+    actor: &Principal,
     scope: Scope,
     kind: Kind,
 ) -> Result<(), ApiError> {
@@ -435,7 +437,7 @@ pub async fn require_writer(
 /// ends. Fails as [`require_writer`] does.
 pub async fn find_for_change(
     tx: &mut Transaction<'_, Postgres>,
-    actor: &CurrentUser,
+    actor: &Principal,
     id: Uuid,
 ) -> Result<Backend, ApiError> {
     // Read first without a lock, which must come after the team's. The scope

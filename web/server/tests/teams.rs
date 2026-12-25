@@ -5,7 +5,7 @@ use axum::Router;
 use chrono::{TimeDelta, Utc};
 use serde_json::{json, Value};
 use sqlx::PgPool;
-use triple_c_web::auth::{session, CurrentUser};
+use triple_c_web::auth::{session, Principal};
 use triple_c_web::error::ApiError;
 use triple_c_web::routes::router;
 use triple_c_web::teams::{self, Team};
@@ -48,16 +48,14 @@ impl Setup {
     }
 
     /// `id` as a handler would get them.
-    async fn current(&self, id: Uuid) -> CurrentUser {
+    async fn current(&self, id: Uuid) -> Principal {
         let token = session::create(&self.pool, id, Utc::now()).await.unwrap();
-        session::lookup(&self.pool, &token, TimeDelta::hours(24), Utc::now())
-            .await
-            .unwrap()
-            .unwrap()
+        let user = session::lookup(&self.pool, &token, TimeDelta::hours(24), Utc::now()).await;
+        user.unwrap().unwrap().into()
     }
 
     /// In a transaction of its own, which ends with the answer.
-    async fn require_manager(&self, user: &CurrentUser, id: Uuid) -> Result<Team, ApiError> {
+    async fn require_manager(&self, user: &Principal, id: Uuid) -> Result<Team, ApiError> {
         let mut tx = self.pool.begin().await.unwrap();
         teams::require_manager(&mut tx, user, id).await
     }
@@ -118,11 +116,12 @@ async fn member_sees_only_their_teams() {
     let reply = setup.client(eve).await.get("/api/teams").await;
     assert_eq!(reply.json(), json!([]));
     let reply = setup.admin.get("/api/teams").await;
+    let version = |n: usize| reply.json()[n]["version"].clone();
     let expected = json!([
         { "id": dev, "name": "Dev", "can_manage": true,
-          "oidc_group": "dev", "manager_group": "dev-leads" },
+          "oidc_group": "dev", "manager_group": "dev-leads", "version": version(0) },
         { "id": ops, "name": "Ops", "can_manage": true,
-          "oidc_group": "ops", "manager_group": null },
+          "oidc_group": "ops", "manager_group": null, "version": version(1) },
     ]);
     assert_eq!(reply.json(), expected);
 
@@ -260,7 +259,7 @@ async fn every_change_is_recorded_with_old_and_new_values() {
     let id: Uuid = reply.json()["id"].as_str().unwrap().parse().unwrap();
     let expected = json!({
         "id": id, "name": "Dev", "can_manage": true,
-        "oidc_group": "dev", "manager_group": "leads",
+        "oidc_group": "dev", "manager_group": "leads", "version": reply.json()["version"],
     });
     assert_eq!(reply.json(), expected);
 
@@ -270,7 +269,7 @@ async fn every_change_is_recorded_with_old_and_new_values() {
     let listed = setup.admin.get("/api/teams").await.json();
     let expected = json!([{
         "id": id, "name": "Developers", "can_manage": true,
-        "oidc_group": "dev-2", "manager_group": null,
+        "oidc_group": "dev-2", "manager_group": null, "version": listed[0]["version"],
     }]);
     assert_eq!(listed, expected);
     // Nothing differs, so nothing is recorded.

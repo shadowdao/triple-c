@@ -23,12 +23,14 @@ use common::machine::soon;
 use common::{add_user, send, Client, Reply, COOKIE, ORIGIN};
 
 /// The routes that take a body, each of which says so in the table.
-const WITH_A_BODY: [(Method, &str); 27] = [
+const WITH_A_BODY: [(Method, &str); 32] = [
     (Method::PUT, "/api/users/{id}/blocked"),
     (Method::POST, "/api/teams"),
     (Method::PUT, "/api/teams/{id}"),
+    (Method::DELETE, "/api/teams/{id}"),
     (Method::POST, "/api/secrets"),
     (Method::PUT, "/api/secrets/{id}"),
+    (Method::DELETE, "/api/secrets/{id}"),
     (Method::POST, "/api/backends"),
     (Method::PUT, "/api/backends/{id}"),
     (Method::DELETE, "/api/backends/{id}"),
@@ -50,7 +52,10 @@ const WITH_A_BODY: [(Method, &str); 27] = [
     (Method::POST, "/api/platforms/{id}/sizes"),
     (Method::PUT, "/api/limits"),
     (Method::PUT, "/api/limits/groups"),
+    (Method::DELETE, "/api/limits/groups"),
     (Method::PUT, "/api/users/{id}/limits"),
+    (Method::DELETE, "/api/users/{id}/limits"),
+    (Method::POST, "/api/tokens"),
 ];
 
 #[test]
@@ -59,7 +64,10 @@ fn only_the_routes_that_take_a_body_have_room_for_one() {
     for route in table() {
         let takes_one = WITH_A_BODY.contains(&(route.method.clone(), route.path));
         let expected = match takes_one {
-            true if route.path.starts_with("/api/secrets") => SECRET_BODY,
+            // To delete one no more is said than which was seen.
+            true if route.path.starts_with("/api/secrets") && route.method != Method::DELETE => {
+                SECRET_BODY
+            }
             true if ["/api/systems", "/api/systems/{id}/setup"].contains(&route.path) => {
                 SET_UP_BODY
             }
@@ -120,6 +128,11 @@ async fn a_route_without_a_body_takes_at_most_a_kilobyte() {
                         request.header(name, value)
                     });
                     request.header(header::AUTHORIZATION, with_credential(&credential))
+                }
+                Access::Token => {
+                    let areas = [("teams", false)];
+                    let program = Client::program(&router, &pool, admin, &areas).await.1;
+                    program.request(route.method.clone(), &url)
                 }
                 _ => request
                     .header(header::ORIGIN, ORIGIN)
@@ -299,6 +312,12 @@ async fn bodies_of_nobody_are_limited_apart_from_those_of_users() {
     let reply = ann
         .send(Method::POST, "/api/secrets", Some(a_secret("x")))
         .await;
+    assert_eq!(reply.status, StatusCode::CREATED);
+    // Nor a program with a token, which has room as a user has.
+    let root = add_user(&pool, "root", true, &[]).await;
+    let (_, program) = Client::program(&router, &pool, root, &[("teams", true)]).await;
+    let team = json!({ "name": "Dev", "oidc_group": "dev" });
+    let reply = program.send(Method::POST, "/api/teams", Some(team)).await;
     assert_eq!(reply.status, StatusCode::CREATED);
 
     drop(requests);

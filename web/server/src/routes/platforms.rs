@@ -22,7 +22,7 @@ use zeroize::Zeroizing;
 use super::extract::{check_text, name, ApiJson, Id};
 use super::systems::{check_version, version};
 use crate::activity::{self, Entry, Outcome, Target};
-use crate::auth::{authorize_change, Access, CurrentUser};
+use crate::auth::{authorize_change_in_area, Access, Principal};
 use crate::crypto::Sealer;
 use crate::error::ApiError;
 use crate::limits;
@@ -260,7 +260,7 @@ fn check_image(image: &str) -> Result<(), ApiError> {
 
 pub async fn create(
     State(state): State<AppState>,
-    admin: CurrentUser,
+    admin: Principal,
     ApiJson(fields): ApiJson<Fields>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     if fields.version.is_some() {
@@ -269,8 +269,8 @@ pub async fn create(
     let platform = fields.into_platform(&state.sealer, Uuid::new_v4(), None)?;
     let context = "cannot create a platform";
     let mut tx = state.pool.begin().await.context(context)?;
-    let admin = authorize_change(&mut tx, &admin, Access::Admin, None).await?;
-    state.activity_limit.change(admin.id, Instant::now())?;
+    let admin = authorize_change_in_area(&mut tx, &admin, Access::Admin, None).await?;
+    state.activity_limit.change(admin.id(), Instant::now())?;
     check_addresses(&mut tx, &platform).await?;
     platforms::save(&mut tx, &platform).await?;
     let entry = entry(admin, "create_platform", &platform, values(&platform));
@@ -292,23 +292,34 @@ async fn check_addresses(
     }
 }
 
-/// What the last check found is forgotten, as it was about other settings.
+/// What the last check found is forgotten, as it was about other settings. The same
+/// as before is no change, but a token that is given counts as another one: whether
+/// it is the same is not said.
 pub async fn update(
     State(state): State<AppState>,
-    admin: CurrentUser,
+    admin: Principal,
     Id(id): Id,
     ApiJson(fields): ApiJson<Fields>,
 ) -> Result<StatusCode, ApiError> {
     let context = "cannot change a platform";
     let mut tx = state.pool.begin().await.context(context)?;
-    let admin = authorize_change(&mut tx, &admin, Access::Admin, None).await?;
-    state.activity_limit.change(admin.id, Instant::now())?;
-    let old = platforms::find_for_update(&mut tx, id).await?;
+    let admin = authorize_change_in_area(&mut tx, &admin, Access::Admin, None).await?;
+    let old = match platforms::find_for_update(&mut tx, id).await {
+        Err(error) => {
+            state.activity_limit.change(admin.id(), Instant::now())?;
+            return Err(error);
+        }
+        Ok(old) => old,
+    };
     if let Some(given) = &fields.version {
         check_version(given, &version_of(&old))?;
     }
     let token_changed = fields.token.is_some();
     let new = fields.into_platform(&state.sealer, id, Some(&old))?;
+    if version_of(&new) == version_of(&old) {
+        return Ok(StatusCode::NO_CONTENT);
+    }
+    state.activity_limit.change(admin.id(), Instant::now())?;
     let is_elsewhere = old.url.host() != new.url.host()
         || old.node != new.node
         || old.pool != new.pool
@@ -339,13 +350,13 @@ pub async fn update(
 
 pub async fn delete(
     State(state): State<AppState>,
-    admin: CurrentUser,
+    admin: Principal,
     Id(id): Id,
 ) -> Result<StatusCode, ApiError> {
     let context = "cannot delete a platform";
     let mut tx = state.pool.begin().await.context(context)?;
-    let admin = authorize_change(&mut tx, &admin, Access::Admin, None).await?;
-    state.activity_limit.change(admin.id, Instant::now())?;
+    let admin = authorize_change_in_area(&mut tx, &admin, Access::Admin, None).await?;
+    state.activity_limit.change(admin.id(), Instant::now())?;
     let platform = platforms::find_for_update(&mut tx, id).await?;
     let systems = platforms::systems(&mut tx, id).await?;
     if systems > 0 {
@@ -365,13 +376,13 @@ pub async fn delete(
 /// takes a while, in which nothing is locked.
 pub async fn check(
     State(state): State<AppState>,
-    admin: CurrentUser,
+    admin: Principal,
     Id(id): Id,
 ) -> Result<Json<Value>, ApiError> {
     let context = "cannot check a platform";
     let mut tx = state.pool.begin().await.context(context)?;
-    let admin = authorize_change(&mut tx, &admin, Access::Admin, None).await?;
-    state.activity_limit.change(admin.id, Instant::now())?;
+    let admin = authorize_change_in_area(&mut tx, &admin, Access::Admin, None).await?;
+    state.activity_limit.change(admin.id(), Instant::now())?;
     let asked = platforms::find(&mut *tx, id).await?;
     tx.commit().await.context(context)?;
 
@@ -380,7 +391,7 @@ pub async fn check(
     let findings = platforms::check(&proxmox, &asked, state.installation, &connect_url).await;
 
     let mut tx = state.pool.begin().await.context(context)?;
-    authorize_change(&mut tx, &admin, Access::Admin, None).await?;
+    authorize_change_in_area(&mut tx, &admin, Access::Admin, None).await?;
     let now = platforms::find_for_update(&mut tx, id).await?;
     // Others may have checked it meanwhile, or a system may have tried to reach
     // the API; those are no settings.
@@ -416,7 +427,7 @@ pub struct SizeFields {
 
 pub async fn create_size(
     State(state): State<AppState>,
-    admin: CurrentUser,
+    admin: Principal,
     Id(platform_id): Id,
     ApiJson(fields): ApiJson<SizeFields>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
@@ -443,8 +454,8 @@ pub async fn create_size(
     }
     let context = "cannot create a size";
     let mut tx = state.pool.begin().await.context(context)?;
-    let admin = authorize_change(&mut tx, &admin, Access::Admin, None).await?;
-    state.activity_limit.change(admin.id, Instant::now())?;
+    let admin = authorize_change_in_area(&mut tx, &admin, Access::Admin, None).await?;
+    state.activity_limit.change(admin.id(), Instant::now())?;
     let platform = platforms::find_for_update(&mut tx, platform_id).await?;
     platforms::insert_size(&mut tx, &size).await?;
     let entry = size_entry(admin, "create_size", &size, &platform);
@@ -456,13 +467,13 @@ pub async fn create_size(
 /// Systems of this size stay as they are.
 pub async fn delete_size(
     State(state): State<AppState>,
-    admin: CurrentUser,
+    admin: Principal,
     Id(id): Id,
 ) -> Result<StatusCode, ApiError> {
     let context = "cannot delete a size";
     let mut tx = state.pool.begin().await.context(context)?;
-    let admin = authorize_change(&mut tx, &admin, Access::Admin, None).await?;
-    state.activity_limit.change(admin.id, Instant::now())?;
+    let admin = authorize_change_in_area(&mut tx, &admin, Access::Admin, None).await?;
+    state.activity_limit.change(admin.id(), Instant::now())?;
     let size = platforms::delete_size(&mut tx, id).await?;
     let platform = platforms::find(&mut *tx, size.platform_id).await?;
     let entry = size_entry(admin, "delete_size", &size, &platform);
@@ -471,15 +482,22 @@ pub async fn delete_size(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// What the user can choose from. Of the platforms users get no more than an
-/// ID, by which sizes of one belong together.
+/// What the user can choose from. Of the platforms users get no more than an ID,
+/// by which sizes of one belong together. A token has no limits of its own, and
+/// gets all sizes, also of platforms that are not enabled.
 pub async fn sizes(
     State(state): State<AppState>,
-    user: CurrentUser,
+    user: Principal,
 ) -> Result<Json<Value>, ApiError> {
-    let limits = limits::of(&state.pool, user.id).await?;
-    let mut sizes = platforms::sizes(&state.pool, true).await?;
-    sizes.retain(|size| limits.allows(size.id));
+    let sizes = match user.user_id() {
+        Some(user) => {
+            let limits = limits::of(&state.pool, user).await?;
+            let mut sizes = platforms::sizes(&state.pool, true).await?;
+            sizes.retain(|size| limits.allows(size.id));
+            sizes
+        }
+        None => platforms::sizes(&state.pool, false).await?,
+    };
     Ok(Json(sizes.iter().map(shown_size).collect()))
 }
 
@@ -544,7 +562,7 @@ fn values(platform: &Platform) -> Value {
     })
 }
 
-fn entry(admin: CurrentUser, action: &'static str, platform: &Platform, detail: Value) -> Entry {
+fn entry(admin: Principal, action: &'static str, platform: &Platform, detail: Value) -> Entry {
     Entry {
         actor: admin.into(),
         action,
@@ -558,7 +576,7 @@ fn entry(admin: CurrentUser, action: &'static str, platform: &Platform, detail: 
     }
 }
 
-fn size_entry(admin: CurrentUser, action: &'static str, size: &Size, platform: &Platform) -> Entry {
+fn size_entry(admin: Principal, action: &'static str, size: &Size, platform: &Platform) -> Entry {
     Entry {
         actor: admin.into(),
         action,

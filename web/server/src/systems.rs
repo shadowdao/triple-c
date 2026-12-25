@@ -520,6 +520,7 @@ async fn enrol(
             id: None,
             label: "connector".into(),
             address,
+            token_of: None,
         },
         action: "enrol",
         target: Some(system.target()),

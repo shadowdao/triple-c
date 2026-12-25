@@ -470,6 +470,21 @@ async fn the_pages_have_words_for_every_setting_and_mode() {
     assert_eq!(named, modes.map(Mode::as_str));
 }
 
+#[tokio::test]
+async fn the_admin_page_has_words_for_every_area_of_a_token() {
+    use triple_c_web::auth::Area::*;
+    let script = get("/admin.js").await;
+    for area in [Teams, Limits, Backends, Secrets, Platforms, Users, Activity] {
+        // Whoever adds one has to say here what it reaches.
+        match area {
+            Teams | Limits | Backends | Secrets | Platforms | Users | Activity => {}
+        }
+        let name = serde_json::to_value(area).unwrap();
+        let entry = format!("\n  [{name}, [");
+        assert!(script.text().contains(&entry), "{name}");
+    }
+}
+
 /// The form of a new platform is filled with what the service would block. An
 /// empty one blocks nothing.
 #[tokio::test]

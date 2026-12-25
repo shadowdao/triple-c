@@ -10,7 +10,7 @@ use serde_json::Value;
 use sqlx::{PgExecutor, PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
-use crate::auth::CurrentUser;
+use crate::auth::Principal;
 use crate::crypto::Sealer;
 use crate::error::ApiError;
 use crate::teams::{self, TeamView};
@@ -77,7 +77,7 @@ pub struct SecretView {
     pub meta: Value,
     /// Whether every system that can have it gets it.
     pub required: bool,
-    /// Raised with every new value.
+    /// Raised with every change.
     pub version: i32,
     pub updated_at: DateTime<Utc>,
     /// The label of whoever set the value, as it was then. A new name or
@@ -208,13 +208,14 @@ impl SecretStore for DbSecretStore {
 }
 
 /// The secrets `user` may know of, by name: global ones, those of the teams
-/// they see, and their own. Not even an admin gets another user's.
+/// they see, and their own. Not even an admin gets another user's, and a token gets
+/// nobody's.
 ///
 /// At most `count` of them, from the one after `last` on. `teams` are those that
 /// the user sees.
 pub async fn for_user(
     pool: &PgPool,
-    user: &CurrentUser,
+    user: &Principal,
     teams: &[TeamView],
     last: Option<&SecretView>,
     count: i64,
@@ -230,7 +231,7 @@ pub async fn for_user(
          LIMIT $5"
     ))
     .bind(ids)
-    .bind(user.id)
+    .bind(user.user_id())
     .bind(last.map(|last| &last.name))
     .bind(last.map(|last| last.id))
     .bind(count)
@@ -238,7 +239,7 @@ pub async fn for_user(
     .await
     .context("cannot list secrets")?;
     let manages = |scope| match scope {
-        Scope::Global => user.is_admin,
+        Scope::Global => user.is_admin(),
         Scope::Team(id) => teams
             .iter()
             .any(|view| view.team.id == id && view.can_manage),
@@ -313,14 +314,14 @@ pub async fn usable_by(
 /// Call it as [`teams::require_manager`] says; it locks a team as that does.
 pub async fn require_writer(
     tx: &mut Transaction<'_, Postgres>,
-    actor: &CurrentUser,
+    actor: &Principal,
     scope: Scope,
 ) -> Result<(), ApiError> {
     match scope {
-        Scope::Global if actor.is_admin => Ok(()),
+        Scope::Global if actor.is_admin() => Ok(()),
         Scope::Global => Err(ApiError::Forbidden),
         Scope::Team(id) => teams::require_manager(tx, actor, id).await.map(drop),
-        Scope::User(id) if id == actor.id => Ok(()),
+        Scope::User(id) if actor.user_id() == Some(id) => Ok(()),
         Scope::User(_) => Err(ApiError::NotFound),
     }
 }
@@ -329,7 +330,7 @@ pub async fn require_writer(
 /// ends. Fails as [`require_writer`] does.
 pub async fn find_for_change(
     tx: &mut Transaction<'_, Postgres>,
-    actor: &CurrentUser,
+    actor: &Principal,
     id: Uuid,
 ) -> Result<SecretView, ApiError> {
     // Read first without a lock, which must come after the team's. A secret's
@@ -414,7 +415,7 @@ pub async fn insert(
     name: &str,
     required: bool,
     value: &SecretValue,
-    actor: &CurrentUser,
+    actor: &Principal,
 ) -> Result<SecretView, ApiError> {
     require_room(tx, scope).await?;
     // The store fills in what is sealed, in this transaction.
@@ -434,8 +435,8 @@ pub async fn insert(
     .bind(name)
     .bind(value.meta())
     .bind(required)
-    .bind(&actor.label)
-    .bind(actor.is_admin)
+    .bind(actor.label())
+    .bind(actor.is_admin())
     .fetch_one(&mut **tx)
     .await
     .map_err(|error| refused(error, "cannot create a secret"))?;
@@ -453,12 +454,12 @@ pub async fn update(
     name: &str,
     required: bool,
     value: Option<&SecretValue>,
-    actor: &CurrentUser,
+    actor: &Principal,
 ) -> Result<(), ApiError> {
     sqlx::query(
         "UPDATE secrets SET name = $2, required = $3, meta = coalesce($4, meta),
-             version = version + $5, value_set_by = coalesce($6, value_set_by),
-             set_by_admin = coalesce($7, set_by_admin),
+             version = version + 1, value_set_by = coalesce($5, value_set_by),
+             set_by_admin = coalesce($6, set_by_admin),
              updated_at = clock_timestamp()
          WHERE id = $1",
     )
@@ -466,9 +467,8 @@ pub async fn update(
     .bind(name)
     .bind(required)
     .bind(value.map(SecretValue::meta))
-    .bind(i32::from(value.is_some()))
-    .bind(value.map(|_| &actor.label))
-    .bind(value.map(|_| actor.is_admin))
+    .bind(value.map(|_| actor.label()))
+    .bind(value.map(|_| actor.is_admin()))
     .execute(&mut **tx)
     .await
     .map_err(|error| refused(error, "cannot change a secret"))?;
