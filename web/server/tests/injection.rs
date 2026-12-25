@@ -439,7 +439,7 @@ async fn a_secret_that_changed_meanwhile_is_given_as_it_is_now() {
         .sql(
             r#"CREATE VIEW secrets AS
                SELECT id, scope, user_id, team_id, kind, name, sealed, version, required,
-                      set_by_admin, value_set_by, updated_at,
+                      visible, on_all_systems, set_by_admin, value_set_by, updated_at,
                       CASE WHEN nextval('looks') = 1 THEN '{"variable": "OLD"}'::jsonb
                            ELSE meta END AS meta
                FROM real_secrets"#,
@@ -827,10 +827,10 @@ async fn a_system_shows_what_it_gets_and_who_set_it() {
     let expected = json!([
         { "id": git, "name": "git", "kind": "git", "scope": "user", "team_id": null,
           "variable": null, "value_set_by": "ann@example.com", "required": false,
-          "chosen": true, "withheld": null, "remark": null },
+          "on_all_systems": false, "chosen": true, "withheld": null, "remark": null },
         { "id": id, "name": "ours", "kind": "env", "scope": "team", "team_id": world.team,
           "variable": "APP_TOKEN", "value_set_by": "lea@example.com", "required": false,
-          "chosen": true, "withheld": null, "remark": null },
+          "on_all_systems": false, "chosen": true, "withheld": null, "remark": null },
     ]);
     assert_eq!(shown["secrets"], expected);
     let note = shown["note"].as_str().unwrap();
@@ -886,5 +886,149 @@ async fn nobody_asks_for_a_set_up_terminal() {
     let reply = world.ann.send(Method::POST, &path, Some(body)).await;
     assert_eq!(reply.status, StatusCode::BAD_REQUEST);
     assert!(world.setup.fake.tmux().commands.is_empty());
+    world.setup.finish().await;
+}
+
+impl World {
+    /// One of Ann's own that is on all of her systems.
+    async fn on_all(&self, name: &str, value: Value) -> Uuid {
+        let body = json!({
+            "scope": "user", "name": name, "value": value, "on_all_systems": true,
+        });
+        self.secret(&self.ann, body).await
+    }
+
+    /// The names of those that Ann's system `id` gets, as its settings say.
+    async fn names_on(&self, by: &Client, id: SystemId) -> Vec<String> {
+        let reply = by.get(&format!("/api/systems/{}/secrets", id.0)).await;
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+        let reply = reply.json();
+        let each = reply["secrets"].as_array().unwrap().iter();
+        each.filter(|one| one["withheld"].is_null())
+            .map(|one| one["name"].as_str().unwrap().to_owned())
+            .collect()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_is_on_all_systems_is_on_those_made_later_too() {
+    let world = World::new().await;
+    let id = world.on_all("everywhere", env("ON_ALL", "1")).await;
+    assert_eq!(world.given().await, ["ON_ALL=1"]);
+    let listed = world.ann.get(&world.path()).await.json();
+    let one = &listed["secrets"][0];
+    assert_eq!(
+        (&one["on_all_systems"], &one["chosen"]),
+        (&json!(true), &json!(false))
+    );
+    // It is no part of the choice, and stays when that changes.
+    world.chooses(&[]).await;
+    assert_eq!(world.given().await, ["ON_ALL=1"]);
+    let later = add_system(&world.setup.pool, world.setup.ann, "later").await;
+    assert_eq!(world.names_on(&world.ann, later).await, ["everywhere"]);
+    // Nobody else's systems have it.
+    let of_root: Uuid = sqlx::query_scalar("SELECT id FROM users WHERE subject = 'root'")
+        .fetch_one(&world.setup.pool)
+        .await
+        .unwrap();
+    let other = add_system(&world.setup.pool, of_root, "other").await;
+    assert_eq!(world.names_on(&world.root, other).await, [""; 0]);
+
+    let path = format!("/api/secrets/{id}");
+    let body = json!({ "name": "everywhere", "on_all_systems": false });
+    let reply = world.ann.send(Method::PUT, &path, Some(body)).await;
+    assert_eq!(reply.status, StatusCode::NO_CONTENT, "{}", reply.text());
+    assert_eq!(world.given().await, [""; 0]);
+    assert_eq!(world.names_on(&world.ann, later).await, [""; 0]);
+    world.setup.finish().await;
+}
+
+/// Whoever chooses one for a system means it more than what they have everywhere.
+#[tokio::test(flavor = "multi_thread")]
+async fn one_that_was_chosen_comes_before_one_on_all_systems() {
+    let world = World::new().await;
+    let shared = world.required("global", "0", env("SAME", "global")).await;
+    let everywhere = world.on_all("a", env("SAME", "everywhere")).await;
+    assert_eq!(world.given().await, ["SAME=everywhere"]);
+    let chosen = world.own("z", env("SAME", "chosen")).await;
+    world.chooses(&[chosen]).await;
+    assert_eq!(world.given().await, ["SAME=chosen"]);
+    let reason = Some("another secret sets the same variable".to_owned());
+    let expected = [
+        (chosen, None),
+        (everywhere, reason.clone()),
+        (shared, reason),
+    ];
+    assert_eq!(world.listed().await, expected);
+    // Also if it is chosen besides.
+    let later = add_system(&world.setup.pool, world.setup.ann, "later").await;
+    assert_eq!(world.names_on(&world.ann, later).await, ["a"]);
+    world.setup.finish().await;
+}
+
+/// The service has no way to hand a system over. If it gets one, or somebody does it
+/// in the database, nothing of the old owner may come along.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_system_with_another_owner_has_nothing_of_the_old_one() {
+    let world = World::new().await;
+    world.on_all("anns", env("ANNS", MARKER)).await;
+    let chosen = world.own("chosen", env("CHOSEN", MARKER)).await;
+    world.chooses(&[chosen]).await;
+    let system = world.setup.system;
+    let body = json!({
+        "scope": "user", "name": "leas", "value": env("LEAS", "1"), "on_all_systems": true,
+    });
+    world.secret(&world.lea, body).await;
+    world
+        .sql("UPDATE systems SET owner_id = (SELECT id FROM users WHERE subject = 'lea')")
+        .await;
+
+    assert_eq!(world.names_on(&world.lea, system).await, ["leas"]);
+    let lea = sqlx::query_scalar("SELECT id FROM users WHERE subject = 'lea'");
+    let lea: Uuid = lea.fetch_one(&world.setup.pool).await.unwrap();
+    let state = &world.setup.state;
+    let given = injection::for_terminal(
+        state,
+        lea,
+        system,
+        Kind::Bash,
+        Choice::OfSystem,
+        None,
+        Utc::now(),
+    );
+    let given = given.await.unwrap();
+    let env: Vec<&str> = given.env.iter().map(|pair| pair.as_str()).collect();
+    assert_eq!(env, ["LEAS=1"]);
+    // Nor does the list of the old owner name a system that is not theirs.
+    let list = world.ann.get("/api/secrets").await.json();
+    assert!(
+        list.as_array()
+            .unwrap()
+            .iter()
+            .all(|one| one["systems"] == json!([])),
+        "{list}"
+    );
+    world.setup.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_secret_says_which_of_ones_own_systems_have_it() {
+    let world = World::new().await;
+    let shared = world
+        .shared(&world.lea, "team", "ours", env("APP_TOKEN", MARKER))
+        .await;
+    let own = world.own("own", env("OWN", MARKER)).await;
+    let system = world.setup.system.0;
+    world.chooses(&[shared, own]).await;
+    let of = async |client: &Client, id: Uuid| {
+        let list = client.get("/api/secrets").await.json();
+        let mut list = list.as_array().unwrap().iter();
+        list.find(|one| one["id"] == json!(id)).unwrap()["systems"].clone()
+    };
+    assert_eq!(of(&world.ann, own).await, json!([system]));
+    assert_eq!(of(&world.ann, shared).await, json!([system]));
+    // Whoever manages it does not learn on whose systems it is.
+    assert_eq!(of(&world.lea, shared).await, json!([]));
+    assert_eq!(of(&world.root, shared).await, json!([]));
     world.setup.finish().await;
 }

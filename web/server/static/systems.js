@@ -3,8 +3,9 @@
 // The list of the user's systems, and which part of the page is shown: the list,
 // creating a system (#new), the settings of one (#system=ID), the user's
 // backends (#backends, #backend=ID, #new-backend=WHOSE), or how Claude Code works
-// for them (#settings), or a terminal (#terminal=SYSTEM/ID). As in the other
-// scripts, all that comes from the service is put into the page as text only.
+// for them (#settings), their variables and secrets (variables.js), or a terminal
+// (#terminal=SYSTEM/ID). As in the other scripts, all that comes from the service is
+// put into the page as text only.
 
 // How often what is shown is looked at again: while something is under way, and
 // otherwise. Not at all while nobody sees the page. The waits are spread by a
@@ -222,7 +223,7 @@ function describeTime(created_at) {
 
 // A system: what it does and what can be done with it, and its terminals. In
 // the list its name is the heading. Returns what shows it as it is later.
-function addSystem(place, first, heading = null) {
+function addSystem(place, first, heading = null, asked = null) {
   const path = `/api/systems/${encodeURIComponent(first.id)}`;
   const section = added(place, "section", "", "system");
   const about = added(section, "div", "", "about");
@@ -314,7 +315,7 @@ function addSystem(place, first, heading = null) {
     } else if (wasAway) {
       listAgain();
     } else if (!listAgain) {
-      listAgain = addTerminals(terminals, system, () => latest);
+      listAgain = addTerminals(terminals, system, () => latest, asked);
     } else if (lastStep === "set_up" && system.step === null) {
       // There is one more.
       listAgain();
@@ -322,6 +323,7 @@ function addSystem(place, first, heading = null) {
     lastStep = system.step;
   };
   update(first);
+  asked = null;
   return { section, update, listAgain: () => listAgain?.() };
 }
 
@@ -481,7 +483,7 @@ async function showTerminal(part) {
       return openTerminal({ id, name: "Terminal", system: { id: system, name: "its system" } }, find);
     }
     const isOver = isGone(error) || error instanceof URIError;
-    say(isOver ? "This terminal is not there any more: it has ended." : `The terminal cannot be shown: ${error.message}.`, "stop");
+    say(isOver ? TERMINAL_IS_OVER : `The terminal cannot be shown: ${error.message}.`, "stop");
   }
 }
 
@@ -605,6 +607,7 @@ function showPart() {
   if (part.startsWith("backend=")) return showBackend({ id: part.slice("backend=".length) });
   if (part.startsWith("new-backend=")) return showBackend({ key: part.slice("new-backend=".length) });
   if (part === "settings") return showMySettings();
+  if (isPartWithVariables(part)) return showMyVariables(part);
   if (part.startsWith("terminal=")) return showTerminal(part);
   if (part === "new") return showCreation();
   if (part.startsWith("system=")) return showSettings(part.slice("system=".length));
@@ -658,10 +661,15 @@ document.addEventListener("visibilitychange", () => {
   listOpenedAgain();
 });
 
-// A browser may keep the page as it is, to go back to it.
-window.addEventListener("pagehide", () => {
-  for (const field of secretFields()) field.value = "";
-});
+// A browser may keep the page as it is, to go back to it. Another tab may have signed out.
+for (const kind of ["pagehide", "signedout"]) {
+  window.addEventListener(kind, () => {
+    for (const field of secretFields()) {
+      if (kind === "signedout") sayWhyEmptied(field);
+      field.value = "";
+    }
+  });
+}
 
 // Signed in again in another window, and this one was seen all the time.
 window.addEventListener("focus", () => {
@@ -677,6 +685,7 @@ const canRun =
   typeof addSettings === "function" &&
   typeof addBackendChoice === "function" &&
   typeof addModeChoice === "function" &&
+  typeof showMyVariables === "function" &&
   typeof askForAddress === "function" &&
   typeof addOverview === "function" &&
   typeof addDevice === "function" &&

@@ -206,5 +206,11 @@
     address = "";
     current = null;
   });
+  // In another tab.
+  window.addEventListener("signedout", () => {
+    if (!address) return;
+    current = null;
+    signedOut();
+  });
   window.addEventListener("pageshow", ({ persisted }) => persisted && start());
 })();

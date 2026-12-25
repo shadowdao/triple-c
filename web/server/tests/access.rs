@@ -411,6 +411,9 @@ fn body_for(method: &Method, path: &str) -> Value {
             let value = json!({ "env": { "variable": "NOTE", "value": "a" } });
             json!({ "scope": "user", "name": "New", "value": value })
         }
+        ("POST", "/api/secrets/several") => {
+            json!({ "scope": "user", "variables": [{ "variable": "A", "value": "a" }] })
+        }
         ("POST", "/api/backends") => json!({
             "scope": "user", "kind": "ollama", "name": "New", "address": "http://127.0.0.1:1",
             "model": "m",
@@ -1165,4 +1168,27 @@ async fn a_failing_database_admits_nobody() {
     assert_eq!(reply.status, StatusCode::INTERNAL_SERVER_ERROR);
     assert_eq!(reply.json(), json!({ "error": "internal error" }));
     assert_security_headers(&reply.headers, "failed lookup");
+}
+
+/// Anybody can send any cookie to a public route.
+#[tokio::test]
+async fn signing_out_asks_the_database_only_about_what_can_be_a_session() {
+    let pool = common::test_db().await;
+    let router = router(common::state(pool.clone()));
+    let mut client = Client::anonymous(&router);
+    // Whatever asks it fails from now on.
+    common::drop_test_db(pool).await;
+
+    let good = "A".repeat(43);
+    let long = format!("{good}A");
+    let other = good.replacen('A', "+", 1);
+    for token in ["x", &good[1..], &long, &other] {
+        client.token = Some(token.to_owned());
+        let out = client.send(Method::POST, "/api/sign-out", None).await;
+        assert_eq!(out.status, StatusCode::NO_CONTENT, "{token}");
+        assert!(out.headers.contains_key(header::SET_COOKIE));
+    }
+    client.token = Some(good);
+    let out = client.send(Method::POST, "/api/sign-out", None).await;
+    assert!(out.status.is_server_error(), "{}", out.status);
 }

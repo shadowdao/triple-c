@@ -5,7 +5,7 @@
 // #limits-group=GROUP), the backends for everybody and for teams (#backends,
 // #backend=ID, #new-backend=WHOSE), the systems of everybody (#all-systems), and
 // API tokens (#tokens, #new-token). The settings for Claude Code (#settings) are
-// in settings.js.
+// in settings.js, and variables and secrets (#variables) in variables.js.
 // The API decides who is an admin. What Proxmox, users and the service say is put
 // into the page as text only. The helpers of terminal.js, manage.js and
 // backends.js are used here too.
@@ -1821,6 +1821,7 @@ function showPart() {
   if (part === "backend" && id) return showBackend({ id });
   if (part === "new-backend" && id) return showBackend({ key: id });
   if (part === "settings") return showSharedSettings();
+  if (isPartWithVariables(location.hash.slice(1))) return showSharedVariables(location.hash.slice(1));
   if (part === "all-systems") return showAllSystems();
   if (part === "tokens") return showTokens();
   if (part === "new-token") return showNewToken();
@@ -1854,13 +1855,19 @@ window.addEventListener("beforeunload", (event) => {
   if (hasDraft()) event.preventDefault();
 });
 // A browser may keep the page as it is, to go back to it.
-window.addEventListener("pagehide", () => {
+function forgetSecrets() {
   dropToken();
   for (const field of secretFields()) {
     if (field.value === "") continue;
     field.value = "";
     field.dispatchEvent(new Event("emptied"));
   }
+}
+window.addEventListener("pagehide", forgetSecrets);
+// In another tab.
+window.addEventListener("signedout", () => {
+  secretFields().forEach(sayWhyEmptied);
+  forgetSecrets();
 });
 element("sign-in").addEventListener("click", ({ currentTarget }) => {
   currentTarget.target = hasDraft() ? "_blank" : "";
@@ -1874,6 +1881,6 @@ document.addEventListener("visibilitychange", () => {
 // As in systems.js: whether each of the other scripts is there.
 const canRun =
   typeof element === "function" && typeof confirmFirst === "function" && typeof addBackends === "function" &&
-  typeof addSharedSettings === "function";
+  typeof addSharedSettings === "function" && typeof showSharedVariables === "function";
 if (canRun) showPart();
 if (canRun && element("account").dataset.isReady) element("broken").remove();

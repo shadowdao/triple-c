@@ -158,6 +158,7 @@ async fn the_pages_need_nothing_from_elsewhere() {
         "/manage.js",
         "/backends.js",
         "/settings.js",
+        "/variables.js",
         "/agents.js",
         "/device.js",
         "/worker.js",
@@ -188,6 +189,7 @@ async fn the_scripts_make_no_html() {
         "/manage.js",
         "/backends.js",
         "/settings.js",
+        "/variables.js",
         "/agents.js",
         "/device.js",
         "/worker.js",
@@ -373,6 +375,7 @@ async fn only_the_terminal_page_allows_inline_styles_and_none_inline_scripts() {
         "/manage.js",
         "/backends.js",
         "/settings.js",
+        "/variables.js",
         "/agents.js",
         "/device.js",
         "/worker.js",
@@ -421,6 +424,7 @@ async fn the_terminal_page_has_its_scripts_and_nothing_inline() {
         "/sign-in.js",
         "/backends.js",
         "/settings.js",
+        "/variables.js",
         "/agents.js",
         "/device.js",
         "/systems.js",
@@ -508,6 +512,7 @@ async fn the_admin_page_has_its_scripts_and_nothing_inline() {
         "/manage.js",
         "/backends.js",
         "/settings.js",
+        "/variables.js",
         "/admin.js",
     ];
     assert_eq!(page.matches("<script").count(), scripts.len());
@@ -626,4 +631,21 @@ async fn the_files_of_others_are_unchanged() {
         }
     }
     assert_eq!(checked, served.len());
+}
+
+/// What the page says of a pasted line before anything is sent. The names are only in
+/// `src/secrets/variable.rs`.
+#[tokio::test]
+async fn the_page_has_the_rules_for_variables_from_the_service() {
+    use triple_c_web::secrets::{rules, MAX_OWN};
+    let script = get("/variables.js").await;
+    let given = format!("const VARIABLE_RULES = {};", rules());
+    assert_eq!(script.text().matches(&given).count(), 1, "{given}");
+    let most = format!("const MOST_AT_ONCE = {MAX_OWN};");
+    assert!(script.text().contains(&most), "{most}");
+    let file = include_str!("../static/variables.js");
+    for name in ["TMUX", "TRIPLEC_", "_PASSPHRASE", "AWS_"] {
+        assert!(rules().to_string().contains(name));
+        assert!(!file.contains(name), "{name} is in two places");
+    }
 }

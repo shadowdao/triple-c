@@ -487,26 +487,41 @@ async fn a_failure_is_tried_again_twice_and_a_browser_that_is_gone_is_forgotten(
     let never = make("never").await;
     let all = (0..9).map(|_| status(StatusCode::SERVICE_UNAVAILABLE));
     site.service.answers(&never, all.collect());
+    // It says how long to wait only as it is asked for the last time.
+    let paused = make("paused").await;
+    let mut pause = status(StatusCode::TOO_MANY_REQUESTS);
+    let hour = header::HeaderValue::from_static("3600");
+    pause.headers_mut().insert(header::RETRY_AFTER, hour);
+    let failed = || status(StatusCode::BAD_GATEWAY);
+    site.service
+        .answers(&paused, vec![failed(), failed(), pause]);
     let terminal = Uuid::new_v4();
     wait(&site.setup.fake, terminal, "one").await;
     let (first, _) = site.service.sent(&later, 0).await;
     let (third, _) = site.service.sent(&later, 2).await;
     assert_eq!(first, third);
     site.service.sent(&never, 2).await;
+    site.service.sent(&paused, 2).await;
     let left = async || site.devices(&ann).await.len();
     for _ in 0..1500 {
-        if left().await == 3 {
+        if left().await == 4 {
             break;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    assert_eq!(left().await, 3);
+    assert_eq!(left().await, 4);
     tokio::time::sleep(Duration::from_millis(500)).await;
     let count = |device| site.service.count(device);
     assert_eq!(
-        [&refused, &gone, &unknown, &later, &never].map(count),
-        [1, 1, 1, 3, 3]
+        [&refused, &gone, &unknown, &later, &never, &paused].map(count),
+        [1, 1, 1, 3, 3, 3]
     );
+    // There was nothing left to send it, and it is not asked for the next one either.
+    wait(&site.setup.fake, Uuid::new_v4(), "two").await;
+    site.service.sent(&later, 3).await;
+    looked(&site.setup.fake).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(site.service.count(&paused), 3);
     site.finish().await;
 }
 
@@ -680,6 +695,40 @@ async fn a_browser_is_one_persons_and_ends_with_its_last_session() {
         assert_eq!(out.status, StatusCode::NO_CONTENT);
         assert_eq!(list(&ann).await, json!([]));
     }
+
+    // What cannot be a cookie of this service is not even looked for, and nothing is
+    // begun for one that nobody has. The answer tells no difference.
+    let old = setup.ann().await;
+    device.add(&old, true, true).await;
+    let mut answers = Vec::new();
+    let mut stranger = Client::anonymous(&setup.router);
+    let random = "A".repeat(43);
+    for token in ["x", "", &random[1..], &random, &old.token.clone().unwrap()] {
+        stranger.token = Some(token.to_owned());
+        let out = stranger.send(Method::POST, "/api/sign-out", None).await;
+        answers.push((
+            out.status,
+            format!("{:?}", out.headers),
+            out.text().to_owned(),
+        ));
+    }
+    // Nothing is deleted for them: that would wait here.
+    let mut held = setup.pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE sessions, devices IN SHARE MODE")
+        .execute(&mut *held)
+        .await
+        .unwrap();
+    for token in ["x", &random] {
+        stranger.token = Some(token.to_owned());
+        let out = stranger.send(Method::POST, "/api/sign-out", None);
+        let out = tokio::time::timeout(Duration::from_secs(10), out).await;
+        assert_eq!(out.unwrap().status, StatusCode::NO_CONTENT);
+    }
+    held.rollback().await.unwrap();
+    answers.dedup();
+    assert_eq!(answers.len(), 1, "{answers:?}");
+    assert_eq!(answers[0].0, StatusCode::NO_CONTENT);
+    assert_eq!(list(&ann).await, json!([]));
 
     // It is the same one however its address is written.
     let id = device.add(&ann, true, true).await;

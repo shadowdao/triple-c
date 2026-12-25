@@ -233,8 +233,9 @@ const CAN_HIDE = CSS.supports("-webkit-text-security", "disc");
 // The price: a screen reader may say what is typed. What is stored is never here.
 function hideWhatIsIn(input) {
   input.classList.add("secret");
+  // One with several lines has no type: see `maskWhatIsIn` in variables.js.
+  if (input.matches("input")) input.type = CAN_HIDE ? "text" : "password";
   Object.assign(input, {
-    type: CAN_HIDE ? "text" : "password",
     // "off" is not heeded for a password. This keeps one from being filled in.
     autocomplete: CAN_HIDE ? "off" : "new-password",
     spellcheck: false,
@@ -244,11 +245,23 @@ function hideWhatIsIn(input) {
   });
   // Here and not in app.css, which may be missing.
   input.style.webkitTextSecurity = "disc";
-  // As in a field for passwords.
-  for (const kind of ["copy", "cut", "dragstart"]) input.addEventListener(kind, (event) => event.preventDefault());
+  // As in a field for passwords. What is in some can be made visible.
+  const keep = (event) => input.classList.contains("secret") && event.preventDefault();
+  for (const kind of ["copy", "cut", "dragstart"]) input.addEventListener(kind, keep);
 }
 
-const secretFields = () => document.querySelectorAll("input.secret");
+const secretFields = () => document.querySelectorAll(".secret");
+
+// Below a field that is about to be emptied, until something is typed again.
+function sayWhyEmptied(field) {
+  if (field.value === "") return;
+  const why = document.createElement("p");
+  why.className = "hint";
+  why.role = "status";
+  field.closest("label").after(why);
+  why.textContent = "This was emptied because you signed out in another tab.";
+  field.addEventListener("input", () => why.remove(), { once: true });
+}
 
 // Something to choose, with what there is to know about it below. `why` says
 // why it cannot be chosen, or has no effect.
@@ -281,32 +294,31 @@ function describeSecret({ kind, scope, meta, variable }) {
 // Returns what gives the IDs of those that are chosen.
 function addSecrets(place, usable, listed = []) {
   const known = new Map(listed.map((secret) => [secret.id, secret]));
-  const all = [...listed, ...usable.filter(({ id }) => !known.has(id))];
+  // Whoever manages those of a team need not be in it.
+  const all = [...listed, ...usable.filter(({ id, can_use }) => can_use && !known.has(id))];
   all.sort((one, other) => (one.name ?? "\uffff").localeCompare(other.name ?? "\uffff"));
   const chosen = new Map();
-  if (all.length === 0) {
-    added(
-      place,
-      "p",
-      "You have no secrets to choose from. They cannot be added on this page yet: ask an administrator how to add one.",
-      "none",
-    );
-  }
+  if (all.length === 0) added(place, "p", "You have no variables or secrets to choose from.", "none");
   for (const secret of all) {
-    const { id, name, kind, scope, required, withheld, remark } = secret;
+    const { id, name, kind, scope, required, on_all_systems, withheld, remark } = secret;
+    const isGivenToAll = Boolean(required || on_all_systems);
     const isKept = secret.chosen === true;
     const notes = [];
     if (withheld) notes.push(`Not given to terminals: ${withheld}.`);
     if (remark) notes.push(sentence(remark));
     const isShared = kind === "bedrock" && scope !== "user";
     if (isShared && !withheld) notes.push("A shared AWS credential is not given to systems.");
-    const about = [name && describeSecret(secret), required && "Every system is given it."].filter(Boolean).join(" ");
+    const toAll = required ? "Every system is given it." : on_all_systems && "It is on all your systems.";
+    const about = [name && describeSecret(secret), toAll].filter(Boolean).join(" ");
     const input = addChoice(place, "checkbox", name ?? NOT_SEEN, about, notes.join(" "));
-    input.checked = isKept || Boolean(required);
+    input.checked = isKept || isGivenToAll;
     // One that was chosen can always be left out.
-    input.disabled = Boolean(required) || (isShared && !isKept);
-    chosen.set(id, () => (required ? isKept : input.checked));
+    input.disabled = isGivenToAll || (isShared && !isKept);
+    chosen.set(id, () => (isGivenToAll ? isKept : input.checked));
   }
+  const hint = added(place, "p", "They are added and changed under ", "hint");
+  added(hint, "a", "Variables and secrets").href = "#variables";
+  hint.append(".");
   return () => [...chosen].filter(([, is]) => is()).map(([id]) => id);
 }
 
@@ -314,7 +326,7 @@ function addSecrets(place, usable, listed = []) {
 async function sayWhichIsGone(problem, chosen, all) {
   const usable = await ask("/api/secrets").catch(() => null);
   if (!usable) return;
-  const gone = chosen.filter((id) => !usable.some((secret) => secret.id === id));
+  const gone = chosen.filter((id) => !usable.some((secret) => secret.id === id && secret.can_use));
   if (gone.length === 0) return;
   const names = gone.map((id) => `"${all.find((secret) => secret.id === id)?.name ?? NOT_SEEN}"`);
   problem.textContent = `This was not done: you cannot use ${names.join(" and ")} any more. Untick what you cannot use, and try again.`;
@@ -592,19 +604,30 @@ function addCreationForm(place, sizes, allowance, secrets, mine) {
 
 // The settings of one system
 
+// How long the page of a system waits for its terminals, which the system itself has to
+// list. Then it is shown without them.
+const FOR_TERMINALS = 2000;
+
 async function showSettings(id) {
   const mine = begin("System");
   const path = `/api/systems/${encodeURIComponent(id)}`;
   say("Loading the system.", "busy");
   try {
-    // Together, or what is below the settings would move under a click. Without
-    // them there is still the rest.
-    const [system, settings] = await Promise.all([ask(path), ask(`${path}/settings`).catch((error) => error)]);
-    if (listing !== mine || !system || !settings) return;
+    // Together, or what is below would move under a click. Without what goes with
+    // the system there is still the rest.
+    const terminals = ask(`${path}/terminals`);
+    const areListed = terminals.catch(() => null);
+    const isLongEnough = new Promise((resolve) => setTimeout(resolve, FOR_TERMINALS));
+    const [system, ...more] = await Promise.all([
+      ask(path),
+      ...[ask(`${path}/settings`), askForSecrets(path), readBackends()].map((one) => one.catch((error) => error)),
+    ]);
+    await Promise.race([areListed, isLongEnough]);
+    if (listing !== mine || !system || more.includes(null)) return;
     say("");
     element("title").textContent = system.name;
     setTitle(system.name);
-    addSettings(element("systems"), system, settings, path, mine);
+    addSettings(element("systems"), system, more, terminals, path, mine);
   } catch (error) {
     if (listing !== mine) return;
     if (isGone(error)) showGone();
@@ -612,16 +635,23 @@ async function showSettings(id) {
   }
 }
 
-function addSettings(place, system, settings, path, mine) {
-  const card = addSystem(place, system, "State");
+// What a system can be given and is given, or null for one who is signed out.
+async function askForSecrets(path) {
+  const found = await Promise.all([ask("/api/secrets"), ask(`${path}/secrets`)]);
+  return found.includes(null) ? null : found;
+}
+
+// Of `settings`, `chosen` and `backends` each can be an error instead.
+function addSettings(place, system, [settings, chosen, backends], terminals, path, mine) {
+  const card = addSystem(place, system, "State", terminals);
   // Which secrets are withheld goes with the backend.
-  addBackendSettings(place, path, mine, () => {
+  addBackendSettings(place, path, mine, [system, backends], () => {
     secrets.loadAgain();
     return lookAgain();
   });
   // Nor do some secrets go with some settings.
   addSystemSettings(place, path, settings, mine, () => secrets.loadAgain());
-  const secrets = addChosenSecrets(place, path, mine);
+  const secrets = addChosenSecrets(place, path, mine, chosen);
   const setUp = addSetUpSettings(place, path, mine);
   const parts = { system };
   const showWays = addWays(place, path, parts, mine);
@@ -673,13 +703,17 @@ async function offerOther(problem, path, version, load, but = "nothing was saved
   addedButton(problem, "Load what is saved", "", load);
 }
 
-function addChosenSecrets(place, path, mine) {
+// `first` is what there is already.
+function addChosenSecrets(place, path, mine, first) {
   const part = addPart(place, "Secrets", "Keys and tokens that its terminals are given.");
   let hasChanges = false;
   const load = async () => {
     try {
-      const [usable, given] = await Promise.all([ask("/api/secrets"), ask(`${path}/secrets`)]);
-      if (listing !== mine || !usable || !given) return;
+      const found = first ?? (await askForSecrets(path));
+      first = null;
+      if (found instanceof Error) throw found;
+      if (listing !== mine || !found) return;
+      const [usable, given] = found;
       part.replaceChildren();
       const choices = added(part, "div", "", "fields");
       const chosen = addSecrets(choices, usable, given.secrets);

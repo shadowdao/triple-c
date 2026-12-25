@@ -1276,6 +1276,46 @@ ul.rows {
   padding: 0;
 }
 
+/* Variables and secrets: what is said first, a value that can be seen, and the lines
+   that were not understood. */
+.intro {
+  margin: var(--space-6) 0;
+}
+
+.intro p {
+  max-width: 65ch;
+}
+
+.intro p + p {
+  margin-top: var(--space-2);
+}
+
+.value {
+  max-height: 8.5rem;
+  margin: var(--space-1) 0;
+  overflow: auto;
+  font: var(--text-small) ui-monospace, Menlo, Consolas, monospace;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.row .seen a {
+  color: var(--accent);
+}
+
+.left-out {
+  margin: 0;
+  padding-left: var(--space-4);
+  font-size: var(--text-small);
+  overflow-wrap: anywhere;
+}
+
+.variable > p,
+.variable .fields > p {
+  max-width: 65ch;
+  overflow-wrap: anywhere;
+}
+
 .findings {
   display: grid;
   gap: var(--space-1);

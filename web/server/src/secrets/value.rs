@@ -15,7 +15,7 @@ const MAX_BYTES: usize = 64 * 1024;
 const MAX_USERNAME: usize = 256;
 /// Those of the known hosts have less than 1 KiB.
 const MAX_TOKEN: usize = 4 * 1024;
-const MAX_VARIABLE: usize = 128;
+pub const MAX_VARIABLE: usize = 128;
 
 /// A secret's value. In JSON, both in requests and sealed, it is
 /// `{"<kind>": {<fields>}}`.
@@ -132,8 +132,10 @@ impl SecretValue {
                 Ok(())
             }
             SecretValue::Env { variable, value } => {
-                check_variable(variable)?;
+                // First: without a value the name may be the end of another one, which no
+                // error may name.
                 check_size("value", value)?;
+                check_variable(variable)?;
                 if value.contains('\0') {
                     return invalid("value must not contain a NUL character");
                 }

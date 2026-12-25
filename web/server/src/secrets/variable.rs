@@ -3,6 +3,8 @@
 //! them to whoever set them. No list of those can be complete, so in shared
 //! secrets a variable is for admins unless its name says that it is harmless.
 
+use serde_json::{json, Value};
+
 /// Who may set a variable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VariableRule {
@@ -118,6 +120,16 @@ pub fn variable_rule(name: &str) -> VariableRule {
     } else {
         VariableRule::AdminIfShared
     }
+}
+
+/// The names for the page, which says before anything is sent what [`variable_rule`] will
+/// say: `isReserved` and `isOnlyForAdmins` in `static/variables.js`.
+pub fn rules() -> Value {
+    json!({
+        "nobody": { "names": NOBODY, "beginnings": NOBODY_PREFIXES },
+        "admins": { "names": ADMIN, "beginnings": ADMIN_PREFIXES, "endings": [ADMIN_SUFFIX] },
+        "endings": CREDENTIAL_ENDINGS,
+    })
 }
 
 #[cfg(test)]

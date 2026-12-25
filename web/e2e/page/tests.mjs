@@ -151,7 +151,7 @@ const isNowhere = async (page, secret) => {
 
 // Nobody reads on the screen what is in it, and the browser keeps none of it and
 // tells no other service. It offers to keep what is in a field for passwords.
-const isSecret = async (page, input) => {
+const isSecret = async (page, input, type = "text") => {
   await input.fill("fake-secret");
   const found = await input.evaluate((one) => {
     const sent = (kind) => one.dispatchEvent(new Event(kind, { bubbles: true, cancelable: true }));
@@ -163,7 +163,7 @@ const isSecret = async (page, input) => {
     };
   });
   const wanted = {
-    type: "text",
+    type,
     autocomplete: "off",
     spellcheck: "false",
     autocorrect: "off",
@@ -396,6 +396,20 @@ const isAttached = async (page) => {
   await sees(page, "Attached.");
 };
 const titleIs = (page, wanted) => until(`the tab is "${wanted}"`, async () => (await page.title()) === wanted);
+
+// Variables and secrets.
+const HIDDEN = "fake-hidden-value";
+const choiceOf = (page, name) => page.getByRole("checkbox", { name });
+const SEEN_HERE = /^Its value can be seen here/;
+const ON_ALL = /^On all my systems/;
+// Not one of those that a system gets, which are named there again.
+const listRow = (page, name) =>
+  page.locator(":not([aria-live]) > .rows > .row", { has: page.getByText(name, { exact: true }) });
+const linkTo = (page, name) => page.getByRole("link", { name, exact: true });
+const partOf = (page, title) => page.locator(".part", { has: page.getByRole("heading", { name: title, exact: true }) });
+const reads = (place, text) =>
+  until(`"${text}" is there`, async () => (await place.innerText()).replaceAll(/\s+/g, " ").includes(text));
+const secretCalled = async (api, name) => (await api("GET", "/api/secrets")).find((one) => one.name === name);
 
 // Stands in for the push service of the browser's maker, which no test may ask.
 // What a browser has is kept as the browser would, for all tabs.
@@ -4310,17 +4324,34 @@ const TESTS = {
     const id = await create("box");
     const path = `/api/systems/${id}`;
     await api("PUT", `${path}/setup`, { repos: [], script: "make", version: (await api("GET", `${path}/setup`)).version });
-    const answers = held(way, `${path}/settings`);
-    const page = await world.open(settingsOf(id));
-    await until("it is asked", () => answers.waiting() === 1 && count(way, "GET", path) > 0);
-    await pause(300);
-    check((await page.locator("#systems button").count()) === 0, "there is something to click before the settings are there");
-    answers.go();
-    const run = button(page, "Run set-up again");
-    await run.waitFor();
-    check(await button(page, "Save settings").isVisible(), "the settings come later");
+    await api("POST", "/api/backends", { scope: "user", kind: "ollama_cloud", name: "Mine", model: "m", key: KEY });
+    // All that is above the set-up, whichever of it comes last.
+    // Its time stands still, or it would not wait for the terminals on a slow machine.
+    let page;
+    const run = () => button(page, "Run set-up again");
+    for (const late of [`${path}/settings`, `${path}/secrets`, "/api/secrets", "/api/backends", `${path}/terminals`]) {
+      const answers = held(way, late);
+      const before = count(way, "GET", late);
+      page = await world.open(settingsOf(id), true);
+      await until(`${late} is asked for`, () => answers.waiting() === 1);
+      await pause(300);
+      check((await page.locator("#systems button").count()) === 0, `there is something to click before ${late} is there`);
+      answers.go();
+      await run().waitFor();
+      for (const name of ["New terminal", "Save settings", "Save secrets", "Save backend"]) {
+        check(await button(page, name).isVisible(), `"${name}" comes later`);
+      }
+      check(count(way, "GET", late) === before + 1, `${late} is asked for again, and what it shows comes later`);
+    }
+    // A system that does not list its terminals keeps nobody from the rest.
+    const silent = held(way, `${path}/terminals`);
+    page = await world.open(settingsOf(id));
+    await run().waitFor();
+    check(!(await button(page, "New terminal").isVisible()), "the terminals are listed without an answer");
+    silent.go();
+    await button(page, "New terminal").waitFor();
     // Saving them moves it by no more than a line that says so.
-    const placeOf = () => run.evaluate((one) => one.getBoundingClientRect().top - document.getElementById("systems").getBoundingClientRect().top);
+    const placeOf = () => run().evaluate((one) => one.getBoundingClientRect().top - document.getElementById("systems").getBoundingClientRect().top);
     const before = await placeOf();
     await goesOnWhileSaving(world, page, `${path}/settings`);
     check(Math.abs((await placeOf()) - before) < 60, `it went from ${before} to ${await placeOf()}`);
@@ -4329,7 +4360,16 @@ const TESTS = {
     way.meddle = (asked) => (asked.path === `${path}/settings` ? { status: 503, body: { error: "no" } } : undefined);
     await page.reload();
     await sees(page, "The settings cannot be shown: no.");
-    await run.waitFor();
+    await run().waitFor();
+    for (const [last, words] of [
+      [`${path}/secrets`, "The secrets cannot be shown: no."],
+      ["/api/backends", "The backends cannot be shown: no."],
+    ]) {
+      way.meddle = (asked) => (asked.path === last ? { status: 503, body: { error: "no" } } : undefined);
+      await page.reload();
+      await sees(page, words);
+      await run().waitFor();
+    }
   },
 
   async a_permission_mode_is_chosen_for_one_terminal(world) {
@@ -4472,6 +4512,617 @@ const TESTS = {
     await button(page, "Save backend").click();
     await sees(page, "Saved.");
     check((await api("GET", path)).backend === null, "it is not Claude");
+  },
+
+  async a_variable_is_added_seen_changed_and_deleted({ way, api, open, create }) {
+    await create("box");
+    // By keyboard, from the menu of the account.
+    const page = await open();
+    await until("who it is", async () => (await page.locator("#who").textContent()) !== "");
+    await page.locator("#account summary").focus();
+    await page.keyboard.press("Enter");
+    await linkTo(page, "Variables and secrets").focus();
+    await page.keyboard.press("Enter");
+    await isAt(page, "Variables and secrets");
+    check(!(await page.locator("#account").evaluate((one) => one.open)), "the menu is in the way");
+    await sees(page, "A change reaches only terminals that are opened after it.");
+    await sees(page, "Whoever uses a system can read everything that it is given");
+    await reads(listRow(page, "First"), "Its value is hidden. On none of your systems yet.");
+
+    // A hidden one, on all systems. The browser asks for what is missing.
+    await linkTo(page, "Add a variable or secret of your own").click();
+    await isAt(page, "New variable or secret");
+    const add = button(page, "Add");
+    const variable = field(page, "Name of the variable");
+    const value = field(page, "Value");
+    await variable.fill("NOT GOOD");
+    await value.fill(HIDDEN);
+    await add.click();
+    await mustFill(variable);
+    await variable.fill("PATH");
+    await add.click();
+    await sees(page, "It was not saved: variable PATH is reserved.");
+    await variable.fill("APP_TOKEN");
+    check(!(await choiceOf(page, SEEN_HERE).isChecked()), "it is not hidden by itself");
+    await choiceOf(page, ON_ALL).check();
+    await value.fill(`${HIDDEN}\n`);
+    await sees(page, "18 characters. There is a space or a line break at its beginning or end, which is kept.");
+    await value.fill(HIDDEN);
+    await add.click();
+    await isAt(page, "Variables and secrets");
+    await isNowhere(page, HIDDEN);
+    const sent = bodies(way, "POST", "/api/secrets").at(-1);
+    const expected = {
+      scope: "user",
+      name: "APP_TOKEN",
+      visible: false,
+      value: { env: { variable: "APP_TOKEN", value: HIDDEN } },
+      on_all_systems: true,
+    };
+    check(JSON.stringify(sent) === JSON.stringify(expected), `it sent ${JSON.stringify(sent)}`);
+    await reads(listRow(page, "APP_TOKEN"), "Its value is hidden. On all your systems, also on later ones.");
+
+    // One that can be seen, with several lines and what looks like markup.
+    await linkTo(page, "Add a variable or secret of your own").click();
+    const text = "<b>one</b>\ntwo";
+    await variable.fill("NOTE");
+    await value.fill(text);
+    check((await value.evaluate((one) => getComputedStyle(one).webkitTextSecurity)) === "disc", "it is seen before");
+    await choiceOf(page, SEEN_HERE).check();
+    check((await value.evaluate((one) => getComputedStyle(one).webkitTextSecurity)) === "none", "it is not seen");
+    await field(page, "Name in lists (optional)").fill("My <i>note</i>");
+    await add.click();
+    await isAt(page, "Variables and secrets");
+    const note = listRow(page, "My <i>note</i>");
+    check((await note.locator("pre").textContent()) === text, "its value is another one");
+    await reads(note, "Variable NOTE.");
+
+    // Changed: what is not said stays. A hidden value is not here.
+    await linkTo(page, "Change My <i>note</i>").click();
+    await isAt(page, "My <i>note</i>");
+    check((await value.inputValue()) === text, "the form has another value");
+    await field(page, "Name in lists (optional)").fill("");
+    await button(page, "Save").click();
+    await isAt(page, "Variables and secrets");
+    const { id } = await secretCalled(api, "NOTE");
+    const [renamed] = bodies(way, "PUT", `/api/secrets/${id}`);
+    check(!("value" in renamed) && renamed.visible === true, `it sent ${JSON.stringify(renamed)}`);
+    check((await listRow(page, "NOTE").locator("pre").textContent()) === text, "the value was lost");
+
+    await linkTo(page, "Change APP_TOKEN").click();
+    await isAt(page, "APP_TOKEN");
+    await sees(page, "One is saved, which cannot be read here. Leave this empty to keep it.");
+    check((await value.inputValue()) === "", "there is something of it");
+    await choiceOf(page, SEEN_HERE).check();
+    await sees(page, "Enter the value again, because a hidden value cannot be made visible.");
+    await button(page, "Save").click();
+    await mustFill(value);
+    await choiceOf(page, SEEN_HERE).uncheck();
+    await variable.fill("OTHER_TOKEN");
+    await sees(page, "Enter the value again, because the variable is another one.");
+    await button(page, "Save").click();
+    await mustFill(value);
+    await variable.fill("APP_TOKEN");
+    await choiceOf(page, ON_ALL).uncheck();
+    await button(page, "Save").click();
+    await isAt(page, "Variables and secrets");
+    await reads(listRow(page, "APP_TOKEN"), "On none of your systems yet.");
+
+    await button(page, "Delete APP_TOKEN").click();
+    await sees(page, "Terminals that are open keep it until they are ended.");
+    await button(dialog(page), "Delete it").click();
+    await until("it is gone", async () => (await listRow(page, "APP_TOKEN").count()) === 0);
+    check((await secretCalled(api, "APP_TOKEN")) === undefined, "it is still there");
+  },
+
+  async credentials_of_each_kind_are_entered_and_kept({ way, api, open }) {
+    const page = await open("#new-variable=own");
+    await isAt(page, "New variable or secret");
+    const kinds = [
+      [/^Git access/, "git", { Name: "Forge", Host: "git.example.com", "User name": "ann", Token: HIDDEN }, "Host", "git.example.org"],
+      [
+        /^AWS credential/,
+        "bedrock",
+        { Name: "Cloud", Region: "eu-west-1", "Access key ID": HIDDEN, "Secret access key": HIDDEN },
+        "Region",
+        "eu-west-3",
+      ],
+      [/^API key/, "anthropic_api_key", { Name: "Key", "API key": HIDDEN }],
+    ];
+    for (const [title, kind, fields, plain, other] of kinds) {
+      await page.getByRole("radio", { name: title }).check();
+      await fill(page, fields);
+      await button(page, "Add").click();
+      await isAt(page, "Variables and secrets");
+      await isNowhere(page, HIDDEN);
+      const { id } = await secretCalled(api, fields.Name);
+      check(Object.keys(bodies(way, "POST", "/api/secrets").at(-1).value)[0] === kind, "it is of another kind");
+      // Without a word about it the credential stays.
+      await linkTo(page, `Change ${fields.Name}`).click();
+      await isAt(page, fields.Name);
+      await field(page, "Name").fill(`${fields.Name} 2`);
+      if (plain) {
+        const was = await field(page, plain).inputValue();
+        await field(page, plain).fill(other);
+        await sees(page, "again, because what is above is changed.");
+        await button(page, "Save").click();
+        check(bodies(way, "PUT", `/api/secrets/${id}`).length === 0, "it was sent without what is hidden");
+        await field(page, plain).fill(was);
+      }
+      await button(page, "Save").click();
+      await isAt(page, "Variables and secrets");
+      const [sent] = bodies(way, "PUT", `/api/secrets/${id}`);
+      check(!("value" in sent), `it sent ${JSON.stringify(sent)}`);
+      await linkTo(page, "Add a variable or secret of your own").click();
+      await isAt(page, "New variable or secret");
+    }
+    // What was entered for one kind is not kept for another.
+    await page.getByRole("radio", { name: /^API key/ }).check();
+    await field(page, "API key").fill(HIDDEN);
+    await page.getByRole("radio", { name: /^Git access/ }).check();
+    await isNowhere(page, HIDDEN);
+  },
+
+  async a_hidden_value_is_typed_where_no_browser_keeps_it({ way, api, open, context }) {
+    const page = await open("#new-variable=own");
+    await isAt(page, "New variable or secret");
+    await isSecret(page, field(page, "Value"), null);
+    // What can be seen can also be copied.
+    await choiceOf(page, SEEN_HERE).check();
+    await field(page, "Value").fill("seen");
+    const isLeft = await field(page, "Value").evaluate((one) => one.dispatchEvent(new Event("copy", { cancelable: true })));
+    check(isLeft, "it cannot be copied");
+    await page.getByRole("radio", { name: /^Git access/ }).check();
+    await isSecret(page, field(page, "Token"));
+
+    const paste = await open("#paste-variables=own");
+    await isAt(paste, "Variables and secrets");
+    await isSecret(paste, field(paste, "Lines"), null);
+    await field(paste, "Lines").fill(`A_TOKEN=${HIDDEN}`);
+    await sees(paste, `Hidden, ${HIDDEN.length} characters.`);
+    check(!(await paste.locator("#systems").textContent()).includes(HIDDEN), "it is on the page");
+    await paste.evaluate(() => window.dispatchEvent(new Event("pagehide")));
+    check((await field(paste, "Lines").inputValue()) === "", "it stays in a page that is left");
+    await sees(paste, "Nothing yet.");
+
+    // Signing out takes it away too, once the question is answered.
+    await field(paste, "Lines").fill(`A_TOKEN=${HIDDEN}`);
+    way.meddle = (asked) => (asked.path === "/api/sign-out" ? { status: 200 } : undefined);
+    await until("who it is", async () => (await paste.locator("#who").textContent()) !== "");
+    await paste.locator("#account summary").click();
+    await button(paste, "Sign out").click();
+    await button(dialog(paste), "Leave").click();
+    // The session is there still, so it leads back.
+    await paste.waitForURL(`${way.origin}/terminal`);
+    await isAt(paste, "Systems");
+    await paste.goBack();
+    await isAt(paste, "Variables and secrets");
+    check((await field(paste, "Lines").inputValue()) === "", "it is there after going back");
+    way.meddle = () => undefined;
+
+    // A session that ends takes nothing that was typed, and what is saved is not sent twice.
+    const late = await open("#new-variable=own");
+    await field(late, "Name of the variable").fill("LATE");
+    await field(late, "Value").fill(HIDDEN);
+    await api("POST", "/api/sign-out");
+    await button(late, "Add").click();
+    await sees(late, "This was not done: you are not signed in any more.");
+    check((await field(late, "Value").inputValue()) === HIDDEN, "what was typed is gone");
+    way.session = process.env.NEXT_SESSION;
+    await button(late, "Add").click();
+    await isAt(late, "Variables and secrets");
+    check((await secretCalled(api, "LATE")).visible === false, "it was not saved");
+
+    // A browser that cannot hide it so: nothing at all is seen there.
+    await context.addInitScript(() => (CSS.supports = () => false));
+    const old = await open("#new-variable=own");
+    await isAt(old, "New variable or secret");
+    const colour = await field(old, "Value").evaluate((one) => getComputedStyle(one).color);
+    check(colour === "rgba(0, 0, 0, 0)", `it is seen, in ${colour}`);
+  },
+
+  async signing_out_in_one_tab_empties_what_is_hidden_in_the_others(world) {
+    const { way, open, context } = world;
+    const form = await open("#new-variable=own");
+    await field(form, "Name of the variable").fill("A_TOKEN");
+    await field(form, "Value").fill(HIDDEN);
+    const paste = await open("#paste-variables=own");
+    await field(paste, "Lines").fill(`A_TOKEN=${HIDDEN}`);
+    await sees(paste, "1 variable understood.");
+    const backend = await open("#new-backend=own");
+    await field(backend, "Key").fill(HIDDEN);
+    const finish = await context.newPage();
+    await finish.goto(`${way.origin}/finish#http://localhost:7/callback?code=${HIDDEN}`);
+    await sees(finish, "None of your connected systems has a program that waits on port 7.");
+    const own = way.session;
+    way.session = process.env.ADMIN_SESSION;
+    const admin = await openAsAdmin(world, "#platform=new");
+    await field(admin, "API token").fill(HIDDEN);
+    way.session = own;
+
+    const page = await open();
+    await until("who it is", async () => (await page.locator("#who").textContent()) !== "");
+    const signOut = async () => {
+      await page.locator("#account summary").click();
+      await button(page, "Sign out").click();
+    };
+    // Not if it fails.
+    way.meddle = ({ path }) => (path === "/api/sign-out" ? { status: 503 } : undefined);
+    await signOut();
+    await sees(page, "You are still signed in");
+    check((await field(form, "Value").inputValue()) === HIDDEN, "it is gone though nobody has signed out");
+    way.meddle = () => undefined;
+    await button(page, "Sign out").click();
+    await page.waitForURL("**/#signed-out");
+    for (const [tab, name] of [[form, "Value"], [paste, "Lines"], [backend, "Key"], [admin, "API token"]]) {
+      await until(`"${name}" is empty`, async () => (await field(tab, name).inputValue()) === "");
+    }
+    const why = "This was emptied because you signed out in another tab.";
+    for (const tab of [form, paste, backend, admin]) await sees(tab, why);
+    // Until something is typed again.
+    await field(form, "Value").fill("x");
+    await isNowhere(form, why);
+    await sees(paste, "Nothing yet.");
+    await sees(finish, "You are not signed in to Triple-C");
+    // The rest can still be copied.
+    check((await field(form, "Name of the variable").inputValue()) === "A_TOKEN", "what is no secret is gone");
+  },
+
+  async pasted_lines_are_shown_as_they_are_understood({ open }) {
+    const page = await open("#paste-variables=own");
+    await isAt(page, "Variables and secrets");
+    const read = (text) => page.evaluate((given) => readVariables(given), text);
+    const values = async (text) => {
+      const { found, left } = await read(text);
+      return JSON.stringify([found.map(({ name, value }) => [name, value]), left.map(({ from, to }) => [from, to])]);
+    };
+    for (const [text, found, left = []] of [
+      ["", []],
+      ["A=1\r\nB=2\r\n", [["A", "1"], ["B", "2"]]],
+      ["\uFEFFA=1\rB=2", [["A", "1"], ["B", "2"]]],
+      ["  export A = 1  \nexport\tB=2", [["A", "1"], ["B", "2"]]],
+      ["# A=1\n\n  #B=2\nC=3", [["C", "3"]]],
+      ["A=b=c==", [["A", "b=c=="]]],
+      ['A="abc"#def\nB="abc" # c\nC=\'\'#x', [["B", "abc"]], [[1, 1], [3, 3]]],
+      ["K=-----BEGIN FAKE THING-----\nMIIEabc+/x\nQUJDfake=\n-----END FAKE THING-----\nB=1", [["B", "1"]], [[1, 4]]],
+      ["-----BEGIN KEY-----\nx\n  -----END KEY-----\nB=1", [["B", "1"]], [[1, 3]]],
+      ["K=-----BEGIN KEY-----\nabc=\nB=1", [["B", "1"]], [[1, 1], [2, 2]]],
+      ["K=-----BEGIN KEY-----\\nx\\n-----END KEY-----\nB=1", [["K", "-----BEGIN KEY-----\\nx\\n-----END KEY-----"], ["B", "1"]]],
+      ["K='-----BEGIN KEY-----\nabc=\n-----END KEY-----'", [["K", "-----BEGIN KEY-----\nabc=\n-----END KEY-----"]]],
+      ["A=x#y\nB=x #y\nC=#fff", [["A", "x#y"], ["B", "x"], ["C", "#fff"]]],
+      ['A="x #y" # z\nB=\'x "y"\'', [["A", "x #y"], ["B", 'x "y"']]],
+      ['A=" x "\nB=\' x \'', [["A", " x "], ["B", " x "]]],
+      ['A="1\\n2\\"3\\\\4\\$5\\q"', [["A", '1\n2"3\\4$5\\q']]],
+      ["A='1\\n2'", [["A", "1\\n2"]]],
+      ["A=1\\n2", [["A", "1\\n2"]]],
+      ['A="one\r\n  two "\nB=2', [["A", "one\n  two "], ["B", "2"]]],
+      ['A="one"two\nB=2', [["B", "2"]], [[1, 1]]],
+      ['A=1\nB="never\nC=3\nxyz==', [["A", "1"]], [[2, 4]]],
+      ["A=\nB=\"\"\nC= # d", [], [[1, 1], [2, 2], [3, 3]]],
+      ["just words\n=1\n1A=1\nA B=1\nA-B=1\nÄ=1\nexport=1", [["export", "1"]], [[1, 1], [2, 2], [3, 3], [4, 4], [5, 5], [6, 6]]],
+      ["A=-----BEGIN\nQUJD\neHl6==\nB='='", [["A", "-----BEGIN"], ["B", "="]], [[2, 2], [3, 3]]],
+      ["A=1\nB=2\na=3", [["B", "2"], ["a", "3"]], [[1, 1]]],
+      ["PATH=1\nld_preload=1\nTRIPLEC_X=1\nLDX=1", [["LDX", "1"]], [[1, 1], [2, 2], [3, 3]]],
+      [`A${"x".repeat(127)}=1\nA${"x".repeat(128)}=1`, [[`A${"x".repeat(127)}`, "1"]], [[2, 2]]],
+    ]) {
+      const [is, wanted] = [await values(text), JSON.stringify([found, left])];
+      check(is === wanted, `${JSON.stringify(text)} is read as ${is} and not ${wanted}`);
+    }
+    // Whatever is left out is not quoted: it may be a part of something secret.
+    const piece = "QUJDfake9secret8part";
+    const lines = [HIDDEN, `${HIDDEN}=1`, `A="${HIDDEN}" ${HIDDEN}`, piece, `${piece}=`, `${piece}==`, `${piece}= # x`, `${piece}=""`];
+    lines.push(`LD_${piece}=`, `export ${piece}=`, `${piece}="x"${piece}`, `X=-----BEGIN ${piece}`, `B="${piece}`);
+    const { found: none, left } = await read(lines.join("\n"));
+    const all = JSON.stringify([none, left]);
+    check(left.length === lines.length && none.length === 0 && !all.includes(HIDDEN) && !all.includes(piece), all);
+    // Unusual forms of a key, whose last line reads like a variable.
+    const begins = ["-----BEGIN FAKE THING-----", "K=-----BEGIN FAKE THING-----", "K=", "K=x", "K=\\"];
+    const ends = ["-----END FAKE THING-----", " -----END FAKE THING----- # x", "\\", ",", ";", "}", "`", "=,", "= }", "=\n-----END FAKE THING-----"];
+    for (const begin of begins) {
+      for (const end of ends) {
+        const text = `${begin}\nMIIEabc+/x\n${piece}=${end}`;
+        const said = JSON.stringify(await read(text));
+        check(!said.includes(piece), `${JSON.stringify(text)} is read as ${said}`);
+      }
+    }
+    // A value can be a sign too. It is taken in quotation marks, and that is said.
+    for (const sign of [",", "*", ";", "|", "-----END KEY-----"]) {
+      const { found: taken, left: refused } = await read(`SEPARATOR=${sign}`);
+      check(taken.length === 0 && refused.length === 1, `${sign} is taken`);
+      check(refused[0].why.includes("put it in quotation marks"), refused[0].why);
+      for (const mark of ["'", '"']) {
+        check((await values(`SEPARATOR=${mark}${sign}${mark}`)) === JSON.stringify([[["SEPARATOR", sign]], []]), `${sign} is not taken in ${mark}`);
+      }
+    }
+    check((await values("A=*.js\nB=a,\nC=/x")) === '[[["A","*.js"],["B","a,"],["C","/x"]],[]]', "more is left out than signs");
+    const { found } = await read("A=$HOME/x\nB='$HOME'\nC=5$");
+    check(found.map(({ remarks }) => remarks.length).join() === "1,0,0", JSON.stringify(found));
+    // What is changed is said, and what is not is not.
+    const remarksOf = async (text) => (await read(text)).found.map(({ remarks }) => remarks.join(" ")).join("|");
+    for (const [text, words] of [
+      ['A="C:\\temp\\new"', "became a line break or a tab"],
+      ['A="say \\"x\\""', "Backslashes in it were taken away"],
+      ['A="abc" # d', "What follows # is left out"],
+    ]) {
+      check((await remarksOf(text)).includes(words), `nothing is said of ${text}`);
+    }
+    check((await remarksOf("A='C:\\temp'\nB=C:\\temp\nC=\"C:\\Users\"")) === "||", "something is said of what stays");
+  },
+
+  async several_variables_are_pasted_and_none_is_lost_without_a_word({ way, api, open }) {
+    const page = await open("#variables");
+    await linkTo(page, "Paste several variables of your own").click();
+    const lines = field(page, "Lines");
+    await lines.fill(`# of the app\nexport ONE=${HIDDEN}\r\nTWO="2 # two"\nwhat is this\nFirst=again\nPATH=/bin\n`);
+    const said = page.locator("[role=status]", { hasText: "understood" });
+    await reads(said, "2 variables understood. 3 entries are left out, for the reasons below. 1 line is a comment.");
+    const leftOut = page.locator(".left-out");
+    const reasons = [
+      "Line 4: It has no =, as in NAME=value.",
+      "Line 5: There is a First already. Change that one in the list.",
+      "Line 6: Nobody can set PATH: the service needs it.",
+    ];
+    for (const reason of reasons) await reads(leftOut, reason);
+    await reads(listRow(page, "ONE"), `Hidden, ${HIDDEN.length} characters.`);
+    check(count(way, "POST", "/api/secrets/several") === 0, "something was saved");
+    // Seen only if they are to be.
+    const seen = choiceOf(page, /^Their values can be seen here/);
+    await seen.check();
+    check((await listRow(page, "TWO").locator("pre").textContent()) === "2 # two", "it is another value");
+    await seen.uncheck();
+    check((await page.locator("pre").count()) === 0, "a value is still seen");
+    // Leaving asks first.
+    await page.locator("#list").click();
+    await button(dialog(page), "Cancel").click();
+
+    // An answer that says no: all is still there.
+    way.meddle = ({ path }) =>
+      path === "/api/secrets/several" ? { status: 409, body: { error: 'there is already a secret called "ONE"' } } : undefined;
+    await button(page, "Add 2 variables").click();
+    await sees(page, 'None of them was added: there is already a secret called "ONE".');
+    check((await lines.inputValue()).includes(HIDDEN), "what was typed is gone");
+    way.meddle = () => undefined;
+    await button(page, "Add 2 variables").click();
+    await sees(page, "2 variables were added.");
+    await isNowhere(page, HIDDEN);
+    for (const reason of reasons) await reads(leftOut, reason);
+    await reads(listRow(page, "ONE"), "Its value is hidden.");
+    const { value } = await secretCalled(api, "TWO");
+    check(value === undefined, "it can be seen");
+    // Said once.
+    await page.locator("#list").click();
+    await isAt(page, "Systems");
+    await page.goBack();
+    await isAt(page, "Variables and secrets");
+    await listRow(page, "ONE").waitFor();
+    check((await leftOut.count()) === 0, "it is said again");
+
+    // A key without quotation marks: no part of it is shown, also not once the rest is saved.
+    await linkTo(page, "Paste several variables of your own").click();
+    const piece = "QUJDfake9secret8part";
+    await lines.fill(`REST=1\nKEY=-----BEGIN FAKE THING-----\nfake+/x\n${piece}=\n-----END FAKE THING-----\n${piece}=`);
+    const isShown = async () => (await page.locator("body").innerText()).includes(piece);
+    await reads(leftOut, "Lines 2 to 5: This value has several lines, which needs quotation marks around it.");
+    await reads(leftOut, "Line 6: There is nothing after the =, and an empty value cannot be saved.");
+    check(!(await isShown()), "a part of it is in the preview");
+    await button(page, "Add 1 variable").click();
+    await sees(page, "1 variable was added.");
+    await reads(leftOut, "Line 6: There is nothing after the =");
+    check(!(await isShown()), "a part of it is shown after saving");
+
+    // 200 at once, and not one more.
+    await linkTo(page, "Paste several variables of your own").click();
+    const many = Array.from({ length: 201 }, (_, index) => `N${index}=x`);
+    await lines.fill(many.join("\n"));
+    await sees(page, "At most 200 can be added at once: take some of the lines out.");
+    check(await page.locator("button.primary[type=submit], form button.primary").isDisabled(), "they can be added");
+    await lines.fill(many.slice(1).join("\n"));
+    await button(page, "Add 200 variables").click();
+    await sees(page, "None of them was added: of the 200 secrets of your own that there can be, 5 are there already");
+    await lines.fill(many.slice(6).join("\n"));
+    await button(page, "Add 195 variables").click();
+    await sees(page, "195 variables were added.");
+  },
+
+  async a_variable_that_somebody_else_changed_is_not_overwritten({ way, api, open }) {
+    const { id } = await api("POST", "/api/secrets", {
+      scope: "user",
+      name: "NOTE",
+      visible: true,
+      value: { env: { variable: "NOTE", value: "old" } },
+    });
+    const path = `/api/secrets/${id}`;
+    const page = await open(`#variable=${id}`);
+    await isAt(page, "NOTE");
+    await field(page, "Value").fill("mine");
+    await api("PUT", path, { name: "NOTE", value: { env: { variable: "NOTE", value: "theirs" } } });
+    await button(page, "Save").click();
+    await sees(page, "Nothing was saved: it was changed meanwhile");
+    check((await field(page, "Value").inputValue()) === "mine", "what was typed is gone");
+    await button(page, "Load what is saved").click();
+    await until("it is loaded", async () => (await field(page, "Value").inputValue()) === "theirs");
+    await field(page, "Value").fill("mine");
+    await button(page, "Save").click();
+    await isAt(page, "Variables and secrets");
+    check((await secretCalled(api, "NOTE")).value === "mine", "it was not saved");
+
+    // The longest name is also that of the secret.
+    const long = "L".repeat(128);
+    await linkTo(page, "Add a variable or secret of your own").click();
+    await fill(page, { "Name of the variable": long, Value: "x" });
+    await button(page, "Add").click();
+    await linkTo(page, `Change ${long}`).click();
+    await isAt(page, long);
+    await choiceOf(page, ON_ALL).check();
+    await button(page, "Save").click();
+    await reads(listRow(page, long), "On all your systems");
+
+    // Nor is one deleted that is another by now.
+    await listRow(page, "NOTE").waitFor();
+    await api("PUT", path, { name: "Other", on_all_systems: true });
+    await button(page, "Delete NOTE").click();
+    await button(dialog(page), "Delete it").click();
+    await sees(dialog(page), 'It is now "Other": Variable NOTE.');
+    check(await secretCalled(api, "Other"), "it was deleted");
+    // A click right after what is new does not count.
+    await pause(600);
+    await button(dialog(page), "Delete it").click();
+    await until("it is gone", async () => (await listRow(page, "Other").count()) === 0);
+    check(count(way, "DELETE", path) === 2, "it was asked for more often");
+
+    // One that is gone has a page that says so.
+    await page.goto(`${way.origin}/terminal#variable=${id}`);
+    await sees(page, "This is gone, or you cannot change it here.");
+  },
+
+  async variables_of_teams_and_for_everybody_are_kept_by_whom_they_are_for(world) {
+    const { way, api, open } = world;
+    const own = way.session;
+    way.session = process.env.ADMIN_SESSION;
+    // Ann manages the first and is in the second.
+    const team = (name, oidc_group, manager_group) => api("POST", "/api/teams", { name, oidc_group, manager_group });
+    const { id: managed } = await team("<b>Ops</b>", "others", "qa");
+    const { id: ofAnn } = await team("Dev", "developers", null);
+    const admin = await openAsAdmin(world, "#variables");
+    await isAt(admin, "Variables and secrets");
+    await sees(admin, "There are none for everybody.");
+    check((await partOf(admin, "Your own").count()) === 0, "an admin's own are on the page for admins");
+    await linkTo(admin, "Add a variable or secret for everybody").click();
+    await isAt(admin, "New variable or secret");
+    check((await admin.getByRole("radio", { name: /^AWS/ }).count()) === 0, "one that no system is given is offered");
+    await fill(admin, { "Name of the variable": "NODE_ENV", Value: "development" });
+    await choiceOf(admin, SEEN_HERE).check();
+    await choiceOf(admin, /^Required/).check();
+    await button(admin, "Add").click();
+    await reads(listRow(admin, "NODE_ENV"), "Its value: development Required: every system that can have it is given it.");
+    await linkTo(admin, "Paste several variables for the team Dev").click();
+    await field(admin, "Lines").fill("EDITOR=vi\nAPI_URL=https://api.example.com");
+    await button(admin, "Add 2 variables").click();
+    await sees(admin, "2 variables were added.");
+    const [{ scope, team_id }] = bodies(way, "POST", "/api/secrets/several");
+    check(scope === "team" && team_id === ofAnn, "they are somewhere else");
+    // One of a team that the admin is not in is not shown, though they manage it.
+    await linkTo(admin, "Add a variable or secret for the team <b>Ops</b>").click();
+    await fill(admin, { "Name of the variable": "OPS_URL", Value: "https://ops.example.com" });
+    await choiceOf(admin, SEEN_HERE).check();
+    await button(admin, "Add").click();
+    await reads(listRow(admin, "OPS_URL"), "You cannot use it yourself at the moment, so its value is not shown to you.");
+
+    way.session = own;
+    const page = await open("#variables");
+    const ops = partOf(page, "For the team <b>Ops</b>");
+    await reads(ops, "OPS_URL");
+    check(!(await page.locator("#systems").textContent()).includes("ops.example.com"), "a manager who is no member sees it");
+    check((await partOf(page, "For everybody").count()) === 0, "everybody's can be changed by anybody");
+    const shared = partOf(page, "Shared with you");
+    await reads(shared, "NODE_ENV");
+    await reads(shared, "development");
+    await reads(shared, "API_URL");
+    check((await shared.getByRole("button").count()) + (await shared.getByRole("link").count()) === 0, "they can be changed");
+    await linkTo(page, "Add a variable or secret for the team <b>Ops</b>").click();
+    await isAt(page, "New variable or secret");
+    check((await choiceOf(page, /^Required/).count()) + (await choiceOf(page, ON_ALL).count()) === 0, "only admins say so");
+    await fill(page, { "Name of the variable": "NODE_OPTIONS", Value: HIDDEN });
+    await button(page, "Add").click();
+    await sees(page, "It was not saved: an admin must set the variable NODE_OPTIONS");
+    await field(page, "Name of the variable").fill("OPS_TOKEN");
+    await button(page, "Add").click();
+    await reads(partOf(page, "For the team <b>Ops</b>"), "OPS_TOKEN");
+    check((await secretCalled(api, "OPS_TOKEN")).team_id === managed, "it is somewhere else");
+    await linkTo(page, "Paste several variables for the team <b>Ops</b>").click();
+    await field(page, "Lines").fill(`NODE_OPTIONS=x\nOPS_KEY=${HIDDEN}`);
+    await sees(page, "Line 1: Only an administrator can set NODE_OPTIONS for others.");
+    await button(page, "Add 1 variable").click();
+    await reads(partOf(page, "For the team <b>Ops</b>"), "OPS_KEY");
+    // The page says of the same names as the service that an admin has to set them.
+    const names = "AWS_SECRET_ACCESS_KEY NODE_AUTH_TOKEN aws_key PIP_USER EDITOR DB_URL http_proxy MY_PROXY _KEY MY_KEY db_user __TOKEN";
+    const variables = names.split(" ").map((variable) => ({ variable, value: "x" }));
+    const only = await page.evaluate((all) => all.filter((one) => isOnlyForAdmins(one)), names.split(" "));
+    const several = (some) =>
+      page.evaluate(
+        (body) => change("POST", "/api/secrets/several", body).then(() => "", ({ message }) => message),
+        { scope: "team", team_id: managed, variables: some },
+      );
+    const refused = await several(variables);
+    check(refused.includes(`must set the variables ${only.join(", ")}:`), `${only} and not ${refused}`);
+    const rest = await several(variables.filter(({ variable }) => !only.includes(variable)));
+    check(rest === "", rest);
+    // Whoever is no admin gets nothing on the other page.
+    const other = await open("#variables", false, "/admin");
+    await isAt(other, "For administrators");
+  },
+
+  async systems_say_what_they_are_given_and_lead_to_the_variables({ way, api, open, create }) {
+    const box = await create("box");
+    const page = await open(settingsOf(box));
+    const part = partOf(page, "Secrets");
+    await reads(part, "They are added and changed under Variables and secrets.");
+    const add = (name, value, more) =>
+      api("POST", "/api/secrets", { scope: "user", name, value: { env: { variable: "SAME", value } }, ...more });
+    await add("Everywhere", "1", { on_all_systems: true });
+    const { id } = await add("Here", "2", {});
+    await page.reload();
+    const everywhere = part.getByRole("checkbox", { name: /^Everywhere/ });
+    await everywhere.waitFor();
+    check((await everywhere.isChecked()) && (await everywhere.isDisabled()), "it can be left out here");
+    await reads(part, "It is on all your systems.");
+    await part.getByRole("checkbox", { name: /^Here/ }).check();
+    await button(page, "Save secrets").click();
+    await sees(page, "Saved.");
+    const [{ secret_ids }] = bodies(way, "PUT", `/api/systems/${box}/secrets`);
+    check(JSON.stringify(secret_ids) === JSON.stringify([id]), `it chose ${secret_ids}`);
+
+    await linkTo(page, "Variables and secrets").last().click();
+    await isAt(page, "Variables and secrets");
+    const given = partOf(page, "What a system gets");
+    await reads(given, "Here Variable SAME, yours. Given.");
+    await reads(given, "Everywhere Variable SAME, yours. Left out: another secret sets the same variable.");
+    const ofBox = partOf(page, "Your own").getByRole("link", { name: "box" });
+    await ofBox.click();
+    await isAt(page, "box");
+    // Another system has no choice of its own.
+    const other = await create("other");
+    await page.goto(`${way.origin}/terminal#variables`);
+    await listOf(page, "System").selectOption("other");
+    await reads(given, "Everywhere Variable SAME, yours. Given.");
+    check((await given.locator("li").count()) === 1, "it gets more");
+    await linkTo(page, "Choose what it gets").click();
+    await isAt(page, "other");
+    check(new URL(page.url()).hash === settingsOf(other), "it is another system");
+
+    // A new one says it too.
+    await page.goto(`${way.origin}/terminal#new`);
+    const inForm = page.getByRole("checkbox", { name: /^Everywhere/ });
+    await inForm.waitFor();
+    check((await inForm.isChecked()) && (await inForm.isDisabled()), "it can be left out of a new one");
+  },
+
+  async variables_fit_a_small_screen_and_are_only_text({ api, open, create }) {
+    await create("a-system-with-a-name-that-is-as-long-as-names-of-systems-can-be-here");
+    const long = `<img src=x onerror=alert(1)>${"w".repeat(70)}`;
+    await api("POST", "/api/secrets", {
+      scope: "user",
+      name: long,
+      visible: true,
+      on_all_systems: true,
+      value: { env: { variable: `V${"X".repeat(127)}`, value: "x".repeat(4000) } },
+    });
+    const page = await open("#variables");
+    for (const width of [320, 390]) {
+      await page.setViewportSize({ width, height: 800 });
+      await listRow(page, long).first().waitFor();
+      await reads(partOf(page, "What a system gets"), "Given.");
+      await fitsIn(page, width);
+    }
+    check((await page.locator("img[src=x]").count()) === 0, "it is markup");
+    await linkTo(page, `Change ${long}`).click();
+    await isAt(page, long);
+    await fitsIn(page, 390);
+    await page.evaluate(() => (location.hash = "#paste-variables=own"));
+    await field(page, "Lines").fill(`V${"Y".repeat(127)}=${"y".repeat(3000)}\n${"z".repeat(300)}`);
+    await choiceOf(page, /^Their values/).check();
+    await sees(page, "1 variable understood.");
+    await fitsIn(page, 390);
   },
 
   async notifications_are_turned_on_tried_changed_and_turned_off({ way, context, open, api }) {
@@ -5140,6 +5791,53 @@ const TESTS = {
     await isAttached(page);
     await isAt(page, "logs");
     await sees(page, "Shell on box");
+  },
+
+  async a_tab_asks_for_its_name_again_when_somebody_comes_to_it({ way, open, create, api }) {
+    const id = await create("box");
+    const { id: shell } = await api("POST", `/api/systems/${id}/terminals`, { kind: "bash", name: "logs" });
+    let isBusy = true;
+    let asked = 0;
+    way.meddle = ({ method, path }) => {
+      if (method !== "GET" || path !== `/api/systems/${id}`) return undefined;
+      asked += 1;
+      return isBusy ? { status: 503, body: { error: "it is busy" } } : undefined;
+    };
+    const page = await open(`#terminal=${id}/${shell}`, true);
+    await isAt(page, "Terminal");
+    await isAttached(page);
+    // Once at first, and five times after it is attached.
+    await until("it has given up", async () => {
+      await page.clock.runFor(4000);
+      return asked === 6;
+    });
+    for (let at = 0; at < 10; at += 1) await page.clock.runFor(5000);
+    check(asked === 6, `it asked ${asked} times`);
+    await isAt(page, "Terminal");
+    isBusy = false;
+    await setInFront(page, false);
+    await setInFront(page, true);
+    await isAt(page, "logs");
+    await sees(page, "Shell on box");
+    // It knows it now.
+    await setInFront(page, false);
+    await setInFront(page, true);
+    await page.evaluate(() => fetch("/api/me").then((answer) => answer.text()));
+    check(asked === 7, `it asked ${asked} times`);
+  },
+
+  async a_wrong_address_is_said_also_after_an_answer_that_said_nothing({ way, open, create, api }) {
+    const id = await create("box");
+    const { id: shell } = await api("POST", `/api/systems/${id}/terminals`, { kind: "bash", name: "logs" });
+    const nowhere = "00000000-0000-4000-8000-000000000000";
+    let asked = 0;
+    way.meddle = ({ method, path }) =>
+      method === "GET" && path === `/api/systems/${nowhere}` && (asked += 1) === 1 ? { status: 503, body: { error: "it is busy" } } : undefined;
+    const page = await open(`#terminal=${nowhere}/${shell}`);
+    await sees(page, "This terminal is not there any more: it has ended.");
+    check(asked === 2, `it asked ${asked} times`);
+    check((await page.locator("#terminal").isVisible()) === false, "there is a terminal");
+    check(!(await page.getByText("its system").isVisible()), "it is said to be on a system");
   },
 
   async a_tab_with_a_terminal_asks_only_while_somebody_is_there({ way, open, create, api }) {

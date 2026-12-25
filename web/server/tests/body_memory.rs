@@ -67,9 +67,13 @@ impl http_body::Body for Pieces {
 #[tokio::test]
 async fn a_body_takes_no_more_than_was_counted_for_it() {
     let pool = common::test_db().await;
-    let mut state = common::state(pool.clone());
-    state.body_timeout = Duration::from_secs(1);
-    let router = router(state);
+    // Only the body that never ends may run into its time.
+    let with_time = |seconds| {
+        let mut state = common::state(pool.clone());
+        state.body_timeout = Duration::from_secs(seconds);
+        router(state)
+    };
+    let (impatient, router) = (with_time(5), with_time(600));
     let ann = add_user(&pool, "ann", false, &[]).await;
     let ann = Client::signed_in(&router, &pool, ann).await;
     let token = ann.token.as_deref().unwrap();
@@ -85,15 +89,31 @@ async fn a_body_takes_no_more_than_was_counted_for_it() {
     let largest = secret(&"\\u0001".repeat(64 * 1024));
     let too_long = secret(&format!("\\n{}", "x".repeat(SECRET_BODY - 1024)));
     assert!(largest.len() <= SECRET_BODY && too_long.len() <= SECRET_BODY);
+    let several = |one: &str, count: usize| {
+        let all = vec![one; count].join(",");
+        Bytes::from(format!(r#"{{"scope":"user","variables":[{all}]}}"#))
+    };
+    let shortest = r#"{"variable":"","value":""}"#;
+    let shortest = several(shortest, SECRET_BODY / (shortest.len() + 1) - 2);
+    let longest = "x".repeat(SECRET_BODY / 200 - 40);
+    // One is there by then.
+    let longest: Vec<String> = (0..199)
+        .map(|n| format!(r#"{{"variable":"N{n}","value":"{longest}"}}"#))
+        .collect();
+    let longest = several(&longest.join(","), 1);
+    assert!(shortest.len() <= SECRET_BODY && longest.len() <= SECRET_BODY);
+    let (one, more) = ("/api/secrets", "/api/secrets/several");
     let cases = [
-        (too_long.clone(), 1, false, StatusCode::REQUEST_TIMEOUT),
-        (too_long, 1000, true, StatusCode::BAD_REQUEST),
-        (largest, 1000, true, StatusCode::CREATED),
+        (one, too_long.clone(), 1, false, StatusCode::REQUEST_TIMEOUT),
+        (one, too_long, 1000, true, StatusCode::BAD_REQUEST),
+        (one, largest, 1000, true, StatusCode::CREATED),
+        (more, shortest, 1000, true, StatusCode::BAD_REQUEST),
+        (more, longest, 1000, true, StatusCode::CREATED),
     ];
-    for (body, size, ends, expected) in cases {
+    for (path, body, size, ends, expected) in cases {
         let request = Request::builder()
             .method(Method::POST)
-            .uri("/api/secrets")
+            .uri(path)
             .header(header::ORIGIN, ORIGIN)
             .header(header::CONTENT_TYPE, "application/json")
             .header(header::COOKIE, format!("{COOKIE}={token}"));
@@ -106,12 +126,12 @@ async fn a_body_takes_no_more_than_was_counted_for_it() {
         let before = HELD.load(Relaxed);
         PEAK.store(before, Relaxed);
 
-        let reply = send(&router, request).await;
+        let reply = send(if ends { &router } else { &impatient }, request).await;
 
         let peak = PEAK.load(Relaxed) - before;
         assert_eq!(reply.status, expected, "{}", reply.text());
-        eprintln!("{expected}: {} KiB", peak / 1024);
-        assert!(peak < BODY * SECRET_BODY, "{expected}: {peak}");
+        eprintln!("{path} {expected}: {} KiB", peak / 1024);
+        assert!(peak < BODY * SECRET_BODY, "{path} {expected}: {peak}");
     }
     common::drop_test_db(pool).await;
 }

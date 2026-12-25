@@ -148,6 +148,12 @@ pub fn table() -> Vec<Route> {
         ),
         route(
             Method::GET,
+            "/variables.js",
+            Access::Public,
+            get(page::variables_script),
+        ),
+        route(
+            Method::GET,
             "/agents.js",
             Access::Public,
             get(page::agents_script),
@@ -413,6 +419,16 @@ pub fn table() -> Vec<Route> {
                 "/api/secrets",
                 Access::SignedIn,
                 post(secrets::create),
+            )
+        },
+        Route {
+            area: Some(Area::Secrets),
+            body_limit: SECRET_BODY,
+            ..route(
+                Method::POST,
+                "/api/secrets/several",
+                Access::SignedIn,
+                post(secrets::create_several),
             )
         },
         Route {

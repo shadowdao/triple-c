@@ -47,6 +47,9 @@ pub(super) struct Delivery {
     pub(super) tries: usize,
     since: Instant,
     ready: Instant,
+    /// Nothing of it is sent any more. It only keeps what comes from being sent before
+    /// it is ready.
+    is_over: bool,
 }
 
 impl Delivery {
@@ -58,6 +61,7 @@ impl Delivery {
             tries: 0,
             since: now,
             ready: now,
+            is_over: false,
         }
     }
 
@@ -68,6 +72,19 @@ impl Delivery {
             ready: now + wait,
             ..self
         }
+    }
+
+    /// Given up, by a service that is not to be asked for `wait`.
+    pub(super) fn over(self, wait: Duration, now: Instant) -> Delivery {
+        Delivery {
+            is_over: true,
+            ..self.again(wait, now)
+        }
+    }
+
+    /// Whether it is still worth sending.
+    fn counts(&self, now: Instant) -> bool {
+        !self.is_over && now.duration_since(self.since) < LONGEST
     }
 }
 
@@ -82,9 +99,20 @@ impl Queue {
     /// Whether there was room.
     pub(super) fn add(&self, lane: usize, delivery: Delivery) -> bool {
         let waiting = &mut self.lock()[lane];
+        let now = delivery.since;
         let mut same = waiting.iter_mut();
-        // It gets one that says all.
         if let Some(other) = same.find(|other| other.device == delivery.device) {
+            // Only its pause is left of it.
+            if !other.counts(now) {
+                let ready = other.ready.max(delivery.ready);
+                *other = Delivery { ready, ..delivery };
+                return true;
+            }
+            if delivery.is_over {
+                other.ready = other.ready.max(delivery.ready);
+                return true;
+            }
+            // It gets one that says all.
             let first = *other.batches.start().min(delivery.batches.start());
             let last = *other.batches.end().max(delivery.batches.end());
             other.batches = first..=last;
@@ -98,17 +126,22 @@ impl Queue {
             other.tries = other.tries.min(delivery.tries);
             return true;
         }
-        let has_room = waiting.len() < MOST_WAITING;
-        if has_room {
-            waiting.push(delivery);
+        if waiting.len() >= MOST_WAITING {
+            // A pause takes the place of nobody.
+            let Some(pause) = waiting.iter().position(|one| !one.counts(now)) else {
+                return false;
+            };
+            waiting.swap_remove(pause);
         }
-        has_room
+        waiting.push(delivery);
+        true
     }
 
-    /// What is to be sent now, the first that was ready first.
+    /// What is to be sent now, the first that was ready first. What is too old is kept
+    /// as long as its service is not to be asked.
     pub(super) fn next(&self, lane: usize, now: Instant) -> Option<Delivery> {
         let waiting = &mut self.lock()[lane];
-        waiting.retain(|one| now.duration_since(one.since) < LONGEST);
+        waiting.retain(|one| one.ready > now || one.counts(now));
         let ready = waiting
             .iter()
             .enumerate()
@@ -193,6 +226,52 @@ mod tests {
         assert_eq!(queue.next(0, after(30)).unwrap().batches, 1..=2);
         queue.add(0, again);
         assert_eq!(queue.next(0, after(600)), None);
+    }
+
+    /// What it was for is too old by then, or was tried often enough. What comes
+    /// meanwhile still waits, and is told without that.
+    #[test]
+    fn a_pause_is_kept_when_there_is_nothing_more_to_send() {
+        for is_last in [false, true] {
+            let queue = Queue::default();
+            let now = Instant::now();
+            let after = |seconds| now + Duration::from_secs(seconds);
+            let hour = Duration::from_secs(3600);
+            let failed = Delivery::new(id(1), id(9), 1, now);
+            let failed = match is_last {
+                true => failed.over(hour, now),
+                false => failed.again(hour, now),
+            };
+            queue.add(0, failed);
+            assert_eq!(queue.next(0, after(700)), None);
+            queue.add(0, Delivery::new(id(1), id(9), 2, after(701)));
+            queue.add(0, Delivery::new(id(2), id(9), 2, after(701)));
+            assert_eq!(queue.next(0, after(701)).unwrap().device, id(2));
+            assert_eq!(queue.next(0, after(702)), None);
+            queue.add(0, Delivery::new(id(1), id(9), 3, after(3500)));
+            assert_eq!(queue.next(0, after(3599)), None);
+            let one = queue.next(0, after(3600)).unwrap();
+            assert_eq!((one.batches, one.tries), (3..=3, 0), "{is_last}");
+            // It is over by itself too.
+            queue.add(0, Delivery::new(id(3), id(9), 1, now).over(hour, now));
+            assert_eq!(queue.next(0, after(3600)), None);
+            assert!(queue.lock()[0].is_empty());
+        }
+    }
+
+    #[test]
+    fn a_pause_takes_the_place_of_nobody() {
+        let queue = Queue::default();
+        let now = Instant::now();
+        for n in 0..MOST_WAITING {
+            let one = Delivery::new(id(n), id(9), 1, now);
+            assert!(queue.add(0, one.over(Duration::from_secs(3600), now)));
+        }
+        for n in 0..MOST_WAITING {
+            let one = Delivery::new(id(1000 + n), id(9), 1, now);
+            assert!(queue.add(0, one));
+        }
+        assert!(!queue.add(0, Delivery::new(id(9999), id(9), 1, now)));
     }
 
     #[test]
