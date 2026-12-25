@@ -258,7 +258,7 @@ const linesOfTitle = (page) =>
   });
 
 // Settings for Claude Code. `set` gives those that are, and all others are not.
-const SETTINGS = ["permission_mode", "instructions", "tui", "effort", "auto_scroll", "focus_view", "thinking_summaries", "recap", "prompt_caching_1h", "git_name", "git_email", "time_zone", "agent_messages"];
+const SETTINGS = ["permission_mode", "instructions", "tui", "effort", "auto_scroll", "focus_view", "thinking_summaries", "recap", "prompt_caching_1h", "git_name", "git_email", "time_zone", "agent_messages", "notification_names"];
 const allSettings = (set) => Object.fromEntries(SETTINGS.map((name) => [name, set[name] ?? null]));
 const ruled = (value, mode = "enforced") => ({ value, mode });
 const setForAll = async ({ way, api }, set, max_permission_mode = null) => {
@@ -397,6 +397,58 @@ const isAttached = async (page) => {
 };
 const titleIs = (page, wanted) => until(`the tab is "${wanted}"`, async () => (await page.title()) === wanted);
 
+// Stands in for the push service of the browser's maker, which no test may ask.
+// What a browser has is kept as the browser would, for all tabs.
+const withPushService = async (context, permission = "granted") => {
+  await context.addInitScript((permission) => {
+    if (permission === "none") {
+      delete globalThis.PushManager;
+      return;
+    }
+    let now = permission;
+    Object.defineProperty(Notification, "permission", { get: () => now });
+    Notification.requestPermission = async () => {
+      localStorage.asked = Number(localStorage.asked ?? 0) + 1;
+      if (now === "default") now = localStorage.answer ?? "granted";
+      return now;
+    };
+    const bytes = (text) => Uint8Array.from(atob(text.replaceAll("-", "+").replaceAll("_", "/")), (one) => one.charCodeAt(0));
+    const made = () => {
+      if (!localStorage.subscription) return null;
+      const { key, ...said } = JSON.parse(localStorage.subscription);
+      return {
+        endpoint: said.endpoint,
+        options: { applicationServerKey: bytes(key).buffer },
+        toJSON: () => said,
+        unsubscribe: async () => {
+          delete localStorage.subscription;
+          return true;
+        },
+      };
+    };
+    PushManager.prototype.getSubscription = async () => made();
+    PushManager.prototype.subscribe = async ({ applicationServerKey, userVisibleOnly }) => {
+      if (!userVisibleOnly) throw new Error("it could be told in secret");
+      const pair = await crypto.subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, false, ["deriveBits"]);
+      const own = new Uint8Array(await crypto.subtle.exportKey("raw", pair.publicKey));
+      const inText = (all) => btoa(String.fromCharCode(...all)).replaceAll("+", "-").replaceAll("/", "_").replaceAll("=", "");
+      localStorage.subscription = JSON.stringify({
+        key: applicationServerKey,
+        endpoint: `https://fcm.googleapis.com/fcm/send/${crypto.randomUUID()}`,
+        keys: { p256dh: inText(own), auth: inText(crypto.getRandomValues(new Uint8Array(16))) },
+      });
+      return made();
+    };
+  }, permission);
+  await context.grantPermissions(["notifications"]).catch(() => {});
+};
+const hasAddress = (page) => page.evaluate(() => "subscription" in localStorage);
+const turnOnNotifications = async (page) => {
+  await button(page, "Turn on notifications").click();
+  await sees(page, "Send a test to see whether they arrive.");
+};
+const devicesOf = async (api) => (await api("GET", "/api/me/devices")).devices;
+
 const TESTS = {
   async agents_are_listed_with_what_they_need_and_opened({ way, open, create, api }) {
     await create("box");
@@ -417,7 +469,7 @@ const TESTS = {
     await isAt(page, "docs");
     await isAttached(page);
     check((await page.locator("#place").textContent()) === "Claude Code on box", "it is said to be elsewhere");
-    await titleIs(page, "(2) docs - Triple-C");
+    await titleIs(page, "docs - Triple-C");
     await until("the service knows", async () => (await api("GET", "/api/agents")).count === 2);
     await page.locator("#list").click();
     await titleIs(page, "(2) Systems - Triple-C");
@@ -466,7 +518,7 @@ const TESTS = {
       agents = { ...now, agents: [...now.agents].reverse() };
       overview.show();
       const row = document.querySelector(".agent-row");
-      row.dispatchEvent(new MouseEvent("click", { bubbles: true, detail: 1 }));
+      row.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, detail: 1 }));
     });
     await sees(page, TOO_SOON);
     check((await page.locator("#title").textContent()) === "Systems", "it opened one");
@@ -502,7 +554,7 @@ const TESTS = {
         overview.show();
         const [clientX, clientY] = [x + 20, y + height / 2];
         const row = document.elementFromPoint(clientX, clientY).closest(".agent-row");
-        const more = { bubbles: true, detail: 1, clientX, clientY };
+        const more = { bubbles: true, cancelable: true, detail: 1, clientX, clientY };
         row.dispatchEvent(new PointerEvent("pointerdown", more));
         row.dispatchEvent(new MouseEvent("click", more));
         return row.querySelector(".name").textContent;
@@ -530,7 +582,7 @@ const TESTS = {
       overview.show();
       const row = document.querySelectorAll(".agent-row")[1];
       if (row.offsetTop === at) throw new Error("it did not move");
-      row.dispatchEvent(new MouseEvent("click", { bubbles: true, detail: 1 }));
+      row.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, detail: 1 }));
     }, [long, two]);
     await sees(small, TOO_SOON);
     await small.close();
@@ -684,22 +736,25 @@ const TESTS = {
     await agentRow(page, "docs").click();
     await isAttached(page);
     // At once, and not only when the page asks again.
-    await until("it is seen", async () => (await page.title()) === "docs - Triple-C", 3000);
+    const isNew = () => page.evaluate(() => isWanted(agents.agents[0]));
+    await until("it is seen", async () => !(await isNew()), 3000);
     // It has something new while a window lies in front of it.
     await setInFront(page, false);
     agentsAre(way, [own({ change: 2 })]);
     await lookNow(page);
-    await titleIs(page, "(1) docs - Triple-C");
+    check(await isNew(), "it was seen by nobody");
     await setInFront(page, true);
-    await titleIs(page, "docs - Triple-C");
+    check(!(await isNew()), "it is before somebody, and still new");
     // And before somebody's eyes.
     agentsAre(way, [own({ change: 3 })]);
     await lookNow(page);
-    await titleIs(page, "docs - Triple-C");
+    check(!(await isNew()), "it is new to whoever sees it");
     // A question stays one until it has its answer, also after somebody has read it.
     agentsAre(way, [asks("docs", { system: id, terminal, change: 4 })]);
     await lookNow(page);
-    await titleIs(page, "(1) docs - Triple-C");
+    check(await isNew(), "the question is forgotten");
+    // Its tab says only what it is.
+    await titleIs(page, "docs - Triple-C");
     await page.locator("#list").click();
     await agentRow(page, "docs").waitFor();
     await titleIs(page, "(1) Systems - Triple-C");
@@ -3895,7 +3950,7 @@ const TESTS = {
     await isAt(page, "agent");
     check((await page.locator("#place").textContent()) === "Claude Code with Mine on box", await page.locator("#place").textContent());
     await page.locator("#list").click();
-    await page.getByRole("button", { name: "agent Claude Code with Mine" }).waitFor();
+    await page.getByRole("link", { name: "agent Claude Code with Mine" }).waitFor();
     // Again, and the choice is the system's.
     await button(page, "New terminal").click();
     check((await chosenIn(choice)) === "Claude", "the last choice stayed");
@@ -4393,7 +4448,7 @@ const TESTS = {
     await button(page, "Create terminal").click();
     await sees(page, '"sh" was created, but without its backend: the backend that was chosen was removed');
     await sees(page, "If you start claude in it, it uses whatever login is on the system.");
-    await page.getByRole("button", { name: "sh Shell", exact: true }).waitFor();
+    await page.getByRole("link", { name: "sh Shell", exact: true }).waitFor();
 
     // The system's page says so too, and the set-up.
     await api("PUT", `${path}/setup`, { repos: [], script: "make", version: (await api("GET", `${path}/setup`)).version });
@@ -4418,8 +4473,743 @@ const TESTS = {
     await sees(page, "Saved.");
     check((await api("GET", path)).backend === null, "it is not Claude");
   },
+
+  async notifications_are_turned_on_tried_changed_and_turned_off({ way, context, open, api }) {
+    await withPushService(context, "default");
+    const page = await open("#settings");
+    await sees(page, "Notifications are off in this browser.");
+    check((await page.evaluate(() => localStorage.asked)) === undefined, "it asked before anybody wanted it");
+    check((await page.evaluate(() => navigator.serviceWorker.getRegistrations())).length === 0, "it has a worker already");
+    check(!(await page.getByText("iPhone").isVisible()), "it speaks of an iPhone");
+    // Somebody says no to the browser: nothing is left of it.
+    await page.evaluate(() => (localStorage.answer = "default"));
+    await button(page, "Turn on notifications").click();
+    await sees(page, "Notifications are not on: the browser's question was not answered.");
+    check((await devicesOf(api)).length === 0 && !(await hasAddress(page)), "it is on");
+    // Nor if the service does not take it.
+    await page.evaluate(() => (localStorage.answer = "granted"));
+    way.meddle = ({ method }) => (method === "POST" ? { status: 409, body: { error: "it is full" } } : undefined);
+    await button(page, "Turn on notifications").click();
+    await sees(page, "Notifications are not on: it is full.");
+    check(!(await hasAddress(page)), "the browser still has an address");
+    way.meddle = () => undefined;
+
+    // Both, unless somebody wants less.
+    await turnOnNotifications(page);
+    const [device] = await devicesOf(api);
+    check(device.needs_you && device.ended, `it wants ${JSON.stringify(device)}`);
+    check(/^Chrome on /.test(device.name), device.name);
+    const isInPart = await page.evaluate(() => document.querySelector("#device").contains(document.activeElement));
+    check(isInPart, "the focus is lost");
+    // What it is told about is changed at once, and only what is meant.
+    await page.getByRole("checkbox", { name: "An agent needs you" }).uncheck();
+    await sees(page, "Saved.");
+    const [changed] = await devicesOf(api);
+    check(!changed.needs_you && changed.ended, `it wants ${JSON.stringify(changed)}`);
+    way.meddle = ({ method }) => (method === "PUT" ? { status: 503, body: { error: "it is busy" } } : undefined);
+    await page.getByRole("checkbox", { name: "An agent needs you" }).click();
+    await sees(page, "This was not saved: it is busy.");
+    check(!(await page.getByRole("checkbox", { name: "An agent needs you" }).isChecked()), "it shows what is not so");
+    way.meddle = () => undefined;
+
+    // From here nothing is sent, and it says so.
+    await button(page, "Send a test").click();
+    await sees(page, "The test was not sent: the push service of the browser could not be reached from here.");
+    way.meddle = ({ path }) => (path.endsWith("/test") ? { status: 204 } : undefined);
+    await button(page, "Send a test").click();
+    await sees(page, "Sent. It should be here in a moment.");
+    way.meddle = () => undefined;
+
+    // It is still on after a reload, and the worker is asked for anew.
+    const before = count(way, "GET", "/worker.js");
+    await page.reload();
+    await sees(page, "Notifications are on in this browser.");
+    await until("the worker is looked at again", () => count(way, "GET", "/worker.js") > before);
+    // Another browser of the same person can be removed here.
+    const other = await page.evaluate(() => ({ ...JSON.parse(localStorage.subscription).keys, endpoint: "https://fcm.googleapis.com/fcm/send/other" }));
+    await api("POST", "/api/me/devices", { subscription: other, needs_you: true, ended: false });
+    await page.reload();
+    await sees(page, "Your other devices with notifications");
+    const others = page.locator(".devices li");
+    check((await others.count()) === 1, "this one is with the others");
+    await isRead(page);
+    await others.getByRole("button").click();
+    await sees(page, "gets no notifications any more.");
+    check((await devicesOf(api)).length === 1, "it was not removed");
+    await button(page, "Turn off").click();
+    await sees(page, "Notifications are off in this browser.");
+    check((await devicesOf(api)).length === 0 && !(await hasAddress(page)), "it is still on");
+  },
+
+  async signing_out_ends_the_notifications_of_a_browser({ way, context, open, api }) {
+    await withPushService(context);
+    const page = await open("#settings");
+    await turnOnNotifications(page);
+    const mine = way.session;
+    // It fails: nothing has changed then.
+    way.meddle = ({ path }) => (path === "/api/sign-out" ? { status: 503 } : undefined);
+    await page.locator("#account summary").click();
+    await button(page, "Sign out").click();
+    await sees(page, "You are still signed in");
+    check(await hasAddress(page), "notifications ended, and the session did not");
+    way.meddle = () => undefined;
+    await button(page, "Sign out").click();
+    await page.waitForURL(`${way.origin}/#signed-out`);
+    check(!(await hasAddress(page)), "the browser still has an address");
+    way.session = process.env.NEXT_SESSION;
+    check((await devicesOf(api)).length === 0, "the service would still send");
+    // The session was over by itself: the page ends it alone.
+    const again = await open("#settings");
+    await turnOnNotifications(again);
+    way.session = mine;
+    await again.locator("#account summary").click();
+    await button(again, "Sign out").click();
+    await again.waitForURL(`${way.origin}/#signed-out`);
+    check(!(await hasAddress(again)), "the browser still has an address");
+  },
+
+  async a_browser_that_cannot_be_told_is_said_why({ way, context, open }) {
+    const with_ = async (init, permission, text) => {
+      const browser = context.browser();
+      const other = await browser.newContext();
+      other.setDefaultTimeout(10_000);
+      await withPushService(other, permission);
+      await other.addInitScript(init);
+      const page = await other.newPage();
+      await page.goto(`${way.origin}/terminal#settings`);
+      await sees(page, text);
+      check((await button(page, "Turn on notifications").count()) === 0, "it offers what cannot be");
+      const speaksOfApple = (await page.getByText("iPhone").count()) > 0;
+      check(speaksOfApple === text.includes("iPhone"), "it speaks of an iPhone, or does not");
+      await other.close();
+    };
+    const nothing = () => {};
+    await with_(nothing, "none", "This browser cannot show notifications");
+    await with_(nothing, "denied", "This browser does not let this page show notifications.");
+    const phone = () =>
+      Object.defineProperty(navigator, "userAgent", { get: () => "Mozilla/5.0 (iPhone; CPU iPhone OS 18_6 like Mac OS X) Safari/604.1" });
+    await with_(phone, "none", "On an iPhone or iPad, notifications work only once this page is an app");
+    const tablet = () => {
+      Object.defineProperty(navigator, "platform", { get: () => "MacIntel" });
+      Object.defineProperty(navigator, "maxTouchPoints", { get: () => 5 });
+    };
+    await with_(tablet, "none", "On an iPhone or iPad, notifications work only once this page is an app");
+    const mac = () => Object.defineProperty(navigator, "platform", { get: () => "MacIntel" });
+    await with_(mac, "none", "This browser cannot show notifications");
+    // Installed, it is offered there too.
+    await withPushService(context);
+    await context.addInitScript(phone);
+    await context.addInitScript(() => Object.defineProperty(navigator, "standalone", { get: () => true }));
+    const page = await open("#settings");
+    await button(page, "Turn on notifications").waitFor();
+    check((await page.getByText("iPhone").count()) === 0, "it is an app already");
+    // Not for ever: what goes wrong is said, and the rest of the page is there.
+    way.meddle = ({ path }) => (path === "/api/me/devices" ? { status: 503, body: { error: "it is busy" } } : undefined);
+    await page.reload();
+    await sees(page, "Notifications cannot be shown: it is busy.");
+    await button(page, "Save settings").waitFor();
+  },
+
+  async a_browser_that_the_service_does_not_know_gives_up_its_address({ way, context, open, api }) {
+    await withPushService(context);
+    const page = await open("#settings");
+    await turnOnNotifications(page);
+    // A proxy that knows nothing of it is no reason.
+    way.meddle = ({ path }) => (path.endsWith("/visit") ? { status: 404 } : undefined);
+    const visits = () => count(way, "POST", "/api/me/devices/visit");
+    let before = visits();
+    await page.goto(`${way.origin}/terminal`);
+    await page.reload();
+    await until("it said that it is here", () => visits() > before);
+    await page.evaluate(() => fetch("/api/me"));
+    check(await hasAddress(page), "it was given up");
+    way.meddle = () => undefined;
+    const [{ id }] = await devicesOf(api);
+    await api("DELETE", `/api/me/devices/${id}`);
+    await page.reload();
+    await until("it is given up", async () => !(await hasAddress(page)));
+    // One for another service, or from before its key was lost, is not taken for on.
+    await page.evaluate(() => (location.hash = "#settings"));
+    await turnOnNotifications(page);
+    await page.evaluate(() => {
+      const { key, ...rest } = JSON.parse(localStorage.subscription);
+      localStorage.subscription = JSON.stringify({ ...rest, key: key.slice(0, 40) + "AAAA" + key.slice(44) });
+    });
+    await page.reload();
+    await sees(page, "Notifications are off in this browser.");
+    await turnOnNotifications(page);
+    before = await page.evaluate(() => JSON.parse(localStorage.subscription).key);
+    check(before === (await api("GET", "/api/me/devices")).key, "it has another key");
+  },
+
+  async a_notification_opens_its_terminal_and_says_what_was_sent({ way, context, open, create, api }) {
+    await withPushService(context);
+    await create("box");
+    const page = await open("#settings");
+    await turnOnNotifications(page);
+    const session = await context.newCDPSession(page);
+    let registrationId;
+    session.on("ServiceWorker.workerRegistrationUpdated", ({ registrations }) => {
+      registrationId = registrations.find((one) => !one.isDeleted)?.registrationId ?? registrationId;
+    });
+    await session.send("ServiceWorker.enable");
+    await until("the worker is known", () => registrationId !== undefined);
+    const push = (data) => session.send("ServiceWorker.deliverPushMessage", { origin: way.origin, registrationId, data });
+    const theWorker = async () => context.serviceWorkers()[0] ?? context.waitForEvent("serviceworker");
+    // The browser of these tests never allows notifications, so what would be shown
+    // is only kept, one for each tag.
+    await (await theWorker()).evaluate(() => {
+      self.shown = new Map();
+      self.registration.showNotification = async (title, { body, tag, data, icon, badge }) => {
+        for (const path of [icon, badge]) if (!(await fetch(path)).ok) throw new Error(`there is no ${path}`);
+        self.shown.set(tag, { title, body, tag, data });
+      };
+    });
+    const shown = async () => (await theWorker()).evaluate(() => [...self.shown.values()]);
+    const { agents } = await api("GET", "/api/agents");
+    const docs = agents.find(({ name }) => name === "docs");
+    const place = { system: docs.system, terminal: docs.terminal };
+    await push(JSON.stringify({ title: "An agent needs you", body: '"<b>docs</b>" on box', tag: docs.terminal, open: place }));
+    await until("it is shown", async () => (await shown()).length === 1);
+    const [one] = await shown();
+    check(one.title === "An agent needs you" && one.body === '"<b>docs</b>" on box' && one.tag === docs.terminal, JSON.stringify(one));
+    // One of the same takes its place, and what cannot be read is shown as well.
+    await push(JSON.stringify({ title: "An agent is done", tag: docs.terminal, open: place }));
+    await until("it is another", async () => String((await shown()).map(({ title }) => title)) === "An agent is done");
+    await push("garbage");
+    await until("there is something", async () => (await shown()).some(({ title }) => title === "Something is new in Triple-C"));
+
+    // A press is made in the worker: a program cannot do it from outside. Which
+    // windows it opens and which it brings to the front is only noted, since no
+    // window may take the focus without a person's press. A window is known by the
+    // address that it was opened with.
+    const press = async (data) =>
+      (await theWorker()).evaluate(async (data) => {
+        const [opened, focused] = [[], []];
+        self.clients.openWindow = async (path) => opened.push(path) && null;
+        WindowClient.prototype.focus = async function () {
+          focused.push(new URL(this.url).hash);
+        };
+        const event = new ExtendableEvent("notificationclick");
+        const notification = { data, close: () => (event.isClosed = true) };
+        Object.defineProperty(event, "notification", { value: notification });
+        let done = Promise.resolve();
+        event.waitUntil = (one) => (done = one);
+        self.dispatchEvent(event);
+        await done;
+        if (!event.isClosed) throw new Error("the notification stays");
+        return JSON.stringify({ opened, focused });
+      }, data);
+    const comes = async (data, wanted) => {
+      const got = await press(data);
+      check(got === JSON.stringify({ opened: [], focused: [], ...wanted }), `a press did this: ${got}`);
+    };
+    // How long pages have to answer. A slow machine needs long.
+    const waitFor = async (time) => (await theWorker()).evaluate((time) => void (longestWait = time), time);
+    check((await (await theWorker()).evaluate(() => longestWait)) <= 500, "Firefox would not do anything any more");
+    await waitFor(20_000);
+    const address = `#terminal=${docs.system}/${docs.terminal}`;
+    // A window keeps what it shows, so another is opened.
+    await comes(place, { opened: [`/terminal${address}`] });
+    await comes(null, { opened: ["/terminal"] });
+    await isAt(page, "Settings");
+    // The tab with that terminal, and not the one that was used last.
+    const terminal = await open(address);
+    await isAt(terminal, "docs");
+    const list = await open();
+    await isAt(list, "Systems");
+    // Also if it is busy.
+    await terminal.evaluate(() => {
+      setTimeout(() => {
+        const end = performance.now() + 1300;
+        while (performance.now() < end);
+      });
+    });
+    await comes(place, { focused: [address] });
+    await comes(null, { focused: [""] });
+    // Something of nowhere leads to the list.
+    await comes({ system: "x/../..", terminal: "//example.net" }, { focused: [""] });
+    await list.close();
+    // Loaded past the worker it is still that tab.
+    const loader = await context.newCDPSession(terminal);
+    await Promise.all([terminal.waitForEvent("load"), loader.send("Page.reload", { ignoreCache: true })]);
+    await isAt(terminal, "docs");
+    check(await terminal.evaluate(() => navigator.serviceWorker.controller === null), "the worker has it");
+    await comes(place, { focused: [address] });
+    // One that sleeps does not answer, and is not waited for: neither if another
+    // has said that it is there, nor for long.
+    const asleep = await context.newPage();
+    await asleep.addInitScript(() =>
+      navigator.serviceWorker.addEventListener("message", (event) => event.stopImmediatePropagation()),
+    );
+    await asleep.goto(`${way.origin}/terminal${address}`);
+    await isAt(asleep, "docs");
+    await waitFor(1_000_000);
+    await comes(place, { focused: [address] });
+    await terminal.close();
+    await waitFor(400);
+    await comes(place, { opened: [`/terminal${address}`] });
+    await asleep.close();
+    await waitFor(20_000);
+
+    // Where there is one window for all, it goes there. What is typed is not lost
+    // without a question.
+    await page.setViewportSize({ width: 390, height: 844 });
+    await field(page, "Instructions").fill("One.");
+    await comes(place, { focused: ["#settings"] });
+    await sees(page, "Leave without saving?");
+    await isRead(page);
+    await button(dialog(page), "Leave").click();
+    await isAt(page, "docs");
+    await isAttached(page);
+    // It is gone meanwhile.
+    await comes({ ...place, terminal: "00000000-0000-4000-8000-000000000000" }, { focused: ["#settings"] });
+    await sees(page, "This terminal is not there any more: it has ended.");
+    await comes(null, { focused: ["#settings"] });
+    await isAt(page, "Systems");
+  },
+
+  async terminals_open_in_tabs_of_their_own({ way, context, open, create, api }) {
+    const id = await create("box");
+    const page = await open();
+    await agentRow(page, "docs").waitFor();
+    const made = await api("POST", `/api/systems/${id}/terminals`, { kind: "bash", name: "logs" });
+    await page.reload();
+    const { agents } = await api("GET", "/api/agents");
+    const docs = agents.find(({ name }) => name === "docs");
+    const pages = () => context.pages().length;
+    const opens = async (press) => {
+      const [tab] = await Promise.all([context.waitForEvent("page"), press()]);
+      return tab;
+    };
+    const shell = page.getByRole("link", { name: "logs Shell" });
+    check((await shell.getAttribute("href")) === `/terminal#terminal=${id}/${made.id}`, "it has another address");
+
+    // Shells and Claude's alike, each with its name first. The list stays.
+    const logs = await opens(() => shell.click());
+    await isAt(logs, "logs");
+    await isAttached(logs);
+    await sees(logs, "Shell on box");
+    await titleIs(logs, "logs - Triple-C");
+    const claude = await opens(() => agentRow(page, "docs").click());
+    await isAt(claude, "docs");
+    await isAttached(claude);
+    await sees(claude, "Claude Code on box");
+    // How many need somebody is said only where they are listed.
+    await until("the list says how many", async () => /^\(\d+\) Systems - Triple-C$/.test(await page.title()));
+    await titleIs(claude, "docs - Triple-C");
+    await isAt(page, "Systems");
+    check(pages() === 3, `there are ${pages()} tabs`);
+    check((await claude.evaluate(() => window.opener)) === null, "a tab can get at the page that opened it");
+
+    // A second press goes to the tab that is there, also from the other list, and
+    // neither loads nor attaches it again.
+    const attached = () => claude.evaluate(() => (globalThis.isTheSame ??= Math.random()));
+    const before = await attached();
+    await agentRow(page, "docs").click();
+    await page.locator(".terminal-row", { hasText: "docs" }).click();
+    await page.evaluate(() => fetch("/api/me"));
+    check(pages() === 3, `there are ${pages()} tabs`);
+    check((await attached()) === before, "it was loaded again");
+    // One that shows something else by now keeps that.
+    await button(logs, "All systems").click();
+    await isAt(logs, "Systems");
+    const again = await opens(() => shell.click());
+    await isAt(again, "logs");
+    await isAt(logs, "Systems");
+    await logs.goBack();
+    await isAt(logs, "logs");
+    await logs.close();
+
+    // Loaded again it is the same terminal.
+    await claude.reload();
+    await isAt(claude, "docs");
+    await isAttached(claude);
+    // The browser does what it does with links, and the page the rest.
+    const inBack = await opens(() => agentRow(page, "docs").click({ button: "middle" }));
+    await isAt(inBack, "docs");
+    await inBack.close();
+    const withKey = await opens(() => shell.click({ modifiers: ["Control"] }));
+    await isAt(withKey, "logs");
+    await withKey.close();
+    await isAt(page, "Systems");
+    // By keyboard.
+    await agentRow(page, "review").focus();
+    const review = await opens(() => page.keyboard.press("Enter"));
+    await isAt(review, "review");
+    await review.close();
+
+    // It ends, and says so, also later.
+    const path = `/api/systems/${id}/terminals/${made.id}`;
+    await api("DELETE", path);
+    await sees(again, "The terminal ");
+    await until("it says that it ended", async () => /has ended|is gone/.test(await again.locator("#status").textContent()));
+    await again.reload();
+    await sees(again, "This terminal is not there any more: it has ended.");
+    await button(again, "All systems").click();
+    await isAt(again, "Systems");
+    const nowhere = await open("#terminal=%E0%A4%A/x");
+    await sees(nowhere, "This terminal is not there any more");
+    check(way.asked.every(({ path }) => !path.includes("undefined")), "it asked for nothing");
+  },
+
+  async a_middle_click_in_a_moving_overview_opens_no_other_tab({ way, context, open, create }) {
+    await create("box");
+    const list = ["one", "two", "three"].map((name) => agent(name, "working"));
+    agentsAre(way, list);
+    const page = await open("", true);
+    await agentRow(page, "one").waitFor();
+    // From here its time goes on only when it is told to: so nothing here has to be
+    // quick, and the pauses show that.
+    await page.clock.pauseAt(await page.evaluate(() => Date.now() + 5000));
+    const { x, y } = await middleOf(agentRow(page, "one"));
+    const pages = () => context.pages().length;
+    // Between pressing and letting go the rows are turned round.
+    const turn = () =>
+      page.evaluate(() => {
+        const list = document.querySelector(".agent-rows");
+        list.append(list.firstChild);
+      });
+    await page.mouse.move(x, y);
+    await page.mouse.down({ button: "middle" });
+    await turn();
+    await page.mouse.up({ button: "middle" });
+    // They have just moved when it is pressed.
+    await page.mouse.move(1, 1);
+    agentsAre(way, list.toReversed());
+    await lookNow(page);
+    await pause(600);
+    await page.mouse.click(x, y, { button: "middle" });
+    await sees(page, TOO_SOON);
+    await pause(600);
+    await page.keyboard.down("Control");
+    await page.mouse.click(x, y);
+    await page.keyboard.up("Control");
+    await page.evaluate(() => fetch("/api/me").then((answer) => answer.text()));
+    check(pages() === 1, `there are ${pages()} tabs`);
+    await isAt(page, "Systems");
+    // A calm one counts.
+    await page.clock.runFor(1000);
+    const [tab] = await Promise.all([context.waitForEvent("page"), page.mouse.click(x, y, { button: "middle" })]);
+    check(tab.url().endsWith(list[2].terminal), `it opened ${tab.url()}`);
+  },
+
+  async a_press_in_a_list_of_terminals_is_for_the_one_that_was_under_it({ way, open, create }) {
+    const id = await create("box");
+    const path = `/api/systems/${id}/terminals`;
+    const one = (name, attached = false) => ({
+      id: `00000000-0000-4000-8000-${Buffer.from(name).toString("hex").padStart(12, "0")}`,
+      kind: "bash",
+      name,
+      backend: null,
+      attached,
+    });
+    let list = [one("a"), one("b"), one("c")];
+    way.meddle = ({ method, path: asked }) => (method === "GET" && asked === path ? { status: 200, body: list } : undefined);
+    const row = (page, name) => page.locator(".terminal-row", { hasText: name });
+    const names = async (page) => String(await page.locator(".terminal-row .name").allTextContents());
+    const listAgain = (page, next) => {
+      list = next;
+      return page.evaluate((id) => listsOf.get(id)(), id);
+    };
+    const begin = async () => {
+      list = [one("a"), one("b"), one("c")];
+      const page = await open("", true);
+      await row(page, "c").waitFor();
+      await page.clock.pauseAt(await page.evaluate(() => Date.now() + 5000));
+      return page;
+    };
+    // The list comes again between pressing and letting go.
+    for (const next of [
+      [one("a", true), one("b", true), one("c")],
+      [one("new"), one("a"), one("b"), one("c")],
+      [one("c"), one("b"), one("a")],
+      [one("c")],
+    ]) {
+      const page = await begin();
+      const { x, y } = await middleOf(row(page, "b"));
+      await page.mouse.move(x, y);
+      await page.mouse.down();
+      await page.clock.runFor(50);
+      await listAgain(page, next);
+      await page.mouse.up();
+      // This one is only in the page's own list.
+      await until("b is opened", () => page.url().endsWith(one("b").id));
+      await page.close();
+    }
+    // It has just come when it is pressed: also if one is where another was, or if
+    // only something above has changed.
+    const page = await begin();
+    const { x, y } = await middleOf(row(page, "a"));
+    const drops = async () => {
+      await page.mouse.click(x, y);
+      await sees(page, TOO_SOON);
+      await isAt(page, "Systems");
+      await page.clock.runFor(1000);
+    };
+    await listAgain(page, [one("new"), one("b"), one("c")]);
+    check((await names(page)) === "new,b,c", await names(page));
+    await drops();
+    await row(page, "c").focus();
+    await listAgain(page, [one("c"), one("new")]);
+    check(await row(page, "c").evaluate((one) => one === document.activeElement), "it has lost the focus");
+    await drops();
+    await listAgain(page, [one("a")]);
+    await drops();
+    const { y: before } = await row(page, "a").boundingBox();
+    await page.evaluate(() => say("Something is wrong. ".repeat(60), "wait"));
+    check((await row(page, "a").boundingBox()).y !== before, "nothing has moved");
+    const now = await middleOf(row(page, "a"));
+    await page.mouse.click(now.x, now.y);
+    await sees(page, TOO_SOON);
+    await page.clock.runFor(1000);
+    // A failure takes nothing away.
+    way.meddle = ({ path: asked }) => (asked === path ? { status: 503, body: { error: "it is busy" } } : undefined);
+    await listAgain(page, []);
+    await sees(page, "The terminals cannot be listed: it is busy. What you see may be old.");
+    await page.clock.runFor(1000);
+    await row(page, "a").click();
+    await until("a is opened", () => page.url().endsWith(one("a").id));
+  },
+
+  async a_new_terminal_gets_the_tab_that_was_opened_for_it({ way, context, open, create, api }) {
+    const id = await create("box");
+    const path = `/api/systems/${id}/terminals`;
+    const page = await open();
+    const fill = async (name) => {
+      if (!(await nameField(page).isVisible())) await button(page, "New terminal").click();
+      await page.getByRole("radio", { name: "Shell" }).check();
+      await nameField(page).fill(name);
+    };
+    const submit = async () => {
+      const [tab] = await Promise.all([context.waitForEvent("page"), button(page, "Create terminal").click()]);
+      return tab;
+    };
+    let answer = null;
+    way.meddle = ({ method, path: asked }) =>
+      method === "POST" && asked === path ? (text) => new Promise((resolve) => (answer = () => resolve(text))) : undefined;
+    await fill("first");
+    const tab = await submit();
+    await sees(tab, '"first" is being created.');
+    await until("it was asked for", () => answer !== null);
+    answer();
+    await isAt(tab, "first");
+    await isAttached(tab);
+    await sees(tab, "Shell on box");
+    // It is in the list, and that is all there.
+    await page.getByRole("link", { name: "first Shell" }).waitFor();
+    await isAt(page, "Systems");
+    check(!(await nameField(page).isVisible()), "the form is still there");
+    await page.getByRole("link", { name: "first Shell" }).click();
+    await page.evaluate(() => fetch("/api/me"));
+    check(context.pages().length === 2, "a press opened it once more");
+
+    // With something to read first there is none.
+    const isClosed = async (tab) => until("the tab is closed", () => tab.isClosed());
+    way.meddle = ({ method, path: asked }) =>
+      method === "POST" && asked === path ? { status: 409, body: { error: "there are too many" } } : undefined;
+    await fill("second");
+    await isClosed(await submit());
+    await sees(page, "The terminal was not created: there are too many.");
+    way.meddle = ({ method, path: asked }) =>
+      method === "POST" && asked === path
+        ? (text) => JSON.stringify({ ...JSON.parse(text), git_problem: "it is not there" })
+        : undefined;
+    await isClosed(await submit());
+    await sees(page, '"second" was created, but without your git secrets: it is not there.');
+    way.meddle = ({ method, path: asked }) => (method === "POST" && asked === path ? { status: 401 } : undefined);
+    await fill("third");
+    await isClosed(await submit());
+    await sees(page, "This was not done: you are not signed in any more.");
+    // Nor if the page that waits is left.
+    way.meddle = ({ method, path: asked }) => (method === "POST" && asked === path ? "hang" : undefined);
+    const waiting = await submit();
+    await page.goto(`${way.origin}/`);
+    await isClosed(waiting);
+    check((await api("GET", path)).filter(({ name }) => name === "third").length === 0, "it was created");
+  },
+
+  async without_tabs_a_terminal_is_shown_in_the_page({ way, context, open, create, api }) {
+    const id = await create("box");
+    const { id: shell } = await api("POST", `/api/systems/${id}/terminals`, { kind: "bash", name: "logs" });
+    const row = (page) => page.getByRole("link", { name: "logs Shell" });
+    const showsIt = async (page) => {
+      await row(page).click();
+      await isAt(page, "logs");
+      await isAttached(page);
+      check(page.url().endsWith(`#terminal=${id}/${shell}`), `its address is ${page.url()}`);
+      check(context.pages().length === 1, "there is another tab");
+      await page.goBack();
+      await isAt(page, "Systems");
+    };
+    const page = await open();
+    // A phone, or a narrow window.
+    const described = () => row(page).evaluate((one) => one.ariaDescription);
+    check((await described()) === "Opens in a tab of its own", `it says ${await described()}`);
+    await page.setViewportSize({ width: 390, height: 844 });
+    await until("nothing is said of a tab", async () => !(await described()));
+    await showsIt(page);
+    // The installed app.
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.evaluate(() => Object.defineProperty(navigator, "standalone", { value: true, configurable: true }));
+    await showsIt(page);
+    // A blocker: the terminal comes all the same, and a new one too.
+    await page.evaluate(() => {
+      Object.defineProperty(navigator, "standalone", { value: false });
+      window.open = () => null;
+    });
+    await showsIt(page);
+    await button(page, "New terminal").click();
+    await page.getByRole("radio", { name: "Shell" }).check();
+    await nameField(page).fill("made");
+    await button(page, "Create terminal").click();
+    await isAt(page, "made");
+    await isAttached(page);
+    check(context.pages().length === 1, "there is another tab");
+    await page.reload();
+    await isAt(page, "made");
+  },
+
+  async a_tab_comes_back_to_its_terminal_after_signing_in({ way, open, create, api }) {
+    const id = await create("box");
+    const { id: shell } = await api("POST", `/api/systems/${id}/terminals`, { kind: "bash", name: "logs" });
+    const address = `#terminal=${id}/${shell}`;
+    const page = await open(address);
+    await isAttached(page);
+    const other = await open(address);
+    await isAttached(other);
+    const { session } = way;
+    way.session = "over";
+    for (const one of [page, other]) {
+      await one.reload();
+      await sees(one, "You are not signed in.");
+      check(one.url().endsWith(address), "it has forgotten where it was");
+    }
+    // The provider brings one back to the bare page.
+    way.meddle = ({ path }) =>
+      path.startsWith("/auth/sign-in") ? { status: 303, headers: { location: `${way.origin}/terminal?` } } : undefined;
+    // In another tab, which has nothing to come back to.
+    const [signIn] = await Promise.all([
+      page.context().waitForEvent("page"),
+      page.locator("#sign-in").click({ modifiers: ["Control"] }),
+    ]);
+    await signIn.close();
+    check((await page.evaluate(() => sessionStorage.length)) === 0, "it keeps where to go back to");
+    way.session = session;
+    await page.locator("#sign-in").click();
+    await isAt(page, "logs");
+    await isAttached(page);
+    // Another tab goes on once somebody comes to it.
+    await setInFront(other, false);
+    await setInFront(other, true);
+    await isAt(other, "logs");
+    await isAttached(other);
+    // It is said only once where to go.
+    await page.goto(`${way.origin}/terminal?again`);
+    await isAt(page, "Systems");
+  },
+
+  async a_terminal_of_a_system_that_is_away_gets_its_name_later({ way, open, create, api }) {
+    const id = await create("box");
+    const path = `/api/systems/${id}/terminals`;
+    const { id: shell } = await api("POST", path, { kind: "bash", name: "logs" });
+    let isAway = true;
+    way.meddle = ({ method, path: asked }) =>
+      isAway && method === "GET" && asked === path ? { status: 503, body: { error: "the system is not connected" } } : undefined;
+    const page = await open(`#terminal=${id}/${shell}`);
+    await isAt(page, "Terminal");
+    await sees(page, "On box");
+    isAway = false;
+    await page.reload();
+    await isAt(page, "logs");
+    // Nothing answers for a moment: it goes on by itself, and says what it is.
+    let failures = 0;
+    way.meddle = ({ method, path: one }) =>
+      method === "GET" && one === `/api/systems/${id}` && (failures += 1) <= 2 ? { status: 503, body: { error: "it is busy" } } : undefined;
+    await page.reload();
+    await isAt(page, "Terminal");
+    await isAttached(page);
+    await isAt(page, "logs");
+    await sees(page, "Shell on box");
+    check(failures === 3, `it asked ${failures} times`);
+    // The list fails, and attaching works a moment later.
+    let asked = 0;
+    way.meddle = ({ method, path: one }) =>
+      method === "GET" && one === path && (asked += 1) === 1 ? { status: 503, body: { error: "it is busy" } } : undefined;
+    await page.reload();
+    await isAttached(page);
+    await isAt(page, "logs");
+    await sees(page, "Shell on box");
+  },
+
+  async a_tab_with_a_terminal_asks_only_while_somebody_is_there({ way, open, create, api }) {
+    const id = await create("box");
+    const { id: shell } = await api("POST", `/api/systems/${id}/terminals`, { kind: "bash", name: "logs" });
+    const page = await open(`#terminal=${id}/${shell}`, true);
+    await isAt(page, "logs");
+    await setInFront(page, false);
+    await page.evaluate(() => agentLook);
+    const looks = () => way.asked.filter(({ path }) => ["/api/agents", "/api/systems", `/api/systems/${id}`].includes(path)).length;
+    const before = looks();
+    for (let at = 0; at < 20; at += 1) await page.clock.runFor(30_000);
+    await page.evaluate(() => fetch("/api/me").then((answer) => answer.text()));
+    check(looks() === before, `it asked ${looks() - before} times`);
+    await setInFront(page, true);
+    await page.mouse.move(9, 9);
+    await page.clock.runFor(15_000);
+    await until("it asks again", () => looks() > before);
+  },
+
+  async the_page_says_what_somebody_has_before_them({ way, open, create, api }) {
+    await create("box");
+    const page = await open("", true);
+    await agentRow(page, "docs").waitFor();
+    const { agents } = await api("GET", "/api/agents");
+    const docs = agents.find(({ name }) => name === "docs");
+    const last = async () => {
+      const before = way.asked.length;
+      await lookNow(page);
+      const looks = way.asked.slice(before).filter(({ path }) => path === "/api/agents");
+      return looks.at(-1).headers["x-in-front"];
+    };
+    // Nobody has done anything here yet.
+    await setInFront(page, true);
+    check((await last()) === undefined, "somebody is said to be there");
+    await page.mouse.move(5, 5);
+    check((await last()) === "overview", "the overview is not said to be seen");
+    await setInFront(page, false);
+    check((await last()) === undefined, "it is behind another window");
+    await setInFront(page, true);
+    await page.mouse.move(9, 9);
+    await agentRow(page, "docs").press("Enter");
+    await isAt(page, "docs");
+    check((await last()) === `${docs.system}/${docs.terminal}`, "the terminal is not said to be seen");
+    // Somebody went away and left it open.
+    await page.clock.runFor(2 * 60 * 1000);
+    check((await last()) === undefined, "somebody is said to be still there");
+    await page.keyboard.press("a");
+    check((await last()) !== undefined, "somebody is back");
+    await page.evaluate(() => (location.hash = "#settings"));
+    await isAt(page, "Settings");
+    check((await last()) === undefined, "the settings show no agent");
+    // Whoever has just come here is there, and not if it was only loaded again.
+    // With a clock of its own, which goes on.
+    const other = await (await page.context().browser().newContext()).newPage();
+    await other.goto(`${way.origin}/terminal`);
+    const isThere = () => other.evaluate(() => ((document.hasFocus = () => true), isSomebodyThere()));
+    check(await isThere(), "nobody is said to have come");
+    await other.reload();
+    check(!(await isThere()), "somebody is said to have come");
+  },
 };
 
+const OPEN_TABS = new Set([
+  "terminals_open_in_tabs_of_their_own",
+  "a_middle_click_in_a_moving_overview_opens_no_other_tab",
+  "a_new_terminal_gets_the_tab_that_was_opened_for_it",
+  "without_tabs_a_terminal_is_shown_in_the_page",
+  "an_address_that_is_brought_waits_for_a_click",
+]);
 const name = process.argv[2];
 const run = TESTS[name];
 check(run, `there is no test "${name}"`);
@@ -4428,7 +5218,7 @@ setTimeout(() => {
   console.error(`${name} did not end in time`);
   process.exit(1);
 }, MOST).unref();
-const world = await start();
+const world = await start({ opensTabs: OPEN_TABS.has(name) });
 try {
   await run(world);
   check(world.problems.length === 0, world.problems.join("\n"));

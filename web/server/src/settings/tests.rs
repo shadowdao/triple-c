@@ -47,10 +47,11 @@ fn full(is_first: bool) -> Values {
         git_email: of("ann@example.com", "bob@example.com"),
         time_zone: of("Europe/Berlin", "Asia/Tokyo"),
         agent_messages: Some(is_first),
+        notification_names: Some(is_first),
     }
 }
 
-const ALL: [Key; 13] = [
+const ALL: [Key; 14] = [
     Key::PermissionMode,
     Key::Instructions,
     Key::Tui,
@@ -64,6 +65,7 @@ const ALL: [Key; 13] = [
     Key::GitEmail,
     Key::TimeZone,
     Key::AgentMessages,
+    Key::NotificationNames,
 ];
 
 #[test]

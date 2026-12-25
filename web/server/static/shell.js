@@ -165,6 +165,17 @@
     return true;
   };
 
+  // Whoever signs out is told nothing more in this browser. The service sends
+  // nothing by then, unless the session was over before.
+  const LONGEST_END = 3000;
+  async function endNotifications() {
+    const registration = await navigator.serviceWorker?.getRegistration();
+    if (!registration) return;
+    for (const one of await registration.getNotifications()) one.close();
+    const subscription = await registration.pushManager?.getSubscription();
+    if (subscription && !(await subscription.unsubscribe())) await registration.unregister();
+  }
+
   const button = document.getElementById("sign-out");
 
   async function signOut() {
@@ -177,6 +188,8 @@
       if (!response.ok && response.status !== 401) {
         throw new Error(`/api/sign-out answered ${response.status}`);
       }
+      const isLate = new Promise((resolve) => setTimeout(resolve, LONGEST_END));
+      await Promise.race([endNotifications().catch(console.error), isLate]);
       // The session is over, so the browser must not ask whether to stay.
       globalThis.dropDrafts?.();
       location.assign("/#signed-out");

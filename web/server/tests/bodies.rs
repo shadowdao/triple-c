@@ -23,7 +23,10 @@ use common::machine::soon;
 use common::{add_user, send, Client, Reply, COOKIE, ORIGIN};
 
 /// The routes that take a body, each of which says so in the table.
-const WITH_A_BODY: [(Method, &str); 32] = [
+const WITH_A_BODY: [(Method, &str); 35] = [
+    (Method::POST, "/api/me/devices"),
+    (Method::POST, "/api/me/devices/visit"),
+    (Method::PUT, "/api/me/devices/{id}"),
     (Method::PUT, "/api/users/{id}/blocked"),
     (Method::POST, "/api/teams"),
     (Method::PUT, "/api/teams/{id}"),

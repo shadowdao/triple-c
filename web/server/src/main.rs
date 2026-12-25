@@ -12,7 +12,7 @@ use triple_c_web::crypto::{self, Sealer};
 use triple_c_web::jobs::JobTiming;
 use triple_c_web::machines::{leftover, MachineWork};
 use triple_c_web::{
-    activity, db, jobs, log, platforms, reconcile, reports, routes, serve, AppState,
+    activity, db, jobs, log, platforms, push, reconcile, reports, routes, serve, AppState,
 };
 
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
@@ -77,6 +77,7 @@ async fn run() -> Result<(), String> {
     ));
     tokio::spawn(reconcile::run(state.clone(), state.stopping.clone()));
     tokio::spawn(reports::run(state.clone(), state.stopping.clone()));
+    tokio::spawn(push::run(state.clone(), state.stopping.clone()));
     let app = triple_c_web::app(state.clone());
     let jobs = tokio::spawn(jobs::work(
         state.pool.clone(),
@@ -115,6 +116,9 @@ async fn start() -> Result<(TcpListener, AppState), String> {
     let listen = config.listen;
     let mut state = AppState::new(pool, config).map_err(|e| format!("{e:#}"))?;
     state.installation = installation;
+    // Now, so that a wrong key is no surprise later.
+    let key = state.push.sender(&state.pool, &state.sealer).await;
+    key.map_err(|e| format!("{e:#}"))?;
     let listener = TcpListener::bind(listen)
         .await
         .map_err(|e| format!("cannot listen on {listen}: {e}"))?;
@@ -122,8 +126,8 @@ async fn start() -> Result<(TcpListener, AppState), String> {
     Ok((listener, state))
 }
 
-/// Prunes the activity log, finished jobs, expired sessions and unfinished
-/// sign-ins at start, then once a day. A failure is logged and tried again the
+/// Prunes the activity log, finished jobs, expired sessions, unused
+/// devices and unfinished sign-ins at start, then once a day. A failure is logged and tried again the
 /// next day.
 async fn prune_daily(pool: PgPool, session_max_age: TimeDelta) {
     let mut every_day = tokio::time::interval(DAY);
@@ -142,6 +146,11 @@ async fn prune_daily(pool: PgPool, session_max_age: TimeDelta) {
         match session::prune(&pool, session_max_age, Utc::now()).await {
             Ok(0) => {}
             Ok(removed) => tracing::info!("removed {removed} expired sessions"),
+            Err(e) => tracing::error!("{e:#}"),
+        }
+        match push::devices::prune(&pool, Utc::now()).await {
+            Ok(0) => {}
+            Ok(removed) => tracing::info!("removed {removed} devices that nobody used for long"),
             Err(e) => tracing::error!("{e:#}"),
         }
         match routes::prune_sign_ins(&pool, Utc::now()).await {

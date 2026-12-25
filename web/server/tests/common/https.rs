@@ -18,11 +18,16 @@ use url::Url;
 
 /// A certificate for `name`, its key, and the authority it is from.
 pub fn certificate(name: &str) -> (rcgen::Certificate, KeyPair, String) {
+    certificate_for(&[name])
+}
+
+fn certificate_for(names: &[&str]) -> (rcgen::Certificate, KeyPair, String) {
+    let names: Vec<String> = names.iter().map(|name| name.to_string()).collect();
     let mut ca = CertificateParams::new(Vec::new()).unwrap();
     ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
     let ca = CertifiedIssuer::self_signed(ca, KeyPair::generate().unwrap()).unwrap();
     let key = KeyPair::generate().unwrap();
-    let certificate = CertificateParams::new(vec![name.to_owned()]).unwrap();
+    let certificate = CertificateParams::new(names).unwrap();
     let certificate = certificate.signed_by(&key, &ca).unwrap();
     (certificate, key, ca.pem())
 }
@@ -37,7 +42,12 @@ pub struct Https {
 
 impl Https {
     pub async fn listen() -> Https {
-        let (certificate, key, ca) = certificate("127.0.0.1");
+        Https::listen_as(&["127.0.0.1"]).await
+    }
+
+    /// With a certificate for these names.
+    pub async fn listen_as(names: &[&str]) -> Https {
+        let (certificate, key, ca) = certificate_for(names);
         let key = PrivateKeyDer::from(PrivatePkcs8KeyDer::from(key.serialize_der()));
         let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let tls = ServerConfig::builder_with_provider(provider)

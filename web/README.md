@@ -145,6 +145,7 @@ Setting both is an error, and an empty value counts as unset.
 | `TCW_TRUSTED_PROXIES` | empty | Comma-separated CIDRs of your reverse proxy, whose `X-Forwarded-For` and `X-Forwarded-Proto` are believed. |
 | `TCW_EXTENSION_CHROMIUM_URL` | empty | Where people get [the browser extension](#the-browser-extension) for Chrome, Edge and other Chromium browsers: an `https` address. |
 | `TCW_EXTENSION_FIREFOX_URL` | empty | The same for Firefox. It may be the signed `.xpi` itself. |
+| `TCW_PUSH_HOSTS` | empty | Up to 4 more names of hosts, separated by commas, that [notifications](#an-app-and-notifications) may be sent to, for browsers with a push service of their own. |
 
 At least one of `TCW_ADMIN_GROUP` and `TCW_ADMIN_SUBJECT` must be set. Without
 `TCW_ALLOWED_GROUP` or `TCW_ALLOW_ALL_USERS=true`, only admins can sign in. **An allowed group
@@ -415,6 +416,7 @@ for one system. The narrower one wins, but for instructions, which add up from w
 | `git_name`, `git_email` | for commits |
 | `time_zone` | a name such as `Europe/Berlin` that the system knows |
 | `agent_messages` | `true`, `false`: whether the [overview](#how-the-claude-terminals-are-doing) shows what Claude said last. Unset, it does. Unlike the others, turning it off applies at once, also to open terminals |
+| `notification_names` | `true`, `false`: whether a [notification](#an-app-and-notifications) names the terminal and the system. Unset, it does. Applies at once |
 
 One terminal can also be opened with another permission mode. What nobody set is left to Claude Code; its
 newer versions start in `auto`. `bypassPermissions` is never on unless somebody chooses it: Claude then does
@@ -472,11 +474,12 @@ to break them: whoever uses a system can become root there and undo it. Besides:
 - An enforced name for git counts in terminals and for Claude, until somebody sets the variables or uses
   `git -c` in a shell.
 
-**Going back to a version without `agent_messages`.** That is only the one that brought settings: it cannot
+**Going back to a version without `notification_names` or `agent_messages`.** That is only the one that brought settings: it cannot
 read any that were saved since the update. With the service stopped, run this in the database; it only takes
-that one setting away. Later versions need nothing like it: they ignore settings that they do not know, and
+those two settings away. Later versions need nothing like it: they ignore settings that they do not know, and
 drop them when that level is saved.
-`UPDATE settings SET chosen = chosen - 'agent_messages', enforced = enforced - 'agent_messages';`
+`UPDATE settings SET chosen = chosen - 'agent_messages' - 'notification_names',
+    enforced = enforced - 'agent_messages' - 'notification_names';`
 
 **Going back to a version without these settings.** With the [backup](#backups) from before the update, all
 that was saved since is lost, not only settings. To keep the rest, stop the service, and in the database run
@@ -510,7 +513,7 @@ With `tcw` from [below](#block-a-user), in a file `settings.json` for everybody:
     "instructions": {"value": "Write tests first.", "mode": "enforced"},
     "tui": null, "effort": null, "auto_scroll": null, "focus_view": null, "thinking_summaries": null,
     "recap": null, "prompt_caching_1h": null, "git_name": null, "git_email": null, "time_zone": null,
-    "agent_messages": null}}
+    "agent_messages": null, "notification_names": null}}
 ```
 
 ```sh
@@ -1028,7 +1031,15 @@ use one it takes every key; `Ctrl+Shift+Up` moves to the button that leads back 
 - **What scrolled away while you were not attached is not shown.** Attaching, also after a lost
   connection, shows what is on the terminal's screen at that moment, and what is printed from then
   on.
-- You can be attached to 20 terminals at once, and a system can have 20.
+- You can be attached to 20 terminals at once, and a system can have 20. Each tab with a terminal is one.
+- **In a browser each terminal opens in a tab of its own**, so that Claude Code and a shell can be side by
+  side. The list stays where it is. A second press goes to the tab that is open already. The browser finds
+  only tabs that were opened by a press here: one that came from a middle click, a notification or an address,
+  or that has been to your provider to sign in, is not found, and a second one is attached beside it.
+- In the installed app, in a window narrower than 640 pixels, and where the browser blocks the new tab, the
+  terminal is shown in the same window. Going back leads to the list.
+- A terminal has an address, `/terminal#terminal=SYSTEM/TERMINAL`, which works only for its owner. Loading the
+  tab again, or signing in again in it, leads to the same terminal.
 - The activity log records who created, ended and attached to which terminal, never its name or what
   is in it. Attaching to the same terminal again from the same address within 10 minutes is not
   recorded again, also when the page does it by itself after a lost connection.
@@ -1040,19 +1051,21 @@ hostile one can make it hold as much as it allows. What it allows is bounded for
 
 | | At most | Each holds at most | Together |
 |---|---|---|---|
-| Requests to systems, among them attached terminals | 490 | 1600 KiB: 960 for its stream, 640 for a terminal's way to the browser | 766 MiB |
+| Requests to systems, among them attached terminals | 482 | 1600 KiB: 960 for its stream, 640 for a terminal's way to the browser | 753 MiB |
 | Connections of systems | 300 | 1568 KiB: 1104 for the connection, 464 for its WebSocket | 459 MiB |
 | Bodies of requests | 8 MiB, and 64 KiB without a session | four times its size, with what is made of it | 32 MiB |
 | Terminals that are given more than 16 KiB of secrets, while they start | 4 | 1344 KiB: five times the most there can be, and 64 | 5 MiB |
 | Other connections: those of requests, of whoever only connects, and of WebSockets that have not said what they are or are being closed | 128, and 4 for this machine itself | 176 KiB: 128 for a message in parts, 16 to read, 32 for its task. Headers and an answer on its way take less | 23 MiB |
 | Answers to commands while they are read | one for each processor, for up to 16 | 2 MiB | 32 MiB |
-| What is known of [how the Claude terminals are doing](#how-the-claude-terminals-are-doing) | 5000 terminals | 1.5 KiB | 7 MiB |
+| What is known of [how the Claude terminals are doing](#how-the-claude-terminals-are-doing) | 5000 terminals, and the names of 500 that were just opened | 1.6 KiB, and half a KiB | 8 MiB |
 | Looks at them, until they are judged | 8 | 256 KiB | 2 MiB |
-| Reserve for fragmentation | | a quarter of all the above | 332 MiB |
-| What the kernel holds for the connections of systems, attached terminals and all others | 832 | 320 KiB: 192 to send, 128 received | 260 MiB |
+| [Notifications](#an-app-and-notifications) while they are sent | 12 | 512 KiB: TLS, and the headers of the answer. Nothing else is read of it | 6 MiB |
+| Notifications that wait, and the devices of 16 people while they are looked up | 500 for each of 8 push services | about 100 bytes: neither text nor address. 7 KiB for each device | 1 MiB |
+| Reserve for fragmentation | | a quarter of all the above | 330 MiB |
+| What the kernel holds for the connections of systems, attached terminals, push services and all others | 844 | 320 KiB: 192 to send, 128 received | 264 MiB |
 | Answers to other requests | 128 | 512 KiB, an estimate. A list of secrets can be larger, and is read and sent in parts | 64 MiB |
 | The program itself and its jobs | | an estimate | 64 MiB |
-| **All** | | | **2046 MiB** |
+| **All** | | | **2044 MiB** |
 
 That is below the 2 GiB to which `compose.example.yml` limits the service. It does not compile with
 bounds that add up to more: they are in `server/src/memory.rs` and `server/src/hub.rs`.
@@ -1083,7 +1096,7 @@ bounds that add up to more: they are in `server/src/memory.rs` and `server/src/h
 
 One user can have 80 of the requests to systems at once, on all systems together, and 50 of the
 connections. At most 60 of the 80 can be terminals, which leaves 20 for short calls when 20 terminals
-are attached and as many old ones have not been forgotten yet. Of all 490, at most 400 can be
+are attached and as many old ones have not been forgotten yet. Of all 482, at most 400 can be
 terminals, which is 20 users with 20 each: the rest is kept for short calls, such as listing and ending
 terminals. A user's request bodies can have 1 MiB of the 8, each counted by the most that its route
 takes: 400 KiB for a secret, 256 KiB for a new system and for how one is set up, 64 KiB for everything
@@ -1107,7 +1120,8 @@ limit was in the example, add `mem_limit: 2g` to `web`.
 
 Above your systems, `/terminal` has one line for each of your Claude terminals, those first that need
 somebody. A press opens the terminal. The number in the title of the browser's tab says how many need you,
-or have something that you have not seen yet.
+or have something that you have not seen yet. A tab with a terminal does not have that number: its title
+begins with the terminal's name. It also asks how the others are doing only while you have it before you.
 
 | State | When |
 |---|---|
@@ -1136,6 +1150,11 @@ shown or kept by the service. When it next looks at the system, terminals that a
 down, and what they wrote before is taken out of the system's memory. Terminals that were opened while it
 was off have no message until they are opened anew.
 
+- What the hooks write is in `/dev/shm/triple-c-reports`, which only your account on the system can read. If
+  another account there has taken that name, or if the folder is yours but others may read it, hooks write
+  nothing and the service reads nothing from it: there is a state, but no message and no reason, until that
+  is removed. `ls -ld /dev/shm/triple-c-reports` has to say `drwx------` and your account; if not, remove the
+  folder, and the next hook makes a new one.
 - Terminals from before this version of the service have a state, but no message, and a failure in them looks
   like "Done". Open new ones for both. Systems need no rebuild. After a restart of the service such a terminal
   is "Ready", since nobody saw it at work.
@@ -1149,6 +1168,69 @@ was off have no message until they are opened anew.
   shown.
 - The number in the title is only on this page, not on the one for admins.
 - In the API, `GET /api/agents` gives your own, with a session. It asks no system.
+
+### An app and notifications
+
+The page can be installed as an app: in Chrome and Edge with the button in the address bar, on an iPhone or
+iPad with **Share** > **Add to Home Screen**. It is the same page, in a window of its own. It works only
+while the service can be reached: no page is kept on the device.
+
+Under **Settings** > **This device** each person can turn on notifications for the browser they are using,
+and choose what for: that an agent needs them, and that one is done or has failed. **Send a test** shows
+whether they arrive. A press on a notification goes to the tab with that terminal, or opens one. On an iPhone
+or iPad they work only in the installed app.
+
+- An agent has to be in that state for 10 seconds, and nobody is told twice of the same. What comes within
+  30 seconds comes together: "3 agents need you". That counts all that wait and that you have not seen, also
+  those of the notification before, whose place it takes. One that comes alone is told alone.
+- Nothing comes of a terminal that you have before you: the page is visible and in front, and was used within
+  the last 2 minutes.
+- **A notification passes through the push service of the browser's maker**, such as Google, Apple, Mozilla
+  or Microsoft. It is encrypted for that one browser, and all are of the same few lengths. The push service
+  sees the address of this service's machine, when something is sent, how urgent it is, and a key that is the
+  same for all from here.
+- **It says that an agent needs you or is done, and which one, but never why, nor what Claude said.** A name
+  can be too much for a locked screen as well. **Settings** > **Names in notifications** leaves out the names
+  of terminals and systems, and an admin can enforce that for everybody. A terminal is called what it was
+  named when it was opened, whatever renames it on the system. The service forgets that when it restarts:
+  of terminals that were open then it says "A terminal on notebook". Open a new one to have its name again.
+- **Whoever signs out is told nothing more in that browser**, also of what was on its way in the service.
+  The same goes for all devices of somebody whom an admin signs out or blocks, or whose account here is
+  deleted. A session that only runs out ends nothing: that would be every night. Signing out ends it also
+  then, as long as the browser has the cookie of that session, which proves that it is no stranger.
+  Without it only the browser itself gives up its address, and the service forgets it when the push service
+  next says so. Without a visit from that browser it ends after 60 days. What the push service has already
+  cannot be taken back; it keeps it for 10 minutes at most.
+- **Block whoever leaves your organisation.** The service hears from the provider only when somebody signs in.
+  Until you [block them](#block-a-user), their devices are told for up to 60 days after their last
+  visit, with the names of their terminals and systems, though they cannot sign in any more.
+- Each person can have 10 devices, and sees and removes them there. An admin sees in the activity log that
+  somebody added or removed one, but not which. If somebody else uses that browser with an account of their
+  own, it is told only of theirs: the log then has `lose_device` for whoever had it, and not who has it now.
+- The addresses of browsers are in the database, encrypted with the master key, and so is the key that push
+  services know this service by. If the table `push_key` is lost, everybody has to turn notifications on
+  again. With another master key the service does not start at all.
+
+**The service must reach the push services by HTTPS.** It uses no proxy for that. It sends only to these,
+whatever address a browser gives, only to port 443, never to an address in a private network, and follows no
+redirect:
+
+| Browser | Host | Named by its maker in |
+|---|---|---|
+| Chrome, Edge on some systems, and other Chromium browsers | `fcm.googleapis.com` | [Chromium's source](https://chromium.googlesource.com/chromium/src/+/HEAD/components/push_messaging/push_messaging_constants.cc) |
+| Firefox | `updates.push.services.mozilla.com` | [Mozilla's push service](https://mozilla-services.github.io/autopush-rs/http.html) |
+| Safari | below `push.apple.com` | [Apple's documentation](https://developer.apple.com/documentation/usernotifications/sending-web-push-notifications-in-web-apps-and-browsers) |
+| Edge on Windows | below `notify.windows.com` | [Microsoft's documentation](https://learn.microsoft.com/en-us/windows/apps/develop/notifications/push-notifications/wns-overview) |
+
+A browser with another push service says that it is not one that this service sends to. An admin can add its
+host with `TCW_PUSH_HOSTS`. Chromium builds that are not of the stable channel, for example, use
+`jmt17.google.com`. A host that is added gets no names of people, but it could be told of agents by whoever
+uses such a browser: add only what you trust. It too must have an address on the internet.
+
+If a push service fails, it is asked twice more within a few minutes, and then the notification is dropped.
+If it says how long to wait, it is not asked sooner, but for an hour at most.
+A restart of the service drops those that wait. So look at the page if it matters. The log names the push
+service and its answer, never a device.
 
 ### Finish a sign-in
 
@@ -1779,6 +1861,9 @@ a service, or run the service where it cannot reach Proxmox.
   database says. The service changes nothing on a VM with disks that it does not know, so their files
   have to be saved in Proxmox, from the disk `scsi1`.
 - Blocks, limits, secrets and platforms are as they were then. Set again what has changed.
+- Devices for [notifications](#an-app-and-notifications) that were removed since the backup are back. Most of
+  those browsers have given up their address, and the push service refuses it. To be sure, run
+  `DELETE FROM devices;` in the database before you start the service: then everybody turns them on again.
 - **API tokens revoked since the backup work again**, until they end or their maker's last sign-in is too
   long ago. Revoke them once more.
 
@@ -1826,7 +1911,7 @@ The pages are plain files in `server/static/`, with no build step. `app.css` has
 them, as custom properties that share their names with the desktop app's. `shell.js` is for the top of
 every page for signed-in users; a new part of the service gets a link in that page's `<nav>`.
 `/terminal` has some more, which share their names: `terminal.js` attaches to terminals, `systems.js`
-has the list of systems, `agents.js` the overview of agents above it, `manage.js` has the form for a new one and the settings of one, and
+has the list of systems, `agents.js` the overview of agents above it, `device.js` notifications in this browser, `manage.js` has the form for a new one and the settings of one, and
 `sign-in.js` finishes sign-ins. `/finish` uses that too; its `finish.js` runs before all else, to take
 the address out of the page's. `/extension/privacy` has the text of `extension/STORES.md`, which a test compares. `/admin` has `admin.js`, and uses the helpers of `terminal.js` and
 `manage.js`, so it has every element that `terminal.js` looks for when it starts.

@@ -180,6 +180,23 @@ pub async fn names(
     Ok(names.into_iter().collect())
 }
 
+/// The names of those of these systems that `owner` still has.
+pub(crate) async fn names_of(
+    db: impl PgExecutor<'_>,
+    owner: Uuid,
+    systems: &[SystemId],
+) -> Result<HashMap<SystemId, String>> {
+    let ids: Vec<Uuid> = systems.iter().map(|system| system.0).collect();
+    let names: Vec<(SystemId, String)> =
+        sqlx::query_as("SELECT id, name FROM systems WHERE owner_id = $1 AND id = ANY($2)")
+            .bind(owner)
+            .bind(ids)
+            .fetch_all(db)
+            .await
+            .context("cannot look up the names of systems")?;
+    Ok(names.into_iter().collect())
+}
+
 /// The system with this id, whoever owns it, for an admin who stops or deletes
 /// it, or has it forgotten. **For nothing else**: what is on a system is its owner's alone.
 pub async fn find_for_admin(

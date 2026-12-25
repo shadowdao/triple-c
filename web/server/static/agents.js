@@ -12,13 +12,8 @@ const AGENTS_LATER = 30 * 1000;
 const AGENTS_LONGEST = 120 * 1000;
 // How long the systems wait for the overview, which would move them.
 const LONGEST_BEFORE = 1000;
-// For how long a pointer that does not move keeps the order as it is, and how
-// long after rows have moved a press does not count: it was meant for what was
-// there.
+// For how long a pointer that does not move keeps the order as it is.
 const HOLD = 30 * 1000;
-const MOVED = 500;
-// How far, in px, a pointer may slip between pressing and letting go.
-const SLIP = 10;
 
 const AGENT_STATES = new Map([
   ["needs_you", "Needs you"],
@@ -57,12 +52,36 @@ function ageInWords(since) {
   return `${Math.floor(minutes / (24 * 60))} days`;
 }
 
+// For how long after somebody last did something here they are taken to be there. A
+// page can stay open in front of nobody.
+const STILL_THERE = 2 * 60 * 1000;
+// Whoever has just gone to this page is there; not so if it was loaded again.
+let lastInput = performance.getEntriesByType("navigation")[0]?.type === "navigate" ? performance.now() : -Infinity;
+const noteInput = ({ isTrusted }) => isTrusted && (lastInput = performance.now());
+for (const kind of ["pointerdown", "pointermove", "wheel", "keydown", "focus"]) {
+  window.addEventListener(kind, noteInput, { capture: true, passive: true });
+}
+
 // Asking
+
+const isSomebodyThere = () => !document.hidden && document.hasFocus() && performance.now() - lastInput < STILL_THERE;
+
+// A tab with a terminal shows nothing of the others. It asks only while somebody
+// has it before them, so that they get no notification of it: many can be open.
+const needsAgents = () => !isAtTerminal() || isSomebodyThere();
+
+// Tells the service what somebody has before them, who needs no notification of it.
+function whatIsInFront() {
+  if (!isSomebodyThere()) return {};
+  const [, system, terminal] = shown?.path.match(/^\/api\/systems\/([^/]+)\/terminals\/([^/]+)$/) ?? [];
+  if (terminal) return { "x-in-front": `${system}/${terminal}` };
+  return isWithSystems() ? { "x-in-front": "overview" } : {};
+}
 
 // Nothing but this may be asked by itself here: it is no use of the session.
 async function lookAtAgents() {
   const signal = AbortSignal.timeout(LONGEST_LOOK);
-  const response = await fetch("/api/agents", { cache: "no-store", signal }).catch(() => {
+  const response = await fetch("/api/agents", { cache: "no-store", signal, headers: whatIsInFront() }).catch(() => {
     throw new Error("the service cannot be reached");
   });
   checkVersion(response);
@@ -81,7 +100,7 @@ function planAgents() {
   clearTimeout(agentTimer);
   const usual = document.hidden ? AGENTS_LATER : AGENTS_SOON;
   const wait = Math.min(AGENTS_LONGEST, usual * 2 ** agentFailures);
-  const look = () => (isSignedOut() ? planAgents() : askForAgents());
+  const look = () => (isSignedOut() || !needsAgents() ? planAgents() : askForAgents());
   agentTimer = setTimeout(look, wait * (0.75 + Math.random() / 2));
 }
 
@@ -115,7 +134,10 @@ function showAgents() {
   const open = shown && all.find((agent) => keyOfAgent(agent) === shown.path);
   if (open && open.state !== "needs_you" && isWanted(open)) noteSeen();
   const others = all.filter((agent) => agent.counts && !isWanted(agent)).length;
-  setTitleCount(Math.max(0, (agents?.count ?? 0) - others));
+  // Only on the pages that lead to them. The title of a terminal's tab begins with
+  // its name, by which it is found among others: the same number before each would
+  // say nothing about it.
+  setTitleCount(isAtTerminal() ? 0 : Math.max(0, (agents?.count ?? 0) - others));
   if (isWithSystems()) overview.show();
 }
 
@@ -130,20 +152,13 @@ function agentIsSeen(path) {
 // The overview
 
 function openAgent({ system, system_name, terminal, name }) {
-  mayLeave(() =>
-    openTerminal(
-      `/api/systems/${encodeURIComponent(system)}/terminals/${encodeURIComponent(terminal)}`,
-      name ?? "Unnamed",
-      `${kindName("claude")} on ${system_name}`,
-      { id: system, name: system_name },
-    ),
-  );
+  goToTerminal({ id: terminal, name, kind: "claude", system: { id: system, name: system_name } });
 }
 
-function addAgentRow() {
+function addAgentRow({ system: id, terminal }) {
   const item = document.createElement("li");
-  // What a press does is said for the whole list: see `addOverview`.
-  const row = addedButton(item, "", "agent-row", () => {});
+  const row = addTerminalLink(item, id, terminal, "agent-row");
+  row.open = () => openAgent(item.agent);
   item.row = row;
   // The spaces are for those who hear it. A name can be in any script, and must
   // not turn round what is beside it.
@@ -198,9 +213,6 @@ function addOverview(place, mine) {
   let told = null;
   let pointerAt = -Infinity;
   let holdTimer = 0;
-  // When rows that were there last got another place, for whatever reason.
-  let movedAt = -Infinity;
-  let pressed = null;
 
   const isHeld = () => performance.now() - pointerAt < HOLD;
   const hold = () => {
@@ -216,34 +228,7 @@ function addOverview(place, mine) {
   };
   for (const kind of ["pointerenter", "pointermove", "pointerdown"]) list.addEventListener(kind, hold);
   for (const kind of ["pointerleave", "pointercancel"]) list.addEventListener(kind, letGo);
-  // It lets go elsewhere. A finger leaves the list before each click.
-  list.addEventListener("pointercancel", () => (pressed = null));
-  list.addEventListener("pointerleave", ({ pointerType }) => {
-    if (pointerType === "mouse") pressed = null;
-  });
-
-  // Rows can move between the press and the click, which then belongs to another
-  // row, or to the list if there are two. What was pressed is what is opened.
-  list.addEventListener("pointerdown", ({ target, clientX, clientY }) => {
-    const item = target.closest("li");
-    pressed = item && { agent: item.agent, item, clientX, clientY, at: performance.now() };
-  });
-  list.addEventListener("click", ({ target, detail, clientX, clientY }) => {
-    const item = target.closest("li");
-    const press = pressed;
-    pressed = null;
-    // A key, for the row that has the focus wherever it is.
-    if (detail === 0) return item && openAgent(item.agent);
-    // One without a press comes from a program that helps somebody to click.
-    const { agent, at } = press ?? { agent: item?.agent, at: performance.now() };
-    if (!agent) return;
-    // Whoever goes elsewhere before letting go has thought better of it.
-    const isElsewhere = press && Math.hypot(clientX - press.clientX, clientY - press.clientY) > SLIP;
-    if (isElsewhere && item !== press.item) return;
-    // What moved after the press was no reason for it.
-    if (at >= movedAt && at - movedAt < MOVED && isTooSoon(item?.row ?? list, performance.now())) return;
-    openAgent(agent);
-  });
+  addPresses(list);
 
   // While a pointer is on the list nothing changes its place: what is new comes
   // last, and what is gone stays, and says so.
@@ -263,7 +248,7 @@ function addOverview(place, mine) {
     }
     found.forEach((agent, index) => {
       const key = keyOfAgent(agent);
-      const one = rows.get(key) ?? addAgentRow();
+      const one = rows.get(key) ?? addAgentRow(agent);
       rows.set(key, one);
       one.update(agent);
       if (!one.item.parentNode) list.append(one.item);
@@ -283,19 +268,8 @@ function addOverview(place, mine) {
     told = new Map(found.map((agent) => [keyOfAgent(agent), agent.change]));
   };
 
-  // Where the rows are that can be seen.
-  const placesOf = () => {
-    const seen = [...rows.values()].filter(({ item }) => item.offsetParent !== null);
-    return new Map(seen.map(({ item }) => [item, item.offsetTop]));
-  };
-
   function show() {
-    if (listing !== mine) return;
-    const before = placesOf();
-    draw();
-    const now = placesOf();
-    // Also if one above got higher, or an error is said above them all.
-    for (const [item, top] of before) if (now.has(item) && now.get(item) !== top) movedAt = performance.now();
+    if (listing === mine) noteMoves(draw);
   }
 
   function draw() {

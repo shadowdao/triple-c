@@ -30,7 +30,7 @@ pub const MOST_PER_USER: usize = 50;
 pub const MOST_CONNECTIONS: usize = 300;
 /// How many streams for requests there can be in all, on all connections, with
 /// those that were given up and that their connection has not forgotten yet.
-pub const MOST_STREAMS: usize = 490;
+pub const MOST_STREAMS: usize = 482;
 /// How many of them can be on connections of one user.
 pub const MOST_STREAMS_PER_USER: usize = 80;
 /// How many of the streams can be for terminals. The rest is kept for short

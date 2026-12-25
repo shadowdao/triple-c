@@ -211,6 +211,10 @@ pub async fn create(
         let backend_problem = given.backend_problem;
         let git_problem = git_access::sync(&agent, &given.git).await?;
         let settings_problem = given.settings.put(&agent, &mut given.env).await?;
+        if kind == Kind::Claude {
+            let now = Utc::now();
+            state.reports.opens(system.id, terminal, &name, now);
+        }
         let created = terminals::create(&agent, terminal, kind, &name, &given).await;
         // An admin may have changed the rules since they were looked up.
         let created = match created {

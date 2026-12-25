@@ -1103,8 +1103,24 @@ struct Folder(PathBuf);
 impl Folder {
     fn new() -> Folder {
         let path = std::env::temp_dir().join(format!("tcw-look-{}", Uuid::new_v4().simple()));
-        std::fs::create_dir(&path).unwrap();
+        Self::only_for_us(&path);
         Folder(path)
+    }
+
+    /// As the hooks make theirs, or neither they nor the look would use it.
+    fn only_for_us(path: &Path) {
+        let mut folder = std::fs::DirBuilder::new();
+        std::os::unix::fs::DirBuilderExt::mode(&mut folder, 0o700);
+        folder.recursive(true).create(path).unwrap();
+    }
+
+    /// With this program before those of the system.
+    fn program(&self, name: &str, does: &str) {
+        let program = self.0.join("bin").join(name);
+        std::fs::create_dir_all(self.0.join("bin")).unwrap();
+        std::fs::write(&program, format!("#!/bin/sh\n{does}\n")).unwrap();
+        let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+        std::fs::set_permissions(&program, mode).unwrap();
     }
 }
 
@@ -1120,6 +1136,17 @@ fn look_with(tmux: &str, messages: &str) -> (Option<String>, Vec<u128>) {
     look_in(&Folder::new(), tmux, messages, "")
 }
 
+/// The socket of a terminal there.
+fn socket_of(folder: &Folder, n: u128) -> std::os::unix::net::UnixListener {
+    let user = Command::new("id").arg("-u").output().unwrap().stdout;
+    let user = String::from_utf8(user).unwrap();
+    let sockets = folder.0.join("tmp").join(format!("tmux-{}", user.trim()));
+    std::fs::create_dir_all(&sockets).unwrap();
+    let socket = sockets.join(format!("triple-c-{}", id(n).0));
+    let _ = std::fs::remove_file(&socket);
+    std::os::unix::net::UnixListener::bind(socket).unwrap()
+}
+
 /// The same in this folder, where each report says `report`.
 fn look_in(
     folder: &Folder,
@@ -1127,42 +1154,51 @@ fn look_in(
     messages: &str,
     report: &str,
 ) -> (Option<String>, Vec<u128>) {
+    look_at(folder, tmux, messages, report, &[])
+}
+
+/// The same with terminals whose tmux hung before.
+fn look_at(
+    folder: &Folder,
+    tmux: &str,
+    messages: &str,
+    report: &str,
+    hung: &[TerminalId],
+) -> (Option<String>, Vec<u128>) {
     let path = |name: &str| folder.0.join(name);
-    for name in ["bin", "reports", "tmp"] {
-        std::fs::create_dir_all(path(name)).unwrap();
-    }
-    let user = Command::new("id").arg("-u").output().unwrap().stdout;
-    let sockets = path("tmp").join(format!("tmux-{}", String::from_utf8(user).unwrap().trim()));
-    std::fs::create_dir(&sockets).unwrap();
-    let mut bound = Vec::new();
-    for n in [1, 2] {
-        let socket = sockets.join(format!("triple-c-{}", id(n).0));
-        bound.push(std::os::unix::net::UnixListener::bind(socket).unwrap());
-    }
+    Folder::only_for_us(&path("reports"));
+    let _sockets = [1, 2].map(|n| socket_of(folder, n));
     for n in [1, 2, 3] {
         std::fs::write(path("reports").join(id(n).0.to_string()), report).unwrap();
     }
-    for (name, does) in [("tmux", tmux), ("claude", "echo '[]'")] {
-        std::fs::write(path("bin").join(name), format!("#!/bin/sh\n{does}\n")).unwrap();
-        let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
-        std::fs::set_permissions(path("bin").join(name), mode).unwrap();
+    let said = look_only(folder, tmux, messages, hung);
+    if messages == "off" {
+        let made = std::fs::metadata(path("reports").join("off")).unwrap();
+        let mode = std::os::unix::fs::PermissionsExt::mode(&made.permissions());
+        assert_eq!(mode & 0o777, 0o600);
     }
+    let is_there = |n: &u128| path("reports").join(id(*n).0.to_string()).exists();
+    (said, [1, 2, 3].into_iter().filter(is_there).collect())
+}
+
+/// Only the look, at what is there.
+fn look_only(folder: &Folder, tmux: &str, messages: &str, hung: &[TerminalId]) -> Option<String> {
+    let path = |name: &str| folder.0.join(name);
+    folder.program("tmux", tmux);
+    folder.program("claude", "echo '[]'");
     let script = include_str!("look.sh").replace(REPORTS, path("reports").to_str().unwrap());
     let paths = format!("{}:/usr/bin:/bin", path("bin").display());
+    let hung: Vec<String> = hung.iter().map(|id| id.0.to_string()).collect();
+    let hung = hung.join(" ");
     let done = Command::new("sh")
-        .args(["-c", &script, "triple-c-look", messages])
+        .args(["-c", &script, "triple-c-look", messages, &hung])
         .env("PATH", paths)
         .env("TMUX_TMPDIR", path("tmp"))
         .output()
         .unwrap();
     assert_eq!(String::from_utf8_lossy(&done.stderr), "");
-    if messages == "off" {
-        assert!(path("reports").join("off").exists());
-    }
-    let is_there = |n: &u128| path("reports").join(id(*n).0.to_string()).exists();
     let said = String::from_utf8(done.stdout).unwrap();
-    let said = done.status.success().then_some(said);
-    (said, [1, 2, 3].into_iter().filter(is_there).collect())
+    done.status.success().then_some(said)
 }
 
 /// What the script itself prints and leaves: that the service would show nothing
@@ -1215,6 +1251,217 @@ fn a_message_that_stays_there_is_not_told_either() {
         said.contains("\"at\":5") && !said.contains("SECRET"),
         "{said}"
     );
+}
+
+/// Nor does anything stay that a message cannot be taken out of.
+#[test]
+fn what_a_message_cannot_be_taken_out_of_is_deleted_when_they_are_off() {
+    if !Path::new("/usr/bin/jq").exists() {
+        return;
+    }
+    let me = std::process::id();
+    // Above any process there can be.
+    let gone = 1 << 30;
+    for (messages, is_off) in [("on", false), ("off", true), ("as before", false)] {
+        let folder = Folder::new();
+        let reports = folder.0.join("reports");
+        Folder::only_for_us(&reports);
+        let elsewhere = folder.0.join("elsewhere");
+        let report = "{\"message\":\"SECRET\"}\n";
+        std::fs::write(&elsewhere, report).unwrap();
+        let [link, pipe, killed, writing] = [
+            id(4).0.to_string(),
+            id(5).0.to_string(),
+            format!(".{}.{gone}", id(1).0),
+            format!(".{}.{me}", id(1).0),
+        ]
+        .map(|name| reports.join(name));
+        std::os::unix::fs::symlink(&elsewhere, &link).unwrap();
+        let made = Command::new("mkfifo").arg(&pipe).status().unwrap();
+        assert!(made.success());
+        for file in [&killed, &writing] {
+            std::fs::write(file, report).unwrap();
+        }
+        // Or they would go because their terminals are gone.
+        let _sockets = [4, 5].map(|n| socket_of(&folder, n));
+        let broken = "{\"v\":1,\"message\":\"SECRET\n";
+        look_in(&folder, "exit 1", messages, broken);
+        let is_there = |path: &Path| std::fs::symlink_metadata(path).is_ok();
+        // What nobody can have written into stays.
+        assert!(is_there(&pipe), "{messages}");
+        for file in [&link, &killed] {
+            assert_eq!(is_there(file), !is_off, "{messages}: {file:?}");
+        }
+        for n in [1, 2] {
+            let file = reports.join(id(n).0.to_string());
+            assert_eq!(is_there(&file), !is_off, "{messages}: {n}");
+        }
+        // Its hook will put it in its place, and has seen that they are off.
+        assert!(is_there(&writing), "{messages}");
+        assert_eq!(std::fs::read_to_string(&elsewhere).unwrap(), report);
+    }
+}
+
+/// Names that no hook uses, and folders, which only go if they are empty.
+#[test]
+fn a_look_deletes_only_files_and_empty_folders() {
+    for messages in ["as before", "off"] {
+        let folder = Folder::new();
+        let reports = folder.0.join("reports");
+        let full = reports.join(id(8).0.to_string());
+        Folder::only_for_us(&full);
+        std::fs::write(full.join("kept"), "").unwrap();
+        Folder::only_for_us(&reports.join(id(9).0.to_string()));
+        std::fs::write(folder.0.join("outside"), "").unwrap();
+        for name in ["-rf", "--help", "a b", "*"] {
+            std::fs::write(reports.join(name), "").unwrap();
+        }
+        let hidden = reports.join("..x");
+        Folder::only_for_us(&hidden);
+        std::fs::write(hidden.join("kept"), "").unwrap();
+        look_in(&folder, "exit 1", messages, "{}\n");
+        assert!(full.join("kept").exists(), "{messages}");
+        assert!(hidden.join("kept").exists(), "{messages}");
+        assert!(folder.0.join("outside").exists(), "{messages}");
+        let left = std::fs::read_dir(&reports).unwrap();
+        let mut left: Vec<_> = left.map(|one| one.unwrap().file_name()).collect();
+        left.retain(|name| name != "off");
+        // The full ones, and the reports of the two terminals.
+        assert_eq!(left.len(), 4, "{messages}: {left:?}");
+    }
+}
+
+/// Everybody can make a folder of that name, or a link. Neither the look nor a
+/// hook uses one that is not this user's alone, and what Claude Code says is told
+/// all the same.
+#[test]
+fn a_folder_that_somebody_else_can_use_is_left_alone() {
+    let report = "{\"v\":1,\"event\":\"Stop\",\"at\":5,\"message\":\"SECRET\"}\n";
+    let tmux = "printf 'claude\\t1\\t1766500000\\t\\tx\\n'";
+    let open = |path: &Path, mode| {
+        let mode = std::os::unix::fs::PermissionsExt::from_mode(mode);
+        std::fs::set_permissions(path, mode).unwrap();
+    };
+    for (what, is_used) in [
+        ("ours", true),
+        ("a link", false),
+        ("somebody else's", false),
+        ("for the group", false),
+        ("for all", false),
+    ] {
+        for messages in ["on", "off", "as before"] {
+            let folder = Folder::new();
+            let reports = folder.0.join("reports");
+            let real = match what {
+                "a link" => folder.0.join("real"),
+                _ => reports.clone(),
+            };
+            Folder::only_for_us(&real);
+            match what {
+                "a link" => std::os::unix::fs::symlink(&real, &reports).unwrap(),
+                "somebody else's" => {
+                    folder.program("stat", "echo \"$(($(/usr/bin/id -u) + 1)) 700\"");
+                }
+                "for the group" => open(&real, 0o720),
+                "for all" => open(&real, 0o1777),
+                _ => {}
+            }
+            let _socket = socket_of(&folder, 1);
+            // One of a terminal that is gone, and one that a killed hook left.
+            let there = [
+                id(1).0.to_string(),
+                id(3).0.to_string(),
+                format!(".{}.{}", id(1).0, 1 << 30),
+            ]
+            .map(|name| real.join(name));
+            for file in &there {
+                std::fs::write(file, report).unwrap();
+            }
+            let has_all = || {
+                let is_same = |file| std::fs::read_to_string(file).is_ok_and(|now| now == report);
+                there.iter().all(is_same) && std::fs::read_dir(&real).unwrap().count() == 3
+            };
+            // On a busy machine tmux can take more than its second.
+            let mut looks = (0..60).map(|_| look_only(&folder, tmux, messages, &[]).unwrap());
+            let said = looks.find(|said| said.contains("\nP\t")).unwrap();
+            assert!(said.contains("\nA\t"), "{what}, {messages}: {said}");
+            assert_eq!(has_all(), !is_used, "{what}, {messages}");
+            if !is_used {
+                assert!(!said.contains("\nR\t"), "{what}, {messages}: {said}");
+            }
+        }
+        // And a hook.
+        if !Path::new("/usr/bin/jq").exists() {
+            continue;
+        }
+        let folder = Folder::new();
+        let reports = folder.0.join("reports");
+        let real = folder.0.join("real");
+        match what {
+            "a link" => {
+                Folder::only_for_us(&real);
+                std::os::unix::fs::symlink(&real, &reports).unwrap();
+            }
+            "somebody else's" => {
+                Folder::only_for_us(&reports);
+                folder.program("stat", "echo \"$(($(/usr/bin/id -u) + 1)) 700\"");
+            }
+            "for the group" | "for all" => {
+                Folder::only_for_us(&reports);
+                open(&reports, if what == "for all" { 0o1777 } else { 0o720 });
+            }
+            // It makes its own.
+            _ => {}
+        }
+        let input = json!({ "hook_event_name": "Stop", "last_assistant_message": "SECRET" });
+        let bin = folder.0.join("bin");
+        let mut wrote = false;
+        for _ in 0..if is_used { 60 } else { 3 } {
+            let ran = run_hook_with(&reports, id(1), true, &input.to_string(), Some(&bin));
+            assert_eq!((&*ran.0, ran.1), ("", 0), "{what}");
+            wrote = std::fs::read_dir(&reports).unwrap().count() > 0;
+            if wrote {
+                break;
+            }
+        }
+        assert_eq!(wrote, is_used, "{what}");
+    }
+}
+
+/// Two that hang use up the time: the others have their turn with the next look,
+/// and each that hangs is asked again some time.
+#[test]
+fn terminals_that_hang_do_not_keep_others_from_being_asked() {
+    let folder = Folder::new();
+    let _sockets: Vec<_> = (3..=6).map(|n| socket_of(&folder, n)).collect();
+    // The first three hang.
+    let tmux =
+        "case $2 in *[123]) exec sleep 30 ;; esac; printf 'claude\\t1\\t1766500000\\t\\tx\\n'";
+    let world = World::new();
+    let mut hung = Vec::new();
+    let mut answered = HashSet::new();
+    let count = |hung: &[TerminalId], n| hung.iter().filter(|one| **one == id(n)).count();
+    // On a busy machine the others can take more than their second too, and then the
+    // questions there are go round among more.
+    for at in 0..40 {
+        if (1..=3).all(|n| count(&hung, n) >= 3) && (4..=6).all(|n| answered.contains(&id(n))) {
+            break;
+        }
+        let order = world.reports.hung(system(1));
+        let (said, _) = look_at(&folder, tmux, "as before", "", &order);
+        let look = look::read(&said.unwrap()).unwrap();
+        assert_eq!(look.terminals.len() + look.stuck.len(), 6);
+        hung.extend(look.hung.clone());
+        answered.extend(look.terminals.keys().copied());
+        world.look(at * 20, look);
+    }
+    for n in 4..=6 {
+        assert!(answered.contains(&id(n)), "{n} was never asked");
+    }
+    for n in 1..=3 {
+        let count = count(&hung, n);
+        assert!(count >= 3, "{n} was asked {count} times");
+    }
 }
 
 /// What a hook says at the same moment is newer than what is being cleaned.
@@ -1336,10 +1583,24 @@ fn run_hook(
     with_messages: bool,
     input: &str,
 ) -> (String, i32, Value) {
+    run_hook_with(d, terminal, with_messages, input, None)
+}
+
+/// The same with the programs in `bin` before those of the system.
+fn run_hook_with(
+    d: &Path,
+    terminal: TerminalId,
+    with_messages: bool,
+    input: &str,
+    bin: Option<&Path>,
+) -> (String, i32, Value) {
     let mut settings = Map::new();
     add_hooks(&mut settings, terminal, with_messages);
     let command = &settings["hooks"]["Stop"][0]["hooks"][0]["command"];
-    let command = command.as_str().unwrap();
+    let mut command = command.as_str().unwrap().to_owned();
+    if let Some(bin) = bin {
+        command = command.replace("PATH=", &format!("PATH={}:", bin.display()));
+    }
     let mut hook = Command::new("/bin/sh")
         .args(["-c", &command.replace(REPORTS, d.to_str().unwrap())])
         .stdin(Stdio::piped())
@@ -1404,4 +1665,486 @@ fn a_hook_prints_nothing_and_always_ends_well() {
     // Turned off since the terminal was opened.
     std::fs::write(folder.0.join("off"), "").unwrap();
     assert_eq!(left(true, &long)["message"], "");
+}
+
+impl World {
+    /// What its owner is told now, by batches.
+    fn told_as(&self, at: i64, wants: (bool, bool)) -> Option<Batch> {
+        let all = [connected(1, OWNER, 1)];
+        let with_news = self.reports.with_news(&all, after(at), &self.timing);
+        assert!(with_news.is_empty() || with_news == [OWNER]);
+        let told = self
+            .reports
+            .tell(OWNER, wants, &all, after(at), &self.timing);
+        assert!(told.is_none() || !with_news.is_empty());
+        told
+    }
+
+    fn still(&self, at: i64, batch: Batch) -> Vec<Item> {
+        let all = [connected(1, OWNER, 1)];
+        let batches = batch.number..=batch.number;
+        self.reports
+            .still(OWNER, &batches, &all, after(at), &self.timing)
+    }
+
+    fn told(&self, at: i64) -> Vec<Kind> {
+        let all = [connected(1, OWNER, 1)];
+        // As the sender does it, which asks first who is to be told anything.
+        if self
+            .reports
+            .with_news(&all, after(at), &self.timing)
+            .is_empty()
+        {
+            return Vec::new();
+        }
+        let batch = self.told_as(at, (true, true)).unwrap();
+        self.still(at, batch).iter().map(|item| item.kind).collect()
+    }
+
+    fn working() -> World {
+        let world = World::new();
+        world.look(0, says(0, BUSY, None));
+        world
+    }
+}
+
+/// One that asks since `since`.
+fn asks(at: i64, since: i64) -> Look {
+    let mut look = says(at, ASKS, None);
+    let since = NOW - 3_600_000 + since * 1000;
+    look.answers.as_mut().unwrap()[0].waits_since = Some(since);
+    look
+}
+
+#[test]
+fn a_question_that_holds_is_told_once() {
+    let world = World::working();
+    world.look(20, asks(20, 19));
+    assert_eq!(world.told(20), []);
+    // Time alone does not say that it holds.
+    assert_eq!(world.told(35), []);
+    world.look(30, asks(30, 19));
+    assert_eq!(world.told(30), [Kind::NeedsYou]);
+    for at in [31, 70, 300] {
+        world.look(at, asks(at, 19));
+        assert_eq!(world.told(at), [], "{at}");
+    }
+    // A look that does not say since when is no other question.
+    world.look(310, says(310, ASKS, None));
+    world.look(330, says(330, ASKS, None));
+    assert_eq!(world.told(330), []);
+    // Another one is, also if nobody saw the first answered.
+    world.look(400, asks(400, 385));
+    assert_eq!(world.told(400), [Kind::NeedsYou]);
+}
+
+#[test]
+fn a_question_that_is_answered_at_once_is_not_told() {
+    let world = World::working();
+    world.look(20, asks(20, 19));
+    world.look(28, says(28, BUSY, None));
+    world.look(38, says(38, BUSY, None));
+    assert_eq!(world.told(38), []);
+    // Nor is what was told before if a look sees it again.
+    world.look(40, asks(40, 30));
+    assert_eq!(world.told(40), [Kind::NeedsYou]);
+    world.look(80, says(80, BUSY, None));
+    world.look(90, asks(90, 30));
+    world.look(110, asks(110, 30));
+    assert_eq!(world.told(110), []);
+}
+
+/// It may be answered while its notification waits to be sent.
+#[test]
+fn what_is_over_is_not_sent_any_more() {
+    let world = World::working();
+    let batch = |at: i64| {
+        world.look(at, asks(at, at - 15));
+        let batch = world.told_as(at, (true, true)).unwrap();
+        assert_eq!(world.still(at, batch).len(), 1);
+        batch
+    };
+    let first = batch(20);
+    world.look(25, says(25, BUSY, None));
+    assert_eq!(world.still(25, first), []);
+    // Another question is another thing to tell.
+    let second = batch(100);
+    assert_eq!(world.still(100, first), []);
+    // Nobody knows how it is.
+    for at in [110, 120, 130] {
+        world.result(at, Err(AgentError::TimedOut));
+    }
+    assert_eq!(world.still(130, second), []);
+    let third = batch(200);
+    assert_eq!(world.still(100 + 1000, third), [], "an old answer");
+    // It is on another connection now, on which nobody has asked it.
+    let other = [connected(1, OWNER, 2)];
+    let batches = third.number..=third.number;
+    let still = |all: &[Connected]| {
+        world
+            .reports
+            .still(OWNER, &batches, all, after(201), &world.timing)
+    };
+    assert_eq!(still(&other), []);
+    assert_eq!(still(&[]), []);
+    assert_eq!(still(&[connected(1, OWNER, 1)]).len(), 1);
+    // Not for anybody else.
+    let all = [connected(1, OWNER, 1)];
+    let other = world.reports.still(
+        Uuid::from_u128(5),
+        &batches,
+        &all,
+        after(201),
+        &world.timing,
+    );
+    assert_eq!(other, []);
+    // The terminal is gone.
+    world.look(210, look::read(&format!("N\t{NOW}\n")).unwrap());
+    assert_eq!(world.still(210, third), []);
+    let last = batch(300);
+    world.reports.closed(system(1), id(1));
+    assert_eq!(world.still(300, last), []);
+}
+
+#[test]
+fn an_end_is_told_whether_or_not_hooks_say_how_it_was() {
+    for (event, expected) in [
+        (Some("Stop"), Kind::Done),
+        (Some("StopFailure"), Kind::Failed),
+        (None, Kind::Done),
+    ] {
+        let world = World::working();
+        let hook = event.map(|event| (event, 5));
+        world.look(10, says(10, IDLE, hook));
+        world.look(20, says(20, IDLE, hook));
+        assert_eq!(world.told(20), [expected], "{event:?}");
+        // The hook of a busy system comes later.
+        world.look(60, says(60, IDLE, hook.or(Some(("Stop", 5)))));
+        world.look(80, says(80, IDLE, hook.or(Some(("Stop", 5)))));
+        assert_eq!(world.told(80), [], "{event:?}");
+    }
+}
+
+/// Whoever is not needed is not told: it was interrupted, or is at work.
+#[test]
+fn nothing_else_is_told() {
+    let world = World::working();
+    for at in [10, 20, 30] {
+        world.look(at, says(at, IDLE, Some(("Interrupt", 5))));
+        assert_eq!(world.told(at), []);
+    }
+    for at in [40, 50] {
+        world.look(at, says(at, BUSY, None));
+        assert_eq!(world.told(at), []);
+    }
+}
+
+/// The service before this one has told of it.
+#[test]
+fn after_a_restart_nothing_old_is_told() {
+    let fresh = |first: Look, second: Look| {
+        let world = World::new();
+        world.look(0, first);
+        world.look(20, second);
+        world.told(20)
+    };
+    let done = |at, ended| says(at, IDLE, Some(("Stop", ended)));
+    assert_eq!(fresh(done(0, -5), done(20, -5)), []);
+    assert_eq!(fresh(asks(0, -5), asks(20, -5)), []);
+    // Nobody knows since when.
+    assert_eq!(fresh(says(0, ASKS, None), says(20, ASKS, None)), []);
+    assert_eq!(fresh(done(0, -5), done(20, 6)), [Kind::Done]);
+    // The first look said nothing: that does not make it new.
+    let late = "124	";
+    let world = World::new();
+    world.look(0, says(0, late, None));
+    world.look(20, asks(20, -5));
+    world.look(40, asks(40, -5));
+    assert_eq!(world.told(40), []);
+    // It is seen for the first time, and has ended since the service began.
+    let world = World::new();
+    world.result(0, Err(AgentError::TimedOut));
+    world.look(20, done(20, 5));
+    assert_eq!(world.told(20), [Kind::Done]);
+    // And that a long time ago: it may have been told before the system was away.
+    let world = World::new();
+    world.result(0, Err(AgentError::TimedOut));
+    world.look(2000, done(2000, 5));
+    world.look(2020, done(2020, 5));
+    assert_eq!(world.told(2020), []);
+}
+
+#[test]
+fn whoever_has_it_before_them_is_not_told() {
+    let here = Front::Terminal(system(1), id(1));
+    let elsewhere = [
+        Front::Terminal(system(1), id(2)),
+        Front::Terminal(system(2), id(1)),
+    ];
+    let front = |world: &World, at, front| {
+        world
+            .reports
+            .in_front(OWNER, front, after(at), &world.timing);
+    };
+    for seen in [Front::Overview, here] {
+        // While it was so.
+        let world = World::working();
+        world.look(20, asks(20, 15));
+        front(&world, 22, seen);
+        world.look(60, asks(60, 15));
+        assert_eq!(world.told(60), [], "{seen:?}");
+        // Another page of theirs does not change that.
+        let world = World::working();
+        front(&world, 19, seen);
+        world.look(20, asks(20, 5));
+        front(&world, 20, elsewhere[0]);
+        // Before: they may still be there, until the page says so no more.
+        assert_eq!(world.told(21), [], "{seen:?}");
+        world.look(38, asks(38, 5));
+        assert_eq!(world.told(38), [], "{seen:?}");
+        world.look(39, asks(39, 5));
+        assert_eq!(world.told(39), [Kind::NeedsYou], "{seen:?}");
+        // While it waited to be sent.
+        let world = World::working();
+        world.look(20, asks(20, 5));
+        let batch = world.told_as(20, (true, true)).unwrap();
+        front(&world, 21, seen);
+        assert_eq!(world.still(21, batch), []);
+        // That is over with the next question.
+        world.look(100, asks(100, 80));
+        assert_eq!(world.told(100), [Kind::NeedsYou]);
+    }
+    for other in elsewhere {
+        let world = World::working();
+        front(&world, 19, other);
+        world.look(20, asks(20, 5));
+        front(&world, 20, other);
+        assert_eq!(world.told(20), [Kind::NeedsYou], "{other:?}");
+    }
+    // Somebody else's page.
+    let world = World::working();
+    world.look(20, asks(20, 5));
+    let other = Uuid::from_u128(5);
+    world
+        .reports
+        .in_front(other, Front::Overview, after(20), &world.timing);
+    assert_eq!(world.told(20), [Kind::NeedsYou]);
+}
+
+#[test]
+fn what_is_before_somebody_is_read_strictly() {
+    let (one, two) = (system(1).0, id(2).0);
+    assert_eq!(Front::read("overview"), Some(Front::Overview));
+    let expected = Front::Terminal(system(1), id(2));
+    assert_eq!(Front::read(&format!("{one}/{two}")), Some(expected));
+    for text in [
+        "",
+        "/",
+        "Overview",
+        "x/y",
+        &one.to_string(),
+        &format!("{one}/{two}/"),
+    ] {
+        assert_eq!(Front::read(text), None, "{text}");
+    }
+}
+
+/// A system that changes all the time cannot make a phone ring all the time.
+#[test]
+fn nobody_is_told_more_often_than_every_half_minute() {
+    let world = World::working();
+    let mut told = Vec::new();
+    for at in 10..310 {
+        // Another question each second, and each since long.
+        world.look(at, asks(at, at - 20));
+        if !world.told(at).is_empty() {
+            told.push(at);
+        }
+    }
+    assert_eq!(told.len(), 10);
+    assert!(told.windows(2).all(|two| two[1] - two[0] == 30), "{told:?}");
+}
+
+/// The one that nobody wants to hear of does not use up the half minute.
+#[test]
+fn only_what_a_device_wants_is_told() {
+    let world = World::working();
+    world.look(20, says(20, IDLE, Some(("Stop", 5))));
+    assert_eq!(world.told_as(20, (true, false)), None);
+    // It is not told later either, when somebody turns that on.
+    assert_eq!(world.told_as(21, (true, true)), None);
+    world.look(40, asks(40, 25));
+    let batch = world.told_as(40, (true, false)).unwrap();
+    assert_eq!((batch.needs_you, batch.ended), (true, false));
+}
+
+#[test]
+fn what_is_to_be_told_is_looked_at_again_soon() {
+    let world = World::working();
+    let one = connected(1, OWNER, 1);
+    let next = |from: i64| {
+        let is_due = |at: &i64| {
+            let due = world.reports.due(&[one], after(*at), &world.timing);
+            !due.is_empty()
+        };
+        (from..from + 1000).find(is_due).unwrap()
+    };
+    let answer = |at, look| {
+        let result = Ok((look, true));
+        world
+            .reports
+            .looked(one.system, result, QUICKLY, after(at), &world.timing);
+    };
+    assert_eq!(next(0), 30);
+    answer(30, asks(30, 29));
+    // Once it can be told.
+    assert_eq!(next(30), 40);
+    answer(40, asks(40, 29));
+    // While it waits, since it could be answered.
+    assert_eq!(next(40), 50);
+    answer(50, asks(50, 29));
+    assert_eq!(world.told(50), [Kind::NeedsYou]);
+    assert_eq!(next(50), 80);
+}
+
+/// The next look may not be able to say how it is, and the one after that. That is
+/// no reason to ask such a system all the time.
+#[test]
+fn what_nobody_can_say_any_more_is_not_asked_for_all_the_time() {
+    let looks = |tells: fn(i64) -> bool| {
+        let world = World::working();
+        let one = connected(1, OWNER, 1);
+        world.look(20, asks(20, 19));
+        let mut looks = Vec::new();
+        for at in 21..621 {
+            if world
+                .reports
+                .due(&[one], after(at), &world.timing)
+                .is_empty()
+            {
+                continue;
+            }
+            looks.push(at);
+            let mut look = asks(at, 19);
+            if !tells(at) {
+                look.answers = None;
+            }
+            let look = Ok((look, true));
+            world
+                .reports
+                .looked(one.system, look, QUICKLY, after(at), &world.timing);
+        }
+        (world, looks)
+    };
+    let (world, never) = looks(|_| false);
+    // Once more when it would have held, and then as always.
+    assert_eq!(never[..2], [30, 60]);
+    assert!(never.len() <= 21, "{never:?}");
+    assert_eq!(world.told(620), []);
+    // Once it can be said again it is told, and not much later.
+    let (world, late) = looks(|at| at >= 60);
+    assert_eq!(late[..2], [30, 60]);
+    assert_eq!(world.told(620), [Kind::NeedsYou]);
+    // It was ripe, and then nobody can say it any more, before anybody was told.
+    let (world, then) = looks(|at| at < 40);
+    assert!(then.len() <= 25, "{then:?}");
+    assert_eq!(world.told(620), []);
+}
+
+/// After a restart of the service there is only what the system says.
+#[test]
+fn a_name_that_only_the_system_says_is_not_told() {
+    let world = World::working();
+    world.look(20, asks(20, 5));
+    assert_eq!(world.only(20).name.as_deref(), Some("work"));
+    let batch = world.told_as(20, (true, true)).unwrap();
+    assert_eq!(world.still(20, batch)[0].name, None);
+    // Nor is one of another system's terminal, whatever ID it has.
+    let world = World::new();
+    world.reports.opens(system(2), id(1), "other", after(0));
+    world.look(0, says(0, BUSY, None));
+    world.look(20, asks(20, 5));
+    let batch = world.told_as(20, (true, true)).unwrap();
+    assert_eq!(world.still(20, batch)[0].name, None);
+}
+
+#[test]
+fn names_of_what_was_opened_are_kept_for_a_while_only() {
+    let world = World::new();
+    let count = || world.reports.lock().opened.len();
+    for n in 0..600 {
+        world.reports.opens(system(1), id(n), "x", after(0));
+    }
+    assert_eq!(count(), 500);
+    world.reports.closed(system(1), id(1));
+    assert_eq!(count(), 499);
+    world.reports.tidy(|_, _| true, after(599), &world.timing);
+    assert_eq!(count(), 499);
+    world.reports.tidy(|_, _| true, after(600), &world.timing);
+    assert_eq!(count(), 0);
+}
+
+/// The agent could name its terminal so that a locked phone shows its words.
+#[test]
+fn a_terminal_keeps_the_name_that_it_was_opened_with() {
+    let world = World::new();
+    world.reports.opens(system(1), id(1), " work;", after(0));
+    let mut first = says(0, BUSY, None);
+    first.terminals.get_mut(&id(1)).unwrap().name = Some("SECRET".into());
+    world.look(0, first);
+    let mut look = asks(20, 5);
+    look.terminals.get_mut(&id(1)).unwrap().name = Some("SECRET".into());
+    world.look(20, look);
+    assert_eq!(world.only(20).name.as_deref(), Some("work"));
+    let batch = world.told_as(20, (true, true)).unwrap();
+    assert_eq!(world.still(20, batch)[0].name.as_deref(), Some("work"));
+}
+
+#[test]
+fn several_at_once_are_told_together_those_first_that_need_somebody() {
+    let world = World::new();
+    let all = |at: i64, states: &[(&str, i64)]| {
+        let clock = |at: i64| NOW + at * 1000;
+        let mut text = format!("N\t{}\n", clock(at));
+        let mut answers = Vec::new();
+        for (n, (state, _)) in (1..).zip(states) {
+            let opened = clock(-1000) / 1000;
+            text += &format!("P\t{}\t{n}\tthere\t{opened}\t\tt{n}\n", id(n).0);
+            answers.push(json!({ "pid": n, "status": state }));
+        }
+        text += &format!("A\t0\t{}\n", json!(answers));
+        look::read(&text).unwrap()
+    };
+    world.look(0, all(0, &[("busy", 0); 4]));
+    let then = [("idle", 0), ("waiting", 0), ("busy", 0), ("waiting", 0)];
+    world.look(20, all(20, &then));
+    world.look(30, all(30, &then));
+    let batch = world.told_as(30, (true, true)).unwrap();
+    assert!(batch.needs_you && batch.ended);
+    let told = world.still(30, batch);
+    let told: Vec<_> = told.iter().map(|one| (one.kind, one.terminal)).collect();
+    let expected = [
+        (Kind::NeedsYou, id(2)),
+        (Kind::NeedsYou, id(4)),
+        (Kind::Done, id(1)),
+    ];
+    assert_eq!(told, expected);
+    // One more asks: the others still wait, and are said with it, but for what was
+    // seen since.
+    let later = [("idle", 0), ("waiting", 0), ("waiting", 0), ("busy", 0)];
+    world.look(60, all(60, &later));
+    world.look(70, all(70, &later));
+    let batch = world.told_as(70, (true, true)).unwrap();
+    let still = || -> Vec<_> {
+        let told = world.still(70, batch);
+        told.iter().map(|one| (one.terminal, one.is_new)).collect()
+    };
+    assert_eq!(still(), [(id(3), true), (id(2), false), (id(1), false)]);
+    world.reports.seen(system(1), id(1), after(70));
+    assert_eq!(still(), [(id(3), true), (id(2), false)]);
+    let front = Front::Terminal(system(1), id(3));
+    world
+        .reports
+        .in_front(OWNER, front, after(70), &world.timing);
+    assert_eq!(still(), [], "nothing is new");
 }

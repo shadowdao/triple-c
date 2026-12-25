@@ -162,6 +162,11 @@ async fn fixture_for(
             add_machine(pool, system).await;
             (path.replace("{id}", &system.0.to_string()), json!({}))
         }
+        "/api/me/devices/{id}" | "/api/me/devices/{id}/test" => {
+            let id = common::push::add(state, owner).await;
+            let body = json!({ "needs_you": false, "ended": true });
+            (path.replace("{id}", &id.to_string()), body)
+        }
         TEST_OBJECT | "/api/secrets/{id}" => {
             let id = Uuid::new_v4();
             sqlx::query(
@@ -365,6 +370,8 @@ async fn every_object_route_hides_other_peoples_objects() {
         let reply = by_a.send(route.method, &url, Some(body)).await;
         let is_reached = match route.path {
             ATTACH => reply.status == ADMITTED,
+            // Nothing is sent from a test.
+            "/api/me/devices/{id}/test" => reply.text().contains("could not be reached"),
             _ => reply.status.is_success(),
         };
         assert!(is_reached, "{name}: {}", reply.status);
@@ -384,6 +391,11 @@ fn settings() -> Value {
 fn body_for(method: &Method, path: &str) -> Value {
     match (method.as_str(), path) {
         ("PUT", "/api/users/{id}/blocked") => json!({ "blocked": true }),
+        ("POST", "/api/me/devices") => json!({
+            "subscription": common::push::Device::new("https://updates.push.services.mozilla.com/x")
+                .subscription(),
+            "needs_you": true, "ended": true,
+        }),
         ("PUT", "/api/limits/groups") => json!({
             "max_systems": 1, "max_cores": 1, "max_memory_mib": 1, "max_data_gib": 1,
             "sizes": null, "name": null,
@@ -426,7 +438,10 @@ fn body_for(method: &Method, path: &str) -> Value {
 }
 
 /// The routes that are not GET and do not spend the limit on changes.
-const NOT_LIMITED: [&str; 1] = [
+const NOT_LIMITED: [&str; 2] = [
+    // Every page sends it, and it changes when a device was seen. It adds to the log
+    // only as it removes a device of somebody else, which spent the limit.
+    "POST /api/me/devices/visit",
     // It ends the session that it needs, and sign-ins have a limit of their own.
     "POST /api/sign-out",
 ];
@@ -625,6 +640,7 @@ async fn exactly_these_routes_are_no_use_of_a_session() {
     let expected = [
         "GET /api/me",
         "GET /api/agents",
+        "POST /api/me/devices/visit",
         "GET /api/systems",
         "GET /api/systems/{id}",
         "GET /api/systems/{id}/setup",
@@ -838,7 +854,9 @@ async fn end_all_ends_every_session_of_one_user() {
     let second = Client::signed_in(&router, &pool, a).await;
     let other = Client::signed_in(&router, &pool, b).await;
 
-    assert_eq!(session::end_all(&pool, a).await.unwrap(), 2);
+    let mut tx = pool.begin().await.unwrap();
+    assert_eq!(session::end_all(&mut tx, a).await.unwrap(), 2);
+    tx.commit().await.unwrap();
 
     assert_eq!(first.get("/api/me").await.status, StatusCode::UNAUTHORIZED);
     assert_eq!(second.get("/api/me").await.status, StatusCode::UNAUTHORIZED);
