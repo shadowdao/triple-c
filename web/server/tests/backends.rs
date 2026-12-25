@@ -1311,6 +1311,61 @@ async fn a_place_has_room_for_so_many() {
 
 /// Whoever says what they have seen of a backend undoes nothing that somebody
 /// else did after that. Of a key nothing else would tell them.
+/// Somebody who gets no answer can ask again and makes no second one. Whose it is
+/// that has the ID already is not said.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_backend_is_made_once_with_its_id() {
+    let world = World::new().await;
+    let wanted = Uuid::new_v4();
+    let body = |scope, name| with(cloud(scope, name, MARKER), "id", json!(wanted));
+    assert_eq!(world.added(&world.ann, body("user", "own")).await, wanted);
+
+    let taken = json!({ "error": "a backend with this id was already made" });
+    for (by, scope, name) in [
+        (&world.ann, "user", "own"),
+        (&world.ann, "user", "new"),
+        (&world.lea, "user", "own"),
+        (&world.lea, "team", "own"),
+        (&world.root, "global", "own"),
+    ] {
+        let again = world.add(by, body(scope, name)).await;
+        assert_eq!(again.status, StatusCode::CONFLICT, "{scope} {name}");
+        assert_eq!(again.json(), taken, "{scope} {name}");
+    }
+    // It is as good as any other: its key opens.
+    world.chooses(wanted).await;
+    assert!(world.given().await[1].ends_with(MARKER));
+    let change = with(change("ollama_cloud", "own", None), "id", json!(wanted));
+    let reply = world.change(&world.ann, wanted, change).await;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{}", reply.text());
+
+    world.setup.finish().await;
+}
+
+/// A system keeps the choice of a backend that is gone. Whoever may add one for its
+/// owner could otherwise have it go on with theirs, and the owner not notice.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_backend_takes_the_place_of_one_that_a_system_still_has() {
+    let world = World::new().await;
+    let shared = server("global", "ollama", "shared", "http://192.0.2.8:11434");
+    let shared = world.added(&world.root, shared).await;
+    world.chooses(shared).await;
+    let reply = world.delete(&world.root, shared).await;
+    assert_eq!(reply.status, StatusCode::NO_CONTENT);
+
+    let instead = cloud("team", "theirs", MARKER);
+    let instead = with(instead, "id", json!(shared));
+    let reply = world.add(&world.lea, instead.clone()).await;
+    assert_eq!(reply.status, StatusCode::CONFLICT, "{}", reply.text());
+    assert_eq!(error(&reply), "a backend with this id was already made");
+
+    let reply = world.choose(Value::Null).await;
+    assert_eq!(reply.status, StatusCode::NO_CONTENT);
+    assert_eq!(world.added(&world.lea, instead).await, shared);
+
+    world.setup.finish().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_change_that_nobody_has_seen_is_not_undone() {
     let world = World::new().await;

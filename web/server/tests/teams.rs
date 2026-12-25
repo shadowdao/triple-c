@@ -401,6 +401,31 @@ async fn duplicate_group_is_refused() {
     common::drop_test_db(setup.pool).await;
 }
 
+/// Somebody who gets no answer can ask again and makes no second one.
+#[tokio::test]
+async fn a_team_is_made_once_with_its_id() {
+    let setup = setup().await;
+    let id = Uuid::new_v4();
+    let body = |name: &str| json!({ "id": id, "name": name, "oidc_group": name });
+    let made = setup.create(body("dev")).await;
+    assert_eq!(made.status, StatusCode::CREATED, "{}", made.text());
+    assert_eq!(made.json()["id"], json!(id));
+
+    let taken = json!({ "error": "a team with this id was already made" });
+    for name in ["dev", "ops"] {
+        let again = setup.create(body(name)).await;
+        assert_eq!(again.status, StatusCode::CONFLICT, "{name}");
+        assert_eq!(again.json(), taken, "{name}");
+    }
+    let other = setup.team("other", "other", None).await;
+    let reply = setup.update(other, body("ops")).await;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{}", reply.text());
+    assert_eq!(count(&setup.pool, "teams").await, 2);
+    assert_eq!(count(&setup.pool, "activity").await, 2);
+
+    common::drop_test_db(setup.pool).await;
+}
+
 #[tokio::test]
 async fn names_and_groups_are_checked() {
     let setup = setup().await;

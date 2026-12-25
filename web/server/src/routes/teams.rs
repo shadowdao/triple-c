@@ -35,6 +35,9 @@ pub async fn list(State(state): State<AppState>, user: Principal) -> Result<Json
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Fields {
+    /// Only of a new team. Whoever sends the request again, because no answer came,
+    /// makes no second one.
+    id: Option<Uuid>,
     name: String,
     oidc_group: String,
     manager_group: Option<String>,
@@ -69,7 +72,8 @@ pub async fn create(
     if fields.version.is_some() {
         return Err(ApiError::Invalid("a new team has no version yet".into()));
     }
-    let team = fields.into_team(Uuid::new_v4())?;
+    let id = fields.id.unwrap_or_else(Uuid::new_v4);
+    let team = fields.into_team(id)?;
     let mut tx = state.pool.begin().await.context("cannot create a team")?;
     let admin = authorize_change_in_area(&mut tx, &admin, Access::Admin, None).await?;
     state.activity_limit.change(admin.id(), Instant::now())?;
@@ -86,6 +90,9 @@ pub async fn update(
     Id(id): Id,
     ApiJson(mut fields): ApiJson<Fields>,
 ) -> Result<StatusCode, ApiError> {
+    if fields.id.is_some() {
+        return Err(ApiError::Invalid("a team's id cannot change".into()));
+    }
     let seen = fields.version.take();
     let team = fields.into_team(id)?;
     let mut tx = state.pool.begin().await.context("cannot change a team")?;
