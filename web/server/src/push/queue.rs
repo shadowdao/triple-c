@@ -89,8 +89,12 @@ impl Queue {
             let last = *other.batches.end().max(delivery.batches.end());
             other.batches = first..=last;
             other.since = other.since.max(delivery.since);
-            // A service that failed is not asked sooner because of this.
-            other.ready = other.ready.max(delivery.ready);
+            // What is new keeps the place of what it goes with, or whoever hears of
+            // most would never have a turn. What failed is not tried sooner because
+            // of what came meanwhile.
+            if delivery.tries > 0 {
+                other.ready = other.ready.max(delivery.ready);
+            }
             other.tries = other.tries.min(delivery.tries);
             return true;
         }
@@ -132,11 +136,48 @@ mod tests {
         assert!(queue.add(0, Delivery::new(id(1), id(9), 7, after(2))));
         // Another service's are of no concern.
         assert_eq!(queue.next(1, after(3)), None);
-        assert_eq!(queue.next(0, after(1)).unwrap().device, id(2));
-        assert_eq!(queue.next(0, after(1)), None);
         let one = queue.next(0, after(2)).unwrap();
         assert_eq!((one.device, one.batches), (id(1), 5..=7));
+        assert_eq!(queue.next(0, after(2)).unwrap().device, id(2));
         assert_eq!(queue.next(0, after(9)), None);
+    }
+
+    /// Whoever hears of most has a turn as others have.
+    #[test]
+    fn more_news_costs_nobody_their_place() {
+        let queue = Queue::default();
+        let now = Instant::now();
+        let after = |seconds| now + Duration::from_secs(seconds);
+        for n in 0..21 {
+            queue.add(0, Delivery::new(id(n), id(9), 1, after(n as u64)));
+        }
+        // One is sent every 6 seconds, and the others have news all the time.
+        let mut turns = Vec::new();
+        for turn in 0..100 {
+            let at = after(30 + turn * 6);
+            let one = queue.next(0, at).unwrap();
+            turns.push(one.device);
+            for n in 0..21 {
+                queue.add(0, Delivery::new(id(n), id(9), 2 + turn, at));
+            }
+        }
+        for n in 0..21 {
+            let count = turns.iter().filter(|one| **one == id(n)).count();
+            assert!(count >= 4, "{n} had {count} turns");
+        }
+    }
+
+    /// It is tried again when the service said, with all that came meanwhile.
+    #[test]
+    fn a_failure_waits_its_time_also_behind_what_is_new() {
+        let queue = Queue::default();
+        let now = Instant::now();
+        let after = |seconds| now + Duration::from_secs(seconds);
+        let failed = Delivery::new(id(1), id(9), 1, now);
+        queue.add(0, Delivery::new(id(1), id(9), 2, after(5)));
+        queue.add(0, failed.again(Duration::from_secs(60), after(10)));
+        assert_eq!(queue.next(0, after(69)), None);
+        assert_eq!(queue.next(0, after(70)).unwrap().batches, 1..=2);
     }
 
     #[test]
