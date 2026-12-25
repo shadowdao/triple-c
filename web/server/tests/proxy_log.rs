@@ -54,8 +54,15 @@ async fn ask(service: SocketAddr, client: Option<String>) -> TcpStream {
 async fn a_proxy_that_is_not_trusted_can_be_found_in_the_log() {
     let log = Log::capture(Level::WARN);
     let said = async |parts: &[&str]| {
+        let start = std::time::Instant::now();
+        let mut text = String::new();
+        while text.is_empty() && start.elapsed() < Duration::from_secs(20) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            text = log.take();
+        }
+        // Another line would come now.
         tokio::time::sleep(Duration::from_millis(200)).await;
-        let text = log.take();
+        text += &log.take();
         assert_eq!(text.lines().count(), 1, "{text}");
         for part in parts {
             assert!(text.contains(part), "{part}: {text}");

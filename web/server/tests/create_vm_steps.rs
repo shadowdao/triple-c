@@ -301,8 +301,8 @@ async fn whoever_lost_the_job_gives_the_vm_no_token() {
         .unwrap();
     // It goes as far as it can.
     tokio::time::sleep(Duration::from_millis(1500)).await;
+    until(|| site.proxmox.calls().len() > before + 2).await;
     assert_eq!(count(&site, FORWARD[10]), writes);
-    assert!(site.proxmox.calls().len() > before + 2);
     worker.kill().await;
     site.finish().await;
 }
@@ -619,8 +619,9 @@ async fn the_service_may_be_away_while_a_machine_comes_up() {
         let worker = site.worker();
         // It is looked at a few times before it is well.
         let before = site.proxmox.calls().len();
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        assert!(step == "verify" || site.proxmox.calls().len() > before);
+        if step != "verify" {
+            until(|| site.proxmox.calls().len() > before).await;
+        }
         mend(&site);
         let (state, error) = ended(site.pool(), system).await;
         assert_eq!((&*state, error), ("done", None), "{step}");
