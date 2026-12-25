@@ -141,6 +141,7 @@ async fn the_pages_need_nothing_from_elsewhere() {
         "/manage.js",
         "/backends.js",
         "/settings.js",
+        "/variables.js",
         "/agents.js",
         "/systems.js",
         "/sign-in.js",
@@ -169,6 +170,7 @@ async fn the_scripts_make_no_html() {
         "/manage.js",
         "/backends.js",
         "/settings.js",
+        "/variables.js",
         "/agents.js",
         "/systems.js",
         "/sign-in.js",
@@ -311,6 +313,7 @@ async fn only_the_terminal_page_allows_inline_styles_and_none_inline_scripts() {
         "/manage.js",
         "/backends.js",
         "/settings.js",
+        "/variables.js",
         "/agents.js",
         "/systems.js",
         "/sign-in.js",
@@ -357,6 +360,7 @@ async fn the_terminal_page_has_its_scripts_and_nothing_inline() {
         "/sign-in.js",
         "/backends.js",
         "/settings.js",
+        "/variables.js",
         "/agents.js",
         "/systems.js",
     ];
@@ -443,6 +447,7 @@ async fn the_admin_page_has_its_scripts_and_nothing_inline() {
         "/manage.js",
         "/backends.js",
         "/settings.js",
+        "/variables.js",
         "/admin.js",
     ];
     assert_eq!(page.matches("<script").count(), scripts.len());
@@ -561,4 +566,19 @@ async fn the_files_of_others_are_unchanged() {
         }
     }
     assert_eq!(checked, served.len());
+}
+
+/// What the page says of a pasted line before anything is sent.
+#[tokio::test]
+async fn the_page_knows_which_variables_the_service_refuses() {
+    use triple_c_web::secrets::{CREDENTIAL_ENDINGS, MAX_OWN, NOBODY, NOBODY_PREFIXES};
+    let script = get("/variables.js").await;
+    for line in [
+        format!("const RESERVED_VARIABLES = {NOBODY:?};"),
+        format!("const RESERVED_BEGINNINGS = {NOBODY_PREFIXES:?};"),
+        format!("const ENDINGS_FOR_MANAGERS = {CREDENTIAL_ENDINGS:?};"),
+        format!("const MOST_AT_ONCE = {MAX_OWN};"),
+    ] {
+        assert!(script.text().contains(&line), "{line}");
+    }
 }

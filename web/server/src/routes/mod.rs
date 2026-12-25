@@ -147,6 +147,12 @@ pub fn table() -> Vec<Route> {
         ),
         route(
             Method::GET,
+            "/variables.js",
+            Access::Public,
+            get(page::variables_script),
+        ),
+        route(
+            Method::GET,
             "/agents.js",
             Access::Public,
             get(page::agents_script),

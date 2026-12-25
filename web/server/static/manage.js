@@ -233,8 +233,9 @@ const CAN_HIDE = CSS.supports("-webkit-text-security", "disc");
 // The price: a screen reader may say what is typed. What is stored is never here.
 function hideWhatIsIn(input) {
   input.classList.add("secret");
+  // One with several lines has no type: see `maskWhatIsIn` in variables.js.
+  if (input.matches("input")) input.type = CAN_HIDE ? "text" : "password";
   Object.assign(input, {
-    type: CAN_HIDE ? "text" : "password",
     // "off" is not heeded for a password. This keeps one from being filled in.
     autocomplete: CAN_HIDE ? "off" : "new-password",
     spellcheck: false,
@@ -244,11 +245,12 @@ function hideWhatIsIn(input) {
   });
   // Here and not in app.css, which may be missing.
   input.style.webkitTextSecurity = "disc";
-  // As in a field for passwords.
-  for (const kind of ["copy", "cut", "dragstart"]) input.addEventListener(kind, (event) => event.preventDefault());
+  // As in a field for passwords. What is in some can be made visible.
+  const keep = (event) => input.classList.contains("secret") && event.preventDefault();
+  for (const kind of ["copy", "cut", "dragstart"]) input.addEventListener(kind, keep);
 }
 
-const secretFields = () => document.querySelectorAll("input.secret");
+const secretFields = () => document.querySelectorAll(".secret");
 
 // Something to choose, with what there is to know about it below. `why` says
 // why it cannot be chosen, or has no effect.
@@ -281,32 +283,31 @@ function describeSecret({ kind, scope, meta, variable }) {
 // Returns what gives the IDs of those that are chosen.
 function addSecrets(place, usable, listed = []) {
   const known = new Map(listed.map((secret) => [secret.id, secret]));
-  const all = [...listed, ...usable.filter(({ id }) => !known.has(id))];
+  // Whoever manages those of a team need not be in it.
+  const all = [...listed, ...usable.filter(({ id, can_use }) => can_use && !known.has(id))];
   all.sort((one, other) => (one.name ?? "\uffff").localeCompare(other.name ?? "\uffff"));
   const chosen = new Map();
-  if (all.length === 0) {
-    added(
-      place,
-      "p",
-      "You have no secrets to choose from. They cannot be added on this page yet: ask an administrator how to add one.",
-      "none",
-    );
-  }
+  if (all.length === 0) added(place, "p", "You have no variables or secrets to choose from.", "none");
   for (const secret of all) {
-    const { id, name, kind, scope, required, withheld, remark } = secret;
+    const { id, name, kind, scope, required, on_all_systems, withheld, remark } = secret;
+    const isGivenToAll = Boolean(required || on_all_systems);
     const isKept = secret.chosen === true;
     const notes = [];
     if (withheld) notes.push(`Not given to terminals: ${withheld}.`);
     if (remark) notes.push(sentence(remark));
     const isShared = kind === "bedrock" && scope !== "user";
     if (isShared && !withheld) notes.push("A shared AWS credential is not given to systems.");
-    const about = [name && describeSecret(secret), required && "Every system is given it."].filter(Boolean).join(" ");
+    const toAll = required ? "Every system is given it." : on_all_systems && "It is on all your systems.";
+    const about = [name && describeSecret(secret), toAll].filter(Boolean).join(" ");
     const input = addChoice(place, "checkbox", name ?? NOT_SEEN, about, notes.join(" "));
-    input.checked = isKept || Boolean(required);
+    input.checked = isKept || isGivenToAll;
     // One that was chosen can always be left out.
-    input.disabled = Boolean(required) || (isShared && !isKept);
-    chosen.set(id, () => (required ? isKept : input.checked));
+    input.disabled = isGivenToAll || (isShared && !isKept);
+    chosen.set(id, () => (isGivenToAll ? isKept : input.checked));
   }
+  const hint = added(place, "p", "They are added and changed under ", "hint");
+  added(hint, "a", "Variables and secrets").href = "#variables";
+  hint.append(".");
   return () => [...chosen].filter(([, is]) => is()).map(([id]) => id);
 }
 
@@ -314,7 +315,7 @@ function addSecrets(place, usable, listed = []) {
 async function sayWhichIsGone(problem, chosen, all) {
   const usable = await ask("/api/secrets").catch(() => null);
   if (!usable) return;
-  const gone = chosen.filter((id) => !usable.some((secret) => secret.id === id));
+  const gone = chosen.filter((id) => !usable.some((secret) => secret.id === id && secret.can_use));
   if (gone.length === 0) return;
   const names = gone.map((id) => `"${all.find((secret) => secret.id === id)?.name ?? NOT_SEEN}"`);
   problem.textContent = `This was not done: you cannot use ${names.join(" and ")} any more. Untick what you cannot use, and try again.`;

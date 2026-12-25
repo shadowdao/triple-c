@@ -3,7 +3,7 @@
 // The list of the user's systems, and which part of the page is shown: the list,
 // creating a system (#new), the settings of one (#system=ID), the user's
 // backends (#backends, #backend=ID, #new-backend=WHOSE), or how Claude Code works
-// for them (#settings). As in the other scripts, all that comes from the service is put into the page as text only.
+// for them (#settings), or their variables and secrets (variables.js). As in the other scripts, all that comes from the service is put into the page as text only.
 
 // How often what is shown is looked at again: while something is under way, and
 // otherwise. Not at all while nobody sees the page. The waits are spread by a
@@ -552,6 +552,7 @@ function showPart() {
   if (part.startsWith("backend=")) return showBackend({ id: part.slice("backend=".length) });
   if (part.startsWith("new-backend=")) return showBackend({ key: part.slice("new-backend=".length) });
   if (part === "settings") return showMySettings();
+  if (isPartWithVariables(part)) return showMyVariables(part);
   if (part === "new") return showCreation();
   if (part.startsWith("system=")) return showSettings(part.slice("system=".length));
   return showList();
@@ -608,6 +609,7 @@ const canRun =
   typeof addSettings === "function" &&
   typeof addBackendChoice === "function" &&
   typeof addModeChoice === "function" &&
+  typeof showMyVariables === "function" &&
   typeof askForAddress === "function" &&
   typeof addOverview === "function" &&
   typeof setTitle === "function";
