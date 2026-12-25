@@ -394,6 +394,87 @@ tcw -X DELETE "$TCW_URL/api/backends/$TCW_BACKEND"
 is, and `null` removes it. To keep a new key out of the shell's history and the list of processes, write
 the body to a file that only you can read and send it with `-d @file`.
 
+### Settings for Claude Code
+
+How Claude Code works in terminals can be set at three levels: for everybody (an admin), for a user and
+for one system. The narrower one wins, but for instructions, which add up from wide to narrow.
+
+| Setting | Values |
+|---|---|
+| `permission_mode` | `plan`, `dontAsk`, `default`, `acceptEdits`, `auto`, `bypassPermissions`: Claude Code's own modes, from the one that lets it do least |
+| `instructions` | text that is added to what Claude is told, 32 KiB at each level |
+| `tui` | `default`, `fullscreen` |
+| `effort` | `low`, `medium`, `high`, `xhigh`, as far as the model knows it |
+| `auto_scroll`, `focus_view`, `thinking_summaries`, `recap`, `prompt_caching_1h` | `true`, `false` |
+| `git_name`, `git_email` | for commits |
+| `time_zone` | a name such as `Europe/Berlin` that the system knows |
+
+One terminal can also be opened with another permission mode. What nobody set is left to Claude Code; its
+newer versions start in `auto`. `bypassPermissions` is never on unless somebody chooses it: Claude then does
+everything without asking, on a system that holds git tokens and keys and reaches the internet.
+
+**An admin can enforce** each setting for everybody. Then it wins at every level, and nobody can save or
+choose another. Enforced instructions come first, and people can still add their own. With
+`max_permission_mode` an admin sets only the *most* that a permission mode may allow, such as `auto` for "no
+bypass"; people choose freely below it. An enforced permission mode is also the most: in a terminal that is
+open, somebody can still change to a stricter one.
+
+How it reaches a system:
+
+- Before each terminal opens, the service writes what is enforced, and all instructions, to
+  `/etc/claude-code/managed-settings.d/zz-triple-c.json`. It belongs to root, and Claude Code ranks it above
+  its command line and the user's files, so a `claude` that somebody types in a shell follows it too.
+  Nothing in the home folder is changed. Other files in that folder stay, but where they set the same, this
+  one counts.
+- The rest are arguments of the `claude` that a terminal starts. They rank above `~/.claude/settings.json`. A
+  `claude` typed in a shell does not get them.
+- Git's name and the time zone are variables of all terminals. They rank above `~/.gitconfig`.
+- Secrets that set a variable about the same thing are withheld, and the list of a system's secrets says so.
+- **A change reaches terminals that are opened after it.** In those that are
+  open, a stricter limit on the permission mode holds as soon as another terminal opens on the same system,
+  because Claude Code reads the file again.
+
+If something that is enforced cannot be put in place, no terminal opens, and the answer says why. The same if
+an admin changes the settings while one opens: then try again. If a mere default cannot, the terminal opens
+and says what it goes without (`settings_problem`).
+
+**What enforcing does not do.** It keeps honest people within the rules, and does not stop somebody who wants
+to break them: whoever uses a system can become root there and undo it. Besides:
+
+- `claude --bare` and `claude --safe-mode` start without any instructions, also enforced ones. The permission
+  mode and the options stay enforced.
+- If people sign in with an account of an organisation that has server-managed settings at Anthropic,
+  Claude Code takes those instead of the file, but for its variables.
+- The file is there from the first terminal on. What starts by itself before, on a new or rebuilt system, does
+  not have it.
+- An enforced name for git counts in terminals and for Claude, until somebody sets the variables or uses
+  `git -c` in a shell.
+
+Admins see in the activity log that somebody changed their own settings, which ones, and the permission mode.
+What instructions say is never in it.
+
+The pages for this are still to come. In the API, `PUT` takes all settings, with `null` for those that are not
+set, and the `version` of what the change was made from: with an older one it answers 409 and does nothing.
+With `tcw` from [below](#block-a-user), in a file `settings.json` for everybody:
+
+```json
+{"version": "1", "max_permission_mode": "auto", "settings": {
+    "permission_mode": {"value": "acceptEdits", "mode": "default"},
+    "instructions": {"value": "Write tests first.", "mode": "enforced"},
+    "tui": null, "effort": null, "auto_scroll": null, "focus_view": null, "thinking_summaries": null,
+    "recap": null, "prompt_caching_1h": null, "git_name": null, "git_email": null, "time_zone": null}}
+```
+
+```sh
+tcw "$TCW_URL/api/settings"
+tcw -X PUT -H 'Content-Type: application/json' "$TCW_URL/api/settings" -d @settings.json
+```
+
+A user's own are at `/api/me/settings`, and those of a system at `/api/systems/{id}/settings`. There each
+setting is only its value, and there is no `max_permission_mode`. Each `GET` also says what applies
+(`effective`): the value, where it comes from, and whether it is enforced. A new terminal takes a
+`permission_mode` beside its `kind` and `name`.
+
 ### Block a user
 
 The page has no buttons for this yet, also not [the one for admins](#the-page-for-admins), so an admin
