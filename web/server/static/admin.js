@@ -133,7 +133,7 @@ const toCheck = new Map();
 
 function entitle(title) {
   element("title").textContent = title;
-  document.title = `${title} - Triple-C`;
+  setTitle(title);
 }
 
 function begin(title, part) {

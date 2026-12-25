@@ -365,8 +365,8 @@ enum Control {
     Resize(Size),
     /// A person did something. The page says so at most once a minute.
     Used,
-    /// A person has the terminal before them: the page is not hidden. It says so
-    /// when they come and when they leave.
+    /// A person has the terminal before them: the page is in front. It says so
+    /// when they come, when they leave, and if there is something new meanwhile.
     Seen,
     /// How much of the output the page has shown since it was attached, all
     /// together.

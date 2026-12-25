@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use axum::http::{Method, StatusCode};
 use serde_json::json;
-use triple_c_web::reconcile;
+use triple_c_web::{reconcile, reports};
 
 use super::creation::Site;
 
@@ -29,6 +29,8 @@ pub async fn in_browser(site: &Site, script: &str, arguments: &[&str]) {
         }
     });
     let worker = site.worker();
+    let stopping = site.state().stopping.clone();
+    let reports = tokio::spawn(reports::run(site.state().clone(), stopping));
 
     let again = site.setup.ann().await;
     let mut node = Command::new("node");
@@ -49,6 +51,7 @@ pub async fn in_browser(site: &Site, script: &str, arguments: &[&str]) {
     println!("{said}");
 
     looks.abort();
+    reports.abort();
     worker.stop().await;
 }
 

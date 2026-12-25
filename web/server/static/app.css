@@ -771,6 +771,170 @@ progress::-moz-progress-bar {
   overflow-wrap: anywhere;
 }
 
+/* How the Claude terminals are doing. */
+
+.agents {
+  margin-top: var(--space-6);
+}
+
+.agents h2 {
+  margin-bottom: var(--space-2);
+  font-size: var(--text-large);
+  line-height: 1.3;
+}
+
+.agents .none,
+.agents .problem {
+  max-width: 65ch;
+  margin-bottom: var(--space-2);
+  font-size: var(--text-small);
+  text-wrap: pretty;
+}
+
+.agents .none {
+  color: var(--text-secondary);
+}
+
+.agent-rows {
+  display: grid;
+  gap: var(--space-1);
+  padding: 0;
+  list-style: none;
+}
+
+.agent-row {
+  position: relative;
+  --tone: var(--text-secondary);
+  display: grid;
+  grid-template-columns: 8.5rem minmax(0, 1fr) minmax(0, 1fr) minmax(0, 2.5fr) 3.75rem;
+  gap: var(--space-1) var(--space-3);
+  align-content: center;
+  align-items: baseline;
+  justify-content: stretch;
+  width: 100%;
+  min-height: 2.75rem;
+  padding: var(--space-2) var(--space-3);
+  border-color: var(--border-color);
+  font-weight: 400;
+  line-height: 1.4;
+  text-align: start;
+  white-space: normal;
+}
+
+.agent-row:hover {
+  border-color: var(--accent);
+  background: var(--bg-overlay);
+}
+
+.agent-row .doing {
+  color: var(--tone);
+}
+
+.agent-row .name,
+.agent-row .where {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.agent-row .name {
+  font-weight: 600;
+  /* Also one in a script that is written from the right. */
+  text-align: left;
+}
+
+.agent-row :is(.where, .note, .age) {
+  color: var(--text-secondary);
+}
+
+.agent-row .note {
+  overflow-wrap: anywhere;
+}
+
+.agent-row .said-by-agent {
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+
+.agent-row .age {
+  text-align: end;
+  white-space: nowrap;
+}
+
+.agent-row[data-is-wanted="true"] {
+  border-inline-start: 4px solid var(--tone);
+  padding-inline-start: calc(var(--space-3) - 3px);
+}
+
+.agent-row[data-is-wanted="true"] :is(.doing, .note) {
+  color: var(--text-primary);
+}
+
+.agent-row[data-is-wanted="true"] .doing {
+  font-weight: 600;
+}
+
+/* A shape for each, as for the systems: a square does not go on by itself, and
+   what is full needs or has something. */
+.agent-row .doing::before {
+  content: "";
+  display: inline-block;
+  width: 0.625rem;
+  height: 0.625rem;
+  margin-inline-end: var(--space-2);
+  border: 2px solid var(--tone);
+  border-radius: 50%;
+}
+
+.agent-row[data-state="needs_you"] {
+  --tone: var(--warning);
+}
+
+.agent-row[data-state="failed"] {
+  --tone: var(--error);
+}
+
+.agent-row[data-state="done"] {
+  --tone: var(--success);
+}
+
+.agent-row:is([data-state="working"], [data-state="starting"]) {
+  --tone: var(--accent);
+}
+
+.agent-row:is([data-state="needs_you"], [data-state="failed"], [data-state="done"]) .doing::before {
+  background: var(--tone);
+}
+
+.agent-row:is([data-state="working"], [data-state="starting"]) .doing::before {
+  background: linear-gradient(90deg, var(--tone) 50%, transparent 50%);
+}
+
+.agent-row[data-state="needs_you"] .doing::before {
+  border-radius: 0;
+  transform: rotate(45deg);
+}
+
+.agent-row:is([data-state="failed"], [data-state="ended"], [data-state="not_connected"]) .doing::before {
+  border-radius: 0;
+}
+
+.agent-row[data-state="unknown"] .doing::before {
+  border-style: dashed;
+}
+
+/* Only for those who hear the page. */
+.unheard {
+  position: absolute;
+  overflow: hidden;
+  width: 1px;
+  height: 1px;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
 /* Forms: what a part is about, and beside it what is in it. */
 
 .fields {
@@ -1532,6 +1696,39 @@ main:has(#terminal:not([hidden])) #notice:is([data-tone="ok"], [data-tone="busy"
 
   .terminal-row {
     grid-template-columns: minmax(0, 1fr) auto auto;
+  }
+
+  /* How it is and since when, then which it is, then why. */
+  .agent-row {
+    grid-template-columns: fit-content(60%) minmax(0, 1fr) auto;
+  }
+
+  .agent-row .doing {
+    grid-column: 1 / 3;
+  }
+
+  .agent-row .name {
+    grid-row: 2;
+    grid-column: 1;
+  }
+
+  .agent-row .where {
+    grid-row: 2;
+    grid-column: 2 / 4;
+  }
+
+  .agent-row .note {
+    grid-row: 3;
+    grid-column: 1 / 4;
+  }
+
+  .agent-row .note:empty {
+    display: none;
+  }
+
+  .agent-row .age {
+    grid-row: 1;
+    grid-column: 3;
   }
 
   main:has(#terminal:not([hidden])) .bar {

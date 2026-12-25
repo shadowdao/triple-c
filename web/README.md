@@ -472,6 +472,10 @@ to break them: whoever uses a system can become root there and undo it. Besides:
 - An enforced name for git counts in terminals and for Claude, until somebody sets the variables or uses
   `git -c` in a shell.
 
+**Going back to a version without `agent_messages`.** It cannot read settings that were saved since the
+update. With the service stopped, run this in the database; it only takes that one setting away:
+`UPDATE settings SET chosen = chosen - 'agent_messages', enforced = enforced - 'agent_messages';`
+
 **Going back to a version without these settings.** With the [backup](#backups) from before the update, all
 that was saved since is lost, not only settings. To keep the rest, stop the service, and in the database run
 `DROP TABLE settings; DELETE FROM _sqlx_migrations WHERE version = 16;`. Then all settings of this section are
@@ -1040,11 +1044,12 @@ hostile one can make it hold as much as it allows. What it allows is bounded for
 | Terminals that are given more than 16 KiB of secrets, while they start | 4 | 1344 KiB: five times the most there can be, and 64 | 5 MiB |
 | Other connections: those of requests, of whoever only connects, and of WebSockets that have not said what they are or are being closed | 128, and 4 for this machine itself | 176 KiB: 128 for a message in parts, 16 to read, 32 for its task. Headers and an answer on its way take less | 23 MiB |
 | Answers to commands while they are read | one for each processor, for up to 16 | 2 MiB | 32 MiB |
-| Reserve for fragmentation | | a quarter of all the above | 329 MiB |
+| What is known of [how the Claude terminals are doing](#how-the-claude-terminals-are-doing) | 5000 terminals | 1.5 KiB | 7 MiB |
+| Reserve for fragmentation | | a quarter of all the above | 331 MiB |
 | What the kernel holds for the connections of systems, attached terminals and all others | 832 | 320 KiB: 192 to send, 128 received | 260 MiB |
 | Answers to other requests | 128 | 512 KiB, an estimate. A list of secrets can be larger, and is read and sent in parts | 64 MiB |
 | The program itself and its jobs | | an estimate | 64 MiB |
-| **All** | | | **2035 MiB** |
+| **All** | | | **2044 MiB** |
 
 That is below the 2 GiB to which `compose.example.yml` limits the service. It does not compile with
 bounds that add up to more: they are in `server/src/memory.rs` and `server/src/hub.rs`.
@@ -1094,6 +1099,45 @@ takes 50 ms, and 1 MiB where it takes 100.
 If the service reaches its limit all the same, it is ended and started again: people are attached
 again by themselves, and nothing in the terminals is lost. If you made your `compose.yml` before that
 limit was in the example, add `mem_limit: 2g` to `web`.
+
+### How the Claude terminals are doing
+
+Above your systems, `/terminal` has one line for each of your Claude terminals, those first that need
+somebody. A press opens the terminal. The number in the title of the browser's tab says how many need you,
+or have something that you have not seen yet.
+
+| State | When |
+|---|---|
+| Needs you | Claude asks for a permission or an answer, also through an agent of its own |
+| Failed, Done | Its turn is over. It counts as seen once you have the terminal before you |
+| Working | Also while only a command or an agent in the background goes on |
+| Starting | After 3 minutes it says "not started yet": open it, because Claude Code's first questions are reported nowhere |
+| Ready | Nothing was asked of it yet, or it was interrupted |
+| Ended | For an hour, unless you ended it yourself or saw it end |
+| Unknown | The system has not answered three times in a row, or Claude Code does not tell |
+| Not connected | The system is off or out of reach |
+
+The service asks each connected system every 10 seconds while you have a page open, and every 30 otherwise;
+up to every 2 minutes if one does not answer. That runs `claude agents --json` there for less than a tenth
+of a second, does not count as activity, and does not keep a system up. Hooks in the settings that the
+service gives each `claude` add why a turn failed and how Claude's last message begins. They write one small
+file into the system's memory, and your own hooks run as before.
+
+**What Claude said is only for you.** Admins do not see it, and no API token gets it. It is at most 200
+characters without code, tables and links, and only in the memory of the service and of the system: not in
+the database, a backup, a log or the activity log. It goes with the terminal, or after 24 hours without
+contact with the system. It can still name a customer or a password, for whoever sees your screen: turn it
+off under **Settings** > **Messages in the overview**, or for everybody as an admin. That applies at once.
+
+- Terminals from before this version of the service have a state, but no message, and a failure in them looks
+  like "Done". Open new ones for both. Systems need no rebuild.
+- "Unknown" with "Claude Code does not say how it is doing" means that it is too old (a new terminal updates
+  it), or that `disableAgentView` is set. With `disableAllHooks` there is a state, but no message and no reason.
+- **Not listed:** a `claude` that somebody types in a shell, sessions that Claude Code runs in the background
+  without a terminal, and other people's terminals. Admins get no numbers either, and usage and cost are not
+  shown.
+- The number in the title is only on this page, not on the one for admins.
+- In the API, `GET /api/agents` gives your own, with a session. It asks no system.
 
 ### Finish a sign-in
 
