@@ -1136,6 +1136,9 @@ shown or kept by the service. When it next looks at the system, terminals that a
 down, and what they wrote before is taken out of the system's memory. Terminals that were opened while it
 was off have no message until they are opened anew.
 
+- What the hooks write is in `/dev/shm/triple-c-reports`, which only your account on the system can read. If
+  another account there has taken that name, hooks write nothing and the service reads nothing from it: there
+  is a state, but no message and no reason, until that is removed.
 - Terminals from before this version of the service have a state, but no message, and a failure in them looks
   like "Done". Open new ones for both. Systems need no rebuild. After a restart of the service such a terminal
   is "Ready", since nobody saw it at work.

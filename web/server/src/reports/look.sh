@@ -38,13 +38,33 @@ printf 'N\t%s\n' "$(date +%s%3N)"
 command -v tmux > /dev/null || exit 1
 [ ! -e "$sockets" ] || [ -r "$sockets" ] || exit 1
 
-# The hooks of terminals that are open see it too.
-if [ ! -L "$reports" ]; then
-    case $messages in
-    off) [ -e "$reports/off" ] || (umask 077 && mkdir -p "$reports" && : > "$reports/off") ;;
-    on) [ ! -e "$reports/off" ] || rm -f "$reports/off" ;;
+# Takes away a file, a link or an empty folder, and nothing else.
+drop() {
+    if [ -L "$1" ] || [ -f "$1" ]; then
+        rm -f "$1"
+    elif [ -d "$1" ]; then
+        rmdir "$1"
+    fi
+}
+
+# Anybody on the system can write to /dev/shm, and put something else there in the
+# place of the folder. So it is entered once, and counts only if it is really that
+# one, this user's and nobody else's. After that all names are below ".": what
+# happens to the path has no effect any more. As the hooks do.
+came=$PWD
+has_reports=
+[ "$messages" != off ] || (umask 077 && mkdir "$reports")
+if cd -P "$reports"; then
+    case "$(pwd -P) $(stat -c '%u %a' .)" in
+    "$reports $user "*00) has_reports=yes ;;
+    *) cd "$came" || cd / ;;
     esac
 fi
+# The hooks of terminals that are open see it too.
+case $has_reports$messages in
+yesoff) [ -f ./off ] && [ ! -L ./off ] || { drop ./off; (umask 077 && : > ./off); } ;;
+yeson) rm -f ./off ;;
+esac
 
 # How the process is: "gone", "elsewhere" if its Claude Code keeps its things in
 # another folder, where nobody finds it, or else "there".
@@ -131,39 +151,42 @@ ${panes%=*}
 END
 done
 
-if [ -d "$reports" ] && [ ! -L "$reports" ]; then
-    find "$reports" -type f -name '.*' -mmin +1 -delete
-    for file in "$reports"/*; do
-        id=${file##*/}
+if [ -n "$has_reports" ]; then
+    find . -mindepth 1 -maxdepth 1 -type f -name '.*' -mmin +1 -delete
+    for file in ./*; do
+        id=${file#./}
         [ "$id" != off ] || continue
         # One with a socket may have been opened since.
         case "$gone " in
         *" $id "*) ;;
         *) [ ! -S "$sockets/triple-c-$id" ] || continue ;;
         esac
-        rm -f "$file"
+        drop "$file"
+    done
+fi
+if [ "$has_reports$messages" = yesoff ]; then
+    # Their names end with the process of the hook that writes them. Never "." or
+    # "..", which no pattern here matches.
+    for file in ./.[!.]* ./..?*; do
+        [ -d "/proc/${file##*.}" ] || drop "$file"
     done
     # A hook puts a new file in the place of the old one. This writes into the one
-    # that it has read, so it never undoes that. Whatever is no file, or is not
-    # understood, can have a message where nobody finds it.
-    [ "$messages" != off ] || for file in "$reports"/* "$reports"/.*; do
-        case ${file##*/} in
-        . | .. | off | '*' | '.*') continue ;;
-        # The name ends with the process of the hook that is writing it.
-        .*) [ -d "/proc/${file##*.}" ] || rm -rf "$file"; continue ;;
-        esac
-        [ -f "$file" ] && [ ! -L "$file" ] || { rm -rf "$file"; continue; }
+    # that it has read, so it never undoes that. What is not understood can have a
+    # message where nobody finds it.
+    for file in ./*; do
+        [ "$file" != ./off ] || continue
+        [ -f "$file" ] && [ ! -L "$file" ] || { drop "$file"; continue; }
         # As the hook writes them.
         grep -qsvx '{"v":1,"event":"[A-Za-z]*","at":[0-9]*,"kind":\(null\|"[a-z_]*"\),"message":\(null\|""\)}' "$file" || continue
         exec 3< "$file"
         without=$(jq -c '.message = ""' <&3) && [ -n "$without" ] &&
-            printf '%s\n' "$without" > /proc/self/fd/3 || rm -f "$file"
+            printf '%s\n' "$without" > /proc/self/fd/3 || drop "$file"
         exec 3<&-
     done
 fi
 [ -n "$pids" ] || exit 0
 
-said=$(timeout -k 1 3 claude agents --json < /dev/null)
+said=$(cd "$came"; timeout -k 1 3 claude agents --json < /dev/null)
 code=$?
 if [ "$code" = 0 ]; then
     list=$(echo "${pids# }" | tr ' ' ,)
@@ -181,8 +204,8 @@ done
 [ $# = 0 ] || jq -cn '[inputs | objects | select(.status == "waiting") | {pid, at: .statusUpdatedAt}]' "$@" | sed 's/^/W\t/'
 
 set --
-for id in $ids; do
-    [ -f "$reports/$id" ] && set -- "$@" "$reports/$id"
+[ -z "$has_reports" ] || for id in $ids; do
+    [ -f "./$id" ] && [ ! -L "./$id" ] && set -- "$@" "./$id"
 done
 [ $# -gt 0 ] || exit 0
 # In lines, so that a broken one does not cost the others.

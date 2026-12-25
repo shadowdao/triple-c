@@ -1103,8 +1103,24 @@ struct Folder(PathBuf);
 impl Folder {
     fn new() -> Folder {
         let path = std::env::temp_dir().join(format!("tcw-look-{}", Uuid::new_v4().simple()));
-        std::fs::create_dir(&path).unwrap();
+        Self::only_for_us(&path);
         Folder(path)
+    }
+
+    /// As the hooks make theirs, or neither they nor the look would use it.
+    fn only_for_us(path: &Path) {
+        let mut folder = std::fs::DirBuilder::new();
+        std::os::unix::fs::DirBuilderExt::mode(&mut folder, 0o700);
+        folder.recursive(true).create(path).unwrap();
+    }
+
+    /// With this program before those of the system.
+    fn program(&self, name: &str, does: &str) {
+        let program = self.0.join("bin").join(name);
+        std::fs::create_dir_all(self.0.join("bin")).unwrap();
+        std::fs::write(&program, format!("#!/bin/sh\n{does}\n")).unwrap();
+        let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+        std::fs::set_permissions(&program, mode).unwrap();
     }
 }
 
@@ -1150,18 +1166,26 @@ fn look_at(
     hung: &[TerminalId],
 ) -> (Option<String>, Vec<u128>) {
     let path = |name: &str| folder.0.join(name);
-    for name in ["bin", "reports", "tmp"] {
-        std::fs::create_dir_all(path(name)).unwrap();
-    }
+    Folder::only_for_us(&path("reports"));
     let _sockets = [1, 2].map(|n| socket_of(folder, n));
     for n in [1, 2, 3] {
         std::fs::write(path("reports").join(id(n).0.to_string()), report).unwrap();
     }
-    for (name, does) in [("tmux", tmux), ("claude", "echo '[]'")] {
-        std::fs::write(path("bin").join(name), format!("#!/bin/sh\n{does}\n")).unwrap();
-        let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
-        std::fs::set_permissions(path("bin").join(name), mode).unwrap();
+    let said = look_only(folder, tmux, messages, hung);
+    if messages == "off" {
+        let made = std::fs::metadata(path("reports").join("off")).unwrap();
+        let mode = std::os::unix::fs::PermissionsExt::mode(&made.permissions());
+        assert_eq!(mode & 0o777, 0o600);
     }
+    let is_there = |n: &u128| path("reports").join(id(*n).0.to_string()).exists();
+    (said, [1, 2, 3].into_iter().filter(is_there).collect())
+}
+
+/// Only the look, at what is there.
+fn look_only(folder: &Folder, tmux: &str, messages: &str, hung: &[TerminalId]) -> Option<String> {
+    let path = |name: &str| folder.0.join(name);
+    folder.program("tmux", tmux);
+    folder.program("claude", "echo '[]'");
     let script = include_str!("look.sh").replace(REPORTS, path("reports").to_str().unwrap());
     let paths = format!("{}:/usr/bin:/bin", path("bin").display());
     let hung: Vec<String> = hung.iter().map(|id| id.0.to_string()).collect();
@@ -1173,13 +1197,8 @@ fn look_at(
         .output()
         .unwrap();
     assert_eq!(String::from_utf8_lossy(&done.stderr), "");
-    if messages == "off" {
-        assert!(path("reports").join("off").exists());
-    }
-    let is_there = |n: &u128| path("reports").join(id(*n).0.to_string()).exists();
     let said = String::from_utf8(done.stdout).unwrap();
-    let said = done.status.success().then_some(said);
-    (said, [1, 2, 3].into_iter().filter(is_there).collect())
+    done.status.success().then_some(said)
 }
 
 /// What the script itself prints and leaves: that the service would show nothing
@@ -1246,7 +1265,7 @@ fn what_a_message_cannot_be_taken_out_of_is_deleted_when_they_are_off() {
     for (messages, is_off) in [("on", false), ("off", true), ("as before", false)] {
         let folder = Folder::new();
         let reports = folder.0.join("reports");
-        std::fs::create_dir(&reports).unwrap();
+        Folder::only_for_us(&reports);
         let elsewhere = folder.0.join("elsewhere");
         let report = "{\"message\":\"SECRET\"}\n";
         std::fs::write(&elsewhere, report).unwrap();
@@ -1268,7 +1287,9 @@ fn what_a_message_cannot_be_taken_out_of_is_deleted_when_they_are_off() {
         let broken = "{\"v\":1,\"message\":\"SECRET\n";
         look_in(&folder, "exit 1", messages, broken);
         let is_there = |path: &Path| std::fs::symlink_metadata(path).is_ok();
-        for file in [&link, &pipe, &killed] {
+        // What nobody can have written into stays.
+        assert!(is_there(&pipe), "{messages}");
+        for file in [&link, &killed] {
             assert_eq!(is_there(file), !is_off, "{messages}: {file:?}");
         }
         for n in [1, 2] {
@@ -1278,6 +1299,132 @@ fn what_a_message_cannot_be_taken_out_of_is_deleted_when_they_are_off() {
         // Its hook will put it in its place, and has seen that they are off.
         assert!(is_there(&writing), "{messages}");
         assert_eq!(std::fs::read_to_string(&elsewhere).unwrap(), report);
+    }
+}
+
+/// Names that no hook uses, and folders, which only go if they are empty.
+#[test]
+fn a_look_deletes_only_files_and_empty_folders() {
+    for messages in ["as before", "off"] {
+        let folder = Folder::new();
+        let reports = folder.0.join("reports");
+        let full = reports.join(id(8).0.to_string());
+        Folder::only_for_us(&full);
+        std::fs::write(full.join("kept"), "").unwrap();
+        Folder::only_for_us(&reports.join(id(9).0.to_string()));
+        std::fs::write(folder.0.join("outside"), "").unwrap();
+        for name in ["-rf", "--help", "a b", "*"] {
+            std::fs::write(reports.join(name), "").unwrap();
+        }
+        let hidden = reports.join("..x");
+        Folder::only_for_us(&hidden);
+        std::fs::write(hidden.join("kept"), "").unwrap();
+        look_in(&folder, "exit 1", messages, "{}\n");
+        assert!(full.join("kept").exists(), "{messages}");
+        assert!(hidden.join("kept").exists(), "{messages}");
+        assert!(folder.0.join("outside").exists(), "{messages}");
+        let left = std::fs::read_dir(&reports).unwrap();
+        let mut left: Vec<_> = left.map(|one| one.unwrap().file_name()).collect();
+        left.retain(|name| name != "off");
+        // The full ones, and the reports of the two terminals.
+        assert_eq!(left.len(), 4, "{messages}: {left:?}");
+    }
+}
+
+/// Everybody can make a folder of that name, or a link. Neither the look nor a
+/// hook uses one that is not this user's alone, and what Claude Code says is told
+/// all the same.
+#[test]
+fn a_folder_that_somebody_else_can_use_is_left_alone() {
+    let report = "{\"v\":1,\"event\":\"Stop\",\"at\":5,\"message\":\"SECRET\"}\n";
+    let tmux = "printf 'claude\\t1\\t1766500000\\t\\tx\\n'";
+    let open = |path: &Path, mode| {
+        let mode = std::os::unix::fs::PermissionsExt::from_mode(mode);
+        std::fs::set_permissions(path, mode).unwrap();
+    };
+    for (what, is_used) in [
+        ("ours", true),
+        ("a link", false),
+        ("somebody else's", false),
+        ("for the group", false),
+        ("for all", false),
+    ] {
+        for messages in ["on", "off", "as before"] {
+            let folder = Folder::new();
+            let reports = folder.0.join("reports");
+            let real = match what {
+                "a link" => folder.0.join("real"),
+                _ => reports.clone(),
+            };
+            Folder::only_for_us(&real);
+            match what {
+                "a link" => std::os::unix::fs::symlink(&real, &reports).unwrap(),
+                "somebody else's" => {
+                    folder.program("stat", "echo \"$(($(/usr/bin/id -u) + 1)) 700\"");
+                }
+                "for the group" => open(&real, 0o720),
+                "for all" => open(&real, 0o1777),
+                _ => {}
+            }
+            let _socket = socket_of(&folder, 1);
+            // One of a terminal that is gone, and one that a killed hook left.
+            let there = [
+                id(1).0.to_string(),
+                id(3).0.to_string(),
+                format!(".{}.{}", id(1).0, 1 << 30),
+            ]
+            .map(|name| real.join(name));
+            for file in &there {
+                std::fs::write(file, report).unwrap();
+            }
+            let has_all = || {
+                let is_same = |file| std::fs::read_to_string(file).is_ok_and(|now| now == report);
+                there.iter().all(is_same) && std::fs::read_dir(&real).unwrap().count() == 3
+            };
+            // On a busy machine tmux can take more than its second.
+            let mut looks = (0..60).map(|_| look_only(&folder, tmux, messages, &[]).unwrap());
+            let said = looks.find(|said| said.contains("\nP\t")).unwrap();
+            assert!(said.contains("\nA\t"), "{what}, {messages}: {said}");
+            assert_eq!(has_all(), !is_used, "{what}, {messages}");
+            if !is_used {
+                assert!(!said.contains("\nR\t"), "{what}, {messages}: {said}");
+            }
+        }
+        // And a hook.
+        if !Path::new("/usr/bin/jq").exists() {
+            continue;
+        }
+        let folder = Folder::new();
+        let reports = folder.0.join("reports");
+        let real = folder.0.join("real");
+        match what {
+            "a link" => {
+                Folder::only_for_us(&real);
+                std::os::unix::fs::symlink(&real, &reports).unwrap();
+            }
+            "somebody else's" => {
+                Folder::only_for_us(&reports);
+                folder.program("stat", "echo \"$(($(/usr/bin/id -u) + 1)) 700\"");
+            }
+            "for the group" | "for all" => {
+                Folder::only_for_us(&reports);
+                open(&reports, if what == "for all" { 0o1777 } else { 0o720 });
+            }
+            // It makes its own.
+            _ => {}
+        }
+        let input = json!({ "hook_event_name": "Stop", "last_assistant_message": "SECRET" });
+        let bin = folder.0.join("bin");
+        let mut wrote = false;
+        for _ in 0..if is_used { 60 } else { 3 } {
+            let ran = run_hook_with(&reports, id(1), true, &input.to_string(), Some(&bin));
+            assert_eq!((&*ran.0, ran.1), ("", 0), "{what}");
+            wrote = std::fs::read_dir(&reports).unwrap().count() > 0;
+            if wrote {
+                break;
+            }
+        }
+        assert_eq!(wrote, is_used, "{what}");
     }
 }
 
@@ -1430,10 +1577,24 @@ fn run_hook(
     with_messages: bool,
     input: &str,
 ) -> (String, i32, Value) {
+    run_hook_with(d, terminal, with_messages, input, None)
+}
+
+/// The same with the programs in `bin` before those of the system.
+fn run_hook_with(
+    d: &Path,
+    terminal: TerminalId,
+    with_messages: bool,
+    input: &str,
+    bin: Option<&Path>,
+) -> (String, i32, Value) {
     let mut settings = Map::new();
     add_hooks(&mut settings, terminal, with_messages);
     let command = &settings["hooks"]["Stop"][0]["hooks"][0]["command"];
-    let command = command.as_str().unwrap();
+    let mut command = command.as_str().unwrap().to_owned();
+    if let Some(bin) = bin {
+        command = command.replace("PATH=", &format!("PATH={}:", bin.display()));
+    }
     let mut hook = Command::new("/bin/sh")
         .args(["-c", &command.replace(REPORTS, d.to_str().unwrap())])
         .stdin(Stdio::piped())
