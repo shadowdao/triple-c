@@ -1129,8 +1129,8 @@ function limitsOf({ max_systems, max_cores, max_memory_mib, max_data_gib, sizes 
   return { max_systems, max_cores, max_memory_mib, max_data_gib, sizes };
 }
 
-function limitsInWords({ max_systems, max_cores, max_memory_mib, max_data_gib, sizes }) {
-  const chosen = sizes === null ? "all sizes" : sizes.length === 0 ? "no size" : count(sizes.length, "size");
+function limitsInWords({ max_systems, max_cores, max_memory_mib, max_data_gib, sizes }, chosenInWords = ({ length }) => count(length, "size")) {
+  const chosen = sizes === null ? "all sizes" : sizes.length === 0 ? "no size" : chosenInWords(sizes);
   return `${count(max_systems, "system")}, ${coresInWords(max_cores)}, ${gigabytes(max_memory_mib)} memory, ${max_data_gib} GB disks, ${chosen}.`;
 }
 
@@ -1234,6 +1234,38 @@ function addLimitsRow(rows, title, name, limits, more, hash, key, onRemove) {
   remove.ariaLabel = `Remove the limits of ${name}`;
 }
 
+// Asks before the limits at `path` are removed. `find` gives them from an answer
+// of `/api/limits`, or null, and `seen` is what it gave when they were shown:
+// what somebody else has changed since then is said, and only then removed.
+function confirmRemoval(name, texts, path, find, seen) {
+  const others = (now) => {
+    if (!now) return "they are removed already";
+    const platforms = current?.found.platforms ?? [];
+    const names = new Map(platforms.flatMap(({ sizes }) => sizes.map((size) => [size.id, size.name])));
+    const words = limitsInWords(now, (sizes) => `only ${inARow(sizes.map((id) => names.get(id) ?? "one that is new"))}`);
+    const isNamed = (now.name ?? null) === (seen?.name ?? null);
+    const called = now.name ? `is called ${now.name}` : "has no name";
+    return `${CHANGED}. They are now: ${words}${isNamed ? "" : ` The group ${called} now.`}`.replace(/\.$/, "");
+  };
+  confirmFirst({
+    title: `Remove the limits of ${name}?`,
+    texts,
+    action: "Remove them",
+    doing: "Removing",
+    run: async () => {
+      const limits = await askAdmin("/api/limits");
+      if (!limits) return null;
+      const now = find(limits);
+      if (isSame(now, seen)) return now ? changeAsAdmin("DELETE", path) : true;
+      // The list behind the question is to say the same.
+      await lookAgain();
+      const why = others(now);
+      seen = now;
+      throw Object.assign(new Error(why), { isOther: true });
+    },
+  });
+}
+
 const pathOfGroup = (group) => `/api/limits/groups?group=${encodeURIComponent(group)}`;
 
 // What was entered with a group on the way to its form.
@@ -1287,16 +1319,12 @@ function addGroupsPart(place) {
 const NAME_OF_A_GROUP = "Only for reading, if the provider sends IDs.";
 
 function removeGroupLimits(one) {
-  confirmFirst({
-    title: `Remove the limits of ${groupInWords(one)}?`,
-    texts: [
-      "Its members have those of their other groups, or else the ones for everybody. Who has limits of their own keeps them.",
-      "Systems that they have stay as they are.",
-    ],
-    action: "Remove them",
-    doing: "Removing",
-    run: () => changeAsAdmin("DELETE", pathOfGroup(one.group)),
-  });
+  const texts = [
+    "Its members have those of their other groups, or else the ones for everybody. Who has limits of their own keeps them.",
+    "Systems that they have stay as they are.",
+  ];
+  const find = ({ groups }) => groups.find(({ group }) => group === one.group) ?? null;
+  confirmRemoval(groupInWords(one), texts, pathOfGroup(one.group), find, one);
 }
 
 function showLimits() {
@@ -1336,7 +1364,7 @@ function showLimits() {
       for (const user of limits.users) {
         const name = userInWords(known.get(user.user) ?? user);
         const hash = `#limits=${encodeURIComponent(user.user)}`;
-        addLimitsRow(rows, name, name, user, "", hash, user.user, () => removeLimits(user.user, name));
+        addLimitsRow(rows, name, name, user, "", hash, user.user, () => removeLimits(user, name));
       }
       const has = new Set(limits.users.map(({ user }) => user));
       const others = users.filter(({ id }) => !has.has(id));
@@ -1358,14 +1386,15 @@ function showLimits() {
   return showView("Limits", "#limits", loadLimits, draw);
 }
 
-function removeLimits(id, name) {
-  confirmFirst({
-    title: `Remove the limits of ${name}?`,
-    texts: ["Those of their groups are theirs again, or else the ones for everybody. Systems that they have stay as they are."],
-    action: "Remove them",
-    doing: "Removing",
-    run: () => changeAsAdmin("DELETE", `/api/users/${encodeURIComponent(id)}/limits`),
-  });
+function removeLimits(own, name) {
+  const texts = ["Those of their groups are theirs again, or else the ones for everybody. Systems that they have stay as they are."];
+  const path = `/api/users/${encodeURIComponent(own.user)}/limits`;
+  // Without the user's label, which may change with a sign-in.
+  const find = ({ users }) => {
+    const found = users.find(({ user }) => user === own.user);
+    return found ? limitsOf(found) : null;
+  };
+  confirmRemoval(name, texts, path, find, limitsOf(own));
 }
 
 // The form for the limits of one user or group. `addAbout` adds the part that it

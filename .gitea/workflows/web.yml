@@ -30,6 +30,11 @@ env:
   NEEDRESTART_SUSPEND: "1"
   NEEDRESTART_MODE: l
   DEBIAN_FRONTEND: noninteractive
+  # There are many test programs, and with all that Rust keeps by default they
+  # take 35 GB, which has filled a runner's disk. Like this it is 8 GB, and a
+  # backtrace still has its lines.
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
 
 jobs:
   test:
@@ -136,6 +141,14 @@ jobs:
           df -h . "$EXTENSION_DIR" /usr
           web/extension/tests/run.sh "$EXTENSION_DIR"
           rm -rf "$EXTENSION_DIR"
+
+      # Nothing after this uses it: the other crates build their own.
+      - name: Make room
+        working-directory: ./web/server
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo clean
+          df -h .
 
       # A crate of its own, because the service's image is built without the
       # agent. It needs no database.

@@ -115,6 +115,18 @@ async fn limits_of_a_group_that_somebody_else_changed_are_not_overwritten() {
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs a browser: run web/e2e/page/run.sh"]
+async fn limits_that_somebody_else_changed_are_not_removed() {
+    browse_in_groups("limits_that_somebody_else_changed_are_not_removed").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a browser: run web/e2e/page/run.sh"]
+async fn a_long_name_stays_where_it_belongs() {
+    browse_in_groups("a_long_name_stays_where_it_belongs").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a browser: run web/e2e/page/run.sh"]
 async fn a_users_page_says_where_the_limits_come_from() {
     browse_in_groups("a_users_page_says_where_the_limits_come_from").await;
 }

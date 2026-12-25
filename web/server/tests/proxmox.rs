@@ -1003,12 +1003,12 @@ async fn a_firewall_that_is_not_complete_lets_nothing_out() {
 async fn proxmox_may_be_away_for_a_while() {
     let fake = FakeProxmox::start().await;
     let proxmox = fake.client();
-    fake.fail(2, How::Away(Duration::from_millis(200)));
+    fake.fail(2, How::Away(Duration::from_secs(1)));
     assert!(proxmox.version().await.is_ok());
     assert_eq!(proxmox.version().await, Err(PveError::Unreachable));
     assert_eq!(proxmox.version().await, Err(PveError::Unreachable));
     assert_eq!(fake.calls().len(), 2);
-    tokio::time::sleep(Duration::from_millis(250)).await;
+    tokio::time::sleep(Duration::from_millis(1050)).await;
     assert!(proxmox.version().await.is_ok());
 }
 

@@ -244,9 +244,12 @@ async fn every_route_enforces_its_access() {
         // A session for each request: a route may end the one it is given.
         let by_user = Client::signed_in(&router, &pool, user).await;
         let by_admin = Client::signed_in(&router, &pool, admin).await;
+        // One that the route accepts: a handler that refuses who is no admin, on a
+        // route that lets everybody in, would else be hidden by a bad request.
+        let body = body_for(&route.method, route.path);
         let status = async |client: Client| {
             let reply = client
-                .send(route.method.clone(), &url, Some(json!({})))
+                .send(route.method.clone(), &url, Some(body.clone()))
                 .await;
             reply.status
         };

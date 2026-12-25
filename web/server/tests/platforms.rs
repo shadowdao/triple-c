@@ -1088,7 +1088,7 @@ async fn who_is_no_admin_any_more_keeps_no_check() {
 }
 
 // The answer below blocks a thread.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_check_of_settings_that_changed_is_not_kept() {
     let setup = Setup::new().await;
     let id = setup.create(setup.fake.platform("Home")).await;

@@ -521,10 +521,12 @@ each member may have, not what the group shares.
 
 **Admin > Limits** sets them for everybody, gives a group or one user limits of their own, or takes those
 away again. Groups that users have are suggested, and any other can be typed. A group's limits stay while
-nobody is in it. The page of a user says where their limits come from.
+nobody is in it. The page of a user says where their limits come from, with the group itself
+in brackets where two of the groups have the same name.
 
-If somebody else has changed the limits since you opened the page, it saves nothing and says so. It
-looks just before it saves: of two admins who save at the same moment, the later one still wins.
+If somebody else has changed the limits since you opened the page, it saves nothing and says so, and
+*Remove* says what they are now before it removes them. It looks just before it saves or removes: of two
+admins who do that at the same moment, the later one still wins.
 
 The same with `tcw` from above. All fields have to be there. `/api/sizes` lists the sizes with their IDs.
 
