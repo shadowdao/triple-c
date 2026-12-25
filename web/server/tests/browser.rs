@@ -120,6 +120,8 @@ in_a_browser! {
     without_tabs_a_terminal_is_shown_in_the_page
     a_tab_comes_back_to_its_terminal_after_signing_in
     a_terminal_of_a_system_that_is_away_gets_its_name_later
+    a_tab_asks_for_its_name_again_when_somebody_comes_to_it
+    a_wrong_address_is_said_also_after_an_answer_that_said_nothing
     a_tab_with_a_terminal_asks_only_while_somebody_is_there
 }
 

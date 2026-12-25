@@ -5768,6 +5768,53 @@ const TESTS = {
     await sees(page, "Shell on box");
   },
 
+  async a_tab_asks_for_its_name_again_when_somebody_comes_to_it({ way, open, create, api }) {
+    const id = await create("box");
+    const { id: shell } = await api("POST", `/api/systems/${id}/terminals`, { kind: "bash", name: "logs" });
+    let isBusy = true;
+    let asked = 0;
+    way.meddle = ({ method, path }) => {
+      if (method !== "GET" || path !== `/api/systems/${id}`) return undefined;
+      asked += 1;
+      return isBusy ? { status: 503, body: { error: "it is busy" } } : undefined;
+    };
+    const page = await open(`#terminal=${id}/${shell}`, true);
+    await isAt(page, "Terminal");
+    await isAttached(page);
+    // Once at first, and five times after it is attached.
+    await until("it has given up", async () => {
+      await page.clock.runFor(4000);
+      return asked === 6;
+    });
+    for (let at = 0; at < 10; at += 1) await page.clock.runFor(5000);
+    check(asked === 6, `it asked ${asked} times`);
+    await isAt(page, "Terminal");
+    isBusy = false;
+    await setInFront(page, false);
+    await setInFront(page, true);
+    await isAt(page, "logs");
+    await sees(page, "Shell on box");
+    // It knows it now.
+    await setInFront(page, false);
+    await setInFront(page, true);
+    await page.evaluate(() => fetch("/api/me").then((answer) => answer.text()));
+    check(asked === 7, `it asked ${asked} times`);
+  },
+
+  async a_wrong_address_is_said_also_after_an_answer_that_said_nothing({ way, open, create, api }) {
+    const id = await create("box");
+    const { id: shell } = await api("POST", `/api/systems/${id}/terminals`, { kind: "bash", name: "logs" });
+    const nowhere = "00000000-0000-4000-8000-000000000000";
+    let asked = 0;
+    way.meddle = ({ method, path }) =>
+      method === "GET" && path === `/api/systems/${nowhere}` && (asked += 1) === 1 ? { status: 503, body: { error: "it is busy" } } : undefined;
+    const page = await open(`#terminal=${nowhere}/${shell}`);
+    await sees(page, "This terminal is not there any more: it has ended.");
+    check(asked === 2, `it asked ${asked} times`);
+    check((await page.locator("#terminal").isVisible()) === false, "there is a terminal");
+    check(!(await page.getByText("its system").isVisible()), "it is said to be on a system");
+  },
+
   async a_tab_with_a_terminal_asks_only_while_somebody_is_there({ way, open, create, api }) {
     const id = await create("box");
     const { id: shell } = await api("POST", `/api/systems/${id}/terminals`, { kind: "bash", name: "logs" });

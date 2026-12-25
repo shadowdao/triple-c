@@ -129,6 +129,8 @@ function noteFront() {
   isInFront = true;
   noteSeen();
   isInFront = isNow;
+  // The service may not have said it for a while.
+  if (isNow && shown?.works && shown.find) sayLater(shown, 1);
 }
 for (const kind of ["focus", "blur"]) window.addEventListener(kind, noteFront);
 document.addEventListener("visibilitychange", noteFront);
@@ -212,10 +214,10 @@ function connect(mine) {
 }
 
 // Tries that a few times only: asking counts as use of the session.
-async function sayLater(mine) {
+async function sayLater(mine, most = NAME_TRIES) {
   const { find } = mine;
   mine.find = null;
-  for (let tries = 0; tries < NAME_TRIES; tries += 1) {
+  for (let tries = 0; tries < most; tries += 1) {
     const found = await find().catch(() => null);
     if (shown !== mine) return;
     if (found?.kind) {
@@ -225,7 +227,7 @@ async function sayLater(mine) {
     await new Promise((resolve) => setTimeout(resolve, FIRST_WAIT * 2 ** tries));
     if (shown !== mine || !isOpen(mine.socket)) break;
   }
-  // Once it is attached again.
+  // Once it is attached again, or somebody comes to the tab.
   mine.find = find;
 }
 
@@ -286,6 +288,14 @@ async function checkSession(mine) {
     if (shown !== mine) return;
     if (response.status === 401) return signedOut();
     if (response.ok) mine.failures += 1;
+    // Nobody has said yet that there is such a terminal, and a page is not told why it
+    // cannot attach.
+    if (response.ok && mine.find && mine.failures % 3 === 2 && (await isNowhere(mine))) {
+      if (shown !== mine) return;
+      begin("Terminal");
+      return say(TERMINAL_IS_OVER, "stop");
+    }
+    if (shown !== mine) return;
   } catch {
     if (shown !== mine) return;
     text = "The service cannot be reached.";
@@ -294,6 +304,18 @@ async function checkSession(mine) {
     text += " You can be attached to at most 20 terminals; close some if you have more open.";
   }
   attachLater(mine, text);
+}
+
+const TERMINAL_IS_OVER = "This terminal is not there any more: it has ended.";
+
+// Whether the service says that there is no such terminal, or no such system of theirs.
+async function isNowhere({ find }) {
+  try {
+    await find();
+    return false;
+  } catch (error) {
+    return isGone(error);
+  }
 }
 
 function attachLater(mine, why) {

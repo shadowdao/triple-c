@@ -166,7 +166,8 @@
   };
 
   // Whoever signs out is told nothing more in this browser. The service sends
-  // nothing by then, unless the session was over before.
+  // nothing by then, also if the session was over before: it knows the browser by its
+  // cookie. Without that only this ends it.
   const LONGEST_END = 3000;
   async function endNotifications() {
     const registration = await navigator.serviceWorker?.getRegistration();

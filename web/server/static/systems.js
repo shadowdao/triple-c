@@ -483,7 +483,7 @@ async function showTerminal(part) {
       return openTerminal({ id, name: "Terminal", system: { id: system, name: "its system" } }, find);
     }
     const isOver = isGone(error) || error instanceof URIError;
-    say(isOver ? "This terminal is not there any more: it has ended." : `The terminal cannot be shown: ${error.message}.`, "stop");
+    say(isOver ? TERMINAL_IS_OVER : `The terminal cannot be shown: ${error.message}.`, "stop");
   }
 }
 
