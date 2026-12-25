@@ -187,10 +187,19 @@ async fn each_level_reaches_a_terminal() {
     let settings = &shown["settings"];
     assert_eq!(settings["permission_mode"], "acceptEdits");
     assert_eq!(settings["effort"], Value::Null);
+    // What there is without what is set here.
+    let inherited = &shown["inherited"];
+    assert_eq!(inherited["effort"], applied(json!("high"), "user"));
+    let mode = applied(json!("plan"), "everybody");
+    assert_eq!(inherited["permission_mode"], mode);
+    let parts = [applied(json!(text), "everybody")];
+    assert_eq!(inherited["instructions"], json!(parts));
     // Without the system.
     let mine = world.ann.get("/api/me/settings").await.json();
     assert_eq!(mine["settings"]["effort"], "high");
     assert_eq!(mine["effective"]["permission_mode"]["value"], "plan");
+    let effort = applied(json!("low"), "everybody");
+    assert_eq!(mine["inherited"]["effort"], effort);
     let all = world.root.get("/api/settings").await.json();
     assert_eq!(
         all["settings"]["effort"],

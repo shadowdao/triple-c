@@ -83,6 +83,9 @@ in_a_browser! {
     the_form_asks_before_it_opens_a_platform_or_blocks_nothing
     a_secret_is_typed_where_no_browser_keeps_it
     the_menu_for_admins_fits_a_small_screen
+    an_admin_sets_and_enforces_settings
+    own_settings_say_where_each_value_comes_from
+    a_permission_mode_is_chosen_for_one_terminal
 }
 
 /// The same with a user who is in groups.

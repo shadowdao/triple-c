@@ -617,6 +617,8 @@ function addSettings(place, system, path, mine) {
     secrets.loadAgain();
     return lookAgain();
   });
+  // Nor do some secrets go with some settings.
+  addSystemSettings(place, path, mine, () => secrets.loadAgain());
   const secrets = addChosenSecrets(place, path, mine);
   const setUp = addSetUpSettings(place, path, mine);
   const parts = { system };
@@ -744,7 +746,8 @@ function describeLast({ is_starting, last }) {
   const instead = last.backend_problem
     ? ` It went without its backend: ${last.backend_problem}. If the script starts claude, ${ANY_LOGIN}.`
     : "";
-  return `Started on ${when}.${without}${instead} How it went is only in its terminal.`;
+  const unset = last.settings_problem ? ` Not all settings are in place: ${last.settings_problem}.` : "";
+  return `Started on ${when}.${without}${instead}${unset} How it went is only in its terminal.`;
 }
 
 function addSetUpSettings(place, path, mine) {

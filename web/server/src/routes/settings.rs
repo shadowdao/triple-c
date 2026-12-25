@@ -16,7 +16,7 @@ use super::systems::check_version;
 use crate::activity::{self, Entry, Outcome, Target};
 use crate::auth::{authorize_change, Access, CurrentUser};
 use crate::error::ApiError;
-use crate::settings::{self, Everybody, Key, Mode, Saved, Values, Whose};
+use crate::settings::{self, Everybody, Key, Levels, Mode, Saved, Values, Whose};
 use crate::systems::{self, SystemId};
 use crate::AppState;
 
@@ -165,7 +165,7 @@ pub async fn mine(
     user: CurrentUser,
 ) -> Result<Json<Value>, ApiError> {
     let levels = settings::find(&state.pool, Some(user.id), None).await?;
-    Ok(Json(own(&levels.user, levels.effective())))
+    Ok(Json(own(levels, |levels| &mut levels.user)))
 }
 
 pub async fn of_system(
@@ -175,14 +175,19 @@ pub async fn of_system(
 ) -> Result<Json<Value>, ApiError> {
     let system = systems::find(&state.pool, &user, SystemId(id)).await?;
     let levels = settings::find(&state.pool, Some(user.id), Some(system.id)).await?;
-    Ok(Json(own(&levels.system, levels.effective())))
+    Ok(Json(own(levels, |levels| &mut levels.system)))
 }
 
-fn own(saved: &Saved<Values>, effective: settings::Effective) -> Value {
+/// `level` is what somebody can change there. `inherited` is what would apply if
+/// nothing were set at it.
+fn own(mut levels: Levels, level: fn(&mut Levels) -> &mut Saved<Values>) -> Value {
+    let effective = levels.effective();
+    let saved = std::mem::take(level(&mut levels));
     json!({
         "settings": saved.set,
         "version": saved.version.to_string(),
         "effective": effective,
+        "inherited": levels.effective(),
     })
 }
 

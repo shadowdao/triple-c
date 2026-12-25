@@ -26,6 +26,7 @@ const PAGE: &str = include_str!("../../static/terminal.html");
 const TERMINALS: &str = include_str!("../../static/terminal.js");
 const MANAGE: &str = include_str!("../../static/manage.js");
 const BACKENDS: &str = include_str!("../../static/backends.js");
+const SETTINGS: &str = include_str!("../../static/settings.js");
 const SYSTEMS: &str = include_str!("../../static/systems.js");
 const SIGN_IN: &str = include_str!("../../static/sign-in.js");
 const FINISH_PAGE: &str = include_str!("../../static/finish.html");
@@ -53,6 +54,7 @@ pub fn version() -> &'static str {
             TERMINALS,
             MANAGE,
             BACKENDS,
+            SETTINGS,
             SYSTEMS,
             ADMIN_PAGE,
             ADMIN,
@@ -136,6 +138,10 @@ pub async fn manage_script(headers: HeaderMap) -> Response {
 /// The lists, forms and choices of backends, for both pages that have them.
 pub async fn backends_script(headers: HeaderMap) -> Response {
     file(&headers, SCRIPT, BACKENDS)
+}
+
+pub async fn settings_script(headers: HeaderMap) -> Response {
+    file(&headers, SCRIPT, SETTINGS)
 }
 
 /// The list of systems, and which part of the page is shown.

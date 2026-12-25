@@ -464,7 +464,12 @@ to break them: whoever uses a system can become root there and undo it. Besides:
 Admins see in the activity log that somebody changed their own settings, which ones, and the permission mode.
 What instructions say is never in it.
 
-The pages for this are still to come. In the API, `PUT` takes all settings, with `null` for those that are not
+**Where it is set.** Admins do it under **Admin** > **Settings**, where each setting is a default or enforced.
+Everybody else finds **Settings** in the menu of their account for all their systems, and **Claude Code** in
+the settings of one system. Each value says where it comes from, and what is enforced is shown and cannot be
+changed. "New terminal" asks for the permission mode of that terminal.
+
+In the API, `PUT` takes all settings, with `null` for those that are not
 set, and the `version` of what the change was made from: with an older one it answers 409 and does nothing.
 With `tcw` from [below](#block-a-user), in a file `settings.json` for everybody:
 
@@ -483,7 +488,8 @@ tcw -X PUT -H 'Content-Type: application/json' "$TCW_URL/api/settings" -d @setti
 
 A user's own are at `/api/me/settings`, and those of a system at `/api/systems/{id}/settings`. There each
 setting is only its value, and there is no `max_permission_mode`. Each `GET` also says what applies
-(`effective`): the value, where it comes from, and whether it is enforced. A new terminal takes a
+(`effective`): the value, where it comes from, and whether it is enforced. `inherited` is the same without what
+is set at this place. A new terminal takes a
 `permission_mode` beside its `kind` and `name`.
 
 ### Block a user
@@ -530,12 +536,13 @@ are refused as `forbidden`. At the end, `unset TCW_COOKIE` and sign out on the p
 
 ### The page for admins
 
-Admins have a link **Admin** at the top of the page, which leads to `/admin`. It has four parts:
+Admins have a link **Admin** at the top of the page, which leads to `/admin`. It has five parts:
 
 - **Platforms**: how each is set up and used, whether Proxmox answers, what the last check found, and
   what needs a look. Platforms and their sizes are added, changed and deleted here.
 - **Limits**: what users may have, for everybody, for the members of a group and for one user.
 - **Backends**: those [for everybody and for teams](#backends-ollama-and-litellm-instead-of-claude).
+- **Settings**: how [Claude Code works](#settings-for-claude-code) in everybody's terminals, by default or enforced.
 - **All systems**: whose they are and what they do, with *Stop*, *Delete* and *Forget*.
 
 Whoever is no admin is only told that the page is for admins: the API decides that, not the page. The

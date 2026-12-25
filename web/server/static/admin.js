@@ -4,6 +4,7 @@
 // (#platform=ID, #platform=new), what users may have (#limits, #limits=ID,
 // #limits-group=GROUP), the backends for everybody and for teams (#backends,
 // #backend=ID, #new-backend=WHOSE), and the systems of everybody (#all-systems).
+// The settings for Claude Code (#settings) are in settings.js.
 // The API decides who is an admin. What Proxmox, users and the service say is put
 // into the page as text only. The helpers of terminal.js, manage.js and
 // backends.js are used here too.
@@ -1486,6 +1487,12 @@ function showBackend(which) {
   return showView("Backend", "#backends", loadSharedBackends, draw);
 }
 
+function showSharedSettings() {
+  const load = () => askAdmin("/api/settings");
+  const draw = (place, found, mine) => addSharedSettings(place, found, mine, load, changeAsAdmin);
+  return showView("Settings", "#settings", load, draw);
+}
+
 // The systems of everybody
 
 // What the service says of one that it has forgotten, until the page is left.
@@ -1624,6 +1631,7 @@ function showPart() {
   if (part === "backends") return showBackends();
   if (part === "backend" && id) return showBackend({ id });
   if (part === "new-backend" && id) return showBackend({ key: id });
+  if (part === "settings") return showSharedSettings();
   if (part === "all-systems") return showAllSystems();
   return showPlatforms();
 }
@@ -1673,6 +1681,7 @@ document.addEventListener("visibilitychange", () => {
 
 // As in systems.js: whether each of the other scripts is there.
 const canRun =
-  typeof element === "function" && typeof confirmFirst === "function" && typeof addBackends === "function";
+  typeof element === "function" && typeof confirmFirst === "function" && typeof addBackends === "function" &&
+  typeof addSharedSettings === "function";
 if (canRun) showPart();
 if (canRun && element("account").dataset.isReady) element("broken").remove();
