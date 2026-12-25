@@ -14,7 +14,7 @@ const isInstalled = () => navigator.standalone === true || matchMedia("(display-
 const DEVICES = "/api/me/devices";
 const ABOUT_DEVICE = [
   "Notifications tell you on this device about your Claude terminals, also while this page is closed.",
-  "They pass through the push service of the browser's maker, encrypted. They say which terminal it is, and never what Claude said.",
+  "They pass through the push service of the browser's maker, encrypted. They say which terminal it is, unless names are turned off below, and never what Claude said.",
 ];
 
 // The worker is asked for anew at each visit, or an old one could stay for a day.

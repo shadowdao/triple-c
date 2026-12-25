@@ -4,9 +4,10 @@
 // about. It has no part in how pages are loaded and keeps nothing: so no page is
 // ever an old one because of it.
 
-// How long pages that are open have to say that they are there. One that the
-// system has put to sleep does not.
-const LONGEST_WAIT = 1000;
+// How long pages that are open have to say what they show. One that is busy, or
+// that the system has put to sleep, does not. Firefox lets a press do something
+// for one second only.
+let longestWait = 400;
 const ID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 
 // At once, and not only when the last page is closed.
@@ -45,23 +46,26 @@ function whatShows(page) {
   return new Promise((resolve) => {
     const { port1, port2 } = new MessageChannel();
     port1.onmessage = ({ data }) => resolve(data);
-    setTimeout(resolve, LONGEST_WAIT, null);
+    setTimeout(resolve, longestWait, null);
     page.postMessage({ type: "what-do-you-show" }, [port2]);
   });
 }
 
 async function open(part) {
-  const all = await self.clients.matchAll({ type: "window" });
-  // The one that somebody used last is the first.
+  // Also those that were loaded past every worker (Ctrl+Shift+R).
+  const all = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
   const pages = all.filter((page) => new URL(page.url).pathname === "/terminal");
-  const said = await Promise.all(pages.map(whatShows));
-  const find = (isIt) => pages.find((_, index) => said[index] && isIt(said[index]));
-  // Browsers allow only one of both for each press, so it is known by now that
-  // the page will do.
-  const there = find((one) => (part ? one.part === part : one.isList));
+  const said = pages.map(whatShows);
+  // The first that says so will do: no other has to be waited for.
+  const shows = (one) => one && (part ? one.part === part : one.isList);
+  const isIt = said.map(async (one, index) => (shows(await one) ? pages[index] : Promise.reject()));
+  const there = await Promise.any(isIt).catch(() => null);
   if (there) return there.focus();
-  // Others keep what they show, unless there is only one window for all.
-  const only = find(({ hasTabs }) => !hasTabs);
+  // Others keep what they show, unless there is only one window for all: the one
+  // that somebody used last is the first. Browsers allow only one of both for each
+  // press, so it is known by now that the page will do.
+  const answers = await Promise.all(said);
+  const only = pages.find((_, index) => answers[index] && !answers[index].hasTabs);
   if (!only) return self.clients.openWindow(part ? `/terminal#${part}` : "/terminal");
   only.postMessage({ type: "open", part });
   return only.focus();

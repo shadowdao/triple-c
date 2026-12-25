@@ -12,13 +12,8 @@ const AGENTS_LATER = 30 * 1000;
 const AGENTS_LONGEST = 120 * 1000;
 // How long the systems wait for the overview, which would move them.
 const LONGEST_BEFORE = 1000;
-// For how long a pointer that does not move keeps the order as it is, and how
-// long after rows have moved a press does not count: it was meant for what was
-// there.
+// For how long a pointer that does not move keeps the order as it is.
 const HOLD = 30 * 1000;
-const MOVED = 500;
-// How far, in px, a pointer may slip between pressing and letting go.
-const SLIP = 10;
 
 const AGENT_STATES = new Map([
   ["needs_you", "Needs you"],
@@ -162,8 +157,8 @@ function openAgent({ system, system_name, terminal, name }) {
 
 function addAgentRow({ system: id, terminal }) {
   const item = document.createElement("li");
-  // What a press does is said for the whole list: see `addOverview`.
   const row = addTerminalLink(item, id, terminal, "agent-row");
+  row.open = () => openAgent(item.agent);
   item.row = row;
   // The spaces are for those who hear it. A name can be in any script, and must
   // not turn round what is beside it.
@@ -218,9 +213,6 @@ function addOverview(place, mine) {
   let told = null;
   let pointerAt = -Infinity;
   let holdTimer = 0;
-  // When rows that were there last got another place, for whatever reason.
-  let movedAt = -Infinity;
-  let pressed = null;
 
   const isHeld = () => performance.now() - pointerAt < HOLD;
   const hold = () => {
@@ -236,47 +228,7 @@ function addOverview(place, mine) {
   };
   for (const kind of ["pointerenter", "pointermove", "pointerdown"]) list.addEventListener(kind, hold);
   for (const kind of ["pointerleave", "pointercancel"]) list.addEventListener(kind, letGo);
-  // It lets go elsewhere. A finger leaves the list before each click.
-  list.addEventListener("pointercancel", () => (pressed = null));
-  list.addEventListener("pointerleave", ({ pointerType }) => {
-    if (pointerType === "mouse") pressed = null;
-  });
-
-  // Rows can move between the press and the click, which then belongs to another
-  // row, or to the list if there are two. What was pressed is what is opened.
-  list.addEventListener("pointerdown", ({ target, clientX, clientY }) => {
-    const item = target.closest("li");
-    pressed = item && { agent: item.agent, item, clientX, clientY, at: performance.now() };
-  });
-  const agentOf = ({ target, type, detail, clientX, clientY }) => {
-    const item = target.closest("li");
-    const press = pressed;
-    pressed = null;
-    // A key, for the row that has the focus wherever it is.
-    if (type === "click" && detail === 0) return item?.agent;
-    // One without a press comes from a program that helps somebody to click.
-    const { agent, at } = press ?? { agent: item?.agent, at: performance.now() };
-    if (!agent) return null;
-    // Whoever goes elsewhere before letting go has thought better of it.
-    const isElsewhere = press && Math.hypot(clientX - press.clientX, clientY - press.clientY) > SLIP;
-    if (isElsewhere && item !== press.item) return null;
-    // What moved after the press was no reason for it.
-    if (at >= movedAt && at - movedAt < MOVED && isTooSoon(item?.row ?? list, performance.now())) return null;
-    return agent;
-  };
-  list.addEventListener("click", (event) => {
-    const agent = agentOf(event);
-    // It would open the link that is there now, which has to be the one.
-    if (isForBrowser(event) && agent && agent === event.target.closest("li")?.agent) return;
-    event.preventDefault();
-    if (agent && !isForBrowser(event)) openAgent(agent);
-  });
-  // The middle button. For the right one there is a menu, and no press.
-  list.addEventListener("auxclick", (event) => {
-    if (event.button !== 1) return (pressed = null);
-    const agent = agentOf(event);
-    if (!agent || agent !== event.target.closest("li")?.agent) event.preventDefault();
-  });
+  addPresses(list);
 
   // While a pointer is on the list nothing changes its place: what is new comes
   // last, and what is gone stays, and says so.
@@ -316,19 +268,8 @@ function addOverview(place, mine) {
     told = new Map(found.map((agent) => [keyOfAgent(agent), agent.change]));
   };
 
-  // Where the rows are that can be seen.
-  const placesOf = () => {
-    const seen = [...rows.values()].filter(({ item }) => item.offsetParent !== null);
-    return new Map(seen.map(({ item }) => [item, item.offsetTop]));
-  };
-
   function show() {
-    if (listing !== mine) return;
-    const before = placesOf();
-    draw();
-    const now = placesOf();
-    // Also if one above got higher, or an error is said above them all.
-    for (const [item, top] of before) if (now.has(item) && now.get(item) !== top) movedAt = performance.now();
+    if (listing === mine) noteMoves(draw);
   }
 
   function draw() {

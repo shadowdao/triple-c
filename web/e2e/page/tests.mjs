@@ -4704,6 +4704,10 @@ const TESTS = {
       const got = await press(data);
       check(got === JSON.stringify({ opened: [], focused: [], ...wanted }), `a press did this: ${got}`);
     };
+    // How long pages have to answer. A slow machine needs long.
+    const waitFor = async (time) => (await theWorker()).evaluate((time) => void (longestWait = time), time);
+    check((await (await theWorker()).evaluate(() => longestWait)) <= 500, "Firefox would not do anything any more");
+    await waitFor(20_000);
     const address = `#terminal=${docs.system}/${docs.terminal}`;
     // A window keeps what it shows, so another is opened.
     await comes(place, { opened: [`/terminal${address}`] });
@@ -4714,21 +4718,39 @@ const TESTS = {
     await isAt(terminal, "docs");
     const list = await open();
     await isAt(list, "Systems");
+    // Also if it is busy.
+    await terminal.evaluate(() => {
+      setTimeout(() => {
+        const end = performance.now() + 1300;
+        while (performance.now() < end);
+      });
+    });
     await comes(place, { focused: [address] });
     await comes(null, { focused: [""] });
     // Something of nowhere leads to the list.
     await comes({ system: "x/../..", terminal: "//example.net" }, { focused: [""] });
     await list.close();
-    await terminal.close();
-    // One that sleeps does not answer, and is not waited for.
+    // Loaded past the worker it is still that tab.
+    const loader = await context.newCDPSession(terminal);
+    await Promise.all([terminal.waitForEvent("load"), loader.send("Page.reload", { ignoreCache: true })]);
+    await isAt(terminal, "docs");
+    check(await terminal.evaluate(() => navigator.serviceWorker.controller === null), "the worker has it");
+    await comes(place, { focused: [address] });
+    // One that sleeps does not answer, and is not waited for: neither if another
+    // has said that it is there, nor for long.
     const asleep = await context.newPage();
     await asleep.addInitScript(() =>
       navigator.serviceWorker.addEventListener("message", (event) => event.stopImmediatePropagation()),
     );
     await asleep.goto(`${way.origin}/terminal${address}`);
     await isAt(asleep, "docs");
+    await waitFor(1_000_000);
+    await comes(place, { focused: [address] });
+    await terminal.close();
+    await waitFor(400);
     await comes(place, { opened: [`/terminal${address}`] });
     await asleep.close();
+    await waitFor(20_000);
 
     // Where there is one window for all, it goes there. What is typed is not lost
     // without a question.
@@ -4837,7 +4859,9 @@ const TESTS = {
     agentsAre(way, list);
     const page = await open("", true);
     await agentRow(page, "one").waitFor();
-    await page.clock.runFor(1000);
+    // From here its time goes on only when it is told to: so nothing here has to be
+    // quick, and the pauses show that.
+    await page.clock.pauseAt(await page.evaluate(() => Date.now() + 5000));
     const { x, y } = await middleOf(agentRow(page, "one"));
     const pages = () => context.pages().length;
     // Between pressing and letting go the rows are turned round.
@@ -4854,8 +4878,10 @@ const TESTS = {
     await page.mouse.move(1, 1);
     agentsAre(way, list.toReversed());
     await lookNow(page);
+    await pause(600);
     await page.mouse.click(x, y, { button: "middle" });
     await sees(page, TOO_SOON);
+    await pause(600);
     await page.keyboard.down("Control");
     await page.mouse.click(x, y);
     await page.keyboard.up("Control");
@@ -4866,6 +4892,84 @@ const TESTS = {
     await page.clock.runFor(1000);
     const [tab] = await Promise.all([context.waitForEvent("page"), page.mouse.click(x, y, { button: "middle" })]);
     check(tab.url().endsWith(list[2].terminal), `it opened ${tab.url()}`);
+  },
+
+  async a_press_in_a_list_of_terminals_is_for_the_one_that_was_under_it({ way, open, create }) {
+    const id = await create("box");
+    const path = `/api/systems/${id}/terminals`;
+    const one = (name, attached = false) => ({
+      id: `00000000-0000-4000-8000-${Buffer.from(name).toString("hex").padStart(12, "0")}`,
+      kind: "bash",
+      name,
+      backend: null,
+      attached,
+    });
+    let list = [one("a"), one("b"), one("c")];
+    way.meddle = ({ method, path: asked }) => (method === "GET" && asked === path ? { status: 200, body: list } : undefined);
+    const row = (page, name) => page.locator(".terminal-row", { hasText: name });
+    const names = async (page) => String(await page.locator(".terminal-row .name").allTextContents());
+    const listAgain = (page, next) => {
+      list = next;
+      return page.evaluate((id) => listsOf.get(id)(), id);
+    };
+    const begin = async () => {
+      list = [one("a"), one("b"), one("c")];
+      const page = await open("", true);
+      await row(page, "c").waitFor();
+      await page.clock.pauseAt(await page.evaluate(() => Date.now() + 5000));
+      return page;
+    };
+    // The list comes again between pressing and letting go.
+    for (const next of [
+      [one("a", true), one("b", true), one("c")],
+      [one("new"), one("a"), one("b"), one("c")],
+      [one("c"), one("b"), one("a")],
+      [one("c")],
+    ]) {
+      const page = await begin();
+      const { x, y } = await middleOf(row(page, "b"));
+      await page.mouse.move(x, y);
+      await page.mouse.down();
+      await page.clock.runFor(50);
+      await listAgain(page, next);
+      await page.mouse.up();
+      // This one is only in the page's own list.
+      await until("b is opened", () => page.url().endsWith(one("b").id));
+      await page.close();
+    }
+    // It has just come when it is pressed: also if one is where another was, or if
+    // only something above has changed.
+    const page = await begin();
+    const { x, y } = await middleOf(row(page, "a"));
+    const drops = async () => {
+      await page.mouse.click(x, y);
+      await sees(page, TOO_SOON);
+      await isAt(page, "Systems");
+      await page.clock.runFor(1000);
+    };
+    await listAgain(page, [one("new"), one("b"), one("c")]);
+    check((await names(page)) === "new,b,c", await names(page));
+    await drops();
+    await row(page, "c").focus();
+    await listAgain(page, [one("c"), one("new")]);
+    check((await focused(page)).includes("c"), `the focus is on ${await focused(page)}`);
+    await drops();
+    await listAgain(page, [one("a")]);
+    await drops();
+    const { y: before } = await row(page, "a").boundingBox();
+    await page.evaluate(() => say("Something is wrong. ".repeat(60), "wait"));
+    check((await row(page, "a").boundingBox()).y !== before, "nothing has moved");
+    const now = await middleOf(row(page, "a"));
+    await page.mouse.click(now.x, now.y);
+    await sees(page, TOO_SOON);
+    await page.clock.runFor(1000);
+    // A failure takes nothing away.
+    way.meddle = ({ path: asked }) => (asked === path ? { status: 503, body: { error: "it is busy" } } : undefined);
+    await listAgain(page, []);
+    await sees(page, "The terminals cannot be listed: it is busy. What you see may be old.");
+    await page.clock.runFor(1000);
+    await row(page, "a").click();
+    await until("a is opened", () => page.url().endsWith(one("a").id));
   },
 
   async a_new_terminal_gets_the_tab_that_was_opened_for_it({ way, context, open, create, api }) {
@@ -4940,7 +5044,10 @@ const TESTS = {
     };
     const page = await open();
     // A phone, or a narrow window.
+    const described = () => row(page).evaluate((one) => one.ariaDescription);
+    check((await described()) === "Opens in a tab of its own", `it says ${await described()}`);
     await page.setViewportSize({ width: 390, height: 844 });
+    await until("nothing is said of a tab", async () => !(await described()));
     await showsIt(page);
     // The installed app.
     await page.setViewportSize({ width: 1280, height: 800 });
@@ -4981,6 +5088,13 @@ const TESTS = {
     // The provider brings one back to the bare page.
     way.meddle = ({ path }) =>
       path.startsWith("/auth/sign-in") ? { status: 303, headers: { location: `${way.origin}/terminal?` } } : undefined;
+    // In another tab, which has nothing to come back to.
+    const [signIn] = await Promise.all([
+      page.context().waitForEvent("page"),
+      page.locator("#sign-in").click({ modifiers: ["Control"] }),
+    ]);
+    await signIn.close();
+    check((await page.evaluate(() => sessionStorage.length)) === 0, "it keeps where to go back to");
     way.session = session;
     await page.locator("#sign-in").click();
     await isAt(page, "logs");
@@ -5008,6 +5122,16 @@ const TESTS = {
     isAway = false;
     await page.reload();
     await isAt(page, "logs");
+    // Nothing answers for a moment: it goes on by itself, and says what it is.
+    let failures = 0;
+    way.meddle = ({ method, path: one }) =>
+      method === "GET" && one === `/api/systems/${id}` && (failures += 1) <= 2 ? { status: 503, body: { error: "it is busy" } } : undefined;
+    await page.reload();
+    await isAt(page, "Terminal");
+    await isAttached(page);
+    await isAt(page, "logs");
+    await sees(page, "Shell on box");
+    check(failures === 3, `it asked ${failures} times`);
     // The list fails, and attaching works a moment later.
     let asked = 0;
     way.meddle = ({ method, path: one }) =>

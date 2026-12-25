@@ -389,7 +389,7 @@ async function showList() {
     const cards = new Map();
     const show = (found) => {
       overview.systemsAre(found.length > 0);
-      showSystems(place, cards, found);
+      noteMoves(() => showSystems(place, cards, found));
     };
     show(first);
     follow(mine, lookAtList, show, (found) => found.some(isUnderWay));
@@ -467,14 +467,19 @@ async function findTerminal(system, id) {
 async function showTerminal(part) {
   const mine = begin("Terminal");
   say("Loading.", "busy");
+  let [system, id, find] = ["", "", null];
   try {
-    const [system = "", id = ""] = part.slice("terminal=".length).split("/").map(decodeURIComponent);
-    const find = () => findTerminal(system, id);
+    [system = "", id = ""] = part.slice("terminal=".length).split("/").map(decodeURIComponent);
+    find = () => findTerminal(system, id);
     const found = await find();
     if (listing !== mine || !found) return;
     openTerminal(found, found.kind ? null : find);
   } catch (error) {
     if (listing !== mine) return;
+    // It may work in a moment. Attaching is tried again and again, and says why.
+    if (error.isUnknown || error.status === 429 || error.status >= 500) {
+      return openTerminal({ id, name: "Terminal", system: { id: system, name: "its system" } }, find);
+    }
     const isOver = isGone(error) || error instanceof URIError;
     say(isOver ? "This terminal is not there any more: it has ended." : `The terminal cannot be shown: ${error.message}.`, "stop");
   }
@@ -540,13 +545,15 @@ async function addAttention(place, mine) {
     if (listing !== mine || !platforms || !systems) return;
     const found = attentionOf(platforms, systems);
     if (found.length === 0) return;
-    const section = added(place, "section", "", "attention");
-    added(section, "h2", "For administrators: this needs a look");
-    const list = added(section, "ul", "");
-    for (const text of found) added(list, "li", text);
+    noteMoves(() => {
+      const section = added(place, "section", "", "attention");
+      added(section, "h2", "For administrators: this needs a look");
+      const list = added(section, "ul", "");
+      for (const text of found) added(list, "li", text);
+    });
   } catch (error) {
     if (listing !== mine) return;
-    added(place, "p", `Whether a platform needs attention is not known: ${error.message}.`, "none");
+    noteMoves(() => added(place, "p", `Whether a platform needs attention is not known: ${error.message}.`, "none"));
   }
 }
 
@@ -631,7 +638,10 @@ window.addEventListener("beforeunload", (event) => {
 // The provider brings one back to the page without the part of the address that
 // says what was shown. Only this tab keeps it, and only until then.
 const BACK = "back";
-element("sign-in").addEventListener("click", ({ currentTarget }) => {
+element("sign-in").addEventListener("click", (event) => {
+  // This tab stays where it is.
+  if (isForBrowser(event)) return;
+  const { currentTarget } = event;
   const isTyping = hasDraft() || element("systems").querySelector(".new-terminal:not([hidden])");
   currentTarget.target = isTyping ? "_blank" : "";
   if (!isTyping) sessionStorage.setItem(BACK, location.hash);

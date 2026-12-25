@@ -106,6 +106,7 @@ in_a_browser! {
     a_browser_that_cannot_be_told_is_said_why
     a_browser_that_the_service_does_not_know_gives_up_its_address
     a_middle_click_in_a_moving_overview_opens_no_other_tab
+    a_press_in_a_list_of_terminals_is_for_the_one_that_was_under_it
     a_new_terminal_gets_the_tab_that_was_opened_for_it
     without_tabs_a_terminal_is_shown_in_the_page
     a_tab_comes_back_to_its_terminal_after_signing_in

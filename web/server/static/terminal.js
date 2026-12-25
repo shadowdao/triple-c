@@ -22,6 +22,8 @@ const FIRST_WAIT = 1000;
 const LONGEST_WAIT = 30 * 1000;
 // A connection that lasted this long begins again with the first wait.
 const SETTLED = 10 * 1000;
+// How often it is asked what a terminal is called that is attached already.
+const NAME_TRIES = 5;
 // How often in a row attaching may fail before the page guesses why.
 const MANY_FAILURES = 3;
 
@@ -78,9 +80,11 @@ let drafts = [];
 // `tone` is how it looks: "ok", "busy", "wait" (it goes on by itself) or "stop"
 // (it does not).
 function say(text, tone = "") {
-  element("status").textContent = text;
-  element("notice").dataset.tone = tone;
-  element("wait").replaceChildren();
+  noteMoves(() => {
+    element("status").textContent = text;
+    element("notice").dataset.tone = tone;
+    element("wait").replaceChildren();
+  });
 }
 
 function isOpen(socket) {
@@ -207,11 +211,22 @@ function connect(mine) {
   };
 }
 
+// Tries that a few times only: asking counts as use of the session.
 async function sayLater(mine) {
-  const found = await mine.find().catch(() => null);
-  if (shown !== mine || !found?.kind) return;
+  const { find } = mine;
   mine.find = null;
-  sayTerminal(found);
+  for (let tries = 0; tries < NAME_TRIES; tries += 1) {
+    const found = await find().catch(() => null);
+    if (shown !== mine) return;
+    if (found?.kind) {
+      mine.system = found.system;
+      return sayTerminal(found);
+    }
+    await new Promise((resolve) => setTimeout(resolve, FIRST_WAIT * 2 ** tries));
+    if (shown !== mine || !isOpen(mine.socket)) break;
+  }
+  // Once it is attached again.
+  mine.find = find;
 }
 
 // Somebody may have signed in again in another tab.
@@ -342,12 +357,100 @@ function listOpenedAgain() {
   for (const id of openedElsewhere) listsOf.get(id)?.();
 }
 
+const inTab = () => (hasTabs() ? "Opens in a tab of its own" : null);
+isNarrow.addEventListener("change", () => {
+  for (const link of document.querySelectorAll(ROWS)) link.ariaDescription = inTab();
+});
+
 function addTerminalLink(place, system, id, className) {
   const link = added(place, "a", "", `button ${className}`);
   link.href = `/terminal#${partOf(system, id)}`;
   // Or a pointer that slips a little would drag it, and that is no press.
   link.draggable = false;
+  link.ariaDescription = inTab();
   return link;
+}
+
+// Presses on rows that can move
+
+const ROWS = ".agent-row, .terminal-row";
+const LISTS = ".agent-rows, .rows";
+// How long after rows have moved a press does not count: it was meant for what
+// was there.
+const MOVED = 500;
+// After this long a press that nobody has heard the end of is over.
+const LONGEST_PRESS = 10 * 1000;
+// How far, in px, a pointer may slip between pressing and letting go.
+const SLIP = 10;
+// When rows of a list last got another place, for whatever reason.
+const movedAt = new WeakMap();
+
+// Does `draw`, which may move rows wherever they are on the page: also if only
+// something above them gets higher.
+function noteMoves(draw) {
+  const placesOf = () => {
+    const seen = [...document.querySelectorAll(ROWS)].filter((row) => row.offsetParent !== null);
+    return new Map(seen.map((row) => [row, { list: row.closest(LISTS), top: row.getBoundingClientRect().top }]));
+  };
+  const before = placesOf();
+  draw();
+  if (before.size === 0) return;
+  for (const [row, { list, top }] of placesOf()) {
+    const was = before.get(row);
+    // A new one can be where another was, which is gone.
+    const isMoved = was ? was.top !== top : [...before.values()].some((one) => one.list === list && one.top === top);
+    if (isMoved) movedAt.set(list, performance.now());
+  }
+}
+
+// Makes presses on the rows of `list` count for the row that was under them when
+// they began, or not at all. Each row has an `open`. Returns whether that row is
+// being pressed.
+function addPresses(list) {
+  let pressed = null;
+  const rowOf = (target) => target.closest(ROWS);
+  // It lets go elsewhere. A finger leaves the list before each click.
+  list.addEventListener("pointercancel", () => (pressed = null));
+  list.addEventListener("pointerleave", ({ pointerType }) => {
+    if (pointerType === "mouse") pressed = null;
+  });
+  // Rows can move between the press and the click, which then belongs to another
+  // row, or to the list if there are two. What was pressed is what is opened.
+  list.addEventListener("pointerdown", ({ target, clientX, clientY }) => {
+    const row = rowOf(target);
+    pressed = row && { row, clientX, clientY, at: performance.now() };
+  });
+  const meantBy = ({ target, type, detail, clientX, clientY }) => {
+    const there = rowOf(target);
+    const press = pressed;
+    pressed = null;
+    // A key, for the row that has the focus wherever it is.
+    if (type === "click" && detail === 0) return there;
+    // One without a press comes from a program that helps somebody to click.
+    const { row, at } = press ?? { row: there, at: performance.now() };
+    if (!row) return null;
+    // Whoever goes elsewhere before letting go has thought better of it.
+    const isElsewhere = press && Math.hypot(clientX - press.clientX, clientY - press.clientY) > SLIP;
+    if (isElsewhere && there !== row) return null;
+    // What moved after the press was no reason for it.
+    const moved = movedAt.get(list) ?? -Infinity;
+    if (at >= moved && at - moved < MOVED && isTooSoon(there ?? list, performance.now())) return null;
+    return row;
+  };
+  list.addEventListener("click", (event) => {
+    const row = meantBy(event);
+    // It would open the link that is there now, which has to be the one.
+    if (isForBrowser(event) && row && row === rowOf(event.target)) return;
+    event.preventDefault();
+    if (row && !isForBrowser(event)) row.open();
+  });
+  // The middle button. For the right one there is a menu, and no press.
+  list.addEventListener("auxclick", (event) => {
+    if (event.button !== 1) return (pressed = null);
+    const row = meantBy(event);
+    if (!row || row !== rowOf(event.target)) event.preventDefault();
+  });
+  return (row) => pressed?.row === row && performance.now() - pressed.at < LONGEST_PRESS;
 }
 
 // Only in a press itself, or browsers take it for a pop-up. Null if one does all
@@ -484,45 +587,86 @@ function kindName(kind) {
 // `latest` gives the system as it was seen last. Returns what lists them again.
 function addTerminals(place, system, latest) {
   const path = `/api/systems/${encodeURIComponent(system.id)}/terminals`;
-  const rows = added(place, "div", "", "rows");
-  added(rows, "p", "Loading terminals.", "none");
+  const list = added(place, "div", "", "rows");
+  const note = added(list, "p", "Loading terminals.", "none");
+  const isPressed = addPresses(list);
   const mine = listing;
   let hasForm = false;
-  let before = null;
+  // The rows stay the same ones, or a press on one could get lost, or be for
+  // another that is in its place by then.
+  const rows = new Map();
+  const addRow = ({ id, kind }) => {
+    const row = addTerminalLink(list, system.id, id, "terminal-row");
+    const name = added(row, "span", "", "name");
+    // The spaces are for those who hear it.
+    row.append(" ");
+    added(row, "span", kindName(kind), "kind");
+    const backend = document.createElement("span");
+    backend.className = "with";
+    row.append(" ");
+    const attached = added(row, "span", "", "attached");
+    row.show = (now) => {
+      row.open = () => goToTerminal({ ...now, system });
+      setText(name, now.name ?? "Unnamed");
+      setText(backend, withBackend(now.backend));
+      if (!now.backend) backend.remove();
+      else if (!backend.parentNode) attached.before(backend, " ");
+      setText(attached, now.attached ? "Attached" : "");
+    };
+    return row;
+  };
+  const show = (terminals) => {
+    const had = document.activeElement;
+    const ids = new Set(terminals.map(({ id }) => id));
+    for (const [id, row] of rows) {
+      if (ids.has(id) || isPressed(row)) continue;
+      if (row === had) element("title").focus();
+      row.remove();
+      rows.delete(id);
+    }
+    const wanted = terminals.map((terminal) => {
+      const row = rows.get(terminal.id) ?? addRow(terminal);
+      rows.set(terminal.id, row);
+      row.show(terminal);
+      return row;
+    });
+    // One that is pressed stays where it is, and the others go around it: a
+    // browser forgets a press on what is moved.
+    const fixed = wanted.findIndex(isPressed);
+    let next = wanted[fixed];
+    for (const row of wanted.slice(0, Math.max(fixed, 0)).reverse()) {
+      if (next.previousElementSibling !== row) next.before(row);
+      next = row;
+    }
+    let last = wanted[fixed] ?? note;
+    for (const row of wanted.slice(fixed + 1)) {
+      if (last.nextElementSibling !== row) last.after(row);
+      last = row;
+    }
+    note.className = "none";
+    setText(note, terminals.length === 0 ? "No terminals." : "");
+    note.hidden = terminals.length > 0;
+    // One that is moved loses it.
+    if (list.contains(had) && had !== document.activeElement) had.focus({ preventScroll: true });
+  };
+  let asked = 0;
   const load = async () => {
     if (listing !== mine) return;
+    asked += 1;
+    const turn = asked;
     try {
       const terminals = await ask(path);
-      if (!terminals || listing !== mine) return;
-      const now = JSON.stringify(terminals);
-      if (now === before) return;
-      before = now;
-      const focused = rows.contains(document.activeElement) && document.activeElement.href;
-      rows.replaceChildren();
-      if (terminals.length === 0) added(rows, "p", "No terminals.", "none");
-      for (const { id, kind, name, backend, attached } of terminals) {
-        const row = addTerminalLink(rows, system.id, id, "terminal-row");
-        row.addEventListener("click", (event) => {
-          if (isForBrowser(event)) return;
-          event.preventDefault();
-          goToTerminal({ id, kind, name, backend, system });
-        });
-        added(row, "span", name ?? "Unnamed", "name");
-        // The spaces are for those who hear it.
-        row.append(" ");
-        added(row, "span", kindName(kind), "kind");
-        if (backend) added(row, "span", withBackend(backend), "with");
-        row.append(" ");
-        if (attached) added(row, "span", "Attached", "attached");
-      }
-      if (focused) [...rows.children].find(({ href }) => href === focused)?.focus();
+      if (!terminals || listing !== mine || turn !== asked) return;
+      noteMoves(() => show(terminals));
       if (!hasForm) addCreation(place, path, system, load, latest);
       hasForm = true;
     } catch (error) {
-      if (listing !== mine) return;
-      before = null;
-      rows.replaceChildren();
-      added(rows, "p", `The terminals cannot be listed: ${error.message}.`, "problem");
+      if (listing !== mine || turn !== asked) return;
+      noteMoves(() => {
+        note.hidden = false;
+        note.className = "problem";
+        setText(note, `The terminals cannot be listed: ${error.message}.${rows.size > 0 ? " What you see may be old." : ""}`);
+      });
     }
   };
   listsOf.set(system.id, load);
