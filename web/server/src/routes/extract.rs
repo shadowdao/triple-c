@@ -108,12 +108,17 @@ pub fn parameters(query: Option<String>) -> HashMap<String, String> {
 
 const MAX_NAME: usize = 100;
 
-/// The name of a team, a secret or a backend, without the spaces around it, so that two
+/// The name of a team or a backend, without the spaces around it, so that two
 /// names that look the same are the same.
 pub fn name(given: &str) -> Result<String, ApiError> {
+    name_of(given, MAX_NAME)
+}
+
+/// The same with at most `max` characters.
+pub fn name_of(given: &str, max: usize) -> Result<String, ApiError> {
     // Control characters stay, to be refused.
     let name = given.trim_matches(|c: char| c.is_whitespace() && !c.is_control());
-    check_text("name", name, MAX_NAME)?;
+    check_text("name", name, max)?;
     Ok(name.to_owned())
 }
 

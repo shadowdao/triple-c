@@ -23,14 +23,14 @@ use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-use super::extract::{name, ApiJson, Id, Seen};
+use super::extract::{name_of, ApiJson, Id, Seen};
 use super::systems::check_version;
 use crate::activity::{self, Entry, Outcome, Target};
 use crate::auth::{authorize_change_in_area, Access, Principal};
 use crate::error::ApiError;
 use crate::secrets::{
     self, variable_rule, Listed, Scope, SecretStore, SecretValue, SecretView, Terms, VariableRule,
-    CREDENTIAL_ENDINGS, MAX_OWN,
+    CREDENTIAL_ENDINGS, MAX_OWN, MAX_VARIABLE,
 };
 use crate::teams::{self, TeamView};
 use crate::{injection, AppState};
@@ -42,6 +42,9 @@ const PAGE: usize = 100;
 const PART: usize = 64 * 1024;
 /// The most variables that can be added at once: as many as somebody may have.
 const MOST_AT_ONCE: usize = MAX_OWN as usize;
+
+/// The longest name of a secret: each variable can be one.
+const MAX_NAME: usize = MAX_VARIABLE;
 
 /// Who asked for a list, and how far it has got.
 struct Listing {
@@ -189,7 +192,7 @@ pub async fn create(
     ApiJson(new): ApiJson<New>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     let scope = scope(new.scope, new.team_id, &user)?;
-    let name = name(&new.name)?;
+    let name = name_of(&new.name, MAX_NAME)?;
     new.value.check()?;
     let terms = Terms {
         required: new.required,
@@ -305,9 +308,8 @@ pub async fn create_several(
     if terms.required {
         may_set_required(&actor, scope)?;
     }
-    for (_, value) in &given {
-        may_set_variable(&actor, scope, &value.meta())?;
-    }
+    let names: Vec<&str> = given.iter().map(|(name, _)| name.as_str()).collect();
+    may_set_variables(&actor, scope, &names)?;
     state.activity_limit.change(actor.id(), Instant::now())?;
     let store = &state.secrets;
     let added = secrets::insert_several(&mut tx, store, scope, terms, &given, &actor).await?;
@@ -386,7 +388,7 @@ pub async fn update(
     let scope = scope_name
         .map(|scope_name| scope(scope_name, change.team_id, &user))
         .transpose()?;
-    let name = name(&change.name)?;
+    let name = name_of(&change.name, MAX_NAME)?;
     if let Some(value) = &change.value {
         value.check()?;
     }
@@ -530,16 +532,25 @@ fn may_set_required(actor: &Principal, scope: Scope) -> Result<(), ApiError> {
 /// programs run code would let a team's manager into its members' systems, so
 /// a manager sets only those known to be harmless.
 fn may_set_variable(actor: &Principal, scope: Scope, meta: &Value) -> Result<(), ApiError> {
-    let Some(variable) = meta["variable"].as_str() else {
-        return Ok(());
-    };
-    let is_own = matches!(scope, Scope::User(_));
-    if is_own || actor.is_admin() || variable_rule(variable) == VariableRule::Anyone {
+    let variable = meta["variable"].as_str();
+    may_set_variables(actor, scope, variable.as_slice())
+}
+
+/// The same for several. The error names all that need an admin.
+fn may_set_variables(actor: &Principal, scope: Scope, names: &[&str]) -> Result<(), ApiError> {
+    if matches!(scope, Scope::User(_)) || actor.is_admin() {
         return Ok(());
     }
+    let mut refused = names.to_vec();
+    refused.retain(|name| variable_rule(name) != VariableRule::Anyone);
+    if refused.is_empty() {
+        return Ok(());
+    }
+    let s = if refused.len() == 1 { "" } else { "s" };
     Err(ApiError::Refused(format!(
-        "an admin must set the variable {variable}: a team's manager may set only names that end \
+        "an admin must set the variable{s} {}: a team's manager may set only names that end \
          in {}, and none that a known tool acts on; an admin can set any other name",
+        refused.join(", "),
         CREDENTIAL_ENDINGS.join(", ")
     )))
 }

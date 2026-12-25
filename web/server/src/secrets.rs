@@ -18,8 +18,8 @@ use crate::teams::{self, TeamView};
 mod value;
 mod variable;
 
-pub use value::SecretValue;
-pub use variable::{variable_rule, VariableRule, CREDENTIAL_ENDINGS, NOBODY, NOBODY_PREFIXES};
+pub use value::{SecretValue, MAX_VARIABLE};
+pub use variable::{rules, variable_rule, VariableRule, CREDENTIAL_ENDINGS};
 
 /// How long after signing in a user may use shared secrets and backends: their groups are
 /// read at sign-in alone, so they may have left since.

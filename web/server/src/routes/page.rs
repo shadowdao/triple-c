@@ -8,6 +8,7 @@ use axum::response::{IntoResponse, Response};
 use sha2::{Digest, Sha256};
 
 use super::in_hex;
+use crate::secrets;
 
 /// Where the terminal page is. It alone may have inline styles.
 pub const TERMINAL: &str = "/terminal";
@@ -27,7 +28,11 @@ const TERMINALS: &str = include_str!("../../static/terminal.js");
 const MANAGE: &str = include_str!("../../static/manage.js");
 const BACKENDS: &str = include_str!("../../static/backends.js");
 const SETTINGS: &str = include_str!("../../static/settings.js");
-const VARIABLES: &str = include_str!("../../static/variables.js");
+/// With the names that not everybody may set.
+static VARIABLES: LazyLock<String> = LazyLock::new(|| {
+    let file = include_str!("../../static/variables.js");
+    format!("{file}\nconst VARIABLE_RULES = {};\n", secrets::rules())
+});
 const AGENTS: &str = include_str!("../../static/agents.js");
 const SYSTEMS: &str = include_str!("../../static/systems.js");
 const SIGN_IN: &str = include_str!("../../static/sign-in.js");
@@ -57,7 +62,7 @@ pub fn version() -> &'static str {
             MANAGE,
             BACKENDS,
             SETTINGS,
-            VARIABLES,
+            &VARIABLES,
             AGENTS,
             SYSTEMS,
             ADMIN_PAGE,
@@ -150,7 +155,7 @@ pub async fn settings_script(headers: HeaderMap) -> Response {
 
 /// Variables and secrets, for both pages that have them.
 pub async fn variables_script(headers: HeaderMap) -> Response {
-    file(&headers, SCRIPT, VARIABLES)
+    file(&headers, SCRIPT, &VARIABLES)
 }
 
 /// How the user's agents are doing.

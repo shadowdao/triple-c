@@ -302,8 +302,9 @@ a system gets, what it does not get, and why.
 - **Of two that set the same variable** a system gets yours before one for everybody, and that before a
   team's. Of your own, one that was chosen for the system comes before one that is on all.
 - **Several at once** are pasted as in a `.env` file: `NAME=value` on each line. `export` before a name,
-  comments, and values in quotation marks, also over several lines, are understood. What begins with `$` is
-  not filled in. The page shows what it understood before anything is saved, and says which lines it leaves
+  comments after a space, and values in quotation marks, also over several lines, are understood. In double
+  quotation marks `\n`, `\r` and `\t` become a line break or a tab, and in single ones nothing is changed. What
+  begins with `$` is not filled in. The page shows what it understood before anything is saved, and says which lines it leaves
   out and why. Variables that exist already are left out: change those one by one.
 
 In the API, `GET /api/secrets` has `value` for those that are visible and that you can use, and

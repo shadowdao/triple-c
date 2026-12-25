@@ -718,7 +718,7 @@ async fn bad_requests_are_refused_without_quoting_them() {
     for (field, name, value) in [
         ("name", "  ", env("a")),
         ("name", "s3cret\n", env("a")),
-        ("name", &"é".repeat(101), env("a")),
+        ("name", &"é".repeat(129), env("a")),
         ("value", "a", env("")),
         ("host", "a", git("https://s3cret.example.com")),
         ("key", "a", key("s3cret value")),
@@ -2148,7 +2148,28 @@ async fn of_several_all_are_added_or_none() {
             &team,
             vec![good, ("NODE_OPTIONS", "x")],
             StatusCode::FORBIDDEN,
-            "NODE_OPTIONS",
+            "must set the variable NODE_OPTIONS:",
+        ),
+        // All of them, or it would take one try for each.
+        (
+            setup.manager,
+            &team,
+            vec![
+                ("NODE_OPTIONS", "x"),
+                good,
+                ("aws_key", "x"),
+                ("DB_URL", "x"),
+            ],
+            StatusCode::FORBIDDEN,
+            "must set the variables NODE_OPTIONS, aws_key, DB_URL:",
+        ),
+        // Nothing follows it, so it may be the end of a value, and is not named.
+        (
+            setup.member,
+            &own,
+            vec![good, ("TRIPLEC_PIECE", "")],
+            bad,
+            "number 2: value must be",
         ),
         (setup.manager, &on_teams, vec![good], bad, "on all systems"),
     ] {
@@ -2157,6 +2178,7 @@ async fn of_several_all_are_added_or_none() {
         assert_eq!(reply.status, status, "{what}");
         assert!(message(&reply).contains(reason), "{what}");
         assert!(!reply.text().contains(MARKER), "{what}");
+        assert!(!reply.text().contains("PIECE"), "{what}");
     }
     // One that clashes with what is on all systems already.
     let reply = setup
@@ -2175,6 +2197,31 @@ async fn of_several_all_are_added_or_none() {
 
     assert_eq!(count(&setup.pool, "secrets").await, 2);
     assert_eq!(count(&setup.pool, "activity").await, before + 2);
+
+    setup.done().await;
+}
+
+#[tokio::test]
+async fn a_secret_can_be_called_like_the_longest_variable() {
+    let setup = setup().await;
+    let (one, other) = ("A".repeat(128), "B".repeat(128));
+    let own = json!({ "scope": "user" });
+    let reply = setup.several(setup.member, own, &[(&one, "x")]).await;
+    assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.text());
+    let client = setup.client(setup.member).await;
+    let value = json!({ "env": { "variable": other, "value": "x" } });
+    let new = json!({ "scope": "user", "name": other, "value": value });
+    let reply = client.send(Method::POST, "/api/secrets", Some(new)).await;
+    assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.text());
+    for secret in setup.list(setup.member).await.as_array().unwrap() {
+        let path = format!("/api/secrets/{}", secret["id"].as_str().unwrap());
+        let mut change = json!({ "name": secret["name"], "on_all_systems": true });
+        let reply = client.send(Method::PUT, &path, Some(change.clone())).await;
+        assert_eq!(reply.status, StatusCode::NO_CONTENT, "{}", reply.text());
+        change["name"] = "C".repeat(129).into();
+        let reply = client.send(Method::PUT, &path, Some(change)).await;
+        assert_eq!(reply.status, StatusCode::BAD_REQUEST);
+    }
 
     setup.done().await;
 }

@@ -10,9 +10,7 @@
 // was not understood.
 
 // What the service takes: `src/secrets/variable.rs` and `src/routes/secrets.rs`.
-const RESERVED_VARIABLES = ["PATH", "HOME", "TERM", "TMUX", "TMUX_TMPDIR"];
-const RESERVED_BEGINNINGS = ["LD_", "TRIPLEC_", "TRIPLE_C_"];
-const ENDINGS_FOR_MANAGERS = ["_TOKEN", "_KEY", "_SECRET", "_PASSWORD", "_PASSPHRASE", "_USERNAME", "_USER"];
+// The service adds the names to the end of this file, as VARIABLE_RULES.
 const A_VARIABLE = "[A-Za-z_][A-Za-z0-9_]{0,127}";
 const MOST_AT_ONCE = 200;
 const LONGEST_VALUE = 64 * 1024;
@@ -420,7 +418,8 @@ function addForAll(place, saved, { isShared }, isAdmin) {
   return () => ({ [name]: input.checked });
 }
 
-const REFUSED_TO_MANAGERS = `You can set variables whose names end in ${listInWords(ENDINGS_FOR_MANAGERS)}. Others, and those that known tools act on, need an administrator.`;
+const refusedToManagers = () =>
+  `You can set variables whose names end in ${listInWords(VARIABLE_RULES.endings)}. Others, and those that known tools act on, need an administrator.`;
 
 function addSecretFields(part, secret, where, isAdmin) {
   let kind = secret?.kind ?? "env";
@@ -462,7 +461,7 @@ function addVariableFields(place, secret, { isShared, isRestricted }) {
     place,
     "Name of the variable",
     secret?.meta.variable,
-    isRestricted ? REFUSED_TO_MANAGERS : "Letters, digits and underscores, such as DATABASE_URL.",
+    isRestricted ? refusedToManagers() : "Letters, digits and underscores, such as DATABASE_URL.",
     { pattern: A_VARIABLE, maxLength: 128 },
   );
   const field = addValueField(place, "Value", 3);
@@ -477,7 +476,7 @@ function addVariableFields(place, secret, { isShared, isRestricted }) {
     "Name in lists (optional)",
     secret && secret.name !== secret.meta.variable ? secret.name : "",
     "Without one it is called like the variable.",
-    { maxLength: 100, required: false },
+    { maxLength: 128, required: false },
   );
   // Only one that can be seen is here.
   const isKnown = typeof secret?.value === "string";
@@ -555,7 +554,7 @@ const PARTS_OF_CREDENTIALS = new Map([
 
 function addCredentialFields(place, secret, kind) {
   const { seen, hidden } = PARTS_OF_CREDENTIALS.get(kind) ?? { seen: [], hidden: [] };
-  const name = addTextField(place, "Name", secret?.name, "", { maxLength: 100 });
+  const name = addTextField(place, "Name", secret?.name, "", { maxLength: 128 });
   const plain = seen.map(([field, title, hint]) => [field, addTextField(place, title, secret?.meta[field], hint)]);
   const secrets = hidden.map(([field, title]) => [field, addHiddenField(place, title)]);
   const words = added(place, "p", "", "hint");
@@ -584,9 +583,12 @@ function addCredentialFields(place, secret, kind) {
 
 // Several at once
 
+const LEFT_OUT = "What follows # is left out as a comment.";
+
 // What a text with lines such as NAME=value says, as in a .env file. `found` are the
 // variables with the line that each is on, and `left` says of every other line why it is
-// none, without quoting it: it may be a part of a value.
+// none, without quoting any of it, also not what is before a "=": it may be a part of a
+// value.
 function readVariables(text) {
   const lines = text.split(/\r\n|\n|\r/);
   const left = [];
@@ -601,6 +603,13 @@ function readVariables(text) {
       comments += 1;
       continue;
     }
+    // A key without quotation marks, as a whole: its last line can look like a name.
+    if (/^([^=]*=\s*)?-----BEGIN /.test(line) && !line.includes("-----END ")) {
+      const end = lines.findIndex((one, index) => index > at && one.trimStart().startsWith("-----END "));
+      if (end > at) at = end;
+      leave(from, "This value has several lines, which needs quotation marks around it.", at + 1);
+      continue;
+    }
     const [, name, rest] = /^(?:export\s+)?([^\s=]+)\s*=([^]*)$/.exec(line) ?? [];
     let value = rest?.trim() ?? "";
     const remarks = [];
@@ -612,17 +621,24 @@ function readVariables(text) {
         break;
       }
       at = quoted.to;
-      if (quoted.after !== "" && !quoted.after.startsWith("#")) {
+      if (!/^(\s+#.*|\s*)$/.test(quoted.after)) {
         leave(from, "Something follows its closing quotation mark.", at + 1);
         continue;
       }
       ({ value } = quoted);
+      if (quoted.after.trim() !== "") remarks.push(LEFT_OUT);
+      if (/[nrt]/.test(quoted.escaped)) {
+        remarks.push("\\n, \\r or \\t in it became a line break or a tab. In single quotation marks they stay as they are.");
+      }
+      if (/[^nrt]/.test(quoted.escaped)) {
+        remarks.push('Backslashes in it were taken away before ", $ or another one. In single quotation marks they stay.');
+      }
       if (at + 1 > from) remarks.push(`It has several lines, up to line ${at + 1}.`);
     } else {
       const comment = value === "" ? -1 : rest.search(/\s#/);
       if (comment >= 0) {
         value = rest.slice(0, comment).trim();
-        remarks.push("What follows # is left out as a comment.");
+        remarks.push(LEFT_OUT);
       }
     }
     if (quote !== "'" && /\$\{?[A-Za-z_]/.test(value)) remarks.push("What begins with $ is not filled in: it stays as it is written.");
@@ -645,16 +661,20 @@ function readVariables(text) {
 }
 
 // From after the quotation mark on line `at` to the next: the value, the line that it
-// ends on, and what follows it there.
+// ends on, what follows it there, and which letters had a backslash that counts.
 function readQuoted(lines, at, begun, quote) {
   const read = [];
+  let all = "";
   let line = begun;
   for (let to = at; ; line = lines[to]) {
     for (let index = 0; index < line.length; index += 1) {
       const letter = line[index];
-      if (letter === quote) return { value: read.join(""), to, after: line.slice(index + 1).trim() };
+      if (letter === quote) return { value: read.join(""), to, after: line.slice(index + 1), escaped: all };
       const escaped = quote === '"' && letter === "\\" && { n: "\n", r: "\r", t: "\t", '"': '"', "\\": "\\", $: "$" }[line[index + 1]];
-      if (escaped) index += 1;
+      if (escaped) {
+        index += 1;
+        all += line[index];
+      }
       read.push(escaped || letter);
     }
     to += 1;
@@ -663,9 +683,16 @@ function readQuoted(lines, at, begun, quote) {
   }
 }
 
-function isReserved(name) {
+// As `variable_rule` in the service says it.
+const isListed = (name, { names, beginnings, endings = [] }) =>
+  names.includes(name) || beginnings.some((one) => name.startsWith(one)) || endings.some((one) => name.endsWith(one));
+const isReserved = (name) => isListed(name.toUpperCase(), VARIABLE_RULES.nobody);
+
+// Whether a team's manager may not set it, who is no admin.
+function isOnlyForAdmins(name) {
   const upper = name.toUpperCase();
-  return RESERVED_VARIABLES.includes(upper) || RESERVED_BEGINNINGS.some((beginning) => upper.startsWith(beginning));
+  const isCredential = VARIABLE_RULES.endings.some((one) => upper.endsWith(one) && upper.length > one.length);
+  return !isCredential || isListed(upper, VARIABLE_RULES.admins);
 }
 
 function whyNoVariable(line, name, value) {
@@ -673,8 +700,9 @@ function whyNoVariable(line, name, value) {
   if (!name || !new RegExp(`^${A_VARIABLE}$`).test(name)) {
     return "What is before the = cannot be the name of a variable: only letters, digits and underscores, and no digit first.";
   }
+  // Then the name may be the end of a value.
+  if (value === "") return "There is nothing after the =, and an empty value cannot be saved.";
   if (isReserved(name)) return `Nobody can set ${name}: the service needs it.`;
-  if (value === "") return `${name} has no value, and an empty one cannot be saved.`;
   if (value.includes("\0")) return `The value of ${name} has a character that cannot be saved.`;
   return "";
 }
@@ -699,7 +727,7 @@ function addPastePage(place, found, { key, isForAdmins }, mine, changeFor, onSav
   const part = addPart(form, `Variables ${where.whom}`, [
     "One on each line, as NAME=value, as in a .env file. Quotation marks around a value, export before a name and lines that begin with # are understood.",
     "Nothing is saved before you have seen below what was understood.",
-    where.isRestricted && REFUSED_TO_MANAGERS,
+    where.isRestricted && refusedToManagers(),
     WHO_CAN_READ,
   ].filter(Boolean));
   part.classList.add("variable");
@@ -736,8 +764,8 @@ function addPastePage(place, found, { key, isForAdmins }, mine, changeFor, onSav
         ? `There is a ${one.name} already. Change that one in the list.`
         : inBytes(one.value) > most
           ? `The value of ${one.name} is longer than ${most / 1024} KiB${visible.checked ? ", the most for one that can be seen" : ""}.`
-          : where.isRestricted && !ENDINGS_FOR_MANAGERS.some((ending) => one.name.toUpperCase().endsWith(ending))
-            ? `Only an administrator can set ${one.name}.`
+          : where.isRestricted && isOnlyForAdmins(one.name)
+            ? `Only an administrator can set ${one.name} for others.`
             : "";
       if (why) read.left.push({ ...one, why });
       return !why;
