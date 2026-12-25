@@ -1,6 +1,6 @@
 # Backends for the web service
 
-Status: waiting for approval.
+Status: approved by the user on 2026-12-25.
 
 ## Why
 
