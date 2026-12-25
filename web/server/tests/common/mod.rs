@@ -275,9 +275,9 @@ impl Client {
         let areas = Areas::checked(grants.collect()).unwrap();
         let mut tx = pool.begin().await.unwrap();
         let day = TimeDelta::days(1);
-        let (id, _, value) = token::create(&mut tx, maker, "terraform", &areas, day, Utc::now())
-            .await
-            .unwrap();
+        let id = Uuid::new_v4();
+        let made = token::create(&mut tx, id, maker, "terraform", &areas, day, Utc::now()).await;
+        let (_, value) = made.unwrap().unwrap();
         tx.commit().await.unwrap();
         let client = Client {
             router: router.clone(),

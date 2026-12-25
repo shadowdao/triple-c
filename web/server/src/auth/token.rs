@@ -277,22 +277,23 @@ pub async fn list(
     .context("cannot list API tokens")
 }
 
-/// Makes a token for `maker`. Returns its ID, its end, and its value, which nobody
-/// can find out later.
+/// Makes a token for `maker`. Returns its end, and its value, which nobody can find
+/// out later. None if there is one with this ID already.
 pub async fn create(
     tx: &mut Transaction<'_, Postgres>,
+    id: Uuid,
     maker: Uuid,
     name: &str,
     areas: &Areas,
     lasts: TimeDelta,
     now: DateTime<Utc>,
-) -> Result<(Uuid, DateTime<Utc>, TokenValue)> {
+) -> Result<Option<(DateTime<Utc>, TokenValue)>> {
     let value = TokenValue(format!("{PREFIX}{}", random_token()?));
     // As the database keeps it.
-    let (id, ends_at) = (Uuid::new_v4(), (now + lasts).trunc_subsecs(6));
-    sqlx::query(
+    let ends_at = (now + lasts).trunc_subsecs(6);
+    let done = sqlx::query(
         "INSERT INTO api_tokens (id, token_hash, name, areas, made_by, created_at, ends_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7)",
+         VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT (id) DO NOTHING",
     )
     .bind(id)
     .bind(hash(&value.0))
@@ -304,7 +305,7 @@ pub async fn create(
     .execute(&mut **tx)
     .await
     .context("cannot create an API token")?;
-    Ok((id, ends_at, value))
+    Ok((done.rows_affected() > 0).then_some((ends_at, value)))
 }
 
 /// Removes the token, once no change that it is making is under way, and returns

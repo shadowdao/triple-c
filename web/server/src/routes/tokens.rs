@@ -46,6 +46,9 @@ pub async fn list(State(state): State<AppState>) -> Result<Json<Value>, ApiError
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct New {
+    /// Of this attempt, and then of the token. Whoever sends the request again, as
+    /// browsers do by themselves, makes no second one.
+    id: Option<Uuid>,
     name: String,
     areas: Vec<Grant>,
     days: i64,
@@ -68,8 +71,10 @@ pub async fn create(
     let admin = authorize_change(&mut tx, &admin, Access::Admin, None).await?;
     state.activity_limit.change(admin.id, Instant::now())?;
     let lasts = TimeDelta::days(new.days);
-    let (id, ends_at, value) =
-        token::create(&mut tx, admin.id, &name, &areas, lasts, Utc::now()).await?;
+    let id = new.id.unwrap_or_else(Uuid::new_v4);
+    let (ends_at, value) = token::create(&mut tx, id, admin.id, &name, &areas, lasts, Utc::now())
+        .await?
+        .ok_or_else(|| ApiError::Conflict("a token with this id was already made".into()))?;
     let ends_at = ends_at.to_rfc3339();
     let detail = json!({ "areas": areas, "ends_at": ends_at });
     let entry = entry(admin, "create_token", id, name.clone(), detail);

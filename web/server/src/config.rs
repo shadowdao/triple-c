@@ -159,6 +159,15 @@ impl Config {
                 .ok_or("TCW_TOKEN_SIGN_IN_DAYS must be a whole number of days from 1 to 365")?,
         };
 
+        let session_max_age = TimeDelta::hours(session_hours.into());
+        let token_sign_in_age = TimeDelta::days(token_days.into());
+        // Else an old session could make a token that never works.
+        if token_sign_in_age < session_max_age {
+            return Err(
+                "TCW_TOKEN_SIGN_IN_DAYS must not be shorter than TCW_SESSION_MAX_HOURS".into(),
+            );
+        }
+
         let trusted_proxies = vars
             .optional("TCW_TRUSTED_PROXIES")?
             .unwrap_or_default()
@@ -198,8 +207,8 @@ impl Config {
                 allow_all_users,
             },
             master_key,
-            session_max_age: TimeDelta::hours(session_hours.into()),
-            token_sign_in_age: TimeDelta::days(token_days.into()),
+            session_max_age,
+            token_sign_in_age,
             trusted_proxies,
             extension_chromium_url: vars.link("TCW_EXTENSION_CHROMIUM_URL")?,
             extension_firefox_url: vars.link("TCW_EXTENSION_FIREFOX_URL")?,
@@ -466,6 +475,15 @@ mod tests {
             let e = error(&with("TCW_TOKEN_SIGN_IN_DAYS", wrong));
             assert!(e.contains("TCW_TOKEN_SIGN_IN_DAYS must be"), "{e}");
             assert!(!e.contains(CLIENT_SECRET), "{e}");
+        }
+        // Else a session could make tokens that never work.
+        for (hours, days, is_good) in [(48, 2, true), (49, 2, false), (168, 6, false)] {
+            let mut vars = with("TCW_SESSION_MAX_HOURS", &hours.to_string());
+            vars.insert("TCW_TOKEN_SIGN_IN_DAYS".into(), days.to_string());
+            match is_good {
+                true => drop(load(&vars).unwrap()),
+                false => assert!(error(&vars).contains("TCW_SESSION_MAX_HOURS"), "{hours}"),
+            }
         }
     }
 

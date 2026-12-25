@@ -3120,7 +3120,9 @@ const TESTS = {
       { area: "activity", change: false },
     ];
     const sentOnce = bodies(way, "POST", "/api/tokens");
-    check(JSON.stringify(sentOnce) === JSON.stringify([{ name, areas, days: 20 }]), JSON.stringify(sentOnce));
+    const [{ id: attempt, ...asked }] = sentOnce;
+    check(sentOnce.length === 1 && JSON.stringify(asked) === JSON.stringify({ name, areas, days: 20 }), JSON.stringify(sentOnce));
+    check(/^[0-9a-f-]{36}$/.test(attempt), `the attempt is ${attempt}`);
 
     const token = await tokenIn(page);
     const used = await useToken(token);
@@ -3204,13 +3206,16 @@ const TESTS = {
     await sees(page, "The token was not made: you are not an administrator any more");
     way.meddle = ({ method }) => (method === "POST" ? { status: 504, body: "a proxy's" } : undefined);
     await countsLater(page, way, save, "POST /api/tokens");
-    await sees(page, "It is not known whether the token was made: the service answered 504. If it is in the list");
+    await sees(page, "It is not known whether the token was made: the service answered 504. Try again: no second one is made.");
     check((await field(page, "Name").inputValue()) === "pipeline", "what was entered is gone");
     way.meddle = () => undefined;
     check((await api("GET", "/api/tokens")).length === 0, "there is a token");
     await countsLater(page, way, save, "POST /api/tokens");
     await sees(page, "pipeline was made");
     check((await api("GET", "/api/tokens")).length === 1, "there is not one token");
+    // It was not known whether the first had been made.
+    const [, unknown, known] = bodies(way, "POST", "/api/tokens").map(({ id }) => id);
+    check(unknown === known, "the last try was another attempt");
 
     const list = await openStill(world, "/admin#tokens");
     const [{ id }] = await api("GET", "/api/tokens");
@@ -3244,7 +3249,6 @@ const TESTS = {
       token("ccc", 5, 90, true),
       token("dddd", -1, -1, false),
       token("eeeee", -2, 50, false),
-      token("ffffff", 20, 50, false),
       token(WIDE, 200, 200, true),
     ];
     way.meddle = ({ path }) => (path === "/api/tokens" ? () => JSON.stringify(all) : undefined);
@@ -3257,7 +3261,6 @@ const TESTS = {
       ["ccc", /Works until .*, and longer if Lea signs in again\.$/, true],
       ["dddd", /^Ended on /, true],
       ["eeeee", /^Has not worked since .*: Lea has not signed in for too long\. It works again after a sign-in\.$/, true],
-      ["ffffff", /^Does not work: Lea is no administrator any more\.$/, true],
       [WIDE, /^Works until /, false],
     ]) {
       const row = rowOf(name);
@@ -3270,7 +3273,9 @@ const TESTS = {
     const first = await rowOf("a").textContent();
     check(/Can change secrets and users\. Can read limits\./.test(first), first);
     check(/Made by Lea on .*Last used on .* from 192\.0\.2\.7\./.test(first), first);
-    check(/Never used\./.test(await rowOf("bb").textContent()), "it was used");
+    const NOT_SEEN = "Never used. If nobody has its value, revoke it and make another.";
+    check((await rowOf("bb").textContent()).includes(NOT_SEEN), "it is not said what to do");
+    check(!(await rowOf("a").textContent()).includes("If nobody has"), "it is said of one that was used");
     for (const part of ["#tokens", "#new-token"]) {
       await page.goto(`${way.origin}/admin${part}`);
       await isAt(page, part === "#tokens" ? "API tokens" : "New API token");
@@ -3280,6 +3285,86 @@ const TESTS = {
         await fitsIn(page, width);
       }
     }
+  },
+
+  async a_request_that_is_sent_again_makes_no_second_api_token(world) {
+    const { way, api } = world;
+    const page = await openAsAdmin(world, "#new-token");
+    await isAt(page, "New API token");
+    await field(page, "Name").fill("pipeline");
+    await levelOf(page, "Users").selectOption("Read");
+    let left = 1;
+    // It arrives, and the connection ends before the answer. Chromium sends it
+    // again by itself then, if the connection was not a new one.
+    way.meddle = ({ method, path }) => (method === "POST" && path === "/api/tokens" && left-- > 0 ? "lose" : undefined);
+    const save = button(page, "Make the token");
+    await save.click();
+    const lost = page.getByText("The token was made, but its value did not arrive here");
+    const unknown = page.getByText("It is not known whether the token was made");
+    await until("it says what became of it", async () => (await lost.isVisible()) || (await unknown.isVisible()));
+    if (await unknown.isVisible()) await save.click();
+    await sees(page, "The token was made, but its value did not arrive here. Revoke it in the list, and make another.");
+    check((await api("GET", "/api/tokens")).length === 1, "there is not one token");
+    // The next click is another attempt.
+    await save.click();
+    await sees(page, "pipeline was made");
+    check((await api("GET", "/api/tokens")).length === 2, "there are not two tokens");
+  },
+
+  async an_api_token_that_is_made_after_its_form_was_left_is_in_the_list(world) {
+    const { way, api } = world;
+    const page = await openAsAdmin(world, "#new-token");
+    await isAt(page, "New API token");
+    await field(page, "Name").fill("pipeline");
+    await levelOf(page, "Users").selectOption("Read");
+    let made;
+    const goesOn = new Promise((resolve) => (made = resolve));
+    // The list is asked for before the token is made, and also comes before that.
+    const { origin } = way;
+    await page.route(`${origin}/api/tokens`, async (route) => {
+      if (route.request().method() !== "POST") return route.continue();
+      await goesOn;
+      return route.continue();
+    });
+    await button(page, "Make the token").click();
+    await page.locator("#parts").getByRole("link", { name: "API tokens" }).click();
+    await button(dialog(page), "Leave").click();
+    await isAt(page, "API tokens");
+    await sees(page, "There are none yet.");
+    made();
+    await button(page, "Revoke pipeline").waitFor();
+    await sees(page, "Never used. If nobody has its value, revoke it and make another.");
+    check((await page.locator("code").count()) === 0, "its value is shown somewhere");
+
+    // The same while the list is still on its way.
+    const [{ id }] = await api("GET", "/api/tokens");
+    await api("DELETE", `/api/tokens/${id}`);
+    await page.goto(`${origin}/admin#new-token`);
+    await page.reload();
+    await isAt(page, "New API token");
+    await field(page, "Name").fill("second");
+    await levelOf(page, "Users").selectOption("Read");
+    let answer, list;
+    const isMade = new Promise((resolve) => (answer = resolve));
+    const isListed = new Promise((resolve) => (list = resolve));
+    let isFirst = true;
+    way.meddle = ({ method, path }) => {
+      if (path !== "/api/tokens") return undefined;
+      if (method === "POST") return (body) => isMade.then(() => body);
+      if (!isFirst) return undefined;
+      isFirst = false;
+      // As it was before.
+      return () => isListed.then(() => "[]");
+    };
+    await button(page, "Make the token").click();
+    await page.locator("#parts").getByRole("link", { name: "API tokens" }).click();
+    await button(dialog(page), "Leave").click();
+    await until("the list is asked for", () => !isFirst);
+    const isAnswered = page.waitForResponse((one) => one.request().method() === "POST" && one.url().endsWith("/api/tokens"));
+    answer();
+    await (await isAnswered).finished();
+    list();
+    await button(page, "Revoke second").waitFor();
   },
 
   async an_own_backend_is_added_and_used_for_a_new_terminal(world) {

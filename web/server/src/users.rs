@@ -188,12 +188,13 @@ pub async fn lock(
 }
 
 /// Takes away what a user had, after a sign-in that was refused: the admin
-/// flag, every session, every API token, and all groups but `groups`.
+/// flag, every session, every API token, and all groups but `groups`. Says how many
+/// tokens there were.
 pub async fn withdraw(
     tx: &mut Transaction<'_, Postgres>,
     id: Uuid,
     groups: &[String],
-) -> Result<()> {
+) -> Result<u64> {
     sqlx::query("UPDATE users SET is_admin = false, groups = $2 WHERE id = $1")
         .bind(id)
         .bind(groups)
@@ -201,8 +202,7 @@ pub async fn withdraw(
         .await
         .context("cannot update a user")?;
     session::end_all(&mut **tx, id).await?;
-    token::revoke_all(tx, id).await?;
-    Ok(())
+    token::revoke_all(tx, id).await
 }
 
 /// What a user is called on screen and in the activity log.

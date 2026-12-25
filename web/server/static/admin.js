@@ -1652,7 +1652,6 @@ function howLong({ works, works_until, ends_at, made_by }) {
     return [`Works until ${until}${isLonger ? `, and longer if ${made_by.label} signs in again` : ""}.`, left < SOON];
   }
   if (Date.parse(ends_at) <= Date.now()) return [`Ended on ${moment(ends_at)}.`, true];
-  if (left > 0) return [`Does not work: ${made_by.label} is no administrator any more.`, true];
   return [`Has not worked since ${until}: ${made_by.label} has not signed in for too long. It works again after a sign-in.`, true];
 }
 
@@ -1663,7 +1662,8 @@ function addTokenRow(rows, token) {
   added(words, "span", name, "title");
   added(words, "p", areasInWords(areas), "seen");
   const from = last_used_from ? ` from ${last_used_from}` : "";
-  const use = last_used_at ? `Last used on ${moment(last_used_at)}${from}.` : "Never used.";
+  // The answer with its value may have been lost, or nobody was there to see it.
+  const use = last_used_at ? `Last used on ${moment(last_used_at)}${from}.` : "Never used. If nobody has its value, revoke it and make another.";
   added(words, "p", `Made by ${made_by.label} on ${moment(created_at)}. ${use}`, "seen");
   const [until, needsALook] = howLong(token);
   added(words, "p", until, needsALook ? "until why" : "until seen");
@@ -1731,12 +1731,18 @@ function showNewToken() {
     });
     watch(form, entered(form));
     let made = null;
+    // Of one attempt, however often it is sent: a browser does that by itself when
+    // the connection ends before the answer. The service makes one token for it.
+    let attempt = crypto.randomUUID();
     const save = async () => {
       const chosen = levels.filter(([, { value }]) => value !== "");
       if (chosen.length === 0) throw new Error("choose what it may do, in one area at least");
       const areas = chosen.map(([area, { value }]) => ({ area, change: value === "change" }));
-      const answer = await changeAsAdmin("POST", "/api/tokens", { name: name.value, areas, days: Number(days.value) });
+      const answer = await changeAsAdmin("POST", "/api/tokens", { id: attempt, name: name.value, areas, days: Number(days.value) });
       if (listing === mine) made = answer;
+      // Whoever has left for the list finds it there. What is on its way to the
+      // page may be from before.
+      else if (location.hash === "#tokens") (current ? lookAgain : showTokens)();
       return answer;
     };
     const onSaved = () => {
@@ -1745,9 +1751,13 @@ function showNewToken() {
       made = null;
     };
     const onError = (error, problem) => {
-      if (!error.isUnknown) return;
-      // Its value was in the answer, and nowhere else.
-      problem.textContent = `It is not known whether the token was made: ${error.message}. If it is in the list, revoke it and make another. `;
+      if (error.status === 409 && error.isOwn) {
+        attempt = crypto.randomUUID();
+        // It was in the first answer, and is nowhere else.
+        problem.textContent = "The token was made, but its value did not arrive here. Revoke it in the list, and make another. ";
+      } else if (error.isUnknown) {
+        problem.textContent = `It is not known whether the token was made: ${error.message}. Try again: no second one is made. `;
+      } else return;
       added(problem, "a", "Show the tokens").href = "#tokens";
     };
     const end = added(form, "div", "", "end");

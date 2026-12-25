@@ -140,7 +140,7 @@ Setting both is an error, and an empty value counts as unset.
 | `TCW_OIDC_GROUPS_CLAIM` | `groups` | The claim that lists a user's groups. |
 | `TCW_LISTEN` | `0.0.0.0:8080` | Address and port to listen on. |
 | `TCW_SESSION_MAX_HOURS` | `24` | After how many hours everybody must sign in again, however active they are: a whole number from 1 to 168. |
-| `TCW_TOKEN_SIGN_IN_DAYS` | `30` | An [API token](#api-tokens-for-programs) works only while the admin who made it has signed in within this many days: a whole number from 1 to 365. |
+| `TCW_TOKEN_SIGN_IN_DAYS` | `30` | An [API token](#api-tokens-for-programs) works only while the admin who made it has signed in within this many days: a whole number from 1 to 365, and no shorter than `TCW_SESSION_MAX_HOURS`. |
 | `TCW_TRUSTED_PROXIES` | empty | Comma-separated CIDRs of your reverse proxy, whose `X-Forwarded-For` and `X-Forwarded-Proto` are believed. |
 | `TCW_EXTENSION_CHROMIUM_URL` | empty | Where people get [the browser extension](#the-browser-extension) for Chrome, Edge and other Chromium browsers: an `https` address. |
 | `TCW_EXTENSION_FIREFOX_URL` | empty | The same for Firefox. It may be the signed `.xpi` itself. |
@@ -268,6 +268,7 @@ What the service does by itself:
   of that user's sessions, takes away their admin rights and deletes the
   [API tokens](#api-tokens-for-programs) that they made.
 - Blocking a user does the same, and they cannot sign in until unblocked.
+- A sign-in as an ordinary user of somebody who was an admin also deletes their API tokens.
 - A sign-in that fails for another reason, such as a provider that cannot be reached, changes
   nothing.
 
@@ -508,6 +509,10 @@ was last used and from which address (noted once a minute at most), whether it `
 at most (`works_until`).
 `-X DELETE` on `/api/tokens/ID` revokes one at once. Any admin can do that.
 
+With an `"id"` in the body, a new UUID, the token gets this ID, and the request can be sent again if its answer was
+lost: a second one with the same ID is answered 409 and makes nothing. The value of the first is lost
+then, so revoke it and make another.
+
 The program sends the token with each request, and neither a cookie nor an `Origin`. A session and a
 token together are refused:
 
@@ -525,9 +530,10 @@ That answers what the token may do, and with `works_until` how long. For the res
 - The service learns only at a sign-in that somebody is no admin any more, or gone from the provider.
   **Until then, or until that time is over, their tokens go on, also after their sessions have ended.** So
   block whoever leaves, or revoke their tokens.
-- Blocking somebody, or a sign-in that is refused, deletes their tokens. They do not come back when the
-  person is let in again. Those of somebody who may still sign in, but not as an admin, only stop: they
-  work again if the person becomes an admin again before they end.
+- **Whoever is blocked, is refused at a sign-in, or signs in and is no admin any more, loses their tokens for
+  good**, also if they are an admin again later. The activity log has the number, as `revoked_tokens`.
+  Mind this when you change the provider: if it leaves out the groups claim only for a moment, every
+  admin by group who signs in then is an ordinary user, and their tokens are gone.
 - A token that is refused gets the same answer whatever the reason.
 - The activity log names the token and who made it.
 - A token can make [30 changes a minute](#what-each-user-may-have), like a user. A `PUT` of what is

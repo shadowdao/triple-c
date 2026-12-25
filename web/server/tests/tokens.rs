@@ -335,6 +335,43 @@ async fn an_admin_makes_a_token_whose_value_is_shown_once_and_revokes_it() {
     setup.finish().await;
 }
 
+/// A browser sends a request again by itself when its answer is lost.
+#[tokio::test]
+async fn the_same_attempt_makes_one_token() {
+    let setup = Setup::new().await;
+    let id = Uuid::new_v4();
+    let mut body = wanted();
+    body["id"] = json!(id);
+    let make = || {
+        let admin = &setup.admin;
+        admin.send(Method::POST, "/api/tokens", Some(body.clone()))
+    };
+
+    let (a, b, c) = tokio::join!(make(), make(), make());
+
+    let mut statuses = [&a, &b, &c].map(|reply| reply.status.as_u16());
+    statuses.sort();
+    assert_eq!(statuses, [201, 409, 409]);
+    for reply in [&a, &b, &c] {
+        match reply.status {
+            StatusCode::CREATED => assert_eq!(id_of(reply), id),
+            _ => assert!(reply.text().contains("already made"), "{}", reply.text()),
+        }
+    }
+    let reply = make().await;
+    assert_eq!(reply.status, StatusCode::CONFLICT);
+    assert!(!reply.text().contains("tcwt_"));
+    assert_eq!(count(&setup.pool, "api_tokens").await, 1);
+    assert_eq!(count(&setup.pool, "activity").await, 1);
+    // Another attempt, and one of a program that gives none.
+    body["id"] = json!(Uuid::new_v4());
+    let post = |body: Value| setup.admin.send(Method::POST, "/api/tokens", Some(body));
+    id_of(&post(body).await);
+    id_of(&post(wanted()).await);
+    assert_eq!(count(&setup.pool, "api_tokens").await, 3);
+    setup.finish().await;
+}
+
 #[tokio::test]
 async fn a_token_that_makes_no_sense_is_not_made() {
     let setup = Setup::new().await;
@@ -361,6 +398,7 @@ async fn a_token_that_makes_no_sense_is_not_made() {
             json!([{ "area": "teams", "change": true, "x": 1 }]),
         ),
         ("more", json!(1)),
+        ("id", json!("1")),
     ] {
         let mut body = wanted();
         body[field] = value.clone();
@@ -855,6 +893,23 @@ async fn the_same_again_changes_nothing_and_is_not_recorded() {
     // With a token it is one, though the token is the same.
     put(&platforms, &platform).await;
     assert_eq!(count(&setup.pool, "activity").await, entries + 1);
+
+    // Of a minute's changes, only what changes something is one.
+    let another = setup.program(&ALL_AREAS).await;
+    let (path, mut body) = changes[3].clone();
+    let send = async |body: &Value| {
+        let reply = another.send(Method::PUT, &path, Some(body.clone())).await;
+        reply.status
+    };
+    for n in 0..32 {
+        assert_eq!(send(&body).await, StatusCode::NO_CONTENT, "{n}");
+    }
+    for n in 0..30 {
+        body["name"] = format!("Home {n}").into();
+        assert_eq!(send(&body).await, StatusCode::NO_CONTENT, "{n}");
+    }
+    body["name"] = "Home".into();
+    assert_eq!(send(&body).await, StatusCode::TOO_MANY_REQUESTS);
 
     setup.finish().await;
 }
