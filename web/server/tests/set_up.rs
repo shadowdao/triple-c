@@ -518,6 +518,36 @@ async fn only_who_has_the_job_changes_anything() {
     }
 }
 
+/// Its script must not run beside old rules, nor twice.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rule_that_comes_meanwhile_is_there_before_the_script_runs() {
+    let (setup, system, _machine) = with_script(HOUR).await;
+    let ann = setup.ann().await;
+    let (mut asked_for, mut go_on) = setup.fake.hold();
+    run(&ann, system).await;
+    let worker = worker(&setup);
+    // The list, git, and then the settings.
+    for _ in 0..2 {
+        asked_for.await.unwrap();
+        let next = setup.fake.hold();
+        go_on.send(()).unwrap();
+        (asked_for, go_on) = next;
+    }
+    asked_for.await.unwrap();
+    assert_eq!(asked(&setup, "triple-c-settings"), 1);
+    sqlx::query("UPDATE settings SET max_permission_mode = 'auto'")
+        .execute(&setup.pool)
+        .await
+        .unwrap();
+    go_on.send(()).unwrap();
+    assert_eq!(ended(&setup.pool, system).await, ("done".into(), None));
+    worker.stop().await;
+    assert_eq!(asked(&setup, "new-session"), 1);
+    let file = setup.fake.tmux().settings.clone();
+    assert!(file.unwrap().contains("disableBypassPermissionsMode"));
+    setup.finish().await;
+}
+
 /// Otherwise both would count one too few.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_set_up_takes_turns_with_other_new_terminals() {

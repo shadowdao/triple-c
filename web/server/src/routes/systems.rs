@@ -543,6 +543,7 @@ async fn went(state: &AppState, system: SystemId) -> Result<Value, ApiError> {
             "terminal": last.terminal,
             "problem": last.problem,
             "backend_problem": last.backend_problem,
+            "settings_problem": last.settings_problem,
         })),
     }))
 }

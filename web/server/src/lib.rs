@@ -37,6 +37,7 @@ pub mod reconcile;
 pub mod routes;
 pub mod secrets;
 pub mod serve;
+pub mod settings;
 pub mod systems;
 pub mod teams;
 pub mod terminals;

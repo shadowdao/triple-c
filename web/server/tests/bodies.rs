@@ -23,7 +23,7 @@ use common::machine::soon;
 use common::{add_user, send, Client, Reply, COOKIE, ORIGIN};
 
 /// The routes that take a body, each of which says so in the table.
-const WITH_A_BODY: [(Method, &str); 24] = [
+const WITH_A_BODY: [(Method, &str); 27] = [
     (Method::PUT, "/api/users/{id}/blocked"),
     (Method::POST, "/api/teams"),
     (Method::PUT, "/api/teams/{id}"),
@@ -32,6 +32,9 @@ const WITH_A_BODY: [(Method, &str); 24] = [
     (Method::POST, "/api/backends"),
     (Method::PUT, "/api/backends/{id}"),
     (Method::DELETE, "/api/backends/{id}"),
+    (Method::PUT, "/api/settings"),
+    (Method::PUT, "/api/me/settings"),
+    (Method::PUT, "/api/systems/{id}/settings"),
     (Method::POST, "/api/systems"),
     (Method::PUT, "/api/systems/{id}/secrets"),
     (Method::PUT, "/api/systems/{id}/backend"),
@@ -60,6 +63,7 @@ fn only_the_routes_that_take_a_body_have_room_for_one() {
             true if ["/api/systems", "/api/systems/{id}/setup"].contains(&route.path) => {
                 SET_UP_BODY
             }
+            true if route.path.ends_with("/settings") => SET_UP_BODY,
             true => JSON_BODY,
             false => NO_BODY,
         };

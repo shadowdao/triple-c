@@ -130,7 +130,7 @@ fn changes(
     team: Uuid,
     (secret, backend): (Uuid, Uuid),
     (platform, size): (Uuid, Uuid),
-) -> [(Method, String, &'static str); 25] {
+) -> [(Method, String, &'static str); 26] {
     let blocked = |id| format!("/api/users/{id}/blocked");
     let end = |id| format!("/api/users/{id}/end-sessions");
     [
@@ -176,6 +176,7 @@ fn changes(
             r#"{"name": "New", "cores": 1, "memory_mib": 2048, "data_gib": 1}"#,
         ),
         (Method::DELETE, format!("/api/sizes/{size}"), ""),
+        (Method::PUT, "/api/settings".into(), SETTINGS),
         (Method::PUT, "/api/limits".into(), LIMITS),
         (Method::PUT, format!("/api/users/{user}/limits"), LIMITS),
         (Method::DELETE, format!("/api/users/{user}/limits"), ""),
@@ -188,6 +189,10 @@ fn changes(
     ]
 }
 
+const SETTINGS: &str = r#"{"max_permission_mode": "plan", "settings": {"permission_mode": null,
+    "instructions": null, "tui": null, "effort": null, "auto_scroll": null, "focus_view": null,
+    "thinking_summaries": null, "recap": null, "prompt_caching_1h": null, "git_name": null,
+    "git_email": null, "time_zone": null}}"#;
 const LIMITS: &str = r#"{"max_systems": 9, "max_cores": 9, "max_memory_mib": 9,
     "max_data_gib": 9, "sizes": null}"#;
 const GROUP_LIMITS: &str = r#"{"max_systems": 9, "max_cores": 9, "max_memory_mib": 9,
@@ -302,6 +307,11 @@ async fn a_change_needs_authority_when_it_is_made() {
             let old = ("old".to_owned(), false);
             assert_eq!(platforms(&pool).await, [old.clone(), old], "{what}");
             assert_eq!(limits(&pool).await, [(Some(user), 1), (None, 3)], "{what}");
+            let settings: i32 = sqlx::query_scalar("SELECT max(version) FROM settings")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            assert_eq!(settings, 1, "{what}");
             let of_groups: Vec<i32> = sqlx::query_scalar("SELECT max_systems FROM group_limits")
                 .fetch_all(&pool)
                 .await
