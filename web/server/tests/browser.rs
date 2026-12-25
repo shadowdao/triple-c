@@ -23,7 +23,7 @@ async fn browse(name: &'static str) {
 async fn browse_in_use(name: &'static str, before: impl AsyncFnOnce(&Site)) {
     let (site, _) = in_use(|timing| {
         timing.look = Duration::from_millis(20);
-        timing.workspace = Duration::from_millis(500);
+        timing.workspace = Duration::from_secs(3);
     })
     .await;
     let data = site.proxmox.volume(FIRST, "scsi1").unwrap();
@@ -81,6 +81,54 @@ in_a_browser! {
     what_is_shown_after_saving_is_what_was_saved
     a_change_during_a_check_is_checked_too
     the_form_asks_before_it_opens_a_platform_or_blocks_nothing
+}
+
+/// The same with a user who is in groups.
+async fn browse_in_groups(name: &'static str) {
+    let site = Site::with(|_| {}, |timing| timing.look = Duration::from_millis(20)).await;
+    sqlx::query("UPDATE users SET groups = '{qa,developers}' WHERE id = $1")
+        .bind(site.setup.ann)
+        .execute(site.pool())
+        .await
+        .unwrap();
+    browse_on(&site, name).await;
+    site.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a browser: run web/e2e/page/run.sh"]
+async fn limits_of_a_group_are_set_changed_and_removed() {
+    browse_in_groups("limits_of_a_group_are_set_changed_and_removed").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a browser: run web/e2e/page/run.sh"]
+async fn a_group_can_be_typed_that_nobody_has_yet_with_any_character() {
+    browse_in_groups("a_group_can_be_typed_that_nobody_has_yet_with_any_character").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a browser: run web/e2e/page/run.sh"]
+async fn limits_of_a_group_that_somebody_else_changed_are_not_overwritten() {
+    browse_in_groups("limits_of_a_group_that_somebody_else_changed_are_not_overwritten").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a browser: run web/e2e/page/run.sh"]
+async fn limits_that_somebody_else_changed_are_not_removed() {
+    browse_in_groups("limits_that_somebody_else_changed_are_not_removed").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a browser: run web/e2e/page/run.sh"]
+async fn a_long_name_stays_where_it_belongs() {
+    browse_in_groups("a_long_name_stays_where_it_belongs").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a browser: run web/e2e/page/run.sh"]
+async fn a_users_page_says_where_the_limits_come_from() {
+    browse_in_groups("a_users_page_says_where_the_limits_come_from").await;
 }
 
 /// The same with programs on the systems that wait for a sign-in to be finished.

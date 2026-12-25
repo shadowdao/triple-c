@@ -361,7 +361,7 @@ Admins have a link **Admin** at the top of the page, which leads to `/admin`. It
 
 - **Platforms**: how each is set up and used, whether Proxmox answers, what the last check found, and
   what needs a look. Platforms and their sizes are added, changed and deleted here.
-- **Limits**: what users may have, for everybody and for one user.
+- **Limits**: what users may have, for everybody, for the members of a group and for one user.
 - **All systems**: whose they are and what they do, with *Stop*, *Delete* and *Forget*.
 
 Whoever is no admin is only told that the page is for admins: the API decides that, not the page. The
@@ -447,9 +447,26 @@ A lower limit stops nothing: it refuses the next system, or the next start. What
 failed left behind counts as running until its VM was seen to be off or gone. A size that is kept
 from somebody is not on their list; systems that have it already go on as before.
 
-**Admin > Limits** sets them for everybody, gives one user limits of their own, or takes those away
-again. If somebody else has changed them since you opened the page, it saves nothing and says so. It
-looks just before it saves: of two admins who save at the same moment, the later one still wins.
+What holds for a user is the first of these that there is, whether it is higher or lower than the next.
+Nothing is mixed between them:
+
+1. the user's own limits
+2. those of their groups. Of several groups the highest of each value counts, and all sizes that any
+   of them allows
+3. the limits for everybody
+
+Groups are those of the sign-in provider, compared exactly, as for teams. They are looked up when a user
+signs in: **who is added to a group has its limits after signing in again**. A group's limits are what
+each member may have, not what the group shares.
+
+**Admin > Limits** sets them for everybody, gives a group or one user limits of their own, or takes those
+away again. Groups that users have are suggested, and any other can be typed. A group's limits stay while
+nobody is in it. The page of a user says where their limits come from, with the group itself
+in brackets where two of the groups have the same name.
+
+If somebody else has changed the limits since you opened the page, it saves nothing and says so, and
+*Remove* says what they are now before it removes them. It looks just before it saves or removes: of two
+admins who do that at the same moment, the later one still wins.
 
 The same with `tcw` from above. All fields have to be there. `/api/sizes` lists the sizes with their IDs.
 
@@ -460,6 +477,19 @@ tcw -X PUT -H 'Content-Type: application/json' "$TCW_URL/api/limits" -d \
 tcw -X PUT -H 'Content-Type: application/json' "$TCW_URL/api/users/$TCW_USER/limits" -d \
     '{"max_systems": 5, "max_cores": 16, "max_memory_mib": 32768, "max_data_gib": 400, "sizes": null}'
 tcw -X DELETE "$TCW_URL/api/users/$TCW_USER/limits"
+tcw "$TCW_URL/api/users/$TCW_USER/limits"    # what holds for the user, and where it comes from
+```
+
+For a group, `name` has to be there too: what it is called on the page, for providers that send IDs, or
+`null`. A group can hold any character, so it has to be encoded. `known_groups` in `/api/limits` are those
+that users had when they last signed in; the group need not be one of them.
+
+```sh
+TCW_GROUP=$(jq -rn --arg group 'developers' '$group | @uri')
+tcw -X PUT -H 'Content-Type: application/json' "$TCW_URL/api/limits/groups?group=$TCW_GROUP" -d \
+    '{"name": "Developers", "max_systems": 5, "max_cores": 16, "max_memory_mib": 32768,
+      "max_data_gib": 400, "sizes": null}'
+tcw -X DELETE "$TCW_URL/api/limits/groups?group=$TCW_GROUP"
 ```
 
 A platform has limits for all its systems together: `max_running_cores`, `max_running_memory_mib`

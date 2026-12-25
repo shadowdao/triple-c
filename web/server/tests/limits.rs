@@ -2,11 +2,13 @@
 
 use axum::http::{Method, StatusCode};
 use serde_json::{json, Value};
-use sqlx::{Postgres, Transaction};
+use sqlx::{PgPool, Postgres, Transaction};
 use triple_c_web::error::ApiError;
+use triple_c_web::limits;
 use triple_c_web::machines::{self, Needs};
 use triple_c_web::routes::router;
 use triple_c_web::systems::SystemId;
+use triple_c_web::users;
 use uuid::Uuid;
 
 mod common;
@@ -132,7 +134,7 @@ async fn the_default_applies_until_a_user_has_their_own() {
     let nothing = json!({ "systems": 0, "cores": 0, "memory_mib": 0, "data_gib": 0 });
     assert_eq!(
         mine(&ann).await,
-        json!({ "limits": usual(), "use": nothing })
+        json!({ "limits": usual(), "from": from("everybody", &[]), "use": nothing })
     );
 
     let own = with(usual(), "max_systems", 1);
@@ -147,7 +149,7 @@ async fn the_default_applies_until_a_user_has_their_own() {
     expected.as_object_mut().unwrap().extend(more);
     assert_eq!(
         admin.get("/api/limits").await.json(),
-        json!({ "default": lower, "users": [expected] })
+        json!({ "default": lower, "groups": [], "known_groups": [], "users": [expected] })
     );
 
     // Setting the same, and taking away what is not there, changes nothing.
@@ -402,6 +404,436 @@ async fn a_size_can_be_kept_from_a_user() {
     let shown = mine(&ann).await["limits"].clone();
     put(&admin, &of(site.setup.ann), shown).await;
     site.finish().await;
+}
+
+/// Where the limits for groups are, and those of one.
+const GROUPS: &str = "/api/limits/groups";
+
+fn of_group(group: &str) -> String {
+    let query = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("group", group)
+        .finish();
+    format!("{GROUPS}?{query}")
+}
+
+/// Limits without a name for the group.
+fn unnamed(limits: Value) -> Value {
+    with(limits, "name", Value::Null)
+}
+
+/// Where a user's limits come from, as the API says it.
+fn from(kind: &str, groups: &[&str]) -> Value {
+    json!({ "kind": kind, "groups": groups })
+}
+
+/// As if they had signed in with these groups.
+async fn is_in(pool: &PgPool, user: Uuid, groups: &[&str]) {
+    sqlx::query("UPDATE users SET groups = $2 WHERE id = $1")
+        .bind(user)
+        .bind(groups)
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+/// The limits of groups, as an admin sees them.
+async fn groups(admin: &Client) -> Value {
+    admin.get("/api/limits").await.json()["groups"].clone()
+}
+
+#[tokio::test]
+async fn a_member_has_the_limits_of_their_group() {
+    // Lower than for everybody, and each of them is what refuses.
+    for (field, most, about) in [
+        ("max_systems", 1, "1 system"),
+        ("max_cores", 2, "2 processor cores"),
+        ("max_memory_mib", 4096, "4 GB of memory"),
+        ("max_data_gib", 39, "39 GB of data disks"),
+    ] {
+        let (site, admin) = site().await;
+        let limits = unnamed(with(usual(), field, most));
+        put(&admin, &of_group("developers"), limits).await;
+        is_in(site.pool(), site.setup.ann, &["staff", "developers"]).await;
+        let bob = add_user(site.pool(), "bob", false, &["Developers"]).await;
+        let (ann, bob) = (site.setup.ann().await, site.setup.client(bob).await);
+        let first = site.create_as(&ann, "first").await;
+        assert_refused(&site.ask(&ann, "second").await, about);
+        // Groups are compared exactly.
+        for name in ["first", "second"] {
+            site.create_as(&bob, name).await;
+        }
+        assert_eq!(mine(&bob).await["from"], from("everybody", &[]));
+
+        if ["max_cores", "max_memory_mib"].contains(&field) {
+            set(&site, first, "wanted = 'stopped', power = 'stopped'").await;
+            put(
+                &admin,
+                &of_group("developers"),
+                unnamed(with(usual(), field, 1)),
+            )
+            .await;
+            let mut tx = site.pool().begin().await.unwrap();
+            let started = start(&mut tx, site.platform, site.setup.ann, first).await;
+            assert!(matches!(started, Err(ApiError::Conflict(_))), "{started:?}");
+        }
+        site.finish().await;
+    }
+
+    // Higher works too, and so do sizes.
+    let (site, admin) = site().await;
+    let large = site.add_size("Large", 4, 8192).await;
+    put(&admin, "/api/limits", with(usual(), "max_systems", 0)).await;
+    let limits = with(usual(), "sizes", json!([large]));
+    let named = with(limits.clone(), "name", "Developers");
+    put(&admin, &of_group("developers"), named).await;
+    is_in(site.pool(), site.setup.ann, &["developers"]).await;
+    let ann = site.setup.ann().await;
+    let shown = mine(&ann).await;
+    assert_eq!(shown["limits"], limits);
+    assert_eq!(shown["from"], from("groups", &["Developers"]));
+    let sizes = ann.get("/api/sizes").await.json();
+    assert_eq!(sizes.as_array().unwrap().len(), 1, "{sizes}");
+    assert_eq!(sizes[0]["name"], "Large");
+    let refused = ask(&ann, "small", site.size).await;
+    assert_eq!(refused.status, StatusCode::BAD_REQUEST);
+    assert_eq!(ask(&ann, "box", large).await.status, StatusCode::ACCEPTED);
+    site.finish().await;
+}
+
+#[tokio::test]
+async fn of_several_groups_the_highest_of_each_counts() {
+    let (site, admin) = site().await;
+    let pool = site.pool();
+    let large = site.add_size("Large", 4, 8192).await;
+    let limits = |systems: i32, cores: i32, memory: i32, data: i32, sizes: Value| {
+        json!({ "max_systems": systems, "max_cores": cores, "max_memory_mib": memory,
+                "max_data_gib": data, "sizes": sizes })
+    };
+    let set = async |group: &str, name: Value, limits: Value| {
+        put(&admin, &of_group(group), with(limits, "name", name)).await;
+    };
+    set("a", json!("zoo"), limits(5, 4, 2048, 10, json!([large]))).await;
+    set(
+        "b",
+        Value::Null,
+        limits(2, 16, 1024, 20, json!([site.size])),
+    )
+    .await;
+    set("c", Value::Null, limits(0, 0, 0, 0, Value::Null)).await;
+    set("other", Value::Null, limits(9, 99, 9999, 99, Value::Null)).await;
+    let ann = site.setup.ann().await;
+
+    // A group twice is one group.
+    is_in(pool, site.setup.ann, &["a", "none", "b", "a"]).await;
+    let mut both = [large, site.size];
+    both.sort_unstable();
+    let shown = mine(&ann).await;
+    assert_eq!(shown["limits"], limits(5, 16, 2048, 20, json!(both)));
+    // As shown, and sorted as such.
+    assert_eq!(shown["from"], from("groups", &["b", "zoo"]));
+    is_in(pool, site.setup.ann, &["a", "b", "c"]).await;
+    let all = limits(5, 16, 2048, 20, Value::Null);
+    assert_eq!(mine(&ann).await["limits"], all);
+
+    // One that is gone allows nothing, and least of all everything.
+    let path = format!("/api/sizes/{large}");
+    let reply = admin.send(Method::DELETE, &path, None).await;
+    assert_eq!(reply.status, StatusCode::NO_CONTENT);
+    assert_eq!(mine(&ann).await["limits"], all);
+    is_in(pool, site.setup.ann, &["a"]).await;
+    let none = limits(5, 4, 2048, 10, json!([]));
+    assert_eq!(mine(&ann).await["limits"], none);
+    is_in(pool, site.setup.ann, &["a", "b"]).await;
+    assert_eq!(mine(&ann).await["limits"]["sizes"], json!([site.size]));
+    site.finish().await;
+}
+
+/// Nobody stops two groups from having one name, or that of another group.
+#[tokio::test]
+async fn groups_with_the_same_name_are_told_apart() {
+    let (site, admin) = site().await;
+    for (group, name) in [
+        ("8f14", json!("QA")),
+        ("0b5c", json!("QA")),
+        ("QA", Value::Null),
+        ("developers", json!("Developers")),
+        ("other", json!("Developers")),
+    ] {
+        let limits = with(usual(), "name", name);
+        put(&admin, &of_group(group), limits).await;
+    }
+    let ann = site.setup.ann().await;
+    for (groups, shown) in [
+        // Only as far as it takes, and of the user's own groups.
+        (
+            &["8f14", "0b5c", "QA", "developers"][..],
+            &["Developers", "QA", "QA (0b5c)", "QA (8f14)"][..],
+        ),
+        (&["8f14", "developers"], &["Developers", "QA"]),
+    ] {
+        is_in(site.pool(), site.setup.ann, groups).await;
+        let expected = from("groups", shown);
+        assert_eq!(mine(&ann).await["from"], expected);
+        let for_admin = admin.get(&of(site.setup.ann)).await.json();
+        assert_eq!(for_admin["from"], expected);
+    }
+    site.finish().await;
+}
+
+#[tokio::test]
+async fn a_users_own_limits_come_before_those_of_a_group() {
+    let (site, admin) = site().await;
+    is_in(site.pool(), site.setup.ann, &["developers"]).await;
+    let of_ann = of(site.setup.ann);
+    let of_them = with(usual(), "max_systems", 9);
+    put(&admin, &of_group("developers"), unnamed(of_them.clone())).await;
+    // Also where the group's are higher: nothing is mixed.
+    let own = with(usual(), "max_systems", 1);
+    put(&admin, &of_ann, own.clone()).await;
+    let ann = site.setup.ann().await;
+    let for_admin = async || {
+        let reply = admin.get(&of_ann).await;
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+        reply.json()
+    };
+    for (limits, from) in [
+        (own, from("user", &[])),
+        (of_them, from("groups", &["developers"])),
+        (usual(), from("everybody", &[])),
+    ] {
+        let expected = json!({ "limits": limits, "from": from });
+        assert_eq!(for_admin().await, expected);
+        let shown = mine(&ann).await;
+        assert_eq!(
+            json!({ "limits": shown["limits"], "from": shown["from"] }),
+            expected
+        );
+        let path = match from["kind"].as_str().unwrap() {
+            "user" => of_ann.clone(),
+            _ => of_group("developers"),
+        };
+        let reply = admin.send(Method::DELETE, &path, None).await;
+        assert_eq!(reply.status, StatusCode::NO_CONTENT);
+    }
+    let nobody = admin.get(&of(Uuid::new_v4())).await;
+    assert_eq!(nobody.status, StatusCode::NOT_FOUND);
+    site.finish().await;
+}
+
+#[tokio::test]
+async fn without_a_group_that_has_limits_those_for_everybody_hold() {
+    let (site, admin) = site().await;
+    let limits = unnamed(with(usual(), "max_systems", 9));
+    put(&admin, &of_group("developers"), limits.clone()).await;
+    let ann = site.setup.ann().await;
+    let everybody = |shown: Value| {
+        assert_eq!(shown["limits"], usual());
+        assert_eq!(shown["from"], from("everybody", &[]));
+    };
+    is_in(site.pool(), site.setup.ann, &["staff"]).await;
+    everybody(mine(&ann).await);
+    is_in(site.pool(), site.setup.ann, &["developers"]).await;
+    assert_eq!(mine(&ann).await["limits"]["max_systems"], 9);
+
+    // What a sign-in that was refused does.
+    let mut tx = site.pool().begin().await.unwrap();
+    users::withdraw(&mut tx, site.setup.ann, &[]).await.unwrap();
+    tx.commit().await.unwrap();
+    everybody(mine(&site.setup.ann().await).await);
+    // Nobody is in it now. It keeps its limits, which can still be changed.
+    let shown = admin.get("/api/limits").await.json();
+    assert_eq!(shown["known_groups"], json!([]));
+    assert_eq!(
+        shown["groups"],
+        json!([with(limits.clone(), "group", "developers")])
+    );
+    let other = with(limits, "max_cores", 1);
+    put(&admin, &of_group("developers"), other.clone()).await;
+    assert_eq!(
+        groups(&admin).await,
+        json!([with(other, "group", "developers")])
+    );
+    site.finish().await;
+}
+
+#[tokio::test]
+async fn a_groups_name_can_hold_any_character() {
+    let pool = common::test_db().await;
+    let router = router(common::state(pool.clone()));
+    let root = add_user(&pool, "root", true, &[]).await;
+    let admin = Client::signed_in(&router, &pool, root).await;
+    let longest = "\u{fc}".repeat(256);
+    let names = [
+        " a b ",
+        "#top",
+        "/realm/a%2Fb?x=1&group=other",
+        "100%",
+        "a+b",
+        "a=b;c",
+        "Entwickler*innen \u{fc}\u{4e2d}\u{1f600}",
+        "\"<b>'\\",
+        &longest,
+    ];
+    let everybody = [&names[..], &["a b", "/realm"]].concat();
+    is_in(&pool, root, &everybody).await;
+    let bob = add_user(&pool, "bob", false, &["#top", "Zebra"]).await;
+    let bob = Client::signed_in(&router, &pool, bob).await;
+    for (cores, name) in (1..).zip(names) {
+        put(
+            &admin,
+            &of_group(name),
+            unnamed(with(usual(), "max_cores", cores)),
+        )
+        .await;
+    }
+    let shown = admin.get("/api/limits").await.json();
+    let mut sorted = names;
+    sorted.sort_unstable();
+    let listed: Vec<&Value> = shown["groups"].as_array().unwrap().iter().collect();
+    let listed: Vec<&str> = listed
+        .iter()
+        .map(|one| one["group"].as_str().unwrap())
+        .collect();
+    assert_eq!(listed, sorted);
+    let mut known = [&everybody[..], &["Zebra"]].concat();
+    known.sort_unstable();
+    assert_eq!(shown["known_groups"], json!(known));
+    assert_eq!(mine(&bob).await["limits"]["max_cores"], 2);
+    assert_eq!(mine(&bob).await["from"], from("groups", &["#top"]));
+    for (left, name) in (0..names.len()).rev().zip(names) {
+        for _ in 0..2 {
+            let reply = admin.send(Method::DELETE, &of_group(name), None).await;
+            assert_eq!(reply.status, StatusCode::NO_CONTENT, "{name}");
+            assert_eq!(
+                groups(&admin).await.as_array().unwrap().len(),
+                left,
+                "{name}"
+            );
+        }
+    }
+
+    // The rules of a team's group, for both ways to name one.
+    let recorded = count(&pool, "activity").await;
+    let another = add_user(&pool, "another", true, &[]).await;
+    let admin = Client::signed_in(&router, &pool, another).await;
+    let bad = ["", " ", "a\nb", "a\0", &"x".repeat(257)].map(of_group);
+    for path in bad.iter().map(String::as_str).chain([GROUPS]) {
+        for (method, body) in [
+            (Method::PUT, Some(unnamed(usual()))),
+            (Method::DELETE, None),
+        ] {
+            let reply = admin.send(method.clone(), path, body).await;
+            assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{method} {path}");
+            assert!(reply.text().contains("group must be"), "{}", reply.text());
+        }
+    }
+    assert_eq!(count(&pool, "activity").await, recorded);
+    common::drop_test_db(pool).await;
+}
+
+#[tokio::test]
+async fn limits_of_a_group_are_recorded_and_the_same_again_is_no_change() {
+    let pool = common::test_db().await;
+    let router = router(common::state(pool.clone()));
+    let root = add_user(&pool, "root", true, &[]).await;
+    let admin = Client::signed_in(&router, &pool, root).await;
+    let path = of_group("0b5c");
+    let first = unnamed(usual());
+    let named = with(first.clone(), "name", "Developers");
+    let lower = with(named.clone(), "max_cores", 1);
+    for limits in [
+        &first,
+        // No name is written in several ways.
+        &with(first.clone(), "name", ""),
+        &with(first.clone(), "name", "  "),
+        &named,
+        &with(named.clone(), "name", " Developers "),
+        &lower,
+    ] {
+        put(&admin, &path, limits.clone()).await;
+    }
+    assert_eq!(
+        groups(&admin).await,
+        json!([with(lower.clone(), "group", "0b5c")])
+    );
+    for _ in 0..2 {
+        let reply = admin.send(Method::DELETE, &path, None).await;
+        assert_eq!(reply.status, StatusCode::NO_CONTENT);
+    }
+    type Recorded = (String, String, Option<Uuid>, String, Value);
+    let entries: Vec<Recorded> = sqlx::query_as(
+        "SELECT action, target_kind, target_id, target_label, detail FROM activity ORDER BY id",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    let entry = |label: &str, old: &Value, new: &Value| {
+        let detail = json!({ "group": "0b5c", "old": old, "new": new });
+        (
+            "set_limits".into(),
+            "group".into(),
+            None,
+            label.into(),
+            detail,
+        )
+    };
+    let expected: [Recorded; 4] = [
+        entry("0b5c", &Value::Null, &first),
+        entry("Developers", &first, &named),
+        entry("Developers", &named, &lower),
+        entry("Developers", &lower, &Value::Null),
+    ];
+    assert_eq!(entries, expected);
+
+    // Nothing that will not do is taken.
+    let mut incomplete = named.clone();
+    incomplete.as_object_mut().unwrap().remove("sizes");
+    for bad in [
+        // Whoever forgets the name would take it away.
+        usual(),
+        incomplete,
+        with(named.clone(), "max_systems", 51),
+        with(named.clone(), "max_cores", -1),
+        with(named.clone(), "sizes", json!([Uuid::new_v4()])),
+        with(named.clone(), "name", "x".repeat(101)),
+        with(named.clone(), "group", "0b5c"),
+    ] {
+        let reply = admin.send(Method::PUT, &path, Some(bad.clone())).await;
+        assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{bad}");
+    }
+    assert_eq!(groups(&admin).await, json!([]));
+    assert_eq!(count(&pool, "activity").await, 4);
+    common::drop_test_db(pool).await;
+}
+
+/// The second says what the first has made, not that there was nothing.
+#[tokio::test]
+async fn two_who_set_the_first_limits_of_a_group_take_turns() {
+    let pool = common::test_db().await;
+    let router = router(common::state(pool.clone()));
+    let root = add_user(&pool, "root", true, &[]).await;
+    let admin = Client::signed_in(&router, &pool, root).await;
+    let mut first = pool.begin().await.unwrap();
+    let holder = process_id(&mut first).await;
+    limits::find_group_for_update(&mut first, "developers")
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO group_limits VALUES ('developers', NULL, 1, 1, 1, 1, NULL)")
+        .execute(&mut *first)
+        .await
+        .unwrap();
+    let second = tokio::spawn(async move {
+        put(&admin, &of_group("developers"), unnamed(usual())).await;
+    });
+    wait_for_blocked(&pool, holder, 1).await;
+    first.commit().await.unwrap();
+    second.await.unwrap();
+    let old: Value = sqlx::query_scalar("SELECT detail -> 'old' FROM activity")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(old["max_systems"], 1, "{old}");
+    common::drop_test_db(pool).await;
 }
 
 /// A platform's disks are full for everybody, whether systems run or not.

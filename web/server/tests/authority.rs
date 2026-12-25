@@ -130,7 +130,7 @@ fn changes(
     team: Uuid,
     secret: Uuid,
     (platform, size): (Uuid, Uuid),
-) -> [(Method, String, &'static str); 20] {
+) -> [(Method, String, &'static str); 22] {
     let blocked = |id| format!("/api/users/{id}/blocked");
     let end = |id| format!("/api/users/{id}/end-sessions");
     [
@@ -171,11 +171,19 @@ fn changes(
         (Method::PUT, "/api/limits".into(), LIMITS),
         (Method::PUT, format!("/api/users/{user}/limits"), LIMITS),
         (Method::DELETE, format!("/api/users/{user}/limits"), ""),
+        (
+            Method::PUT,
+            "/api/limits/groups?group=old".into(),
+            GROUP_LIMITS,
+        ),
+        (Method::DELETE, "/api/limits/groups?group=old".into(), ""),
     ]
 }
 
 const LIMITS: &str = r#"{"max_systems": 9, "max_cores": 9, "max_memory_mib": 9,
     "max_data_gib": 9, "sizes": null}"#;
+const GROUP_LIMITS: &str = r#"{"max_systems": 9, "max_cores": 9, "max_memory_mib": 9,
+    "max_data_gib": 9, "sizes": null, "name": null}"#;
 
 /// How many systems each may have, with a limit of their own or without.
 async fn limits(pool: &PgPool) -> Vec<(Option<Uuid>, i32)> {
@@ -229,7 +237,7 @@ async fn platforms(pool: &PgPool) -> Vec<(String, bool)> {
 #[tokio::test]
 async fn a_change_needs_authority_when_it_is_made() {
     for (lose, status) in LOSSES {
-        for index in 0..20 {
+        for index in 0..22 {
             let pool = common::test_db().await;
             let router = router(common::state(pool.clone()));
             let admin = add_user(&pool, "root", true, &["admins"]).await;
@@ -246,6 +254,10 @@ async fn a_change_needs_authority_when_it_is_made() {
             let platform = add_platform(&pool).await;
             sqlx::query("INSERT INTO limits VALUES ($1, 1, 1, 1, 1, NULL)")
                 .bind(user)
+                .execute(&pool)
+                .await
+                .unwrap();
+            sqlx::query("INSERT INTO group_limits VALUES ('old', NULL, 1, 1, 1, 1, NULL)")
                 .execute(&pool)
                 .await
                 .unwrap();
@@ -276,6 +288,11 @@ async fn a_change_needs_authority_when_it_is_made() {
             let old = ("old".to_owned(), false);
             assert_eq!(platforms(&pool).await, [old.clone(), old], "{what}");
             assert_eq!(limits(&pool).await, [(Some(user), 1), (None, 3)], "{what}");
+            let of_groups: Vec<i32> = sqlx::query_scalar("SELECT max_systems FROM group_limits")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+            assert_eq!(of_groups, [1], "{what}");
 
             common::drop_test_db(pool).await;
         }

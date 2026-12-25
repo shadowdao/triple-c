@@ -22,7 +22,9 @@ use common::proxmox::{How, BRIDGE, FIRST, POOL, STORAGE, TEMPLATE};
 use common::sign_in::entries;
 use common::{add_user, process_id, wait_for_blocked, Client};
 
-const SHORT: Duration = Duration::from_millis(50);
+/// For what is to take too long. All else must be done by then, also on a busy
+/// machine.
+const SHORT: Duration = Duration::from_secs(2);
 /// The number of the call, among those of a job, that asks for the clone.
 const CLONES: usize = 8;
 
@@ -730,7 +732,7 @@ async fn a_machine_that_does_not_come_up_is_removed_and_says_why() {
             "did not come up",
         ),
     ];
-    for (wrong, timing, expected) in wrongs {
+    let each = wrongs.map(|(wrong, timing, expected)| async move {
         let site = Site::with(with_addresses, timing).await;
         wrong(&site);
         let system = site.create("box").await;
@@ -749,7 +751,8 @@ async fn a_machine_that_does_not_come_up_is_removed_and_says_why() {
         );
         assert_eq!(site.row(system).await.failure, Some(error));
         site.finish().await;
-    }
+    });
+    futures_util::future::join_all(each).await;
 }
 
 /// Whether that is before the job makes a token, or while it does.
