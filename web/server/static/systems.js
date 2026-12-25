@@ -664,7 +664,10 @@ document.addEventListener("visibilitychange", () => {
 // A browser may keep the page as it is, to go back to it. Another tab may have signed out.
 for (const kind of ["pagehide", "signedout"]) {
   window.addEventListener(kind, () => {
-    for (const field of secretFields()) field.value = "";
+    for (const field of secretFields()) {
+      if (kind === "signedout") sayWhyEmptied(field);
+      field.value = "";
+    }
   });
 }
 

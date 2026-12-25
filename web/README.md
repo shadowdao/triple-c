@@ -307,6 +307,7 @@ a system gets, what it does not get, and why.
   quotation marks `\n`, `\r` and `\t` become a line break or a tab, and in single ones nothing is changed. What
   begins with `$` is not filled in. The page shows what it understood before anything is saved, and says which lines it leaves
   out and why. Variables that exist already are left out: change those one by one.
+  A value that has only signs, such as `,` or `*`, needs quotation marks: without them it is taken for the end of a key.
 
 In the API, `GET /api/secrets` has `value` for those that are visible and that you can use, and
 `POST /api/secrets/several` adds up to 200 variables, all or none of them:

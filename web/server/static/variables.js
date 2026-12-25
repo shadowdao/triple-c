@@ -584,6 +584,8 @@ function addCredentialFields(place, secret, kind) {
 // Several at once
 
 const LEFT_OUT = "What follows # is left out as a comment.";
+const END_OF_KEY =
+  "What follows the = looks like the end of a longer value. If it is all of the value, put it in quotation marks. If not, put them around the whole value, from its first line on.";
 
 // What a text with lines such as NAME=value says, as in a .env file. `found` are the
 // variables with the line that each is on, and `left` says of every other line why it is
@@ -605,7 +607,7 @@ function readVariables(text) {
     }
     // A key without quotation marks, as a whole: its last line can look like a name.
     if (/^([^=]*=\s*)?-----BEGIN /.test(line) && !line.includes("-----END ")) {
-      const end = lines.findIndex((one, index) => index > at && one.trimStart().startsWith("-----END "));
+      const end = lines.findIndex((one, index) => index > at && one.includes("-----END "));
       if (end > at) at = end;
       leave(from, "This value has several lines, which needs quotation marks around it.", at + 1);
       continue;
@@ -643,8 +645,8 @@ function readVariables(text) {
     }
     if (quote !== "'" && /\$\{?[A-Za-z_]/.test(value)) remarks.push("What begins with $ is not filled in: it stays as it is written.");
     // As in keys that are written on several lines: its name would be a part of one.
-    const isEndOfKey = !quote && /^=*$/.test(value) && value !== "";
-    const why = isEndOfKey ? "It looks like the end of a longer value, which needs quotation marks." : whyNoVariable(line, name, value);
+    const isEndOfKey = !quote && /^([\p{P}\p{S}\s]+|-----END .*)$/u.test(value);
+    const why = isEndOfKey ? END_OF_KEY : whyNoVariable(line, name, value);
     if (why) {
       leave(from, why, at + 1);
       continue;

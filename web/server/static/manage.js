@@ -252,6 +252,17 @@ function hideWhatIsIn(input) {
 
 const secretFields = () => document.querySelectorAll(".secret");
 
+// Below a field that is about to be emptied, until something is typed again.
+function sayWhyEmptied(field) {
+  if (field.value === "") return;
+  const why = document.createElement("p");
+  why.className = "hint";
+  why.role = "status";
+  field.closest("label").after(why);
+  why.textContent = "This was emptied because you signed out in another tab.";
+  field.addEventListener("input", () => why.remove(), { once: true });
+}
+
 // Something to choose, with what there is to know about it below. `why` says
 // why it cannot be chosen, or has no effect.
 function addChoice(place, type, title, about, why = "") {

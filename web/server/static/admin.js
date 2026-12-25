@@ -1865,7 +1865,10 @@ function forgetSecrets() {
 }
 window.addEventListener("pagehide", forgetSecrets);
 // In another tab.
-window.addEventListener("signedout", forgetSecrets);
+window.addEventListener("signedout", () => {
+  secretFields().forEach(sayWhyEmptied);
+  forgetSecrets();
+});
 element("sign-in").addEventListener("click", ({ currentTarget }) => {
   currentTarget.target = hasDraft() ? "_blank" : "";
 });

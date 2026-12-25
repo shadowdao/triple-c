@@ -4757,6 +4757,11 @@ const TESTS = {
     for (const [tab, name] of [[form, "Value"], [paste, "Lines"], [backend, "Key"], [admin, "API token"]]) {
       await until(`"${name}" is empty`, async () => (await field(tab, name).inputValue()) === "");
     }
+    const why = "This was emptied because you signed out in another tab.";
+    for (const tab of [form, paste, backend, admin]) await sees(tab, why);
+    // Until something is typed again.
+    await field(form, "Value").fill("x");
+    await isNowhere(form, why);
     await sees(paste, "Nothing yet.");
     await sees(finish, "You are not signed in to Triple-C");
     // The rest can still be copied.
@@ -4810,6 +4815,26 @@ const TESTS = {
     const { found: none, left } = await read(lines.join("\n"));
     const all = JSON.stringify([none, left]);
     check(left.length === lines.length && none.length === 0 && !all.includes(HIDDEN) && !all.includes(piece), all);
+    // Unusual forms of a key, whose last line reads like a variable.
+    const begins = ["-----BEGIN FAKE THING-----", "K=-----BEGIN FAKE THING-----", "K=", "K=x", "K=\\"];
+    const ends = ["-----END FAKE THING-----", " -----END FAKE THING----- # x", "\\", ",", ";", "}", "`", "=,", "= }", "=\n-----END FAKE THING-----"];
+    for (const begin of begins) {
+      for (const end of ends) {
+        const text = `${begin}\nMIIEabc+/x\n${piece}=${end}`;
+        const said = JSON.stringify(await read(text));
+        check(!said.includes(piece), `${JSON.stringify(text)} is read as ${said}`);
+      }
+    }
+    // A value can be a sign too. It is taken in quotation marks, and that is said.
+    for (const sign of [",", "*", ";", "|", "-----END KEY-----"]) {
+      const { found: taken, left: refused } = await read(`SEPARATOR=${sign}`);
+      check(taken.length === 0 && refused.length === 1, `${sign} is taken`);
+      check(refused[0].why.includes("put it in quotation marks"), refused[0].why);
+      for (const mark of ["'", '"']) {
+        check((await values(`SEPARATOR=${mark}${sign}${mark}`)) === JSON.stringify([[["SEPARATOR", sign]], []]), `${sign} is not taken in ${mark}`);
+      }
+    }
+    check((await values("A=*.js\nB=a,\nC=/x")) === '[[["A","*.js"],["B","a,"],["C","/x"]],[]]', "more is left out than signs");
     const { found } = await read("A=$HOME/x\nB='$HOME'\nC=5$");
     check(found.map(({ remarks }) => remarks.length).join() === "1,0,0", JSON.stringify(found));
     // What is changed is said, and what is not is not.
