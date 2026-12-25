@@ -1201,6 +1201,22 @@ fn no_message_leaves_a_system_or_stays_there_when_they_are_off() {
     }
 }
 
+/// Also if they cannot be taken out: this one is not written as the hook does it.
+#[test]
+fn a_message_that_stays_there_is_not_told_either() {
+    let tmux = "printf 'claude\\t1\\t1766500000\\t\\tx\\n'";
+    let report = "{\"v\": 1, \"event\": \"Stop\", \"at\": 5, \"message\": \"SECRET\"}\n";
+    if !Path::new("/usr/bin/jq").exists() {
+        return;
+    }
+    let mut looks = (0..60).map(|_| look_in(&Folder::new(), tmux, "off", report).0.unwrap());
+    let said = looks.find(|said| said.contains("\nR\t")).unwrap();
+    assert!(
+        said.contains("\"at\":5") && !said.contains("SECRET"),
+        "{said}"
+    );
+}
+
 /// What a hook says at the same moment is newer than what is being cleaned.
 #[test]
 fn taking_messages_out_does_not_undo_what_a_hook_says_meanwhile() {
@@ -1211,10 +1227,11 @@ fn taking_messages_out_does_not_undo_what_a_hook_says_meanwhile() {
     let reports = folder.0.join("reports");
     let bin = folder.0.join("bin");
     std::fs::create_dir(&bin).unwrap();
-    // Before the script has its answer, a hook has put another file there.
+    // Before the script has its first answer, a hook has put another file there.
     let hook = format!(
-        "#!/bin/sh\nif [ \"$2\" = '.message = \"\"' ]; then cd {}; echo '{{\"at\":2}}' > .new; \
+        "#!/bin/sh\nif [ \"$2\" = '.message = \"\"' ] && mkdir {}; then cd {}; echo '{{\"at\":2}}' > .new; \
          mv .new {}; fi\nexec /usr/bin/jq \"$@\"\n",
+        folder.0.join("once").display(),
         reports.display(),
         id(1).0
     );

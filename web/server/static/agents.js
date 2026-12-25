@@ -292,13 +292,13 @@ function addOverview(place, mine) {
   function show() {
     if (listing !== mine) return;
     const before = placesOf();
-    change();
+    draw();
     const now = placesOf();
     // Also if one above got higher, or an error is said above them all.
     for (const [item, top] of before) if (now.has(item) && now.get(item) !== top) movedAt = performance.now();
   }
 
-  function change() {
+  function draw() {
     section.hidden = !hasSystems || (agents === null && agentFailure === null);
     const found = agents?.agents ?? [];
     arrange(found);
