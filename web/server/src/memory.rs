@@ -17,6 +17,7 @@ use triple_c_mux::MAX_MESSAGE;
 use uuid::Uuid;
 
 use crate::hub::{MOST_CONNECTIONS, MOST_STREAMS, MOST_TERMINALS};
+use crate::reports::{KEPT, MOST_KEPT};
 use crate::systems::SystemId;
 
 const KIB: usize = 1 << 10;
@@ -98,6 +99,7 @@ const HEAP: usize = MOST_STREAMS * (STREAM + REQUEST)
     + BODY * (MOST_OF_BODIES + MOST_OF_BODIES_OF_NOBODY)
     + MOST_LARGE * LARGE
     + (MOST_PLAIN + MORE_FROM_HERE) * PLAIN
+    + MOST_KEPT * KEPT
     + ANSWERS;
 /// What the allocator cannot give back or use again, because something small is
 /// still in use between what is free. No bound follows from anything: this is a

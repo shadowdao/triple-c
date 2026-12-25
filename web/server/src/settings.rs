@@ -12,13 +12,13 @@
 //!
 //! Whoever uses a system can become root there and undo this.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use sqlx::types::Json;
-use sqlx::{PgExecutor, Postgres, Transaction};
+use sqlx::{PgExecutor, PgPool, Postgres, Transaction};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
@@ -114,6 +114,7 @@ pub enum Key {
     GitName,
     GitEmail,
     TimeZone,
+    AgentMessages,
 }
 
 /// What is set at one level. `None` leaves it to the next wider one.
@@ -132,6 +133,8 @@ pub struct Values {
     pub git_name: Option<String>,
     pub git_email: Option<String>,
     pub time_zone: Option<String>,
+    /// Whether the overview of agents shows how their last message begins.
+    pub agent_messages: Option<bool>,
 }
 
 fn invalid<T>(message: impl Into<String>) -> Result<T, ApiError> {
@@ -311,6 +314,7 @@ fn key_name(key: Key) -> &'static str {
         Key::GitName => "git_name",
         Key::GitEmail => "git_email",
         Key::TimeZone => "time_zone",
+        Key::AgentMessages => "agent_messages",
     }
 }
 
@@ -356,6 +360,7 @@ pub struct Effective {
     pub git_name: Applied<Option<String>>,
     pub git_email: Applied<Option<String>>,
     pub time_zone: Applied<Option<String>>,
+    pub agent_messages: Applied<Option<bool>>,
 }
 
 /// Decides what applies, and nothing else does: pages show this, and terminals
@@ -436,6 +441,9 @@ pub fn decide(
         git_name: pick(&levels, is_enforced(Key::GitName), |v| &v.git_name),
         git_email: pick(&levels, is_enforced(Key::GitEmail), |v| &v.git_email),
         time_zone: pick(&levels, is_enforced(Key::TimeZone), |v| &v.time_zone),
+        agent_messages: pick(&levels, is_enforced(Key::AgentMessages), |v| {
+            &v.agent_messages
+        }),
     }
 }
 
@@ -554,6 +562,12 @@ impl Effective {
             names.push(AROUND_HOOKS);
         }
         names
+    }
+
+    /// Whether the overview of agents shows how their last message begins. It does
+    /// if nobody says anything about it.
+    pub fn shows_messages(&self) -> bool {
+        self.agent_messages.value.unwrap_or(true)
     }
 
     /// Whether any of it may not be missing in a terminal.
@@ -733,6 +747,8 @@ pub struct Prepared {
     zone: Option<String>,
     is_zone_enforced: bool,
     is_enforced: bool,
+    /// See [`Effective::shows_messages`].
+    pub shows_messages: bool,
 }
 
 /// They hold what goes into the files, and the time zone. No secret can have such
@@ -769,6 +785,7 @@ impl Prepared {
             zone: effective.time_zone.value.clone(),
             is_zone_enforced: effective.time_zone.enforced,
             is_enforced: effective.is_enforced(),
+            shows_messages: effective.shows_messages(),
         }
     }
 
@@ -994,3 +1011,26 @@ pub enum Whose {
 
 #[cfg(test)]
 mod tests;
+
+/// Those of these systems of `user` whose agents' messages may be shown.
+pub async fn showing_messages(
+    db: &PgPool,
+    user: Uuid,
+    systems: &[SystemId],
+) -> Result<HashSet<SystemId>> {
+    let wide = find(db, Some(user), None).await?;
+    let ids: Vec<Uuid> = systems.iter().map(|system| system.0).collect();
+    let own: Vec<(Uuid, Json<Values>)> =
+        sqlx::query_as("SELECT system_id, chosen FROM settings WHERE system_id = ANY($1)")
+            .bind(ids)
+            .fetch_all(db)
+            .await
+            .context("cannot look up the settings of systems")?;
+    let own: HashMap<Uuid, Values> = own.into_iter().map(|(id, set)| (id, set.0)).collect();
+    let none = Values::default();
+    let shows = |system: &&SystemId| {
+        let system = own.get(&system.0).unwrap_or(&none);
+        decide(&wide.everybody.set, &wide.user.set, system, None).shows_messages()
+    };
+    Ok(systems.iter().filter(shows).copied().collect())
+}

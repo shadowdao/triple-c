@@ -261,6 +261,9 @@ pub async fn end(
     see_through(async move {
         let (actor, system) = authorize(&state, &user, system.id).await?;
         let ended = terminals::end(&agent, terminal).await;
+        if ended.is_ok() {
+            state.reports.closed(system.id, terminal);
+        }
         let result = match ended {
             Ok(true) => Outcome::Ok,
             // It ended by itself just now.
@@ -362,6 +365,9 @@ enum Control {
     Resize(Size),
     /// A person did something. The page says so at most once a minute.
     Used,
+    /// A person has the terminal before them: the page is not hidden. It says so
+    /// when they come and when they leave.
+    Seen,
     /// How much of the output the page has shown since it was attached, all
     /// together.
     Shown {
@@ -531,7 +537,10 @@ impl Wanted<'_> {
     /// Attaches to the terminal, if it is there.
     async fn open(&self, agent: &AgentClient, room: TerminalRoom) -> Result<Attached, ApiError> {
         let found = terminals::find(agent, self.terminal).await?;
-        let kind = found.ok_or(ApiError::NotFound)?;
+        let kind = found.ok_or_else(|| {
+            self.state.reports.closed(self.system, self.terminal);
+            ApiError::NotFound
+        })?;
         let (actor, system) = authorize(self.state, self.user, self.system).await?;
         // Not each time: a page attaches again by itself, and can do it as
         // often as it likes.
@@ -566,13 +575,21 @@ impl Wanted<'_> {
         });
         let sent = AtomicU64::new(0);
         let (exited, exit) = oneshot::channel();
+        let seen = || {
+            let reports = &self.state.reports;
+            reports.seen(self.system, self.terminal, Utc::now());
+        };
         let on_system = async {
             let Ok(code) = run(&agent, attached, far, sizes).await else {
                 return self.lost().await;
             };
             // `tmux detach` ends this too, and not the terminal.
             let end = match terminals::find(&agent, self.terminal).await {
-                Ok(None) => Ok(code),
+                Ok(None) => {
+                    // Whoever is attached is told.
+                    self.state.reports.closed(self.system, self.terminal);
+                    Ok(code)
+                }
                 Ok(Some(_)) => Err(DETACHED),
                 Err(error) => match self.lost().await {
                     // Or there was no room to ask.
@@ -591,7 +608,7 @@ impl Wanted<'_> {
         tokio::select! {
             close = on_system => Some(close),
             close = show(sink, shown, &sent, exit, answers.clone(), timing) => close,
-            () = receive(stream, typing, size, &sent, heard, used) => None,
+            () = receive(stream, typing, size, &sent, heard, used, seen) => None,
             () = silence(answers, timing.silent) => None,
         }
     }
@@ -732,6 +749,7 @@ async fn receive(
     sent: &AtomicU64,
     heard: watch::Sender<Heard>,
     used: &watch::Sender<Option<DateTime<Utc>>>,
+    seen: impl Fn(),
 ) {
     // After a close this goes on, which sends the answer to it.
     while let Some(Ok(message)) = stream.next().await {
@@ -748,7 +766,9 @@ async fn receive(
                         size.send_replace(new);
                     }
                 }
+                Ok(Control::Seen) => seen(),
                 Ok(Control::Used) => {
+                    seen();
                     used.send_replace(Some(Utc::now()));
                 }
                 Ok(Control::Shown { bytes }) => {

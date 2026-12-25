@@ -414,6 +414,7 @@ for one system. The narrower one wins, but for instructions, which add up from w
 | `auto_scroll`, `focus_view`, `thinking_summaries`, `recap`, `prompt_caching_1h` | `true`, `false` |
 | `git_name`, `git_email` | for commits |
 | `time_zone` | a name such as `Europe/Berlin` that the system knows |
+| `agent_messages` | `true`, `false`: whether the [overview](#how-the-claude-terminals-are-doing) shows what Claude said last. Unset, it does. Unlike the others, turning it off applies at once, also to open terminals |
 
 One terminal can also be opened with another permission mode. What nobody set is left to Claude Code; its
 newer versions start in `auto`. `bypassPermissions` is never on unless somebody chooses it: Claude then does
@@ -502,7 +503,8 @@ With `tcw` from [below](#block-a-user), in a file `settings.json` for everybody:
     "permission_mode": {"value": "acceptEdits", "mode": "default"},
     "instructions": {"value": "Write tests first.", "mode": "enforced"},
     "tui": null, "effort": null, "auto_scroll": null, "focus_view": null, "thinking_summaries": null,
-    "recap": null, "prompt_caching_1h": null, "git_name": null, "git_email": null, "time_zone": null}}
+    "recap": null, "prompt_caching_1h": null, "git_name": null, "git_email": null, "time_zone": null,
+    "agent_messages": null}}
 ```
 
 ```sh

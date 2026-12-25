@@ -51,6 +51,19 @@ fn rules(set: Value, enforced: &[&str], most: Option<&str>) -> Value {
     all
 }
 
+/// Takes out of the arguments what tells how an agent is doing, which is always
+/// there.
+fn without_hooks(arguments: &mut Vec<String>) {
+    let text = arguments.pop().unwrap();
+    let mut settings: Value = serde_json::from_str(&text).unwrap();
+    let hooks = settings.as_object_mut().unwrap().remove("hooks").unwrap();
+    assert_eq!(hooks.as_object().unwrap().len(), 4);
+    match settings.as_object().unwrap().is_empty() {
+        true => assert_eq!(arguments.pop().unwrap(), "--settings"),
+        false => arguments.push(settings.to_string()),
+    }
+}
+
 fn error(reply: &Reply) -> String {
     reply.json()["error"].as_str().unwrap().to_owned()
 }
@@ -115,7 +128,10 @@ impl World {
         let tmux = self.setup.fake.tmux();
         let session = &tmux.sessions[opened["id"].as_str().unwrap()];
         let after = if session.kind == "claude" { 4 } else { 2 };
-        let arguments = session.inner[after..].to_vec();
+        let mut arguments = session.inner[after..].to_vec();
+        if session.kind == "claude" {
+            without_hooks(&mut arguments);
+        }
         (arguments, session.env[1..].to_vec())
     }
 

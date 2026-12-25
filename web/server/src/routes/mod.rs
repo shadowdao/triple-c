@@ -21,6 +21,7 @@ use crate::serve::Peer;
 use crate::AppState;
 
 mod activity;
+mod agents;
 mod backends;
 pub(crate) mod connect;
 mod extract;
@@ -193,6 +194,16 @@ pub fn table() -> Vec<Route> {
         Route {
             is_use: false,
             ..route(Method::GET, "/api/me", Access::SignedIn, get(me::show))
+        },
+        // The page asks this again and again by itself.
+        Route {
+            is_use: false,
+            ..route(
+                Method::GET,
+                "/api/agents",
+                Access::SignedIn,
+                get(agents::list),
+            )
         },
         route(
             Method::POST,
