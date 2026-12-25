@@ -18,6 +18,7 @@ use uuid::Uuid;
 use crate::agent::{AgentClient, AgentError, AgentToken};
 use crate::error::ApiError;
 use crate::memory::{Each, FullLog, NoPlace, Places, Taken, UserPlaces, MOST_PLAIN};
+use crate::reports::Connected;
 use crate::systems::{Caller, CredentialId, State, SystemId};
 
 // Machines are their owners', and each can make the service hold as much as
@@ -304,6 +305,19 @@ impl Hub {
     /// Where it is noted that the service is full.
     pub fn full(&self) -> FullLog {
         self.lock().full.clone()
+    }
+
+    /// Every connection that the owner of its system can use.
+    pub fn connected(&self) -> Vec<Connected> {
+        let connections = self.lock();
+        let active = connections.live.iter();
+        let active = active.filter(|c| c.caller.state == State::Active);
+        let each = active.map(|connection| Connected {
+            owner: connection.caller.owner,
+            system: connection.caller.system,
+            connection: connection.number,
+        });
+        each.collect()
     }
 
     /// Whether the system has a connection its owner can use.

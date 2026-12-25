@@ -64,6 +64,16 @@ const SETTINGS = new Map([
   ["git_name", { title: "Git name", about: "For commits.", nobody: "What git on the system says counts." }],
   ["git_email", { title: "Git email", about: "For commits.", nobody: "What git on the system says counts." }],
   ["time_zone", { title: "Time zone", nobody: "The system's own counts, usually UTC." }],
+  [
+    "agent_messages",
+    {
+      title: "Messages in the overview",
+      about:
+        "The list of your systems shows how each Claude terminal is doing, with the beginning of what Claude said last. Only you see it. But such a message can name a customer or a password, for whoever sees your screen. Turning this off applies at once, also to terminals that are open: nothing is shown any more, and they stop writing it down when the service next looks at them.",
+      nobody: "So they are shown.",
+      values: ON_OFF,
+    },
+  ],
 ]);
 const MOST_OF = "Most that is allowed";
 const ONLY_LATER = "A change applies to terminals that are opened after it.";
@@ -179,6 +189,7 @@ const GROUPS = [
   ["Instructions", ["instructions"]],
   ["Options of Claude Code", ["tui", "effort", "auto_scroll", "focus_view", "thinking_summaries", "recap", "prompt_caching_1h"]],
   ["Git and time", ["git_name", "git_email", "time_zone"]],
+  ["Overview of your terminals", ["agent_messages"]],
 ];
 const ABOUT_GROUPS = new Map([
   ["What Claude may do", "Without asking first, in the terminals that Claude Code runs in."],

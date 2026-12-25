@@ -377,16 +377,22 @@ async function showList() {
     // For the forms for a new terminal, which ask again. Nothing waits for it, and
     // it is asked once only: it counts as use of the session.
     readBackends().catch(() => null);
-    const systems = await lookAtList();
-    if (listing !== mine || !systems) return;
-    say("");
+    const systems = lookAtList();
     const attention = added(element("systems"), "div", "");
+    const overview = addOverview(element("systems"), mine);
     const place = added(element("systems"), "div", "");
+    // Together, or the systems would move under a click.
+    const [first] = await Promise.all([systems, overview.before()]);
+    if (listing !== mine || !first) return;
+    say("");
     const cards = new Map();
-    const show = (found) => showSystems(place, cards, found);
-    show(systems);
+    const show = (found) => {
+      overview.systemsAre(found.length > 0);
+      showSystems(place, cards, found);
+    };
+    show(first);
     follow(mine, lookAtList, show, (found) => found.some(isUnderWay));
-    following.isSoon = systems.some(isUnderWay);
+    following.isSoon = first.some(isUnderWay);
     planLook();
     addAttention(attention, mine);
   } catch (error) {
@@ -518,7 +524,7 @@ function begin(title, isList = false) {
   element("place").textContent = "";
   element("list").textContent = isList ? "Refresh" : "All systems";
   element("new").hidden = true;
-  document.title = `${title} - Triple-C`;
+  setTitle(title);
   element("sign-in").hidden = true;
   element("systems").replaceChildren();
   return mine;
@@ -602,6 +608,10 @@ const canRun =
   typeof addSettings === "function" &&
   typeof addBackendChoice === "function" &&
   typeof addModeChoice === "function" &&
-  typeof askForAddress === "function";
+  typeof askForAddress === "function" &&
+  typeof addOverview === "function" &&
+  typeof setTitle === "function";
 if (canRun) showPart();
+// For the title, on the other parts too.
+if (canRun && !agentLook) askForAgents();
 if (canRun && element("account").dataset.isReady) element("broken").remove();

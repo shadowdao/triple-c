@@ -603,7 +603,7 @@ async function showSettings(id) {
     if (listing !== mine || !system || !settings) return;
     say("");
     element("title").textContent = system.name;
-    document.title = `${system.name} - Triple-C`;
+    setTitle(system.name);
     addSettings(element("systems"), system, settings, path, mine);
   } catch (error) {
     if (listing !== mine) return;

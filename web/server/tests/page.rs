@@ -35,6 +35,7 @@ async fn the_page_and_its_script_are_served_with_their_types() {
         ("/manage.js", "text/javascript; charset=utf-8"),
         ("/backends.js", "text/javascript; charset=utf-8"),
         ("/settings.js", "text/javascript; charset=utf-8"),
+        ("/agents.js", "text/javascript; charset=utf-8"),
         ("/systems.js", "text/javascript; charset=utf-8"),
         ("/sign-in.js", "text/javascript; charset=utf-8"),
         ("/finish", "text/html; charset=utf-8"),
@@ -140,6 +141,7 @@ async fn the_pages_need_nothing_from_elsewhere() {
         "/manage.js",
         "/backends.js",
         "/settings.js",
+        "/agents.js",
         "/systems.js",
         "/sign-in.js",
         "/finish",
@@ -167,6 +169,7 @@ async fn the_scripts_make_no_html() {
         "/manage.js",
         "/backends.js",
         "/settings.js",
+        "/agents.js",
         "/systems.js",
         "/sign-in.js",
         "/finish.js",
@@ -265,6 +268,34 @@ async fn the_page_asks_by_itself_only_for_what_is_no_use_of_the_session() {
     }
 }
 
+/// The same for what is asked about the agents, on whichever part of the page.
+#[tokio::test]
+async fn the_overview_asks_for_nothing_else_and_has_words_for_every_state() {
+    use triple_c_web::reports::State::*;
+    let script = get("/agents.js").await;
+    let script = script.text();
+    let calls: Vec<&str> = script.split("fetch(").skip(1).collect();
+    assert_eq!(calls.len(), 1);
+    assert!(calls[0].starts_with(r#""/api/agents", { cache: "no-store","#));
+    for other_way in [" ask(", "change(", "XMLHttpRequest", "sendBeacon"] {
+        assert!(!script.contains(other_way), "{other_way}");
+    }
+    for state in [
+        Starting,
+        Working,
+        NeedsYou,
+        Done,
+        Failed,
+        Ready,
+        Ended,
+        Unknown,
+        NotConnected,
+    ] {
+        let name = serde_json::to_string(&state).unwrap();
+        assert!(script.contains(&format!("\n  [{name}, ")), "{name}");
+    }
+}
+
 /// xterm.js puts its colours and sizes into style elements of its own.
 #[tokio::test]
 async fn only_the_terminal_page_allows_inline_styles_and_none_inline_scripts() {
@@ -280,6 +311,7 @@ async fn only_the_terminal_page_allows_inline_styles_and_none_inline_scripts() {
         "/manage.js",
         "/backends.js",
         "/settings.js",
+        "/agents.js",
         "/systems.js",
         "/sign-in.js",
         "/finish",
@@ -325,6 +357,7 @@ async fn the_terminal_page_has_its_scripts_and_nothing_inline() {
         "/sign-in.js",
         "/backends.js",
         "/settings.js",
+        "/agents.js",
         "/systems.js",
     ];
     assert_eq!(page.matches("<script").count(), scripts.len());

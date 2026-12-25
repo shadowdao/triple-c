@@ -34,6 +34,7 @@ pub mod memory;
 pub mod platforms;
 pub mod proxmox;
 pub mod reconcile;
+pub mod reports;
 pub mod routes;
 pub mod secrets;
 pub mod serve;
@@ -87,6 +88,8 @@ pub struct AppState {
     pub terminal_timing: routes::TerminalTiming,
     /// The defaults, except in tests.
     pub machine_timing: machines::MachineTiming,
+    /// The defaults, except in tests.
+    pub report_timing: reports::ReportTiming,
     /// Told with `notify_one` once a transaction that added a job is committed.
     pub wake_jobs: Arc<Notify>,
     /// Told with `notify_one` when the platforms should be looked at now and not
@@ -98,6 +101,8 @@ pub struct AppState {
     pub wake_leftovers: Arc<Notify>,
     /// What [`reconcile`] saw last.
     pub seen: Arc<reconcile::Results>,
+    /// How the agents in the terminals are doing. Never in the database.
+    pub reports: Arc<reports::Reports>,
     /// Cancelled when the service stops. Every WebSocket must then close with
     /// 1001.
     pub stopping: CancellationToken,
@@ -130,11 +135,13 @@ impl AppState {
             connect_timing: routes::ConnectTiming::default(),
             terminal_timing: routes::TerminalTiming::default(),
             machine_timing: machines::MachineTiming::default(),
+            report_timing: reports::ReportTiming::default(),
             wake_jobs: Arc::default(),
             wake_reconcile: Arc::default(),
             wake_stops: Arc::default(),
             wake_leftovers: Arc::default(),
             seen: Arc::default(),
+            reports: Arc::default(),
             stopping: CancellationToken::new(),
             sockets: TaskTracker::new(),
         })

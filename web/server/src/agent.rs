@@ -60,6 +60,9 @@ const MAX_SMALL: usize = 16 * 1024;
 /// The port on which the agent listens on a system. See
 /// `crate::machines::work`, which tells the machine.
 pub const AGENT_PORT: u16 = 47900;
+/// With it a request is no use of the system. An agent that does not know it
+/// ignores it.
+const BACKGROUND: &str = "X-Triple-C-Background";
 /// How long the program between the agent and `::1` may live. More than
 /// whoever asks for it waits, and only for when nobody can end it.
 const RELAY_SECONDS: &str = "90";
@@ -238,7 +241,7 @@ impl AgentClient {
     }
 
     pub async fn health(&self) -> Result<Health, AgentError> {
-        let request = self.call(Method::GET, "/v1/health", String::new(), MAX_SMALL);
+        let request = self.call(Method::GET, "/v1/health", String::new(), MAX_SMALL, false);
         let answer = within(TIMEOUT, request).await?.ok_or(AgentError::Broken)?;
         let health: Health = serde_json::from_slice(&answer).map_err(|_| AgentError::Broken)?;
         let is_plain = health.version.bytes().all(|byte| byte.is_ascii_graphic());
@@ -252,13 +255,33 @@ impl AgentClient {
     /// bytes, or than [`MAX_OUTPUT`], are an error. If it takes more than a
     /// minute that is one too, but the command may go on.
     pub async fn exec(&self, spec: &ExecSpec, limit: usize) -> Result<ExecResult, AgentError> {
+        self.exec_at(spec, limit, false).await
+    }
+
+    /// [`AgentClient::exec`], which the agent does not count as a use of the
+    /// system.
+    pub async fn exec_in_background(
+        &self,
+        spec: &ExecSpec,
+        limit: usize,
+    ) -> Result<ExecResult, AgentError> {
+        self.exec_at(spec, limit, true).await
+    }
+
+    async fn exec_at(
+        &self,
+        spec: &ExecSpec,
+        limit: usize,
+        is_background: bool,
+    ) -> Result<ExecResult, AgentError> {
         let limit = limit.min(MAX_OUTPUT);
         let body = spec.to_json(false, json!({ "limit": limit }));
         // In base64, and with JSON around pieces that can be small.
         let most = 8 * limit + MAX_SMALL;
         let run = async {
             let _turn = self.commands.acquire().await;
-            let answer = self.call(Method::POST, "/v1/exec", body, most).await;
+            let answer = self.call(Method::POST, "/v1/exec", body, most, is_background);
+            let answer = answer.await;
             let answer = match answer {
                 Err(AgentError::Refused(413)) | Ok(None) => return Err(AgentError::TooMuchOutput),
                 Err(error) => return Err(error),
@@ -379,7 +402,11 @@ impl AgentClient {
     pub async fn resize(&self, id: &ExecId, cols: u16, rows: u16) -> Result<(), AgentError> {
         let path = format!("/v1/exec/{}/resize", id.0);
         let size = json!({ "cols": cols, "rows": rows }).to_string();
-        within(TIMEOUT, self.call(Method::POST, &path, size, MAX_SMALL)).await?;
+        within(
+            TIMEOUT,
+            self.call(Method::POST, &path, size, MAX_SMALL, false),
+        )
+        .await?;
         Ok(())
     }
 
@@ -414,13 +441,18 @@ impl AgentClient {
         path: &str,
         body: String,
         most: usize,
+        is_background: bool,
     ) -> Result<Option<Vec<u8>>, AgentError> {
-        let request = Request::builder()
+        let mut request = Request::builder()
             .method(method)
             .uri(path)
             .header(HOST, "localhost")
             .header(CONTENT_TYPE, "application/json")
-            .header(AUTHORIZATION, self.token()?)
+            .header(AUTHORIZATION, self.token()?);
+        if is_background {
+            request = request.header(BACKGROUND, "1");
+        }
+        let request = request
             .body(Full::new(Bytes::from(body)))
             .map_err(|_| AgentError::Broken)?;
         let stream = TokioIo::new(self.stream(self.streams.take()?).await?);
