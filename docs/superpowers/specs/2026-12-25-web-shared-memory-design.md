@@ -99,7 +99,9 @@ with other words. If it comes, only with a server that an admin sets up.
   backups: the page and Claude's instructions say that no password belongs there. "Delete for good" removes all versions, but not from a backup.
 - **Limits (mine):** title 200 characters, text 16 KiB; 20 MiB for a person and 100 MiB for a team, old versions and deleted notes included; 60 calls a minute
   for each person's agents, 20 of them changes; 20 open proposals.
-- **History:** the last 20 versions, for 90 days, with who and when. Changes from one terminal within an hour keep only the version before the first, so that a busy agent cannot push out what was there before it.
+- **History:** 20 versions, for 90 days, with who, which terminal and when. Changes from one terminal within an hour keep only the version before the first. Of more than 20, agents' versions are thinned out: first within the hour
+  that has the most, then within a day, then a week, and what the note said when that hour, day or week began stays longest. So agents cannot push out history, not by taking turns either. What the note said before the
+  present agent began goes only after its own, and what a person wrote only if nothing else is left. If all 20 are a person's, what agents write between is not kept, and only a further change by the person removes the oldest.
 - **The activity log** has publishing, changing and deleting of a team's notes, deleting for good and export, with IDs and never a title or text. What agents write is in the notes' history.
 - What Claude reads goes to the backend of that terminal, as everything else there does.
 

@@ -21,6 +21,7 @@ use crate::error::ApiError;
 use crate::secrets::SHARED_FOR;
 use crate::teams::{is_member, may_share};
 
+mod history;
 pub mod project;
 mod room;
 mod search;
@@ -38,7 +39,7 @@ const COST: i32 = 512;
 /// How many proposals of one person can wait.
 const MOST_PROPOSED: i64 = 20;
 /// How many old versions of a note are kept, and for how long.
-const VERSIONS: i64 = 20;
+const VERSIONS: usize = 20;
 const VERSIONS_KEPT: TimeDelta = TimeDelta::days(90);
 /// How long a deleted note can be brought back.
 const DELETED_KEPT: TimeDelta = TimeDelta::days(30);
@@ -394,7 +395,7 @@ pub async fn change(
         .agent_since
         .filter(|since| same_agent && now - *since < ONE_CHANGE);
     if since.is_none() {
-        keep_version(tx, id, now).await?;
+        keep_version(tx, id, agent.map(|agent| agent.terminal.0), now).await?;
     }
     sqlx::query(
         "UPDATE notes SET title = $2, text = $3, version = version + 1, by_user = $4,
@@ -417,10 +418,12 @@ pub async fn change(
     done(tx, author, id, now, false).await
 }
 
-/// Puts what a note says into its history, of which the last ones stay.
+/// Puts what a note says into its history, now that the agent in `terminal` changes it, or
+/// a person. If there are too many then, [`history::goes_first`] says which one goes.
 async fn keep_version(
     tx: &mut Transaction<'_, Postgres>,
     id: Uuid,
+    terminal: Option<Uuid>,
     now: DateTime<Utc>,
 ) -> Result<()> {
     sqlx::query(
@@ -434,15 +437,26 @@ async fn keep_version(
     .execute(&mut **tx)
     .await
     .context("cannot keep a version of a note")?;
-    sqlx::query(
-        "DELETE FROM note_versions WHERE note_id = $1 AND version NOT IN
-             (SELECT version FROM note_versions WHERE note_id = $1 ORDER BY version DESC LIMIT $2)",
+    let mut versions: Vec<history::Version> = sqlx::query_as(
+        "SELECT version, by_agent, terminal, replaced_at FROM note_versions
+         WHERE note_id = $1 ORDER BY version",
     )
     .bind(id)
-    .bind(VERSIONS)
-    .execute(&mut **tx)
+    .fetch_all(&mut **tx)
     .await
-    .context("cannot remove old versions of a note")?;
+    .context("cannot list the versions of a note")?;
+    let mut gone = Vec::new();
+    while versions.len() > VERSIONS {
+        let first = history::goes_first(&versions, terminal);
+        gone.extend(first);
+        versions.retain(|one| Some(one.version) != first);
+    }
+    sqlx::query("DELETE FROM note_versions WHERE note_id = $1 AND version = ANY($2)")
+        .bind(id)
+        .bind(gone)
+        .execute(&mut **tx)
+        .await
+        .context("cannot remove old versions of a note")?;
     Ok(())
 }
 

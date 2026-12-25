@@ -736,13 +736,6 @@ async fn a_busy_agent_does_not_push_out_what_was_there_before_it() {
     write_next(&two, &pool, id, "two at 118").await;
     assert_eq!(versions(&pool, id).await[2], (33, "two at 59".into()));
 
-    // 20 are kept, the last ones.
-    for n in 0..20 {
-        let agent = if n % 2 == 0 { &one } else { &two };
-        write_next(agent, &pool, id, &format!("in turn {n}")).await;
-    }
-    let kept = versions(&pool, id).await;
-    assert_eq!((kept.len(), &*kept[19].1), (20, "in turn 18"));
     let origin: (bool, Option<Uuid>, bool) = sqlx::query_as(
         "SELECT by_agent, terminal, system_name IS NOT NULL FROM note_versions
          WHERE note_id = $1 ORDER BY version DESC LIMIT 1",
@@ -751,7 +744,163 @@ async fn a_busy_agent_does_not_push_out_what_was_there_before_it() {
     .fetch_one(&pool)
     .await
     .unwrap();
-    assert_eq!(origin, (true, Some(one.terminal.0), true));
+    assert_eq!(origin, (true, Some(two.terminal.0), true));
+
+    common::drop_test_db(pool).await;
+}
+
+/// As if everything about the note had been this much earlier.
+async fn earlier(pool: &PgPool, id: Uuid, time: TimeDelta) {
+    for sql in [
+        "UPDATE notes SET agent_since = agent_since - $2, changed_at = changed_at - $2,
+             created_at = created_at - $2 WHERE id = $1",
+        "UPDATE note_versions SET changed_at = changed_at - $2, replaced_at = replaced_at - $2
+         WHERE note_id = $1",
+    ] {
+        let sql = sqlx::query(sql).bind(id).bind(time);
+        sql.execute(pool).await.unwrap();
+    }
+}
+
+/// Changes the note as its person would on the page.
+async fn write_as_person(pool: &PgPool, user: Uuid, id: Uuid, text: &str) {
+    let mut tx = pool.begin().await.unwrap();
+    let version = sqlx::query_scalar("SELECT version FROM notes WHERE id = $1");
+    let version = version.bind(id).fetch_one(&mut *tx).await.unwrap();
+    let title = None;
+    let change = notes::Change::Whole {
+        version,
+        title,
+        text,
+    };
+    let person = Author { user, agent: None };
+    notes::change(&mut tx, person, id, change, Utc::now())
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+}
+
+async fn texts(pool: &PgPool, id: Uuid) -> Vec<String> {
+    let versions = versions(pool, id).await;
+    versions.into_iter().map(|(_, text)| text).collect()
+}
+
+#[tokio::test]
+async fn agents_that_take_turns_do_not_push_out_what_was_there_before_them() {
+    let (pool, router) = service().await;
+    let ann = add_user(&pool, "ann", false, &[]).await;
+    let one = Agent::new(&router, &pool, ann).await;
+    let two = Agent::new(&router, &pool, ann).await;
+    let id = one.write("Note", "first").await;
+    earlier(&pool, id, TimeDelta::days(3)).await;
+    write_next(&two, &pool, id, "second").await;
+    earlier(&pool, id, TimeDelta::days(3)).await;
+    write_as_person(&pool, ann, id, "of a person").await;
+    earlier(&pool, id, TimeDelta::days(3)).await;
+    write_next(&one, &pool, id, "in between").await;
+    earlier(&pool, id, TimeDelta::days(3)).await;
+
+    for n in 0..50 {
+        let agent = if n % 2 == 0 { &two } else { &one };
+        write_next(agent, &pool, id, &format!("in turn {n}")).await;
+    }
+    let kept = texts(&pool, id).await;
+    assert_eq!(kept.len(), 20);
+    assert_eq!(
+        kept[..4],
+        ["first", "second", "of a person", "in between"],
+        "{kept:?}"
+    );
+    // And the latest of theirs.
+    let latest: Vec<_> = (39..49).map(|n| format!("in turn {n}")).collect();
+    assert!(kept.ends_with(&latest), "{kept:?}");
+
+    common::drop_test_db(pool).await;
+}
+
+#[tokio::test]
+async fn what_another_agent_wrote_is_kept_however_soon_it_is_overwritten() {
+    let (pool, router) = service().await;
+    let ann = add_user(&pool, "ann", false, &[]).await;
+    let one = Agent::new(&router, &pool, ann).await;
+    let two = Agent::new(&router, &pool, ann).await;
+    let id = one.write("Note", "first").await;
+    earlier(&pool, id, TimeDelta::days(1)).await;
+    write_next(&one, &pool, id, "of one").await;
+    write_next(&two, &pool, id, "of two").await;
+    assert_eq!(texts(&pool, id).await, ["first", "of one"]);
+
+    // Also if the other one goes on for days.
+    for n in 0..30 {
+        earlier(&pool, id, TimeDelta::hours(1)).await;
+        write_next(&two, &pool, id, &format!("of two {n}")).await;
+    }
+    let kept = texts(&pool, id).await;
+    assert_eq!(kept.len(), 20);
+    assert_eq!(kept[..2], ["first", "of one"], "{kept:?}");
+
+    common::drop_test_db(pool).await;
+}
+
+#[tokio::test]
+async fn hourly_changes_for_three_days_leave_something_of_each_day() {
+    let (pool, router) = service().await;
+    let ann = add_user(&pool, "ann", false, &[]).await;
+    let agent = Agent::new(&router, &pool, ann).await;
+    let id = agent.write("Note", "old").await;
+    write_as_person(&pool, ann, id, "of a person").await;
+    earlier(&pool, id, TimeDelta::days(5)).await;
+
+    for n in 0..72 {
+        write_next(&agent, &pool, id, &format!("{n}")).await;
+        earlier(&pool, id, TimeDelta::hours(1)).await;
+    }
+    let kept = texts(&pool, id).await;
+    assert_eq!(kept.len(), 20);
+    assert_eq!(kept[..2], ["old", "of a person"], "{kept:?}");
+    assert!(kept.ends_with(&["69".into(), "70".into()]), "{kept:?}");
+    let days: i64 = sqlx::query_scalar(
+        "SELECT count(DISTINCT floor(extract(epoch FROM replaced_at) / 86400))
+         FROM note_versions WHERE note_id = $1 AND by_agent AND text <> 'old'",
+    )
+    .bind(id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!((3..=4).contains(&days), "{days}");
+
+    common::drop_test_db(pool).await;
+}
+
+#[tokio::test]
+async fn what_a_person_wrote_goes_last_and_there_are_never_more_than_20() {
+    let (pool, router) = service().await;
+    let ann = add_user(&pool, "ann", false, &[]).await;
+    let one = Agent::new(&router, &pool, ann).await;
+    let two = Agent::new(&router, &pool, ann).await;
+    let id = one.write("Note", "of an agent").await;
+    for n in 0..20 {
+        write_as_person(&pool, ann, id, &format!("person {n}")).await;
+    }
+    // The first of an agent and 19 of the person's; the last is the note itself.
+    assert_eq!(versions(&pool, id).await.len(), 20);
+    write_next(&one, &pool, id, "one").await;
+    let all: Vec<_> = (0..20).map(|n| format!("person {n}")).collect();
+    assert_eq!(texts(&pool, id).await, all);
+
+    // Nothing of an agent takes the place of one of these.
+    write_next(&two, &pool, id, "two").await;
+    write_next(&one, &pool, id, "one again").await;
+    assert_eq!(texts(&pool, id).await, all);
+    // Only what the person writes does, and then the oldest goes.
+    write_as_person(&pool, ann, id, "person 20").await;
+    assert_eq!(texts(&pool, id).await, all);
+    write_as_person(&pool, ann, id, "person 21").await;
+    let kept = texts(&pool, id).await;
+    assert_eq!(
+        (kept.len(), &*kept[0], &*kept[19]),
+        (20, "person 1", "person 20")
+    );
 
     common::drop_test_db(pool).await;
 }
@@ -1086,6 +1235,75 @@ async fn a_search_finds_beginnings_of_words_and_puts_the_best_first() {
     common::drop_test_db(pool).await;
 }
 
+/// The words of each title were made anew for each word that was asked for.
+#[tokio::test]
+async fn many_short_notes_that_all_have_the_words_are_searched_in_time() {
+    let (pool, router) = service().await;
+    let ann = add_user(&pool, "ann", false, &[]).await;
+    let agent = Agent::new(&router, &pool, ann).await;
+    let words: Vec<_> = (0..16).map(|n| format!("word{n:02}")).collect();
+    let words = words.join(" ");
+    sqlx::query(
+        "INSERT INTO notes (id, user_id, title, text, by_user, by_agent, created_at, changed_at)
+         SELECT gen_random_uuid(), $1, n || ' ' || $2, 'a', $1, true, now(), now()
+         FROM generate_series(1, 15000) n",
+    )
+    .bind(ann)
+    .bind(&words)
+    .execute(&pool)
+    .await
+    .unwrap();
+    // It took more than the 2 s that a statement has.
+    assert_eq!(agent.search(&words).await.len(), notes::MOST);
+
+    common::drop_test_db(pool).await;
+}
+
+#[tokio::test]
+async fn one_person_has_one_of_the_two_places_in_the_database() {
+    let (pool, router) = service().await;
+    let ann = add_user(&pool, "ann", false, &[]).await;
+    let bob = add_user(&pool, "bob", false, &[]).await;
+    let one = Agent::new(&router, &pool, ann).await;
+    let two = Agent::new(&router, &pool, ann).await;
+    let other = Agent::new(&router, &pool, bob).await;
+    let id = one.write("Note", "text").await;
+    let mut lock = pool.begin().await.unwrap();
+    let holder = common::process_id(&mut lock).await;
+    sqlx::query("SELECT FROM notes WHERE id = $1 FOR UPDATE")
+        .bind(id)
+        .execute(&mut *lock)
+        .await
+        .unwrap();
+    // Neither can go on: each would hold its place for 2 s.
+    let change = json!({ "id": id, "old": "text", "new": "other" });
+    let slow = async {
+        let (one, two) = (
+            one.call("change_note", change.clone()),
+            two.call("change_note", change.clone()),
+        );
+        tokio::join!(one, two)
+    };
+    let other = async {
+        wait_for_blocked(&pool, holder, 1).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let of_agents: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_stat_activity
+             WHERE application_name = current_setting('application_name') AND state <> 'idle'
+                 AND wait_event_type = 'Lock'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        (of_agents, other.search("").await)
+    };
+    let (_, (of_agents, found)) = tokio::join!(slow, other);
+    assert_eq!((of_agents, found), (1, vec![]));
+    drop(lock);
+
+    common::drop_test_db(pool).await;
+}
+
 #[tokio::test]
 async fn no_search_is_a_failure() {
     let (pool, router) = service().await;
@@ -1200,75 +1418,6 @@ async fn claude_is_told_what_there_is_and_what_does_not_belong_there() {
             "propose_note"
         ]
     );
-
-    common::drop_test_db(pool).await;
-}
-
-/// The words of each title were made anew for each word that was asked for.
-#[tokio::test]
-async fn many_short_notes_that_all_have_the_words_are_searched_in_time() {
-    let (pool, router) = service().await;
-    let ann = add_user(&pool, "ann", false, &[]).await;
-    let agent = Agent::new(&router, &pool, ann).await;
-    let words: Vec<_> = (0..16).map(|n| format!("word{n:02}")).collect();
-    let words = words.join(" ");
-    sqlx::query(
-        "INSERT INTO notes (id, user_id, title, text, by_user, by_agent, created_at, changed_at)
-         SELECT gen_random_uuid(), $1, n || ' ' || $2, 'a', $1, true, now(), now()
-         FROM generate_series(1, 15000) n",
-    )
-    .bind(ann)
-    .bind(&words)
-    .execute(&pool)
-    .await
-    .unwrap();
-    // It took more than the 2 s that a statement has.
-    assert_eq!(agent.search(&words).await.len(), notes::MOST);
-
-    common::drop_test_db(pool).await;
-}
-
-#[tokio::test]
-async fn one_person_has_one_of_the_two_places_in_the_database() {
-    let (pool, router) = service().await;
-    let ann = add_user(&pool, "ann", false, &[]).await;
-    let bob = add_user(&pool, "bob", false, &[]).await;
-    let one = Agent::new(&router, &pool, ann).await;
-    let two = Agent::new(&router, &pool, ann).await;
-    let other = Agent::new(&router, &pool, bob).await;
-    let id = one.write("Note", "text").await;
-    let mut lock = pool.begin().await.unwrap();
-    let holder = common::process_id(&mut lock).await;
-    sqlx::query("SELECT FROM notes WHERE id = $1 FOR UPDATE")
-        .bind(id)
-        .execute(&mut *lock)
-        .await
-        .unwrap();
-    // Neither can go on: each would hold its place for 2 s.
-    let change = json!({ "id": id, "old": "text", "new": "other" });
-    let slow = async {
-        let (one, two) = (
-            one.call("change_note", change.clone()),
-            two.call("change_note", change.clone()),
-        );
-        tokio::join!(one, two)
-    };
-    let other = async {
-        wait_for_blocked(&pool, holder, 1).await;
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        let of_agents: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM pg_stat_activity
-             WHERE application_name = current_setting('application_name') AND state <> 'idle'
-                 AND wait_event_type = 'Lock'",
-        )
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-        (of_agents, other.search("").await)
-    };
-    let (_, (of_agents, found)) = tokio::join!(slow, other);
-    assert_eq!((of_agents, found), (1, vec![]));
-    drop(lock);
 
     common::drop_test_db(pool).await;
 }
