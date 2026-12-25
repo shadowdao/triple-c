@@ -468,6 +468,7 @@ button[aria-disabled="true"] {
   font-size: var(--text-title);
   letter-spacing: -0.02em;
   line-height: 1.2;
+  overflow-wrap: anywhere;
 }
 
 .bar h1:focus {
@@ -780,6 +781,7 @@ progress::-moz-progress-bar {
 
 .part .about {
   margin-top: var(--space-2);
+  overflow-wrap: anywhere;
 }
 
 .part h3 {

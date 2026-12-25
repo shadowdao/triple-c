@@ -55,7 +55,8 @@ impl Limits {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Source {
     User,
-    /// Those of the user's groups that have limits, as they are shown.
+    /// Those of the user's groups that have limits, as they are shown: with the
+    /// group itself where another one has the same name.
     Groups(Vec<String>),
     Everybody,
 }
@@ -97,8 +98,8 @@ pub async fn of(db: impl PgExecutor<'_>, user: Uuid) -> Result<Limits> {
 #[derive(FromRow)]
 struct Candidate {
     is_own: bool,
-    /// The group as it is shown.
-    shown: Option<String>,
+    oidc_group: Option<String>,
+    name: Option<String>,
     #[sqlx(flatten)]
     limits: Limits,
 }
@@ -107,11 +108,11 @@ struct Candidate {
 /// moment.
 pub async fn of_with_source(db: impl PgExecutor<'_>, user: Uuid) -> Result<(Limits, Source)> {
     let found: Vec<Candidate> = sqlx::query_as(concat!(
-        "SELECT l.user_id IS NOT NULL AS is_own, NULL AS shown, ",
+        "SELECT l.user_id IS NOT NULL AS is_own, NULL AS oidc_group, NULL AS name, ",
         columns!(),
         " FROM limits l WHERE l.user_id = $1 OR l.user_id IS NULL
          UNION ALL
-         SELECT false, coalesce(l.name, l.oidc_group), ",
+         SELECT false, l.oidc_group, l.name, ",
         columns!(),
         " FROM group_limits l
          WHERE l.oidc_group = ANY(SELECT unnest(groups) FROM users WHERE id = $1)"
@@ -123,17 +124,18 @@ pub async fn of_with_source(db: impl PgExecutor<'_>, user: Uuid) -> Result<(Limi
 
     let mut everybody = None;
     let mut of_groups: Option<Limits> = None;
-    let mut names = Vec::new();
+    let mut groups = Vec::new();
     for Candidate {
         is_own,
-        shown,
+        oidc_group,
+        name,
         limits,
     } in found
     {
-        match shown {
+        match oidc_group {
             _ if is_own => return Ok((limits, Source::User)),
-            Some(shown) => {
-                names.push(shown);
+            Some(group) => {
+                groups.push((name.unwrap_or_else(|| group.clone()), group));
                 of_groups = Some(match of_groups {
                     Some(others) => others.or(limits),
                     None => limits,
@@ -143,11 +145,27 @@ pub async fn of_with_source(db: impl PgExecutor<'_>, user: Uuid) -> Result<(Limi
         }
     }
     if let Some(limits) = of_groups {
-        names.sort_unstable();
-        return Ok((limits, Source::Groups(names)));
+        return Ok((limits, Source::Groups(told_apart(&groups))));
     }
     let everybody = everybody.context("there are no limits for everybody")?;
     Ok((everybody, Source::Everybody))
+}
+
+/// What is shown of groups, given with the groups themselves, sorted. Nobody stops
+/// two of them from having the same name.
+fn told_apart(groups: &[(String, String)]) -> Vec<String> {
+    let mut names: Vec<String> = groups
+        .iter()
+        .map(|(shown, group)| {
+            let is_alone = groups.iter().filter(|(other, _)| other == shown).count() == 1;
+            match is_alone || shown == group {
+                true => shown.clone(),
+                false => format!("{shown} ({group})"),
+            }
+        })
+        .collect();
+    names.sort_unstable();
+    names
 }
 
 /// Whose limits these are: `None` for the default.

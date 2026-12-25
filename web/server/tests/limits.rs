@@ -548,6 +548,38 @@ async fn of_several_groups_the_highest_of_each_counts() {
     site.finish().await;
 }
 
+/// Nobody stops two groups from having one name, or that of another group.
+#[tokio::test]
+async fn groups_with_the_same_name_are_told_apart() {
+    let (site, admin) = site().await;
+    for (group, name) in [
+        ("8f14", json!("QA")),
+        ("0b5c", json!("QA")),
+        ("QA", Value::Null),
+        ("developers", json!("Developers")),
+        ("other", json!("Developers")),
+    ] {
+        let limits = with(usual(), "name", name);
+        put(&admin, &of_group(group), limits).await;
+    }
+    let ann = site.setup.ann().await;
+    for (groups, shown) in [
+        // Only as far as it takes, and of the user's own groups.
+        (
+            &["8f14", "0b5c", "QA", "developers"][..],
+            &["Developers", "QA", "QA (0b5c)", "QA (8f14)"][..],
+        ),
+        (&["8f14", "developers"], &["Developers", "QA"]),
+    ] {
+        is_in(site.pool(), site.setup.ann, groups).await;
+        let expected = from("groups", shown);
+        assert_eq!(mine(&ann).await["from"], expected);
+        let for_admin = admin.get(&of(site.setup.ann)).await.json();
+        assert_eq!(for_admin["from"], expected);
+    }
+    site.finish().await;
+}
+
 #[tokio::test]
 async fn a_users_own_limits_come_before_those_of_a_group() {
     let (site, admin) = site().await;

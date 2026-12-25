@@ -2586,6 +2586,127 @@ const TESTS = {
     const nobody = await openAsAdmin(world, "#limits=00000000-0000-4000-8000-000000000000");
     await sees(nobody, "There is no such user.");
   },
+
+  async a_long_name_stays_where_it_belongs(world) {
+    const { way, api } = world;
+    const page = await openAsAdmin(world, "#limits");
+    const long = "x".repeat(100);
+    const usual = (await api("GET", "/api/limits")).default;
+    for (const group of ["developers", `cn=${long}`]) {
+      await api("PUT", `/api/limits/groups?group=${encodeURIComponent(group)}`, { ...usual, name: group === "developers" ? long : null });
+    }
+    const ann = (await api("GET", "/api/users")).find(({ label }) => label === "ann@example.com").id;
+    // Text that reaches out of what it is in, or of the page.
+    const isInside = async (what) => {
+      await until(`the name is on ${what}`, () => page.evaluate((long) => document.body.innerText.includes(long), long));
+      const outside = await page.evaluate((long) => {
+        const texts = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+        const found = [];
+        while (texts.nextNode()) {
+          const { currentNode } = texts;
+          let box = currentNode.parentElement;
+          if (!currentNode.data.includes(long) || !box.checkVisibility()) continue;
+          while (getComputedStyle(box).display === "inline") box = box.parentElement;
+          const range = document.createRange();
+          range.selectNodeContents(currentNode);
+          const { right } = range.getBoundingClientRect();
+          if (right > box.getBoundingClientRect().right + 1 || right > innerWidth) found.push(`${box.tagName} ${box.className} ${currentNode.data}`);
+        }
+        return found;
+      }, long);
+      check(outside.length === 0, `${what}: ${outside.join("; ")}`);
+    };
+    for (const width of [320, 1280]) {
+      await page.setViewportSize({ width, height: 900 });
+      for (const part of ["#limits-group=developers", `#limits-group=cn%3D${long}`, `#limits=${ann}`, "#limits"]) {
+        await page.goto(`${way.origin}/admin${part}`);
+        await isInside(`${part} at ${width}`);
+      }
+      await button(page, `Remove the limits of ${long} (developers)`).click();
+      await isInside(`the question at ${width}`);
+      await button(dialog(page), "Cancel").click();
+    }
+  },
+
+  async limits_that_somebody_else_changed_are_not_removed(world) {
+    const { way, api } = world;
+    const page = await openAsAdmin(world, "#limits");
+    await isAt(page, "Limits");
+    const before = await api("GET", "/api/limits");
+    const ann = (await api("GET", "/api/users")).find(({ label }) => label === "ann@example.com").id;
+    const [{ sizes: [small] }] = await api("GET", "/api/platforms");
+    const remove = button(dialog(page), "Remove them");
+    // Once it is seen, the half second that it takes to read has begun.
+    const isSaid = async (text) => {
+      await sees(dialog(page), text);
+      await pause(600);
+    };
+    for (const [path, what, own] of [
+      ["/api/limits/groups?group=developers", "developers", { name: null }],
+      [`/api/users/${ann}/limits`, "ann@example.com", {}],
+    ]) {
+      const set = (more) => api("PUT", path, { ...before.default, max_systems: 2, ...own, ...more });
+      const saved = async () => {
+        const { groups, users } = await api("GET", "/api/limits");
+        return [...groups, ...users];
+      };
+      const removals = () => count(way, "DELETE", path);
+      const ask = async () => {
+        await button(page, "Refresh").click();
+        await button(page, `Remove the limits of ${what}`).click();
+      };
+      // Changed twice while the question is there: each time it is said.
+      await set({});
+      await ask();
+      await set({ max_cores: 7, sizes: [small.id] });
+      // What is new has to be read, too: a click at the moment it appears.
+      await page.evaluate(() => {
+        const question = document.querySelector("dialog[open]");
+        const observer = new MutationObserver(() => {
+          if (!question.querySelector(".problem").textContent) return;
+          observer.disconnect();
+          setTimeout(() => question.querySelector("button.primary").click());
+        });
+        observer.observe(question.querySelector(".problem"), { childList: true });
+      });
+      await remove.click();
+      await sees(dialog(page), "This was not done: it was changed meanwhile");
+      await sees(dialog(page), "They are now: 2 systems, 7 processor cores");
+      await sees(dialog(page), "only Small.");
+      await isSaid("That click came too soon");
+      check(removals() === 0 && (await saved())[0].max_cores === 7, "the other change was undone");
+      if (own.name === null) {
+        await set({ max_cores: 7, sizes: [small.id], name: "Coders" });
+        await remove.click();
+        await sees(dialog(page), "The group is called Coders now.");
+        check(removals() === 0, "a name that somebody gave it was removed");
+      }
+      // The list behind it is as new.
+      await button(dialog(page), "Cancel").click();
+      await sees(page, "7 processor cores");
+      check((await saved()).length === 1, "Cancel removed them");
+      // What was seen may be removed.
+      await set({ max_cores: 8 });
+      await ask();
+      await set({ max_cores: 9 });
+      await remove.click();
+      await isSaid("9 processor cores");
+      await remove.click();
+      await until("they are gone", async () => (await saved()).length === 0);
+      await until("the question is gone", async () => (await dialog(page).count()) === 0);
+      check(removals() === 1, `removed ${removals()} times`);
+      // Removed by somebody else.
+      await set({});
+      await ask();
+      await api("DELETE", path);
+      await remove.click();
+      await isSaid("This was not done: somebody else has removed them, or you in another window.");
+      await remove.click();
+      await until("the question is gone", async () => (await dialog(page).count()) === 0);
+      check(removals() === 1, "asked to remove what is not there");
+      await sees(page, own.name === null ? "No group has limits." : "Nobody has limits of their own.");
+    }
+  },
 };
 
 const name = process.argv[2];

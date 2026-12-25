@@ -100,6 +100,7 @@ function confirmFirst({ title, texts, action, doing, isDanger = false, name = nu
   const submit = added(actions, "button", action, isDanger ? "danger" : "primary");
   // What is being sent cannot be taken back, so nothing may look as if it were.
   const isSending = () => submit.ariaDisabled === "true";
+  let askedAt = 0;
   const cancel = addedButton(actions, "Cancel", "", () => isSending() || dialog.close());
   dialog.addEventListener("cancel", (event) => isSending() && event.preventDefault());
   // A browser closes it at the second Escape, whatever was said to the first.
@@ -114,7 +115,10 @@ function confirmFirst({ title, texts, action, doing, isDanger = false, name = nu
     }
     if (isSending()) return;
     cancel.ariaDisabled = "true";
-    const isDone = await once(submit, doing, problem, "This was not done", () => run(input?.value));
+    const isDone = await once(submit, doing, problem, "This was not done", () => run(input?.value), (error) => {
+      // What it is about is another thing now, which has to be read first.
+      if (error.isOther) askedAt = performance.now();
+    });
     cancel.ariaDisabled = null;
     if (!isDone) return;
     dialog.close();
@@ -135,7 +139,7 @@ function confirmFirst({ title, texts, action, doing, isDanger = false, name = nu
     if (document.activeElement === document.body) element("title").focus();
   });
   dialog.showModal();
-  const askedAt = performance.now();
+  askedAt = performance.now();
   (input ?? cancel).focus();
 }
 
