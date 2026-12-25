@@ -19,7 +19,7 @@ mod value;
 mod variable;
 
 pub use value::SecretValue;
-pub use variable::{variable_rule, VariableRule, CREDENTIAL_ENDINGS};
+pub use variable::{variable_rule, VariableRule, CREDENTIAL_ENDINGS, NOBODY, NOBODY_PREFIXES};
 
 /// How long after signing in a user may use shared secrets and backends: their groups are
 /// read at sign-in alone, so they may have left since.
@@ -32,6 +32,21 @@ pub const MAX_SHARED: i64 = 500;
 
 /// The most secrets that can be chosen for a system.
 pub const MAX_CHOSEN: usize = 100;
+
+/// The longest value that can be visible: a list has all of them.
+const MAX_VISIBLE: usize = 4 * 1024;
+
+/// Who may use the secret `s` at the moment, with its team `t` if it has one: the user
+/// `u`. Shared ones only if they signed in after the parameter that is named.
+macro_rules! may_use {
+    ($after:literal) => {
+        concat!(
+            "(s.user_id = u.id OR (NOT u.blocked AND u.last_sign_in > ",
+            $after,
+            " AND (s.scope = 'global' OR t.oidc_group = ANY(u.groups))))"
+        )
+    };
+}
 
 /// Whose secret it is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,7 +81,51 @@ impl Scope {
     }
 }
 
-/// All there is to see of a secret.
+/// What is said about a secret beside what it is called and holds.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Terms {
+    /// Whether every system that can have it gets it.
+    pub required: bool,
+    /// Whether whoever may use it is shown its value.
+    pub visible: bool,
+    /// Whether every system of its owner gets it.
+    pub on_all_systems: bool,
+}
+
+impl Terms {
+    /// Whether they are possible for a secret there of this kind, and for `value` if a
+    /// new one is given.
+    pub fn check(
+        self,
+        scope: Scope,
+        kind: &str,
+        value: Option<&SecretValue>,
+    ) -> Result<(), ApiError> {
+        if self.on_all_systems && !matches!(scope, Scope::User(_)) {
+            return Err(ApiError::Invalid(
+                "only a secret of one's own can be on all systems; a shared one can be required"
+                    .into(),
+            ));
+        }
+        if self.visible && kind != "env" {
+            return Err(ApiError::Invalid(
+                "only the value of a variable can be visible".into(),
+            ));
+        }
+        match value {
+            Some(SecretValue::Env { value, .. }) if self.visible && value.len() > MAX_VISIBLE => {
+                Err(ApiError::Invalid(format!(
+                    "a value that can be seen must be at most {} KiB; a hidden one can be longer",
+                    MAX_VISIBLE / 1024
+                )))
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+/// All there is to see of a secret, but for the value of one that is visible: see
+/// [`SecretStore::visible`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct SecretView {
     pub id: Uuid,
@@ -75,8 +134,7 @@ pub struct SecretView {
     pub name: String,
     /// See [`SecretValue::meta`].
     pub meta: Value,
-    /// Whether every system that can have it gets it.
-    pub required: bool,
+    pub terms: Terms,
     /// Raised with every change.
     pub version: i32,
     pub updated_at: DateTime<Utc>,
@@ -91,8 +149,8 @@ pub struct SecretView {
 /// The columns of a [`Row`], from `secrets s`.
 macro_rules! columns {
     () => {
-        "s.id, s.team_id, s.user_id, s.kind, s.name, s.meta, s.required, s.version, s.updated_at, \
-         s.value_set_by, s.set_by_admin"
+        "s.id, s.team_id, s.user_id, s.kind, s.name, s.meta, s.required, s.visible, s.on_all_systems, \
+         s.version, s.updated_at, s.value_set_by, s.set_by_admin"
     };
 }
 
@@ -105,6 +163,8 @@ struct Row {
     name: String,
     meta: Value,
     required: bool,
+    visible: bool,
+    on_all_systems: bool,
     version: i32,
     updated_at: DateTime<Utc>,
     value_set_by: Option<String>,
@@ -128,7 +188,11 @@ impl Row {
             kind: self.kind,
             name: self.name,
             meta: self.meta,
-            required: self.required,
+            terms: Terms {
+                required: self.required,
+                visible: self.visible,
+                on_all_systems: self.on_all_systems,
+            },
             version: self.version,
             updated_at: self.updated_at,
             value_set_by: self.value_set_by,
@@ -151,6 +215,14 @@ pub trait SecretStore {
     /// Who may have the value is for the caller to check. An error names the
     /// secret by its id alone.
     fn get(&self, id: Uuid) -> impl Future<Output = Result<SecretValue>> + Send;
+
+    /// The same for a list, and only if the secret is visible and still has this version:
+    /// what was seen of it before does not say that it is not hidden by now.
+    fn visible(
+        &self,
+        id: Uuid,
+        version: i32,
+    ) -> impl Future<Output = Result<Option<SecretValue>>> + Send;
 }
 
 /// Keeps values in the database, sealed and bound to their row.
@@ -163,6 +235,15 @@ pub struct DbSecretStore {
 impl DbSecretStore {
     pub fn new(pool: PgPool, sealer: Arc<Sealer>) -> DbSecretStore {
         DbSecretStore { pool, sealer }
+    }
+
+    fn open(&self, id: Uuid, sealed: &[u8]) -> Result<SecretValue> {
+        let json = self
+            .sealer
+            .open(&context(id), sealed)
+            .with_context(|| format!("cannot open secret {id}"))?;
+        SecretValue::from_json(&json)
+            .ok_or_else(|| anyhow!("secret {id} is not in a form this service knows"))
     }
 }
 
@@ -198,13 +279,37 @@ impl SecretStore for DbSecretStore {
                 .await
                 .with_context(|| format!("cannot read secret {id}"))?;
         let sealed = sealed.ok_or_else(|| anyhow!("there is no secret {id}"))?;
-        let json = self
-            .sealer
-            .open(&context(id), &sealed)
-            .with_context(|| format!("cannot open secret {id}"))?;
-        SecretValue::from_json(&json)
-            .ok_or_else(|| anyhow!("secret {id} is not in a form this service knows"))
+        self.open(id, &sealed)
     }
+
+    async fn visible(&self, id: Uuid, version: i32) -> Result<Option<SecretValue>> {
+        let sealed: Option<Vec<u8>> = sqlx::query_scalar(
+            "SELECT sealed FROM secrets WHERE id = $1 AND version = $2 AND visible",
+        )
+        .bind(id)
+        .bind(version)
+        .fetch_optional(&self.pool)
+        .await
+        .with_context(|| format!("cannot read secret {id}"))?;
+        sealed.map(|sealed| self.open(id, &sealed)).transpose()
+    }
+}
+
+/// A secret in the list of whoever asks.
+pub struct Listed {
+    pub secret: SecretView,
+    /// Whether their systems may be given it now: see [`usable_by`].
+    pub can_use: bool,
+    /// Those of their own systems that it was chosen for.
+    pub systems: Vec<Uuid>,
+}
+
+#[derive(sqlx::FromRow)]
+struct ListedRow {
+    #[sqlx(flatten)]
+    row: Row,
+    can_use: bool,
+    systems: Vec<Uuid>,
 }
 
 /// The secrets `user` may know of, by name: global ones, those of the teams
@@ -219,12 +324,22 @@ pub async fn for_user(
     teams: &[TeamView],
     last: Option<&SecretView>,
     count: i64,
-) -> Result<Vec<SecretView>> {
+    now: DateTime<Utc>,
+) -> Result<Vec<Listed>> {
     let ids: Vec<Uuid> = teams.iter().map(|view| view.team.id).collect();
-    let rows: Vec<Row> = sqlx::query_as(concat!(
+    let rows: Vec<ListedRow> = sqlx::query_as(concat!(
         "SELECT ",
         columns!(),
-        " FROM secrets s
+        ", coalesce(",
+        may_use!("$6"),
+        ", false) AS can_use,
+           ARRAY(
+               SELECT y.id FROM system_secrets c JOIN systems y ON y.id = c.system_id
+               WHERE c.secret_id = s.id AND y.owner_id = $2 ORDER BY y.id
+           ) AS systems
+         FROM secrets s
+             LEFT JOIN teams t ON t.id = s.team_id
+             LEFT JOIN users u ON u.id = $2
          WHERE (s.scope = 'global' OR s.team_id = ANY($1) OR s.user_id = $2)
              AND ($3::text IS NULL OR (s.name, s.id) > ($3, $4))
          ORDER BY s.name, s.id
@@ -235,6 +350,7 @@ pub async fn for_user(
     .bind(last.map(|last| &last.name))
     .bind(last.map(|last| last.id))
     .bind(count)
+    .bind(now - SHARED_FOR)
     .fetch_all(pool)
     .await
     .context("cannot list secrets")?;
@@ -247,9 +363,13 @@ pub async fn for_user(
     };
     Ok(rows
         .into_iter()
-        .map(|row| {
-            let can_manage = manages(row.scope());
-            row.view(can_manage)
+        .map(|listed| {
+            let can_manage = manages(listed.row.scope());
+            Listed {
+                secret: listed.row.view(can_manage),
+                can_use: listed.can_use,
+                systems: listed.systems,
+            }
         })
         .collect())
 }
@@ -279,12 +399,9 @@ pub async fn usable_by(
         columns!(),
         ", t.manager_group, u.is_admin, u.groups
          FROM users u CROSS JOIN secrets s LEFT JOIN teams t ON t.id = s.team_id
-         WHERE u.id = $1 AND (
-             s.user_id = u.id
-             OR (NOT u.blocked AND u.last_sign_in > $2
-                 AND (s.scope = 'global' OR t.oidc_group = ANY(u.groups)))
-         )
-         ORDER BY s.name, s.id"
+         WHERE u.id = $1 AND ",
+        may_use!("$2"),
+        " ORDER BY s.name, s.id"
     ))
     .bind(user_id)
     .bind(now - SHARED_FOR)
@@ -368,10 +485,14 @@ async fn find(
     row.ok_or(ApiError::NotFound)
 }
 
-/// Fails as a conflict if there is no room for another secret there. Until
+/// Fails as a conflict if there is no room for `more` secrets there. Until
 /// `tx` ends, nobody else can add one: the team is locked only against
 /// changes to it, and for global secrets there is no row to lock.
-async fn require_room(tx: &mut Transaction<'_, Postgres>, scope: Scope) -> Result<(), ApiError> {
+async fn require_room(
+    tx: &mut Transaction<'_, Postgres>,
+    scope: Scope,
+    more: i64,
+) -> Result<(), ApiError> {
     let owner = scope.team_id().or(scope.user_id());
     sqlx::query(
         "SELECT pg_advisory_xact_lock(
@@ -403,6 +524,12 @@ async fn require_room(tx: &mut Transaction<'_, Postgres>, scope: Scope) -> Resul
             "{there_are} {max} {secrets}, the most there can be; delete one first"
         )));
     }
+    if count + more > max {
+        return Err(ApiError::Conflict(format!(
+            "of the {max} {secrets} that there can be, {count} are there already: there is no \
+             room for {more} more"
+        )));
+    }
     Ok(())
 }
 
@@ -413,17 +540,67 @@ pub async fn insert(
     store: &impl SecretStore,
     scope: Scope,
     name: &str,
-    required: bool,
+    terms: Terms,
     value: &SecretValue,
     actor: &Principal,
 ) -> Result<SecretView, ApiError> {
-    require_room(tx, scope).await?;
+    require_room(tx, scope, 1).await?;
+    insert_one(tx, store, scope, name, terms, value, actor).await
+}
+
+/// Adds several, each with its name, as [`insert`] does. If one cannot be added, `tx` is
+/// for nothing any more.
+pub async fn insert_several(
+    tx: &mut Transaction<'_, Postgres>,
+    store: &impl SecretStore,
+    scope: Scope,
+    terms: Terms,
+    values: &[(String, SecretValue)],
+    actor: &Principal,
+) -> Result<Vec<SecretView>, ApiError> {
+    require_room(tx, scope, values.len() as i64).await?;
+    let names: Vec<&str> = values.iter().map(|(name, _)| &**name).collect();
+    // The database would not say which.
+    let taken: Option<String> = sqlx::query_scalar(
+        "SELECT name FROM secrets
+         WHERE scope = $1 AND team_id IS NOT DISTINCT FROM $2 AND user_id IS NOT DISTINCT FROM $3
+             AND name = ANY($4)
+         ORDER BY name LIMIT 1",
+    )
+    .bind(scope.name())
+    .bind(scope.team_id())
+    .bind(scope.user_id())
+    .bind(names)
+    .fetch_optional(&mut **tx)
+    .await
+    .context("cannot look for the names of secrets")?;
+    if let Some(name) = taken {
+        return Err(ApiError::Conflict(format!(
+            "there is already a secret called \"{name}\""
+        )));
+    }
+    let mut added = Vec::with_capacity(values.len());
+    for (name, value) in values {
+        added.push(insert_one(tx, store, scope, name, terms, value, actor).await?);
+    }
+    Ok(added)
+}
+
+async fn insert_one(
+    tx: &mut Transaction<'_, Postgres>,
+    store: &impl SecretStore,
+    scope: Scope,
+    name: &str,
+    terms: Terms,
+    value: &SecretValue,
+    actor: &Principal,
+) -> Result<SecretView, ApiError> {
     // The store fills in what is sealed, in this transaction.
     let row: Row = sqlx::query_as(concat!(
         "INSERT INTO secrets AS s
-             (id, scope, team_id, user_id, kind, name, meta, required, value_set_by,
-              set_by_admin, updated_at, sealed)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, clock_timestamp(), '')
+             (id, scope, team_id, user_id, kind, name, meta, required, visible, on_all_systems,
+              value_set_by, set_by_admin, updated_at, sealed)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, clock_timestamp(), '')
          RETURNING ",
         columns!()
     ))
@@ -434,7 +611,9 @@ pub async fn insert(
     .bind(value.kind())
     .bind(name)
     .bind(value.meta())
-    .bind(required)
+    .bind(terms.required)
+    .bind(terms.visible)
+    .bind(terms.on_all_systems)
     .bind(actor.label())
     .bind(actor.is_admin())
     .fetch_one(&mut **tx)
@@ -442,6 +621,23 @@ pub async fn insert(
     .map_err(|error| refused(error, "cannot create a secret"))?;
     store.put(tx, row.id, value).await?;
     Ok(row.view(true))
+}
+
+/// The user's own secrets that all of their systems get, by name.
+pub async fn on_all_systems(
+    tx: &mut Transaction<'_, Postgres>,
+    user: Uuid,
+) -> Result<Vec<SecretView>> {
+    let rows: Vec<Row> = sqlx::query_as(concat!(
+        "SELECT ",
+        columns!(),
+        " FROM secrets s WHERE s.user_id = $1 AND s.on_all_systems ORDER BY s.name, s.id"
+    ))
+    .bind(user)
+    .fetch_all(&mut **tx)
+    .await
+    .context("cannot look up the secrets on all systems")?;
+    Ok(rows.into_iter().map(|row| row.view(true)).collect())
 }
 
 /// Changes the secret [`find_for_change`] found, and its value if there is a
@@ -452,23 +648,25 @@ pub async fn update(
     store: &impl SecretStore,
     secret: &SecretView,
     name: &str,
-    required: bool,
+    terms: Terms,
     value: Option<&SecretValue>,
     actor: &Principal,
 ) -> Result<(), ApiError> {
     sqlx::query(
         "UPDATE secrets SET name = $2, required = $3, meta = coalesce($4, meta),
              version = version + 1, value_set_by = coalesce($5, value_set_by),
-             set_by_admin = coalesce($6, set_by_admin),
+             set_by_admin = coalesce($6, set_by_admin), visible = $7, on_all_systems = $8,
              updated_at = clock_timestamp()
          WHERE id = $1",
     )
     .bind(secret.id)
     .bind(name)
-    .bind(required)
+    .bind(terms.required)
     .bind(value.map(SecretValue::meta))
     .bind(value.map(|_| actor.label()))
     .bind(value.map(|_| actor.is_admin()))
+    .bind(terms.visible)
+    .bind(terms.on_all_systems)
     .execute(&mut **tx)
     .await
     .map_err(|error| refused(error, "cannot change a secret"))?;

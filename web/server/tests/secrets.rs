@@ -212,14 +212,18 @@ async fn each_kind_is_stored_and_read_back() {
         let shown = reply.json();
         let expected = json!({
             "id": shown["id"], "scope": "global", "team_id": null, "kind": kind, "name": kind,
-            "meta": meta, "required": false, "version": "1", "updated_at": shown["updated_at"],
-            "can_manage": true,
+            "meta": meta, "required": false, "visible": false, "on_all_systems": false,
+            "version": "1", "updated_at": shown["updated_at"], "can_manage": true,
         });
         assert_eq!(shown, expected);
         let updated_at = shown["updated_at"].as_str().unwrap();
         assert!(DateTime::parse_from_rfc3339(updated_at).is_ok());
         let id: Uuid = shown["id"].as_str().unwrap().parse().unwrap();
-        assert_eq!(setup.shown(id).await, expected);
+        let mut listed = setup.shown(id).await;
+        let of_the_list = listed.as_object_mut().unwrap();
+        assert_eq!(of_the_list.remove("can_use"), Some(json!(true)));
+        assert_eq!(of_the_list.remove("systems"), Some(json!([])));
+        assert_eq!(listed, expected);
         let stored = setup.state.secrets.get(id).await.unwrap();
         let fields = match &stored {
             SecretValue::AnthropicApiKey { key } => vec![key],
@@ -1120,13 +1124,15 @@ async fn changes_to_shared_secrets_are_recorded_with_name_and_scope() {
     let of_team = |name, variable| {
         json!({
             "scope": "team", "team_id": setup.team, "kind": "env",
-            "name": name, "required": false, "meta": { "variable": variable },
+            "name": name, "required": false, "visible": false,
+            "meta": { "variable": variable },
         })
     };
     let of_all = |required| {
         json!({
             "scope": "global", "team_id": null, "kind": "env",
-            "name": "three", "required": required, "meta": { "variable": "APP_TOKEN" },
+            "name": "three", "required": required, "visible": false,
+            "meta": { "variable": "APP_TOKEN" },
         })
     };
     let changed = |old, new, value| json!({ "old": old, "new": new, "value_changed": value });
@@ -1651,5 +1657,560 @@ async fn a_list_that_breaks_off_is_no_answer() {
     assert!(half.len() < whole.len());
     assert!(!half.ends_with(LAST), "it seems whole");
     server.abort();
+    setup.done().await;
+}
+
+const SEEN: &str = "seen-7d1f";
+
+fn visible(scope: &str, team: Option<Uuid>, name: &str) -> Value {
+    json!({
+        "scope": scope, "team_id": team, "name": name, "value": env(SEEN), "visible": true,
+    })
+}
+
+/// Whoever may use a secret can read it on their systems anyhow. Nobody else gets a
+/// value, whatever else they may do with the secret.
+#[tokio::test]
+async fn a_visible_value_is_shown_to_whoever_may_use_it() {
+    let setup = setup().await;
+    let created = [
+        (setup.member, visible("user", None, "own")),
+        (
+            setup.manager,
+            visible("team", Some(setup.team), "of the team"),
+        ),
+        (setup.admin, visible("global", None, "of all")),
+    ];
+    for (by, body) in created {
+        let reply = setup.post(by, body).await;
+        assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.text());
+        assert_eq!(reply.json()["visible"], true);
+        assert!(!reply.text().contains(SEEN), "{}", reply.text());
+    }
+    setup.own(setup.member, "hidden").await;
+    // The names in their list: with a value, and without.
+    let seen = async |user| {
+        let list = setup.list(user).await;
+        let list = list.as_array().unwrap().clone();
+        let (with, without): (Vec<Value>, Vec<Value>) =
+            list.into_iter().partition(|one| one.get("value").is_some());
+        for one in &with {
+            assert_eq!(
+                (&one["value"], &one["can_use"]),
+                (&json!(SEEN), &json!(true))
+            );
+        }
+        let names = |list: Vec<Value>| -> Vec<String> {
+            let names = list.iter().map(|one| one["name"].as_str().unwrap().into());
+            names.collect()
+        };
+        (names(with), names(without))
+    };
+    let lists = |with: &[&str], without: &[&str]| {
+        let owned = |names: &[&str]| -> Vec<String> { names.iter().map(|&n| n.into()).collect() };
+        (owned(with), owned(without))
+    };
+
+    let of_the_member = lists(&["of all", "of the team", "own"], &["hidden"]);
+    assert_eq!(seen(setup.member).await, of_the_member);
+    // They manage it, and are not in the team.
+    let of_managers = lists(&["of all"], &["of the team"]);
+    assert_eq!(seen(setup.manager).await, of_managers);
+    assert_eq!(seen(setup.admin).await, of_managers);
+    assert_eq!(seen(setup.outsider).await, lists(&["of all"], &[]));
+
+    // Whoever may have left the team since does not get it either.
+    set(
+        &setup.pool,
+        "last_sign_in = now() - interval '7 days'",
+        setup.member,
+    )
+    .await;
+    let late = lists(&["own"], &["hidden", "of all", "of the team"]);
+    assert_eq!(seen(setup.member).await, late);
+    set(
+        &setup.pool,
+        "last_sign_in = now(), groups = '{}'",
+        setup.member,
+    )
+    .await;
+    assert_eq!(
+        seen(setup.member).await,
+        lists(&["of all", "own"], &["hidden"])
+    );
+
+    let logged = rows(&setup.pool, "activity").await;
+    assert!(logged.iter().all(|row| !row.contains(SEEN)), "{logged:?}");
+    let hex: String = SEEN.bytes().map(|b| format!("{b:02x}")).collect();
+    let stored = rows(&setup.pool, "secrets").await;
+    assert!(stored
+        .iter()
+        .all(|row| !row.contains(SEEN) && !row.contains(&hex)));
+
+    setup.done().await;
+}
+
+#[tokio::test]
+async fn a_hidden_value_becomes_visible_only_when_it_is_entered_again() {
+    let setup = setup().await;
+    let id = setup.own(setup.member, "one").await;
+    let put = async |body: Value| {
+        let reply = setup.put(setup.member, id, body).await;
+        let error = match reply.body.is_empty() {
+            true => String::new(),
+            false => message(&reply),
+        };
+        assert!(!error.contains(MARKER) && !error.contains(SEEN), "{error}");
+        (reply.status, error)
+    };
+    let shown = async || {
+        let list = setup.list(setup.member).await;
+        (list[0]["visible"].clone(), list[0].get("value").cloned())
+    };
+
+    let (status, error) = put(json!({ "name": "one", "visible": true })).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(error.contains("entered again"), "{error}");
+    assert_eq!(shown().await, (json!(false), None));
+    // Whoever only gives a new value does not make it visible.
+    let (status, _) = put(json!({ "name": "one", "value": env(MARKER) })).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(shown().await, (json!(false), None));
+
+    let body = json!({ "name": "one", "visible": true, "value": env(SEEN) });
+    assert_eq!(put(body).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(shown().await, (json!(true), Some(json!(SEEN))));
+    // It stays so, with another name and with another value.
+    for body in [
+        json!({ "name": "two" }),
+        json!({ "name": "two", "visible": true }),
+        json!({ "name": "two", "value": env("other") }),
+    ] {
+        assert_eq!(put(body).await.0, StatusCode::NO_CONTENT);
+        assert_eq!(shown().await.0, true);
+    }
+    assert_eq!(shown().await.1, Some(json!("other")));
+
+    // To hide it no value is needed. The way back needs one.
+    let hide = json!({ "name": "two", "visible": false });
+    assert_eq!(put(hide).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(shown().await, (json!(false), None));
+    assert_eq!(setup.value(id).await, "other");
+    let (status, _) = put(json!({ "name": "two", "visible": true })).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    setup.done().await;
+}
+
+#[tokio::test]
+async fn only_a_short_value_of_a_variable_can_be_visible() {
+    let setup = setup().await;
+    for (kind, value, _) in each_kind(MARKER) {
+        let body = json!({ "scope": "user", "name": kind, "value": value, "visible": true });
+        let reply = setup.post(setup.member, body).await;
+        if kind == "env" {
+            assert_eq!(reply.status, StatusCode::CREATED);
+            continue;
+        }
+        assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{kind}");
+        assert!(message(&reply).contains("variable"), "{}", message(&reply));
+        let body = json!({ "scope": "user", "name": kind, "value": value });
+        let id = setup.create(setup.member, body).await;
+        let body = json!({ "name": kind, "value": value, "visible": true });
+        let reply = setup.put(setup.member, id, body).await;
+        assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{kind}");
+    }
+    let of_size = |size: usize, visible| {
+        let value = env(&"x".repeat(size));
+        json!({ "scope": "user", "name": format!("{size}"), "value": value, "visible": visible })
+    };
+    let reply = setup.post(setup.member, of_size(4096, true)).await;
+    assert_eq!(reply.status, StatusCode::CREATED);
+    let reply = setup.post(setup.member, of_size(4097, true)).await;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST);
+    assert!(message(&reply).contains("4 KiB"), "{}", message(&reply));
+    let id = setup.create(setup.member, of_size(4097, false)).await;
+    let mut body = of_size(4097, true);
+    body.as_object_mut().unwrap().remove("scope");
+    let reply = setup.put(setup.member, id, body).await;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST);
+
+    setup.done().await;
+}
+
+/// Between the look at the list and that at the value somebody may hide it, and enter
+/// one that is not for this answer.
+#[tokio::test]
+async fn a_value_is_opened_only_as_it_was_seen_in_the_list() {
+    let setup = setup().await;
+    let body = visible("user", None, "one");
+    let id = setup.create(setup.member, body).await;
+    let store = &setup.state.secrets;
+    let opened = async |version| store.visible(id, version).await.unwrap().is_some();
+    assert!(opened(1).await);
+    let hide = json!({ "name": "one", "visible": false, "value": env(MARKER) });
+    let reply = setup.put(setup.member, id, hide).await;
+    assert_eq!(reply.status, StatusCode::NO_CONTENT);
+    assert!(!opened(1).await && !opened(2).await);
+    let show = json!({ "name": "one", "visible": true, "value": env(SEEN) });
+    let reply = setup.put(setup.member, id, show.clone()).await;
+    assert_eq!(reply.status, StatusCode::NO_CONTENT);
+    assert!(!opened(2).await && opened(3).await);
+
+    // The same through the list: only the first look says that it is visible.
+    let hide = json!({ "name": "one", "visible": false, "value": env(MARKER) });
+    let reply = setup.put(setup.member, id, hide).await;
+    assert_eq!(reply.status, StatusCode::NO_CONTENT);
+    for statement in [
+        "CREATE SEQUENCE looks",
+        "ALTER TABLE secrets RENAME TO real_secrets",
+        "CREATE VIEW secrets AS
+         SELECT id, scope, user_id, team_id, kind, name, meta, sealed, version, required,
+             on_all_systems, set_by_admin, value_set_by, updated_at,
+             nextval('looks') = 1 OR visible AS visible
+         FROM real_secrets",
+    ] {
+        sqlx::query(statement).execute(&setup.pool).await.unwrap();
+    }
+    let list = setup.list(setup.member).await;
+    assert_eq!(list[0]["visible"], true, "the first look is not the list's");
+    assert_eq!(list[0].get("value"), Some(&Value::Null));
+    for statement in [
+        "DROP VIEW secrets",
+        "ALTER TABLE real_secrets RENAME TO secrets",
+    ] {
+        sqlx::query(statement).execute(&setup.pool).await.unwrap();
+    }
+    setup.put(setup.member, id, show).await;
+
+    // One that cannot be opened is no reason to show no list.
+    sqlx::query("UPDATE secrets SET sealed = 'x' WHERE id = $1")
+        .bind(id)
+        .execute(&setup.pool)
+        .await
+        .unwrap();
+    let list = setup.list(setup.member).await;
+    assert_eq!(list[0]["visible"], true);
+    assert_eq!(list[0].get("value"), Some(&Value::Null));
+
+    setup.done().await;
+}
+
+/// Only small parts of it are in memory at a time, also with values.
+#[tokio::test]
+async fn a_list_with_long_values_is_whole() {
+    let setup = setup().await;
+    // JSON makes six bytes of each of these.
+    let value = "\u{1}".repeat(4096);
+    for n in 0..30 {
+        let mut body = visible("user", None, &format!("{n:02}"));
+        body["value"] = env(&value);
+        // Not by way of the limit on changes.
+        let router = router(common::state(setup.pool.clone()));
+        let client = Client::signed_in(&router, &setup.pool, setup.member).await;
+        let reply = client.send(Method::POST, "/api/secrets", Some(body)).await;
+        assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.text());
+    }
+    let list = setup.list(setup.member).await;
+    let list = list.as_array().unwrap();
+    assert_eq!(list.len(), 30);
+    for (n, one) in list.iter().enumerate() {
+        assert_eq!(one["name"], format!("{n:02}"));
+        assert_eq!(one["value"], value);
+    }
+    setup.done().await;
+}
+
+#[tokio::test]
+async fn only_ones_own_can_be_on_all_systems_and_no_two_that_clash() {
+    let setup = setup().await;
+    let body = |name: &str, variable: &str| {
+        json!({
+            "scope": "user", "name": name, "on_all_systems": true,
+            "value": self::variable(variable, "x"),
+        })
+    };
+    for scope in ["global", "team"] {
+        let team = (scope == "team").then_some(setup.team);
+        let mut shared = visible(scope, team, "shared");
+        let id = setup.create(setup.admin, shared.clone()).await;
+        shared["name"] = "other".into();
+        shared["on_all_systems"] = true.into();
+        let refused = [
+            setup.post(setup.admin, shared).await,
+            setup
+                .put(
+                    setup.admin,
+                    id,
+                    json!({ "name": "shared", "on_all_systems": true }),
+                )
+                .await,
+        ];
+        for reply in refused {
+            assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{}", reply.text());
+        }
+    }
+    let one = setup.create(setup.member, body("one", "SAME")).await;
+    let shown = async |id: Uuid| {
+        let list = setup.list(setup.member).await;
+        let mut list = list.as_array().unwrap().iter();
+        list.find(|one| one["id"] == json!(id)).unwrap().clone()
+    };
+    assert_eq!(shown(one).await["on_all_systems"], true);
+
+    // A system would get only one of the two, on whichever way they come to clash.
+    let reply = setup.post(setup.member, body("two", "same")).await;
+    assert_eq!(reply.status, StatusCode::CONFLICT);
+    let why = message(&reply);
+    assert!(
+        why.contains("\"one\" and \"two\"") && why.contains("SAME"),
+        "{why}"
+    );
+    let mut two = body("two", "same");
+    two["on_all_systems"] = false.into();
+    let two = setup.create(setup.member, two).await;
+    let on_all = json!({ "name": "two", "on_all_systems": true });
+    let reply = setup.put(setup.member, two, on_all.clone()).await;
+    assert_eq!(reply.status, StatusCode::CONFLICT);
+    assert_eq!(shown(two).await["on_all_systems"], false);
+    let three = setup.create(setup.member, body("three", "OTHER")).await;
+    let change = json!({ "name": "three", "value": variable("Same", "x") });
+    let reply = setup.put(setup.member, three, change).await;
+    assert_eq!(reply.status, StatusCode::CONFLICT);
+    // Somebody else's are in nobody's way.
+    setup.create(setup.admin, body("one", "SAME")).await;
+    // Said or not, it stays as it is until it is changed.
+    let reply = setup
+        .put(setup.member, one, json!({ "name": "one!" }))
+        .await;
+    assert_eq!(reply.status, StatusCode::NO_CONTENT);
+    assert_eq!(shown(one).await["on_all_systems"], true);
+    let off = json!({ "name": "one!", "on_all_systems": false });
+    let reply = setup.put(setup.member, one, off).await;
+    assert_eq!(reply.status, StatusCode::NO_CONTENT);
+    let reply = setup.put(setup.member, two, on_all).await;
+    assert_eq!(reply.status, StatusCode::NO_CONTENT);
+
+    setup.done().await;
+}
+
+impl Setup {
+    /// Adds several variables at once.
+    async fn several(&self, user: Uuid, mut more: Value, variables: &[(&str, &str)]) -> Reply {
+        let each = variables.iter();
+        let each = each.map(|(name, value)| json!({ "variable": name, "value": value }));
+        more["variables"] = each.collect();
+        let client = self.client(user).await;
+        client
+            .send(Method::POST, "/api/secrets/several", Some(more))
+            .await
+    }
+}
+
+#[tokio::test]
+async fn several_variables_are_added_at_once() {
+    let setup = setup().await;
+    let own = json!({ "scope": "user" });
+    let reply = setup
+        .several(setup.member, own, &[("ONE", MARKER), ("Two", MARKER)])
+        .await;
+    assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.text());
+    assert!(!reply.text().contains(MARKER));
+    let made = reply.json();
+    assert_eq!(made.as_array().unwrap().len(), 2);
+    let list = setup.list(setup.member).await;
+    for (index, name) in ["ONE", "Two"].into_iter().enumerate() {
+        assert_eq!(list[index]["name"], name);
+        assert_eq!(list[index]["id"], made[index]["id"]);
+        assert_eq!(list[index]["meta"], json!({ "variable": name }));
+        assert_eq!(list[index]["visible"], false);
+        assert_eq!(list[index]["on_all_systems"], false);
+        let id = made[index]["id"].as_str().unwrap().parse().unwrap();
+        assert_eq!(setup.value(id).await, MARKER);
+    }
+    let own = json!({ "scope": "user", "visible": true, "on_all_systems": true });
+    let reply = setup.several(setup.member, own, &[("THREE", SEEN)]).await;
+    assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.text());
+    assert!(!reply.text().contains(SEEN));
+    let list = setup.list(setup.member).await;
+    assert_eq!(list[1]["name"], "THREE");
+    assert_eq!(
+        (&list[1]["value"], &list[1]["on_all_systems"]),
+        (&json!(SEEN), &json!(true))
+    );
+
+    let team = json!({ "scope": "team", "team_id": setup.team });
+    let reply = setup
+        .several(setup.manager, team, &[("A_TOKEN", MARKER)])
+        .await;
+    assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.text());
+    let id = reply.json()[0]["id"].clone();
+
+    // One entry for all of them. What people call their own is not in it.
+    let entries = entries(&setup.pool).await;
+    let details: Vec<_> = entries
+        .iter()
+        .map(|entry| {
+            assert_eq!(entry.action, "create_secrets");
+            assert_eq!(entry.target_kind.as_deref(), Some("secret"));
+            assert_eq!(entry.target_id, None);
+            (entry.target_label.as_deref().unwrap(), entry.detail.clone())
+        })
+        .collect();
+    let of_team = json!({
+        "scope": "team", "team_id": setup.team, "kind": "env", "required": false,
+        "visible": false, "secrets": [{ "id": id, "name": "A_TOKEN" }],
+    });
+    let expected = [
+        ("a user's own secrets", json!({ "kind": "env", "count": 2 })),
+        ("a user's own secrets", json!({ "kind": "env", "count": 1 })),
+        ("1 shared variable", of_team),
+    ];
+    assert_eq!(details, expected);
+
+    setup.done().await;
+}
+
+/// Or somebody would have to find out which of them are there.
+#[tokio::test]
+async fn of_several_all_are_added_or_none() {
+    let setup = setup().await;
+    setup.own(setup.member, "TAKEN").await;
+    let before = count(&setup.pool, "activity").await;
+    let own = json!({ "scope": "user" });
+    let on_all = json!({ "scope": "user", "on_all_systems": true });
+    let seen = json!({ "scope": "user", "visible": true });
+    let team = json!({ "scope": "team", "team_id": setup.team });
+    let global = json!({ "scope": "global" });
+    let mut required = own.clone();
+    required["required"] = true.into();
+    let mut on_teams = team.clone();
+    on_teams["on_all_systems"] = true.into();
+    let long = "x".repeat(4097);
+    let good = ("MY_KEY", MARKER);
+    let (bad, conflict) = (StatusCode::BAD_REQUEST, StatusCode::CONFLICT);
+    for (by, more, variables, status, reason) in [
+        (
+            setup.member,
+            &own,
+            vec![good, ("PATH", MARKER)],
+            bad,
+            "number 2: variable PATH is reserved",
+        ),
+        (
+            setup.member,
+            &own,
+            vec![good, ("NOT GOOD", MARKER)],
+            bad,
+            "number 2: variable must be",
+        ),
+        (
+            setup.member,
+            &own,
+            vec![good, ("EMPTY", "")],
+            bad,
+            "number 2: value must be",
+        ),
+        (
+            setup.member,
+            &own,
+            vec![good, ("my_key", "x")],
+            bad,
+            "number 2: the variable MY_KEY is there twice",
+        ),
+        (setup.member, &own, vec![], bad, "at least one"),
+        (
+            setup.member,
+            &own,
+            vec![good, ("TAKEN", MARKER)],
+            conflict,
+            "\"TAKEN\"",
+        ),
+        (
+            setup.member,
+            &seen,
+            vec![good, ("LONG", &long)],
+            bad,
+            "number 2: a value that can be seen",
+        ),
+        (setup.member, &required, vec![good], bad, "required"),
+        (setup.member, &team, vec![good], StatusCode::FORBIDDEN, ""),
+        (setup.outsider, &team, vec![good], StatusCode::NOT_FOUND, ""),
+        (
+            setup.manager,
+            &global,
+            vec![good],
+            StatusCode::FORBIDDEN,
+            "",
+        ),
+        (
+            setup.manager,
+            &team,
+            vec![good, ("NODE_OPTIONS", "x")],
+            StatusCode::FORBIDDEN,
+            "NODE_OPTIONS",
+        ),
+        (setup.manager, &on_teams, vec![good], bad, "on all systems"),
+    ] {
+        let reply = setup.several(by, more.clone(), &variables).await;
+        let what = format!("{more} {reason}: {}", reply.text());
+        assert_eq!(reply.status, status, "{what}");
+        assert!(message(&reply).contains(reason), "{what}");
+        assert!(!reply.text().contains(MARKER), "{what}");
+    }
+    // One that clashes with what is on all systems already.
+    let reply = setup
+        .several(setup.member, on_all.clone(), &[("ONE", "x")])
+        .await;
+    assert_eq!(reply.status, StatusCode::CREATED);
+    let list = setup.list(setup.member).await;
+    let renamed = json!({ "name": "free" });
+    let one = list[0]["id"].as_str().unwrap().parse().unwrap();
+    assert_eq!(list[0]["name"], "ONE");
+    setup.put(setup.member, one, renamed).await;
+    let reply = setup
+        .several(setup.member, on_all, &[good, ("ONE", "x")])
+        .await;
+    assert_eq!(reply.status, conflict, "{}", reply.text());
+
+    assert_eq!(count(&setup.pool, "secrets").await, 2);
+    assert_eq!(count(&setup.pool, "activity").await, before + 2);
+
+    setup.done().await;
+}
+
+#[tokio::test]
+async fn several_find_no_room_in_the_middle() {
+    let setup = setup().await;
+    sqlx::query(
+        "INSERT INTO secrets (id, scope, user_id, kind, name, sealed)
+         SELECT gen_random_uuid(), 'user', $1, 'env', 'filler ' || n, 'x'
+         FROM generate_series(1, 198) n",
+    )
+    .bind(setup.member)
+    .execute(&setup.pool)
+    .await
+    .unwrap();
+    let own = json!({ "scope": "user" });
+    let three = [("A", "1"), ("B", "2"), ("C", "3")];
+    let reply = setup.several(setup.member, own.clone(), &three).await;
+    assert_eq!(reply.status, StatusCode::CONFLICT);
+    let expected =
+        "of the 200 secrets of your own that there can be, 198 are there already: there \
+                    is no room for 3 more";
+    assert_eq!(message(&reply), expected);
+    assert_eq!(count(&setup.pool, "secrets").await, 198);
+    let reply = setup.several(setup.member, own.clone(), &three[..2]).await;
+    assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.text());
+
+    // As many as fit at once, and one more.
+    let names: Vec<String> = (0..201).map(|n| format!("N{n}")).collect();
+    let many: Vec<(&str, &str)> = names.iter().map(|name| (&**name, "x")).collect();
+    let reply = setup.several(setup.outsider, own.clone(), &many).await;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST);
+    assert!(message(&reply).contains("200"), "{}", message(&reply));
+    let reply = setup.several(setup.outsider, own, &many[..200]).await;
+    assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.text());
+
     setup.done().await;
 }

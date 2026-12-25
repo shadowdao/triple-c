@@ -85,15 +85,31 @@ async fn a_body_takes_no_more_than_was_counted_for_it() {
     let largest = secret(&"\\u0001".repeat(64 * 1024));
     let too_long = secret(&format!("\\n{}", "x".repeat(SECRET_BODY - 1024)));
     assert!(largest.len() <= SECRET_BODY && too_long.len() <= SECRET_BODY);
+    let several = |one: &str, count: usize| {
+        let all = vec![one; count].join(",");
+        Bytes::from(format!(r#"{{"scope":"user","variables":[{all}]}}"#))
+    };
+    let shortest = r#"{"variable":"","value":""}"#;
+    let shortest = several(shortest, SECRET_BODY / (shortest.len() + 1) - 2);
+    let longest = "x".repeat(SECRET_BODY / 200 - 40);
+    // One is there by then.
+    let longest: Vec<String> = (0..199)
+        .map(|n| format!(r#"{{"variable":"N{n}","value":"{longest}"}}"#))
+        .collect();
+    let longest = several(&longest.join(","), 1);
+    assert!(shortest.len() <= SECRET_BODY && longest.len() <= SECRET_BODY);
+    let (one, more) = ("/api/secrets", "/api/secrets/several");
     let cases = [
-        (too_long.clone(), 1, false, StatusCode::REQUEST_TIMEOUT),
-        (too_long, 1000, true, StatusCode::BAD_REQUEST),
-        (largest, 1000, true, StatusCode::CREATED),
+        (one, too_long.clone(), 1, false, StatusCode::REQUEST_TIMEOUT),
+        (one, too_long, 1000, true, StatusCode::BAD_REQUEST),
+        (one, largest, 1000, true, StatusCode::CREATED),
+        (more, shortest, 1000, true, StatusCode::BAD_REQUEST),
+        (more, longest, 1000, true, StatusCode::CREATED),
     ];
-    for (body, size, ends, expected) in cases {
+    for (path, body, size, ends, expected) in cases {
         let request = Request::builder()
             .method(Method::POST)
-            .uri("/api/secrets")
+            .uri(path)
             .header(header::ORIGIN, ORIGIN)
             .header(header::CONTENT_TYPE, "application/json")
             .header(header::COOKIE, format!("{COOKIE}={token}"));
@@ -110,8 +126,8 @@ async fn a_body_takes_no_more_than_was_counted_for_it() {
 
         let peak = PEAK.load(Relaxed) - before;
         assert_eq!(reply.status, expected, "{}", reply.text());
-        eprintln!("{expected}: {} KiB", peak / 1024);
-        assert!(peak < BODY * SECRET_BODY, "{expected}: {peak}");
+        eprintln!("{path} {expected}: {} KiB", peak / 1024);
+        assert!(peak < BODY * SECRET_BODY, "{path} {expected}: {peak}");
     }
     common::drop_test_db(pool).await;
 }

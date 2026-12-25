@@ -338,7 +338,8 @@ pub(super) fn check_version(given: &str, now: &str) -> Result<(), ApiError> {
     }
 }
 
-/// The secrets of a system: those that were chosen, and the required ones.
+/// The secrets of a system: those that were chosen, the required ones, and those that its
+/// owner has on all.
 pub async fn secrets(
     State(state): State<AppState>,
     user: CurrentUser,
@@ -358,7 +359,8 @@ pub async fn secrets(
             // Bedrock's four follow from its kind.
             "variable": variables.filter(|names| names.len() == 1).map(|names| names[0]),
             "value_set_by": secret.and_then(|s| s.value_set_by.as_ref()),
-            "required": secret.is_some_and(|s| s.required),
+            "required": secret.is_some_and(|s| s.terms.required),
+            "on_all_systems": secret.is_some_and(|s| s.terms.on_all_systems),
             "chosen": listed.chosen,
             "withheld": listed.withheld,
             "remark": listed.remark,

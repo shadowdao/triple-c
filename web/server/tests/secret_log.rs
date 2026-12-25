@@ -59,6 +59,31 @@ async fn the_log_holds_no_value() {
         let reply = client.send(Method::PUT, &path, Some(body)).await;
         assert_eq!(reply.status, status);
     }
+    // Also one that people see is in no line, and not when several come at once.
+    let several = |visible, more| {
+        let one = json!({ "variable": format!("SEVERAL_{visible}"), "value": MARKER });
+        json!({ "scope": "user", "visible": visible, "variables": [one, more] })
+    };
+    let another = json!({ "variable": "ANOTHER", "value": MARKER });
+    for (body, status) in [
+        (several(true, another.clone()), StatusCode::CREATED),
+        (several(false, another), StatusCode::CONFLICT),
+        (
+            several(false, json!({ "variable": MARKER })),
+            StatusCode::BAD_REQUEST,
+        ),
+    ] {
+        let path = "/api/secrets/several";
+        let reply = client.send(Method::POST, path, Some(body)).await;
+        assert_eq!(reply.status, status, "{}", reply.text());
+    }
+    let listed = client.get("/api/secrets").await;
+    assert_eq!(
+        listed.text().matches(MARKER).count(),
+        2,
+        "{}",
+        listed.text()
+    );
     let stored = state.secrets.get(first).await.unwrap();
     assert!(matches!(&stored, SecretValue::Env { value, .. } if value.as_str() == MARKER));
     tracing::info!("{stored:?}");

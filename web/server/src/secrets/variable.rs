@@ -14,9 +14,10 @@ pub enum VariableRule {
     Nobody,
 }
 
-/// `TMUX_TMPDIR` would hide a terminal from this service.
-const NOBODY: [&str; 5] = ["PATH", "HOME", "TERM", "TMUX", "TMUX_TMPDIR"];
-const NOBODY_PREFIXES: [&str; 3] = ["LD_", "TRIPLEC_", "TRIPLE_C_"];
+/// `TMUX_TMPDIR` would hide a terminal from this service. The page has these two lists
+/// as well, to say it before anything is sent: `static/variables.js`.
+pub const NOBODY: [&str; 5] = ["PATH", "HOME", "TERM", "TMUX", "TMUX_TMPDIR"];
+pub const NOBODY_PREFIXES: [&str; 3] = ["LD_", "TRIPLEC_", "TRIPLE_C_"];
 
 /// What the name of a variable must end in, after something else, for
 /// [`VariableRule::Anyone`]. Never add an ending such as `_URL`, `_HOST`,

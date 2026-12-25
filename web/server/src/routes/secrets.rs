@@ -1,8 +1,11 @@
-//! Secrets: listing them, and changing them. A value is only ever received:
-//! no response, error or activity entry holds one. Each change and its
+//! Secrets: listing them, and changing them. Values are received, and no error or
+//! activity entry holds one. The list alone has those that are visible, for whoever may
+//! use them. Each change and its
 //! activity entry share a transaction, which locks the user, then the team,
 //! then the secret.
 
+use std::collections::{HashSet, VecDeque};
+use std::fmt;
 use std::time::Instant;
 
 use anyhow::Context;
@@ -11,10 +14,14 @@ use axum::extract::State;
 use axum::http::{header, StatusCode};
 use axum::response::IntoResponse;
 use axum::Json;
+use chrono::Utc;
 use futures_util::{stream, StreamExt};
-use serde::Deserialize;
+use serde::de::{IgnoredAny, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer};
 use serde_json::{json, Value};
+use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
 use super::extract::{name, ApiJson, Id, Seen};
 use super::systems::check_version;
@@ -22,20 +29,31 @@ use crate::activity::{self, Entry, Outcome, Target};
 use crate::auth::{authorize_change_in_area, Access, Principal};
 use crate::error::ApiError;
 use crate::secrets::{
-    self, variable_rule, Scope, SecretValue, SecretView, VariableRule, CREDENTIAL_ENDINGS,
+    self, variable_rule, Listed, Scope, SecretStore, SecretValue, SecretView, Terms, VariableRule,
+    CREDENTIAL_ENDINGS, MAX_OWN,
 };
 use crate::teams::{self, TeamView};
-use crate::AppState;
+use crate::{injection, AppState};
 
 /// How many secrets of a list are read at once.
 const PAGE: usize = 100;
+/// A part of a list is sent once it is as long as this. One with a visible value makes it
+/// up to 24 KiB longer.
+const PART: usize = 64 * 1024;
+/// The most variables that can be added at once: as many as somebody may have.
+const MOST_AT_ONCE: usize = MAX_OWN as usize;
 
 /// Who asked for a list, and how far it has got.
 struct Listing {
     state: AppState,
     user: Principal,
     teams: Vec<TeamView>,
+    /// Those that were read and not sent yet.
+    waiting: VecDeque<Listed>,
     last: Option<SecretView>,
+    has_begun: bool,
+    /// Whether there is nothing more to read.
+    is_read: bool,
     is_done: bool,
 }
 
@@ -45,24 +63,51 @@ impl Listing {
         if self.is_done {
             return Ok(None);
         }
-        let Listing { user, teams, .. } = self;
-        let last = self.last.as_ref();
-        let page = secrets::for_user(&self.state.pool, user, teams, last, PAGE as i64).await?;
+        if self.waiting.is_empty() && !self.is_read {
+            let (user, last) = (&self.user, self.last.as_ref());
+            let (pool, count) = (&self.state.pool, PAGE as i64);
+            let page = secrets::for_user(pool, user, &self.teams, last, count, Utc::now()).await?;
+            self.is_read = page.len() < PAGE;
+            self.last = page.last().map(|listed| listed.secret.clone());
+            self.waiting = page.into();
+        }
         let mut text = String::new();
-        for (n, secret) in page.iter().enumerate() {
-            text.push(if n == 0 && last.is_none() { '[' } else { ',' });
-            text.push_str(&shown(secret).to_string());
+        while text.len() < PART {
+            let Some(listed) = self.waiting.pop_front() else {
+                break;
+            };
+            text.push(if self.has_begun { ',' } else { '[' });
+            self.has_begun = true;
+            text.push_str(&self.shown(&listed).await?.to_string());
         }
-        self.is_done = page.len() < PAGE;
-        if self.is_done {
-            text.push_str(if text.is_empty() && last.is_none() {
-                "[]"
-            } else {
-                "]"
-            });
+        if self.waiting.is_empty() && self.is_read {
+            self.is_done = true;
+            text.push_str(if self.has_begun { "]" } else { "[]" });
         }
-        self.last = page.into_iter().last();
         Ok(Some(text))
+    }
+
+    /// What whoever asked sees of it: the value too, if it is visible and they may use
+    /// the secret.
+    async fn shown(&self, listed: &Listed) -> anyhow::Result<Value> {
+        let secret = &listed.secret;
+        let mut shown = shown(secret);
+        shown["can_use"] = listed.can_use.into();
+        shown["systems"] = json!(listed.systems);
+        if secret.terms.visible && listed.can_use {
+            let found = self.state.secrets.visible(secret.id, secret.version).await;
+            shown["value"] = match found {
+                Ok(Some(SecretValue::Env { value, .. })) => value.as_str().into(),
+                // It was changed since it was read.
+                Ok(_) => Value::Null,
+                Err(error) if error.is::<sqlx::Error>() => return Err(error),
+                Err(error) => {
+                    tracing::warn!("a visible value is not shown: {error:#}");
+                    Value::Null
+                }
+            };
+        }
+        Ok(shown)
     }
 }
 
@@ -78,7 +123,10 @@ pub async fn list(
         state,
         user,
         teams,
+        waiting: VecDeque::new(),
         last: None,
+        has_begun: false,
+        is_read: false,
         is_done: false,
     };
     // Here a failure can still be told.
@@ -128,6 +176,10 @@ pub struct New {
     name: String,
     #[serde(default)]
     required: bool,
+    #[serde(default)]
+    visible: bool,
+    #[serde(default)]
+    on_all_systems: bool,
     value: SecretValue,
 }
 
@@ -139,10 +191,16 @@ pub async fn create(
     let scope = scope(new.scope, new.team_id, &user)?;
     let name = name(&new.name)?;
     new.value.check()?;
+    let terms = Terms {
+        required: new.required,
+        visible: new.visible,
+        on_all_systems: new.on_all_systems,
+    };
+    terms.check(scope, new.value.kind(), Some(&new.value))?;
     let mut tx = state.pool.begin().await.context("cannot create a secret")?;
     let actor = authorize_change_in_area(&mut tx, &user, Access::SignedIn, None).await?;
     secrets::require_writer(&mut tx, &actor, scope).await?;
-    if new.required {
+    if terms.required {
         may_set_required(&actor, scope)?;
     }
     may_set_variable(&actor, scope, &new.value.meta())?;
@@ -152,23 +210,163 @@ pub async fn create(
         &state.secrets,
         scope,
         &name,
-        new.required,
+        terms,
         &new.value,
         &actor,
     )
     .await?;
+    check_on_all(&mut tx, scope, terms).await?;
     let detail = values(&secret);
     activity::record(&mut tx, entry(actor, "create_secret", &secret, detail)).await?;
     tx.commit().await.context("cannot create a secret")?;
     Ok((StatusCode::CREATED, Json(shown(&secret))))
 }
 
+/// Fails if the secret that was just saved there is on all systems and in the way of
+/// another that is.
+async fn check_on_all(
+    tx: &mut Transaction<'_, Postgres>,
+    scope: Scope,
+    terms: Terms,
+) -> Result<(), ApiError> {
+    match scope {
+        Scope::User(owner) if terms.on_all_systems => injection::check_on_all(tx, owner).await,
+        _ => Ok(()),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Variable {
+    variable: String,
+    value: Zeroizing<String>,
+}
+
+/// Several variables, whose names are also those of the secrets.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Several {
+    scope: ScopeName,
+    team_id: Option<Uuid>,
+    #[serde(default)]
+    required: bool,
+    #[serde(default)]
+    visible: bool,
+    #[serde(default)]
+    on_all_systems: bool,
+    #[serde(deserialize_with = "one_too_many")]
+    variables: Vec<Variable>,
+}
+
+/// Keeps no more than one above [`MOST_AT_ONCE`], which is enough to refuse them: many
+/// short ones would take more memory than is counted for a body.
+fn one_too_many<'de, D: Deserializer<'de>>(list: D) -> Result<Vec<Variable>, D::Error> {
+    struct Bounded;
+    impl<'de> Visitor<'de> for Bounded {
+        type Value = Vec<Variable>;
+
+        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            f.write_str("a list of variables")
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut list: A) -> Result<Self::Value, A::Error> {
+            let mut kept = Vec::new();
+            while kept.len() <= MOST_AT_ONCE {
+                match list.next_element()? {
+                    Some(one) => kept.push(one),
+                    None => return Ok(kept),
+                }
+            }
+            while list.next_element::<IgnoredAny>()?.is_some() {}
+            Ok(kept)
+        }
+    }
+    list.deserialize_seq(Bounded)
+}
+
+/// Adds all of them or none. That is one change, with one entry: one for each would let
+/// nobody add more than 30.
+pub async fn create_several(
+    State(state): State<AppState>,
+    user: Principal,
+    ApiJson(new): ApiJson<Several>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let context = "cannot create several secrets";
+    let scope = scope(new.scope, new.team_id, &user)?;
+    let terms = Terms {
+        required: new.required,
+        visible: new.visible,
+        on_all_systems: new.on_all_systems,
+    };
+    let given = checked(new.variables, scope, terms)?;
+    let mut tx = state.pool.begin().await.context(context)?;
+    let actor = authorize_change_in_area(&mut tx, &user, Access::SignedIn, None).await?;
+    secrets::require_writer(&mut tx, &actor, scope).await?;
+    if terms.required {
+        may_set_required(&actor, scope)?;
+    }
+    for (_, value) in &given {
+        may_set_variable(&actor, scope, &value.meta())?;
+    }
+    state.activity_limit.change(actor.id(), Instant::now())?;
+    let store = &state.secrets;
+    let added = secrets::insert_several(&mut tx, store, scope, terms, &given, &actor).await?;
+    check_on_all(&mut tx, scope, terms).await?;
+    activity::record(&mut tx, entry_of_several(actor, scope, terms, &added)).await?;
+    tx.commit().await.context(context)?;
+    let added = added.iter().map(shown).collect();
+    Ok((StatusCode::CREATED, Json(added)))
+}
+
+/// The variables with their names, if all of them will do. An error says which one does
+/// not by its number: what is there instead of a name can be a part of a value.
+fn checked(
+    variables: Vec<Variable>,
+    scope: Scope,
+    terms: Terms,
+) -> Result<Vec<(String, SecretValue)>, ApiError> {
+    if variables.is_empty() || variables.len() > MOST_AT_ONCE {
+        return Err(ApiError::Invalid(format!(
+            "variables must be at least one and at most {MOST_AT_ONCE}"
+        )));
+    }
+    let mut names = HashSet::new();
+    let mut checked = Vec::with_capacity(variables.len());
+    for (index, Variable { variable, value }) in variables.into_iter().enumerate() {
+        let name = variable.clone();
+        let value = SecretValue::Env { variable, value };
+        let upper = name.to_ascii_uppercase();
+        let is_good = value
+            .check()
+            .and_then(|()| terms.check(scope, value.kind(), Some(&value)))
+            // A terminal gets only one of them, whichever case they are written in.
+            .and_then(|()| match names.contains(&upper) {
+                true => Err(ApiError::Invalid(format!(
+                    "the variable {upper} is there twice"
+                ))),
+                false => Ok(()),
+            });
+        is_good.map_err(|error| match error {
+            ApiError::Invalid(reason) => {
+                ApiError::Invalid(format!("number {}: {reason}", index + 1))
+            }
+            other => other,
+        })?;
+        names.insert(upper);
+        checked.push((name, value));
+    }
+    Ok(checked)
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Change {
     name: String,
-    /// Stays as it is if absent, and so does the value.
+    /// Stays as it is if absent, and so do the next three.
     required: Option<bool>,
+    /// A hidden value becomes visible only together with a new one.
+    visible: Option<bool>,
+    on_all_systems: Option<bool>,
     value: Option<SecretValue>,
     /// These two cannot change. They may be repeated.
     scope: Option<ScopeName>,
@@ -204,11 +402,21 @@ pub async fn update(
     if let Some(given) = &change.version {
         check_version(given, &old.version.to_string())?;
     }
-    let required = change.required.unwrap_or(old.required);
-    if required != old.required {
+    let terms = Terms {
+        required: change.required.unwrap_or(old.terms.required),
+        visible: change.visible.unwrap_or(old.terms.visible),
+        on_all_systems: change.on_all_systems.unwrap_or(old.terms.on_all_systems),
+    };
+    let value = change.value.as_ref();
+    terms.check(old.scope, &old.kind, value)?;
+    if terms.required != old.terms.required {
         may_set_required(&actor, old.scope)?;
     }
-    let value = change.value.as_ref();
+    if terms.visible && !old.terms.visible && value.is_none() {
+        return Err(ApiError::Invalid(
+            "a hidden value becomes visible only when it is entered again".into(),
+        ));
+    }
     let meta = value.map_or_else(|| old.meta.clone(), SecretValue::meta);
     if value.is_some() {
         may_set_variable(&actor, old.scope, &old.meta)?;
@@ -218,29 +426,21 @@ pub async fn update(
         let is_for_other = ["variable", "host"]
             .iter()
             .any(|of| meta[of] != old.meta[of]);
-        if old.required && is_for_other && !actor.is_admin() {
+        if old.terms.required && is_for_other && !actor.is_admin() {
             return Err(ApiError::Refused(
                 "an admin must change the variable or host of a required secret".into(),
             ));
         }
     }
-    if value.is_none() && name == old.name && required == old.required {
+    if value.is_none() && name == old.name && terms == old.terms {
         return Ok(StatusCode::NO_CONTENT);
     }
     state.activity_limit.change(actor.id(), Instant::now())?;
-    secrets::update(
-        &mut tx,
-        &state.secrets,
-        &old,
-        &name,
-        required,
-        value,
-        &actor,
-    )
-    .await?;
+    secrets::update(&mut tx, &state.secrets, &old, &name, terms, value, &actor).await?;
+    check_on_all(&mut tx, old.scope, terms).await?;
     let new = SecretView {
         name,
-        required,
+        terms,
         meta,
         ..old.clone()
     };
@@ -272,6 +472,43 @@ pub async fn delete(
     activity::record(&mut tx, entry(actor, "delete_secret", &secret, detail)).await?;
     tx.commit().await.context("cannot delete a secret")?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// The entry for several that `actor` has added. As in [`entry`], what somebody calls
+/// their own is not for admins.
+fn entry_of_several(actor: Principal, scope: Scope, terms: Terms, added: &[SecretView]) -> Entry {
+    let count = added.len();
+    let (label, detail) = match scope {
+        Scope::User(_) => (
+            "a user's own secrets".into(),
+            json!({ "kind": "env", "count": count }),
+        ),
+        Scope::Global | Scope::Team(_) => {
+            let each = added.iter();
+            let each = each.map(|secret| json!({ "id": secret.id, "name": secret.name }));
+            let detail = json!({
+                "scope": scope.name(),
+                "team_id": scope.team_id(),
+                "kind": "env",
+                "required": terms.required,
+                "visible": terms.visible,
+                "secrets": each.collect::<Vec<_>>(),
+            });
+            let s = if count == 1 { "" } else { "s" };
+            (format!("{count} shared variable{s}"), detail)
+        }
+    };
+    Entry {
+        actor: actor.into(),
+        action: "create_secrets",
+        target: Some(Target {
+            kind: "secret",
+            id: None,
+            label,
+        }),
+        result: Outcome::Ok,
+        detail,
+    }
 }
 
 /// Whether `actor` may say if a secret there is required, given that they may
@@ -315,7 +552,9 @@ fn shown(secret: &SecretView) -> Value {
         "kind": secret.kind,
         "name": secret.name,
         "meta": secret.meta,
-        "required": secret.required,
+        "required": secret.terms.required,
+        "visible": secret.terms.visible,
+        "on_all_systems": secret.terms.on_all_systems,
         "version": secret.version.to_string(),
         "updated_at": secret.updated_at.to_rfc3339(),
         "can_manage": secret.can_manage,
@@ -330,7 +569,8 @@ fn values(secret: &SecretView) -> Value {
         "kind": secret.kind,
         "name": secret.name,
         "meta": secret.meta,
-        "required": secret.required,
+        "required": secret.terms.required,
+        "visible": secret.terms.visible,
     })
 }
 

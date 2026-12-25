@@ -399,6 +399,9 @@ fn body_for(method: &Method, path: &str) -> Value {
             let value = json!({ "env": { "variable": "NOTE", "value": "a" } });
             json!({ "scope": "user", "name": "New", "value": value })
         }
+        ("POST", "/api/secrets/several") => {
+            json!({ "scope": "user", "variables": [{ "variable": "A", "value": "a" }] })
+        }
         ("POST", "/api/backends") => json!({
             "scope": "user", "kind": "ollama", "name": "New", "address": "http://127.0.0.1:1",
             "model": "m",

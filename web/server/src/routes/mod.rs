@@ -318,6 +318,16 @@ pub fn table() -> Vec<Route> {
         },
         Route {
             area: Some(Area::Secrets),
+            body_limit: SECRET_BODY,
+            ..route(
+                Method::POST,
+                "/api/secrets/several",
+                Access::SignedIn,
+                post(secrets::create_several),
+            )
+        },
+        Route {
+            area: Some(Area::Secrets),
             object: true,
             body_limit: SECRET_BODY,
             ..route(

@@ -65,6 +65,7 @@ const OF_AREAS: [(&str, &[&str]); 7] = [
         &[
             "GET /api/secrets",
             "POST /api/secrets",
+            "POST /api/secrets/several",
             "PUT /api/secrets/{id}",
             "DELETE /api/secrets/{id}",
         ],
@@ -1377,4 +1378,37 @@ async fn revoking_waits_for_a_change_that_is_under_way() {
     // It has the connection of the handler.
     drop(router);
     common::drop_test_db(pool).await;
+}
+
+/// A program uses no secret, and so is shown no value, whatever its areas are. It may
+/// make one visible for those who do.
+#[tokio::test]
+async fn a_token_sees_no_value() {
+    let setup = Setup::new().await;
+    let program = setup.program(&ALL_AREAS).await;
+    let mut body = secret("global", None, "seen", "NOTE");
+    body["visible"] = true.into();
+    id_of(&program.send(Method::POST, "/api/secrets", Some(body)).await);
+    let several = json!({
+        "scope": "global", "visible": true,
+        "variables": [{ "variable": "OTHER", "value": "a" }],
+    });
+    let made = program.send(Method::POST, "/api/secrets/several", Some(several));
+    assert_eq!(made.await.status, StatusCode::CREATED);
+
+    let of_the_admin = setup.admin.get("/api/secrets").await.json();
+    let of_the_program = program.get("/api/secrets").await.json();
+    for index in [0, 1] {
+        assert_eq!(of_the_admin[index]["value"], "a");
+        assert_eq!(of_the_program[index]["visible"], true);
+        assert_eq!(of_the_program[index]["can_use"], false);
+        assert_eq!(of_the_program[index].get("value"), None);
+    }
+    let own = json!({ "scope": "user", "variables": [{ "variable": "A", "value": "a" }] });
+    let reply = program
+        .send(Method::POST, "/api/secrets/several", Some(own))
+        .await;
+    assert_not_in_area(&reply, "one's own");
+
+    setup.finish().await;
 }

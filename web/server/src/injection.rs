@@ -1,7 +1,7 @@
 //! Which secrets a new terminal is given, and what becomes of them there.
 //!
-//! The owner chooses secrets for each system; required ones come by
-//! themselves. What was chosen is only a wish: at the start of each terminal
+//! The owner chooses secrets for each system; required ones, and those of their own
+//! that they want on all of their systems, come by themselves. What was chosen is only a wish: at the start of each terminal
 //! the database is asked what the owner may use at that moment. The same holds
 //! for the backend, which decides whether what signs Claude in is given at all.
 //!
@@ -225,12 +225,14 @@ struct Beside<'a> {
 const ROUNDS: usize = 3;
 
 /// Where one comes among those that are in each other's way: the owner's own
-/// first, then a global one, then a team's, and among equals the first by name.
-fn rank(secret: &SecretView) -> (u8, &str, Uuid) {
+/// first, then a global one, then a team's, and among equals the first by name. Of the
+/// owner's own, those that were chosen for this system come before those that are on all.
+fn rank<'a>(secret: &'a SecretView, chosen: &[Uuid]) -> (u8, &'a str, Uuid) {
     let of_scope = match secret.scope {
-        Scope::User(_) => 0,
-        Scope::Global => 1,
-        Scope::Team(_) => 2,
+        Scope::User(_) if chosen.contains(&secret.id) => 0,
+        Scope::User(_) => 1,
+        Scope::Global => 2,
+        Scope::Team(_) => 3,
     };
     (of_scope, &secret.name, secret.id)
 }
@@ -284,8 +286,11 @@ async fn judge_once(
     }
     let chosen = chosen(&state.pool, system).await?;
     let mut wanted = secrets::usable_by(&state.pool, owner, now).await?;
-    wanted.retain(|secret| secret.required || chosen.contains(&secret.id));
-    wanted.sort_by(|a, b| rank(a).cmp(&rank(b)));
+    wanted.retain(|secret| {
+        let is_everywhere = secret.terms.required || secret.terms.on_all_systems;
+        is_everywhere || chosen.contains(&secret.id)
+    });
+    wanted.sort_by(|a, b| rank(a, &chosen).cmp(&rank(b, &chosen)));
 
     let mut listed = Vec::new();
     // The variables, in capitals, and the logins for git so far.
@@ -680,17 +685,35 @@ pub async fn choose(
             secret.name
         )));
     }
-    for (index, one) in chosen.iter().enumerate() {
-        for other in &chosen[index + 1..] {
+    if let Some(why) = first_clash(&chosen) {
+        return Err(ApiError::Conflict(format!("{why}; choose one of them")));
+    }
+    Ok(chosen)
+}
+
+/// Fails as a conflict if two of the user's own secrets that are on all of their systems
+/// are in each other's way: one of them would be given to none. Call it after such a
+/// one was saved, in the same transaction, which must hold the user's row.
+pub async fn check_on_all(tx: &mut Transaction<'_, Postgres>, owner: Uuid) -> Result<(), ApiError> {
+    let on_all = secrets::on_all_systems(tx, owner).await?;
+    match first_clash(&on_all) {
+        Some(why) => Err(ApiError::Conflict(format!(
+            "{why}; only one of them can be on all systems"
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// Which two of these are in each other's way, and what about.
+fn first_clash(secrets: &[SecretView]) -> Option<String> {
+    for (index, one) in secrets.iter().enumerate() {
+        for other in &secrets[index + 1..] {
             if let Some(why) = clash(one, other) {
-                let (one, other) = (&one.name, &other.name);
-                return Err(ApiError::Conflict(format!(
-                    "\"{one}\" and \"{other}\" {why}; choose one of them"
-                )));
+                return Some(format!("\"{}\" and \"{}\" {why}", one.name, other.name));
             }
         }
     }
-    Ok(chosen)
+    None
 }
 
 /// What two secrets are in each other's way about.
