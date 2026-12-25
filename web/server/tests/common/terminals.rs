@@ -269,7 +269,7 @@ impl Fake {
                 assert!(script.contains("/workspace /home/claude"), "{script}");
                 return (String::new(), tmux.read_only.into());
             }
-            ["timeout", "-k", "1", "6", "sh", "-c", script, "triple-c-look", messages] => {
+            ["timeout", "-k", "1", "6", "sh", "-c", script, "triple-c-look", messages, _] => {
                 match messages {
                     "on" => tmux.is_quiet = false,
                     "off" => tmux.is_quiet = true,
