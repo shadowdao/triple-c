@@ -1224,11 +1224,12 @@ or iPad they work only in the installed app.
   can be too much for a locked screen as well. **Settings** > **Names in notifications** leaves out the names
   of terminals and systems, and an admin can enforce that for everybody. A terminal is called what it was
   named when it was opened, whatever renames it on the system. The service forgets that when it restarts:
-  of terminals that were open then it says "A terminal on notebook". Open a new one to have its name again.
+  of terminals that were open then it says "A terminal on notebook". So it is after a system was away for more
+  than 24 hours. Open a new one to have its name again.
 - **Whoever signs out is told nothing more in that browser**, also of what was on its way in the service.
   The same goes for all devices of somebody whom an admin signs out or blocks, or whose account here is
   deleted. A session that only runs out ends nothing: that would be every night. Signing out ends it also
-  then, as long as the browser has the cookie of that session, which proves that it is no stranger.
+  then, as long as the browser has the cookie of that session.
   Without it only the browser itself gives up its address, and the service forgets it when the push service
   next says so. Without a visit from that browser it ends after 60 days. What the push service has already
   cannot be taken back; it keeps it for 10 minutes at most.
