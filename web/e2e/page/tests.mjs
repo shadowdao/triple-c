@@ -189,6 +189,21 @@ const isSecret = async (page, input) => {
   check((await input.inputValue()) === "", "it stays in a page that is left");
 };
 
+// Of API tokens.
+const levelOf = (page, area) => page.getByRole("combobox", { name: area, exact: true });
+const tokenIn = (page) => page.locator("code").textContent();
+// What a program with this token is answered, which has no session.
+const useToken = async (token, path = "/api/token") => {
+  const { SERVICE_HOST: host = "127.0.0.1", SERVICE_PORT: port } = process.env;
+  const answer = await fetch(`http://${host}:${port}${path}`, { headers: { authorization: `Bearer ${token}` } });
+  return { status: answer.status, body: await answer.json() };
+};
+// Nothing sticks out at the sides.
+const fitsIn = async (page, width) => {
+  const wide = await page.evaluate(() => document.documentElement.scrollWidth);
+  check(wide <= width, `the page is ${wide} wide, and the screen ${width}`);
+};
+
 const formWith = (page, name) => page.locator("form", { has: button(page, name) });
 const fill = async (place, values) => {
   for (const [name, value] of Object.entries(values)) await field(place, name).fill(String(value));
@@ -1899,6 +1914,12 @@ const TESTS = {
     await sees(shared, "This page is for administrators, and you are not one.");
     check(!(await shared.getByText("For everybody").isVisible()), "it shows backends");
     await shared.close();
+    for (const part of ["#tokens", "#new-token"]) {
+      const tokens = await open(part, false, "/admin");
+      await sees(tokens, "This page is for administrators, and you are not one.");
+      check((await tokens.locator("#systems form, #systems .part").count()) === 0, `${part} shows something`);
+      await tokens.close();
+    }
     // Nor is the form for a new platform there, not even for a moment.
     const isEmpty = async (one, what) => {
       check((await one.locator("#systems form").count()) === 0, `${what} has a form`);
@@ -3042,7 +3063,219 @@ const TESTS = {
         check(!isCut && left >= 0 && right <= width, `"${name}" is from ${left} to ${right} of ${width} (${size})`);
       }
       const tops = await links.evaluateAll((all) => new Set(all.map((one) => one.offsetTop)).size);
-      check(size !== "" || tops === 1, `the menu takes ${tops} lines at ${width}`);
+      check(size !== "" || tops <= (width === 320 ? 2 : 1), `the menu takes ${tops} lines at ${width}`);
+    }
+  },
+
+  async an_api_token_is_made_shown_once_and_revoked(world) {
+    const { way, api, context } = world;
+    await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+    const page = await openAsAdmin(world, "#tokens");
+    await isAt(page, "API tokens");
+    check((await page.locator('#parts a[aria-current="page"]').textContent()) === "API tokens", "the menu says another part");
+    await sees(page, "There are none yet.");
+    await page.getByRole("link", { name: "Make a token" }).click();
+    await isAt(page, "New API token");
+    const save = button(page, "Make the token");
+    await save.click();
+    await mustFill(field(page, "Name"));
+    const name = "<b>terraform</b>";
+    await field(page, "Name").fill(name);
+    await save.click();
+    await sees(page, "The token was not made: choose what it may do, in one area at least.");
+    await field(page, "Days").fill("366");
+    await save.click();
+    await mustFill(field(page, "Days"));
+    check(count(way, "POST", "/api/tokens") === 0, "it was sent");
+
+    // Each area says what it reaches, also to who only hears it.
+    for (const [area, words] of [
+      ["Platforms", /new and rebuilt systems.*own secrets/],
+      ["Activity", /email and IP addresses.*backends/],
+      ["Users", /no administrator/],
+      ["Teams", /secrets and backends/],
+    ]) {
+      const said = await levelOf(page, area).evaluate((one) => one.ariaDescription);
+      check(words.test(said), `${area}: ${said}`);
+      await sees(page, said);
+    }
+    check(String(await optionsOf(levelOf(page, "Activity"))) === "Nothing,Read", "the log can be changed");
+    // With the keys alone.
+    await field(page, "Days").fill("20");
+    await levelOf(page, "Teams").focus();
+    await page.keyboard.press("End");
+    await levelOf(page, "Activity").focus();
+    await page.keyboard.press("ArrowDown");
+    await page.keyboard.press("Tab");
+    await hasFocus(page, "Make the token");
+    await isRead(page);
+    await page.keyboard.press("Enter");
+    await sees(page, `${name} was made`);
+    await hasFocus(page, "Copy");
+    const areas = [
+      { area: "teams", change: true },
+      { area: "activity", change: false },
+    ];
+    const sentOnce = bodies(way, "POST", "/api/tokens");
+    check(JSON.stringify(sentOnce) === JSON.stringify([{ name, areas, days: 20 }]), JSON.stringify(sentOnce));
+
+    const token = await tokenIn(page);
+    const used = await useToken(token);
+    check(used.status === 200 && JSON.stringify(used.body.areas) === JSON.stringify(areas), JSON.stringify(used));
+    const kept = await page.evaluate(() => [localStorage, sessionStorage, history.state].map((one) => JSON.stringify(one)).join() + location.href);
+    check(!kept.includes(token), "the browser keeps it");
+    await button(page, "Copy").click();
+    await sees(page, "Copied.");
+    check((await page.evaluate(() => navigator.clipboard.readText())) === token, "something else was copied");
+    // A browser that does not let the page copy.
+    await page.evaluate(() => (navigator.clipboard.writeText = () => Promise.reject(new Error("no"))));
+    await button(page, "Copy").click();
+    await sees(page, "It could not be copied. It is selected now");
+    check((await page.evaluate(() => String(getSelection()))) === token, "it is not selected");
+
+    // A browser may keep the page as it is when it is left.
+    await page.evaluate(() => window.dispatchEvent(new Event("pagehide")));
+    await isNowhere(page, token);
+    await sees(page, "It is not shown any more.");
+    check(!(await button(page, "Copy").isVisible()), "nothing can be copied");
+
+    await page.getByRole("link", { name: "Show the tokens" }).click();
+    await isAt(page, "API tokens");
+    await sees(page, "Can change teams. Can read activity.");
+    await sees(page, name);
+    await sees(page, "Last used on");
+    await page.goBack();
+    await isAt(page, "New API token");
+    await isNowhere(page, token);
+    check((await field(page, "Name").inputValue()) === "", "the form has what was entered before");
+    await page.goto(`${way.origin}/terminal`);
+    await page.goBack();
+    await isAt(page, "New API token");
+    await isNowhere(page, token);
+
+    // Another one, left by the page's own ways.
+    await field(page, "Name").fill("two");
+    await levelOf(page, "Limits").selectOption("Read");
+    await save.click();
+    await sees(page, "two was made");
+    const second = await tokenIn(page);
+    await page.locator("#parts").getByRole("link", { name: "API tokens" }).click();
+    await isAt(page, "API tokens");
+    await isNowhere(page, second);
+
+    const [{ id }] = (await api("GET", "/api/tokens")).filter((one) => one.name === name);
+    const revoke = button(page, `Revoke ${name}`);
+    await revoke.click();
+    await sees(page, "Whatever uses it is refused from then on.");
+    await button(dialog(page), "Cancel").click();
+    check(count(way, "DELETE", `/api/tokens/${id}`) === 0, "it was not asked");
+    await hasFocus(page, "Revoke");
+    await revoke.click();
+    await button(dialog(page), "Revoke it").click();
+    await until("it is gone", async () => (await revoke.count()) === 0);
+    check(count(way, "DELETE", `/api/tokens/${id}`) === 1, "it was not sent once");
+    check((await useToken(token)).status === 401, "it still works");
+    check((await useToken(second)).status === 200, "the other one is gone too");
+    // Somebody else was quicker.
+    await button(page, "Revoke two").click();
+    const [{ id: last }] = await api("GET", "/api/tokens");
+    await api("DELETE", `/api/tokens/${last}`);
+    await button(dialog(page), "Revoke it").click();
+    await sees(page, "There are none yet.");
+  },
+
+  async an_api_token_is_made_once_whatever_becomes_of_the_answer(world) {
+    const { way, api } = world;
+    way.session = process.env.ADMIN_SESSION;
+    const page = await openStill(world, "/admin#new-token");
+    await isAt(page, "New API token");
+    const save = button(page, "Make the token");
+    const enter = async () => {
+      await field(page, "Name").fill("pipeline");
+      await levelOf(page, "Users").selectOption("Read");
+    };
+    await enter();
+    const refuse = (status, error) => (way.meddle = ({ method }) => (method === "POST" ? { status, body: { error } } : undefined));
+    refuse(403, "forbidden");
+    await countsLater(page, way, save, "POST /api/tokens");
+    await sees(page, "The token was not made: you are not an administrator any more");
+    way.meddle = ({ method }) => (method === "POST" ? { status: 504, body: "a proxy's" } : undefined);
+    await countsLater(page, way, save, "POST /api/tokens");
+    await sees(page, "It is not known whether the token was made: the service answered 504. If it is in the list");
+    check((await field(page, "Name").inputValue()) === "pipeline", "what was entered is gone");
+    way.meddle = () => undefined;
+    check((await api("GET", "/api/tokens")).length === 0, "there is a token");
+    await countsLater(page, way, save, "POST /api/tokens");
+    await sees(page, "pipeline was made");
+    check((await api("GET", "/api/tokens")).length === 1, "there is not one token");
+
+    const list = await openStill(world, "/admin#tokens");
+    const [{ id }] = await api("GET", "/api/tokens");
+    await button(list, "Revoke pipeline").click({ isAtOnce: true });
+    const revoke = button(dialog(list), "Revoke it");
+    await isDropped(list, way, revoke);
+    await countsLater(list, way, revoke, `DELETE /api/tokens/${id}`);
+    await sees(list, "There are none yet.");
+  },
+
+  async the_list_of_api_tokens_says_how_long_each_works(world) {
+    const { way } = world;
+    const inDays = (days) => new Date(Date.now() + days * 24 * 3600 * 1000).toISOString();
+    const token = (name, works_until, ends_at, works, more = {}) => ({
+      id: `00000000-0000-4000-8000-${String(name.length).padStart(12, "0")}`,
+      name,
+      areas: [{ area: "secrets", change: true }, { area: "users", change: true }, { area: "limits", change: false }],
+      made_by: { id: "00000000-0000-4000-8000-000000000001", label: "Lea" },
+      created_at: inDays(-40),
+      ends_at: inDays(ends_at),
+      last_used_at: null,
+      last_used_from: null,
+      works_until: inDays(works_until),
+      works,
+      ...more,
+    });
+    const WIDE = "a-name-without-any-space-".repeat(4);
+    const all = [
+      token("a", 14.1, 14.1, true, { last_used_at: inDays(-1), last_used_from: "192.0.2.7" }),
+      token("bb", 13.9, 13.9, true),
+      token("ccc", 5, 90, true),
+      token("dddd", -1, -1, false),
+      token("eeeee", -2, 50, false),
+      token("ffffff", 20, 50, false),
+      token(WIDE, 200, 200, true),
+    ];
+    way.meddle = ({ path }) => (path === "/api/tokens" ? () => JSON.stringify(all) : undefined);
+    const page = await openAsAdmin(world, "#tokens");
+    await isAt(page, "API tokens");
+    const rowOf = (name) => page.locator(".row", { has: button(page, `Revoke ${name}`) });
+    for (const [name, words, isMarked] of [
+      ["a", /^Works until (?!.*longer).*\.$/, false],
+      ["bb", /^Works until (?!.*longer).*\.$/, true],
+      ["ccc", /Works until .*, and longer if Lea signs in again\.$/, true],
+      ["dddd", /^Ended on /, true],
+      ["eeeee", /^Has not worked since .*: Lea has not signed in for too long\. It works again after a sign-in\.$/, true],
+      ["ffffff", /^Does not work: Lea is no administrator any more\.$/, true],
+      [WIDE, /^Works until /, false],
+    ]) {
+      const row = rowOf(name);
+      await row.waitFor();
+      const said = await row.locator(".until").textContent();
+      check(words.test(said), `${name}: ${said}`);
+      const has = await row.locator(".until").evaluate((one) => one.classList.contains("why"));
+      check(has === isMarked, `${name} is ${has ? "" : "not "}marked`);
+    }
+    const first = await rowOf("a").textContent();
+    check(/Can change secrets and users\. Can read limits\./.test(first), first);
+    check(/Made by Lea on .*Last used on .* from 192\.0\.2\.7\./.test(first), first);
+    check(/Never used\./.test(await rowOf("bb").textContent()), "it was used");
+    for (const part of ["#tokens", "#new-token"]) {
+      await page.goto(`${way.origin}/admin${part}`);
+      await isAt(page, part === "#tokens" ? "API tokens" : "New API token");
+      for (const [width, size] of [[320, ""], [390, ""], [320, "200%"]]) {
+        await page.setViewportSize({ width, height: 800 });
+        await page.evaluate((value) => (document.documentElement.style.fontSize = value), size);
+        await fitsIn(page, width);
+      }
     }
   },
 

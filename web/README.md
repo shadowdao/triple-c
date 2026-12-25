@@ -442,13 +442,15 @@ are refused as `forbidden`. At the end, `unset TCW_COOKIE` and sign out on the p
 
 ### The page for admins
 
-Admins have a link **Admin** at the top of the page, which leads to `/admin`. It has four parts:
+Admins have a link **Admin** at the top of the page, which leads to `/admin`. It has five parts:
 
 - **Platforms**: how each is set up and used, whether Proxmox answers, what the last check found, and
   what needs a look. Platforms and their sizes are added, changed and deleted here.
 - **Limits**: what users may have, for everybody, for the members of a group and for one user.
 - **Backends**: those [for everybody and for teams](#backends-ollama-and-litellm-instead-of-claude).
 - **All systems**: whose they are and what they do, with *Stop*, *Delete* and *Forget*.
+- **API tokens**: those of [programs](#api-tokens-for-programs), with who made each, what it may do, its last
+  use and how long it works, which is marked when it is less than 14 days. They are made and revoked here.
 
 Whoever is no admin is only told that the page is for admins: the API decides that, not the page. The
 page looks again by itself only while something is under way, and for some minutes at most, because
@@ -491,7 +493,8 @@ and backends, and tokens themselves. What is not in a token's areas is refused w
   so nobody with a stolen one can keep the admins from revoking it. A token cannot unblock anybody: only an
   admin can.
 
-To make a token, with `tcw` from [above](#block-a-user) and for 1 to 365 days:
+Tokens are made in **Admin > API tokens**, for 1 to 365 days. The value is shown once, with *Copy*, and is
+gone when you leave the page. Or with `tcw` from [above](#block-a-user):
 
 ```sh
 tcw -X POST -H 'Content-Type: application/json' "$TCW_URL/api/tokens" -d \
