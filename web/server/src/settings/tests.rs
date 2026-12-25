@@ -1,3 +1,5 @@
+use std::os::unix::fs::{symlink, PermissionsExt};
+use std::path::PathBuf;
 use std::process::Command;
 
 use super::*;
@@ -124,8 +126,10 @@ fn instructions_add_up() {
             part("system", Source::System, false),
         ];
         assert_eq!(applied.instructions, expected);
+        assert_eq!(applied.instructions(), "wide\n\nuser\n\nsystem");
+        // Another file has them, or they would push somebody else's out.
         let file: Value = serde_json::from_str(&applied.file()).unwrap();
-        assert_eq!(file["claudeMd"], "wide\n\nuser\n\nsystem");
+        assert_eq!(file["claudeMd"], Value::Null);
         assert_eq!(applied.is_enforced(), is);
     }
 }
@@ -192,6 +196,11 @@ fn a_shell_is_kept_within_the_most_too() {
     assert_eq!(file(Mode::Auto), json!({ "permissions": no_bypass }));
     let expected = json!({ "permissions": no_bypass, "disableAutoMode": "disable" });
     assert_eq!(file(Mode::AcceptEdits), expected);
+    let reserved = |most| {
+        let rules = everybody(none.clone(), &[], Some(most));
+        decide(&rules, &none, &none, None).reserved()
+    };
+    assert!(!reserved(Mode::AcceptEdits).contains(&"CLAUDE_CODE_SHELL_PREFIX"));
     for most in [Mode::Default, Mode::DontAsk, Mode::Plan] {
         let mut file = file(most);
         let hook = file["hooks"]["PreToolUse"][0].take();
@@ -199,6 +208,11 @@ fn a_shell_is_kept_within_the_most_too() {
         // It would turn off the hooks that a terminal starts with.
         assert_eq!(file["allowManagedHooksOnly"], Value::Null);
         assert_eq!(hook["hooks"][0]["type"], "command");
+        // In seconds. A tool runs if the hook takes longer.
+        assert_eq!(hook["hooks"][0]["timeout"], 10);
+        // Else one variable could put another program in its place.
+        assert_eq!(file["env"], json!({ "CLAUDE_CODE_SHELL_PREFIX": "" }));
+        assert!(reserved(most).contains(&"CLAUDE_CODE_SHELL_PREFIX"));
         assert_eq!(file["disableAutoMode"], "disable");
         let mode = &file["permissions"]["defaultMode"];
         match most {
@@ -212,9 +226,12 @@ fn a_shell_is_kept_within_the_most_too() {
 fn guarded(most: Mode, input: &str) -> bool {
     use std::io::Write;
     use std::process::Stdio;
-    let mut child = Command::new("sh")
+    let mut child = Command::new("/bin/sh")
         .args(["-c", &guard(most)])
+        // Nothing of the user's is run.
+        .env("PATH", "/nowhere")
         .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
@@ -222,15 +239,19 @@ fn guarded(most: Mode, input: &str) -> bool {
     stdin.write_all(input.as_bytes()).unwrap();
     drop(stdin);
     let done = child.wait_with_output().unwrap();
-    let said = String::from_utf8(done.stderr).unwrap();
-    match done.status.code() {
-        Some(0) => true,
-        Some(2) => {
-            assert!(said.contains(most.as_str()), "{said}");
-            false
-        }
-        code => panic!("{code:?}: {said}"),
+    let said = String::from_utf8(done.stdout).unwrap();
+    assert!(done.status.success() && done.stderr.is_empty(), "{said}");
+    if said.is_empty() {
+        return true;
     }
+    let said: Value = serde_json::from_str(&said).unwrap();
+    let said = &said["hookSpecificOutput"];
+    assert_eq!(said["hookEventName"], "PreToolUse");
+    assert_eq!(said["permissionDecision"], "deny");
+    let reason = said["permissionDecisionReason"].as_str().unwrap();
+    assert!(reason.contains("plan mode with Shift+Tab"), "{reason}");
+    assert_eq!(reason.contains("manual"), most == Mode::Default);
+    false
 }
 
 #[test]
@@ -325,9 +346,11 @@ fn the_longest_instructions_fit() {
     };
     let longest = longest.checked().unwrap();
     let rules = everybody(longest.clone(), &ALL, None);
-    let file = decide(&rules, &longest, &longest, None).file();
-    assert!(file.len() > 3 * MAX_INSTRUCTIONS);
-    assert!(TEXT.len() + 1 + file.len() < 128 * 1024 - 1);
+    let given = Prepared::new(rules.clone(), &decide(&rules, &longest, &longest, None));
+    assert!(given.claude_md.len() > 3 * MAX_INSTRUCTIONS);
+    for text in [&given.claude_md, &given.instructions, &given.file] {
+        assert!(INSTRUCTIONS.len() + 1 + text.len() < 128 * 1024 - 1);
+    }
 }
 
 #[test]
@@ -395,5 +418,195 @@ fn only_harmless_texts_are_taken() {
             ..Values::default()
         };
         assert_eq!(is_good(values), is, "{zone:?}");
+    }
+}
+
+/// `write.sh` as it is, but in a folder of the test's own, and with a `runuser`
+/// that does not need root, and says no if there is a file `refuses`.
+struct Machine {
+    root: tempfile::TempDir,
+}
+
+impl Machine {
+    fn new() -> Machine {
+        let machine = Machine {
+            root: tempfile::tempdir().unwrap(),
+        };
+        let runuser = "#!/bin/sh\n[ \"$1 $2 $3 $4 $5\" = '-u claude -- test -r' ] || exit 9\n\
+                       [ ! -e \"${0%/*}/refuses\" ] && test -r \"$6\"\n";
+        machine.program("runuser", runuser);
+        machine
+    }
+
+    fn program(&self, name: &str, text: &str) {
+        let file = self.path(name);
+        std::fs::write(&file, text).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.root.path().join(name)
+    }
+
+    fn write(&self, name: &str, text: &str) {
+        let file = self.path(name);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, text).unwrap();
+    }
+
+    fn read(&self, name: &str) -> Option<String> {
+        std::fs::read_to_string(self.path(name)).ok()
+    }
+
+    /// Its exit code. The instructions are those that go with this text.
+    fn put(&self, settings: &str, instructions: &str, zone: &str) -> Option<i32> {
+        let script = WRITE.replace("/etc/claude-code", self.path("etc").to_str().unwrap());
+        let script = script.replace("runuser", self.path("runuser").to_str().unwrap());
+        assert!(!script.contains("/etc/"));
+        let rules = everybody(text(instructions).checked().unwrap(), &[], None);
+        let none = Values::default();
+        let given = Prepared::new(rules.clone(), &decide(&rules, &none, &none, None));
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", &script, "triple-c-settings"]);
+        // As the user can have it there: with programs of their own.
+        let path = format!("{}:/usr/bin:/bin", self.path("bin").display());
+        command.env("PATH", path);
+        command.env(TEXT, settings).env(ZONE, zone);
+        command.env(CLAUDE_MD, given.claude_md);
+        command.env(INSTRUCTIONS, given.instructions);
+        command.status().unwrap().code()
+    }
+}
+
+const FILE: &str = "etc/managed-settings.d/zz-triple-c.json";
+const OURS: &str = "etc/managed-settings.d/zz-triple-c-instructions.json";
+const RULE: &str = "etc/.claude/rules/zz-triple-c.md";
+
+#[test]
+fn the_script_writes_its_own_files_and_no_others() {
+    let machine = Machine::new();
+    // Nothing set leaves nothing behind.
+    assert_eq!(machine.put("", "", ""), Some(0));
+    assert!(!machine.path("etc").exists());
+    let odd = "{\"tui\":\"$(touch pwned) `id` %s %n \\\\ ' ; \\n\"}";
+    let told = "it's $(id) `id` %s \\ \"\n---\nx";
+    assert_eq!(machine.put(odd, told, "UTC"), Some(0));
+    assert_eq!(machine.read(FILE).as_deref(), Some(odd));
+    let ours: Value = serde_json::from_str(&machine.read(OURS).unwrap()).unwrap();
+    assert_eq!(ours, json!({ "claudeMd": told }));
+    assert_eq!(machine.read(RULE), None);
+    for name in [FILE, OURS] {
+        let mode = machine.path(name).metadata().unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o644);
+    }
+    // Somebody else's file stays; a link in the way is replaced, not followed.
+    let other = "etc/managed-settings.d/10-other.json";
+    machine.write(other, "other");
+    machine.write("victim", "victim");
+    let new = format!("{FILE}.new");
+    for link in [FILE, &new] {
+        let _ = std::fs::remove_file(machine.path(link));
+        symlink(machine.path("victim"), machine.path(link)).unwrap();
+    }
+    assert_eq!(machine.put("{}", "", ""), Some(0));
+    assert_eq!(machine.read("victim").as_deref(), Some("victim"));
+    assert!(!machine.path(FILE).is_symlink() && !machine.path(&new).exists());
+    assert_eq!(machine.read(OURS), None);
+    // Whoever reads the old file keeps the whole of it.
+    let mut old = std::fs::File::open(machine.path(FILE)).unwrap();
+    assert_eq!(machine.put("{\"a\":1}", "", "No/Such"), Some(4));
+    let mut read = String::new();
+    std::io::Read::read_to_string(&mut old, &mut read).unwrap();
+    assert_eq!(read, "{}");
+    assert_eq!(machine.read(FILE).as_deref(), Some("{\"a\":1}"));
+    // What cannot be done is said, and the old file is still there.
+    std::fs::create_dir_all(machine.path(&new).join("sub")).unwrap();
+    assert_eq!(machine.put("{\"b\":1}", "", ""), Some(3));
+    assert_eq!(machine.read(FILE).as_deref(), Some("{\"a\":1}"));
+    assert_eq!(machine.put("", "", ""), Some(0));
+    assert!(!machine.path(FILE).exists());
+    assert_eq!(machine.read(other).as_deref(), Some("other"));
+}
+
+#[test]
+fn the_script_says_if_the_user_cannot_read_its_file() {
+    let machine = Machine::new();
+    machine.write("refuses", "");
+    assert_eq!(machine.put("{}", "", ""), Some(3));
+    assert_eq!(machine.put("", "x", ""), Some(3));
+    // Nothing to read.
+    assert_eq!(machine.put("", "", ""), Some(0));
+}
+
+#[test]
+fn the_script_runs_no_program_of_the_users_as_root() {
+    let machine = Machine::new();
+    std::fs::create_dir(machine.path("bin")).unwrap();
+    for name in ["mv", "rm", "mkdir", "grep", "runuser"] {
+        let text = "#!/bin/sh\necho \"$0\" >> \"${0%/*}/../ran\"\n";
+        machine.program(&format!("bin/{name}"), text);
+    }
+    assert_eq!(machine.put("{}", "x", "UTC"), Some(0));
+    assert_eq!(machine.read("ran"), None);
+    assert_eq!(machine.read(FILE).as_deref(), Some("{}"));
+}
+
+/// A link that comes between the look and the writing is not followed either.
+#[test]
+fn the_script_writes_to_nothing_that_is_there() {
+    let machine = Machine::new();
+    machine.write("victim", "victim");
+    std::fs::create_dir_all(machine.path("etc/managed-settings.d")).unwrap();
+    let link = machine.path(&format!("{FILE}.new"));
+    // `rm` is where it comes: here one that puts it back.
+    let script = WRITE.replacen("umask 022", "umask 022\nrm() { :; }", 1);
+    symlink(machine.path("victim"), &link).unwrap();
+    let script = script.replace("/etc/claude-code", machine.path("etc").to_str().unwrap());
+    let mut command = Command::new("/bin/sh");
+    command.args(["-c", &script]).env(TEXT, "{}");
+    assert_eq!(command.status().unwrap().code(), Some(3));
+    assert_eq!(machine.read("victim").as_deref(), Some("victim"));
+}
+
+/// Of a full disk, for example.
+#[test]
+fn the_script_leaves_nothing_half_written_behind() {
+    let machine = Machine::new();
+    let old = "{\"a\":1}";
+    assert_eq!(machine.put(old, "", ""), Some(0));
+    // One that cannot be moved.
+    std::fs::remove_file(machine.path(FILE)).unwrap();
+    std::fs::create_dir_all(machine.path(FILE).join("sub")).unwrap();
+    assert_eq!(machine.put("{}", "", ""), Some(3));
+    let new = machine.path(&format!("{FILE}.new"));
+    assert!(!new.exists());
+    // Nor does one from before stay.
+    std::fs::remove_dir_all(machine.path(FILE)).unwrap();
+    std::fs::write(&new, "x").unwrap();
+    assert_eq!(machine.put("", "", ""), Some(0));
+    assert!(!new.exists());
+}
+
+#[test]
+fn instructions_of_somebody_else_stay() {
+    for theirs in [
+        "etc/managed-settings.json",
+        "etc/managed-settings.d/10-corp.json",
+        "etc/managed-settings.d/zzz.json",
+    ] {
+        let machine = Machine::new();
+        assert_eq!(machine.put("", "ours", ""), Some(0));
+        assert!(machine.read(OURS).is_some() && machine.read(RULE).is_none());
+        let corp = "{ \"claudeMd\" : \"theirs\" }";
+        machine.write(theirs, corp);
+        assert_eq!(machine.put("", "---\npaths: x\n---\nours", ""), Some(0));
+        assert_eq!(machine.read(theirs).as_deref(), Some(corp));
+        // Beside it, and not only for some files, as its first line would have it.
+        assert_eq!(machine.read(OURS), None, "{theirs}");
+        let rule = machine.read(RULE);
+        assert_eq!(rule.as_deref(), Some("\n---\npaths: x\n---\nours"));
+        std::fs::remove_file(machine.path(theirs)).unwrap();
+        assert_eq!(machine.put("", "ours", ""), Some(0));
+        assert!(machine.read(OURS).is_some() && machine.read(RULE).is_none());
     }
 }

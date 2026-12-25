@@ -15,7 +15,7 @@ use axum::{Json, Router};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use sqlx::PgPool;
 use tokio::net::TcpSocket;
 use tokio::sync::{broadcast, oneshot};
@@ -258,15 +258,28 @@ impl Fake {
                 tmux.git = text.filter(|text| !text.is_empty()).map(String::from);
                 return (String::new(), 0);
             }
-            ["sh", "-c", script, "triple-c-settings"] => {
+            ["/bin/sh", "-c", script, "triple-c-settings"] => {
                 assert!(script.contains("TRIPLE_C_SETTINGS"), "{script}");
                 if let Some(code) = tmux.settings_exit.filter(|code| *code != 4) {
                     return ("it is broken".into(), code);
                 }
                 let of = |name| env.iter().find_map(|pair| pair.strip_prefix(name));
-                let text = of("TRIPLE_C_SETTINGS=").unwrap();
                 assert!(of("TRIPLE_C_TIME_ZONE=").is_some());
-                tmux.settings = Some(text.to_owned()).filter(|text| !text.is_empty());
+                // As Claude Code sees the two.
+                let texts =
+                    ["TRIPLE_C_SETTINGS=", "TRIPLE_C_CLAUDE_MD="].map(|name| of(name).unwrap());
+                let read = |text: &&str| serde_json::from_str::<Map<String, Value>>(text).unwrap();
+                let all: Map<String, Value> = texts
+                    .iter()
+                    .filter(|text| !text.is_empty())
+                    .flat_map(read)
+                    .collect();
+                let rule = match all.get("claudeMd") {
+                    Some(text) => format!("\n{}", text.as_str().unwrap()),
+                    None => String::new(),
+                };
+                assert_eq!(of("TRIPLE_C_INSTRUCTIONS="), Some(&*rule));
+                tmux.settings = Some(Value::from(all).to_string()).filter(|text| text != "{}");
                 return (String::new(), tmux.settings_exit.unwrap_or(0));
             }
             _ => {}

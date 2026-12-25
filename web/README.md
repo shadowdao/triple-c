@@ -421,11 +421,17 @@ open, somebody can still change to a stricter one.
 
 How it reaches a system:
 
-- Before each terminal opens, the service writes what is enforced, and all instructions, to
-  `/etc/claude-code/managed-settings.d/zz-triple-c.json`. It belongs to root, and Claude Code ranks it above
-  its command line and the user's files, so a `claude` that somebody types in a shell follows it too.
-  Nothing in the home folder is changed. Other files in that folder stay, but where they set the same, this
-  one counts.
+- Before each terminal opens, the service writes what is enforced to
+  `/etc/claude-code/managed-settings.d/zz-triple-c.json`, and all instructions to
+  `zz-triple-c-instructions.json` beside it. They belong to root, and Claude Code ranks them above its command
+  line and the user's files, so a `claude` that somebody types in a shell follows them too. Nothing in the
+  home folder is changed.
+- Managed settings of your own on the systems, such as in their template, stay. Hooks and other lists add up;
+  where a file of yours sets the same value, that of Triple-C counts.
+- **Instructions of your own there stay too.** Of several `claudeMd` Claude Code takes only the last, so if a
+  file of yours has one, Triple-C puts its own into `/etc/claude-code/.claude/rules/zz-triple-c.md` instead.
+  Claude is then told both, yours first. That Claude Code reads this place is not in its documentation; it was
+  tried with 2.1.346 and 2.1.358. A `/etc/claude-code/CLAUDE.md` is read in any case.
 - The rest are arguments of the `claude` that a terminal starts. They rank above `~/.claude/settings.json`. A
   `claude` typed in a shell does not get them.
 - Git's name and the time zone are variables of all terminals. They rank above `~/.gitconfig`.
@@ -436,11 +442,16 @@ How it reaches a system:
 
 If something that is enforced cannot be put in place, no terminal opens, and the answer says why. The same if
 an admin changes the settings while one opens: then try again. If a mere default cannot, the terminal opens
-and says what it goes without (`settings_problem`).
+and says what it goes without (`settings_problem`). A time zone that the system does not know keeps a terminal
+from opening only if the time zone is enforced: use names such as `Asia/Kolkata`, and not older ones such as
+`Asia/Calcutta`.
 
 **What enforcing does not do.** It keeps honest people within the rules, and does not stop somebody who wants
 to break them: whoever uses a system can become root there and undo it. Besides:
 
+- Claude Code has no setting that forbids `acceptEdits`, `default` or `dontAsk`. If less is allowed than one of
+  them, a hook refuses each tool in it. **If that hook itself fails, or takes longer than 10 seconds, Claude
+  Code goes on** and uses the tool.
 - `claude --bare` and `claude --safe-mode` start without any instructions, also enforced ones. The permission
   mode and the options stay enforced.
 - If people sign in with an account of an organisation that has server-managed settings at Anthropic,

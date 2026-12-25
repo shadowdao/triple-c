@@ -3,7 +3,7 @@
 //!
 //! [`decide`] alone says what applies and why. It reaches a system in two ways:
 //!
-//! - What is enforced, and the instructions, in a file of root's that Claude Code
+//! - What is enforced, and the instructions, in files of root's that Claude Code
 //!   ranks above everything else: a `claude` that is typed in a shell follows it
 //!   too. See `settings/write.sh`.
 //! - The rest as arguments of the `claude` that a terminal starts, made from
@@ -30,7 +30,7 @@ use crate::systems::SystemId;
 use crate::terminals;
 
 /// The longest instructions of each level, as JSON writes them. The three go to
-/// the system in one variable, for which Linux has 128 KiB.
+/// the system together in each of two variables, for which Linux has 128 KiB.
 const MAX_INSTRUCTIONS: usize = 32 * 1024;
 const MAX_GIT: usize = 200;
 const MAX_ZONE: usize = 64;
@@ -532,6 +532,9 @@ impl Effective {
             // Claude Code starts in "default" with it, whatever is chosen.
             names.push("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB");
         }
+        if self.needs_guard() {
+            names.push(AROUND_HOOKS);
+        }
         names
     }
 
@@ -562,8 +565,14 @@ impl Effective {
         }
     }
 
+    /// Whether a hook has to look at the permission mode: Claude Code has no
+    /// setting to turn off those below "auto".
+    fn needs_guard(&self) -> bool {
+        self.max_permission_mode < Mode::AcceptEdits
+    }
+
     /// The text of the file that Claude Code ranks above everything else, empty
-    /// if there is nothing for it.
+    /// if there is nothing for it. The instructions are beside it.
     pub fn file(&self) -> String {
         let (mut file, mut env) = (Map::new(), Map::new());
         for option in self.options().into_iter().filter(|option| option.enforced) {
@@ -575,11 +584,12 @@ impl Effective {
             env.insert(name.into(), value.into());
         }
         if !self.instructions.is_empty() {
-            let each: Vec<&str> = self.instructions.iter().map(|p| &*p.value).collect();
-            file.insert("claudeMd".into(), each.join("\n\n").into());
             env.extend(WITHOUT_INSTRUCTIONS.map(|name| (name.into(), "0".into())));
         }
         self.restrict_modes(&mut file);
+        if self.needs_guard() {
+            env.insert(AROUND_HOOKS.into(), "".into());
+        }
         if !env.is_empty() {
             file.insert("env".into(), env.into());
         }
@@ -587,6 +597,12 @@ impl Effective {
             true => String::new(),
             false => Value::from(file).to_string(),
         }
+    }
+
+    /// What Claude is told besides, empty if there is nothing.
+    pub fn instructions(&self) -> String {
+        let each: Vec<&str> = self.instructions.iter().map(|p| &*p.value).collect();
+        each.join("\n\n")
     }
 
     fn restrict_modes(&self, file: &mut Map<String, Value>) {
@@ -604,9 +620,8 @@ impl Effective {
         if most < Mode::Auto {
             file.insert("disableAutoMode".into(), json!("disable"));
         }
-        if most < Mode::AcceptEdits {
-            // Claude Code has no setting to turn the other modes off, so a hook
-            // looks at the mode before each use of a tool.
+        if self.needs_guard() {
+            // Before each use of a tool.
             let hook = json!({ "type": "command", "command": guard(most), "timeout": 10 });
             let hooks = json!({ "PreToolUse": [{ "matcher": "*", "hooks": [hook] }] });
             file.insert("hooks".into(), hooks);
@@ -623,6 +638,9 @@ const WITHOUT_INSTRUCTIONS: [&str; 3] = [
     "CLAUDE_CODE_SAFE_MODE",
     "CLAUDE_CODE_SIMPLE",
 ];
+
+/// What this names runs instead of each hook, and is given the hook to run.
+const AROUND_HOOKS: &str = "CLAUDE_CODE_SHELL_PREFIX";
 
 fn switch(is_on: bool) -> &'static str {
     match is_on {
@@ -646,12 +664,16 @@ fn guard(most: Mode) -> String {
         }
         patterns.join("|")
     };
-    let names = Mode::ALL.into_iter().filter(|mode| *mode <= most);
-    let names: Vec<&str> = names.map(Mode::as_str).collect();
+    // As the screen calls them. "dontAsk" cannot be reached there.
+    let switch = match most {
+        Mode::Plan => "Switch to plan mode with Shift+Tab",
+        Mode::DontAsk => "Switch to plan mode with Shift+Tab, or open another terminal",
+        _ => "Switch to manual or plan mode with Shift+Tab",
+    };
     include_str!("settings/guard.sh")
         .replace("REFUSED", &of(&|mode| mode > most))
         .replace("ALLOWED", &of(&|mode| mode <= most))
-        .replace("MODES", &names.join(", "))
+        .replace("SWITCH", switch)
 }
 
 /// How a terminal starts `claude`.
@@ -687,12 +709,19 @@ pub struct Prepared {
     everybody: Everybody,
     pub start: Start,
     file: String,
+    /// As a settings file has them, and as a rule.
+    claude_md: String,
+    instructions: String,
     zone: Option<String>,
+    is_zone_enforced: bool,
     is_enforced: bool,
 }
 
-/// Holds the file's text, and the time zone. No secret can have such a name.
+/// They hold what goes into the files, and the time zone. No secret can have such
+/// a name.
 const TEXT: &str = "TRIPLE_C_SETTINGS";
+const CLAUDE_MD: &str = "TRIPLE_C_CLAUDE_MD";
+const INSTRUCTIONS: &str = "TRIPLE_C_INSTRUCTIONS";
 const ZONE: &str = "TRIPLE_C_TIME_ZONE";
 const WRITE: &str = include_str!("settings/write.sh");
 
@@ -704,24 +733,36 @@ const NO_ZONE: &str = "the system does not know the time zone that is set: choos
 
 impl Prepared {
     pub fn new(everybody: Everybody, effective: &Effective) -> Prepared {
+        let instructions = effective.instructions();
+        let (claude_md, instructions) = match instructions.is_empty() {
+            true => (String::new(), instructions),
+            false => (
+                json!({ "claudeMd": instructions }).to_string(),
+                // Its first line could say that the rest is only for some files.
+                format!("\n{instructions}"),
+            ),
+        };
         Prepared {
             everybody,
             start: effective.start(),
             file: effective.file(),
+            claude_md,
+            instructions,
             zone: effective.time_zone.value.clone(),
+            is_zone_enforced: effective.time_zone.enforced,
             is_enforced: effective.is_enforced(),
         }
     }
 
-    /// How long the text is that goes to the system.
+    /// How long the texts are that go to the system.
     pub fn size(&self) -> usize {
-        self.file.len()
+        self.file.len() + self.claude_md.len() + self.instructions.len()
     }
 
     /// Makes these all the settings that Claude Code gets from this service on
     /// the system, also in shells and terminals that are open. Says what a
-    /// terminal goes without, and takes that out of its `env`. If any of it is
-    /// enforced it fails instead.
+    /// terminal goes without, and takes that out of its `env`. It fails instead if
+    /// that may leave out something that is enforced.
     pub async fn put(
         &self,
         agent: &AgentClient,
@@ -729,22 +770,27 @@ impl Prepared {
     ) -> Result<Option<&'static str>, AgentError> {
         let zone = self.zone.as_deref().unwrap_or_default();
         let variables = [
-            Zeroizing::new(format!("{TEXT}={}", self.file)),
-            Zeroizing::new(format!("{ZONE}={zone}")),
+            (TEXT, &*self.file),
+            (CLAUDE_MD, &self.claude_md),
+            (INSTRUCTIONS, &self.instructions),
+            (ZONE, zone),
         ];
-        let command = ["sh", "-c", WRITE, "triple-c-settings"].map(String::from);
+        let variables = variables.map(|(name, value)| Zeroizing::new(format!("{name}={value}")));
+        // With its path: the user can put another one before it.
+        let command = ["/bin/sh", "-c", WRITE, "triple-c-settings"].map(String::from);
         let done = terminals::run_as_root(agent, command.to_vec(), &variables).await;
+        let mut is_enforced = self.is_enforced;
         let problem = match done.map(|done| done.exit_code) {
             Ok(0) => return Ok(None),
             Ok(4) => {
                 env.retain(|pair| !pair.starts_with("TZ="));
+                // All else is in place.
+                is_enforced = self.is_zone_enforced;
                 NO_ZONE
             }
             Ok(_) => NOT_WRITTEN,
             // There cannot be older ones either.
-            Err(AgentError::Refused(_)) if self.file.is_empty() && zone.is_empty() => {
-                return Ok(None)
-            }
+            Err(AgentError::Refused(_)) if self.size() == 0 && zone.is_empty() => return Ok(None),
             Err(AgentError::Refused(_)) => {
                 // Nobody looked whether there is such a zone.
                 env.retain(|pair| !pair.starts_with("TZ="));
@@ -752,7 +798,7 @@ impl Prepared {
             }
             Err(error) => return Err(error),
         };
-        match self.is_enforced {
+        match is_enforced {
             true => Err(AgentError::NoSettings(problem)),
             false => Ok(Some(problem)),
         }

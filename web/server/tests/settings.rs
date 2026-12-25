@@ -403,6 +403,7 @@ async fn no_terminal_opens_without_what_is_enforced() {
         (&[], Some("auto")),
     ] {
         world.enforce(rules(set.clone(), enforced, most)).await;
+        let is_of_zone = enforced == ["time_zone"];
         for (exit, is_not_root, why) in [
             (Some(3), false, "/etc/claude-code"),
             (Some(4), false, "time zone"),
@@ -410,6 +411,10 @@ async fn no_terminal_opens_without_what_is_enforced() {
             (None, true, "as root"),
         ] {
             broken(exit, is_not_root);
+            // Then all but the zone is there: see below.
+            if exit == Some(4) && !is_of_zone {
+                continue;
+            }
             for kind in ["claude", "bash"] {
                 let reply = world.open(json!({ "kind": kind })).await;
                 assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE);
@@ -697,4 +702,39 @@ async fn a_set_up_terminal_follows_the_rules_too() {
         }
         site.finish().await;
     }
+}
+
+/// Whatever else is enforced: that is in place.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_users_own_unknown_zone_keeps_no_terminal_from_opening() {
+    let world = World::new().await;
+    world.enforce(rules(json!({}), &[], Some("auto"))).await;
+    let zone = json!({ "time_zone": "Asia/Calcutta" });
+    done(&world.set_mine(zone).await);
+    world.setup.fake.tmux().settings_exit = Some(4);
+    for kind in ["claude", "bash"] {
+        let reply = world.open(json!({ "kind": kind })).await;
+        assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.text());
+        let problem = reply.json()["settings_problem"].to_string();
+        assert!(problem.contains("time zone"), "{problem}");
+        let (_, env) = world.given_to(&reply);
+        assert!(!env.iter().any(|pair| pair.starts_with("TZ=")), "{env:?}");
+    }
+    world.setup.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_secret_does_not_get_around_the_hook() {
+    let world = World::new().await;
+    world.secret("CLAUDE_CODE_SHELL_PREFIX").await;
+    let is_given = |env: Vec<String>| {
+        env.iter()
+            .any(|pair| pair.starts_with("CLAUDE_CODE_SHELL_PREFIX="))
+    };
+    // Without a hook it is the user's own affair.
+    world.enforce(rules(json!({}), &[], Some("auto"))).await;
+    assert!(is_given(world.opened(json!({})).await.1));
+    world.enforce(rules(json!({}), &[], Some("default"))).await;
+    assert!(!is_given(world.opened(json!({})).await.1));
+    world.setup.finish().await;
 }
