@@ -373,6 +373,9 @@ fn done_counts_until_its_owner_opens_it_and_each_change_has_a_higher_number() {
     let again = world.only(40);
     assert!(again.counts && again.change > done.change);
     assert_eq!(again.since, after(35));
+    // Also if the clock goes back.
+    world.look(39, says(39, IDLE, Some(("Stop", 38))));
+    assert!(world.only(39).change > again.change);
 
     // It ended while they were there, which is only found later.
     world.reports.seen(system(1), id(1), after(48));
@@ -596,6 +599,19 @@ fn looks_are_few_at_once_and_none_is_forgotten() {
 }
 
 #[test]
+fn a_system_that_takes_long_is_not_looked_at_twice_at_once() {
+    let world = World::new();
+    let due = |connection, at| {
+        let one = connected(1, OWNER, connection);
+        world.reports.due(&[one], after(at), &world.timing).len()
+    };
+    assert_eq!(due(1, 0), 1);
+    assert_eq!(due(1, 5000), 0);
+    // Also not if it has connected again.
+    assert_eq!(due(2, 5001), 0);
+}
+
+#[test]
 fn a_system_is_looked_at_more_often_while_a_page_is_open_and_less_if_it_is_silent() {
     let world = World::new();
     // Whose turn does not come sooner than others'.
@@ -674,8 +690,13 @@ fn the_memory_has_an_end_and_the_silent_go_first() {
     for n in 1..400 {
         look(n, 1000 + n as i64, flood(n * 1000));
     }
+    // If none is silent, what is there stays.
+    for n in 400..800 {
+        look(n, 1400, flood(n * 1000));
+    }
     let kept = world.reports.lock();
     assert!(kept.count() <= MOST_KEPT);
+    assert!(kept.systems[&system(799)].terminals.is_empty());
     assert!(!kept.systems.contains_key(&system(0)));
     assert!(kept.systems.contains_key(&system(399)));
 }
