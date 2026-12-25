@@ -101,6 +101,14 @@ in_a_browser! {
     an_overview_that_cannot_be_had_says_so
     the_overview_fits_and_is_only_text
     a_terminal_that_nobody_looks_at_stays_unseen
+    a_variable_is_added_seen_changed_and_deleted
+    credentials_of_each_kind_are_entered_and_kept
+    a_hidden_value_is_typed_where_no_browser_keeps_it
+    pasted_lines_are_shown_as_they_are_understood
+    several_variables_are_pasted_and_none_is_lost_without_a_word
+    a_variable_that_somebody_else_changed_is_not_overwritten
+    systems_say_what_they_are_given_and_lead_to_the_variables
+    variables_fit_a_small_screen_and_are_only_text
 }
 
 /// The same with a user who is in groups.
@@ -173,6 +181,12 @@ async fn a_systems_backend_is_chosen_and_another_for_one_terminal() {
 #[ignore = "needs a browser: run web/e2e/page/run.sh"]
 async fn a_backend_that_is_gone_says_so_and_another_can_be_chosen() {
     browse_in_groups("a_backend_that_is_gone_says_so_and_another_can_be_chosen").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a browser: run web/e2e/page/run.sh"]
+async fn variables_of_teams_and_for_everybody_are_kept_by_whom_they_are_for() {
+    browse_in_groups("variables_of_teams_and_for_everybody_are_kept_by_whom_they_are_for").await;
 }
 
 /// The same with programs on the systems that wait for a sign-in to be finished.

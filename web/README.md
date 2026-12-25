@@ -5,7 +5,8 @@ is sign-in through your identity provider, users, teams, stored secrets, an acti
 terminals on systems that connect to the service with the [connector](connector/README.md). It
 creates, starts, stops, [rebuilds](#rebuild-a-system) and deletes systems as VMs on Proxmox. `/` is
 the sign-in page, and `/terminal` has your systems: creating and managing them, and their terminals.
-Everything else, such as platforms, limits and saving secrets, is in the JSON API under `/api/`.
+Your [variables and secrets](#variables-and-secrets) are there too. `/admin` is for admins. All of it, and
+the rest, is in the JSON API under `/api/`.
 
 It is one container (`triple-c-web`) with a PostgreSQL database, behind your reverse proxy. It has
 no TLS of its own and writes no files.
@@ -284,8 +285,35 @@ global or team secret needs an admin. In their own secrets people may use any na
 nobody may set `PATH`, `HOME`, `TERM`, `TMUX`, `TMUX_TMPDIR` or names starting with `LD_`,
 `TRIPLEC_` or `TRIPLE_C_`. The exact rules are in `server/src/secrets/variable.rs`.
 
-**Secrets on systems.** People choose secrets for each of their systems; required ones come by
-themselves. What a terminal gets is decided when it starts, by what its owner may use then:
+### Variables and secrets
+
+**Variables and secrets** in the menu of the account has one's own: environment variables, Claude API
+keys, Bedrock credentials and access to git. Whoever manages a team has the team's there as well, and
+admins have those of all teams and for everybody on [their page](#the-page-for-admins). It also says what
+a system gets, what it does not get, and why.
+
+- **A value is hidden** and cannot be read again, on the page or through the API. That of a variable can be
+  made visible with "Its value can be seen here", for what is no secret. Everybody who can use the variable
+  then sees its value; whoever only manages it does not. It is stored encrypted all the same, and can be
+  4 KiB long. To make a hidden one visible, its value has to be entered again.
+- **Whoever uses a system can read what it is given**, hidden or not.
+- **On all my systems** gives one of your own to every system that you have, also to later ones. Others are
+  chosen in the settings of a system. Two that set the same variable cannot both be on all of them.
+- **Of two that set the same variable** a system gets yours before one for everybody, and that before a
+  team's. Of your own, one that was chosen for the system comes before one that is on all.
+- **Several at once** are pasted as in a `.env` file: `NAME=value` on each line. `export` before a name,
+  comments, and values in quotation marks, also over several lines, are understood. What begins with `$` is
+  not filled in. The page shows what it understood before anything is saved, and says which lines it leaves
+  out and why. Variables that exist already are left out: change those one by one.
+
+In the API, `GET /api/secrets` has `value` for those that are visible and that you can use, and
+`POST /api/secrets/several` adds up to 200 variables, all or none of them:
+`{"scope": "user", "visible": false, "on_all_systems": false, "variables": [{"variable": "NAME", "value": "…"}]}`.
+[API tokens](#api-tokens-for-programs) never get a value, visible or not.
+
+**Secrets on systems.** People choose secrets for each of their systems; required ones, and their own that
+are on all their systems, come by themselves. What a terminal gets is decided when it starts, by what its
+owner may use then:
 
 - API keys, Bedrock credentials and variables are in the environment of that terminal and of nothing
   else. A changed or withdrawn secret reaches only terminals that are opened after it: **open ones
@@ -569,12 +597,14 @@ are refused as `forbidden`. At the end, `unset TCW_COOKIE` and sign out on the p
 
 ### The page for admins
 
-Admins have a link **Admin** at the top of the page, which leads to `/admin`. It has six parts:
+Admins have a link **Admin** at the top of the page, which leads to `/admin`. It has seven parts:
 
 - **Platforms**: how each is set up and used, whether Proxmox answers, what the last check found, and
   what needs a look. Platforms and their sizes are added, changed and deleted here.
 - **Limits**: what users may have, for everybody, for the members of a group and for one user.
 - **Backends**: those [for everybody and for teams](#backends-ollama-and-litellm-instead-of-claude).
+- **Variables**: [variables and secrets](#variables-and-secrets) for everybody and of all teams, and which
+  are required. An admin's own are on the page of systems.
 - **Settings**: how [Claude Code works](#settings-for-claude-code) in everybody's terminals, by default or enforced.
 - **All systems**: whose they are and what they do, with *Stop*, *Delete* and *Forget*.
 - **API tokens**: those of [programs](#api-tokens-for-programs), with who made each, what it may do, its last
@@ -585,7 +615,7 @@ page looks again by itself only while something is under way, and for some minut
 that counts as use of the session. **Refresh** shows what there is now.
 
 Everything on it can also be done through the API, with `tcw` from [above](#block-a-user). Users are
-blocked, and secrets and teams managed, only there so far.
+blocked, and teams managed, only there so far.
 
 ### API tokens for programs
 
@@ -597,7 +627,7 @@ session. An admin gives the token areas, each to read only or to change too:
 | `teams` | Teams: name, group and manager group |
 | `limits` | Limits for everybody, groups and users |
 | `backends` | Backends for everybody and of teams |
-| `secrets` | Secrets for everybody and of teams. Values can be set and never read |
+| `secrets` | Secrets for everybody and of teams. Values can be set and never read, also visible ones |
 | `platforms` | Platforms and sizes, and so what new and rebuilt systems run |
 | `users` | List users. Block them and end their sessions, but never an admin's, and unblock nobody |
 | `activity` | Read the activity log, with all that is in it about people |
