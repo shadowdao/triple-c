@@ -665,11 +665,19 @@ That answers what the token may do, and with `works_until` how long. For the res
   Without it, whatever is there is replaced or deleted. A platform and its sizes have it for `PUT` only.
   Compare a `version` only for whether it is the same. That of a user's own limits is in
   `GET /api/users/ID/limits`, also if they have none.
+  `version_of_none` in `GET /api/limits` is that of a group or user without limits: with it, a `PUT` replaces
+  none that somebody else has set meanwhile.
+- A new team or backend takes an `id` of your own, a UUID. If no answer came, look for that ID, or send
+  the same again: if it was made, that is answered with 409, whoever made it. So is the ID of a
+  backend that was deleted: systems may still have it as their choice. Without an `id` the service makes one.
 - After 30 wrong tokens in 10 minutes an address is answered with status 429. A token that was good
   within the last hour still works from there.
 - Unless the token may read `users` too, `GET /api/limits` leaves out what users are called and which groups
   there are, and `GET /api/users/ID/limits` has only the user's own limits, or `null`, and not what holds for
   them by a group.
+
+For Terraform and OpenTofu there is [a provider](terraform/README.md), which manages teams, limits and shared
+backends.
 
 ### Forget a system that cannot be deleted
 

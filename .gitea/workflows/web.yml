@@ -8,7 +8,9 @@ name: Web Service
 # PostgreSQL, started here as a throwaway container, and those of what a
 # terminal is given in a container of their own. The page is tested in a headless
 # Chromium, which is fetched into a directory that is removed, and so is the
-# browser extension (web/extension), in Firefox too. The tests that
+# browser extension (web/extension), in Firefox too. The Terraform provider
+# (web/terraform) is tested against the service, with OpenTofu and Terraform.
+# The tests that
 # need a real Authentik, a reverse proxy or the workspace image are ignored here.
 
 on:
@@ -237,6 +239,50 @@ jobs:
         run: |
           if [ -n "$PG_NAME" ]; then
             docker rm -f -v "$PG_NAME"
+          fi
+
+  # The provider for Terraform, against the service itself. All that it needs is
+  # fetched into a directory that is removed.
+  terraform:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install system dependencies
+        run: |
+          sudo env NEEDRESTART_SUSPEND=1 NEEDRESTART_MODE=l DEBIAN_FRONTEND=noninteractive apt-get update
+          sudo env NEEDRESTART_SUSPEND=1 NEEDRESTART_MODE=l DEBIAN_FRONTEND=noninteractive apt-get install -y \
+            --no-upgrade build-essential pkg-config curl python3
+
+      - name: Install Rust stable
+        run: |
+          if command -v rustup >/dev/null 2>&1; then
+            rustup update stable
+            rustup default stable
+          else
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable
+          fi
+
+      # About five minutes, most of them for building the service.
+      - name: Test
+        timeout-minutes: 20
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          TF_DIR=$(mktemp -d "${RUNNER_TEMP:-/tmp}/tcw-ci-tf-XXXXXX")
+          echo "TF_DIR=$TF_DIR" >> "$GITHUB_ENV"
+          PG_NAME="tcw-ci-tf-pg-${{ gitea.run_id }}-$(od -An -N4 -tx4 /dev/urandom | tr -d ' ')"
+          echo "PG_NAME=$PG_NAME" >> "$GITHUB_ENV"
+          web/terraform/test.sh "$TF_DIR" "$PG_NAME"
+
+      - name: Remove what was fetched and PostgreSQL
+        if: always()
+        run: |
+          if [ -n "$TF_DIR" ]; then
+            rm -rf "$TF_DIR"
+          fi
+          if [ -n "$PG_NAME" ]; then
+            docker rm -f -v "$PG_NAME" || true
           fi
 
   # The script that builds the VM template, and the programs in the VM, with

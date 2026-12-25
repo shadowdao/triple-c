@@ -52,6 +52,7 @@ async fn all(admin: &Client) -> Value {
         match shown {
             Value::Object(fields) => {
                 fields.remove("version");
+                fields.remove("version_of_none");
                 fields.values_mut().for_each(without_versions);
             }
             Value::Array(each) => each.iter_mut().for_each(without_versions),
@@ -197,6 +198,31 @@ async fn the_default_applies_until_a_user_has_their_own() {
         entry("user", "ann@example.com", own, Value::Null),
     ];
     assert_eq!(entries, expected);
+    common::drop_test_db(pool).await;
+}
+
+/// So that of two who give a group its first limits, one is told.
+#[tokio::test]
+async fn first_limits_replace_none_that_somebody_else_set_meanwhile() {
+    let pool = common::test_db().await;
+    let router = router(common::state(pool.clone()));
+    let root = add_user(&pool, "root", true, &[]).await;
+    let admin = Client::signed_in(&router, &pool, root).await;
+    let none = admin.get("/api/limits").await.json()["version_of_none"].clone();
+    assert!(none.is_string());
+    let group = of_group("developers");
+    for (path, first, second) in [
+        (&group, unnamed(usual()), with(usual(), "name", "Other")),
+        (&of(root), usual(), with(usual(), "max_systems", 1)),
+    ] {
+        put(&admin, path, with(first, "version", none.clone())).await;
+        let second = with(second, "version", none.clone());
+        let reply = admin.send(Method::PUT, path, Some(second)).await;
+        assert_eq!(reply.status, StatusCode::CONFLICT, "{path}");
+    }
+    let shown = all(&admin).await;
+    assert_eq!(shown["groups"][0]["name"], Value::Null);
+    assert_eq!(shown["users"][0]["max_systems"], 3);
     common::drop_test_db(pool).await;
 }
 

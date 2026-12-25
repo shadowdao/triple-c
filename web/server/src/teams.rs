@@ -153,11 +153,14 @@ pub async fn delete(tx: &mut Transaction<'_, Postgres>, id: Uuid) -> Result<()> 
     Ok(())
 }
 
-/// What a failed write means: which of the two unique columns was taken, or
-/// that something else went wrong.
+/// What a failed write means: which of the unique columns was taken, or that
+/// something else went wrong.
 fn refused(error: sqlx::Error, context: &'static str) -> ApiError {
     let constraint = error.as_database_error().and_then(|e| e.constraint());
     let taken = match constraint {
+        Some("teams_pkey") => {
+            return ApiError::Conflict("a team with this id was already made".into())
+        }
         Some("teams_name_key") => "name",
         Some("teams_oidc_group_key") => "OIDC group",
         _ => return anyhow::Error::new(error).context(context).into(),
