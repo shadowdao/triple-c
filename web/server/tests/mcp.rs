@@ -18,8 +18,10 @@ use sqlx::PgPool;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use triple_c_web::auth::{terminal, Access};
+use triple_c_web::error::ApiError;
 use triple_c_web::routes::{router, router_from, table};
 use triple_c_web::serve::serve;
+use triple_c_web::terminals::TerminalId;
 use triple_c_web::AppState;
 use uuid::Uuid;
 
@@ -455,8 +457,9 @@ async fn a_credential_is_made_for_ones_own_system_only_and_stored_as_a_hash() {
     let bob = add_user(&pool, "bob", false, &[]).await;
     let system = add_system(&pool, ann, "box").await;
     let agent = Agent::on(&router, &pool, ann, system, Utc::now()).await;
-    let made = terminal::create(&pool, bob, system, agent.terminal, Utc::now()).await;
-    assert!(made.is_err(), "somebody else's system");
+    let next = TerminalId(Uuid::new_v4());
+    let made = terminal::create(&pool, bob, system, next, Utc::now()).await;
+    assert!(matches!(made, Err(ApiError::NotFound)), "somebody else's");
 
     assert_eq!(agent.credential.len(), "tcwm_".len() + 43);
     let row: String = sqlx::query_scalar("SELECT t::text FROM terminal_credentials t")
@@ -540,7 +543,8 @@ async fn slow_bodies_take_the_places_of_nobody_else_and_not_for_long() {
     let (first, second, (theirs, third)) = tokio::join!(hang(), hang(), third);
     assert_eq!(first, StatusCode::REQUEST_TIMEOUT);
     assert_eq!(second, StatusCode::REQUEST_TIMEOUT);
-    assert!(began.elapsed() >= Duration::from_secs(5));
+    // Not the 30 seconds that other routes give.
+    assert!((5..30).contains(&began.elapsed().as_secs()));
     assert_eq!(theirs, StatusCode::OK);
     // It waited for a place, and was told to come back.
     assert_eq!(third.status, StatusCode::TOO_MANY_REQUESTS);

@@ -7,7 +7,7 @@ use axum::Router;
 use chrono::{TimeDelta, Utc};
 use serde_json::{json, Value};
 use sqlx::PgPool;
-use triple_c_web::notes;
+use triple_c_web::notes::{self, Author};
 use triple_c_web::routes::router;
 use uuid::Uuid;
 
@@ -560,6 +560,23 @@ async fn two_new_notes_of_one_title_become_one() {
     let (saved, refused) = if a.is_error { (b, a) } else { (a, b) };
     let id = id_of(&saved.done()["id"]);
     assert!(refused.refused().contains(&id.to_string()));
+
+    // Whoever comes while the first is not saved yet waits, and is told its ID.
+    let mut first = pool.begin().await.unwrap();
+    let holder = common::process_id(&mut first).await;
+    let person = Author {
+        user: ann,
+        agent: None,
+    };
+    let added = notes::add(&mut first, person, "Slow", "one", None, Utc::now()).await;
+    let added = added.unwrap().note;
+    assert!(!added.by_agent && added.terminal.is_none());
+    let save = async {
+        wait_for_blocked(&pool, holder, 1).await;
+        first.commit().await.unwrap();
+    };
+    let (second, ()) = tokio::join!(one.tool("write_note", new("slow", "two")), save);
+    assert!(second.refused().contains(&added.id.to_string()));
 
     // The same as a whole is what a repeated request looks like.
     let (title, text) = {
