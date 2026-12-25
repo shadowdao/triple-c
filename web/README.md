@@ -473,7 +473,7 @@ to break them: whoever uses a system can become root there and undo it. Besides:
 
 **Going back to a version without these settings.** With the [backup](#backups) from before the update, all
 that was saved since is lost, not only settings. To keep the rest, stop the service, and in the database run
-`DROP TABLE settings; DELETE FROM _sqlx_migrations WHERE version = 15;`. Then all settings of this section are
+`DROP TABLE settings; DELETE FROM _sqlx_migrations WHERE version = 16;`. Then all settings of this section are
 lost, and the version before starts. That works only while no later migration was applied. In both cases **what
 is enforced, and all instructions, stay on the systems** as they were last written, and the older version
 neither changes nor removes them. To take them away, first remove all settings here, those of users too, and
