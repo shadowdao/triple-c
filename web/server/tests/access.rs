@@ -17,6 +17,7 @@ use triple_c_web::auth::{session, Access, CurrentUser};
 use triple_c_web::error::ApiError;
 use triple_c_web::hub::Registration;
 use triple_c_web::routes::{router, router_from, table, Route, NO_BODY};
+use triple_c_web::settings::Values;
 use triple_c_web::systems::{Caller, CredentialId, State as Standing, SystemId};
 use triple_c_web::AppState;
 use uuid::Uuid;
@@ -136,6 +137,7 @@ async fn fixture_for(
         | "/api/systems/{id}/secrets"
         | "/api/systems/{id}/backend"
         | "/api/systems/{id}/setup"
+        | "/api/systems/{id}/settings"
         | "/api/admin/systems/{id}"
         | "/api/admin/systems/{id}/stop"
         | "/api/admin/systems/{id}/forget" => {
@@ -148,6 +150,7 @@ async fn fixture_for(
                 "/api/systems/{id}/setup" => {
                     json!({ "repos": [], "script": "make", "version": NO_SET_UP })
                 }
+                "/api/systems/{id}/settings" => json!({ "settings": settings() }),
                 // What deleting and forgetting it ask for, and nobody else looks at.
                 _ => json!({ "name": name }),
             };
@@ -372,6 +375,11 @@ async fn every_object_route_hides_other_peoples_objects() {
     common::drop_test_db(pool).await;
 }
 
+/// Each setting, none of them set.
+fn settings() -> Value {
+    json!(Values::default())
+}
+
 /// A body that the route accepts, for those that name nobody's object.
 fn body_for(method: &Method, path: &str) -> Value {
     match (method.as_str(), path) {
@@ -395,6 +403,10 @@ fn body_for(method: &Method, path: &str) -> Value {
             "scope": "user", "kind": "ollama", "name": "New", "address": "http://127.0.0.1:1",
             "model": "m",
         }),
+        ("PUT", "/api/me/settings") => json!({ "settings": settings() }),
+        ("PUT", "/api/settings") => {
+            json!({ "settings": settings(), "max_permission_mode": null })
+        }
         ("POST", "/api/tokens") => json!({
             "name": "New", "areas": [{ "area": "teams", "change": true }], "days": 1,
         }),

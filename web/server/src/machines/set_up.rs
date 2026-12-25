@@ -38,6 +38,7 @@ const TERMINAL: &str = "set_up_terminal";
 /// What it goes without, for the case that the answer to its start is lost.
 const GIT_PROBLEM: &str = "set_up_git_problem";
 const BACKEND_PROBLEM: &str = "set_up_backend_problem";
+const SETTINGS_PROBLEM: &str = "set_up_settings_problem";
 /// What the log of activity says of one that was not waited for.
 const GAVE_WAY: &str = "something else was asked for, so the set-up was not waited for";
 /// Why the last of them failed.
@@ -188,6 +189,9 @@ pub struct Last {
     /// Why it goes without the system's backend.
     #[serde(default)]
     pub backend_problem: Option<String>,
+    /// What it goes without of the settings.
+    #[serde(default)]
+    pub settings_problem: Option<String>,
 }
 
 impl Last {
@@ -242,11 +246,13 @@ struct NotYet {
     error: ApiError,
 }
 
-/// The set-up terminal, and why it goes without the git secrets or the backend.
+/// The set-up terminal, and why it goes without the git secrets, the backend or the
+/// settings.
 struct Started {
     terminal: TerminalId,
     git: Option<String>,
     backend: Option<String>,
+    settings: Option<String>,
 }
 
 impl NotYet {
@@ -296,9 +302,14 @@ impl MachineWork {
             return Ok(next.into());
         }
         let tries: u32 = noted(job, TRIES).unwrap_or(0);
-        let (terminal, problem, backend_problem) =
+        let (terminal, problem, backend_problem, settings_problem) =
             match self.start_set_up(job, &system, &wanted).await {
-                Ok(started) => (Some(started.terminal), started.git, started.backend),
+                Ok(started) => (
+                    Some(started.terminal),
+                    started.git,
+                    started.backend,
+                    started.settings,
+                ),
                 Err(why) => {
                     let timing = self.state().machine_timing;
                     let mut reason = why.reason();
@@ -321,7 +332,7 @@ impl MachineWork {
                     }
                     let (job, system) = (job.id.0, job.system.0);
                     tracing::warn!("job {job}: system {system} goes without its set-up terminal");
-                    (None, Some(reason), None)
+                    (None, Some(reason), None, None)
                 }
             };
         let entry = Entry {
@@ -339,6 +350,7 @@ impl MachineWork {
             terminal: terminal.map(|terminal| terminal.0),
             problem,
             backend_problem,
+            settings_problem,
         };
         let mut tx = self.begin().await?;
         last.save(&mut tx, system.id).await.map_err(internal)?;
@@ -369,6 +381,7 @@ impl MachineWork {
                     terminal: earlier,
                     git: noted(job, GIT_PROBLEM),
                     backend: noted(job, BACKEND_PROBLEM),
+                    settings: noted(job, SETTINGS_PROBLEM),
                 });
             }
         }
@@ -384,9 +397,9 @@ impl MachineWork {
             return Err(NotYet::unsent(ApiError::Conflict(reason)));
         }
         let (owner, kind, now) = (system.owner_id, Kind::Setup, Utc::now());
-        let given =
-            injection::for_terminal(state, owner, system.id, kind, Choice::OfSystem, now).await;
-        let mut given = given.map_err(NotYet::unsent)?;
+        let choice = Choice::OfSystem;
+        let given = injection::for_terminal(state, owner, system.id, kind, choice, None, now);
+        let mut given = given.await.map_err(NotYet::unsent)?;
         let repos = match wanted.repos.is_empty() {
             true => String::new(),
             false => json!(wanted.repos).to_string(),
@@ -406,6 +419,12 @@ impl MachineWork {
         note(job, GIT_PROBLEM, &problem);
         let backend = given.backend_problem.map(String::from);
         note(job, BACKEND_PROBLEM, &backend);
+        let settings = given.settings.put(&agent, &mut given.env).await;
+        let settings = settings.map_err(NotYet::asked)?.map(String::from);
+        note(job, SETTINGS_PROBLEM, &settings);
+        // Before its script runs, which must not run twice.
+        let still = given.settings.check_still(&state.pool).await;
+        still.map_err(NotYet::unsent)?;
         job.act_now().await.map_err(lost)?;
         let created = terminals::create(&agent, terminal, Kind::Setup, NAME, &given).await;
         created.map_err(NotYet::asked)?;
@@ -414,6 +433,7 @@ impl MachineWork {
             terminal,
             git: problem,
             backend,
+            settings,
         })
     }
 }

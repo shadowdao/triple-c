@@ -15,7 +15,7 @@ use axum::{Json, Router};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use sqlx::PgPool;
 use tokio::net::TcpSocket;
 use tokio::sync::{broadcast, oneshot};
@@ -75,6 +75,12 @@ pub struct Tmux {
     pub git: Option<String>,
     /// How setting git up ends, if not well.
     pub git_exit: Option<i64>,
+    /// What the service's file for Claude Code holds, if there is one.
+    pub settings: Option<String>,
+    /// How writing it ends, if not well.
+    pub settings_exit: Option<i64>,
+    /// Whether the agent is no root there, and so can do nothing as root.
+    pub is_not_root: bool,
     /// The first message of everybody who attached.
     pub attached: Vec<Value>,
     /// Who was resized, and to what.
@@ -252,6 +258,30 @@ impl Fake {
                 tmux.git = text.filter(|text| !text.is_empty()).map(String::from);
                 return (String::new(), 0);
             }
+            ["/bin/sh", "-c", script, "triple-c-settings"] => {
+                assert!(script.contains("TRIPLE_C_SETTINGS"), "{script}");
+                if let Some(code) = tmux.settings_exit.filter(|code| *code != 4) {
+                    return ("it is broken".into(), code);
+                }
+                let of = |name| env.iter().find_map(|pair| pair.strip_prefix(name));
+                assert!(of("TRIPLE_C_TIME_ZONE=").is_some());
+                // As Claude Code sees the two.
+                let texts =
+                    ["TRIPLE_C_SETTINGS=", "TRIPLE_C_CLAUDE_MD="].map(|name| of(name).unwrap());
+                let read = |text: &&str| serde_json::from_str::<Map<String, Value>>(text).unwrap();
+                let all: Map<String, Value> = texts
+                    .iter()
+                    .filter(|text| !text.is_empty())
+                    .flat_map(read)
+                    .collect();
+                let rule = match all.get("claudeMd") {
+                    Some(text) => format!("\n{}", text.as_str().unwrap()),
+                    None => String::new(),
+                };
+                assert_eq!(of("TRIPLE_C_INSTRUCTIONS="), Some(&*rule));
+                tmux.settings = Some(Value::from(all).to_string()).filter(|text| text != "{}");
+                return (String::new(), tmux.settings_exit.unwrap_or(0));
+            }
             _ => {}
         }
         if let ["sh", "-c", script] = words[..] {
@@ -325,6 +355,14 @@ async fn exec(
     let command: Vec<String> = serde_json::from_value(spec["cmd"].clone()).unwrap();
     let user = spec["user"].as_str().unwrap().to_owned();
     let env: Vec<String> = serde_json::from_value(spec["env"].clone()).unwrap();
+    // Only what the user of the system is not to change is done as root.
+    let is_of_root = command
+        .last()
+        .is_some_and(|word| word == "triple-c-settings");
+    assert_eq!(user == "root", is_of_root, "{command:?}");
+    if is_of_root && fake.tmux().is_not_root {
+        return Err(StatusCode::FORBIDDEN);
+    }
     let (output, code) = fake.run(&command, &env);
     let lost = fake.tmux().lost;
     let is_lost = lost.is_some_and(|lost| command.iter().any(|word| word == lost));

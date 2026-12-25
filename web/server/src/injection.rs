@@ -27,6 +27,7 @@ use crate::git_access::{self, GitLogin};
 use crate::memory::{NoPlace, Taken};
 use crate::secrets::{self, variable_rule, Scope, SecretStore, SecretValue, SecretView};
 use crate::secrets::{VariableRule, MAX_CHOSEN};
+use crate::settings::{self, Effective, Mode, Prepared};
 use crate::systems::SystemId;
 use crate::terminals::Kind;
 use crate::AppState;
@@ -48,6 +49,8 @@ pub struct Injected {
     pub backend: Option<String>,
     /// Why the one that was chosen is not given.
     pub backend_problem: Option<&'static str>,
+    /// How Claude Code is to work, but for what is in `env` already.
+    pub settings: Prepared,
     /// Until this is dropped.
     _room: Option<Taken>,
 }
@@ -59,7 +62,7 @@ impl fmt::Debug for Injected {
             .field("git", &self.git.len())
             .field("withheld", &self.withheld)
             .field("backend_problem", &self.backend_problem)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -153,6 +156,8 @@ const LATE_FOR_BACKEND: &str = "you signed in too long ago to use the backend th
 const UNREADABLE_BACKEND: &str =
     "the key of the backend cannot be read: save it again, or choose another backend";
 const NOT_CLAUDE: &str = "another backend than Claude is chosen";
+const OF_SETTING: &str = "a setting of Claude Code, git or the time zone says the same or the \
+                          opposite of its variable";
 const NOT_USABLE: &str = "you cannot use it at the moment";
 const SHARED_BEDROCK: &str = "a shared AWS credential for Bedrock is not given to systems";
 const RESERVED: &str = "nobody may set its variable";
@@ -208,6 +213,14 @@ fn never(secret: &SecretView) -> Option<&'static str> {
     }
 }
 
+/// What else a terminal gets, which some secrets do not go with.
+#[derive(Clone, Copy)]
+struct Beside<'a> {
+    backend: &'a Backend,
+    /// The variables that its settings decide about, in capitals.
+    reserved: &'a [&'static str],
+}
+
 /// How often everything is looked at again because a secret changed meanwhile.
 const ROUNDS: usize = 3;
 
@@ -223,20 +236,20 @@ fn rank(secret: &SecretView) -> (u8, &str, Uuid) {
 }
 
 /// Says of each secret that was chosen for a system of `owner` or is required
-/// whether a terminal with this backend gets it that starts at `now`, and gives
+/// whether a terminal that starts at `now` with `beside` gets it, and gives
 /// those to `given` if there is one. Of values it holds one at a time otherwise.
 async fn judge(
     state: &AppState,
     owner: Uuid,
     system: SystemId,
     now: DateTime<Utc>,
-    backend: &Backend,
+    beside: Beside<'_>,
     mut given: Option<&mut Injected>,
 ) -> Result<Vec<Listed>, ApiError> {
     for round in 1.. {
         let given = given.as_deref_mut();
         let is_last = round == ROUNDS;
-        let judged = judge_once(state, owner, system, now, backend, given, is_last);
+        let judged = judge_once(state, owner, system, now, beside, given, is_last);
         if let Some(listed) = judged.await? {
             return Ok(listed);
         }
@@ -262,7 +275,7 @@ async fn judge_once(
     owner: Uuid,
     system: SystemId,
     now: DateTime<Utc>,
-    backend: &Backend,
+    beside: Beside<'_>,
     mut given: Option<&mut Injected>,
     is_last: bool,
 ) -> Result<Option<Vec<Listed>>, ApiError> {
@@ -279,13 +292,17 @@ async fn judge_once(
     let mut taken = HashSet::new();
     let mut logins: Vec<(String, String)> = Vec::new();
     let mut is_signed_in = false;
-    let (mut size, mut size_of_git) = (backend.size(), 0);
+    let (mut size, mut size_of_git) = (beside.backend.size(), 0);
     for secret in wanted {
         let names = variables(&secret.kind, &secret.meta);
         let names: Vec<String> = names.iter().map(|n| n.to_ascii_uppercase()).collect();
         let login = git_login(&secret);
         let mut withheld = never(&secret)
-            .or_else(|| backend.keeps_out(&names).then_some(NOT_CLAUDE))
+            .or_else(|| beside.backend.keeps_out(&names).then_some(NOT_CLAUDE))
+            .or_else(|| {
+                let is_set = |name: &String| beside.reserved.contains(&&**name);
+                names.iter().any(is_set).then_some(OF_SETTING)
+            })
             .or_else(|| (signs_in(&secret) && is_signed_in).then_some(SAME_ACCOUNT))
             .or_else(|| {
                 let is_taken = names.iter().any(|name| taken.contains(name));
@@ -423,7 +440,12 @@ pub async fn listed(
 ) -> Result<Vec<Listed>, ApiError> {
     let (_, chosen) = owned(state, owner, system).await?;
     let backend = find_backend(state, owner, chosen, now).await?;
-    judge(state, owner, system, now, &backend, None).await
+    let levels = settings::find(&state.pool, Some(owner), Some(system)).await?;
+    let beside = Beside {
+        backend: &backend,
+        reserved: &levels.effective().reserved(),
+    };
+    judge(state, owner, system, now, beside, None).await
 }
 
 /// Whether the owner of the system is blocked, and which backend it has. Not
@@ -504,12 +526,16 @@ impl Backend {
 /// A backend that cannot be used does, if it is to run Claude: anything else
 /// would send the user's code where they did not choose. Others start without,
 /// and with [`Injected::backend_problem`].
+///
+/// It fails with a reason if an admin does not allow `mode`, the permission mode
+/// for this terminal alone.
 pub async fn for_terminal(
     state: &AppState,
     owner: Uuid,
     system: SystemId,
     kind: Kind,
     choice: Choice,
+    mode: Option<Mode>,
     now: DateTime<Utc>,
 ) -> Result<Injected, ApiError> {
     let (is_blocked, of_system) = owned(state, owner, system).await?;
@@ -525,8 +551,18 @@ pub async fn for_terminal(
     if let (Backend::Gone(reason), Kind::Claude) = (&backend, kind) {
         return Err(ApiError::BackendUnavailable(reason));
     }
+    let levels = settings::find(&state.pool, Some(owner), Some(system)).await?;
+    let effective = levels.for_terminal(mode)?;
+    let beside = Beside {
+        backend: &backend,
+        reserved: &effective.reserved(),
+    };
     let mut injected = Injected::default();
-    judge(state, owner, system, now, &backend, Some(&mut injected)).await?;
+    judge(state, owner, system, now, beside, Some(&mut injected)).await?;
+    injected.set(levels.everybody.set, &effective);
+    if injected.settings.size() > SMALL && injected._room.is_none() {
+        injected._room = Some(room(state, owner)?);
+    }
     match backend {
         Backend::Claude => {}
         Backend::Other { name, variables } => {
@@ -550,6 +586,13 @@ fn room(state: &AppState, owner: Uuid) -> Result<Taken, ApiError> {
 }
 
 impl Injected {
+    fn set(&mut self, everybody: settings::Everybody, effective: &Effective) {
+        let variables = effective.variables().into_iter();
+        let pairs = variables.map(|(name, value, _)| pair(name, value));
+        self.env.extend(pairs);
+        self.settings = Prepared::new(everybody, effective);
+    }
+
     /// Adds what the value is for a terminal.
     fn add(&mut self, value: SecretValue) {
         match value {
@@ -590,7 +633,7 @@ fn pair(name: &str, value: &str) -> Zeroizing<String> {
 }
 
 /// How many bytes JSON makes of a text.
-fn json_size(text: &str) -> usize {
+pub(crate) fn json_size(text: &str) -> usize {
     let each = text.bytes().map(|byte| match byte {
         b'"' | b'\\' | b'\n' | b'\r' | b'\t' | 8 | 12 => 2,
         0..=31 => 6,

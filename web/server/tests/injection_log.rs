@@ -81,6 +81,7 @@ async fn values_are_in_no_log_error_or_debug_text() {
         system,
         Kind::Bash,
         Choice::OfSystem,
+        None,
         Utc::now(),
     )
     .await;

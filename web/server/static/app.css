@@ -690,6 +690,7 @@ main:has(#terminal:not([hidden])) #old {
   overflow-wrap: anywhere;
 }
 
+.part .about a,
 .problem a {
   color: var(--accent);
 }
@@ -1011,6 +1012,38 @@ progress::-moz-progress-bar {
 .backend .why,
 .row .why {
   font-size: var(--text-small);
+}
+
+/* A setting, with what there is to know about it. */
+.setting {
+  gap: var(--space-1);
+  width: 100%;
+}
+
+.setting > p,
+.setting .fields > p,
+.fixed p {
+  max-width: 65ch;
+  overflow-wrap: anywhere;
+}
+
+.setting .why,
+.fixed .why {
+  font-size: var(--text-small);
+}
+
+/* The name of a time zone may be longer than a small screen is wide. */
+.setting button {
+  height: auto;
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+
+/* One that somebody else decides. */
+.fixed {
+  width: 100%;
+  padding-left: var(--space-3);
+  border-left: 3px solid var(--border-control);
 }
 
 .pair > div {

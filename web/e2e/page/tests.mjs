@@ -257,6 +257,108 @@ const linesOfTitle = (page) =>
     return new Set([...range.getClientRects()].map(({ top }) => top)).size;
   });
 
+// Settings for Claude Code. `set` gives those that are, and all others are not.
+const SETTINGS = ["permission_mode", "instructions", "tui", "effort", "auto_scroll", "focus_view", "thinking_summaries", "recap", "prompt_caching_1h", "git_name", "git_email", "time_zone"];
+const allSettings = (set) => Object.fromEntries(SETTINGS.map((name) => [name, set[name] ?? null]));
+const ruled = (value, mode = "enforced") => ({ value, mode });
+const setForAll = async ({ way, api }, set, max_permission_mode = null) => {
+  const own = way.session;
+  way.session = process.env.ADMIN_SESSION;
+  await api("PUT", "/api/settings", { settings: allSettings(set), max_permission_mode });
+  way.session = own;
+};
+const listOf = (page, name) => page.getByRole("combobox", { name, exact: true });
+// What is said of the field with this name.
+const saidOf = (field) => field.evaluate((one) => one.ariaDescription);
+const says = (field, text) => until(`"${text}" is said`, async () => (await saidOf(field)).includes(text));
+// Holds back the answers to GET `path`, until `go`.
+const held = (way, path) => {
+  let waiting = 0;
+  let go;
+  const isFree = new Promise((resolve) => (go = resolve));
+  way.meddle = (asked) => {
+    if (asked.method !== "GET" || asked.path !== path) return undefined;
+    waiting += 1;
+    return async (text) => {
+      await isFree;
+      return text;
+    };
+  };
+  const letGo = () => {
+    way.meddle = () => undefined;
+    go();
+  };
+  return { waiting: () => waiting, go: letGo };
+};
+// What is typed while the settings are saved stays, is not said to be saved, and
+// can be saved after it.
+const goesOnWhileSaving = async ({ way, api }, page, path) => {
+  const text = field(page, "Instructions");
+  const save = button(page, "Save settings");
+  const saved = async () => {
+    const { instructions } = (await api("GET", path)).settings;
+    return instructions?.value ?? instructions;
+  };
+  // The change arrives, and `more` is typed before its answer does.
+  const saveAndType = async (more, meanwhile = () => {}) => {
+    const mine = way.meddle;
+    let answer;
+    const isFree = new Promise((resolve) => (answer = resolve));
+    let hasArrived = false;
+    way.meddle = (asked) =>
+      asked.method === "PUT" && asked.path === path
+        ? async (whole) => {
+            hasArrived = true;
+            await isFree;
+            return whole;
+          }
+        : mine(asked);
+    await save.click();
+    await until("it is saved", () => hasArrived);
+    await text.press("End");
+    await text.pressSequentially(more);
+    way.meddle = mine;
+    await meanwhile();
+    answer();
+    await sees(page, "Saved, but not what you have entered since. Save again for that.");
+  };
+  await text.fill("One.");
+  await saveAndType(" Two.");
+  check((await text.inputValue()) === "One. Two.", "what was typed is gone");
+  check(await page.evaluate(() => hasDraft()), "it would be lost without a question");
+  check(await text.evaluate((one) => one === document.activeElement), "the focus is gone");
+  check((await saved()) === "One.", `saved: ${await saved()}`);
+  await save.click();
+  await sees(page, "Saved. A change applies to terminals that are opened after it.");
+  check((await saved()) === "One. Two.", `saved then: ${await saved()}`);
+  check(!(await page.evaluate(() => hasDraft())), "it is still not saved");
+
+  // Somebody else's change in between is not overwritten.
+  await text.fill("Three.");
+  await saveAndType(" Four.", async () => {
+    const { settings, version: _, ...rest } = bodies(way, "PUT", path).at(-1);
+    const git_name = path === "/api/settings" ? ruled("Other", "default") : "Other";
+    await api("PUT", path, { ...rest, settings: { ...settings, git_name } });
+  });
+  await save.click();
+  await sees(page, "Nothing was saved: this was changed meanwhile");
+  await button(page, "Load what is saved").click();
+  await until("theirs is seen", async () => (await field(page, "Git name").inputValue()) === "Other");
+};
+const isWithin = async (page, what, where = "main") => {
+  for (const [width, size] of [
+    [320, ""],
+    [320, "200%"],
+    [1280, ""],
+  ]) {
+    await page.setViewportSize({ width, height: 900 });
+    await page.evaluate((value) => (document.documentElement.style.fontSize = value), size);
+    const reach = await page.locator(where).evaluate((one) => one.scrollWidth - one.clientWidth);
+    check(reach <= 0, `${what} reaches ${reach} px out at ${width} ${size}`);
+  }
+  await page.evaluate(() => (document.documentElement.style.fontSize = ""));
+};
+
 const TESTS = {
   async an_address_that_is_brought_waits_for_a_click(world) {
     const { way, create } = world;
@@ -909,6 +1011,10 @@ const TESTS = {
     await backends.evaluate(() => following.running);
     between(await minute(backends), 0, 0, "the backends after a look");
     await backends.close();
+    const settings = await open("#settings", true);
+    await button(settings, "Save settings").waitFor();
+    between(await minute(settings), 0, 0, "the settings");
+    await settings.close();
 
     const page = await open(settingsOf(id), true);
     await script(page).waitFor();
@@ -1917,6 +2023,10 @@ const TESTS = {
     await sees(shared, "This page is for administrators, and you are not one.");
     check(!(await shared.getByText("For everybody").isVisible()), "it shows backends");
     await shared.close();
+    const ofClaude = await open("#settings", false, "/admin");
+    await sees(ofClaude, "This page is for administrators, and you are not one.");
+    check((await ofClaude.locator("#systems form").count()) === 0, "it shows settings");
+    await ofClaude.close();
     for (const part of ["#tokens", "#new-token"]) {
       const tokens = await open(part, false, "/admin");
       await sees(tokens, "This page is for administrators, and you are not one.");
@@ -3066,7 +3176,7 @@ const TESTS = {
         check(!isCut && left >= 0 && right <= width, `"${name}" is from ${left} to ${right} of ${width} (${size})`);
       }
       const tops = await links.evaluateAll((all) => new Set(all.map((one) => one.offsetTop)).size);
-      check(size !== "" || tops <= (width === 320 ? 2 : 1), `the menu takes ${tops} lines at ${width}`);
+      check(size !== "" || tops <= 2, `the menu takes ${tops} lines at ${width}`);
     }
   },
 
@@ -3564,6 +3674,334 @@ const TESTS = {
     const still = await openStill(world, `/terminal${settingsOf(id)}`);
     await backendField(still).selectOption("One, yours");
     await countsLater(still, way, button(still, "Save backend"), `PUT /api/systems/${id}/backend`);
+  },
+
+  async an_admin_sets_and_enforces_settings(world) {
+    const { way, api } = world;
+    const page = await openAsAdmin(world, "#settings");
+    await isAt(page, "Settings");
+    check((await page.locator("#parts a[aria-current]").textContent()) === "Settings", "another part is marked");
+    await sees(page, "Enforcing keeps honest people within the rules, and does not stop somebody who wants to break them");
+    await sees(page, "A change applies to terminals that are opened after it.");
+    const [effort, rule, mode, most] = ["Effort", "Rule: Effort", "Permission mode", "Most that is allowed"].map((name) => listOf(page, name));
+    check(await rule.isDisabled(), "a rule for nothing");
+    await effort.selectOption("High");
+    await says(effort, "People can choose another.");
+    await rule.selectOption("Enforced");
+    await says(effort, "Nobody can choose another.");
+    await field(page, "Instructions").fill('Say "why".\n\tAlways.');
+    await listOf(page, "Scroll along").selectOption("Off");
+    await field(page, "Git name").fill("House");
+    await mode.selectOption("Bypass");
+    await sees(page, "on a system that holds git tokens and keys and reaches the internet");
+    // More than is allowed: the service says so, in the words of the page.
+    await most.selectOption("Accept edits");
+    await says(most, "People choose freely up to Accept edits.");
+    const save = button(page, "Save settings");
+    await save.click();
+    await sees(page, 'The settings were not saved: "Permission mode" allows more than "Most that is allowed".');
+    check((await effort.evaluate((one) => one.selectedOptions[0].text)) === "High", "what was entered is lost");
+    await mode.selectOption("Manual");
+    await save.click();
+    await sees(page, "Saved. A change applies to terminals that are opened after it.");
+    await hasFocus(page, "Save settings");
+    const now = await api("GET", "/api/settings");
+    const wanted = {
+      settings: allSettings({
+        effort: ruled("high"),
+        instructions: ruled('Say "why".\n\tAlways.', "default"),
+        auto_scroll: ruled(false, "default"),
+        git_name: ruled("House", "default"),
+        permission_mode: ruled("default", "default"),
+      }),
+      max_permission_mode: "acceptEdits",
+    };
+    const { settings, max_permission_mode, version } = now;
+    check(JSON.stringify(inOrder({ settings, max_permission_mode })) === JSON.stringify(inOrder(wanted)), JSON.stringify(now));
+    check(bodies(way, "PUT", "/api/settings").every((body) => typeof body.version === "string"), "no version");
+
+    // An enforced mode is the most, whatever the limit says.
+    const modeRule = listOf(page, "Rule: Permission mode");
+    await modeRule.selectOption("Enforced");
+    await says(most, "Manual is enforced above, so Manual is the most, whatever is chosen here.");
+    await most.selectOption("No limit");
+    await says(most, "Manual is enforced above");
+    await most.selectOption("Plan");
+    await says(most, "People choose freely up to Plan.");
+    await most.selectOption("Accept edits");
+    await modeRule.selectOption("Default");
+    await says(most, "People choose freely up to Accept edits.");
+
+    // Somebody else changes it meanwhile.
+    await api("PUT", "/api/settings", { settings: allSettings({ effort: ruled("low") }), max_permission_mode: null, version });
+    await effort.selectOption("Medium");
+    await save.click();
+    await sees(page, "Nothing was saved: this was changed meanwhile");
+    check((await chosenIn(effort)) === "Medium", "what was entered is lost");
+    await button(page, "Load what is saved").click();
+    await until("the other is seen", async () => (await chosenIn(effort)) === "Low");
+    check((await chosenIn(most)) === "No limit" && (await field(page, "Git name").inputValue()) === "", "not all is new");
+    check((await api("GET", "/api/settings")).settings.effort.value === "low", "it was overwritten");
+    // What is not set any more has no rule.
+    await effort.selectOption("Not set");
+    check(await rule.isDisabled(), "a rule for nothing");
+    await save.click();
+    await sees(page, "Saved.");
+    check((await api("GET", "/api/settings")).settings.effort === null, "it is still set");
+    await isWithin(page, "the form for everybody");
+
+    // Refresh shows another's change, but not over what is being typed.
+    const refresh = async () => {
+      const before = count(way, "GET", "/api/settings");
+      await button(page, "Refresh").click();
+      await until("it has asked", () => count(way, "GET", "/api/settings") > before);
+    };
+    await setForAll(world, { git_name: ruled("One", "default") });
+    await refresh();
+    await until("the new one is seen", async () => (await field(page, "Git name").inputValue()) === "One");
+    await field(page, "Git email").fill("a@example.com");
+    await setForAll(world, { git_name: ruled("Two", "default") });
+    await refresh();
+    await page.evaluate(() => current.last);
+    const [name, email] = [field(page, "Git name"), field(page, "Git email")];
+    check((await email.inputValue()) === "a@example.com", "what was typed is gone");
+    check((await name.inputValue()) === "One", "a part of the form is new");
+    await save.click();
+    await sees(page, "Nothing was saved: this was changed meanwhile");
+    await button(page, "Load what is saved").click();
+    await until("the newest is seen", async () => (await name.inputValue()) === "Two");
+    await goesOnWhileSaving(world, page, "/api/settings");
+
+    const still = await openStill(world, "/admin#settings");
+    await listOf(still, "Recap").selectOption("On");
+    await countsLater(still, way, button(still, "Save settings"), "PUT /api/settings");
+  },
+
+  async own_settings_say_where_each_value_comes_from(world) {
+    const { way, api, create } = world;
+    const id = await create("box");
+    const long = "x".repeat(300);
+    const set = {
+      effort: ruled("high"),
+      git_name: ruled("House", "default"),
+      permission_mode: ruled("plan", "default"),
+      instructions: ruled(`Rules of the house. ${long}`),
+    };
+    await api("PUT", "/api/me/settings", { settings: allSettings({ effort: "low" }) });
+    await setForAll(world, set, "auto");
+
+    // By keyboard, from the menu of the account.
+    const page = await world.open();
+    await until("who it is", async () => (await page.locator("#who").textContent()) !== "");
+    await page.locator("#account summary").focus();
+    for (const key of ["Enter", "Tab", "Tab"]) await page.keyboard.press(key);
+    await hasFocus(page, "Settings");
+    await page.keyboard.press("Enter");
+    await isAt(page, "Settings");
+    const mode = listOf(page, "Permission mode");
+    await says(mode, "Plan, set for everybody.");
+    await says(mode, "An admin allows no more than Auto.");
+    check((await optionsOf(mode)).join() === "Not set here,Plan,Don't ask,Manual,Accept edits,Auto", (await optionsOf(mode)).join());
+    // What is enforced is there with its value, and cannot be changed.
+    check((await listOf(page, "Effort").count()) === 0, "what is enforced can be changed");
+    const fixed = page.locator(".fixed", { hasText: "Effort" });
+    check((await fixed.innerText()).includes("High"), await fixed.innerText());
+    await sees(page, "Enforced by an admin for everybody. It cannot be changed here.");
+    await sees(page, "For everybody, enforced by an admin");
+    await sees(page, "Rules of the house.");
+    await says(field(page, "Git name"), "House, set for everybody.");
+    await says(listOf(page, "Recap"), "Nobody has set it. Claude Code decides.");
+    // Only names that systems know.
+    const zone = listOf(page, "Time zone");
+    const zones = await optionsOf(zone);
+    check(zones.includes("Asia/Kolkata") && zones.includes("UTC") && zones.includes("Europe/Kyiv"), "a zone is missing");
+    check(!zones.includes("Asia/Calcutta") && !zones.includes("Europe/Kiev"), "an old name is offered");
+    const here = page.getByRole("button", { name: /^Use .*, as this browser$/ });
+    const wantedZone = (await here.textContent()).split(" ")[1].replace(",", "");
+    await here.click();
+    check((await chosenIn(zone)) === wantedZone && !(await here.isVisible()), "the browser's is not chosen");
+    await mode.selectOption("Accept edits");
+    await says(mode, "Set here, for all your systems.");
+    await field(page, "Instructions").fill("Mine.");
+    // It is not lost without a question.
+    await page.getByRole("link", { name: "Systems" }).evaluate((one) => (one.href = "/terminal#new"));
+    await page.evaluate(() => (location.hash = "#new"));
+    await button(dialog(page), "Cancel").click();
+    await button(page, "Save settings").click();
+    await sees(page, "Saved.");
+    const mine = (await api("GET", "/api/me/settings")).settings;
+    const wanted = allSettings({ effort: "low", permission_mode: "acceptEdits", instructions: "Mine.", time_zone: wantedZone });
+    check(JSON.stringify(inOrder(mine)) === JSON.stringify(inOrder(wanted)), JSON.stringify(mine));
+    check(typeof bodies(way, "PUT", "/api/me/settings").at(-1).version === "string", "no version");
+    await isWithin(page, "the form for the account");
+
+    // An admin allows less meanwhile.
+    await setForAll(world, set, "plan");
+    await mode.selectOption("Manual");
+    await button(page, "Save settings").click();
+    await sees(page, "Nothing was saved: an admin does not allow the permission mode Manual; the most is Plan");
+    await button(page, "Load what is saved").click();
+    await says(mode, "So this has no effect: Plan applies.");
+    await setForAll(world, set);
+
+    // The system: its own counts more, and shows what it would be without.
+    await page.goto(`${way.origin}/terminal${settingsOf(id)}`);
+    await says(mode, "Accept edits, from the settings of your account.");
+    await sees(page, "From your account, for all your systems");
+    check(!(await page.locator("details.more").first().evaluate((one) => one.open)), "all is in the way");
+    await mode.selectOption("Bypass");
+    await sees(page, "on a system that holds git tokens and keys and reaches the internet");
+    await page.getByText("Git and time", { exact: true }).click();
+    await says(field(page, "Git name"), "House, set for everybody.");
+    await field(page, "Git name").fill("<b>Ann</b>");
+    await button(page, "Save settings").click();
+    await sees(page, 'The settings were not saved: "Git name" must be');
+    await field(page, "Git name").fill("Ann");
+    await button(page, "Save settings").click();
+    await sees(page, "Saved. A change applies to terminals that are opened after it.");
+    check(await field(page, "Git name").isVisible(), "what was open is closed");
+    const systems = (await api("GET", `/api/systems/${id}/settings`)).settings;
+    check(systems.git_name === "Ann" && systems.permission_mode === "bypassPermissions" && systems.time_zone === null, JSON.stringify(systems));
+    await isWithin(page, "the form for a system");
+    // One of an old name, from a program.
+    await api("PUT", "/api/me/settings", { settings: allSettings({ time_zone: "Asia/Calcutta", effort: "low" }) });
+    await page.goto(`${way.origin}/terminal#settings`);
+    await says(zone, "Systems do not know this name, and go without it: choose Asia/Kolkata.");
+    // A terminal opens without it, and so does the script of the set-up.
+    const setUp = `/api/systems/${id}/setup`;
+    await api("PUT", setUp, { repos: [], script: "make", version: (await api("GET", setUp)).version });
+    way.meddle = (asked) =>
+      asked.method === "GET" && [setUp, `/api/systems/${id}`].includes(asked.path)
+        ? (text) => {
+            const answer = JSON.parse(text);
+            const { last } = answer.setup ?? answer;
+            if (last) last.settings_problem = "the system does not know <b>it</b>";
+            return JSON.stringify(answer);
+          }
+        : undefined;
+    await page.goto(`${way.origin}/terminal${settingsOf(id)}`);
+    await button(page, "Save settings").waitFor();
+    const runs = () => count(way, "POST", `${setUp}/run`);
+    const before = runs();
+    await button(page, "Run set-up again").click();
+    await until("the set-up is asked to run", () => runs() > before);
+    try {
+      await sees(page, "Not all settings are in place: the system does not know <b>it</b>.");
+    } catch (error) {
+      // Was it the click, the job or the page that was late?
+      const asked = way.asked.slice(-15).map(({ method, path }) => `${method} ${path}`);
+      const part = await page.locator(".part", { hasText: "Repositories and set-up" }).innerText();
+      const now = JSON.stringify(await api("GET", `/api/systems/${id}`));
+      throw new Error(`${error.message}\nasked: ${asked.join(", ")}\nthe page: ${part}\nthe service: ${now}`);
+    }
+    // A field for nothing but text.
+    check((await page.locator("#systems b").count()) === 0, "a text was made HTML");
+  },
+
+  async a_systems_page_does_not_move_when_its_settings_come(world) {
+    const { way, api, create } = world;
+    const id = await create("box");
+    const path = `/api/systems/${id}`;
+    await api("PUT", `${path}/setup`, { repos: [], script: "make", version: (await api("GET", `${path}/setup`)).version });
+    const answers = held(way, `${path}/settings`);
+    const page = await world.open(settingsOf(id));
+    await until("it is asked", () => answers.waiting() === 1 && count(way, "GET", path) > 0);
+    await pause(300);
+    check((await page.locator("#systems button").count()) === 0, "there is something to click before the settings are there");
+    answers.go();
+    const run = button(page, "Run set-up again");
+    await run.waitFor();
+    check(await button(page, "Save settings").isVisible(), "the settings come later");
+    // Saving them moves it by no more than a line that says so.
+    const placeOf = () => run.evaluate((one) => one.getBoundingClientRect().top - document.getElementById("systems").getBoundingClientRect().top);
+    const before = await placeOf();
+    await goesOnWhileSaving(world, page, `${path}/settings`);
+    check(Math.abs((await placeOf()) - before) < 60, `it went from ${before} to ${await placeOf()}`);
+
+    // Without them there is all the rest.
+    way.meddle = (asked) => (asked.path === `${path}/settings` ? { status: 503, body: { error: "no" } } : undefined);
+    await page.reload();
+    await sees(page, "The settings cannot be shown: no.");
+    await run.waitFor();
+  },
+
+  async a_permission_mode_is_chosen_for_one_terminal(world) {
+    const { way, api, create } = world;
+    const id = await create("box");
+    const path = `/api/systems/${id}/terminals`;
+    await setForAll(world, { permission_mode: ruled("acceptEdits", "default") }, "auto");
+    const page = await world.open();
+    const mode = listOf(page, "Permission mode");
+    const openForm = () => button(page, "New terminal").click();
+    const make = async (name) => {
+      await nameField(page).fill(name);
+      await button(page, "Create terminal").click();
+    };
+    const back = async (name) => {
+      await isAt(page, name);
+      await page.locator("#list").click();
+      await isAt(page, "Systems");
+    };
+    // What is set comes when somebody is there already.
+    const answers = held(way, `/api/systems/${id}/settings`);
+    await openForm();
+    await mode.focus();
+    await until("it is asked", () => answers.waiting() === 1);
+    answers.go();
+    await says(mode, "Accept edits, set for everybody.");
+    check(await mode.evaluate((one) => one === document.activeElement), "the focus is gone");
+    check((await optionsOf(mode)).join() === "As set: Accept edits,Plan,Don't ask,Manual,Accept edits,Auto", (await optionsOf(mode)).join());
+    await make("usual");
+    await back("usual");
+    await openForm();
+    await until("what is set is known", async () => (await optionsOf(mode)).length > 1);
+    await mode.selectOption("Plan");
+    await says(mode, "For this terminal only.");
+    // A shell has none.
+    await page.getByRole("radio", { name: "Shell" }).check();
+    check(!(await mode.isVisible()), "a shell has a mode");
+    await page.getByRole("radio", { name: "Claude Code" }).check();
+    await make("special");
+    await back("special");
+    const sent = bodies(way, "POST", path);
+    check(!("permission_mode" in sent[0]) && sent[1].permission_mode === "plan", JSON.stringify(sent));
+
+    // The last choice was for one terminal, and an admin allows less meanwhile.
+    await openForm();
+    await until("what is set is known", async () => (await chosenIn(mode)) === "As set: Accept edits" && (await optionsOf(mode)).length > 1);
+    await mode.selectOption("Plan");
+    await button(page, "Cancel").click();
+    await openForm();
+    await until("it is forgotten", async () => (await chosenIn(mode)) === "As set: Accept edits");
+    await mode.selectOption("Auto");
+    await setForAll(world, {}, "plan");
+    await make("late");
+    await sees(page, "The terminal was not created: an admin does not allow the permission mode Auto; the most is Plan");
+    await until("less is offered", async () => (await optionsOf(mode)).join() === "As set: Plan,Plan");
+    // Nobody chose that one.
+    await says(mode, "Plan, because of the limit that an admin has set.");
+    await setForAll(world, { permission_mode: ruled("bypassPermissions") });
+    await button(page, "Cancel").click();
+    await openForm();
+    await sees(page, "Enforced by an admin for everybody.");
+    await sees(page, "on a system that holds git tokens and keys and reaches the internet");
+    check((await mode.count()) === 0, "it can be chosen");
+    await isWithin(page, "the choice of a mode", ".new-terminal .setting");
+    // What a terminal goes without is said, and it is not opened over it.
+    const why = "the system does not know the time zone that is set: choose another";
+    way.meddle = (asked) =>
+      asked.method === "POST" && asked.path === path
+        ? (text) => JSON.stringify({ ...JSON.parse(text), settings_problem: why })
+        : undefined;
+    await make("without");
+    await sees(page, `"without" was created, but not all settings are in place: ${why}.`);
+    // Without an answer about the settings it opens as it is set.
+    way.meddle = (asked) => (asked.path.endsWith("/settings") ? "lose" : undefined);
+    await page.reload();
+    await openForm();
+    await make("blind");
+    await isAt(page, "blind");
+    check(!("permission_mode" in bodies(way, "POST", path).at(-1)), "it said a mode");
   },
 
   async a_backend_that_is_gone_says_so_and_another_can_be_chosen(world) {

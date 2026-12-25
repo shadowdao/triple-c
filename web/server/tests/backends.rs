@@ -476,7 +476,8 @@ async fn a_change_meanwhile_mixes_nothing() {
     let mut seen: Vec<Vec<String>> = Vec::new();
     for _ in 0..2 {
         let choice = Choice::Is(backend);
-        let given = injection::for_terminal(state, ann, system, Kind::Claude, choice, Utc::now());
+        let given =
+            injection::for_terminal(state, ann, system, Kind::Claude, choice, None, Utc::now());
         let given = given.await.unwrap();
         seen.push(given.env.iter().map(|pair| pair.to_string()).collect());
     }
@@ -663,7 +664,8 @@ async fn claude_is_not_opened_with_a_backend_that_is_gone() {
         (Kind::Claude, Choice::OfSystem),
         (Kind::Bash, Choice::Is(own)),
     ] {
-        let given = injection::for_terminal(state, ann, system, kind, choice, Utc::now()).await;
+        let given =
+            injection::for_terminal(state, ann, system, kind, choice, None, Utc::now()).await;
         assert!(given.is_err(), "{given:?}");
     }
     world.setup.finish().await;

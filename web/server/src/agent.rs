@@ -95,6 +95,9 @@ pub enum AgentError {
     Refused(u16),
     /// Tokens that git had before are still there, so nothing may start.
     OldTokens,
+    /// What an admin enforces is not in place, for this reason, so nothing may
+    /// start.
+    NoSettings(&'static str),
     /// The agent could not start a terminal's command.
     NotStarted,
     /// The answer broke off or makes no sense. That can also be the first sign
@@ -114,6 +117,7 @@ impl AgentError {
             AgentError::OldTokens => {
                 "the old git tokens could not be removed from the system; restart it and try again"
             }
+            AgentError::NoSettings(reason) => reason,
             AgentError::NotStarted => "the system could not start the command",
             AgentError::Broken => "the system did not answer as expected",
         }
@@ -713,6 +717,7 @@ mod tests {
             (TooMuchOutput, false),
             (Refused(500), false),
             (OldTokens, false),
+            (NoSettings(""), false),
             (NotStarted, false),
             (Broken, false),
         ] {

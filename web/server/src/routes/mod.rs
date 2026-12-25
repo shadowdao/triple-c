@@ -32,6 +32,7 @@ mod page;
 mod platforms;
 mod receive;
 mod secrets;
+mod settings;
 mod sign_in;
 mod systems;
 mod teams;
@@ -58,7 +59,8 @@ pub const JSON_BODY: usize = 64 * 1024;
 pub const SECRET_BODY: usize = (6 * 64 + 16) * 1024;
 
 /// The body limit of a route that reads a set-up script, of up to 32 KiB before
-/// JSON makes six times that of it, and up to 20 repositories.
+/// JSON makes six times that of it, and up to 20 repositories. Also of one that
+/// reads settings, with instructions of the same length.
 pub const SET_UP_BODY: usize = (6 * 32 + 64) * 1024;
 
 /// One method on one path.
@@ -135,6 +137,12 @@ pub fn table() -> Vec<Route> {
             "/backends.js",
             Access::Public,
             get(page::backends_script),
+        ),
+        route(
+            Method::GET,
+            "/settings.js",
+            Access::Public,
+            get(page::settings_script),
         ),
         route(
             Method::GET,
@@ -352,6 +360,55 @@ pub fn table() -> Vec<Route> {
                 "/api/backends/{id}",
                 Access::SignedIn,
                 delete(backends::delete),
+            )
+        },
+        route(
+            Method::GET,
+            "/api/settings",
+            Access::Admin,
+            get(settings::of_everybody),
+        ),
+        Route {
+            body_limit: SET_UP_BODY,
+            ..route(
+                Method::PUT,
+                "/api/settings",
+                Access::Admin,
+                put(settings::set_for_everybody),
+            )
+        },
+        route(
+            Method::GET,
+            "/api/me/settings",
+            Access::SignedIn,
+            get(settings::mine),
+        ),
+        Route {
+            body_limit: SET_UP_BODY,
+            ..route(
+                Method::PUT,
+                "/api/me/settings",
+                Access::SignedIn,
+                put(settings::set_mine),
+            )
+        },
+        Route {
+            object: true,
+            ..route(
+                Method::GET,
+                "/api/systems/{id}/settings",
+                Access::SignedIn,
+                get(settings::of_system),
+            )
+        },
+        Route {
+            object: true,
+            body_limit: SET_UP_BODY,
+            ..route(
+                Method::PUT,
+                "/api/systems/{id}/settings",
+                Access::SignedIn,
+                put(settings::set_for_system),
             )
         },
         // The page asks these two by itself, to show what has changed.

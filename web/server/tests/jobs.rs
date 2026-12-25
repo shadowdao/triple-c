@@ -525,7 +525,9 @@ async fn a_renewal_that_fails_drops_the_step() {
         .boxed()
     });
     let timing = JobTiming {
-        renew: Duration::from_millis(50),
+        // Also how long taking the job and each renewal may take. A job that was
+        // taken too late would wait for the end of its lease.
+        renew: Duration::from_secs(2),
         ..quick()
     };
     let worker = Worker::start(&pool, hangs, timing);

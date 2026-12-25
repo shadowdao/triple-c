@@ -112,7 +112,8 @@ says so: `sends X-Forwarded-For, and TCW_TRUSTED_PROXIES does not name it`.
 
 **An older version does not start on a database that a newer one has changed**: it stops with
 `migration 5 was previously applied but is missing`, or another number. The way back to it is the
-[backup](#backups) from before the update.
+[backup](#backups) from before the update. What the newer version has written to systems stays there: see
+[settings for Claude Code](#settings-for-claude-code).
 
 The log is in `docker compose logs web`, and Docker keeps at most 50 MB of it for each container.
 Sign-in callbacks that anybody could have made up are only counted there, once a minute. To see why
@@ -399,6 +400,123 @@ tcw -X DELETE "$TCW_URL/api/backends/$TCW_BACKEND"
 is, and `null` removes it. To keep a new key out of the shell's history and the list of processes, write
 the body to a file that only you can read and send it with `-d @file`.
 
+### Settings for Claude Code
+
+How Claude Code works in terminals can be set at three levels: for everybody (an admin), for a user and
+for one system. The narrower one wins, but for instructions, which add up from wide to narrow.
+
+| Setting | Values |
+|---|---|
+| `permission_mode` | `plan`, `dontAsk`, `default`, `acceptEdits`, `auto`, `bypassPermissions`: Claude Code's own modes, from the one that lets it do least. The pages and refusals call them Plan, Don't ask, Manual, Accept edits, Auto and Bypass |
+| `instructions` | text that is added to what Claude is told, 32 KiB at each level |
+| `tui` | `default`, `fullscreen` |
+| `effort` | `low`, `medium`, `high`, `xhigh`, as far as the model knows it |
+| `auto_scroll`, `focus_view`, `thinking_summaries`, `recap`, `prompt_caching_1h` | `true`, `false` |
+| `git_name`, `git_email` | for commits |
+| `time_zone` | a name such as `Europe/Berlin` that the system knows |
+
+One terminal can also be opened with another permission mode. What nobody set is left to Claude Code; its
+newer versions start in `auto`. `bypassPermissions` is never on unless somebody chooses it: Claude then does
+everything without asking, on a system that holds git tokens and keys and reaches the internet.
+
+**An admin can enforce** each setting for everybody. Then it wins at every level, and nobody can save or
+choose another. Enforced instructions come first, and people can still add their own. With
+`max_permission_mode` an admin sets only the *most* that a permission mode may allow, such as `auto` for "no
+bypass"; people choose freely below it. An enforced permission mode is also the most: in a terminal that is
+open, somebody can still change to a stricter one.
+
+How it reaches a system:
+
+- Before each terminal opens, the service writes what is enforced to
+  `/etc/claude-code/managed-settings.d/zz-triple-c.json`, and all instructions to
+  `zz-triple-c-instructions.json` beside it. They belong to root, and Claude Code ranks them above its command
+  line and the user's files, so a `claude` that somebody types in a shell follows them too. Nothing in the
+  home folder is changed.
+- Managed settings of your own on the systems, such as in their template, stay. Hooks and other lists add up;
+  where a file of yours sets the same value, that of Triple-C counts.
+- **Instructions of your own there stay too.** Of several `claudeMd` Claude Code takes only the last, so if a
+  file of yours has one, Triple-C puts its own into `/etc/claude-code/.claude/rules/zz-triple-c.md` instead.
+  Claude is then told both, yours first. That Claude Code reads this place is not in its documentation; it was
+  tried with 2.1.346 and 2.1.358. A `/etc/claude-code/CLAUDE.md` is read in any case.
+  **If a later Claude Code stops reading that place, your file's instructions still apply, and all of
+  Triple-C's are gone, also enforced ones. Nobody is told**: terminals open, and the pages show them as
+  before. Claude Code updates itself on the systems, so this can happen without a change here. If enforced
+  instructions matter, leave `claudeMd` out of your own managed files and set the text in Triple-C instead.
+- The rest are arguments of the `claude` that a terminal starts. They rank above `~/.claude/settings.json`. A
+  `claude` typed in a shell does not get them.
+- Git's name and the time zone are variables of all terminals. They rank above `~/.gitconfig`.
+- Secrets that set a variable about the same thing are withheld, and the list of a system's secrets says so.
+- **A change reaches terminals that are opened after it.** In those that are
+  open, a stricter limit on the permission mode holds as soon as another terminal opens on the same system,
+  because Claude Code reads the file again.
+
+If something that is enforced cannot be put in place, no terminal opens, and the answer says why. The same if
+an admin changes the settings while one opens: then try again. If a mere default cannot, the terminal opens
+and says what it goes without (`settings_problem`). A time zone that the system does not know keeps a terminal
+from opening only if the time zone is enforced: use names such as `Asia/Kolkata`, and not older ones such as
+`Asia/Calcutta`.
+
+**What enforcing does not do.** It keeps honest people within the rules, and does not stop somebody who wants
+to break them: whoever uses a system can become root there and undo it. Besides:
+
+- Claude Code has no setting that forbids `acceptEdits`, `default` or `dontAsk`. If less is allowed than one of
+  them, a hook refuses each tool in it. **If that hook itself fails, or takes longer than 10 seconds, Claude
+  Code goes on** and uses the tool.
+- `claude --bare` and `claude --safe-mode` start without any instructions, also enforced ones. The permission
+  mode and the options stay enforced.
+- If people sign in with an account of an organisation that has server-managed settings at Anthropic,
+  Claude Code takes those instead of the file, but for its variables.
+- The file is there from the first terminal on. What starts by itself before, on a new or rebuilt system, does
+  not have it.
+- An enforced name for git counts in terminals and for Claude, until somebody sets the variables or uses
+  `git -c` in a shell.
+
+**Going back to a version without these settings.** With the [backup](#backups) from before the update, all
+that was saved since is lost, not only settings. To keep the rest, stop the service, and in the database run
+`DROP TABLE settings; DELETE FROM _sqlx_migrations WHERE version = 16;`. Then all settings of this section are
+lost, and the version before starts. That works only while no later migration was applied. In both cases **what
+is enforced, and all instructions, stay on the systems** as they were last written, and the older version
+neither changes nor removes them. To take them away, first remove all settings here, those of users too, and
+open a terminal on each system before you go back, or delete these files there as root:
+
+```sh
+rm -f /etc/claude-code/managed-settings.d/zz-triple-c.json \
+    /etc/claude-code/managed-settings.d/zz-triple-c-instructions.json \
+    /etc/claude-code/.claude/rules/zz-triple-c.md
+```
+
+Admins see in the activity log that somebody changed their own settings, which ones, and the permission mode.
+What instructions say is never in it.
+
+**Where it is set.** Admins do it under **Admin** > **Settings**, where each setting is a default or enforced.
+Everybody else finds **Settings** in the menu of their account for all their systems, and **Claude Code** in
+the settings of one system. Each value says where it comes from, and what is enforced is shown and cannot be
+changed. "New terminal" asks for the permission mode of that terminal.
+
+In the API, `PUT` takes all settings, with `null` for those that are not
+set, and the `version` of what the change was made from: with an older one it answers 409 and does nothing.
+With `tcw` from [below](#block-a-user), in a file `settings.json` for everybody:
+
+```json
+{"version": "1", "max_permission_mode": "auto", "settings": {
+    "permission_mode": {"value": "acceptEdits", "mode": "default"},
+    "instructions": {"value": "Write tests first.", "mode": "enforced"},
+    "tui": null, "effort": null, "auto_scroll": null, "focus_view": null, "thinking_summaries": null,
+    "recap": null, "prompt_caching_1h": null, "git_name": null, "git_email": null, "time_zone": null}}
+```
+
+```sh
+tcw "$TCW_URL/api/settings"
+tcw -X PUT -H 'Content-Type: application/json' "$TCW_URL/api/settings" -d @settings.json
+```
+
+A user's own are at `/api/me/settings`, and those of a system at `/api/systems/{id}/settings`. There each
+setting is only its value, and there is no `max_permission_mode`. Each `GET` also says what applies
+(`effective`): the value, where it comes from (`limit` if it is only what the most that is allowed leaves),
+and whether it is enforced. `inherited` is the same without what
+is set at this place. A new terminal takes a
+`permission_mode` beside its `kind` and `name`.
+
 ### Block a user
 
 The page has no buttons for this yet, also not [the one for admins](#the-page-for-admins), so an admin
@@ -443,12 +561,13 @@ are refused as `forbidden`. At the end, `unset TCW_COOKIE` and sign out on the p
 
 ### The page for admins
 
-Admins have a link **Admin** at the top of the page, which leads to `/admin`. It has five parts:
+Admins have a link **Admin** at the top of the page, which leads to `/admin`. It has six parts:
 
 - **Platforms**: how each is set up and used, whether Proxmox answers, what the last check found, and
   what needs a look. Platforms and their sizes are added, changed and deleted here.
 - **Limits**: what users may have, for everybody, for the members of a group and for one user.
 - **Backends**: those [for everybody and for teams](#backends-ollama-and-litellm-instead-of-claude).
+- **Settings**: how [Claude Code works](#settings-for-claude-code) in everybody's terminals, by default or enforced.
 - **All systems**: whose they are and what they do, with *Stop*, *Delete* and *Forget*.
 - **API tokens**: those of [programs](#api-tokens-for-programs), with who made each, what it may do, its last
   use and how long it works, which is marked when it is less than 14 days. They are made and revoked here.
@@ -476,7 +595,8 @@ session. An admin gives the token areas, each to read only or to change too:
 | `activity` | Read the activity log, with all that is in it about people |
 
 In no area, and so for no token: systems and terminals, also those of others, anybody's own secrets
-and backends, and tokens themselves. What is not in a token's areas is refused with status 403 and
+and backends, the [settings for Claude Code](#settings-for-claude-code) at every level, and tokens
+themselves. What is not in a token's areas is refused with status 403 and
 `"code": "not_in_area"`.
 
 **Some areas reach further than their name says:**

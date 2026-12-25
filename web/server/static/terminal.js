@@ -423,6 +423,7 @@ function withBackend(name) {
 
 // A button, and the form it opens.
 function addCreation(place, path, open, load, latest) {
+  const ofSystem = path.replace(/\/terminals$/, "");
   const form = document.createElement("form");
   const show = (isShown) => {
     form.hidden = !isShown;
@@ -433,9 +434,11 @@ function addCreation(place, path, open, load, latest) {
     without.textContent = "";
     // The last choice was for one terminal only.
     backend.show(latest().backend?.id ?? null);
-    showBackend();
+    mode.reset();
+    showForClaude();
     show(true);
     offerBackends();
+    mode.load(ofSystem);
   });
   const without = added(place, "p", "", "problem");
   without.role = "alert";
@@ -457,15 +460,17 @@ function addCreation(place, path, open, load, latest) {
   const backend = addBackendChoice(form);
   // A shell has the system's, for a `claude` that somebody starts in it.
   const isForClaude = () => new FormData(form).get("kind") === "claude";
-  const showBackend = () => {
+  const mode = addModeChoice(form);
+  const showForClaude = () => {
     backend.cell.hidden = !isForClaude() || !backend.isOffered();
+    mode.cell.hidden = !isForClaude();
   };
-  kinds.addEventListener("change", showBackend);
+  kinds.addEventListener("change", showForClaude);
   // Some may have come or gone since the page has asked.
   const offerBackends = async () => {
     if (!(await readBackends().catch(() => null))) return;
     backend.show();
-    showBackend();
+    showForClaude();
   };
   const label = added(form, "label", "", "name");
   added(label, "span", "Name");
@@ -487,6 +492,7 @@ function addCreation(place, path, open, load, latest) {
     const wanted = { kind, name };
     // What is seen there, also if the system has got another one meanwhile.
     if (kind === "claude" && backend.isOffered()) wanted.backend = backend.value() ?? CLAUDE;
+    if (kind === "claude" && mode.value()) wanted.permission_mode = mode.value();
     const nameOfBackend = kind === "claude" ? backend.name() : latest().backend?.name;
     problem.textContent = "";
     submit.disabled = true;
@@ -496,8 +502,8 @@ function addCreation(place, path, open, load, latest) {
       // Not if the user has gone somewhere else meanwhile.
       if (listing !== mine) return;
       if (!created) return askToSignIn(problem);
-      const { git_problem, backend_problem } = created;
-      if (!git_problem && !backend_problem && !hasDraft()) return open(created.id, kind, name, nameOfBackend);
+      const { git_problem, backend_problem, settings_problem } = created;
+      if (!git_problem && !backend_problem && !settings_problem && !hasDraft()) return open(created.id, kind, name, nameOfBackend);
       await load();
       form.reset();
       show(false);
@@ -506,6 +512,7 @@ function addCreation(place, path, open, load, latest) {
         git_problem && `"${name}" was created, but without your git secrets: ${git_problem}.`,
         backend_problem &&
           `"${name}" was created, but without its backend: ${backend_problem}. If you start claude in it, ${ANY_LOGIN}.`,
+        settings_problem && `"${name}" was created, but not all settings are in place: ${settings_problem}.`,
       ]
         .filter(Boolean)
         .join(" ");
@@ -517,6 +524,8 @@ function addCreation(place, path, open, load, latest) {
       }
       problem.textContent = `The terminal was not created: ${error.message}.`;
       if (error.code === "backend_unavailable") await offerBackends();
+      // An admin may allow less than before.
+      if ([403, 409].includes(error.status)) await mode.load(ofSystem);
     } finally {
       submit.disabled = false;
       submit.textContent = "Create terminal";
