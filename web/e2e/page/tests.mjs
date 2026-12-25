@@ -4269,19 +4269,34 @@ const TESTS = {
     const id = await create("box");
     const path = `/api/systems/${id}`;
     await api("PUT", `${path}/setup`, { repos: [], script: "make", version: (await api("GET", `${path}/setup`)).version });
-    const answers = held(way, `${path}/settings`);
-    const page = await world.open(settingsOf(id));
-    await until("it is asked", () => answers.waiting() === 1 && count(way, "GET", path) > 0);
-    await pause(300);
-    check((await page.locator("#systems button").count()) === 0, "there is something to click before the settings are there");
-    answers.go();
-    const run = button(page, "Run set-up again");
-    await run.waitFor();
-    check(await button(page, "Save settings").isVisible(), "the settings come later");
-    // The secrets come by themselves, above it.
-    await button(page, "Save secrets").waitFor();
+    await api("POST", "/api/backends", { scope: "user", kind: "ollama_cloud", name: "Mine", model: "m", key: KEY });
+    // All that is above the set-up, whichever of it comes last.
+    // Its time stands still, or it would not wait for the terminals on a slow machine.
+    let page;
+    const run = () => button(page, "Run set-up again");
+    for (const late of [`${path}/settings`, `${path}/secrets`, "/api/secrets", "/api/backends", `${path}/terminals`]) {
+      const answers = held(way, late);
+      const before = count(way, "GET", late);
+      page = await world.open(settingsOf(id), true);
+      await until(`${late} is asked for`, () => answers.waiting() === 1);
+      await pause(300);
+      check((await page.locator("#systems button").count()) === 0, `there is something to click before ${late} is there`);
+      answers.go();
+      await run().waitFor();
+      for (const name of ["New terminal", "Save settings", "Save secrets", "Save backend"]) {
+        check(await button(page, name).isVisible(), `"${name}" comes later`);
+      }
+      check(count(way, "GET", late) === before + 1, `${late} is asked for again, and what it shows comes later`);
+    }
+    // A system that does not list its terminals keeps nobody from the rest.
+    const silent = held(way, `${path}/terminals`);
+    page = await world.open(settingsOf(id));
+    await run().waitFor();
+    check(!(await button(page, "New terminal").isVisible()), "the terminals are listed without an answer");
+    silent.go();
+    await button(page, "New terminal").waitFor();
     // Saving them moves it by no more than a line that says so.
-    const placeOf = () => run.evaluate((one) => one.getBoundingClientRect().top - document.getElementById("systems").getBoundingClientRect().top);
+    const placeOf = () => run().evaluate((one) => one.getBoundingClientRect().top - document.getElementById("systems").getBoundingClientRect().top);
     const before = await placeOf();
     await goesOnWhileSaving(world, page, `${path}/settings`);
     check(Math.abs((await placeOf()) - before) < 60, `it went from ${before} to ${await placeOf()}`);
@@ -4290,7 +4305,16 @@ const TESTS = {
     way.meddle = (asked) => (asked.path === `${path}/settings` ? { status: 503, body: { error: "no" } } : undefined);
     await page.reload();
     await sees(page, "The settings cannot be shown: no.");
-    await run.waitFor();
+    await run().waitFor();
+    for (const [last, words] of [
+      [`${path}/secrets`, "The secrets cannot be shown: no."],
+      ["/api/backends", "The backends cannot be shown: no."],
+    ]) {
+      way.meddle = (asked) => (asked.path === last ? { status: 503, body: { error: "no" } } : undefined);
+      await page.reload();
+      await sees(page, words);
+      await run().waitFor();
+    }
   },
 
   async a_permission_mode_is_chosen_for_one_terminal(world) {
@@ -4657,6 +4681,12 @@ const TESTS = {
       ["  export A = 1  \nexport\tB=2", [["A", "1"], ["B", "2"]]],
       ["# A=1\n\n  #B=2\nC=3", [["C", "3"]]],
       ["A=b=c==", [["A", "b=c=="]]],
+      ['A="abc"#def\nB="abc" # c\nC=\'\'#x', [["B", "abc"]], [[1, 1], [3, 3]]],
+      ["K=-----BEGIN FAKE THING-----\nMIIEabc+/x\nQUJDfake=\n-----END FAKE THING-----\nB=1", [["B", "1"]], [[1, 4]]],
+      ["-----BEGIN KEY-----\nx\n  -----END KEY-----\nB=1", [["B", "1"]], [[1, 3]]],
+      ["K=-----BEGIN KEY-----\nabc=\nB=1", [["B", "1"]], [[1, 1], [2, 2]]],
+      ["K=-----BEGIN KEY-----\\nx\\n-----END KEY-----\nB=1", [["K", "-----BEGIN KEY-----\\nx\\n-----END KEY-----"], ["B", "1"]]],
+      ["K='-----BEGIN KEY-----\nabc=\n-----END KEY-----'", [["K", "-----BEGIN KEY-----\nabc=\n-----END KEY-----"]]],
       ["A=x#y\nB=x #y\nC=#fff", [["A", "x#y"], ["B", "x"], ["C", "#fff"]]],
       ['A="x #y" # z\nB=\'x "y"\'', [["A", "x #y"], ["B", 'x "y"']]],
       ['A=" x "\nB=\' x \'', [["A", " x "], ["B", " x "]]],
@@ -4677,10 +4707,24 @@ const TESTS = {
       check(is === wanted, `${JSON.stringify(text)} is read as ${is} and not ${wanted}`);
     }
     // Whatever is left out is not quoted: it may be a part of something secret.
-    const { left } = await read(`${HIDDEN}\n${HIDDEN}=1\nA="${HIDDEN}" ${HIDDEN}\nB="${HIDDEN}`);
-    check(left.length === 4 && !JSON.stringify(left).includes(HIDDEN), JSON.stringify(left));
+    const piece = "QUJDfake9secret8part";
+    const lines = [HIDDEN, `${HIDDEN}=1`, `A="${HIDDEN}" ${HIDDEN}`, piece, `${piece}=`, `${piece}==`, `${piece}= # x`, `${piece}=""`];
+    lines.push(`LD_${piece}=`, `export ${piece}=`, `${piece}="x"${piece}`, `X=-----BEGIN ${piece}`, `B="${piece}`);
+    const { found: none, left } = await read(lines.join("\n"));
+    const all = JSON.stringify([none, left]);
+    check(left.length === lines.length && none.length === 0 && !all.includes(HIDDEN) && !all.includes(piece), all);
     const { found } = await read("A=$HOME/x\nB='$HOME'\nC=5$");
     check(found.map(({ remarks }) => remarks.length).join() === "1,0,0", JSON.stringify(found));
+    // What is changed is said, and what is not is not.
+    const remarksOf = async (text) => (await read(text)).found.map(({ remarks }) => remarks.join(" ")).join("|");
+    for (const [text, words] of [
+      ['A="C:\\temp\\new"', "became a line break or a tab"],
+      ['A="say \\"x\\""', "Backslashes in it were taken away"],
+      ['A="abc" # d', "What follows # is left out"],
+    ]) {
+      check((await remarksOf(text)).includes(words), `nothing is said of ${text}`);
+    }
+    check((await remarksOf("A='C:\\temp'\nB=C:\\temp\nC=\"C:\\Users\"")) === "||", "something is said of what stays");
   },
 
   async several_variables_are_pasted_and_none_is_lost_without_a_word({ way, api, open }) {
@@ -4731,6 +4775,19 @@ const TESTS = {
     await listRow(page, "ONE").waitFor();
     check((await leftOut.count()) === 0, "it is said again");
 
+    // A key without quotation marks: no part of it is shown, also not once the rest is saved.
+    await linkTo(page, "Paste several variables of your own").click();
+    const piece = "QUJDfake9secret8part";
+    await lines.fill(`REST=1\nKEY=-----BEGIN FAKE THING-----\nfake+/x\n${piece}=\n-----END FAKE THING-----\n${piece}=`);
+    const isShown = async () => (await page.locator("body").innerText()).includes(piece);
+    await reads(leftOut, "Lines 2 to 5: This value has several lines, which needs quotation marks around it.");
+    await reads(leftOut, "Line 6: There is nothing after the =, and an empty value cannot be saved.");
+    check(!(await isShown()), "a part of it is in the preview");
+    await button(page, "Add 1 variable").click();
+    await sees(page, "1 variable was added.");
+    await reads(leftOut, "Line 6: There is nothing after the =");
+    check(!(await isShown()), "a part of it is shown after saving");
+
     // 200 at once, and not one more.
     await linkTo(page, "Paste several variables of your own").click();
     const many = Array.from({ length: 201 }, (_, index) => `N${index}=x`);
@@ -4739,10 +4796,10 @@ const TESTS = {
     check(await page.locator("button.primary[type=submit], form button.primary").isDisabled(), "they can be added");
     await lines.fill(many.slice(1).join("\n"));
     await button(page, "Add 200 variables").click();
-    await sees(page, "None of them was added: of the 200 secrets of your own that there can be, 4 are there already");
-    await lines.fill(many.slice(5).join("\n"));
-    await button(page, "Add 196 variables").click();
-    await sees(page, "196 variables were added.");
+    await sees(page, "None of them was added: of the 200 secrets of your own that there can be, 5 are there already");
+    await lines.fill(many.slice(6).join("\n"));
+    await button(page, "Add 195 variables").click();
+    await sees(page, "195 variables were added.");
   },
 
   async a_variable_that_somebody_else_changed_is_not_overwritten({ way, api, open }) {
@@ -4766,6 +4823,17 @@ const TESTS = {
     await button(page, "Save").click();
     await isAt(page, "Variables and secrets");
     check((await secretCalled(api, "NOTE")).value === "mine", "it was not saved");
+
+    // The longest name is also that of the secret.
+    const long = "L".repeat(128);
+    await linkTo(page, "Add a variable or secret of your own").click();
+    await fill(page, { "Name of the variable": long, Value: "x" });
+    await button(page, "Add").click();
+    await linkTo(page, `Change ${long}`).click();
+    await isAt(page, long);
+    await choiceOf(page, ON_ALL).check();
+    await button(page, "Save").click();
+    await reads(listRow(page, long), "On all your systems");
 
     // Nor is one deleted that is another by now.
     await listRow(page, "NOTE").waitFor();
@@ -4841,9 +4909,22 @@ const TESTS = {
     check((await secretCalled(api, "OPS_TOKEN")).team_id === managed, "it is somewhere else");
     await linkTo(page, "Paste several variables for the team <b>Ops</b>").click();
     await field(page, "Lines").fill(`NODE_OPTIONS=x\nOPS_KEY=${HIDDEN}`);
-    await sees(page, "Line 1: Only an administrator can set NODE_OPTIONS.");
+    await sees(page, "Line 1: Only an administrator can set NODE_OPTIONS for others.");
     await button(page, "Add 1 variable").click();
     await reads(partOf(page, "For the team <b>Ops</b>"), "OPS_KEY");
+    // The page says of the same names as the service that an admin has to set them.
+    const names = "AWS_SECRET_ACCESS_KEY NODE_AUTH_TOKEN aws_key PIP_USER EDITOR DB_URL http_proxy MY_PROXY _KEY MY_KEY db_user __TOKEN";
+    const variables = names.split(" ").map((variable) => ({ variable, value: "x" }));
+    const only = await page.evaluate((all) => all.filter((one) => isOnlyForAdmins(one)), names.split(" "));
+    const several = (some) =>
+      page.evaluate(
+        (body) => change("POST", "/api/secrets/several", body).then(() => "", ({ message }) => message),
+        { scope: "team", team_id: managed, variables: some },
+      );
+    const refused = await several(variables);
+    check(refused.includes(`must set the variables ${only.join(", ")}:`), `${only} and not ${refused}`);
+    const rest = await several(variables.filter(({ variable }) => !only.includes(variable)));
+    check(rest === "", rest);
     // Whoever is no admin gets nothing on the other page.
     const other = await open("#variables", false, "/admin");
     await isAt(other, "For administrators");
