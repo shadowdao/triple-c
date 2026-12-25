@@ -24,6 +24,7 @@ mod activity;
 mod agents;
 mod backends;
 pub(crate) mod connect;
+mod devices;
 mod extract;
 mod finish;
 mod limit;
@@ -209,6 +210,60 @@ pub fn table() -> Vec<Route> {
                 "/api/agents",
                 Access::SignedIn,
                 get(agents::list),
+            )
+        },
+        route(
+            Method::GET,
+            "/api/me/devices",
+            Access::SignedIn,
+            get(devices::list),
+        ),
+        Route {
+            body_limit: JSON_BODY,
+            ..route(
+                Method::POST,
+                "/api/me/devices",
+                Access::SignedIn,
+                post(devices::add),
+            )
+        },
+        // Each page sends this by itself.
+        Route {
+            body_limit: JSON_BODY,
+            is_use: false,
+            ..route(
+                Method::POST,
+                "/api/me/devices/visit",
+                Access::SignedIn,
+                post(devices::visit),
+            )
+        },
+        Route {
+            object: true,
+            body_limit: JSON_BODY,
+            ..route(
+                Method::PUT,
+                "/api/me/devices/{id}",
+                Access::SignedIn,
+                put(devices::choose),
+            )
+        },
+        Route {
+            object: true,
+            ..route(
+                Method::DELETE,
+                "/api/me/devices/{id}",
+                Access::SignedIn,
+                delete(devices::remove),
+            )
+        },
+        Route {
+            object: true,
+            ..route(
+                Method::POST,
+                "/api/me/devices/{id}/test",
+                Access::SignedIn,
+                post(devices::test),
             )
         },
         route(

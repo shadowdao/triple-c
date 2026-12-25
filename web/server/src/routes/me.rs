@@ -39,7 +39,7 @@ pub async fn sign_out(
 ) -> Result<impl IntoResponse, ApiError> {
     let mut tx = state.pool.begin().await.context("cannot sign out")?;
     // Another request may have ended it since the check, and recorded that.
-    if session::end(&mut *tx, &token).await? {
+    if session::end(&mut tx, &token).await? {
         let entry = Entry {
             actor: user.into(),
             action: "sign_out",

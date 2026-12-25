@@ -115,6 +115,7 @@ pub enum Key {
     GitEmail,
     TimeZone,
     AgentMessages,
+    NotificationNames,
 }
 
 /// What is set at one level. `None` leaves it to the next wider one.
@@ -135,6 +136,8 @@ pub struct Values {
     pub time_zone: Option<String>,
     /// Whether the overview of agents shows how their last message begins.
     pub agent_messages: Option<bool>,
+    /// Whether a notification says which terminal and system it is about.
+    pub notification_names: Option<bool>,
 }
 
 fn invalid<T>(message: impl Into<String>) -> Result<T, ApiError> {
@@ -323,6 +326,7 @@ fn key_name(key: Key) -> &'static str {
         Key::GitEmail => "git_email",
         Key::TimeZone => "time_zone",
         Key::AgentMessages => "agent_messages",
+        Key::NotificationNames => "notification_names",
     }
 }
 
@@ -369,6 +373,7 @@ pub struct Effective {
     pub git_email: Applied<Option<String>>,
     pub time_zone: Applied<Option<String>>,
     pub agent_messages: Applied<Option<bool>>,
+    pub notification_names: Applied<Option<bool>>,
 }
 
 /// Decides what applies, and nothing else does: pages show this, and terminals
@@ -451,6 +456,9 @@ pub fn decide(
         time_zone: pick(&levels, is_enforced(Key::TimeZone), |v| &v.time_zone),
         agent_messages: pick(&levels, is_enforced(Key::AgentMessages), |v| {
             &v.agent_messages
+        }),
+        notification_names: pick(&levels, is_enforced(Key::NotificationNames), |v| {
+            &v.notification_names
         }),
     }
 }
@@ -1030,6 +1038,27 @@ pub async fn showing_messages(
     user: Uuid,
     systems: &[SystemId],
 ) -> Result<HashSet<SystemId>> {
+    where_so(db, user, systems, Effective::shows_messages).await
+}
+
+/// Those of these systems of `user` that a notification may name, with their
+/// terminals.
+pub async fn naming_in_notifications(
+    db: &PgPool,
+    user: Uuid,
+    systems: &[SystemId],
+) -> Result<HashSet<SystemId>> {
+    let is_so = |applied: &Effective| applied.notification_names.value.unwrap_or(true);
+    where_so(db, user, systems, is_so).await
+}
+
+/// Those of these systems of `user` of which `is_so` says that by what applies.
+async fn where_so(
+    db: &PgPool,
+    user: Uuid,
+    systems: &[SystemId],
+    is_so: impl Fn(&Effective) -> bool,
+) -> Result<HashSet<SystemId>> {
     let wide = find(db, Some(user), None).await?;
     let ids: Vec<Uuid> = systems.iter().map(|system| system.0).collect();
     let own: Vec<(Uuid, Json<Map<String, Value>>)> =
@@ -1044,7 +1073,7 @@ pub async fn showing_messages(
     let none = Values::default();
     let shows = |system: &&SystemId| {
         let system = own.get(&system.0).unwrap_or(&none);
-        decide(&wide.everybody.set, &wide.user.set, system, None).shows_messages()
+        is_so(&decide(&wide.everybody.set, &wide.user.set, system, None))
     };
     Ok(systems.iter().filter(shows).copied().collect())
 }
