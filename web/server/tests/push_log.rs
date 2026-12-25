@@ -14,7 +14,7 @@ use uuid::Uuid;
 mod common;
 
 use common::log::Log;
-use common::push::{status, Device, PushService, APPLE, GOOGLE};
+use common::push::{status, Device, PushService, APPLE, GOOGLE, MICROSOFT};
 use common::terminals::Setup;
 
 #[tokio::test(flavor = "multi_thread")]
@@ -72,12 +72,23 @@ async fn the_log_holds_nothing_of_a_device_or_of_what_it_is_told() {
         "p256dh": "x", "auth": "x" }, "needs_you": true, "ended": true });
     let reply = ann.send(Method::POST, "/api/me/devices", Some(wrong)).await;
     assert_eq!(reply.status, StatusCode::BAD_REQUEST);
+    // One that never answers is given up, and the error of that has its address.
+    let hanging = Device::new(&format!("{MICROSOFT}/marker-address"));
+    let id = hanging.add(&ann, true, true).await;
+    service.hold(&[MICROSOFT]);
+    let path = format!("/api/me/devices/{id}/test");
+    let test = ann.send(Method::POST, &path, None);
+    let test = tokio::time::timeout(Duration::from_secs(60), test).await;
+    let test = test.expect("it waits for ever");
+    assert_eq!(test.status, StatusCode::CONFLICT);
+    assert!(test.text().contains("could not be reached"));
+    service.hold(&[]);
     stopping.cancel();
     run.await.unwrap();
     // Its own lines, and at most `debug` of others: below that the fake terminals of
     // this test are in it too.
     text += &log.take();
-    let keys = [&taken, &refused].map(|device| device.subscription());
+    let keys = [&taken, &refused, &hanging].map(|device| device.subscription());
     for line in text.lines() {
         assert!(!line.contains("marker-address"), "{line}");
         for key in &keys {

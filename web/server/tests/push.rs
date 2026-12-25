@@ -491,6 +491,12 @@ async fn a_test_says_how_it_went_and_never_where_to() {
     assert_eq!(test().await.status, StatusCode::NO_CONTENT);
     let (said, _) = site.service.sent(&device, 0).await;
     assert_eq!(said["tag"], "test");
+    // Nobody else can have something sent there.
+    let bob = add_user(&site.setup.pool, "bob", false, &[]).await;
+    let bob = site.setup.client(bob).await;
+    let reply = bob.send(Method::POST, &path, None).await;
+    assert_eq!(reply.status, StatusCode::NOT_FOUND);
+    assert_eq!(site.service.count(&device), 1);
     // It is not followed to anywhere, and what it says is not read.
     let elsewhere = Device::new(&format!("{MOZILLA}/elsewhere"));
     let redirect = axum::http::Response::builder()
