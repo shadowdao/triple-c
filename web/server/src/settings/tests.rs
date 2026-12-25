@@ -167,6 +167,15 @@ fn no_mode_allows_more_than_the_most() {
                 (false, _) => Some(most.min(Mode::Default)),
             };
             assert_eq!(applied.value, expected, "{most:?}");
+            // Nobody chose what is only a limit.
+            let source = match (is_enforced, expected) {
+                (true, _) => Source::Everybody,
+                (false, Some(_)) => Source::Limit,
+                (false, None) => Source::BuiltIn,
+            };
+            assert_eq!(applied.source, source, "{most:?}");
+            let own = decide(&rules, &mode(Mode::Plan), &none, None).permission_mode;
+            assert_eq!(own.source == Source::User, !is_enforced);
         }
     }
     let free = decide(&Everybody::default(), &none, &none, None);

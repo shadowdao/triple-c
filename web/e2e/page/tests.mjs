@@ -271,6 +271,80 @@ const listOf = (page, name) => page.getByRole("combobox", { name, exact: true })
 // What is said of the field with this name.
 const saidOf = (field) => field.evaluate((one) => one.ariaDescription);
 const says = (field, text) => until(`"${text}" is said`, async () => (await saidOf(field)).includes(text));
+// Holds back the answers to GET `path`, until `go`.
+const held = (way, path) => {
+  let waiting = 0;
+  let go;
+  const isFree = new Promise((resolve) => (go = resolve));
+  way.meddle = (asked) => {
+    if (asked.method !== "GET" || asked.path !== path) return undefined;
+    waiting += 1;
+    return async (text) => {
+      await isFree;
+      return text;
+    };
+  };
+  const letGo = () => {
+    way.meddle = () => undefined;
+    go();
+  };
+  return { waiting: () => waiting, go: letGo };
+};
+// What is typed while the settings are saved stays, is not said to be saved, and
+// can be saved after it.
+const goesOnWhileSaving = async ({ way, api }, page, path) => {
+  const text = field(page, "Instructions");
+  const save = button(page, "Save settings");
+  const saved = async () => {
+    const { instructions } = (await api("GET", path)).settings;
+    return instructions?.value ?? instructions;
+  };
+  // The change arrives, and `more` is typed before its answer does.
+  const saveAndType = async (more, meanwhile = () => {}) => {
+    const mine = way.meddle;
+    let answer;
+    const isFree = new Promise((resolve) => (answer = resolve));
+    let hasArrived = false;
+    way.meddle = (asked) =>
+      asked.method === "PUT" && asked.path === path
+        ? async (whole) => {
+            hasArrived = true;
+            await isFree;
+            return whole;
+          }
+        : mine(asked);
+    await save.click();
+    await until("it is saved", () => hasArrived);
+    await text.press("End");
+    await text.pressSequentially(more);
+    way.meddle = mine;
+    await meanwhile();
+    answer();
+    await sees(page, "Saved, but not what you have entered since. Save again for that.");
+  };
+  await text.fill("One.");
+  await saveAndType(" Two.");
+  check((await text.inputValue()) === "One. Two.", "what was typed is gone");
+  check(await page.evaluate(() => hasDraft()), "it would be lost without a question");
+  check(await text.evaluate((one) => one === document.activeElement), "the focus is gone");
+  check((await saved()) === "One.", `saved: ${await saved()}`);
+  await save.click();
+  await sees(page, "Saved. A change applies to terminals that are opened after it.");
+  check((await saved()) === "One. Two.", `saved then: ${await saved()}`);
+  check(!(await page.evaluate(() => hasDraft())), "it is still not saved");
+
+  // Somebody else's change in between is not overwritten.
+  await text.fill("Three.");
+  await saveAndType(" Four.", async () => {
+    const { settings, version: _, ...rest } = bodies(way, "PUT", path).at(-1);
+    const git_name = path === "/api/settings" ? ruled("Other", "default") : "Other";
+    await api("PUT", path, { ...rest, settings: { ...settings, git_name } });
+  });
+  await save.click();
+  await sees(page, "Nothing was saved: this was changed meanwhile");
+  await button(page, "Load what is saved").click();
+  await until("theirs is seen", async () => (await field(page, "Git name").inputValue()) === "Other");
+};
 const isWithin = async (page, what, where = "main") => {
   for (const [width, size] of [
     [320, ""],
@@ -3104,6 +3178,208 @@ const TESTS = {
       const tops = await links.evaluateAll((all) => new Set(all.map((one) => one.offsetTop)).size);
       check(size !== "" || tops <= 2, `the menu takes ${tops} lines at ${width}`);
     }
+  },
+
+  async an_api_token_is_made_shown_once_and_revoked(world) {
+    const { way, api, context } = world;
+    await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+    const page = await openAsAdmin(world, "#tokens");
+    await isAt(page, "API tokens");
+    check((await page.locator('#parts a[aria-current="page"]').textContent()) === "API tokens", "the menu says another part");
+    await sees(page, "There are none yet.");
+    await page.getByRole("link", { name: "Make a token" }).click();
+    await isAt(page, "New API token");
+    const save = button(page, "Make the token");
+    await save.click();
+    await mustFill(field(page, "Name"));
+    const name = "<b>terraform</b>";
+    await field(page, "Name").fill(name);
+    await save.click();
+    await sees(page, "The token was not made: choose what it may do, in one area at least.");
+    await field(page, "Days").fill("366");
+    await save.click();
+    await mustFill(field(page, "Days"));
+    check(count(way, "POST", "/api/tokens") === 0, "it was sent");
+
+    // Each area says what it reaches, also to who only hears it.
+    for (const [area, words] of [
+      ["Platforms", /new and rebuilt systems.*own secrets/],
+      ["Activity", /email and IP addresses.*backends/],
+      ["Users", /no administrator/],
+      ["Teams", /secrets and backends/],
+    ]) {
+      const said = await levelOf(page, area).evaluate((one) => one.ariaDescription);
+      check(words.test(said), `${area}: ${said}`);
+      await sees(page, said);
+    }
+    check(String(await optionsOf(levelOf(page, "Activity"))) === "Nothing,Read", "the log can be changed");
+    // With the keys alone.
+    await field(page, "Days").fill("20");
+    await levelOf(page, "Teams").focus();
+    await page.keyboard.press("End");
+    await levelOf(page, "Activity").focus();
+    await page.keyboard.press("ArrowDown");
+    await page.keyboard.press("Tab");
+    await hasFocus(page, "Make the token");
+    await isRead(page);
+    await page.keyboard.press("Enter");
+    await sees(page, `${name} was made`);
+    await hasFocus(page, "Copy");
+    const areas = [
+      { area: "teams", change: true },
+      { area: "activity", change: false },
+    ];
+    const sentOnce = bodies(way, "POST", "/api/tokens");
+    const [{ id: attempt, ...asked }] = sentOnce;
+    check(sentOnce.length === 1 && JSON.stringify(asked) === JSON.stringify({ name, areas, days: 20 }), JSON.stringify(sentOnce));
+    check(/^[0-9a-f-]{36}$/.test(attempt), `the attempt is ${attempt}`);
+
+    const token = await tokenIn(page);
+    const used = await useToken(token);
+    check(used.status === 200 && JSON.stringify(used.body.areas) === JSON.stringify(areas), JSON.stringify(used));
+    const kept = await page.evaluate(() => [localStorage, sessionStorage, history.state].map((one) => JSON.stringify(one)).join() + location.href);
+    check(!kept.includes(token), "the browser keeps it");
+    await button(page, "Copy").click();
+    await sees(page, "Copied.");
+    check((await page.evaluate(() => navigator.clipboard.readText())) === token, "something else was copied");
+    // A browser that does not let the page copy.
+    await page.evaluate(() => (navigator.clipboard.writeText = () => Promise.reject(new Error("no"))));
+    await button(page, "Copy").click();
+    await sees(page, "It could not be copied. It is selected now");
+    check((await page.evaluate(() => String(getSelection()))) === token, "it is not selected");
+
+    // A browser may keep the page as it is when it is left.
+    await page.evaluate(() => window.dispatchEvent(new Event("pagehide")));
+    await isNowhere(page, token);
+    await sees(page, "It is not shown any more.");
+    check(!(await button(page, "Copy").isVisible()), "nothing can be copied");
+
+    await page.getByRole("link", { name: "Show the tokens" }).click();
+    await isAt(page, "API tokens");
+    await sees(page, "Can change teams. Can read activity.");
+    await sees(page, name);
+    await sees(page, "Last used on");
+    await page.goBack();
+    await isAt(page, "New API token");
+    await isNowhere(page, token);
+    check((await field(page, "Name").inputValue()) === "", "the form has what was entered before");
+    await page.goto(`${way.origin}/terminal`);
+    await page.goBack();
+    await isAt(page, "New API token");
+    await isNowhere(page, token);
+
+    // Another one, left by the page's own ways.
+    await field(page, "Name").fill("two");
+    await levelOf(page, "Limits").selectOption("Read");
+    await save.click();
+    await sees(page, "two was made");
+    const second = await tokenIn(page);
+    await page.locator("#parts").getByRole("link", { name: "API tokens" }).click();
+    await isAt(page, "API tokens");
+    await isNowhere(page, second);
+
+    const [{ id }] = (await api("GET", "/api/tokens")).filter((one) => one.name === name);
+    const revoke = button(page, `Revoke ${name}`);
+    await revoke.click();
+    await sees(page, "Whatever uses it is refused from then on.");
+    await button(dialog(page), "Cancel").click();
+    check(count(way, "DELETE", `/api/tokens/${id}`) === 0, "it was not asked");
+    await hasFocus(page, "Revoke");
+    await revoke.click();
+    await button(dialog(page), "Revoke it").click();
+    await until("it is gone", async () => (await revoke.count()) === 0);
+    check(count(way, "DELETE", `/api/tokens/${id}`) === 1, "it was not sent once");
+    check((await useToken(token)).status === 401, "it still works");
+    check((await useToken(second)).status === 200, "the other one is gone too");
+    // Somebody else was quicker.
+    await button(page, "Revoke two").click();
+    const [{ id: last }] = await api("GET", "/api/tokens");
+    await api("DELETE", `/api/tokens/${last}`);
+    await button(dialog(page), "Revoke it").click();
+    await sees(page, "There are none yet.");
+  },
+
+  async an_api_token_is_made_once_whatever_becomes_of_the_answer(world) {
+    const { way, api } = world;
+    way.session = process.env.ADMIN_SESSION;
+    const page = await openStill(world, "/admin#new-token");
+    await isAt(page, "New API token");
+    const save = button(page, "Make the token");
+    const enter = async () => {
+      await field(page, "Name").fill("pipeline");
+      await levelOf(page, "Users").selectOption("Read");
+    };
+    await enter();
+    const refuse = (status, error) => (way.meddle = ({ method }) => (method === "POST" ? { status, body: { error } } : undefined));
+    refuse(403, "forbidden");
+    await countsLater(page, way, save, "POST /api/tokens");
+    await sees(page, "The token was not made: you are not an administrator any more");
+    way.meddle = ({ method }) => (method === "POST" ? { status: 504, body: "a proxy's" } : undefined);
+    await countsLater(page, way, save, "POST /api/tokens");
+    await sees(page, "It is not known whether the token was made: the service answered 504. Try again: no second one is made.");
+    check((await field(page, "Name").inputValue()) === "pipeline", "what was entered is gone");
+    way.meddle = () => undefined;
+    check((await api("GET", "/api/tokens")).length === 0, "there is a token");
+    await countsLater(page, way, save, "POST /api/tokens");
+    await sees(page, "pipeline was made");
+    check((await api("GET", "/api/tokens")).length === 1, "there is not one token");
+    // It was not known whether the first had been made.
+    const [, unknown, known] = bodies(way, "POST", "/api/tokens").map(({ id }) => id);
+    check(unknown === known, "the last try was another attempt");
+
+    const list = await openStill(world, "/admin#tokens");
+    const [{ id }] = await api("GET", "/api/tokens");
+    await button(list, "Revoke pipeline").click({ isAtOnce: true });
+    const revoke = button(dialog(list), "Revoke it");
+    await isDropped(list, way, revoke);
+    await countsLater(list, way, revoke, `DELETE /api/tokens/${id}`);
+    await sees(list, "There are none yet.");
+  },
+
+  async the_list_of_api_tokens_says_how_long_each_works(world) {
+    const { way } = world;
+    const inDays = (days) => new Date(Date.now() + days * 24 * 3600 * 1000).toISOString();
+    const token = (name, works_until, ends_at, works, more = {}) => ({
+      id: `00000000-0000-4000-8000-${String(name.length).padStart(12, "0")}`,
+      name,
+      areas: [{ area: "secrets", change: true }, { area: "users", change: true }, { area: "limits", change: false }],
+      made_by: { id: "00000000-0000-4000-8000-000000000001", label: "Lea" },
+      created_at: inDays(-40),
+      ends_at: inDays(ends_at),
+      last_used_at: null,
+      last_used_from: null,
+      works_until: inDays(works_until),
+      works,
+      ...more,
+    });
+    const WIDE = "a-name-without-any-space-".repeat(4);
+    const all = [
+      token("a", 14.1, 14.1, true, { last_used_at: inDays(-1), last_used_from: "192.0.2.7" }),
+      token("bb", 13.9, 13.9, true),
+      token("ccc", 5, 90, true),
+      token("dddd", -1, -1, false),
+      token("eeeee", -2, 50, false),
+      token(WIDE, 200, 200, true),
+    ];
+    way.meddle = ({ path }) => (path === "/api/tokens" ? () => JSON.stringify(all) : undefined);
+    const page = await openAsAdmin(world, "#tokens");
+    await isAt(page, "API tokens");
+    const rowOf = (name) => page.locator(".row", { has: button(page, `Revoke ${name}`) });
+    for (const [name, words, isMarked] of [
+      ["a", /^Works until (?!.*longer).*\.$/, false],
+      ["bb", /^Works until (?!.*longer).*\.$/, true],
+      ["ccc", /Works until .*, and longer if Lea signs in again\.$/, true],
+      ["dddd", /^Ended on /, true],
+      ["eeeee", /^Has not worked since .*: Lea has not signed in for too long\. It works again after a sign-in\.$/, true],
+      [WIDE, /^Works until /, false],
+    ]) {
+      const row = rowOf(name);
+      await row.waitFor();
+      const said = await row.locator(".until").textContent();
+      check(words.test(said), `${name}: ${said}`);
+      const has = await row.locator(".until").evaluate((one) => one.classList.contains("why"));
+      check(has === isMarked, `${name} is ${has ? "" : "not "}marked`);
+    }
     const first = await rowOf("a").textContent();
     check(/Can change secrets and users\. Can read limits\./.test(first), first);
     check(/Made by Lea on .*Last used on .* from 192\.0\.2\.7\./.test(first), first);
@@ -3420,6 +3696,7 @@ const TESTS = {
     await sees(page, "on a system that holds git tokens and keys and reaches the internet");
     // More than is allowed: the service says so, in the words of the page.
     await most.selectOption("Accept edits");
+    await says(most, "People choose freely up to Accept edits.");
     const save = button(page, "Save settings");
     await save.click();
     await sees(page, 'The settings were not saved: "Permission mode" allows more than "Most that is allowed".');
@@ -3443,6 +3720,18 @@ const TESTS = {
     check(JSON.stringify(inOrder({ settings, max_permission_mode })) === JSON.stringify(inOrder(wanted)), JSON.stringify(now));
     check(bodies(way, "PUT", "/api/settings").every((body) => typeof body.version === "string"), "no version");
 
+    // An enforced mode is the most, whatever the limit says.
+    const modeRule = listOf(page, "Rule: Permission mode");
+    await modeRule.selectOption("Enforced");
+    await says(most, "Manual is enforced above, so Manual is the most, whatever is chosen here.");
+    await most.selectOption("No limit");
+    await says(most, "Manual is enforced above");
+    await most.selectOption("Plan");
+    await says(most, "People choose freely up to Plan.");
+    await most.selectOption("Accept edits");
+    await modeRule.selectOption("Default");
+    await says(most, "People choose freely up to Accept edits.");
+
     // Somebody else changes it meanwhile.
     await api("PUT", "/api/settings", { settings: allSettings({ effort: ruled("low") }), max_permission_mode: null, version });
     await effort.selectOption("Medium");
@@ -3460,6 +3749,32 @@ const TESTS = {
     await sees(page, "Saved.");
     check((await api("GET", "/api/settings")).settings.effort === null, "it is still set");
     await isWithin(page, "the form for everybody");
+
+    // Refresh shows another's change, but not over what is being typed.
+    const refresh = async () => {
+      const before = count(way, "GET", "/api/settings");
+      await button(page, "Refresh").click();
+      await until("it has asked", () => count(way, "GET", "/api/settings") > before);
+    };
+    await setForAll(world, { git_name: ruled("One", "default") });
+    await refresh();
+    await until("the new one is seen", async () => (await field(page, "Git name").inputValue()) === "One");
+    await field(page, "Git email").fill("a@example.com");
+    await setForAll(world, { git_name: ruled("Two", "default") });
+    await refresh();
+    await page.evaluate(() => current.last);
+    const [name, email] = [field(page, "Git name"), field(page, "Git email")];
+    check((await email.inputValue()) === "a@example.com", "what was typed is gone");
+    check((await name.inputValue()) === "One", "a part of the form is new");
+    await save.click();
+    await sees(page, "Nothing was saved: this was changed meanwhile");
+    await button(page, "Load what is saved").click();
+    await until("the newest is seen", async () => (await name.inputValue()) === "Two");
+    await goesOnWhileSaving(world, page, "/api/settings");
+
+    const still = await openStill(world, "/admin#settings");
+    await listOf(still, "Recap").selectOption("On");
+    await countsLater(still, way, button(still, "Save settings"), "PUT /api/settings");
   },
 
   async own_settings_say_where_each_value_comes_from(world) {
@@ -3524,7 +3839,7 @@ const TESTS = {
     await setForAll(world, set, "plan");
     await mode.selectOption("Manual");
     await button(page, "Save settings").click();
-    await sees(page, "Nothing was saved: an admin does not allow the permission mode default");
+    await sees(page, "Nothing was saved: an admin does not allow the permission mode Manual; the most is Plan");
     await button(page, "Load what is saved").click();
     await says(mode, "So this has no effect: Plan applies.");
     await setForAll(world, set);
@@ -3565,10 +3880,49 @@ const TESTS = {
           }
         : undefined;
     await page.goto(`${way.origin}/terminal${settingsOf(id)}`);
+    await button(page, "Save settings").waitFor();
+    const runs = () => count(way, "POST", `${setUp}/run`);
+    const before = runs();
     await button(page, "Run set-up again").click();
-    await sees(page, "Not all settings are in place: the system does not know <b>it</b>.");
+    await until("the set-up is asked to run", () => runs() > before);
+    try {
+      await sees(page, "Not all settings are in place: the system does not know <b>it</b>.");
+    } catch (error) {
+      // Was it the click, the job or the page that was late?
+      const asked = way.asked.slice(-15).map(({ method, path }) => `${method} ${path}`);
+      const part = await page.locator(".part", { hasText: "Repositories and set-up" }).innerText();
+      const now = JSON.stringify(await api("GET", `/api/systems/${id}`));
+      throw new Error(`${error.message}\nasked: ${asked.join(", ")}\nthe page: ${part}\nthe service: ${now}`);
+    }
     // A field for nothing but text.
     check((await page.locator("#systems b").count()) === 0, "a text was made HTML");
+  },
+
+  async a_systems_page_does_not_move_when_its_settings_come(world) {
+    const { way, api, create } = world;
+    const id = await create("box");
+    const path = `/api/systems/${id}`;
+    await api("PUT", `${path}/setup`, { repos: [], script: "make", version: (await api("GET", `${path}/setup`)).version });
+    const answers = held(way, `${path}/settings`);
+    const page = await world.open(settingsOf(id));
+    await until("it is asked", () => answers.waiting() === 1 && count(way, "GET", path) > 0);
+    await pause(300);
+    check((await page.locator("#systems button").count()) === 0, "there is something to click before the settings are there");
+    answers.go();
+    const run = button(page, "Run set-up again");
+    await run.waitFor();
+    check(await button(page, "Save settings").isVisible(), "the settings come later");
+    // Saving them moves it by no more than a line that says so.
+    const placeOf = () => run.evaluate((one) => one.getBoundingClientRect().top - document.getElementById("systems").getBoundingClientRect().top);
+    const before = await placeOf();
+    await goesOnWhileSaving(world, page, `${path}/settings`);
+    check(Math.abs((await placeOf()) - before) < 60, `it went from ${before} to ${await placeOf()}`);
+
+    // Without them there is all the rest.
+    way.meddle = (asked) => (asked.path === `${path}/settings` ? { status: 503, body: { error: "no" } } : undefined);
+    await page.reload();
+    await sees(page, "The settings cannot be shown: no.");
+    await run.waitFor();
   },
 
   async a_permission_mode_is_chosen_for_one_terminal(world) {
@@ -3588,8 +3942,14 @@ const TESTS = {
       await page.locator("#list").click();
       await isAt(page, "Systems");
     };
+    // What is set comes when somebody is there already.
+    const answers = held(way, `/api/systems/${id}/settings`);
     await openForm();
+    await mode.focus();
+    await until("it is asked", () => answers.waiting() === 1);
+    answers.go();
     await says(mode, "Accept edits, set for everybody.");
+    check(await mode.evaluate((one) => one === document.activeElement), "the focus is gone");
     check((await optionsOf(mode)).join() === "As set: Accept edits,Plan,Don't ask,Manual,Accept edits,Auto", (await optionsOf(mode)).join());
     await make("usual");
     await back("usual");
@@ -3616,8 +3976,10 @@ const TESTS = {
     await mode.selectOption("Auto");
     await setForAll(world, {}, "plan");
     await make("late");
-    await sees(page, "The terminal was not created: an admin does not allow the permission mode auto");
+    await sees(page, "The terminal was not created: an admin does not allow the permission mode Auto; the most is Plan");
     await until("less is offered", async () => (await optionsOf(mode)).join() === "As set: Plan,Plan");
+    // Nobody chose that one.
+    await says(mode, "Plan, because of the limit that an admin has set.");
     await setForAll(world, { permission_mode: ruled("bypassPermissions") });
     await button(page, "Cancel").click();
     await openForm();

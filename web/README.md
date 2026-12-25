@@ -112,7 +112,8 @@ says so: `sends X-Forwarded-For, and TCW_TRUSTED_PROXIES does not name it`.
 
 **An older version does not start on a database that a newer one has changed**: it stops with
 `migration 5 was previously applied but is missing`, or another number. The way back to it is the
-[backup](#backups) from before the update.
+[backup](#backups) from before the update. What the newer version has written to systems stays there: see
+[settings for Claude Code](#settings-for-claude-code).
 
 The log is in `docker compose logs web`, and Docker keeps at most 50 MB of it for each container.
 Sign-in callbacks that anybody could have made up are only counted there, once a minute. To see why
@@ -406,7 +407,7 @@ for one system. The narrower one wins, but for instructions, which add up from w
 
 | Setting | Values |
 |---|---|
-| `permission_mode` | `plan`, `dontAsk`, `default`, `acceptEdits`, `auto`, `bypassPermissions`: Claude Code's own modes, from the one that lets it do least |
+| `permission_mode` | `plan`, `dontAsk`, `default`, `acceptEdits`, `auto`, `bypassPermissions`: Claude Code's own modes, from the one that lets it do least. The pages and refusals call them Plan, Don't ask, Manual, Accept edits, Auto and Bypass |
 | `instructions` | text that is added to what Claude is told, 32 KiB at each level |
 | `tui` | `default`, `fullscreen` |
 | `effort` | `low`, `medium`, `high`, `xhigh`, as far as the model knows it |
@@ -437,6 +438,10 @@ How it reaches a system:
   file of yours has one, Triple-C puts its own into `/etc/claude-code/.claude/rules/zz-triple-c.md` instead.
   Claude is then told both, yours first. That Claude Code reads this place is not in its documentation; it was
   tried with 2.1.346 and 2.1.358. A `/etc/claude-code/CLAUDE.md` is read in any case.
+  **If a later Claude Code stops reading that place, your file's instructions still apply, and all of
+  Triple-C's are gone, also enforced ones. Nobody is told**: terminals open, and the pages show them as
+  before. Claude Code updates itself on the systems, so this can happen without a change here. If enforced
+  instructions matter, leave `claudeMd` out of your own managed files and set the text in Triple-C instead.
 - The rest are arguments of the `claude` that a terminal starts. They rank above `~/.claude/settings.json`. A
   `claude` typed in a shell does not get them.
 - Git's name and the time zone are variables of all terminals. They rank above `~/.gitconfig`.
@@ -466,6 +471,20 @@ to break them: whoever uses a system can become root there and undo it. Besides:
 - An enforced name for git counts in terminals and for Claude, until somebody sets the variables or uses
   `git -c` in a shell.
 
+**Going back to a version without these settings.** With the [backup](#backups) from before the update, all
+that was saved since is lost, not only settings. To keep the rest, stop the service, and in the database run
+`DROP TABLE settings; DELETE FROM _sqlx_migrations WHERE version = 15;`. Then all settings of this section are
+lost, and the version before starts. That works only while no later migration was applied. In both cases **what
+is enforced, and all instructions, stay on the systems** as they were last written, and the older version
+neither changes nor removes them. To take them away, first remove all settings here, those of users too, and
+open a terminal on each system before you go back, or delete these files there as root:
+
+```sh
+rm -f /etc/claude-code/managed-settings.d/zz-triple-c.json \
+    /etc/claude-code/managed-settings.d/zz-triple-c-instructions.json \
+    /etc/claude-code/.claude/rules/zz-triple-c.md
+```
+
 Admins see in the activity log that somebody changed their own settings, which ones, and the permission mode.
 What instructions say is never in it.
 
@@ -493,7 +512,8 @@ tcw -X PUT -H 'Content-Type: application/json' "$TCW_URL/api/settings" -d @setti
 
 A user's own are at `/api/me/settings`, and those of a system at `/api/systems/{id}/settings`. There each
 setting is only its value, and there is no `max_permission_mode`. Each `GET` also says what applies
-(`effective`): the value, where it comes from, and whether it is enforced. `inherited` is the same without what
+(`effective`): the value, where it comes from (`limit` if it is only what the most that is allowed leaves),
+and whether it is enforced. `inherited` is the same without what
 is set at this place. A new terminal takes a
 `permission_mode` beside its `kind` and `name`.
 

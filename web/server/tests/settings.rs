@@ -374,7 +374,7 @@ async fn a_mode_is_kept_within_the_most() {
         let reply = world.open(json!({ "permission_mode": mode })).await;
         assert_eq!(reply.status, StatusCode::FORBIDDEN, "{mode}");
         assert!(
-            error(&reply).contains("the most is acceptEdits"),
+            error(&reply).contains("the most is Accept edits"),
             "{}",
             reply.text()
         );

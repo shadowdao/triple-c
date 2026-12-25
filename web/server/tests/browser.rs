@@ -85,6 +85,7 @@ in_a_browser! {
     the_menu_for_admins_fits_a_small_screen
     an_admin_sets_and_enforces_settings
     own_settings_say_where_each_value_comes_from
+    a_systems_page_does_not_move_when_its_settings_come
     a_permission_mode_is_chosen_for_one_terminal
     an_api_token_is_made_shown_once_and_revoked
     an_api_token_is_made_once_whatever_becomes_of_the_answer

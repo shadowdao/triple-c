@@ -457,7 +457,13 @@ async fn the_pages_have_words_for_every_setting_and_mode() {
     }
     // From the one that lets Claude do least, as the service has them.
     let named = part("const MODES = new Map([\n").lines();
-    let named: Vec<&str> = named.map(|line| line.split('"').nth(1).unwrap()).collect();
+    // Refusals of the service call them the same.
+    let named: Vec<(&str, &str)> = named
+        .map(|line| {
+            let mut texts = line.split('"').skip(1).step_by(2);
+            (texts.next().unwrap(), texts.next().unwrap())
+        })
+        .collect();
     let modes = [
         Mode::Plan,
         Mode::DontAsk,
@@ -467,7 +473,7 @@ async fn the_pages_have_words_for_every_setting_and_mode() {
         Mode::BypassPermissions,
     ];
     assert!(modes.is_sorted());
-    assert_eq!(named, modes.map(Mode::as_str));
+    assert_eq!(named, modes.map(|mode| (mode.as_str(), mode.title())));
 }
 
 #[tokio::test]

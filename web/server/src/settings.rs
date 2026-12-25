@@ -67,6 +67,18 @@ impl Mode {
             Mode::BypassPermissions => "bypassPermissions",
         }
     }
+
+    /// As the pages call it.
+    pub fn title(self) -> &'static str {
+        match self {
+            Mode::Plan => "Plan",
+            Mode::DontAsk => "Don't ask",
+            Mode::Default => "Manual",
+            Mode::AcceptEdits => "Accept edits",
+            Mode::Auto => "Auto",
+            Mode::BypassPermissions => "Bypass",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -277,8 +289,8 @@ impl Everybody {
         if mode > most {
             return Err(ApiError::Refused(format!(
                 "an admin does not allow the permission mode {}; the most is {}",
-                mode.as_str(),
-                most.as_str()
+                mode.title(),
+                most.title()
             )));
         }
         Ok(())
@@ -307,6 +319,9 @@ fn key_name(key: Key) -> &'static str {
 #[serde(rename_all = "snake_case")]
 pub enum Source {
     Everybody,
+    /// Nobody chose it: the most that an admin allows is less than what was
+    /// chosen, or than what Claude Code would start in.
+    Limit,
     User,
     System,
     /// Chosen for one terminal alone.
@@ -387,7 +402,10 @@ pub fn decide(
     // Claude Code starts in "auto" by itself.
     let is_too_much = mode.value.unwrap_or(Mode::Auto) > most;
     if is_too_much {
-        mode.source = Source::Everybody;
+        mode.source = match mode.enforced {
+            true => Source::Everybody,
+            false => Source::Limit,
+        };
         mode.value = Some(match mode.value {
             Some(_) => most,
             None => most.min(Mode::Default),

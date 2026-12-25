@@ -597,12 +597,14 @@ async function showSettings(id) {
   const path = `/api/systems/${encodeURIComponent(id)}`;
   say("Loading the system.", "busy");
   try {
-    const system = await ask(path);
-    if (listing !== mine || !system) return;
+    // Together, or what is below the settings would move under a click. Without
+    // them there is still the rest.
+    const [system, settings] = await Promise.all([ask(path), ask(`${path}/settings`).catch((error) => error)]);
+    if (listing !== mine || !system || !settings) return;
     say("");
     element("title").textContent = system.name;
     document.title = `${system.name} - Triple-C`;
-    addSettings(element("systems"), system, path, mine);
+    addSettings(element("systems"), system, settings, path, mine);
   } catch (error) {
     if (listing !== mine) return;
     if (isGone(error)) showGone();
@@ -610,7 +612,7 @@ async function showSettings(id) {
   }
 }
 
-function addSettings(place, system, path, mine) {
+function addSettings(place, system, settings, path, mine) {
   const card = addSystem(place, system, "State");
   // Which secrets are withheld goes with the backend.
   addBackendSettings(place, path, mine, () => {
@@ -618,7 +620,7 @@ function addSettings(place, system, path, mine) {
     return lookAgain();
   });
   // Nor do some secrets go with some settings.
-  addSystemSettings(place, path, mine, () => secrets.loadAgain());
+  addSystemSettings(place, path, settings, mine, () => secrets.loadAgain());
   const secrets = addChosenSecrets(place, path, mine);
   const setUp = addSetUpSettings(place, path, mine);
   const parts = { system };

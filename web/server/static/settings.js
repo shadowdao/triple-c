@@ -69,6 +69,7 @@ const MOST_OF = "Most that is allowed";
 const ONLY_LATER = "A change applies to terminals that are opened after it.";
 const FROM = new Map([
   ["everybody", "set for everybody"],
+  ["limit", "because of the limit that an admin has set"],
   ["user", "from the settings of your account"],
   ["system", "from the settings of this system"],
 ]);
@@ -185,8 +186,9 @@ const ABOUT_GROUPS = new Map([
 ]);
 
 // Shows one form. `found` is what the service says, and `draw` makes the fields
-// in it: it returns what gives the settings, and more for the request.
-function addSettingsForm(place, path, found, draw, { mine, changeFor, load, isOnePart }) {
+// in it: it returns what gives the settings, and more for the request. `read`
+// asks again, and `show` makes the form anew from the answer.
+function addSettingsForm(place, path, found, draw, { mine, changeFor, read, show, isOnePart }) {
   place.replaceChildren();
   const form = added(place, "form", "", isOnePart ? "fields" : "parts");
   const groups = new Map();
@@ -209,18 +211,21 @@ function addSettingsForm(place, path, found, draw, { mine, changeFor, load, isOn
   const done = added(end, "p", "", "done");
   done.role = "status";
   const save = added(end, "button", "Save settings", "primary");
-  watch(form, wanted);
+  const compareWith = watch(form, wanted);
+  const isAsSent = (sent) => inWords(wanted()) === inWords(sent);
   const loadOther = async () => {
     try {
-      const now = await load();
-      if (listing === mine && now) now.save.focus();
+      const now = await read();
+      if (listing === mine && now) show(now).save.focus();
     } catch (error) {
       if (listing === mine) problem.textContent = `What is saved cannot be loaded: ${error.message}.`;
     }
   };
+  let sent;
   const send = async () => {
+    sent = wanted();
     try {
-      return await changeFor("PUT", path, { ...wanted(), version: found.version });
+      return await changeFor("PUT", path, { ...sent, version: found.version });
     } catch (error) {
       error.message = inTitles(error.message);
       throw error;
@@ -237,20 +242,41 @@ function addSettingsForm(place, path, found, draw, { mine, changeFor, load, isOn
       addedButton(problem, "Load what is saved", "", loadOther);
     });
     if (!isSaved || listing !== mine) return;
-    // Not what was entered: the service may have written it in another way.
+    compareWith(sent);
     try {
-      const now = await load();
+      const now = await read();
       if (listing !== mine || !now) return;
-      now.done.textContent = `Saved. ${ONLY_LATER}`;
-      now.save.focus();
+      const { activeElement } = document;
+      const isElsewhere = activeElement !== save && activeElement !== document.body;
+      if (isAsSent(sent) && !(isElsewhere && form.contains(activeElement))) {
+        // Not what was entered: the service may have written it in another way.
+        const next = show(now);
+        next.done.textContent = `Saved. ${ONLY_LATER}`;
+        if (!isElsewhere) next.save.focus();
+        return;
+      }
+      // Somebody goes on in the form, so it stays. The next change is one to
+      // what is saved now, unless that is somebody else's: then the service says so.
+      const { settings, max_permission_mode } = now;
+      const isOurs = inWords({ max_permission_mode, ...sent }) === inWords({ max_permission_mode, settings });
+      if (isOurs) found.version = now.version;
+      done.textContent = isAsSent(sent)
+        ? `Saved. ${ONLY_LATER}`
+        : "Saved, but not what you have entered since. Save again for that.";
     } catch {
       if (listing !== mine) return;
-      dropDrafts();
       done.textContent = "Saved, but it could not be read again. Before you change more: ";
       addedButton(done, "Load what is saved", "", loadOther);
     }
   });
   return { done, save, isTyped: () => drafts.some((isOne) => isOne()) };
+}
+
+// The same for the same, in whatever order it is.
+function inWords(value) {
+  const inOrder = (_, one) =>
+    one && typeof one === "object" ? Object.fromEntries(Object.entries(one).sort(([a], [b]) => (a < b ? -1 : 1))) : one;
+  return JSON.stringify(value, inOrder);
 }
 
 // What is said below a field, and by a screen reader with it.
@@ -366,37 +392,38 @@ async function addMySettings(place, mine) {
     "gone",
   );
   const area = added(place, "div", "");
-  const load = async () => {
-    const found = await ask(path);
-    if (listing !== mine || !found) return null;
-    return addOwnSettings(area, path, found, "all your systems", { mine, changeFor: change, load });
-  };
-  return load();
+  const read = () => ask(path);
+  const show = (found) => addOwnSettings(area, path, found, "all your systems", { mine, changeFor: change, read, show });
+  const found = await read();
+  return listing === mine && found ? show(found) : null;
 }
 
-// Those of a system, as a part of its page.
-function addSystemSettings(place, systemPath, mine, onSaved) {
+// Those of a system, as a part of its page. `found` is what the service has said
+// of them, or the error instead. `onRead` is called when they were asked for anew.
+function addSystemSettings(place, systemPath, found, mine, onRead) {
   const path = `${systemPath}/settings`;
   const part = addPart(place, "Claude Code", "How it works in the terminals of this system.");
   const other = added(part.previousElementSibling, "p", "What is not set here comes from ", "about");
   added(other, "a", "the settings of your account").href = "#settings";
   other.append(", or from what an admin has set for everybody.");
   const area = added(part, "div", "", "fields");
-  added(area, "p", "Loading.", "none");
-  const load = async (isFirst = false) => {
-    const found = await ask(path);
-    if (listing !== mine || !found) return null;
+  if (found instanceof Error) {
+    added(area, "p", `The settings cannot be shown: ${found.message}.`, "problem");
+    return;
+  }
+  const read = async () => {
+    const now = await ask(path);
+    if (listing === mine && now) onRead();
+    return now;
+  };
+  const show = (now) => {
     const isOpen = [...area.querySelectorAll("details")].map(({ open }) => open);
-    const form = addOwnSettings(area, path, found, "this system", { mine, changeFor: change, load, isOnePart: true });
+    const more = { mine, changeFor: change, read, show, isOnePart: true };
+    const form = addOwnSettings(area, path, now, "this system", more);
     area.querySelectorAll("details").forEach((one, index) => (one.open = isOpen[index] ?? false));
-    if (!isFirst) onSaved();
     return form;
   };
-  load(true).catch((error) => {
-    if (listing !== mine) return;
-    area.replaceChildren();
-    added(area, "p", `The settings cannot be shown: ${error.message}.`, "problem");
-  });
+  show(found);
 }
 
 // For everybody
@@ -444,7 +471,8 @@ function addRuledField(place, name, saved) {
   };
 }
 
-function addMost(place, saved) {
+// `mode` gives what is chosen for the permission mode, and its rule.
+function addMost(place, saved, mode) {
   const cell = added(place, "div", "", "fields setting");
   // The last is no limit.
   const modes = RANKS.slice(0, -1).map((mode) => [mode, nameOfMode(mode)]);
@@ -452,10 +480,17 @@ function addMost(place, saved) {
   const say = addWords(cell, field.control);
   const show = () => {
     const value = field.value();
+    const enforced = mode();
+    // With less than that nothing can be saved.
+    if (enforced?.mode === "enforced" && (value === null || RANKS.indexOf(value) >= RANKS.indexOf(enforced.value))) {
+      const name = nameOfMode(enforced.value);
+      return say(`${name} is enforced above, so ${name} is the most, whatever is chosen here.`, false);
+    }
     const none = "People can choose any permission mode, also Bypass.";
-    say(value === null ? none : `People choose freely up to ${nameOfMode(value)}. What allows more is refused, also in a shell.`, false);
+    return say(value === null ? none : `People choose freely up to ${nameOfMode(value)}. What allows more is refused, also in a shell.`, false);
   };
-  cell.addEventListener("input", show);
+  // Also when the mode above changes.
+  place.addEventListener("input", show);
   show();
   return field.value;
 }
@@ -467,29 +502,26 @@ function addSharedSettings(place, first, mine, load, changeFor) {
   added(place, "p", ENFORCING, "seen");
   const area = added(place, "div", "");
   let form = null;
-  let version = null;
+  let shown = null;
   const draw = (found) => {
-    version = found.version;
+    shown = found;
     const fields = (groups) => {
       const values = GROUPS.flatMap(([title, names]) =>
         names.map((name) => [name, addRuledField(groups.get(title), name, found.settings[name])]),
       );
-      const most = addMost(groups.get("What Claude may do"), found.max_permission_mode);
+      const mode = values.find(([name]) => name === "permission_mode")[1];
+      const most = addMost(groups.get("What Claude may do"), found.max_permission_mode, mode);
       return () => ({
         settings: Object.fromEntries(values.map(([name, value]) => [name, value()])),
         max_permission_mode: most(),
       });
     };
-    const again = async () => {
-      const now = await load();
-      return now && listing === mine ? draw(now) : null;
-    };
-    form = addSettingsForm(area, "/api/settings", found, fields, { mine, changeFor, load: again });
+    form = addSettingsForm(area, "/api/settings", found, fields, { mine, changeFor, read: load, show: draw });
     return form;
   };
   draw(first);
   return (found) => {
-    if (found.version !== version && !form.isTyped()) draw(found);
+    if (found.version !== shown.version && !form.isTyped()) draw(found);
   };
 }
 
