@@ -597,7 +597,8 @@ const TESTS = {
     const page = await open();
     await agentRow(page, "docs").click();
     await isAttached(page);
-    await titleIs(page, "docs - Triple-C");
+    // At once, and not only when the page asks again.
+    await until("it is seen", async () => (await page.title()) === "docs - Triple-C", 3000);
     // It has something new while a window lies in front of it.
     await setInFront(page, false);
     agentsAre(way, [own({ change: 2 })]);
@@ -609,13 +610,14 @@ const TESTS = {
     agentsAre(way, [own({ change: 3 })]);
     await lookNow(page);
     await titleIs(page, "docs - Triple-C");
-    // A question stays one until it has its answer.
+    // A question stays one until it has its answer, also after somebody has read it.
     agentsAre(way, [asks("docs", { system: id, terminal, change: 4 })]);
     await lookNow(page);
     await titleIs(page, "(1) docs - Triple-C");
-    // In a tab that nobody sees it is asked less often, but it is.
     await page.locator("#list").click();
     await agentRow(page, "docs").waitFor();
+    await titleIs(page, "(1) Systems - Triple-C");
+    // In a tab that nobody sees it is asked less often, but it is.
     const [soon, later] = await page.evaluate(() => [AGENTS_SOON, AGENTS_LATER]);
     check(soon === 10_000 && later === 30_000, `${soon} ${later}`);
   },

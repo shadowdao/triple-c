@@ -1804,14 +1804,18 @@ of `server/tests/live_proxmox.rs` says how, and which rules it keeps.
 `e2e/tests/sign_in.rs` finishes a real `bao login` in a container of the workspace image, and calls the
 listener of Claude Code. It is run by hand: the top of the file says how.
 
+`e2e/reports/run.sh` tries with the real Claude Code, in a container and without an account, whether the
+service is told right how it is doing. It is run by hand: when a script in `server/src/reports/` changes, and
+for a new version of Claude Code.
+
 To run the service on your machine, use `TCW_PUBLIC_URL=http://localhost:8080`; the provider then
 needs `http://localhost:8080/auth/callback` as a redirect URI.
 
 The pages are plain files in `server/static/`, with no build step. `app.css` has the look of all of
 them, as custom properties that share their names with the desktop app's. `shell.js` is for the top of
 every page for signed-in users; a new part of the service gets a link in that page's `<nav>`.
-`/terminal` has four more, which share their names: `terminal.js` attaches to terminals, `systems.js`
-has the list of systems, `manage.js` has the form for a new one and the settings of one, and
+`/terminal` has some more, which share their names: `terminal.js` attaches to terminals, `systems.js`
+has the list of systems, `agents.js` the overview of agents above it, `manage.js` has the form for a new one and the settings of one, and
 `sign-in.js` finishes sign-ins. `/finish` uses that too; its `finish.js` runs before all else, to take
 the address out of the page's. `/extension/privacy` has the text of `extension/STORES.md`, which a test compares. `/admin` has `admin.js`, and uses the helpers of `terminal.js` and
 `manage.js`, so it has every element that `terminal.js` looks for when it starts.
