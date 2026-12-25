@@ -4494,7 +4494,7 @@ const TESTS = {
     check(!(await hasAddress(page)), "the browser still has an address");
     way.meddle = () => undefined;
 
-    await page.getByRole("checkbox", { name: "An agent is done" }).check();
+    // Both, unless somebody wants less.
     await turnOnNotifications(page);
     const [device] = await devicesOf(api);
     check(device.needs_you && device.ended, `it wants ${JSON.stringify(device)}`);

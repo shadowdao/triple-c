@@ -158,7 +158,7 @@ function addOff(place, key, show) {
     return;
   }
   added(place, "p", "Notifications are off in this browser. Tell me when:");
-  const choices = addChoices(place, { needs_you: true, ended: false });
+  const choices = addChoices(place, { needs_you: true, ended: true });
   const problem = addProblem(place);
   const buttons = added(place, "div", "", "actions");
   const on = addedButton(buttons, "Turn on notifications", "primary", async () => {
