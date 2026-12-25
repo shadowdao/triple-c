@@ -194,6 +194,9 @@ async fn add_machine(pool: &PgPool, system: SystemId) {
 
 /// `path` with every parameter replaced by a new id.
 fn any_url(path: &str) -> String {
+    if path == "/api/limits/groups" {
+        return format!("{path}?group=any");
+    }
     path.split('/')
         .map(|part| match part.starts_with('{') {
             true => Uuid::new_v4().to_string(),
@@ -317,6 +320,10 @@ async fn every_object_route_hides_other_peoples_objects() {
 fn body_for(method: &Method, path: &str) -> Value {
     match (method.as_str(), path) {
         ("PUT", "/api/users/{id}/blocked") => json!({ "blocked": true }),
+        ("PUT", "/api/limits/groups") => json!({
+            "max_systems": 1, "max_cores": 1, "max_memory_mib": 1, "max_data_gib": 1,
+            "sizes": null, "name": null,
+        }),
         ("PUT", "/api/limits" | "/api/users/{id}/limits") => json!({
             "max_systems": 1, "max_cores": 1, "max_memory_mib": 1, "max_data_gib": 1,
             "sizes": null,

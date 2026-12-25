@@ -60,6 +60,14 @@ pub async fn list(pool: &PgPool) -> Result<Vec<Account>> {
     Ok(users)
 }
 
+pub async fn exists(pool: &PgPool, id: Uuid) -> Result<bool> {
+    sqlx::query_scalar("SELECT EXISTS (SELECT FROM users WHERE id = $1)")
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .context("cannot look up a user")
+}
+
 /// What a change to state looks at in the row of whoever makes it.
 #[derive(sqlx::FromRow)]
 pub(crate) struct Standing {

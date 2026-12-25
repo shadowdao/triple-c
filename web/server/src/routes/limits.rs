@@ -1,23 +1,25 @@
 //! What users may have: an admin sets it, and everybody sees their own. Each
 //! change and its activity entry share a transaction.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::time::Instant;
 
 use anyhow::Context;
-use axum::extract::State;
+use axum::extract::{RawQuery, State};
 use axum::http::StatusCode;
 use axum::Json;
+use serde::Deserialize;
 use serde_json::{json, Value};
 use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
 
-use super::extract::{ApiJson, Id};
+use super::extract::{check_text, name, parameters, ApiJson, Id};
+use super::teams::MAX_GROUP;
 use crate::activity::{self, Entry, Outcome, Target};
 use crate::auth::{authorize_change, Access, CurrentUser};
 use crate::error::ApiError;
 use crate::hub::MOST_PER_USER;
-use crate::limits::{self, Limits};
+use crate::limits::{self, GroupLimits, Limits, Source};
 use crate::machines::{self, By};
 use crate::users;
 use crate::AppState;
@@ -27,12 +29,33 @@ pub async fn mine(
     State(state): State<AppState>,
     user: CurrentUser,
 ) -> Result<Json<Value>, ApiError> {
-    let limits = limits::of(&state.pool, user.id).await?;
+    let (limits, source) = limits::of_with_source(&state.pool, user.id).await?;
     let taken = machines::taken(&state.pool, By::Owner(user.id)).await?;
-    Ok(Json(json!({ "limits": limits, "use": taken })))
+    Ok(Json(
+        json!({ "limits": limits, "from": from(source), "use": taken }),
+    ))
 }
 
-/// The default, and the users who have limits of their own.
+/// What holds for a user, and why.
+pub async fn of_one(State(state): State<AppState>, Id(id): Id) -> Result<Json<Value>, ApiError> {
+    if !users::exists(&state.pool, id).await? {
+        return Err(ApiError::NotFound);
+    }
+    let (limits, source) = limits::of_with_source(&state.pool, id).await?;
+    Ok(Json(json!({ "limits": limits, "from": from(source) })))
+}
+
+fn from(source: Source) -> Value {
+    let (kind, groups) = match source {
+        Source::User => ("user", Vec::new()),
+        Source::Groups(groups) => ("groups", groups),
+        Source::Everybody => ("everybody", Vec::new()),
+    };
+    json!({ "kind": kind, "groups": groups })
+}
+
+/// The default, the groups with limits, and the users who have limits of their
+/// own. Also the groups that users have, to choose from.
 pub async fn list(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
     let rows = limits::list(&state.pool).await?;
     let mut default = None;
@@ -43,7 +66,9 @@ pub async fn list(State(state): State<AppState>) -> Result<Json<Value>, ApiError
             None => default = Some(row.limits),
         }
     }
+    let groups = limits::groups(&state.pool).await?;
     let users = users::list(&state.pool).await?;
+    let known: BTreeSet<&String> = users.iter().flat_map(|user| &user.groups).collect();
     let users: Vec<Value> = users
         .iter()
         .filter_map(|user| Some((user, own.get(&user.id)?)))
@@ -59,7 +84,12 @@ pub async fn list(State(state): State<AppState>) -> Result<Json<Value>, ApiError
             })
         })
         .collect();
-    Ok(Json(json!({ "default": default, "users": users })))
+    Ok(Json(json!({
+        "default": default,
+        "groups": groups,
+        "known_groups": known,
+        "users": users,
+    })))
 }
 
 pub async fn set_default(
@@ -100,6 +130,102 @@ pub async fn remove(
     of_user(&state, &admin, id, None).await
 }
 
+/// [`Limits`] with the group's name. All of them have to be there, the name too:
+/// whoever forgets it would take it away.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GroupFields {
+    #[serde(deserialize_with = "Option::deserialize")]
+    name: Option<String>,
+    max_systems: i32,
+    max_cores: i32,
+    max_memory_mib: i32,
+    max_data_gib: i32,
+    #[serde(deserialize_with = "Option::deserialize")]
+    sizes: Option<Vec<Uuid>>,
+}
+
+impl GroupFields {
+    fn into_limits(self) -> Result<GroupLimits, ApiError> {
+        let given = self.name.filter(|name| !name.trim().is_empty());
+        Ok(GroupLimits {
+            name: given.as_deref().map(name).transpose()?,
+            limits: checked(Limits {
+                max_systems: self.max_systems,
+                max_cores: self.max_cores,
+                max_memory_mib: self.max_memory_mib,
+                max_data_gib: self.max_data_gib,
+                sizes: self.sizes,
+            })?,
+        })
+    }
+}
+
+/// The group that the query names. It is not in the path, since it can hold any
+/// character. As for a team it is kept exactly as given.
+fn group(query: Option<String>) -> Result<String, ApiError> {
+    let group = parameters(query).remove("group").unwrap_or_default();
+    check_text("group", &group, MAX_GROUP)?;
+    Ok(group)
+}
+
+pub async fn set_group(
+    State(state): State<AppState>,
+    admin: CurrentUser,
+    RawQuery(query): RawQuery,
+    ApiJson(new): ApiJson<GroupFields>,
+) -> Result<StatusCode, ApiError> {
+    of_group(&state, &admin, group(query)?, Some(new.into_limits()?)).await
+}
+
+/// Its members have other limits again: see [`limits::of`].
+pub async fn remove_group(
+    State(state): State<AppState>,
+    admin: CurrentUser,
+    RawQuery(query): RawQuery,
+) -> Result<StatusCode, ApiError> {
+    of_group(&state, &admin, group(query)?, None).await
+}
+
+/// Sets or removes the limits of `group`, and records that. The same as before
+/// is no change.
+async fn of_group(
+    state: &AppState,
+    admin: &CurrentUser,
+    group: String,
+    new: Option<GroupLimits>,
+) -> Result<StatusCode, ApiError> {
+    let context = "cannot change a group's limits";
+    let mut tx = state.pool.begin().await.context(context)?;
+    let admin = authorize_change(&mut tx, admin, Access::Admin, None).await?;
+    state.activity_limit.change(admin.id, Instant::now())?;
+    check_sizes(&mut tx, new.as_ref().map(|new| &new.limits)).await?;
+    let old = limits::find_group_for_update(&mut tx, &group).await?;
+    if old == new {
+        return Ok(StatusCode::NO_CONTENT);
+    }
+    match &new {
+        Some(new) => limits::save_group(&mut tx, &group, new).await?,
+        None => limits::remove_group(&mut tx, &group).await?,
+    }
+    let named = new.as_ref().or(old.as_ref());
+    let label = named.and_then(|limits| limits.name.clone());
+    let entry = Entry {
+        actor: admin.into(),
+        action: "set_limits",
+        target: Some(Target {
+            kind: "group",
+            id: None,
+            label: label.unwrap_or_else(|| group.clone()),
+        }),
+        result: Outcome::Ok,
+        detail: json!({ "group": group, "old": old, "new": new }),
+    };
+    activity::record(&mut tx, entry).await?;
+    tx.commit().await.context(context)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 async fn of_user(
     state: &AppState,
     admin: &CurrentUser,
@@ -131,13 +257,7 @@ async fn change(
     target: Target,
     new: Option<Limits>,
 ) -> Result<(), ApiError> {
-    if let Some(sizes) = new.as_ref().and_then(|new| new.sizes.as_ref()) {
-        if !limits::are_sizes(tx, sizes).await? {
-            return Err(ApiError::Invalid(
-                "sizes has one that does not exist".into(),
-            ));
-        }
-    }
+    check_sizes(tx, new.as_ref()).await?;
     let old = limits::find_for_update(tx, target.id).await?;
     if old == new {
         return Ok(());
@@ -155,6 +275,20 @@ async fn change(
         detail: json!({ "old": old, "new": new }),
     };
     Ok(activity::record(tx, entry).await?)
+}
+
+async fn check_sizes(
+    tx: &mut Transaction<'_, Postgres>,
+    new: Option<&Limits>,
+) -> Result<(), ApiError> {
+    if let Some(sizes) = new.and_then(|new| new.sizes.as_ref()) {
+        if !limits::are_sizes(tx, sizes).await? {
+            return Err(ApiError::Invalid(
+                "sizes has one that does not exist".into(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// The limits, if they make sense, with each size once.

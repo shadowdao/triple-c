@@ -568,6 +568,27 @@ pub fn table() -> Vec<Route> {
             body_limit: JSON_BODY,
             ..route(
                 Method::PUT,
+                "/api/limits/groups",
+                Access::Admin,
+                put(limits::set_group),
+            )
+        },
+        route(
+            Method::DELETE,
+            "/api/limits/groups",
+            Access::Admin,
+            delete(limits::remove_group),
+        ),
+        route(
+            Method::GET,
+            "/api/users/{id}/limits",
+            Access::Admin,
+            get(limits::of_one),
+        ),
+        Route {
+            body_limit: JSON_BODY,
+            ..route(
+                Method::PUT,
                 "/api/users/{id}/limits",
                 Access::Admin,
                 put(limits::set),

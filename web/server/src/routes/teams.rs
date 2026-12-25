@@ -18,7 +18,7 @@ use crate::error::ApiError;
 use crate::teams::{self, Team};
 use crate::AppState;
 
-const MAX_GROUP: usize = 256;
+pub(super) const MAX_GROUP: usize = 256;
 
 pub async fn list(
     State(state): State<AppState>,
