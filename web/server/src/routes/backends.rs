@@ -38,6 +38,8 @@ pub async fn list(State(state): State<AppState>, user: Principal) -> Result<Json
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct New {
+    /// Whoever sends the request again, because no answer came, makes no second one.
+    id: Option<Uuid>,
     scope: ScopeName,
     team_id: Option<Uuid>,
     kind: Kind,
@@ -62,7 +64,8 @@ pub async fn create(
     backends::require_writer(&mut tx, &actor, scope, fields.kind).await?;
     state.activity_limit.change(actor.id(), Instant::now())?;
     let key = new.key.as_ref().map(|key| key.as_str());
-    let backend = backends::insert(&mut tx, &state.sealer, scope, &fields, key).await?;
+    let id = new.id.unwrap_or_else(Uuid::new_v4);
+    let backend = backends::insert(&mut tx, &state.sealer, id, scope, &fields, key).await?;
     // Who may add one for a team need not be in it.
     let can_use = match actor.user_id() {
         Some(user) => {

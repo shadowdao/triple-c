@@ -505,10 +505,12 @@ async fn require_room(tx: &mut Transaction<'_, Postgres>, scope: Scope) -> Resul
 }
 
 /// Adds a backend, for a caller whom [`require_writer`] let through. Fails as a
-/// conflict if its owner has one with this name, or as many as there can be.
+/// conflict if its owner has one with this name, or as many as there can be, or if
+/// there ever was one with this ID, whoever had it.
 pub async fn insert(
     tx: &mut Transaction<'_, Postgres>,
     sealer: &Sealer,
+    id: Uuid,
     scope: Scope,
     fields: &Fields,
     key: Option<&str>,
@@ -517,8 +519,18 @@ pub async fn insert(
         check_key(key)?;
     }
     need_key(fields.kind, key.is_some())?;
+    // For good, also after the backend is gone: systems keep it as their choice.
+    let is_new = sqlx::query("INSERT INTO backend_ids VALUES ($1) ON CONFLICT DO NOTHING")
+        .bind(id)
+        .execute(&mut **tx)
+        .await
+        .context("cannot create a backend")?;
+    if is_new.rows_affected() == 0 {
+        return Err(ApiError::Conflict(
+            "a backend with this id was already made".into(),
+        ));
+    }
     require_room(tx, scope).await?;
-    let id = Uuid::new_v4();
     let context = context(id, fields.kind, &fields.address);
     sqlx::query_as(concat!(
         "INSERT INTO backends AS b

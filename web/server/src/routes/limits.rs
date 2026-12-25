@@ -111,6 +111,9 @@ pub async fn list(
         "groups": groups,
         "known_groups": known,
         "users": users,
+        // For whoever sets limits where there are none, and must not replace any
+        // that were set meanwhile.
+        "version_of_none": version(&None::<&Limits>),
     })))
 }
 
