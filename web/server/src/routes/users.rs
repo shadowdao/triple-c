@@ -71,6 +71,13 @@ pub async fn set_blocked(
 ) -> Result<StatusCode, ApiError> {
     let mut tx = state.pool.begin().await.context("cannot block a user")?;
     let admin = authorize_change_in_area(&mut tx, &admin, Access::Admin, Some(id)).await?;
+    // Whether somebody who is blocked would be an admin is known only at their next
+    // sign-in.
+    if !blocked && matches!(admin, Principal::Token(_)) {
+        return Err(ApiError::Refused(
+            "an API token cannot unblock anybody".into(),
+        ));
+    }
     let user = users::find_for_update(&mut tx, id).await?;
     if let Some(user) = &user {
         may_act_on(&admin, user)?;
@@ -112,12 +119,12 @@ pub async fn set_blocked(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// Only admins do something to an admin, also to one who is blocked. Else a token
-/// that was stolen could keep everybody from revoking it.
+/// Only admins do something to an admin. Else a token that was stolen could keep
+/// everybody from revoking it.
 fn may_act_on(actor: &Principal, user: &Account) -> Result<(), ApiError> {
     match actor {
-        Principal::Token(_) if user.is_admin || user.blocked_admin => Err(ApiError::Refused(
-            "an API token cannot block, unblock or sign out an admin".into(),
+        Principal::Token(_) if user.is_admin => Err(ApiError::Refused(
+            "an API token cannot block or sign out an admin".into(),
         )),
         _ => Ok(()),
     }

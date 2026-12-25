@@ -21,8 +21,3 @@ ALTER TABLE activity
     ADD COLUMN actor_kind        text CHECK (actor_kind = 'token'),
     ADD COLUMN token_maker_id    uuid,
     ADD COLUMN token_maker_label text;
-
--- Whether a blocked user was an admin then: no token may unblock one. Of those who
--- are blocked already nobody knows, since a sign-in that is refused takes it away.
-ALTER TABLE users ADD COLUMN blocked_admin boolean NOT NULL DEFAULT false;
-UPDATE users SET blocked_admin = blocked;

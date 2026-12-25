@@ -469,7 +469,7 @@ session. An admin gives the token areas, each to read only or to change too:
 | `backends` | Backends for everybody and of teams |
 | `secrets` | Secrets for everybody and of teams. Values can be set and never read |
 | `platforms` | Platforms and sizes, and so what new and rebuilt systems run |
-| `users` | List users. Block and unblock them and end their sessions, but never an admin's |
+| `users` | List users. Block them and end their sessions, but never an admin's, and unblock nobody |
 | `activity` | Read the activity log, with all that is in it about people |
 
 In no area, and so for no token: systems and terminals, also those of others, anybody's own secrets
@@ -487,9 +487,9 @@ and backends, and tokens themselves. What is not in a token's areas is refused w
   to, and they send the token there that lets them in. It also decides what systems can reach.
 - `activity` shows people's email and IP addresses, the groups of teams, and the addresses of backends,
   also of users' own.
-- `users` shows everybody's email address and groups. A token cannot block, unblock or sign out an admin,
-  also none who is blocked: only an admin can. So nobody with a stolen token can keep the admins from
-  revoking it.
+- `users` shows everybody's email address and groups. A token cannot block or sign out an admin,
+  so nobody with a stolen one can keep the admins from revoking it. A token cannot unblock anybody: only an
+  admin can.
 
 To make a token, with `tcw` from [above](#block-a-user) and for 1 to 365 days:
 
@@ -538,8 +538,9 @@ That answers what the token may do, and with `works_until` how long. For the res
   `GET /api/users/ID/limits`, also if they have none.
 - After 30 wrong tokens in 10 minutes an address is answered with status 429. A token that was good
   within the last hour still works from there.
-- `GET /api/limits` and `GET /api/users/ID/limits` leave out what users are called and which groups there
-  are, unless the token may read `users` too.
+- Unless the token may read `users` too, `GET /api/limits` leaves out what users are called and which groups
+  there are, and `GET /api/users/ID/limits` has only the user's own limits, or `null`, and not what holds for
+  them by a group.
 
 ### Forget a system that cannot be deleted
 

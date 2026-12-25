@@ -872,7 +872,6 @@ async fn a_token_does_nothing_to_an_admin() {
     let refused = async |user: Uuid| {
         for (method, what, body) in [
             (Method::PUT, "blocked", Some(json!({ "blocked": true }))),
-            (Method::PUT, "blocked", Some(json!({ "blocked": false }))),
             (Method::POST, "end-sessions", None),
         ] {
             let path = format!("/api/users/{user}/{what}");
@@ -895,12 +894,6 @@ async fn a_token_does_nothing_to_an_admin() {
     let entry = setup.last_entry().await;
     assert_eq!(entry["detail"], json!({ "revoked_tokens": 1 }));
     refused(other).await;
-    // As a sign-in does that is refused because they are blocked. They were an
-    // admin all the same, and would be one again.
-    let mut tx = setup.pool.begin().await.unwrap();
-    users::withdraw(&mut tx, other, &[]).await.unwrap();
-    tx.commit().await.unwrap();
-    refused(other).await;
     let reply = setup.admin.send(Method::PUT, &path, block(false)).await;
     assert_eq!(reply.status, StatusCode::NO_CONTENT);
     // For good, as their sessions.
@@ -914,7 +907,7 @@ async fn a_token_does_nothing_to_an_admin() {
 }
 
 #[tokio::test]
-async fn a_token_blocks_unblocks_and_signs_out_who_is_no_admin() {
+async fn a_token_blocks_and_signs_out_who_is_no_admin_and_unblocks_nobody() {
     let setup = Setup::new().await;
     let ann = add_user(&setup.pool, "ann", false, &[]).await;
     let by_ann = Client::signed_in(&setup.router, &setup.pool, ann).await;
@@ -926,12 +919,37 @@ async fn a_token_blocks_unblocks_and_signs_out_who_is_no_admin() {
         (StatusCode::OK, json!({ "ended": 1 }))
     );
     assert_eq!(by_ann.get("/api/me").await.status, StatusCode::UNAUTHORIZED);
-    for blocked in [true, false] {
-        let path = format!("/api/users/{ann}/blocked");
-        let body = Some(json!({ "blocked": blocked }));
-        let reply = program.send(Method::PUT, &path, body).await;
-        assert_eq!(reply.status, StatusCode::NO_CONTENT, "{}", reply.text());
+    // Also whoever was an admin: that is taken away by a sign-in that is refused,
+    // before or after the block, and they may be one again at the next.
+    let lea = add_user(&setup.pool, "lea", true, &[]).await;
+    let mut tx = setup.pool.begin().await.unwrap();
+    users::withdraw(&mut tx, lea, &[]).await.unwrap();
+    tx.commit().await.unwrap();
+    let block = |blocked: bool| Some(json!({ "blocked": blocked }));
+    let is_blocked = async |id: Uuid| -> bool {
+        let blocked = sqlx::query_scalar("SELECT blocked FROM users WHERE id = $1");
+        blocked.bind(id).fetch_one(&setup.pool).await.unwrap()
+    };
+    for id in [ann, lea] {
+        let path = format!("/api/users/{id}/blocked");
+        // Also before they are blocked, when it would change nothing.
+        for (blocked, status) in [
+            (false, StatusCode::FORBIDDEN),
+            (true, StatusCode::NO_CONTENT),
+            (false, StatusCode::FORBIDDEN),
+        ] {
+            let reply = program.send(Method::PUT, &path, block(blocked)).await;
+            assert_eq!(reply.status, status, "{blocked}: {}", reply.text());
+        }
+        assert!(is_blocked(id).await);
+        let reply = setup.admin.send(Method::PUT, &path, block(false)).await;
+        assert_eq!(reply.status, StatusCode::NO_CONTENT);
+        assert!(!is_blocked(id).await);
     }
+    // Nor does it say who there is.
+    let path = format!("/api/users/{}/blocked", Uuid::new_v4());
+    let reply = program.send(Method::PUT, &path, block(false)).await;
+    assert_eq!(reply.status, StatusCode::FORBIDDEN);
     setup.finish().await;
 }
 
@@ -1150,7 +1168,7 @@ async fn the_same_again_is_none_of_the_changes_of_a_minute() {
         (format!("/api/users/{ann}/limits"), limits),
         (
             format!("/api/users/{ann}/blocked"),
-            json!({ "blocked": false }),
+            json!({ "blocked": true }),
         ),
     ] {
         for n in 0..32 {
@@ -1185,23 +1203,42 @@ async fn limits_say_who_users_are_only_to_a_token_that_may_know() {
         assert_eq!(listed["known_groups"], known);
     }
 
-    // Nor by way of one user: which of the groups with limits they are in.
+    // Nor by way of one user: neither which groups with limits they are in, nor
+    // what they have by them, which can be compared with what each group has.
     let ann = add_user(&setup.pool, "ann", false, &["secret-project"]).await;
+    let of = |n: i32| {
+        json!({
+            "max_systems": n, "max_cores": n, "max_memory_mib": n, "max_data_gib": n,
+            "sizes": null,
+        })
+    };
     let path = "/api/limits/groups?group=secret-project";
-    let of_group = json!({
-        "max_systems": 1, "max_cores": 1, "max_memory_mib": 1, "max_data_gib": 1, "sizes": null,
-        "name": null,
-    });
+    let mut of_group = of(7);
+    of_group["name"] = Value::Null;
     let reply = limiter.send(Method::PUT, path, Some(of_group)).await;
     assert_eq!(reply.status, StatusCode::NO_CONTENT);
-    for (client, groups) in [
-        (&setup.admin, json!(["secret-project"])),
-        (&both, json!(["secret-project"])),
-        (&limiter, json!([])),
-    ] {
-        let shown = client.get(&format!("/api/users/{ann}/limits")).await.json();
-        assert_eq!(shown["from"], json!({ "kind": "groups", "groups": groups }));
+    let path = format!("/api/users/{ann}/limits");
+    let from = json!({ "kind": "groups", "groups": ["secret-project"] });
+    for client in [&setup.admin, &both] {
+        let shown = client.get(&path).await.json();
+        assert_eq!((&shown["limits"], &shown["from"]), (&of(7), &from));
     }
+    let seen = limiter.get(&path).await.json();
+    let version = seen["version"].clone();
+    assert!(version.is_string());
+    assert_eq!(seen, json!({ "limits": null, "version": version }));
+    // The same for whoever is in no group.
+    let bob = add_user(&setup.pool, "bob", false, &[]).await;
+    let of_bob = limiter.get(&format!("/api/users/{bob}/limits")).await;
+    assert_eq!(of_bob.json(), seen);
+    // Their own it may see, since it sets them.
+    let mut own = of(5);
+    own["version"] = version.clone();
+    let reply = limiter.send(Method::PUT, &path, Some(own)).await;
+    assert_eq!(reply.status, StatusCode::NO_CONTENT, "{}", reply.text());
+    let seen = limiter.get(&path).await.json();
+    assert_ne!(seen["version"], version);
+    assert_eq!(seen, json!({ "limits": of(5), "version": seen["version"] }));
     setup.finish().await;
 }
 

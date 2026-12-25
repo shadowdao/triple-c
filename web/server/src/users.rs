@@ -34,9 +34,6 @@ pub struct Account {
     pub is_admin: bool,
     pub groups: Vec<String>,
     pub blocked: bool,
-    /// Whether they were an admin when they were blocked. A sign-in that is refused
-    /// takes that away, but they would be one again once they are let in.
-    pub blocked_admin: bool,
     pub last_sign_in: DateTime<Utc>,
 }
 
@@ -53,8 +50,7 @@ impl Account {
 /// Every user, by label.
 pub async fn list(pool: &PgPool) -> Result<Vec<Account>> {
     let mut users: Vec<Account> = sqlx::query_as(
-        "SELECT id, subject, email, display_name, is_admin, groups, blocked, blocked_admin,
-                last_sign_in
+        "SELECT id, subject, email, display_name, is_admin, groups, blocked, last_sign_in
          FROM users",
     )
     .fetch_all(pool)
@@ -106,8 +102,7 @@ pub async fn find_for_update(
     id: Uuid,
 ) -> Result<Option<Account>> {
     sqlx::query_as(
-        "SELECT id, subject, email, display_name, is_admin, groups, blocked, blocked_admin,
-                last_sign_in
+        "SELECT id, subject, email, display_name, is_admin, groups, blocked, last_sign_in
          FROM users WHERE id = $1 FOR UPDATE",
     )
     .bind(id)
@@ -122,7 +117,7 @@ pub async fn set_blocked(
     id: Uuid,
     blocked: bool,
 ) -> Result<()> {
-    sqlx::query("UPDATE users SET blocked = $2, blocked_admin = $2 AND is_admin WHERE id = $1")
+    sqlx::query("UPDATE users SET blocked = $2 WHERE id = $1")
         .bind(id)
         .bind(blocked)
         .execute(&mut **tx)

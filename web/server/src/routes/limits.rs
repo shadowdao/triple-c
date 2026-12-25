@@ -38,8 +38,8 @@ pub async fn mine(
 }
 
 /// What holds for a user, and why. `version` is that of their own limits, also if
-/// they have none. As in [`list`], which groups they are in is kept from a token
-/// that may not read the area `users`.
+/// they have none. A token that may not read the area `users` gets no more than
+/// their own: what holds by a group could be compared with what each group has.
 pub async fn of_one(
     State(state): State<AppState>,
     admin: Principal,
@@ -50,12 +50,11 @@ pub async fn of_one(
     }
     let (limits, source) = limits::of_with_source(&state.pool, id).await?;
     let own = (source == Source::User).then_some(&limits);
-    let mut shown = json!({ "limits": limits, "version": version(&own) });
-    shown["from"] = from(match source {
-        Source::Groups(_) if !admin.may_read(Area::Users) => Source::Groups(Vec::new()),
-        source => source,
-    });
-    Ok(Json(shown))
+    let version = version(&own);
+    Ok(Json(match admin.may_read(Area::Users) {
+        true => json!({ "limits": limits, "from": from(source), "version": version }),
+        false => json!({ "limits": own, "version": version }),
+    }))
 }
 
 fn from(source: Source) -> Value {
