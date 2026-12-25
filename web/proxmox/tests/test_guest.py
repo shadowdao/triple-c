@@ -56,7 +56,9 @@ def traced(name, real):
         trace.write(" ".join([name, *shown]).replace(root, "") + "\n")
         return real(*arguments)
     return call
-os.fsync, os.sync = traced("fsync", os.fsync), traced("sync", os.sync)
+# Only noted: a busy disk can take longer for it than a test may.
+os.fsync = traced("fsync", lambda descriptor: None)
+os.sync = traced("sync", lambda: None)
 os.rename = traced("rename", os.rename)
 os.chown = traced("chown", lambda path, uid, gid: None)
 left = int(die)
