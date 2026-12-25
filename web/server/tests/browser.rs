@@ -101,6 +101,10 @@ in_a_browser! {
     an_overview_that_cannot_be_had_says_so
     the_overview_fits_and_is_only_text
     a_terminal_that_nobody_looks_at_stays_unseen
+    notifications_are_turned_on_tried_changed_and_turned_off
+    signing_out_ends_the_notifications_of_a_browser
+    a_browser_that_cannot_be_told_is_said_why
+    a_browser_that_the_service_does_not_know_gives_up_its_address
 }
 
 /// The same with a user who is in groups.
@@ -237,9 +241,8 @@ async fn a_snapshot_keeps_a_system_from_being_rebuilt() {
 }
 
 /// The same with agents at work in terminals that are there already.
-#[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs a browser: run web/e2e/page/run.sh"]
-async fn agents_are_listed_with_what_they_need_and_opened() {
+/// The same with agents on the first system.
+async fn browse_with_agents(name: &'static str) {
     let site = Site::with(|_| {}, |timing| timing.look = Duration::from_millis(20)).await;
     let failed = json!({ "event": "StopFailure", "kind": "rate_limit", "ago": 1200 });
     let done =
@@ -255,8 +258,26 @@ async fn agents_are_listed_with_what_they_need_and_opened() {
     ] {
         site.setup.fake.add_agent(Uuid::new_v4(), name, says);
     }
-    browse_on(&site, "agents_are_listed_with_what_they_need_and_opened").await;
+    browse_on(&site, name).await;
     site.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a browser: run web/e2e/page/run.sh"]
+async fn agents_are_listed_with_what_they_need_and_opened() {
+    browse_with_agents("agents_are_listed_with_what_they_need_and_opened").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a browser: run web/e2e/page/run.sh"]
+async fn a_notification_opens_its_terminal_and_says_what_was_sent() {
+    browse_with_agents("a_notification_opens_its_terminal_and_says_what_was_sent").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a browser: run web/e2e/page/run.sh"]
+async fn the_page_says_what_somebody_has_before_them() {
+    browse_with_agents("the_page_says_what_somebody_has_before_them").await;
 }
 
 /// Of a service that says where the extension is.

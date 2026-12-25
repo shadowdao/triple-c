@@ -3,7 +3,7 @@
 // The list of the user's systems, and which part of the page is shown: the list,
 // creating a system (#new), the settings of one (#system=ID), the user's
 // backends (#backends, #backend=ID, #new-backend=WHOSE), or how Claude Code works
-// for them (#settings). As in the other scripts, all that comes from the service is put into the page as text only.
+// for them (#settings). A notification leads to #terminal=SYSTEM/ID. As in the other scripts, all that comes from the service is put into the page as text only.
 
 // How often what is shown is looked at again: while something is under way, and
 // otherwise. Not at all while nobody sees the page. The waits are spread by a
@@ -444,6 +444,30 @@ async function showMySettings() {
   }
 }
 
+// The terminal that a notification is about
+
+async function showNotified(which) {
+  // It is no part that one can come back to: a terminal has no address.
+  history.replaceState(null, "", location.pathname);
+  const mine = begin("Terminal");
+  say("Loading.", "busy");
+  // What is known already may be from before it.
+  await agentLook;
+  await askForAgents();
+  if (listing !== mine) return;
+  const agent = agents?.agents.find(({ system, terminal }) => `${system}/${terminal}` === which);
+  if (agent) return openAgent(agent);
+  await showList();
+  if (listing && !element("sign-in").checkVisibility()) say("The terminal of the notification is not there any more.");
+}
+
+// Shows that part, as if somebody had gone there on the page.
+function openPart(part) {
+  if (!canRun) return;
+  if (part) location.hash = part;
+  else if (shown || location.hash) mayLeave(goToList);
+}
+
 // What an admin should look at. It only says what there is: a machine that
 // nobody here knows may well be somebody's.
 function attentionOf(platforms, systems) {
@@ -552,6 +576,7 @@ function showPart() {
   if (part.startsWith("backend=")) return showBackend({ id: part.slice("backend=".length) });
   if (part.startsWith("new-backend=")) return showBackend({ key: part.slice("new-backend=".length) });
   if (part === "settings") return showMySettings();
+  if (part.startsWith("terminal=")) return showNotified(part.slice("terminal=".length));
   if (part === "new") return showCreation();
   if (part.startsWith("system=")) return showSettings(part.slice("system=".length));
   return showList();
@@ -610,6 +635,7 @@ const canRun =
   typeof addModeChoice === "function" &&
   typeof askForAddress === "function" &&
   typeof addOverview === "function" &&
+  typeof addDevice === "function" &&
   typeof setTitle === "function";
 if (canRun) showPart();
 // For the title, on the other parts too.

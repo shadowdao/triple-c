@@ -258,7 +258,7 @@ const linesOfTitle = (page) =>
   });
 
 // Settings for Claude Code. `set` gives those that are, and all others are not.
-const SETTINGS = ["permission_mode", "instructions", "tui", "effort", "auto_scroll", "focus_view", "thinking_summaries", "recap", "prompt_caching_1h", "git_name", "git_email", "time_zone", "agent_messages"];
+const SETTINGS = ["permission_mode", "instructions", "tui", "effort", "auto_scroll", "focus_view", "thinking_summaries", "recap", "prompt_caching_1h", "git_name", "git_email", "time_zone", "agent_messages", "notification_names"];
 const allSettings = (set) => Object.fromEntries(SETTINGS.map((name) => [name, set[name] ?? null]));
 const ruled = (value, mode = "enforced") => ({ value, mode });
 const setForAll = async ({ way, api }, set, max_permission_mode = null) => {
@@ -396,6 +396,58 @@ const isAttached = async (page) => {
   await sees(page, "Attached.");
 };
 const titleIs = (page, wanted) => until(`the tab is "${wanted}"`, async () => (await page.title()) === wanted);
+
+// Stands in for the push service of the browser's maker, which no test may ask.
+// What a browser has is kept as the browser would, for all tabs.
+const withPushService = async (context, permission = "granted") => {
+  await context.addInitScript((permission) => {
+    if (permission === "none") {
+      delete globalThis.PushManager;
+      return;
+    }
+    let now = permission;
+    Object.defineProperty(Notification, "permission", { get: () => now });
+    Notification.requestPermission = async () => {
+      localStorage.asked = Number(localStorage.asked ?? 0) + 1;
+      if (now === "default") now = localStorage.answer ?? "granted";
+      return now;
+    };
+    const bytes = (text) => Uint8Array.from(atob(text.replaceAll("-", "+").replaceAll("_", "/")), (one) => one.charCodeAt(0));
+    const made = () => {
+      if (!localStorage.subscription) return null;
+      const { key, ...said } = JSON.parse(localStorage.subscription);
+      return {
+        endpoint: said.endpoint,
+        options: { applicationServerKey: bytes(key).buffer },
+        toJSON: () => said,
+        unsubscribe: async () => {
+          delete localStorage.subscription;
+          return true;
+        },
+      };
+    };
+    PushManager.prototype.getSubscription = async () => made();
+    PushManager.prototype.subscribe = async ({ applicationServerKey, userVisibleOnly }) => {
+      if (!userVisibleOnly) throw new Error("it could be told in secret");
+      const pair = await crypto.subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, false, ["deriveBits"]);
+      const own = new Uint8Array(await crypto.subtle.exportKey("raw", pair.publicKey));
+      const inText = (all) => btoa(String.fromCharCode(...all)).replaceAll("+", "-").replaceAll("/", "_").replaceAll("=", "");
+      localStorage.subscription = JSON.stringify({
+        key: applicationServerKey,
+        endpoint: `https://fcm.googleapis.com/fcm/send/${crypto.randomUUID()}`,
+        keys: { p256dh: inText(own), auth: inText(crypto.getRandomValues(new Uint8Array(16))) },
+      });
+      return made();
+    };
+  }, permission);
+  await context.grantPermissions(["notifications"]).catch(() => {});
+};
+const hasAddress = (page) => page.evaluate(() => "subscription" in localStorage);
+const turnOnNotifications = async (page) => {
+  await button(page, "Turn on notifications").click();
+  await sees(page, "Send a test to see whether they arrive.");
+};
+const devicesOf = async (api) => (await api("GET", "/api/me/devices")).devices;
 
 const TESTS = {
   async agents_are_listed_with_what_they_need_and_opened({ way, open, create, api }) {
@@ -4417,6 +4469,290 @@ const TESTS = {
     await button(page, "Save backend").click();
     await sees(page, "Saved.");
     check((await api("GET", path)).backend === null, "it is not Claude");
+  },
+
+  async notifications_are_turned_on_tried_changed_and_turned_off({ way, context, open, api }) {
+    await withPushService(context, "default");
+    const page = await open("#settings");
+    await sees(page, "Notifications are off in this browser.");
+    check((await page.evaluate(() => localStorage.asked)) === undefined, "it asked before anybody wanted it");
+    check((await page.evaluate(() => navigator.serviceWorker.getRegistrations())).length === 0, "it has a worker already");
+    check(!(await page.getByText("iPhone").isVisible()), "it speaks of an iPhone");
+    // Somebody says no to the browser: nothing is left of it.
+    await page.evaluate(() => (localStorage.answer = "default"));
+    await button(page, "Turn on notifications").click();
+    await sees(page, "Notifications are not on: the browser's question was not answered.");
+    check((await devicesOf(api)).length === 0 && !(await hasAddress(page)), "it is on");
+    // Nor if the service does not take it.
+    await page.evaluate(() => (localStorage.answer = "granted"));
+    way.meddle = ({ method }) => (method === "POST" ? { status: 409, body: { error: "it is full" } } : undefined);
+    await button(page, "Turn on notifications").click();
+    await sees(page, "Notifications are not on: it is full.");
+    check(!(await hasAddress(page)), "the browser still has an address");
+    way.meddle = () => undefined;
+
+    await page.getByRole("checkbox", { name: "An agent is done" }).check();
+    await turnOnNotifications(page);
+    const [device] = await devicesOf(api);
+    check(device.needs_you && device.ended, `it wants ${JSON.stringify(device)}`);
+    check(/^Chrome on /.test(device.name), device.name);
+    const isInPart = await page.evaluate(() => document.querySelector("#device").contains(document.activeElement));
+    check(isInPart, "the focus is lost");
+    // What it is told about is changed at once, and only what is meant.
+    await page.getByRole("checkbox", { name: "An agent needs you" }).uncheck();
+    await sees(page, "Saved.");
+    const [changed] = await devicesOf(api);
+    check(!changed.needs_you && changed.ended, `it wants ${JSON.stringify(changed)}`);
+    way.meddle = ({ method }) => (method === "PUT" ? { status: 503, body: { error: "it is busy" } } : undefined);
+    await page.getByRole("checkbox", { name: "An agent needs you" }).click();
+    await sees(page, "This was not saved: it is busy.");
+    check(!(await page.getByRole("checkbox", { name: "An agent needs you" }).isChecked()), "it shows what is not so");
+    way.meddle = () => undefined;
+
+    // From here nothing is sent, and it says so.
+    await button(page, "Send a test").click();
+    await sees(page, "The test was not sent: the push service of the browser could not be reached from here.");
+    way.meddle = ({ path }) => (path.endsWith("/test") ? { status: 204 } : undefined);
+    await button(page, "Send a test").click();
+    await sees(page, "Sent. It should be here in a moment.");
+    way.meddle = () => undefined;
+
+    // It is still on after a reload, and the worker is asked for anew.
+    const before = count(way, "GET", "/worker.js");
+    await page.reload();
+    await sees(page, "Notifications are on in this browser.");
+    await until("the worker is looked at again", () => count(way, "GET", "/worker.js") > before);
+    // Another browser of the same person can be removed here.
+    const other = await page.evaluate(() => ({ ...JSON.parse(localStorage.subscription).keys, endpoint: "https://fcm.googleapis.com/fcm/send/other" }));
+    await api("POST", "/api/me/devices", { subscription: other, needs_you: true, ended: false });
+    await page.reload();
+    await sees(page, "Your other devices with notifications");
+    const others = page.locator(".devices li");
+    check((await others.count()) === 1, "this one is with the others");
+    await isRead(page);
+    await others.getByRole("button").click();
+    await sees(page, "gets no notifications any more.");
+    check((await devicesOf(api)).length === 1, "it was not removed");
+    await button(page, "Turn off").click();
+    await sees(page, "Notifications are off in this browser.");
+    check((await devicesOf(api)).length === 0 && !(await hasAddress(page)), "it is still on");
+  },
+
+  async signing_out_ends_the_notifications_of_a_browser({ way, context, open, api }) {
+    await withPushService(context);
+    const page = await open("#settings");
+    await turnOnNotifications(page);
+    const mine = way.session;
+    // It fails: nothing has changed then.
+    way.meddle = ({ path }) => (path === "/api/sign-out" ? { status: 503 } : undefined);
+    await page.locator("#account summary").click();
+    await button(page, "Sign out").click();
+    await sees(page, "You are still signed in");
+    check(await hasAddress(page), "notifications ended, and the session did not");
+    way.meddle = () => undefined;
+    await button(page, "Sign out").click();
+    await page.waitForURL(`${way.origin}/#signed-out`);
+    check(!(await hasAddress(page)), "the browser still has an address");
+    way.session = process.env.NEXT_SESSION;
+    check((await devicesOf(api)).length === 0, "the service would still send");
+    // The session was over by itself: the page ends it alone.
+    const again = await open("#settings");
+    await turnOnNotifications(again);
+    way.session = mine;
+    await again.locator("#account summary").click();
+    await button(again, "Sign out").click();
+    await again.waitForURL(`${way.origin}/#signed-out`);
+    check(!(await hasAddress(again)), "the browser still has an address");
+  },
+
+  async a_browser_that_cannot_be_told_is_said_why({ way, context, open }) {
+    const with_ = async (init, permission, text) => {
+      const browser = context.browser();
+      const other = await browser.newContext();
+      other.setDefaultTimeout(10_000);
+      await withPushService(other, permission);
+      await other.addInitScript(init);
+      const page = await other.newPage();
+      await page.goto(`${way.origin}/terminal#settings`);
+      await sees(page, text);
+      check((await button(page, "Turn on notifications").count()) === 0, "it offers what cannot be");
+      const speaksOfApple = (await page.getByText("iPhone").count()) > 0;
+      check(speaksOfApple === text.includes("iPhone"), "it speaks of an iPhone, or does not");
+      await other.close();
+    };
+    const nothing = () => {};
+    await with_(nothing, "none", "This browser cannot show notifications");
+    await with_(nothing, "denied", "This browser does not let this page show notifications.");
+    const phone = () =>
+      Object.defineProperty(navigator, "userAgent", { get: () => "Mozilla/5.0 (iPhone; CPU iPhone OS 18_6 like Mac OS X) Safari/604.1" });
+    await with_(phone, "none", "On an iPhone or iPad, notifications work only once this page is an app");
+    const tablet = () => {
+      Object.defineProperty(navigator, "platform", { get: () => "MacIntel" });
+      Object.defineProperty(navigator, "maxTouchPoints", { get: () => 5 });
+    };
+    await with_(tablet, "none", "On an iPhone or iPad, notifications work only once this page is an app");
+    const mac = () => Object.defineProperty(navigator, "platform", { get: () => "MacIntel" });
+    await with_(mac, "none", "This browser cannot show notifications");
+    // Installed, it is offered there too.
+    await withPushService(context);
+    await context.addInitScript(phone);
+    await context.addInitScript(() => Object.defineProperty(navigator, "standalone", { get: () => true }));
+    const page = await open("#settings");
+    await button(page, "Turn on notifications").waitFor();
+    check((await page.getByText("iPhone").count()) === 0, "it is an app already");
+    // Not for ever: what goes wrong is said, and the rest of the page is there.
+    way.meddle = ({ path }) => (path === "/api/me/devices" ? { status: 503, body: { error: "it is busy" } } : undefined);
+    await page.reload();
+    await sees(page, "Notifications cannot be shown: it is busy.");
+    await button(page, "Save settings").waitFor();
+  },
+
+  async a_browser_that_the_service_does_not_know_gives_up_its_address({ way, context, open, api }) {
+    await withPushService(context);
+    const page = await open("#settings");
+    await turnOnNotifications(page);
+    // A proxy that knows nothing of it is no reason.
+    way.meddle = ({ path }) => (path.endsWith("/visit") ? { status: 404 } : undefined);
+    const visits = () => count(way, "POST", "/api/me/devices/visit");
+    let before = visits();
+    await page.goto(`${way.origin}/terminal`);
+    await page.reload();
+    await until("it said that it is here", () => visits() > before);
+    await page.evaluate(() => fetch("/api/me"));
+    check(await hasAddress(page), "it was given up");
+    way.meddle = () => undefined;
+    const [{ id }] = await devicesOf(api);
+    await api("DELETE", `/api/me/devices/${id}`);
+    await page.reload();
+    await until("it is given up", async () => !(await hasAddress(page)));
+    // One for another service, or from before its key was lost, is not taken for on.
+    await page.evaluate(() => (location.hash = "#settings"));
+    await turnOnNotifications(page);
+    await page.evaluate(() => {
+      const { key, ...rest } = JSON.parse(localStorage.subscription);
+      localStorage.subscription = JSON.stringify({ ...rest, key: key.slice(0, 40) + "AAAA" + key.slice(44) });
+    });
+    await page.reload();
+    await sees(page, "Notifications are off in this browser.");
+    await turnOnNotifications(page);
+    before = await page.evaluate(() => JSON.parse(localStorage.subscription).key);
+    check(before === (await api("GET", "/api/me/devices")).key, "it has another key");
+  },
+
+  async a_notification_opens_its_terminal_and_says_what_was_sent({ way, context, open, create, api }) {
+    await withPushService(context);
+    await create("box");
+    const page = await open("#settings");
+    await turnOnNotifications(page);
+    const session = await context.newCDPSession(page);
+    let registrationId;
+    session.on("ServiceWorker.workerRegistrationUpdated", ({ registrations }) => {
+      registrationId = registrations.find((one) => !one.isDeleted)?.registrationId ?? registrationId;
+    });
+    await session.send("ServiceWorker.enable");
+    await until("the worker is known", () => registrationId !== undefined);
+    const push = (data) => session.send("ServiceWorker.deliverPushMessage", { origin: way.origin, registrationId, data });
+    const theWorker = async () => context.serviceWorkers()[0] ?? context.waitForEvent("serviceworker");
+    // The browser of these tests never allows notifications, so what would be shown
+    // is only kept, one for each tag.
+    await (await theWorker()).evaluate(() => {
+      self.shown = new Map();
+      self.registration.showNotification = async (title, { body, tag, data, icon, badge }) => {
+        for (const path of [icon, badge]) if (!(await fetch(path)).ok) throw new Error(`there is no ${path}`);
+        self.shown.set(tag, { title, body, tag, data });
+      };
+    });
+    const shown = async () => (await theWorker()).evaluate(() => [...self.shown.values()]);
+    const { agents } = await api("GET", "/api/agents");
+    const docs = agents.find(({ name }) => name === "docs");
+    const place = { system: docs.system, terminal: docs.terminal };
+    await push(JSON.stringify({ title: "An agent needs you", body: '"<b>docs</b>" on box', tag: docs.terminal, open: place }));
+    await until("it is shown", async () => (await shown()).length === 1);
+    const [one] = await shown();
+    check(one.title === "An agent needs you" && one.body === '"<b>docs</b>" on box' && one.tag === docs.terminal, JSON.stringify(one));
+    // One of the same takes its place, and what cannot be read is shown as well.
+    await push(JSON.stringify({ title: "An agent is done", tag: docs.terminal, open: place }));
+    await until("it is another", async () => String((await shown()).map(({ title }) => title)) === "An agent is done");
+    await push("garbage");
+    await until("there is something", async () => (await shown()).some(({ title }) => title === "Something is new in Triple-C"));
+
+    // A press is made in the worker: a program cannot do it from outside.
+    const press = async (data) => {
+      return (await theWorker()).evaluate(async (data) => {
+        const opened = [];
+        const { openWindow } = self.clients;
+        self.clients.openWindow = async (path) => opened.push(path) && null;
+        const event = new ExtendableEvent("notificationclick");
+        const notification = { data, close: () => (event.isClosed = true) };
+        Object.defineProperty(event, "notification", { value: notification });
+        let done = Promise.resolve();
+        event.waitUntil = (one) => (done = one);
+        self.dispatchEvent(event);
+        // No window may take the focus without a person's press.
+        await done.catch(() => {});
+        self.clients.openWindow = openWindow;
+        if (!event.isClosed) throw new Error("the notification stays");
+        return opened;
+      }, data);
+    };
+    check((await press(place)).length === 0, "it opened another window");
+    await isAt(page, "docs");
+    await isAttached(page);
+    check(!page.url().includes("#"), `the address is ${page.url()}`);
+    // Something of nowhere leads to the list.
+    check((await press({ system: "x/../..", terminal: "//example.net" })).length === 0, "it opened another window");
+    await isAt(page, "Systems");
+    // What is typed is not lost without a question.
+    await page.evaluate(() => (location.hash = "#settings"));
+    await field(page, "Instructions").fill("One.");
+    await press(place);
+    await sees(page, "Leave without saving?");
+    await isRead(page);
+    await button(dialog(page), "Leave").click();
+    await isAt(page, "docs");
+    // It is gone meanwhile.
+    await press({ ...place, terminal: "00000000-0000-4000-8000-000000000000" });
+    await sees(page, "The terminal of the notification is not there any more.");
+    // Without a page that answers, a new one is opened at the place.
+    await page.goto(`${way.origin}/`);
+    const opened = await press(place);
+    check(String(opened) === `/terminal#terminal=${docs.system}/${docs.terminal}`, `opened: ${opened}`);
+    const fresh = await open(String(opened).slice("/terminal".length));
+    await isAt(fresh, "docs");
+  },
+
+  async the_page_says_what_somebody_has_before_them({ way, open, create, api }) {
+    await create("box");
+    const page = await open("", true);
+    await agentRow(page, "docs").waitFor();
+    const { agents } = await api("GET", "/api/agents");
+    const docs = agents.find(({ name }) => name === "docs");
+    const last = async () => {
+      const before = way.asked.length;
+      await lookNow(page);
+      const looks = way.asked.slice(before).filter(({ path }) => path === "/api/agents");
+      return looks.at(-1).headers["x-in-front"];
+    };
+    // Nobody has done anything here yet.
+    await setInFront(page, true);
+    check((await last()) === undefined, "somebody is said to be there");
+    await page.mouse.move(5, 5);
+    check((await last()) === "overview", "the overview is not said to be seen");
+    await setInFront(page, false);
+    check((await last()) === undefined, "it is behind another window");
+    await setInFront(page, true);
+    await page.mouse.move(9, 9);
+    await agentRow(page, "docs").press("Enter");
+    await isAt(page, "docs");
+    check((await last()) === `${docs.system}/${docs.terminal}`, "the terminal is not said to be seen");
+    // Somebody went away and left it open.
+    await page.clock.runFor(2 * 60 * 1000);
+    check((await last()) === undefined, "somebody is said to be still there");
+    await page.keyboard.press("a");
+    check((await last()) !== undefined, "somebody is back");
+    await page.evaluate(() => (location.hash = "#settings"));
+    await isAt(page, "Settings");
+    check((await last()) === undefined, "the settings show no agent");
   },
 };
 

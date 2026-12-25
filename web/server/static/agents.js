@@ -57,12 +57,30 @@ function ageInWords(since) {
   return `${Math.floor(minutes / (24 * 60))} days`;
 }
 
+// For how long after somebody last did something here they are taken to be there. A
+// page can stay open in front of nobody.
+const STILL_THERE = 2 * 60 * 1000;
+let lastInput = -Infinity;
+const noteInput = ({ isTrusted }) => isTrusted && (lastInput = performance.now());
+for (const kind of ["pointerdown", "pointermove", "wheel", "keydown", "focus"]) {
+  window.addEventListener(kind, noteInput, { capture: true, passive: true });
+}
+
 // Asking
+
+// Tells the service what somebody has before them, who needs no notification of it.
+function whatIsInFront() {
+  const isThere = !document.hidden && document.hasFocus() && performance.now() - lastInput < STILL_THERE;
+  if (!isThere) return {};
+  const [, system, terminal] = shown?.path.match(/^\/api\/systems\/([^/]+)\/terminals\/([^/]+)$/) ?? [];
+  if (terminal) return { "x-in-front": `${system}/${terminal}` };
+  return isWithSystems() ? { "x-in-front": "overview" } : {};
+}
 
 // Nothing but this may be asked by itself here: it is no use of the session.
 async function lookAtAgents() {
   const signal = AbortSignal.timeout(LONGEST_LOOK);
-  const response = await fetch("/api/agents", { cache: "no-store", signal }).catch(() => {
+  const response = await fetch("/api/agents", { cache: "no-store", signal, headers: whatIsInFront() }).catch(() => {
     throw new Error("the service cannot be reached");
   });
   checkVersion(response);

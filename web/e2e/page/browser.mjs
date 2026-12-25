@@ -44,7 +44,7 @@ export async function startProxy(session) {
     const chunks = [];
     for await (const chunk of request) chunks.push(chunk);
     const body = Buffer.concat(chunks);
-    const asked = { method: request.method, path: request.url, body: body.toString() };
+    const asked = { method: request.method, path: request.url, body: body.toString(), headers: request.headers };
     way.asked.push(asked);
     const instead = way.meddle(asked);
     if (instead === "hang") return;
