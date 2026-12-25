@@ -23,7 +23,8 @@ use crate::AppState;
 const MOST_DAYS: i64 = 365;
 
 pub async fn list(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
-    let tokens = token::list(&state.pool, Utc::now()).await?;
+    let sign_in_age = state.config.token_sign_in_age;
+    let tokens = token::list(&state.pool, sign_in_age, Utc::now()).await?;
     let each = tokens.iter().map(|token| {
         let maker = token.maker();
         json!({
@@ -35,6 +36,7 @@ pub async fn list(State(state): State<AppState>) -> Result<Json<Value>, ApiError
             "ends_at": token.ends_at.to_rfc3339(),
             "last_used_at": token.last_used_at.map(|at| at.to_rfc3339()),
             "last_used_from": token.last_used_from,
+            "works_until": token.works_until.to_rfc3339(),
             "works": token.works,
         })
     });
@@ -107,6 +109,7 @@ pub async fn show(token: CurrentToken) -> Json<Value> {
         "name": token.name,
         "areas": token.areas,
         "ends_at": token.ends_at.to_rfc3339(),
+        "works_until": token.works_until.to_rfc3339(),
     }))
 }
 

@@ -77,7 +77,7 @@ pub struct SecretView {
     pub meta: Value,
     /// Whether every system that can have it gets it.
     pub required: bool,
-    /// Raised with every new value.
+    /// Raised with every change.
     pub version: i32,
     pub updated_at: DateTime<Utc>,
     /// The label of whoever set the value, as it was then. A new name or
@@ -458,8 +458,8 @@ pub async fn update(
 ) -> Result<(), ApiError> {
     sqlx::query(
         "UPDATE secrets SET name = $2, required = $3, meta = coalesce($4, meta),
-             version = version + $5, value_set_by = coalesce($6, value_set_by),
-             set_by_admin = coalesce($7, set_by_admin),
+             version = version + 1, value_set_by = coalesce($5, value_set_by),
+             set_by_admin = coalesce($6, set_by_admin),
              updated_at = clock_timestamp()
          WHERE id = $1",
     )
@@ -467,7 +467,6 @@ pub async fn update(
     .bind(name)
     .bind(required)
     .bind(value.map(SecretValue::meta))
-    .bind(i32::from(value.is_some()))
     .bind(value.map(|_| actor.label()))
     .bind(value.map(|_| actor.is_admin()))
     .execute(&mut **tx)

@@ -16,7 +16,8 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use uuid::Uuid;
 
-use super::extract::{name, ApiJson, Id};
+use super::extract::{name, ApiJson, Id, Seen};
+use super::systems::check_version;
 use crate::activity::{self, Entry, Outcome, Target};
 use crate::auth::{authorize_change_in_area, Access, Principal};
 use crate::error::ApiError;
@@ -172,6 +173,9 @@ pub struct Change {
     /// These two cannot change. They may be repeated.
     scope: Option<ScopeName>,
     team_id: Option<Uuid>,
+    /// Which state the change was made from. Without it, whatever is there is
+    /// replaced.
+    version: Option<String>,
 }
 
 pub async fn update(
@@ -196,6 +200,9 @@ pub async fn update(
     }
     if change.value.as_ref().is_some_and(|v| v.kind() != old.kind) {
         return Err(ApiError::Conflict("a secret's kind cannot change".into()));
+    }
+    if let Some(given) = &change.version {
+        check_version(given, &old.version.to_string())?;
     }
     let required = change.required.unwrap_or(old.required);
     if required != old.required {
@@ -251,10 +258,14 @@ pub async fn delete(
     State(state): State<AppState>,
     user: Principal,
     Id(id): Id,
+    seen: Option<ApiJson<Seen>>,
 ) -> Result<StatusCode, ApiError> {
     let mut tx = state.pool.begin().await.context("cannot delete a secret")?;
     let actor = authorize_change_in_area(&mut tx, &user, Access::SignedIn, None).await?;
     let secret = secrets::find_for_change(&mut tx, &actor, id).await?;
+    if let Some(given) = Seen::version(seen) {
+        check_version(&given, &secret.version.to_string())?;
+    }
     state.activity_limit.change(actor.id(), Instant::now())?;
     secrets::delete(&mut tx, id).await?;
     let detail = values(&secret);
@@ -305,7 +316,7 @@ fn shown(secret: &SecretView) -> Value {
         "name": secret.name,
         "meta": secret.meta,
         "required": secret.required,
-        "version": secret.version,
+        "version": secret.version.to_string(),
         "updated_at": secret.updated_at.to_rfc3339(),
         "can_manage": secret.can_manage,
     })

@@ -116,11 +116,12 @@ async fn member_sees_only_their_teams() {
     let reply = setup.client(eve).await.get("/api/teams").await;
     assert_eq!(reply.json(), json!([]));
     let reply = setup.admin.get("/api/teams").await;
+    let version = |n: usize| reply.json()[n]["version"].clone();
     let expected = json!([
         { "id": dev, "name": "Dev", "can_manage": true,
-          "oidc_group": "dev", "manager_group": "dev-leads" },
+          "oidc_group": "dev", "manager_group": "dev-leads", "version": version(0) },
         { "id": ops, "name": "Ops", "can_manage": true,
-          "oidc_group": "ops", "manager_group": null },
+          "oidc_group": "ops", "manager_group": null, "version": version(1) },
     ]);
     assert_eq!(reply.json(), expected);
 
@@ -258,7 +259,7 @@ async fn every_change_is_recorded_with_old_and_new_values() {
     let id: Uuid = reply.json()["id"].as_str().unwrap().parse().unwrap();
     let expected = json!({
         "id": id, "name": "Dev", "can_manage": true,
-        "oidc_group": "dev", "manager_group": "leads",
+        "oidc_group": "dev", "manager_group": "leads", "version": reply.json()["version"],
     });
     assert_eq!(reply.json(), expected);
 
@@ -268,7 +269,7 @@ async fn every_change_is_recorded_with_old_and_new_values() {
     let listed = setup.admin.get("/api/teams").await.json();
     let expected = json!([{
         "id": id, "name": "Developers", "can_manage": true,
-        "oidc_group": "dev-2", "manager_group": null,
+        "oidc_group": "dev-2", "manager_group": null, "version": listed[0]["version"],
     }]);
     assert_eq!(listed, expected);
     // Nothing differs, so nothing is recorded.

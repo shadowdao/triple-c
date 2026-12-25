@@ -621,6 +621,24 @@ mod tests {
     }
 
     #[test]
+    fn wrong_tokens_have_a_burst_of_60_then_20_a_second_and_16_places() {
+        let limit = TokenLimit::default();
+        let start = Instant::now();
+        let places: Vec<_> = (0..100).map(|_| limit.admit(None, None, start)).collect();
+        assert_eq!(places.iter().filter(|place| place.is_ok()).count(), 16);
+        drop(places);
+        let admitted = |now| {
+            let places = (0..1000).filter(|_| limit.admit(None, Some(key(1)), now).is_ok());
+            places.count()
+        };
+        assert_eq!(admitted(start), 60 - 16);
+        assert_eq!(admitted(start + Duration::from_secs(1)), 20);
+        // One that was good lately has a place all the same.
+        limit.is_good(key(2), start);
+        assert!(limit.admit(None, Some(key(2)), start).is_ok());
+    }
+
+    #[test]
     fn a_user_has_30_changes_a_minute_and_one_entry_for_a_terminal_in_10() {
         let limit = ActivityLimit::default();
         let start = Instant::now();

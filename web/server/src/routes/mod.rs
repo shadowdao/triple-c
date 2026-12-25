@@ -263,6 +263,7 @@ pub fn table() -> Vec<Route> {
             )
         },
         Route {
+            body_limit: JSON_BODY,
             area: Some(Area::Teams),
             ..route(
                 Method::DELETE,
@@ -302,6 +303,7 @@ pub fn table() -> Vec<Route> {
             )
         },
         Route {
+            body_limit: JSON_BODY,
             area: Some(Area::Secrets),
             object: true,
             ..route(
@@ -682,6 +684,7 @@ pub fn table() -> Vec<Route> {
             )
         },
         Route {
+            body_limit: JSON_BODY,
             area: Some(Area::Limits),
             ..route(
                 Method::DELETE,
@@ -710,6 +713,7 @@ pub fn table() -> Vec<Route> {
             )
         },
         Route {
+            body_limit: JSON_BODY,
             area: Some(Area::Limits),
             ..route(
                 Method::DELETE,

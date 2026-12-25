@@ -6,7 +6,7 @@ use chrono::{DateTime, Utc};
 use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
-use crate::auth::session;
+use crate::auth::{session, token};
 
 /// What the provider says about someone.
 #[derive(Debug, Clone)]
@@ -34,6 +34,9 @@ pub struct Account {
     pub is_admin: bool,
     pub groups: Vec<String>,
     pub blocked: bool,
+    /// Whether they were an admin when they were blocked. A sign-in that is refused
+    /// takes that away, but they would be one again once they are let in.
+    pub blocked_admin: bool,
     pub last_sign_in: DateTime<Utc>,
 }
 
@@ -50,7 +53,8 @@ impl Account {
 /// Every user, by label.
 pub async fn list(pool: &PgPool) -> Result<Vec<Account>> {
     let mut users: Vec<Account> = sqlx::query_as(
-        "SELECT id, subject, email, display_name, is_admin, groups, blocked, last_sign_in
+        "SELECT id, subject, email, display_name, is_admin, groups, blocked, blocked_admin,
+                last_sign_in
          FROM users",
     )
     .fetch_all(pool)
@@ -78,6 +82,7 @@ pub(crate) struct Standing {
     pub is_admin: bool,
     pub groups: Vec<String>,
     pub blocked: bool,
+    pub last_sign_in: DateTime<Utc>,
 }
 
 /// Locks the rows of these users until `tx` ends, in the order of their IDs.
@@ -86,8 +91,8 @@ pub(crate) async fn lock_rows(
     ids: &[Uuid],
 ) -> Result<Vec<Standing>> {
     sqlx::query_as(
-        "SELECT id, subject, email, display_name, is_admin, groups, blocked FROM users
-         WHERE id = ANY($1) ORDER BY id FOR UPDATE",
+        "SELECT id, subject, email, display_name, is_admin, groups, blocked, last_sign_in
+         FROM users WHERE id = ANY($1) ORDER BY id FOR UPDATE",
     )
     .bind(ids)
     .fetch_all(&mut **tx)
@@ -101,7 +106,8 @@ pub async fn find_for_update(
     id: Uuid,
 ) -> Result<Option<Account>> {
     sqlx::query_as(
-        "SELECT id, subject, email, display_name, is_admin, groups, blocked, last_sign_in
+        "SELECT id, subject, email, display_name, is_admin, groups, blocked, blocked_admin,
+                last_sign_in
          FROM users WHERE id = $1 FOR UPDATE",
     )
     .bind(id)
@@ -116,7 +122,7 @@ pub async fn set_blocked(
     id: Uuid,
     blocked: bool,
 ) -> Result<()> {
-    sqlx::query("UPDATE users SET blocked = $2 WHERE id = $1")
+    sqlx::query("UPDATE users SET blocked = $2, blocked_admin = $2 AND is_admin WHERE id = $1")
         .bind(id)
         .bind(blocked)
         .execute(&mut **tx)
@@ -187,7 +193,7 @@ pub async fn lock(
 }
 
 /// Takes away what a user had, after a sign-in that was refused: the admin
-/// flag, every session, and all groups but `groups`.
+/// flag, every session, every API token, and all groups but `groups`.
 pub async fn withdraw(
     tx: &mut Transaction<'_, Postgres>,
     id: Uuid,
@@ -200,6 +206,7 @@ pub async fn withdraw(
         .await
         .context("cannot update a user")?;
     session::end_all(&mut **tx, id).await?;
+    token::revoke_all(tx, id).await?;
     Ok(())
 }
 

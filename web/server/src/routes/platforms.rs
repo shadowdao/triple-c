@@ -304,8 +304,13 @@ pub async fn update(
     let context = "cannot change a platform";
     let mut tx = state.pool.begin().await.context(context)?;
     let admin = authorize_change_in_area(&mut tx, &admin, Access::Admin, None).await?;
-    state.activity_limit.change(admin.id(), Instant::now())?;
-    let old = platforms::find_for_update(&mut tx, id).await?;
+    let old = match platforms::find_for_update(&mut tx, id).await {
+        Err(error) => {
+            state.activity_limit.change(admin.id(), Instant::now())?;
+            return Err(error);
+        }
+        Ok(old) => old,
+    };
     if let Some(given) = &fields.version {
         check_version(given, &version_of(&old))?;
     }
@@ -314,6 +319,7 @@ pub async fn update(
     if version_of(&new) == version_of(&old) {
         return Ok(StatusCode::NO_CONTENT);
     }
+    state.activity_limit.change(admin.id(), Instant::now())?;
     let is_elsewhere = old.url.host() != new.url.host()
         || old.node != new.node
         || old.pool != new.pool

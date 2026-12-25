@@ -1,5 +1,7 @@
 //! Who may use which route, sessions, and what every response carries.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use axum::body::Body;
 use axum::extract::{Path, State};
 use axum::http::{header, HeaderMap, Method, Request, StatusCode};
@@ -168,7 +170,10 @@ async fn fixture_for(
             .execute(pool)
             .await
             .unwrap();
-            let body = json!({ "name": "renamed" });
+            let body = match method {
+                &Method::DELETE => json!({}),
+                _ => json!({ "name": "renamed" }),
+            };
             (path.replace("{id}", &id.to_string()), body)
         }
         "/api/backends/{id}" => {
@@ -432,6 +437,7 @@ async fn every_change_is_limited() {
             "{name} changes something for somebody who is no user: limit it in another way, and \
              name it in `NOT_LIMITED` with the reason"
         );
+        let turn = AtomicUsize::new(0);
         // Everybody has a limit of their own.
         let user = add_user(&pool, &name, true, &[]).await;
         let client = Client::signed_in(&router, &pool, user).await;
@@ -445,7 +451,20 @@ async fn every_change_is_limited() {
             let (url, body, _live) = match route.object || names_a_system {
                 true => fixture_for(&state, &route.method, route.path, user).await,
                 false => {
-                    let body = body_for(&route.method, route.path);
+                    let mut body = body_for(&route.method, route.path);
+                    // The same again would be no change.
+                    if body["max_cores"].is_number() {
+                        body["max_cores"] = turn.fetch_add(1, Ordering::SeqCst).into();
+                    }
+                    if name == "DELETE /api/limits/groups" {
+                        sqlx::query(
+                            "INSERT INTO group_limits VALUES ('any', NULL, 1, 1, 1, 1, NULL)
+                             ON CONFLICT DO NOTHING",
+                        )
+                        .execute(&pool)
+                        .await
+                        .unwrap();
+                    }
                     (any_url(route.path), body, None)
                 }
             };

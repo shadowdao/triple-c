@@ -2,7 +2,9 @@
 //! admins do. Only a token's hash is in the database.
 //!
 //! A token works until it ends or is revoked, and only while whoever made it is an
-//! admin and not blocked. As for sessions, the functions take the current time.
+//! admin, is not blocked and has signed in lately: the service learns only at a
+//! sign-in that somebody is no admin any more. As for sessions, the functions take
+//! the current time.
 
 use std::fmt;
 use std::net::IpAddr;
@@ -60,7 +62,11 @@ pub struct CurrentToken {
     pub name: String,
     pub areas: Areas,
     pub ends_at: DateTime<Utc>,
+    /// The end, or when its maker has to have signed in again if that is sooner.
+    pub works_until: DateTime<Utc>,
     pub maker: Maker,
+    /// See [`crate::config::Config::token_sign_in_age`].
+    pub(super) sign_in_age: TimeDelta,
     /// Of the route that it was let in to.
     pub(super) area: Option<Area>,
     /// Where the request came from, for the activity log only.
@@ -101,7 +107,10 @@ pub(super) async fn admit(
         .admit(address, key, Instant::now())
         .map_err(ApiError::TooMany)?;
     let found = match &value {
-        Some(value) => lookup(&state.pool, value, address, Utc::now()).await?,
+        Some(value) => {
+            let sign_in_age = state.config.token_sign_in_age;
+            lookup(&state.pool, value, address, sign_in_age, Utc::now()).await?
+        }
         None => None,
     };
     match (found, key) {
@@ -123,6 +132,7 @@ struct Row {
     areas: Json<Areas>,
     ends_at: DateTime<Utc>,
     last_used_at: Option<DateTime<Utc>>,
+    works_until: DateTime<Utc>,
     maker: Uuid,
     subject: String,
     email: Option<String>,
@@ -134,16 +144,20 @@ async fn lookup(
     pool: &PgPool,
     value: &TokenValue,
     address: Option<IpAddr>,
+    sign_in_age: TimeDelta,
     now: DateTime<Utc>,
 ) -> Result<Option<CurrentToken>> {
     let found: Option<Row> = sqlx::query_as(
         "SELECT t.id, t.name, t.areas, t.ends_at, t.last_used_at,
+                least(t.ends_at, u.last_sign_in + $3) AS works_until,
                 u.id AS maker, u.subject, u.email, u.display_name
          FROM api_tokens t JOIN users u ON u.id = t.made_by
-         WHERE t.token_hash = $1 AND t.ends_at > $2 AND u.is_admin AND NOT u.blocked",
+         WHERE t.token_hash = $1 AND least(t.ends_at, u.last_sign_in + $3) > $2
+             AND u.is_admin AND NOT u.blocked",
     )
     .bind(hash(&value.0))
     .bind(now)
+    .bind(sign_in_age)
     .fetch_optional(pool)
     .await
     .context("cannot look up an API token")?;
@@ -159,6 +173,8 @@ async fn lookup(
         name: row.name,
         areas: row.areas.0,
         ends_at: row.ends_at,
+        works_until: row.works_until,
+        sign_in_age,
         maker: Maker {
             id: row.maker,
             label: users::label(row.email, row.display_name, row.subject),
@@ -191,8 +207,8 @@ async fn note_use(
 }
 
 /// What the token may do, if it is still there and has not ended. If so, it cannot
-/// be revoked until `tx` ends, while its other uses go on. Whether its maker is
-/// still an admin is for the caller to check.
+/// be revoked until `tx` ends, while its other uses go on. Whether its maker
+/// may still have one is for the caller to check.
 pub(super) async fn hold(
     tx: &mut Transaction<'_, Postgres>,
     id: Uuid,
@@ -224,7 +240,9 @@ pub struct Listed {
     subject: String,
     email: Option<String>,
     display_name: Option<String>,
-    /// Whether it has not ended, and its maker may still have one.
+    /// See [`CurrentToken::works_until`].
+    pub works_until: DateTime<Utc>,
+    /// Whether that is to come, and its maker may still have one.
     pub works: bool,
 }
 
@@ -239,15 +257,21 @@ impl Listed {
 }
 
 /// Every token that was not revoked, by name, also those that have ended.
-pub async fn list(pool: &PgPool, now: DateTime<Utc>) -> Result<Vec<Listed>> {
+pub async fn list(
+    pool: &PgPool,
+    sign_in_age: TimeDelta,
+    now: DateTime<Utc>,
+) -> Result<Vec<Listed>> {
     sqlx::query_as(
         "SELECT t.id, t.name, t.areas, t.created_at, t.ends_at, t.last_used_at, t.last_used_from,
                 t.made_by, u.subject, u.email, u.display_name,
-                t.ends_at > $1 AND u.is_admin AND NOT u.blocked AS works
-         FROM api_tokens t JOIN users u ON u.id = t.made_by
+                w.works_until, w.works_until > $1 AND u.is_admin AND NOT u.blocked AS works
+         FROM api_tokens t JOIN users u ON u.id = t.made_by,
+             LATERAL (SELECT least(t.ends_at, u.last_sign_in + $2) AS works_until) w
          ORDER BY t.name, t.id",
     )
     .bind(now)
+    .bind(sign_in_age)
     .fetch_all(pool)
     .await
     .context("cannot list API tokens")

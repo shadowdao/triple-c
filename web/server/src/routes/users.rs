@@ -49,6 +49,7 @@ pub async fn end_sessions(
     let user = users::find_for_update(&mut tx, id)
         .await?
         .ok_or(ApiError::NotFound)?;
+    may_act_on(&admin, &user)?;
     let ended = session::end_all(&mut *tx, id).await?;
     let entry = entry(admin, "end_sessions", &user, json!({ "ended": ended }));
     activity::record(&mut tx, entry).await?;
@@ -70,24 +71,18 @@ pub async fn set_blocked(
 ) -> Result<StatusCode, ApiError> {
     let mut tx = state.pool.begin().await.context("cannot block a user")?;
     let admin = authorize_change_in_area(&mut tx, &admin, Access::Admin, Some(id)).await?;
-    state.activity_limit.change(admin.id(), Instant::now())?;
-    // So that there is always an admin left who can take it back.
-    match &admin {
-        Principal::User(user) if blocked && id == user.id => {
-            return Err(ApiError::Conflict("you cannot block yourself".into()));
+    let user = users::find_for_update(&mut tx, id).await?;
+    if let Some(user) = &user {
+        may_act_on(&admin, user)?;
+        if blocked == user.blocked {
+            return Ok(StatusCode::NO_CONTENT);
         }
-        Principal::Token(token) if blocked && id == token.maker.id => {
-            return Err(ApiError::Conflict(
-                "an API token cannot block whoever made it".into(),
-            ));
-        }
-        _ => {}
     }
-    let user = users::find_for_update(&mut tx, id)
-        .await?
-        .ok_or(ApiError::NotFound)?;
-    if user.blocked == blocked {
-        return Ok(StatusCode::NO_CONTENT);
+    state.activity_limit.change(admin.id(), Instant::now())?;
+    let user = user.ok_or(ApiError::NotFound)?;
+    // So that there is always an admin left who can take it back.
+    if blocked && Some(id) == admin.user_id() {
+        return Err(ApiError::Conflict("you cannot block yourself".into()));
     }
     users::set_blocked(&mut tx, id, blocked).await?;
     let mut detail = json!({});
@@ -115,6 +110,17 @@ pub async fn set_blocked(
         .await
         .context("cannot block a user")?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// Only admins do something to an admin, also to one who is blocked. Else a token
+/// that was stolen could keep everybody from revoking it.
+fn may_act_on(actor: &Principal, user: &Account) -> Result<(), ApiError> {
+    match actor {
+        Principal::Token(_) if user.is_admin || user.blocked_admin => Err(ApiError::Refused(
+            "an API token cannot block, unblock or sign out an admin".into(),
+        )),
+        _ => Ok(()),
+    }
 }
 
 /// The entry for something `admin` did to `user`.

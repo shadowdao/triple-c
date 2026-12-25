@@ -11,7 +11,8 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use uuid::Uuid;
 
-use super::extract::{check_text, name, ApiJson, Id};
+use super::extract::{check_text, name, ApiJson, Id, Seen};
+use super::systems::{check_version, version};
 use crate::activity::{self, Entry, Outcome, Target};
 use crate::auth::{authorize_change_in_area, Access, Principal};
 use crate::error::ApiError;
@@ -37,6 +38,9 @@ pub struct Fields {
     name: String,
     oidc_group: String,
     manager_group: Option<String>,
+    /// Only in a change: which state it was made from. Without it, whatever is
+    /// there is replaced.
+    version: Option<String>,
 }
 
 impl Fields {
@@ -62,6 +66,9 @@ pub async fn create(
     admin: Principal,
     ApiJson(fields): ApiJson<Fields>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
+    if fields.version.is_some() {
+        return Err(ApiError::Invalid("a new team has no version yet".into()));
+    }
     let team = fields.into_team(Uuid::new_v4())?;
     let mut tx = state.pool.begin().await.context("cannot create a team")?;
     let admin = authorize_change_in_area(&mut tx, &admin, Access::Admin, None).await?;
@@ -77,18 +84,19 @@ pub async fn update(
     State(state): State<AppState>,
     admin: Principal,
     Id(id): Id,
-    ApiJson(fields): ApiJson<Fields>,
+    ApiJson(mut fields): ApiJson<Fields>,
 ) -> Result<StatusCode, ApiError> {
+    let seen = fields.version.take();
     let team = fields.into_team(id)?;
     let mut tx = state.pool.begin().await.context("cannot change a team")?;
     let admin = authorize_change_in_area(&mut tx, &admin, Access::Admin, None).await?;
-    state.activity_limit.change(admin.id(), Instant::now())?;
-    let old = teams::find_for_update(&mut tx, id)
-        .await?
-        .ok_or(ApiError::NotFound)?;
-    if old == team {
+    let old = teams::find_for_update(&mut tx, id).await?;
+    check_seen(old.as_ref(), seen)?;
+    if old.as_ref() == Some(&team) {
         return Ok(StatusCode::NO_CONTENT);
     }
+    state.activity_limit.change(admin.id(), Instant::now())?;
+    let old = old.ok_or(ApiError::NotFound)?;
     teams::update(&mut tx, &team).await?;
     let detail = json!({ "old": values(&old), "new": values(&team) });
     activity::record(&mut tx, entry(admin, "update_team", &team, detail)).await?;
@@ -100,6 +108,7 @@ pub async fn delete(
     State(state): State<AppState>,
     admin: Principal,
     Id(id): Id,
+    seen: Option<ApiJson<Seen>>,
 ) -> Result<StatusCode, ApiError> {
     let mut tx = state.pool.begin().await.context("cannot delete a team")?;
     let admin = authorize_change_in_area(&mut tx, &admin, Access::Admin, None).await?;
@@ -108,6 +117,7 @@ pub async fn delete(
     let team = teams::find_for_update(&mut tx, id)
         .await?
         .ok_or(ApiError::NotFound)?;
+    check_seen(Some(&team), Seen::version(seen))?;
     let secrets = teams::secrets(&mut tx, id).await?;
     if secrets > 0 {
         let plural = if secrets == 1 { "" } else { "s" };
@@ -129,13 +139,23 @@ pub async fn delete(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// Whether the team is still as it was `seen`. One that is not there is for the
+/// caller to refuse.
+fn check_seen(team: Option<&Team>, seen: Option<String>) -> Result<(), ApiError> {
+    match (team, seen) {
+        (Some(team), Some(seen)) => check_version(&seen, &version(&values(team))),
+        _ => Ok(()),
+    }
+}
+
 /// A team in a response. The provider's group names are for admins alone, and for
-/// tokens.
+/// tokens. So is the version, which would tell whether a guess at them is right.
 fn shown(team: &Team, can_manage: bool, to_admin: bool) -> Value {
     let mut shown = json!({ "id": team.id, "name": team.name, "can_manage": can_manage });
     if to_admin {
         shown["oidc_group"] = json!(team.oidc_group);
         shown["manager_group"] = json!(team.manager_group);
+        shown["version"] = version(&values(team)).into();
     }
     shown
 }

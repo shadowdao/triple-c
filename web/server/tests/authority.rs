@@ -115,7 +115,7 @@ const LOSSES: [(&str, StatusCode); 5] = [
 ];
 
 /// What can happen to a token of an admin's in that time.
-const LOSSES_OF_A_TOKEN: [(&str, StatusCode); 5] = [
+const LOSSES_OF_A_TOKEN: [(&str, StatusCode); 6] = [
     (
         "UPDATE users SET blocked = true WHERE id = $1",
         StatusCode::UNAUTHORIZED,
@@ -130,6 +130,11 @@ const LOSSES_OF_A_TOKEN: [(&str, StatusCode); 5] = [
     ),
     (
         "UPDATE api_tokens SET ends_at = now() WHERE made_by = $1",
+        StatusCode::UNAUTHORIZED,
+    ),
+    // A month without a sign-in is over.
+    (
+        "UPDATE users SET last_sign_in = now() - interval '30 days' WHERE id = $1",
         StatusCode::UNAUTHORIZED,
     ),
     // Nothing does that, but the change asks again all the same.
@@ -279,16 +284,16 @@ async fn platforms(pool: &PgPool) -> Vec<(String, bool)> {
 
 #[tokio::test]
 async fn a_change_needs_authority_when_it_is_made() {
-    changes_need_authority(LOSSES, false).await;
+    changes_need_authority(&LOSSES, false).await;
 }
 
 #[tokio::test]
 async fn a_change_with_a_token_needs_authority_when_it_is_made() {
-    changes_need_authority(LOSSES_OF_A_TOKEN, true).await;
+    changes_need_authority(&LOSSES_OF_A_TOKEN, true).await;
 }
 
-async fn changes_need_authority(losses: [(&str, StatusCode); 5], with_token: bool) {
-    for (n, (lose, status)) in losses.into_iter().enumerate() {
+async fn changes_need_authority(losses: &[(&str, StatusCode)], with_token: bool) {
+    for (n, &(lose, status)) in losses.iter().enumerate() {
         // Every change asks the same function: that each does shows with one loss.
         let indexes = match (with_token, n) {
             (true, 0) => 0..25,
@@ -472,6 +477,7 @@ async fn a_change_to_a_secret_needs_authority_when_it_is_made() {
                     "/api/secrets".into(),
                     json!({ "scope": "user", "name": "New", "value": value }),
                 ),
+                (&Method::DELETE, _) => (format!("/api/secrets/{id}"), json!({})),
                 _ => (format!("/api/secrets/{id}"), json!({ "name": "New" })),
             };
             let what = format!("{lose}: {method} {path}");

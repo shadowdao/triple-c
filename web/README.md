@@ -140,6 +140,7 @@ Setting both is an error, and an empty value counts as unset.
 | `TCW_OIDC_GROUPS_CLAIM` | `groups` | The claim that lists a user's groups. |
 | `TCW_LISTEN` | `0.0.0.0:8080` | Address and port to listen on. |
 | `TCW_SESSION_MAX_HOURS` | `24` | After how many hours everybody must sign in again, however active they are: a whole number from 1 to 168. |
+| `TCW_TOKEN_SIGN_IN_DAYS` | `30` | An [API token](#api-tokens-for-programs) works only while the admin who made it has signed in within this many days: a whole number from 1 to 365. |
 | `TCW_TRUSTED_PROXIES` | empty | Comma-separated CIDRs of your reverse proxy, whose `X-Forwarded-For` and `X-Forwarded-Proto` are believed. |
 | `TCW_EXTENSION_CHROMIUM_URL` | empty | Where people get [the browser extension](#the-browser-extension) for Chrome, Edge and other Chromium browsers: an `https` address. |
 | `TCW_EXTENSION_FIREFOX_URL` | empty | The same for Firefox. It may be the signed `.xpi` itself. |
@@ -257,14 +258,16 @@ browser then never comes back here with an answer, so the service is not told, a
   secrets count as theirs to use for 7 days after it.
 
 Ending the sessions stops the first at once, and is enough if the provider refuses the next
-sign-in, but for an admin who made [API tokens](#api-tokens-for-programs): those go on. Blocking stops all of it, whatever the provider says. See [below](#block-a-user) for how.
+sign-in, but for an admin who made [API tokens](#api-tokens-for-programs): those go on for up to
+`TCW_TOKEN_SIGN_IN_DAYS` after the last sign-in. Blocking stops all of it, whatever the provider says. See
+[below](#block-a-user) for how.
 
 What the service does by itself:
 
 - A sign-in that is refused (not in the allowed group, too many groups, or blocked) also ends all
-  of that user's sessions and takes away their admin rights.
-- Blocking a user ends their sessions and deletes the [API tokens](#api-tokens-for-programs) that they
-  made, and they cannot sign in until unblocked.
+  of that user's sessions, takes away their admin rights and deletes the
+  [API tokens](#api-tokens-for-programs) that they made.
+- Blocking a user does the same, and they cannot sign in until unblocked.
 - A sign-in that fails for another reason, such as a provider that cannot be reached, changes
   nothing.
 
@@ -465,9 +468,9 @@ session. An admin gives the token areas, each to read only or to change too:
 | `limits` | Limits for everybody, groups and users |
 | `backends` | Backends for everybody and of teams |
 | `secrets` | Secrets for everybody and of teams. Values can be set and never read |
-| `platforms` | Platforms and sizes |
-| `users` | List, block and unblock users, end their sessions |
-| `activity` | Read the activity log, and nothing else |
+| `platforms` | Platforms and sizes, and so what new and rebuilt systems run |
+| `users` | List users. Block and unblock them and end their sessions, but never an admin's |
+| `activity` | Read the activity log, with all that is in it about people |
 
 In no area, and so for no token: systems and terminals, also those of others, anybody's own secrets
 and backends, and tokens themselves. What is not in a token's areas is refused with status 403 and
@@ -479,8 +482,14 @@ and backends, and tokens themselves. What is not in a token's areas is refused w
   and backends.
 - With `secrets`, variables can be set that make programs on other people's systems run something. With
   `backends`, a server can be named that everybody's prompts go to.
-- `platforms` decides which image and template new systems are made from, and what they can reach.
-- `users` can block every admin but the one who made the token.
+- `platforms` reaches people's own things. Its `image` is what runs in new **and in rebuilt** systems, with
+  the owner's files, their own secrets and the shared ones. Its `connect_url` says where systems connect
+  to, and they send the token there that lets them in. It also decides what systems can reach.
+- `activity` shows people's email and IP addresses, the groups of teams, and the addresses of backends,
+  also of users' own.
+- `users` shows everybody's email address and groups. A token cannot block, unblock or sign out an admin,
+  also none who is blocked: only an admin can. So nobody with a stolen token can keep the admins from
+  revoking it.
 
 To make a token, with `tcw` from [above](#block-a-user) and for 1 to 365 days:
 
@@ -492,7 +501,8 @@ tcw -X POST -H 'Content-Type: application/json' "$TCW_URL/api/tokens" -d \
 
 The answer has the `token`, which begins with `tcwt_`. **It is shown only this once**; the service
 keeps no more than its hash. `tcw "$TCW_URL/api/tokens"` lists all tokens, with who made each, when it
-was last used and from which address (noted once a minute at most), and whether it `works`.
+was last used and from which address (noted once a minute at most), whether it `works`, and until when
+at most (`works_until`).
 `-X DELETE` on `/api/tokens/ID` revokes one at once. Any admin can do that.
 
 The program sends the token with each request, and neither a cookie nor an `Origin`. A session and a
@@ -503,21 +513,33 @@ read -rs TCW_TOKEN    # paste it, and press Enter
 printf 'Authorization: Bearer %s\n' "$TCW_TOKEN" | curl -sS --fail-with-body -H @- "$TCW_URL/api/token"
 ```
 
-That answers what the token may do and until when. For the rest:
+That answers what the token may do, and with `works_until` how long. For the rest:
 
-- **A token works only while whoever made it is an admin and not blocked.** Blocking them deletes their
-  tokens. But the service learns only at a sign-in that somebody is no admin any more, or gone from
-  the provider: **until then their tokens go on, also after their sessions have ended.** So block whoever
-  leaves, or revoke their tokens. Tokens of somebody who becomes an admin again before they end work
-  again.
+- **A token works only while whoever made it is an admin, is not blocked, and has signed in within the last
+  30 days** (`TCW_TOKEN_SIGN_IN_DAYS`). So a pipeline needs an admin who signs in now and then:
+  `works_until` is when the token ends or that time is over, whichever is sooner, and each sign-in moves
+  it. After it, the next sign-in makes the token work again, if it has not ended.
+- The service learns only at a sign-in that somebody is no admin any more, or gone from the provider.
+  **Until then, or until that time is over, their tokens go on, also after their sessions have ended.** So
+  block whoever leaves, or revoke their tokens.
+- Blocking somebody, or a sign-in that is refused, deletes their tokens. They do not come back when the
+  person is let in again. Those of somebody who may still sign in, but not as an admin, only stop: they
+  work again if the person becomes an admin again before they end.
+- A token that is refused gets the same answer whatever the reason.
 - The activity log names the token and who made it.
 - A token can make [30 changes a minute](#what-each-user-may-have), like a user. A `PUT` of what is
-  there already changes nothing and is not in the activity log. One with a secret's value, a backend's key
-  or a platform's token always is a change, so leave these out unless they are to be set.
+  there already changes nothing, is not in the activity log and is none of the 30. One with a secret's
+  value, a backend's key or a platform's token always is a change, so leave these out unless they are to
+  be set.
+- Teams, limits, secrets, backends and platforms have a `version` in the answer to `GET`. With it in the body
+  of a `PUT` or `DELETE`, the service does nothing and answers 409 if somebody has changed the thing since.
+  Without it, whatever is there is replaced or deleted. A platform and its sizes have it for `PUT` only.
+  Compare a `version` only for whether it is the same. That of a user's own limits is in
+  `GET /api/users/ID/limits`, also if they have none.
 - After 30 wrong tokens in 10 minutes an address is answered with status 429. A token that was good
   within the last hour still works from there.
-- `GET /api/limits` leaves out what users are called and which groups there are, unless the token may
-  read `users` too.
+- `GET /api/limits` and `GET /api/users/ID/limits` leave out what users are called and which groups there
+  are, unless the token may read `users` too.
 
 ### Forget a system that cannot be deleted
 
@@ -1562,7 +1584,8 @@ a service, or run the service where it cannot reach Proxmox.
   database says. The service changes nothing on a VM with disks that it does not know, so their files
   have to be saved in Proxmox, from the disk `scsi1`.
 - Blocks, limits, secrets and platforms are as they were then. Set again what has changed.
-- **API tokens revoked since the backup work again**, until they end. Revoke them once more.
+- **API tokens revoked since the backup work again**, until they end or their maker's last sign-in is too
+  long ago. Revoke them once more.
 
 **A lost master key loses every stored secret.** A database without its key cannot be used with a
 new one; you would have to start with an empty database.

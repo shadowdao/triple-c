@@ -14,6 +14,8 @@ use zeroize::Zeroizing;
 const REDACTED: &str = "<redacted>";
 /// How long a session lasts unless `TCW_SESSION_MAX_HOURS` says otherwise.
 const SESSION_HOURS: u32 = 24;
+/// The same for `TCW_TOKEN_SIGN_IN_DAYS`.
+const TOKEN_SIGN_IN_DAYS: u32 = 30;
 
 pub struct Config {
     pub public_url: Url,
@@ -23,6 +25,8 @@ pub struct Config {
     pub master_key: Zeroizing<[u8; 32]>,
     /// A session this old has expired, however much it is used.
     pub session_max_age: TimeDelta,
+    /// An API token works only while whoever made it has signed in within this time.
+    pub token_sign_in_age: TimeDelta,
     pub trusted_proxies: Vec<IpNet>,
     /// Where people get the browser extension. The page leads there.
     pub extension_chromium_url: Option<Url>,
@@ -52,6 +56,7 @@ impl fmt::Debug for Config {
             .field("oidc", &self.oidc)
             .field("master_key", &REDACTED)
             .field("session_max_age", &self.session_max_age)
+            .field("token_sign_in_age", &self.token_sign_in_age)
             .field("trusted_proxies", &self.trusted_proxies)
             .field(
                 "extension_chromium_url",
@@ -145,6 +150,15 @@ impl Config {
                 .ok_or("TCW_SESSION_MAX_HOURS must be a whole number of hours from 1 to 168")?,
         };
 
+        let token_days = match vars.optional("TCW_TOKEN_SIGN_IN_DAYS")? {
+            None => TOKEN_SIGN_IN_DAYS,
+            Some(days) => days
+                .parse()
+                .ok()
+                .filter(|days| (1..=365).contains(days))
+                .ok_or("TCW_TOKEN_SIGN_IN_DAYS must be a whole number of days from 1 to 365")?,
+        };
+
         let trusted_proxies = vars
             .optional("TCW_TRUSTED_PROXIES")?
             .unwrap_or_default()
@@ -185,6 +199,7 @@ impl Config {
             },
             master_key,
             session_max_age: TimeDelta::hours(session_hours.into()),
+            token_sign_in_age: TimeDelta::days(token_days.into()),
             trusted_proxies,
             extension_chromium_url: vars.link("TCW_EXTENSION_CHROMIUM_URL")?,
             extension_firefox_url: vars.link("TCW_EXTENSION_FIREFOX_URL")?,
@@ -435,6 +450,23 @@ mod tests {
         // It may be a secret put in the wrong variable.
         let e = error(&with("TCW_SESSION_MAX_HOURS", CLIENT_SECRET));
         assert!(!e.contains(CLIENT_SECRET), "{e}");
+    }
+
+    #[test]
+    fn tokens_last_1_to_365_days_without_a_sign_in() {
+        assert_eq!(
+            load(&vars()).unwrap().token_sign_in_age,
+            TimeDelta::days(30)
+        );
+        for days in [1, 365] {
+            let c = load(&with("TCW_TOKEN_SIGN_IN_DAYS", &days.to_string())).unwrap();
+            assert_eq!(c.token_sign_in_age, TimeDelta::days(days));
+        }
+        for wrong in ["0", "366", "-1", "1.5", "30d", CLIENT_SECRET] {
+            let e = error(&with("TCW_TOKEN_SIGN_IN_DAYS", wrong));
+            assert!(e.contains("TCW_TOKEN_SIGN_IN_DAYS must be"), "{e}");
+            assert!(!e.contains(CLIENT_SECRET), "{e}");
+        }
     }
 
     #[test]

@@ -16,6 +16,7 @@ use tokio::sync::Notify;
 use triple_c_web::auth::{authorize_change_in_area, Access, Area, Principal};
 use triple_c_web::routes::{router, router_from, table, Route, NO_BODY};
 use triple_c_web::serve::Peer;
+use triple_c_web::users;
 use uuid::Uuid;
 
 mod common;
@@ -292,6 +293,7 @@ async fn an_admin_makes_a_token_whose_value_is_shown_once_and_revokes_it() {
         "made_by": { "id": setup.root, "label": "root@example.com" },
         "created_at": listed.json()[0]["created_at"], "ends_at": made["ends_at"],
         "last_used_at": null, "last_used_from": null, "works": true,
+        "works_until": listed.json()[0]["works_until"],
     }]);
     assert_eq!(listed.json(), expected);
     let hash: Vec<u8> = sqlx::query_scalar("SELECT token_hash FROM api_tokens")
@@ -313,6 +315,7 @@ async fn an_admin_makes_a_token_whose_value_is_shown_once_and_revokes_it() {
     let shown = program.get("/api/token").await;
     let expected = json!({
         "name": "terraform", "areas": wanted()["areas"], "ends_at": made["ends_at"],
+        "works_until": listed.json()[0]["works_until"],
     });
     assert_eq!((shown.status, shown.json()), (StatusCode::OK, expected));
 
@@ -401,6 +404,10 @@ async fn a_token_that_is_over_is_refused_like_one_that_never_was() {
         (
             "UPDATE api_tokens SET ends_at = now()",
             "UPDATE api_tokens SET ends_at = now() + interval '1 day'",
+        ),
+        (
+            "UPDATE users SET last_sign_in = now() - interval '30 days'",
+            "UPDATE users SET last_sign_in = now() - interval '30 days' + interval '1 minute'",
         ),
         ("DELETE FROM api_tokens", ""),
     ] {
@@ -699,7 +706,7 @@ async fn a_token_has_to_do_with_what_is_shared_only() {
     let teams = reader.get("/api/teams").await.json();
     let expected = json!([{
         "id": team, "name": "Dev", "can_manage": false, "oidc_group": "dev",
-        "manager_group": "leads",
+        "manager_group": "leads", "version": teams[0]["version"],
     }]);
     assert_eq!(teams, expected);
 
@@ -852,38 +859,305 @@ async fn the_same_again_changes_nothing_and_is_not_recorded() {
     setup.finish().await;
 }
 
-/// Else a mistake in a program could leave nobody who can take it back.
+/// Else a token that was stolen could keep everybody from revoking it, and let in
+/// an admin who was blocked for a reason.
 #[tokio::test]
-async fn a_token_cannot_block_whoever_made_it() {
+async fn a_token_does_nothing_to_an_admin() {
     let setup = Setup::new().await;
     let other = add_user(&setup.pool, "other", true, &[]).await;
-    let program = setup.program(&[("users", true)]).await;
-    let block = async |id: Uuid, blocked: bool| {
-        let path = format!("/api/users/{id}/blocked");
-        let body = Some(json!({ "blocked": blocked }));
-        program.send(Method::PUT, &path, body).await
+    let by_other = Client::signed_in(&setup.router, &setup.pool, other).await;
+    let (_, of_other) = Client::program(&setup.router, &setup.pool, other, &ALL_AREAS).await;
+    let (id, program) =
+        Client::program(&setup.router, &setup.pool, setup.root, &[("users", true)]).await;
+    let refused = async |user: Uuid| {
+        for (method, what, body) in [
+            (Method::PUT, "blocked", Some(json!({ "blocked": true }))),
+            (Method::PUT, "blocked", Some(json!({ "blocked": false }))),
+            (Method::POST, "end-sessions", None),
+        ] {
+            let path = format!("/api/users/{user}/{what}");
+            let reply = program.send(method, &path, body).await;
+            assert_eq!(reply.status, StatusCode::FORBIDDEN, "{path}");
+            assert!(reply.text().contains("an admin"), "{}", reply.text());
+        }
     };
 
-    let reply = block(setup.root, true).await;
-    assert_eq!(reply.status, StatusCode::CONFLICT);
-    assert!(reply.text().contains("whoever made it"), "{}", reply.text());
-    assert_eq!(count(&setup.pool, "activity").await, 0);
-    let reply = block(setup.root, false).await;
-    assert_eq!(reply.status, StatusCode::NO_CONTENT);
+    refused(setup.root).await;
+    refused(other).await;
 
-    // Whom it can block loses their tokens, for good as their sessions.
-    let (_, of_other) = Client::program(&setup.router, &setup.pool, other, &ALL_AREAS).await;
+    assert_eq!(by_other.get("/api/me").await.status, StatusCode::OK);
     assert_eq!(of_other.get("/api/teams").await.status, StatusCode::OK);
-    let reply = block(other, true).await;
+    // An admin still does.
+    let path = format!("/api/users/{other}/blocked");
+    let block = |blocked: bool| Some(json!({ "blocked": blocked }));
+    let reply = setup.admin.send(Method::PUT, &path, block(true)).await;
     assert_eq!(reply.status, StatusCode::NO_CONTENT);
     let entry = setup.last_entry().await;
     assert_eq!(entry["detail"], json!({ "revoked_tokens": 1 }));
-    let reply = block(other, false).await;
+    refused(other).await;
+    // As a sign-in does that is refused because they are blocked. They were an
+    // admin all the same, and would be one again.
+    let mut tx = setup.pool.begin().await.unwrap();
+    users::withdraw(&mut tx, other, &[]).await.unwrap();
+    tx.commit().await.unwrap();
+    refused(other).await;
+    let reply = setup.admin.send(Method::PUT, &path, block(false)).await;
     assert_eq!(reply.status, StatusCode::NO_CONTENT);
+    // For good, as their sessions.
     let reply = of_other.get("/api/teams").await;
     assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
-    assert_eq!(count(&setup.pool, "api_tokens").await, 1);
 
+    let path = format!("/api/tokens/{id}");
+    let reply = setup.admin.send(Method::DELETE, &path, None).await;
+    assert_eq!(reply.status, StatusCode::NO_CONTENT);
+    setup.finish().await;
+}
+
+#[tokio::test]
+async fn a_token_blocks_unblocks_and_signs_out_who_is_no_admin() {
+    let setup = Setup::new().await;
+    let ann = add_user(&setup.pool, "ann", false, &[]).await;
+    let by_ann = Client::signed_in(&setup.router, &setup.pool, ann).await;
+    let program = setup.program(&[("users", true)]).await;
+    let path = format!("/api/users/{ann}/end-sessions");
+    let reply = program.send(Method::POST, &path, None).await;
+    assert_eq!(
+        (reply.status, reply.json()),
+        (StatusCode::OK, json!({ "ended": 1 }))
+    );
+    assert_eq!(by_ann.get("/api/me").await.status, StatusCode::UNAUTHORIZED);
+    for blocked in [true, false] {
+        let path = format!("/api/users/{ann}/blocked");
+        let body = Some(json!({ "blocked": blocked }));
+        let reply = program.send(Method::PUT, &path, body).await;
+        assert_eq!(reply.status, StatusCode::NO_CONTENT, "{}", reply.text());
+    }
+    setup.finish().await;
+}
+
+/// Whoever is let in again later does not get old ones back.
+#[tokio::test]
+async fn a_refused_sign_in_ends_the_tokens_of_an_admin() {
+    let setup = Setup::new().await;
+    let other = add_user(&setup.pool, "other", true, &[]).await;
+    let (_, of_other) = Client::program(&setup.router, &setup.pool, other, &ALL_AREAS).await;
+    let program = setup.program(&ALL_AREAS).await;
+    let mut tx = setup.pool.begin().await.unwrap();
+    users::withdraw(&mut tx, other, &[]).await.unwrap();
+    tx.commit().await.unwrap();
+    setup.sql("UPDATE users SET is_admin = true").await;
+    let reply = of_other.get("/api/token").await;
+    assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(program.get("/api/token").await.status, StatusCode::OK);
+    setup.finish().await;
+}
+
+/// The end, or so long after the last sign-in of whoever made it, if that is
+/// sooner.
+#[tokio::test]
+async fn a_token_says_until_when_it_works() {
+    let pool = common::test_db().await;
+    let state = common::state_with(pool.clone(), &[("TCW_TOKEN_SIGN_IN_DAYS", "5")]);
+    let router = router(state);
+    let root = add_user(&pool, "root", true, &[]).await;
+    let other = add_user(&pool, "other", true, &[]).await;
+    let admin = Client::signed_in(&router, &pool, other).await;
+    // It lasts a day.
+    let (_, program) = Client::program(&router, &pool, root, &[("teams", false)]).await;
+
+    for (days_ago, works_for, works) in [(0.0, 1.0, true), (4.5, 0.5, true), (5.5, -0.5, false)] {
+        sqlx::query("UPDATE users SET last_sign_in = now() - $2 * interval '1 day' WHERE id = $1")
+            .bind(root)
+            .bind(days_ago)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let listed = admin.get("/api/tokens").await.json()[0].clone();
+        assert_eq!(listed["works"], works, "{days_ago}");
+        let until: DateTime<Utc> = listed["works_until"].as_str().unwrap().parse().unwrap();
+        let off = (until - Utc::now()).as_seconds_f64() - works_for * 86400.0;
+        assert!(off.abs() < 60.0, "{days_ago}: {until}");
+        let own = program.get("/api/token").await;
+        match works {
+            true => assert_eq!(own.json()["works_until"], listed["works_until"]),
+            false => assert_eq!(own.status, StatusCode::UNAUTHORIZED),
+        }
+    }
+    common::drop_test_db(pool).await;
+}
+
+/// Who changes something that somebody else has changed since they looked undoes
+/// what they do not know of.
+#[tokio::test]
+async fn a_change_can_say_which_state_it_was_made_from() {
+    let setup = Setup::new().await;
+    let program = setup.program(&ALL_AREAS).await;
+    let ann = add_user(&setup.pool, "ann", false, &[]).await;
+    let team = json!({ "name": "Dev", "oidc_group": "dev", "manager_group": null });
+    let limits = |n: i32| {
+        json!({
+            "max_systems": n, "max_cores": 9, "max_memory_mib": 9, "max_data_gib": 9,
+            "sizes": null,
+        })
+    };
+    let of_group = |n: i32| {
+        let mut limits = limits(n);
+        limits["name"] = Value::Null;
+        limits
+    };
+    let make = async |path: &str, body: &Value| {
+        let reply = program.send(Method::POST, path, Some(body.clone())).await;
+        format!("{path}/{}", id_of(&reply))
+    };
+    let teams = make("/api/teams", &team).await;
+    let secrets = make("/api/secrets", &secret("global", None, "a", "NOTE")).await;
+    let groups = "/api/limits/groups?group=dev".to_owned();
+    let own = format!("/api/users/{ann}/limits");
+    for (path, body) in [(&groups, of_group(1)), (&own, limits(1))] {
+        let reply = program.send(Method::PUT, path, Some(body)).await;
+        assert_eq!(reply.status, StatusCode::NO_CONTENT);
+    }
+    let renamed = |name: &str| {
+        let mut team = team.clone();
+        team["name"] = name.into();
+        team
+    };
+    let cases = [
+        (
+            teams,
+            "/api/teams",
+            "/0/version",
+            [renamed("B"), renamed("C")],
+            true,
+        ),
+        (
+            secrets,
+            "/api/secrets",
+            "/0/version",
+            [
+                json!({ "name": "b" }),
+                json!({ "name": "b", "required": true }),
+            ],
+            true,
+        ),
+        (
+            groups,
+            "/api/limits",
+            "/groups/0/version",
+            [of_group(2), of_group(3)],
+            true,
+        ),
+        (
+            own.clone(),
+            "/api/limits",
+            "/users/0/version",
+            [limits(2), limits(3)],
+            true,
+        ),
+        (own.clone(), &own, "/version", [limits(4), limits(5)], true),
+        (
+            "/api/limits".into(),
+            "/api/limits",
+            "/default/version",
+            [limits(2), limits(3)],
+            false,
+        ),
+    ];
+    for (path, list, place, [first, second], can_delete) in cases {
+        if path == own {
+            let reply = program.send(Method::PUT, &path, Some(limits(1))).await;
+            assert_eq!(reply.status, StatusCode::NO_CONTENT);
+        }
+        let version = async || {
+            let shown = program.get(list).await.json();
+            let version = shown.pointer(place).unwrap().clone();
+            assert!(version.is_string(), "{list}{place}");
+            version
+        };
+        let with = |body: &Value, version: &Value| {
+            let mut body = body.clone();
+            body["version"] = version.clone();
+            Some(body)
+        };
+        let seen = version().await;
+        let reply = program.send(Method::PUT, &path, with(&first, &seen)).await;
+        assert_eq!(
+            reply.status,
+            StatusCode::NO_CONTENT,
+            "{path}: {}",
+            reply.text()
+        );
+        let now = version().await;
+        assert_ne!(now, seen, "{path}");
+        let entries = count(&setup.pool, "activity").await;
+        // Also if it would change nothing.
+        for body in [&first, &second] {
+            let reply = program.send(Method::PUT, &path, with(body, &seen)).await;
+            assert_eq!(reply.status, StatusCode::CONFLICT, "{path}");
+            assert!(reply.text().contains("changed meanwhile"), "{path}");
+        }
+        let old = Some(json!({ "version": seen }));
+        if can_delete {
+            let reply = program.send(Method::DELETE, &path, old.clone()).await;
+            assert_eq!(reply.status, StatusCode::CONFLICT, "{path}");
+        }
+        assert_eq!(version().await, now, "{path}");
+        assert_eq!(count(&setup.pool, "activity").await, entries, "{path}");
+        let reply = program.send(Method::PUT, &path, with(&second, &now)).await;
+        assert_eq!(reply.status, StatusCode::NO_CONTENT, "{path}");
+        if can_delete {
+            let last = Some(json!({ "version": version().await }));
+            let reply = program.send(Method::DELETE, &path, last.clone()).await;
+            assert_eq!(reply.status, StatusCode::NO_CONTENT, "{path}");
+            // Gone is another state than the one that was seen.
+            if path.contains("limits") {
+                let reply = program.send(Method::DELETE, &path, last).await;
+                assert_eq!(reply.status, StatusCode::CONFLICT, "{path}");
+            }
+        }
+    }
+    // Whoever may only see a team is not told anything about its groups.
+    let team = Some(json!({ "name": "Dev", "oidc_group": "dev" }));
+    id_of(&program.send(Method::POST, "/api/teams", team).await);
+    let bob = add_user(&setup.pool, "bob", false, &["dev"]).await;
+    let bob = Client::signed_in(&setup.router, &setup.pool, bob).await;
+    let shown = bob.get("/api/teams").await.json();
+    assert_eq!(shown[0]["name"], "Dev");
+    assert_eq!(shown[0].get("version"), None);
+
+    setup.finish().await;
+}
+
+/// A plan of Terraform's can have more of them than changes are allowed.
+#[tokio::test]
+async fn the_same_again_is_none_of_the_changes_of_a_minute() {
+    let setup = Setup::new().await;
+    let program = setup.program(&ALL_AREAS).await;
+    let ann = add_user(&setup.pool, "ann", false, &[]).await;
+    let team = json!({ "name": "Dev", "oidc_group": "dev", "manager_group": null });
+    let made = program
+        .send(Method::POST, "/api/teams", Some(team.clone()))
+        .await;
+    let limits = json!({
+        "max_systems": 9, "max_cores": 9, "max_memory_mib": 9, "max_data_gib": 9, "sizes": null,
+    });
+    let mut of_group = limits.clone();
+    of_group["name"] = Value::Null;
+    for (path, body) in [
+        (format!("/api/teams/{}", id_of(&made)), team),
+        ("/api/limits".into(), limits.clone()),
+        ("/api/limits/groups?group=dev".into(), of_group),
+        (format!("/api/users/{ann}/limits"), limits),
+        (
+            format!("/api/users/{ann}/blocked"),
+            json!({ "blocked": false }),
+        ),
+    ] {
+        for n in 0..32 {
+            let reply = program.send(Method::PUT, &path, Some(body.clone())).await;
+            assert_eq!(reply.status, StatusCode::NO_CONTENT, "{path}, {n}");
+        }
+    }
     setup.finish().await;
 }
 
@@ -909,6 +1183,24 @@ async fn limits_say_who_users_are_only_to_a_token_that_may_know() {
         assert_eq!(listed["users"][0]["user"], json!(setup.root));
         assert_eq!(listed["users"][0]["label"], label);
         assert_eq!(listed["known_groups"], known);
+    }
+
+    // Nor by way of one user: which of the groups with limits they are in.
+    let ann = add_user(&setup.pool, "ann", false, &["secret-project"]).await;
+    let path = "/api/limits/groups?group=secret-project";
+    let of_group = json!({
+        "max_systems": 1, "max_cores": 1, "max_memory_mib": 1, "max_data_gib": 1, "sizes": null,
+        "name": null,
+    });
+    let reply = limiter.send(Method::PUT, path, Some(of_group)).await;
+    assert_eq!(reply.status, StatusCode::NO_CONTENT);
+    for (client, groups) in [
+        (&setup.admin, json!(["secret-project"])),
+        (&both, json!(["secret-project"])),
+        (&limiter, json!([])),
+    ] {
+        let shown = client.get(&format!("/api/users/{ann}/limits")).await.json();
+        assert_eq!(shown["from"], json!({ "kind": "groups", "groups": groups }));
     }
     setup.finish().await;
 }

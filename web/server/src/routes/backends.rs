@@ -15,7 +15,7 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-use super::extract::{name, present, ApiJson, Id};
+use super::extract::{name, present, ApiJson, Id, Seen};
 use super::secrets::{scope, ScopeName};
 use super::systems::check_version;
 use crate::activity::{self, Entry, Outcome, Target};
@@ -145,13 +145,6 @@ pub async fn update(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// What may be said of a backend that is to be deleted.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Seen {
-    version: Option<String>,
-}
-
 /// Systems that have it keep it as their choice, and say that it is gone.
 pub async fn delete(
     State(state): State<AppState>,
@@ -163,7 +156,7 @@ pub async fn delete(
     let mut tx = state.pool.begin().await.context(context)?;
     let actor = authorize_change_in_area(&mut tx, &user, Access::SignedIn, None).await?;
     let backend = backends::find_for_change(&mut tx, &actor, id).await?;
-    if let Some(given) = seen.and_then(|ApiJson(seen)| seen.version) {
+    if let Some(given) = Seen::version(seen) {
         check_version(&given, &backend.version.to_string())?;
     }
     state.activity_limit.change(actor.id(), Instant::now())?;

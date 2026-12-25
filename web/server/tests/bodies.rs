@@ -23,12 +23,14 @@ use common::machine::soon;
 use common::{add_user, send, Client, Reply, COOKIE, ORIGIN};
 
 /// The routes that take a body, each of which says so in the table.
-const WITH_A_BODY: [(Method, &str); 25] = [
+const WITH_A_BODY: [(Method, &str); 29] = [
     (Method::PUT, "/api/users/{id}/blocked"),
     (Method::POST, "/api/teams"),
     (Method::PUT, "/api/teams/{id}"),
+    (Method::DELETE, "/api/teams/{id}"),
     (Method::POST, "/api/secrets"),
     (Method::PUT, "/api/secrets/{id}"),
+    (Method::DELETE, "/api/secrets/{id}"),
     (Method::POST, "/api/backends"),
     (Method::PUT, "/api/backends/{id}"),
     (Method::DELETE, "/api/backends/{id}"),
@@ -47,7 +49,9 @@ const WITH_A_BODY: [(Method, &str); 25] = [
     (Method::POST, "/api/platforms/{id}/sizes"),
     (Method::PUT, "/api/limits"),
     (Method::PUT, "/api/limits/groups"),
+    (Method::DELETE, "/api/limits/groups"),
     (Method::PUT, "/api/users/{id}/limits"),
+    (Method::DELETE, "/api/users/{id}/limits"),
     (Method::POST, "/api/tokens"),
 ];
 
@@ -57,7 +61,10 @@ fn only_the_routes_that_take_a_body_have_room_for_one() {
     for route in table() {
         let takes_one = WITH_A_BODY.contains(&(route.method.clone(), route.path));
         let expected = match takes_one {
-            true if route.path.starts_with("/api/secrets") => SECRET_BODY,
+            // To delete one no more is said than which was seen.
+            true if route.path.starts_with("/api/secrets") && route.method != Method::DELETE => {
+                SECRET_BODY
+            }
             true if ["/api/systems", "/api/systems/{id}/setup"].contains(&route.path) => {
                 SET_UP_BODY
             }

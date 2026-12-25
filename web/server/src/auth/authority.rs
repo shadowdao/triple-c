@@ -51,8 +51,8 @@ pub async fn authorize_change(
 /// people: a token must be allowed to change the area of the route.
 ///
 /// Fails as unauthenticated if the token has ended or was revoked, or its maker is
-/// blocked or no admin any more. Until `tx` ends, none of that can happen but the
-/// token's end.
+/// blocked, no admin any more or has not signed in for too long. Until `tx` ends,
+/// none of that can happen but what time does.
 pub async fn authorize_change_in_area(
     tx: &mut Transaction<'_, Postgres>,
     actor: &Principal,
@@ -67,10 +67,11 @@ pub async fn authorize_change_in_area(
         Principal::Token(token) => token,
     };
     let maker = lock(tx, token.maker.id, target).await?;
-    if !maker.is_admin {
+    let now = Utc::now();
+    if !maker.is_admin || maker.last_sign_in + token.sign_in_age <= now {
         return Err(ApiError::Unauthenticated);
     }
-    let areas = token::hold(tx, token.id, Utc::now()).await?;
+    let areas = token::hold(tx, token.id, now).await?;
     let now = CurrentToken {
         areas: areas.ok_or(ApiError::Unauthenticated)?,
         maker: Maker {
