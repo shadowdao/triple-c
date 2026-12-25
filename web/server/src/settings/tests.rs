@@ -279,6 +279,13 @@ fn the_guard_refuses_what_it_does_not_know() {
     assert!(!guarded(Mode::Default, &input("yolo", quote)));
     let field = json!({ "permission_mode": "default" });
     assert!(!guarded(Mode::Default, &input("acceptEdits", field)));
+    // Also if it cannot say why.
+    let mute = Command::new("/bin/sh")
+        .args(["-c", &guard(Mode::Plan)])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::fs::File::create("/dev/full").unwrap())
+        .output();
+    assert_eq!(mute.unwrap().status.code(), Some(2));
 }
 
 #[test]
@@ -595,6 +602,8 @@ fn instructions_of_somebody_else_stay() {
         "etc/managed-settings.d/zzz.json",
     ] {
         let machine = Machine::new();
+        assert_eq!(machine.put("", "ours", ""), Some(0));
+        // Its own from before is nobody else's.
         assert_eq!(machine.put("", "ours", ""), Some(0));
         assert!(machine.read(OURS).is_some() && machine.read(RULE).is_none());
         let corp = "{ \"claudeMd\" : \"theirs\" }";

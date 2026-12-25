@@ -690,6 +690,7 @@ main:has(#terminal:not([hidden])) #old {
   overflow-wrap: anywhere;
 }
 
+.part .about a,
 .problem a {
   color: var(--accent);
 }

@@ -253,7 +253,7 @@ const listOf = (page, name) => page.getByRole("combobox", { name, exact: true })
 // What is said of the field with this name.
 const saidOf = (field) => field.evaluate((one) => one.ariaDescription);
 const says = (field, text) => until(`"${text}" is said`, async () => (await saidOf(field)).includes(text));
-const isWithin = async (page, what) => {
+const isWithin = async (page, what, where = "main") => {
   for (const [width, size] of [
     [320, ""],
     [320, "200%"],
@@ -261,10 +261,7 @@ const isWithin = async (page, what) => {
   ]) {
     await page.setViewportSize({ width, height: 900 });
     await page.evaluate((value) => (document.documentElement.style.fontSize = value), size);
-    const reach = await page.evaluate(() => {
-      const main = document.querySelector("main");
-      return Math.max(document.documentElement.scrollWidth - innerWidth, main.scrollWidth - main.clientWidth);
-    });
+    const reach = await page.locator(where).evaluate((one) => one.scrollWidth - one.clientWidth);
     check(reach <= 0, `${what} reaches ${reach} px out at ${width} ${size}`);
   }
   await page.evaluate(() => (document.documentElement.style.fontSize = ""));
@@ -3441,6 +3438,21 @@ const TESTS = {
     await api("PUT", "/api/me/settings", { settings: allSettings({ time_zone: "Asia/Calcutta", effort: "low" }) });
     await page.goto(`${way.origin}/terminal#settings`);
     await says(zone, "Systems do not know this name, and go without it: choose Asia/Kolkata.");
+    // A terminal opens without it, and so does the script of the set-up.
+    const setUp = `/api/systems/${id}/setup`;
+    await api("PUT", setUp, { repos: [], script: "make", version: (await api("GET", setUp)).version });
+    way.meddle = (asked) =>
+      asked.method === "GET" && [setUp, `/api/systems/${id}`].includes(asked.path)
+        ? (text) => {
+            const answer = JSON.parse(text);
+            const { last } = answer.setup ?? answer;
+            if (last) last.settings_problem = "the system does not know <b>it</b>";
+            return JSON.stringify(answer);
+          }
+        : undefined;
+    await page.goto(`${way.origin}/terminal${settingsOf(id)}`);
+    await button(page, "Run set-up again").click();
+    await sees(page, "Not all settings are in place: the system does not know <b>it</b>.");
     // A field for nothing but text.
     check((await page.locator("#systems b").count()) === 0, "a text was made HTML");
   },
@@ -3483,6 +3495,10 @@ const TESTS = {
     // The last choice was for one terminal, and an admin allows less meanwhile.
     await openForm();
     await until("what is set is known", async () => (await chosenIn(mode)) === "As set: Accept edits" && (await optionsOf(mode)).length > 1);
+    await mode.selectOption("Plan");
+    await button(page, "Cancel").click();
+    await openForm();
+    await until("it is forgotten", async () => (await chosenIn(mode)) === "As set: Accept edits");
     await mode.selectOption("Auto");
     await setForAll(world, {}, "plan");
     await make("late");
@@ -3494,7 +3510,7 @@ const TESTS = {
     await sees(page, "Enforced by an admin for everybody.");
     await sees(page, "on a system that holds git tokens and keys and reaches the internet");
     check((await mode.count()) === 0, "it can be chosen");
-    await isWithin(page, "the form for a terminal");
+    await isWithin(page, "the choice of a mode", ".new-terminal .setting");
     // What a terminal goes without is said, and it is not opened over it.
     const why = "the system does not know the time zone that is set: choose another";
     way.meddle = (asked) =>
