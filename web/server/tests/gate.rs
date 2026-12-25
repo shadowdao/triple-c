@@ -823,7 +823,8 @@ async fn a_vm_that_may_be_anothers_has_to_say_that_it_is_ours() {
 #[tokio::test]
 async fn a_clone_without_an_answer_is_not_gone_at_once() {
     let (fake, mut gate, directory) = before_a_fake().await;
-    gate.unclear_for = Duration::from_millis(400);
+    // Longer than any machine needs to come to the question.
+    gate.unclear_for = Duration::from_secs(3600);
     fake.answer(|_| {
         let mut response = Response::new(Body::from("{}"));
         *response.status_mut() = StatusCode::BAD_GATEWAY;
@@ -832,12 +833,11 @@ async fn a_clone_without_an_answer_is_not_gone_at_once() {
     assert_eq!(call(&gate, "POST", CLONE, &clone(7200)).await, 502);
     let calls = fake.calls().len();
     fake.answer(|_| Response::new(Body::from(r#"{"data":"7200"}"#)));
-    let gone = gate.gone(7200);
-    tokio::pin!(gone);
-    let early = tokio::time::timeout(Duration::from_millis(100), &mut gone);
+    let early = tokio::time::timeout(Duration::from_millis(100), gate.gone(7200));
     assert!(early.await.is_err());
     assert_eq!((fake.calls().len(), noted(&directory).len()), (calls, 1));
-    assert_eq!(gone.await, Ok(()));
+    gate.unclear_for = Duration::from_millis(50);
+    assert_eq!(gate.gone(7200).await, Ok(()));
     assert_eq!(noted(&directory), [0; 0]);
 }
 
