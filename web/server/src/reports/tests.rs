@@ -1120,6 +1120,17 @@ fn look_with(tmux: &str, messages: &str) -> (Option<String>, Vec<u128>) {
     look_in(&Folder::new(), tmux, messages, "")
 }
 
+/// The socket of a terminal there.
+fn socket_of(folder: &Folder, n: u128) -> std::os::unix::net::UnixListener {
+    let user = Command::new("id").arg("-u").output().unwrap().stdout;
+    let user = String::from_utf8(user).unwrap();
+    let sockets = folder.0.join("tmp").join(format!("tmux-{}", user.trim()));
+    std::fs::create_dir_all(&sockets).unwrap();
+    let socket = sockets.join(format!("triple-c-{}", id(n).0));
+    let _ = std::fs::remove_file(&socket);
+    std::os::unix::net::UnixListener::bind(socket).unwrap()
+}
+
 /// The same in this folder, where each report says `report`.
 fn look_in(
     folder: &Folder,
@@ -1127,18 +1138,22 @@ fn look_in(
     messages: &str,
     report: &str,
 ) -> (Option<String>, Vec<u128>) {
+    look_at(folder, tmux, messages, report, &[])
+}
+
+/// The same with terminals whose tmux hung before.
+fn look_at(
+    folder: &Folder,
+    tmux: &str,
+    messages: &str,
+    report: &str,
+    hung: &[TerminalId],
+) -> (Option<String>, Vec<u128>) {
     let path = |name: &str| folder.0.join(name);
     for name in ["bin", "reports", "tmp"] {
         std::fs::create_dir_all(path(name)).unwrap();
     }
-    let user = Command::new("id").arg("-u").output().unwrap().stdout;
-    let sockets = path("tmp").join(format!("tmux-{}", String::from_utf8(user).unwrap().trim()));
-    std::fs::create_dir(&sockets).unwrap();
-    let mut bound = Vec::new();
-    for n in [1, 2] {
-        let socket = sockets.join(format!("triple-c-{}", id(n).0));
-        bound.push(std::os::unix::net::UnixListener::bind(socket).unwrap());
-    }
+    let _sockets = [1, 2].map(|n| socket_of(folder, n));
     for n in [1, 2, 3] {
         std::fs::write(path("reports").join(id(n).0.to_string()), report).unwrap();
     }
@@ -1149,8 +1164,10 @@ fn look_in(
     }
     let script = include_str!("look.sh").replace(REPORTS, path("reports").to_str().unwrap());
     let paths = format!("{}:/usr/bin:/bin", path("bin").display());
+    let hung: Vec<String> = hung.iter().map(|id| id.0.to_string()).collect();
+    let hung = hung.join(" ");
     let done = Command::new("sh")
-        .args(["-c", &script, "triple-c-look", messages])
+        .args(["-c", &script, "triple-c-look", messages, &hung])
         .env("PATH", paths)
         .env("TMUX_TMPDIR", path("tmp"))
         .output()
@@ -1215,6 +1232,83 @@ fn a_message_that_stays_there_is_not_told_either() {
         said.contains("\"at\":5") && !said.contains("SECRET"),
         "{said}"
     );
+}
+
+/// Nor does anything stay that a message cannot be taken out of.
+#[test]
+fn what_a_message_cannot_be_taken_out_of_is_deleted_when_they_are_off() {
+    if !Path::new("/usr/bin/jq").exists() {
+        return;
+    }
+    let me = std::process::id();
+    // Above any process there can be.
+    let gone = 1 << 30;
+    for (messages, is_off) in [("on", false), ("off", true), ("as before", false)] {
+        let folder = Folder::new();
+        let reports = folder.0.join("reports");
+        std::fs::create_dir(&reports).unwrap();
+        let elsewhere = folder.0.join("elsewhere");
+        let report = "{\"message\":\"SECRET\"}\n";
+        std::fs::write(&elsewhere, report).unwrap();
+        let [link, pipe, killed, writing] = [
+            id(4).0.to_string(),
+            id(5).0.to_string(),
+            format!(".{}.{gone}", id(1).0),
+            format!(".{}.{me}", id(1).0),
+        ]
+        .map(|name| reports.join(name));
+        std::os::unix::fs::symlink(&elsewhere, &link).unwrap();
+        let made = Command::new("mkfifo").arg(&pipe).status().unwrap();
+        assert!(made.success());
+        for file in [&killed, &writing] {
+            std::fs::write(file, report).unwrap();
+        }
+        // Or they would go because their terminals are gone.
+        let _sockets = [4, 5].map(|n| socket_of(&folder, n));
+        let broken = "{\"v\":1,\"message\":\"SECRET\n";
+        look_in(&folder, "exit 1", messages, broken);
+        let is_there = |path: &Path| std::fs::symlink_metadata(path).is_ok();
+        for file in [&link, &pipe, &killed] {
+            assert_eq!(is_there(file), !is_off, "{messages}: {file:?}");
+        }
+        for n in [1, 2] {
+            let file = reports.join(id(n).0.to_string());
+            assert_eq!(is_there(&file), !is_off, "{messages}: {n}");
+        }
+        // Its hook will put it in its place, and has seen that they are off.
+        assert!(is_there(&writing), "{messages}");
+        assert_eq!(std::fs::read_to_string(&elsewhere).unwrap(), report);
+    }
+}
+
+/// Two that hang use up the time: the others have their turn with the next look,
+/// and each that hangs is asked again some time.
+#[test]
+fn terminals_that_hang_do_not_keep_others_from_being_asked() {
+    let folder = Folder::new();
+    let _sockets: Vec<_> = (3..=6).map(|n| socket_of(&folder, n)).collect();
+    // The first three hang.
+    let tmux =
+        "case $2 in *[123]) exec sleep 30 ;; esac; printf 'claude\\t1\\t1766500000\\t\\tx\\n'";
+    let world = World::new();
+    let mut hung = Vec::new();
+    let mut answered = HashSet::new();
+    for at in 0..8 {
+        let order = world.reports.hung(system(1));
+        let (said, _) = look_at(&folder, tmux, "as before", "", &order);
+        let look = look::read(&said.unwrap()).unwrap();
+        assert_eq!(look.terminals.len() + look.stuck.len(), 6);
+        hung.extend(look.hung.clone());
+        answered.extend(look.terminals.keys().copied());
+        world.look(at * 20, look);
+    }
+    for n in 4..=6 {
+        assert!(answered.contains(&id(n)), "{n} was never asked");
+    }
+    for n in 1..=3 {
+        let count = hung.iter().filter(|one| **one == id(n)).count();
+        assert!(count >= 3, "{n} was asked {count} times");
+    }
 }
 
 /// What a hook says at the same moment is newer than what is being cleaned.

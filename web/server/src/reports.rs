@@ -226,6 +226,9 @@ struct OfSystem {
     /// Those that ended before their owner's eyes while a look is on its way,
     /// which may still name them.
     closed: HashSet<TerminalId>,
+    /// Those whose tmux hung when it was asked, the one first that was asked the
+    /// longest time ago.
+    hung: Vec<TerminalId>,
     answered: DateTime<Utc>,
     looked: DateTime<Utc>,
     /// How long that look took.
@@ -513,6 +516,9 @@ impl OfSystem {
         let closed = std::mem::take(&mut self.closed);
         let mut room = room;
         self.left_out = 0;
+        self.hung
+            .retain(|id| look.stuck.contains(id) && !look.hung.contains(id));
+        self.hung.extend(&look.hung);
         for (id, seen) in &look.terminals {
             if let Some(known) = self.terminals.get_mut(id) {
                 known.name.clone_from(&seen.name);
@@ -697,6 +703,7 @@ impl Reports {
                 is_known: false,
                 terminals: HashMap::new(),
                 closed: HashSet::new(),
+                hung: Vec::new(),
                 answered: now,
                 looked: now,
                 took: Duration::ZERO,
@@ -711,6 +718,13 @@ impl Reports {
             system.is_looking = true;
         }
         chosen
+    }
+
+    /// The terminals of this system to ask last, since their tmux hung.
+    fn hung(&self, system: SystemId) -> Vec<TerminalId> {
+        let kept = self.lock();
+        let system = kept.systems.get(&system);
+        system.map_or(Vec::new(), |system| system.hung.clone())
     }
 
     /// What a look brought, whether messages may be kept, and how long it took.
@@ -954,8 +968,10 @@ async fn look_at(state: AppState, one: Connected) -> (Result<(Look, bool), Agent
         Some(showing.ok()?.contains(&one.system))
     };
     let messages = showing().await;
+    let hung = state.reports.hung(one.system);
     let began = Instant::now();
-    let look = tokio::time::timeout(state.report_timing.look, look::take(&agent, messages)).await;
+    let look = look::take(&agent, messages, &hung);
+    let look = tokio::time::timeout(state.report_timing.look, look).await;
     let took = began.elapsed();
     let look = match look.unwrap_or(Err(AgentError::TimedOut)) {
         Ok(look) => look,

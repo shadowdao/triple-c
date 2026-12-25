@@ -123,6 +123,9 @@ pub(super) struct Look {
     pub terminals: BTreeMap<TerminalId, Seen>,
     /// Those whose tmux does not answer.
     pub stuck: HashSet<TerminalId>,
+    /// Those of them that were asked, in that order. The others were left out
+    /// because of these.
+    pub hung: Vec<TerminalId>,
     /// `None` if Claude Code does not tell.
     pub answers: Option<Vec<Answer>>,
     /// Whether it does not tell because it took too long.
@@ -141,8 +144,13 @@ impl Look {
 }
 
 /// `messages` says whether the hooks there may write what Claude says. `None`
-/// leaves it as it is.
-pub(super) async fn take(agent: &AgentClient, messages: Option<bool>) -> Result<Look, AgentError> {
+/// leaves it as it is. `hung` are the terminals to ask last, in this order.
+pub(super) async fn take(
+    agent: &AgentClient,
+    messages: Option<bool>,
+    hung: &[TerminalId],
+) -> Result<Look, AgentError> {
+    let hung: Vec<String> = hung.iter().map(|id| id.0.to_string()).collect();
     let command = [
         "timeout",
         "-k",
@@ -157,6 +165,7 @@ pub(super) async fn take(agent: &AgentClient, messages: Option<bool>) -> Result<
             Some(false) => "off",
             None => "as before",
         },
+        &hung.join(" "),
     ];
     let command = command.map(String::from).to_vec();
     let done = terminals::run_in_background(agent, command, MAX_OUTPUT, LONGEST).await?;
@@ -175,14 +184,16 @@ pub(super) fn read(text: &str) -> Option<Look> {
         at: milliseconds(at)?,
         terminals: BTreeMap::new(),
         stuck: HashSet::new(),
+        hung: Vec::new(),
         answers: None,
         is_late: false,
         hooks: HashMap::new(),
     };
     for line in lines {
         match line.split_once('\t') {
-            Some(("Q", id)) if look.stuck.len() < MOST_PER_SYSTEM => {
-                look.stuck.extend(self::id(id))
+            Some((kind @ ("Q" | "L"), id)) if look.stuck.len() < MOST_PER_SYSTEM => {
+                let id = self::id(id).filter(|id| look.stuck.insert(*id));
+                look.hung.extend(id.filter(|_| kind == "Q"));
             }
             Some(("P", rest)) => {
                 look.add_process(rest);

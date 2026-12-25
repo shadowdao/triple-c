@@ -4,6 +4,7 @@
 #
 # N  the time here, in ms
 # Q  a terminal whose tmux did not say clearly how it is
+# L  one that was not asked, because two others had used up the time for that
 # P  a pane of a terminal of Claude: ID, process, how that is, when the terminal
 #    was opened and when somebody attached last, name. A terminal can have more
 #    than one, as agents that work together do.
@@ -13,10 +14,14 @@
 # R  what the hooks said last, by terminal
 #
 # A terminal that is in none of these lines has ended. So whatever keeps this from
-# finding that out makes it a "Q", or the whole script fail.
+# finding that out makes it a "Q" or an "L", or the whole script fail.
 #
 # $1 is "off" if the hooks must not write what Claude says, "on" if they may, and
-# anything else changes nothing. "off" also takes out what they have written.
+# anything else changes nothing. "off" also takes out what they have written, and
+# deletes what that cannot be taken out of.
+#
+# $2 are the terminals whose tmux hung before, which are asked after all others,
+# in this order: or two of them would keep the rest from ever being asked.
 #
 # What Claude Code says comes before what the hooks said: so the report is there
 # that belongs to its answer.
@@ -25,6 +30,7 @@ exec 2> /dev/null
 export LC_ALL=C.UTF-8
 # Under a name of its own: "set" below takes the arguments.
 messages=$1
+hung=$2
 user=$(id -u) && [ -n "$user" ] || exit 1
 sockets=${TMUX_TMPDIR:-/tmp}/tmux-$user
 reports=/dev/shm/triple-c-reports
@@ -79,16 +85,32 @@ ask() {
     }
 }
 
+all=
+for socket in "$sockets"/triple-c-*; do
+    id=${socket##*/triple-c-}
+    # The service gives them no other names. Below they are words.
+    case $id in
+    '' | *[!0-9a-f-]*) continue ;;
+    esac
+    case " $hung " in
+    *" $id "*) ;;
+    *) all="$all $id" ;;
+    esac
+done
+
 ids=
 gone=
 pids=
 stuck=0
-for socket in "$sockets"/triple-c-*; do
-    [ -S "$socket" ] || continue
-    id=${socket##*/triple-c-}
+for id in $all $hung; do
+    [ -S "$sockets/triple-c-$id" ] || continue
     # Each that hangs takes a second.
-    panes==stuck
-    [ "$stuck" -ge 2 ] || panes=$(ask "$id")
+    if [ "$stuck" -ge 2 ]; then
+        ids="$ids $id"
+        printf 'L\t%s\n' "$id"
+        continue
+    fi
+    panes=$(ask "$id")
     case ${panes##*=} in
     there) ;;
     gone) gone="$gone $id" && continue ;;
@@ -122,12 +144,20 @@ if [ -d "$reports" ] && [ ! -L "$reports" ]; then
         rm -f "$file"
     done
     # A hook puts a new file in the place of the old one. This writes into the one
-    # that it has read, so it never undoes that.
-    [ "$messages" != off ] || for file in "$reports"/*; do
-        grep -qs '"message":"[^"]' "$file" || continue
+    # that it has read, so it never undoes that. Whatever is no file, or is not
+    # understood, can have a message where nobody finds it.
+    [ "$messages" != off ] || for file in "$reports"/* "$reports"/.*; do
+        case ${file##*/} in
+        . | .. | off | '*' | '.*') continue ;;
+        # The name ends with the process of the hook that is writing it.
+        .*) [ -d "/proc/${file##*.}" ] || rm -rf "$file"; continue ;;
+        esac
+        [ -f "$file" ] && [ ! -L "$file" ] || { rm -rf "$file"; continue; }
+        # As the hook writes them.
+        grep -qsvx '{"v":1,"event":"[A-Za-z]*","at":[0-9]*,"kind":\(null\|"[a-z_]*"\),"message":\(null\|""\)}' "$file" || continue
         exec 3< "$file"
         without=$(jq -c '.message = ""' <&3) && [ -n "$without" ] &&
-            printf '%s\n' "$without" > /proc/self/fd/3
+            printf '%s\n' "$without" > /proc/self/fd/3 || rm -f "$file"
         exec 3<&-
     done
 fi
