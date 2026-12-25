@@ -143,6 +143,31 @@ function confirmFirst({ title, texts, action, doing, isDanger = false, name = nu
   (input ?? cancel).focus();
 }
 
+// A place that is drawn anew when what it shows has changed, and only then. What
+// had the focus gets it back: by its `data-key`, since it is another one then.
+function addArea(parent, draw) {
+  const place = added(parent, "div", "");
+  let last = null;
+  return (...data) => {
+    const now = JSON.stringify(data);
+    if (now === last) return;
+    last = now;
+    const focused = place.contains(document.activeElement) ? document.activeElement : null;
+    place.replaceChildren();
+    draw(place, ...data);
+    if (!focused) return;
+    const keyed = [...place.querySelectorAll("[data-key]")];
+    const { key } = focused.dataset;
+    (keyed.find((one) => key && one.dataset.key === key) ?? element("title")).focus();
+  };
+}
+
+function addKeyed(place, text, className, key, onClick) {
+  const button = addedButton(place, text, className, onClick);
+  button.dataset.key = key;
+  return button;
+}
+
 // Goes on to something else, once the user agrees to lose what they have typed.
 function mayLeave(go) {
   if (!hasDraft()) return go();
@@ -198,6 +223,32 @@ function addField(place, title, tag, hint = "") {
   }
   return control;
 }
+
+const CAN_HIDE = CSS.supports("-webkit-text-security", "disc");
+
+// Makes `input` one for a secret. Browsers offer to keep what was entered in a
+// field for passwords as a login, whatever is said to them. So it is one for
+// text that shows only dots, with nothing that would pass the text on. Where a
+// browser cannot do that, it is one for passwords: hidden is what counts.
+// The price: a screen reader may say what is typed. What is stored is never here.
+function hideWhatIsIn(input) {
+  input.classList.add("secret");
+  Object.assign(input, {
+    type: CAN_HIDE ? "text" : "password",
+    // "off" is not heeded for a password. This keeps one from being filled in.
+    autocomplete: CAN_HIDE ? "off" : "new-password",
+    spellcheck: false,
+    autocorrect: false,
+    autocapitalize: "off",
+    writingSuggestions: "false",
+  });
+  // Here and not in app.css, which may be missing.
+  input.style.webkitTextSecurity = "disc";
+  // As in a field for passwords.
+  for (const kind of ["copy", "cut", "dragstart"]) input.addEventListener(kind, (event) => event.preventDefault());
+}
+
+const secretFields = () => document.querySelectorAll("input.secret");
 
 // Something to choose, with what there is to know about it below. `why` says
 // why it cannot be chosen, or has no effect.
@@ -423,10 +474,11 @@ async function showCreation() {
   const mine = begin("New system");
   say("Loading.", "busy");
   try {
-    const loaded = await Promise.all(["/api/sizes", "/api/me/limits", "/api/secrets"].map((path) => ask(path)));
+    const asked = ["/api/sizes", "/api/me/limits", "/api/secrets"].map((path) => ask(path));
+    const loaded = await Promise.all([...asked, readBackends()]);
     if (listing !== mine || loaded.includes(null)) return;
     say("");
-    addCreationForm(element("systems"), ...loaded, mine);
+    addCreationForm(element("systems"), ...loaded.slice(0, 3), mine);
   } catch (error) {
     if (listing === mine) say(`This page cannot be loaded: ${error.message}.`, "stop");
   }
@@ -464,6 +516,13 @@ function addCreationForm(place, sizes, allowance, secrets, mine) {
   added(basics, "h3", "What you have left");
   addLeft(basics, allowance, left);
 
+  const ofBackend = addPart(form, "Backend", [
+    "Where Claude Code in its terminals gets its answers from.",
+    "You can change this later, and take another one for one terminal.",
+  ]);
+  const backend = addBackendChoice(ofBackend);
+  // Without any there is nothing to choose.
+  ofBackend.parentElement.hidden = !backend.isOffered();
   const chosen = addSecrets(
     addPart(form, "Secrets (optional)", "Keys and tokens that its terminals are given. You can change this later."),
     secrets,
@@ -482,7 +541,7 @@ function addCreationForm(place, sizes, allowance, secrets, mine) {
     "hint",
   );
   if (!canCreate) submit.disabled = true;
-  watch(form, () => [name.value, chosen(), setUp()]);
+  watch(form, () => [name.value, backend.value(), chosen(), setUp()]);
   // The size cannot be changed later, so nothing but the button creates it.
   form.addEventListener("keydown", (event) => {
     if (event.key === "Enter" && event.target.tagName === "INPUT") event.preventDefault();
@@ -497,7 +556,9 @@ function addCreationForm(place, sizes, allowance, secrets, mine) {
   let isUnknown = false;
   const onError = async (error) => {
     isUnknown ||= error.isUnknown;
-    if (error.status === 404) return sayWhichIsGone(problem, chosen(), secrets);
+    if (error.status === 404) {
+      return (await sayBackendIsGone(problem, backend)) || sayWhichIsGone(problem, chosen(), secrets);
+    }
     if (!error.isUnknown && !(isUnknown && error.status === 409)) return;
     const wanted = name.value.trim();
     const systems = await ask("/api/systems").catch(() => null);
@@ -519,6 +580,7 @@ function addCreationForm(place, sizes, allowance, secrets, mine) {
     const create = async () => {
       const size_id = new FormData(form).get("size");
       const wanted = { name: name.value, size_id, secret_ids: chosen(), ...setUp() };
+      if (backend.isOffered()) wanted.backend_id = backend.value();
       const created = await change("POST", "/api/systems", wanted);
       if (created && listing === mine) goToList();
       return created;
@@ -550,7 +612,12 @@ async function showSettings(id) {
 
 function addSettings(place, system, path, mine) {
   const card = addSystem(place, system, "State");
-  addChosenSecrets(place, path, mine);
+  // Which secrets are withheld goes with the backend.
+  addBackendSettings(place, path, mine, () => {
+    secrets.loadAgain();
+    return lookAgain();
+  });
+  const secrets = addChosenSecrets(place, path, mine);
   const setUp = addSetUpSettings(place, path, mine);
   const parts = { system };
   const showWays = addWays(place, path, parts, mine);
@@ -604,6 +671,7 @@ async function offerOther(problem, path, version, load, but = "nothing was saved
 
 function addChosenSecrets(place, path, mine) {
   const part = addPart(place, "Secrets", "Keys and tokens that its terminals are given.");
+  let hasChanges = false;
   const load = async () => {
     try {
       const [usable, given] = await Promise.all([ask("/api/secrets"), ask(`${path}/secrets`)]);
@@ -611,7 +679,8 @@ function addChosenSecrets(place, path, mine) {
       part.replaceChildren();
       const choices = added(part, "div", "", "fields");
       const chosen = addSecrets(choices, usable, given.secrets);
-      watch(choices, chosen);
+      hasChanges = false;
+      watch(choices, chosen, (isChanged) => (hasChanges = isChanged));
       added(part, "p", given.note, "hint");
       const problem = addProblem(part);
       const done = added(part, "p", "", "done");
@@ -661,6 +730,8 @@ function addChosenSecrets(place, path, mine) {
   const loadOther = async () => (await load())?.save.focus();
   added(part, "p", "Loading.", "none");
   load();
+  // Not if something was chosen that is not saved.
+  return { loadAgain: () => hasChanges || load() };
 }
 
 // What became of the last set-up, for its owner.
@@ -670,7 +741,10 @@ function describeLast({ is_starting, last }) {
   const when = moment(last.at);
   if (!last.terminal) return `It could not be started on ${when}: ${last.problem ?? "nobody knows why"}.`;
   const without = last.problem ? ` It went without your git secrets: ${last.problem}.` : "";
-  return `Started on ${when}.${without} How it went is only in its terminal.`;
+  const instead = last.backend_problem
+    ? ` It went without its backend: ${last.backend_problem}. If the script starts claude, ${ANY_LOGIN}.`
+    : "";
+  return `Started on ${when}.${without}${instead} How it went is only in its terminal.`;
 }
 
 function addSetUpSettings(place, path, mine) {

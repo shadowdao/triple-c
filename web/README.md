@@ -292,10 +292,11 @@ themselves. What a terminal gets is decided when it starts, by what its owner ma
   do that: it was not tried.
 - Claude Code may keep the last characters of an `ANTHROPIC_API_KEY` that the user approved in
   `~/.claude.json`, on the system's disk.
-- **A terminal always opens.** What does not go together or does not fit is withheld: all secrets of
-  a terminal can be 256 KiB together, git tokens 96 KiB, and one token 4 KiB. The user's own come
-  first, then the global ones, then a team's. `GET /api/systems/{id}/secrets` says which are withheld,
-  and why. If git cannot be set up, the answer to the new terminal says why. Only if old git tokens
+- **A secret never keeps a terminal from opening**, but for the last case here. (A backend does: see
+  [below](#backends-ollama-and-litellm-instead-of-claude).) What does not go together or does not fit
+  is withheld: all secrets of a terminal can be 256 KiB together, git tokens 96 KiB, and one token
+  4 KiB. The user's own come first, then the global ones, then a team's.
+  `GET /api/systems/{id}/secrets` says which are withheld, and why. If git cannot be set up, the answer to the new terminal says why. Only if old git tokens
   cannot be removed is a terminal refused, because a withdrawn one could be among them.
 - If another account on the system has taken `/dev/shm/triple-c-git`, git uses nothing from there, and
   terminals open without git tokens and say why. Only that account or root can remove it; a restart does.
@@ -312,6 +313,86 @@ another, with the `version` that this answer has, as `{"version": "…"}`: if so
 since, nothing runs, and the answer has status 409. Repositories that are there already are left alone.
 
 **How many secrets.** 200 of their own for each user, 500 for each team and 500 global ones.
+
+### Backends: Ollama and LiteLLM instead of Claude
+
+A backend is where Claude Code gets its answers from, if not from Claude. There are three kinds:
+
+| `kind` | What it is | Key |
+|---|---|---|
+| `ollama_cloud` | Ollama Cloud, always at `https://ollama.com` | required |
+| `ollama` | An Ollama server | optional |
+| `compatible` | LiteLLM, or another server that speaks the Anthropic API. One that speaks only OpenAI's does not work | optional |
+
+Each has the model that Claude Code asks for, and may have a smaller one for its side tasks. A backend is
+one user's own, a team's or for everybody. As with secrets, shared ones are for people who signed in in
+the last 7 days, and a team's are for its members.
+
+| Who | Own | A team's | Everybody's |
+|---|---|---|---|
+| A user | any kind | none | none |
+| A team's manager | any kind | Ollama Cloud only | none |
+| An admin | any kind | any kind | any kind |
+
+A server sees all prompts and code of those who use it, so only an admin names one for others.
+
+A system has a backend for its terminals, or Claude, and one terminal can be opened with another. What
+to know:
+
+- **Whoever can use a backend can read its key**: it is in the environment of the terminals. The key goes
+  only there, and only together with the address it was entered for. Whoever changes the address or the
+  kind must enter the key again or remove it.
+- A terminal keeps the backend that it was opened with. A change reaches only terminals opened after it.
+- With another backend than Claude, a terminal goes without the secrets that sign Claude in, and without
+  variables such as `ANTHROPIC_BASE_URL`, whoever they belong to. The full list is
+  `RESERVED_BY_BACKEND` in `server/src/injection.rs`. What programs on the system set by themselves,
+  such as `~/.claude/settings.json` or `~/.bashrc`, is not looked at.
+- If the backend was removed or is not for the user any more, Claude Code does not open in its place with
+  another one or with Claude: the user has to choose, or to sign in again if only that is too long ago.
+  Shells and the set-up terminal open without it, and say so. `claude` in such a shell uses whatever login
+  is on the system.
+- **Background sessions do not follow the terminal.** Claude Code runs those of `/background` and
+  `claude --bg` in one process for all terminals of a system, which keeps the environment of the terminal
+  that started it first, also its key and after it was closed. From a terminal with another address such a
+  session is refused. From one with the same address and another key it runs **with the first one's key**,
+  without a word. `claude daemon stop --any` ends the process, and the next one takes the environment of
+  its own terminal. Claude Code may propose to write `ANTHROPIC_BASE_URL` to `~/.claude/settings.json`: do
+  not, because that sends all terminals of the system there, also those with Claude.
+- The service never calls a backend itself, so it cannot say whether an address or key is right. The
+  address has to be reachable **from the system**, not from the service: `localhost` is the system itself.
+- With `http://` the key, prompts and code travel unencrypted. The list says so (`is_plain`), and whether
+  an address looks like one of a private network (`is_private`), which a system elsewhere cannot reach.
+- Claude Code adds `/v1/messages` to the address itself, so the address must not end in `/v1`.
+
+**On the pages.** People manage their own backends, and those of teams that they manage, under
+**Backends** in the menu of their account. Admins find those for everybody and for all teams under
+**Admin > Backends**. As soon as somebody can use one, there is a choice between Claude and the backends
+where they create a system, in its settings, and in "New terminal" for Claude Code. The list of terminals
+says which backend each was opened with.
+
+**If two people change a backend at once**, the page neither saves over nor removes what it has not shown,
+also if only the key is another one. In the API that is the `version` of a backend, which each change of it
+raises: `PUT` and `DELETE` with an older one in their body answer 409 and do nothing. Without a `version`
+nothing is compared.
+
+There can be 50 of their own for each user, 100 for each team and 100 for everybody. With `tcw` from
+[below](#block-a-user):
+
+```sh
+tcw "$TCW_URL/api/backends"
+tcw -X POST -H 'Content-Type: application/json' "$TCW_URL/api/backends" -d \
+    '{"scope": "global", "kind": "ollama", "name": "House", "address": "http://192.0.2.7:11434",
+      "model": "qwen3-coder", "small_model": null}'
+TCW_BACKEND=00000000-0000-0000-0000-000000000000    # the id from the answer
+TCW_SYSTEM=00000000-0000-0000-0000-000000000000     # the id from /api/systems, of your own
+tcw -X PUT -H 'Content-Type: application/json' "$TCW_URL/api/systems/$TCW_SYSTEM/backend" -d \
+    "{\"backend_id\": \"$TCW_BACKEND\"}"           # null for Claude
+tcw -X DELETE "$TCW_URL/api/backends/$TCW_BACKEND"
+```
+
+`PUT /api/backends/{id}` takes all fields of a new one but its scope. A `key` that is left out stays as it
+is, and `null` removes it. To keep a new key out of the shell's history and the list of processes, write
+the body to a file that only you can read and send it with `-d @file`.
 
 ### Block a user
 
@@ -357,11 +438,12 @@ are refused as `forbidden`. At the end, `unset TCW_COOKIE` and sign out on the p
 
 ### The page for admins
 
-Admins have a link **Admin** at the top of the page, which leads to `/admin`. It has three parts:
+Admins have a link **Admin** at the top of the page, which leads to `/admin`. It has four parts:
 
 - **Platforms**: how each is set up and used, whether Proxmox answers, what the last check found, and
   what needs a look. Platforms and their sizes are added, changed and deleted here.
 - **Limits**: what users may have, for everybody, for the members of a group and for one user.
+- **Backends**: those [for everybody and for teams](#backends-ollama-and-litellm-instead-of-claude).
 - **All systems**: whose they are and what they do, with *Stop*, *Delete* and *Forget*.
 
 Whoever is no admin is only told that the page is for admins: the API decides that, not the page. The

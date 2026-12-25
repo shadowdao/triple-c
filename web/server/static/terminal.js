@@ -342,7 +342,8 @@ async function ask(path, options = {}) {
     const isUnknown = [502, 504].includes(response.status) || (response.ok && answer === null);
     const isOwn = typeof answer?.error === "string";
     const message = isOwn ? answer.error : `the service answered ${response.status}`;
-    throw failure(message + when, response.status, isUnknown, isOwn);
+    const { code } = answer ?? {};
+    throw Object.assign(failure(message + when, response.status, isUnknown, isOwn), { code });
   }
   return answer;
 }
@@ -373,15 +374,15 @@ function kindName(kind) {
 }
 
 // The terminals of a system that is connected, and the form for a new one.
-// Returns what lists them again.
-function addTerminals(place, system) {
+// `latest` gives the system as it was seen last. Returns what lists them again.
+function addTerminals(place, system, latest) {
   const path = `/api/systems/${encodeURIComponent(system.id)}/terminals`;
-  const open = (id, kind, name) =>
+  const open = (id, kind, name, backend) =>
     mayLeave(() =>
       openTerminal(
         `${path}/${encodeURIComponent(id)}`,
         name ?? "Unnamed",
-        `${kindName(kind)} on ${system.name}`,
+        `${kindName(kind)}${withBackend(backend)} on ${system.name}`,
         system,
       ),
     );
@@ -395,16 +396,17 @@ function addTerminals(place, system) {
       if (!terminals || listing !== mine) return;
       rows.replaceChildren();
       if (terminals.length === 0) added(rows, "p", "No terminals.", "none");
-      for (const { id, kind, name, attached } of terminals) {
-        const row = addedButton(rows, "", "terminal-row", () => open(id, kind, name));
+      for (const { id, kind, name, backend, attached } of terminals) {
+        const row = addedButton(rows, "", "terminal-row", () => open(id, kind, name, backend));
         added(row, "span", name ?? "Unnamed", "name");
         // The spaces are for those who hear it.
         row.append(" ");
         added(row, "span", kindName(kind), "kind");
+        if (backend) added(row, "span", withBackend(backend), "with");
         row.append(" ");
         if (attached) added(row, "span", "Attached", "attached");
       }
-      if (!hasForm) addCreation(place, path, open, load);
+      if (!hasForm) addCreation(place, path, open, load, latest);
       hasForm = true;
     } catch (error) {
       rows.replaceChildren();
@@ -415,8 +417,12 @@ function addTerminals(place, system) {
   return load;
 }
 
+function withBackend(name) {
+  return name ? ` with ${name}` : "";
+}
+
 // A button, and the form it opens.
-function addCreation(place, path, open, load) {
+function addCreation(place, path, open, load, latest) {
   const form = document.createElement("form");
   const show = (isShown) => {
     form.hidden = !isShown;
@@ -425,7 +431,11 @@ function addCreation(place, path, open, load) {
   };
   const button = addedButton(place, "New terminal", "", () => {
     without.textContent = "";
+    // The last choice was for one terminal only.
+    backend.show(latest().backend?.id ?? null);
+    showBackend();
     show(true);
+    offerBackends();
   });
   const without = added(place, "p", "", "problem");
   without.role = "alert";
@@ -444,6 +454,19 @@ function addCreation(place, path, open, load) {
     radio.defaultChecked = kind === "claude";
     label.append(title);
   }
+  const backend = addBackendChoice(form);
+  // A shell has the system's, for a `claude` that somebody starts in it.
+  const isForClaude = () => new FormData(form).get("kind") === "claude";
+  const showBackend = () => {
+    backend.cell.hidden = !isForClaude() || !backend.isOffered();
+  };
+  kinds.addEventListener("change", showBackend);
+  // Some may have come or gone since the page has asked.
+  const offerBackends = async () => {
+    if (!(await readBackends().catch(() => null))) return;
+    backend.show();
+    showBackend();
+  };
   const label = added(form, "label", "", "name");
   added(label, "span", "Name");
   const input = added(label, "input", "");
@@ -461,21 +484,31 @@ function addCreation(place, path, open, load) {
     event.preventDefault();
     const mine = listing;
     const { kind, name } = Object.fromEntries(new FormData(form));
+    const wanted = { kind, name };
+    // What is seen there, also if the system has got another one meanwhile.
+    if (kind === "claude" && backend.isOffered()) wanted.backend = backend.value() ?? CLAUDE;
+    const nameOfBackend = kind === "claude" ? backend.name() : latest().backend?.name;
     problem.textContent = "";
     submit.disabled = true;
     submit.textContent = "Creating";
     try {
-      const created = await change("POST", path, { kind, name });
+      const created = await change("POST", path, wanted);
       // Not if the user has gone somewhere else meanwhile.
       if (listing !== mine) return;
       if (!created) return askToSignIn(problem);
-      if (!created.git_problem && !hasDraft()) return open(created.id, kind, name);
+      const { git_problem, backend_problem } = created;
+      if (!git_problem && !backend_problem && !hasDraft()) return open(created.id, kind, name, nameOfBackend);
       await load();
       form.reset();
       show(false);
-      if (!created.git_problem) return;
       // In the terminal nobody would read it.
-      without.textContent = `"${name}" was created, but without your git secrets: ${created.git_problem}.`;
+      without.textContent = [
+        git_problem && `"${name}" was created, but without your git secrets: ${git_problem}.`,
+        backend_problem &&
+          `"${name}" was created, but without its backend: ${backend_problem}. If you start claude in it, ${ANY_LOGIN}.`,
+      ]
+        .filter(Boolean)
+        .join(" ");
     } catch (error) {
       if (error.isUnknown) {
         problem.textContent = `It is not known whether the terminal was created: ${error.message}. Look whether it is in the list.`;
@@ -483,6 +516,7 @@ function addCreation(place, path, open, load) {
         return;
       }
       problem.textContent = `The terminal was not created: ${error.message}.`;
+      if (error.code === "backend_unavailable") await offerBackends();
     } finally {
       submit.disabled = false;
       submit.textContent = "Create terminal";

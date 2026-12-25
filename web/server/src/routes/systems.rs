@@ -19,6 +19,7 @@ use super::extract::{name, ApiJson, Id};
 use super::{commit_then, in_hex};
 use crate::activity::{self, Actor, Entry, Outcome};
 use crate::auth::{authorize_change, Access, CurrentUser};
+use crate::backends::{self, Backend};
 use crate::error::ApiError;
 use crate::hub::Hub;
 use crate::injection;
@@ -37,7 +38,7 @@ pub async fn list(
     user: CurrentUser,
 ) -> Result<Json<Value>, ApiError> {
     let systems = systems::list(&state.pool, &user, None).await?;
-    Ok(Json(describe(&state, systems).await?.into()))
+    Ok(Json(describe(&state, &user, systems).await?.into()))
 }
 
 pub async fn show(
@@ -49,7 +50,7 @@ pub async fn show(
     let systems = systems::list(&state.pool, &user, Some(system.id)).await?;
     // Before the rest, for the same reason as in `describe`.
     let set_up = went(&state, system.id).await?;
-    let mut shown = describe(&state, systems).await?;
+    let mut shown = describe(&state, &user, systems).await?;
     let mut shown = shown.pop().ok_or(ApiError::NotFound)?;
     // So that a page that follows one system needs no second question.
     shown["setup"] = set_up;
@@ -61,7 +62,11 @@ pub async fn show(
 }
 
 /// What an owner is told about these systems of theirs.
-async fn describe(state: &AppState, systems: Vec<Listed>) -> Result<Vec<Value>, ApiError> {
+async fn describe(
+    state: &AppState,
+    owner: &CurrentUser,
+    systems: Vec<Listed>,
+) -> Result<Vec<Value>, ApiError> {
     let ids: Vec<SystemId> = systems.iter().map(|system| system.id).collect();
     // The jobs first: one that ends in between has then left its result in the
     // machine, and not the other way round.
@@ -70,6 +75,15 @@ async fn describe(state: &AppState, systems: Vec<Listed>) -> Result<Vec<Value>, 
     let machines = machines::find_all(&state.pool, &ids).await?;
     let gone = deleted_meanwhile(state, &ids, &jobs, &machines).await?;
     let now = Utc::now();
+    let usable = match systems.iter().any(|system| system.backend_id.is_some()) {
+        true => backends::usable_by(&state.pool, owner.id, now, None).await?,
+        false => Vec::new(),
+    };
+    // No name if they cannot use it now: then it is not for them to see.
+    let backend = |id: Uuid| {
+        let found = usable.iter().find(|usable| usable.backend.id == id);
+        json!({ "id": id, "name": found.map(|usable| &usable.backend.name) })
+    };
     let there = systems.into_iter().filter(|one| !gone.contains(&one.id));
     let each = there.map(|system| {
         let connected = state.hub.is_connected(system.id);
@@ -87,6 +101,7 @@ async fn describe(state: &AppState, systems: Vec<Listed>) -> Result<Vec<Value>, 
             "is_lost": machine.is_some_and(|machine| is_lost(state, machine)),
             "size": machine.map(size),
             "platform": machine.map(|machine| &machine.platform_name),
+            "backend": system.backend_id.map(backend),
             "created_at": system.created_at.to_rfc3339(),
             "step": step.filter(|step| !step.is_empty()),
             "error": error(machine, job, finished.get(&system.id)),
@@ -205,6 +220,8 @@ pub struct New {
     size_id: Uuid,
     #[serde(default)]
     secret_ids: Vec<Uuid>,
+    /// Claude if there is none.
+    backend_id: Option<Uuid>,
     #[serde(default)]
     repos: Vec<Repo>,
     script: Option<String>,
@@ -224,6 +241,7 @@ pub async fn create(
     let user = authorize_change(&mut tx, &user, Access::SignedIn, None).await?;
     state.activity_limit.change(user.id, Instant::now())?;
     let chosen = injection::choose(&mut tx, user.id, &new.secret_ids, Utc::now()).await?;
+    let backend = find_backend(&mut tx, user.id, new.backend_id).await?;
     let unknown = || ApiError::Invalid("there is no such size".into());
     // One that is kept from the user is the same to them.
     let limits = limits::of(&mut *tx, user.id).await?;
@@ -245,6 +263,7 @@ pub async fn create(
     machines::add(&mut tx, system.id, &platform, &size).await?;
     injection::save(&mut tx, system.id, &chosen).await?;
     set_up.save(&mut tx, system.id).await?;
+    systems::set_backend(&mut tx, system.id, new.backend_id).await?;
     let actor = Actor::from(user);
     jobs::enqueue(
         &mut tx,
@@ -256,6 +275,10 @@ pub async fn create(
     .await?;
     if !chosen.is_empty() {
         activity::record(&mut tx, choice(actor.clone(), &system, &chosen)).await?;
+    }
+    if backend.is_some() {
+        let entry = choice_of_backend(actor.clone(), &system, backend.as_ref());
+        activity::record(&mut tx, entry).await?;
     }
     let entry = Entry {
         actor,
@@ -382,6 +405,61 @@ pub async fn choose_secrets(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// The backend with this id, if they may choose it now. `None` is Claude.
+async fn find_backend(
+    tx: &mut Transaction<'_, Postgres>,
+    owner: Uuid,
+    id: Option<Uuid>,
+) -> Result<Option<Backend>, ApiError> {
+    match id {
+        Some(id) => Ok(Some(backends::choose(tx, owner, id, Utc::now()).await?)),
+        None => Ok(None),
+    }
+}
+
+/// The entry about the backend of a system. Where its owner's code goes is for
+/// the log, and what they call their own backend is not.
+fn choice_of_backend(actor: Actor, system: &System, backend: Option<&Backend>) -> Entry {
+    Entry {
+        actor,
+        action: "set_system_backend",
+        target: Some(system.target()),
+        result: Outcome::Ok,
+        detail: json!({
+            "kind": backend.map_or("claude", |backend| backend.kind.as_str()),
+            "address": backend.map(|backend| &backend.address),
+        }),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChosenBackend {
+    /// `null` for Claude. It cannot be left out.
+    #[serde(deserialize_with = "Option::deserialize")]
+    backend_id: Option<Uuid>,
+}
+
+/// For the terminals that are opened from now on.
+pub async fn choose_backend(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Id(id): Id,
+    ApiJson(new): ApiJson<ChosenBackend>,
+) -> Result<StatusCode, ApiError> {
+    let context = "cannot choose a system's backend";
+    let mut tx = state.pool.begin().await.context(context)?;
+    let user = authorize_change(&mut tx, &user, Access::SignedIn, None).await?;
+    let system = systems::find(&mut *tx, &user, SystemId(id)).await?;
+    state.activity_limit.change(user.id, Instant::now())?;
+    let backend = find_backend(&mut tx, user.id, new.backend_id).await?;
+    systems::set_backend(&mut tx, system.id, new.backend_id).await?;
+    let entry = choice_of_backend(user.into(), &system, backend.as_ref());
+    activity::record(&mut tx, entry).await?;
+    tx.commit().await.context(context)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ChangedSetUp {
@@ -464,6 +542,7 @@ async fn went(state: &AppState, system: SystemId) -> Result<Value, ApiError> {
             "at": last.at.to_rfc3339(),
             "terminal": last.terminal,
             "problem": last.problem,
+            "backend_problem": last.backend_problem,
         })),
     }))
 }

@@ -2,9 +2,11 @@
 
 // The page for admins: the platforms, one of them with its settings and sizes
 // (#platform=ID, #platform=new), what users may have (#limits, #limits=ID,
-// #limits-group=GROUP), and the systems of everybody (#all-systems). The API decides who is an admin. What
-// Proxmox, users and the service say is put into the page as text only. The
-// helpers of terminal.js and manage.js are used here too.
+// #limits-group=GROUP), the backends for everybody and for teams (#backends,
+// #backend=ID, #new-backend=WHOSE), and the systems of everybody (#all-systems).
+// The API decides who is an admin. What Proxmox, users and the service say is put
+// into the page as text only. The helpers of terminal.js, manage.js and
+// backends.js are used here too.
 
 // Looks of its own count as use of the session, which would never end with them.
 // So there are some only while something is under way, and no more than these
@@ -243,31 +245,6 @@ function lookAgain() {
   return look();
 }
 
-// A place that is drawn anew when what it shows has changed, and only then. What
-// had the focus gets it back: by its `data-key`, since it is another one then.
-function addArea(parent, draw) {
-  const place = added(parent, "div", "");
-  let last = null;
-  return (...data) => {
-    const now = JSON.stringify(data);
-    if (now === last) return;
-    last = now;
-    const focused = place.contains(document.activeElement) ? document.activeElement : null;
-    place.replaceChildren();
-    draw(place, ...data);
-    if (!focused) return;
-    const keyed = [...place.querySelectorAll("[data-key]")];
-    const { key } = focused.dataset;
-    (keyed.find((one) => key && one.dataset.key === key) ?? element("title")).focus();
-  };
-}
-
-function addKeyed(place, text, className, key, onClick) {
-  const button = addedButton(place, text, className, onClick);
-  button.dataset.key = key;
-  return button;
-}
-
 // Names and values, as short as they are.
 function addFacts(place, facts) {
   const list = added(place, "dl", "", "left");
@@ -355,7 +332,7 @@ const fieldsOf = (form) => [...form.elements].filter((field) => field.matches("i
 // that there is one.
 function entered(form) {
   const each = (field) => {
-    if (field.type === "password") return field.value !== "";
+    if (field.classList.contains("secret")) return field.value !== "";
     return ["checkbox", "radio"].includes(field.type) ? field.checked : field.value;
   };
   return () => fieldsOf(form).map(each);
@@ -675,9 +652,9 @@ function addPlatformFields(form, platform) {
     isNew
       ? "As Proxmox showed it: user@realm!name=secret. It is stored encrypted and never shown again."
       : "Leave it empty to keep the one there is. With another URL or certificate it has to be entered again.",
-    // "off" is not heeded for a password. This keeps one from being filled in.
-    { type: "password", required: isNew, autocomplete: "new-password" },
+    { required: isNew },
   );
+  hideWhatIsIn(token);
   const keep = addChoice(proxmox, "checkbox", "Keep the present token", "The one that you entered last was not taken, or nobody knows whether it was.");
   const ca = addLines(
     proxmox,
@@ -1485,6 +1462,30 @@ function showLimitsOf(id) {
   return showView("Limits of a user", "#limits", load, draw);
 }
 
+// Backends for everybody and for teams
+
+async function loadSharedBackends() {
+  const found = await loadBackends(askAdmin);
+  // The service gives everybody those that they can use.
+  if (found && !found.isAdmin) throw failure(NO_ADMIN, 403, false, true);
+  return found;
+}
+
+function showBackends() {
+  const draw = (place) => addBackends(place, true, askAdmin, changeAsAdmin);
+  return showView("Backends", "#backends", loadSharedBackends, draw);
+}
+
+function showBackend(which) {
+  const draw = (place, found, mine) => {
+    const onSaved = () => go("#backends", true);
+    const where = added(place, "div", "");
+    addBackendPage(where, found, { ...which, isForAdmins: true }, mine, loadSharedBackends, changeAsAdmin, onSaved);
+    return () => {};
+  };
+  return showView("Backend", "#backends", loadSharedBackends, draw);
+}
+
 // The systems of everybody
 
 // What the service says of one that it has forgotten, until the page is left.
@@ -1620,6 +1621,9 @@ function showPart() {
   if (part === "platform" && id) return showPlatform(id);
   if (part === "limits-group" && id) return showLimitsOfGroup(id);
   if (part === "limits") return id ? showLimitsOf(id) : showLimits();
+  if (part === "backends") return showBackends();
+  if (part === "backend" && id) return showBackend({ id });
+  if (part === "new-backend" && id) return showBackend({ key: id });
   if (part === "all-systems") return showAllSystems();
   return showPlatforms();
 }
@@ -1652,7 +1656,7 @@ window.addEventListener("beforeunload", (event) => {
 });
 // A browser may keep the page as it is, to go back to it.
 window.addEventListener("pagehide", () => {
-  for (const field of document.querySelectorAll("input[type=password]")) {
+  for (const field of secretFields()) {
     if (field.value === "") continue;
     field.value = "";
     field.dispatchEvent(new Event("emptied"));
@@ -1668,6 +1672,7 @@ document.addEventListener("visibilitychange", () => {
 });
 
 // As in systems.js: whether each of the other scripts is there.
-const canRun = typeof element === "function" && typeof confirmFirst === "function";
+const canRun =
+  typeof element === "function" && typeof confirmFirst === "function" && typeof addBackends === "function";
 if (canRun) showPart();
 if (canRun && element("account").dataset.isReady) element("broken").remove();

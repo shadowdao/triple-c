@@ -81,6 +81,8 @@ in_a_browser! {
     what_is_shown_after_saving_is_what_was_saved
     a_change_during_a_check_is_checked_too
     the_form_asks_before_it_opens_a_platform_or_blocks_nothing
+    a_secret_is_typed_where_no_browser_keeps_it
+    the_menu_for_admins_fits_a_small_screen
 }
 
 /// The same with a user who is in groups.
@@ -129,6 +131,30 @@ async fn a_long_name_stays_where_it_belongs() {
 #[ignore = "needs a browser: run web/e2e/page/run.sh"]
 async fn a_users_page_says_where_the_limits_come_from() {
     browse_in_groups("a_users_page_says_where_the_limits_come_from").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a browser: run web/e2e/page/run.sh"]
+async fn a_shared_backend_is_added_changed_and_removed() {
+    browse_in_groups("a_shared_backend_is_added_changed_and_removed").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a browser: run web/e2e/page/run.sh"]
+async fn an_own_backend_is_added_and_used_for_a_new_terminal() {
+    browse_in_groups("an_own_backend_is_added_and_used_for_a_new_terminal").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a browser: run web/e2e/page/run.sh"]
+async fn a_systems_backend_is_chosen_and_another_for_one_terminal() {
+    browse_in_groups("a_systems_backend_is_chosen_and_another_for_one_terminal").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a browser: run web/e2e/page/run.sh"]
+async fn a_backend_that_is_gone_says_so_and_another_can_be_chosen() {
+    browse_in_groups("a_backend_that_is_gone_says_so_and_another_can_be_chosen").await;
 }
 
 /// The same with programs on the systems that wait for a sign-in to be finished.

@@ -54,6 +54,7 @@ use crate::agent::{AgentClient, AgentError, Attached, Output, TerminalOutput, MA
 use crate::auth::{authorize_change, session, Access, CurrentUser};
 use crate::error::ApiError;
 use crate::hub::TerminalRoom;
+use crate::injection::Choice;
 use crate::jobs::{self, JobKind};
 use crate::machines;
 use crate::serve::Place;
@@ -150,14 +151,22 @@ pub async fn list(
 pub struct New {
     kind: Kind,
     name: String,
+    /// The system's if absent.
+    #[serde(default)]
+    backend: Choice,
 }
 
 pub async fn create(
     State(state): State<AppState>,
     user: CurrentUser,
     Id(id): Id,
-    ApiJson(New { kind, name }): ApiJson<New>,
+    ApiJson(new): ApiJson<New>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let New {
+        kind,
+        name,
+        backend,
+    } = new;
     let system = systems::find(&state.pool, &user, SystemId(id)).await?;
     // Until it is ready its disk is new, and may be destroyed.
     let machine = machines::find(&state.pool, system.id).await?;
@@ -175,12 +184,14 @@ pub async fn create(
         let message = format!("there are already {MOST_PER_SYSTEM} terminals on this system");
         return Err(ApiError::Conflict(message));
     }
-    let git_problem = see_through(async move {
+    let (git_problem, backend_problem) = see_through(async move {
         let _turn = turn;
         let (actor, system) = authorize(&state, &user, system.id).await?;
         // What they may use now, and not a moment longer than it takes.
         let owner = system.owner_id;
-        let given = injection::for_terminal(&state, owner, system.id, Utc::now()).await?;
+        let now = Utc::now();
+        let given = injection::for_terminal(&state, owner, system.id, kind, backend, now).await?;
+        let backend_problem = given.backend_problem;
         let git_problem = git_access::sync(&agent, &given.git).await?;
         let created = terminals::create(&agent, terminal, kind, &name, &given).await;
         drop(given);
@@ -200,10 +211,14 @@ pub async fn create(
             return Err(error);
         }
         created?;
-        Ok(git_problem)
+        Ok((git_problem, backend_problem))
+    })
+    .await?;
+    let created = json!({
+        "id": terminal,
+        "git_problem": git_problem,
+        "backend_problem": backend_problem,
     });
-    let git_problem = git_problem.await?;
-    let created = json!({ "id": terminal, "git_problem": git_problem });
     Ok((StatusCode::CREATED, Json(created)))
 }
 

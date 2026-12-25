@@ -421,8 +421,13 @@ button[aria-disabled="true"] {
   overflow-wrap: anywhere;
 }
 
-.menu button {
+.menu button,
+.menu > .button {
   width: 100%;
+}
+
+.menu > .button {
+  margin-bottom: var(--space-2);
 }
 
 /* Where to get the browser extension, if the service says so. */
@@ -936,9 +941,10 @@ progress::-moz-progress-bar {
 
 #parts {
   display: flex;
-  gap: var(--space-1);
+  /* All of it is seen, also in large letters: nothing says that it scrolls. */
+  flex-wrap: wrap;
+  gap: 0 var(--space-1);
   margin-bottom: var(--space-6);
-  overflow-x: auto;
   border-bottom: 1px solid var(--border-color);
 }
 
@@ -982,6 +988,17 @@ progress::-moz-progress-bar {
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: var(--space-3) var(--space-4);
   width: 100%;
+}
+
+/* A choice of backends, with what there is to know about the chosen one. */
+.backend > p {
+  max-width: 65ch;
+  overflow-wrap: anywhere;
+}
+
+.backend .why,
+.row .why {
+  font-size: var(--text-small);
 }
 
 .pair > div {
@@ -1220,6 +1237,20 @@ ul.rows {
   grid-column: 2;
 }
 
+/* Which backend it was opened with, under its name. */
+.terminal-row:has(.with) {
+  padding-block: var(--space-2);
+}
+
+.terminal-row .with {
+  grid-column: 1 / -1;
+  grid-row: 2;
+  margin-top: calc(var(--space-1) - var(--space-4));
+  color: var(--text-secondary);
+  font-weight: 400;
+  overflow-wrap: anywhere;
+}
+
 .new-terminal {
   display: grid;
   gap: var(--space-4);
@@ -1434,6 +1465,11 @@ main:has(#terminal:not([hidden])) #notice:is([data-tone="ok"], [data-tone="busy"
 
   .end {
     padding-left: 0;
+  }
+
+  /* All in one line, if the letters are not large. */
+  #parts a {
+    padding: var(--space-2) var(--space-1);
   }
 
   .bar {

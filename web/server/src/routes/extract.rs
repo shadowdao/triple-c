@@ -2,11 +2,13 @@
 
 use std::collections::HashMap;
 
+use axum::body::{Body, Bytes};
 use axum::extract::rejection::JsonRejection;
-use axum::extract::{FromRequest, FromRequestParts, Path, Request};
+use axum::extract::{FromRequest, FromRequestParts, OptionalFromRequest, Path, Request};
 use axum::http::request::Parts;
 use axum::Json;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Deserializer};
 use uuid::Uuid;
 
 use crate::error::ApiError;
@@ -33,10 +35,31 @@ impl<S: Send + Sync, T: DeserializeOwned> FromRequest<S> for ApiJson<T> {
     type Rejection = ApiError;
 
     async fn from_request(request: Request, state: &S) -> Result<Self, ApiError> {
-        match Json::<T>::from_request(request, state).await {
+        match <Json<T> as FromRequest<S>>::from_request(request, state).await {
             Ok(Json(body)) => Ok(ApiJson(body)),
             Err(rejection) => Err(refused(&rejection)),
         }
+    }
+}
+
+/// Only a request with an empty body has none: one that cannot be read is refused,
+/// or what it asks for would be left out unnoticed.
+impl<S: Send + Sync, T: DeserializeOwned> OptionalFromRequest<S> for ApiJson<T> {
+    type Rejection = ApiError;
+
+    async fn from_request(request: Request, state: &S) -> Result<Option<Self>, ApiError> {
+        let (parts, body) = request.into_parts();
+        let whole = Request::from_parts(parts.clone(), body);
+        let body = Bytes::from_request(whole, state)
+            .await
+            .map_err(|_| ApiError::Invalid("the body cannot be read".into()))?;
+        if body.is_empty() {
+            return Ok(None);
+        }
+        let request = Request::from_parts(parts, Body::from(body));
+        <Self as FromRequest<S>>::from_request(request, state)
+            .await
+            .map(Some)
     }
 }
 
@@ -54,6 +77,14 @@ fn refused(rejection: &JsonRejection) -> ApiError {
     )
 }
 
+/// For a field that may be `null` or left out, which are not the same: with
+/// `default` beside it, `None` is one that was left out.
+pub fn present<'de, T: Deserialize<'de>, D: Deserializer<'de>>(
+    field: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(field).map(Some)
+}
+
 /// The parameters of a query string. Of two with one name, the last counts.
 pub fn parameters(query: Option<String>) -> HashMap<String, String> {
     url::form_urlencoded::parse(query.unwrap_or_default().as_bytes())
@@ -63,7 +94,7 @@ pub fn parameters(query: Option<String>) -> HashMap<String, String> {
 
 const MAX_NAME: usize = 100;
 
-/// The name of a team or a secret, without the spaces around it, so that two
+/// The name of a team, a secret or a backend, without the spaces around it, so that two
 /// names that look the same are the same.
 pub fn name(given: &str) -> Result<String, ApiError> {
     // Control characters stay, to be refused.

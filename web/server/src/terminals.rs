@@ -34,6 +34,10 @@ const SOCKET_PREFIX: &str = "triple-c-";
 const OUTER_TERM: &str = "TERM=xterm-256color";
 /// The tmux option that holds a terminal's name.
 const NAME_OPTION: &str = "@triple_c_name";
+/// And the one that holds the name of its backend, if that is not Claude.
+const BACKEND_OPTION: &str = "@triple_c_backend";
+/// The longest of those, in characters: as long as a backend's name can be.
+const MAX_BACKEND: usize = 100;
 /// How long each of the commands may take, but for attaching.
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(20);
 /// The most sessions and bytes of a listing that are read.
@@ -144,6 +148,9 @@ pub struct Terminal {
     pub created_at: DateTime<Utc>,
     /// Whether anybody is, from here or elsewhere.
     pub attached: bool,
+    /// What its backend was called when it was opened. `None` for Claude, or if
+    /// it was opened without the one that was chosen.
+    pub backend: Option<String>,
 }
 
 /// The terminals of a system.
@@ -177,7 +184,7 @@ pub async fn create(
     name: &str,
     given: &Injected,
 ) -> Result<(), AgentError> {
-    let command = create_command(id, kind, name);
+    let command = create_command(id, kind, name, given.backend.as_deref());
     match run(agent, command, &given.env).await?.exit_code {
         0 => Ok(()),
         _ => Err(AgentError::NotStarted),
@@ -239,20 +246,29 @@ fn tmux(id: TerminalId, arguments: &[&str]) -> Vec<String> {
     command
 }
 
-fn create_command(id: TerminalId, kind: Kind, name: &str) -> Vec<String> {
+fn create_command(id: TerminalId, kind: Kind, name: &str, backend: Option<&str>) -> Vec<String> {
     let start = ["-f", TMUX_CONF, "new-session", "-d", "-s", kind.as_str()];
     let mut command = tmux(id, &start);
     command.push("--".into());
     command.extend(kind.command());
-    if let Some(name) = clean_name(name) {
-        command.extend([";", "set-option", "-q", NAME_OPTION].map(String::from));
-        command.push(name);
+    let mut set = |option: &str, value: String| {
+        command.extend([";", "set-option", "-q", option].map(String::from));
+        command.push(value);
+    };
+    if let Some(name) = clean_name(name, MAX_NAME) {
+        set(NAME_OPTION, name);
+    }
+    if let Some(backend) = backend {
+        // Never none, which would say that it is Claude.
+        let name = clean_name(backend, MAX_BACKEND);
+        set(BACKEND_OPTION, name.unwrap_or_else(|| "?".into()));
     }
     command
 }
 
-/// Prints a line for each terminal: `id \t kind \t created \t attached \t name`.
-/// A socket whose server is gone answers nothing and is left out.
+/// Prints a line for each terminal: `id \t kind \t created \t attached \t
+/// backend \t name`. A socket whose server is gone answers nothing and is left
+/// out.
 fn list_command() -> Vec<String> {
     let script = format!(
         r#"d="${{TMUX_TMPDIR:-/tmp}}/tmux-$(id -u)"
@@ -260,7 +276,7 @@ command -v tmux >/dev/null 2>&1 || exit 0
 for s in "$d"/{SOCKET_PREFIX}*; do
   [ -S "$s" ] || continue
   n=${{s##*/}}
-  line=$(tmux -L "$n" display-message -p '#{{session_name}}	#{{session_created}}	#{{session_attached}}	#{{{NAME_OPTION}}}' 2>/dev/null) || continue
+  line=$(tmux -L "$n" display-message -p '#{{session_name}}	#{{session_created}}	#{{session_attached}}	#{{{BACKEND_OPTION}}}	#{{{NAME_OPTION}}}' 2>/dev/null) || continue
   printf '%s\t%s\n' "${{n#{SOCKET_PREFIX}}}" "$line"
 done
 exit 0"#
@@ -287,7 +303,7 @@ fn read_listing(listing: &str) -> Vec<Terminal> {
 }
 
 fn read_line(line: &str) -> Option<Terminal> {
-    let mut fields = line.splitn(5, '\t');
+    let mut fields = line.splitn(6, '\t');
     let key = fields.next()?;
     // Only as this service writes them.
     let id = Uuid::parse_str(key)
@@ -299,21 +315,18 @@ fn read_line(line: &str) -> Option<Terminal> {
     Some(Terminal {
         id: TerminalId(id),
         kind,
-        name: clean_name(fields.next()?),
+        backend: clean_name(fields.next()?, MAX_BACKEND),
+        name: clean_name(fields.next()?, MAX_NAME),
         created_at: DateTime::from_timestamp(created.into(), 0)?,
         attached: clients > 0,
     })
 }
 
-/// A name without control characters, no longer than [`MAX_NAME`], and
-/// without a `;` or `\` at its end: tmux takes an argument that ends in `;`
-/// for the end of a command.
-fn clean_name(name: &str) -> Option<String> {
-    let name: String = name
-        .chars()
-        .filter(|c| !c.is_control())
-        .take(MAX_NAME)
-        .collect();
+/// A name without control characters, no longer than `max`, and without a `;`
+/// or `\` at its end: tmux takes an argument that ends in `;` for the end of a
+/// command.
+fn clean_name(name: &str, max: usize) -> Option<String> {
+    let name: String = name.chars().filter(|c| !c.is_control()).take(max).collect();
     let is_end = |c: char| c == ';' || c == '\\' || c.is_whitespace();
     let name = name.trim_start().trim_end_matches(is_end);
     (!name.is_empty()).then(|| name.to_owned())
@@ -390,20 +403,24 @@ mod tests {
             (";", None),
             (" \t", None),
         ] {
-            assert_eq!(clean_name(name).as_deref(), expected, "{name:?}");
+            assert_eq!(clean_name(name, MAX_NAME).as_deref(), expected, "{name:?}");
         }
-        assert_eq!(clean_name(&"é".repeat(81)), Some("é".repeat(80)));
+        assert_eq!(clean_name(&"é".repeat(81), MAX_NAME), Some("é".repeat(80)));
     }
 
     #[test]
     fn no_argument_but_the_separator_ends_in_a_semicolon() {
         let id = TerminalId(Uuid::from_u128(1));
         for kind in Kind::ALL {
-            let command = create_command(id, kind, "x;");
+            let command = create_command(id, kind, "x;", Some("y;"));
             let ends = command.iter().filter(|word| word.ends_with(';'));
-            assert_eq!(ends.collect::<Vec<_>>(), [";"]);
-            let command = create_command(id, kind, ";");
+            assert_eq!(ends.collect::<Vec<_>>(), [";", ";"]);
+            let command = create_command(id, kind, ";", None);
             assert!(!command.contains(&NAME_OPTION.to_string()));
+            assert!(!command.contains(&BACKEND_OPTION.to_string()));
+            // It must not pass for Claude.
+            let command = create_command(id, kind, "x", Some(";"));
+            assert_eq!(command[command.len() - 2..], [BACKEND_OPTION, "?"]);
         }
     }
 

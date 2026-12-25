@@ -33,6 +33,7 @@ async fn the_page_and_its_script_are_served_with_their_types() {
         ("/terminal", "text/html; charset=utf-8"),
         ("/terminal.js", "text/javascript; charset=utf-8"),
         ("/manage.js", "text/javascript; charset=utf-8"),
+        ("/backends.js", "text/javascript; charset=utf-8"),
         ("/systems.js", "text/javascript; charset=utf-8"),
         ("/sign-in.js", "text/javascript; charset=utf-8"),
         ("/finish", "text/html; charset=utf-8"),
@@ -136,6 +137,7 @@ async fn the_pages_need_nothing_from_elsewhere() {
         "/terminal",
         "/terminal.js",
         "/manage.js",
+        "/backends.js",
         "/systems.js",
         "/sign-in.js",
         "/finish",
@@ -161,6 +163,7 @@ async fn the_scripts_make_no_html() {
         "/shell.js",
         "/terminal.js",
         "/manage.js",
+        "/backends.js",
         "/systems.js",
         "/sign-in.js",
         "/finish.js",
@@ -272,6 +275,7 @@ async fn only_the_terminal_page_allows_inline_styles_and_none_inline_scripts() {
         "/terminal",
         "/terminal.js",
         "/manage.js",
+        "/backends.js",
         "/systems.js",
         "/sign-in.js",
         "/finish",
@@ -315,6 +319,7 @@ async fn the_terminal_page_has_its_scripts_and_nothing_inline() {
         "/terminal.js",
         "/manage.js",
         "/sign-in.js",
+        "/backends.js",
         "/systems.js",
     ];
     assert_eq!(page.matches("<script").count(), scripts.len());
@@ -394,7 +399,13 @@ async fn the_admin_page_has_its_scripts_and_nothing_inline() {
     let page = get("/admin").await;
     let page = page.text();
     assert!(has_nothing_inline(page));
-    let scripts = ["/shell.js", "/terminal.js", "/manage.js", "/admin.js"];
+    let scripts = [
+        "/shell.js",
+        "/terminal.js",
+        "/manage.js",
+        "/backends.js",
+        "/admin.js",
+    ];
     assert_eq!(page.matches("<script").count(), scripts.len());
     for script in scripts {
         let tag = format!(r#"<script src="{script}" defer></script>"#);

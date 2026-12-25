@@ -1,7 +1,8 @@
 "use strict";
 
 // The list of the user's systems, and which part of the page is shown: the list,
-// creating a system (#new), or the settings of one (#system=ID). As in the other
+// creating a system (#new), the settings of one (#system=ID), or the user's
+// backends (#backends, #backend=ID, #new-backend=WHOSE). As in the other
 // scripts, all that comes from the service is put into the page as text only.
 
 // How often what is shown is looked at again: while something is under way, and
@@ -74,7 +75,7 @@ function follow(mine, look, show, isBusy) {
 
 function planLook() {
   clearTimeout(nextLook);
-  if (!following || listing !== following.mine || document.hidden) return;
+  if (!following || listing !== following.mine || document.hidden || following.isStill) return;
   const { failures, isSoon } = following;
   const usual = isSoon ? SOON : LATER;
   const wait = failures > 0 ? Math.min(LATER, SOON * 2 ** (failures - 1)) : usual;
@@ -118,7 +119,7 @@ async function showNow(mine) {
     if (listing !== mine.mine) return;
     if (isGone(error)) return showGone();
     mine.failures += 1;
-    const text = `What you see may be old: ${error.message}. It is tried again.`;
+    const text = `What you see may be old: ${error.message}.${mine.isStill ? "" : " It is tried again."}`;
     // Or it would be read out each time.
     if (element("status").textContent !== text) say(text, "wait");
   }
@@ -312,7 +313,7 @@ function addSystem(place, first, heading = null) {
     } else if (wasAway) {
       listAgain();
     } else if (!listAgain) {
-      listAgain = addTerminals(terminals, system);
+      listAgain = addTerminals(terminals, system, () => latest);
     } else if (lastStep === "set_up" && system.step === null) {
       // There is one more.
       listAgain();
@@ -373,6 +374,9 @@ async function showList() {
   const mine = begin("Systems", true);
   say("Loading your systems.", "busy");
   try {
+    // For the forms for a new terminal, which ask again. Nothing waits for it, and
+    // it is asked once only: it counts as use of the session.
+    readBackends().catch(() => null);
     const systems = await lookAtList();
     if (listing !== mine || !systems) return;
     say("");
@@ -387,6 +391,38 @@ async function showList() {
     addAttention(attention, mine);
   } catch (error) {
     if (listing === mine) say(`The systems cannot be listed: ${error.message}.`, "stop");
+  }
+}
+
+// The user's backends
+
+async function showBackends() {
+  const mine = begin("Backends");
+  say("Loading.", "busy");
+  try {
+    const found = await loadBackends();
+    if (listing !== mine || !found) return;
+    say("");
+    const show = addBackends(element("systems"), false, ask, change);
+    show(found);
+    // Only after something that somebody does here: it counts as use of the session.
+    follow(mine, () => loadBackends(), show, () => false);
+    following.isStill = true;
+  } catch (error) {
+    if (listing === mine) say(`The backends cannot be listed: ${error.message}.`, "stop");
+  }
+}
+
+async function showBackend(which) {
+  const mine = begin("Backend");
+  say("Loading.", "busy");
+  try {
+    const found = await loadBackends();
+    if (listing !== mine || !found) return;
+    say("");
+    addBackendPage(element("systems"), found, which, mine, loadBackends, change, () => go("#backends", true));
+  } catch (error) {
+    if (listing === mine) say(`This page cannot be loaded: ${error.message}.`, "stop");
   }
 }
 
@@ -484,8 +520,19 @@ function goToList() {
   return list;
 }
 
+function go(hash, isInstead = false) {
+  if (isInstead) history.replaceState(null, "", hash);
+  else history.pushState(null, "", hash);
+  const shown = showPart();
+  element("title").focus();
+  return shown;
+}
+
 function showPart() {
   const part = location.hash.slice(1);
+  if (part === "backends") return showBackends();
+  if (part.startsWith("backend=")) return showBackend({ id: part.slice("backend=".length) });
+  if (part.startsWith("new-backend=")) return showBackend({ key: part.slice("new-backend=".length) });
   if (part === "new") return showCreation();
   if (part.startsWith("system=")) return showSettings(part.slice("system=".length));
   return showList();
@@ -525,6 +572,11 @@ document.addEventListener("visibilitychange", () => {
   else lookAgain();
 });
 
+// A browser may keep the page as it is, to go back to it.
+window.addEventListener("pagehide", () => {
+  for (const field of secretFields()) field.value = "";
+});
+
 // Signed in again in another window, and this one was seen all the time.
 window.addEventListener("focus", () => isSignedOut() && lookAgain());
 
@@ -535,6 +587,7 @@ const canRun =
   typeof Terminal === "function" &&
   typeof FitAddon === "object" &&
   typeof addSettings === "function" &&
+  typeof addBackendChoice === "function" &&
   typeof askForAddress === "function";
 if (canRun) showPart();
 if (canRun && element("account").dataset.isReady) element("broken").remove();

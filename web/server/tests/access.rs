@@ -72,11 +72,12 @@ fn routes() -> Vec<Route> {
     routes
 }
 
-/// An object of `owner` for the object route `path`: its URL, and a body the
+/// An object of `owner` for the object route `method path`: its URL, and a body the
 /// route accepts. A system is there until the last thing returned is dropped.
 /// Every object route needs an arm here.
 async fn fixture_for(
     state: &AppState,
+    method: &Method,
     path: &str,
     owner: Uuid,
 ) -> (String, Value, Option<Registration>) {
@@ -129,6 +130,7 @@ async fn fixture_for(
         "/api/systems/{id}"
         | "/api/systems/{id}/disconnect"
         | "/api/systems/{id}/secrets"
+        | "/api/systems/{id}/backend"
         | "/api/systems/{id}/setup"
         | "/api/admin/systems/{id}"
         | "/api/admin/systems/{id}/stop"
@@ -138,6 +140,7 @@ async fn fixture_for(
             let system = add_system(pool, owner, &name).await;
             let body = match path {
                 "/api/systems/{id}/secrets" => json!({ "secret_ids": [], "version": NO_SECRETS }),
+                "/api/systems/{id}/backend" => json!({ "backend_id": null }),
                 "/api/systems/{id}/setup" => {
                     json!({ "repos": [], "script": "make", "version": NO_SET_UP })
                 }
@@ -164,6 +167,26 @@ async fn fixture_for(
             .await
             .unwrap();
             let body = json!({ "name": "renamed" });
+            (path.replace("{id}", &id.to_string()), body)
+        }
+        "/api/backends/{id}" => {
+            let id = Uuid::new_v4();
+            sqlx::query(
+                "INSERT INTO backends (id, scope, user_id, kind, name, address, model)
+                 VALUES ($1, 'user', $2, 'ollama', 'old', 'http://127.0.0.1:1', 'm')",
+            )
+            .bind(id)
+            .bind(owner)
+            .execute(pool)
+            .await
+            .unwrap();
+            let body = match *method {
+                Method::DELETE => json!({}),
+                _ => json!({
+                    "kind": "ollama", "name": "new", "address": "http://127.0.0.1:1",
+                    "model": "m", "small_model": null,
+                }),
+            };
             (path.replace("{id}", &id.to_string()), body)
         }
         _ => panic!("no fixture for {path}: add one, so that its ownership check is tested"),
@@ -297,7 +320,7 @@ async fn every_object_route_hides_other_peoples_objects() {
 
     for route in routes().into_iter().filter(|route| route.object) {
         let name = format!("{} {}", route.method, route.path);
-        let (url, body, _live) = fixture_for(&state, route.path, a).await;
+        let (url, body, _live) = fixture_for(&state, &route.method, route.path, a).await;
         let by_a = Client::signed_in(&router, &pool, a).await;
         let by_b = Client::signed_in(&router, &pool, b).await;
 
@@ -338,6 +361,10 @@ fn body_for(method: &Method, path: &str) -> Value {
             let value = json!({ "env": { "variable": "NOTE", "value": "a" } });
             json!({ "scope": "user", "name": "New", "value": value })
         }
+        ("POST", "/api/backends") => json!({
+            "scope": "user", "kind": "ollama", "name": "New", "address": "http://127.0.0.1:1",
+            "model": "m",
+        }),
         ("POST", "/api/systems") => json!({ "name": "new", "size_id": Uuid::new_v4() }),
         ("POST" | "PUT", "/api/platforms" | "/api/platforms/{id}") => json!({
             "name": "New", "url": "https://127.0.0.1:1", "node": "pve", "pool": "tcw",
@@ -388,7 +415,7 @@ async fn every_change_is_limited() {
             // Of theirs, and another each time, since it may be gone then.
             let names_a_system = route.path.starts_with("/api/admin/systems/{id}");
             let (url, body, _live) = match route.object || names_a_system {
-                true => fixture_for(&state, route.path, user).await,
+                true => fixture_for(&state, &route.method, route.path, user).await,
                 false => {
                     let body = body_for(&route.method, route.path);
                     (any_url(route.path), body, None)

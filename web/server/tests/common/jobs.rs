@@ -110,9 +110,14 @@ impl Worker {
     pub fn start(pool: &PgPool, work: Arc<dyn Work>, timing: JobTiming) -> Worker {
         let stopping = CancellationToken::new();
         let wake = Arc::new(Notify::new());
-        // The worker makes connections of its own, with these options.
-        let name = uuid::Uuid::new_v4().to_string();
-        let options = (*pool.connect_options()).clone().application_name(&name);
+        // The worker makes connections of its own, with these options. They are
+        // still known as this test's: see `wait_for_blocked`.
+        let options = (*pool.connect_options()).clone();
+        let test = options.get_application_name().unwrap_or_default();
+        // PostgreSQL keeps no more than 63 bytes.
+        let number = uuid::Uuid::new_v4().as_fields().0;
+        let name = format!("{test}-{number:08x}");
+        let options = options.application_name(&name);
         let named = PgPoolOptions::new().connect_lazy_with(options);
         let run = jobs::work(named, work, wake, timing, stopping.clone());
         Worker {

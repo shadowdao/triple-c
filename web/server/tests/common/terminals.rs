@@ -45,6 +45,8 @@ const SOCKET_BUFFER: u32 = 16 * 1024;
 pub struct Session {
     pub kind: String,
     pub name: String,
+    /// What its backend is called, if it is not Claude.
+    pub backend: Option<String>,
     /// The command it runs.
     pub inner: Vec<String>,
     /// What it was given when it started.
@@ -149,6 +151,7 @@ impl Fake {
         let session = Session {
             kind: "bash".into(),
             name: "work".into(),
+            backend: None,
             inner: Vec::new(),
             env: Vec::new(),
             typed: Vec::new(),
@@ -257,10 +260,12 @@ impl Fake {
                 let Session {
                     kind,
                     name,
+                    backend,
                     clients,
                     ..
                 } = session;
-                format!("{key}\t{kind}\t1766500000\t{clients}\t{name}\n")
+                let backend = backend.as_deref().unwrap_or_default();
+                format!("{key}\t{kind}\t1766500000\t{clients}\t{backend}\t{name}\n")
             };
             let truth = || tmux.sessions.iter().map(line).collect();
             return (tmux.listing.clone().unwrap_or_else(truth), 0);
@@ -272,12 +277,17 @@ impl Fake {
         match rest {
             ["-f", "/etc/triple-c/tmux.conf", "new-session", "-d", "-s", kind, "--", inner @ ..] => {
                 let end = inner.iter().position(|word| *word == ";").unwrap();
-                let ["set-option", "-q", "@triple_c_name", name] = inner[end + 1..] else {
-                    panic!("{inner:?}")
+                let (name, backend) = match inner[end + 1..] {
+                    ["set-option", "-q", "@triple_c_name", name] => (name, None),
+                    ["set-option", "-q", "@triple_c_name", name, ";", "set-option", "-q", "@triple_c_backend", backend] => {
+                        (name, Some(backend.to_owned()))
+                    }
+                    _ => panic!("{inner:?}"),
                 };
                 let session = Session {
                     kind: kind.to_string(),
                     name: name.into(),
+                    backend,
                     inner: inner[..end].iter().map(|word| word.to_string()).collect(),
                     env: env.to_vec(),
                     typed: Vec::new(),

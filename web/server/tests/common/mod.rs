@@ -71,7 +71,9 @@ pub async fn test_db() -> PgPool {
 
     let mut url = url::Url::parse(&base).expect("the test database URL is not a URL");
     url.query_pairs_mut()
-        .append_pair("options[search_path]", &schema);
+        .append_pair("options[search_path]", &schema)
+        // Whose connections these are, for `wait_for_blocked`.
+        .append_pair("application_name", &schema);
     triple_c_web::db::connect(url.as_str())
         .await
         .expect("cannot migrate the test schema")
@@ -149,7 +151,8 @@ pub async fn add_user(pool: &PgPool, name: &str, is_admin: bool, groups: &[&str]
 
 /// Waits until `count` connections wait, directly or not, for the connection
 /// with process id `holder`. Notes that a machine is there do not count: they
-/// come at any time, on a slow machine also in the middle of a test.
+/// come at any time, on a slow machine also in the middle of a test. Nor do the
+/// connections of other tests: some locks are the same for all of a database.
 pub async fn wait_for_blocked(pool: &PgPool, holder: i32, count: i64) {
     let waiting = async {
         loop {
@@ -161,7 +164,9 @@ pub async fn wait_for_blocked(pool: &PgPool, holder: i32, count: i64) {
                      WHERE held.pid = ANY(pg_blocking_pids(a.pid))
                          AND a.query NOT LIKE 'UPDATE credentials SET last_seen_at = %'
                  )
-                 SELECT count(*) - 1 FROM held",
+                 SELECT count(*) FROM held JOIN pg_stat_activity a USING (pid)
+                 WHERE pid != $1
+                     AND starts_with(a.application_name, current_setting('application_name'))",
             )
             .bind(holder)
             .fetch_one(pool)

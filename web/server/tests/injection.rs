@@ -5,8 +5,9 @@ use axum::http::{Method, StatusCode};
 use chrono::{DateTime, TimeDelta, Utc};
 use serde_json::{json, Value};
 use triple_c_web::error::ApiError;
-use triple_c_web::injection;
+use triple_c_web::injection::{self, Choice};
 use triple_c_web::systems::SystemId;
+use triple_c_web::terminals::Kind;
 use uuid::Uuid;
 
 mod common;
@@ -260,7 +261,8 @@ async fn seven_days_without_a_sign_in_withhold_shared_ones() {
         (last + week - TimeDelta::seconds(1), 3),
         (last + week + TimeDelta::seconds(1), 1),
     ] {
-        let given = injection::for_terminal(state, ann, system, at).await;
+        let given =
+            injection::for_terminal(state, ann, system, Kind::Bash, Choice::OfSystem, at).await;
         let given = given.unwrap();
         assert_eq!(given.env.len(), count);
         let withheld: Vec<Uuid> = given.withheld.iter().map(|w| w.secret).collect();
@@ -283,14 +285,17 @@ async fn nobody_else_and_no_blocked_owner_is_given_anything() {
     let (state, ann, system) = (&world.setup.state, world.setup.ann, world.setup.system);
     let bob = add_user(&state.pool, "bob", false, &[]).await;
     let now = Utc::now();
-    let of_bob = injection::for_terminal(state, bob, system, now).await;
+    let of_bob =
+        injection::for_terminal(state, bob, system, Kind::Bash, Choice::OfSystem, now).await;
     assert!(matches!(of_bob, Err(ApiError::NotFound)), "{of_bob:?}");
     let nowhere = SystemId(Uuid::new_v4());
-    let nowhere = injection::for_terminal(state, ann, nowhere, now).await;
+    let nowhere =
+        injection::for_terminal(state, ann, nowhere, Kind::Bash, Choice::OfSystem, now).await;
     assert!(matches!(nowhere, Err(ApiError::NotFound)));
 
     world.sql("UPDATE users SET blocked = true").await;
-    let blocked = injection::for_terminal(state, ann, system, now).await;
+    let blocked =
+        injection::for_terminal(state, ann, system, Kind::Bash, Choice::OfSystem, now).await;
     assert!(matches!(blocked, Err(ApiError::Forbidden)), "{blocked:?}");
     world.setup.finish().await;
 }
@@ -385,7 +390,8 @@ async fn a_value_that_is_not_the_one_that_was_judged_is_not_given() {
         .sql(r#"UPDATE secrets SET meta = '{"variable": "GOOD"}'"#)
         .await;
     let (state, ann, system) = (&world.setup.state, world.setup.ann, world.setup.system);
-    let given = injection::for_terminal(state, ann, system, Utc::now()).await;
+    let given =
+        injection::for_terminal(state, ann, system, Kind::Bash, Choice::OfSystem, Utc::now()).await;
     let given = given.unwrap();
     assert!(given.env.is_empty(), "{given:?}");
     assert_eq!(given.withheld.len(), 1);
@@ -744,8 +750,17 @@ async fn four_terminals_with_many_secrets_start_at_a_time() {
             .unwrap();
         systems.push((user, system));
     }
-    let given =
-        async |(user, system)| injection::for_terminal(state, user, system, Utc::now()).await;
+    let given = async |(user, system)| {
+        injection::for_terminal(
+            state,
+            user,
+            system,
+            Kind::Bash,
+            Choice::OfSystem,
+            Utc::now(),
+        )
+        .await
+    };
     let mut held = Vec::new();
     for one in &systems[..4] {
         held.push(given(*one).await.unwrap());
@@ -765,7 +780,16 @@ async fn a_user_starts_one_terminal_with_many_secrets_at_a_time() {
     let small = world.own("small", env("SMALL", "x")).await;
     world.chooses(&[id]).await;
     let state = &world.setup.state;
-    let given = || injection::for_terminal(state, world.setup.ann, world.setup.system, Utc::now());
+    let given = || {
+        injection::for_terminal(
+            state,
+            world.setup.ann,
+            world.setup.system,
+            Kind::Bash,
+            Choice::OfSystem,
+            Utc::now(),
+        )
+    };
     let first = given().await.unwrap();
     let second = given().await;
     assert!(matches!(second, Err(ApiError::Busy(_))), "{second:?}");

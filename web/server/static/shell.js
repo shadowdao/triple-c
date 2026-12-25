@@ -192,6 +192,10 @@
       if (!account.contains(target)) account.open = false;
     });
   }
+  // What it leads to may be a part of this page.
+  account.addEventListener("click", ({ target }) => {
+    if (target.closest("a")) account.open = false;
+  });
   const offer = document.createElement("p");
   offer.className = "extension";
   document.getElementById("me").after(offer);

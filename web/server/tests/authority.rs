@@ -128,9 +128,9 @@ fn changes(
     admin: Uuid,
     user: Uuid,
     team: Uuid,
-    secret: Uuid,
+    (secret, backend): (Uuid, Uuid),
     (platform, size): (Uuid, Uuid),
-) -> [(Method, String, &'static str); 22] {
+) -> [(Method, String, &'static str); 25] {
     let blocked = |id| format!("/api/users/{id}/blocked");
     let end = |id| format!("/api/users/{id}/end-sessions");
     [
@@ -158,6 +158,14 @@ fn changes(
             r#"{"name": "New"}"#,
         ),
         (Method::DELETE, format!("/api/secrets/{secret}"), ""),
+        (Method::POST, "/api/backends".into(), NEW_BACKEND),
+        (
+            Method::PUT,
+            format!("/api/backends/{backend}"),
+            r#"{"kind": "ollama", "name": "New", "address": "http://127.0.0.1:1", "model": "m",
+                "small_model": null}"#,
+        ),
+        (Method::DELETE, format!("/api/backends/{backend}"), ""),
         (Method::POST, "/api/platforms".into(), PLATFORM),
         (Method::PUT, format!("/api/platforms/{platform}"), PLATFORM),
         (Method::DELETE, format!("/api/platforms/{platform}"), ""),
@@ -192,6 +200,9 @@ async fn limits(pool: &PgPool) -> Vec<(Option<Uuid>, i32)> {
         .await
         .unwrap()
 }
+
+const NEW_BACKEND: &str = r#"{"scope": "global", "kind": "ollama", "name": "New",
+    "address": "http://127.0.0.1:1", "model": "m"}"#;
 
 /// Where nothing listens.
 const PLATFORM: &str = r#"{"name": "New", "url": "https://127.0.0.1:1",
@@ -237,7 +248,7 @@ async fn platforms(pool: &PgPool) -> Vec<(String, bool)> {
 #[tokio::test]
 async fn a_change_needs_authority_when_it_is_made() {
     for (lose, status) in LOSSES {
-        for index in 0..22 {
+        for index in 0..25 {
             let pool = common::test_db().await;
             let router = router(common::state(pool.clone()));
             let admin = add_user(&pool, "root", true, &["admins"]).await;
@@ -251,6 +262,7 @@ async fn a_change_needs_authority_when_it_is_made() {
                 .await
                 .unwrap();
             let secret = add_secret(&pool, None, None).await;
+            let backend = add_backend(&pool, None, None).await;
             let platform = add_platform(&pool).await;
             sqlx::query("INSERT INTO limits VALUES ($1, 1, 1, 1, 1, NULL)")
                 .bind(user)
@@ -261,7 +273,8 @@ async fn a_change_needs_authority_when_it_is_made() {
                 .execute(&pool)
                 .await
                 .unwrap();
-            let (method, path, body) = changes(admin, user, team, secret, platform)[index].clone();
+            let (method, path, body) =
+                changes(admin, user, team, (secret, backend), platform)[index].clone();
             let what = format!("{lose}: {method} {path} {body}");
 
             let pending = Pending::start(&router, &by_admin, method, path).await;
@@ -285,6 +298,7 @@ async fn a_change_needs_authority_when_it_is_made() {
                 .unwrap();
             assert_eq!(teams, ["Dev"], "{what}");
             assert_eq!(secrets(&pool).await, ["old"], "{what}");
+            assert_eq!(backends(&pool).await, ["old"], "{what}");
             let old = ("old".to_owned(), false);
             assert_eq!(platforms(&pool).await, [old.clone(), old], "{what}");
             assert_eq!(limits(&pool).await, [(Some(user), 1), (None, 3)], "{what}");
@@ -319,6 +333,37 @@ async fn add_secret(pool: &PgPool, team: Option<Uuid>, user: Option<Uuid>) -> Uu
     .await
     .unwrap();
     id
+}
+
+/// A backend of the team, of the user, or else a global one, as a manager may
+/// have it.
+async fn add_backend(pool: &PgPool, team: Option<Uuid>, user: Option<Uuid>) -> Uuid {
+    let scope = match (team, user) {
+        (Some(_), _) => "team",
+        (_, Some(_)) => "user",
+        _ => "global",
+    };
+    let id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO backends (id, scope, team_id, user_id, kind, name, address, model, sealed)
+         VALUES ($1, $2, $3, $4, 'ollama_cloud', 'old', 'https://ollama.com', 'm', '\\x01')",
+    )
+    .bind(id)
+    .bind(scope)
+    .bind(team)
+    .bind(user)
+    .execute(pool)
+    .await
+    .unwrap();
+    id
+}
+
+/// The names of all backends.
+async fn backends(pool: &PgPool) -> Vec<String> {
+    sqlx::query_scalar("SELECT name FROM backends ORDER BY name")
+        .fetch_all(pool)
+        .await
+        .unwrap()
 }
 
 /// The names of all secrets.
@@ -361,10 +406,12 @@ async fn a_change_to_a_secret_needs_authority_when_it_is_made() {
             .execute(&pool)
             .await
             .unwrap();
-            let id = match is_team {
-                true => add_secret(&pool, Some(team), None).await,
-                false => add_secret(&pool, None, Some(lea)).await,
+            let (team_of, user_of) = match is_team {
+                true => (Some(team), None),
+                false => (None, Some(lea)),
             };
+            let id = add_secret(&pool, team_of, user_of).await;
+            let backend = add_backend(&pool, team_of, user_of).await;
             let value = json!({ "env": { "variable": "A_TOKEN", "value": "a" } });
             let (path, body) = match (&method, is_team) {
                 (&Method::POST, true) => (
@@ -380,7 +427,7 @@ async fn a_change_to_a_secret_needs_authority_when_it_is_made() {
             let what = format!("{lose}: {method} {path}");
             let client = Client::signed_in(&router, &pool, lea).await;
 
-            let pending = Pending::start(&router, &client, method, path).await;
+            let pending = Pending::start(&router, &client, method.clone(), path).await;
             sqlx::query(sqlx::AssertSqlSafe(lose.to_owned()))
                 .execute(&pool)
                 .await
@@ -389,6 +436,38 @@ async fn a_change_to_a_secret_needs_authority_when_it_is_made() {
 
             assert_eq!(reply.status, status, "{what}: {}", reply.text());
             assert_eq!(secrets(&pool).await, ["old"], "{what}");
+            assert_eq!(count(&pool, "activity").await, 0, "{what}");
+
+            // The same for a backend.
+            let again = "UPDATE users SET groups = '{leads}', blocked = false";
+            sqlx::query(again).execute(&pool).await.unwrap();
+            let again = "UPDATE teams SET manager_group = 'leads'";
+            sqlx::query(again).execute(&pool).await.unwrap();
+            let (path, body) = match method {
+                Method::POST => (
+                    "/api/backends".into(),
+                    json!({
+                        "scope": if is_team { "team" } else { "user" }, "team_id": team_of,
+                        "kind": "ollama_cloud", "name": "New", "model": "m", "key": "a",
+                    }),
+                ),
+                Method::DELETE => (format!("/api/backends/{backend}"), json!({})),
+                _ => (
+                    format!("/api/backends/{backend}"),
+                    json!({
+                        "kind": "ollama_cloud", "name": "New", "model": "m", "small_model": null,
+                    }),
+                ),
+            };
+            let client = Client::signed_in(&router, &pool, lea).await;
+            let pending = Pending::start(&router, &client, method, path).await;
+            sqlx::query(sqlx::AssertSqlSafe(lose.to_owned()))
+                .execute(&pool)
+                .await
+                .unwrap();
+            let reply = pending.finish(body.to_string()).await;
+            assert_eq!(reply.status, status, "{what}: {}", reply.text());
+            assert_eq!(backends(&pool).await, ["old"], "{what}");
             assert_eq!(count(&pool, "activity").await, 0, "{what}");
 
             common::drop_test_db(pool).await;
@@ -571,10 +650,11 @@ async fn a_change_to_what_a_system_gets_needs_authority_when_it_is_made() {
     ] {
         for (method, what) in [
             (Method::PUT, "secrets"),
+            (Method::PUT, "backend"),
             (Method::PUT, "setup"),
             (Method::POST, "setup/run"),
         ] {
-            if what != "secrets" && lose.contains("last_sign_in") {
+            if what.starts_with("setup") && lose.contains("last_sign_in") {
                 continue;
             }
             let pool = common::test_db().await;
@@ -583,6 +663,7 @@ async fn a_change_to_what_a_system_gets_needs_authority_when_it_is_made() {
             add_user(&pool, "bob", false, &[]).await;
             let system = add_system(&pool, ann, "box").await;
             let secret = add_secret(&pool, None, None).await;
+            let backend = add_backend(&pool, None, None).await;
             let client = Client::signed_in(&router, &pool, ann).await;
 
             let path = format!("/api/systems/{}/{what}", system.0);
@@ -593,6 +674,7 @@ async fn a_change_to_what_a_system_gets_needs_authority_when_it_is_made() {
                 .unwrap();
             let body = match what {
                 "secrets" => json!({ "secret_ids": [secret], "version": NO_SECRETS }),
+                "backend" => json!({ "backend_id": backend }),
                 "setup/run" => json!({ "version": NO_SET_UP }),
                 _ => json!({ "repos": [], "script": "make", "version": NO_SET_UP }),
             };
@@ -607,6 +689,11 @@ async fn a_change_to_what_a_system_gets_needs_authority_when_it_is_made() {
                 .await
                 .unwrap();
             assert_eq!(script, None, "{lose}: {what}");
+            let chosen: Option<Uuid> = sqlx::query_scalar("SELECT backend_id FROM systems")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            assert_eq!(chosen, None, "{lose}: {what}");
             common::drop_test_db(pool).await;
         }
     }

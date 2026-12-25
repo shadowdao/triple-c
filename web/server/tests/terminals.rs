@@ -59,6 +59,7 @@ async fn typing_reaches_the_terminal_and_output_returns() {
             "name": "work",
             "created_at": "2025-12-23T14:26:40Z",
             "attached": attached,
+            "backend": null,
         }])
     };
     assert_eq!(ann.get(&setup.path()).await.json(), listed(false));
@@ -111,7 +112,10 @@ async fn a_claude_terminal_runs_claude() {
 
     assert_eq!(reply.status, StatusCode::CREATED);
     let id = reply.json()["id"].as_str().unwrap().to_owned();
-    assert_eq!(reply.json(), json!({ "id": id, "git_problem": null }));
+    assert_eq!(
+        reply.json(),
+        json!({ "id": id, "git_problem": null, "backend_problem": null })
+    );
     {
         let tmux = setup.fake.tmux();
         let session = &tmux.sessions[&id];
@@ -764,17 +768,17 @@ async fn hostile_listing_is_cleaned() {
     let long = "n".repeat(500);
     let lines = [
         // A name with an escape sequence, a tab and a line end.
-        format!("{a}\tbash\t0\t2\t \x1b]0;x\x07na\u{9b}me\tand more\r"),
-        format!("{b}\tclaude\t1766500000\t0\t{long}"),
-        format!("{c}\tbash\t1766500000\t0\t"),
+        format!("{a}\tbash\t0\t2\t\t \x1b]0;x\x07na\u{9b}me\tand more\r"),
+        format!("{b}\tclaude\t1766500000\t0\t\x1b[2J{long}\t{long}"),
+        format!("{c}\tbash\t1766500000\t0\t\t"),
         // The same again, and nothing we made.
-        format!("{a}\tclaude\t1\t0\tagain"),
-        "../../x\tbash\t1\t0\tx".into(),
-        format!("{{{}}}\tbash\t1\t0\tx", Uuid::from_u128(4)),
-        format!("{}\tzsh\t1\t0\tx", Uuid::from_u128(5)),
-        format!("{}\tbash\t-1\t0\tx", Uuid::from_u128(6)),
-        format!("{}\tbash\t99999999999999\t0\tx", Uuid::from_u128(7)),
-        format!("{}\tbash\t1\tyes\tx", Uuid::from_u128(8)),
+        format!("{a}\tclaude\t1\t0\t\tagain"),
+        "../../x\tbash\t1\t0\t\tx".into(),
+        format!("{{{}}}\tbash\t1\t0\t\tx", Uuid::from_u128(4)),
+        format!("{}\tzsh\t1\t0\t\tx", Uuid::from_u128(5)),
+        format!("{}\tbash\t-1\t0\t\tx", Uuid::from_u128(6)),
+        format!("{}\tbash\t99999999999999\t0\t\tx", Uuid::from_u128(7)),
+        format!("{}\tbash\t1\tyes\t\tx", Uuid::from_u128(8)),
         format!("{}\tbash\t1", Uuid::from_u128(9)),
         String::new(),
     ];
@@ -783,22 +787,23 @@ async fn hostile_listing_is_cleaned() {
 
     let expected = json!([
         {
-            "id": a, "kind": "bash", "name": "]0;xnameand more",
+            "id": a, "kind": "bash", "name": "]0;xnameand more", "backend": null,
             "created_at": "1970-01-01T00:00:00Z", "attached": true,
         },
         {
             "id": b, "kind": "claude", "name": "n".repeat(80),
+            "backend": format!("[2J{}", "n".repeat(97)),
             "created_at": "2025-12-23T14:26:40Z", "attached": false,
         },
         {
-            "id": c, "kind": "bash", "name": null,
+            "id": c, "kind": "bash", "name": null, "backend": null,
             "created_at": "2025-12-23T14:26:40Z", "attached": false,
         },
     ]);
     assert_eq!(reply.json(), expected);
 
     let many = |count: u128| -> String {
-        let line = |n| format!("{}\tbash\t1\t0\tx\n", Uuid::from_u128(n));
+        let line = |n| format!("{}\tbash\t1\t0\t\tx\n", Uuid::from_u128(n));
         (0..count).map(line).collect()
     };
     let reply = listing(many(150)).await;

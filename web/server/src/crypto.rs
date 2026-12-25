@@ -86,7 +86,7 @@ impl Sealer {
 ///
 /// The first start stores a sealed value and later ones open it. An existing
 /// row is never replaced, and none is made for a database that already holds
-/// secrets or platforms, whose API tokens are sealed too: they were sealed
+/// secrets, platforms or keys of backends, which are sealed too: they were sealed
 /// under a key this one cannot be checked against.
 pub async fn check_key(pool: &PgPool, sealer: &Sealer) -> Result<()> {
     // One statement, so that two first starts cannot both store their key.
@@ -94,6 +94,7 @@ pub async fn check_key(pool: &PgPool, sealer: &Sealer) -> Result<()> {
         "INSERT INTO key_check (id, sealed)
          SELECT 1, $1
          WHERE NOT EXISTS (SELECT 1 FROM secrets) AND NOT EXISTS (SELECT 1 FROM platforms)
+             AND NOT EXISTS (SELECT 1 FROM backends WHERE sealed IS NOT NULL)
          ON CONFLICT (id) DO NOTHING",
     )
     .bind(sealer.seal(CHECK_CONTEXT, CHECK_VALUE))

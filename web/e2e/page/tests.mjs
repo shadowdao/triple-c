@@ -149,6 +149,46 @@ const isNowhere = async (page, secret) => {
   check(!kept.includes(secret), "the token is still in the page");
 };
 
+// Nobody reads on the screen what is in it, and the browser keeps none of it and
+// tells no other service. It offers to keep what is in a field for passwords.
+const isSecret = async (page, input) => {
+  await input.fill("fake-secret");
+  const found = await input.evaluate((one) => {
+    const sent = (kind) => one.dispatchEvent(new Event(kind, { bubbles: true, cancelable: true }));
+    const attributes = ["type", "autocomplete", "spellcheck", "autocorrect", "autocapitalize", "writingsuggestions"];
+    return {
+      ...Object.fromEntries(attributes.map((name) => [name, one.getAttribute(name)])),
+      shows: getComputedStyle(one).webkitTextSecurity,
+      goes: ["copy", "cut", "dragstart"].filter(sent).join(),
+    };
+  });
+  const wanted = {
+    type: "text",
+    autocomplete: "off",
+    spellcheck: "false",
+    autocorrect: "off",
+    autocapitalize: "off",
+    writingsuggestions: "false",
+    shows: "disc",
+    goes: "",
+  };
+  check(JSON.stringify(found) === JSON.stringify(wanted), `a secret is in a field that has ${JSON.stringify(found)}`);
+  check((await page.locator("input[type=password]").count()) === 0, "there is a field for passwords");
+  // The browser itself takes nothing out of it either.
+  await page.evaluate(() => {
+    globalThis.taken = "";
+    document.addEventListener("copy", (event) => (globalThis.taken = event.defaultPrevented ? "" : "all"));
+  });
+  await input.selectText();
+  await page.keyboard.press("Control+C");
+  await page.keyboard.press("Control+X");
+  check((await page.evaluate(() => globalThis.taken)) === "", "it can be copied");
+  check((await input.inputValue()) === "fake-secret", "it can be cut");
+  // A browser may keep the page as it is when it is left.
+  await page.evaluate(() => window.dispatchEvent(new Event("pagehide")));
+  check((await input.inputValue()) === "", "it stays in a page that is left");
+};
+
 const formWith = (page, name) => page.locator("form", { has: button(page, name) });
 const fill = async (place, values) => {
   for (const [name, value] of Object.entries(values)) await field(place, name).fill(String(value));
@@ -180,6 +220,24 @@ const isWhole = (found, wanted, when) => {
     check(one === other, `${name} is ${one} and not ${other} ${when}`);
   }
 };
+
+// Of backends.
+const KEY = "fake-key-of-a-backend";
+const SHARED_KEY =
+  "Everybody who can use this can read its key on their systems. A LiteLLM key with a budget is safer to share.";
+const UNENCRYPTED = "The key and all prompts travel unencrypted to this address.";
+const PRIVATE = "This address looks private. Systems reach it only if an admin allows it for the platform.";
+const AGAIN = "Enter the key again, because the address is another one.";
+const OLLAMA = /^Ollama (?!Cloud)/;
+const backendField = (page) => page.getByRole("combobox", { name: "Backend", exact: true });
+const optionsOf = (select) => select.evaluate((one) => [...one.options].map(({ text }) => text));
+const chosenIn = (select) => select.evaluate((one) => one.selectedOptions[0].text);
+const linesOfTitle = (page) =>
+  page.evaluate(() => {
+    const range = document.createRange();
+    range.selectNodeContents(document.querySelector("h1"));
+    return new Set([...range.getClientRects()].map(({ top }) => top)).size;
+  });
 
 const TESTS = {
   async an_address_that_is_brought_waits_for_a_click(world) {
@@ -470,7 +528,7 @@ const TESTS = {
     const rare = settings.getByText("Blocked networks, and how systems connect");
     await rare.waitFor();
     const save = button(settings, "Save settings");
-    const token = settings.locator('input[type="password"]');
+    const token = field(settings, "API token");
     await token.fill("fake-token");
     way.meddle = ({ method }) => (method === "PUT" ? { status: 400, body: { error: "no" } } : undefined);
     await countsLater(settings, way, save, `PUT ${path}`);
@@ -823,6 +881,16 @@ const TESTS = {
     await setHidden(list, true);
     between(await minute(list), 0, 0, "a hidden list");
     await list.close();
+    const backends = await open("#backends", true);
+    await sees(backends, "You have none of your own.");
+    between(await minute(backends), 0, 0, "the backends");
+    // Somebody comes back to them.
+    const looks = count(way, "GET", "/api/backends");
+    await setHidden(backends, false);
+    await until("it looks again", () => count(way, "GET", "/api/backends") > looks);
+    await backends.evaluate(() => following.running);
+    between(await minute(backends), 0, 0, "the backends after a look");
+    await backends.close();
 
     const page = await open(settingsOf(id), true);
     await script(page).waitFor();
@@ -1209,7 +1277,7 @@ const TESTS = {
     check((await nameField(page).inputValue()) === "next", "the page was reloaded by itself");
 
     // Each of them can be missing.
-    for (const name of ["/xterm.js", "/xterm-addon-fit.js", "/shell.js", "/terminal.js", "/manage.js", "/sign-in.js", "/systems.js"]) {
+    for (const name of ["/xterm.js", "/xterm-addon-fit.js", "/shell.js", "/terminal.js", "/manage.js", "/backends.js", "/sign-in.js", "/systems.js"]) {
       way.meddle = ({ path }) => (path === name ? { status: 503 } : undefined);
       const broken = await open();
       await broken.waitForLoadState();
@@ -1341,9 +1409,7 @@ const TESTS = {
     await isAt(page, "Add a platform");
     const secret = PLATFORM.token.split("=")[1];
     const token = field(page, "API token");
-    check((await token.getAttribute("type")) === "password", "the token can be read");
-    // Browsers do not heed "off" for one of these.
-    check((await token.getAttribute("autocomplete")) === "new-password", "a kept password may be filled in");
+    await isSecret(page, token);
     await fill(page, {
       Name: "Second",
       "URL of Proxmox": PLATFORM.url,
@@ -1828,6 +1894,11 @@ const TESTS = {
     await sees(page, "This page is for administrators, and you are not one.");
     check(!(await page.locator("#parts").isVisible()), "its parts are offered");
     check(!(await page.getByText("Home").isVisible()), "it shows something");
+    // The service gives everybody the backends that they can use.
+    const shared = await open("#backends", false, "/admin");
+    await sees(shared, "This page is for administrators, and you are not one.");
+    check(!(await shared.getByText("For everybody").isVisible()), "it shows backends");
+    await shared.close();
     // Nor is the form for a new platform there, not even for a moment.
     const isEmpty = async (one, what) => {
       check((await one.locator("#systems form").count()) === 0, `${what} has a form`);
@@ -1890,7 +1961,7 @@ const TESTS = {
       return way.asked.slice(from);
     };
     // Each question counts as use of the session, which has to end some time.
-    for (const part of ["", "#limits", "#limits-group=qa", "#all-systems"]) {
+    for (const part of ["", "#limits", "#limits-group=qa", "#backends", "#new-backend=everybody", "#all-systems"]) {
       const page = await openAsAdmin(world, part, true);
       await isThere(page);
       const asked = await asks(page, 12);
@@ -1910,7 +1981,7 @@ const TESTS = {
     check((await asks(page, 5)).length === 5, "it does not go on for somebody who is there");
 
     // Each of its scripts can be missing.
-    for (const name of ["/shell.js", "/terminal.js", "/manage.js", "/admin.js"]) {
+    for (const name of ["/shell.js", "/terminal.js", "/manage.js", "/backends.js", "/admin.js"]) {
       way.meddle = ({ path }) => (path === name ? { status: 503 } : undefined);
       const broken = await openAsAdmin(world);
       await broken.waitForLoadState();
@@ -2721,6 +2792,516 @@ const TESTS = {
       check(removals() === 1, "asked to remove what is not there");
       await sees(page, own.name === null ? "No group has limits." : "Nobody has limits of their own.");
     }
+  },
+
+  async a_shared_backend_is_added_changed_and_removed(world) {
+    const { way, api } = world;
+    const own = way.session;
+    way.session = process.env.ADMIN_SESSION;
+    const team = await api("POST", "/api/teams", { name: "<b>Dev</b>", oidc_group: "developers", manager_group: "qa" });
+    const all = () => api("GET", "/api/backends");
+    const page = await openAsAdmin(world, "#backends");
+    await isAt(page, "Backends");
+    await sees(page, "There are none for everybody.");
+    await page.getByRole("link", { name: "Add a backend for everybody" }).click();
+    await isAt(page, "New backend");
+    await sees(page, SHARED_KEY);
+    // Ollama Cloud is where it is, and needs a key.
+    const save = button(page, "Add backend");
+    check((await field(page, "Address").count()) === 0 || !(await field(page, "Address").isVisible()), "an address for Ollama Cloud");
+    await fill(page, { Name: "House", Model: "big:cloud" });
+    await save.click();
+    await mustFill(field(page, "Key"));
+    await page.getByRole("radio", { name: /^LiteLLM/ }).check();
+    await save.click();
+    await mustFill(field(page, "Address"));
+    await field(page, "Address").fill("http://llm.example.com:4000/");
+    await sees(page, UNENCRYPTED);
+    await field(page, "Address").fill("https://192.168.0.7");
+    await until("it is encrypted", async () => !(await page.getByText(UNENCRYPTED).isVisible()));
+    // What the service refuses is said in the words of the page.
+    await field(page, "Smaller model (optional)").fill("a b");
+    await field(page, "Key").fill(KEY);
+    await save.click();
+    await sees(page, 'The backend was not saved: "Smaller model" must be');
+    await field(page, "Smaller model (optional)").fill("small");
+    await save.click();
+    await isAt(page, "Backends");
+    await isNowhere(page, KEY);
+    await sees(page, "LiteLLM or a similar server at https://192.168.0.7, model big:cloud, smaller model small. With a key.");
+    await sees(page, PRIVATE);
+    const [house] = await all();
+    const { id, ...made } = house;
+    check(made.scope === "global" && made.kind === "compatible" && made.has_key, JSON.stringify(made));
+
+    // The key stays unless something is said about it, and goes to no other server.
+    await page.getByRole("link", { name: "Change House" }).click();
+    await isAt(page, "House");
+    const change = button(page, "Save backend");
+    await sees(page, PRIVATE);
+    await field(page, "Name").fill("Home");
+    await change.click();
+    await isAt(page, "Backends");
+    const path = `/api/backends/${id}`;
+    check(!("key" in bodies(way, "PUT", path)[0]), "something was said about the key");
+    check((await all())[0].name === "Home" && (await all())[0].has_key, "the key is gone");
+    await page.getByRole("link", { name: "Change Home" }).click();
+    await field(page, "Address").fill("https://192.168.0.7/");
+    check(!(await page.getByText(AGAIN).isVisible()), "the same address is another one");
+    await field(page, "Address").fill("http://llm.example.com");
+    await sees(page, AGAIN);
+    await sees(page, UNENCRYPTED);
+    check(!(await page.getByText(PRIVATE).isVisible()), "it is said of the other address");
+    await change.click();
+    await mustFill(field(page, "Key"));
+    check(bodies(way, "PUT", path).length === 1, "it was sent without a key");
+    await page.getByRole("checkbox", { name: "Without a key" }).check();
+    await change.click();
+    await isAt(page, "Backends");
+    check(bodies(way, "PUT", path)[1].key === null, "the key was not removed");
+    await sees(page, "at http://llm.example.com, model big:cloud, smaller model small. Without a key.");
+
+    // Somebody else changes it meanwhile.
+    const { id: _, scope, team_id, has_key, version, can_use, can_manage, is_private, is_plain, ...now } = (await all())[0];
+    await page.getByRole("link", { name: "Change Home" }).click();
+    await field(page, "Model").fill("mine");
+    await api("PUT", path, { ...now, model: "theirs", key: KEY });
+    await change.click();
+    await sees(page, "Nothing was saved: it was changed meanwhile");
+    check((await all())[0].model === "theirs", "the other change was undone");
+    check((await field(page, "Model").inputValue()) === "mine", "what was entered is gone");
+    await button(page, "Load what is saved").click();
+    await until("the other is seen", async () => (await field(page, "Model").inputValue()) === "theirs");
+    // Nothing but the version tells of another key.
+    await api("PUT", path, { ...now, model: "theirs", key: "fake-key-of-somebody-else" });
+    await field(page, "Key").fill(KEY);
+    await change.click();
+    await sees(page, "What is seen of it is the same, so it may be the key.");
+    check((await field(page, "Key").inputValue()) === KEY, "what was entered is gone");
+    const saved = (await all())[0].version;
+    check(bodies(way, "PUT", path).at(-1).version !== saved, "it was not said what was seen");
+    await button(page, "Load what is saved").click();
+    await until("it is another form", async () => (await field(page, "Key").inputValue()) === "");
+    // What the service refuses for another reason is said as it is.
+    await api("POST", "/api/backends", { scope: "global", kind: "ollama", name: "Taken", address: "http://192.0.2.1", model: "m" });
+    await field(page, "Name").fill("Taken");
+    await change.click();
+    await sees(page, "The backend was not saved: there is already a backend with this name");
+    await field(page, "Name").fill("Home");
+    await field(page, "Key").fill(KEY);
+    await change.click();
+    await isAt(page, "Backends");
+    check((await all()).find((one) => one.id === id).version !== saved, "it was not saved in the end");
+    await api("DELETE", `/api/backends/${(await all()).find(({ name }) => name === "Taken").id}`);
+    // Somebody else removes it while it is changed.
+    await page.getByRole("link", { name: "Change Home" }).click();
+    await field(page, "Model").fill("mine");
+    way.meddle = ({ method }) => (method === "PUT" ? { status: 404, body: { error: "not found" } } : undefined);
+    await change.click();
+    await sees(page, "The backend was not saved: not found");
+    way.meddle = () => undefined;
+    await page.getByRole("link", { name: "Cancel" }).click();
+    await button(dialog(page), "Leave").click();
+    await isAt(page, "Backends");
+    await button(page, "Remove Home").click();
+    await sees(dialog(page), "Systems that have it do not open Claude Code until somebody chooses another.");
+    await api("PUT", path, { ...now, model: "third" });
+    const remove = button(dialog(page), "Remove it");
+    await remove.click();
+    await sees(dialog(page), "This was not done: it was changed meanwhile");
+    await sees(dialog(page), "model third");
+    check((await all()).length === 1, "it was removed unseen");
+    // The question is another one now. A click that comes before somebody can
+    // have read it does not count.
+    await pause(600);
+    await api("PUT", path, { ...now, model: "third", key: "fake-key-of-somebody-else" });
+    await remove.click();
+    await sees(dialog(page), "What is seen of it is the same, so it may be the key.");
+    check((await all()).length === 1, "it was removed with a key that nobody has seen");
+    await pause(600);
+    await remove.click();
+    await sees(page, "There are none for everybody.");
+    check((await all()).length === 0, "it is there still");
+    const deletions = bodies(way, "DELETE", path).map(({ version }) => version);
+    check(new Set(deletions).size === 3 && !deletions.includes(undefined), `seen: ${deletions}`);
+
+    // Somebody else removes one, while it is to be removed here or changed.
+    const other = { scope: "global", kind: "ollama", address: "http://192.0.2.1", model: "m" };
+    for (const name of ["First", "Second"]) await api("POST", "/api/backends", { ...other, name });
+    const idOf = async (wanted) => (await all()).find(({ name }) => name === wanted).id;
+    await button(page, "Refresh").click();
+    await button(page, "Remove First").click();
+    await api("DELETE", `/api/backends/${await idOf("First")}`);
+    await remove.click();
+    await dialog(page).waitFor({ state: "detached" });
+    await until("it is not listed", async () => !(await button(page, "Remove First").isVisible()));
+    await page.getByRole("link", { name: "Change Second" }).click();
+    await field(page, "Model").fill("mine");
+    await api("DELETE", `/api/backends/${await idOf("Second")}`);
+    await change.click();
+    await sees(page, "Nothing was saved: it was removed meanwhile. What you have entered is still here.");
+    await button(page, "Load what is saved").click();
+    await sees(page, "This backend is gone, or you cannot change it.");
+    await page.getByRole("link", { name: "Show the backends" }).click();
+    await isAt(page, "Backends");
+
+    // For a team, by an admin. No name is more than text.
+    await page.getByRole("link", { name: "Add a backend for the team <b>Dev</b>" }).click();
+    await page.getByRole("radio", { name: OLLAMA }).check();
+    await fill(page, { Name: "Server", Address: "http://box:11434", Model: "m" });
+    await field(page, "Model").press("Enter");
+    await isAt(page, "Backends");
+    check((await page.locator("main b").count()) === 0, "a name became HTML");
+    check((await all())[0].team_id === team.id, "it is not the team's");
+    await page.close();
+
+    // The team's manager: only Ollama Cloud.
+    way.session = own;
+    const theirs = await world.open("#backends");
+    await isAt(theirs, "Backends");
+    await sees(theirs, "Server");
+    await sees(theirs, "Only an administrator can change it.");
+    check((await theirs.getByRole("link", { name: "Change Server" }).count()) === 0, "it can be changed");
+    check((await button(theirs, "Remove Server").count()) === 0, "it can be removed");
+    check((await theirs.getByRole("link", { name: "Add a backend for everybody" }).count()) === 0, "one for everybody");
+    await theirs.getByRole("link", { name: "Add a backend for the team <b>Dev</b>" }).click();
+    await isAt(theirs, "New backend");
+    await sees(theirs, "Only an administrator can add other kinds for a team.");
+    await sees(theirs, SHARED_KEY);
+    check((await theirs.getByRole("radio").count()) === 0, "a kind can be chosen");
+    await fill(theirs, { Name: "Cloud", Model: "big:cloud", Key: KEY });
+    await button(theirs, "Add backend").click();
+    await isAt(theirs, "Backends");
+    await isNowhere(theirs, KEY);
+    const cloud = (await all()).find(({ name }) => name === "Cloud");
+    check(cloud.kind === "ollama_cloud" && cloud.team_id === team.id, JSON.stringify(cloud));
+    await theirs.getByRole("link", { name: "Change Cloud" }).click();
+    await field(theirs, "Model").fill("bigger:cloud");
+    await button(theirs, "Save backend").click();
+    await sees(theirs, "model bigger:cloud");
+    await button(theirs, "Remove Cloud").click();
+    await button(dialog(theirs), "Remove it").click();
+    await until("it is gone", async () => (await all()).every(({ name }) => name !== "Cloud"));
+  },
+
+  async a_secret_is_typed_where_no_browser_keeps_it(world) {
+    const { way, api } = world;
+    const own = await world.open("#new-backend=own");
+    await isAt(own, "New backend");
+    await isSecret(own, field(own, "Key"));
+    const { id } = await api("POST", "/api/backends", { scope: "user", kind: "ollama_cloud", name: "Mine", model: "m", key: KEY });
+    await own.goto(`${way.origin}/terminal#backend=${id}`);
+    await own.reload();
+    await isAt(own, "Mine");
+    await isSecret(own, field(own, "Key"));
+    const admin = await openAsAdmin(world, "#new-backend=everybody");
+    await isAt(admin, "New backend");
+    await isSecret(admin, field(admin, "Key"));
+    const [platform] = await api("GET", "/api/platforms");
+    await admin.goto(`${way.origin}/admin#platform=${platform.id}`);
+    await admin.reload();
+    await isAt(admin, platform.name);
+    await isSecret(admin, field(admin, "API token"));
+
+    // A browser that cannot hide it so: hidden is what counts there.
+    await world.context.addInitScript(() => (CSS.supports = () => false));
+    for (const [address, name] of [
+      ["/terminal#new-backend=own", "Key"],
+      ["/admin#platform=new", "API token"],
+    ]) {
+      const page = await world.context.newPage();
+      await page.goto(`${way.origin}${address}`);
+      const secret = field(page, name);
+      await secret.waitFor();
+      check((await secret.getAttribute("type")) === "password", "it can be read on the screen");
+      // Browsers do not heed "off" for one of these.
+      check((await secret.getAttribute("autocomplete")) === "new-password", "a kept password may be filled in");
+      await secret.fill("fake-secret");
+      await page.evaluate(() => window.dispatchEvent(new Event("pagehide")));
+      check((await secret.inputValue()) === "", "it stays in a page that is left");
+    }
+  },
+
+  async the_menu_for_admins_fits_a_small_screen(world) {
+    const page = await openAsAdmin(world, "#limits");
+    await isAt(page, "Limits");
+    const links = page.locator("#parts a");
+    // Also for somebody who reads larger letters.
+    for (const [width, size] of [
+      [320, ""],
+      [390, ""],
+      [320, "200%"],
+    ]) {
+      await page.setViewportSize({ width, height: 900 });
+      await page.evaluate((value) => (document.documentElement.style.fontSize = value), size);
+      for (const link of await links.all()) {
+        const { left, right, name, isCut } = await link.evaluate((one) => {
+          const { left, right } = one.getBoundingClientRect();
+          return { left, right, name: one.textContent, isCut: one.parentElement.scrollWidth > one.parentElement.clientWidth };
+        });
+        check(!isCut && left >= 0 && right <= width, `"${name}" is from ${left} to ${right} of ${width} (${size})`);
+      }
+      const tops = await links.evaluateAll((all) => new Set(all.map((one) => one.offsetTop)).size);
+      check(size !== "" || tops === 1, `the menu takes ${tops} lines at ${width}`);
+    }
+  },
+
+  async an_own_backend_is_added_and_used_for_a_new_terminal(world) {
+    const { way, api, create } = world;
+    const id = await create("box");
+    // One that they manage, for a team that they are not in, is not theirs to use.
+    const own = way.session;
+    way.session = process.env.ADMIN_SESSION;
+    const { id: team_id } = await api("POST", "/api/teams", { name: "Others", oidc_group: "others", manager_group: "qa" });
+    way.session = own;
+    await api("POST", "/api/backends", { scope: "team", team_id, kind: "ollama_cloud", name: "Theirs", model: "m", key: KEY });
+    const page = await world.open();
+    // Without any backend to use nobody is asked about one.
+    await button(page, "New terminal").click();
+    await nameField(page).fill("first");
+    check(!(await backendField(page).isVisible()), "there is a choice of one");
+    await button(page, "Create terminal").click();
+    await until("it is attached", async () => (await page.locator("#title").textContent()) === "first");
+    check((await page.locator("#place").textContent()) === "Claude Code on box", "a backend without any");
+    check(!("backend" in bodies(way, "POST", `/api/systems/${id}/terminals`)[0]), "it said something of a backend");
+
+    // By keyboard, from the menu of the account.
+    await page.goto(`${way.origin}/terminal`);
+    await until("who it is", async () => (await page.locator("#who").textContent()) !== "");
+    await page.locator("#account summary").focus();
+    await page.keyboard.press("Enter");
+    await page.keyboard.press("Tab");
+    await hasFocus(page, "Backends");
+    await page.keyboard.press("Enter");
+    await isAt(page, "Backends");
+    check(!(await page.locator("#account").evaluate((one) => one.open)), "the menu is in the way");
+    await sees(page, "You have none of your own.");
+    await sees(page, "You cannot use it yourself at the moment.");
+    const add = page.getByRole("link", { name: "Add a backend of your own" });
+    await add.focus();
+    await page.keyboard.press("Enter");
+    await isAt(page, "New backend");
+    check(!(await page.getByText(SHARED_KEY).isVisible()), "nobody else can use it");
+    await page.getByRole("radio", { name: /^Ollama Cloud/ }).focus();
+    await page.keyboard.press("ArrowDown");
+    for (const text of ["Mine", "http://192.0.2.7:11434", "qwen3-coder"]) {
+      await page.keyboard.press("Tab");
+      await page.keyboard.type(text);
+    }
+    await isRead(page);
+    await page.keyboard.press("Enter");
+    await isAt(page, "Backends");
+    await sees(page, "Ollama at http://192.0.2.7:11434, model qwen3-coder. Without a key.");
+    await sees(page, UNENCRYPTED);
+
+    await page.locator("#list").click();
+    await isAt(page, "Systems");
+    await button(page, "New terminal").click();
+    const choice = backendField(page);
+    await choice.waitFor();
+    check(JSON.stringify(await optionsOf(choice)) === '["Claude","Mine, yours"]', `offered: ${await optionsOf(choice)}`);
+    check((await chosenIn(choice)) === "Claude", "the system has Claude");
+    // Of a shell nobody is asked: it has the system's.
+    await page.getByRole("radio", { name: "Shell" }).check();
+    check(!(await choice.isVisible()), "a shell has a choice");
+    await page.getByRole("radio", { name: "Claude Code" }).check();
+    await choice.selectOption("Mine, yours");
+    await sees(page, "Ollama at http://192.0.2.7:11434, model qwen3-coder.");
+    await nameField(page).fill("agent");
+    await button(page, "Create terminal").click();
+    await isAt(page, "agent");
+    check((await page.locator("#place").textContent()) === "Claude Code with Mine on box", await page.locator("#place").textContent());
+    await page.locator("#list").click();
+    await page.getByRole("button", { name: "agent Claude Code with Mine" }).waitFor();
+    // Again, and the choice is the system's.
+    await button(page, "New terminal").click();
+    check((await chosenIn(choice)) === "Claude", "the last choice stayed");
+
+    // An answer that does not come.
+    const lost = await world.open("#new-backend=own");
+    await fill(lost, { Name: "Lost", Model: "m", Key: KEY });
+    way.meddle = ({ method, path }) => (method === "POST" && path === "/api/backends" ? { status: 504 } : undefined);
+    await button(lost, "Add backend").click();
+    await sees(lost, "It is not known whether this was done");
+    check((await field(lost, "Name").inputValue()) === "Lost", "what was entered is gone");
+    way.meddle = () => undefined;
+    // What is typed is not lost by a wrong click.
+    await lost.locator("#list").click();
+    await sees(lost, "Leave without saving?");
+    check((await api("GET", "/api/backends")).every(({ name }) => name !== "Lost"), "it was added all the same");
+
+    // A click that comes too soon.
+    const still = await openStill(world, "/terminal#new-backend=own");
+    await still.getByRole("radio", { name: OLLAMA }).check();
+    await fill(still, { Name: "Next", Address: "http://192.0.2.8", Model: "m" });
+    await countsLater(still, way, button(still, "Add backend"), "POST /api/backends");
+  },
+
+  async a_systems_backend_is_chosen_and_another_for_one_terminal(world) {
+    const { way, api, create } = world;
+    // Without any, nothing is said of backends where a system is made.
+    const bare = await world.open("#new");
+    await nameField(bare).waitFor();
+    check(!(await bare.getByText("Backend").first().isVisible()), "a choice without any");
+    await bare.close();
+    const small = { kind: "ollama", model: "m", small_model: null, scope: "user" };
+    const one = await api("POST", "/api/backends", { ...small, name: "One", address: "http://192.0.2.1" });
+    const two = await api("POST", "/api/backends", { ...small, name: "Two", address: "http://box" });
+
+    const page = await world.open("#new");
+    await nameField(page).fill("made");
+    const choice = backendField(page);
+    check((await chosenIn(choice)) === "Claude", "Claude is not the first");
+    await choice.selectOption("Two, yours");
+    await sees(page, PRIVATE);
+    // It is removed meanwhile: what was entered stays, and another can be chosen.
+    await api("DELETE", `/api/backends/${two.id}`);
+    await button(page, "Create system").click();
+    await sees(page, 'This was not done: you cannot use the backend "Two" any more. Choose another, and try again.');
+    await choice.selectOption("One, yours");
+    await button(page, "Create system").click();
+    await isAt(page, "Systems");
+    const [{ id, backend }] = await api("GET", "/api/systems");
+    check(backend.id === one.id, `it has ${JSON.stringify(backend)}`);
+    await until("it is ready", async () => {
+      const system = await api("GET", `/api/systems/${id}`);
+      return system.state === "running" && system.step === null;
+    });
+    const three = await api("POST", "/api/backends", { ...small, name: "Three", address: "https://llm.example.com" });
+
+    // Its own page.
+    await page.goto(`${way.origin}/terminal${settingsOf(id)}`);
+    await isAt(page, "made");
+    check((await chosenIn(choice)) === "One, yours", "the system's is not chosen");
+    const save = button(page, "Save backend");
+    await choice.selectOption("Three, yours");
+    await save.click();
+    await sees(page, "Saved. Terminals that are open keep the one they have.");
+    check((await api("GET", `/api/systems/${id}`)).backend.id === three.id, "it was not saved");
+    // Another window has chosen something else since.
+    await choice.selectOption("Claude");
+    await api("PUT", `/api/systems/${id}/backend`, { backend_id: one.id });
+    await save.click();
+    await sees(page, "This was changed meanwhile");
+    check((await api("GET", `/api/systems/${id}`)).backend.id === one.id, "the other choice was undone");
+    await button(page, "Load what is saved").click();
+    await until("the other is seen", async () => (await chosenIn(choice)) === "One, yours");
+    await choice.selectOption("Three, yours");
+    await save.click();
+    await sees(page, "Saved.");
+
+    // The system's is there first, and another can be taken for one terminal.
+    await page.goto(`${way.origin}/terminal`);
+    for (const [name, other, wanted] of [
+      ["usual", null, "Three"],
+      ["special", "One, yours", "One"],
+      ["plain", "Claude", null],
+    ]) {
+      await isAt(page, "Systems");
+      await button(page, "New terminal").click();
+      await until("the system's is chosen", async () => (await chosenIn(choice)) === "Three, yours");
+      if (other) await choice.selectOption(other);
+      await nameField(page).fill(name);
+      await button(page, "Create terminal").click();
+      await isAt(page, name);
+      const place = await page.locator("#place").textContent();
+      check(place === (wanted ? `Claude Code with ${wanted} on made` : "Claude Code on made"), place);
+      await page.locator("#list").click();
+    }
+    // A shell has the system's.
+    await button(page, "New terminal").click();
+    await page.getByRole("radio", { name: "Shell" }).check();
+    await nameField(page).fill("sh");
+    await button(page, "Create terminal").click();
+    await isAt(page, "sh");
+    check((await page.locator("#place").textContent()) === "Shell with Three on made", "the shell does not say it");
+    const terminals = await api("GET", `/api/systems/${id}/terminals`);
+    const found = Object.fromEntries(terminals.map(({ name, backend }) => [name, backend]));
+    const wanted = { usual: "Three", special: "One", plain: null, sh: "Three" };
+    for (const [name, backend] of Object.entries(wanted)) check(found[name] === backend, `${name} has ${found[name]}`);
+    check((await api("GET", `/api/systems/${id}`)).backend.id === three.id, "the system has another now");
+
+    // Nothing reaches out of a small screen, and no title is broken.
+    const long = "x".repeat(100);
+    await api("POST", "/api/backends", { ...small, name: long, address: `http://${"a".repeat(60)}.example.com/${"b".repeat(200)}`, model: "m".repeat(200) });
+    for (const width of [320, 1280]) {
+      await page.setViewportSize({ width, height: 900 });
+      for (const part of ["#backends", "#new", settingsOf(id), ""]) {
+        await page.goto(`${way.origin}/terminal${part}`);
+        if (part === "") await button(page, "New terminal").click();
+        if (part === "#backends") await sees(page, long);
+        else await choice.selectOption(`${long}, yours`);
+        await sees(page, "m".repeat(200));
+        const reach = await page.evaluate(() => document.documentElement.scrollWidth - innerWidth);
+        check(reach <= 0, `${part} reaches ${reach} out at ${width}`);
+        const lines = await linesOfTitle(page);
+        check(lines === 1, `the title of ${part} takes ${lines} lines at ${width}`);
+      }
+    }
+
+    // A click that comes too soon.
+    const still = await openStill(world, `/terminal${settingsOf(id)}`);
+    await backendField(still).selectOption("One, yours");
+    await countsLater(still, way, button(still, "Save backend"), `PUT /api/systems/${id}/backend`);
+  },
+
+  async a_backend_that_is_gone_says_so_and_another_can_be_chosen(world) {
+    const { way, api, create } = world;
+    const more = { kind: "ollama", model: "m", small_model: null, scope: "user", address: "http://192.0.2.1" };
+    const add = (name) => api("POST", "/api/backends", { ...more, name });
+    const old = await add("Old");
+    const id = await create("box", { backend_id: old.id });
+    const path = `/api/systems/${id}`;
+    const page = await world.open();
+    await button(page, "New terminal").click();
+    const choice = backendField(page);
+    await until("the system's is chosen", async () => (await chosenIn(choice)) === "Old, yours");
+    await nameField(page).fill("agent");
+    // It goes while the form is open.
+    await api("DELETE", `/api/backends/${old.id}`);
+    const next = await add("Next");
+    await button(page, "Create terminal").click();
+    await sees(page, "The terminal was not created: the backend that was chosen was removed, or you cannot use it at the moment; choose another.");
+    check((await nameField(page).inputValue()) === "agent", "the name is gone");
+    await until("it is marked", async () => (await chosenIn(choice)) === "One that is gone");
+    await sees(page, "It was removed, or you cannot use it at the moment.");
+    await choice.selectOption("Next, yours");
+    await button(page, "Create terminal").click();
+    await isAt(page, "agent");
+    check((await page.locator("#place").textContent()) === "Claude Code with Next on box", "it has another");
+
+    // A shell opens, and says what `claude` would do there.
+    await page.locator("#list").click();
+    await button(page, "New terminal").click();
+    await page.getByRole("radio", { name: "Shell" }).check();
+    await nameField(page).fill("sh");
+    await button(page, "Create terminal").click();
+    await sees(page, '"sh" was created, but without its backend: the backend that was chosen was removed');
+    await sees(page, "If you start claude in it, it uses whatever login is on the system.");
+    await page.getByRole("button", { name: "sh Shell", exact: true }).waitFor();
+
+    // The system's page says so too, and the set-up.
+    await api("PUT", `${path}/setup`, { repos: [], script: "make", version: (await api("GET", `${path}/setup`)).version });
+    await page.goto(`${way.origin}/terminal${settingsOf(id)}`);
+    await isAt(page, "box");
+    await sees(page, "It was removed, or you cannot use it at the moment.");
+    check((await chosenIn(choice)) === "One that is gone", "it is not said which is chosen");
+    await button(page, "Run set-up again").click();
+    await sees(page, "It went without its backend: the backend that was chosen was removed");
+    await sees(page, "If the script starts claude, it uses whatever login is on the system.");
+    await choice.selectOption("Next, yours");
+    await button(page, "Save backend").click();
+    await sees(page, "Saved.");
+    check((await api("GET", path)).backend.id === next.id, "it was not saved");
+    check(!(await page.getByText("It was removed, or you cannot").isVisible()), "it is still said to be gone");
+    // Also if there is no other left: Claude can be chosen.
+    await api("DELETE", `/api/backends/${next.id}`);
+    await page.reload();
+    await until("both are offered", async () => String(await optionsOf(choice)) === "Claude,One that is gone");
+    await choice.selectOption("Claude");
+    await button(page, "Save backend").click();
+    await sees(page, "Saved.");
+    check((await api("GET", path)).backend === null, "it is not Claude");
   },
 };
 
