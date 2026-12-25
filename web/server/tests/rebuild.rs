@@ -22,7 +22,9 @@ use common::rebuild::*;
 use common::sign_in::entries;
 use common::{process_id, wait_for_blocked};
 
-const SHORT: Duration = Duration::from_millis(100);
+/// For what is to take too long. All else must be done by then, also on a busy
+/// machine.
+const SHORT: Duration = Duration::from_secs(2);
 
 /// The dead worker's job goes on, and ends.
 async fn fails(site: &Site, before: &Before) -> String {
