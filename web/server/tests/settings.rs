@@ -6,7 +6,7 @@ use chrono::Utc;
 use serde_json::{json, Value};
 use triple_c_web::error::ApiError;
 use triple_c_web::injection::{self, Choice};
-use triple_c_web::settings::Values;
+use triple_c_web::settings::{self, Values};
 use triple_c_web::systems::SystemId;
 use triple_c_web::terminals::Kind;
 use uuid::Uuid;
@@ -762,4 +762,44 @@ async fn a_secret_does_not_get_around_the_hook() {
     world.enforce(rules(json!({}), &[], Some("default"))).await;
     assert!(!is_given(world.opened(json!({})).await.1));
     world.setup.finish().await;
+}
+
+/// So that the service can be taken back to a version that did not have them yet.
+#[tokio::test(flavor = "multi_thread")]
+async fn settings_of_a_later_version_are_ignored_when_read_and_refused_in_requests() {
+    let world = World::new().await;
+    let set = rules(json!({ "effort": "low" }), &["effort"], None);
+    world.enforce(set).await;
+    done(&world.set_mine(json!({ "git_name": "Ann" })).await);
+    done(&world.set_system(json!({ "tui": "fullscreen" })).await);
+    let later = "UPDATE settings SET chosen = chosen || '{\"later\": {\"a\": [1]}, \"other\": null}',
+                 enforced = CASE scope WHEN 'everybody' THEN enforced || '[\"later\"]' ELSE enforced END";
+    sqlx::query(later).execute(&world.setup.pool).await.unwrap();
+    let (arguments, env) = world.opened(json!({})).await;
+    assert!(arguments.join(" ").contains("fullscreen"), "{arguments:?}");
+    assert!(env.contains(&"GIT_AUTHOR_NAME=Ann".to_owned()), "{env:?}");
+    assert!(world.file().to_string().contains("low"));
+    // Also for the overview, which reads them in another way.
+    let system = world.setup.system;
+    let (pool, ann) = (&world.setup.pool, world.setup.ann);
+    let showing = settings::showing_messages(pool, ann, &[system]).await;
+    assert!(showing.unwrap().contains(&system));
+    for path in ["/api/settings", "/api/me/settings", &world.system()] {
+        let client = if path == "/api/settings" {
+            &world.root
+        } else {
+            &world.ann
+        };
+        let reply = client.get(path).await;
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+        assert!(!reply.text().contains("later"), "{}", reply.text());
+    }
+    let mut body = own(json!({}));
+    body["settings"]["later"] = Value::Null;
+    let refused = world
+        .ann
+        .send(Method::PUT, "/api/me/settings", Some(body))
+        .await;
+    assert_eq!(refused.status, StatusCode::BAD_REQUEST);
+    assert!(error(&refused).contains("does not exist"));
 }

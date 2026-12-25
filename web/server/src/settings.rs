@@ -170,6 +170,14 @@ impl Values {
         values.checked()
     }
 
+    /// Those of a row. A later version of the service may have saved more than this
+    /// one knows: that is left out, so that it can be taken back to this one.
+    fn from_saved(mut map: Map<String, Value>) -> Result<Values> {
+        let known = Values::default().to_map();
+        map.retain(|name, _| known.contains_key(name));
+        serde_json::from_value(map.into()).context("cannot read settings")
+    }
+
     /// What was given as a text, checked: on saving, and again for each terminal.
     pub fn checked(mut self) -> Result<Values, ApiError> {
         if let Some(text) = &self.instructions {
@@ -910,8 +918,8 @@ pub async fn find(
     #[derive(sqlx::FromRow)]
     struct Row {
         scope: String,
-        chosen: Json<Values>,
-        enforced: Json<BTreeSet<Key>>,
+        chosen: Json<Map<String, Value>>,
+        enforced: Json<Vec<Value>>,
         max_permission_mode: Option<String>,
         version: i32,
     }
@@ -926,16 +934,20 @@ pub async fn find(
     .context("cannot look up settings")?;
     let mut levels = Levels::default();
     for row in rows {
-        let (values, version) = (row.chosen.0, row.version);
+        let (values, version) = (Values::from_saved(row.chosen.0)?, row.version);
         match &*row.scope {
             "everybody" => {
                 let max = row.max_permission_mode.map(|mode| {
                     let mode = serde_json::from_value(mode.into());
                     mode.context("cannot read the most that a permission mode can allow")
                 });
+                let enforced = row.enforced.0.into_iter();
                 let set = Everybody {
                     values,
-                    enforced: row.enforced.0,
+                    // As with the values: one that is not known.
+                    enforced: enforced
+                        .filter_map(|key| serde_json::from_value(key).ok())
+                        .collect(),
                     max_permission_mode: max.transpose()?,
                 };
                 levels.everybody = Saved { set, version };
@@ -1020,13 +1032,15 @@ pub async fn showing_messages(
 ) -> Result<HashSet<SystemId>> {
     let wide = find(db, Some(user), None).await?;
     let ids: Vec<Uuid> = systems.iter().map(|system| system.0).collect();
-    let own: Vec<(Uuid, Json<Values>)> =
+    let own: Vec<(Uuid, Json<Map<String, Value>>)> =
         sqlx::query_as("SELECT system_id, chosen FROM settings WHERE system_id = ANY($1)")
             .bind(ids)
             .fetch_all(db)
             .await
             .context("cannot look up the settings of systems")?;
-    let own: HashMap<Uuid, Values> = own.into_iter().map(|(id, set)| (id, set.0)).collect();
+    let own = own.into_iter();
+    let own = own.map(|(id, set)| Ok((id, Values::from_saved(set.0)?)));
+    let own: HashMap<Uuid, Values> = own.collect::<Result<_>>()?;
     let none = Values::default();
     let shows = |system: &&SystemId| {
         let system = own.get(&system.0).unwrap_or(&none);
