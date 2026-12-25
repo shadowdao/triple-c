@@ -506,7 +506,7 @@ async fn require_room(tx: &mut Transaction<'_, Postgres>, scope: Scope) -> Resul
 
 /// Adds a backend, for a caller whom [`require_writer`] let through. Fails as a
 /// conflict if its owner has one with this name, or as many as there can be, or if
-/// the ID was already used, whoever that was.
+/// there ever was one with this ID, whoever had it.
 pub async fn insert(
     tx: &mut Transaction<'_, Postgres>,
     sealer: &Sealer,
@@ -519,15 +519,16 @@ pub async fn insert(
         check_key(key)?;
     }
     need_key(fields.kind, key.is_some())?;
-    // Systems keep the choice of one that is gone, and must not get another for it.
-    let is_chosen: bool =
-        sqlx::query_scalar("SELECT EXISTS (SELECT FROM systems WHERE backend_id = $1)")
-            .bind(id)
-            .fetch_one(&mut **tx)
-            .await
-            .context("cannot create a backend")?;
-    if is_chosen {
-        return Err(id_taken());
+    // For good, also after the backend is gone: systems keep it as their choice.
+    let is_new = sqlx::query("INSERT INTO backend_ids VALUES ($1) ON CONFLICT DO NOTHING")
+        .bind(id)
+        .execute(&mut **tx)
+        .await
+        .context("cannot create a backend")?;
+    if is_new.rows_affected() == 0 {
+        return Err(ApiError::Conflict(
+            "a backend with this id was already made".into(),
+        ));
     }
     require_room(tx, scope).await?;
     let context = context(id, fields.kind, &fields.address);
@@ -623,16 +624,11 @@ pub async fn delete(tx: &mut Transaction<'_, Postgres>, id: Uuid) -> Result<()> 
     Ok(())
 }
 
-fn id_taken() -> ApiError {
-    ApiError::Conflict("a backend with this id was already made".into())
-}
-
-/// What a failed write means: that the name or ID was taken, or that something else
+/// What a failed write means: that the name was taken, or that something else
 /// went wrong.
 fn refused(error: sqlx::Error, context: &'static str) -> ApiError {
     let constraint = error.as_database_error().and_then(|e| e.constraint());
     match constraint {
-        Some("backends_pkey") => id_taken(),
         Some("backends_name_per_owner") => {
             ApiError::Conflict("there is already a backend with this name".into())
         }

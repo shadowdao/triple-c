@@ -7,6 +7,7 @@ use chrono::Utc;
 use serde_json::{json, Value};
 use triple_c_web::injection::{self, Choice};
 use triple_c_web::terminals::Kind;
+use triple_c_web::{backends, systems};
 use uuid::Uuid;
 
 mod common;
@@ -185,9 +186,20 @@ impl World {
         given
     }
 
+    /// Nobody gets a new backend with this ID.
+    async fn is_used(&self, id: Uuid) {
+        let new = with(cloud("team", "instead", MARKER), "id", json!(id));
+        let reply = self.add(&self.lea, new).await;
+        assert_eq!(reply.status, StatusCode::CONFLICT, "{}", reply.text());
+        assert_eq!(error(&reply), "a backend with this id was already made");
+    }
+
     async fn sql(&self, query: &str) {
         let query = sqlx::AssertSqlSafe(query.to_owned());
-        sqlx::query(query).execute(&self.setup.pool).await.unwrap();
+        sqlx::raw_sql(query)
+            .execute(&self.setup.pool)
+            .await
+            .unwrap();
     }
 
     /// This backend as `by` sees it.
@@ -1342,26 +1354,83 @@ async fn a_backend_is_made_once_with_its_id() {
     world.setup.finish().await;
 }
 
-/// A system keeps the choice of a backend that is gone. Whoever may add one for its
-/// owner could otherwise have it go on with theirs, and the owner not notice.
+/// A system keeps the choice of a backend that is gone, and a page may still show
+/// it. Whoever may add one for the owner could otherwise have it go on with theirs,
+/// and the owner not notice.
 #[tokio::test(flavor = "multi_thread")]
-async fn no_backend_takes_the_place_of_one_that_a_system_still_has() {
+async fn the_id_of_a_backend_that_is_gone_is_never_used_again() {
     let world = World::new().await;
+    let shared = |name| server("global", "ollama", name, "http://192.0.2.8:11434");
+    let old = world.added(&world.root, shared("old")).await;
+    let other = world.added(&world.root, shared("other")).await;
+    world.chooses(old).await;
+    for id in [old, other] {
+        let reply = world.delete(&world.root, id).await;
+        assert_eq!(reply.status, StatusCode::NO_CONTENT);
+    }
+    world.is_used(old).await;
+    world.is_used(other).await;
+
+    // As when the service gets this table: those are known that a system has.
+    let there = world.added(&world.root, shared("there")).await;
+    world.sql("DROP TABLE backend_ids").await;
+    world
+        .sql(include_str!("../migrations/0015_backend_ids.sql"))
+        .await;
+    world.is_used(old).await;
+    world.is_used(there).await;
+
+    world.setup.finish().await;
+}
+
+/// The owner looked at the backend before it was deleted, and saves the choice
+/// after somebody tried to make another in its place.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_choice_under_way_gets_no_other_backend() {
+    let world = World::new().await;
+    let pool = &world.setup.pool;
     let shared = server("global", "ollama", "shared", "http://192.0.2.8:11434");
     let shared = world.added(&world.root, shared).await;
-    world.chooses(shared).await;
-    let reply = world.delete(&world.root, shared).await;
-    assert_eq!(reply.status, StatusCode::NO_CONTENT);
 
-    let instead = cloud("team", "theirs", MARKER);
-    let instead = with(instead, "id", json!(shared));
-    let reply = world.add(&world.lea, instead.clone()).await;
-    assert_eq!(reply.status, StatusCode::CONFLICT, "{}", reply.text());
-    assert_eq!(error(&reply), "a backend with this id was already made");
+    let mut choice = pool.begin().await.unwrap();
+    let (ann, system) = (world.setup.ann, world.setup.system);
+    let found = backends::choose(&mut choice, ann, shared, Utc::now()).await;
+    assert_eq!(found.unwrap().id, shared);
+    systems::set_backend(&mut choice, system, Some(shared))
+        .await
+        .unwrap();
 
-    let reply = world.choose(Value::Null).await;
-    assert_eq!(reply.status, StatusCode::NO_CONTENT);
-    assert_eq!(world.added(&world.lea, instead).await, shared);
+    let mut deletion = pool.begin().await.unwrap();
+    backends::delete(&mut deletion, shared).await.unwrap();
+    // The deletion is still open, and then done.
+    let soon = std::time::Duration::from_secs(20);
+    let is_used = tokio::time::timeout(soon, world.is_used(shared)).await;
+    is_used.expect("it waits for the deletion");
+    deletion.commit().await.unwrap();
+    world.is_used(shared).await;
+    choice.commit().await.unwrap();
+    world.is_used(shared).await;
+
+    let shown = world.ann.get(&world.system()).await;
+    let gone = json!({ "id": shared, "name": null });
+    assert_eq!(shown.json()["backend"], gone);
+
+    world.setup.finish().await;
+}
+
+/// Both begin before either is there.
+#[tokio::test(flavor = "multi_thread")]
+async fn of_two_backends_with_one_id_one_is_made() {
+    let world = World::new().await;
+    let wanted = json!(Uuid::new_v4());
+    let body = |name| with(cloud("user", name, MARKER), "id", wanted.clone());
+    let (one, other) = tokio::join!(
+        world.add(&world.ann, body("one")),
+        world.add(&world.lea, body("other")),
+    );
+    let mut each = [one.status, other.status];
+    each.sort();
+    assert_eq!(each, [StatusCode::CREATED, StatusCode::CONFLICT]);
 
     world.setup.finish().await;
 }

@@ -548,8 +548,8 @@ That answers what the token may do, and with `works_until` how long. For the res
   `version_of_none` in `GET /api/limits` is that of a group or user without limits: with it, a `PUT` replaces
   none that somebody else has set meanwhile.
 - A new team or backend takes an `id` of your own, a UUID. If no answer came, look for that ID, or send
-  the same again: if it was made, that is answered with 409, whoever made it. So is the ID of a deleted
-  backend that a system still has as its choice. Without an `id` the service makes one.
+  the same again: if it was made, that is answered with 409, whoever made it. So is the ID of a
+  backend that was deleted: systems may still have it as their choice. Without an `id` the service makes one.
 - After 30 wrong tokens in 10 minutes an address is answered with status 429. A token that was good
   within the last hour still works from there.
 - Unless the token may read `users` too, `GET /api/limits` leaves out what users are called and which groups
