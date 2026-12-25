@@ -378,7 +378,7 @@ function addSave(form, title, save, failed, onSaved, onError = () => {}, askFirs
   };
   form.addEventListener("submit", (event) => {
     event.preventDefault();
-    if (button.ariaDisabled !== "true") askFirst(submit);
+    if (!isTooSoon(button) && button.ariaDisabled !== "true") askFirst(submit);
   });
   return { button, done, problem };
 }
@@ -536,7 +536,9 @@ function addPlatform(place, platform, systems, state, isInList) {
   added(about, "p", enabled ? "Open to users" : "Closed", "state").dataset.state = enabled ? "running" : "stopped";
   added(about, "p", `Node ${node}, pool ${pool}.`, "seen");
   const actions = added(about, "div", "", "actions");
-  const button = addKeyed(actions, state?.isRunning ? "Checking" : "Check", "", `check:${id}`, () => check(id, name));
+  const button = addKeyed(actions, state?.isRunning ? "Checking" : "Check", "", `check:${id}`, () => {
+    if (!isTooSoon(button)) check(id, name);
+  });
   button.ariaLabel = `${button.textContent} ${name}`;
   if (state?.isRunning) button.ariaDisabled = "true";
   const change = addKeyed(actions, enabled ? "Close" : "Open to users", "", `open:${id}`, () => setOpen(platform));

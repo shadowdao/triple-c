@@ -4,6 +4,7 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+use chrono::{DateTime, Utc};
 use triple_c_web::jobs::{unfinished_of, JobTiming, Work};
 use triple_c_web::machines::{self, MachineTiming, MachineWork, Needs};
 use triple_c_web::systems::SystemId;
@@ -301,8 +302,8 @@ async fn whoever_lost_the_job_gives_the_vm_no_token() {
         .unwrap();
     // It goes as far as it can.
     tokio::time::sleep(Duration::from_millis(1500)).await;
+    until(|| site.proxmox.calls().len() > before + 2).await;
     assert_eq!(count(&site, FORWARD[10]), writes);
-    assert!(site.proxmox.calls().len() > before + 2);
     worker.kill().await;
     site.finish().await;
 }
@@ -616,11 +617,15 @@ async fn the_service_may_be_away_while_a_machine_comes_up() {
         waits(&site, system, step).await;
         worker.stop().await;
         tokio::time::sleep(TIME).await;
+        let given_back = next_look(&site).await;
         let worker = site.worker();
-        // It is looked at a few times before it is well.
-        let before = site.proxmox.calls().len();
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        assert!(step == "verify" || site.proxmox.calls().len() > before);
+        // It is looked at once more before it is well.
+        soon(async {
+            while next_look(&site).await == given_back {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
         mend(&site);
         let (state, error) = ended(site.pool(), system).await;
         assert_eq!((&*state, error), ("done", None), "{step}");
@@ -628,6 +633,14 @@ async fn the_service_may_be_away_while_a_machine_comes_up() {
         site.finish().await;
     });
     futures_util::future::join_all(each).await;
+}
+
+/// When the only job is due. That changes at the end of each look at it.
+async fn next_look(site: &Site) -> DateTime<Utc> {
+    sqlx::query_scalar("SELECT not_before FROM jobs")
+        .fetch_one(site.pool())
+        .await
+        .unwrap()
 }
 
 async fn waits(site: &Site, system: SystemId, step: &str) {

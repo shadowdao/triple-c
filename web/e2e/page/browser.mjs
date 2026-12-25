@@ -100,6 +100,27 @@ export async function startProxy(session) {
   return way;
 }
 
+// In the page: when something last came before the user, by the page's own clock.
+function noteWhatIsNew() {
+  globalThis.newSince = Infinity;
+  const note = () => (globalThis.newSince = performance.now());
+  // The scripts have run by then.
+  for (const kind of ["DOMContentLoaded", "visibilitychange"]) document.addEventListener(kind, note);
+  window.addEventListener("focus", note);
+  const { showModal } = HTMLDialogElement.prototype;
+  HTMLDialogElement.prototype.showModal = function () {
+    showModal.call(this);
+    note();
+  };
+  // One that does not count is the beginning of the next wait.
+  document.addEventListener("click", () => performance.now() - globalThis.newSince < 500 && note(), true);
+}
+
+// Until a click counts: a page drops one that comes within half a second. Where
+// the clock stands still, the test has to let it go on.
+export const isRead = (page) =>
+  until("somebody has had time to read it", () => page.evaluate(() => performance.now() - globalThis.newSince >= 500));
+
 // What can be done without the page.
 export function asked(way) {
   // As a program of the user's would ask.
@@ -131,6 +152,7 @@ export async function start() {
   const browser = await chromium.launch({ executablePath: process.env.CHROMIUM || undefined });
   const context = await browser.newContext();
   context.setDefaultTimeout(10_000);
+  await context.addInitScript(noteWhatIsNew);
   const problems = [];
   // A new tab, on the list or on a part of the page. With `hasClock` its time
   // only goes on when it is told to.
@@ -153,7 +175,18 @@ export async function start() {
 }
 
 // What people see and use.
-export const button = (place, name) => place.getByRole("button", { name, exact: true });
+// A click on it is that of somebody who has read what there is, unless it
+// `isAtOnce`.
+export const button = (place, name) => {
+  const found = place.getByRole("button", { name, exact: true });
+  const click = found.click.bind(found);
+  found.click = async ({ isAtOnce = false, ...options } = {}) => {
+    await found.waitFor();
+    if (!isAtOnce) await isRead(found.page());
+    return click(options);
+  };
+  return found;
+};
 export const dialog = (page) => page.getByRole("dialog");
 export const state = (page) => page.locator(".state").textContent();
 export const sees = (page, text) =>

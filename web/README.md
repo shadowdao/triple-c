@@ -1426,3 +1426,13 @@ has the list of systems, `manage.js` has the form for a new one and the settings
 `sign-in.js` finishes sign-ins. `/finish` uses that too; its `finish.js` runs before all else, to take
 the address out of the page's. `/extension/privacy` has the text of `extension/STORES.md`, which a test compares. `/admin` has `admin.js`, and uses the helpers of `terminal.js` and
 `manage.js`, so it has every element that `terminal.js` looks for when it starts.
+
+Another page can lie in front of one of these and be gone at the first click of a double click, so that
+the second lands on what is below. So a click that changes something at once begins with
+`if (isTooSoon(button)) return;`, from `shell.js`. It drops a click within half a second after the page
+came to the front, or after the question that it answers appeared, and says so. A click that is too soon
+begins the half second again, so a quick row of clicks does nothing however long it is. What asks first
+has it in `confirmFirst`. Opening a terminal and typing into one do not wait.
+
+It cannot help against a window on top that never takes the focus, such as Chromium's picture-in-picture
+for documents: this page is in front all the time then, as far as a browser says.

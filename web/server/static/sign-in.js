@@ -83,6 +83,7 @@ function askForAddress({ id, name }) {
 
   form.addEventListener("submit", async (event) => {
     event.preventDefault();
+    if (isTooSoon(submit, askedAt)) return;
     if (submit.ariaDisabled === "true") return;
     const address = input.value.trim();
     problem.textContent = "";
@@ -120,5 +121,6 @@ function askForAddress({ id, name }) {
     else if (document.activeElement === document.body) element("title").focus();
   });
   dialog.showModal();
+  const askedAt = performance.now();
   input.focus();
 }

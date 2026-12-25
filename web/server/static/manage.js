@@ -106,6 +106,7 @@ function confirmFirst({ title, texts, action, doing, isDanger = false, name = nu
   dialog.addEventListener("keydown", (event) => event.key === "Escape" && isSending() && event.preventDefault());
   form.addEventListener("submit", async (event) => {
     event.preventDefault();
+    if (isTooSoon(submit, askedAt)) return;
     if (input && input.value !== name) {
       problem.textContent = "That is not its name.";
       input.focus();
@@ -134,6 +135,7 @@ function confirmFirst({ title, texts, action, doing, isDanger = false, name = nu
     if (document.activeElement === document.body) element("title").focus();
   });
   dialog.showModal();
+  const askedAt = performance.now();
   (input ?? cancel).focus();
 }
 
@@ -509,6 +511,7 @@ function addCreationForm(place, sizes, allowance, secrets, mine) {
   };
   form.addEventListener("submit", (event) => {
     event.preventDefault();
+    if (isTooSoon(submit)) return;
     const create = async () => {
       const size_id = new FormData(form).get("size");
       const wanted = { name: name.value, size_id, secret_ids: chosen(), ...setUp() };
@@ -631,6 +634,7 @@ function addChosenSecrets(place, path, mine) {
         }
       };
       const save = addedButton(part, "Save secrets", "", async () => {
+        if (isTooSoon(save)) return;
         done.textContent = "";
         const isSaved = await once(save, "Saving", problem, "The secrets were not saved", put, (error) => {
           if (error.status === 404) return sayWhichIsGone(problem, chosen(), [...given.secrets, ...usable]);
@@ -675,6 +679,7 @@ function addSetUpSettings(place, path, mine) {
   const buttons = added(part, "div", "", "actions");
   const problem = addProblem(part);
   const run = addedButton(buttons, "Run set-up again", "", () => {
+    if (isTooSoon(run)) return;
     // What is on the screen, and nothing that another window has saved since.
     const { version } = saved;
     const start = () => changeAndLook("POST", `${path}/setup/run`, { version });
@@ -727,6 +732,7 @@ function addSetUpSettings(place, path, mine) {
     const save = added(form, "button", "Save set-up");
     form.addEventListener("submit", async (event) => {
       event.preventDefault();
+      if (isTooSoon(save)) return;
       done.textContent = "";
       const sent = wanted();
       const put = async () => {

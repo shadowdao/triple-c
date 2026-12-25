@@ -3,7 +3,7 @@
 // started by web/server/tests/extension.rs for run.sh.
 
 import fs from "node:fs";
-import { asked, check, startProxy, until } from "../../e2e/page/browser.mjs";
+import { asked, check, pause, startProxy, until } from "../../e2e/page/browser.mjs";
 import { startChromium } from "./chromium.mjs";
 import { startFirefox } from "./firefox.mjs";
 
@@ -44,8 +44,10 @@ try {
   await tab.go(ADDRESS);
   await has(tab, "A program on your system box waits on port 8250");
   check((await tab.url()) === `${service}/finish`, "the address is still shown");
-  // A click too soon after the page came does not count.
+  // A click too soon after the page came, or after another such click, does not
+  // count. How long the browser takes to bring it to the front is not known.
   await until("it is finished", async () => {
+    await pause(1000);
     const text = await tab.text();
     if (text.includes("waits on port 8250")) await tab.click("Finish it on box, port 8250");
     return text.includes("The program on box was given the address");

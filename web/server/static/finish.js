@@ -8,10 +8,6 @@
 // It runs before the rest of the page is there, to take the address out of the
 // browser's history.
 (() => {
-  // A click that was meant for what was there before does not count, be it on
-  // this page or in a window in front of it: a page can open one, and bring an
-  // address here below it. So this counts from when the page is in front.
-  const TOO_SOON = 500;
   const LONGEST_LOOK = 25 * 1000;
   // `PAGE_WAITS` in the service.
   const LONGEST_CHANGE = 60 * 1000;
@@ -20,20 +16,12 @@
   let address = "";
   // What belongs to an address before this one is dropped.
   let current = null;
-  // Since when somebody can see this and use it.
-  let inFrontSince = Infinity;
 
   function take() {
     address = location.hash.slice(1);
     history.replaceState(null, "", location.pathname);
   }
   take();
-
-  function look() {
-    inFrontSince = !document.hidden && document.hasFocus() ? performance.now() : Infinity;
-  }
-  for (const kind of ["focus", "blur"]) window.addEventListener(kind, look);
-  document.addEventListener("visibilitychange", look);
 
   const element = (id) => document.getElementById(id);
 
@@ -49,7 +37,6 @@
   function say(...texts) {
     element("finish").replaceChildren();
     element("choices").replaceChildren();
-    element("too-soon").replaceChildren();
     for (const text of texts) added(element("finish"), "p", text);
   }
 
@@ -117,7 +104,7 @@
   async function start() {
     const mine = {};
     current = mine;
-    if (typeof showAnswer !== "function") {
+    if (typeof showAnswer !== "function" || typeof isTooSoon !== "function") {
       address = "";
       say("This page did not load completely, and nothing was sent. Start the sign-in of your program again.");
       return;
@@ -171,18 +158,13 @@
       "Go on only if you have just started this sign-in yourself. If you came here by a link that somebody gave you, close this page: the program could be signed in to an account of theirs.",
     );
     if (unknown.length > 0) added(element("finish"), "p", `These systems could not be asked: ${unknown.join(", ")}.`);
-    const tooSoon = added(element("too-soon"), "p", "");
-    look();
+    const askedAt = performance.now();
     for (const system of listening) {
       const text = `Finish it on ${system.name}, port ${port}`;
       const button = added(element("choices"), "button", text, listening.length === 1 ? "primary" : "");
       button.type = "button";
       button.addEventListener("click", () => {
-        if (current !== mine) return;
-        // By now it is in front, also if the browser did not say so.
-        if (inFrontSince === Infinity) look();
-        if (performance.now() - inFrontSince >= TOO_SOON) return send(system);
-        tooSoon.textContent = "That click came too soon after this page came to the front. Read what it says, then click again.";
+        if (current === mine && !isTooSoon(button, askedAt)) send(system);
       });
     }
     addLink("Do not finish it", "/terminal");

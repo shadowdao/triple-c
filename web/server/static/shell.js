@@ -88,6 +88,69 @@
     links.append(link);
   }
 
+  // A click that was meant for what was there before does not count: another page
+  // can lie in front of this one, and be gone at the first click of two. So this
+  // is how long the page has to be in front, and a question to be there. A click
+  // that comes sooner begins that time again, or the fourth or fifth of a quick
+  // row would count.
+  const TOO_SOON = 500;
+  const LONGEST_HINT = 10 * 1000;
+  // Since when somebody can see this page and use it.
+  let inFrontSince = Infinity;
+  let lastTooSoon = -Infinity;
+  let hint = null;
+  let hintEnds = 0;
+
+  function look() {
+    inFrontSince = !document.hidden && document.hasFocus() ? performance.now() : Infinity;
+  }
+  look();
+  for (const kind of ["focus", "blur"]) window.addEventListener(kind, look);
+  document.addEventListener("visibilitychange", look);
+
+  function isEarly(since) {
+    // By now it is in front, also if the browser did not say so.
+    if (inFrontSince === Infinity) look();
+    const now = performance.now();
+    if (now - Math.max(inFrontSince, lastTooSoon, since) >= TOO_SOON) return false;
+    lastTooSoon = now;
+    return true;
+  }
+
+  function dropHint() {
+    clearTimeout(hintEnds);
+    hint?.remove();
+  }
+  // Before the button hears of the click, which may bring the next hint. A row
+  // of clicks can also begin beside the buttons that ask.
+  document.addEventListener("click", () => {
+    dropHint();
+    isEarly(-Infinity);
+  }, true);
+  document.addEventListener("keydown", dropHint, true);
+
+  // For the first line of whatever changes something at one click on `button`,
+  // or the key for it. Then the click is dropped, and that is said: one that
+  // only waited would do in the end what nobody meant. `since` is when the
+  // question was asked that the button answers.
+  globalThis.isTooSoon = (button, since = -Infinity) => {
+    if (!isEarly(since)) return false;
+    dropHint();
+    hint = document.createElement("p");
+    hint.className = "too-soon";
+    hint.role = "alert";
+    // Whoever is impatient has to know that more clicks do not help.
+    hint.textContent =
+      "That click came too soon, so nothing was done. Clicking on quickly does not help. Wait a moment, then click once.";
+    // Over the page, which must not move under the next click, and not over the
+    // button. Nothing outside of an open question is seen or heard.
+    const { top, bottom } = button.getBoundingClientRect();
+    hint.dataset.at = top + bottom > innerHeight ? "top" : "bottom";
+    (button.closest("dialog") ?? document.body).append(hint);
+    hintEnds = setTimeout(dropHint, LONGEST_HINT);
+    return true;
+  };
+
   const button = document.getElementById("sign-out");
 
   async function signOut() {
@@ -113,6 +176,7 @@
   }
 
   button.addEventListener("click", () => {
+    if (isTooSoon(button)) return;
     // First, while there is a session to save with. Not every page has forms.
     if (globalThis.mayLeave) mayLeave(signOut);
     else signOut();

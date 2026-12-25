@@ -241,9 +241,10 @@ function addSystem(place, first, heading = null) {
   const hint = added(side, "p", "", "none");
   const terminals = added(side, "div", "", "terminals");
 
-  const start = addedButton(actions, "Start", "", () =>
-    once(start, "Starting", problem, "It was not started", () => changeAndLook("POST", `${path}/start`)),
-  );
+  const start = addedButton(actions, "Start", "", () => {
+    if (isTooSoon(start)) return;
+    once(start, "Starting", problem, "It was not started", () => changeAndLook("POST", `${path}/start`));
+  });
   const stop = addedButton(actions, "Stop", "", () =>
     confirmFirst({
       title: `Stop ${first.name}?`,
