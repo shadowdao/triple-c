@@ -713,9 +713,10 @@ async fn agents_take_no_place_of_an_api_token() {
     let (pool, router) = service().await;
     let root = add_user(&pool, "root", true, &[]).await;
     let mut agents = Vec::new();
-    for _ in 0..20 {
+    for _ in 0..17 {
         agents.push(Agent::new(&router, &pool, root).await);
     }
+    let last = agents.pop().unwrap();
     let (_, program) = Client::program(&router, &pool, root, &ALL_AREAS).await;
     let mut lock = pool.begin().await.unwrap();
     let holder = common::process_id(&mut lock).await;
@@ -723,9 +724,16 @@ async fn agents_take_no_place_of_an_api_token() {
         .execute(&mut *lock)
         .await
         .unwrap();
+    let began = Instant::now();
     let asked = futures_util::future::join_all(agents.iter().map(ping));
     let of_program = async {
         common::wait_for_blocked(&pool, holder, 2).await;
+        // Each keeps its place until its look-up has ended, 2 s after it began.
+        let is_soon = began.elapsed() < Duration::from_millis(1500);
+        let status = ping(&last).await.status;
+        if is_soon {
+            assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        }
         program.get("/api/users").await.status
     };
     let (_, of_program) = tokio::join!(asked, of_program);
