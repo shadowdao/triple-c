@@ -72,11 +72,12 @@ fn routes() -> Vec<Route> {
     routes
 }
 
-/// An object of `owner` for the object route `path`: its URL, and a body the
+/// An object of `owner` for the object route `method path`: its URL, and a body the
 /// route accepts. A system is there until the last thing returned is dropped.
 /// Every object route needs an arm here.
 async fn fixture_for(
     state: &AppState,
+    method: &Method,
     path: &str,
     owner: Uuid,
 ) -> (String, Value, Option<Registration>) {
@@ -179,10 +180,13 @@ async fn fixture_for(
             .execute(pool)
             .await
             .unwrap();
-            let body = json!({
-                "kind": "ollama", "name": "new", "address": "http://127.0.0.1:1", "model": "m",
-                "small_model": null,
-            });
+            let body = match *method {
+                Method::DELETE => json!({}),
+                _ => json!({
+                    "kind": "ollama", "name": "new", "address": "http://127.0.0.1:1",
+                    "model": "m", "small_model": null,
+                }),
+            };
             (path.replace("{id}", &id.to_string()), body)
         }
         _ => panic!("no fixture for {path}: add one, so that its ownership check is tested"),
@@ -316,7 +320,7 @@ async fn every_object_route_hides_other_peoples_objects() {
 
     for route in routes().into_iter().filter(|route| route.object) {
         let name = format!("{} {}", route.method, route.path);
-        let (url, body, _live) = fixture_for(&state, route.path, a).await;
+        let (url, body, _live) = fixture_for(&state, &route.method, route.path, a).await;
         let by_a = Client::signed_in(&router, &pool, a).await;
         let by_b = Client::signed_in(&router, &pool, b).await;
 
@@ -411,7 +415,7 @@ async fn every_change_is_limited() {
             // Of theirs, and another each time, since it may be gone then.
             let names_a_system = route.path.starts_with("/api/admin/systems/{id}");
             let (url, body, _live) = match route.object || names_a_system {
-                true => fixture_for(&state, route.path, user).await,
+                true => fixture_for(&state, &route.method, route.path, user).await,
                 false => {
                     let body = body_for(&route.method, route.path);
                     (any_url(route.path), body, None)

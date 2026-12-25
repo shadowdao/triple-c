@@ -1,7 +1,8 @@
 //! Backends: who may add and use them, and that a terminal of Claude Code talks
 //! to the one that was chosen and to nothing else, with its own key.
 
-use axum::http::{Method, StatusCode};
+use axum::body::Body;
+use axum::http::{header, Method, Request, StatusCode};
 use chrono::Utc;
 use serde_json::{json, Value};
 use triple_c_web::injection::{self, Choice};
@@ -15,7 +16,9 @@ use common::enrol::add_system;
 use common::jobs::ended;
 use common::sign_in::entries;
 use common::terminals::Setup;
-use common::{add_user, process_id, version, wait_for_blocked, Client, Reply};
+use common::{
+    add_user, process_id, send, version, wait_for_blocked, Client, Reply, COOKIE, ORIGIN,
+};
 
 const MARKER: &str = "marker-5c0e";
 const ELSEWHERE: &str = "http://192.0.2.7:11434";
@@ -119,6 +122,13 @@ impl World {
     async fn delete(&self, by: &Client, id: Uuid) -> Reply {
         let path = format!("/api/backends/{id}");
         by.send(Method::DELETE, &path, None).await
+    }
+
+    /// Only if it is still the one with this version.
+    async fn delete_seen(&self, by: &Client, id: Uuid, version: &Value) -> Reply {
+        let path = format!("/api/backends/{id}");
+        let body = json!({ "version": version });
+        by.send(Method::DELETE, &path, Some(body)).await
     }
 
     fn system(&self) -> String {
@@ -1296,5 +1306,111 @@ async fn a_place_has_room_for_so_many() {
     );
     let reply = world.change(&world.ann, own, body).await;
     assert_eq!(error(&reply), "a backend's scope cannot change");
+    world.setup.finish().await;
+}
+
+/// Whoever says what they have seen of a backend undoes nothing that somebody
+/// else did after that. Of a key nothing else would tell them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_that_nobody_has_seen_is_not_undone() {
+    let world = World::new().await;
+    let body = with(cloud("global", "ours", "key-1"), "model", json!("m"));
+    let made = world.add(&world.root, body).await;
+    let ours = id(&made);
+    let first = made.json()["version"].clone();
+    assert!(first.is_string(), "{}", made.text());
+    let version = async || world.shown(&world.ann, ours).await.unwrap()["version"].clone();
+    assert_eq!(version().await, first);
+    let same = change("ollama_cloud", "ours", None);
+    let from = |version: &Value| with(same.clone(), "version", version.clone());
+
+    // Another key is another version, and nothing done is none.
+    let reply = world.change(&world.root, ours, from(&first)).await;
+    assert_eq!(reply.status, StatusCode::NO_CONTENT, "{}", reply.text());
+    assert_eq!(version().await, first);
+    let theirs = with(from(&first), "key", json!("key-2"));
+    let reply = world.change(&world.root, ours, theirs).await;
+    assert_eq!(reply.status, StatusCode::NO_CONTENT, "{}", reply.text());
+    let second = version().await;
+    assert_ne!(second, first);
+
+    let before = entries(&world.setup.pool).await.len();
+    for stale in [&first, &json!("nonsense"), &json!("")] {
+        for reply in [
+            world
+                .change(&world.root, ours, with(from(stale), "key", json!("key-3")))
+                .await,
+            // Also if there is nothing to do: it is not what they have seen.
+            world.change(&world.root, ours, from(stale)).await,
+            world.delete_seen(&world.root, ours, stale).await,
+        ] {
+            assert_eq!(reply.status, StatusCode::CONFLICT, "{}", reply.text());
+            assert!(error(&reply).contains("changed meanwhile"));
+        }
+    }
+    // One that is not a version is not taken for none.
+    for wrong in [
+        json!({ "verson": second }),
+        json!({ "version": 2 }),
+        json!([]),
+    ] {
+        let path = format!("/api/backends/{ours}");
+        let reply = world.root.send(Method::DELETE, &path, Some(wrong)).await;
+        assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{}", reply.text());
+    }
+    // Nor is one that does not say what it is.
+    let request = Request::builder()
+        .method(Method::DELETE)
+        .uri(format!("/api/backends/{ours}"))
+        .header(header::ORIGIN, ORIGIN)
+        .header(
+            header::COOKIE,
+            format!("{COOKIE}={}", world.root.token.as_ref().unwrap()),
+        )
+        .body(Body::from(json!({ "version": first }).to_string()))
+        .unwrap();
+    let reply = send(&world.setup.router, request).await;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{}", reply.text());
+    // Who may not change it learns nothing from it.
+    let reply = world.delete_seen(&world.ann, ours, &first).await;
+    assert_eq!(reply.status, StatusCode::FORBIDDEN, "{}", reply.text());
+    assert_eq!(version().await, second);
+    assert_eq!(entries(&world.setup.pool).await.len(), before);
+    world.chooses(ours).await;
+    assert!(world.given().await[1].ends_with("=key-2"));
+
+    // Of two at once that have seen the same, one is told.
+    let boss = add_user(&world.setup.pool, "boss", true, &[]).await;
+    let boss = world.setup.client(boss).await;
+    let mut lock = world.setup.pool.begin().await.unwrap();
+    let holder = process_id(&mut lock).await;
+    sqlx::query("SELECT 1 FROM backends FOR UPDATE")
+        .execute(&mut *lock)
+        .await
+        .unwrap();
+    let key = |key: &str| with(from(&second), "key", json!(key));
+    let (one, two, ()) = tokio::join!(
+        world.change(&world.root, ours, key("key-4")),
+        world.change(&boss, ours, key("key-5")),
+        async {
+            wait_for_blocked(&world.setup.pool, holder, 2).await;
+            lock.commit().await.unwrap();
+        }
+    );
+    let mut statuses = [one.status, two.status];
+    statuses.sort();
+    assert_eq!(statuses, [StatusCode::NO_CONTENT, StatusCode::CONFLICT]);
+
+    // Who does not say it changes or removes what there is.
+    let renamed = change("ollama_cloud", "renamed", None);
+    let reply = world.change(&world.root, ours, renamed).await;
+    assert_eq!(reply.status, StatusCode::NO_CONTENT, "{}", reply.text());
+    let last = version().await;
+    let reply = world.delete_seen(&world.root, ours, &last).await;
+    assert_eq!(reply.status, StatusCode::NO_CONTENT, "{}", reply.text());
+    // Nothing is there that a new one could have been made from.
+    let another = with(cloud("global", "x", "key"), "version", json!("1"));
+    let reply = world.add(&world.root, another).await;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{}", reply.text());
     world.setup.finish().await;
 }

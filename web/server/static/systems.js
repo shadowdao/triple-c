@@ -574,7 +574,7 @@ document.addEventListener("visibilitychange", () => {
 
 // A browser may keep the page as it is, to go back to it.
 window.addEventListener("pagehide", () => {
-  for (const field of document.querySelectorAll("input[type=password]")) field.value = "";
+  for (const field of secretFields()) field.value = "";
 });
 
 // Signed in again in another window, and this one was seen all the time.

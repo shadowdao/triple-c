@@ -81,6 +81,8 @@ in_a_browser! {
     what_is_shown_after_saving_is_what_was_saved
     a_change_during_a_check_is_checked_too
     the_form_asks_before_it_opens_a_platform_or_blocks_nothing
+    a_secret_is_typed_where_no_browser_keeps_it
+    the_menu_for_admins_fits_a_small_screen
 }
 
 /// The same with a user who is in groups.

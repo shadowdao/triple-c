@@ -177,13 +177,15 @@ pub struct Backend {
     pub model: String,
     pub small_model: Option<String>,
     pub has_key: bool,
+    /// Another one after each change, also of the key.
+    pub version: i32,
 }
 
 /// The columns of a [`Backend`], from `backends b`.
 macro_rules! columns {
     () => {
         "b.id, b.team_id, b.user_id, b.kind, b.name, b.address, b.model, b.small_model, \
-         b.sealed IS NOT NULL AS has_key"
+         b.sealed IS NOT NULL AS has_key, b.version"
     };
 }
 

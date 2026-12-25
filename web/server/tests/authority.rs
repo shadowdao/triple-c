@@ -451,6 +451,7 @@ async fn a_change_to_a_secret_needs_authority_when_it_is_made() {
                         "kind": "ollama_cloud", "name": "New", "model": "m", "key": "a",
                     }),
                 ),
+                Method::DELETE => (format!("/api/backends/{backend}"), json!({})),
                 _ => (
                     format!("/api/backends/{backend}"),
                     json!({

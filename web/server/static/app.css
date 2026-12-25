@@ -941,9 +941,10 @@ progress::-moz-progress-bar {
 
 #parts {
   display: flex;
-  gap: var(--space-1);
+  /* All of it is seen, also in large letters: nothing says that it scrolls. */
+  flex-wrap: wrap;
+  gap: 0 var(--space-1);
   margin-bottom: var(--space-6);
-  overflow-x: auto;
   border-bottom: 1px solid var(--border-color);
 }
 
@@ -1464,6 +1465,11 @@ main:has(#terminal:not([hidden])) #notice:is([data-tone="ok"], [data-tone="busy"
 
   .end {
     padding-left: 0;
+  }
+
+  /* All in one line, if the letters are not large. */
+  #parts a {
+    padding: var(--space-2) var(--space-1);
   }
 
   .bar {

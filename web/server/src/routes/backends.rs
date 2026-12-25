@@ -17,6 +17,7 @@ use zeroize::Zeroizing;
 
 use super::extract::{name, present, ApiJson, Id};
 use super::secrets::{scope, ScopeName};
+use super::systems::check_version;
 use crate::activity::{self, Entry, Outcome, Target};
 use crate::auth::{authorize_change, Access, CurrentUser};
 use crate::backends::{self, Backend, Fields, KeyChange, Kind};
@@ -91,6 +92,8 @@ pub struct Change {
     /// These two cannot change. They may be repeated.
     scope: Option<ScopeName>,
     team_id: Option<Uuid>,
+    /// The one that the change was made from. Without it nothing is compared.
+    version: Option<String>,
 }
 
 pub async fn update(
@@ -117,6 +120,9 @@ pub async fn update(
     if scope.is_some_and(|scope| scope != old.scope()) {
         return Err(ApiError::Conflict("a backend's scope cannot change".into()));
     }
+    if let Some(given) = &change.version {
+        check_version(given, &old.version.to_string())?;
+    }
     backends::require_writer(&mut tx, &actor, old.scope(), fields.kind).await?;
     let is_kept = matches!(key, KeyChange::Keep);
     if is_kept && fields == old.fields() {
@@ -136,16 +142,27 @@ pub async fn update(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// What may be said of a backend that is to be deleted.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Seen {
+    version: Option<String>,
+}
+
 /// Systems that have it keep it as their choice, and say that it is gone.
 pub async fn delete(
     State(state): State<AppState>,
     user: CurrentUser,
     Id(id): Id,
+    seen: Option<ApiJson<Seen>>,
 ) -> Result<StatusCode, ApiError> {
     let context = "cannot delete a backend";
     let mut tx = state.pool.begin().await.context(context)?;
     let actor = authorize_change(&mut tx, &user, Access::SignedIn, None).await?;
     let backend = backends::find_for_change(&mut tx, &actor, id).await?;
+    if let Some(given) = seen.and_then(|ApiJson(seen)| seen.version) {
+        check_version(&given, &backend.version.to_string())?;
+    }
     state.activity_limit.change(actor.id, Instant::now())?;
     backends::delete(&mut tx, id).await?;
     let detail = values(backend.scope(), &backend.fields());
@@ -165,6 +182,7 @@ fn shown(backend: &Backend, can_use: bool, can_manage: bool) -> Value {
         "model": backend.model,
         "small_model": backend.small_model,
         "has_key": backend.has_key,
+        "version": backend.version.to_string(),
         "can_use": can_use,
         "can_manage": can_manage,
         "is_private": backend.is_private(),

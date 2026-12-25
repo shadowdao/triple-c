@@ -224,6 +224,31 @@ function addField(place, title, tag, hint = "") {
   return control;
 }
 
+const CAN_HIDE = CSS.supports("-webkit-text-security", "disc");
+
+// Makes `input` one for a secret. Browsers offer to keep what was entered in a
+// field for passwords as a login, whatever is said to them. So it is one for
+// text that shows only dots, with nothing that would pass the text on. Where a
+// browser cannot do that, it is one for passwords: hidden is what counts.
+function hideWhatIsIn(input) {
+  input.classList.add("secret");
+  Object.assign(input, {
+    type: CAN_HIDE ? "text" : "password",
+    // "off" is not heeded for a password. This keeps one from being filled in.
+    autocomplete: CAN_HIDE ? "off" : "new-password",
+    spellcheck: false,
+    autocorrect: false,
+    autocapitalize: "off",
+    writingSuggestions: "false",
+  });
+  // Here and not in app.css, which may be missing.
+  input.style.webkitTextSecurity = "disc";
+  // As in a field for passwords.
+  for (const kind of ["copy", "cut", "dragstart"]) input.addEventListener(kind, (event) => event.preventDefault());
+}
+
+const secretFields = () => document.querySelectorAll("input.secret");
+
 // Something to choose, with what there is to know about it below. `why` says
 // why it cannot be chosen, or has no effect.
 function addChoice(place, type, title, about, why = "") {

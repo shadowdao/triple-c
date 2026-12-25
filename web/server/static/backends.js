@@ -38,7 +38,7 @@ function backendInWords({ kind, address, model, small_model }) {
 const warningsOf = ({ is_plain, is_private }) =>
   [is_plain && UNENCRYPTED, is_private && LOOKS_PRIVATE].filter(Boolean).join(" ");
 
-// What somebody has seen of a backend, and would undo by not knowing better.
+// What can be seen of a backend.
 const seenOf = ({ kind, name, address, model, small_model, has_key }) =>
   JSON.stringify([kind, name, address, model, small_model, has_key]);
 
@@ -147,10 +147,13 @@ function addBackendRow(rows, backend, where, askFor, changeFor) {
   remove.ariaLabel = `Remove ${name}`;
 }
 
-const MEANWHILE = "it was changed meanwhile, in another window or by somebody else";
+const MEANWHILE = "it was changed meanwhile, in another window, by an earlier try or by somebody else";
+// Said after what it is now, if that is no other than it was.
+const PERHAPS_THE_KEY = "What is seen of it is the same, so it may be the key";
 
-// Asks before a backend is removed. `seen` is how it was shown: what somebody
-// has changed since then is said, and only then is it removed.
+// Asks before a backend is removed. `seen` is how it was shown. If it is another
+// one now, the service does not remove it: that is said first, and only then is
+// it removed.
 function removeBackend(seen, { isShared }, askFor, changeFor) {
   const { id, name } = seen;
   confirmFirst({
@@ -163,16 +166,22 @@ function removeBackend(seen, { isShared }, askFor, changeFor) {
     action: "Remove it",
     doing: "Removing",
     run: async () => {
-      const all = await askFor("/api/backends");
-      if (!all) return null;
-      const now = all.find((one) => one.id === id);
-      if (!now) return true;
-      if (seenOf(now) === seenOf(seen)) return changeFor("DELETE", `/api/backends/${encodeURIComponent(id)}`);
-      // The list behind the question is to say the same.
-      await lookAgain();
-      seen = now;
-      const words = `${MEANWHILE}. It is now "${now.name}": ${backendInWords(now)}`;
-      throw Object.assign(new Error(words.replace(/\.$/, "")), { isOther: true });
+      const { version } = seen;
+      try {
+        return await changeFor("DELETE", `/api/backends/${encodeURIComponent(id)}`, { version });
+      } catch (error) {
+        if (isGone(error)) return true;
+        if (error.status !== 409) throw error;
+        const all = await askFor("/api/backends").catch(() => null);
+        const now = all?.find((one) => one.id === id);
+        if (!now || now.version === version) throw error;
+        // The list behind the question is to say the same.
+        await lookAgain();
+        const isSame = seenOf(now) === seenOf(seen);
+        seen = now;
+        const words = `${MEANWHILE}. It is now "${now.name}": ${backendInWords(now)} ${isSame ? PERHAPS_THE_KEY : ""}`;
+        throw Object.assign(new Error(words.trim().replace(/\.$/, "")), { isOther: true });
+      }
     },
   });
 }
@@ -210,12 +219,18 @@ function addBackendPage(place, found, { id = null, key = null, isForAdmins }, mi
   const save = async () => {
     const wanted = fields.value();
     if (!backend) return changeFor("POST", "/api/backends", { ...where.more, ...wanted });
-    const all = await load();
-    if (!all) return null;
-    const now = all.backends.find((one) => one.id === id);
-    const other = !now ? "it was removed meanwhile" : seenOf(now) !== seenOf(backend) ? MEANWHILE : null;
-    if (other) throw Object.assign(new Error(other), { isOther: true });
-    return changeFor("PUT", `/api/backends/${encodeURIComponent(id)}`, wanted);
+    const { version } = backend;
+    try {
+      return await changeFor("PUT", `/api/backends/${encodeURIComponent(id)}`, { ...wanted, version });
+    } catch (error) {
+      if (error.status !== 409 && !isGone(error)) throw error;
+      // There are other reasons for these answers.
+      const all = await load().catch(() => null);
+      const now = all?.backends.find((one) => one.id === id);
+      if (!all || now?.version === version) throw error;
+      const changed = now && seenOf(now) === seenOf(backend) ? `${MEANWHILE}. ${PERHAPS_THE_KEY}` : MEANWHILE;
+      throw Object.assign(new Error(now ? changed : "it was removed meanwhile"), { isOther: true });
+    }
   };
   const loadOther = async () => {
     try {
@@ -292,8 +307,8 @@ function addBackendFields(part, backend, { isShared, isCloudOnly }) {
     "For titles and other small tasks. Without one, the model above does them too.",
     { maxLength: MOST_IN_A_MODEL, required: false },
   );
-  // "off" is not heeded for a password. This keeps one from being filled in.
-  const key = addText(part, "Key", "", "", { type: "password", required: false, autocomplete: "new-password" });
+  const key = addText(part, "Key", "", "", { required: false });
+  hideWhatIsIn(key);
   const hint = added(part, "p", "", "hint");
   const again = added(part, "p", "", "why");
   again.role = "status";

@@ -332,7 +332,7 @@ const fieldsOf = (form) => [...form.elements].filter((field) => field.matches("i
 // that there is one.
 function entered(form) {
   const each = (field) => {
-    if (field.type === "password") return field.value !== "";
+    if (field.classList.contains("secret")) return field.value !== "";
     return ["checkbox", "radio"].includes(field.type) ? field.checked : field.value;
   };
   return () => fieldsOf(form).map(each);
@@ -652,9 +652,9 @@ function addPlatformFields(form, platform) {
     isNew
       ? "As Proxmox showed it: user@realm!name=secret. It is stored encrypted and never shown again."
       : "Leave it empty to keep the one there is. With another URL or certificate it has to be entered again.",
-    // "off" is not heeded for a password. This keeps one from being filled in.
-    { type: "password", required: isNew, autocomplete: "new-password" },
+    { required: isNew },
   );
+  hideWhatIsIn(token);
   const keep = addChoice(proxmox, "checkbox", "Keep the present token", "The one that you entered last was not taken, or nobody knows whether it was.");
   const ca = addLines(
     proxmox,
@@ -1656,7 +1656,7 @@ window.addEventListener("beforeunload", (event) => {
 });
 // A browser may keep the page as it is, to go back to it.
 window.addEventListener("pagehide", () => {
-  for (const field of document.querySelectorAll("input[type=password]")) {
+  for (const field of secretFields()) {
     if (field.value === "") continue;
     field.value = "";
     field.dispatchEvent(new Event("emptied"));

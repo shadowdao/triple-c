@@ -368,8 +368,12 @@ to know:
 **Backends** in the menu of their account. Admins find those for everybody and for all teams under
 **Admin > Backends**. As soon as somebody can use one, there is a choice between Claude and the backends
 where they create a system, in its settings, and in "New terminal" for Claude Code. The list of terminals
-says which backend each was opened with. If two people change a backend at once, the page does not save
-over what it has not shown; the API itself does not check that.
+says which backend each was opened with.
+
+**If two people change a backend at once**, the page neither saves over nor removes what it has not shown,
+also if only the key is another one. In the API that is the `version` of a backend, which each change of it
+raises: `PUT` and `DELETE` with an older one in their body answer 409 and do nothing. Without a `version`
+nothing is compared.
 
 There can be 50 of their own for each user, 100 for each team and 100 for everybody. With `tcw` from
 [below](#block-a-user):
