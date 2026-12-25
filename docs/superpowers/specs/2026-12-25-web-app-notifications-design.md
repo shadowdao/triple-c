@@ -38,7 +38,7 @@ The names of the terminal and the system, never a word of the agent, never why. 
 - A subscription belongs to a session of a user. Signing out on that device, "Sign out everywhere", blocking and removing a user end it. It ends too when the push service says that it is gone, and after 60 days without a visit from that device (mine).
 - At most 10 devices for each user. API tokens do not reach any of it. The activity log names adding and removing a device, without its address.
 - The address and keys of a device are sealed in the database.
-- The Content Security Policy gets `worker-src 'self'` and `manifest-src 'self'` and nothing else.
+- The Content Security Policy stays as it is: its `default-src 'self'` covers the worker and the manifest.
 
 ## It would be a failure if
 
