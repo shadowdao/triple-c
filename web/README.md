@@ -447,6 +447,7 @@ for one system. The narrower one wins, but for instructions, which add up from w
 | `time_zone` | a name such as `Europe/Berlin` that the system knows |
 | `agent_messages` | `true`, `false`: whether the [overview](#how-the-claude-terminals-are-doing) shows what Claude said last. Unset, it does. Unlike the others, turning it off applies at once, also to open terminals |
 | `notification_names` | `true`, `false`: whether a [notification](#an-app-and-notifications) names the terminal and the system. Unset, it does. Applies at once |
+| `shared_memory` | `off`, `read`, `write`: what Claude may do with the notes that a person's agents keep for each other. Unset, `write`. Applies at once, but a terminal that was opened while it was `off` has no memory until it is opened anew |
 
 One terminal can also be opened with another permission mode. What nobody set is left to Claude Code; its
 newer versions start in `auto`. `bypassPermissions` is never on unless somebody chooses it: Claude then does
@@ -504,12 +505,12 @@ to break them: whoever uses a system can become root there and undo it. Besides:
 - An enforced name for git counts in terminals and for Claude, until somebody sets the variables or uses
   `git -c` in a shell.
 
-**Going back to a version without `notification_names` or `agent_messages`.** That is only the one that brought settings: it cannot
+**Going back to a version without `shared_memory`, `notification_names` or `agent_messages`.** That is only the one that brought settings: it cannot
 read any that were saved since the update. With the service stopped, run this in the database; it only takes
-those two settings away. Later versions need nothing like it: they ignore settings that they do not know, and
+those settings away. Later versions need nothing like it: they ignore settings that they do not know, and
 drop them when that level is saved.
-`UPDATE settings SET chosen = chosen - 'agent_messages' - 'notification_names',
-    enforced = enforced - 'agent_messages' - 'notification_names';`
+`UPDATE settings SET chosen = chosen - 'agent_messages' - 'notification_names' - 'shared_memory',
+    enforced = enforced - 'agent_messages' - 'notification_names' - 'shared_memory';`
 
 **Going back to a version without these settings.** With the [backup](#backups) from before the update, all
 that was saved since is lost, not only settings. To keep the rest, stop the service, and in the database run
@@ -543,7 +544,7 @@ With `tcw` from [below](#block-a-user), in a file `settings.json` for everybody:
     "instructions": {"value": "Write tests first.", "mode": "enforced"},
     "tui": null, "effort": null, "auto_scroll": null, "focus_view": null, "thinking_summaries": null,
     "recap": null, "prompt_caching_1h": null, "git_name": null, "git_email": null, "time_zone": null,
-    "agent_messages": null, "notification_names": null}}
+    "agent_messages": null, "notification_names": null, "shared_memory": null}}
 ```
 
 ```sh

@@ -258,7 +258,7 @@ const linesOfTitle = (page) =>
   });
 
 // Settings for Claude Code. `set` gives those that are, and all others are not.
-const SETTINGS = ["permission_mode", "instructions", "tui", "effort", "auto_scroll", "focus_view", "thinking_summaries", "recap", "prompt_caching_1h", "git_name", "git_email", "time_zone", "agent_messages", "notification_names"];
+const SETTINGS = ["permission_mode", "instructions", "tui", "effort", "auto_scroll", "focus_view", "thinking_summaries", "recap", "prompt_caching_1h", "git_name", "git_email", "time_zone", "agent_messages", "notification_names", "shared_memory"];
 const allSettings = (set) => Object.fromEntries(SETTINGS.map((name) => [name, set[name] ?? null]));
 const ruled = (value, mode = "enforced") => ({ value, mode });
 const setForAll = async ({ way, api }, set, max_permission_mode = null) => {
@@ -4238,6 +4238,11 @@ const TESTS = {
     check(zones.includes("Asia/Kolkata") && zones.includes("UTC") && zones.includes("Europe/Kyiv"), "a zone is missing");
     check(!zones.includes("Asia/Calcutta") && !zones.includes("Europe/Kiev"), "an old name is offered");
     const here = page.getByRole("button", { name: /^Use .*, as this browser$/ });
+    const memory = listOf(page, "Shared memory");
+    await says(memory, "Nobody has set it. So Claude reads and writes them.");
+    await says(memory, "A change counts at once, also in terminals that are open.");
+    check((await optionsOf(memory)).join() === "Not set here,Off,Read only,Read and write", (await optionsOf(memory)).join());
+    await memory.selectOption("Read only");
     const wantedZone = (await here.textContent()).split(" ")[1].replace(",", "");
     await here.click();
     check((await chosenIn(zone)) === wantedZone && !(await here.isVisible()), "the browser's is not chosen");
@@ -4251,7 +4256,7 @@ const TESTS = {
     await button(page, "Save settings").click();
     await sees(page, "Saved.");
     const mine = (await api("GET", "/api/me/settings")).settings;
-    const wanted = allSettings({ effort: "low", permission_mode: "acceptEdits", instructions: "Mine.", time_zone: wantedZone });
+    const wanted = allSettings({ effort: "low", permission_mode: "acceptEdits", instructions: "Mine.", time_zone: wantedZone, shared_memory: "read" });
     check(JSON.stringify(inOrder(mine)) === JSON.stringify(inOrder(wanted)), JSON.stringify(mine));
     check(typeof bodies(way, "PUT", "/api/me/settings").at(-1).version === "string", "no version");
     await isWithin(page, "the form for the account");
@@ -4272,6 +4277,8 @@ const TESTS = {
     check(!(await page.locator("details.more").first().evaluate((one) => one.open)), "all is in the way");
     await mode.selectOption("Bypass");
     await sees(page, "on a system that holds git tokens and keys and reaches the internet");
+    await page.getByText("Shared memory", { exact: true }).first().click();
+    await says(listOf(page, "Shared memory"), "Read only, from the settings of your account.");
     await page.getByText("Git and time", { exact: true }).click();
     await says(field(page, "Git name"), "House, set for everybody.");
     await field(page, "Git name").fill("<b>Ann</b>");
@@ -4446,6 +4453,14 @@ const TESTS = {
         : undefined;
     await make("without");
     await sees(page, `"without" was created, but not all settings are in place: ${why}.`);
+    const servers = "the system says <b>which</b> servers Claude Code may use";
+    way.meddle = (asked) =>
+      asked.method === "POST" && asked.path === path
+        ? (text) => JSON.stringify({ ...JSON.parse(text), memory_problem: servers })
+        : undefined;
+    await openForm();
+    await make("forgetful");
+    await sees(page, `"forgetful" was created, but without the shared memory: ${servers}.`);
     // Without an answer about the settings it opens as it is set.
     way.meddle = (asked) => (asked.path.endsWith("/settings") ? "lose" : undefined);
     await page.reload();

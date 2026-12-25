@@ -812,8 +812,8 @@ function addCreation(place, path, system, load, latest) {
     let tab = openEmptyTab(name);
     try {
       const created = await change("POST", path, wanted);
-      const { git_problem, backend_problem, settings_problem } = created ?? {};
-      const isFine = created && !git_problem && !backend_problem && !settings_problem;
+      const { git_problem, backend_problem, settings_problem, memory_problem } = created ?? {};
+      const isFine = created && !git_problem && !backend_problem && !settings_problem && !memory_problem;
       const hasTab = tab !== null;
       if (isFine && tab) {
         tab.show(partOf(system.id, created.id));
@@ -837,6 +837,8 @@ function addCreation(place, path, system, load, latest) {
         backend_problem &&
           `"${name}" was created, but without its backend: ${backend_problem}. If you start claude in it, ${ANY_LOGIN}.`,
         settings_problem && `"${name}" was created, but not all settings are in place: ${settings_problem}.`,
+        memory_problem &&
+          `"${name}" was created, but without the shared memory: ${memory_problem}. This is not said any more once the shared memory is off for this system.`,
       ]
         .filter(Boolean)
         .join(" ");

@@ -84,6 +84,20 @@ const SETTINGS = new Map([
       values: ON_OFF,
     },
   ],
+  [
+    "shared_memory",
+    {
+      title: "Shared memory",
+      about:
+        "Notes that your agents keep for each other, on all your systems, and those of your teams. What Claude reads there goes to its backend, as all else in the terminal does. A change counts at once, also in terminals that are open. Only one that was opened while this was off has no memory until it is opened anew.",
+      nobody: "So Claude reads and writes them.",
+      values: [
+        ["off", "Off"],
+        ["read", "Read only"],
+        ["write", "Read and write"],
+      ],
+    },
+  ],
 ]);
 const MOST_OF = "Most that is allowed";
 const ONLY_LATER = "A change applies to terminals that are opened after it.";
@@ -201,6 +215,7 @@ const GROUPS = [
   ["Git and time", ["git_name", "git_email", "time_zone"]],
   ["Overview of your terminals", ["agent_messages"]],
   ["Notifications", ["notification_names"]],
+  ["Shared memory", ["shared_memory"]],
 ];
 const ABOUT_GROUPS = new Map([
   ["What Claude may do", "Without asking first, in the terminals that Claude Code runs in."],
