@@ -13,9 +13,12 @@ const AGENTS_LONGEST = 120 * 1000;
 // How long the systems wait for the overview, which would move them.
 const LONGEST_BEFORE = 1000;
 // For how long a pointer that does not move keeps the order as it is, and how
-// long after a new order a click does not count: it was meant for what was there.
+// long after rows have moved a press does not count: it was meant for what was
+// there.
 const HOLD = 30 * 1000;
 const MOVED = 500;
+// How far, in px, a pointer may slip between pressing and letting go.
+const SLIP = 10;
 
 const AGENT_STATES = new Map([
   ["needs_you", "Needs you"],
@@ -126,21 +129,22 @@ function agentIsSeen(path) {
 
 // The overview
 
-function addAgentRow(list) {
+function openAgent({ system, system_name, terminal, name }) {
+  mayLeave(() =>
+    openTerminal(
+      `/api/systems/${encodeURIComponent(system)}/terminals/${encodeURIComponent(terminal)}`,
+      name ?? "Unnamed",
+      `${kindName("claude")} on ${system_name}`,
+      { id: system, name: system_name },
+    ),
+  );
+}
+
+function addAgentRow() {
   const item = document.createElement("li");
-  const row = addedButton(item, "", "agent-row", ({ detail }) => {
-    // Not a key: that is for the row that has the focus, wherever it is.
-    if (detail > 0 && performance.now() - list.movedAt < MOVED && isTooSoon(row, list.movedAt)) return;
-    const { system, system_name, terminal, name } = item.agent;
-    mayLeave(() =>
-      openTerminal(
-        `/api/systems/${encodeURIComponent(system)}/terminals/${encodeURIComponent(terminal)}`,
-        name ?? "Unnamed",
-        `${kindName("claude")} on ${system_name}`,
-        { id: system, name: system_name },
-      ),
-    );
-  });
+  // What a press does is said for the whole list: see `addOverview`.
+  const row = addedButton(item, "", "agent-row", () => {});
+  item.row = row;
   // The spaces are for those who hear it. A name can be in any script, and must
   // not turn round what is beside it.
   const part = (className, tag = "span") => {
@@ -184,8 +188,8 @@ function addOverview(place, mine) {
   const problem = added(section, "p", "", "problem");
   const none = added(section, "p", "", "none");
   const list = added(section, "ul", "", "agent-rows");
-  list.movedAt = -Infinity;
   const more = added(section, "p", "", "none");
+  const full = added(section, "p", "", "problem");
   // Only what is new and needs somebody is read out, and that once.
   const news = added(section, "p", "", "unheard");
   news.role = "status";
@@ -194,6 +198,9 @@ function addOverview(place, mine) {
   let told = null;
   let pointerAt = -Infinity;
   let holdTimer = 0;
+  // When rows that were there last got another place, for whatever reason.
+  let movedAt = -Infinity;
+  let pressed = null;
 
   const isHeld = () => performance.now() - pointerAt < HOLD;
   const hold = () => {
@@ -209,6 +216,34 @@ function addOverview(place, mine) {
   };
   for (const kind of ["pointerenter", "pointermove", "pointerdown"]) list.addEventListener(kind, hold);
   for (const kind of ["pointerleave", "pointercancel"]) list.addEventListener(kind, letGo);
+  // It lets go elsewhere. A finger leaves the list before each click.
+  list.addEventListener("pointercancel", () => (pressed = null));
+  list.addEventListener("pointerleave", ({ pointerType }) => {
+    if (pointerType === "mouse") pressed = null;
+  });
+
+  // Rows can move between the press and the click, which then belongs to another
+  // row, or to the list if there are two. What was pressed is what is opened.
+  list.addEventListener("pointerdown", ({ target, clientX, clientY }) => {
+    const item = target.closest("li");
+    pressed = item && { agent: item.agent, item, clientX, clientY, at: performance.now() };
+  });
+  list.addEventListener("click", ({ target, detail, clientX, clientY }) => {
+    const item = target.closest("li");
+    const press = pressed;
+    pressed = null;
+    // A key, for the row that has the focus wherever it is.
+    if (detail === 0) return item && openAgent(item.agent);
+    // One without a press comes from a program that helps somebody to click.
+    const { agent, at } = press ?? { agent: item?.agent, at: performance.now() };
+    if (!agent) return;
+    // Whoever goes elsewhere before letting go has thought better of it.
+    const isElsewhere = press && Math.hypot(clientX - press.clientX, clientY - press.clientY) > SLIP;
+    if (isElsewhere && item !== press.item) return;
+    // What moved after the press was no reason for it.
+    if (at >= movedAt && at - movedAt < MOVED && isTooSoon(item?.row ?? list, performance.now())) return;
+    openAgent(agent);
+  });
 
   // While a pointer is on the list nothing changes its place: what is new comes
   // last, and what is gone stays, and says so.
@@ -228,14 +263,12 @@ function addOverview(place, mine) {
     }
     found.forEach((agent, index) => {
       const key = keyOfAgent(agent);
-      const isThere = rows.has(key);
-      const one = rows.get(key) ?? addAgentRow(list);
+      const one = rows.get(key) ?? addAgentRow();
       rows.set(key, one);
       one.update(agent);
-      if (!isThere) list.append(one.item);
+      if (!one.item.parentNode) list.append(one.item);
       if (isStill || list.children[index] === one.item) return;
       list.insertBefore(one.item, list.children[index]);
-      if (isThere) list.movedAt = performance.now();
     });
     // One that is moved loses it.
     if (list.contains(had) && had !== document.activeElement) had.focus({ preventScroll: true });
@@ -250,16 +283,37 @@ function addOverview(place, mine) {
     told = new Map(found.map((agent) => [keyOfAgent(agent), agent.change]));
   };
 
+  // Where the rows are that can be seen.
+  const placesOf = () => {
+    const seen = [...rows.values()].filter(({ item }) => item.offsetParent !== null);
+    return new Map(seen.map(({ item }) => [item, item.offsetTop]));
+  };
+
   function show() {
     if (listing !== mine) return;
+    const before = placesOf();
+    change();
+    const now = placesOf();
+    // Also if one above got higher, or an error is said above them all.
+    for (const [item, top] of before) if (now.has(item) && now.get(item) !== top) movedAt = performance.now();
+  }
+
+  function change() {
     section.hidden = !hasSystems || (agents === null && agentFailure === null);
     const found = agents?.agents ?? [];
     arrange(found);
     if (agents) tell(found);
-    const isEmpty = agents !== null && found.length === 0 && rows.size === 0;
+    const isEmpty = agents !== null && found.length === 0 && rows.size === 0 && !agents.left_out;
     setText(none, isEmpty ? "None is open. Each one is listed here, those first that need you." : "");
     const left = (agents?.all ?? 0) - found.length;
+    const unknown = agents?.left_out ?? 0;
     setText(more, left > 0 ? `And ${left} more, which are listed with their systems.` : "");
+    setText(
+      full,
+      unknown > 0
+        ? `How ${unknown} more ${unknown === 1 ? "is" : "are"} doing is not known: the service watches as many as it can. Look at them yourself, under their systems.`
+        : "",
+    );
     const old = agents ? " What you see here may be old." : "";
     setText(problem, agentFailure ? `How they are doing is not known: ${agentFailure}.${old} It is tried again.` : "");
   }

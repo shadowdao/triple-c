@@ -33,7 +33,10 @@ pub async fn in_browser(site: &Site, script: &str, arguments: &[&str]) {
     let reports = tokio::spawn(reports::run(site.state().clone(), stopping));
 
     let again = site.setup.ann().await;
-    let mut node = Command::new("node");
+    // The script ends by itself in time, if it gets any of the processor. Some
+    // desktops let programs called "node" run only when nothing else does.
+    let mut node = Command::new("timeout");
+    node.args(["-k", "5", "300", "node"]);
     node.arg(format!("{}/../{script}", env!("CARGO_MANIFEST_DIR")))
         .args(arguments)
         .env("SERVICE_PORT", site.setup.address.port().to_string())
@@ -47,6 +50,8 @@ pub async fn in_browser(site: &Site, script: &str, arguments: &[&str]) {
     let done = done.unwrap().expect("cannot start node");
     let said = [done.stdout, done.stderr].concat();
     let said = String::from_utf8_lossy(&said);
+    let is_late = matches!(done.status.code(), Some(124 | 137));
+    assert!(!is_late, "{script} {arguments:?} had no end:\n{said}");
     assert!(done.status.success(), "{script} {arguments:?}:\n{said}");
     println!("{said}");
 

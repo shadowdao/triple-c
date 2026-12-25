@@ -96,6 +96,7 @@ in_a_browser! {
     a_request_that_is_sent_again_makes_no_second_api_token
     an_api_token_that_is_made_after_its_form_was_left_is_in_the_list
     the_overview_does_not_move_under_a_pointer
+    a_press_opens_what_was_under_it_or_nothing
     only_what_is_new_and_needs_somebody_is_read_out
     an_overview_that_cannot_be_had_says_so
     the_overview_fits_and_is_only_text

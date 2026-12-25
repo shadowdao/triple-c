@@ -375,9 +375,10 @@ const agent = (name, state, more = {}) => ({
 });
 const asks = (name, more = {}) => agent(name, "needs_you", { reason: "asks for permission", ...more });
 // From now on the service says this, and nothing else is changed.
-const agentsAre = (way, agents, all = agents.length) => {
+const agentsAre = (way, agents, all = agents.length, left_out = 0) => {
   const count = agents.filter(({ counts }) => counts).length;
-  way.meddle = ({ path }) => (path === "/api/agents" ? { status: 200, body: { agents, all, count } } : undefined);
+  const body = { agents, all, count, left_out };
+  way.meddle = ({ path }) => (path === "/api/agents" ? { status: 200, body } : undefined);
 };
 // Asks now, and not only when it is time.
 const lookNow = (page) =>
@@ -457,7 +458,7 @@ const TESTS = {
     check((await agentRow(page, "one").textContent()).startsWith("Ended"), "it seems to be there");
     await page.mouse.move(0, 0);
     await until("it has its order", async () => (await agentNames(page)) === "two");
-    // A click that was meant for what was there until now opens nothing.
+    // Nor one that comes from a program which presses nothing.
     agentsAre(way, [agent("four", "working"), asks("two")]);
     await lookNow(page);
     await page.evaluate(() => {
@@ -481,6 +482,88 @@ const TESTS = {
     check((await focused(page)).includes("two"), `after it moved, the focus is on ${await focused(page)}`);
     await page.keyboard.press("Enter");
     await isAt(page, "two");
+  },
+
+  async a_press_opens_what_was_under_it_or_nothing({ way, open, create }) {
+    await create("box");
+    const begin = async () => {
+      agentsAre(way, [asks("one"), agent("two", "working"), agent("three", "working")]);
+      const page = await open();
+      await until("all are listed", async () => (await agentNames(page)) === "one,two,three");
+      await isRead(page);
+      return page;
+    };
+    // In the page, so that nothing comes between: rows move, and then somebody
+    // presses where "one" was. A finger or a pointer from elsewhere holds nothing.
+    const pressAfter = (page, found) =>
+      page.evaluate((next) => {
+        const { x, y, height } = document.querySelector(".agent-row").getBoundingClientRect();
+        agents = { ...agents, agents: next };
+        overview.show();
+        const [clientX, clientY] = [x + 20, y + height / 2];
+        const row = document.elementFromPoint(clientX, clientY).closest(".agent-row");
+        const more = { bubbles: true, detail: 1, clientX, clientY };
+        row.dispatchEvent(new PointerEvent("pointerdown", more));
+        row.dispatchEvent(new MouseEvent("click", more));
+        return row.querySelector(".name").textContent;
+      }, found);
+    const two = agent("two", "working");
+    for (const [found, there] of [
+      // A new one above it, which was never there before.
+      [[asks("new"), asks("one"), two], "new"],
+      // One that is gone.
+      [[two], "two"],
+    ]) {
+      const page = await begin();
+      check((await pressAfter(page, found)) === there, "the row did not move");
+      await sees(page, TOO_SOON);
+      check((await page.locator("#title").textContent()) === "Systems", "it opened one");
+      await page.close();
+    }
+    // A row above gets higher, on a phone.
+    const small = await begin();
+    await small.setViewportSize({ width: 390, height: 800 });
+    const long = asks("one", { reason: "x ".repeat(300) });
+    await small.evaluate((next) => {
+      agents = { ...agents, agents: next };
+      const at = document.querySelectorAll(".agent-row")[1].offsetTop;
+      overview.show();
+      const row = document.querySelectorAll(".agent-row")[1];
+      if (row.offsetTop === at) throw new Error("it did not move");
+      row.dispatchEvent(new MouseEvent("click", { bubbles: true, detail: 1 }));
+    }, [long, two]);
+    await sees(small, TOO_SOON);
+    await small.close();
+
+    // The order changes while the button is held, because nothing says that a
+    // pointer is there: what was pressed is opened, also if another row is there
+    // now, or if the click belongs to none.
+    const page = await begin();
+    const box = await agentRow(page, "one").boundingBox();
+    const middle = [box.x + 30, box.y + box.height / 2];
+    await page.mouse.move(...middle);
+    await page.mouse.down();
+    await page.evaluate((next) => {
+      document.querySelector(".agent-rows").dispatchEvent(new PointerEvent("pointerleave", { pointerType: "touch" }));
+      agents = { ...agents, agents: next };
+      overview.show();
+    }, [asks("new"), asks("one"), two]);
+    check((await agentNames(page)) === "new,one,two", await agentNames(page));
+    await page.mouse.up();
+    await isAt(page, "one");
+    await page.close();
+
+    // Whoever moves away before letting go opens nothing.
+    const other = await begin();
+    const from = await agentRow(other, "one").boundingBox();
+    const to = await agentRow(other, "three").boundingBox();
+    await other.mouse.move(from.x + 30, from.y + from.height / 2);
+    await other.mouse.down();
+    await other.mouse.move(to.x + 30, to.y + to.height / 2, { steps: 5 });
+    await other.mouse.up();
+    // The next one is what it is.
+    await agentRow(other, "two").click();
+    await isAt(other, "two");
   },
 
   async only_what_is_new_and_needs_somebody_is_read_out({ way, open, create }) {
@@ -526,6 +609,9 @@ const TESTS = {
     agentsAre(way, [asks("one")], 3);
     await lookNow(page);
     await sees(page, "And 2 more, which are listed with their systems.");
+    agentsAre(way, [asks("one")], 1, 4);
+    await lookNow(page);
+    await sees(page, "How 4 more are doing is not known: the service watches as many as it can.");
     way.meddle = ({ path }) => (path === "/api/agents" ? { status: 503, body: "a proxy's" } : undefined);
     await lookNow(page);
     await sees(page, "How they are doing is not known: the service answered 503. What you see here may be old. It is tried again.");
@@ -4237,7 +4323,11 @@ const TESTS = {
     await until("what is set is known", async () => (await chosenIn(mode)) === "As set: Accept edits" && (await optionsOf(mode)).length > 1);
     await mode.selectOption("Plan");
     await button(page, "Cancel").click();
+    // What this opening asks for is there before the admin changes it: else the page
+    // learns by itself that less is allowed, and nothing is refused.
+    const answered = page.waitForResponse((answer) => answer.url().endsWith(`/api/systems/${id}/settings`));
     await openForm();
+    await answered;
     await until("it is forgotten", async () => (await chosenIn(mode)) === "As set: Accept edits");
     await mode.selectOption("Auto");
     await setForAll(world, {}, "plan");
