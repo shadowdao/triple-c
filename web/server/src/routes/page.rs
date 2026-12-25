@@ -27,6 +27,7 @@ const TERMINALS: &str = include_str!("../../static/terminal.js");
 const MANAGE: &str = include_str!("../../static/manage.js");
 const BACKENDS: &str = include_str!("../../static/backends.js");
 const SETTINGS: &str = include_str!("../../static/settings.js");
+const AGENTS: &str = include_str!("../../static/agents.js");
 const SYSTEMS: &str = include_str!("../../static/systems.js");
 const SIGN_IN: &str = include_str!("../../static/sign-in.js");
 const FINISH_PAGE: &str = include_str!("../../static/finish.html");
@@ -55,6 +56,7 @@ pub fn version() -> &'static str {
             MANAGE,
             BACKENDS,
             SETTINGS,
+            AGENTS,
             SYSTEMS,
             ADMIN_PAGE,
             ADMIN,
@@ -142,6 +144,11 @@ pub async fn backends_script(headers: HeaderMap) -> Response {
 
 pub async fn settings_script(headers: HeaderMap) -> Response {
     file(&headers, SCRIPT, SETTINGS)
+}
+
+/// How the user's agents are doing.
+pub async fn agents_script(headers: HeaderMap) -> Response {
+    file(&headers, SCRIPT, AGENTS)
 }
 
 /// The list of systems, and which part of the page is shown.

@@ -414,6 +414,7 @@ for one system. The narrower one wins, but for instructions, which add up from w
 | `auto_scroll`, `focus_view`, `thinking_summaries`, `recap`, `prompt_caching_1h` | `true`, `false` |
 | `git_name`, `git_email` | for commits |
 | `time_zone` | a name such as `Europe/Berlin` that the system knows |
+| `agent_messages` | `true`, `false`: whether the [overview](#how-the-claude-terminals-are-doing) shows what Claude said last. Unset, it does. Unlike the others, turning it off applies at once, also to open terminals |
 
 One terminal can also be opened with another permission mode. What nobody set is left to Claude Code; its
 newer versions start in `auto`. `bypassPermissions` is never on unless somebody chooses it: Claude then does
@@ -471,6 +472,12 @@ to break them: whoever uses a system can become root there and undo it. Besides:
 - An enforced name for git counts in terminals and for Claude, until somebody sets the variables or uses
   `git -c` in a shell.
 
+**Going back to a version without `agent_messages`.** That is only the one that brought settings: it cannot
+read any that were saved since the update. With the service stopped, run this in the database; it only takes
+that one setting away. Later versions need nothing like it: they ignore settings that they do not know, and
+drop them when that level is saved.
+`UPDATE settings SET chosen = chosen - 'agent_messages', enforced = enforced - 'agent_messages';`
+
 **Going back to a version without these settings.** With the [backup](#backups) from before the update, all
 that was saved since is lost, not only settings. To keep the rest, stop the service, and in the database run
 `DROP TABLE settings; DELETE FROM _sqlx_migrations WHERE version = 16;`. Then all settings of this section are
@@ -502,7 +509,8 @@ With `tcw` from [below](#block-a-user), in a file `settings.json` for everybody:
     "permission_mode": {"value": "acceptEdits", "mode": "default"},
     "instructions": {"value": "Write tests first.", "mode": "enforced"},
     "tui": null, "effort": null, "auto_scroll": null, "focus_view": null, "thinking_summaries": null,
-    "recap": null, "prompt_caching_1h": null, "git_name": null, "git_email": null, "time_zone": null}}
+    "recap": null, "prompt_caching_1h": null, "git_name": null, "git_email": null, "time_zone": null,
+    "agent_messages": null}}
 ```
 
 ```sh
@@ -1038,11 +1046,13 @@ hostile one can make it hold as much as it allows. What it allows is bounded for
 | Terminals that are given more than 16 KiB of secrets, while they start | 4 | 1344 KiB: five times the most there can be, and 64 | 5 MiB |
 | Other connections: those of requests, of whoever only connects, and of WebSockets that have not said what they are or are being closed | 128, and 4 for this machine itself | 176 KiB: 128 for a message in parts, 16 to read, 32 for its task. Headers and an answer on its way take less | 23 MiB |
 | Answers to commands while they are read | one for each processor, for up to 16 | 2 MiB | 32 MiB |
-| Reserve for fragmentation | | a quarter of all the above | 329 MiB |
+| What is known of [how the Claude terminals are doing](#how-the-claude-terminals-are-doing) | 5000 terminals | 1.5 KiB | 7 MiB |
+| Looks at them, until they are judged | 8 | 256 KiB | 2 MiB |
+| Reserve for fragmentation | | a quarter of all the above | 332 MiB |
 | What the kernel holds for the connections of systems, attached terminals and all others | 832 | 320 KiB: 192 to send, 128 received | 260 MiB |
 | Answers to other requests | 128 | 512 KiB, an estimate. A list of secrets can be larger, and is read and sent in parts | 64 MiB |
 | The program itself and its jobs | | an estimate | 64 MiB |
-| **All** | | | **2035 MiB** |
+| **All** | | | **2046 MiB** |
 
 That is below the 2 GiB to which `compose.example.yml` limits the service. It does not compile with
 bounds that add up to more: they are in `server/src/memory.rs` and `server/src/hub.rs`.
@@ -1092,6 +1102,53 @@ takes 50 ms, and 1 MiB where it takes 100.
 If the service reaches its limit all the same, it is ended and started again: people are attached
 again by themselves, and nothing in the terminals is lost. If you made your `compose.yml` before that
 limit was in the example, add `mem_limit: 2g` to `web`.
+
+### How the Claude terminals are doing
+
+Above your systems, `/terminal` has one line for each of your Claude terminals, those first that need
+somebody. A press opens the terminal. The number in the title of the browser's tab says how many need you,
+or have something that you have not seen yet.
+
+| State | When |
+|---|---|
+| Needs you | Claude asks for a permission or an answer, also through an agent of its own |
+| Failed, Done | Its turn is over. It counts as seen once you have the terminal before you. "Done" without a message: how it ended was not reported |
+| Working | Also while only a command or an agent in the background goes on |
+| Starting | After 3 minutes it says "not started yet": open it, because Claude Code's first questions are reported nowhere |
+| Ready | Nothing says that it was asked for anything yet, or it was interrupted |
+| Ended | tmux on the system says that it is gone. Shown for an hour, unless you ended it yourself or saw it end |
+| Unknown | The system has not answered three times in a row, or Claude Code does not tell |
+| Not connected | The system is off or out of reach |
+
+The service asks each connected system every 10 seconds while you have a page open, and every 30 otherwise;
+up to every 2 minutes if one does not answer or takes long. At most 8 are asked at once: slow systems of one
+user do not keep those of others waiting. That runs `claude agents --json` there for less than a tenth
+of a second, does not count as activity, and does not keep a system up. Hooks in the settings that the
+service gives each `claude` add why a turn failed and how Claude's last message begins. They write one small
+file into the system's memory, and your own hooks run as before.
+
+**What Claude said is only for you.** Admins do not see it, and no API token gets it. It is at most 200
+characters without blocks of code, tables and links, and only in the memory of the service and of the system: not in
+the database, a backup, a log or the activity log. It goes with the terminal, or after 24 hours without
+contact with the system. It can still name a customer or a password, for whoever sees your screen: turn it
+off under **Settings** > **Messages in the overview**, or for everybody as an admin. From then on nothing is
+shown or kept by the service. When it next looks at the system, terminals that are open stop writing it
+down, and what they wrote before is taken out of the system's memory. Terminals that were opened while it
+was off have no message until they are opened anew.
+
+- Terminals from before this version of the service have a state, but no message, and a failure in them looks
+  like "Done". Open new ones for both. Systems need no rebuild. After a restart of the service such a terminal
+  is "Ready", since nobody saw it at work.
+- After a restart of the service, something can count as not seen though you saw it: where a page attached
+  again by itself, the service cannot tell.
+- The service remembers 5000 terminals. If there are more, the page says of how many it knows nothing.
+- "Unknown" with "Claude Code does not say how it is doing" means that it is too old (a new terminal updates
+  it), or that `disableAgentView` is set. With `disableAllHooks` there is a state, but no message and no reason.
+- **Not listed:** a `claude` that somebody types in a shell, sessions that Claude Code runs in the background
+  without a terminal, and other people's terminals. Admins get no numbers either, and usage and cost are not
+  shown.
+- The number in the title is only on this page, not on the one for admins.
+- In the API, `GET /api/agents` gives your own, with a session. It asks no system.
 
 ### Finish a sign-in
 
@@ -1758,14 +1815,18 @@ of `server/tests/live_proxmox.rs` says how, and which rules it keeps.
 `e2e/tests/sign_in.rs` finishes a real `bao login` in a container of the workspace image, and calls the
 listener of Claude Code. It is run by hand: the top of the file says how.
 
+`e2e/reports/run.sh` tries with the real Claude Code, in a container and without an account, whether the
+service is told right how it is doing. It is run by hand: when a script in `server/src/reports/` changes, and
+for a new version of Claude Code.
+
 To run the service on your machine, use `TCW_PUBLIC_URL=http://localhost:8080`; the provider then
 needs `http://localhost:8080/auth/callback` as a redirect URI.
 
 The pages are plain files in `server/static/`, with no build step. `app.css` has the look of all of
 them, as custom properties that share their names with the desktop app's. `shell.js` is for the top of
 every page for signed-in users; a new part of the service gets a link in that page's `<nav>`.
-`/terminal` has four more, which share their names: `terminal.js` attaches to terminals, `systems.js`
-has the list of systems, `manage.js` has the form for a new one and the settings of one, and
+`/terminal` has some more, which share their names: `terminal.js` attaches to terminals, `systems.js`
+has the list of systems, `agents.js` the overview of agents above it, `manage.js` has the form for a new one and the settings of one, and
 `sign-in.js` finishes sign-ins. `/finish` uses that too; its `finish.js` runs before all else, to take
 the address out of the page's. `/extension/privacy` has the text of `extension/STORES.md`, which a test compares. `/admin` has `admin.js`, and uses the helpers of `terminal.js` and
 `manage.js`, so it has every element that `terminal.js` looks for when it starts.

@@ -12,13 +12,13 @@
 //!
 //! Whoever uses a system can become root there and undo this.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use sqlx::types::Json;
-use sqlx::{PgExecutor, Postgres, Transaction};
+use sqlx::{PgExecutor, PgPool, Postgres, Transaction};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
@@ -114,6 +114,7 @@ pub enum Key {
     GitName,
     GitEmail,
     TimeZone,
+    AgentMessages,
 }
 
 /// What is set at one level. `None` leaves it to the next wider one.
@@ -132,6 +133,8 @@ pub struct Values {
     pub git_name: Option<String>,
     pub git_email: Option<String>,
     pub time_zone: Option<String>,
+    /// Whether the overview of agents shows how their last message begins.
+    pub agent_messages: Option<bool>,
 }
 
 fn invalid<T>(message: impl Into<String>) -> Result<T, ApiError> {
@@ -165,6 +168,14 @@ impl Values {
         }
         let values: Values = serde_json::from_value(map.into()).context("cannot read settings")?;
         values.checked()
+    }
+
+    /// Those of a row. A later version of the service may have saved more than this
+    /// one knows: that is left out, so that it can be taken back to this one.
+    fn from_saved(mut map: Map<String, Value>) -> Result<Values> {
+        let known = Values::default().to_map();
+        map.retain(|name, _| known.contains_key(name));
+        serde_json::from_value(map.into()).context("cannot read settings")
     }
 
     /// What was given as a text, checked: on saving, and again for each terminal.
@@ -311,6 +322,7 @@ fn key_name(key: Key) -> &'static str {
         Key::GitName => "git_name",
         Key::GitEmail => "git_email",
         Key::TimeZone => "time_zone",
+        Key::AgentMessages => "agent_messages",
     }
 }
 
@@ -356,6 +368,7 @@ pub struct Effective {
     pub git_name: Applied<Option<String>>,
     pub git_email: Applied<Option<String>>,
     pub time_zone: Applied<Option<String>>,
+    pub agent_messages: Applied<Option<bool>>,
 }
 
 /// Decides what applies, and nothing else does: pages show this, and terminals
@@ -436,6 +449,9 @@ pub fn decide(
         git_name: pick(&levels, is_enforced(Key::GitName), |v| &v.git_name),
         git_email: pick(&levels, is_enforced(Key::GitEmail), |v| &v.git_email),
         time_zone: pick(&levels, is_enforced(Key::TimeZone), |v| &v.time_zone),
+        agent_messages: pick(&levels, is_enforced(Key::AgentMessages), |v| {
+            &v.agent_messages
+        }),
     }
 }
 
@@ -554,6 +570,12 @@ impl Effective {
             names.push(AROUND_HOOKS);
         }
         names
+    }
+
+    /// Whether the overview of agents shows how their last message begins. It does
+    /// if nobody says anything about it.
+    pub fn shows_messages(&self) -> bool {
+        self.agent_messages.value.unwrap_or(true)
     }
 
     /// Whether any of it may not be missing in a terminal.
@@ -733,6 +755,8 @@ pub struct Prepared {
     zone: Option<String>,
     is_zone_enforced: bool,
     is_enforced: bool,
+    /// See [`Effective::shows_messages`].
+    pub shows_messages: bool,
 }
 
 /// They hold what goes into the files, and the time zone. No secret can have such
@@ -769,6 +793,7 @@ impl Prepared {
             zone: effective.time_zone.value.clone(),
             is_zone_enforced: effective.time_zone.enforced,
             is_enforced: effective.is_enforced(),
+            shows_messages: effective.shows_messages(),
         }
     }
 
@@ -893,8 +918,8 @@ pub async fn find(
     #[derive(sqlx::FromRow)]
     struct Row {
         scope: String,
-        chosen: Json<Values>,
-        enforced: Json<BTreeSet<Key>>,
+        chosen: Json<Map<String, Value>>,
+        enforced: Json<Vec<Value>>,
         max_permission_mode: Option<String>,
         version: i32,
     }
@@ -909,16 +934,20 @@ pub async fn find(
     .context("cannot look up settings")?;
     let mut levels = Levels::default();
     for row in rows {
-        let (values, version) = (row.chosen.0, row.version);
+        let (values, version) = (Values::from_saved(row.chosen.0)?, row.version);
         match &*row.scope {
             "everybody" => {
                 let max = row.max_permission_mode.map(|mode| {
                     let mode = serde_json::from_value(mode.into());
                     mode.context("cannot read the most that a permission mode can allow")
                 });
+                let enforced = row.enforced.0.into_iter();
                 let set = Everybody {
                     values,
-                    enforced: row.enforced.0,
+                    // As with the values: one that is not known.
+                    enforced: enforced
+                        .filter_map(|key| serde_json::from_value(key).ok())
+                        .collect(),
                     max_permission_mode: max.transpose()?,
                 };
                 levels.everybody = Saved { set, version };
@@ -994,3 +1023,28 @@ pub enum Whose {
 
 #[cfg(test)]
 mod tests;
+
+/// Those of these systems of `user` whose agents' messages may be shown.
+pub async fn showing_messages(
+    db: &PgPool,
+    user: Uuid,
+    systems: &[SystemId],
+) -> Result<HashSet<SystemId>> {
+    let wide = find(db, Some(user), None).await?;
+    let ids: Vec<Uuid> = systems.iter().map(|system| system.0).collect();
+    let own: Vec<(Uuid, Json<Map<String, Value>>)> =
+        sqlx::query_as("SELECT system_id, chosen FROM settings WHERE system_id = ANY($1)")
+            .bind(ids)
+            .fetch_all(db)
+            .await
+            .context("cannot look up the settings of systems")?;
+    let own = own.into_iter();
+    let own = own.map(|(id, set)| Ok((id, Values::from_saved(set.0)?)));
+    let own: HashMap<Uuid, Values> = own.collect::<Result<_>>()?;
+    let none = Values::default();
+    let shows = |system: &&SystemId| {
+        let system = own.get(&system.0).unwrap_or(&none);
+        decide(&wide.everybody.set, &wide.user.set, system, None).shows_messages()
+    };
+    Ok(systems.iter().filter(shows).copied().collect())
+}

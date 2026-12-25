@@ -9,7 +9,7 @@
 //! first, so that such changes take turns. A transaction that also locks users
 //! does so before that.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::net::IpAddr;
 
@@ -164,6 +164,20 @@ pub async fn find(
         .await
         .context("cannot look up a system")?
         .ok_or(ApiError::NotFound)
+}
+
+/// The names of this user's own systems.
+pub async fn names(
+    db: impl PgExecutor<'_>,
+    user: &CurrentUser,
+) -> Result<HashMap<SystemId, String>> {
+    let names: Vec<(SystemId, String)> =
+        sqlx::query_as("SELECT id, name FROM systems WHERE owner_id = $1")
+            .bind(user.id)
+            .fetch_all(db)
+            .await
+            .context("cannot list the names of systems")?;
+    Ok(names.into_iter().collect())
 }
 
 /// The system with this id, whoever owns it, for an admin who stops or deletes

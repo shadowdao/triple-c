@@ -4,6 +4,9 @@
 
 use std::time::Duration;
 
+use serde_json::json;
+use uuid::Uuid;
+
 mod common;
 
 use common::browser::{in_browser, programs};
@@ -92,6 +95,12 @@ in_a_browser! {
     the_list_of_api_tokens_says_how_long_each_works
     a_request_that_is_sent_again_makes_no_second_api_token
     an_api_token_that_is_made_after_its_form_was_left_is_in_the_list
+    the_overview_does_not_move_under_a_pointer
+    a_press_opens_what_was_under_it_or_nothing
+    only_what_is_new_and_needs_somebody_is_read_out
+    an_overview_that_cannot_be_had_says_so
+    the_overview_fits_and_is_only_text
+    a_terminal_that_nobody_looks_at_stays_unseen
 }
 
 /// The same with a user who is in groups.
@@ -225,6 +234,29 @@ async fn a_snapshot_keeps_a_system_from_being_rebuilt() {
         async |site| site.proxmox.take_snapshot(FIRST, "before"),
     )
     .await;
+}
+
+/// The same with agents at work in terminals that are there already.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a browser: run web/e2e/page/run.sh"]
+async fn agents_are_listed_with_what_they_need_and_opened() {
+    let site = Site::with(|_| {}, |timing| timing.look = Duration::from_millis(20)).await;
+    let failed = json!({ "event": "StopFailure", "kind": "rate_limit", "ago": 1200 });
+    let done =
+        json!({ "event": "Stop", "message": "All links checked, 3 <b>fixed</b>.", "ago": 3600 });
+    for (name, says) in [
+        ("agent", json!({ "status": "busy" })),
+        ("docs", json!({ "status": "idle", "hook": done })),
+        ("nightly", json!({ "status": "idle", "hook": failed })),
+        (
+            "review",
+            json!({ "status": "waiting", "waitingFor": "permission prompt" }),
+        ),
+    ] {
+        site.setup.fake.add_agent(Uuid::new_v4(), name, says);
+    }
+    browse_on(&site, "agents_are_listed_with_what_they_need_and_opened").await;
+    site.finish().await;
 }
 
 /// Of a service that says where the extension is.

@@ -19,6 +19,7 @@ use zeroize::Zeroizing;
 use crate::agent::{AgentClient, AgentError, Attached, ExecResult, ExecSpec};
 use crate::hub::TerminalRoom;
 use crate::injection::Injected;
+use crate::reports;
 use crate::systems::SystemId;
 
 /// How many terminals a system can have.
@@ -88,7 +89,7 @@ pub(crate) fn set_up_variables(repos: &str, script: &str) -> [Zeroizing<String>;
 
 /// Names a terminal among all there are. It is part of a command, and as a
 /// UUID it can do no harm there.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[serde(transparent)]
 pub struct TerminalId(pub Uuid);
 
@@ -188,7 +189,11 @@ pub async fn create(
     given: &Injected,
 ) -> Result<(), AgentError> {
     let arguments = match kind {
-        Kind::Claude => given.settings.start.arguments(),
+        Kind::Claude => {
+            let mut start = given.settings.start.clone();
+            reports::add_hooks(&mut start.settings, id, given.settings.shows_messages);
+            start.arguments()
+        }
         Kind::Bash | Kind::Setup => Vec::new(),
     };
     let command = create_command(id, kind, &arguments, name, given.backend.as_deref());
@@ -236,6 +241,19 @@ pub(crate) async fn run_as_root(
     let mut spec = spec(command, env);
     spec.user = "root".into();
     run_spec(agent, &spec, MAX_SMALL).await
+}
+
+/// Runs a command that is no use of the system, and so does not keep it from
+/// being stopped for want of any.
+pub(crate) async fn run_in_background(
+    agent: &AgentClient,
+    command: Vec<String>,
+    limit: usize,
+    time: Duration,
+) -> Result<ExecResult, AgentError> {
+    let spec = spec(command, &[]);
+    let done = timeout(time, agent.exec_in_background(&spec, limit)).await;
+    done.unwrap_or(Err(AgentError::TimedOut))
 }
 
 async fn run_for(

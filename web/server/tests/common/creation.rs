@@ -109,6 +109,8 @@ impl Site {
         timing(&mut quickly);
         let setup = Setup::empty(|state| {
             state.machine_timing = quickly;
+            state.report_timing.often = Duration::from_millis(200);
+            state.report_timing.tick = Duration::from_millis(50);
             state.config = super::state_with(state.pool.clone(), settings).config;
         })
         .await;

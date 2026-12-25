@@ -108,6 +108,27 @@ function noteUse(event) {
   shown.socket.send(JSON.stringify({ type: "used" }));
 }
 
+// Tells the service that somebody has the terminal before them, so that nothing in
+// it is new to them any more. Not if it is only open: it is also attached again by
+// itself, and a window can lie behind others.
+let isInFront = !document.hidden && document.hasFocus();
+function noteSeen() {
+  if (!isInFront || !shown?.works || !isOpen(shown.socket)) return;
+  shown.socket.send(JSON.stringify({ type: "seen" }));
+  globalThis.agentIsSeen?.(shown.path);
+}
+// Also when they go: until then they have seen it.
+function noteFront() {
+  const wasInFront = isInFront;
+  const isNow = !document.hidden && document.hasFocus();
+  if (wasInFront === isNow) return;
+  isInFront = true;
+  noteSeen();
+  isInFront = isNow;
+}
+for (const kind of ["focus", "blur"]) window.addEventListener(kind, noteFront);
+document.addEventListener("visibilitychange", noteFront);
+
 // Each opened terminal has its own: what waits to be drawn, the modes and the
 // answers of one can then not get into another.
 function newTerminal(path) {
@@ -173,6 +194,7 @@ function connect(mine) {
       mine.works = true;
       mine.failures = 0;
       say("Attached.", "ok");
+      noteSeen();
     }
     draw(new Uint8Array(data));
   };
@@ -249,6 +271,7 @@ function attachLater(mine, why) {
 }
 
 function leave() {
+  noteSeen();
   const left = shown;
   shown = null;
   clearTimeout(left?.timer);
@@ -287,7 +310,7 @@ function openTerminal(path, name, place, system) {
   element("list").textContent = "All systems";
   element("new").hidden = true;
   element("finish").hidden = false;
-  document.title = `${name} - Triple-C`;
+  setTitle(name);
   element("systems").replaceChildren();
   box.hidden = false;
   say("Attaching.", "busy");

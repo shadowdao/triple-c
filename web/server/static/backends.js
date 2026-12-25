@@ -201,7 +201,7 @@ function addBackendPage(place, found, { id = null, key = null, isForAdmins }, mi
   }
   const title = backend ? backend.name : "New backend";
   element("title").textContent = title;
-  document.title = `${title} - Triple-C`;
+  setTitle(title);
   const form = added(place, "form", "", "parts");
   const part = addPart(form, `Backend ${where.whom}`, [
     where.about,

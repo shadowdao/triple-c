@@ -47,6 +47,20 @@
     addLink("What it does with your data", "/extension/privacy");
   };
 
+  // The title of the tab, and before it how many agents somebody should look at.
+  let title = document.title.replace(/ - Triple-C$/, "");
+  let count = 0;
+  const showTitle = () => (document.title = `${count > 0 ? `(${count}) ` : ""}${title} - Triple-C`);
+  globalThis.setTitle = (now) => {
+    title = now;
+    showTitle();
+  };
+  globalThis.setTitleCount = (now) => {
+    if (now === count) return;
+    count = now;
+    showTitle();
+  };
+
   function shown(value) {
     if (Array.isArray(value)) return value.join(", ") || "none";
     if (typeof value === "boolean") return value ? "yes" : "no";

@@ -258,7 +258,7 @@ const linesOfTitle = (page) =>
   });
 
 // Settings for Claude Code. `set` gives those that are, and all others are not.
-const SETTINGS = ["permission_mode", "instructions", "tui", "effort", "auto_scroll", "focus_view", "thinking_summaries", "recap", "prompt_caching_1h", "git_name", "git_email", "time_zone"];
+const SETTINGS = ["permission_mode", "instructions", "tui", "effort", "auto_scroll", "focus_view", "thinking_summaries", "recap", "prompt_caching_1h", "git_name", "git_email", "time_zone", "agent_messages"];
 const allSettings = (set) => Object.fromEntries(SETTINGS.map((name) => [name, set[name] ?? null]));
 const ruled = (value, mode = "enforced") => ({ value, mode });
 const setForAll = async ({ way, api }, set, max_permission_mode = null) => {
@@ -359,7 +359,355 @@ const isWithin = async (page, what, where = "main") => {
   await page.evaluate(() => (document.documentElement.style.fontSize = ""));
 };
 
+// Of the overview of agents. As the service would say it of these.
+const agent = (name, state, more = {}) => ({
+  system: "00000000-0000-4000-8000-000000000001",
+  system_name: "box",
+  terminal: `00000000-0000-4000-8000-${Buffer.from(name).toString("hex").padStart(12, "0").slice(-12)}`,
+  name,
+  state,
+  reason: null,
+  message: null,
+  since: new Date(Date.now() - 5 * 60_000).toISOString(),
+  change: 1,
+  counts: ["needs_you", "done", "failed"].includes(state),
+  ...more,
+});
+const asks = (name, more = {}) => agent(name, "needs_you", { reason: "asks for permission", ...more });
+// From now on the service says this, and nothing else is changed.
+const agentsAre = (way, agents, all = agents.length, left_out = 0) => {
+  const count = agents.filter(({ counts }) => counts).length;
+  const body = { agents, all, count, left_out };
+  way.meddle = ({ path }) => (path === "/api/agents" ? { status: 200, body } : undefined);
+};
+// Asks now, and not only when it is time.
+const lookNow = (page) =>
+  page.evaluate(async () => {
+    await agentLook;
+    await askForAgents();
+  });
+const agentRows = (page) => page.locator(".agent-row");
+const agentNames = async (page) => String(await agentRows(page).locator(".name").allTextContents());
+const agentRow = (page, name) => agentRows(page).filter({ has: page.getByText(name, { exact: true }) });
+// A program that is not real draws nothing by itself.
+const isAttached = async (page) => {
+  await until("the connection is there", () => page.evaluate(() => isOpen(shown?.socket)));
+  await page.evaluate(() => shown.socket.send(encoder.encode("x")));
+  await sees(page, "Attached.");
+};
+const titleIs = (page, wanted) => until(`the tab is "${wanted}"`, async () => (await page.title()) === wanted);
+
 const TESTS = {
+  async agents_are_listed_with_what_they_need_and_opened({ way, open, create, api }) {
+    await create("box");
+    const page = await open();
+    await until("all are listed", async () => (await agentNames(page)) === "review,nightly,docs,agent");
+    await titleIs(page, "(3) Systems - Triple-C");
+    const heard = async (name) => (await agentRow(page, name).textContent()).replaceAll(/\s+/g, " ").trim();
+    for (const [name, wanted] of [
+      ["review", /^Needs you review on box asks for permission now$/],
+      ["nightly", /^Failed not seen yet nightly on box usage limit reached (now|20 min)$/],
+      ["docs", /^Done not seen yet docs on box "All links checked, 3 <b>fixed<\/b>." (now|1 h|60 min)$/],
+      ["agent", /^Working agent on box now$/],
+    ]) {
+      check(wanted.test(await heard(name)), `heard: ${await heard(name)}`);
+    }
+    // By keyboard, and back again: it is not new any more, also for the service.
+    await agentRow(page, "docs").press("Enter");
+    await isAt(page, "docs");
+    await isAttached(page);
+    check((await page.locator("#place").textContent()) === "Claude Code on box", "it is said to be elsewhere");
+    await titleIs(page, "(2) docs - Triple-C");
+    await until("the service knows", async () => (await api("GET", "/api/agents")).count === 2);
+    await page.locator("#list").click();
+    await titleIs(page, "(2) Systems - Triple-C");
+    await until("it is below", async () => (await agentNames(page)) === "review,nightly,agent,docs");
+    check(!(await heard("docs")).includes("not seen yet"), "it is still new");
+    // On another part the number stays.
+    await page.evaluate(() => (location.hash = "#settings"));
+    await titleIs(page, "(2) Settings - Triple-C");
+    const messages = listOf(page, "Messages in the overview");
+    await page.getByText("Overview of your terminals").waitFor();
+    await says(messages, "can name a customer or a password");
+    await messages.selectOption("Off");
+    await button(page, "Save settings").click();
+    await sees(page, "Saved.");
+    await page.locator("#list").click();
+    await agentRow(page, "docs").waitFor();
+    await lookNow(page);
+    check(!(await page.locator("#systems").textContent()).includes("links checked"), "the message is still there");
+    check(changes(way).length === 1, `it changed: ${changes(way)}`);
+  },
+
+  async the_overview_does_not_move_under_a_pointer({ way, open, create }) {
+    await create("box");
+    agentsAre(way, [agent("one", "working"), agent("two", "working")]);
+    const page = await open();
+    await until("both are listed", async () => (await agentNames(page)) === "one,two");
+    await agentRow(page, "one").hover();
+    const place = JSON.stringify(await agentRow(page, "one").boundingBox());
+    // It has another place, but not under a pointer. How it is, is said at once.
+    agentsAre(way, [asks("two"), asks("three"), agent("one", "working")]);
+    await lookNow(page);
+    check((await agentNames(page)) === "one,two,three", `the order is ${await agentNames(page)}`);
+    check(JSON.stringify(await agentRow(page, "one").boundingBox()) === place, "it moved");
+    check((await agentRow(page, "two").textContent()).startsWith("Needs you"), "it says what was before");
+    agentsAre(way, [asks("two")]);
+    await lookNow(page);
+    check((await agentNames(page)) === "one,two,three", "one that is gone made the others move");
+    check((await agentRow(page, "one").textContent()).startsWith("Ended"), "it seems to be there");
+    await page.mouse.move(0, 0);
+    await until("it has its order", async () => (await agentNames(page)) === "two");
+    // Nor one that comes from a program which presses nothing.
+    agentsAre(way, [agent("four", "working"), asks("two")]);
+    await lookNow(page);
+    await page.evaluate(() => {
+      const now = agents;
+      agents = { ...now, agents: [...now.agents].reverse() };
+      overview.show();
+      const row = document.querySelector(".agent-row");
+      row.dispatchEvent(new MouseEvent("click", { bubbles: true, detail: 1 }));
+    });
+    await sees(page, TOO_SOON);
+    check((await page.locator("#title").textContent()) === "Systems", "it opened one");
+    // The focus stays where it was, also if that moves, and a key counts.
+    await agentRow(page, "two").focus();
+    agentsAre(way, [agent("four", "working"), asks("two")]);
+    await lookNow(page);
+    check((await agentNames(page)) === "four,two", await agentNames(page));
+    check((await focused(page)).includes("two"), `the focus is on ${await focused(page)}`);
+    agentsAre(way, [asks("two"), agent("four", "working")]);
+    await lookNow(page);
+    check((await agentNames(page)) === "two,four", await agentNames(page));
+    check((await focused(page)).includes("two"), `after it moved, the focus is on ${await focused(page)}`);
+    await page.keyboard.press("Enter");
+    await isAt(page, "two");
+  },
+
+  async a_press_opens_what_was_under_it_or_nothing({ way, open, create }) {
+    await create("box");
+    const begin = async () => {
+      agentsAre(way, [asks("one"), agent("two", "working"), agent("three", "working")]);
+      const page = await open();
+      await until("all are listed", async () => (await agentNames(page)) === "one,two,three");
+      await isRead(page);
+      return page;
+    };
+    // In the page, so that nothing comes between: rows move, and then somebody
+    // presses where "one" was. A finger or a pointer from elsewhere holds nothing.
+    const pressAfter = (page, found) =>
+      page.evaluate((next) => {
+        const { x, y, height } = document.querySelector(".agent-row").getBoundingClientRect();
+        agents = { ...agents, agents: next };
+        overview.show();
+        const [clientX, clientY] = [x + 20, y + height / 2];
+        const row = document.elementFromPoint(clientX, clientY).closest(".agent-row");
+        const more = { bubbles: true, detail: 1, clientX, clientY };
+        row.dispatchEvent(new PointerEvent("pointerdown", more));
+        row.dispatchEvent(new MouseEvent("click", more));
+        return row.querySelector(".name").textContent;
+      }, found);
+    const two = agent("two", "working");
+    for (const [found, there] of [
+      // A new one above it, which was never there before.
+      [[asks("new"), asks("one"), two], "new"],
+      // One that is gone.
+      [[two], "two"],
+    ]) {
+      const page = await begin();
+      check((await pressAfter(page, found)) === there, "the row did not move");
+      await sees(page, TOO_SOON);
+      check((await page.locator("#title").textContent()) === "Systems", "it opened one");
+      await page.close();
+    }
+    // A row above gets higher, on a phone.
+    const small = await begin();
+    await small.setViewportSize({ width: 390, height: 800 });
+    const long = asks("one", { reason: "x ".repeat(300) });
+    await small.evaluate((next) => {
+      agents = { ...agents, agents: next };
+      const at = document.querySelectorAll(".agent-row")[1].offsetTop;
+      overview.show();
+      const row = document.querySelectorAll(".agent-row")[1];
+      if (row.offsetTop === at) throw new Error("it did not move");
+      row.dispatchEvent(new MouseEvent("click", { bubbles: true, detail: 1 }));
+    }, [long, two]);
+    await sees(small, TOO_SOON);
+    await small.close();
+
+    // The order changes while the button is held, because nothing says that a
+    // pointer is there: what was pressed is opened, also if another row is there
+    // now, or if the click belongs to none.
+    const page = await begin();
+    const box = await agentRow(page, "one").boundingBox();
+    const middle = [box.x + 30, box.y + box.height / 2];
+    await page.mouse.move(...middle);
+    await page.mouse.down();
+    await page.evaluate((next) => {
+      document.querySelector(".agent-rows").dispatchEvent(new PointerEvent("pointerleave", { pointerType: "touch" }));
+      agents = { ...agents, agents: next };
+      overview.show();
+    }, [asks("new"), asks("one"), two]);
+    check((await agentNames(page)) === "new,one,two", await agentNames(page));
+    await page.mouse.up();
+    await isAt(page, "one");
+    await page.close();
+
+    // Whoever moves away before letting go opens nothing.
+    const other = await begin();
+    const from = await agentRow(other, "one").boundingBox();
+    const to = await agentRow(other, "three").boundingBox();
+    await other.mouse.move(from.x + 30, from.y + from.height / 2);
+    await other.mouse.down();
+    await other.mouse.move(to.x + 30, to.y + to.height / 2, { steps: 5 });
+    await other.mouse.up();
+    // The next one is what it is.
+    await agentRow(other, "two").click();
+    await isAt(other, "two");
+  },
+
+  async only_what_is_new_and_needs_somebody_is_read_out({ way, open, create }) {
+    await create("box");
+    agentsAre(way, [asks("old"), agent("busy", "working")]);
+    const page = await open();
+    await agentRow(page, "old").waitFor();
+    await page.evaluate(() => {
+      globalThis.heard = [];
+      for (const one of document.querySelectorAll(".agents [role=status]")) {
+        new MutationObserver(() => globalThis.heard.push(one.textContent)).observe(one, { childList: true });
+      }
+    });
+    const heard = () => page.evaluate(() => globalThis.heard.splice(0).join("|"));
+    for (let at = 0; at < 3; at += 1) await lookNow(page);
+    agentsAre(way, [asks("old"), agent("busy", "done", { change: 2, message: "Hello" })]);
+    await lookNow(page);
+    check((await heard()) === "", "what was there, or needs nobody, was read out");
+    agentsAre(way, [asks("old"), asks("busy", { change: 3 })]);
+    for (let at = 0; at < 3; at += 1) await lookNow(page);
+    let text = await heard();
+    check(text === "busy on box needs you: asks for permission.", `heard: ${text}`);
+    // The same again, after it had its answer.
+    agentsAre(way, [asks("old"), asks("busy", { change: 5 })]);
+    await lookNow(page);
+    text = await heard();
+    check(text === "busy on box needs you: asks for permission.", `heard: ${text}`);
+    agentsAre(way, ["a", "b", "c", "d", "e"].map((name) => asks(name)));
+    await lookNow(page);
+    text = await heard();
+    check(text.endsWith("b on box needs you: asks for permission. 3 more need you."), `heard: ${text}`);
+    await titleIs(page, "(5) Systems - Triple-C");
+  },
+
+  async an_overview_that_cannot_be_had_says_so({ way, open, create }) {
+    // Without a system there is nothing to say.
+    const page = await open();
+    await sees(page, "You have no systems yet");
+    check(!(await page.locator(".agents").isVisible()), "it is there without a system");
+    await create("box");
+    await page.reload();
+    await sees(page, "None is open. Each one is listed here, those first that need you.");
+    agentsAre(way, [asks("one")], 3);
+    await lookNow(page);
+    await sees(page, "And 2 more, which are listed with their systems.");
+    agentsAre(way, [asks("one")], 1, 4);
+    await lookNow(page);
+    await sees(page, "How 4 more are doing is not known: the service watches as many as it can.");
+    way.meddle = ({ path }) => (path === "/api/agents" ? { status: 503, body: "a proxy's" } : undefined);
+    await lookNow(page);
+    await sees(page, "How they are doing is not known: the service answered 503. What you see here may be old. It is tried again.");
+    check(await agentRow(page, "one").isVisible(), "what was known is gone");
+    await isIn(page, "Running");
+    // Also from the beginning, and then the systems are there all the same.
+    await page.reload();
+    await sees(page, "How they are doing is not known: the service answered 503. It is tried again.");
+    await isIn(page, "Running");
+    // The systems do not wait for one that does not come.
+    way.meddle = ({ path }) => (path === "/api/agents" ? "hang" : undefined);
+    await page.reload();
+    await isIn(page, "Running");
+    // Nobody reads what is not theirs after the end of a session.
+    agentsAre(way, [asks("one")]);
+    await page.reload();
+    await agentRow(page, "one").waitFor();
+    way.meddle = ({ path }) => (path === "/api/agents" ? { status: 401 } : undefined);
+    await lookNow(page);
+    check((await agentRows(page).count()) === 0, "it is still there");
+    await titleIs(page, "Systems - Triple-C");
+  },
+
+  async the_overview_fits_and_is_only_text({ way, open, create }) {
+    await create("box");
+    const html = `<img src=x onerror="document.title='run'"><b>x</b>`;
+    const long = "W".repeat(80);
+    const arabic = "\u0645\u0631\u062d\u0628\u0627 \u0628\u0627\u0644\u0639\u0627\u0644\u0645";
+    agentsAre(way, [
+      asks(html, { system_name: html }),
+      agent("html", "done", { message: html }),
+      agent(long, "done", { system_name: long, message: long + long }),
+      agent(arabic, "done", { system_name: arabic, message: arabic }),
+      agent("unnamed", "unknown", { name: null, reason: "Claude Code does not say how it is doing: it is too old, or its agent view is turned off. A new terminal updates it" }),
+      ...Array.from({ length: 60 }, (_, at) => agent(`n${at}`, "working")),
+    ]);
+    const page = await open();
+    await agentRow(page, "n59").waitFor();
+    check((await page.locator("main b, main img").count()) === 0, "a text made elements");
+    check((await page.title()) === "(4) Systems - Triple-C", await page.title());
+    check((await agentRows(page).filter({ hasText: "Unnamed" }).count()) === 1, "one has no name");
+    await isWithin(page, "the overview");
+    for (const [width, size] of [[320, ""], [320, "200%"], [600, ""], [1280, ""]]) {
+      await page.setViewportSize({ width, height: 900 });
+      await page.evaluate((value) => (document.documentElement.style.fontSize = value), size);
+      const out = await agentRows(page).evaluateAll((rows) =>
+        rows.flatMap((row) => {
+          const { left, right } = row.getBoundingClientRect();
+          const parts = [...row.children].filter((one) => one.className !== "unheard" && one.textContent);
+          const isOut = (one) => one.getBoundingClientRect().left < left || one.getBoundingClientRect().right > right + 0.5;
+          return parts.filter(isOut).map((one) => `${one.className}: ${one.textContent.slice(0, 20)}`);
+        }),
+      );
+      check(out.length === 0, `out of its row at ${width} ${size}: ${out[0]}`);
+    }
+    // The script of a name turns round nothing that is beside it.
+    await page.evaluate(() => (document.documentElement.style.fontSize = ""));
+    const [name, age] = await Promise.all(
+      [".name", ".age"].map((part) => agentRow(page, arabic).locator(part).boundingBox()),
+    );
+    check(name.x < age.x, "the row is turned round");
+  },
+
+  async a_terminal_that_nobody_looks_at_stays_unseen({ way, open, create, api }) {
+    const id = await create("box");
+    const { id: terminal } = await api("POST", `/api/systems/${id}/terminals`, { kind: "claude", name: "docs" });
+    const own = (more) => agent("docs", "done", { system: id, terminal, ...more });
+    agentsAre(way, [own({ change: 1 })]);
+    const page = await open();
+    await agentRow(page, "docs").click();
+    await isAttached(page);
+    // At once, and not only when the page asks again.
+    await until("it is seen", async () => (await page.title()) === "docs - Triple-C", 3000);
+    // It has something new while a window lies in front of it.
+    await setInFront(page, false);
+    agentsAre(way, [own({ change: 2 })]);
+    await lookNow(page);
+    await titleIs(page, "(1) docs - Triple-C");
+    await setInFront(page, true);
+    await titleIs(page, "docs - Triple-C");
+    // And before somebody's eyes.
+    agentsAre(way, [own({ change: 3 })]);
+    await lookNow(page);
+    await titleIs(page, "docs - Triple-C");
+    // A question stays one until it has its answer, also after somebody has read it.
+    agentsAre(way, [asks("docs", { system: id, terminal, change: 4 })]);
+    await lookNow(page);
+    await titleIs(page, "(1) docs - Triple-C");
+    await page.locator("#list").click();
+    await agentRow(page, "docs").waitFor();
+    await titleIs(page, "(1) Systems - Triple-C");
+    // In a tab that nobody sees it is asked less often, but it is.
+    const [soon, later] = await page.evaluate(() => [AGENTS_SOON, AGENTS_LATER]);
+    check(soon === 10_000 && later === 30_000, `${soon} ${later}`);
+  },
+
   async an_address_that_is_brought_waits_for_a_click(world) {
     const { way, create } = world;
     const [one, other] = [await create("box"), await create("<b>crate</b>")];
@@ -987,9 +1335,13 @@ const TESTS = {
       }
       page.off("request", begins).off("requestfinished", ends).off("requestfailed", ends);
       const asked = way.asked.slice(from);
-      const others = asked.filter((one) => one.method !== "GET" || !allowed.includes(one.path));
+      // How the agents are doing, on each part: 10 s, and 30 s if nobody sees it.
+      const ofAgents = asked.filter((one) => one.path === "/api/agents").length;
+      const [least, most] = (await page.evaluate(() => document.hidden)) ? [1, 3] : [4, 8];
+      check(ofAgents >= least && ofAgents <= most, `${ofAgents} questions about agents in a minute`);
+      const others = asked.filter((one) => one.method !== "GET" || ![...allowed, "/api/agents"].includes(one.path));
       check(others.length === 0, `asked by itself: ${JSON.stringify(others)}`);
-      return asked.length;
+      return asked.length - ofAgents;
     };
     const between = (value, least, most, what) =>
       check(value >= least && value <= most, `${what}: ${value} questions in a minute`);
@@ -3971,7 +4323,11 @@ const TESTS = {
     await until("what is set is known", async () => (await chosenIn(mode)) === "As set: Accept edits" && (await optionsOf(mode)).length > 1);
     await mode.selectOption("Plan");
     await button(page, "Cancel").click();
+    // What this opening asks for is there before the admin changes it: else the page
+    // learns by itself that less is allowed, and nothing is refused.
+    const answered = page.waitForResponse((answer) => answer.url().endsWith(`/api/systems/${id}/settings`));
     await openForm();
+    await answered;
     await until("it is forgotten", async () => (await chosenIn(mode)) === "As set: Accept edits");
     await mode.selectOption("Auto");
     await setForAll(world, {}, "plan");

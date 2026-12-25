@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use axum::extract::ws::{Message as AgentMessage, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, RawQuery, State};
-use axum::http::{header, Method, StatusCode};
+use axum::http::{header, HeaderMap, Method, StatusCode};
 use axum::response::Response;
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -108,6 +108,17 @@ pub struct Tmux {
     pub refuses_after: Duration,
     /// What each of them was sent.
     pub called: Vec<String>,
+    /// What Claude Code and its hooks say of a terminal, if it is not "idle" and
+    /// nothing: `status`, `waitingFor`, and as `hook` what is in its file, with
+    /// how many seconds ago as `ago`.
+    pub agents: BTreeMap<String, Value>,
+    /// Whether the hooks there must not write what Claude says.
+    pub is_quiet: bool,
+    /// How asking for that ends, if not well, and what it prints instead.
+    pub look: Option<(i64, String)>,
+    /// How often that was asked, and how often as something that is no use of the
+    /// system.
+    pub looks: (usize, usize),
     /// The answer to the next command says that it is there, and waits.
     held: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
 }
@@ -223,6 +234,22 @@ impl Fake {
         (was_asked, go_on)
     }
 
+    /// Adds a terminal of Claude that was there before, of which this is said.
+    pub fn add_agent(&self, terminal: Uuid, name: &str, says: Value) {
+        let says = at_its_time(says);
+        self.add(terminal);
+        let mut tmux = self.tmux();
+        let session = tmux.sessions.get_mut(&terminal.to_string()).unwrap();
+        (session.kind, session.name) = ("claude".into(), name.into());
+        tmux.agents.insert(terminal.to_string(), says);
+    }
+
+    /// From now on this is said of it.
+    pub fn says(&self, terminal: Uuid, says: Value) {
+        let says = at_its_time(says);
+        self.tmux().agents.insert(terminal.to_string(), says);
+    }
+
     /// Runs a command, and returns what it prints and its exit code.
     fn run(&self, command: &[String], env: &[String]) -> (String, i64) {
         let mut tmux = self.tmux();
@@ -241,6 +268,20 @@ impl Fake {
             ["sh", "-c", script] if script.contains("mktemp") => {
                 assert!(script.contains("/workspace /home/claude"), "{script}");
                 return (String::new(), tmux.read_only.into());
+            }
+            ["timeout", "-k", "1", "6", "sh", "-c", script, "triple-c-look", messages] => {
+                match messages {
+                    "on" => tmux.is_quiet = false,
+                    "off" => tmux.is_quiet = true,
+                    "as before" => {}
+                    _ => panic!("{messages}"),
+                }
+                assert!(script.contains("claude agents --json"), "{script}");
+                tmux.looks.0 += 1;
+                return match &tmux.look {
+                    Some((code, text)) => (text.clone(), *code),
+                    None => (look(&tmux), 0),
+                };
             }
             ["timeout", "3", "bash", "-c", _, _, _] => {
                 return (String::new(), tmux.probe.unwrap_or(1))
@@ -343,6 +384,41 @@ impl Fake {
     }
 }
 
+/// The same with the time of its hook, which is `ago` seconds, instead of that: it
+/// must not be another one at each look.
+fn at_its_time(mut says: Value) -> Value {
+    if let Some(hook) = says["hook"].as_object_mut() {
+        let ago = hook.remove("ago").and_then(|ago| ago.as_i64()).unwrap_or(0);
+        let at = chrono::Utc::now().timestamp_millis() - ago * 1000;
+        hook.insert("at".into(), json!(at));
+    }
+    says
+}
+
+/// What `src/reports/look.sh` prints of these terminals.
+fn look(tmux: &Tmux) -> String {
+    let now = chrono::Utc::now().timestamp_millis();
+    let (mut answers, mut hooks) = (Vec::new(), Vec::new());
+    let mut text = format!("N\t{now}\n");
+    let agents = tmux.sessions.iter().filter(|(_, s)| s.kind == "claude");
+    for (pid, (key, session)) in agents.enumerate() {
+        let name = &session.name;
+        text += &format!("P\t{key}\t{pid}\tthere\t1766500000\t\t{name}\n");
+        let idle = json!({ "status": "idle" });
+        let says = tmux.agents.get(key).unwrap_or(&idle);
+        if !says["status"].is_null() {
+            let waits = &says["waitingFor"];
+            answers.push(json!({ "pid": pid, "status": says["status"], "waitingFor": waits }));
+        }
+        if let Some(hook) = says["hook"].as_object() {
+            let mut hook = hook.clone();
+            hook.extend([("id".into(), json!(key)), ("v".into(), json!(1))]);
+            hooks.push(hook);
+        }
+    }
+    text + &format!("A\t0\t{}\nR\t{}\n", json!(answers), json!(hooks))
+}
+
 async fn health(State(fake): State<Fake>) -> Json<Value> {
     let protocol = fake.tmux().protocol.unwrap_or(1);
     Json(json!({ "agent": "fake", "version": "0.0.0", "protocol": protocol }))
@@ -350,6 +426,7 @@ async fn health(State(fake): State<Fake>) -> Json<Value> {
 
 async fn exec(
     State(fake): State<Fake>,
+    headers: HeaderMap,
     Json(spec): Json<Value>,
 ) -> Result<Json<Value>, StatusCode> {
     let command: Vec<String> = serde_json::from_value(spec["cmd"].clone()).unwrap();
@@ -362,6 +439,9 @@ async fn exec(
     assert_eq!(user == "root", is_of_root, "{command:?}");
     if is_of_root && fake.tmux().is_not_root {
         return Err(StatusCode::FORBIDDEN);
+    }
+    if headers.get("x-triple-c-background").is_some() {
+        fake.tmux().looks.1 += 1;
     }
     let (output, code) = fake.run(&command, &env);
     let lost = fake.tmux().lost;
