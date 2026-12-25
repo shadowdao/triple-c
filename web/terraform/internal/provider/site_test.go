@@ -11,6 +11,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	mathrand "math/rand/v2"
 	"net"
 	"net/http"
 	"net/http/httputil"
@@ -106,10 +107,7 @@ func here(text string) string { return sql("SET search_path TO " + schemaName + 
 // start runs the service, at the same place as before if there was one.
 func start() {
 	if serviceURL == "" {
-		listener, err := net.Listen("tcp4", "127.0.0.1:0")
-		must(err)
-		serviceURL = fmt.Sprintf("http://localhost:%d", listener.Addr().(*net.TCPAddr).Port)
-		must(listener.Close())
+		serviceURL = fmt.Sprintf("http://localhost:%d", freePort())
 	}
 	database, err := url.Parse(os.Getenv(databaseVariable))
 	must(err)
@@ -140,6 +138,17 @@ func start() {
 		time.Sleep(100 * time.Millisecond)
 	}
 	panic("the service does not start")
+}
+
+// freePort is below those that the system gives to connections, which could take it before the service does.
+func freePort() int {
+	for {
+		port := 20000 + mathrand.IntN(12000)
+		if listener, err := net.Listen("tcp4", fmt.Sprintf("127.0.0.1:%d", port)); err == nil {
+			must(listener.Close())
+			return port
+		}
+	}
 }
 
 func stop() {
@@ -263,6 +272,10 @@ type middle struct {
 	loseBefore atomic.Int32
 	slow       atomic.Int64
 	changes    atomic.Int32
+	// Answers a request instead of the service, if it says so.
+	instead atomic.Pointer[func(http.ResponseWriter, *http.Request) bool]
+	// Is done once, after the next PUT and before its answer.
+	afterPut atomic.Pointer[func()]
 }
 
 func newMiddle() *middle {
@@ -277,10 +290,18 @@ func newMiddle() *middle {
 		if response.Request.Method != http.MethodGet && m.loseAnswer.Add(-1) >= 0 {
 			return errors.New("lost")
 		}
+		if response.Request.Method == http.MethodPut {
+			if after := m.afterPut.Swap(nil); after != nil {
+				(*after)()
+			}
+		}
 		return nil
 	}
 	go func() {
 		_ = http.Serve(listener, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if instead := m.instead.Load(); instead != nil && (*instead)(w, r) {
+				return
+			}
 			if r.Method != http.MethodGet {
 				m.changes.Add(1)
 				if m.loseBefore.Add(-1) >= 0 {
@@ -297,6 +318,22 @@ func newMiddle() *middle {
 func (m *middle) lose(before, answers int32) {
 	m.loseBefore.Store(before)
 	m.loseAnswer.Store(answers)
+}
+
+// answerFirst gives the next request with this method an answer that is not the service's, which does not get it.
+func (m *middle) answerFirst(t *testing.T, method string, status int, body string) {
+	var isDone atomic.Bool
+	instead := func(w http.ResponseWriter, r *http.Request) bool {
+		if r.Method != method || isDone.Swap(true) {
+			return false
+		}
+		w.Header().Set("Content-Type", "text/html")
+		w.WriteHeader(status)
+		_, _ = io.WriteString(w, body)
+		return true
+	}
+	m.instead.Store(&instead)
+	t.Cleanup(func() { m.instead.Store(nil) })
 }
 
 var factories = map[string]func() (tfprotov6.ProviderServer, error){

@@ -159,7 +159,7 @@ func TestAccATeamWithASecretOrABackendStays(t *testing.T) {
 					"value": fields{"env": fields{"variable": "A", "value": "not-a-real-value"}},
 				})["id"].(string)
 			},
-			Config: "locals {}", ExpectError: pattern("this team still has 1 secret"),
+			Config: "locals {}", ExpectError: pattern("still has secrets: 1."),
 		},
 		resource.TestStep{
 			PreConfig: func() {

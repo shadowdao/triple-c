@@ -107,11 +107,17 @@ func TestAccATokenThatEndsSoonIsSaid(t *testing.T) {
 
 func TestAccTheFirstLimitsForEverybodyAreNotReplacedInSilence(t *testing.T) {
 	token := acceptanceToken(t)
-	newPage(t).do("PUT", "/api/limits", fields{
+	p := newPage(t)
+	p.do("PUT", "/api/limits", fields{
 		"max_systems": 7, "max_cores": 8, "max_memory_mib": 9, "max_data_gib": 10, "sizes": nil,
 	})
 	f := newFolder(t, fromFile+at(serviceURL)+limits(`default_limits" "it" {`, 3, ""), token)
-	if output := f.mustRun("plan", "-no-color"); !strings.Contains(output, "They are: max_systems 7, max_cores 8") {
+	if output := f.mustRun("plan", "-no-color", "-out", "first.plan"); !strings.Contains(output, "They are: max_systems 7, max_cores 8") {
+		t.Error(output)
+	}
+	// As the README says of a change after the plan.
+	p.do("PUT", "/api/limits", fields{"max_systems": 6, "max_cores": 5, "max_memory_mib": 4, "max_data_gib": 3, "sizes": nil})
+	if output := f.mustRun("apply", "-no-color", "first.plan"); !strings.Contains(output, "They are: max_systems 6, max_cores 5") {
 		t.Error(output)
 	}
 }
@@ -162,6 +168,188 @@ func TestAccLostAnswersMakeNothingTwice(t *testing.T) {
 	f.mustRun("destroy", "-no-color", "-auto-approve")
 	if numbered("Lost") != "0" {
 		t.Error(numbered("Lost"))
+	}
+}
+
+func TestAccALookAlikeIsNotTakenForOnesOwn(t *testing.T) {
+	token := acceptanceToken(t)
+	p := newPage(t)
+	p.do("POST", "/api/teams", fields{"name": "Twin 0", "oidc_group": "Twin-0"})
+	p.do("POST", "/api/backends", fields{
+		"scope": "global", "kind": "ollama", "name": "Twin", "address": "http://ollama", "model": "m", "key": "the-page's",
+	})
+	theirs := func() string {
+		return here("SELECT id FROM teams WHERE name = 'Twin 0'") +
+			here("SELECT id || ' ' || version || ' ' || md5(sealed) FROM backends WHERE name = 'Twin'")
+	}
+	before := theirs()
+	for what, configuration := range map[string]string{
+		"team": someTeams(between.url, "Twin", 1),
+		"backend": fromFile + at(between.url) + strings.Replace(backend("ollama",
+			"address = \"http://ollama\"\n  key = \"not-a-real-key\"\n  key_version = \"1\""), " House ", "Twin", 1),
+	} {
+		f := newFolder(t, configuration, token)
+		// The service restarts, and never gets the first one.
+		between.answerFirst(t, "POST", 503, "<html>down</html>")
+		if output, err := f.run("apply", "-no-color", "-auto-approve"); err == nil || !strings.Contains(output, "import it") {
+			t.Errorf("%s: %v\n%s", what, err, output)
+		}
+		f.mustRun("destroy", "-no-color", "-auto-approve")
+		if now := theirs(); now != before {
+			t.Errorf("%s: it was %s, and is %s", what, before, now)
+		}
+	}
+}
+
+func TestAccTheAnswerOfAProxyIsNoSuccess(t *testing.T) {
+	token := acceptanceToken(t)
+	f := newFolder(t, someTeams(between.url, "Proxy", 1), token)
+	f.mustRun("apply", "-no-color", "-auto-approve")
+	for _, one := range []struct {
+		status    int
+		method    string
+		arguments []string
+	}{
+		{404, "DELETE", []string{"destroy"}},
+		{200, "DELETE", []string{"destroy"}},
+		{200, "PUT", []string{"apply"}},
+	} {
+		if one.method == "PUT" {
+			f.write(someTeams(between.url, "Proxy2", 1))
+		}
+		between.answerFirst(t, one.method, one.status, "<html>sign in</html>")
+		output, err := f.run(append(one.arguments, "-no-color", "-auto-approve")...)
+		if err == nil || !strings.Contains(output, fmt.Sprintf("status %d", one.status)) || strings.Contains(output, "<html>") {
+			t.Errorf("%s %d: %v\n%s", one.method, one.status, err, output)
+		}
+		if numbered("Proxy") != "1" || !strings.Contains(f.mustRun("state", "list"), "triplec_team.each[0]") {
+			t.Errorf("%s %d: it is not there, or not in the state", one.method, one.status)
+		}
+	}
+	f.mustRun("destroy", "-no-color", "-auto-approve")
+	if numbered("Proxy") != "0" {
+		t.Error("it is still there")
+	}
+}
+
+// Somebody changes it between Terraform's change and its look at the new version, which it then does not know.
+func TestAccAChangeFromAnUnknownVersionIsRefused(t *testing.T) {
+	token := acceptanceToken(t)
+	p := newPage(t)
+	values := func(most int) fields {
+		return fields{"max_systems": most, "max_cores": 1, "max_memory_mib": 1, "max_data_gib": 1, "sizes": nil}
+	}
+	named := values(9)
+	named["name"] = nil
+	user := addUser("late-"+random(), "{}", false)
+	for what, one := range map[string]struct {
+		configuration func(n int) string
+		change        func()
+		now, theirs   string
+	}{
+		"team": {
+			func(n int) string { return team(`"Late"`, fmt.Sprintf(`"late-%d"`, n), "") },
+			func() {
+				p.do("PUT", "/api/teams/"+p.named("/api/teams", "Late")["id"].(string),
+					fields{"name": "Late", "oidc_group": "theirs", "manager_group": "leads"})
+			},
+			"SELECT oidc_group || manager_group FROM teams WHERE name = 'Late'", "theirsleads",
+		},
+		"group": {
+			func(n int) string { return limits("group_limits\" \"it\" {\n group = \"late\"", n, "") },
+			func() { p.do("PUT", "/api/limits/groups?group=late", named) },
+			"SELECT max_systems FROM group_limits WHERE oidc_group = 'late'", "9",
+		},
+		"user": {
+			func(n int) string { return limits(fmt.Sprintf("user_limits\" \"it\" {\n user_id = %q", user), n, "") },
+			func() { p.do("PUT", "/api/users/"+user+"/limits", values(9)) },
+			"SELECT max_systems FROM limits WHERE user_id = '" + user + "'", "9",
+		},
+		"backend": {
+			func(n int) string {
+				return strings.Replace(backend("ollama", fmt.Sprintf("address = \"http://ollama-%d\"", n)), " House ", "Late", 1)
+			},
+			func() {
+				p.do("PUT", "/api/backends/"+p.named("/api/backends", "Late")["id"].(string),
+					fields{"kind": "ollama", "name": "Late", "address": "http://theirs", "model": "m", "small_model": nil})
+			},
+			"SELECT address FROM backends WHERE name = 'Late'", "http://theirs",
+		},
+	} {
+		head := fromFile + at(between.url)
+		f := newFolder(t, head+one.configuration(1), token)
+		f.mustRun("apply", "-no-color", "-auto-approve")
+		between.afterPut.Store(&one.change)
+		f.write(head + one.configuration(2))
+		f.mustRun("apply", "-no-color", "-auto-approve")
+		f.write(head + one.configuration(3))
+		output, err := f.run("apply", "-no-color", "-auto-approve", "-refresh=false")
+		if err == nil || !strings.Contains(output, "It was changed or deleted on the page or by somebody else") {
+			t.Errorf("%s: %v\n%s", what, err, output)
+		}
+		if now := here(one.now); now != one.theirs {
+			t.Errorf("%s: it is %s now", what, now)
+		}
+		f.mustRun("apply", "-no-color", "-auto-approve")
+		f.isDone()
+		f.mustRun("destroy", "-no-color", "-auto-approve")
+	}
+}
+
+// Its backends would be deleted first, and then the team refused.
+func TestAccATeamThatWillStaySaysSoBeforeAnythingIsDeleted(t *testing.T) {
+	token := acceptanceToken(t)
+	p := newPage(t)
+	configuration := fromFile + at(serviceURL) + team(`"Held"`, `"held"`, "") + `
+		resource "triplec_backend" "it" {
+		  scope   = "team"
+		  team_id = triplec_team.it.id
+		  kind    = "ollama"
+		  name    = "Own"
+		  address = "http://ollama"
+		  model   = "m"
+		}
+		`
+	f := newFolder(t, configuration, token)
+	f.mustRun("apply", "-no-color", "-auto-approve")
+	id := p.named("/api/teams", "Held")["id"].(string)
+	addSecret := func(team any) string {
+		return p.do("POST", "/api/secrets", fields{
+			"scope": "team", "team_id": team, "name": "s", "value": fields{"env": fields{"variable": "A", "value": "not-a-real-value"}},
+		})["id"].(string)
+	}
+	secret := addSecret(id)
+	// What another team has does not matter.
+	other := p.do("POST", "/api/teams", fields{"name": "Other", "oidc_group": "other"})["id"]
+	addSecret(other)
+	p.do("POST", "/api/backends", fields{
+		"scope": "team", "team_id": other, "name": "Not own", "kind": "ollama", "address": "http://ollama", "model": "m",
+	})
+	isThere := func(name string) bool { return p.named("/api/backends", name) != nil }
+
+	output, err := f.run("destroy", "-no-color", "-auto-approve")
+	if err == nil || !strings.Contains(output, `The team "Held" still has secrets: 1.`) || !isThere("Own") {
+		t.Error(err, output)
+	}
+	// This one may not see the secrets, and says so.
+	blind := f
+	blind.env = append(blind.env, tokenVariable+"="+newToken(90, true, "teams backends"))
+	output = blind.mustRun("plan", "-no-color", "-destroy")
+	if !strings.Contains(output, `was not given the area "secrets"`) || !strings.Contains(output, "It has these backends: Own.") {
+		t.Error(output)
+	}
+	blind.env = append(blind.env, tokenVariable+"="+newToken(90, true, "teams"))
+	blind.write(fromFile + at(serviceURL) + team(`"Held"`, `"held"`, ""))
+	blind.mustRun("state", "rm", "triplec_backend.it")
+	output = blind.mustRun("plan", "-no-color", "-destroy")
+	if !strings.Contains(output, `was not given the area "secrets"`) || !strings.Contains(output, `was not given the area "backends"`) {
+		t.Error(output)
+	}
+	p.do("DELETE", "/api/secrets/"+secret, nil)
+	p.do("DELETE", "/api/backends/"+p.named("/api/backends", "Own")["id"].(string), nil)
+	output = f.mustRun("destroy", "-no-color", "-auto-approve")
+	if strings.Contains(output, "may have to stay") {
+		t.Error("there was nothing to warn of:", output)
 	}
 }
 

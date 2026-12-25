@@ -2,7 +2,9 @@ package service
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/url"
 	"slices"
@@ -17,6 +19,7 @@ const (
 	Backends  = "backends"
 	Platforms = "platforms"
 	Users     = "users"
+	Secrets   = "secrets"
 )
 
 // ErrChanged is for a change that was made from an older state than the present one.
@@ -46,13 +49,19 @@ type Grant struct {
 
 func (t Token) MayChange(area string) bool { return slices.Contains(t.Areas, Grant{area, true}) }
 
+// MayRead says it also of an area that may be changed.
+func (t Token) MayRead(area string) bool {
+	return slices.ContainsFunc(t.Areas, func(g Grant) bool { return g.Area == area })
+}
+
 type Team struct {
 	ID           string  `json:"id,omitempty"`
 	Name         string  `json:"name"`
 	OIDCGroup    string  `json:"oidc_group"`
 	ManagerGroup *string `json:"manager_group"`
-	// Names the state that this is. In a change, the one it was made from.
-	Version string `json:"version,omitempty"`
+	// Names the state that this is. In a change, the one it was made from: also if it is empty, since the
+	// service replaces whatever is there if none is named.
+	Version string `json:"version"`
 }
 
 // Is says whether the service, which has `t`, got it by being sent `sent`.
@@ -84,19 +93,48 @@ func first[T any](all []T, is func(T) bool) *T {
 	return nil
 }
 
-// CreateTeam takes the team that is there for its own only if the answer was lost and all of it is as
-// it was sent: names are unique, so sending it again makes no second one.
 func (c *Client) CreateTeam(ctx context.Context, team Team) (Team, error) {
-	var made Team
-	err := c.change(ctx, http.MethodPost, "/api/teams", Teams, team, &made, func() (bool, error) {
-		teams, err := c.Teams(ctx)
-		found := first(teams, func(t Team) bool { return t.Is(team) })
+	body := map[string]any{"name": team.Name, "oidc_group": team.OIDCGroup, "manager_group": team.ManagerGroup}
+	return create(ctx, c, "/api/teams", Teams, body, func(id string) (*Team, error) {
+		made, err := c.Team(ctx, id)
+		if made != nil && !made.Is(team) {
+			made.Version = ""
+		}
+		return made, err
+	}, func(t Team) string { return t.ID })
+}
+
+// create makes something with an ID of its own. If the answer is lost, only that ID proves that what is there was
+// made here: somebody else can have made the same. `find` looks for it, and leaves the version empty if
+// somebody has already changed it.
+func create[T any](
+	ctx context.Context, c *Client, path, area string, body map[string]any, find func(id string) (*T, error), idOf func(T) string,
+) (T, error) {
+	id := newID()
+	body["id"] = id
+	var made, none T
+	err := c.change(ctx, http.MethodPost, path, area, body, &made, func() (bool, error) {
+		found, err := find(id)
 		if found != nil {
 			made = *found
 		}
 		return found != nil, err
 	})
-	return made, err
+	if err == nil && idOf(made) != id {
+		err = &foreign{http.MethodPost, c.origin + path, http.StatusCreated}
+	}
+	if err != nil {
+		return none, err
+	}
+	return made, nil
+}
+
+// newID is a random UUID.
+func newID() string {
+	var b [16]byte
+	_, _ = rand.Read(b[:])
+	b[6], b[8] = b[6]&0x0f|0x40, b[8]&0x3f|0x80
+	return fmt.Sprintf("%x-%x-%x-%x-%x", b[:4], b[4:6], b[6:8], b[8:10], b[10:])
 }
 
 // UpdateTeam answers the new version.
@@ -129,8 +167,8 @@ type state[T any] struct {
 	notFound error
 }
 
-// update puts `body`, made from the state `from`, and answers the version it has then. That is empty,
-// and so none that the service would take, if somebody has already changed it again.
+// update puts `body`, made from the state `from`, and answers the version it has then. That is empty if somebody
+// has already changed it again. The service refuses a change from there, and the next plan shows theirs.
 func update[T any](ctx context.Context, c *Client, path, area string, body any, from string, s state[T]) (string, error) {
 	err := c.change(ctx, http.MethodPut, path, area, body, nil, func() (bool, error) {
 		now, err := s.find()
@@ -198,7 +236,7 @@ type LimitValues struct {
 	MaxMemoryMiB int32    `json:"max_memory_mib"`
 	MaxDataGiB   int32    `json:"max_data_gib"`
 	Sizes        []string `json:"sizes"`
-	Version      string   `json:"version,omitempty"`
+	Version      string   `json:"version"`
 }
 
 func (l LimitValues) Is(sent LimitValues) bool {
@@ -241,7 +279,12 @@ type AllLimits struct {
 
 func (c *Client) Limits(ctx context.Context) (AllLimits, error) {
 	var limits AllLimits
-	return limits, c.get(ctx, "/api/limits", Limits, patience, &limits)
+	err := c.get(ctx, "/api/limits", Limits, patience, &limits)
+	if err == nil && limits.VersionOfNone == "" {
+		err = errors.New("The service is older than this provider: it does not say the version of limits that are not " +
+			"there, without which somebody else's could be replaced unseen.")
+	}
+	return limits, err
 }
 
 // SetDefaultLimits, like the next ones, answers the new version. The version in `limits` is the one that
@@ -393,18 +436,14 @@ func (c *Client) Backend(ctx context.Context, id string) (*Backend, error) {
 	return first(backends, func(b Backend) bool { return b.ID == strings.ToLower(id) }), err
 }
 
-// CreateBackend does as CreateTeam: names are unique in a team, and among those for everybody.
 func (c *Client) CreateBackend(ctx context.Context, backend Backend, key Key) (Backend, error) {
-	var made Backend
-	err := c.change(ctx, http.MethodPost, "/api/backends", Backends, backend.body(key), &made, func() (bool, error) {
-		backends, err := c.Backends(ctx)
-		found := first(backends, func(b Backend) bool { return b.Is(backend, key) })
-		if found != nil {
-			made = *found
+	return create(ctx, c, "/api/backends", Backends, backend.body(key), func(id string) (*Backend, error) {
+		made, err := c.Backend(ctx, id)
+		if made != nil && !made.Is(backend, key) {
+			made.Version = ""
 		}
-		return found != nil, err
-	})
-	return made, err
+		return made, err
+	}, func(b Backend) string { return b.ID })
 }
 
 func (c *Client) backendState(ctx context.Context, id string, sent Backend, key Key) state[Backend] {
@@ -426,6 +465,21 @@ func (c *Client) UpdateBackend(ctx context.Context, id string, backend Backend, 
 func (c *Client) DeleteBackend(ctx context.Context, id, version string) error {
 	path := "/api/backends/" + url.PathEscape(id)
 	return remove(ctx, c, path, Backends, version, c.backendState(ctx, id, Backend{}, Key{}))
+}
+
+// SecretsOfTeam says how many a team has.
+func (c *Client) SecretsOfTeam(ctx context.Context, id string) (int, error) {
+	var secrets []struct {
+		TeamID *string `json:"team_id"`
+	}
+	err := c.get(ctx, "/api/secrets", Secrets, patience, &secrets)
+	count := 0
+	for _, secret := range secrets {
+		if secret.TeamID != nil && *secret.TeamID == id {
+			count++
+		}
+	}
+	return count, err
 }
 
 type User struct {

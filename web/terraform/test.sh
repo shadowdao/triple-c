@@ -33,6 +33,8 @@ export GOPATH="$directory/gopath" GOCACHE="$directory/gocache" GOTOOLCHAIN=local
 
 (cd ../server && exec cargo build --locked) &
 service=$!
+# Also if one of the next steps fails.
+trap 'kill "$service" 2> /dev/null || true; docker rm -f -v "$name" > /dev/null 2>&1 || true' EXIT
 test -z "$(gofmt -l . | tee /dev/stderr)"
 go vet ./...
 go mod verify
@@ -43,7 +45,6 @@ wait "$service"
 
 # Some runners run a job in a container and others on the machine itself. In a container only its own
 # network is reachable, so the database joins that.
-trap 'docker rm -f -v "$name" > /dev/null 2>&1 || true' EXIT
 network=$(docker inspect --type container "$(hostname)" --format \
     '{{range $name, $_ := .NetworkSettings.Networks}}{{println $name}}{{end}}' 2> /dev/null | head -n1 || true)
 docker run -d --name "$name" --network "${network:-bridge}" --memory 1g \

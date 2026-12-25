@@ -69,10 +69,20 @@ func (e *Error) Error() string {
 	case e.Status == http.StatusUnauthorized:
 		return "The API token does not work: it is wrong, has ended or was revoked, or whoever made it has not " +
 			"signed in to the service lately."
-	case e.Message == "":
-		return fmt.Sprintf("The service, or a proxy before it, answered with status %d.", e.Status)
 	}
 	return fmt.Sprintf("The service refused it: %s.", e.Message)
+}
+
+// foreign is an answer that the service does not give, so perhaps one of a proxy. It says nothing about what is
+// there, and is not quoted: nobody knows what is in it.
+type foreign struct {
+	method, address string
+	status          int
+}
+
+func (f *foreign) Error() string {
+	return fmt.Sprintf("The answer to %s %s is not one of the Triple-C web service: status %d. Is url right, or did a "+
+		"proxy before it answer, which perhaps wants a sign-in first?", f.method, f.address, f.status)
 }
 
 // lost says that no answer came: nobody knows whether the request was carried out.
@@ -169,6 +179,12 @@ func sleep(ctx context.Context, d time.Duration) error {
 	}
 }
 
+// What the service answers if it did as it was asked.
+var expected = map[string]int{
+	http.MethodGet: http.StatusOK, http.MethodPost: http.StatusCreated,
+	http.MethodPut: http.StatusNoContent, http.MethodDelete: http.StatusNoContent,
+}
+
 // once sends a request a single time. `area` is the one it needs.
 func (c *Client) once(ctx context.Context, method, path, area string, body, answer any) error {
 	if err := ctx.Err(); err != nil {
@@ -206,14 +222,7 @@ func (c *Client) once(ctx context.Context, method, path, area string, body, answ
 		return unreachable(err)
 	}
 	switch status := response.StatusCode; {
-	case status >= 200 && status < 300:
-		if answer == nil {
-			return nil
-		}
-		if json.Unmarshal(text, answer) != nil {
-			return errors.New("The answer is not one of the Triple-C web service. Is url right, or does a proxy want " +
-				"a sign-in first?")
-		}
+	case status == expected[method] && (answer == nil || json.Unmarshal(text, answer) == nil):
 		return nil
 	case status >= 300 && status < 400:
 		return errors.New("The service answered with a redirect. It is not followed, since the token would go " +
@@ -222,15 +231,20 @@ func (c *Client) once(ctx context.Context, method, path, area string, body, answ
 	case status == http.StatusRequestTimeout, status == http.StatusBadGateway,
 		status == http.StatusServiceUnavailable, status == http.StatusGatewayTimeout:
 		return &lost{why: fmt.Sprintf("status %d", status)}
-	default:
-		return refusal(response, text, area)
+	case status >= 400:
+		if refused := refusal(response, text, area); refused != nil {
+			return refused
+		}
 	}
+	return &foreign{method, c.origin + path, response.StatusCode}
 }
 
-// refusal quotes only what the service itself says.
+// refusal is nil if it is not the service that refuses.
 func refusal(response *http.Response, text []byte, area string) error {
 	var said struct{ Error, Code string }
-	_ = json.Unmarshal(text, &said)
+	if json.Unmarshal(text, &said) != nil || said.Error == "" {
+		return nil
+	}
 	refused := &Error{Status: response.StatusCode, Message: said.Error}
 	if said.Code == "not_in_area" {
 		refused.area = area

@@ -2,8 +2,10 @@ package provider
 
 import (
 	"context"
+	"fmt"
 	"strings"
 
+	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
@@ -61,8 +63,59 @@ func (r *teamResource) Schema(_ context.Context, _ resource.SchemaRequest, resp 
 	}
 }
 
-func (r *teamResource) ModifyPlan(_ context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+func (r *teamResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
 	r.mayChange(service.Teams, req, &resp.Diagnostics)
+	if resp.Diagnostics.HasError() || r.Client == nil || !req.Plan.Raw.IsNull() {
+		return
+	}
+	var state teamModel
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	if !resp.Diagnostics.HasError() {
+		r.beforeDelete(ctx, state, &resp.Diagnostics)
+	}
+}
+
+// beforeDelete says while a plan is made what will keep the team. An apply deletes the team's backends first, and
+// with them their keys, and only then finds out.
+func (r *teamResource) beforeDelete(ctx context.Context, team teamModel, diags *diag.Diagnostics) {
+	name, id := team.Name.ValueString(), team.ID.ValueString()
+	var doubts []string
+	for _, area := range []string{service.Secrets, service.Backends} {
+		if !r.Token.MayRead(area) {
+			doubts = append(doubts, fmt.Sprintf("The API token was not given the area %q, so it is not known whether the team "+
+				"has any.", area))
+		}
+	}
+	if r.Token.MayRead(service.Secrets) {
+		count, err := r.SecretsOfTeam(ctx, id)
+		if err != nil {
+			diags.AddError("The team's secrets cannot be looked for", err.Error())
+		} else if count > 0 {
+			diags.AddError("The team cannot be deleted", fmt.Sprintf("The team %q still has secrets: %d. Terraform does not "+
+				"manage them. Nothing was deleted. Delete them on the page first.", name, count))
+		}
+	}
+	if r.Token.MayRead(service.Backends) {
+		backends, err := r.Backends(ctx)
+		if err != nil {
+			diags.AddError("The team's backends cannot be looked for", err.Error())
+		}
+		var names []string
+		for _, backend := range backends {
+			if backend.TeamID != nil && *backend.TeamID == id {
+				names = append(names, backend.Name)
+			}
+		}
+		if len(names) > 0 {
+			doubts = append(doubts, "It has these backends: "+strings.Join(names, ", ")+".")
+		}
+	}
+	if len(doubts) > 0 {
+		// The name is in the title because Terraform shows only the first of several with the same one.
+		diags.AddWarning(fmt.Sprintf("The team %q may have to stay", name), strings.Join(doubts, " ")+
+			" The service deletes no team that has secrets or backends. If something is left that this plan does not "+
+			"delete, the team stays, but its backends in this plan are gone by then.")
+	}
 }
 
 func (r *teamResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {

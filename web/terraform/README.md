@@ -28,8 +28,9 @@ CGO_ENABLED=0 go build -trimpath -ldflags "-X main.version=$VERSION" \
 ## The token
 
 An admin makes it in **Admin > API tokens** with the areas that the configuration needs, each to read and
-change: `teams`, `limits`, `backends`. The data sources need `teams`, `users` or `platforms` to read. What
-each area reaches is in the [service's README](../README.md#api-tokens-for-programs).
+change: `teams`, `limits`, `backends`. The data sources need `teams`, `users` or `platforms` to read. With
+`secrets` to read, which tells names and never values, a plan can say that a team still has some. What each
+area reaches is in the [service's README](../README.md#api-tokens-for-programs).
 
 ```sh
 read -rs TRIPLEC_TOKEN && export TRIPLEC_TOKEN    # paste it, and press Enter
@@ -37,6 +38,8 @@ read -rs TRIPLEC_TOKEN && export TRIPLEC_TOKEN    # paste it, and press Enter
 
 Keep it there rather than in `token`: what the configuration holds, and the value of an ordinary variable, is
 in every saved plan. The provider sends the token to `url` only, follows no redirect, and writes it into no log.
+**Do not set `TF_LOG_SDK_PROTO_DATA_DIR`**: with it, HashiCorp's library writes all that the provider is given
+into files, also keys of backends, and the token if it is in the configuration.
 
 It works until it ends, and only while the admin who made it signs in to the service now and then. When less than 14
 days are left, each plan says so.
@@ -173,13 +176,24 @@ The limits are `max_systems`, `max_cores`, `max_memory_mib` and `max_data_gib`, 
 
 - **If somebody changes the same thing on the page**, the next plan shows it and the next apply changes it back. If that
   happens between plan and apply, the apply changes nothing there and says so. What was deleted on the page is made again.
-- Something that is there already is not taken over: import it. Only the limits for everybody are always there; the first
-  plan says what they were. Destroying them leaves them as they are.
+- Something that is there already is not taken over, also if it is just the same: import it.
+- **The limits for everybody** are always there, so the first apply replaces them. The plan warns and says what they are. If
+  somebody changes them between that plan and its apply, they are replaced all the same, and only the apply's warning has
+  the values that are lost. To have such a change refused, import them first (`default`). Destroying leaves them as they are.
 - **A key** is sent when `key_version` changes, and only then. With another `kind` or `address` it has to be sent again, so
   change `key_version` too. The service never tells what a key is: after any change of the backend on the page, the
   provider plans to send the key again. After an import it does so once.
 - Without `key` and `key_version`, a key that somebody entered on the page stays, and `has_key` says that there is one.
-- A team cannot be deleted while it has secrets, or backends that Terraform does not manage.
+- **Another `scope` or `team_id` replaces a backend.** The new one has another ID, so systems that had chosen the old one
+  have to choose again, and a key that was entered on the page is lost.
+- **Another `oidc_group` gives the team to other people**, with all its secrets and backends. In the plan that is only
+  a changed text.
+- A team cannot be deleted while it has secrets, or backends that Terraform does not manage. An apply deletes the backends
+  in Terraform first, with their keys, and only then the team. So the plan stops if the team has secrets, names the
+  backends that it has, and says what the token may not see. It cannot do so for a team that is **replaced**
+  (`-replace`, `taint`), which the provider is not told, nor for a secret that is added after the plan.
+- Terraform writes all text in composed Unicode (NFC). A group whose name the sign-in provider sends decomposed is another
+  one for the service, so its members do not get what Terraform sets for it.
 - The service allows 30 changes a minute for each token. The provider waits for its turn, so 100 new things take some
   minutes. It also waits up to two minutes for a service that restarts, and sends nothing twice that must not be.
 - Names of teams, and of backends in one place, are unique. To swap two names, give one of them another name first.
