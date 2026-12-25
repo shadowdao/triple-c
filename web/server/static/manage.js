@@ -230,6 +230,7 @@ const CAN_HIDE = CSS.supports("-webkit-text-security", "disc");
 // field for passwords as a login, whatever is said to them. So it is one for
 // text that shows only dots, with nothing that would pass the text on. Where a
 // browser cannot do that, it is one for passwords: hidden is what counts.
+// The price: a screen reader may say what is typed. What is stored is never here.
 function hideWhatIsIn(input) {
   input.classList.add("secret");
   Object.assign(input, {
