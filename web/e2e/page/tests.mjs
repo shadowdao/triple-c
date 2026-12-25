@@ -4278,6 +4278,8 @@ const TESTS = {
     const run = button(page, "Run set-up again");
     await run.waitFor();
     check(await button(page, "Save settings").isVisible(), "the settings come later");
+    // The secrets come by themselves, above it.
+    await button(page, "Save secrets").waitFor();
     // Saving them moves it by no more than a line that says so.
     const placeOf = () => run.evaluate((one) => one.getBoundingClientRect().top - document.getElementById("systems").getBoundingClientRect().top);
     const before = await placeOf();
@@ -4766,6 +4768,7 @@ const TESTS = {
     check((await secretCalled(api, "NOTE")).value === "mine", "it was not saved");
 
     // Nor is one deleted that is another by now.
+    await listRow(page, "NOTE").waitFor();
     await api("PUT", path, { name: "Other", on_all_systems: true });
     await button(page, "Delete NOTE").click();
     await button(dialog(page), "Delete it").click();
