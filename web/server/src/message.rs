@@ -1,0 +1,189 @@
+//! Puts a message into the prompt of Claude Code in a terminal, and sends it.
+//!
+//! What is on the screen there can change at any time. So one script on the system
+//! looks, puts in, looks again, and only then presses Enter: see `message/say.sh`.
+//! A message can hold a secret, so nothing here has it in a log or an error, or in
+//! an argument, which everybody on the system could read.
+
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use serde::Serialize;
+use tokio::time::sleep;
+use zeroize::Zeroizing;
+
+use crate::agent::{AgentClient, AgentError};
+use crate::terminals::{self, TerminalId};
+
+/// The longest message, in bytes, as [`clean`] leaves it.
+pub const MOST_TEXT: usize = 40_000;
+
+const SCRIPT: &str = include_str!("message/say.sh");
+/// `timeout` ends the script after this, and 2 seconds later for good. It presses
+/// nothing after 15.
+const SCRIPT_ENDS: &str = "25";
+
+/// How long things take. The defaults, except in tests.
+#[derive(Clone, Copy)]
+pub struct MessageTiming {
+    /// How long the script is waited for. It is over before.
+    pub answer: Duration,
+    /// How long after losing the system it cannot run any more.
+    pub over: Duration,
+}
+
+impl Default for MessageTiming {
+    fn default() -> MessageTiming {
+        MessageTiming {
+            answer: Duration::from_secs(35),
+            over: Duration::from_secs(30),
+        }
+    }
+}
+
+/// The text as Claude Code can take it, or `None` if nothing is left. No character in
+/// it presses a key or ends what is pasted.
+pub fn clean(text: &str) -> Option<Zeroizing<String>> {
+    // At once as large as it can get, since growing it would leave copies.
+    let mut clean = Zeroizing::new(String::with_capacity(text.len() + 1));
+    let mut characters = text.chars().peekable();
+    while let Some(character) = characters.next() {
+        match character {
+            '\r' if characters.peek() == Some(&'\n') => {}
+            '\r' | '\u{2028}' | '\u{2029}' => clean.push('\n'),
+            '\n' | '\t' => clean.push(character),
+            _ if character.is_control() => {}
+            _ => clean.push(character),
+        }
+    }
+    let length = clean.trim_end().len();
+    clean.truncate(length);
+    if clean.is_empty() {
+        return None;
+    }
+    // Enter would make a new line after a backslash, and take a suggestion for the
+    // beginning of a command, a file or an emoji.
+    let last = clean.rsplit(char::is_whitespace).next().unwrap_or_default();
+    if last.ends_with('\\') || (last.starts_with(['/', '@', ':']) && !is_command(&clean)) {
+        clean.push(' ');
+    }
+    Some(clean)
+}
+
+/// Whether Claude Code would do something at once instead of reading it: run a command,
+/// which may be another one than was written, or end. `web/e2e/writing` tries the words.
+pub fn is_command(text: &str) -> bool {
+    let text = text.trim();
+    text.starts_with(['/', '!']) || ["exit", "quit", ":q", ":q!", ":wq", ":wq!"].contains(&text)
+}
+
+/// What became of a message. The script says what each means.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Said {
+    Sent,
+    Put,
+    Left,
+    Draft,
+    Asks,
+    Elsewhere,
+    Gone,
+    Unknown,
+    NoPicture,
+}
+
+impl Said {
+    fn parse(word: &[u8]) -> Option<Said> {
+        Some(match word {
+            b"sent\n" => Said::Sent,
+            b"put\n" => Said::Put,
+            b"left\n" => Said::Left,
+            b"draft\n" => Said::Draft,
+            b"asks\n" => Said::Asks,
+            b"elsewhere\n" => Said::Elsewhere,
+            b"gone\n" => Said::Gone,
+            b"unknown\n" => Said::Unknown,
+            b"no-picture\n" => Said::NoPicture,
+            _ => return None,
+        })
+    }
+}
+
+/// Why there is no answer.
+#[derive(Debug)]
+pub enum Problem {
+    /// Nothing was done.
+    NotDone(AgentError),
+    /// Nobody knows whether it was sent. Enter cannot come any more.
+    NotKnown,
+}
+
+/// Puts `text` into the prompt and, if `send`, presses Enter. It has to be [`clean`]. A
+/// command is only put in.
+pub async fn say(
+    agent: &AgentClient,
+    terminal: TerminalId,
+    text: &str,
+    send: bool,
+    timing: MessageTiming,
+) -> Result<Said, Problem> {
+    let send = send && !is_command(text);
+    let how = if send { "send" } else { "put" };
+    let mut command: Vec<String> = ["timeout", "-k", "2", SCRIPT_ENDS, "sh", "-c", SCRIPT, "say"]
+        .map(String::from)
+        .to_vec();
+    command.extend([terminal.0.to_string(), how.into()]);
+    let env = [Zeroizing::new(format!("TRIPLE_C_TEXT={text}"))];
+    let done = match terminals::run_within(agent, command, &env, timing.answer).await {
+        Ok(done) => done,
+        // Before anything was asked of the system.
+        Err(
+            error @ (AgentError::NotConnected
+            | AgentError::Starting
+            | AgentError::Absent
+            | AgentError::Busy
+            | AgentError::Full),
+        ) => return Err(Problem::NotDone(error)),
+        Err(_) => {
+            // It may have begun just before.
+            sleep(timing.over).await;
+            return Err(Problem::NotKnown);
+        }
+    };
+    match Said::parse(&done.stdout) {
+        Some(said) if done.exit_code == 0 => Ok(said),
+        _ => Err(Problem::NotKnown),
+    }
+}
+
+/// The terminals that get a message now. Two at once would be typed into each other.
+#[derive(Default)]
+pub struct Speaking(Mutex<HashSet<TerminalId>>);
+
+/// The terminal gets no other message until this is dropped.
+pub struct Turn {
+    of: Arc<Speaking>,
+    terminal: TerminalId,
+}
+
+impl Speaking {
+    /// `None` if it gets one already.
+    pub fn take(self: &Arc<Self>, terminal: TerminalId) -> Option<Turn> {
+        let mut all = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        all.insert(terminal).then(|| Turn {
+            of: self.clone(),
+            terminal,
+        })
+    }
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        let mut all = self.of.0.lock().unwrap_or_else(PoisonError::into_inner);
+        all.remove(&self.terminal);
+    }
+}
+
+#[cfg(test)]
+mod tests;

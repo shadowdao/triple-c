@@ -135,6 +135,8 @@ pub struct Tmux {
     pub is_quiet: bool,
     /// How asking for that ends, if not well, and what it prints instead.
     pub look: Option<(i64, String)>,
+    /// What putting a message into a prompt prints, and how it ends, if it does not work.
+    pub message: Option<(String, i64)>,
     /// How often that was asked, and how often as something that is no use of the
     /// system.
     pub looks: (usize, usize),
@@ -325,6 +327,13 @@ impl Fake {
                     Some((code, text)) => (text.clone(), *code),
                     None => (look(&tmux), 0),
                 };
+            }
+            ["timeout", "-k", "2", "25", "sh", "-c", script, "say", id, how] => {
+                assert!(script.contains("send-keys"), "{script}");
+                assert!(tmux.sessions.contains_key(id), "no such terminal");
+                let word = if how == "send" { "sent" } else { "put" };
+                let truth = || (format!("{word}\n"), 0);
+                return tmux.message.clone().unwrap_or_else(truth);
             }
             ["timeout", "3", "bash", "-c", _, _, _] => {
                 return (String::new(), tmux.probe.unwrap_or(1))

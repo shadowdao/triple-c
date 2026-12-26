@@ -32,9 +32,11 @@ pub mod limits;
 pub mod log;
 pub mod machines;
 pub mod memory;
+pub mod message;
 pub mod notes;
 pub mod platforms;
 pub mod ports;
+pub mod preferences;
 pub mod proxmox;
 pub mod push;
 pub mod reconcile;
@@ -100,6 +102,10 @@ pub struct AppState {
     pub connect_timing: routes::ConnectTiming,
     /// The defaults, except in tests.
     pub terminal_timing: routes::TerminalTiming,
+    /// The terminals that get a message now.
+    pub speaking: Arc<message::Speaking>,
+    /// The defaults, except in tests.
+    pub message_timing: message::MessageTiming,
     /// The defaults, except in tests.
     pub machine_timing: machines::MachineTiming,
     /// The defaults, except in tests.
@@ -157,6 +163,8 @@ impl AppState {
             terminals: Arc::default(),
             connect_timing: routes::ConnectTiming::default(),
             terminal_timing: routes::TerminalTiming::default(),
+            speaking: Arc::default(),
+            message_timing: message::MessageTiming::default(),
             machine_timing: machines::MachineTiming::default(),
             report_timing: reports::ReportTiming::default(),
             wake_jobs: Arc::default(),

@@ -32,10 +32,12 @@ mod limit;
 mod limits;
 mod mcp;
 mod me;
+mod message;
 mod notes;
 mod page;
 mod platforms;
 mod ports;
+mod preferences;
 mod receive;
 mod secrets;
 mod settings;
@@ -142,6 +144,12 @@ pub fn table() -> Vec<Route> {
             "/terminal.js",
             Access::Public,
             get(page::terminal_script),
+        ),
+        route(
+            Method::GET,
+            "/write.js",
+            Access::Public,
+            get(page::write_script),
         ),
         route(
             Method::GET,
@@ -673,6 +681,21 @@ pub fn table() -> Vec<Route> {
                 put(settings::set_mine),
             )
         },
+        route(
+            Method::GET,
+            "/api/me/preferences",
+            Access::SignedIn,
+            get(preferences::show),
+        ),
+        Route {
+            body_limit: JSON_BODY,
+            ..route(
+                Method::PUT,
+                "/api/me/preferences",
+                Access::SignedIn,
+                put(preferences::change),
+            )
+        },
         Route {
             object: true,
             ..route(
@@ -883,6 +906,16 @@ pub fn table() -> Vec<Route> {
                 "/api/systems/{id}/terminals/{terminal}",
                 Access::SignedIn,
                 delete(terminals::end),
+            )
+        },
+        Route {
+            object: true,
+            body_limit: SET_UP_BODY,
+            ..route(
+                Method::POST,
+                "/api/systems/{id}/terminals/{terminal}/message",
+                Access::SignedIn,
+                post(message::say),
             )
         },
         Route {

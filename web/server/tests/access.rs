@@ -96,6 +96,7 @@ async fn fixture_for(
         | "/api/systems/{id}/setup/run"
         | "/api/systems/{id}/ports"
         | "/api/systems/{id}/sign-in"
+        | "/api/systems/{id}/terminals/{terminal}/message"
         | ATTACH => {
             let name = Uuid::new_v4().to_string();
             let system = add_system(pool, owner, &name).await;
@@ -132,6 +133,9 @@ async fn fixture_for(
                     json!({ "address": "http://localhost:8250/oidc/callback?code=fake" })
                 }
                 "/api/systems/{id}/ports" => json!({ "port": 3000 }),
+                "/api/systems/{id}/terminals/{terminal}/message" => {
+                    json!({ "text": "hello", "send": true })
+                }
                 _ => json!({ "kind": "bash", "name": "work" }),
             };
             return (url, body, live.ok());

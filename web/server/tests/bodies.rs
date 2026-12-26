@@ -23,7 +23,7 @@ use common::machine::soon;
 use common::{add_user, send, Client, Reply, COOKIE, ORIGIN};
 
 /// The routes that take a body, each of which says so in the table.
-const WITH_A_BODY: [(Method, &str); 47] = [
+const WITH_A_BODY: [(Method, &str); 49] = [
     (Method::POST, "/api/me/devices"),
     (Method::POST, "/api/me/devices/visit"),
     (Method::PUT, "/api/me/devices/{id}"),
@@ -48,6 +48,7 @@ const WITH_A_BODY: [(Method, &str); 47] = [
     (Method::DELETE, "/api/teams/{id}/notes"),
     (Method::PUT, "/api/settings"),
     (Method::PUT, "/api/me/settings"),
+    (Method::PUT, "/api/me/preferences"),
     (Method::PUT, "/api/systems/{id}/settings"),
     (Method::POST, "/api/systems"),
     (Method::PUT, "/api/systems/{id}/secrets"),
@@ -59,6 +60,10 @@ const WITH_A_BODY: [(Method, &str); 47] = [
     (Method::POST, "/api/admin/systems/{id}/forget"),
     (Method::POST, "/api/systems/{id}/terminals"),
     (Method::POST, "/api/systems/{id}/sign-in"),
+    (
+        Method::POST,
+        "/api/systems/{id}/terminals/{terminal}/message",
+    ),
     (Method::POST, "/api/platforms"),
     (Method::PUT, "/api/platforms/{id}"),
     (Method::POST, "/api/platforms/{id}/sizes"),
@@ -87,6 +92,7 @@ fn only_the_routes_that_take_a_body_have_room_for_one() {
                 SET_UP_BODY
             }
             true if route.path.ends_with("/settings") => SET_UP_BODY,
+            true if route.path.ends_with("/message") => SET_UP_BODY,
             // Those with a text.
             true if [
                 (Method::POST, "/api/notes"),

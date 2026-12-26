@@ -127,7 +127,7 @@ impl Default for TerminalTiming {
 
 /// The `{id}` and `{terminal}` of the path. One that is not an id names
 /// nothing.
-pub struct Named(SystemId, TerminalId);
+pub struct Named(pub(super) SystemId, pub(super) TerminalId);
 
 impl<S: Send + Sync> FromRequestParts<S> for Named {
     type Rejection = ApiError;

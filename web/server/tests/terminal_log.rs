@@ -32,6 +32,24 @@ async fn nothing_of_a_terminal_is_in_the_log() {
     let path = format!("{}/{terminal}", setup.path());
     ann.send(Method::DELETE, &path, None).await;
     browser.closed().await;
+    // Nor is a message, whatever becomes of it.
+    let agent = Uuid::new_v4();
+    let is_idle = json!({ "status": "idle" });
+    setup.fake.add_agent(agent, "s3cret-name", is_idle);
+    let path = format!("{}/{agent}/message", setup.path());
+    let body = json!({ "text": "s3cret-message", "send": true });
+    for answer in [
+        "sent\n",
+        "left\n",
+        "draft\n",
+        "unknown\n",
+        "s3cret-answer\n",
+    ] {
+        setup.fake.tmux().message = Some((answer.into(), 0));
+        ann.send(Method::POST, &path, Some(body.clone())).await;
+    }
+    let body = json!({ "text": "s3cret-message", "send": "s3cret" });
+    ann.send(Method::POST, &path, Some(body)).await;
     // What a broken system says is not repeated either.
     setup.fake.tmux().listing = Some("s3cret-listing\n".repeat(10_000));
     ann.get(&setup.path()).await;
@@ -63,6 +81,7 @@ async fn nothing_of_a_terminal_is_in_the_log() {
         let line = text.lines().find(|line| line.contains(&expected));
         assert!(line.is_some_and(|line| line.contains("ERROR")), "{what}");
     }
+    assert!(text.contains("a message was not sent to a terminal: Left"));
     assert!(text.contains("DEBUG") && text.contains("TRACE"));
     let token = ann.token.as_deref().unwrap();
     for secret in ["s3cret", "it is broken", token] {
