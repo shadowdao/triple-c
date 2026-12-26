@@ -678,6 +678,12 @@ main:has(#terminal:not([hidden])) #old {
   margin-top: var(--space-3);
 }
 
+/* Wider than a small screen if its text is set twice as large. */
+.wraps {
+  padding-block: var(--space-1);
+  white-space: normal;
+}
+
 .problem {
   color: var(--error);
 }

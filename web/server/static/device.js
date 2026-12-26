@@ -161,7 +161,7 @@ function addOff(place, key, show) {
   const choices = addChoices(place, { needs_you: true, ended: true });
   const problem = addProblem(place);
   const buttons = added(place, "div", "", "actions");
-  const on = addedButton(buttons, "Turn on notifications", "primary", async () => {
+  const on = addedButton(buttons, "Turn on notifications", "primary wraps", async () => {
     if (isTooSoon(on)) return;
     const isOn = await once(on, "Turning on", problem, "Notifications are not on", () => turnOn(key, choices.value()));
     if (isOn) show("Notifications are on in this browser. Send a test to see whether they arrive.");
