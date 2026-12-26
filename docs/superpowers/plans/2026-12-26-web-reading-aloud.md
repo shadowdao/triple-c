@@ -4,7 +4,7 @@
 
 **Goal:** The page says when Claude is done or needs somebody, and reads Claude's last answer on request.
 
-**Architecture:** `src/speech.rs` makes text to be spoken and cuts it into pieces. `src/voice/speak.rs` is the one interface for turning text into sound, with one file for each kind, beside `voice/listen.rs`. `src/readings.rs` keeps pieces for some minutes and knows which device speaks. `static/aloud.js` plays. Services, rules and counts are those of `voice.rs`.
+**Architecture:** `src/speech.rs` makes text to be spoken and cuts it into pieces. `src/voice.rs` gets voice services, the other parts of the rules, and counts. `src/voice/speak.rs` is the one interface for turning text into sound: a `match` on the kind, with one file for each. `src/readings.rs` keeps pieces for some minutes and knows which device speaks. `static/aloud.js` plays.
 
 **Spec:** `docs/superpowers/specs/2026-12-26-web-reading-aloud-design.md`. It decides everything that is not said here.
 
@@ -12,6 +12,7 @@
 
 - **No route takes text to be spoken.** The page names a terminal, and a voice from a list.
 - Nothing goes to a voice service or a voice of the device that has not been through `speech::of`, but the service's own sentences.
+- Keys only in `voice_services.sealed`: never in an answer, a log, an error or `Debug`. Hosts are constants or made of a checked region. No redirects, no proxy, time limits, bounded answers. What a voice service says goes to the log as kind and status only.
 - Characters are counted before a piece is asked for, in one statement with the rule.
 - Text and sound are in no file of the service, no database, no log, no error and no `Debug`. In the system only in `/dev/shm`, mode 0600.
 - With `agent_messages` off, no answer is written, read or kept, from that moment on.
@@ -30,11 +31,11 @@
 
 | | |
 |---|---|
-| Dictation, tasks 1 and 2 (services, rules, counts, `OF_VOICE` in `memory.rs`) | for tasks 3 and 5 |
-| Dictation, task 5 (the admin's page) | for the rest of task 5 |
+| Dictation, task 2 (`voice_rules`, `voice.rs`, `OF_VOICE` in `memory.rs`) | for task 3 |
+| Dictation, task 3 (the admin's part **Voice**) | for task 5 |
 | Bedrock, its tasks 2 and 3 | for task 6 |
 
-**Tasks 1 and 2 need neither** and can be built at once. The rest waits for dictation's tables, also with voices of the device alone, since the rule and the reading are there.
+**Tasks 1 and 2 need neither** and can be built at once. The rest waits for dictation's rules, also with voices of the device alone, since the rule and the reading are there.
 
 Shared files, where one only adds: `src/{lib,memory,reports}.rs`, `src/reports/{hook.sh,look.sh}`, `src/routes/{mod,page}.rs`, `src/routes/terminals.rs`, `static/{agents.js,terminal.html,terminal.js,write.js,dictate.js,voice-admin.js,app.css}`, `tests/{access,agents,db,memory}.rs`, `web/e2e/reports/check.py`, `web/e2e/page/tests.mjs`, `web/README.md`.
 
@@ -42,28 +43,56 @@ Shared files, where one only adds: `src/{lib,memory,reports}.rs`, `src/reports/{
 
 ```sql
 -- 0026_reading.sql
-ALTER TABLE voice_services
-    -- ElevenLabs: a model; AWS: an engine. Null for one that cannot speak.
-    ADD COLUMN speak_model text;
-UPDATE voice_services SET speak_model = 'eleven_flash_v2_5' WHERE kind = 'elevenlabs';
-UPDATE voice_services SET speak_model = 'neural' WHERE kind = 'aws';
-ALTER TABLE voice_services ADD CONSTRAINT voice_services_speak CHECK ((kind = 'whisper') = (speak_model IS NULL));
+CREATE TABLE voice_services (
+    id         uuid PRIMARY KEY,
+    kind       text NOT NULL CHECK (kind IN ('elevenlabs', 'aws')),
+    name       text NOT NULL UNIQUE,
+    -- ElevenLabs: 'global', 'eu', 'in', 'sg'. AWS: a region.
+    region     text NOT NULL,
+    role_arn   text,
+    sealed     bytea,
+    -- ElevenLabs: a model; AWS: an engine.
+    model      text NOT NULL,
+    -- ElevenLabs: asks not to keep anything. Only for Enterprise plans.
+    no_logging boolean NOT NULL DEFAULT false,
+    version    integer NOT NULL DEFAULT 1,
+    -- Changes with kind and region: people are told anew where the text goes.
+    told       uuid NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    CONSTRAINT voice_services_key CHECK (
+        CASE kind WHEN 'aws' THEN sealed IS NOT NULL OR role_arn IS NOT NULL
+                  ELSE sealed IS NOT NULL AND role_arn IS NULL END
+    )
+);
 
 ALTER TABLE voice_rules
     ADD COLUMN reading          boolean NOT NULL DEFAULT true,
     -- Voices of voice services, and not only those of the device.
     ADD COLUMN service_voices   boolean NOT NULL DEFAULT false,
+    -- Null for all, and some may be gone.
+    ADD COLUMN services         uuid[],
     -- For each person and month. 0 for no limit.
     ADD COLUMN speak_characters integer NOT NULL DEFAULT 100000 CHECK (speak_characters >= 0);
 
-ALTER TABLE voice_use DROP CONSTRAINT voice_use_direction_check;
-ALTER TABLE voice_use ADD CONSTRAINT voice_use_direction_check CHECK (direction IN ('listen', 'speak'));
+CREATE TABLE voice_use (
+    user_id    uuid NOT NULL REFERENCES users ON DELETE CASCADE,
+    -- The first of the month, UTC.
+    month      date NOT NULL,
+    -- No foreign key: the numbers stay when a voice service goes.
+    service_id uuid NOT NULL,
+    characters bigint NOT NULL DEFAULT 0 CHECK (characters >= 0),
+    requests   bigint NOT NULL DEFAULT 0,
+    PRIMARY KEY (user_id, month, service_id)
+);
+CREATE INDEX voice_use_month ON voice_use (month);
 
 ALTER TABLE preferences
     -- {"service": id or null for the device, "voice": its ID, "rate": 1.0, "states": [...]}
     ADD COLUMN speak     jsonb,
     -- The device that says announcements.
-    ADD COLUMN speaks_on uuid;
+    ADD COLUMN speaks_on uuid,
+    -- `voice_services.told` of those that the person was told about.
+    ADD COLUMN told      uuid[] NOT NULL DEFAULT '{}';
 
 -- Another voice for one terminal, until it ends.
 CREATE TABLE terminal_voices (
@@ -74,17 +103,14 @@ CREATE TABLE terminal_voices (
 CREATE INDEX terminal_voices_system ON terminal_voices (system_id);
 ```
 
-**Going back to the version before**, as long as no later migration was applied, with the service stopped and `psql -v ON_ERROR_STOP=1`:
+**Going back to the version before**, as long as no later migration was applied, with the service stopped and `psql -v ON_ERROR_STOP=1`. Voice services, their keys and the numbers are lost:
 
 ```sql
 BEGIN;
 DROP TABLE terminal_voices;
-ALTER TABLE preferences DROP COLUMN speak, DROP COLUMN speaks_on;
-DELETE FROM voice_use WHERE direction = 'speak';
-ALTER TABLE voice_use DROP CONSTRAINT voice_use_direction_check;
-ALTER TABLE voice_use ADD CONSTRAINT voice_use_direction_check CHECK (direction IN ('listen'));
-ALTER TABLE voice_rules DROP COLUMN reading, DROP COLUMN service_voices, DROP COLUMN speak_characters;
-ALTER TABLE voice_services DROP CONSTRAINT voice_services_speak, DROP COLUMN speak_model;
+ALTER TABLE preferences DROP COLUMN speak, DROP COLUMN speaks_on, DROP COLUMN told;
+ALTER TABLE voice_rules DROP COLUMN reading, DROP COLUMN service_voices, DROP COLUMN services, DROP COLUMN speak_characters;
+DROP TABLE voice_use, voice_services;
 DELETE FROM _sqlx_migrations WHERE version = 26;
 COMMIT;
 ```
@@ -107,7 +133,17 @@ impl Readings {
     pub fn piece(&self, owner: Uuid, reading: Uuid, number: usize) -> Option<(Voice, Zeroizing<String>)>;
 }
 
+// voice.rs
+pub enum Kind { Elevenlabs, Aws }
+/// What applies to a person now: their groups' rules, or everybody's, each part the strictest.
+pub struct Rule { pub dictation: bool, pub reading: bool, pub services: Option<BTreeSet<Uuid>>, pub speak_characters: u32, … }
+/// Asks the rule and counts, in one statement. Nothing is counted if it says no.
+pub async fn begin(pool: &PgPool, user: Uuid, service: Uuid, characters: u32, now: DateTime<Utc>) -> Result<Begun, No>;
+pub enum No { NotAllowed, NoSuchService, UsedUp { limit: u32 } }
+impl Begun { pub async fn give_back(self); }        // to the month that it was counted for
+
 // voice/speak.rs
+pub enum Trouble { NotReached, Refused(StatusCode), KeyRefused, Busy, TooSlow, NotUnderstood, Broken }
 pub enum Voice { Device(String), Of { service: Uuid, id: VoiceId } }
 /// Sound as it comes: MP3, 2 MiB at most.
 pub async fn speak(service: &Service, how: &Clients, voice: &VoiceId, text: &str) -> Result<Sound, Trouble>;
@@ -131,7 +167,7 @@ pub async fn answer(agent: &AgentClient, terminal: TerminalId) -> Result<Option<
 
 A reading is `{"id", "pieces": 5}`, and with a voice of the device `{"pieces": 5, "texts": [...], "voice"}`, of which nothing is kept.
 
-Admin routes of dictation get the new fields. `is_use` is false for announcements: they come by themselves and must not keep a session alive.
+Admins: `GET`, `POST /api/admin/voice/services`, `PUT`, `DELETE …/{id}`, `POST …/{id}/test`, `GET /api/admin/voice/use?month=2027-01`; keys never come back, only `has_key`. The rules' routes get the new fields. `is_use` is false for announcements: they come by themselves and must not keep a session alive.
 
 ## Review focus
 
@@ -146,7 +182,7 @@ Admin routes of dictation get the new fields. `is_use` is false for announcement
 
 ## Tasks
 
-1, 2, 3, then 4; 5 after 3; 6 after Bedrock; 7 the last. Useful after 4 with voices of the device, after 5 with ElevenLabs.
+1, 2, 3a, 3b, then 4; 5 after 3a; 6 after Bedrock and 3b; 7 the last. Useful after 4 with voices of the device, after 5 with ElevenLabs.
 
 ### 1. [ ] What is spoken
 
@@ -176,15 +212,29 @@ The hook gets `ANSWER`, 15000 or 0 as `LENGTH` is. After the report, on `Stop`, 
 - `look_is_as_quick_and_short_as_before` with 20 answers there.
 - `check.py`, with the real Claude Code: `DO:long` and `DO:code`: the file has the whole answer; the hook's time is within its 2 s.
 
-### 3. [ ] Readings, and ElevenLabs
+### 3a. [ ] Voice services, rules and counts
 
-**Files:** `migrations/0026_reading.sql`, `src/readings.rs`, `src/voice.rs`, `src/voice/{speak,elevenlabs}.rs`, `src/routes/{voice,terminals,mod}.rs`, `src/memory.rs`, `src/lib.rs`, `tests/{voice_speak,readings,access,db,memory}.rs`, `tests/common/voice.rs`, `tests/voice_log.rs`.
+**Files:** `migrations/0026_reading.sql`, `src/voice.rs`, `src/routes/{voice,mod}.rs`, `src/crypto.rs`, where old rows of others are deleted today, `tests/{voice,access,crypto,db}.rs`.
+
+As `backends.rs` does it: `version` against two admins, `None` for a key keeps it, another kind or region needs a new one. Sealed for ID, kind and region together; `check_key` learns the new table. Kind `aws` is refused with 400 until task 6.
+
+- `the_strictest_of_several_groups_counts`: a table: none, one, two groups; `null`, `{a,b}`, `{b,c}` → `{b}`; 0 (no limit) and 600 → 600.
+- `two_at_once_do_not_pass_the_limit`: 60 characters left, two of 40: one `UsedUp`.
+- `what_was_given_back_goes_to_its_month`: begun in one month, given back in the next.
+- `a_service_that_is_not_in_the_rule_is_not_told_apart_from_none`.
+- `a_key_never_comes_back`; `a_new_region_needs_a_new_key`; `a_key_opens_only_in_its_row`.
+- `old_numbers_go_after_13_months`; `a_deleted_person_leaves_none`; `only_admins`.
+- `db.rs`: the way back from 0026.
+
+### 3b. [ ] Readings, and ElevenLabs
+
+**Files:** `src/readings.rs`, `src/voice.rs`, `src/voice/{speak,elevenlabs}.rs`, `src/routes/{voice,terminals,mod}.rs`, `src/memory.rs`, `src/lib.rs`, `tests/{voice_speak,readings,access,memory}.rs`, `tests/common/voice.rs`, `tests/voice_log.rs`.
 
 ElevenLabs: `POST /v1/text-to-speech/{voice}/stream?output_format=mp3_44100_64`, and `enable_logging=false` if so set; body `text`, `model_id`. Speed is made in the browser (`playbackRate`), so it costs nothing to change. `VoiceId` is made only from the list. The answer must be `audio/mpeg`.
 
 Sound is passed on by a body over a channel of one piece of 64 KiB, as dictation does the other way. 4 at a time, one for each person. If the browser goes away, the request to the voice service is dropped.
 
-The fake speaks MP3: a file of a second's silence that the test makes, repeated. It checks path, query, header and body as strictly as for dictation, and can break off in the middle.
+The fake speaks MP3: a file of a second's silence that the test makes, repeated. It checks path, query, header and body strictly, refuses what the documentation does not have, names its pages in a comment, and can refuse, redirect and break off in the middle.
 
 - `the_page_cannot_say_what_is_spoken`: all routes with a `text` field: 400, and the fake saw nothing.
 - `a_piece_is_counted_before_it_is_asked_for`: characters, not bytes; at the limit 402, the fake saw nothing; two at once pass it once.
@@ -193,11 +243,11 @@ The fake speaks MP3: a file of a second's silence that the test makes, repeated.
 - `only_the_device_that_speaks_gets_announcements`: 409, and after claiming the other one.
 - `an_announcement_is_made_of_what_the_service_knows`: a `change` that is over is left out; a system of another person: as if it were not there; 200 in one request: one sentence.
 - `voices_come_from_the_list`: `../x`, one that is not in it: 400. The list is asked for once in an hour, and anew after the key was changed.
-- `without_the_rule_there_are_only_voices_of_the_device`; `whisper_does_not_speak`.
+- `without_the_rule_there_are_only_voices_of_the_device`.
 - `sound_is_passed_on_and_not_kept`: the browser has the first bytes before the fake has sent the last; `tests/memory.rs` with 4 at once.
-- `what_is_read_is_nowhere`: as in dictation, at `trace`.
+- `what_is_read_is_nowhere`: a word of the test's own, in success and trouble: not in the log at `trace`, the database or the activity.
+- `each_trouble_has_its_answer`; `a_redirect_is_not_followed`: the second server saw no key.
 - `ending_a_terminal_forgets_its_voice`.
-- `db.rs`: the way back from 0026.
 
 ### 4. [ ] The page speaks
 
@@ -226,12 +276,12 @@ In the test Chromium has no voices, so `speechSynthesis` is replaced before the 
 
 ### 5. [ ] For admins
 
-**Files:** `static/voice-admin.js`, `src/routes/voice.rs`, `web/e2e/page/tests.mjs`, `tests/voice.rs`.
+**Files:** `static/{admin.html,voice-admin.js,app.css}`, `src/routes/voice.rs`, `web/e2e/page/tests.mjs`, `tests/voice.rs`.
 
-The model at the voice service; the three parts of a rule; characters in the table of use. What is said before saving: where text goes, that names of terminals are in announcements, that all voices of the account can be used, and what the number costs at most: number × people × price, as an estimate with the prices' date in one constant.
+The form of a voice service with **Test**; the new parts of a rule; the table of use. What is said before saving: where text goes and what the provider keeps, that names of terminals are in announcements, that all voices of the account can be used, and what the number costs at most: number × people × price, as an estimate with the prices' date in one constant.
 
 - `a_group_can_be_kept_to_the_voices_of_the_device`; `one_service_is_enforced_by_being_the_only_one`.
-- `the_strictest_counts_here_too`: the table of dictation, with the three new parts.
+- `the_strictest_counts_here_too`: all parts, on the page and in the answers.
 - `switching_it_off_makes_it_silent`: at the next piece and the next announcement.
 - `the_estimate_says_that_it_is_one`.
 
@@ -239,7 +289,7 @@ The model at the voice service; the three parts of a rule; characters in the tab
 
 **Files:** `src/voice/polly.rs`, `src/voice.rs`, `src/aws/sts.rs` (a policy for voice), `static/voice-admin.js`, `tests/voice_polly.rs`, `tests/common/voice.rs`.
 
-If dictation's task 6 was built, session and policy are there. If not, this task has them: `Sts::issue` with `polly:SynthesizeSpeech` and `polly:DescribeVoices`, the name `triple-c-voice`, kept until 5 minutes before its end, and kind `aws` is let through.
+Credentials: `Sts::issue` with `polly:SynthesizeSpeech` and `polly:DescribeVoices`, the name `triple-c-voice`, kept until 5 minutes before its end, and kind `aws` is let through.
 
 `POST /v1/speech`: `Engine`, `OutputFormat: mp3`, `Text`, `TextType: text`, `VoiceId`, and `LanguageCode` for a voice with several. `DescribeVoices` with the engine, all pages up to 10. The number that is counted becomes that of `x-amzn-RequestCharacters` if it is there and smaller.
 

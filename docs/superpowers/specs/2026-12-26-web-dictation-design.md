@@ -1,186 +1,179 @@
 # Dictation: speak to Claude
 
-Status: draft, 2026-12-26, for the user to check. The user wants to speak to Claude, as in the desktop app; says that the voice may go to the service that an admin has set up; and wants settings that can be enforced. All other decisions are **(mine)**.
-*Read* means read in official documentation, with a link, on this day. *Measured* means run on this day in a container of our own. *Assumed* means neither; [section 12](#12-what-was-not-tried) lists that. Nothing was sent to ElevenLabs or AWS.
+Status: draft, 2026-12-26, for the user to check. The user wants to speak to Claude, as in the desktop app, and decided: "we can skip Amazon Transcribe … We should just use faster whisper". So there is **one engine, in a container of the installation's own**. All other decisions are **(mine)**.
+*Read* means read in official documentation, with a link, on this day. *Measured* means run on this day in containers of our own, with 4 processors and with speech made by a program (`espeak-ng`): that says much about time and memory, and less about how well it hears people. *Assumed* means neither; [section 10](#10-what-was-not-tried) lists that.
 
-Needs the writing box (`2026-12-26-web-writing-box-design.md`). Amazon Transcribe also needs the work on Bedrock.
+Needs the writing box (`2026-12-26-web-writing-box-design.md`).
 
 ## In short
 
 1. The writing box gets a button **Dictate**. Press it and speak, press again: the text lands in the box, where the cursor is. **It is never sent by itself.**
-2. Who turns it into text is a **voice service** that an admin has set up: a container of one's own with Whisper, or ElevenLabs. Amazon Transcribe comes last, after a trial. Without a voice service there is no button.
-3. The browser records up to 2 minutes and sends it when the person has stopped. The service passes it on and keeps nothing: no sound, no text, no file.
-4. Admins allow it or switch it off, for everybody or a group, say which voice services may be used, and how many minutes in a month. **One service allowed is one enforced.**
-5. Admins see minutes for each person, month and service, and never what was said.
-
-| Word | Meaning |
-|---|---|
-| voice service | what turns sound into text (and, with the next plan, text into sound); has a kind, a name, and a key or an address |
-| recording | what was said between two presses. Only the tab has it as a whole |
-| rule | what admins allow, for everybody or for a group |
+2. The text is made by **faster-whisper**, in the container that the desktop app uses too (`stt-container/`). No sound leaves the installation. There is no key and no bill.
+3. The operator adds that container with one more compose file and chooses the model there. Without it there is no button.
+4. The browser records up to 2 minutes and sends it when the person has stopped. The service passes it on and keeps nothing.
+5. Admins can switch it off for everybody or for a group.
 
 ## 1. How it is today
 
-The desktop app records with an `AudioWorklet`, sends WAV with 16 kHz to a local container (`stt-container/`, faster-whisper), and types the text into the terminal without Enter. The web service has nothing of this. No page may use a microphone or has asked for it.
+The desktop app records with an `AudioWorklet`, sends WAV with 16 kHz to the local container, and types the text into the terminal without Enter. The web service has nothing of this, and no page says anything about the microphone.
 
-Claude Code has a dictation of its own, `/voice`. It takes the microphone of the machine that it runs on, and that is the system, which has none.
+Claude Code's own dictation, `/voice`, takes the microphone of the machine that it runs on. That is the system, which has none.
 
-## 2. Voice services
+## 2. The engine
 
-*Read* or *measured*; prices in US dollars, without tax.
+**faster-whisper is the right project and still has its name.** *Read*: [`SYSTRAN/faster-whisper`](https://github.com/SYSTRAN/faster-whisper) is not archived, its last change is of 2026-12-21, and nothing names a successor. Its last release is [1.2.1](https://pypi.org/project/faster-whisper/), of October 2025; the engine below it, [CTranslate2](https://github.com/OpenNMT/CTranslate2), had one two days ago (4.9.5). *Measured*: our image of 7 weeks ago has faster-whisper 1.2.1, the newest, and CTranslate2 4.8.5. The `Dockerfile` names no versions, so what is in it depends on the build's cache. That changes ([section 6](#6-what-changes-in-the-container)).
 
-| | Whisper container | ElevenLabs Scribe v2 | Amazon Transcribe |
-|---|---|---|---|
-| Sound leaves the house | no | yes | yes |
-| Call | `POST /transcribe`, a form with `file` and `language` ([source](../../../stt-container/server.py)) | [`POST /v1/speech-to-text`](https://elevenlabs.io/docs/api-reference/speech-to-text/convert), a form with `model_id=scribe_v2` and `file` | [streaming](https://docs.aws.amazon.com/transcribe/latest/dg/streaming-setting-up.html) over HTTP/2 or WebSocket. The other way needs a file in S3 |
-| Takes our recording | as WAV | as it is, with `file_format=pcm_s16le_16`, "lower latency" | in pieces |
-| Price | the machine | [$0.20 an hour](https://elevenlabs.io/pricing/api) | [$0.01 a minute](https://aws.amazon.com/transcribe/pricing/), so $0.60 an hour; by the second |
-| Limits | one at a time | [8 at once on the free plan, 20 on Creator](https://elevenlabs.io/docs/overview/models); at least 0.1 s | quotas of the account |
-| Keeps | nothing | [sound and text, by default](https://elevenlabs.io/docs/eleven-api/resources/zero-retention-mode). `enable_logging=false` is for Enterprise only | [may keep it to improve AWS's services](https://aws.amazon.com/transcribe/faqs/), unless the [organisation opts out](https://docs.aws.amazon.com/organizations/latest/userguide/orgs_manage_policies_ai-opt-out.html) |
-| Languages | many, best in English (*assumed*) | 90+ | [its list](https://docs.aws.amazon.com/transcribe/latest/dg/supported-languages.html); has to be said |
+What there is beside it: [whisper.cpp](https://github.com/ggml-org/whisper.cpp) is maintained too, and by faster-whisper's own figures slower on a processor with `int8`. It would be a second image for no gain.
 
-**Whisper, measured** in the image `triple-c-stt` with 4 processors and speech made by a program, so this says something of time and memory and little of how well it hears people:
+**The model, measured** with `int8`:
 
-| Model | Memory at most | 4 s of speech | 75 s of speech | On disk |
-|---|---|---|---|---|
-| tiny | 0.4 GB | 0.2 s | 7 s | together |
-| base | 0.6 GB | 0.4 s | 15 s | 0.7 GB for |
-| small | 1.4 GB | 0.8 s | 41 s | all three |
+| Model | Memory at most | 11 s of speech | 119 s of speech | On disk | English | German |
+|---|---|---|---|---|---|---|
+| base | 0.6 GB | 0.6 s | 18 s | 0.15 GB | small errors | **not usable** |
+| small | 1.4 GB | 1.5 s | 54 s | 0.5 GB | right; writes `runAllTests` | two errors in two sentences |
+| turbo (`large-v3-turbo`) | 1.7 GB | 5.7 s | 64 s | 1.6 GB | right | right |
 
-tiny got words wrong that the others did not ("The Terminal code", "setting module"). **base is recommended for trying it out, small if the machine has 2 GB to spare.** The server does one recording at a time: with a second one it, and even `/health`, waits until the first is done. It has no key and no limit on size. So the queue, the limits and who may use it are the work of this service, and the container stands on a network where only this service reaches it. Its code is not changed: the desktop app uses the same image. **(mine)**
+All three know [about 99 languages](https://huggingface.co/openai/whisper-large-v3-turbo) and find out themselves which one is spoken.
 
-**Which to begin with (mine):** the container and ElevenLabs. They take a finished recording in one request. Transcribe takes a stream that ["is as close to real-time as possible"](https://docs.aws.amazon.com/transcribe/latest/dg/streaming.html). Whether it takes a finished recording faster than it was spoken is not written anywhere. If not, a minute of speech means a minute of waiting, and it would need another way through the service. One trial with a key settles it, and only then is it built (task 6).
+**Recommended: `small`. For other languages than English, `turbo`** if 5 s of waiting are bearable; it needs little more memory. `tiny` and `base` are not recommended.
 
-**ElevenLabs' `enable_logging=false`** is a switch at the voice service, off by default, with the words "Only for Enterprise plans". Hosts are a closed list: `api.elevenlabs.io`, and those for [EU, India and Singapore](https://elevenlabs.io/docs/overview/administration/data-residency), which are for Enterprise too and have keys of their own.
+**Who chooses the model: the operator, in the compose file (mine).** It is loaded when the container starts, and the service cannot start containers. The page for admins shows which one runs.
+
+**With a graphics card:** *read*: it needs [NVIDIA's CUDA 12 libraries](https://github.com/SYSTRAN/faster-whisper#gpu), and a large model then takes about 3 GB of its memory and a tenth of the time of speech or less. Our image has no such libraries and says `device="cpu"`. It would be a second, much larger image. **Left out**, since a sentence takes 1.5 s without. It can be added later without a change in the service.
+
+**Silence is dangerous, measured.** Whisper invents words for it: "You", "Thank you.", or a row of odd letters, and `small` needed **32 s** for 8 s of nothing. With faster-whisper's own `vad_filter` it is an empty text after 0.7 s. So the service asks for that, and the page does not send what is silent.
 
 ## 3. Recording
 
-**An `AudioWorklet`, not `MediaRecorder` (mine).** *Read*: Safari's `MediaRecorder` makes [MP4 with AAC](https://webkit.org/blog/11353/mediarecorder-api/), Chromium and Firefox make WebM or Ogg with Opus. What is made would differ by browser, and the length would only be known after decoding. An `AudioWorklet` is in [all browsers since 2021](https://developer.mozilla.org/en-US/docs/Web/API/AudioWorklet) and gives samples. They are the same everywhere, their number is the length, and the desktop app does the same.
+**An `AudioWorklet`, not `MediaRecorder` (mine).** *Read*: Safari's `MediaRecorder` makes [MP4 with AAC](https://webkit.org/blog/11353/mediarecorder-api/), Chromium and Firefox WebM or Ogg with Opus. The length would only be known after decoding. An `AudioWorklet` is in [all browsers since 2021](https://developer.mozilla.org/en-US/docs/Web/API/AudioWorklet) and gives samples: the same everywhere, and their number is the length.
 
-- `getUserMedia({audio: {channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true}})`, only after a press. The microphone is let go as soon as the recording ends: no track stays open.
+- `getUserMedia({audio: {channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true}})`, only after a press. The microphone is let go as soon as the recording ends.
 - The `AudioContext` has the browser's own rate. Asking for 16 kHz fails in Firefox, which [refuses a microphone with another rate](https://bugzilla.mozilla.org/show_bug.cgi?id=1674892) (being changed). Afterwards an `OfflineAudioContext` makes 16 kHz, one channel, 16 bits: 32,000 bytes for each second.
-- At most **120 seconds**. From 110 on the page says so; at 120 it stops, and what was said is used. Less than 0.5 s, or silence, is not sent: "Nothing was heard." Whisper invents sentences for silence.
-- If the tab gets hidden, the recording goes on: people look things up while they speak. If the microphone is taken away (`ended`, a call on a phone), it stops, and what was said is used.
-- If sending fails, the recording stays in the tab until it worked, is thrown away or a new one begins: **Try again** and **Discard**.
+- At most **120 seconds**. From 110 on the page says so; at 120 it stops, and what was said is used. Less than 0.5 s, or silence, is not sent.
+- If the tab gets hidden, the recording goes on. If the microphone is taken away (a call on a phone), it stops, and what was said is used.
+- If sending fails, the recording stays in the tab: **Try again** and **Discard**.
+- Browsers give a microphone only to [pages with HTTPS](https://developer.mozilla.org/en-US/docs/Web/API/MediaDevices/getUserMedia), or on `localhost`.
 
-**Permission.** The browser asks, and [must show](https://developer.mozilla.org/en-US/docs/Web/API/MediaDevices/getUserMedia) that the microphone is on. Until now no page here says anything about it. From now on all pages say `Permissions-Policy: microphone=()`, and `/terminal` says `microphone=(self)`; camera and location are `()` everywhere. The file dialog of a phone may still offer the camera, since that is not this permission. Not every browser knows the header; it only adds a wall. `Content-Security-Policy` stays: the worklet is a script of this origin.
+**Permission.** From now on all pages say `Permissions-Policy: microphone=()`, and `/terminal` says `microphone=(self)`; camera and location are `()` everywhere. Not every browser knows the header; it only adds a wall. `Content-Security-Policy` stays: the worklet is a script of this origin.
 
 ## 4. Through the service
 
-```
-tab ──(whole recording, length known)──> service ──(passed on piece by piece)──> voice service
-tab <──────────────(text)─────────────── service <──────────(text)──────────────
-```
+`POST /api/voice/transcriptions` has the bare samples as its body. The service makes the WAV header itself, so the container gets no file that a browser made. The length is known before anything is passed on.
 
-`POST /api/voice/transcriptions` has the bare samples as its body. The service makes the WAV header itself, so nothing but numbers comes from the browser. The length is in `Content-Length`, so the seconds are known before anything is passed on.
+**The recording is passed on and not collected.** Today a body is read as a whole, at most 1 MiB for each user. Two minutes are 3.8 MB, and `memory.rs` has less than 1 MiB left of 2 GiB. So this route is the first whose body is a stream, about 64 KiB at a time.
 
-**The recording is passed on and not collected.** Today a body is read as a whole, at most 1 MiB for each user. Two minutes are 3.8 MB, and `memory.rs` has less than 1 MiB left of 2 GiB. So this route is the first whose body is a stream. It takes about 64 KiB at a time.
+**What several people at once meet, measured:** the container works on one recording at a time, since each takes all processors. Four sentences of 11 s at the same time took 1.7, 3.3, 4.9 and 6.6 s. That is what a queue has to be, and it is short because dictated sentences are.
 
 | Limit | |
 |---|---|
 | for each recording | 0.5 to 120 s; 3,840,000 bytes |
 | for each person | 1 at a time, 20 in a minute |
-| for all | 4 passed on at a time |
-| for a Whisper container | 1 at a time; 8 more wait up to 60 s |
-| time | 120 s to arrive, 120 s for the answer |
+| for all | 4 at the container, of which it works on one; 8 more wait up to 30 s |
+| from the press to the text | 115 s; a request may take 2 minutes here |
 | text | 32 KiB |
 
-While it waits, the page says "2 before you". That comes from the count at the start; it is not updated.
+These protect the machine. **There are no minutes for a month and no table of use (mine):** nothing is billed. Two people who speak for 2 minutes each at the same time come close to 115 s with `small`; a third may read "Others are dictating", with the recording still there.
 
-**Memory:** 4 streams with TLS in and out are about 5 MiB with the reserve. With web ports that fits into the 2304 MiB of the example file. Without them, `2g` was enough until now, and is not any more: **with voice, the 2304 MiB are needed.** The example has them. The page for admins says so when the first voice service is added.
+Proxies often end an answer that is silent for a minute. So the answer begins at once, has a blank every 15 s, and ends with the JSON, which also says if it failed.
 
-**Nothing is kept:** no sound and no text in the database, a file or a log, neither when it works nor when it fails. The answers of voice services go to the log as a kind and a status, without their text. What ElevenLabs or AWS keep is section 2; the page tells it to the admin when setting it up, and to each person before the first use:
+**Memory:** 4 streams are about 5 MiB with the reserve. With web ports that fits into the 2304 MiB of the example file. Without them `2g` was enough until now; **with dictation the 2304 MiB are needed.**
 
-> Your voice is sent to **ElevenLabs** (“Office”), which may keep it. Do not dictate passwords.
-
-For a container: "Your voice stays with this installation." It is said once for each voice service, and again if an admin changes its address or kind.
+**Nothing is kept:** no sound and no text in the database, a file or a log, neither when it works nor when it fails. The container writes each recording to `/tmp`, which is memory, and deletes it.
 
 ## 5. In the box
 
 - **Dictate** toggles. While it records: "Stop", the time, and a level bar, so that one sees whether something is heard. A `role="status"` says "Recording" and "Writing down…", not the seconds.
-- The key is **Ctrl+.** in the field, and Ctrl+Shift+. from the terminal, which opens the box and begins. Esc while recording throws it away; it does not go to the terminal then.
-- The text goes where the cursor was when the person **stopped**, or takes the place of what was marked then. A blank is put before it if one is missing. It can be undone with Ctrl+Z where the browser can (`document.execCommand("insertText")`, else `setRangeText`).
-- The field can be written in while it works. The text belongs to the box in which recording began. If that terminal was left meanwhile, the text is thrown away: leaving asks first, since a recording counts as a draft.
+- The key is **Ctrl+.** in the field, and Ctrl+Shift+. from the terminal, which opens the box and begins. Esc while recording throws it away, and does not go to the terminal.
+- The text goes where the cursor was when the person **stopped**, or takes the place of what was marked then. A blank is put before it if one is missing. Ctrl+Z takes it out where the browser can (`document.execCommand("insertText")`, else `setRangeText`).
+- The field can be written in meanwhile. The text belongs to the box in which recording began. Leaving that terminal asks first, since a recording counts as a draft.
 - **It never presses Send, and no word that is spoken is a command.** "Send" and "Enter" are written down as words.
-- The text has what `clean` of the writing box takes out taken out here too.
+- What `clean` of the writing box takes out is taken out here too.
+- Language: a choice next to the button, remembered for the person: "As spoken", or one of Whisper's list, first the browser's. Naming it helps with short sentences.
 
-Language: a choice next to the button, remembered for the person: "As spoken" (Whisper and ElevenLabs find out), or one of a list, first the browser's. Transcribe needs one.
+## 6. What changes in the container
 
-## 6. What admins do
+The desktop app uses the same image, starts it itself with `WHISPER_MODEL`, and sends `file` and `language`. **For it nothing may change**: path, fields, answer, port, the place of the models, `tiny` as the model if none is named, no VAD.
 
-`/admin`, a new part **Voice**:
+| Change | Why | The desktop app |
+|---|---|---|
+| the work is done in a thread, one at a time | *measured*: `/health` took 5.6 s while it worked, now 2 ms. Docker would call a busy container unhealthy | still gets one answer after the other |
+| a field `vad`, off if it is not there | silence, section 2 | does not send it |
+| `/health` also says the model | the page for admins | reads only the status, if at all |
+| `faster-whisper` and `ctranslate2` with versions | the same image from the same source | – |
 
-- **Voice services:** kind, name, and by kind: address (Whisper), region of the host and key (ElevenLabs), region, key and role (AWS). **Test** sends one second of a tone that the service makes itself, and says whether the call was understood. The key is sealed as those of backends are, never shown again, and sealed together with kind and address, so that a new address needs a new key.
-- **Rules**, one for everybody and one for each group that has one.
-- **Use:** a table by person, voice service and month.
+All of these were tried with a changed copy of `server.py`, also with everything taken from the container that it does not need (next section). An image from before has no `vad` and ignores the field; the service works with it, and the page for admins says that it is old.
 
-An address of a Whisper container may be `http` only if it is private, by the rule for backends (`Backend::is_private`). It is opened by the service and not by a system, so redirects are not followed, no proxy is used, and answers are bounded.
+## 7. What the operator has to do
 
-**There are no voice services of teams or persons (mine).** The user said that an admin sets it up. A person's own ElevenLabs key would be simple to add later: `backends` has shown how.
+Copy `web/compose.voice.example.yml` to `compose.voice.yml` and name it in `COMPOSE_FILE`, as with the one for TLS:
 
-## 7. Rules, and what is enforced
+```yaml
+services:
+  web:
+    networks: [default, voice]
+    environment:
+      TCW_DICTATION_URL: http://stt:9876
 
-| Part of a rule | |
-|---|---|
-| dictation | off, allowed. **Off for everybody until an admin allows it** |
-| voice services | all, or some |
-| minutes a month | for each person; 300 by default, 0 for no limit |
+  stt:
+    # Newer versions come with this file: see "To update" in README.md.
+    image: ghcr.io/shadowdao/triple-c-stt:latest@sha256:…
+    restart: unless-stopped
+    environment:
+      WHISPER_MODEL: ${TCW_WHISPER_MODEL:-small}
+    networks: [voice]
+    # No ports: whoever reaches it can use it.
+    read_only: true
+    tmpfs: ["/tmp:size=64m"]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 2g          # 3g for turbo
+    cpus: 4
+    volumes: ["stt-models:/root/.cache/huggingface"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:9876/health', timeout=5)"]
+      interval: 30s
+      timeout: 10s
+      start_period: 15m    # the first start fetches the model
+    logging: {driver: json-file, options: {max-size: "10m", max-file: "5"}}
 
-**Which rule applies.** A group's rule takes the place of everybody's, as with limits, so it can be tried with one group first. If a person is in several groups with rules, **the strictest of each part counts** (mine): off before allowed, only the voice services that all of them have, the lowest number. With limits for systems the highest counts. Here it is about what may leave the house, and "one of my groups allows it" must not win over "legal does not".
+networks:
+  voice:
+volumes:
+  stt-models:
+```
 
-**Enforcing** is a rule with one voice service: nobody has a choice then. "Only our own container" is a rule with just that. There is no second switch that would say the same.
+- **The database is not on the network `voice`.** *Measured*: it starts and works with `read_only`, without capabilities, and in 2 GB with `small`.
+- **The first start fetches the model from Hugging Face.** After that it needs no way out: *measured*, 3 s to start in a network without one. Whoever wants that writes `internal: true` at `voice` then.
+- The service does not wait for it (`depends_on` is left out): terminals must not depend on dictation.
+- **Updates:** as with the image for TLS, the digest is in the example file, and a new version of the web service brings a new one. `:latest` moves with each release of Triple-C.
+- It can stand on another machine. Then the way there is unencrypted, and it has no password: a firewall has to let only this service through. `http` is accepted only for private addresses, by the rule for backends. No redirects, no proxy, bounded answers.
 
-The rule is asked for each recording anew, in the statement that counts it. Groups are those of the last sign-in, as everywhere.
+## 8. Who may use it
 
-What a person chooses, among what is allowed: the voice service and the language. If what they chose is not allowed any more, the first allowed by name is taken, and the page shows it.
+`/admin` gets a part **Voice**: whether the container answers and with which model, and the rules.
 
-## 8. Counting
+- **For everybody: allowed or off.** Allowed at first: that the operator added the container is the decision, and nothing leaves the installation.
+- **For a group** another rule, in both directions, so it can be tried with one group. With several groups that have a rule, **off wins** (mine): a rule that forbids must not be passed by another group.
 
-`voice_use` has a row for each person, month (UTC), voice service and direction. The seconds are added **before** the recording is passed on, in one statement with the check of the month's limit, so that two at once cannot both slip through. They are taken off again if the voice service was never reached or refused it; if it is not known, they stay.
+It is asked anew for each recording. Changes are in the activity log; dictating is not. A person chooses only the language. There is nothing else to set.
 
-The numbers are ours, not the bill. ElevenLabs' and AWS's own limits (*read*: an ElevenLabs key can have [a quota, only some rights, and only some addresses](https://elevenlabs.io/docs/api-reference/authentication)) are the second wall, and the README recommends them: only Speech to Text and Text to Speech, with a quota.
-
-Each person sees their own number at the button's menu. Admins see all, for 13 months; older rows are deleted. When a person is deleted, their rows go.
-
-## 9. What the operator has to do
-
-Nothing for ElevenLabs but a key. For a container of one's own, a part to copy into `compose.yml` (`web/compose.voice.example.yml`):
-
-- the image `ghcr.io/shadowdao/triple-c-stt`, by its digest; `WHISPER_MODEL=base`;
-- a network of its own with the service, **no `ports:`**;
-- `read_only`, `cap_drop: [ALL]`, `no-new-privileges`, `/tmp` in memory, a volume for the model, `mem_limit: 1g` (base) or `2g` (small), `cpus`;
-- the first start fetches the model from Hugging Face, so it needs a way out once.
-
-It can stand on another machine too. Then the way there is unencrypted unless a proxy with TLS is before it, and it has no password: a firewall has to let only this service through. A graphics card is not used by this image.
-
-## 10. AWS
-
-A voice service of kind `aws` has what a Bedrock backend has: region, key, role, and the same three ways, through `aws::sts::Sts` with a session policy that has only `transcribe:StartStreamTranscriptionWebSocket` (and with the next plan `polly:SynthesizeSpeech` and `polly:DescribeVoices`). **No second way to credentials, no SDK.** The credentials stay in the service, in memory, for at most an hour. The name of the session is `triple-c-voice`, so CloudTrail shows the installation and not the person.
-
-Transcribe itself: a URL signed in its query, a WebSocket (`tokio-tungstenite`, which is there), and messages in [event stream encoding](https://docs.aws.amazon.com/transcribe/latest/dg/streaming-setting-up.html) with CRC-32, about 100 lines. AWS's page says at one place that each message over a WebSocket is signed, and at another shows messages without a signature. The trial settles that too.
-
-## 11. Errors in words
+## 9. Errors in words
 
 | What | What the person reads |
 |---|---|
 | the browser refuses | "This browser does not let the page use the microphone. Allow it in the browser's settings for this address." |
 | there is none | "No microphone was found." |
 | another program has it | "The microphone cannot be used. Is another program using it?" |
-| silence, or too short | "Nothing was heard." |
-| nothing understood | "No words were recognised." |
-| the month's limit | "Your 300 minutes for this month are used up. An admin can change that." |
+| silence, too short, or no words | "Nothing was heard." |
 | switched off meanwhile | "Dictation was switched off by an admin." |
-| Whisper is busy | "Others are dictating. Try again in a moment." |
-| not reached, 5xx, too slow | "The voice service “Office” does not answer. Your recording is still here." |
-| the key is refused | "The voice service “Office” refuses. An admin has to look at it." The admin's page says what |
+| too many wait, or too slow | "Others are dictating. Try again in a moment. Your recording is still here." |
+| the container does not answer | "Dictation does not answer. Your recording is still here." |
 
-## 12. What was not tried
+## 10. What was not tried
 
 | What | The smallest trial | Needs |
 |---|---|---|
-| ElevenLabs with raw samples and our form | 5 s of speech, once; compare the seconds on their page | **a key**, some cents |
-| Transcribe: a finished recording faster than spoken; signed messages or not | 60 s of samples, sent in 100 ms pieces without a pause; time until the last text | **a key or a role**, 1 cent |
-| How well base and small hear people, with names of functions and other languages | ten sentences by the people who will use it, both models | a microphone |
-| Recording on iOS, also in the installed app, and on Android | 10 s on each | the phones |
-| Firefox and Safari: worklet, resampling, that the light goes off | 10 s each; the pages' tests run in Chromium with a made-up microphone | the browsers |
-| `Ctrl+.` with input methods and desktops that use it (some have emoji there) | press it on each | the machines |
+| How well `small` and `turbo` hear the people who will use it, with names of functions | the same ten sentences with both | a microphone. The desktop app has `small` in its settings today |
+| Recording in Firefox and Safari, on iOS and Android | 10 s on each | the devices |
+| `Ctrl+.` where a desktop uses it for emoji | press it | the machines |
+| A graphics card | – | left out |

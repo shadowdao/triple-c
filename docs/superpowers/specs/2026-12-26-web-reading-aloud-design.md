@@ -3,7 +3,7 @@
 Status: draft, 2026-12-26, for the user to check. The user wants "Eleven Labs and Amazon Polly to allow the agent to speak back", with settings that can be enforced, and says that sending text to the service an admin has set up is fine. All other decisions are **(mine)**.
 *Read* means read in official documentation, with a link, on this day. *Assumed* means not; [section 12](#12-what-was-not-tried) lists that. Nothing was sent to ElevenLabs or AWS.
 
-Builds on voice services, rules and counts of dictation (`2026-12-26-web-dictation-design.md`). Polly also needs the work on Bedrock.
+Builds on the rules of dictation (`2026-12-26-web-dictation-design.md`) and its way to pass sound on. Polly also needs the work on Bedrock.
 
 ## In short
 
@@ -19,6 +19,7 @@ Builds on voice services, rules and counts of dictation (`2026-12-26-web-dictati
 |---|---|
 | announcement | one short sentence of ours about a terminal, by itself |
 | answer | the text that Claude ended its last turn with, on request |
+| voice service | ElevenLabs or Amazon Polly, as an admin has set it up, with a name and a key |
 | voice of the device | one that the browser says is `localService` |
 | piece | a part of an answer, at most 900 characters, that ends with a sentence |
 
@@ -138,31 +139,35 @@ page ──"piece 2", while 1 is heard …
 - In the menu, **Reading aloud**: the switch for this device, the voice with **Try it**, how fast (0.8 to 1.5), which of the three states are announced. Voice, speed and states are remembered for the person; the switch for the device.
 - At a Claude terminal: **Read the last answer**. While it reads: **Stop**, and "Piece 2 of 5". Ctrl+Shift+, does the same, begins and stops.
 - **Voice for this terminal**, below the terminal's name: "As usual", or another. So one hears which one speaks. It is remembered until the terminal ends.
-- Before the first use of a voice service the same words as with dictation: "What is read aloud is sent to **ElevenLabs** (“Office”), which may keep it."
+- Before the first use of a voice service, and again if an admin changes its kind or region: "What is read aloud is sent to **ElevenLabs** (“Office”), which may keep it."
 - For a screen reader: its users have a voice. The switch is off for everybody, nothing starts by itself, and what is announced is also in the overview as text. The status says "Reading" and "Stopped", never the text itself.
 
 ## 9. Rules, and what it may cost
 
-A rule (everybody's, or a group's; the strictest counts, as with dictation) gets:
+Dictation has one engine in the house and needs no more than on and off. **Voice services, their keys, the counts and the month's limit begin here.**
+
+**Voice services** are set up by admins under **Voice**: kind (ElevenLabs or AWS), name, region, key, for AWS also a role, and the model or engine. Hosts are a closed list: `api.elevenlabs.io` and [its regions](https://elevenlabs.io/docs/overview/administration/data-residency), which are for Enterprise, and Polly's. The key is sealed as those of backends are, together with kind and region, and never shown again. **Test** makes one sentence of ours. An [ElevenLabs key](https://elevenlabs.io/docs/api-reference/authentication) should have only the right to Text to Speech and a quota: a second wall.
+
+A rule (everybody's or a group's, the table of dictation) gets four parts. With several groups that have a rule, the strictest of each part counts: off before allowed, only the voice services that all of them have, the lowest number.
 
 | Part | At first |
 |---|---|
 | reading aloud: off, allowed | allowed, since voices of the device cost nothing and send nothing |
 | voices of voice services | **off** |
-| voice services | the same list as for dictation |
+| which voice services | all |
 | characters a month, for each person | 100,000: $4 with Flash, $1.60 with neural Polly. 0 for no limit |
 
 **To enforce one provider**, the list has only that one. To enforce that nothing leaves the house: voices of voice services off. An admin's page shows next to the number what that is in dollars, with the prices above and their date. That is an estimate and says so.
 
 Characters are counted before each piece is asked for, and taken off again if it was not made. Announcements count too. When the month is used up, the page goes on **with a voice of the device** and says so once. For answers it asks first, since the voice changes.
 
-Voice services of kind `whisper` cannot speak and are not offered here.
+The counts are in a table by person, month (UTC) and voice service: characters and requests, never text. Admins see all, each person their own, for 13 months.
 
 ## 10. Polly and AWS
 
-The same voice service of kind `aws` as in dictation: region, key, role, through `aws::sts::Sts`, with `polly:SynthesizeSpeech` and `polly:DescribeVoices` in the session policy. One POST with JSON, signed by `aws::sign` with the service name `polly`, to `polly.REGION.amazonaws.com`. No SDK, no new dependency. **No second way to credentials.** In GovCloud the hosts have the same form; which engines a region has, AWS says when asked, and **Test** shows it.
+A voice service of kind `aws` has what a Bedrock backend has: region, key, role, through `aws::sts::Sts`, with `polly:SynthesizeSpeech` and `polly:DescribeVoices` in the session policy. One POST with JSON, signed by `aws::sign` with the service name `polly`, to `polly.REGION.amazonaws.com`. No SDK, no new dependency. **No second way to credentials.** In GovCloud the hosts have the same form; which engines a region has, AWS says when asked, and **Test** shows it.
 
-If Transcribe is left out, kind `aws` speaks only, and the page says so.
+The credentials stay in the service, in memory, for at most an hour. The session is called `triple-c-voice`, so CloudTrail shows the installation and not the person.
 
 Lists of voices ([`DescribeVoices`](https://docs.aws.amazon.com/polly/latest/APIReference/API_DescribeVoices.html), [`GET /v2/voices`](https://elevenlabs.io/docs/api-reference/voices/search)) are kept for an hour. A voice that a person chooses must be in the list, so no request puts anything into a path. ElevenLabs' list has the voices that the account has, also cloned ones: **whoever may use the voice service may use them all.** The page tells the admin.
 
