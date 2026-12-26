@@ -153,6 +153,45 @@ const TESTS = {
     await sees(tab, "nothing listens on this port of the system");
   },
 
+  async a_late_list_and_a_quick_click_change_nothing({ context, create, address }) {
+    await program(3000, app);
+    const box = await create("box");
+    await address(box, 3000);
+    const page = await context.newPage();
+    const late = [];
+    let looks = 0;
+    await page.route("**/api/systems/*/ports", async (route) => {
+      looks += 1;
+      // The first one is older than the second, and comes after it.
+      if (looks === 1) await new Promise((done) => late.push(done));
+      if (looks !== 1) return route.continue();
+      return route.fulfill({ json: { ports: [4999], open: [], web: { allowed: true } } });
+    });
+    await page.goto(`${SERVICE}/terminal`);
+    await ports(page).locator("summary").first().click();
+    await until("it is asked", () => late.length === 1);
+    await press(page, "Look again");
+    await row(page, 3000).waitFor();
+    late[0]();
+    await pause(500);
+    check((await row(page, 4999).count()) === 0 && (await row(page, 3000).count()) === 1, "it shows the older list");
+
+    // Whoever clicks on what was drawn a moment ago has not read it.
+    await pause(TO_READ);
+    await page.evaluate(() => {
+      const find = (name) => [...document.querySelectorAll("details.ports button")].find((one) => one.ariaLabel?.startsWith(name));
+      new MutationObserver((_, seen) => {
+        if (!find("Close")) return;
+        seen.disconnect();
+        find("Close").click();
+      }).observe(document.querySelector("details.ports ul"), { childList: true, subtree: true });
+      [...document.querySelectorAll("details.ports button")].find((one) => one.textContent === "Look again").click();
+    });
+    await sees(page, "That click came too soon, so nothing was done.");
+    await pause(500);
+    check((await count("ports")) === 1, "it is closed");
+  },
+
   async an_address_is_closed_while_its_system_is_away({ context, create, api, address }) {
     await program(3000, app);
     const box = await create("box");
@@ -464,6 +503,59 @@ const TESTS = {
     await sees(page, "It was asked for /wanted");
   },
 
+  // Chromium shows the service's page from its memory here, as it was.
+  async going_back_to_the_way_to_a_port_goes_on({ way, context, create, address }) {
+    await program(3000, app);
+    const at = await address(await create("box"), 3000);
+    const session = await context.cookies(SERVICE);
+    await context.clearCookies();
+    const page = await open(context, `${at}/wanted`);
+    await sees(page, "You are not signed in to Triple-C.");
+    await page.evaluate(() => (window.isTheSame = true));
+    const site = await elsewhere("localhost", () => "Elsewhere");
+    await page.goto(site.origin);
+    await context.addCookies(session);
+    let isTheSame = null;
+    way.hold = async ({ path }) => {
+      if (path.startsWith("/api/ports/")) isTheSame ??= await page.evaluate(() => window.isTheSame ?? false);
+    };
+    await page.evaluate(() => void setTimeout(() => history.back()));
+    await sees(page, "It was asked for /wanted");
+    check(isTheSame, "it was loaded anew, so this shows nothing");
+    site.stop();
+  },
+
+  async another_port_in_the_same_tab_takes_the_place_of_the_first({ way, context, create, address }) {
+    const box = await create("box");
+    const [first, second] = [3000, 3001];
+    for (const port of [first, second]) await program(port, app);
+    const names = [];
+    for (const port of [first, second]) names.push(new URL(await address(box, port)).hostname.split(".")[0]);
+    const page = await open(context, `${SERVICE}/port`);
+    await sees(page, "There is no port to open here.");
+    // The first answer comes last.
+    let release = null;
+    const isHeld = new Promise((done) => (release = done));
+    const more = [];
+    way.hold = ({ path }) => {
+      if (path === `/api/ports/${names[0]}/enter`) return isHeld;
+      if (path === `/api/ports/${names[1]}/enter`) return new Promise((done) => more.push(done));
+    };
+    const goes = (name, path) => page.evaluate((hash) => void (location.hash = hash), `${name}.${"A".repeat(43)}/${path}`);
+    await goes(names[0], "one");
+    await until("the first is asked for", () => entered(way).length === 1);
+    await goes(names[1], "two");
+    await until("the second is asked for", () => entered(way).length === 2);
+    check(page.url() === `${SERVICE}/port`, `the address is ${page.url()}`);
+    release();
+    await until("the first is answered", () => entered(way)[0].text);
+    await pause(500);
+    check(page.url() === `${SERVICE}/port`, `it went to the first: ${page.url()}`);
+    way.hold = () => undefined;
+    for (const done of more) done();
+    await sees(page, "It was asked for /two");
+  },
+
   async nothing_stays_of_a_port_that_is_not_there({ context, create, address, api }) {
     const box = await create("box");
     const at = await address(box, 3000);
@@ -517,6 +609,8 @@ const TESTS = {
 
     const session = await context.cookies(SERVICE);
     check(session.filter(({ name }) => name === "__Host-tcw").length === 1, JSON.stringify(session));
+    // What the program set for the whole domain is not there: later a script plants the same.
+    check(!session.some(({ name }) => name === "tcw"), JSON.stringify(session));
     // Long ago, so that any use of it shows.
     await db("UPDATE sessions SET last_seen_at = now() - interval '1 hour'");
     const THERE = `SELECT (SELECT json_agg(s) FROM (SELECT token_hash::text, last_seen_at FROM sessions ORDER BY 1) s) AS sessions,
@@ -892,7 +986,7 @@ const TESTS = {
   },
 };
 
-const KEEP_PAGES = new Set(["after_signing_out_a_page_gets_nothing_more"]);
+const KEEP_PAGES = new Set(["going_back_to_the_way_to_a_port_goes_on", "after_signing_out_a_page_gets_nothing_more"]);
 const name = process.argv[2];
 const run = TESTS[name];
 check(run, `there is no test "${name}"`);
