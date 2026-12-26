@@ -5,9 +5,10 @@
 //! ask 400 times, and only good ones are remembered, so nobody can push them out with wrong
 //! ones.
 //!
-//! The database has 5 connections in all. **Ports use one of them at a time**, so whatever
-//! becomes of it, the others are there for everybody else. Who gets no answer in time is
-//! told to come back, and not that the cookie is wrong.
+//! The database has 5 connections in all. **Who is let in is decided on one of them at a
+//! time**, so whatever becomes of it, the others are there for everybody else. Who gets no
+//! answer in time is told to come back, and not that the cookie is wrong. To open, close and
+//! list ports, the service uses its connections as for everything else.
 
 use std::collections::HashMap;
 use std::fmt;

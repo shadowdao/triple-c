@@ -10,6 +10,7 @@ use sha2::{Digest, Sha256};
 use sqlx::{Connection, PgPool};
 use triple_c_web::hosts::PortName;
 use triple_c_web::ports::{Admitted, AskedHash, Code, HeldBack, NotAdmitted};
+use triple_c_web::systems;
 use url::Url;
 use uuid::Uuid;
 
@@ -844,6 +845,60 @@ async fn a_port_is_not_opened_while_its_system_changes_hands() {
     let (reply, ()) = soon(async { tokio::join!(world.try_open(3000), handed) }).await;
     assert_eq!(reply.status, StatusCode::NOT_FOUND);
     assert_eq!(count(&world.pool, world.system).await, (0, 0, 0));
+    world.finish().await;
+}
+
+/// Whoever makes a code holds the system and the port until it is there to be seen. The
+/// owner's own requests wait for each other anyway, but those of a job or an admin do not.
+#[tokio::test]
+async fn no_code_is_left_by_who_came_in_between() {
+    let world = World::new().await;
+    // Whoever saves a code has to pass a gate.
+    for sql in [
+        "CREATE TABLE gate AS SELECT 1",
+        "CREATE FUNCTION pass() RETURNS trigger LANGUAGE plpgsql AS
+         $$ BEGIN PERFORM 1 FROM gate FOR SHARE; RETURN NEW; END $$",
+        "CREATE TRIGGER gate BEFORE INSERT ON port_codes
+         FOR EACH ROW EXECUTE FUNCTION pass()",
+    ] {
+        run(&world.pool, sql).await;
+    }
+    let mut holder = sqlx::PgConnection::connect_with(&world.pool.connect_options())
+        .await
+        .unwrap();
+    let held = process_id(&mut holder).await;
+    for (does, left) in [("shuts the system out", 1), ("removes the port", 0)] {
+        let name = world.open(3000).await;
+        let hash = world.browser().begins(&name).await;
+        let mut gate = holder.begin().await.unwrap();
+        sqlx::query("SELECT 1 FROM gate FOR UPDATE")
+            .execute(&mut *gate)
+            .await
+            .unwrap();
+        let ends = async {
+            let mut tx = world.pool.begin().await.unwrap();
+            if left == 1 {
+                systems::revoke_all(&mut tx, world.system).await.unwrap();
+            } else {
+                let sql = "DELETE FROM ports";
+                sqlx::query(sql).execute(&mut *tx).await.unwrap();
+            }
+            tx.commit().await.unwrap();
+        };
+        let comes_between = async {
+            wait_for_blocked(&world.pool, held, 1).await;
+            let opens = async {
+                // It waits for the code, which waits for the gate.
+                wait_for_blocked(&world.pool, held, 2).await;
+                gate.commit().await.unwrap();
+            };
+            tokio::join!(ends, opens)
+        };
+        let asks = ask_to_enter(&world.client, &name, &hash, "/");
+        let (asked, _) = soon(async { tokio::join!(asks, comes_between) }).await;
+        assert_eq!(asked.status, StatusCode::OK, "{does}: {}", asked.text());
+        assert_eq!(count(&world.pool, world.system).await, (left, 0, 0));
+    }
     world.finish().await;
 }
 
