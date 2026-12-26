@@ -415,6 +415,9 @@ async fn people_who_look_at_many_notes_leave_the_database_to_others() {
         .execute(&mut *lock)
         .await
         .unwrap();
+    // Not for ever, and it is no failure of the service.
+    let first = status(get(&sessions[0], paths[0]).await).await;
+    assert_eq!(first, "HTTP/1.1 503");
     for (who, wanted) in [(1, 1), (3, 2)] {
         let is_over = Cell::new(false);
         let ask = async {
@@ -447,14 +450,16 @@ async fn people_who_look_at_many_notes_leave_the_database_to_others() {
         };
         let ((), most) = tokio::join!(ask, look);
         assert_eq!(most, wanted, "statements at once of {who} people");
-        // Whoever stays is told to come again, and it is no failure of the service.
+        // Whoever stays is told to come again.
         let status = status(get(&sessions[0], paths[0]).await).await;
         assert!(
             ["HTTP/1.1 429", "HTTP/1.1 503"].contains(&&*status),
             "{status}"
         );
-        // Until the last of these has given its place back.
-        tokio::time::sleep(Duration::from_secs(8)).await;
+        if who == 1 {
+            // Until the last of these has given its place back.
+            tokio::time::sleep(Duration::from_secs(6)).await;
+        }
     }
     lock.rollback().await.unwrap();
     assert_eq!(
