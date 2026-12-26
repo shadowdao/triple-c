@@ -23,6 +23,7 @@ use crate::AppState;
 
 mod activity;
 mod agents;
+mod aws;
 mod backends;
 pub(crate) mod connect;
 mod devices;
@@ -47,7 +48,9 @@ mod tokens;
 mod users;
 
 pub use connect::{report_refused as report_refused_connections, ConnectTiming};
-pub use limit::{ActivityLimit, AgentLimit, ConnectLimit, NotesLimit, SignInLimit, TokenLimit};
+pub use limit::{
+    ActivityLimit, AgentLimit, AwsLimit, ConnectLimit, NotesLimit, SignInLimit, TokenLimit,
+};
 pub use sign_in::{prune as prune_sign_ins, report_turned_away};
 pub use terminals::TerminalTiming;
 
@@ -77,7 +80,12 @@ pub(crate) const ONLY_HTTPS: &str = "max-age=31536000";
 
 /// Whether systems and what runs on them ask for `path`, and never a browser.
 pub(crate) fn is_for_machines(path: &str) -> bool {
-    path == CONNECT || path == mcp::PATH
+    path == CONNECT || is_for_agents(path)
+}
+
+/// Whether the agents in terminals ask for `path`, or Claude Code for them.
+fn is_for_agents(path: &str) -> bool {
+    path == mcp::PATH || path == aws::PATH
 }
 
 /// One method on one path.
@@ -1103,6 +1111,13 @@ pub fn table() -> Vec<Route> {
             body_limit: JSON_BODY,
             ..route(Method::POST, mcp::PATH, Access::Terminal, post(mcp::answer))
         },
+        // And Claude Code for credentials of AWS.
+        route(
+            Method::GET,
+            aws::PATH,
+            Access::AwsCredentials,
+            get(aws::credentials),
+        ),
         Route {
             area: Some(Area::Activity),
             ..route(
@@ -1216,7 +1231,7 @@ async fn security_headers(State(is_https): State<bool>, request: Request, next: 
         page::TERMINAL => TERMINAL_POLICY,
         _ => POLICY,
     };
-    let is_for_agents = path == mcp::PATH;
+    let is_for_agents = is_for_agents(path);
     let mut response = next.run(request).await;
     let mut set = |name: HeaderName, value| {
         response

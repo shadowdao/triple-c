@@ -37,10 +37,11 @@ pub mod token;
 pub use area::{Area, Areas, Grant};
 pub use authority::{authorize_change, authorize_change_in_area};
 pub use principal::Principal;
-pub use terminal::CurrentTerminal;
+pub use terminal::{CurrentTerminal, TerminalOnAws};
 pub use token::CurrentToken;
 
 use session::{FoundSession, SessionToken};
+use terminal::{Admitted, Opens};
 
 /// Who may use a route.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,6 +57,9 @@ pub enum Access {
     /// The agent in a terminal, with the credential of that terminal, which is good
     /// for nothing else. Nobody with a session or an API token.
     Terminal,
+    /// The same for what gives a terminal credentials of AWS, with a credential of its own
+    /// for that.
+    AwsCredentials,
 }
 
 /// The signed-in user. As an extractor it works only on routes that need
@@ -123,16 +127,19 @@ impl Rule {
 /// rule. The handler finds the [`CurrentUser`] and [`SessionToken`] in the
 /// request's extensions, or the [`CurrentToken`], or on an [`Access::Connector`]
 /// route what [`crate::systems::authenticate`] found, or on an [`Access::Terminal`] one
-/// the [`CurrentTerminal`].
+/// the [`CurrentTerminal`], or on an [`Access::AwsCredentials`] one the [`TerminalOnAws`].
 ///
-/// Except on those two, a request with an `Authorization` header comes with a token or
+/// Except on those three, a request with an `Authorization` header comes with a token or
 /// is refused, on public routes too.
 pub(crate) async fn guard(
     State(rule): State<Rule>,
     mut request: Request,
     next: Next,
 ) -> Result<Response, ApiError> {
-    let has_its_own = matches!(rule.access, Access::Connector | Access::Terminal);
+    let has_its_own = matches!(
+        rule.access,
+        Access::Connector | Access::Terminal | Access::AwsCredentials
+    );
     let has_token = !has_its_own && request.headers().contains_key(header::AUTHORIZATION);
     // A connector has no origin to name, and is refused if it does. The same holds for
     // a terminal's agent. Nor has a program with a token, which no browser sends by
@@ -162,9 +169,20 @@ pub(crate) async fn guard(
         request.headers(),
         &rule.state.config.trusted_proxies,
     );
-    if rule.access == Access::Terminal {
-        let terminal = terminal::admit(&rule.state, request.headers(), address).await?;
-        request.extensions_mut().insert::<CurrentTerminal>(terminal);
+    let opens = match rule.access {
+        Access::Terminal => Some(Opens::Memory),
+        Access::AwsCredentials => Some(Opens::Aws),
+        _ => None,
+    };
+    if let Some(opens) = opens {
+        match terminal::admit(&rule.state, request.headers(), address, opens).await? {
+            Admitted::Memory(terminal) => {
+                request.extensions_mut().insert::<CurrentTerminal>(terminal);
+            }
+            Admitted::Aws(terminal) => {
+                request.extensions_mut().insert::<TerminalOnAws>(terminal);
+            }
+        }
     } else if rule.access == Access::Connector {
         let (caller, key) =
             connect::admit(&rule.state, request.method(), request.headers(), address).await?;

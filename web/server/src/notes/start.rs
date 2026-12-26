@@ -54,7 +54,7 @@ pub(crate) async fn give(
         _ => return Ok(Some(NOT_CLEAR)),
     }
     let (owner, now) = (system.owner_id, Utc::now());
-    let credential = terminal::create(&state.pool, owner, system.id, terminal, now).await?;
+    let credential = terminal::create(&state.pool, owner, system.id, terminal, None, now).await?;
     given.env.push(pair(VARIABLE, credential.expose()));
     given.settings.start.memory = Some(platforms::memory_url(state, platform.as_ref()));
     Ok(None)

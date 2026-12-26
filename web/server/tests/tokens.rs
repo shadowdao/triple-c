@@ -164,7 +164,7 @@ async fn a_token_gets_to_the_routes_of_its_areas_and_no_other() {
                 let route = format!("{meant} {path}");
                 if !named.contains(&route) {
                     assert_eq!(reply.status, StatusCode::METHOD_NOT_ALLOWED, "{what}");
-                } else if ["/connect", "/mcp"].contains(path) {
+                } else if ["/connect", "/mcp", "/aws-credentials"].contains(path) {
                     // Those have credentials of their own.
                     assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "{what}");
                 } else if may(&areas, &route) {

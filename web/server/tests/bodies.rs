@@ -9,11 +9,13 @@ use std::time::Duration;
 
 use axum::body::{Body, Bytes};
 use axum::http::{header, Method, Request, StatusCode};
+use chrono::Utc;
 use http_body::Frame;
 use serde_json::json;
 use tokio::task::JoinSet;
-use triple_c_web::auth::Access;
+use triple_c_web::auth::{terminal, Access};
 use triple_c_web::routes::{router, table, JSON_BODY, NO_BODY, SECRET_BODY, SET_UP_BODY};
+use triple_c_web::terminals::TerminalId;
 use uuid::Uuid;
 
 mod common;
@@ -157,6 +159,14 @@ async fn a_route_without_a_body_takes_at_most_a_kilobyte() {
                     let areas = [("teams", false)];
                     let program = Client::program(&router, &pool, admin, &areas).await.1;
                     program.request(route.method.clone(), &url)
+                }
+                Access::AwsCredentials => {
+                    let made = Some(Uuid::new_v4());
+                    let terminal = TerminalId(Uuid::new_v4());
+                    let made =
+                        terminal::create(&pool, admin, system, terminal, made, Utc::now()).await;
+                    let bearer = format!("Bearer {}", made.unwrap().expose());
+                    request.header(header::AUTHORIZATION, bearer)
                 }
                 _ => request
                     .header(header::ORIGIN, ORIGIN)

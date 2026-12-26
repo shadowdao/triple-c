@@ -17,6 +17,7 @@ use triple_c_mux::MAX_MESSAGE;
 use uuid::Uuid;
 
 use crate::aws::{CALL, MOST_CALLS};
+use crate::bedrock::MOST_OF_SESSIONS;
 use crate::hub::{MOST_CONNECTIONS, MOST_STREAMS, MOST_TERMINALS};
 use crate::push::{MOST_SENT, SENT, WAITING};
 use crate::reports::{JUST_OPENED, KEPT, LOOK, MOST_KEPT, MOST_LOOKS};
@@ -151,6 +152,7 @@ const HEAP: usize = MOST_STREAMS * (STREAM + REQUEST)
     + MOST_LARGE * LARGE
     + (MOST_PLAIN + MORE_FROM_HERE) * PLAIN
     + MOST_KEPT * KEPT
+    + MOST_OF_SESSIONS
     + JUST_OPENED
     + MOST_LOOKS * LOOK
     + MOST_SENT * SENT
@@ -464,6 +466,7 @@ mod tests {
             ("Answers to commands", 0, 0),
             ("What is known of", MOST_KEPT, 0),
             ("Looks at them", MOST_LOOKS, LOOK),
+            ("Credentials of AWS", 400, MOST_OF_SESSIONS / 400),
             ("[Notifications]", MOST_SENT, SENT),
             ("Notifications that wait", 0, 0),
             ("Requests to [ports]", MOST_PORT_REQUESTS, PORT_REQUEST),

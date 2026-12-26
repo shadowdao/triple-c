@@ -262,7 +262,7 @@ pub struct AgentLimit {
     /// How often each was wrong: 10 times a minute.
     wrong: Mutex<Counts<CredentialKey>>,
     /// How often each was asked for, good or not: 300 a minute, as many requests as a
-    /// person has.
+    /// person has at `/mcp`.
     asked: Mutex<Counts<CredentialKey>>,
     good: Mutex<Good>,
 }
@@ -273,12 +273,19 @@ const MOST_OF_AGENTS: usize = 2_000;
 
 impl Default for AgentLimit {
     fn default() -> AgentLimit {
+        AgentLimit::of(300)
+    }
+}
+
+impl AgentLimit {
+    /// Each credential can be asked for `most` times a minute.
+    fn of(most: u32) -> AgentLimit {
         AgentLimit {
             everybody: Rate::new(20, 60, 16),
             failures: Mutex::new(Counts::of_few(30, TEN_MINUTES)),
             counted: Mutex::new(Counts::of_few(1, TEN_MINUTES)),
             wrong: Mutex::new(Counts::of_few(10, MINUTE)),
-            asked: Mutex::new(Counts::of_few(300, MINUTE)),
+            asked: Mutex::new(Counts::of_few(most, MINUTE)),
             good: Mutex::default(),
         }
     }
@@ -323,6 +330,31 @@ impl AgentLimit {
 
     pub(crate) fn is_good(&self, credential: CredentialKey, now: Instant) {
         remember(&mut locked(&self.good), credential, now, MOST_OF_AGENTS);
+    }
+}
+
+/// The limits on asking for credentials of AWS. They are apart from those at `/mcp`, so that
+/// neither stops the other.
+pub struct AwsLimit {
+    /// As at `/mcp`, but each terminal can ask 120 times a minute.
+    pub(crate) terminals: Arc<AgentLimit>,
+    /// How often AWS is asked for each person: 60 times a minute.
+    people: Mutex<Counts<Uuid>>,
+}
+
+impl Default for AwsLimit {
+    fn default() -> AwsLimit {
+        AwsLimit {
+            terminals: Arc::new(AgentLimit::of(120)),
+            people: Mutex::new(Counts::of_few(60, MINUTE)),
+        }
+    }
+}
+
+impl AwsLimit {
+    /// Counts a request to AWS, or says how long to wait.
+    pub(crate) fn ask(&self, person: Uuid, now: Instant) -> Result<(), Duration> {
+        locked(&self.people).spend(person, now)
     }
 }
 

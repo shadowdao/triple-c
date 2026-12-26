@@ -725,7 +725,7 @@ async fn a_credential_is_made_for_ones_own_system_only_and_stored_as_a_hash() {
     let system = add_system(&pool, ann, "box").await;
     let agent = Agent::on(&router, &pool, ann, system, Utc::now()).await;
     let next = TerminalId(Uuid::new_v4());
-    let made = terminal::create(&pool, bob, system, next, Utc::now()).await;
+    let made = terminal::create(&pool, bob, system, next, None, Utc::now()).await;
     assert!(matches!(made, Err(ApiError::NotFound)), "somebody else's");
 
     assert_eq!(agent.credential.len(), "tcwm_".len() + 43);

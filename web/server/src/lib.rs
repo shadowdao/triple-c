@@ -18,6 +18,7 @@ pub mod agent;
 pub mod auth;
 pub mod aws;
 pub mod backends;
+pub mod bedrock;
 pub mod client_address;
 pub mod config;
 pub mod crypto;
@@ -120,6 +121,10 @@ pub struct AppState {
     pub reports: Arc<reports::Reports>,
     /// Asks AWS for temporary credentials.
     pub sts: Arc<aws::Sts>,
+    /// Those that terminals got last.
+    pub sessions: Arc<bedrock::Sessions>,
+    /// For terminals that ask for them.
+    pub aws_limit: Arc<routes::AwsLimit>,
     /// Tells people of it on their devices.
     pub push: Arc<push::Push>,
     /// Cancelled when the service stops. Every WebSocket must then close with
@@ -170,6 +175,8 @@ impl AppState {
             seen: Arc::default(),
             reports: Arc::default(),
             sts,
+            sessions: Arc::default(),
+            aws_limit: Arc::default(),
             push,
             stopping: CancellationToken::new(),
             sockets: TaskTracker::new(),

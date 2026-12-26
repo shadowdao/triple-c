@@ -316,7 +316,7 @@ async fn every_route_enforces_its_access() {
     let (credential, ..) = enrol(&pool, system).await;
     let (mut public, mut signed_in, mut admins, mut connectors) = (0, 0, 0, 0);
     let (_, program) = Client::program(&router, &pool, admin, &ALL_AREAS).await;
-    let (mut in_areas, mut terminals) = (0, 0);
+    let (mut in_areas, mut terminals, mut on_aws) = (0, 0, 0);
     let user_id = user;
 
     for route in routes() {
@@ -385,6 +385,13 @@ async fn every_route_enforces_its_access() {
                 assert!(served(agent), "{name}: {agent}");
                 terminals += 1;
             }
+            Access::AwsCredentials => {
+                // More of it in `tests/bedrock.rs`.
+                assert_eq!(anonymous, StatusCode::FORBIDDEN, "{name}");
+                assert_eq!(user, StatusCode::FORBIDDEN, "{name}");
+                assert_eq!((&route.method, &*url), (&Method::GET, "/aws-credentials"));
+                on_aws += 1;
+            }
             Access::Token => {
                 assert_eq!(anonymous, StatusCode::UNAUTHORIZED, "{name}");
                 assert_eq!(user, StatusCode::UNAUTHORIZED, "{name}");
@@ -412,7 +419,7 @@ async fn every_route_enforces_its_access() {
             "{name} names something: mark it `object`, so that its ownership check is tested"
         );
     }
-    assert_eq!(terminals, 1);
+    assert_eq!((terminals, on_aws), (1, 1));
     assert!(public > 0 && signed_in > 0 && admins > 0 && connectors > 0 && in_areas > 30);
 
     common::drop_test_db(pool).await;
