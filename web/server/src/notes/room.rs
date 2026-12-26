@@ -1,5 +1,5 @@
-//! How much of the service agents may have for the notes, so that busy ones never make
-//! the pages slow. It is a part of what [`crate::memory`] counts already, and nothing
+//! How much of the service may be busy with the notes, for agents and for people, so that
+//! nobody's many or large requests make the pages slow. It is a part of what [`crate::memory`] counts already, and nothing
 //! on top: connections of requests, with bodies and answers of the usual size.
 
 use std::future::Future;
@@ -22,17 +22,24 @@ const MOST_PER_OWNER: usize = 2;
 const MOST_IN_DATABASE: usize = 2;
 /// So that nobody's slow searches stop the agents of everybody else.
 const MOST_IN_DATABASE_PER_OWNER: usize = 1;
+/// The same for people who look at many notes at once: a list, a part of an export, or how
+/// much there is. With those of agents that leaves a connection for all else.
+const MOST_LOOKS: usize = 2;
+const MOST_LOOKS_PER_USER: usize = 1;
 /// How long a request waits for each of these places.
 const WAIT: Duration = Duration::from_secs(2);
 /// How long the database may work on one statement of theirs, in ms.
 const STATEMENT: &str = "2000";
+/// The same for people, of whom fewer ask, and some for all that there is.
+const STATEMENT_OF_LOOKS: &str = "5000";
 
 const BUSY: &str = "the shared memory is busy; try again in a few seconds";
 
-/// The places for what agents ask.
+/// The places for what agents ask, and for people who look at many notes at once.
 pub struct Room {
     places: Places,
     database: Places,
+    looks: Places,
 }
 
 impl Default for Room {
@@ -40,11 +47,12 @@ impl Default for Room {
         Room {
             places: Places::new(MOST, MOST_PER_OWNER),
             database: Places::new(MOST_IN_DATABASE, MOST_IN_DATABASE_PER_OWNER),
+            looks: Places::new(MOST_LOOKS, MOST_LOOKS_PER_USER),
         }
     }
 }
 
-/// A transaction for an agent. Dropped, it is undone, and its place is free, although the
+/// A transaction that has a place. Dropped, it is undone, and its place is free, although the
 /// database may still be busy with it: so whatever has one runs [`to_the_end`].
 pub struct Work {
     pub tx: Transaction<'static, Postgres>,
@@ -81,19 +89,53 @@ impl Room {
             None => self.database.wait_for_any(WAIT).await.map(|one| vec![one]),
         };
         let place = place.map_err(|_| ApiError::Busy(BUSY))?;
-        let begin = timeout(WAIT, pool.begin()).await;
-        let begin = begin.map_err(|_| ApiError::Busy(BUSY))?;
-        let mut tx = begin
-            .context("cannot begin with the notes")
-            .map_err(busy_or)?;
-        sqlx::query("SELECT set_config('statement_timeout', $1, true)")
-            .bind(STATEMENT)
-            .execute(&mut *tx)
-            .await
-            .context("cannot limit the time for the notes")
-            .map_err(busy_or)?;
-        Ok(Work { tx, _place: place })
+        begin_with(pool, place, STATEMENT).await
     }
+
+    /// Does `work` for `user`, who looks at many notes at once. It waits before it takes a
+    /// connection, so whoever asks for many of them only waits for themselves. The place is
+    /// kept here, whatever `work` does with its transaction.
+    pub(crate) async fn look<T, F>(
+        &self,
+        pool: &PgPool,
+        user: Uuid,
+        work: impl FnOnce(Transaction<'static, Postgres>) -> F,
+    ) -> Result<T, ApiError>
+    where
+        F: Future<Output = Result<T, ApiError>>,
+    {
+        let place = self.looks.of(user).wait_for(WAIT).await;
+        let place = place.map_err(|why| match why {
+            NoPlace::OfUser => ApiError::TooMany(WAIT),
+            NoPlace::AtAll => ApiError::Busy(BUSY),
+        })?;
+        let Work { tx, _place } = begin_with(pool, Vec::from(place), STATEMENT_OF_LOOKS).await?;
+        work(tx).await.map_err(busy_or)
+    }
+}
+
+async fn begin_with(
+    pool: &PgPool,
+    place: Vec<OwnedSemaphorePermit>,
+    most: &str,
+) -> Result<Work, ApiError> {
+    let begin = timeout(WAIT, pool.begin()).await;
+    let begin = begin.map_err(|_| ApiError::Busy(BUSY))?;
+    let mut tx = begin
+        .context("cannot begin with the notes")
+        .map_err(busy_or)?;
+    // One process for each: more would take what others need, and the shared memory that
+    // a container has.
+    sqlx::query(
+        "SELECT set_config('statement_timeout', $1, true),
+             set_config('max_parallel_workers_per_gather', '0', true)",
+    )
+    .bind(most)
+    .execute(&mut *tx)
+    .await
+    .context("cannot limit the time for the notes")
+    .map_err(busy_or)?;
+    Ok(Work { tx, _place: place })
 }
 
 /// Does `work` to its end, also if whoever waits for it goes away: a request is dropped
@@ -110,7 +152,7 @@ pub(crate) async fn to_the_end<T: Send + 'static>(
     work: impl Future<Output = Result<T, ApiError>> + Send + 'static,
 ) -> Result<T, ApiError> {
     let done = running.spawn(work).await;
-    done.context("what an agent asked for did not come to its end")?
+    done.context("what was asked of the notes did not come to its end")?
 }
 
 /// What went wrong with the notes. If the database had no time or is away, it is

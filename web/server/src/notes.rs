@@ -23,7 +23,7 @@ use crate::teams::{is_member, may_share};
 
 mod history;
 pub(crate) mod numbers;
-pub(crate) mod page;
+pub mod page;
 pub mod project;
 mod room;
 mod search;

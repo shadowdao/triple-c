@@ -339,6 +339,132 @@ async fn agents_that_close_their_connections_take_no_more_of_the_database() {
     common::drop_test_db(pool).await;
 }
 
+/// The same of people, who can ask for a whole export, and for lists and sums of much.
+#[tokio::test]
+async fn people_who_look_at_many_notes_leave_the_database_to_others() {
+    let pool = common::test_db().await;
+    let router = router(common::state(pool.clone()));
+    let mut sessions = Vec::new();
+    for name in ["ann", "bob", "cid"] {
+        let user = add_user(&pool, name, name == "ann", &[]).await;
+        let client = Client::signed_in(&router, &pool, user).await;
+        sessions.push(client.token.unwrap());
+    }
+    let dora = add_user(&pool, "dora", false, &[]).await;
+    let dora = Client::signed_in(&router, &pool, dora).await.token.unwrap();
+    // There are many, and none is of those who ask.
+    let others = add_user(&pool, "others", false, &[]).await;
+    sqlx::query(
+        "INSERT INTO notes (id, user_id, title, text, by_agent, created_at, changed_at)
+         SELECT gen_random_uuid(), $1, i, 'text', true, now(), now()
+         FROM generate_series(1, 20000) i",
+    )
+    .bind(others)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let (address, _server) = served(router).await;
+    let get = async |session: &str, path: &str| {
+        let mut stream = TcpStream::connect(address).await.unwrap();
+        let request = format!(
+            "GET {path} HTTP/1.1\r\nHost: tcw.example.com\r\nCookie: {COOKIE}={session}\r\n\
+             Connection: close\r\n\r\n"
+        );
+        stream.write_all(request.as_bytes()).await.unwrap();
+        stream
+    };
+    let status = async |mut stream: TcpStream| {
+        let mut answer = Vec::new();
+        let read = stream.read_to_end(&mut answer);
+        let read = tokio::time::timeout(Duration::from_secs(30), read).await;
+        read.expect("there is no answer").unwrap();
+        String::from_utf8_lossy(&answer[..12.min(answer.len())]).into_owned()
+    };
+    let paths = [
+        "/api/notes/export",
+        "/api/notes/numbers",
+        "/api/notes?words=text",
+    ];
+
+    // 30 at once of one person, who stays: an address can have 32.
+    for path in paths {
+        let mut all = Vec::new();
+        for _ in 0..30 {
+            all.push(get(&sessions[0], path).await);
+        }
+        let began = Instant::now();
+        assert_eq!(status(get(&dora, "/api/me").await).await, "HTTP/1.1 200");
+        let waited = began.elapsed();
+        assert!(waited < Duration::from_secs(2), "{path}: {waited:?}");
+        for stream in all {
+            let status = status(stream).await;
+            assert!(
+                ["HTTP/1.1 200", "HTTP/1.1 429"].contains(&&*status),
+                "{status}"
+            );
+        }
+    }
+
+    // While the notes are held, each of theirs waits in the database for as long as it may.
+    let options = pool.connect_options();
+    let mut watch = PgConnection::connect_with(&options).await.unwrap();
+    let mut lock = PgConnection::connect_with(&options).await.unwrap();
+    let mut lock = lock.begin().await.unwrap();
+    let holder = common::process_id(&mut lock).await;
+    sqlx::query("LOCK TABLE notes IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *lock)
+        .await
+        .unwrap();
+    for (who, wanted) in [(1, 1), (3, 2)] {
+        let is_over = Cell::new(false);
+        let ask = async {
+            for n in 0..12 {
+                let stream = get(&sessions[n % who], paths[n % paths.len()]).await;
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                // Gone before there is an answer.
+                drop(stream);
+            }
+            is_over.set(true);
+        };
+        let look = async {
+            let mut most = 0;
+            while !is_over.get() {
+                let blocked: i64 = sqlx::query_scalar(
+                    "SELECT count(*) FROM pg_stat_activity
+                     WHERE application_name = current_setting('application_name')
+                         -- The database looks after so many new rows by itself.
+                         AND backend_type = 'client backend'
+                         AND $1 = ANY(pg_blocking_pids(pid))",
+                )
+                .bind(holder)
+                .fetch_one(&mut watch)
+                .await
+                .unwrap();
+                most = most.max(blocked);
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            most
+        };
+        let ((), most) = tokio::join!(ask, look);
+        assert_eq!(most, wanted, "statements at once of {who} people");
+        // Whoever stays is told to come again, and it is no failure of the service.
+        let status = status(get(&sessions[0], paths[0]).await).await;
+        assert!(
+            ["HTTP/1.1 429", "HTTP/1.1 503"].contains(&&*status),
+            "{status}"
+        );
+        // Until the last of these has given its place back.
+        tokio::time::sleep(Duration::from_secs(8)).await;
+    }
+    lock.rollback().await.unwrap();
+    assert_eq!(
+        status(get(&sessions[0], paths[0]).await).await,
+        "HTTP/1.1 200"
+    );
+
+    common::drop_test_db(pool).await;
+}
+
 /// Its agent does not know whether it was saved, and sends it again.
 #[tokio::test]
 async fn a_change_whose_client_has_gone_can_be_sent_again() {

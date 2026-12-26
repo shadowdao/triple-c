@@ -3,6 +3,7 @@
 //! text; what somebody does with their own notes is only in there if it is for good.
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
@@ -19,6 +20,7 @@ use super::extract::{parameters, ApiJson, Id};
 use crate::activity::{self, Entry, Outcome, Target};
 use crate::auth::{authorize_change, Access, CurrentUser};
 use crate::error::ApiError;
+use crate::notes;
 use crate::notes::numbers::{self, Numbers};
 use crate::notes::page::{self, Changed, New, Proposal, Shown, Version, Wanted};
 use crate::{teams, AppState};
@@ -76,8 +78,17 @@ pub async fn list(
         project: given.remove("project"),
     };
     let now = Utc::now();
-    let mut tx = state.pool.begin().await.context("cannot list notes")?;
-    let found = page::list(&mut tx, user.id, &wanted, now).await?;
+    let is_first = wanted.after.is_none();
+    let (found, teams, projects) = look(&state, user.id, move |mut tx| async move {
+        let found = page::list(&mut tx, user.id, &wanted, now).await?;
+        if !is_first {
+            return Ok((found, Vec::new(), Vec::new()));
+        }
+        let teams = page::teams(&mut tx, user.id, now).await?;
+        let projects = page::projects(&mut tx, user.id, now).await?;
+        Ok((found, teams, projects))
+    })
+    .await?;
     let notes: Vec<Value> = found
         .notes
         .iter()
@@ -87,22 +98,38 @@ pub async fn list(
         .next
         .map(|(at, id)| format!("{}.{id}", at.timestamp_micros()));
     let mut said = json!({ "notes": notes, "next": next });
-    if wanted.after.is_none() {
+    if is_first {
         // What the list can be narrowed to.
-        let teams = page::teams(&mut tx, user.id, now).await?;
         let teams = teams
             .iter()
             .map(|(id, name)| json!({ "id": id, "name": name }));
         said["teams"] = teams.collect();
-        said["projects"] = page::projects(&mut tx, user.id, now).await?.into();
+        said["projects"] = projects.into();
     }
     Ok(Json(said))
 }
 
-/// Where a list goes on: a time and an ID.
+/// Does `work` with a place for looking at many notes, and to its end, as an agent's: a
+/// connection that is closed does not stop the database.
+async fn look<T, F>(
+    state: &AppState,
+    user: Uuid,
+    work: impl FnOnce(Transaction<'static, Postgres>) -> F + Send + 'static,
+) -> Result<T, ApiError>
+where
+    T: Send + 'static,
+    F: Future<Output = Result<T, ApiError>> + Send,
+{
+    let (room, pool) = (state.notes_room.clone(), state.pool.clone());
+    let all = async move { room.look(&pool, user, work).await };
+    notes::to_the_end(&state.sockets, all).await
+}
+
+/// Where a list goes on: a time and an ID. No note is older than the epoch, and what is
+/// much older the database does not know.
 fn place(given: &str) -> Option<(DateTime<Utc>, Uuid)> {
     let (at, id) = given.split_once('.')?;
-    let at = DateTime::from_timestamp_micros(at.parse().ok()?)?;
+    let at = DateTime::from_timestamp_micros(at.parse().ok().filter(|at| *at >= 0)?)?;
     Some((at, Uuid::parse_str(id).ok()?))
 }
 
@@ -211,24 +238,27 @@ pub async fn export(
         }
         None => None,
     };
-    let mut tx = state.pool.begin().await.context("cannot export notes")?;
-    // Held, so that parts asked for at once leave one entry together.
-    let user = authorize_change(&mut tx, &user, Access::SignedIn, None).await?;
     state.activity_limit.export(user.id, Instant::now())?;
-    // Not by whether this is the first part: whoever asks says where it begins.
-    let actor = user.clone().into();
-    if !activity::did_lately(&mut tx, &actor, EXPORT, ONE_EXPORT).await? {
-        let entry = Entry {
-            actor,
-            action: EXPORT,
-            target: None,
-            result: Outcome::Ok,
-            detail: json!({}),
-        };
-        activity::record(&mut tx, entry).await?;
-    }
-    let found = page::export(&mut tx, user.id, after, Utc::now()).await?;
-    tx.commit().await.context("cannot export notes")?;
+    let found = look(&state, user.id, move |mut tx| async move {
+        // Held, so that parts asked for at once leave one entry together.
+        let user = authorize_change(&mut tx, &user, Access::SignedIn, None).await?;
+        // Not by whether this is the first part: whoever asks says where it begins.
+        let actor = user.clone().into();
+        if !activity::did_lately(&mut tx, &actor, EXPORT, ONE_EXPORT).await? {
+            let entry = Entry {
+                actor,
+                action: EXPORT,
+                target: None,
+                result: Outcome::Ok,
+                detail: json!({}),
+            };
+            activity::record(&mut tx, entry).await?;
+        }
+        let found = page::export(&mut tx, user.id, after, Utc::now()).await?;
+        tx.commit().await.context("cannot export notes")?;
+        Ok(found)
+    })
+    .await?;
     let (mut notes, mut next, mut length) = (Vec::new(), None, 200);
     let mut found = found.iter().peekable();
     let is_last = found.peek().is_none();
@@ -251,9 +281,10 @@ pub async fn numbers(
     State(state): State<AppState>,
     user: CurrentUser,
 ) -> Result<Json<Numbers>, ApiError> {
-    Ok(Json(
-        numbers::numbers(&state.pool, user.id, Utc::now()).await?,
-    ))
+    let numbers = look(&state, user.id, move |mut tx| async move {
+        Ok(numbers::numbers(&mut tx, user.id, Utc::now()).await?)
+    });
+    Ok(Json(numbers.await?))
 }
 
 /// Begins a change of `user`'s, who is returned as they are now.

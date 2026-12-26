@@ -4,7 +4,7 @@
 use anyhow::{Context, Result};
 use chrono::{DateTime, NaiveDate, TimeDelta, Utc};
 use serde::Serialize;
-use sqlx::{PgPool, Postgres, Transaction};
+use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
 
 use super::{text, COST};
@@ -42,7 +42,11 @@ pub struct Numbers {
 }
 
 /// For the teams that the user manages, by what the database says of them now.
-pub async fn numbers(pool: &PgPool, user: Uuid, now: DateTime<Utc>) -> Result<Numbers> {
+pub async fn numbers(
+    tx: &mut Transaction<'_, Postgres>,
+    user: Uuid,
+    now: DateTime<Utc>,
+) -> Result<Numbers> {
     let mut teams: Vec<OfTeam> = sqlx::query_as(concat!(
         "SELECT t.id, t.name,
              (SELECT count(*) FROM notes n WHERE n.team_id = t.id AND n.deleted_at IS NULL)
@@ -65,7 +69,7 @@ pub async fn numbers(pool: &PgPool, user: Uuid, now: DateTime<Utc>) -> Result<Nu
     .bind(user)
     .bind(now - LATELY)
     .bind(COST)
-    .fetch_all(pool)
+    .fetch_all(&mut **tx)
     .await
     .context("cannot count the notes of teams")?;
     for team in &mut teams {
@@ -85,7 +89,7 @@ pub async fn numbers(pool: &PgPool, user: Uuid, now: DateTime<Utc>) -> Result<Nu
     )
     .bind(user)
     .bind(COST)
-    .fetch_optional(pool)
+    .fetch_optional(&mut **tx)
     .await
     .context("cannot count people's own notes")?;
     Ok(Numbers { teams, own })

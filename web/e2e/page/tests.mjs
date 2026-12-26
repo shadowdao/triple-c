@@ -5628,7 +5628,7 @@ const TESTS = {
     check((await titlesOf(page)) === "Found quick", `it shows ${await titlesOf(page)}`);
   },
 
-  async notes_are_found_corrected_and_deleted({ open, api }) {
+  async notes_are_found_corrected_and_deleted({ way, open, api }) {
     const page = await open("#memory");
     await finds(page, "Release", "Markup", "Database", "Flaky test", "Printer", "Release");
     await sees(page, "No password, key or token belongs in a note.");
@@ -5702,6 +5702,21 @@ const TESTS = {
     await button(page, "Bring this version back").click();
     await until("it is back", async () => (await api("GET", `/api/notes/${id}`)).text === "It needs the second tray.");
     await sees(page, "Version 5.");
+
+    // One that got in the way of another and changed nothing: it is only pressed again.
+    way.meddle = ({ method }) =>
+      method === "PUT" ? { status: 409, body: { error: "another change got in the way; try again" } } : undefined;
+    await linkTo(page, "Change").click();
+    await isAt(page, "Change a note");
+    await field(page, "Text").fill("The seventh tray.");
+    await button(page, "Save note").click();
+    await sees(page, "The note was not saved: another change got in the way; try again.");
+    check((await field(page, "Text").inputValue()) === "The seventh tray.", "what was typed is gone");
+    check(!(await page.locator(".changed").isVisible()), "it speaks of another text");
+    way.meddle = () => undefined;
+    await button(page, "Save note").click();
+    await isAt(page, "Printer");
+    await reads(page.locator("#systems"), "The seventh tray.");
 
     // Deleted, brought back, and gone for good.
     await button(page, "Delete").click();

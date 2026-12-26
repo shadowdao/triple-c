@@ -398,7 +398,15 @@ pub async fn export(
 ) -> Result<Vec<Version>, ApiError> {
     let (note, version) = after.unzip();
     let part: Vec<Version> = sqlx::query_as(concat!(
-        "SELECT * FROM (
+        // First those that the user can read, through the indexes: in the order of their
+        // IDs the database would go through everybody's.
+        "WITH readable AS MATERIALIZED (
+             SELECT n.id FROM notes n WHERE ($3::uuid IS NULL OR n.id >= $3) AND ",
+        may_read!(),
+        // The first can have nothing more, and each other one has a row. The versions are
+        // looked up for each note, or the database could read those of everybody.
+        "), these AS MATERIALIZED (SELECT id FROM readable ORDER BY id LIMIT $5 + 1)
+         SELECT * FROM (
              SELECT *, sum(octet_length(title) + octet_length(text))
                  OVER (ORDER BY id, version DESC ROWS UNBOUNDED PRECEDING)
                  - octet_length(title) - octet_length(text) AS before
@@ -409,18 +417,20 @@ pub async fn export(
         " AS person, n.team_id, team.name AS team, ",
         crate::users::called!("publisher"),
         " AS published_by, n.deleted_at, false AS is_old
-                  FROM notes n ",
+                  FROM these JOIN notes n ON n.id = these.id ",
         joins!(),
-        " WHERE ($3::uuid IS NULL OR n.id > $3 OR n.id = $3 AND n.version < $4) AND ",
-        may_read!(),
-        "         ORDER BY n.id LIMIT $5)
+        "         WHERE $3::uuid IS NULL OR n.id > $3 OR n.version < $4
+                  ORDER BY n.id LIMIT $5)
                  UNION ALL
                  (SELECT ",
         old!(),
-        "         FROM note_versions v JOIN notes n ON n.id = v.note_id ",
+        "         FROM these JOIN notes n ON n.id = these.id
+                      CROSS JOIN LATERAL (
+                          SELECT * FROM note_versions v WHERE v.note_id = these.id
+                              AND ($3::uuid IS NULL OR these.id > $3 OR v.version < $4)
+                          ORDER BY v.version DESC LIMIT $5
+                      ) v ",
         joins!(),
-        " WHERE ($3::uuid IS NULL OR n.id > $3 OR n.id = $3 AND v.version < $4) AND ",
-        may_read!(),
         "         ORDER BY n.id, v.version DESC LIMIT $5)
                  ORDER BY id, version DESC LIMIT $5
              ) both_kinds

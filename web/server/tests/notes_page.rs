@@ -7,9 +7,10 @@ use std::sync::Arc;
 use axum::body::Body;
 use axum::http::{Method, StatusCode};
 use axum::Router;
-use chrono::TimeDelta;
+use chrono::{TimeDelta, Utc};
 use serde_json::{json, Value};
-use sqlx::PgPool;
+use sqlx::{PgPool, Postgres, Transaction};
+use triple_c_web::notes::page;
 use triple_c_web::routes::{router, ActivityLimit};
 use triple_c_web::serve::Peer;
 use uuid::Uuid;
@@ -770,6 +771,75 @@ async fn an_old_version_comes_back_as_a_new_one_of_the_persons() {
     office.finish().await;
 }
 
+/// What a person has brought back is kept, also if the agent goes on within its hour.
+#[tokio::test]
+async fn a_deleted_note_that_comes_back_is_a_new_beginning_for_its_agent() {
+    let office = Office::new().await;
+    let agent = office.agent(office.ann).await;
+    let id = agent.write("Build", "first").await;
+    let write = async |version: i32, text: &str| {
+        let next = json!({ "id": id, "version": version, "text": text });
+        agent.tool("write_note", next).await.done();
+    };
+    write(1, "second").await;
+    let page = office.page(office.ann).await;
+    let path = format!("/{id}");
+    done(change(&page, Method::DELETE, &path, json!({ "version": 2 })).await);
+    done(post(&page, format!("/{id}/restore"), json!({ "version": 2 })).await);
+    write(2, "third").await;
+    let kept = done(
+        page.get(&format!("/api/notes/{id}/versions?version=2"))
+            .await,
+    );
+    assert_eq!(kept["text"], "second");
+    office.finish().await;
+}
+
+/// Else one person could keep the database busy for all, with nothing of their own.
+#[tokio::test]
+async fn an_export_costs_what_its_reader_can_read_and_not_what_there_is() {
+    let office = Office::new().await;
+    // In the order of their IDs, Zoe's one is behind all of the others.
+    let sql = "INSERT INTO notes (id, user_id, title, text, by_agent, created_at, changed_at)
+               SELECT ('00000000-0000-4000-8000-' || lpad(i::text, 12, '0'))::uuid, $1, i, 'text',
+                   true, now(), now()
+               FROM generate_series(1, 20000) i";
+    run(&office.pool, sql, office.bob).await;
+    let sql = "INSERT INTO note_versions (note_id, version, title, text, by_agent, changed_at,
+                   replaced_at)
+               SELECT id, 0, 'old', 'old', true, now(), now() FROM notes WHERE user_id = $1";
+    run(&office.pool, sql, office.bob).await;
+    let sql = "INSERT INTO notes (id, user_id, title, text, by_agent, created_at, changed_at)
+               VALUES ('ffffffff-ffff-4fff-8fff-ffffffffffff', $1, 'mine', 'text', true, now(),
+                   now())";
+    run(&office.pool, sql, office.zoe).await;
+    for table in ["ANALYZE notes", "ANALYZE note_versions"] {
+        sqlx::query(table).execute(&office.pool).await.unwrap();
+    }
+    // How many rows this connection has looked at and not reported yet, which it does
+    // after a transaction.
+    let looked_at = async |tx: &mut Transaction<'_, Postgres>| -> i64 {
+        sqlx::query_scalar(
+            "SELECT sum(pg_stat_get_xact_tuples_returned(oid)
+                 + pg_stat_get_xact_tuples_fetched(oid))::bigint
+             FROM pg_class WHERE relname IN ('notes', 'note_versions', 'notes_pkey',
+                 'notes_user', 'notes_team', 'note_versions_pkey')",
+        )
+        .fetch_one(&mut **tx)
+        .await
+        .unwrap()
+    };
+    for (who, there) in [(office.zoe, 1), (office.mia, 0)] {
+        let mut tx = office.pool.begin().await.unwrap();
+        let before = looked_at(&mut tx).await;
+        let found = page::export(&mut tx, who, None, Utc::now()).await.unwrap();
+        assert_eq!(found.len(), there);
+        let rows = looked_at(&mut tx).await - before;
+        assert!(rows <= 20, "{rows} rows for {there}");
+    }
+    office.finish().await;
+}
+
 #[tokio::test]
 async fn only_the_publisher_and_managers_who_are_members_delete_for_good() {
     let office = Office::new().await;
@@ -870,6 +940,8 @@ async fn a_list_has_50_the_latest_first_and_can_be_narrowed() {
     for broken in [
         "owner=x",
         "after=x",
+        "after=-300000000000000000.00000000-0000-4000-8000-000000000001",
+        "after=-1.00000000-0000-4000-8000-000000000001",
         "words=%2B%2B",
         "deleted=maybe",
         "wrods=a",
