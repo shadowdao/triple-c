@@ -9,7 +9,7 @@ const LONGEST_LISTING = 25 * 1000;
 
 const ABOUT_PORTS = [
   "A program that listens on a port of this system, such as a dev server, can be opened in your browser. Give its port an address first.",
-  "Only you can open it, while you are signed in here. It ends when you close it or sign out. After you sign in again, the address is still there, unless you have closed it.",
+  "Only you can open it, while you are signed in here. Pages at the address stop working when you close it here, sign out, or have not used Triple-C itself for 12 hours. After you sign in again, the address is still there, unless you have closed it.",
 ];
 // What makes a program in a container listen where the system does.
 const FOR_DOCKER = [

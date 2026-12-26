@@ -85,7 +85,7 @@ const TESTS = {
     const page = await openPorts(context);
     const looks = () => way.asked.filter(({ method, path }) => method === "GET" && path.endsWith("/ports")).length;
     check(looks() === 1, `the ports were looked up ${looks()} times`);
-    await sees(page, "Only you can open it, while you are signed in here. It ends when you close it or sign out.");
+    await sees(page, "Only you can open it, while you are signed in here. Pages at the address stop working when you close it here, sign out, or have not used Triple-C itself for 12 hours.");
     await sees(page, "A program that listens only inside a Docker container is not seen here.");
     check((await page.getByText("Nothing listens on this system now").count()) === 0, "it says that nothing listens");
     await sees(row(page, 3000), "No address yet.");
