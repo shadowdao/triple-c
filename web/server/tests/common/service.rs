@@ -93,6 +93,7 @@ impl Service {
             let limits = Limits {
                 trusted: mine.config.trusted_proxies.clone(),
                 full: mine.hub.full(),
+                known: triple_c_web::hosts::known(&mine),
                 ..HEADER_TIMEOUT.into()
             };
             let closing = mine.close(both);

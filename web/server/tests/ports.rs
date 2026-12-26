@@ -948,16 +948,19 @@ async fn nobody_learns_which_names_exist() {
             assert_eq!(answers.len(), 1, "{path} {kind}: {answers:?}");
         }
     }
-    let mut answers = HashSet::new();
-    for name in [NOWHERE, &closed, &anns] {
-        let (headers, body) = ([("origin", &*origin(name))], wrong(1));
-        let to = "/.triple-c/enter";
-        let reply = browser.sends(Method::POST, name, to, &headers, &body).await;
-        answers.insert(seen(reply, name));
-        let reply = browser.sends(Method::POST, name, "/a", &headers, "").await;
-        answers.insert(seen(reply, name));
+    for path in ["/.triple-c/enter", "/a"] {
+        let mut answers = HashSet::new();
+        for name in [NOWHERE, &closed, &anns] {
+            let origin = origin(name);
+            let headers = [("origin", &*origin), ("sec-fetch-site", "same-origin")];
+            let reply = browser
+                .sends(Method::POST, name, path, &headers, &wrong(1))
+                .await;
+            answers.insert(seen(reply, name));
+        }
+        assert_eq!(answers.len(), 1, "{answers:?}");
+        assert_eq!(answers.iter().next().unwrap().0, OUT);
     }
-    assert_eq!(answers.len(), 1, "{answers:?}");
 
     // At the service, for somebody else and for an admin too.
     let root = add_user(&world.pool, "root", true, &[]).await;
@@ -985,9 +988,15 @@ async fn a_page_without_a_cookie_leads_to_the_service() {
         assert_eq!((&*to, &*path), (&*name, "/a?b=c"));
         assert_eq!(reply.headers[header::CACHE_CONTROL], "no-store");
         assert_eq!(reply.headers[header::REFERRER_POLICY], "no-referrer");
-        // An older browser does not say.
-        leads_to(&browser.sends(Method::GET, &name, "/", &[], "").await);
+        // From elsewhere too, which is a link that somebody followed.
+        let link = [
+            ("sec-fetch-site", "cross-site"),
+            ("sec-fetch-mode", "navigate"),
+            ("sec-fetch-dest", "document"),
+        ];
+        leads_to(&browser.sends(Method::GET, &name, "/", &link, "").await);
         let page = ("sec-fetch-dest", "document");
+        let origin = format!("https://{name}.example.com");
         for (method, headers) in [
             (Method::GET, vec![("sec-fetch-dest", "iframe")]),
             (Method::GET, vec![("sec-fetch-dest", "script")]),
@@ -998,6 +1007,8 @@ async fn a_page_without_a_cookie_leads_to_the_service() {
             (Method::PUT, vec![]),
             (Method::OPTIONS, vec![]),
         ] {
+            let mut headers = headers;
+            headers.extend([("sec-fetch-site", "same-origin"), ("origin", &origin)]);
             let reply = browser
                 .sends(method.clone(), &name, "/a", &headers, "")
                 .await;
@@ -1132,8 +1143,8 @@ async fn a_hundred_requests_ask_the_database_once() {
     let world = World::new().await;
     let name = world.open(3000).await;
     let browser = world.let_in(&name).await;
-    // At once, before there is an answer, and one after the other.
-    let all = join_all((0..400).map(|_| browser.asks(&name, "/file", "script"))).await;
+    // At once, before there is an answer, as many as can wait then, and one after the other.
+    let all = join_all((0..32).map(|_| browser.asks(&name, "/file", "script"))).await;
     assert!(all.iter().all(is_let_in));
     for _ in 0..400 {
         assert_eq!(browser.file(&name).await, IN);

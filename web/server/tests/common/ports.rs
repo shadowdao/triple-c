@@ -1,21 +1,34 @@
 //! Ports of systems with an address of their own, and browsers there.
 
+use std::future::Future;
 use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
 
 use axum::body::Body;
 use axum::http::{header, Method, Request, StatusCode};
 use axum::Router;
 use chrono::Utc;
+use hyper_util::rt::TokioIo;
+use hyper_util::service::TowerToHyperService;
 use serde_json::{json, Value};
 use sqlx::PgPool;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, DuplexStream};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
+use triple_c_mux::Opener;
+use triple_c_web::agent::AgentToken;
 use triple_c_web::auth::session;
 use triple_c_web::hosts::PortName;
-use triple_c_web::serve::Peer;
-use triple_c_web::systems::SystemId;
+use triple_c_web::hub::Registration;
+use triple_c_web::serve::{serve, Limits, Peer};
+use triple_c_web::systems::{Caller, CredentialId, State, SystemId};
 use triple_c_web::AppState;
 use uuid::Uuid;
 
 use super::enrol::add_system;
+use super::terminals::{Fake, Program, Talk};
 use super::{add_user, send, Client, Reply, COOKIE};
 
 /// The name below which ports have theirs in tests.
@@ -85,12 +98,121 @@ impl World {
         browser
     }
 
+    /// Connects a machine for the system, on which `fake` runs.
+    pub fn connects(&self, fake: &Fake) -> Registration {
+        self.connects_to(super::machine::wire(fake.agent()))
+    }
+
+    pub fn connects_to(&self, opener: Opener) -> Registration {
+        let caller = Caller {
+            owner: self.ann,
+            system: self.system,
+            credential: CredentialId(Uuid::new_v4()),
+            state: State::Active,
+        };
+        let token = AgentToken::new(super::machine::AGENT_TOKEN).unwrap();
+        self.state.hub.register(caller, opener, token).unwrap()
+    }
+
+    /// Serves all of it as the program does, on every address of this machine, with `change`
+    /// to the limits.
+    pub async fn serves(&self, change: impl FnOnce(&mut Limits)) -> Served {
+        let listener = TcpListener::bind("0.0.0.0:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let address = SocketAddr::from(([127, 0, 0, 1], address.port()));
+        let mut limits = Limits::from(Duration::from_secs(60));
+        limits.known = triple_c_web::hosts::known(&self.state);
+        change(&mut limits);
+        let (stop, stopped) = oneshot::channel::<()>();
+        let state = self.state.clone();
+        let server = tokio::spawn(serve(
+            listener,
+            self.router.clone(),
+            async move { drop(stopped.await) },
+            async move { state.close_sockets().await },
+            limits,
+            Duration::from_secs(1),
+        ));
+        Served {
+            address,
+            stop: Some(stop),
+            server,
+        }
+    }
+
     /// Also if the test closed the pool.
     pub async fn finish(self) {
         let options = (*self.pool.connect_options()).clone();
         let pool = PgPool::connect_with(options).await.unwrap();
         super::drop_test_db(pool).await;
     }
+}
+
+/// Ends with the test, or when it is told to.
+pub struct Served {
+    pub address: SocketAddr,
+    pub stop: Option<oneshot::Sender<()>>,
+    pub server: JoinHandle<()>,
+}
+
+impl Served {
+    /// Sends these bytes, and returns all that comes back until the service closes.
+    pub async fn tells(&self, bytes: &[u8]) -> String {
+        let mut stream = TcpStream::connect(self.address).await.unwrap();
+        // It may be refused before it was read.
+        let _ = stream.write_all(bytes).await;
+        let mut answer = Vec::new();
+        let _ = super::machine::soon(stream.read_to_end(&mut answer)).await;
+        String::from_utf8_lossy(&answer).into_owned()
+    }
+}
+
+impl Drop for Served {
+    fn drop(&mut self) {
+        self.server.abort();
+    }
+}
+
+/// A program that is this router.
+pub fn app(router: Router) -> Talk {
+    talk(move |stream| {
+        let service = TowerToHyperService::new(router.clone());
+        async move {
+            let _ = hyper::server::conn::http1::Builder::new()
+                .serve_connection(TokioIo::new(stream), service)
+                .with_upgrades()
+                .await;
+        }
+    })
+}
+
+/// A program that does this with each connection.
+pub fn talk<F>(does: impl Fn(DuplexStream) -> F + Send + Sync + 'static) -> Talk
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    Arc::new(move |stream| Box::pin(does(stream)))
+}
+
+/// Has this program listen on `port` of 127.0.0.1.
+pub fn runs(fake: &Fake, port: u16, talk: Talk) {
+    let program = Program {
+        talks: Some(talk),
+        ..Program::default()
+    };
+    fake.run_program(false, port, program);
+}
+
+/// Reads a head as it was sent, up to its empty line.
+pub async fn head(stream: &mut (impl AsyncRead + Unpin)) -> String {
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") {
+        match stream.read_u8().await {
+            Ok(byte) => head.push(byte),
+            Err(_) => break,
+        }
+    }
+    String::from_utf8_lossy(&head).into_owned()
 }
 
 /// What asks at the address of a port, with its cookies.
@@ -174,10 +296,20 @@ impl Browser {
         .await
     }
 
-    /// Asks for `path` as `kind`: `document` is a page of its own.
+    /// Asks for `path` from a page there, as `kind`: `document` is a page of its own.
     pub async fn asks(&self, name: &str, path: &str, kind: &str) -> Reply {
-        let headers = [("sec-fetch-dest", kind)];
+        let headers = [("sec-fetch-site", "same-origin"), ("sec-fetch-dest", kind)];
         self.sends(Method::GET, name, path, &headers, "").await
+    }
+
+    /// A request that a page at the port called `name` makes, for a connection of its own.
+    pub fn head(&self, name: &str, line: &str, more: &str) -> String {
+        let cookie = format!("{PORT}={}", self.token());
+        format!(
+            "{line} HTTP/1.1\r\nHost: {name}.example.com\r\nCookie: {cookie}\r\n\
+             Origin: https://{name}.example.com\r\nSec-Fetch-Site: same-origin\r\n\
+             Sec-Fetch-Dest: empty\r\n{more}\r\n"
+        )
     }
 
     /// What a script at the port gets for a file.

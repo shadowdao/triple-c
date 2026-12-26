@@ -12,8 +12,8 @@ use triple_c_web::crypto::{self, Sealer};
 use triple_c_web::jobs::JobTiming;
 use triple_c_web::machines::{leftover, MachineWork};
 use triple_c_web::{
-    activity, db, jobs, log, notes, platforms, ports, push, reconcile, reports, routes, serve,
-    AppState,
+    activity, db, hosts, jobs, log, notes, platforms, ports, push, reconcile, reports, routes,
+    serve, AppState,
 };
 
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
@@ -94,6 +94,7 @@ async fn run() -> Result<(), String> {
     let limits = serve::Limits {
         trusted: state.config.trusted_proxies.clone(),
         full: state.hub.full(),
+        known: hosts::known(&state),
         ..HEADER_TIMEOUT.into()
     };
     let closing = state.close(both);

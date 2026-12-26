@@ -369,9 +369,21 @@ async fn no_route_of_the_service_answers_at_a_ports_name() {
     asked.extend([(Method::GET, "/nowhere"), (Method::OPTIONS, "*")].map(|(m, p)| (m, p.into())));
     for (method, path) in asked {
         for client in [&admin, &program] {
-            let reply = client.send(method.clone(), &path, None).await;
+            let mut request = client.request(method.clone(), &path);
+            let headers = request.headers_mut().unwrap();
+            // As a page there would ask, or whatever is no browser and says the same.
+            headers.insert(
+                header::ORIGIN,
+                format!("https://{AT_A_PORT}").parse().unwrap(),
+            );
+            headers.insert("sec-fetch-site", "same-origin".parse().unwrap());
+            let reply = send(&router, request.body(Body::empty()).unwrap()).await;
             let case = format!("{method} {path}");
             is_sealed(&reply, &case);
+            if path == "*" {
+                assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{case}");
+                continue;
+            }
             if method == Method::GET {
                 // A page could be there, for whoever is let in.
                 let (name, _, there) = leads_to(&reply);
@@ -386,9 +398,6 @@ async fn no_route_of_the_service_answers_at_a_ports_name() {
             }
             assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "{case}");
             assert!(!reply.headers.contains_key(header::SET_COOKIE), "{case}");
-            // The server adds it where the router does not, as for "*".
-            let mut reply = reply;
-            reply.headers.remove(header::CONTENT_LENGTH);
             let mut headers: Vec<_> = reply.headers.iter().map(|h| format!("{h:?}")).collect();
             headers.sort();
             answers.insert((headers, reply.body));
@@ -510,6 +519,7 @@ async fn plain_http_leads_to_the_same_name() {
             .header(header::HOST, host)
             .header(header::ORIGIN, format!("https://{host}"))
             .header(header::COOKIE, format!("{COOKIE}=any"))
+            .header("sec-fetch-site", "same-origin")
             .header("x-forwarded-proto", proto);
         send(router, request.body(Body::empty()).unwrap()).await
     };

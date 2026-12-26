@@ -81,6 +81,8 @@ pub struct AppState {
     pub notes_room: Arc<notes::Room>,
     /// Who was let in at ports of systems.
     pub ports: Arc<ports::Admissions>,
+    /// Where their programs listen.
+    pub programs: Arc<ports::programs::Programs>,
     /// Connections refused since [`routes::report_refused_connections`] last
     /// looked.
     pub refused_connections: Arc<AtomicU64>,
@@ -145,6 +147,7 @@ impl AppState {
             notes_limit: Arc::default(),
             notes_room: Arc::default(),
             ports: Arc::default(),
+            programs: Arc::default(),
             refused_connections: Arc::default(),
             body_timeout: BODY_TIMEOUT,
             bodies: Arc::default(),

@@ -40,6 +40,7 @@ use crate::systems::{self, System, SystemId};
 
 mod admissions;
 pub mod pass;
+pub mod programs;
 pub mod rules;
 
 pub use admissions::{Admissions, Admitted, NotAdmitted};

@@ -6,6 +6,7 @@
 //! cannot choose, and never a header such as `X-Forwarded-Host`, which anybody can send.
 
 use std::fmt;
+use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use axum::extract::{Request, State};
@@ -20,6 +21,7 @@ use crate::config::Config;
 use crate::error::ApiError;
 use crate::ports;
 use crate::routes;
+use crate::serve::Known;
 use crate::AppState;
 
 /// How many characters the name of a port has: 130 random bits.
@@ -229,6 +231,21 @@ fn host_in(given: &[u8]) -> Option<String> {
     (is_host && is_port).then(|| host.to_ascii_lowercase())
 }
 
+/// Whether a request is to a port and brings a cookie that was good there within the hour,
+/// for [`crate::serve::Limits::known`]: a page asks for hundreds of files at once. That lets
+/// nobody in.
+pub fn known(state: &AppState) -> Option<Known> {
+    state.config.ports_domain.as_ref()?;
+    let state = state.clone();
+    Some(Arc::new(move |request| {
+        let headers = request.headers();
+        match called(&state.config, request.uri(), headers) {
+            Called::Port(name) => state.ports.knows(&state, &name, headers).is_some(),
+            _ => false,
+        }
+    }))
+}
+
 /// `service` for whoever calls the service, and for all others what is theirs.
 pub(crate) fn router(state: AppState, service: Router) -> Router {
     if state.config.ports_domain.is_none() {
@@ -257,7 +274,8 @@ async fn sort(State(state): State<AppState>, request: Request, next: Next) -> Re
             Some(domain) if routes::came_in_the_clear(&state, &request) => {
                 routes::to_https(&domain.origin(&name), &request)
             }
-            _ => ports::pass::answer(state.clone(), name, request).await,
+            // What the program answers there is not the service's own.
+            _ => return ports::pass::answer(state, name, request).await,
         },
     };
     sealed(answer, is_secure(&config.public_url))
@@ -265,7 +283,7 @@ async fn sort(State(state): State<AppState>, request: Request, next: Next) -> Re
 
 /// An answer of the service's own at a name that is not its own: nobody keeps it, no
 /// other page can use it, and it can do nothing but ask its own address.
-fn sealed(mut answer: Response, is_https: bool) -> Response {
+pub(crate) fn sealed(mut answer: Response, is_https: bool) -> Response {
     let headers = answer.headers_mut();
     for (name, value) in [
         (header::CONTENT_SECURITY_POLICY, POLICY),
