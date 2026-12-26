@@ -733,9 +733,12 @@ function openEmptyTab(name) {
   };
 }
 
-// That a terminal has no shared memory is said once in a tab: it works all the same,
-// and the next one has the same reason. In the tab's own storage it outlasts reloading.
-const MEMORY_SAID = "memory-said";
+// That a terminal has no shared memory is said once in a tab for each system and
+// reason: it works all the same. In the tab's own storage it outlasts reloading. It is
+// only noted once it is shown.
+const memorySaid = (system, why) => `memory-said:${system}:${why}`;
+const isNewsOfMemory = (system, why) => !sessionStorage.getItem(memorySaid(system, why));
+const noteMemorySaid = (system, why) => sessionStorage.setItem(memorySaid(system, why), "yes");
 // What is still to be said where terminals of a system are created, once somebody
 // comes back from the one that is shown here.
 const toSay = new Map();
@@ -759,7 +762,9 @@ function addCreation(place, path, system, load, latest) {
     offerBackends();
     mode.load(ofSystem);
   });
-  const without = added(place, "p", toSay.get(system.id) ?? "", "problem");
+  const unsaid = toSay.get(system.id);
+  const without = added(place, "p", unsaid?.text ?? "", "problem");
+  if (unsaid) noteMemorySaid(system.id, unsaid.why);
   toSay.delete(system.id);
   without.role = "alert";
   form.className = "new-terminal";
@@ -831,18 +836,18 @@ function addCreation(place, path, system, load, latest) {
       // Not if the user has gone somewhere else meanwhile.
       if (listing !== mine) return;
       if (!created) return askToSignIn(problem);
-      const isNews = memory_problem && !sessionStorage.getItem(MEMORY_SAID);
+      const isNews = memory_problem && isNewsOfMemory(system.id, memory_problem);
       const forgets = isNews ? `"${name}" was created, but without the shared memory: ${memory_problem}.` : "";
-      if (isNews) sessionStorage.setItem(MEMORY_SAID, "yes");
       if (isFine && !hasTab && !hasDraft()) {
         const part = partOf(system.id, created.id);
-        if (forgets) toSay.set(system.id, forgets);
+        if (forgets) toSay.set(system.id, { text: forgets, why: memory_problem });
         history.pushState(null, "", `#${part}`);
         return openTerminal({ id: created.id, kind, name, backend: nameOfBackend, system });
       }
       await load();
       form.reset();
       show(false);
+      if (isNews) noteMemorySaid(system.id, memory_problem);
       // In the terminal nobody would read it.
       without.textContent = [
         git_problem && `"${name}" was created, but without your git secrets: ${git_problem}.`,
