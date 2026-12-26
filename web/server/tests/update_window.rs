@@ -326,6 +326,13 @@ async fn moving_the_window_moves_no_deadline() {
         last(&db, since, &moved, "2027-03-08T05:10:00Z").await.0,
         "03-09 03:10"
     );
+    // Turns that were calculated a while ago, and are over.
+    let nightly = window(&db, DAILY, "03:00", 120, "UTC").await;
+    let old = turns(&db, &[nightly], at(since), at("2027-03-08T12:00:00Z"))
+        .await
+        .unwrap();
+    let after = last_turn(at(since), &old, at("2027-03-08T05:00:00Z"));
+    assert_eq!(after.starts_at, at("2027-03-08T03:10:00Z"));
     // To an earlier time it can be moved.
     let friday = window(&db, MONDAY << 4, "14:00", 120, "UTC").await;
     assert_eq!(
