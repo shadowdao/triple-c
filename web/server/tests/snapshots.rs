@@ -556,3 +556,41 @@ async fn one_that_was_removed_in_proxmox_is_forgotten_when_another_is_taken() {
     assert_eq!(all, expected);
     site.finish().await;
 }
+
+/// Nothing is listed yet, and right after that the task ends well: then there is one, so
+/// its row has to stay.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_that_comes_while_the_job_ends_is_not_forgotten() {
+    let site = Site::new().await;
+    let system = site.created("box").await;
+    let lists = |call: &str| call.starts_with("GET ") && call.trim_end().ends_with("/snapshot");
+    site.proxmox.next_task_waits_for("/qemu/8200/snapshot");
+    site.proxmox.on_first(
+        |call| call.contains("/snapshot description="),
+        move |proxmox, _| {
+            // The job gives up, though nothing is wrong with its task.
+            proxmox.refuse("/tasks/UPID", 1_000_000);
+            proxmox.on_first(lists, |proxmox, n| {
+                proxmox.recover();
+                proxmox.meanwhile(n + 1, |proxmox| {
+                    let is_complete = || {
+                        let all = proxmox.snapshots(FIRST);
+                        all.len() == 1 && all.values().all(|one| !one.contains_key("snapstate"))
+                    };
+                    let start = std::time::Instant::now();
+                    tokio::task::block_in_place(|| {
+                        while !is_complete() && start.elapsed() < Duration::from_secs(30) {
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                    });
+                });
+            });
+        },
+    );
+    let (id, ended) = takes(&site, system).await;
+    failed(ended);
+    let states = states(&site, system).await;
+    assert_eq!(states.len(), 1);
+    assert_eq!(states[0].0, id);
+    site.finish().await;
+}

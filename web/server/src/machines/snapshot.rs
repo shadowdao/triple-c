@@ -405,6 +405,19 @@ impl MachineWork {
         }
         let machine = self.machine(job.system).await?;
         let Place { proxmox, expected } = self.place(&machine).await?;
+        // Before the list, or the task could do its work in between.
+        let has_ended = match asked(job) {
+            Asked {
+                was_refused: true, ..
+            } => true,
+            Asked {
+                upid: Some(task), ..
+            } => {
+                let ended = proxmox.task_if_known(&expected.node, &task).await;
+                matches!(ended, Ok(Some(TaskState::Ok | TaskState::Failed { .. })))
+            }
+            _ => false,
+        };
         let found = match proxmox.prove(&expected, Marks::Tags).await {
             Ok(owned) => {
                 if let Some(lock) = &owned.config().lock {
@@ -424,18 +437,6 @@ impl MachineWork {
                 return Err(StepError::Retry(error.to_string()))
             }
             Err(_) => None,
-        };
-        let has_ended = match asked(job) {
-            Asked {
-                was_refused: true, ..
-            } => true,
-            Asked {
-                upid: Some(task), ..
-            } => {
-                let ended = proxmox.task_if_known(&expected.node, &task).await;
-                matches!(ended, Ok(Some(TaskState::Ok | TaskState::Failed { .. })))
-            }
-            _ => false,
         };
         let mut tx = self.begin().await?;
         let saved = match listed {
