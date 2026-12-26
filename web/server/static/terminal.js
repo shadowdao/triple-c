@@ -733,6 +733,13 @@ function openEmptyTab(name) {
   };
 }
 
+// That a terminal has no shared memory is said once in a tab: it works all the same,
+// and the next one has the same reason. In the tab's own storage it outlasts reloading.
+const MEMORY_SAID = "memory-said";
+// What is still to be said where terminals of a system are created, once somebody
+// comes back from the one that is shown here.
+const toSay = new Map();
+
 // A button, and the form it opens.
 function addCreation(place, path, system, load, latest) {
   const ofSystem = path.replace(/\/terminals$/, "");
@@ -752,7 +759,8 @@ function addCreation(place, path, system, load, latest) {
     offerBackends();
     mode.load(ofSystem);
   });
-  const without = added(place, "p", "", "problem");
+  const without = added(place, "p", toSay.get(system.id) ?? "", "problem");
+  toSay.delete(system.id);
   without.role = "alert";
   form.className = "new-terminal";
   form.hidden = true;
@@ -813,7 +821,7 @@ function addCreation(place, path, system, load, latest) {
     try {
       const created = await change("POST", path, wanted);
       const { git_problem, backend_problem, settings_problem, memory_problem } = created ?? {};
-      const isFine = created && !git_problem && !backend_problem && !settings_problem && !memory_problem;
+      const isFine = created && !git_problem && !backend_problem && !settings_problem;
       const hasTab = tab !== null;
       if (isFine && tab) {
         tab.show(partOf(system.id, created.id));
@@ -823,8 +831,12 @@ function addCreation(place, path, system, load, latest) {
       // Not if the user has gone somewhere else meanwhile.
       if (listing !== mine) return;
       if (!created) return askToSignIn(problem);
+      const isNews = memory_problem && !sessionStorage.getItem(MEMORY_SAID);
+      const forgets = isNews ? `"${name}" was created, but without the shared memory: ${memory_problem}.` : "";
+      if (isNews) sessionStorage.setItem(MEMORY_SAID, "yes");
       if (isFine && !hasTab && !hasDraft()) {
         const part = partOf(system.id, created.id);
+        if (forgets) toSay.set(system.id, forgets);
         history.pushState(null, "", `#${part}`);
         return openTerminal({ id: created.id, kind, name, backend: nameOfBackend, system });
       }
@@ -837,8 +849,7 @@ function addCreation(place, path, system, load, latest) {
         backend_problem &&
           `"${name}" was created, but without its backend: ${backend_problem}. If you start claude in it, ${ANY_LOGIN}.`,
         settings_problem && `"${name}" was created, but not all settings are in place: ${settings_problem}.`,
-        memory_problem &&
-          `"${name}" was created, but without the shared memory: ${memory_problem}. This is not said any more once the shared memory is off for this system.`,
+        forgets,
       ]
         .filter(Boolean)
         .join(" ");

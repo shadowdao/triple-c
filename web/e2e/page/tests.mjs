@@ -4458,9 +4458,18 @@ const TESTS = {
       asked.method === "POST" && asked.path === path
         ? (text) => JSON.stringify({ ...JSON.parse(text), memory_problem: servers })
         : undefined;
+    // Without the shared memory it opens all the same. That is said in the list, once.
+    const forgets = (name) => page.getByText(`"${name}" was created, but without the shared memory: ${servers}.`);
     await openForm();
     await make("forgetful");
-    await sees(page, `"forgetful" was created, but without the shared memory: ${servers}.`);
+    await back("forgetful");
+    await forgets("forgetful").waitFor();
+    await page.reload();
+    await openForm();
+    await make("forgetful again");
+    await back("forgetful again");
+    await button(page, "New terminal").waitFor();
+    check((await page.getByText("without the shared memory").count()) === 0, "it is said twice");
     // Without an answer about the settings it opens as it is set.
     way.meddle = (asked) => (asked.path.endsWith("/settings") ? "lose" : undefined);
     await page.reload();
@@ -5683,6 +5692,25 @@ const TESTS = {
         : undefined;
     await isClosed(await submit());
     await sees(page, '"second" was created, but without your git secrets: it is not there.');
+    // It works without the shared memory, which is said here, and only once.
+    way.meddle = ({ method, path: asked }) =>
+      method === "POST" && asked === path
+        ? (text) => JSON.stringify({ ...JSON.parse(text), memory_problem: "it has <b>others</b>" })
+        : undefined;
+    for (const [name, isSaid] of [
+      ["forgetful", 1],
+      ["forgetful again", 0],
+    ]) {
+      await fill(name);
+      const other = await submit();
+      await isAt(other, name);
+      await isAttached(other);
+      await page.getByRole("link", { name: `${name} Shell`, exact: true }).waitFor();
+      await until("the form is closed", async () => !(await nameField(page).isVisible()));
+      const said = page.getByText(`"${name}" was created, but without the shared memory: it has <b>others</b>.`);
+      check((await said.count()) === isSaid, `${name}: it is said ${await said.count()} times`);
+      await other.close();
+    }
     way.meddle = ({ method, path: asked }) => (method === "POST" && asked === path ? { status: 401 } : undefined);
     await fill("third");
     await isClosed(await submit());
