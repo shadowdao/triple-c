@@ -160,7 +160,7 @@ def main():
     print("        told:", said["told"][0])
     set_memory("off")
     said = one.does("say", a, tool("search_notes", words="build"))
-    is_true("off: nothing is read", said["told"][1] and note not in said["told"][0], said)
+    is_true("off: nothing is read, and the model is told why", said["told"][1] and "switched off in the settings" in said["told"][0] and note not in said["told"][0], said)
     print("        told:", said["told"][0])
     is_true("and claude goes on", one.does("say", a, "hello").get("ms") is not None)
     without = one.open()

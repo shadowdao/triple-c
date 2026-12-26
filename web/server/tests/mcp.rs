@@ -749,7 +749,7 @@ async fn whether_an_agent_may_write_is_asked_when_it_does() {
         if route.access == Access::Terminal {
             let before = |mut request: Request<Body>| async {
                 let terminal = request.extensions_mut().get_mut::<CurrentTerminal>();
-                terminal.unwrap().may_write = false;
+                terminal.unwrap().may = SharedMemory::Off;
                 request
             };
             route.handler = route.handler.layer(map_request(before));
@@ -792,6 +792,7 @@ async fn set_for_everybody(pool: &PgPool, what: Option<SharedMemory>, is_enforce
 }
 
 const READ_ONLY: &str = "The shared memory is set to reading only for this system.";
+const OFF: &str = "The shared memory is switched off in the settings of Triple-C.";
 
 #[tokio::test]
 async fn what_is_set_counts_at_each_request() {
@@ -808,8 +809,8 @@ async fn what_is_set_counts_at_each_request() {
         let new = json!({ "title": format!("Note {n}"), "text": "text" });
         let written = agent.call("write_note", new).await;
         if what == Off {
-            assert_refused(&read, why);
-            return assert_refused(&written, why);
+            assert_eq!(told(&read).refused(), OFF, "{why}");
+            return assert_eq!(told(&written).refused(), OFF, "{why}");
         }
         told(&read).done();
         match what {
@@ -856,6 +857,61 @@ async fn what_is_set_counts_at_each_request() {
     common::drop_test_db(pool).await;
 }
 
+/// Claude is told why, and nothing else: no answer differs by what notes there are.
+#[tokio::test]
+async fn while_it_is_off_each_tool_says_so_and_nothing_of_the_notes() {
+    let (pool, router) = service().await;
+    let ann = add_user(&pool, "ann", false, &[]).await;
+    let agent = Agent::new(&router, &pool, ann).await;
+    let id = agent.write("Marker", "marker").await;
+    let hello = json!({ "protocolVersion": "2025-11-25", "capabilities": {} });
+    let asks = [
+        ("initialize", hello),
+        ("ping", json!({})),
+        ("tools/list", json!({})),
+    ];
+    let mut before = Vec::new();
+    for (method, params) in &asks {
+        before.push(agent.ask(method, params.clone()).await.json());
+    }
+    set(&pool, Whose::User(ann), Some(SharedMemory::Off)).await;
+    for ((method, params), before) in asks.iter().zip(before) {
+        let reply = agent.ask(method, params.clone()).await;
+        assert_served(&reply);
+        assert_eq!(reply.json()["result"], before["result"], "{method}");
+    }
+    for (tool, arguments) in [
+        ("search_notes", json!({ "words": "marker" })),
+        ("search_notes", json!({})),
+        ("read_note", json!({ "id": id })),
+        ("read_note", json!({ "id": Uuid::nil() })),
+        ("read_note", json!({ "wrong": 1 })),
+        ("write_note", json!({ "title": "Marker", "text": "new" })),
+        (
+            "change_note",
+            json!({ "id": id, "old": "marker", "new": "new" }),
+        ),
+        ("delete_note", json!({ "id": id, "version": 1 })),
+        ("propose_note", json!({ "id": id, "team": "dev" })),
+    ] {
+        assert_eq!(agent.tool(tool, arguments).await.refused(), OFF, "{tool}");
+    }
+
+    // One that does not count is refused all the same.
+    sqlx::query("UPDATE terminal_credentials SET made_at = now() - interval '31 days'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_refused(&ping(&agent).await, "too old");
+    sqlx::query("DELETE FROM terminal_credentials")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_refused(&ping(&agent).await, "withdrawn");
+
+    common::drop_test_db(pool).await;
+}
+
 /// Or a few busy terminals would use up what everybody's new ones need.
 #[tokio::test]
 async fn a_memory_that_is_off_is_no_wrong_credential() {
@@ -866,7 +922,7 @@ async fn a_memory_that_is_off_is_no_wrong_credential() {
     // More than the 30 wrong ones that an address may have.
     for _ in 0..40 {
         let agent = Agent::on(&router, &pool, ann, system, Utc::now()).await;
-        assert_refused(&ping(&agent).await, "off");
+        assert_served(&ping(&agent).await);
     }
     assert_served(&ping(&Agent::new(&router, &pool, ann).await).await);
 
@@ -922,7 +978,7 @@ async fn what_is_set_while_a_request_arrives_counts_for_it() {
         };
         let (reply, ()) = tokio::join!(agent.send(Body::new(body)), change);
         match what {
-            SharedMemory::Off => assert_refused(&reply, "off"),
+            SharedMemory::Off => assert_eq!(told(&reply).refused(), OFF),
             _ => assert_eq!(told(&reply).refused(), READ_ONLY),
         }
     }

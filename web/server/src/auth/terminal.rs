@@ -68,8 +68,9 @@ pub struct CurrentTerminal {
     pub system_name: String,
     /// Whose system it is, and whose notes the agent works with.
     pub owner: Uuid,
-    /// Or only read.
-    pub may_write: bool,
+    /// What is set for its system. If that is off, the credential still counts: its
+    /// Claude is told why nothing can be done, and not that the credential is wrong.
+    pub may: SharedMemory,
     /// What the database knows the credential by.
     hash: Vec<u8>,
 }
@@ -125,12 +126,11 @@ pub(super) async fn admit(
         let found = find(&mut work.tx, &hash(credential.expose()), false, Utc::now()).await;
         let limit = &state.agent_limit;
         let found = found.map_err(notes::busy_or)?;
-        // Nobody tried one that is wrong only because the memory was turned off.
         match found {
-            Found::Counts(_) | Found::TurnedOff => limit.is_good(key, Instant::now()),
-            Found::Nothing => limit.failed(address, key, Instant::now()),
+            Some(_) => limit.is_good(key, Instant::now()),
+            None => limit.failed(address, key, Instant::now()),
         }
-        found.counts()
+        found.ok_or(ApiError::Unauthenticated)
     })
     .await
 }
@@ -153,7 +153,8 @@ impl CurrentTerminal {
                 .await
                 .context("cannot hold the owner of a terminal")?;
         }
-        find(tx, &self.hash, for_change, now).await?.counts()
+        let found = find(tx, &self.hash, for_change, now).await?;
+        found.ok_or(ApiError::Unauthenticated)
     }
 }
 
@@ -165,32 +166,14 @@ struct Row {
     owner_id: Uuid,
 }
 
-/// What there is to a credential.
-enum Found {
-    Counts(CurrentTerminal),
-    /// It would, but the shared memory is off for its system.
-    TurnedOff,
-    Nothing,
-}
-
-impl Found {
-    fn counts(self) -> Result<CurrentTerminal, ApiError> {
-        match self {
-            Found::Counts(terminal) => Ok(terminal),
-            Found::TurnedOff | Found::Nothing => Err(ApiError::Unauthenticated),
-        }
-    }
-}
-
 /// The terminal of a credential that counts: it was not withdrawn and is not too old,
-/// its system still belongs to whom it did, they are not blocked, and the shared memory
-/// is not turned off.
+/// its system still belongs to whom it did, and they are not blocked.
 async fn find(
     tx: &mut Transaction<'_, Postgres>,
     hash: &[u8],
     holds: bool,
     now: DateTime<Utc>,
-) -> Result<Found> {
+) -> Result<Option<CurrentTerminal>> {
     macro_rules! counting {
         ($lock:literal) => {
             concat!(
@@ -214,20 +197,15 @@ async fn find(
         .await
         .context("cannot look up the credential of a terminal")?;
     let Some(row) = row else {
-        return Ok(Found::Nothing);
+        return Ok(None);
     };
     let levels = settings::find(&mut **tx, Some(row.owner_id), Some(row.system_id)).await?;
-    let may_write = match levels.effective().shared_memory() {
-        SharedMemory::Off => return Ok(Found::TurnedOff),
-        SharedMemory::Read => false,
-        SharedMemory::Write => true,
-    };
-    Ok(Found::Counts(CurrentTerminal {
+    Ok(Some(CurrentTerminal {
         terminal: TerminalId(row.terminal),
         system: row.system_id,
         system_name: row.system_name,
         owner: row.owner_id,
-        may_write,
+        may: levels.effective().shared_memory(),
         hash: hash.to_vec(),
     }))
 }
@@ -351,7 +329,7 @@ mod tests {
             system: SystemId(Uuid::nil()),
             system_name: "marker".into(),
             owner: Uuid::nil(),
-            may_write: true,
+            may: SharedMemory::Write,
             hash: vec![77; 32],
         };
         let debug = format!("{terminal:?}");

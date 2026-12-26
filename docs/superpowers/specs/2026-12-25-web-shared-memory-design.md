@@ -47,8 +47,10 @@ system, each costs 1.6 MiB, and the other direction needs a new protocol and new
 Each request asks the database whether it still counts. It does not once
 
 - the terminal was ended, or was seen to have ended by itself, or its machine was seen turned off, or 30 days have passed (mine),
-- the system was deleted or belongs to somebody else, or the owner is blocked,
-- the setting is off. The answer is then 401 as well, but it does not count as a wrong credential: the terminal cannot know, and its attempts must not shut out others.
+- the system was deleted or belongs to somebody else, or the owner is blocked.
+
+That is a 401. **While the setting is off the credential still counts**, since Claude Code would tell its model at a 401 that the credential is wrong. Connecting and the list of tools work as usual, and every tool
+answers only that the shared memory is switched off in the settings of Triple-C. No answer then says anything of the notes, not even how many there are.
 
 It is in the terminal's environment, so **every program in that terminal can use it**, as with secrets. Whoever gets into one system of a person can read all their notes and their teams'. For a system that should
 not, the setting can be off there.

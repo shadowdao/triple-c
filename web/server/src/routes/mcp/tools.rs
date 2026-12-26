@@ -14,6 +14,7 @@ use uuid::Uuid;
 use crate::auth::CurrentTerminal;
 use crate::error::ApiError;
 use crate::notes::{self, Author, Change, Done, NoSearch, Note, Refused};
+use crate::settings::SharedMemory;
 use crate::AppState;
 
 /// Claude Code shows its model these and the names of the tools, and cuts them after
@@ -252,6 +253,9 @@ fn read_call(name: &str, arguments: Option<&RawValue>) -> Result<Tool, Unclear> 
     })
 }
 
+const OFF: &str = "The shared memory is switched off in the settings of Triple-C.";
+const READ_ONLY: &str = "The shared memory is set to reading only for this system.";
+
 /// Does what an agent asks for, and gives the result as MCP has it. `None` if there is
 /// no such tool.
 pub(super) async fn call(
@@ -263,6 +267,9 @@ pub(super) async fn call(
     let tool = match read_call(name, arguments) {
         Ok(tool) => tool,
         Err(Unclear::NoTool) => return Ok(None),
+        Err(Unclear::Arguments(_)) if terminal.may == SharedMemory::Off => {
+            return Ok(Some(refused(OFF)))
+        }
         Err(Unclear::Arguments(takes)) => return Ok(Some(refused(takes))),
     };
     let limit = &state.notes_limit;
@@ -277,10 +284,10 @@ pub(super) async fn call(
     let terminal = terminal.again(&mut work.tx, tool.is_change, now).await;
     let terminal = terminal.map_err(notes::busy_or)?;
     // As it is now, and not as it was when the request came.
-    if tool.is_change && !terminal.may_write {
-        return Ok(Some(refused(
-            "The shared memory is set to reading only for this system.",
-        )));
+    match terminal.may {
+        SharedMemory::Off => return Ok(Some(refused(OFF))),
+        SharedMemory::Read if tool.is_change => return Ok(Some(refused(READ_ONLY))),
+        SharedMemory::Read | SharedMemory::Write => {}
     }
     match work_on(&mut work, &terminal, tool.call, now).await {
         Ok(said) => {

@@ -30,7 +30,7 @@ Migration `0019_notes.sql`:
 
 - `initialize` (`2025-11-25`, or `2025-06-18` if asked for), `notifications/*` (202), `ping`, `tools/list`, `tools/call`. Everything else is JSON-RPC error -32601, `server/discover` too: Claude Code 2.1.358 asks for that first and then falls
   back to `initialize`. Lists of requests are refused. No `Mcp-Session-Id`. `Cache-Control: no-store`, `Connection: close`.
-- What a tool refuses is a result with `isError` and a sentence that says what to do. HTTP 401 only for the credential, 429 and 503 with `Retry-After`.
+- What a tool refuses is a result with `isError` and a sentence that says what to do. HTTP 401 only for the credential, also not while the setting is off: then each tool refuses with that reason and nothing of the notes, 429 and 503 with `Retry-After`.
 - Order: credential, place for the owner (2), place in all (8), rate, body (within 5 seconds), work. Each place is waited for up to 2 seconds. Every use of the database, the credential's too, takes one of 2 places there and has a
   `statement_timeout` of 2 seconds. A person has at most one of the 2; only looking up a credential, before it is known whose it is, does not count there.
 - Work that began goes on to its end if the client goes away, and holds its places until then: the database works on in any case. So a change can be saved without its agent knowing, and sending it again does no harm.
