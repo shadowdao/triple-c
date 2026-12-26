@@ -127,28 +127,36 @@ The image is there already, so nothing is pulled. The socket is named, so `DOCKE
 
 | Verb | |
 |---|---|
-| `check` | Reads what is installed, and how the last run ended. Changes nothing |
-| `prepare` | Fetches lists, makes room, downloads the packages. Installs nothing, disturbs nobody |
-| `run ID, begin within N seconds` | Starts the update as a unit of systemd (`systemd-run`), and returns. The same ID a second time starts nothing new |
-| `cancel ID` | Calls it off if installing has not begun. Answers `cancelled` or `begun` |
+| `check` | Reads what is installed, and how the last run ended. Installs nothing |
+| `state` | Only the run, the boot id and the VM's clock. For asking every few seconds |
+| `prepare` | Starts a unit of systemd that fetches lists and downloads the packages, and returns. Installs nothing, disturbs nobody. A second one joins the first. `state` says whether it still works |
+| `run ID, boot id, time` | Starts the update as a unit (`systemd-run`), and returns. The same ID a second time starts nothing new |
+| `cancel ID` | Calls it off if installing has not begun. Answers `cancelled` or `installing` |
+
+Everything that takes long is a unit, because a command of the service may take 60 seconds only.
 
 ### It can be called off until it begins
 
-**Installing begins within the time given, or never.** Beginning and calling off take the same lock on a file, so exactly one of them wins, and the answer is always clear. The time runs on the VM's clock since its start, so a changed clock does not matter. A run that had not begun when the VM went off is over.
+**Installing begins before the time given, or never.** Beginning and calling off take the same lock on a file, so exactly one of them wins, and the answer is always clear.
+
+- **The time is a moment, not a number of seconds from the call on**: the VM's clock since its start (`CLOCK_BOOTTIME`, which nobody can set), together with the boot id. So a `run` that hangs somewhere and arrives late does not begin.
+- **`cancel` of an ID that the kit does not know yet is remembered**, the last 20 of them. A `run` with it that arrives afterwards does not begin.
+- A run that had not begun when the VM went off is over.
+- If the VM shuts down, a run that has not begun does not begin, and one that has is given 15 minutes to finish.
 
 **Once installing has begun, nobody interrupts it**, whatever the clock says. So:
 
-- the service opens the door only after `cancelled`, or after the run has ended;
+- the service opens the door only after `cancelled`, or after the run has ended. If `cancel` gets no answer and a `run` was sent, it may have begun: the door stays closed, and the job goes to `back`;
 - a job never ends while the kit may still install. Only then may a snapshot, a stop or a rebuild begin.
 
 ### Preparing
 
-1. **Room.** 2 GB free on the system disk, and 300 MB on `/boot` if that is a disk of its own. Kernels are removed that are neither the running nor the newest one nor the one that is started by default, and the kit's own old downloads. Nothing else is ever removed. If that is not enough: `no_room`.
+1. **Room.** 2 GB free on the system disk, and 300 MB on `/boot` if that is a disk of its own, otherwise `no_room`. Old kernels are removed after each update that went well: those that `apt` itself would remove, which are never the running one or the newest. Nothing else is ever removed.
 2. **Lists**, then **packages, into a directory of the kit's own** (`Dir::Cache::archives`), so nobody else empties it. This takes at most 10 minutes. Without internet: `no_network`.
 
 Until here nobody has noticed anything. If it fails, no terminal was ended for nothing.
 
-**Locks.** Ubuntu's own timers often run right after a start. `DPkg::Lock::Timeout` waits only for dpkg's lock, but not for that of the lists, and `dpkg --configure -a` does not wait at all (tried by the check). So the kit repeats these itself until its time is over. The third lock, that of the downloads, does not concern it with a directory of its own (tried).
+**Locks.** Ubuntu's own timers often run right after a start. `DPkg::Lock::Timeout` waits only for dpkg's lock, but not for that of the lists, and `dpkg --configure -a` does not wait at all (tried by the check). So the kit repeats these itself until its time is over. Whoever holds the lock in the workspace does not keep the VM from its update: after half of the time the kit goes on without the workspace, and says `locked`. The third lock, that of the downloads, does not concern it with a directory of its own (tried).
 
 ### Installing
 
@@ -157,11 +165,13 @@ Until here nobody has noticed anything. If it fails, no terminal was ended for n
 3. The workspace's packages (`docker exec`, input closed), then `claude update` as `claude`, then the VM's packages, and **Docker and containerd last**. After that new containers may not start until the restart.
 4. `dpkg --audit` has to be empty, in both. What it names is installed again from the downloaded files. Only then is the result `ok`.
 5. The result is saved on the VM's disk, and the repair is switched off.
-6. If something old still runs, the kit restarts the VM, once.
+6. If something old still runs, or a newer kernel lies unused, the kit restarts the VM, once.
 
 `apt` and `dpkg` are never asked questions (`noninteractive`, `--force-confdef`, `--force-confold`): a configuration file that somebody changed is kept. needrestart is suspended for the run.
 
 **Packages on hold** (`apt-mark hold`) are respected and counted. That is how an owner keeps a version that they need. It is on the page.
+
+**Who works without a terminal** is a process `claude` in the workspace without one, as scheduled tasks are. Two do not count, since the service starts them itself: `claude agents --json`, every few seconds on each system with a Claude terminal, and `claude update`.
 
 **The restart comes from inside**, not from Proxmox. **(mine)** So it is the same on every platform, needs no right, and starts no VM: the rule of the snapshots' `MachineWork::runs` is not touched. That the VM really has restarted shows in its boot id (`/proc/sys/kernel/random/boot_id`), which is another one after each start.
 
@@ -170,7 +180,11 @@ Until here nobody has noticed anything. If it fails, no terminal was ended for n
 If the power fails while Docker is exchanged, there may be no Docker afterwards, so no workspace, no agent, and nobody whom the service could ask. So the repair may not depend on any of these:
 
 - Before the first package is installed, the kit switches on a unit of its own, `triple-c-update-repair`. It is switched off when the run has ended.
-- If the VM starts with a run that was not finished, the unit runs `dpkg --configure -a`, and then `dpkg --install` with the files that this run has downloaded. It needs neither network nor package sources. Then it starts Docker and the workspace, if they do not run. At most 3 starts, then `failed`.
+- If the VM starts with a run that was not finished, the unit runs `dpkg --configure -a`, and then `dpkg --install` with the files that this run has downloaded. It needs neither network nor package sources. At most 3 starts, then `failed`; each is counted on the disk before the work begins, and a state that cannot be read switches the unit off.
+- **In rounds**, at most 5, until nothing is left to do: `dpkg` refuses a package whose dependency comes later in the same command (tried). It takes only files of this run that are newer than what is installed, or whose package is broken. So nothing ever goes back to an older version.
+- Then **one restart** if something old still runs, like after a run. Otherwise it starts Docker and the workspace, if they do not run.
+- **Its result is `cut_off`, never `ok`**: it has not looked at the workspace. The job then runs the kit once more, which mends the workspace, and only that run says `ok`.
+- If only the kit was killed and not the VM, the next question starts the repair.
 - The workspace does not wait for it, so an unfinished run never holds up a VM that is well.
 
 `dpkg --configure -a` alone is not enough: a package that was cut off at the wrong moment is reported as repaired with exit code 0, by this and by `apt-get --fix-broken install`, and is not there. Installing the downloaded file again does repair it (both tried, without network and without sources).
@@ -179,7 +193,11 @@ If the power fails while Docker is exchanged, there may be no Docker afterwards,
 
 ### A new kernel is tried once
 
-A new kernel is started one time only (`grub-reboot`), and becomes the default when the VM has come up with it. So if it does not come up, switching the VM off and on brings back the old one, with nobody at a console. For that the kit sets `GRUB_DEFAULT=saved`. It depends on the boot disk of our template, so **the trial on a real VM decides whether it stays.** If it does not work there: a rebuild, or for a system with snapshots, going back to one; the page says so.
+Before each restart the kit looks whether the newest kernel that is installed is the running one. **Who installed it does not matter**: mostly that is Ubuntu's `unattended-upgrades`. If it is not, it is started one time only (`grub-reboot`), and the running one stays the default (`GRUB_DEFAULT=saved`).
+
+At the next start a unit of its own, `triple-c-update-kernel`, makes the new one the default, once the workspace runs with it and `dpkg --audit` is empty, within 10 minutes. If it does not come up, switching the VM off and on brings back the old one, with nobody at a console. It then counts as failed, is on the page, and is not tried again. If the power failed while it was being looked at, it gets one more try.
+
+This part is separate: without it everything else works, and the VM starts as it always did. It is also what happens if GRUB does not do what the kit asks. It depends on the boot disk of our template, so **the trial on a real VM decides whether it stays.** If it does not work there: a rebuild, or for a system with snapshots, going back to one; the page says so.
 
 ### If it is cut off
 
@@ -446,6 +464,8 @@ On a real VM (task 1b of the plan):
 8. A kernel that does not start: that the old one comes back by switching off and on.
 9. Whether `/boot` is a disk of its own in our template.
 10. That Ubuntu's timers right after a start only cost time.
-11. That updating the workspace harms none of the image's tools (Node, Docker's client, `coreutils-from-gnu`).
+11. That a kernel stays after a second restart, and that one from `unattended-upgrades` is used.
+12. A power cut during the workspace's packages, and a `run` that arrives after `cancel`.
+13. That updating the workspace harms none of the image's tools (Node, Docker's client, `coreutils-from-gnu`).
 
 On a throwaway server (task 17): the whole updater. A good release, one whose migration fails, one that starts and is not well, a power cut, and a restart of the host.

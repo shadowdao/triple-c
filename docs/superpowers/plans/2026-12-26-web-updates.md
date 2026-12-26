@@ -62,17 +62,20 @@ One agent can do 1, another 2 and then 3, another 4 and then 5.
 
 | | |
 |---|---|
-| `check` | |
-| `prepare [--need NAME[=VERSION]]…` | |
-| `run ID --begin-within SECONDS [--need …]` | seconds of `CLOCK_BOOTTIME`, from the call on |
-| `cancel ID` | `run.step` is then `cancelled` or `installing`, or it had ended already |
-| `repair` | only its own unit calls it |
+| `check [--need NAME[=VERSION]]…` | everything below; takes some seconds |
+| `state` | without `vm`, `workspace`, `old_runs`, `still_old`, `works`, `free_mib`, `boot_free_mib`, `needs` |
+| `prepare [--need …]` | starts a unit and returns; over when `preparing` is false. With `--need` the lists are fetched if they are older than an hour, otherwise than 20 |
+| `run ID BOOT SECONDS` | begins before `clock` is SECONDS in the start with the id BOOT, or never |
+| `cancel ID` | `run.step` is then `cancelled` or `installing`, or it had ended already. An unknown ID is remembered |
+| `_prepare`, `_run ID`, `_repair`, `_kernel` | only its own units call them |
+
+It gets there with `send.py`, which `python3 -I -c` runs with the kit in the variable `KIT`.
 
 Exactly one line of JSON on stdout:
 
 ```json
-{"kit": 1, "boot": "<boot id>", "at": 1798250000,
- "vm":        {"release": "26.04", "kernel": "7.0.0-48", "kernel_new": "7.0.0-56",
+{"kit": 1, "boot": "<boot id>", "clock": 5120, "at": 1798250000, "preparing": false,
+ "vm":        {"release": "26.04", "kernel": "7.0.0-48", "kernel_new": "7.0.0-56", "kernel_failed": null,
                "docker": "29.1.3-0ubuntu4.1", "docker_ce": false,
                "waiting": 12, "security": 3, "kept_back": 1, "held": 0, "lists_at": 1798240000},
  "workspace": {"release": "26.04", "claude": "2.1.0",
@@ -90,7 +93,7 @@ Exactly one line of JSON on stdout:
 - `needs[].is`: `met`, `absent`, `held`, `not_offered`, `old`. The worse one of VM and workspace.
 - `waiting` counts what `apt-get -s upgrade --with-new-pkgs` would install.
 - A part that cannot be read is `null` and never a guess.
-- Its files, root only, each written to a new name and renamed: `/usr/local/lib/triple-c/triple-c-update`; `/var/lib/triple-c-update/{state.json,lock,archives/}`; `triple-c-update-repair.service`, enabled only while a run is not finished; `/etc/default/grub.d/90-triple-c.cfg`.
+- Its files, root only, each written to a new name and renamed: `/usr/local/lib/triple-c/triple-c-update`; `/var/lib/triple-c-update/{state.json,lock,archives/}`; `triple-c-update-repair.service`, enabled only while a run is not finished; `triple-c-update-kernel.service`, enabled only while a new kernel is being tried; `/etc/default/grub.d/90-triple-c.cfg`.
 - Beginning, `cancel` and the end of the time take `lock` (`flock`). Whoever has it first decides.
 
 ### Tables
@@ -250,9 +253,9 @@ The types for time are chrono's, which the crate has already, without `chrono-tz
 | `look` | Connected? Allowed (constraints above)? `Window`: is the turn still open for 20 minutes? | not connected: end, nothing changed |
 | `prepare` | `prepare`, unless that is less than 2 hours old. Nothing waits and nothing old runs: done | saves the failure, end. **No terminal was ended, no door closed** (except at start) |
 | `close` | `Window`: waits for one of its places. Who works? B: `bar`, so nothing new is opened. Looks once more who works, unless `last`, `Asked`, `Start` or `Emergency`. **Only then** counts and ends terminals; B: `close` | in use: save `put_off_since`, open, end. No terminal was ended |
-| `run` | `run <job id> --begin-within 300`; at `Start` what is left of the 5 minutes. The kit's ID is the job's, so a second call starts nothing new | |
-| `wait` | Asks every 5 s. No answer is no failure: it may be restarting. Over if `step` is `ended` or `cancelled` and, if it restarted, `boot` is another one than before. Not begun when the time is over: `cancel`, and what that answers counts | the VM does not answer for 10 minutes, answers and is not connected for 40, is connected and the kit does not answer for 10, or installs for 90: `back` |
-| `back` | Off: `Gently` for 2 minutes, then the plug. Then `runs`. **Once** | 40 more minutes: failed, "did not come back"; counts for the platform, admins are told |
+| `run` | `run <id> <boot> <clock + 300>`, with `boot` and `clock` from the last `state`; at `Start` what is left of the 5 minutes. The kit's ID is the job's, so a second call starts nothing new | |
+| `wait` | Asks every 5 s. No answer is no failure: it may be restarting. Over if `step` is `ended` or `cancelled` and, if it restarted, `boot` is another one than before. Not begun when the time is over: `cancel`, and what that answers counts; no answer after a `run` was sent is like "begun". With `cut_off`: **once more from `run`**, with an ID of its own that is saved first; only `ok` or `source` of that one counts as updated | the VM does not answer for 10 minutes, answers and is not connected for 40, is connected and the kit does not answer for 10, or installs for 90: `back` |
+| `back` | Off: `Gently` for 2 minutes, then the plug. Then `runs`. **Once** | the kit says `ended`: go on. 40 more minutes: switched off, and only then failed, "did not come back"; counts for the platform, admins are told |
 | `check` | `check`, saves facts, `updated_at`, clears `put_off_since`, `off_since` and `failure` | saves what is known |
 | `open` | B: opens the door, or leaves it closed for an emergency | |
 
@@ -298,17 +301,18 @@ No API token reaches any of them. The names follow the table that is in `routes/
 
 ## Now, beside snapshots
 
-### 1. [ ] The kit — *now*
+### 1. [x] The kit — *now*
 
-**Files:** `web/server/src/updates/triple-c-update` (new), `web/updates/tests/{run.sh,test_kit.py,test_apt.py,make-newer.sh}` (new), `.gitea/workflows/web.yml` (one step).
+**Files:** `web/server/src/updates/{triple-c-update,send.py}` (new), `web/updates/trial.py` (new), `web/updates/tests/{run.sh,Dockerfile,test_kit.py,test_apt.py}` (new), `.gitea/workflows/web.yml` (one step).
 
-`make-newer.sh` is for task 1b: in a VM it packs the installed docker.io, containerd and kernel image again under a higher version into a local package source, because a fresh template may have nothing to update.
+`trial.py` is task 1b. It packs what is installed again under a higher version into a local package source, because a fresh template may have nothing to update.
 
 It follows `web/proxmox/guest/triple-c-guest` in form. Commands are lists, never a shell. `test_kit.py` uses a made-up directory of programs (`docker`, `systemd-run`, `systemctl`, `grub-reboot`) that note their calls and can fail or hang on demand. **`test_apt.py` uses real `apt` and `dpkg`** in a container of `ubuntu:26.04`, against a small repository of `file:` packages made in the test: made-up ones cannot show what locks and broken packages do.
 
 Calling off (H1):
 - `it_begins_in_time_or_never`: a lock that is held past the time: `cancelled`, `dpkg` was never called, also when the lock becomes free afterwards.
 - `beginning_and_calling_off`: 200 times at the same moment: always exactly one of the two, and `dpkg` was called only after `begun`.
+- `a_run_that_comes_after_it_was_called_off_never_begins`, `a_run_that_comes_too_late_never_begins`.
 - `a_run_that_had_not_begun_is_over_after_a_start`. `the_second_run_with_the_same_id_starts_nothing`.
 
 Locks, room, preparing (M1, M3, M4):
@@ -321,13 +325,14 @@ Installing and repairing (H2, M2):
 - `docker_comes_last`, and after it nothing is run in the workspace. `the_workspace_is_asked_nothing`: closed input, a package with a question and one with a changed configuration.
 - `a_half_installed_package_is_not_ok`, real dpkg: status `install reinstreq half-installed`, its file gone, at the version on offer: afterwards it is there and `dpkg --audit` is empty. Without that check this test fails, since `--configure -a` and `--fix-broken` both end with 0.
 - `it_repairs_itself_without_docker`: killed at every step after "begun"; then only `repair` is called, with no network, no package sources, no lists and no Docker: all packages are there, `ended`, the unit is off.
-- `after_three_starts_it_says_so`: `cut_off`. `a_well_vm_does_not_wait_for_it`: the unit has no `Before=` for the workspace.
+- `the_repair_finds_the_order`, `the_repair_installs_nothing_older`, `after_a_repair_the_vm_restarts_once`; its result is `cut_off`.
+- `after_three_tries_it_says_so`: `failed`. `a_well_vm_does_not_wait_for_it`: the unit has no `Before=` for the workspace.
 
 Restart and kernel (H5, M10):
 - `it_restarts_only_if_something_old_runs`, `the_result_is_on_the_disk_before_the_restart`.
 - `other_containers_do_not_count`: a process with a deleted program in another container's control group; in one of the VM with a mount namespace of its own it does count.
 - `it_restarts_once`: a program that looks old after each start: one restart, then `still_old`; the next run without new packages restarts nothing.
-- `a_new_kernel_is_tried_once`: the default is the running one until the VM is up with the new one.
+- `a_new_kernel_is_tried_once`: the default is the running one until the workspace runs with the new one. `one_that_does_not_start_is_not_tried_again`, `one_that_was_cut_off_gets_one_more_try`.
 
 The rest:
 - `a_need_is_met_only_if_both_have_it`: each of the five words, with real `dpkg --compare-versions`. `docker_ce_is_told`.
@@ -337,23 +342,23 @@ The rest:
 
 ### 1b. [ ] On a real VM — *the controller, after 1*
 
-On a VM made for this from today's template, with nothing of anybody's in it. "Kit" is the whole call of the spec's section 4, as root in the workspace. After each step: `check`, and the time it took. Copy `make-newer.sh` in the same way and run it once, before step 3. Before steps 6 and 9 take a Proxmox snapshot by hand, and go back to it before each new cut. The VM is deleted at the end.
+On a VM made for this from today's template, with nothing of anybody's in it. `python3 web/updates/trial.py pack >FILE` makes one file that carries the kit. In the workspace, as root: `python3 FILE start --this-vm-may-be-destroyed`, then `python3 FILE next` again and again, also after each lost connection. Each step ends with YES or NO, and `show` lists them. It cuts the power itself (`/proc/sysrq-trigger`). Only the last step may need somebody at Proxmox, to switch the VM off and on. The VM is deleted at the end.
 
-| | Do | It has to show |
-|---|---|---|
-| 1 | Before anything: `uname -r`, `dpkg -l 'linux-image*'`, `lsblk`, `findmnt /boot`, `cat /run/reboot-required` | whether a newer kernel lies unused; whether `/boot` is a disk of its own |
-| 2 | Kit `check`, and once more with `DOCKER_HOST=tcp://192.0.2.1:1` set in the workspace | one line of JSON, the VM's kernel and not the container's, both times |
-| 3 | `prepare`, in the first minute after a start | it waits for Ubuntu's timers and then downloads; nothing is installed; time and amount |
-| 4 | Hold `/var/lib/dpkg/lock-frontend`; `run A --begin-within 60`; free it after 2 minutes | `cancelled`, `/var/log/dpkg.log` has nothing new |
-| 5 | The same, but `cancel` after 10 seconds, free the lock afterwards | `cancelled`, nothing new |
-| 6 | Start a container with `--restart unless-stopped` and a terminal; `run B`; cut the connector once in between | the kit goes on; packages, then Docker last, then a restart; another boot id; new kernel and Docker; `ok`, `old_runs` false |
-| 7 | After 6 | workspace and connector are back, the other container too; `node`, `docker`, `git`, `claude --version`, `ls`, a new terminal work |
-| 8 | Once more `run C` | `ok` at once, no restart |
-| 9 | Go back to the snapshot, `run`, and `qm stop` while **containerd** is unpacked; then while **docker.io**, then while the **kernel** is configured (watch `/var/log/dpkg.log`); once with the network cut off before the start | the VM comes up; the repair unit finishes without a network; `dpkg --audit` is empty; the workspace connects by itself |
-| 10 | Install a second kernel from Ubuntu's archive, overwrite its initrd with zeros, `grub-reboot` to it by hand and restart; then `qm stop`, `qm start` | first it does not come up, then it comes up with the old kernel, with nobody at the console |
-| 11 | In the workspace: a program below `/usr` that replaces itself, `run` twice | one restart at most, then `still_old` |
+| Step | It has to show |
+|---|---|
+| `way` | the way in; one line of JSON about the VM, also with a wrong `DOCKER_HOST`; a `claude` without a terminal is seen; whether `/boot` is a disk of its own |
+| `prepare` | right after a start: it waits for Ubuntu's timers, downloads, and installs nothing |
+| `late` | dpkg's lock is held past the time: it does not begin, also not when the lock is free |
+| `cancel` | called off while it waits; a `run` that arrives after `cancel` does not begin |
+| `update` | the connector is off for 25 seconds; Docker comes last; one restart; `ok`, nothing old runs; workspace, connector and another container are back; the tools work |
+| `again` | `ok`, no restart |
+| `kernel` | an older kernel runs and a newer one lies unused, as `unattended-upgrades` leaves it: it is used, becomes the default, and stays after a second restart |
+| `cut-containerd`, `cut-docker`, `cut-kernel` | power cut in the middle of each: repaired, `dpkg --audit` empty, `ok` after once more. `cut-docker` without a network until it is repaired |
+| `cut-workspace` | the same during the workspace's packages |
+| `self` | a program that always looks old: one restart, then `still_old`, then none |
+| `broken-kernel` | the newest one with an initrd of zeros: the old one comes back by switching off and on; the kit names the other and does not try it again |
 
-**1–8 decide about everything: if one of them fails, 6–15 stop and the design is looked at again.** If 9 fails, the kit goes back to its builder. If 10 fails, the part about kernels is taken out, and the spec says "rebuild". Times go into the spec; addresses and names go nowhere.
+**`way` to `again` decide about everything: if one of them fails, 6–15 stop and the design is looked at again.** If a cut fails, the kit goes back to its builder. If `kernel` or `broken-kernel` fails, the part about kernels is taken out, and the spec says "rebuild". Times go into the spec; addresses and names go nowhere.
 
 ### 2. [ ] Windows — *now*
 
@@ -407,12 +412,13 @@ Its state is on disk before each step (`trying`, `stopped`, `backed_up`, `starte
 - `the_backup_is_made_after_the_stop`: a row written in the last moment is in it.
 - `nothing_happens_before_go` (H4): a job was waiting: the new version did nothing for people or jobs before `go`.
 - `one_that_is_not_well_goes_back`: old digest, and the whole database equal to the one of before (two dumps compared). The version is not tried again.
+- **`opened` is on the disk before `go` is written** (N8). After a cut between the two, `go` is written again. When going back, `go` names the old version before that one is started. `cut_between_opened_and_go`: the new version runs, open, and no backup was put back.
 - `once_open_it_never_goes_back`: not well one minute after `go`: it says so, and changes nothing.
 - `cut_off_at_every_step`: killed after each, then run again: the old or the new version runs, open, with all rows. **This is question 7.**
 - `five_backups_are_kept`, `only_root_reads_them`, `two_at_once`: the second one ends at once.
 - `a_window_is_kept`; `critical_goes_at_once_only_if_allowed`.
 - `it_says_when_it_last_looked_with_success` (M7): without a network the old time stays.
-- **The host:** `it_is_restarted_only_if_all_agree`: switch, file, `/run/reboot-required`, window. `not_in_the_middle_of_an_update`, `not_while_a_system_installs`, `once_a_day`: a made-up `systemctl` notes the calls, and one host asks again after each start. Whether a system installs is a fixed query on `jobs`, which finds nothing as long as A is not there. `after_the_start_it_looks_whether_the_service_is_well`.
+- **The host:** `it_is_restarted_only_if_all_agree`: switch, file, `/run/reboot-required`, window. `not_while_apt_runs` (N9): somebody holds dpkg's lock: it looks again later. `not_in_the_middle_of_an_update`, `not_while_a_system_installs`, `once_a_day`: a made-up `systemctl` notes the calls, and one host asks again after each start. Whether a system installs is a fixed query on `jobs`, which finds nothing as long as A is not there. `after_the_start_it_looks_whether_the_service_is_well`.
 
 ## A. See and update — *after snapshots is merged*
 
@@ -441,6 +447,8 @@ In this pull request the steps `close` and `open` only count and end terminals; 
 - `it_ends_only_when_the_kit_has_ended` (H1): the lock is held past the time; `cancel` answers `installing`: the job goes on. A snapshot, a stop and a rebuild that are asked for meanwhile are refused, and possible right after.
 - `one_that_does_not_answer_is_switched_on_once_more`: 10 minutes; exactly one `stop` and one `start` at the fake. `one_that_answers_is_given_time_to_repair` (H2): the ping works, no connection: 40 minutes. `installing_for_90_minutes`: off and on, and only then failed.
 - `the_service_stops_at_every_step`: starts again, and the kit has run once.
+- `one_that_was_cut_off_runs_once_more` (N4): `cut_off`, then `ok`; the door opens only after the second. `a_cancel_without_an_answer_opens_nothing` (N1).
+- `it_does_not_fail_while_something_installs` (N7): after `back` the kit answers `installing` for an hour: the job is not over.
 - `not_beside_another_job`, `not_with_an_unfinished_restore`, `not_of_a_blocked_owner`; with snapshots it works.
 - `only_the_owner`: another person gets the same answer as for a system that does not exist.
 

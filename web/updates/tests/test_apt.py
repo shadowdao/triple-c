@@ -231,12 +231,16 @@ class Test(unittest.TestCase):
     # An update
 
     def test_both_are_updated_and_docker_comes_last(self):
+        make("zz", "1")
+        make("zz", "2")
+        index()
+        put("zz", "1")
         self.assertEqual(self.kit("check")["vm"]["waiting"], 0)  # no lists yet
         self.kit("prepare")
         while self.kit("state")["preparing"]:
             time.sleep(0.1)
         said = self.kit("check")
-        self.assertEqual((said["vm"]["waiting"], said["workspace"]["waiting"]), (3, 1))
+        self.assertEqual((said["vm"]["waiting"], said["workspace"]["waiting"]), (4, 1))
         self.assertIsNone(said["prepare_failed"])
         self.assertIsNotNone(said["prepared_at"])
         self.assertEqual(version("aa"), "1")
@@ -244,8 +248,8 @@ class Test(unittest.TestCase):
         for name, root in (("aa", "/"), ("docker.io", "/"), ("containerd", "/"), ("aa", "/ws")):
             self.assertEqual((version(name, root), content(name, root)), ("2", "2"))
         unpacked = re.findall(r"^Unpacking (\S+)", self.log(), re.M)
-        self.assertEqual(sorted(unpacked[:2]), ["aa", "aa"])
-        self.assertEqual(sorted(unpacked[2:]), ["containerd", "docker.io"])
+        self.assertEqual(sorted(unpacked[:3]), ["aa", "aa", "zz"])
+        self.assertEqual(sorted(unpacked[3:]), ["containerd", "docker.io"])
         self.assertFalse(REPAIR.is_symlink())
         self.assertEqual([p.name for p in (STATE / "archives").glob("*.deb")], [])
 
@@ -440,6 +444,8 @@ class Test(unittest.TestCase):
                     self.assertFalse(REPAIR.is_symlink())
 
     def test_the_repair_finds_the_order(self):
+        make("left", "1")
+        shutil.copy("/repo/left_1_all.deb", "/tmp")
         make("zlib9", "1")
         make("zlib9", "2")
         make("app", "1")
@@ -448,8 +454,16 @@ class Test(unittest.TestCase):
         index()
         put("zlib9", "1")
         put("app", "1")
+        original = self.start
+
+        def start():
+            # Unpacked only, and none of the update's files.
+            sh("dpkg", "--unpack", "/tmp/left_1_all.deb")
+            original()
+
+        self.start = start
         self.cut_at("aa", "preinst")
-        self.assertEqual((version("app"), version("zlib9")), ("2", "2"))
+        self.assertEqual((version("app"), version("zlib9"), version("left")), ("2", "2", "1"))
 
     def test_the_repair_installs_nothing_older(self):
         make("late", "1")

@@ -50,6 +50,10 @@ def load():
 sys.dont_write_bytecode = True
 
 
+class Cut(BaseException):
+    """The power fails."""
+
+
 class Test(unittest.TestCase):
     def setUp(self):
         self.root = tempfile.mkdtemp()
@@ -218,6 +222,17 @@ class Test(unittest.TestCase):
             self.kit.run(FIRST)
         self.assertEqual(self.called("--configure"), [])
 
+    def test_it_does_not_begin_while_somebody_installs(self):
+        # Who came between downloading and beginning.
+        hold = "import fcntl,sys; f=open(sys.argv[1],'a'); fcntl.lockf(f,fcntl.LOCK_EX); print(1,flush=True); sys.stdin.read()"
+        for number, path in enumerate(self.kit.DPKG_LOCKS):
+            with subprocess.Popen([sys.executable, "-c", hold, path], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as other:
+                other.stdout.readline()
+                identity = str(uuid.UUID(int=50 + number))
+                self.ask(identity, seconds=2)
+                self.kit.run(identity)
+                self.assertEqual(self.called("--configure"), [])
+
     def test_the_unit_that_does_not_start_is_told(self):
         self.answers["systemd-run"] = (1, "")
         self.assertEqual(self.ask(), {"id": FIRST, "step": "ended", "count": None, "repairs": 0, "result": "failed"})
@@ -232,13 +247,14 @@ class Test(unittest.TestCase):
         self.assertEqual(
             said["vm"],
             {"release": "26.04", "waiting": 1, "security": 1, "held": 0, "kept_back": 0, "kernel": OLD,
-             "kernel_new": OLD, "kernel_failed": None, "docker": "29.1.3-0ubuntu4.1", "docker_ce": False},
+             "kernel_new": OLD, "kernel_failed": None, "lists_at": None, "docker": "29.1.3-0ubuntu4.1", "docker_ce": False},
         )  # fmt: skip
         self.assertEqual(said["workspace"]["claude"], "2.1.0")
         self.assertLess(len(json.dumps(said)), 2048)
 
     def test_what_the_workspace_says_is_not_believed(self):
-        self.answers["readlink"] = (0, "/x/<b>1\n")
+        self.answers["readlink"] = (0, "/x/1<b>\n")
+        self.assertIsNone(self.obey("check")["workspace"]["claude"])
         for text in ("x" * 100000, "1 upgraded, 0 and " + "9" * 5000 + " not upgraded.\n"):
             self.answers["exec"] = (0, text)
             said = self.obey("check", "--need", "aa=2")
@@ -446,11 +462,11 @@ class Test(unittest.TestCase):
 
         def configure(_):
             counts.append(self.kit.load(self.kit.RUN)["run"]["repairs"])
-            raise KeyboardInterrupt
+            raise Cut
 
         self.answers["--configure"] = configure
         for _ in range(3):
-            with self.assertRaises(KeyboardInterrupt):
+            with self.assertRaises(Cut):
                 self.kit.repair()
         self.kit.repair()
         self.assertEqual(counts, [1, 2, 3])
@@ -558,8 +574,8 @@ class Test(unittest.TestCase):
     def test_one_that_was_cut_off_gets_one_more_try(self):
         self.restart_with(NEW)
         self.start(NEW)
-        self.answers["container inspect"] = lambda _: (_ for _ in ()).throw(KeyboardInterrupt)
-        with self.assertRaises(KeyboardInterrupt):
+        self.answers["container inspect"] = lambda _: (_ for _ in ()).throw(Cut)
+        with self.assertRaises(Cut):
             self.kit.look_at_kernel()
         del self.answers["container inspect"]
         self.start(OLD)
@@ -577,7 +593,7 @@ class Test(unittest.TestCase):
         self.assertEqual(len(self.called("systemctl reboot")), 1)
 
     def test_the_newest_kernel_is_not_the_last_by_name(self):
-        self.kernels(NEW, "9.0.0-1-other", "8.0.0-1-generic;x")
+        self.kernels(NEW, "9.0.0-1-other", "8.0.0;x-1-generic")
         self.assertEqual(self.kernel()[0], NEW)
 
     # How it gets there

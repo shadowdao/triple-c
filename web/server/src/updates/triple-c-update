@@ -392,6 +392,7 @@ def facts_of(place):
         "security": sum(is_security for _, is_security in waiting.values()),
         "held": len(held),
         "kept_back": back,
+        "lists_at": load(RUN).get("lists", {}).get(place.container or "vm"),
     }
 
 
