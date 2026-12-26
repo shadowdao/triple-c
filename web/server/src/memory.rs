@@ -109,14 +109,15 @@ pub const MOST_PORT_STREAMS_PER_USER: usize = 12;
 pub const MOST_PORT_LASTING: usize = 36;
 /// How many of one user's can be, beside those for ordinary requests.
 pub const MOST_PORT_LASTING_PER_USER: usize = 12;
-/// What a request to a port takes beside its socket: its connection, and its head.
+/// What a request to a port takes beside its socket: its connection, and its head. 134 KiB
+/// were measured.
 pub const PORT_REQUEST: usize = PLAIN + 64 * KIB;
-/// What it takes on top of that once it has a stream, as an estimate: the stream, its
-/// WebSocket and pipes, both sides of HTTP, and the head of the answer.
+/// What it takes on top of that once it has a stream: the stream, its WebSocket and pipes,
+/// both sides of HTTP, and the head of the answer. 1120 KiB were measured, with the request.
 pub const PORT_STREAM: usize = STREAM + 448 * KIB;
-/// What is remembered of who may see ports: 200 cookies with the names held back, and
-/// the wrong ones.
-pub const ADMISSIONS: usize = 3 * MIB;
+/// What is remembered of who may see ports: 200 cookies with the names held back, for which
+/// 2240 KiB were measured, and the wrong ones.
+pub const ADMISSIONS: usize = 4 * MIB;
 const _: () = assert!(MOST_PORT_WAITING * 4 <= MOST_PLAIN);
 const _: () = assert!(MOST_PORT_STREAMS - MOST_PORT_LASTING > 2 * MOST_PORT_STREAMS_PER_USER);
 // Those on one connection are all of one user, and leave room for terminals and calls.

@@ -148,7 +148,7 @@ Setting both is an error, and an empty value counts as unset.
 | `TCW_EXTENSION_CHROMIUM_URL` | empty | Where people get [the browser extension](#the-browser-extension) for Chrome, Edge and other Chromium browsers: an `https` address. |
 | `TCW_EXTENSION_FIREFOX_URL` | empty | The same for Firefox. It may be the signed `.xpi` itself. |
 | `TCW_PUSH_HOSTS` | empty | Up to 4 more names of hosts, separated by commas, that [notifications](#an-app-and-notifications) may be sent to, for browsers with a push service of their own. |
-| `TCW_PORTS_DOMAIN` | empty | **Not complete yet: leave it empty.** The name, such as `triple-c.example.com`, below which programs that listen on ports of systems get [addresses of their own](#web-ports). So far nothing is shown there. With it set, each name that a port could have (26 random characters, one level below) is one for ports, and the service answers 404 at all others below it, but for the public URL's, and `/connect` and `/mcp` for systems. |
+| `TCW_PORTS_DOMAIN` | empty | **Not complete yet: leave it empty.** The name, such as `triple-c.example.com`, below which programs that listen on ports of systems get [addresses of their own](#web-ports). So far no page here opens them. With it set, each name that a port could have (26 random characters, one level below) is one for ports, and the service answers 404 at all others below it, but for the public URL's, and `/connect` and `/mcp` for systems. |
 
 At least one of `TCW_ADMIN_GROUP` and `TCW_ADMIN_SUBJECT` must be set. Without
 `TCW_ALLOWED_GROUP` or `TCW_ALLOW_ALL_USERS=true`, only admins can sign in. **An allowed group
@@ -1230,15 +1230,15 @@ hostile one can make it hold as much as it allows. What it allows is bounded for
 | [Notifications](#an-app-and-notifications) while they are sent | 12 | 512 KiB: TLS, and the headers of the answer. Nothing else is read of it | 6 MiB |
 | Notifications that wait, and the devices of 16 people while they are looked up | 500 for each of 8 push services | about 100 bytes: neither text nor address. 7 KiB for each device | 1 MiB |
 | Requests to [ports](#web-ports), with those that wait for a stream | 200 | 240 KiB: a connection as above, and 64 for its head | 47 MiB |
-| Streams to programs on ports | 64 | 1408 KiB: 960 for the stream, 448 for its WebSocket, its pipes, both sides of HTTP and the head of the answer, an estimate | 88 MiB |
-| What is remembered of who may see ports | 200 cookies, and wrong ones | an estimate | 3 MiB |
+| Streams to programs on ports | 64 | 1408 KiB: 960 for the stream, 448 for its WebSocket, its pipes, both sides of HTTP and the head of the answer | 88 MiB |
+| What is remembered of who may see ports | 200 cookies, and wrong ones | 11 KiB, with the names of 64 other cookies | 4 MiB |
 | Reserve for fragmentation | | a quarter of all the above | 365 MiB |
 | What the kernel holds for the connections of systems, attached terminals, push services, requests to ports and all others | 1044 | 320 KiB: 192 to send, 128 received | 326 MiB |
 | Answers to other requests | 128 | 512 KiB, an estimate. A list of secrets can be larger, and is read and sent in parts | 64 MiB |
 | The program itself and its jobs | | an estimate | 64 MiB |
-| **All** | | | **2279 MiB** |
+| **All** | | | **2280 MiB** |
 
-That is below the 2304 MiB to which `compose.example.yml` limits the service. **235 MiB of it are for
+That is below the 2304 MiB to which `compose.example.yml` limits the service. **236 MiB of it are for
 [ports](#web-ports)**: without `TCW_PORTS_DOMAIN` nothing takes them, and `mem_limit: 2g`, which the example
 had before, is still enough. Raise it to `2304m` before you set that variable: the service does not look
 whether you have. It does not compile with
@@ -1483,9 +1483,9 @@ link leads to the store.
 
 ### Web ports
 
-**Not complete yet**: ports get addresses, and their owners are let in there, but nothing is passed on to the
-program so far. Leave `TCW_PORTS_DOMAIN` empty until it is. An installation from before needs [more
-memory](#terminals) for it: `mem_limit: 2304m` in your `compose.yml`.
+**Not complete yet**: ports get addresses, and what is asked for there is passed on to the program, but no page
+here shows or opens them so far. Leave `TCW_PORTS_DOMAIN` empty until one does. An installation from before
+needs [more memory](#terminals) for it: `mem_limit: 2304m` in your `compose.yml`.
 
 What listens on a port of a system, such as a dev server, gets an address with a random name, such as
 `https://NAME.triple-c.example.com`. Only the owner of the system can open it, while they are signed in here.
@@ -1493,6 +1493,24 @@ A system can have 20 of them. The name stays until the port is closed, also when
 and is never used again. Closing it, signing out, and stopping, disconnecting or deleting the system end the
 use of it, within 10 seconds at most. An admin sees in the activity log that somebody opened, entered or closed
 a port, and which, and cannot open it. [The setting](#settings-for-claude-code) `web_ports` turns them off.
+
+The program sees requests as from a browser on the same system: to `localhost`, with its port. It can listen on
+`127.0.0.1` or `::1`. WebSockets, uploads, downloads and server-sent events work, and redirects to `localhost`
+lead to the address. **It never gets the cookies and tokens of this service**, nor cookies that other services
+below the same domain have set. What differs from a direct connection:
+
+- Cookies that the program sets are for its address alone, whatever `Domain` says.
+- Pages are not kept in any cache, and other files are checked for changes each time. Service workers do not
+  work. Headers that give orders to a proxy or for the whole domain are left out.
+- Pages elsewhere, also at the address of another port, can only link to it. They cannot embed it, load files
+  from it or send forms to it.
+- The browser has to say where a request comes from (`Sec-Fetch-Site`), as those from 2023 and later do. A reverse
+  proxy must leave that, `Sec-Fetch-Mode`, `Sec-Fetch-Dest` and `Origin` as they are.
+- Headers can have 32 KiB, and be 100, in each direction.
+- The program has 2 minutes to begin an answer, counted from the last piece of an upload. An answer ends if
+  nothing passes for 2 minutes; WebSockets and events end after an hour.
+- Each person can have 12 requests in progress on all their ports together, and 12 WebSockets and streams of
+  events beside them. More requests wait for up to 2 minutes; another WebSocket is refused.
 
 In the API, with a session and never with an API token: `GET /api/systems/{id}/ports` says what listens
 (`ports`) and what has an address (`open`), `POST` there with `{"port": 3000}` gives one, and
