@@ -49,7 +49,7 @@ No code of ours can prevent these. They belong into the README, and **into the c
 
 - **Other services at `*.example.com` get a same-site neighbour that is hostile.** Where one relies on `SameSite` alone, a page on a port can act there with the user's session.
 - **Cookies that others set for all of `example.com` reach port addresses** (*tried*), such as those of a sign-in in front of several services. The service holds them back from the program (below). A page's script can still read those that are not `HttpOnly`.
-- **A page's script can set cookies for the base**, many and large, until the proxy refuses requests to the service for their size. Only that browser is affected; clearing the cookies of the site helps. 400 small ones did not push the session cookie out of Chromium (*tried*); others were not tried.
+- **A page's script can set cookies for the base**, many and large, until the proxy refuses requests to the service for their size. Only that browser is affected; clearing the cookies of the site helps. **It can also sign the person out of the service in this browser:** 700 cookies with `Secure` pushed the session cookie and those of other ports out of Chromium (*tried* by the review of task 5; 400 did not). Signing in again helps.
 - Password managers may offer passwords of the whole domain on a port's page.
 
 A registered domain for ports alone avoids all four, and is the advice for work. At home the user has decided otherwise. Every hostile page is one from the user's *own* system: nobody else's leads there without a click on a link.
