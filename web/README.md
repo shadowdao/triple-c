@@ -1529,9 +1529,14 @@ The service expects a proxy that:
 
 - serves the public URL over **HTTPS** and forwards to `127.0.0.1:8080`;
 - passes on **WebSockets**, which carry the terminals and the connections of systems: the `Upgrade`
-  and `Connection` headers, over HTTP/1.1 to the service. It leaves `Origin`, `Cookie` and
-  `Sec-Fetch-Site` as they are: by the first and the last the service refuses what a page of another
-  host asks for with somebody's session, also if that host is below the same domain;
+  and `Connection` headers, over HTTP/1.1 to the service. It leaves `Origin`, `Cookie`,
+  `Sec-Fetch-Site` and `Sec-Fetch-Dest` as they are: by all but the cookie the service refuses what a page of
+  another host asks for with somebody's session, also if that host is below the same domain. Without the last
+  such a page could begin sign-ins, and with a changed one nobody can sign in;
+- **passes on `Host`** as the client sent it. nginx does not do so by itself: it sends the address of the
+  service instead, so it needs the line `proxy_set_header Host $host;` in each `location`, as below. With
+  `TCW_PORTS_DOMAIN` the service tells by it whether a request is for a port. Without it **every name of a port
+  leads to the service's own pages, and nothing says that something is wrong**;
 - **keeps a WebSocket open for 60 seconds without traffic**, and does not buffer what goes
   through it. Both kinds of connection carry something in both directions at least every 25 seconds, also
   when nobody types. Much longer is no use: a client that is gone without a word would take up a
