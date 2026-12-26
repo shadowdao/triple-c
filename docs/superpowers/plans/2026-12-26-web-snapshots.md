@@ -35,6 +35,9 @@ CREATE TABLE snapshots (
     label text,
     -- `broken`: it was cut off, and can only be deleted.
     state text NOT NULL DEFAULT 'taking' CHECK (state IN ('taking', 'ready', 'broken')),
+    -- Proxmox has said so, and does not any more once a deletion with `force` was asked for:
+    -- saved before that, it allows another one. Never of one that is complete.
+    never_complete boolean NOT NULL DEFAULT false CHECK (NOT never_complete OR state <> 'ready'),
     created_at timestamptz NOT NULL DEFAULT clock_timestamp()
 );
 CREATE INDEX snapshots_system ON snapshots (system_id, created_at);
@@ -79,7 +82,7 @@ DELETE FROM _sqlx_migrations WHERE version = 21;
 COMMIT;
 ```
 
-With `psql -v ON_ERROR_STOP=1`. It ends by itself, and changes nothing, if a snapshot, a system between two moments or unfinished work is there. The right `VM.Snapshot` may stay.
+With `psql -v ON_ERROR_STOP=1`. `never_complete` goes with its table: no row is left that needs it. It ends by itself, and changes nothing, if a snapshot, a system between two moments or unfinished work is there. The right `VM.Snapshot` may stay.
 
 ```rust
 // proxmox/types.rs
@@ -110,7 +113,8 @@ pub enum Why { Locked, Busy, NotNewest, Gone, NoSpace, Replication, Other }
 //   Replication: `needed by replication job`, `Failed to obtain guest migration lock`.
 // Locked, Busy and the last one are transient.
 impl Why {
-    /// `Locked`, `NotNewest`, `Gone`: a rollback says these before it locks or touches anything. Never `Busy`.
+    /// `Locked` alone: a rollback says it only before it locks or touches anything. `NotNewest` and `Gone`
+    /// also come between two disks, since `volume_snapshot_rollback` in `Storage.pm` asks each once more.
     pub fn is_before_the_first_change(self) -> bool;
     pub fn sentence(self) -> &'static str;         // ours, for a person
 }
@@ -124,7 +128,7 @@ pub async fn roll_back(&self, owned: &Owned, name: &SnapshotName) -> Result<Upid
 pub async fn drop_snapshot(&self, owned: &Owned, name: &SnapshotName, force: Force) -> Result<Upid, NotOurs>;
 pub async fn settings(&self, owned: &Owned) -> Result<Settings, PveError>;               // GET config, with `pending`
 pub async fn settings_of(&self, owned: &Owned, name: &SnapshotName) -> Result<Settings, PveError>;
-pub enum Force { No, NeverComplete }
+pub enum Force { No, NeverComplete }               // the second as in task 3 only
 /// `None` if Proxmox knows no such task (400, "no such task").
 pub async fn task_if_known(&self, node: &NodeName, task: &Upid) -> Result<Option<TaskState>, PveError>;
 
@@ -140,7 +144,7 @@ pub const MOST_SNAPSHOTS: i32 = 10;
 pub struct SnapshotId(pub Uuid);  impl SnapshotId { pub fn name(self) -> SnapshotName }
 pub enum SnapshotState { Taking, Ready, Broken }
 pub struct Snapshot { pub id: SnapshotId, pub system: SystemId, pub label: Option<String>,
-                      pub state: SnapshotState, pub created_at: DateTime<Utc> }   // Debug without `label`
+                      pub state: SnapshotState, pub never_complete: bool, pub created_at: DateTime<Utc> }   // Debug without `label`
 pub async fn list(db: impl PgExecutor<'_>, system: SystemId) -> Result<Vec<Snapshot>>;   // newest first
 pub async fn count(db: impl PgExecutor<'_>, system: SystemId) -> Result<i64>;
 pub async fn ask_take(tx: &mut Tx<'_>, system: &System, label: Option<String>, actor: Actor) -> Result<SnapshotId, ApiError>;
@@ -193,7 +197,7 @@ The engine's limit is 5 minutes more than `timing.lock` for `prepare`, 10 minute
 2. **What proves that nothing was touched?** Only what task 5 lists. "No lock" is a proof only within 30 seconds of the only call.
 3. **Is a call made twice** while the first task runs, however long that takes?
 4. **Does every job end**, with the lock left behind, with a VM that is not ours any more, with the snapshot gone, with a VM that does not start? What can the person do then?
-5. **`force`:** every condition for it, and that no foreign or complete snapshot can meet them.
+5. **`force`:** every condition for it, that no foreign or complete snapshot can meet them, and that `never_complete` is saved before the first call with it.
 6. **Does the room stay?** `wanted` through the whole of `restore`, also with a crash, a refusal and a blocked owner.
 7. **Do the older things still hold?** Rebuild, leftovers, deletion and forgetting, the texts, and limits that are set without the new field.
 8. **Does anybody but the owner see a label, or anybody but an admin a VMID?** Admin list, activity, logs, errors, Proxmox.
@@ -215,9 +219,10 @@ pub fn volumes_are_made_anew(&self, yes: bool);        // LVM-thin: cut off, the
 pub fn cut_next_task_after(&self, disks: usize);       // leaves the lock and `snapstate`, as when a node dies
 pub fn unlock(&self, vmid: u32);                       // `qm unlock`
 pub fn hide_snapshot(&self, vmid: u32, name: &str);    // on the volume, but not in Proxmox's list
+pub fn hide_snapshot_in_next_rollback(&self, name: &str);  // the same, right after the first disk is back
 pub fn fail_next_task(&self, disks: usize, text: &'static str);  // an error in these words: before the lock for 0, else after so many
 pub fn others_task(&self, vmid: u32, lock: &'static str) -> impl FnOnce();  // locks the VM; the list of tasks does not show it
-pub fn forget_tasks(&self);                            // their status is "no such task"
+pub fn forget_tasks(&self);                            // the status of those that ended is "no such task"
 pub fn set_free(&self, storage: &str, free: u64, total: u64);
 /// For each volume the moment that its content is of; a start notes them.
 pub fn started_with(&self) -> Vec<BTreeMap<String, Option<String>>>;
@@ -225,7 +230,7 @@ pub fn started_with(&self) -> Vec<BTreeMap<String, Option<String>>>;
 
 Deleting does what `snapshot_delete` does: lock first, then each disk, and **an error leaves the lock**, unless `force=1`. `tasks_take` of today makes tasks slow, also longer than `task_most`. `take_snapshot` and `remove_snapshot` stay: they are the foreign ones. The fake's check of rights covers the new calls.
 
-A test's end, for all files that start VMs with snapshots: `never_two_moments(&fake)`: in every entry of `started_with` both disks are of the same moment.
+A test's end, for all files that start VMs with snapshots: `never_two_moments(&fake)`: in every entry of `started_with` both disks are of the same moment. A snapshot of a disk keeps of which moment its content was, so that disks of two moments stay that when they are snapshotted and gone back to.
 
 - `a_snapshot_is_taken_without_memory`: the call has `vmstate=0`, a name of 35 characters that begins with `tcw`, and a description without the system's name.
 - `the_list_says_which_one_is_the_newest`: none, one, three, one that is unfinished, a foreign one that is later, a foreign one with the same second; after an admin went back to an older one, none is the newest. `current` is never one of them; an answer without `current` is `Broken`.
@@ -238,7 +243,7 @@ A test's end, for all files that start VMs with snapshots: `never_two_moments(&f
 - `settings_that_differ`: `net0` with another tag, `hostpci0` on either side, `scsi2`, a disk of another size, a change that is pending: their names. A new `vmgenid`, `meta`, `unused0`, `cores`: nothing. `1` and `"1"`: nothing. A list or `null` as a value: its name.
 - `no_snapshot_call_without_a_fresh_proof`: a proof that is too old, and one for another platform, make no call.
 - `the_check_warns_without_the_right`: without `VM.Snapshot` there is one *warning* with the `pveum` command and the role as `TripleCVMs`, and no error; with it, none. Platforms with only the 13 rights of today can still be added.
-- `tests/gate.rs`: the gate lets the three changes through only for a VM of this run and a name of the form `tcw` + 32 hex, with exactly `snapname`, `vmstate=0` and `description`, and `GET snapshot/{name}/config`. `force=1` only if the gate asks for the list itself right before, and that has this name with `snapstate: prepare`. `nightly`, `vmstate=1` and `start=1` stay refused.
+- `tests/gate.rs`: the gate lets the three changes through only for a VM of this run and a name of the form `tcw` + 32 hex, with exactly `snapname`, `vmstate=0` and `description`, and `GET snapshot/{name}/config`. `force=1` only if the gate asks for the list itself right before, and that has this name with `snapstate: prepare`, or with `delete` if the gate has seen `prepare` at it before. `nightly`, `vmstate=1` and `start=1` stay refused.
 
 ### 2. [ ] The table and the limit
 
@@ -267,7 +272,12 @@ A test's end, for all files that start VMs with snapshots: `never_two_moments(&f
 3. If a call was made before in this job: `Fail`, with `Why::sentence` (**one task for each request**). Only if no name of a task was noted, the VM is not locked, and none of ours runs, the call never arrived or did nothing: go on.
 4. `look`, `ask`.
 
-`drop` uses `Force::NeverComplete` if the list of the same try shows it as `Unfinished::Taking`. Otherwise `Force::No`.
+`drop` uses `Force::NeverComplete` for its own row, which is not `ready`, in two cases:
+
+- The list of the same try shows it as `Unfinished::Taking`. Then `never_complete = true` is **committed before the call**, and a row that is still `taking` becomes `broken` with it.
+- The list shows it as `Unfinished::Deleting`, and the row has `never_complete`: an earlier deletion with `force` was cut off.
+
+Otherwise `Force::No`. A row that becomes `ready` loses `never_complete` in the same statement; the table refuses both together.
 
 `tidy` never needs the lock to be gone. It reads the list with a proof, without `look`:
 
@@ -289,7 +299,8 @@ A test's end, for all files that start VMs with snapshots: `never_two_moments(&f
 - `a_crash_at_any_point_takes_exactly_one`: for each call of the job, stop the service there and start another; one snapshot in the fake, one `ready` row. The same with the answer to the call lost.
 - `one_that_was_cut_off_is_broken`: cut after one disk: the job has ended, the row is `broken`, the system runs. The admin's list has `lock: {"name": "snapshot", "at": …}` and the VMID; the owner's text has neither. After `unlock`, Delete: exactly one `DELETE`, with `force=1`; row, entry and lock are gone, and so is `lock` in the admin's list.
 - `a_deletion_that_was_cut_off_goes_on`: `broken`, and after `unlock` a second one without `force` works.
-- `force_is_never_for_anything_else`: a complete one whose deletion is refused for replication: no lock, still `ready`, and the next try has no `force`. One that is `snapstate: delete`, or has a word that is not known: no `force`, also after it has failed twice. A foreign one that is unfinished: never touched.
+- `a_forced_deletion_that_was_cut_off_goes_on`: cut while it was taken, `unlock`; the deletion with `force=1` is cut after one disk, `unlock`; deleting again sends `force=1` once more, and row, entry and lock are gone. The same with a restart of the service in between, and with a crash right after `never_complete` was saved and before the call.
+- `force_is_never_for_anything_else`: a complete one whose deletion is refused for replication: no lock, still `ready`, and the next try has no `force`. One that is `snapstate: delete`, or has a word that is not known, and has no `never_complete`: no `force`, also after it has failed twice. A foreign one that is unfinished: never touched.
 - `the_vm_is_gone_in_the_middle`, for `snapshot` and `drop_snapshot`, each with the VM destroyed, one of its tags gone, and `VM.Audit` taken away: the job ends without another change; a `taking` row is `broken`, a `ready` one is still there. Then the owner deletes the system, or that fails and an admin has it forgotten, as today for such a VM.
 - `a_backup_is_waited_for`: `others_task(…, "backup")`: no call while it lasts; it ends within `timing.lock`: done. It lasts longer: the job ends, the row of one that was to be taken is gone, and **nowhere is `qm unlock` or `lock`**, neither for the owner nor for the admin.
 - `a_deleted_one_is_gone`: rows and fake agree; one that somebody removed in Proxmox before ends well too; a foreign one with nearly the same name is still there.
@@ -336,7 +347,7 @@ Tests:
   2. **Give up** if the call has `was_refused`, or its task ended badly; the lock is `rollback` and no task of ours runs; another lock stays for `timing.lock`; the VM runs; the snapshot is gone or unfinished.
   3. When it gives up, **nothing was touched** only if `was_unfinished` is false, the lock is not `rollback`, and one of these holds:
      - no call was made;
-     - just one was made, and it has `was_refused` or failed with `is_before_the_first_change`;
+     - just one was made, and it has `was_refused` or failed with `is_before_the_first_change`, which is `Locked` alone;
      - just one was made, it had a `upid`, that task ended badly, and the settings, **read after that end**, have no lock at all when at most `timing.untouched` (30 seconds) has passed since `asked.at`, measured once their answer is here, by the service's clock. A clock that went backwards is no proof.
 
      Then `restore_unfinished = false` is committed, and `Fail` with "Nothing was changed: " and the sentence. Otherwise the column stays, and `Fail`, cut off.
@@ -349,8 +360,9 @@ Every test here ends with `never_two_moments`.
 - `a_system_goes_back`: bytes on both disks written after the snapshot are gone and those before are there; it runs; the connector calls with the same credential; `state` goes `running`, `restoring`, `starting`, `running`; each step is seen; the call has no `start`; the snapshot is still there, and works a second time. A stopped system stays stopped.
 - `switching_off_by_force_is_no_rollback`: the system does not shut down, so that its plug is pulled; the service stops before the first `rollback` and starts again: there is one `rollback`, and both disks are of then.
 - `a_refusal_changes_nothing`: `hide_snapshot`, so that only the rollback notices: the system runs again with all its bytes, `error` says "Nothing was changed", exactly one `rollback`. The same for a call that is refused with 403.
+- `a_refusal_between_the_disks_is_no_proof`: `hide_snapshot_in_next_rollback`: the text is `NotNewest`, one disk is of then and one of now. Marked, not started, no "Nothing was changed". The same with `unlock` after the 30 seconds while the service is away.
 - `an_unknown_refusal_changes_nothing`: `fail_next_task(0, …)` with an unknown text, and with `can't lock file '/var/lock/pve-manager/pve-migrate-…' - got timeout`: one call, runs again, "Nothing was changed".
-- `an_unknown_error_seen_late`: the same, but the service is away for longer than the 30 seconds: one call, stays marked, not started. (`timing.untouched` is shorter in tests, but no less than two seconds.)
+- `an_error_seen_late`: the same, and with `hide_snapshot`, but the service is away for longer than the 30 seconds: one call, stays marked, not started. (`timing.untouched` is shorter in tests, but no less than two seconds.)
 - `a_storages_lock_is_no_proof`: `fail_next_task(1, "got lock request timeout")`: marked. The same, with `unlock` before the service looks and after the 30 seconds: still marked.
 - `unlocked_and_then_refused`: cut after one disk, the job ends; `unlock`; `hide_snapshot`; the owner goes back again: refused at once, without a lock, within the 30 seconds. Still between, **not started**, no "Nothing was changed".
 - `unlocked_and_then_not_allowed`: the same with the right taken away, and with the snapshot removed, instead of `hide_snapshot`.
@@ -424,7 +436,7 @@ Builders do not do this. The controller extends the live test by one part, "a sn
 4. Change and delete files in the home folder, `/workspace` and `/etc`, install a package, start a Docker container with a volume. Go back. All as before; the connector is back; the time is right; a new terminal has the secrets and settings of now. How long did it take, from click to terminal?
 5. Take a second, try the first through the API: 409. Take one by hand in Proxmox with another name: going back is refused with the text, and the system was never off.
 6. Kill the rollback's task worker, on the node, in the middle, with disks large enough. What is locked, and what does the task's status say? The system must be "Failed" and off. Then `qm unlock` and go back again: are both disks of then?
-7. The same while one is being taken. Does the list say `prepare`? After `qm unlock` delete it: does `force=1` work, and what does `zfs list -t snapshot` or `lvs` show then?
+7. The same while one is being taken. Does the list say `prepare`? After `qm unlock` delete it: does `force=1` work, and what does `zfs list -t snapshot` or `lvs` show then? Kill that deletion too, `qm unlock`, and delete again.
 8. Restart the service during each of the three.
 9. Delete a system with two snapshots, and look with `zfs list -t all` or `lvs`: nothing with its VMID is left, and the template is untouched.
 10. Compare the exact words of each refusal with those that `Why` knows. Go back once with a system that nobody touched: `differences` must be empty.

@@ -67,7 +67,7 @@ A name is at most 40 characters, starts with a letter and has only letters, digi
 
 1. It asks the storage of **every** disk whether it can go back. If one cannot, it ends here, and nothing has changed.
 2. It checks that nobody has the VM locked, stops the VM, and locks it as `rollback`.
-3. It takes the disks back, one after the other.
+3. It takes the disks back, one after the other. Right before each it [asks its storage once more](https://github.com/proxmox/pve-storage/blob/3ac027fd9fcd8fdfe6bb3acb1e4b58e8cd1cfde8/src/PVE/Storage.pm#L517) whether that disk can go back. So the words of step 1, "is not most recent snapshot", can also come when another disk is back already, for example because a timer on the server has taken ZFS snapshots meanwhile.
 4. It puts the VM's settings of then in place of the present ones, and unlocks. The list of snapshots, the description and the unused disks stay as they are now.
 
 If it fails in step 3 or 4 the lock stays, and one disk may be of then and the other of now.
@@ -110,6 +110,7 @@ On a directory, taking or deleting a snapshot inside a qcow2 file [blocks a runn
 
 - **Taking:** Proxmox tidies up by itself after an error. If the task is killed, for example because the node loses power, the VM stays locked, and the snapshot is in the list with `snapstate`.
 - **Deleting:** [`snapshot_delete`](https://github.com/proxmox/pve-guest-common/blob/72546145d88bc4321b1108c75eeab7fa1a297a64/src/PVE/AbstractConfig.pm#L1159) locks the VM first and removes the disks' snapshots then. **An error there leaves the lock.** So deleting one that was cut off while it was taken fails at the disk that has none, and locks the VM again. With `force=1` such errors are only warnings, the entry goes, and the lock too.
+- **A deletion that is cut off hides what was there before.** Proxmox sets `snapstate: delete` before the first disk, also with `force` and also for one that was `prepare`. With `force` it does not take the finished disks out of the entry either. So an ordinary deletion after that fails each time, and locks the VM again: only `force` helps. The same is left if the node dies while Proxmox tidies up after a snapshot that failed.
 - **What `force` leaves**, if the storage really had something there and could not remove it: a snapshot of that disk that Proxmox does not list any more. On ZFS it is in the way of going back to an older one. On a volume chain it stays a part of the disk, and must not be removed by hand. On all storages it goes when the disk is destroyed.
 - **Replication** refuses a deletion before anything is locked, until it has run again.
 - Only root can take a lock away, with [`qm unlock`](https://github.com/proxmox/pve-docs/blob/a253d3b3f2488a87286ff0e4b444b75ef9c2a970/qm.adoc#L2551) on the node. The service never can.
@@ -184,10 +185,10 @@ It ends in two ways only:
 - A rollback whose good end was seen, in this job or a later one.
 - Proof that nothing was touched. The mark was set by this job, it made one call only, and one of these holds:
   - Proxmox refused the call itself.
-  - The task ended with a reason that Proxmox gives before it locks anything: not the newest, not there, "VM is locked".
-  - The task ended badly, whatever it says, and the VM's settings, read after that and **within 30 seconds of the call**, show no lock. Proxmox writes the lock `rollback` before it touches the first disk, and leaves it after every error from then on. So without it nothing had begun, unless somebody took it away in these seconds.
+  - The task ended with "VM is locked (…)" as its whole text. Proxmox says that only before it locks anything itself.
+  - The task ended badly, whatever it says, and the VM's settings, read after that and **within 30 seconds of the call**, show no lock. Proxmox writes the lock `rollback` before it touches the first disk, and leaves it after every error from then on. So without it nothing had begun, unless somebody took it away in these seconds. This rule also decides for "not the newest" and "not there": the same words come before the first disk and between two.
 
-After the 30 seconds a missing lock proves nothing: somebody may have removed it. A text about a lock *file* or a storage's lock is never a proof by itself, since both also come after the first disk. The README forbids scripts on the server that remove locks by themselves.
+After the 30 seconds a missing lock proves nothing: somebody may have removed it. The price is that a refusal which the service sees only later, because it was away, leaves the system between though nothing had happened. A text about a lock *file* or a storage's lock is never a proof by itself, since both also come after the first disk. The README forbids scripts on the server that remove locks by themselves.
 
 **One task for each request.** The service does not try again by itself after a task that ended badly. If there is no proof, the job **ends**, and does not wait for an admin. The system is "Failed": "Going back was cut off, so the system is not started: its disks may be of two different moments. An administrator has to look at it first. Then go back again, or delete the system." Both are possible then, and nothing else: no start, no rebuild, no new snapshot, and no deletion of the one that is needed. After a later way back that ends well, the owner starts it.
 
@@ -277,7 +278,7 @@ Three new kinds of job. Taking and deleting leave the system's state as it is, "
 
 **"Why"** is one of a few sentences of ours: not the newest, no longer there, no room, replication has to run first, the VM is locked. Everything else is "Proxmox refused; the reason is in the service's log." Proxmox's own words name VMIDs and storages, and stay in the log.
 
-**Deleting a broken one.** Proxmox's list says what is unfinished about it. `prepare` was never complete, and an ordinary deletion of it would fail and lock the VM: the service sends `force=1` at once, for its own row, if the list says `prepare` right before. `delete` was complete once, and its deletion was cut off: it is deleted in the ordinary way again, which goes on where it stopped. If that keeps failing, an admin removes it with `qm delsnapshot VMID NAME --force`; the README has it. Never `force` for a complete one, and never for a foreign one.
+**Deleting a broken one.** Proxmox's list says what is unfinished about it. `prepare` was never complete, and an ordinary deletion of it would fail and lock the VM: the service sends `force=1` at once, for its own row, if the list says `prepare` right before. **Before the first such call it saves with the row that this one was never complete** (`never_complete`), since Proxmox says `delete` from then on, whatever becomes of the call. With that saved, `force` is allowed for this row again, as long as the list shows it unfinished. `delete` without it is taken for one that was complete once, and whose deletion was cut off: it is deleted in the ordinary way again, which goes on where it stopped. If that keeps failing, an admin removes it with `qm delsnapshot VMID NAME --force`; the README has it. That is also the way for one that Proxmox itself was tidying up when the node died: it says `delete`, and the service cannot know that it was never complete. Never `force` for a complete one, and never for a foreign one.
 
 **If the VM cannot be proven to be the system's any more**, because it was destroyed, lost a tag, or the token may not read it, each of the three jobs looks a few times and then ends: one that was being taken stays as *broken*, other rows stay as they are, and a system that is between stays so. Then the owner can delete the system, and if that fails too, an admin can have it forgotten, both as today.
 
@@ -363,7 +364,7 @@ All of this is read in the source, and has to be seen on a real Proxmox before t
 2. That the guest agent of our template does hold the file systems still, with Docker running.
 3. That a system comes back after the rollback, with its connector, its workspace and the right time.
 4. What a task says that was killed between the two disks, and that a second rollback after `qm unlock` then works.
-5. That `force=1` deletes one that was cut off while being taken, and what is left.
+5. That `force=1` deletes one that was cut off while being taken, and what is left. The same for a deletion with `force=1` that is cut off itself.
 6. That a token with `VM.Snapshot` on the pool gets all three calls through, and what exactly one without it is told.
 7. The exact words of the refusals that the service recognizes: not the newest, no longer there, no room (ZFS without thin provisioning above all), replication. If one is not recognized, the lock decides, and only a task that ends more than 30 seconds after the call leaves the system between for nothing.
 8. That the settings of then and of now really are the same for a system that nobody touched, so that going back is not refused for nothing.
