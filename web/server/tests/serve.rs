@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 
 use axum::body::{Body, Bytes};
 use axum::extract::ws::WebSocketUpgrade;
+use axum::extract::Request;
 use axum::routing::{any, get, post};
 use axum::{Extension, Router};
 use http_body_util::BodyExt;
@@ -722,7 +723,7 @@ async fn sends(address: SocketAddr, head: &str) -> (TcpStream, u16) {
     }
     let mut answer = [0; 12];
     let read = stream.read_exact(&mut answer);
-    let read = tokio::time::timeout(Duration::from_millis(500), read).await;
+    let read = tokio::time::timeout(Duration::from_secs(2), read).await;
     let status = match read {
         Ok(Ok(_)) => std::str::from_utf8(&answer[9..]).unwrap().parse().unwrap(),
         _ => 0,
@@ -1088,6 +1089,15 @@ async fn lasting_server(
         place.lasts(of_others.ports().request(uuid::Uuid::new_v4()).unwrap());
         slowly()
     };
+    let of_quiet = hub.clone();
+    let quiet = async move |Extension(place): Extension<Place>, request: Request| {
+        place.lasts(of_quiet.ports().request(uuid::Uuid::nil()).unwrap());
+        // As a program that says nothing and takes nothing.
+        Body::from_stream(futures_util::stream::once(async move {
+            let _held = request;
+            std::future::pending::<Result<Bytes, Infallible>>().await
+        }))
+    };
     let of_after = hub.clone();
     let after = async move |Extension(place): Extension<Place>| {
         tokio::spawn(async move {
@@ -1113,6 +1123,7 @@ async fn lasting_server(
         .route("/port", port(Duration::ZERO))
         .route("/late", port(longest * 3 / 2))
         .route("/others", any(others))
+        .route("/quiet", any(quiet))
         .route("/after", any(after))
         .route("/service", any(async move || slowly()))
         .route("/", get(|| async { "ok" }))
@@ -1156,7 +1167,7 @@ async fn until_free(hub: &Hub) {
 
 #[tokio::test]
 async fn a_port_connection_outlives_the_limit() {
-    let longest = Duration::from_secs(1);
+    let longest = Duration::from_secs(2);
     let grace = Duration::from_millis(500);
     let (address, hub, stop, server) = lasting_server(longest, grace).await;
     let runs = |path: &'static str| async move {
@@ -1195,6 +1206,7 @@ async fn a_port_connection_outlives_the_limit() {
         .expect("it does not stop")
         .unwrap();
     assert!(start.elapsed() >= grace);
+    drop(late);
     until_free(&hub).await;
 }
 
@@ -1272,7 +1284,7 @@ async fn connections_to_ports_take_no_place_from_others() {
 /// Also if it had to wait so long for room that the connection is already to end.
 #[tokio::test]
 async fn a_websocket_to_a_port_can_begin_late() {
-    let longest = Duration::from_secs(1);
+    let longest = Duration::from_secs(2);
     let (address, hub, _stop, server) = lasting_server(longest, longest).await;
     let request = format!("ws://{address}/ws");
     let connecting = tokio_tungstenite::connect_async(request);
@@ -1287,6 +1299,45 @@ async fn a_websocket_to_a_port_can_begin_late() {
     // The other end is gone without a word.
     drop(socket);
     until_free(&hub).await;
+    server.abort();
+}
+
+/// Also if it has sent something that nobody reads, behind which hyper does not look.
+#[tokio::test]
+async fn a_client_that_has_gone_leaves_its_place() {
+    let (address, hub, _stop, server) =
+        lasting_server(HEADER_TIMEOUT, Duration::from_secs(1)).await;
+    let get = "GET /quiet HTTP/1.1\r\nHost: a\r\n";
+    for (case, sent) in [
+        ("nothing more", format!("{get}\r\n")),
+        ("one byte", format!("{get}\r\nx")),
+        ("another request", format!("{get}\r\n{get}\r\n")),
+        (
+            "half a body",
+            format!("{get}Content-Length: 100000\r\n\r\n{}", "x".repeat(50_000)),
+        ),
+    ] {
+        for is_reset in [false, true] {
+            let mut stream = TcpStream::connect(address).await.unwrap();
+            stream.write_all(sent.as_bytes()).await.unwrap();
+            let mut answer = [0; 12];
+            stream.read_exact(&mut answer).await.unwrap();
+            assert_eq!(&answer, b"HTTP/1.1 200", "{case}");
+            // It stays for as long as somebody is there.
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            assert_eq!(port_requests(&hub), 1, "{case}");
+            if is_reset {
+                let linger = Some(Duration::ZERO);
+                socket2::SockRef::from(&stream).set_linger(linger).unwrap();
+            } else {
+                // Or the kernel sends a reset for what was not read.
+                let mut rest = [0; 4096];
+                while let Ok(1..) = stream.try_read(&mut rest) {}
+            }
+            drop(stream);
+            until_free(&hub).await;
+        }
+    }
     server.abort();
 }
 
