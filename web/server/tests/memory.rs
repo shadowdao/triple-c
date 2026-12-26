@@ -481,6 +481,19 @@ async fn ports_beside_terminals() {
         }
         if number == 0 {
             assert_eq!((requests.len(), held.len()), (112, 24));
+            // All else that a person can have at once, on this system and another of theirs.
+            let second = machine_of(*owner);
+            let (second, _live) = register(&hub, second, wire(stand_in("second"))).unwrap();
+            let here = join_all((0..40).map(|_| client.attach(&spec, 80, 24)));
+            let there = MOST_TERMINALS_PER_USER - 40;
+            let there = join_all((0..there).map(|_| second.attach(&spec, 80, 24)));
+            let (here, there) = tokio::join!(here, there);
+            assert!(here.iter().chain(&there).all(Result::is_ok));
+            let calls = MOST_STREAMS_PER_USER - MOST_TERMINALS_PER_USER;
+            let calls = join_all((0..calls).map(|_| second.exec(&spec, 1000))).await;
+            assert!(calls.iter().all(Result::is_ok));
+            drop((here, there));
+            sleep(Duration::from_secs(1)).await;
         }
         if number == 0 || number == 4 {
             for (_, client, _) in &machines {
