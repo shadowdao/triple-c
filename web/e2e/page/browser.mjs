@@ -120,7 +120,7 @@ export async function elsewhere(host, body) {
 }
 
 // In the page: when something last came before the user, by the page's own clock.
-function noteWhatIsNew() {
+export function noteWhatIsNew() {
   globalThis.newSince = Infinity;
   const note = () => (globalThis.newSince = performance.now());
   // The scripts have run by then.

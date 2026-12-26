@@ -10,7 +10,7 @@ use uuid::Uuid;
 
 mod common;
 
-use common::browser::{in_browser, programs};
+use common::browser::{at_ports, in_browser, programs};
 use common::creation::{Site, NO_IMAGE};
 use common::notes::{add_team, add_team_note, id_of, Agent};
 use common::provider::Provider;
@@ -475,4 +475,37 @@ async fn a_sign_in_leads_to_the_provider_and_back() {
     let site = Site::with_settings(|_| {}, |_| {}, &settings).await;
     browse_on(&site, "a_sign_in_leads_to_the_provider_and_back").await;
     site.finish().await;
+}
+
+macro_rules! at_ports {
+    ($($name:ident)*) => {$(
+        #[tokio::test(flavor = "multi_thread")]
+        #[ignore = "needs a browser: run web/e2e/page/run.sh"]
+        async fn $name() {
+            at_ports(stringify!($name), true).await;
+        }
+    )*};
+}
+
+// With ports of systems, and what programs there do: see `e2e/page/ports.mjs`.
+at_ports! {
+    a_port_gets_an_address_opens_and_closes
+    a_port_that_nothing_listens_on_can_be_opened
+    an_address_is_closed_while_its_system_is_away
+    a_page_comes_back_after_signing_in_again
+    ten_tabs_of_one_port_come_back
+    somebody_elses_link_gives_nothing_away
+    after_signing_out_a_page_gets_nothing_more
+    a_page_leads_only_to_its_own_address
+    the_way_to_a_port_does_not_go_in_circles
+    the_code_stays_nowhere
+    a_hostile_neighbour_gets_nowhere
+    ports_fit_a_small_screen_and_are_only_text
+    an_admin_forbids_ports
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a browser: run web/e2e/page/run.sh"]
+async fn without_the_setting_nothing_is_said_of_ports() {
+    at_ports("without_the_setting_nothing_is_said_of_ports", false).await;
 }
