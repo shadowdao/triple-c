@@ -857,10 +857,12 @@ impl Proxmox {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Force {
     No,
-    /// Only for one of ours that is not complete now, and of which Proxmox says that it
-    /// is [`Unfinished::Taking`](super::Unfinished::Taking), or said so before the first
-    /// such call: from that on it says `Deleting`, also if it was cut off. Of any other
-    /// this could leave something on a storage that Proxmox no longer lists.
+    /// Only for one of ours of which Proxmox says that it is
+    /// [`Unfinished::Taking`](super::Unfinished::Taking), read after the VM was seen
+    /// without a lock and without a task: it says the same while one is being taken. Or
+    /// if that was so before the first such call: from that on it says `Deleting`, also
+    /// if it was cut off. Of any other this could leave something on a storage that
+    /// Proxmox no longer lists.
     NeverComplete,
 }
 

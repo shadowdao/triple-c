@@ -1027,6 +1027,11 @@ impl Gate {
         let path: Vec<&str> = call.path.iter().map(String::as_str).collect();
         match path[..] {
             [_, _, _, _, "snapshot", name] if call.parameters.contains_key("force") => {
+                // Proxmox lists `prepare` also while it is still being taken, and that
+                // needs the lock. So this is looked for before the list is read.
+                if config.get("lock").is_some() {
+                    return Err("the VM is locked, and the snapshot may become complete".into());
+                }
                 self.was_never_complete(vm.vmid, name).await
             }
             _ => Ok(()),
@@ -1035,7 +1040,7 @@ impl Gate {
 
     /// With `force` Proxmox forgets a snapshot also if a disk still has it. That is
     /// right only for one of which Proxmox says now that it was never complete, or said
-    /// so here before, and that is being deleted since.
+    /// so here before, and that is being deleted since. The VM has no lock.
     async fn was_never_complete(&self, vmid: u32, name: &str) -> Result<(), String> {
         let path = format!("nodes/{}/qemu/{vmid}/snapshot", self.rules.node);
         let (status, bytes) = self.ask(&path).await.map_err(|e| e.to_string())?;

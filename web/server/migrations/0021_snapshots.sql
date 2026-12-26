@@ -6,8 +6,9 @@ CREATE TABLE snapshots (
     label          text,
     -- `broken`: it was cut off, and can only be deleted.
     state          text NOT NULL DEFAULT 'taking' CHECK (state IN ('taking', 'ready', 'broken')),
-    -- Proxmox has said so, and does not any more once a deletion with `force` was asked
-    -- for: saved before that, it allows another one. Never of one that is complete.
+    -- Proxmox has said so while nothing was at work on the VM, and does not any more once
+    -- a deletion with `force` was asked for: saved right before that, it allows another
+    -- one. Never of one that is complete.
     never_complete boolean NOT NULL DEFAULT false CHECK (NOT never_complete OR state <> 'ready'),
     created_at     timestamptz NOT NULL DEFAULT clock_timestamp()
 );

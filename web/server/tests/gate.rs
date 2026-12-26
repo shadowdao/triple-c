@@ -567,6 +567,21 @@ async fn only_snapshots_of_the_service_are_let_through() {
     fake.cut_next_task_after(0);
     assert_eq!(call(&gate, "POST", snapshots, &taken).await, 200);
     until(|| has(ours) && fake.is_idle()).await;
+    // Locked, it may still be at work, and become complete. That is not remembered.
+    assert_eq!(fake.snapshots(7200)[ours]["snapstate"], "prepare");
+    refused(&fake, &gate, "DELETE", &forced, "").await;
+    fake.unlock(7200);
+    fake.cut_next_task_after(0);
+    assert_eq!(call(&gate, "DELETE", &one, "").await, 200);
+    until(|| fake.is_idle()).await;
+    fake.unlock(7200);
+    refused(&fake, &gate, "DELETE", &forced, "").await;
+    // By hand, as an administrator would.
+    fake.remove_snapshot(7200, ours);
+
+    fake.cut_next_task_after(0);
+    assert_eq!(call(&gate, "POST", snapshots, &taken).await, 200);
+    until(|| has(ours) && fake.is_idle()).await;
     fake.unlock(7200);
     // That one is not complete says nothing of another.
     refused(&fake, &gate, "DELETE", &forced.replace("abc", "abd"), "").await;

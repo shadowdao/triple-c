@@ -755,7 +755,8 @@ pub struct ListedSnapshot {
 /// What was begun with a snapshot, and may have been cut off.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Unfinished {
-    /// It was never complete.
+    /// It is not complete, but may still become that. Only one that is read after the VM
+    /// was seen without a lock never does.
     Taking,
     /// Or something that is not known here, so that nobody takes it for one that
     /// was never complete.
