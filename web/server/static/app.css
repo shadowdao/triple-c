@@ -2032,6 +2032,7 @@ main:has(#terminal:not([hidden])) #write:not([hidden]) + #finish {
 #writing:not([hidden]) {
   flex: none;
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: var(--space-2);
   padding: var(--space-3) var(--space-4);
   border-top: 1px solid var(--border-color);
@@ -2047,6 +2048,40 @@ main:has(#terminal:not([hidden])) #write:not([hidden]) + #finish {
   /* iOS zooms in on anything smaller. */
   font: var(--text-body) var(--font);
   resize: none;
+}
+
+#writing .pictures:not([hidden]) {
+  display: flex;
+  gap: var(--space-2);
+  overflow-x: auto;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+#writing .pictures li {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-1);
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-control);
+}
+
+#writing .pictures canvas {
+  width: 3rem;
+  height: 3rem;
+}
+
+#writing .pictures .words {
+  max-width: 10rem;
+}
+
+#writing .pictures .name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 #writing .actions {
@@ -2086,6 +2121,8 @@ main:has(#terminal:not([hidden])) #write:not([hidden]) + #finish {
 
   main:has(#write:not([hidden])) #notice:is([data-tone="ok"], [data-tone="busy"]) {
     right: var(--space-1);
+    gap: 0;
+    padding-left: var(--space-2);
   }
 
   main:has(#write:not([hidden])) #notice:is([data-tone="ok"], [data-tone="busy"]) #status {

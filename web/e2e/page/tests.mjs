@@ -413,7 +413,7 @@ const openBox = async (open, part) => {
 };
 // What the box says of a message.
 const answers = async (page, words) => {
-  const status = page.locator("#writing [role=status]");
+  const status = page.locator("#writing .actions [role=status]");
   await until(`"${words}" is said of a message`, async () => (await status.textContent()).startsWith(words));
 };
 // Where the terminal is, and how many characters it has.
@@ -422,6 +422,46 @@ const placeOf = (page) =>
     const { x, y, width, height } = document.getElementById("terminal").getBoundingClientRect();
     return JSON.stringify([x, y, width, height, shown.term.cols, shown.term.rows]);
   });
+const uploads = (way) => way.asked.filter(({ path }) => path.endsWith("/pictures"));
+const pictureRows = (page) => page.locator("#writing .pictures li");
+// Pastes or drops pictures that are drawn for it, and says whether the page took them. One
+// with a `place` is a photo that says where it was taken, and that it lies on its side.
+const gives = (page, kind, where, pictures, text = null) =>
+  page.evaluate(
+    async ([kind, where, pictures, text]) => {
+      const data = new DataTransfer();
+      if (text !== null) data.setData("text/plain", text);
+      for (const { name, width = 64, height = 48, isNoise = false, place } of pictures) {
+        const canvas = document.createElement("canvas");
+        [canvas.width, canvas.height] = [width, height];
+        const context = canvas.getContext("2d");
+        context.fillStyle = "#c33";
+        context.fillRect(0, 0, width, height);
+        if (isNoise) {
+          const pixels = new ImageData(width, 200);
+          for (let at = 0; at < pixels.data.length; at += 65536) crypto.getRandomValues(pixels.data.subarray(at, at + 65536));
+          for (let y = 0; y < height; y += 200) context.putImageData(pixels, 0, y);
+        }
+        const type = place ? "image/jpeg" : "image/png";
+        const blob = await new Promise((done) => canvas.toBlob(done, type));
+        let parts = [blob];
+        if (place) {
+          // One entry, the orientation: a quarter to the right.
+          const entry = "II*\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x06\0\0\0\0\0\0\0";
+          const exif = `Exif\0\0${entry}${place}`;
+          const head = String.fromCharCode(0xff, 0xe1, 0, exif.length + 2) + exif;
+          const bytes = Uint8Array.from(head, (one) => one.charCodeAt(0));
+          parts = [blob.slice(0, 2), bytes, blob.slice(2)];
+        }
+        data.items.add(new File(parts, name, { type }));
+      }
+      const how = { bubbles: true, cancelable: true };
+      const event =
+        kind === "paste" ? new ClipboardEvent(kind, { ...how, clipboardData: data }) : new DragEvent(kind, { ...how, dataTransfer: data });
+      return !document.querySelector(where).dispatchEvent(event);
+    },
+    [kind, where, pictures, text],
+  );
 const notesWhatIsTyped = async (page) => {
   await page.evaluate(() => {
     globalThis.typed = "";
@@ -7020,7 +7060,7 @@ const TESTS = {
     const [{ method, path, body }] = messages(way);
     check(method === "POST" && path.includes("/terminals/"), path);
     // One character, as Claude Code shows it.
-    check(body === JSON.stringify({ text: "Sch\u00f6n", send: true }), body);
+    check(body === JSON.stringify({ text: "Sch\u00f6n", pictures: [], send: true }), body);
     await hasFocus(page, "message");
     way.meddle = () => undefined;
     for (const press of [() => page.keyboard.press("Meta+Enter"), () => button(page, "Send").click()]) {
@@ -7202,11 +7242,12 @@ const TESTS = {
           lines: terminal.height / (shown.term.options.fontSize * 1.25),
           gap: writing.top - terminal.bottom,
           below: innerHeight - writing.bottom,
+          buttons: [last, notice.left, scrollWidth, bar.scrollWidth, bar.clientWidth],
           isWide: scrollWidth > clientWidth || bar.scrollWidth > bar.clientWidth || last > notice.left,
         };
       });
       check(seen.gap === 0 && seen.below >= 0, `${name}: ${JSON.stringify(seen)}`);
-      check(!seen.isWide, `${name}: something is outside`);
+      check(!seen.isWide, `${name}: something is outside: ${JSON.stringify(seen)}`);
       check(seen.rows >= 5, `${name}: the terminal has ${seen.rows} rows`);
       // The terminal follows once, and does not go to and fro.
       const sizes = await page.evaluate(async () => {
@@ -7227,6 +7268,173 @@ const TESTS = {
         await page.screenshot({ path: `${process.env.SHOTS}/box-${width}-${colorScheme}.png` });
       }
     }
+  },
+
+  async a_pasted_picture_gets_into_the_message({ way, open, create, api }) {
+    const { part, id, claude } = await withClaude({ create, api });
+    const page = await open(part);
+    await isAttached(page);
+    await writeButton(page).waitFor();
+    const typed = await notesWhatIsTyped(page);
+    // In the terminal: the box opens with it.
+    await gives(page, "paste", "#terminal textarea", [{ name: "screenshot.png", width: 640, height: 480 }]);
+    await hasFocus(page, "message");
+    const row = pictureRows(page);
+    await until("it is in the system", () => uploads(way)[0]?.status === 201);
+    check((await typed()) === "", "the terminal got something");
+    check(uploads(way)[0].path === `/api/systems/${id}/terminals/${claude}/pictures`, uploads(way)[0].path);
+    check(uploads(way)[0].bytes.subarray(1, 4).toString() === "PNG", "it is no PNG any more");
+    // Into the box, and dropped there and on the terminal.
+    await gives(page, "paste", "#message", [{ name: "two.png" }]);
+    await gives(page, "drop", "#message", [{ name: "three.png" }]);
+    await gives(page, "drop", "#terminal", [{ name: "four.png" }]);
+    await until("all are there", async () => (await row.count()) === 4 && uploads(way).filter(({ status }) => status === 201).length === 4);
+    await page.getByRole("img", { name: "Picture 1, screenshot.png" }).waitFor();
+    // What is removed is not sent. The focus goes to the next one, and then to the field.
+    await button(page, "Remove picture 2, two.png").click();
+    check((await page.evaluate(() => document.activeElement.ariaLabel)) === "Remove picture 2, three.png", "the focus is elsewhere");
+    await button(page, "Remove picture 3, four.png").click();
+    await button(page, "Remove picture 2, three.png").click();
+    check((await page.evaluate(() => document.activeElement.ariaLabel)) === "Remove picture 1, screenshot.png", "the focus is elsewhere");
+    if (process.env.SHOTS) {
+      await message(page).fill("What is wrong in this picture?");
+      for (const [width, height] of [[1280, 720], [320, 568]]) {
+        await page.setViewportSize({ width, height });
+        for (const colorScheme of ["light", "dark"]) {
+          await page.emulateMedia({ colorScheme });
+          await page.screenshot({ path: `${process.env.SHOTS}/picture-${width}-${colorScheme}.png` });
+        }
+      }
+      await message(page).fill("");
+    }
+    // A picture alone is a message. While its answer is awaited, the next is not lost.
+    way.meddle = ({ path }) => (path.endsWith("/message") ? 300 : undefined);
+    await page.evaluate(() => document.getElementById("message").focus());
+    await page.keyboard.press("Control+Enter");
+    await gives(page, "drop", "#message", [{ name: "late.png" }]);
+    await answers(page, "Sent.");
+    const [{ body }] = messages(way);
+    const name = JSON.parse(body).pictures[0];
+    check(/^[0-9a-f-]{36}\.png$/.test(name), body);
+    check(body === JSON.stringify({ text: "", pictures: [name], send: true }), body);
+    check((await row.count()) === 0, "it is still there");
+    check(!(await page.locator("#writing .pictures").isVisible()), "an empty list is seen");
+    way.meddle = () => undefined;
+    // Leaving asks as for a text.
+    await gives(page, "paste", "#message", [{ name: "last.png" }]);
+    await until("it is there", async () => (await row.count()) === 1);
+    await button(page, "All systems").click();
+    await dialog(page).getByText("Leave without saving?").waitFor();
+    await button(dialog(page), "Cancel").click();
+    await button(page, "Remove picture 1, last.png").click();
+    await hasFocus(page, "message");
+  },
+
+  async text_wins_over_a_picture({ way, open, create, api }) {
+    const { part, id } = await withClaude({ create, api });
+    const page = await openBox(open, part);
+    const typed = await notesWhatIsTyped(page);
+    const both = [{ name: "cells.png" }];
+    // The browser puts the text in by itself, if the page leaves the event alone.
+    check(!(await gives(page, "paste", "#message", both, "1\t2")), "the page took it");
+    check(!(await gives(page, "drop", "#message", [], "words")), "the page took it");
+    await gives(page, "paste", "#terminal textarea", both, "cells");
+    await until("the terminal has the text", async () => (await typed()).includes("cells"));
+    check((await pictureRows(page).count()) === 0 && uploads(way).length === 0, "a picture was added");
+    // A shell has no box, and gets what it got before.
+    const { id: shell } = await api("POST", `/api/systems/${id}/terminals`, { kind: "bash", name: "logs" });
+    const other = await open(`#terminal=${id}/${shell}`);
+    await isAttached(other);
+    await gives(other, "paste", "#terminal textarea", both);
+    check(!(await other.locator("#writing").isVisible()), "a shell has a box");
+  },
+
+  async a_large_picture_gets_small_and_a_photo_loses_where_it_was_taken({ way, open, create, api }) {
+    const { part } = await withClaude({ create, api });
+    const page = await openBox(open, part);
+    const looks = (bytes) =>
+      page.evaluate(async (list) => {
+        const bitmap = await createImageBitmap(new Blob([new Uint8Array(list)]), { imageOrientation: "none" });
+        return [bitmap.width, bitmap.height];
+      }, [...bytes]);
+    const arrives = async (count) => {
+      await until(`${count} are there`, () => uploads(way)[count - 1]?.status === 201, 30_000);
+      return uploads(way)[count - 1].bytes;
+    };
+    await gives(page, "paste", "#message", [{ name: "large.png", width: 6000, height: 4000, isNoise: true }]);
+    const large = await arrives(1);
+    check(large.length <= 700 * 1024 && large[0] === 0xff, `${large.length} bytes, beginning with ${large[0]}`);
+    const [width, height] = await looks(large);
+    check(Math.max(width, height) <= 2000 && Math.abs(width / height - 1.5) < 0.01, `${width} x ${height}`);
+    // A small one stays as large as it is, and a PNG.
+    await gives(page, "paste", "#message", [{ name: "small.png", width: 300, height: 200 }]);
+    const small = await arrives(2);
+    check(small[0] === 0x89 && String(await looks(small)) === "300,200", "it is another");
+    // Taken with the camera on its side, which is only in what goes away.
+    await gives(page, "paste", "#message", [{ name: "photo.jpg", width: 300, height: 200, place: "s3cret-place" }]);
+    const photo = await arrives(3);
+    check(!photo.includes("Exif") && !photo.includes("s3cret-place"), "it says where it was taken");
+    check(String(await looks(photo)) === "200,300", `it does not stand upright: ${await looks(photo)}`);
+  },
+
+  async what_is_no_picture_or_one_too_many_is_refused({ way, open, create, api }) {
+    const { part } = await withClaude({ create, api });
+    const page = await openBox(open, part);
+    const chosen = async (...files) => page.locator("#writing input[type=file]").setInputFiles(files);
+    await chosen({ name: "notes.png", mimeType: "image/png", buffer: Buffer.from("no picture") });
+    await answers(page, "This browser cannot read “notes.png”. Save it as PNG or JPEG.");
+    const svg = '<svg xmlns="http://www.w3.org/2000/svg" width="9" height="9"><rect width="9" height="9"/></svg>';
+    await chosen({ name: "plan.svg", mimeType: "image/svg+xml", buffer: Buffer.from(svg) });
+    await answers(page, "This browser cannot read “plan.svg”.");
+    check(uploads(way).length === 0, "it was sent");
+    await gives(page, "drop", "#message", Array.from({ length: 7 }, (_, at) => ({ name: `${at + 1}.png` })));
+    await answers(page, "A message can have at most 6 pictures.");
+    check((await pictureRows(page).count()) === 6, "there are more or fewer");
+    await isWithin(page, "the box", "#writing");
+    await message(page).fill("look");
+    await page.keyboard.press("Control+Enter");
+    await answers(page, "Sent.");
+    check(JSON.parse(messages(way)[0].body).pictures.length === 6, messages(way)[0].body);
+  },
+
+  async a_picture_that_did_not_arrive_is_tried_again_or_removed({ way, open, create, api }) {
+    const { part } = await withClaude({ create, api });
+    const page = await openBox(open, part);
+    const row = pictureRows(page);
+    await message(page).fill("look");
+    for (const [answer, words] of [
+      [{ status: 507, body: { error: "no room" } }, "The system has no room for the picture."],
+      [{ status: 503, body: { error: "not connected" } }, "The system did not take the picture."],
+      ["lose", "The system did not take the picture."],
+    ]) {
+      way.meddle = ({ path }) => (path.endsWith("/pictures") ? answer : undefined);
+      if ((await row.count()) === 0) await gives(page, "paste", "#message", [{ name: "one.png" }]);
+      else await button(page, "Try again: picture 1, one.png").click();
+      await until(words, async () => (await row.locator("[role=status]").textContent()) === words);
+      await page.evaluate(() => document.getElementById("message").focus());
+      await page.keyboard.press("Control+Enter");
+      await answers(page, "Not sent. A picture did not arrive: try again, or remove it.");
+    }
+    check(messages(way).length === 0, "the message was sent without it");
+    // Sending waits for one that is on its way.
+    way.meddle = ({ path }) => (path.endsWith("/pictures") ? 300 : undefined);
+    await button(page, "Try again: picture 1, one.png").click();
+    await page.evaluate(() => document.getElementById("message").focus());
+    await page.keyboard.press("Control+Enter");
+    await answers(page, "Sent.");
+    check(JSON.parse(messages(way)[0].body).pictures.length === 1, "it is not with the message");
+    // One that is gone from the system is put there again.
+    way.meddle = ({ path }) => (path.endsWith("/message") ? { status: 200, body: { said: "no-picture" } } : undefined);
+    await gives(page, "paste", "#message", [{ name: "two.png" }]);
+    await until("it is there", async () => (await row.locator("[role=status]").textContent()) === "" && uploads(way).at(-1).status === 201);
+    const before = uploads(way).length;
+    await page.keyboard.press("Control+Enter");
+    await answers(page, "Not sent. A picture was not in the system any more. It is added again: send once more.");
+    way.meddle = () => undefined;
+    await page.keyboard.press("Control+Enter");
+    await answers(page, "Sent.");
+    const [last, first] = [messages(way).at(-1), messages(way).at(-2)].map(({ body }) => JSON.parse(body).pictures[0]);
+    check(uploads(way).length === before + 1 && last !== first, "it was not put there again");
   },
 
   async the_page_says_what_somebody_has_before_them({ way, open, create, api }) {

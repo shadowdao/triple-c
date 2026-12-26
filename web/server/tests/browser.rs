@@ -136,6 +136,11 @@ in_a_browser! {
     keys_lead_from_the_terminal_to_the_box_and_back
     spell_check_follows_the_setting
     the_box_leaves_room_for_the_terminal
+    a_pasted_picture_gets_into_the_message
+    text_wins_over_a_picture
+    a_large_picture_gets_small_and_a_photo_loses_where_it_was_taken
+    what_is_no_picture_or_one_too_many_is_refused
+    a_picture_that_did_not_arrive_is_tried_again_or_removed
 }
 
 /// The same with a user who is in groups.
