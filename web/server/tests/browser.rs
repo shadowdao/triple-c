@@ -13,6 +13,7 @@ mod common;
 use common::browser::{in_browser, programs};
 use common::creation::{Site, NO_IMAGE};
 use common::notes::{add_team, add_team_note, id_of, Agent};
+use common::provider::Provider;
 use common::proxmox::FIRST;
 use common::rebuild::{in_use, set_image, WORK};
 
@@ -55,6 +56,7 @@ macro_rules! in_a_browser {
 }
 
 in_a_browser! {
+    a_neighbour_cannot_ask_with_the_session
     a_system_from_its_creation_to_its_end
     a_deletion_needs_the_name_and_is_sent_once
     a_session_that_ends_takes_nothing_that_was_typed
@@ -458,5 +460,19 @@ async fn the_extension_is_offered_where_it_runs() {
     )
     .await;
     browse_on(&site, "the_extension_is_offered_where_it_runs").await;
+    site.finish().await;
+}
+
+/// With a provider that people really go to.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a browser: run web/e2e/page/run.sh"]
+async fn a_sign_in_leads_to_the_provider_and_back() {
+    let provider = Provider::authentik().await;
+    let settings = [
+        ("TCW_OIDC_ISSUER", provider.issuer()),
+        ("TCW_ALLOWED_GROUP", "staff"),
+    ];
+    let site = Site::with_settings(|_| {}, |_| {}, &settings).await;
+    browse_on(&site, "a_sign_in_leads_to_the_provider_and_back").await;
     site.finish().await;
 }

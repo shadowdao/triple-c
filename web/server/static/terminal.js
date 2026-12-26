@@ -477,7 +477,8 @@ function addPresses(list) {
 
 // Only in a press itself, or browsers take it for a pop-up. Null if one does all
 // the same. The tab with this name is used again if there is one that this page,
-// or one that it came from, has opened: browsers find no others.
+// or one that it came from, has opened: browsers find no others, nor any once this tab
+// was at a provider's page to sign in.
 function openTab(address, name) {
   const tab = window.open(address, name);
   if (!tab || tab.closed) return null;

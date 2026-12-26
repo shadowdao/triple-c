@@ -149,6 +149,54 @@ async fn a_slow_body_takes_up_no_place() {
     assert_eq!(slow.await.unwrap(), StatusCode::REQUEST_TIMEOUT);
 }
 
+/// Any page can have pictures, and there are only so many sign-ins for everybody.
+#[tokio::test]
+async fn images_do_not_use_up_the_sign_ins() {
+    let pool = common::test_db().await;
+    let provider = Provider::authentik().await;
+    let mut state = state(&pool, &provider, &[]);
+    state.sign_in_limit = Arc::new(SignInLimit::new(0, 3, 16));
+    let router = router(state);
+    let ask = async |path: &str, kinds: &[&str]| {
+        let mut request = Request::get(path);
+        for kind in kinds {
+            request = request.header("sec-fetch-dest", *kind);
+        }
+        send(&router, request.body(Body::empty()).unwrap()).await
+    };
+
+    for kinds in [
+        &["image"][..],
+        &["iframe"],
+        &["empty"],
+        &["script"],
+        &[""],
+        &["Document"],
+        &["document", "image"],
+        &["image", "document"],
+    ] {
+        // The way back uses the same places.
+        for path in ["/auth/sign-in", "/auth/callback?state=x"] {
+            let reply = ask(path, kinds).await;
+            assert_eq!(reply.status, StatusCode::FORBIDDEN, "{path} {kinds:?}");
+            assert!(!reply.headers.contains_key(header::SET_COOKIE));
+        }
+    }
+    assert_eq!(provider.discoveries(), 0);
+    assert_eq!(count(&pool, "sign_in_attempts").await, 0);
+
+    for kinds in [&["document"][..], &[]] {
+        let reply = ask("/auth/sign-in", kinds).await;
+        assert_eq!(reply.status, StatusCode::SEE_OTHER, "{kinds:?}");
+    }
+    let back = ask("/auth/callback?state=x", &["document"]).await;
+    assert_eq!(back.status, StatusCode::BAD_REQUEST);
+    // Only those three were counted.
+    assert_busy(&ask("/auth/sign-in", &["document"]).await, "the fourth");
+
+    common::drop_test_db(pool).await;
+}
+
 /// A body that never arrives.
 struct Never;
 

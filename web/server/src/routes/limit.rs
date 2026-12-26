@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use axum::extract::{Request, State};
 use axum::middleware::Next;
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use uuid::Uuid;
 
@@ -568,6 +568,12 @@ pub(super) async fn sign_ins(
     request: Request,
     next: Next,
 ) -> Response {
+    // Any page can have pictures and frames, and would use up everybody's places with
+    // them. People get here by a link or from the provider.
+    let mut kinds = request.headers().get_all("sec-fetch-dest").iter();
+    if kinds.any(|kind| kind != "document") {
+        return ApiError::Forbidden.into_response();
+    }
     let Some(_place) = limit.admit(Instant::now()) else {
         return sign_in::busy();
     };

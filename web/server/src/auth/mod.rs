@@ -137,12 +137,19 @@ pub(crate) async fn guard(
     // A connector has no origin to name, and is refused if it does. The same holds for
     // a terminal's agent. Nor has a program with a token, which no browser sends by
     // itself.
-    if !has_its_own
-        && !has_token
-        && needs_origin(&request)
-        && !same_origin(request.headers(), &rule.state.config.public_url)
-    {
-        return Err(ApiError::Forbidden);
+    if !has_its_own && !has_token {
+        let needs_session = matches!(rule.access, Access::SignedIn | Access::Admin);
+        // Those with a name of their own below the same domain get the session sent along,
+        // whatever its `SameSite` says. They could read no answer, but would keep the
+        // session alive, add to the activity log, and take up the user's room.
+        let is_from_another = match needs_origin(&request) {
+            true => !same_origin(request.headers(), &rule.state.config.public_url),
+            // All pages are public, so links from elsewhere work.
+            false => needs_session && is_from_elsewhere(request.headers()),
+        };
+        if is_from_another {
+            return Err(ApiError::Forbidden);
+        }
     }
     // A handler may answer more methods than its route declares. Those have
     // no access rule of their own, so they are not served.
@@ -232,6 +239,17 @@ fn asks_for_websocket(headers: &HeaderMap) -> bool {
         let value = value.as_bytes().to_ascii_lowercase();
         value.windows(9).any(|part| part == b"websocket")
     })
+}
+
+/// Whether another site made the browser send this, or it does not say so clearly. False
+/// without the header: programs send none, nor do browsers from before March 2023.
+///
+/// Only for what [`needs_origin`] does not cover: with a WebSocket browsers differ in what
+/// they say here.
+fn is_from_elsewhere(headers: &HeaderMap) -> bool {
+    let mut sites = headers.get_all("sec-fetch-site").iter();
+    // "none" is an address that somebody typed or has kept.
+    sites.any(|site| site != "same-origin" && site != "none")
 }
 
 /// Whether the one `Origin` header is the public URL's origin, written as

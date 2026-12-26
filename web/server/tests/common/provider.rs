@@ -219,6 +219,12 @@ impl Provider {
     /// The person signs in on the page at `location`. Returns the path and
     /// query the provider sends the browser back to.
     pub fn sign_in(&self, location: &str) -> String {
+        self.shared.sign_in(location)
+    }
+}
+
+impl Shared {
+    fn sign_in(&self, location: &str) -> String {
         let url = Url::parse(location).expect("not a URL");
         let query: HashMap<_, _> = url.query_pairs().into_owned().collect();
         assert!(location.starts_with(&format!("{}/authorize?", self.base())));
@@ -227,26 +233,24 @@ impl Provider {
         assert_eq!(query["redirect_uri"], format!("{ORIGIN}/auth/callback"));
         assert_eq!(query["scope"], "openid profile email");
         assert_eq!(query["code_challenge_method"], "S256");
-        let code = self.shared.secret("code");
-        self.shared.grants.lock().unwrap().insert(
+        let code = self.secret("code");
+        self.grants.lock().unwrap().insert(
             code.clone(),
             Grant {
                 nonce: query["nonce"].clone(),
                 challenge: query["code_challenge"].clone(),
             },
         );
-        let mut secrets = self.shared.secrets.lock().unwrap();
+        let mut secrets = self.secrets.lock().unwrap();
         secrets.push(query["nonce"].clone());
         secrets.push(query["state"].clone());
         format!("/auth/callback?code={code}&state={}", query["state"])
     }
 
     fn base(&self) -> &str {
-        self.shared.issuer.trim_end_matches('/')
+        self.issuer.trim_end_matches('/')
     }
-}
 
-impl Shared {
     fn secret(&self, kind: &str) -> String {
         let secret = format!("s3cret-{kind}-{}", Uuid::new_v4().simple());
         self.secrets.lock().unwrap().push(secret.clone());
@@ -425,6 +429,12 @@ async fn answer(State(shared): State<Arc<Shared>>, request: Request) -> Response
             });
             merge(&mut metadata, behaviour.metadata);
             Json(metadata).into_response()
+        }
+        // For a real browser, whose person says yes to everything.
+        "/authorize" => {
+            let query = request.uri().query().unwrap_or_default();
+            let back = shared.sign_in(&format!("{base}/authorize?{query}"));
+            Redirect::to(&format!("{ORIGIN}{back}")).into_response()
         }
         "/keys" => {
             let (key, id) = behaviour.publishes;

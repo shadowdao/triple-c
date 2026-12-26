@@ -1160,12 +1160,12 @@ fn in_hex(bytes: &[u8]) -> String {
 
 async fn security_headers(State(is_https): State<bool>, request: Request, next: Next) -> Response {
     let path = request.uri().path();
-    let is_private = path == "/api" || path.starts_with("/api/") || path.starts_with("/auth/");
+    let is_api = path == "/api" || path.starts_with("/api/");
+    let is_private = is_api || path.starts_with("/auth/");
     let policy = match path {
         page::TERMINAL => TERMINAL_POLICY,
         _ => POLICY,
     };
-    let is_finish = path == "/finish";
     let is_for_agents = path == mcp::PATH;
     let mut response = next.run(request).await;
     let mut set = |name: HeaderName, value| {
@@ -1176,16 +1176,24 @@ async fn security_headers(State(is_https): State<bool>, request: Request, next: 
     set(header::CONTENT_SECURITY_POLICY, policy);
     set(header::X_CONTENT_TYPE_OPTIONS, "nosniff");
     set(header::REFERRER_POLICY, "same-origin");
-    if is_finish {
-        // Whoever opened the tab could otherwise bring an address to it at the
-        // moment of a click.
+    // Whoever opened the tab could otherwise lead it elsewhere, or bring another address
+    // to `/finish` at the moment of a click.
+    set(
+        HeaderName::from_static("cross-origin-opener-policy"),
+        "same-origin",
+    );
+    // Browsers may else run it together with pages of other hosts of the same domain.
+    set(HeaderName::from_static("origin-agent-cluster"), "?1");
+    if is_api {
+        // Browsers then keep the answer from other sites' pages altogether, also those that
+        // do not say where a request comes from, which `guard` looks at.
         set(
-            HeaderName::from_static("cross-origin-opener-policy"),
+            HeaderName::from_static("cross-origin-resource-policy"),
             "same-origin",
         );
     }
     if is_https {
-        set(header::STRICT_TRANSPORT_SECURITY, "max-age=31536000");
+        set(header::STRICT_TRANSPORT_SECURITY, ONLY_HTTPS);
     }
     if is_private {
         set(header::CACHE_CONTROL, "no-store");

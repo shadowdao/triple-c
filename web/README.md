@@ -1201,7 +1201,8 @@ use one it takes every key; `Ctrl+Shift+Up` moves to the button that leads back 
 - **In a browser each terminal opens in a tab of its own**, so that Claude Code and a shell can be side by
   side. The list stays where it is. A second press goes to the tab that is open already. The browser finds
   only tabs that were opened by a press here: one that came from a middle click, a notification or an address,
-  or that has been to your provider to sign in, is not found, and a second one is attached beside it.
+  or that has been to your provider to sign in, is not found, and a second one is attached beside it. So it
+  is with all of them once the tab with the list has been there.
 - In the installed app, in a window narrower than 640 pixels, and where the browser blocks the new tab, the
   terminal is shown in the same window. Going back leads to the list.
 - A terminal has an address, `/terminal#terminal=SYSTEM/TERMINAL`, which works only for its owner. Loading the
@@ -1528,8 +1529,9 @@ The service expects a proxy that:
 
 - serves the public URL over **HTTPS** and forwards to `127.0.0.1:8080`;
 - passes on **WebSockets**, which carry the terminals and the connections of systems: the `Upgrade`
-  and `Connection` headers, over HTTP/1.1 to the service. It leaves `Origin` and `Cookie` as they
-  are;
+  and `Connection` headers, over HTTP/1.1 to the service. It leaves `Origin`, `Cookie` and
+  `Sec-Fetch-Site` as they are: by the first and the last the service refuses what a page of another
+  host asks for with somebody's session, also if that host is below the same domain;
 - **keeps a WebSocket open for 60 seconds without traffic**, and does not buffer what goes
   through it. Both kinds of connection carry something in both directions at least every 25 seconds, also
   when nobody types. Much longer is no use: a client that is gone without a word would take up a
