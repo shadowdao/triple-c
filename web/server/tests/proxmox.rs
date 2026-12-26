@@ -2056,6 +2056,41 @@ async fn a_disk_may_refuse_after_another_is_back() {
     assert_eq!(setup.on_both(), both(mixed));
 }
 
+/// Nobody has started it since it went back, so both disks are still of then. That is what
+/// it is now, and a new system disk goes with it.
+#[tokio::test]
+async fn a_new_system_disk_after_going_back_is_no_mix() {
+    let setup = Setup::with_vm().await;
+    let rebuilt = async || {
+        let protection = Change::Protection(false);
+        assert_eq!(setup.configure(&[protection]).await, Ok(TaskState::Ok));
+        assert_eq!(
+            setup.configure(&[os_from_template()]).await,
+            Ok(TaskState::Ok)
+        );
+    };
+    setup.take(1).await;
+    assert_eq!(setup.roll_back(1).await, TaskState::Ok);
+    setup.drop_snapshot(1, Force::No).await;
+    rebuilt().await;
+    setup.start().await;
+    never_two_moments(&setup.fake);
+
+    // One that was cut off after it had been back is still a mix.
+    setup.take(2).await;
+    assert_eq!(setup.roll_back(2).await, TaskState::Ok);
+    setup.start().await;
+    setup.write_both(LATER);
+    assert_eq!(setup.roll_back(2).await, TaskState::Ok);
+    setup.fake.cut_next_task_after(1);
+    assert_eq!(setup.roll_back(2).await, FAILED);
+    setup.fake.unlock(VM);
+    never_two_moments(&setup.fake);
+    setup.start().await;
+    let fake = setup.fake.clone();
+    assert!(std::panic::catch_unwind(move || never_two_moments(&fake)).is_err());
+}
+
 /// With disks of two moments, whatever was done with them before the start.
 #[tokio::test]
 async fn a_snapshot_of_two_moments_stays_one() {

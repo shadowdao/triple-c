@@ -2238,7 +2238,21 @@ impl State {
         for (_, volume) in before {
             self.keep_unused(vmid, volume);
         }
+        self.is_whole_again(vmid);
         Ok(())
+    }
+
+    /// If all disks went back to the same moment, that is what the machine is now, and a
+    /// disk made after it fits. Those of two moments stay what they are.
+    fn is_whole_again(&mut self, vmid: u32) {
+        let volumes = disks(&self.guests[&vmid].config).into_iter();
+        let volumes: Vec<String> = volumes.map(|(_, volume)| volume).collect();
+        let moments: BTreeSet<_> = volumes.iter().map(|one| self.moments.get(one)).collect();
+        if moments.len() == 1 {
+            for volume in &volumes {
+                self.moments.remove(volume);
+            }
+        }
     }
 
     /// What a snapshot in Proxmox's list has kept.
