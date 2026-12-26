@@ -42,6 +42,8 @@ Migration `0019_notes.sql`:
 
 For the page, with a session only: `GET /api/notes` (search, filters, 50 at a time), `GET|PUT|DELETE /api/notes/{id}`, `POST /api/notes`, `GET /api/notes/{id}/versions`, `POST /api/notes/{id}/{restore,publish,decline}`,
 `DELETE /api/notes/{id}/for-good`, `GET /api/notes/export` (parts of at most 200 KiB, put together by the page), `GET /api/notes/numbers`, `DELETE /api/teams/{id}/notes`. Each change carries `version`, 409 if it is no longer that.
+`/versions` lists them without their texts, and `?version=N` gives one with it. `restore` with `to` brings back what that version said, as a new version of the person's. The answer of `/api/me` has the number of proposals for the menu.
+If the team has a note with that title, publishing needs `over` with its ID and version, as the person saw it, and replaces what it says. Each part of an export counts towards a limit, and it is in the activity log once an hour for each network.
 Publishing carries the team too, 409 if the proposal names another by now; it checks and locks membership in its own transaction, as `require_manager` does for managers.
 
 **Start of `claude`:** `Injected` gets the variable, `Start::arguments` the option and the permission rules (`mcp__triple-c-memory__search_notes`, `…__read_note`). The credential is saved before the terminal starts, and removed if it does not start.
@@ -69,7 +71,7 @@ One implementer; an independent review after each task.
    Cleaning up of versions, deleted notes and credentials with the daily work in `main.rs`. Tests first, those of review focus 1, 2, 4 and 6 above all.
 3. [x] **The start of a terminal, and the setting.** Variable, option, rules, `memory_problem`; the setting on the three levels with "enforced", at once when it is less; withdrawal at each place that ends a terminal, a system or an
    owner, and when the reports see `Ended`. Since those forget everything at a restart, each look also removes credentials of that system, older than a minute, whose terminal is not in its list. A run from a terminal of a test system to a note and back in a second system: `web/e2e/memory/service.sh`.
-4. [ ] **The pages.** Routes, list, note, versions, proposals, export, the numbers, a team that cannot be deleted because of notes, and an admin's deletion of these. `isTooSoon` on publishing, `confirmFirst` on deleting for good. Phone and 320 px, light and dark, keyboard,
+4. [x] **The pages.** Routes, list, note, versions, proposals, export, the numbers, a team that cannot be deleted because of notes, and an admin's deletion of these. `isTooSoon` on publishing, `confirmFirst` on deleting for good. Phone and 320 px, light and dark, keyboard,
    texts in other scripts. Browser tests.
 5. [ ] **README and measurement.** A section on shared memory: who reads what, what a program in a terminal can do with the credential, no encryption and the backups, shells without memory. "Reverse proxy": `/mcp` must reach the service without
    a sign-in in front, as `/connect` does. "Block a user", "Backups". A measurement for review focus 5, with the numbers in the text.

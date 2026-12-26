@@ -114,7 +114,8 @@ with other words. If it comes, only with a server that an admin sets up.
 ## Pages
 
 **Memory**, beside the settings: search, filter by owner and project, latest first; a note with its origin and versions; correct, delete, bring back, delete for good. Proposals stand on top, with the whole text and
-"Publish for TEAM" and "Do not publish". The menu shows how many there are. **Export** gives everything that one can read as one JSON file.
+"Publish for TEAM" and "Do not publish". The menu shows how many there are, and so does a number beside the user's name.
+If the team has a note with that title already, the page shows line by line what changes, and publishing puts the text in its place; the earlier one stays under its versions. The name of a folder does not go to the team. Members can also write a note for the team themselves. A character that cannot be seen is shown as its number. **Export** gives everything that one can read as one JSON file.
 
 **Numbers for managers and admins:** for each team how many notes, how much room, published in the last 30 days, and the day of the last change. For admins also the sum of all own notes. No titles, no projects, nobody named.
 No API token gets any of this.
