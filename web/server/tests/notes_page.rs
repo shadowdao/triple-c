@@ -9,8 +9,9 @@ use axum::http::{Method, StatusCode};
 use axum::Router;
 use chrono::{TimeDelta, Utc};
 use serde_json::{json, Value};
+use sqlx::postgres::PgPoolOptions;
 use sqlx::{PgPool, Postgres, Transaction};
-use triple_c_web::notes::page;
+use triple_c_web::notes::{page, Room};
 use triple_c_web::routes::{router, ActivityLimit};
 use triple_c_web::serve::Peer;
 use uuid::Uuid;
@@ -792,6 +793,46 @@ async fn a_deleted_note_that_comes_back_is_a_new_beginning_for_its_agent() {
             .await,
     );
     assert_eq!(kept["text"], "second");
+    office.finish().await;
+}
+
+/// Several processes for one question took the shared memory of a container, and the
+/// numbers failed. What else the connection is used for is not limited.
+#[tokio::test]
+async fn whatever_reads_notes_does_so_in_one_process_and_only_there() {
+    const SETTINGS: &str = "SELECT current_setting('max_parallel_workers_per_gather'),
+                                current_setting('statement_timeout')";
+    let office = Office::new().await;
+    // With one connection, so that the same one is looked at again.
+    let pool = PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with((*office.pool.connect_options()).clone())
+        .await
+        .unwrap();
+    let settings =
+        async || -> (String, String) { sqlx::query_as(SETTINGS).fetch_one(&pool).await.unwrap() };
+    let usual = settings().await;
+    assert_ne!(usual.0, "0");
+    let room = Room::default();
+    for owner in [Some(office.ann), None] {
+        let mut work = room.begin(&pool, owner).await.unwrap();
+        let there: (String, String) = sqlx::query_as(SETTINGS)
+            .fetch_one(&mut *work.tx)
+            .await
+            .unwrap();
+        assert_eq!(there, ("0".into(), "2s".into()));
+        work.commit().await.unwrap();
+        assert_eq!(settings().await, usual);
+    }
+    let there = room.look(&pool, office.ann, async |mut tx| {
+        let there = sqlx::query_as(SETTINGS).fetch_one(&mut *tx).await;
+        let there: (String, String) = there.unwrap();
+        tx.commit().await.unwrap();
+        Ok(there)
+    });
+    assert_eq!(there.await.unwrap(), ("0".into(), "5s".into()));
+    assert_eq!(settings().await, usual);
+    pool.close().await;
     office.finish().await;
 }
 

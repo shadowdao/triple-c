@@ -95,7 +95,7 @@ impl Room {
     /// Does `work` for `user`, who looks at many notes at once. It waits before it takes a
     /// connection, so whoever asks for many of them only waits for themselves. The place is
     /// kept here, whatever `work` does with its transaction.
-    pub(crate) async fn look<T, F>(
+    pub async fn look<T, F>(
         &self,
         pool: &PgPool,
         user: Uuid,
