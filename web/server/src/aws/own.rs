@@ -14,9 +14,10 @@ use chrono::{DateTime, TimeDelta, Utc};
 use reqwest::redirect;
 use serde::Deserialize;
 use tokio::sync::Mutex;
+use tokio::time::Instant;
 use zeroize::Zeroizing;
 
-use super::sts::{read_all, Session};
+use super::sts::{read_all, Elsewhere, Session};
 use super::{is_made_of, Refusal};
 
 /// On ECS, for every task.
@@ -27,6 +28,9 @@ const EC2_ROLES: &str = "/latest/meta-data/iam/security-credentials/";
 /// How long each question may take. The answer is on the same machine.
 const LIMIT: Duration = Duration::from_secs(2);
 const MOST_READ: usize = 16 * 1024;
+/// How long it is not asked again after it did not answer: long enough that whoever waits is
+/// told at once, and short enough for an admin who tries again.
+const REMEMBERS: Duration = Duration::from_secs(10);
 /// It is not used in its last minutes, if there is another.
 const SPARE: TimeDelta = TimeDelta::minutes(5);
 
@@ -55,8 +59,16 @@ pub(super) struct Own {
     ecs: Option<EcsPath>,
     /// Instead of [`ECS`] and [`EC2`], in tests.
     elsewhere: Option<SocketAddr>,
+    remembers: Duration,
     /// Stays locked while it is asked for, so that several at once ask once.
-    kept: Mutex<Option<Arc<Session>>>,
+    kept: Mutex<Kept>,
+}
+
+#[derive(Default)]
+struct Kept {
+    session: Option<Arc<Session>>,
+    /// Until when it is not asked again, since nobody answered.
+    not_before: Option<Instant>,
 }
 
 /// As both services write it.
@@ -70,9 +82,10 @@ struct Identity {
 }
 
 impl Own {
-    pub(super) fn new(ecs: Option<EcsPath>, elsewhere: Option<SocketAddr>) -> Result<Own> {
+    pub(super) fn new(ecs: Option<EcsPath>, elsewhere: Option<&Elsewhere>) -> Result<Own> {
+        let limit = elsewhere.map_or(LIMIT, |to| to.metadata_limit);
         let http = reqwest::Client::builder()
-            .timeout(LIMIT)
+            .timeout(limit)
             // Another machine would answer with its own.
             .no_proxy()
             .redirect(redirect::Policy::none())
@@ -82,7 +95,8 @@ impl Own {
         Ok(Own {
             http: http.context("cannot set up questions to the metadata of AWS")?,
             ecs,
-            elsewhere,
+            elsewhere: elsewhere.map(|to| to.metadata),
+            remembers: elsewhere.map_or(REMEMBERS, |to| to.remembers),
             kept: Mutex::default(),
         })
     }
@@ -90,23 +104,31 @@ impl Own {
     pub(super) async fn get(&self) -> Result<Arc<Session>, Refusal> {
         let mut kept = self.kept.lock().await;
         let lasts = |session: &Arc<Session>, spare| session.ends - Utc::now() > spare;
-        if let Some(session) = kept.as_ref().filter(|session| lasts(session, SPARE)) {
+        let session = kept.session.as_ref();
+        if let Some(session) = session.filter(|session| lasts(session, SPARE)) {
             return Ok(session.clone());
         }
-        match self.ask().await {
-            Ok(session) => *kept = Some(Arc::new(session)),
-            Err(why) => tracing::warn!("this service finds no role of its own at AWS: {why}"),
+        if kept.not_before.is_none_or(|at| Instant::now() >= at) {
+            match self.ask().await {
+                Ok(session) => {
+                    kept.session = Some(Arc::new(session));
+                    kept.not_before = None;
+                }
+                Err(why) => {
+                    tracing::warn!("this service finds no role of its own at AWS: {why}");
+                    kept.not_before = Some(Instant::now() + self.remembers);
+                }
+            }
         }
-        let good = kept
-            .as_ref()
-            .filter(|session| lasts(session, TimeDelta::zero()));
+        let session = kept.session.as_ref();
+        let good = session.filter(|session| lasts(session, TimeDelta::zero()));
         good.cloned().ok_or(Refusal::NoIdentity)
     }
 
     /// AWS does not take this one any more.
     pub(super) async fn forget(&self, id: &str) {
         let mut kept = self.kept.lock().await;
-        kept.take_if(|session| session.id == id);
+        kept.session.take_if(|session| session.id == id);
     }
 
     async fn ask(&self) -> Result<Session, &'static str> {

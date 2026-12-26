@@ -9,7 +9,7 @@ use triple_c_web::aws::{Partition, RoleArn, Way};
 
 mod common;
 
-use common::aws::{key, region, Answer, Aws, Metadata, SECRET};
+use common::aws::{key, region, whose, Answer, Aws, Metadata, SECRET};
 use common::log::Log;
 
 #[tokio::test(flavor = "multi_thread")]
@@ -29,7 +29,7 @@ async fn nothing_of_it_is_in_a_log() {
         (Way::OwnAndRole(&role), "markerownsecret1"),
     ] {
         debug += &format!("{way:?}");
-        let given = sts.issue(&at, way, "{}", "fake").await.unwrap();
+        let given = sts.issue(&at, way, "{}", whose(1, 1)).await.unwrap();
         debug += &format!("{given:?}");
         for answer in [
             no(403, "AccessDenied", "User: fake\nis not authorized"),
@@ -43,12 +43,14 @@ async fn nothing_of_it_is_in_a_log() {
             Answer::Cut,
         ] {
             aws.next([answer]);
-            debug += &format!("{:?}", sts.issue(&at, way, "{}", "fake").await.is_ok());
+            debug += &format!("{:?}", sts.issue(&at, way, "{}", whose(1, 1)).await.is_ok());
         }
     }
     // The token of the service's own role, repeated to it.
     aws.next([no(403, "SignatureDoesNotMatch", "token markerowntoken1==")]);
-    let refused = sts.issue(&at, Way::OwnAndRole(&role), "{}", "fake").await;
+    let refused = sts
+        .issue(&at, Way::OwnAndRole(&role), "{}", whose(1, 1))
+        .await;
     debug += &format!("{refused:?}");
     for (metadata, sts) in [
         (Metadata::Good, aws.sts_on_ecs(long)),
@@ -56,7 +58,9 @@ async fn nothing_of_it_is_in_a_log() {
         (Metadata::NoName, aws.sts(long)),
     ] {
         aws.set_metadata(metadata, TimeDelta::hours(6));
-        let given = sts.issue(&at, Way::OwnAndRole(&role), "{}", "fake").await;
+        let given = sts
+            .issue(&at, Way::OwnAndRole(&role), "{}", whose(1, 1))
+            .await;
         assert_eq!(given.is_ok(), metadata == Metadata::Good);
     }
     let log = log.take();

@@ -35,11 +35,14 @@ pub fn session_policy(region: &Region, models: &[Model]) -> String {
     }
     // Claude Code lists the profiles at its start, and counts what a conversation holds. The
     // first shows names. The second is free, says a number, and is asked of a model without its
-    // profile, so it cannot be tied to one.
-    let mut statements = vec![allow(
-        json!(["bedrock:ListInferenceProfiles", "bedrock:CountTokens"]),
-        json!("*"),
-    )];
+    // profile, so it cannot be tied to one, only to the region.
+    let mut statements = vec![
+        allow(json!("bedrock:ListInferenceProfiles"), json!("*")),
+        allow(
+            json!("bedrock:CountTokens"),
+            json!(format!("arn:{partition}:bedrock:{at}::foundation-model/*")),
+        ),
+    ];
     let invoke = json!([
         "bedrock:InvokeModel",
         "bedrock:InvokeModelWithResponseStream"

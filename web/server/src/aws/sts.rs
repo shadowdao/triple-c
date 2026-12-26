@@ -14,16 +14,20 @@ use axum::http::{header, HeaderValue, StatusCode};
 use chrono::{DateTime, Utc};
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::{redirect, Certificate};
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use url::form_urlencoded::Serializer;
+use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use super::own::{EcsPath, Own};
 use super::sign::{self, Signer, ToSign};
 use super::{is_made_of, AccessKey, Region, RoleArn};
+use crate::memory::Each;
 
 /// How many requests there are at once.
 pub const MOST_CALLS: usize = 4;
+/// How many of them can be for one person, and how many for one backend.
+const MOST_FOR_ONE: usize = 2;
 /// What each takes beside its socket: TLS, the headers of the answer, of which 400 KiB are read
 /// at most, and [`MOST_READ`]. It is counted with the request that needs the credentials.
 pub const CALL: usize = 512 * 1024;
@@ -83,6 +87,21 @@ impl Way<'_> {
                 .append_pair("RoleSessionName", name),
         };
         form.finish()
+    }
+}
+
+/// For whom credentials are, so that one cannot take the places of all.
+#[derive(Debug, Clone, Copy)]
+pub struct For {
+    /// Also what AWS's logs have.
+    pub person: Uuid,
+    pub backend: Uuid,
+}
+
+impl For {
+    /// 32 letters and digits, which is the most that AWS takes.
+    fn name(self) -> String {
+        self.person.simple().to_string()
     }
 }
 
@@ -177,6 +196,10 @@ pub struct Elsewhere {
     pub ca: String,
     /// How long it may take for each request.
     pub limit: Duration,
+    /// How long whoever says who this service is may take for each request.
+    pub metadata_limit: Duration,
+    /// How long it is remembered that they say nothing.
+    pub remembers: Duration,
 }
 
 struct Only(SocketAddr);
@@ -193,29 +216,66 @@ type Answer = (StatusCode, Zeroizing<String>);
 
 pub struct Sts {
     http: reqwest::Client,
-    places: Semaphore,
+    places: Places,
     limit: Duration,
     own: Own,
 }
 
-/// Why AWS gave none, and whether what the request was signed with has ended.
+/// Why AWS gave none, and whether it does not know what the request was signed with: that
+/// has ended, or its role was replaced.
 struct No {
     why: Refusal,
-    is_expired: bool,
+    is_unknown: bool,
+}
+
+/// The places for requests. A region that does not answer holds each for some seconds, so
+/// nobody gets all of them: neither one backend nor one person, and of a person's not all for
+/// one backend.
+struct Places {
+    of_both: Each<(Uuid, Uuid)>,
+    of_people: Each<Uuid>,
+    of_backends: Each<Uuid>,
+    of_all: Arc<Semaphore>,
+}
+
+impl Places {
+    fn new() -> Places {
+        Places {
+            of_both: Each::new(1),
+            of_people: Each::new(MOST_FOR_ONE),
+            of_backends: Each::new(MOST_FOR_ONE),
+            of_all: Arc::new(Semaphore::new(MOST_CALLS)),
+        }
+    }
+
+    /// What is everybody's comes last, so that nobody holds it who waits for their own.
+    async fn wait(&self, whose: For) -> Vec<OwnedSemaphorePermit> {
+        let mut taken = Vec::with_capacity(4);
+        for places in [
+            self.of_both.of((whose.person, whose.backend)),
+            self.of_people.of(whose.person),
+            self.of_backends.of(whose.backend),
+            self.of_all.clone(),
+        ] {
+            // None of them is ever closed.
+            taken.extend(places.acquire_owned().await);
+        }
+        taken
+    }
 }
 
 impl From<Refusal> for No {
     fn from(why: Refusal) -> No {
         No {
             why,
-            is_expired: false,
+            is_unknown: false,
         }
     }
 }
 
 impl Sts {
     pub fn new(ecs: Option<EcsPath>, elsewhere: Option<Elsewhere>) -> Result<Sts> {
-        let own = Own::new(ecs, elsewhere.as_ref().map(|to| to.metadata))?;
+        let own = Own::new(ecs, elsewhere.as_ref())?;
         let limit = elsewhere.as_ref().map_or(LIMIT, |to| to.limit);
         let mut http = reqwest::Client::builder()
             .timeout(limit)
@@ -232,26 +292,23 @@ impl Sts {
         }
         Ok(Sts {
             http: http.build().context("cannot set up requests to AWS")?,
-            places: Semaphore::new(MOST_CALLS),
+            places: Places::new(),
             limit,
             own,
         })
     }
 
     /// Credentials for an hour, which can do no more than `policy` says. It knows nothing of
-    /// what that is. `name` is what AWS's logs have: 2 to 32 letters and digits.
+    /// what that is.
     pub async fn issue(
         &self,
         region: &Region,
         way: Way<'_>,
         policy: &str,
-        name: &str,
+        whose: For,
     ) -> Result<Session, Refusal> {
         // All of it, also until there is a place: whoever waits for it has little time.
-        let whole = tokio::time::timeout(3 * self.limit, async {
-            let _place = self.places.acquire().await;
-            self.ask(region, way, policy, name).await
-        });
+        let whole = tokio::time::timeout(3 * self.limit, self.ask(region, way, policy, whose));
         whole.await.unwrap_or_else(|_| {
             tracing::warn!("AWS took too long to give temporary credentials");
             Err(Refusal::Unreachable)
@@ -263,36 +320,40 @@ impl Sts {
         region: &Region,
         way: Way<'_>,
         policy: &str,
-        name: &str,
+        whose: For,
     ) -> Result<Session, Refusal> {
-        let form = way.form(policy, name);
-        match way {
-            Way::Key(key) | Way::KeyAndRole(key, _) => {
-                let by = Signer {
+        let form = way.form(policy, &whose.name());
+        let mut is_again = false;
+        loop {
+            // Before there is a place: it can take some seconds.
+            let own = match way {
+                Way::Key(_) | Way::KeyAndRole(..) => None,
+                Way::OwnAndRole(_) => Some(self.own.get().await?),
+            };
+            let by = match (&way, &own) {
+                (Way::Key(key) | Way::KeyAndRole(key, _), _) => Signer {
                     id: &key.id,
                     secret: &key.secret,
                     token: None,
-                };
-                let answer = self.ask_as(region, &way, &form, &by).await;
-                return answer.map_err(|no| no.why);
-            }
-            Way::OwnAndRole(_) => {}
-        }
-        let ask = async |own: &Session| {
-            let by = Signer {
-                id: &own.id,
-                secret: &own.secret,
-                token: Some(&own.token),
+                },
+                (Way::OwnAndRole(_), Some(own)) => Signer {
+                    id: &own.id,
+                    secret: &own.secret,
+                    token: Some(&own.token),
+                },
+                (Way::OwnAndRole(_), None) => return Err(Refusal::NoIdentity),
             };
-            self.ask_as(region, &way, &form, &by).await
-        };
-        let own = self.own.get().await?;
-        let mut answer = ask(&own).await;
-        if matches!(&answer, Err(no) if no.is_expired) {
-            self.own.forget(&own.id).await;
-            answer = ask(&*self.own.get().await?).await;
+            let place = self.places.wait(whose).await;
+            let answer = self.ask_as(region, &way, &form, &by).await;
+            drop(place);
+            match (answer, own) {
+                (Err(no), Some(own)) if no.is_unknown && !is_again => {
+                    self.own.forget(&own.id).await;
+                    is_again = true;
+                }
+                (answer, _) => return answer.map_err(|no| no.why),
+            }
         }
-        answer.map_err(|no| no.why)
     }
 
     async fn ask_as(
@@ -319,7 +380,13 @@ impl Sts {
         );
         Err(No {
             why: Refusal::of(status, code, message, way),
-            is_expired: matches!(code, "ExpiredToken" | "ExpiredTokenException"),
+            is_unknown: matches!(
+                code,
+                "ExpiredToken"
+                    | "ExpiredTokenException"
+                    | "InvalidClientTokenId"
+                    | "UnrecognizedClientException"
+            ),
         })
     }
 
@@ -337,12 +404,13 @@ impl Sts {
     }
 
     /// The error has no part of the request.
-    async fn send_once(
+    fn request(
         &self,
         region: &Region,
         body: &str,
         by: &Signer<'_>,
-    ) -> Result<Answer, &'static str> {
+    ) -> Result<reqwest::Request, &'static str> {
+        const ODD: &str = "it cannot be sent";
         let (host, at) = (region.sts_host(), Utc::now());
         let request = ToSign {
             method: "POST",
@@ -354,7 +422,7 @@ impl Sts {
             body: body.as_bytes(),
         };
         let secret = |text: &str| {
-            let mut value = HeaderValue::try_from(text).map_err(|_| "it cannot be sent")?;
+            let mut value = HeaderValue::try_from(text).map_err(|_| ODD)?;
             value.set_sensitive(true);
             Ok::<_, &str>(value)
         };
@@ -370,12 +438,22 @@ impl Sts {
         if let Some(token) = by.token {
             sent = sent.header("x-amz-security-token", secret(token)?);
         }
+        sent.body(body.to_owned()).build().map_err(|_| ODD)
+    }
+
+    async fn send_once(
+        &self,
+        region: &Region,
+        body: &str,
+        by: &Signer<'_>,
+    ) -> Result<Answer, &'static str> {
+        let request = self.request(region, body, by)?;
         let why = |error: reqwest::Error| match (error.is_timeout(), error.is_connect()) {
             (true, _) => "it took too long",
             (_, true) => "it cannot be connected to",
             _ => "the connection broke",
         };
-        let mut answer = sent.body(body.to_owned()).send().await.map_err(why)?;
+        let mut answer = self.http.execute(request).await.map_err(why)?;
         let status = answer.status();
         let text = read_all(&mut answer, MOST_READ).await.map_err(why)?;
         Ok((status, text))
@@ -434,4 +512,49 @@ fn for_log(said: &str, by: &Signer<'_>) -> String {
     }
     let is_shown = |c: &char| !c.is_control();
     line.chars().filter(is_shown).take(MOST_SAID).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BY: Signer<'_> = Signer {
+        id: "fake",
+        secret: "marker-secret",
+        token: Some("marker-token"),
+    };
+
+    #[tokio::test]
+    async fn it_is_only_sent_encrypted_and_its_secrets_are_marked() {
+        let sts = Sts::new(None, None).unwrap();
+        let region = Region::parse("eu-central-1").unwrap();
+        let mut request = sts.request(&region, "", &BY).unwrap();
+        assert_eq!(
+            request.url().as_str(),
+            "https://sts.eu-central-1.amazonaws.com/"
+        );
+        for name in ["authorization", "x-amz-security-token"] {
+            assert!(request.headers()[name].is_sensitive(), "{name}");
+        }
+        assert!(!format!("{request:?}").contains("marker"));
+
+        let nobody = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let plain = format!("http://{}/", nobody.local_addr().unwrap());
+        *request.url_mut() = plain.parse().unwrap();
+        tokio::select! {
+            _ = nobody.accept() => panic!("it was sent for everybody to read"),
+            sent = sts.http.execute(request) => assert!(sent.is_err()),
+        }
+    }
+
+    #[test]
+    fn what_aws_says_cannot_change_the_log() {
+        assert_eq!(for_log("a\u{1b}[2Jb\u{7}\u{9b}\nc", &BY), "a[2Jb");
+        assert!(!for_log("it was marker-secret", &BY).contains("marker"));
+        assert!(!for_log("x\nmarker-token", &BY).contains("marker"));
+        assert_eq!(
+            for_log(&"ä".repeat(MOST_SAID + 1), &BY).chars().count(),
+            MOST_SAID
+        );
+    }
 }

@@ -5,18 +5,18 @@ use std::time::Duration;
 
 use chrono::{TimeDelta, Utc};
 use triple_c_web::aws::{
-    session_policy, AccessKey, EcsPath, Model, Partition, Refusal, RoleArn, Sts, Way, MAX_MODEL,
-    MOST_CALLS, MOST_POLICY,
+    session_policy, AccessKey, EcsPath, For, Model, Partition, Refusal, RoleArn, Sts, Way,
+    MAX_MODEL, MOST_CALLS, MOST_POLICY,
 };
 
 mod common;
 
 use common::aws::{
-    allows, key, region, Answer, Aws, Metadata, ECS_PATH, GIVEN_SECRET, GIVEN_TOKEN, ID,
+    allows, key, region, whose, Answer, Aws, Metadata, ECS_PATH, GIVEN_SECRET, GIVEN_TOKEN, ID,
 };
 use common::machine::until;
 
-const NAME: &str = "00000000000040008000000000000001";
+const NAME: &str = "00000000000000000000000000000001";
 const ROLE: &str = "arn:aws:iam::123456789012:role/fake";
 /// Long enough for a slow machine.
 const LONG: Duration = Duration::from_secs(20);
@@ -41,7 +41,9 @@ fn policy(at: &str, names: &[&str]) -> serde_json::Value {
 }
 
 async fn refused(sts: &Sts, way: Way<'_>) -> Refusal {
-    let answer = sts.issue(&region("eu-central-1"), way, POLICY, NAME).await;
+    let answer = sts
+        .issue(&region("eu-central-1"), way, POLICY, whose(1, 1))
+        .await;
     answer.expect_err("it should be refused")
 }
 
@@ -54,7 +56,10 @@ async fn a_key_alone_asks_for_a_federation_token() {
         (Way::KeyAndRole(&key, &role), "AssumeRole", "us-gov-west-1"),
         (Way::OwnAndRole(&role), "AssumeRole", "us-east-1"),
     ] {
-        let given = sts.issue(&region(at), way, POLICY, NAME).await.unwrap();
+        let given = sts
+            .issue(&region(at), way, POLICY, whose(1, 1))
+            .await
+            .unwrap();
         assert!(given.id.starts_with("ASIAFAKE"));
         assert!(given.secret.starts_with(GIVEN_SECRET));
         assert!(given.token.starts_with(GIVEN_TOKEN) && given.token.ends_with("//+=="));
@@ -96,7 +101,7 @@ async fn every_call_has_a_policy() {
         Way::OwnAndRole(&role),
     ];
     for way in ways {
-        sts.issue(&at, way, &policy, NAME).await.unwrap();
+        sts.issue(&at, way, &policy, whose(1, 1)).await.unwrap();
         aws.calls()[0].is("Policy", &policy);
     }
 }
@@ -173,6 +178,9 @@ fn the_policy_allows_only_what_was_chosen() {
             ),
         ] {
             assert!(allows(&policy, action, resource, None), "{action}");
+        }
+        for elsewhere in [&itself("us-east-1", "anthropic.m"), &through] {
+            assert!(!allows(&policy, "bedrock:CountTokens", elsewhere, None));
         }
         for action in [
             "bedrock:CreateInferenceProfile",
@@ -281,6 +289,13 @@ async fn each_refusal_has_its_sentence() {
             Refusal::Unreachable,
             "at the moment",
         ),
+        (
+            alone,
+            429,
+            "SomethingNew",
+            Refusal::Unreachable,
+            "at the moment",
+        ),
         (alone, 400, "ValidationError", Refusal::Other, "log"),
         (alone, 418, "SomethingNew", Refusal::Other, "log"),
     ] {
@@ -308,7 +323,9 @@ async fn a_wrong_clock_is_no_wrong_key() {
     }
     aws.set_ahead(TimeDelta::minutes(10));
     let at = region("eu-central-1");
-    sts.issue(&at, Way::Key(&key), POLICY, NAME).await.unwrap();
+    sts.issue(&at, Way::Key(&key), POLICY, whose(1, 1))
+        .await
+        .unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -319,7 +336,9 @@ async fn a_second_try_only_without_an_answer() {
     let fault = || Answer::No(500, "InternalFailure", "fault".into());
     for first in [fault(), Answer::Cut, Answer::Text(503, String::new())] {
         aws.next([first]);
-        sts.issue(&at, Way::Key(&key), POLICY, NAME).await.unwrap();
+        sts.issue(&at, Way::Key(&key), POLICY, whose(1, 1))
+            .await
+            .unwrap();
         assert_eq!(aws.calls().len(), 2);
     }
     for both in [[fault(), fault()], [Answer::Cut, Answer::Cut]] {
@@ -353,7 +372,9 @@ async fn an_answer_that_is_too_long_is_none() {
     let room = 64 * 1024 - good("").len();
     let at = region("eu-central-1");
     aws.next([Answer::Text(200, good(&" ".repeat(room)))]);
-    sts.issue(&at, Way::Key(&key), POLICY, NAME).await.unwrap();
+    sts.issue(&at, Way::Key(&key), POLICY, whose(1, 1))
+        .await
+        .unwrap();
     aws.calls();
     for wrong in [
         good(&" ".repeat(room + 1)),
@@ -378,11 +399,11 @@ async fn no_more_than_four_at_a_time() {
     let sts = std::sync::Arc::new(aws.sts(LONG));
     aws.hold(true);
     let asking: Vec<_> = (0..10)
-        .map(|_| {
+        .map(|n| {
             let sts = sts.clone();
             tokio::spawn(async move {
                 let at = region("eu-central-1");
-                sts.issue(&at, Way::Key(&key()), POLICY, NAME).await
+                sts.issue(&at, Way::Key(&key()), POLICY, whose(n, n)).await
             })
         })
         .collect();
@@ -403,8 +424,8 @@ async fn who_gets_no_place_is_told_so() {
     let sts = aws.sts(Duration::from_secs(2));
     aws.hold(true);
     let key = key();
-    let (all, at) = ([(); 12], region("eu-central-1"));
-    let all = all.map(|()| sts.issue(&at, Way::Key(&key), POLICY, NAME));
+    let at = region("eu-central-1");
+    let all = (0..12).map(|n| sts.issue(&at, Way::Key(&key), POLICY, whose(n, n)));
     let begun = std::time::Instant::now();
     for answer in futures_util::future::join_all(all).await {
         assert_eq!(answer.err(), Some(Refusal::Unreachable));
@@ -422,7 +443,7 @@ async fn ecs_is_asked_at_its_address() {
     let (sts, role) = (aws.sts_on_ecs(LONG), role());
     let at = region("eu-central-1");
     let way = Way::OwnAndRole(&role);
-    sts.issue(&at, way, POLICY, NAME).await.unwrap();
+    sts.issue(&at, way, POLICY, whose(1, 1)).await.unwrap();
     assert_eq!(aws.metadata_calls(), [format!("GET {ECS_PATH}")]);
     aws.calls()[0].is("RoleArn", ROLE);
 }
@@ -434,7 +455,7 @@ async fn ec2_is_asked_with_a_token() {
     let (sts, role) = (aws.sts(LONG), role());
     let way = Way::OwnAndRole(&role);
     let at = region("eu-central-1");
-    sts.issue(&at, way, POLICY, NAME).await.unwrap();
+    sts.issue(&at, way, POLICY, whose(1, 1)).await.unwrap();
     let of_role = format!("{NAMES}fake.role+name");
     assert_eq!(aws.metadata_calls(), [TOKEN, NAMES, &of_role]);
 }
@@ -446,22 +467,25 @@ async fn it_is_kept_until_five_minutes_before_its_end() {
     let at = region("eu-central-1");
     let ask = async || {
         let way = Way::OwnAndRole(&role);
-        sts.issue(&at, way, POLICY, NAME).await.unwrap();
+        sts.issue(&at, way, POLICY, whose(1, 1)).await.unwrap();
         aws.calls().pop().unwrap().signed_by
     };
     // Those that ask at once ask once.
     let all = futures_util::future::join_all((0..8).map(|_| {
         let way = Way::OwnAndRole(&role);
-        sts.issue(&at, way, POLICY, NAME)
+        sts.issue(&at, way, POLICY, whose(1, 1))
     }));
     assert!(all.await.iter().all(Result::is_ok));
     assert_eq!(ask().await, "ASIAFAKEOWN1");
     assert_eq!(aws.metadata_calls().len(), 1);
 
-    let sts = aws.sts_on_ecs(LONG);
+    // It is not remembered here that there was none.
+    let mut elsewhere = aws.elsewhere(LONG);
+    elsewhere.remembers = Duration::ZERO;
+    let sts = Sts::new(EcsPath::parse(ECS_PATH), Some(elsewhere)).unwrap();
     let ask = async || {
         let way = Way::OwnAndRole(&role);
-        sts.issue(&at, way, POLICY, NAME).await.unwrap();
+        sts.issue(&at, way, POLICY, whose(1, 1)).await.unwrap();
         aws.calls().pop().unwrap().signed_by
     };
     // One that ends soon is used, and asked for again the next time.
@@ -495,11 +519,18 @@ async fn without_an_identity_the_backend_needs_a_key() {
         Metadata::NotFound,
         Metadata::NoName,
         Metadata::Odd,
+        Metadata::OddName,
+        Metadata::Fault,
         Metadata::Never,
     ] {
         aws.set_metadata(metadata, TimeDelta::hours(6));
         let begun = std::time::Instant::now();
-        assert_eq!(refused(&aws.sts(LONG), way).await, Refusal::NoIdentity);
+        let answer = refused(&aws.sts(LONG), way).await;
+        assert_eq!(answer, Refusal::NoIdentity, "{metadata:?}");
+        if metadata == Metadata::OddName {
+            assert_eq!(aws.metadata_calls(), [TOKEN, NAMES]);
+        }
+        aws.metadata_calls();
         if metadata == Metadata::Never {
             assert!(begun.elapsed() < Duration::from_secs(5));
         }
@@ -521,7 +552,7 @@ async fn nobody_is_asked_for_a_backend_with_a_key() {
     let at = region("eu-central-1");
     for sts in [aws.sts(LONG), aws.sts_on_ecs(LONG)] {
         for way in [Way::Key(&key), Way::KeyAndRole(&key, &role)] {
-            sts.issue(&at, way, POLICY, NAME).await.unwrap();
+            sts.issue(&at, way, POLICY, whose(1, 1)).await.unwrap();
             // Nor instead of a key that is not good.
             aws.next([Answer::No(403, "InvalidClientTokenId", "fake".into())]);
             assert_eq!(refused(&sts, way).await, Refusal::KeyUnknown);
@@ -538,10 +569,15 @@ async fn a_refusal_of_the_service_itself_is_not_one_of_a_key() {
     let way = Way::OwnAndRole(&role);
     for (code, expected) in [
         ("AccessDenied", Refusal::RoleRefused),
-        ("InvalidClientTokenId", Refusal::Other),
         ("SignatureDoesNotMatch", Refusal::Other),
+        ("InvalidClientTokenId", Refusal::Other),
     ] {
-        aws.next([Answer::No(403, code, "fake".into())]);
+        let no = || Answer::No(403, code, "fake".into());
+        aws.next([no()]);
+        if code == "InvalidClientTokenId" {
+            // It asks who it is again, and tries once more.
+            aws.next([no()]);
+        }
         assert_eq!(refused(&sts, way).await, expected, "{code}");
     }
 }
@@ -565,4 +601,130 @@ fn the_variable_cannot_name_another_host() {
     ] {
         assert!(EcsPath::parse(wrong).is_none(), "{wrong}");
     }
+}
+
+/// AWS says of the old one that it does not exist, and it would be kept for hours.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_role_that_was_replaced_is_asked_for_again() {
+    let aws = Aws::start().await;
+    let (sts, role) = (aws.sts_on_ecs(LONG), role());
+    let (at, way) = (region("eu-central-1"), Way::OwnAndRole(&role));
+    sts.issue(&at, way, POLICY, whose(1, 1)).await.unwrap();
+    aws.unlearn("ASIAFAKEOWN1");
+    aws.calls();
+    sts.issue(&at, way, POLICY, whose(1, 1)).await.unwrap();
+    let signers: Vec<_> = aws.calls().into_iter().map(|call| call.signed_by).collect();
+    assert_eq!(signers, ["ASIAFAKEOWN1", "ASIAFAKEOWN2"]);
+}
+
+/// Ten that get no answer, how many of them ask at once, and that somebody else is served.
+async fn asks_beside(ten: impl Fn(u128) -> For, at_once: usize, other: For) {
+    let aws = Aws::start().await;
+    let sts = std::sync::Arc::new(aws.sts(LONG));
+    aws.hold_in("us-east-1");
+    let asking: Vec<_> = (0..10)
+        .map(|n| {
+            let (sts, whose) = (sts.clone(), ten(n));
+            tokio::spawn(async move {
+                let at = region("us-east-1");
+                sts.issue(&at, Way::Key(&key()), POLICY, whose).await
+            })
+        })
+        .collect();
+    until(|| aws.at_once().0 >= at_once).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(aws.at_once().0, at_once);
+    let begun = std::time::Instant::now();
+    let at = region("eu-central-1");
+    sts.issue(&at, Way::Key(&key()), POLICY, other)
+        .await
+        .unwrap();
+    // The first of the ten give up after twice as long.
+    assert!(begun.elapsed() < LONG / 2);
+    aws.hold(false);
+    for one in asking {
+        one.await.unwrap().unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_backend_does_not_take_all_places() {
+    asks_beside(|n| whose(n, 1), 2, whose(20, 20)).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_person_does_not_take_all_places() {
+    asks_beside(|n| whose(1, n), 2, whose(20, 20)).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_backend_leaves_a_place_for_the_others_of_the_same_person() {
+    asks_beside(|_| whose(1, 1), 1, whose(1, 2)).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn that_there_is_no_role_is_remembered() {
+    let aws = Aws::start().await;
+    aws.set_metadata(Metadata::Never, TimeDelta::hours(6));
+    let (role, at) = (role(), region("eu-central-1"));
+    let way = Way::OwnAndRole(&role);
+    let sts = aws.sts(LONG);
+    let begun = std::time::Instant::now();
+    let all = (0..12).map(|n| sts.issue(&at, way, POLICY, whose(n, n)));
+    for answer in futures_util::future::join_all(all).await {
+        assert_eq!(answer.err(), Some(Refusal::NoIdentity));
+    }
+    // One question of 2 seconds, and not 12.
+    assert!(begun.elapsed() < Duration::from_secs(10));
+    assert_eq!(refused(&sts, way).await, Refusal::NoIdentity);
+    assert_eq!(aws.metadata_calls(), [TOKEN]);
+
+    // But not for good.
+    let mut elsewhere = aws.elsewhere(LONG);
+    elsewhere.remembers = Duration::from_secs(1);
+    let sts = Sts::new(None, Some(elsewhere)).unwrap();
+    assert_eq!(refused(&sts, way).await, Refusal::NoIdentity);
+    aws.set_metadata(Metadata::Good, TimeDelta::hours(6));
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    sts.issue(&at, way, POLICY, whose(1, 1)).await.unwrap();
+}
+
+/// Who waits to find out who this service is takes no place.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_key_does_not_wait_for_a_role() {
+    let aws = Aws::start().await;
+    aws.set_metadata(Metadata::Never, TimeDelta::hours(6));
+    let mut elsewhere = aws.elsewhere(LONG);
+    elsewhere.metadata_limit = LONG;
+    let sts = Sts::new(None, Some(elsewhere)).unwrap();
+    let (role, key, at) = (role(), key(), region("eu-central-1"));
+    let waiting = (0..8).map(|n| sts.issue(&at, Way::OwnAndRole(&role), POLICY, whose(n, n)));
+    let waiting = futures_util::future::join_all(waiting);
+    let served = async {
+        while aws.metadata_calls().is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        sts.issue(&at, Way::Key(&key), POLICY, whose(20, 20)).await
+    };
+    tokio::select! {
+        _ = waiting => panic!("the key waited"),
+        served = served => assert!(served.is_ok()),
+    }
+}
+
+/// What is signed for one host is not sent to another.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_redirect_is_followed() {
+    let aws = Aws::start().await;
+    let (key, role) = (key(), role());
+    aws.next([Answer::Redirect]);
+    assert_eq!(
+        refused(&aws.sts(LONG), Way::Key(&key)).await,
+        Refusal::Other
+    );
+    assert_eq!(aws.calls().len(), 1);
+    aws.set_metadata(Metadata::Moved, TimeDelta::hours(6));
+    let answer = refused(&aws.sts_on_ecs(LONG), Way::OwnAndRole(&role)).await;
+    assert_eq!(answer, Refusal::NoIdentity);
+    assert_eq!(aws.metadata_calls(), [format!("GET {ECS_PATH}")]);
 }

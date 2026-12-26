@@ -15,7 +15,8 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
-use triple_c_web::aws::{AccessKey, EcsPath, Elsewhere, Region, Sts};
+use triple_c_web::aws::{AccessKey, EcsPath, Elsewhere, For, Region, Sts};
+use uuid::Uuid;
 
 use super::https::Https;
 
@@ -24,6 +25,14 @@ pub const SECRET: &str = "marker+not/a/real/secret=";
 /// What every secret that it gives out begins with, and every token.
 pub const GIVEN_SECRET: &str = "markergivensecret";
 pub const GIVEN_TOKEN: &str = "markergiventoken";
+
+/// For one person and one backend.
+pub fn whose(person: u128, backend: u128) -> For {
+    For {
+        person: Uuid::from_u128(person),
+        backend: Uuid::from_u128(backend),
+    }
+}
 
 pub fn key() -> AccessKey {
     AccessKey::parse(&format!("{ID}:{SECRET}")).unwrap()
@@ -60,6 +69,17 @@ pub enum Answer {
     Cut,
     /// Nothing, until the client gives up.
     Never,
+    /// To the same place under another name, with the whole request.
+    Redirect,
+}
+
+/// Who gets no answer for now.
+#[derive(Default)]
+enum Held {
+    #[default]
+    Nobody,
+    All,
+    In(&'static str),
 }
 
 struct Known {
@@ -79,11 +99,18 @@ pub enum Metadata {
     NoName,
     /// It is no answer that can be read.
     Odd,
+    /// The name of the role leads to another path.
+    OddName,
+    /// All is there, and it says that something went wrong.
+    Fault,
+    /// It is said to be somewhere else.
+    Moved,
     Never,
 }
 
 /// Where ECS says that a task finds its role.
 pub const ECS_PATH: &str = "/v2/credentials/fake-1234";
+const MOVED_PATH: &str = "/moved";
 const ROLE_NAME: &str = "fake.role+name";
 const EC2_PATH: &str = "/latest/meta-data/iam/security-credentials/";
 
@@ -107,7 +134,7 @@ struct Inside {
 #[derive(Clone)]
 pub struct Aws {
     inside: Arc<Mutex<Inside>>,
-    held: watch::Sender<bool>,
+    held: watch::Sender<Held>,
     port: u16,
     metadata: SocketAddr,
     ca: String,
@@ -122,7 +149,7 @@ impl Aws {
         let aws = Aws {
             metadata: plain.local_addr().unwrap(),
             inside: Arc::default(),
-            held: watch::Sender::new(false),
+            held: watch::Sender::default(),
             port: https.url.port().unwrap(),
             ca: https.ca.clone(),
         };
@@ -170,6 +197,8 @@ impl Aws {
             metadata: self.metadata,
             ca: self.ca.clone(),
             limit,
+            metadata_limit: Duration::from_secs(2),
+            remembers: Duration::from_secs(60),
         }
     }
 
@@ -237,13 +266,19 @@ impl Aws {
         if path == EC2_PATH {
             return Response::new(match metadata {
                 Metadata::NoName => Body::empty(),
+                Metadata::OddName => "../fake".into(),
                 _ => ROLE_NAME.into(),
             });
         }
-        if path != ECS_PATH && path != format!("{EC2_PATH}{ROLE_NAME}") {
+        if metadata == Metadata::Moved && path == ECS_PATH {
+            let to = format!("http://{}{MOVED_PATH}", self.metadata);
+            let answer = Response::builder().status(302).header(header::LOCATION, to);
+            return answer.body(Body::empty()).unwrap();
+        }
+        if path != ECS_PATH && path != MOVED_PATH && path != format!("{EC2_PATH}{ROLE_NAME}") {
             return status(404);
         }
-        if metadata != Metadata::Good {
+        if metadata == Metadata::Odd {
             return Response::new(r#"{"Code":"Failed"}"#.into());
         }
         let mut inside = self.lock();
@@ -257,7 +292,13 @@ impl Aws {
         let answer = json!({ "Code": "Success", "Type": "AWS-HMAC", "AccessKeyId": id,
             "SecretAccessKey": secret, "Token": token, "RoleArn": "fake",
             "Expiration": ends.format("%Y-%m-%dT%H:%M:%SZ").to_string() });
-        Response::new(answer.to_string().into())
+        let status = if metadata == Metadata::Fault {
+            500
+        } else {
+            200
+        };
+        let given = Response::builder().status(status);
+        given.body(answer.to_string().into()).unwrap()
     }
 
     pub fn set_ahead(&self, by: TimeDelta) {
@@ -266,7 +307,18 @@ impl Aws {
 
     /// Answers nobody until it is let go.
     pub fn hold(&self, is_held: bool) {
-        self.held.send_replace(is_held);
+        let held = if is_held { Held::All } else { Held::Nobody };
+        self.held.send_replace(held);
+    }
+
+    /// The same for whoever asks in this region.
+    pub fn hold_in(&self, region: &'static str) {
+        self.held.send_replace(Held::In(region));
+    }
+
+    /// It is not known any more, as after its role was replaced.
+    pub fn unlearn(&self, id: &str) {
+        self.lock().keys.remove(id).unwrap();
     }
 
     /// How many ask at the moment, and the most there ever were.
@@ -281,7 +333,13 @@ impl Aws {
             inside.at_once += 1;
             inside.most_at_once = inside.most_at_once.max(inside.at_once);
         }
-        let _ = self.held.subscribe().wait_for(|held| !held).await;
+        let host = parts.headers[header::HOST].to_str().unwrap();
+        let is_free = |held: &Held| match held {
+            Held::Nobody => true,
+            Held::All => false,
+            Held::In(region) => !host.contains(region),
+        };
+        let _ = self.held.subscribe().wait_for(is_free).await;
         let answer = self.decide(&parts, &body);
         if matches!(answer, Answer::Never) {
             tokio::time::sleep(Duration::from_secs(30)).await;
@@ -289,6 +347,11 @@ impl Aws {
         self.lock().at_once -= 1;
         let (status, text) = match answer {
             Answer::Text(status, text) => (status, text),
+            Answer::Redirect => {
+                let to = "https://sts.us-east-1.amazonaws.com/";
+                let answer = Response::builder().status(307).header(header::LOCATION, to);
+                return Ok(answer.body(Body::empty()).unwrap());
+            }
             Answer::No(status, code, message) => (
                 status,
                 format!(
