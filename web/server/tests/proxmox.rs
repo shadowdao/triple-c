@@ -10,10 +10,11 @@ use axum::body::Body;
 use axum::http::{header, Response};
 use serde_json::json;
 use triple_c_web::proxmox::{
-    description, tags, Allowed, ApiToken, BridgeName, Change, Expected, Firewall, IpConfig, Marks,
-    NotOurs, Number, Owned, Power, Proxmox, PveError, StorageId, TaskState, Upid, VolumeId,
-    MAX_FILE,
+    description, tags, Allowed, ApiToken, BridgeName, Change, Expected, Firewall, Force, IpConfig,
+    Marks, NotOurs, Number, Owned, Power, Proxmox, PveError, SnapshotName, Snapshots, StorageId,
+    TaskState, Unfinished, Upid, VolumeId, Why, MAX_FILE,
 };
+use triple_c_web::snapshots::SnapshotId;
 use triple_c_web::systems::SystemId;
 use uuid::Uuid;
 use zeroize::Zeroizing;
@@ -22,17 +23,19 @@ mod common;
 
 use common::machine::{soon, until};
 use common::proxmox::{
-    node, vmid, FakeProxmox, How, Statistics, API_TOKEN, BRIDGE, NODE, POOL, STORAGE, TEMPLATE,
-    TORN,
+    never_two_moments, node, vmid, FakeProxmox, How, Snaps, Statistics, API_TOKEN, BRIDGE, NODE,
+    POOL, STORAGE, TEMPLATE, TORN,
 };
 
 const VM: u32 = 8200;
 const OTHER: u32 = 8300;
 
 /// A task that would fail again.
-const FAILED: TaskState = TaskState::Failed { transient: false };
-/// One that need not.
-const WAITS: TaskState = TaskState::Failed { transient: true };
+const FAILED: TaskState = TaskState::Failed { why: Why::Other };
+/// One that need not: the lock file was somebody else's.
+const WAITS: TaskState = TaskState::Failed { why: Why::Busy };
+/// Nor this: the VM is locked in its configuration.
+const LOCKED: TaskState = TaskState::Failed { why: Why::Locked };
 
 struct Setup {
     fake: FakeProxmox,
@@ -514,6 +517,35 @@ async fn a_proof_is_good_for_one_proxmox() {
     );
 
     assert_eq!(other.fake.changes(), [""; 0]);
+}
+
+#[tokio::test]
+async fn no_snapshot_call_without_a_fresh_proof() {
+    let setup = Setup::with_vm().await;
+    let other = Setup::with_vm().await;
+    let owned = setup.prove().await.unwrap();
+    let all = async |proxmox: &Proxmox| {
+        [
+            proxmox.take_snapshot(&owned, &name(1)).await,
+            proxmox.roll_back(&owned, &name(1)).await,
+            proxmox.drop_snapshot(&owned, &name(1), Force::No).await,
+            proxmox
+                .drop_snapshot(&owned, &name(1), Force::NeverComplete)
+                .await,
+        ]
+    };
+    for result in all(&other.proxmox).await {
+        let reason = foreign(result);
+        assert!(reason.contains("another platform"), "{reason}");
+    }
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(11)).await;
+    for result in all(&setup.proxmox).await {
+        let reason = foreign(result);
+        assert!(reason.contains("too long ago"), "{reason}");
+    }
+    assert_eq!(setup.fake.changes(), [""; 0]);
+    assert_eq!(other.fake.calls(), [""; 0]);
 }
 
 #[tokio::test]
@@ -1119,7 +1151,7 @@ async fn a_task_that_meets_a_lock_may_be_tried_again() {
         proxmox.start(&owned).await,
         proxmox.destroy(&owned, &owned.config().volumes()).await,
     ] {
-        assert_eq!(setup.done(task.unwrap()).await, WAITS);
+        assert_eq!(setup.done(task.unwrap()).await, LOCKED);
     }
     setup.fake.unset(VM, "lock");
 
@@ -1133,7 +1165,8 @@ async fn a_task_that_meets_a_lock_may_be_tried_again() {
     setup.fake.set(VM, "lock", "backup");
     let owned = setup.prove().await.unwrap();
     let task = proxmox.stop(&owned).await.unwrap();
-    assert_eq!(setup.done(task).await, WAITS);
+    assert_eq!(setup.done(task).await, LOCKED);
+    assert!(Why::Busy.is_transient() && Why::Locked.is_transient());
     assert!(setup.fake.is_running(VM));
 }
 
@@ -1227,6 +1260,7 @@ async fn a_change_that_was_cut_off_is_seen_and_taken_back() {
 #[tokio::test]
 async fn what_was_cut_off_is_made_by_the_next_change_or_start() {
     let setup = Setup::with_vm().await;
+    setup.fake.set(VM, "unused0", &disk(4));
     setup.fake.set_pending(VM, "scsi0", &disk(4));
     assert_eq!(
         setup.configure(&[Change::OnBoot(false)]).await,
@@ -1648,4 +1682,788 @@ async fn a_clone_that_is_killed_stays_hidden() {
     assert!(matches!(setup.prove().await, Err(NotOurs::Hidden)));
     let running = proxmox.running_tasks(&node(), vmid(TEMPLATE)).await;
     assert_eq!(running, Ok(vec![]));
+}
+
+/// What a snapshot of ours is called.
+fn name(number: u128) -> SnapshotName {
+    SnapshotId(Uuid::from_u128(number)).name()
+}
+
+/// The bytes on the disks that [`Setup::with_vm`] has made.
+const THEN: [&[u8]; 2] = [b"os", b"data"];
+const LATER: [&[u8]; 2] = [b"os, later", b"data, later"];
+
+impl Setup {
+    async fn take(&self, number: u128) -> TaskState {
+        let owned = self.prove().await.unwrap();
+        let task = self.proxmox.take_snapshot(&owned, &name(number)).await;
+        self.done(task.unwrap()).await
+    }
+
+    async fn roll_back(&self, number: u128) -> TaskState {
+        let owned = self.prove().await.unwrap();
+        let task = self.proxmox.roll_back(&owned, &name(number)).await;
+        self.done(task.unwrap()).await
+    }
+
+    async fn drop_snapshot(&self, number: u128, force: Force) -> TaskState {
+        let owned = self.prove().await.unwrap();
+        let name = name(number);
+        let task = self.proxmox.drop_snapshot(&owned, &name, force).await;
+        self.done(task.unwrap()).await
+    }
+
+    async fn snapshots(&self) -> Snapshots {
+        let owned = self.prove().await.unwrap();
+        self.proxmox.snapshots(&owned).await.unwrap()
+    }
+
+    /// The names in `settings` that differ from what the snapshot has kept.
+    async fn differences(&self, number: u128) -> BTreeSet<String> {
+        let owned = self.prove().await.unwrap();
+        let of_then = self.proxmox.settings_of(&owned, &name(number)).await;
+        let of_now = self.proxmox.settings(&owned).await;
+        of_then.unwrap().differences(&of_now.unwrap())
+    }
+
+    fn write_both(&self, bytes: [&[u8]; 2]) {
+        for (number, bytes) in (0..).zip(bytes) {
+            self.fake.write(&disk(number), bytes);
+        }
+    }
+
+    fn on_both(&self) -> [Option<Vec<u8>>; 2] {
+        [0, 1].map(|number| self.fake.read(&disk(number)))
+    }
+
+    fn lock(&self) -> Option<String> {
+        self.fake.config(VM).get("lock").cloned()
+    }
+}
+
+fn both(bytes: [&[u8]; 2]) -> [Option<Vec<u8>>; 2] {
+    bytes.map(|bytes| Some(bytes.to_vec()))
+}
+
+fn failed(why: Why) -> TaskState {
+    TaskState::Failed { why }
+}
+
+#[tokio::test]
+async fn a_snapshot_is_taken_without_memory() {
+    let setup = Setup::with_vm().await;
+    setup.fake.set(VM, "name", "tc-somebodys");
+    setup.start().await;
+    let owned = setup.prove().await.unwrap();
+    assert_eq!(setup.proxmox.can_snapshot(&owned).await, Ok(true));
+
+    assert_eq!(setup.take(0xabc).await, TaskState::Ok);
+
+    let ours = name(0xabc);
+    assert_eq!(ours.as_str(), "tcw00000000000000000000000000000abc");
+    assert_eq!(ours.as_str().len(), 35);
+    let calls = setup.fake.changes();
+    let call = calls.last().unwrap();
+    let start = format!("POST /nodes/{NODE}/qemu/{VM}/snapshot description=");
+    let rest = call.strip_prefix(&start).unwrap();
+    let end = format!(" snapname={} vmstate=0", ours.as_str());
+    let description = rest.strip_suffix(&end).unwrap();
+    assert!(description.contains("Triple-C"), "{description}");
+    assert!(!description.contains("somebodys"), "{description}");
+    // It runs on, and nothing is left locked.
+    assert!(setup.fake.is_running(VM));
+    assert_eq!(setup.lock(), None);
+    let kept = &setup.fake.snapshots(VM)[ours.as_str()];
+    assert!(!kept.contains_key("vmstate") && !kept.contains_key("snapstate"));
+    assert_eq!(setup.fake.snapshots_on(&disk(0)), [ours.as_str()]);
+    assert_eq!(setup.fake.snapshots_on(&disk(1)), [ours.as_str()]);
+}
+
+#[tokio::test]
+async fn a_storage_that_cannot_take_snapshots_says_so() {
+    let setup = Setup::with_vm().await;
+    setup.fake.snapshots_can(Snaps::None);
+    let owned = setup.prove().await.unwrap();
+    assert_eq!(setup.proxmox.can_snapshot(&owned).await, Ok(false));
+    assert_eq!(setup.take(1).await, FAILED);
+    assert_eq!(setup.lock(), None);
+    assert_eq!(setup.snapshots().await.all, []);
+
+    setup
+        .fake
+        .answer(|_| Response::new(Body::from(r#"{"data":{"nodes":[]}}"#)));
+    assert_eq!(
+        setup.proxmox.can_snapshot(&owned).await,
+        Err(PveError::Broken)
+    );
+}
+
+#[tokio::test]
+async fn the_list_says_which_one_is_the_newest() {
+    let setup = Setup::with_vm().await;
+    let found = setup.snapshots().await;
+    assert_eq!((found.all.len(), &found.parent), (0, &None));
+    assert!(!found.is_newest(&name(1)));
+
+    setup.take(1).await;
+    let found = setup.snapshots().await;
+    assert_eq!(found.all.len(), 1);
+    assert_eq!(found.find(&name(1)).unwrap().unfinished, None);
+    assert_eq!(found.find(&name(2)), None);
+    assert!(found.is_newest(&name(1)));
+
+    setup.take(2).await;
+    setup.take(3).await;
+    let newest = async || {
+        let found = setup.snapshots().await;
+        assert!(found.all.iter().all(|one| one.name != "current"));
+        (1..=4)
+            .filter(|number| found.is_newest(&name(*number)))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(newest().await, [3]);
+
+    // One that is not finished is later, though the VM does not come from it.
+    setup.fake.cut_next_task_after(1);
+    assert_eq!(setup.take(4).await, FAILED);
+    assert_eq!(newest().await, [0u128; 0]);
+    let found = setup.snapshots().await;
+    let cut = found.find(&name(4)).unwrap();
+    assert_eq!(cut.unfinished, Some(Unfinished::Taking));
+    setup.fake.unlock(VM);
+    setup.fake.remove_snapshot(VM, name(4).as_str());
+    assert_eq!(newest().await, [3]);
+
+    setup.fake.take_snapshot(VM, "nightly");
+    assert_eq!(newest().await, [0u128; 0]);
+    setup.fake.remove_snapshot(VM, "nightly");
+    assert_eq!(newest().await, [3]);
+
+    // An administrator goes back to an older one.
+    setup.fake.snapshots_can(Snaps::Any);
+    assert_eq!(setup.roll_back(2).await, TaskState::Ok);
+    assert_eq!(newest().await, [0u128; 0]);
+}
+
+/// What the fake never says.
+#[tokio::test]
+async fn a_list_of_snapshots_is_read_with_care() {
+    let setup = Setup::with_vm().await;
+    let owned = setup.prove().await.unwrap();
+    let answers = async |list: serde_json::Value| {
+        let body = json!({ "data": list }).to_string();
+        setup
+            .fake
+            .answer(move |_| Response::new(Body::from(body.clone())));
+        setup.proxmox.snapshots(&owned).await
+    };
+    let ours = name(1).as_str().to_owned();
+    let one = json!({ "name": ours, "snaptime": 5 });
+    let foreign = json!({ "name": "nightly", "snaptime": "5" });
+    // In the same second only the parent tells which one was later.
+    for (parent, is_newest) in [(&*ours, true), ("nightly", false)] {
+        let current = json!({ "name": "current", "parent": parent });
+        let found = answers(json!([one, foreign, current])).await.unwrap();
+        assert_eq!(found.is_newest(&name(1)), is_newest, "{parent}");
+    }
+    // A parent that is not in the list.
+    let current = json!({ "name": "current", "parent": ours });
+    let found = answers(json!([foreign, current])).await.unwrap();
+    assert!(!found.is_newest(&name(1)));
+    // A word that nobody knows is not taken for one that was never complete.
+    for (state, expected) in [
+        ("prepare", Unfinished::Taking),
+        ("delete", Unfinished::Deleting),
+        ("something", Unfinished::Deleting),
+    ] {
+        let one = json!({ "name": ours, "snaptime": 5, "snapstate": state });
+        let found = answers(json!([one, { "name": "current" }])).await.unwrap();
+        assert_eq!(found.find(&name(1)).unwrap().unfinished, Some(expected));
+    }
+    for bad in [
+        json!([]),
+        json!([one]),
+        json!({ "name": "current" }),
+        json!([{ "snaptime": 5 }, { "name": "current" }]),
+        json!([{ "name": ours }, { "name": "current" }]),
+        json!([{ "name": "current", "parent": [] }]),
+    ] {
+        assert_eq!(answers(bad.clone()).await, Err(PveError::Broken), "{bad}");
+        let has = setup.proxmox.has_snapshots(&owned).await;
+        assert_eq!(has, Err(PveError::Broken), "{bad}");
+    }
+}
+
+#[tokio::test]
+async fn going_back_returns_both_disks_and_the_settings() {
+    let setup = Setup::with_vm().await;
+    let fake = &setup.fake;
+    fake.set(VM, "description", "before");
+    fake.set(VM, "vmgenid", "00000000-0000-4000-8000-000000008200");
+    fake.put_file(VM, "/etc/of-then", "text");
+    assert_eq!(setup.take(1).await, TaskState::Ok);
+    setup.start().await;
+    setup.write_both(LATER);
+    fake.put_file(VM, "/etc/of-now", "text");
+    fake.set(VM, "cores", "4");
+    fake.set(VM, "description", "after");
+    fake.set(VM, "unused0", &disk(2));
+    fake.set(VM, "scsi2", &disk(3));
+    fake.set_pending(VM, "memory", "512");
+
+    assert_eq!(setup.roll_back(1).await, TaskState::Ok);
+
+    assert_eq!(setup.on_both(), both(THEN));
+    assert!(fake.file(VM, "/etc/of-then").is_some());
+    assert_eq!(fake.file(VM, "/etc/of-now"), None);
+    assert!(!fake.is_running(VM));
+    let config = fake.config(VM);
+    assert_eq!(config["cores"], "2");
+    assert_eq!(config["description"], "after");
+    assert_eq!(config["unused0"], disk(2));
+    // A disk of later is not lost.
+    assert_eq!(config["unused1"], disk(3));
+    assert!(!config.contains_key("scsi2") && !config.contains_key("lock"));
+    assert_eq!(config["parent"], name(1).as_str());
+    assert_ne!(config["vmgenid"], "00000000-0000-4000-8000-000000008200");
+    assert!(fake.pending(VM).is_empty());
+    let last = fake.changes().pop().unwrap();
+    let path = format!("/nodes/{NODE}/qemu/{VM}/snapshot/{}", name(1).as_str());
+    assert_eq!(last, format!("POST {path}/rollback"));
+
+    // It is still there, and can be used again.
+    setup.start().await;
+    setup.write_both(LATER);
+    assert_eq!(setup.roll_back(1).await, TaskState::Ok);
+    assert_eq!(setup.on_both(), both(THEN));
+    setup.start().await;
+    never_two_moments(fake);
+    assert_eq!(fake.started_with().len(), 3);
+}
+
+#[tokio::test]
+async fn an_older_one_is_refused_and_nothing_has_changed() {
+    let setup = Setup::with_vm().await;
+    setup.take(1).await;
+    setup.take(2).await;
+    setup.start().await;
+    setup.write_both(LATER);
+    let before = setup.fake.config(VM);
+
+    assert_eq!(setup.roll_back(1).await, failed(Why::NotNewest));
+
+    assert_eq!(setup.fake.config(VM), before);
+    assert_eq!(setup.lock(), None);
+    assert!(setup.fake.is_running(VM));
+    assert_eq!(setup.on_both(), both(LATER));
+    // One that is not in Proxmox's list is in the way too.
+    setup.fake.hide_snapshot(VM, "autosnap");
+    assert_eq!(setup.snapshots().await.all.len(), 2);
+    assert_eq!(setup.roll_back(2).await, failed(Why::NotNewest));
+    assert!(setup.fake.is_running(VM));
+
+    setup.fake.snapshots_can(Snaps::Any);
+    assert_eq!(setup.roll_back(1).await, TaskState::Ok);
+    assert_eq!(setup.on_both(), both(THEN));
+}
+
+#[tokio::test]
+async fn a_cut_leaves_a_lock() {
+    for are_made_anew in [false, true] {
+        let setup = Setup::with_vm().await;
+        let fake = &setup.fake;
+        if are_made_anew {
+            fake.snapshots_can(Snaps::Any);
+            fake.volumes_are_made_anew(true);
+        }
+        setup.take(1).await;
+        setup.start().await;
+        setup.write_both(LATER);
+        fake.cut_next_task_after(1);
+
+        assert_eq!(setup.roll_back(1).await, FAILED);
+
+        assert_eq!(setup.lock().unwrap(), "rollback");
+        assert!(!fake.is_running(VM));
+        let left = (!are_made_anew).then(|| LATER[1].to_vec());
+        assert_eq!(setup.on_both(), [Some(THEN[0].to_vec()), left.clone()]);
+        // Nothing gets by the lock.
+        let owned = setup.prove().await.unwrap();
+        assert_eq!(owned.config().lock.as_deref(), Some("rollback"));
+        let start = setup.proxmox.start(&owned).await.unwrap();
+        assert_eq!(setup.done(start).await, LOCKED);
+        assert_eq!(setup.take(2).await, LOCKED);
+        assert_eq!(setup.roll_back(1).await, LOCKED);
+        assert_eq!(setup.drop_snapshot(1, Force::No).await, LOCKED);
+        let result = setup.configure(&[Change::Cores(4)]).await;
+        assert_eq!(result, Err(NotOurs::Pve(PveError::TimedOut)));
+        assert_eq!(setup.on_both(), [Some(THEN[0].to_vec()), left]);
+
+        fake.unlock(VM);
+        if are_made_anew {
+            // The volume is missing, so it fails there each time.
+            assert_eq!(setup.roll_back(1).await, FAILED);
+            assert_eq!(setup.lock().unwrap(), "rollback");
+            fake.unlock(VM);
+            let owned = setup.prove().await.unwrap();
+            let start = setup.proxmox.start(&owned).await.unwrap();
+            assert_eq!(setup.done(start).await, FAILED);
+            assert!(!fake.is_running(VM));
+        } else {
+            assert_eq!(setup.roll_back(1).await, TaskState::Ok);
+            assert_eq!(setup.on_both(), both(THEN));
+            setup.start().await;
+        }
+        never_two_moments(fake);
+    }
+}
+
+/// The end of the tests to come has to notice it.
+#[tokio::test]
+async fn a_start_with_two_moments_is_noticed() {
+    let setup = Setup::with_vm().await;
+    setup.take(1).await;
+    // Once back and started, both disks are of now again.
+    assert_eq!(setup.roll_back(1).await, TaskState::Ok);
+    setup.start().await;
+    never_two_moments(&setup.fake);
+    setup.fake.cut_next_task_after(1);
+    assert_eq!(setup.roll_back(1).await, FAILED);
+    setup.fake.unlock(VM);
+    setup.start().await;
+    let with = setup.fake.started_with().pop().unwrap();
+    assert_eq!(with[&disk(0)].as_deref(), Some(name(1).as_str()));
+    assert_eq!(with[&disk(1)], None);
+    let fake = setup.fake.clone();
+    let noticed = std::panic::catch_unwind(move || never_two_moments(&fake));
+    assert!(noticed.is_err());
+}
+
+#[tokio::test]
+async fn one_that_was_never_complete_is_deleted_only_with_force() {
+    let setup = Setup::with_vm().await;
+    setup.fake.cut_next_task_after(1);
+    assert_eq!(setup.take(1).await, FAILED);
+    assert_eq!(setup.lock().unwrap(), "snapshot");
+    let state = async || setup.snapshots().await.find(&name(1)).unwrap().unfinished;
+    assert_eq!(state().await, Some(Unfinished::Taking));
+    // It cannot be gone back to either.
+    setup.fake.unlock(VM);
+    setup.fake.snapshots_can(Snaps::Any);
+    assert_eq!(setup.roll_back(1).await, FAILED);
+    assert_eq!(setup.lock(), None);
+
+    assert_eq!(setup.drop_snapshot(1, Force::No).await, FAILED);
+    assert_eq!(setup.lock().unwrap(), "snapshot-delete");
+    // From now on Proxmox does not say that it was never complete.
+    assert_eq!(state().await, Some(Unfinished::Deleting));
+    let call = setup.fake.changes().pop().unwrap();
+    assert!(!call.contains("force"), "{call}");
+    setup.fake.unlock(VM);
+
+    let forced = setup.drop_snapshot(1, Force::NeverComplete).await;
+    assert_eq!(forced, TaskState::Ok);
+    let call = setup.fake.changes().pop().unwrap();
+    let path = format!("/nodes/{NODE}/qemu/{VM}/snapshot/{}", name(1).as_str());
+    assert_eq!(call, format!("DELETE {path} force=1"));
+    assert_eq!(setup.lock(), None);
+    assert_eq!(setup.snapshots().await.all, []);
+    assert_eq!(setup.fake.snapshots_on(&disk(0)), [""; 0]);
+    assert_eq!(setup.on_both(), both(THEN));
+}
+
+#[tokio::test]
+async fn one_whose_deletion_was_cut_off_goes_on() {
+    let setup = Setup::with_vm().await;
+    setup.take(1).await;
+    setup.take(2).await;
+    setup.fake.cut_next_task_after(1);
+    assert_eq!(setup.drop_snapshot(2, Force::No).await, FAILED);
+    assert_eq!(setup.lock().unwrap(), "snapshot-delete");
+    let found = setup.snapshots().await;
+    let cut = found.find(&name(2)).unwrap();
+    assert_eq!(cut.unfinished, Some(Unfinished::Deleting));
+    setup.fake.unlock(VM);
+
+    assert_eq!(setup.drop_snapshot(2, Force::No).await, TaskState::Ok);
+
+    assert_eq!(setup.lock(), None);
+    let found = setup.snapshots().await;
+    assert_eq!(found.all.len(), 1);
+    assert!(found.is_newest(&name(1)));
+    for number in [0, 1] {
+        assert_eq!(setup.fake.snapshots_on(&disk(number)), [name(1).as_str()]);
+    }
+    // The disks are still the VM's, and are not listed twice.
+    assert_eq!(setup.on_both(), both(THEN));
+    assert!(!setup.fake.config(VM).contains_key("unused0"));
+    // There is none any more.
+    assert_eq!(setup.drop_snapshot(2, Force::No).await, failed(Why::Gone));
+    assert_eq!(setup.lock(), None);
+}
+
+/// An error, unlike a cut: what tidies up, and what leaves the lock.
+#[tokio::test]
+async fn an_error_leaves_what_proxmox_leaves() {
+    let setup = Setup::with_vm().await;
+    let fake = &setup.fake;
+    // Taking tidies up after itself.
+    for (disks, text, why) in [
+        (0, "snapshot feature is not available", Why::Other),
+        (
+            1,
+            "zfs error: cannot create snapshot 'x@y': out of space",
+            Why::NoSpace,
+        ),
+    ] {
+        fake.fail_next_task(disks, text);
+        assert_eq!(setup.take(1).await, failed(why));
+        assert_eq!(setup.lock(), None);
+        assert_eq!(setup.snapshots().await.all, []);
+        assert_eq!(fake.snapshots_on(&disk(0)), [""; 0]);
+    }
+    setup.take(1).await;
+    setup.start().await;
+    // Before the first disk nothing is touched.
+    let replication = "snapshot 'x' needed by replication job '1-0' - run replication first";
+    fake.fail_next_task(0, replication);
+    let end = setup.drop_snapshot(1, Force::No).await;
+    assert_eq!(end, failed(Why::Replication));
+    let file = "can't lock file '/var/lock/pve-manager/pve-migrate-8200' - got timeout";
+    fake.fail_next_task(0, file);
+    assert_eq!(setup.roll_back(1).await, WAITS);
+    assert_eq!(setup.lock(), None);
+    assert!(fake.is_running(VM));
+    assert_eq!(setup.snapshots().await.all[0].unfinished, None);
+    // After it the lock stays.
+    fake.fail_next_task(1, "got lock request timeout");
+    assert_eq!(setup.roll_back(1).await, WAITS);
+    assert_eq!(setup.lock().unwrap(), "rollback");
+    assert!(!fake.is_running(VM));
+    fake.unlock(VM);
+    fake.fail_next_task(1, "zfs error: cannot destroy snapshot: dataset is busy");
+    assert_eq!(setup.drop_snapshot(1, Force::No).await, FAILED);
+    assert_eq!(setup.lock().unwrap(), "snapshot-delete");
+}
+
+#[tokio::test]
+async fn a_lock_of_somebody_else_keeps_snapshots_as_they_are() {
+    let setup = Setup::with_vm().await;
+    setup.take(1).await;
+    let end = setup.fake.others_task(VM, "backup");
+    let running = setup.proxmox.running_tasks(&node(), vmid(VM)).await;
+    assert_eq!(running, Ok(vec![]));
+    assert_eq!(setup.take(2).await, LOCKED);
+    assert_eq!(setup.roll_back(1).await, LOCKED);
+    assert_eq!(setup.drop_snapshot(1, Force::No).await, LOCKED);
+    assert_eq!(setup.lock().unwrap(), "backup");
+    end();
+    assert_eq!(setup.lock(), None);
+    assert_eq!(setup.take(2).await, TaskState::Ok);
+
+    // Two of ours at once: the VM is locked for the first, and not its lock file.
+    setup.fake.tasks_take(Duration::from_millis(300));
+    let owned = setup.prove().await.unwrap();
+    let first = setup.proxmox.take_snapshot(&owned, &name(3)).await.unwrap();
+    until(|| setup.lock().is_some()).await;
+    setup.fake.tasks_take(Duration::from_millis(1));
+    let start = setup.proxmox.start(&owned).await.unwrap();
+    assert_eq!(setup.done(start).await, LOCKED);
+    assert_eq!(setup.done(first).await, TaskState::Ok);
+}
+
+#[tokio::test]
+async fn a_task_that_proxmox_has_forgotten_is_no_failure() {
+    let setup = Setup::with_vm().await;
+    let owned = setup.prove().await.unwrap();
+    let task = setup.proxmox.take_snapshot(&owned, &name(1)).await.unwrap();
+    assert_eq!(setup.done(task.clone()).await, TaskState::Ok);
+    let ask = async || setup.proxmox.task_if_known(&node(), &task).await;
+    assert_eq!(ask().await, Ok(Some(TaskState::Ok)));
+    setup.fake.forget_tasks();
+    assert_eq!(ask().await, Ok(None));
+    let as_before = setup.proxmox.task(&node(), &task).await;
+    assert_eq!(as_before, Err(PveError::Refused(400)));
+    // Whatever else is wrong does not mean that there is none.
+    for (status, said) in [(400, "something else"), (500, "no such task")] {
+        setup.fake.answer(move |_| {
+            let mut response = Response::new(Body::from(said));
+            *response.status_mut() = status.try_into().unwrap();
+            response
+        });
+        assert_eq!(ask().await, Err(PveError::Refused(status)));
+    }
+}
+
+/// Each text as Proxmox's source has it.
+#[tokio::test]
+async fn why_a_task_failed() {
+    let setup = Setup::with_vm().await;
+    let task = Upid::new("UPID:node1:0001:0002:0003:qmrollback:8200:tcw@pve!web:").unwrap();
+    let ours = name(1).as_str().to_owned();
+    let on = "on 'local-zfs:vm-8200-disk-0'";
+    let cases = [
+        ("VM is locked (backup)".to_owned(), Why::Locked),
+        ("VM is locked (snapshot-delete)".into(), Why::Locked),
+        (
+            "can't lock file '/var/lock/qemu-server/lock-8200.conf' - got timeout".into(),
+            Why::Busy,
+        ),
+        (
+            "cfs-lock 'storage-shared' error: got lock request timeout".into(),
+            Why::Busy,
+        ),
+        (
+            "checksum mismatch (file change by other user?)".into(),
+            Why::Busy,
+        ),
+        (
+            "detected modified configuration - file changed by other user? Try again.".into(),
+            Why::Busy,
+        ),
+        ("got timeout".into(), Why::Busy),
+        // As a part of something else it is transient as before, but no proof.
+        ("disk 1 failed: VM is locked (backup)".into(), Why::Busy),
+        // That is how a VM says that it does not shut down.
+        ("VM quit/powerdown failed - got timeout".into(), Why::Other),
+        (
+            format!("can't rollback, '{ours}' is not most recent snapshot {on}"),
+            Why::NotNewest,
+        ),
+        (
+            format!("can't rollback, snapshot '{ours}' does not exist {on}"),
+            Why::Gone,
+        ),
+        (format!("snapshot '{ours}' does not exist"), Why::Gone),
+        (format!("snapshot '{ours}' does not exist "), Why::Gone),
+        (
+            format!("disk 1 failed: snapshot '{ours}' does not exist"),
+            Why::Other,
+        ),
+        (
+            format!("disk 1 failed: can't rollback, '{ours}' is not most recent snapshot {on}"),
+            Why::Other,
+        ),
+        (
+            format!("zfs error: cannot open 'tank/vm-8200-disk-0@{ours}': dataset does not exist"),
+            Why::Other,
+        ),
+        (
+            format!(
+                "zfs error: cannot create snapshot 'tank/vm-8200-disk-0@{ours}': out of space "
+            ),
+            Why::NoSpace,
+        ),
+        (
+            "qemu-img: Could not create snapshot: No space left on device".into(),
+            Why::NoSpace,
+        ),
+        (
+            "lvcreate snapshot error: Insufficient free space: 5 extents needed".into(),
+            Why::NoSpace,
+        ),
+        (
+            format!("snapshot '{ours}' needed by replication job '1-0' - run replication first"),
+            Why::Replication,
+        ),
+        (
+            "Failed to obtain guest migration lock - replication running?".into(),
+            Why::Replication,
+        ),
+        (
+            "8200 on local-zfs: something that nobody knows".into(),
+            Why::Other,
+        ),
+        ("unexpected status".into(), Why::Other),
+    ];
+    for (said, why) in cases {
+        let body = json!({ "data": { "status": "stopped", "exitstatus": said } });
+        let body = body.to_string();
+        setup
+            .fake
+            .answer(move |_| Response::new(Body::from(body.clone())));
+        let state = setup.proxmox.task(&node(), &task).await.unwrap();
+        assert_eq!(state, failed(why), "{said}");
+        let shown = format!("{state:?} {}", why.sentence());
+        assert!(
+            !shown.contains("8200") && !shown.contains("local"),
+            "{shown}"
+        );
+    }
+    let all = [
+        (Why::Locked, true, true),
+        (Why::Busy, true, false),
+        (Why::NotNewest, false, true),
+        (Why::Gone, false, true),
+        (Why::NoSpace, false, false),
+        (Why::Replication, true, false),
+        (Why::Other, false, false),
+    ];
+    for (why, is_transient, is_before) in all {
+        assert_eq!(why.is_transient(), is_transient, "{why:?}");
+        assert_eq!(why.is_before_the_first_change(), is_before, "{why:?}");
+    }
+    let sentences: BTreeSet<_> = all.iter().map(|(why, ..)| why.sentence()).collect();
+    assert_eq!(sentences.len(), all.len());
+}
+
+#[tokio::test]
+async fn settings_that_differ() {
+    let setup = Setup::with_vm().await;
+    let fake = &setup.fake;
+    fake.set(VM, "vmgenid", "00000000-0000-4000-8000-000000008200");
+    fake.set(VM, "meta", "creation-qemu=10.1.2,ctime=1766000000");
+    fake.set(VM, "description", "before");
+    fake.set(VM, "onboot", "0");
+    assert_eq!(setup.take(1).await, TaskState::Ok);
+    let none = BTreeSet::<String>::new();
+    assert_eq!(setup.differences(1).await, none);
+    let before = fake.config(VM);
+
+    // Proxmox writes these itself, and the service sets the last three.
+    for (key, value) in [
+        ("vmgenid", "00000000-0000-4000-8000-000000008201"),
+        ("meta", "creation-qemu=11.0.0,ctime=1766000000"),
+        ("description", "after"),
+        ("lock", "backup"),
+        ("unused0", &*disk(4)),
+        ("runningmachine", "pc-q35-10.1"),
+        ("cores", "4"),
+        ("memory", "512"),
+        ("protection", "1"),
+    ] {
+        fake.set(VM, key, value);
+        assert_eq!(setup.differences(1).await, none, "{key}");
+    }
+    fake.set_pending(VM, "memory", "1024");
+    assert_eq!(setup.differences(1).await, none);
+    fake.restore(VM, &before);
+
+    let card = before["net0"].clone();
+    for (key, value) in [
+        ("net0", format!("{card},tag=5")),
+        ("hostpci0", "0000:01:00.0".into()),
+        ("scsi1", before["scsi1"].replace("8G", "9G")),
+        ("scsi2", format!("{},size=1G", disk(3))),
+        ("onboot", "1".into()),
+        ("unusedly", "1".into()),
+    ] {
+        fake.set(VM, key, &value);
+        assert_eq!(setup.differences(1).await, [key.into()].into(), "{key}");
+        fake.restore(VM, &before);
+        // The same if it only waits for the next start, and if it is on its way out.
+        fake.set_pending(VM, key, &value);
+        assert_eq!(setup.differences(1).await, [key.into()].into(), "{key}");
+        fake.restore(VM, &before);
+    }
+    fake.set_pending(VM, "net0", "");
+    assert_eq!(setup.differences(1).await, ["net0".into()].into());
+    fake.restore(VM, &before);
+    fake.unset(VM, "net0");
+    assert_eq!(setup.differences(1).await, ["net0".into()].into());
+    fake.restore(VM, &before);
+    assert_eq!(setup.differences(1).await, none);
+}
+
+#[tokio::test]
+async fn a_setting_without_a_text_differs_from_everything() {
+    let setup = Setup::with_vm().await;
+    let owned = setup.prove().await.unwrap();
+    let differ = async |then: serde_json::Value, now: serde_json::Value| {
+        setup.fake.answer(move |seen| {
+            let is_then = seen.call.contains("/snapshot/");
+            let settings = if is_then { &then } else { &now };
+            let body = json!({ "data": settings });
+            Response::new(Body::from(body.to_string()))
+        });
+        let of_then = setup.proxmox.settings_of(&owned, &name(1)).await.unwrap();
+        let of_now = setup.proxmox.settings(&owned).await.unwrap();
+        let shown = format!("{of_then:?} {of_now:?}");
+        assert!(
+            shown.contains("numa") && !shown.contains("value-of"),
+            "{shown}"
+        );
+        of_then.differences(&of_now)
+    };
+    let none = BTreeSet::new();
+    assert_eq!(
+        differ(json!({ "numa": 1 }), json!({ "numa": "1" })).await,
+        none
+    );
+    let same = json!({ "numa": "value-of-it" });
+    assert_eq!(differ(same.clone(), same).await, none);
+    for odd in [json!(null), json!([1]), json!({ "a": 1 }), json!(true)] {
+        let odd = json!({ "numa": odd });
+        let numa = BTreeSet::from(["numa".to_owned()]);
+        assert_eq!(differ(odd.clone(), odd.clone()).await, numa, "{odd}");
+        assert_eq!(differ(json!({ "numa": 1 }), odd.clone()).await, numa);
+        assert_eq!(differ(odd.clone(), json!({ "numa": 1 })).await, numa);
+    }
+}
+
+#[tokio::test]
+async fn a_storage_says_how_much_room_it_has() {
+    let fake = FakeProxmox::start().await;
+    let other = StorageId::new("second").unwrap();
+    let path = "/storage/second";
+    let ask = async || fake.client().storage(&node(), &other).await;
+    assert_eq!(ask().await, Err(PveError::Refused(500)));
+    fake.set_free("second", 9, 100);
+    assert_eq!(ask().await, Err(PveError::Denied));
+    fake.grant(path, "Datastore.Audit");
+    let state = ask().await.unwrap();
+    assert_eq!((state.free, state.total), (Some(9), Some(100)));
+    let first = fake.client().storage(&node(), &storage()).await.unwrap();
+    assert!(first.free.unwrap() > first.total.unwrap() / 10);
+    fake.answer(|_| Response::new(Body::from(r#"{"data":{"active":1,"avail":-1}}"#)));
+    let state = ask().await.unwrap();
+    assert_eq!((state.free, state.total), (None, None));
+}
+
+/// Taking, going back and deleting need a right of their own, and reading does not.
+#[tokio::test]
+async fn snapshots_need_a_right_of_their_own() {
+    let setup = Setup::with_vm().await;
+    setup.take(1).await;
+    let pool = format!("/pool/{POOL}");
+    setup.fake.revoke(&pool, "VM.Snapshot");
+    let proxmox = &setup.proxmox;
+    let owned = setup.prove().await.unwrap();
+    let denied = Err(NotOurs::Pve(PveError::Denied));
+    assert_eq!(proxmox.take_snapshot(&owned, &name(2)).await, denied);
+    assert_eq!(proxmox.roll_back(&owned, &name(1)).await, denied);
+    let dropped = proxmox.drop_snapshot(&owned, &name(1), Force::No).await;
+    assert_eq!(dropped, denied);
+    assert_eq!(setup.snapshots().await.all.len(), 1);
+    assert_eq!(proxmox.can_snapshot(&owned).await, Ok(true));
+    assert!(setup.differences(1).await.is_empty());
+    // Going back alone has a smaller one, and switches the VM off with another.
+    setup.fake.grant(&pool, "VM.Snapshot.Rollback");
+    assert_eq!(setup.roll_back(1).await, TaskState::Ok);
+    setup.start().await;
+    setup.fake.revoke(&pool, "VM.PowerMgmt");
+    let owned = setup.prove().await.unwrap();
+    assert_eq!(proxmox.roll_back(&owned, &name(1)).await, denied);
+    // Of one that is not there the call says so already.
+    let gone = proxmox.roll_back(&owned, &name(7)).await;
+    assert_eq!(gone, Err(NotOurs::Pve(PveError::Refused(500))));
+}
+
+/// Proxmox destroys no volume that a snapshot has as a disk, whatever the proof was.
+#[tokio::test]
+async fn a_disk_of_a_snapshot_is_not_destroyed_by_itself() {
+    let setup = Setup::with_vm().await;
+    setup.take(1).await;
+    setup.fake.take_out(VM, "scsi0", true);
+    let end = setup.configure(&[drop_unused("unused0", 0)]).await;
+    assert_eq!(end, Ok(FAILED));
+    assert_eq!(setup.fake.destroyed(), [""; 0]);
+    // With the VM they go, and so do their snapshots.
+    let owned = setup.prove().await.unwrap();
+    let volumes = owned.config().volumes();
+    let task = setup.proxmox.destroy(&owned, &volumes).await.unwrap();
+    assert_eq!(setup.done(task).await, TaskState::Ok);
+    for number in [0, 1] {
+        assert_eq!(setup.fake.snapshots_on(&disk(number)), [""; 0]);
+    }
 }

@@ -583,12 +583,292 @@ fn is_extra(name: &str, value: &Value) -> bool {
 pub enum TaskState {
     Running,
     Ok,
-    /// Why is in the server's log.
+    /// In Proxmox's own words it is in the server's log.
     Failed {
-        /// Whether the same may well succeed later: somebody else, such as a
-        /// backup, was at work on the guest. Part of it may have been done.
-        transient: bool,
+        why: Why,
     },
+}
+
+/// Why a task failed, as far as Proxmox says it in words that are known here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Why {
+    /// Proxmox does something else with the guest, or was cut off at it.
+    Locked,
+    /// Somebody else was at work on the same: a lock file, or a configuration
+    /// that changed meanwhile.
+    Busy,
+    /// There is a later snapshot on one of the disks.
+    NotNewest,
+    /// There is no such snapshot, or one of the disks has none.
+    Gone,
+    NoSpace,
+    /// Replication runs, or has to run first.
+    Replication,
+    Other,
+}
+
+impl Why {
+    /// `said` is how the task ended. A text counts from its beginning where it is
+    /// a proof of something: storages quote others in the middle of theirs.
+    pub(super) fn read(said: &str) -> Why {
+        // Some have a line break too many, of which the end of a task makes a space
+        // (`snapshot_create` in `AbstractConfig.pm`, `fork_worker` in
+        // `RESTEnvironment.pm`).
+        let said = said.trim();
+        let is_name = |name: &str| is_made_of(name, 40, "-_");
+        // `check_lock` in `AbstractConfig.pm`.
+        let lock = said
+            .strip_prefix("VM is locked (")
+            .and_then(|rest| rest.strip_suffix(')'));
+        if lock.is_some_and(is_name) {
+            return Why::Locked;
+        }
+        // `volume_rollback_is_possible` in `ZFSPoolPlugin.pm`, `LVMPlugin.pm` and
+        // `Plugin.pm` of the storages. All disks are asked before the first is
+        // changed.
+        let refused = said.strip_prefix("can't rollback, ").unwrap_or_default();
+        let is_older = refused
+            .strip_prefix('\'')
+            .and_then(|rest| rest.split_once("' is not most recent snapshot on '"));
+        if is_older.is_some_and(|(name, _)| is_name(name)) {
+            return Why::NotNewest;
+        }
+        let is_on_no_disk = refused
+            .strip_prefix("snapshot '")
+            .and_then(|rest| rest.split_once("' does not exist on '"));
+        // `snapshot_rollback` and `snapshot_delete` in `AbstractConfig.pm`.
+        let is_not_listed = said
+            .strip_prefix("snapshot '")
+            .and_then(|rest| rest.strip_suffix("' does not exist"));
+        if is_on_no_disk.is_some_and(|(name, _)| is_name(name))
+            || is_not_listed.is_some_and(is_name)
+        {
+            return Why::Gone;
+        }
+        // `snapshot_delete` there, and `delsnapshot` in `Qemu.pm`.
+        const REPLICATION: [&str; 2] = [
+            "needed by replication job",
+            "Failed to obtain guest migration lock",
+        ];
+        if REPLICATION.iter().any(|text| said.contains(text)) {
+            return Why::Replication;
+        }
+        // The last is `run_with_timeout` in `Tools.pm`. Only by itself: a VM that
+        // does not shut down in time ends with it too.
+        if is_conflict(said) || said == "got timeout" {
+            return Why::Busy;
+        }
+        // `libzfs_util.c` of OpenZFS, the system's own error, and `lv_manip.c` of
+        // LVM.
+        const NO_SPACE: [&str; 3] = [
+            "out of space",
+            "No space left on device",
+            "nsufficient free space",
+        ];
+        match NO_SPACE.iter().any(|text| said.contains(text)) {
+            true => Why::NoSpace,
+            false => Why::Other,
+        }
+    }
+
+    /// Whether the same may well succeed later. Part of it may have been done.
+    pub fn is_transient(self) -> bool {
+        matches!(self, Why::Locked | Why::Busy | Why::Replication)
+    }
+
+    /// Whether a rollback says this only before it locks or touches anything
+    /// (`snapshot_rollback` in `AbstractConfig.pm`). It is not so for `Busy`: the
+    /// lock of a storage is also waited for between two disks.
+    pub fn is_before_the_first_change(self) -> bool {
+        matches!(self, Why::Locked | Why::NotNewest | Why::Gone)
+    }
+
+    /// For a person.
+    pub fn sentence(self) -> &'static str {
+        match self {
+            Why::Locked => {
+                "Proxmox has the machine locked, for example for a backup. Try again later."
+            }
+            Why::Busy => {
+                "Proxmox is busy with the machine, for example with a backup. Try again later."
+            }
+            Why::NotNewest => {
+                "Proxmox has a newer snapshot of the machine's disks, and can only go back to the \
+                 newest."
+            }
+            Why::Gone => "Proxmox no longer has this snapshot.",
+            Why::NoSpace => "Proxmox has too little room on the machine's storage.",
+            Why::Replication => {
+                "Proxmox has to replicate the machine to another server first. Try again later."
+            }
+            Why::Other => "Proxmox refused; the reason is in the service's log.",
+        }
+    }
+}
+
+/// Whether what Proxmox says, in an answer or at the end of a task, is that
+/// somebody else is at work on the same. The next try begins with a new look.
+pub(super) fn is_conflict(said: &str) -> bool {
+    const TEXTS: [&str; 5] = [
+        // The lock file of a guest or a storage.
+        "can't lock file",
+        // One that the whole cluster shares.
+        "got lock request timeout",
+        // `VM is locked (backup)`.
+        "is locked (",
+        // Two ways to say that a digest is an old one.
+        "checksum mismatch",
+        "detected modified configuration",
+    ];
+    TEXTS.iter().any(|text| said.contains(text))
+}
+
+/// What a snapshot of ours is called at Proxmox. Only
+/// [`crate::snapshots::SnapshotId::name`] makes one, so no name that was read or
+/// sent gets into a path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SnapshotName(String);
+
+impl SnapshotName {
+    /// 35 characters. Proxmox takes 40, and wants a letter first
+    /// (`pve-snapshot-name` in `JSONSchema.pm`).
+    pub(crate) fn of(id: Uuid) -> SnapshotName {
+        SnapshotName(format!("tcw{}", id.simple()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// A snapshot in Proxmox's list, whoever has taken it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListedSnapshot {
+    pub name: String,
+    pub unfinished: Option<Unfinished>,
+    /// In seconds, by the node's clock.
+    pub taken_at: i64,
+}
+
+/// What was begun with a snapshot, and may have been cut off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unfinished {
+    /// It was never complete.
+    Taking,
+    /// Or something that is not known here, so that nobody takes it for one that
+    /// was never complete.
+    Deleting,
+}
+
+/// All snapshots of a VM.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Snapshots {
+    pub all: Vec<ListedSnapshot>,
+    /// The one that the VM, as it is now, comes from.
+    pub parent: Option<String>,
+}
+
+impl Snapshots {
+    pub(super) fn read(answer: &Value) -> Option<Snapshots> {
+        let (mut all, mut current) = (Vec::new(), None);
+        // One that is not understood is not left out.
+        for entry in answer.as_array()? {
+            let name = entry["name"].as_str()?;
+            if name == "current" {
+                current = Some(entry);
+                continue;
+            }
+            all.push(ListedSnapshot {
+                name: name.into(),
+                unfinished: match &entry["snapstate"] {
+                    Value::Null => None,
+                    state if state == "prepare" => Some(Unfinished::Taking),
+                    _ => Some(Unfinished::Deleting),
+                },
+                taken_at: number(&entry["snaptime"])?,
+            });
+        }
+        // The VM as it is now is always among them.
+        let parent = match &current?["parent"] {
+            Value::Null => None,
+            parent => Some(parent.as_str()?.to_owned()),
+        };
+        Some(Snapshots { all, parent })
+    }
+
+    pub fn find(&self, name: &SnapshotName) -> Option<&ListedSnapshot> {
+        self.all.iter().find(|one| one.name == name.0)
+    }
+
+    /// Whether nothing was taken after it. An unfinished one counts too, though the
+    /// VM never comes from it; and after somebody went back to an older one, none is
+    /// the newest.
+    pub fn is_newest(&self, name: &SnapshotName) -> bool {
+        self.parent.as_ref() == Some(&name.0)
+            && self.find(name).is_some_and(|this| {
+                let mut others = self.all.iter();
+                !others.any(|other| other.taken_at > this.taken_at)
+            })
+    }
+}
+
+/// A VM's settings as text, by name. One that has no text, or is about to be
+/// another, is `None` and equal to nothing.
+pub struct Settings(BTreeMap<String, Option<String>>);
+
+impl Settings {
+    /// `now` is what applies, and `later` what will once pending changes are made.
+    pub(super) fn read(now: &Map<String, Value>, later: &Map<String, Value>) -> Settings {
+        let names = now.keys().chain(later.keys());
+        let settings = names.map(|name| {
+            let of = |settings: &Map<String, Value>| settings.get(name).and_then(text);
+            (
+                name.clone(),
+                of(now).filter(|now| of(later).as_ref() == Some(now)),
+            )
+        });
+        Settings(settings.collect())
+    }
+
+    /// The names of those that differ, are only in one, or have a change pending.
+    /// Without what Proxmox writes by itself (`__snapshot_copy_config`,
+    /// `__snapshot_prepare` and `__snapshot_apply_config` in `AbstractConfig.pm`,
+    /// `__snapshot_rollback_hook` in `QemuConfig.pm`), and without what this service
+    /// sets itself after going back.
+    pub fn differences(&self, now: &Settings) -> BTreeSet<String> {
+        const NOT_COMPARED: [&str; 11] = [
+            "cores",
+            "description",
+            "digest",
+            "lock",
+            "memory",
+            "meta",
+            "parent",
+            "protection",
+            "snapstate",
+            "snaptime",
+            "vmgenid",
+        ];
+        let is_compared = |name: &str| {
+            !NOT_COMPARED.contains(&name)
+                && !name.starts_with("running")
+                && !is_numbered(name, "unused")
+        };
+        let names = self.0.keys().chain(now.0.keys());
+        let names = names.filter(|name| is_compared(name)).filter(|name| {
+            let of = |settings: &Settings| settings.0.get(*name).cloned().flatten();
+            of(self).is_none() || of(self) != of(now)
+        });
+        names.cloned().collect()
+    }
+}
+
+/// The names only: a value may be anything that somebody has put there.
+impl fmt::Debug for Settings {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Settings")?;
+        f.debug_set().entries(self.0.keys()).finish()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -596,6 +876,9 @@ pub struct StorageState {
     pub is_active: bool,
     /// Whether disks of VMs may be there.
     pub holds_disks: bool,
+    /// In bytes, if Proxmox says so.
+    pub free: Option<u64>,
+    pub total: Option<u64>,
 }
 
 /// Perl does not tell numbers from texts, and neither does Proxmox's JSON.

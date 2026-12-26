@@ -261,8 +261,8 @@ impl MachineWork {
             match proxmox.task(node, &task).await {
                 Ok(TaskState::Running) => running.push(task),
                 Ok(TaskState::Ok) => {}
-                Ok(TaskState::Failed { transient: true }) => was_in_the_way = true,
-                Ok(TaskState::Failed { transient: false }) => has_failed = true,
+                Ok(TaskState::Failed { why }) if why.is_transient() => was_in_the_way = true,
+                Ok(TaskState::Failed { .. }) => has_failed = true,
                 Err(error) => return Err(refused(job, error.into()).await),
             }
         }

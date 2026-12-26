@@ -297,12 +297,10 @@ impl MachineWork {
     ) -> Result<(), StepError> {
         let longest = self.0.machine_timing.task_most;
         match self.ended(job, proven, task, longest).await? {
-            TaskState::Failed { transient: true } => {
+            TaskState::Failed { why } if why.is_transient() => {
                 Err(StepError::Retry(PveError::TimedOut.to_string()))
             }
-            TaskState::Failed { transient: false } => {
-                Err(failed(job, format!("{name} failed at Proxmox")).await)
-            }
+            TaskState::Failed { .. } => Err(failed(job, format!("{name} failed at Proxmox")).await),
             TaskState::Ok | TaskState::Running => Ok(()),
         }
     }
@@ -384,7 +382,7 @@ impl MachineWork {
             let task = self.call(job, call).await?;
             let longest = left + self.0.machine_timing.task_most;
             let ended = self.ended(job, &proven, &task, longest).await?;
-            if ended == (TaskState::Failed { transient: true }) {
+            if matches!(ended, TaskState::Failed { why } if why.is_transient()) {
                 return Err(StepError::Retry(PveError::TimedOut.to_string()));
             }
             // Failing otherwise is the usual way for it to say that the time was

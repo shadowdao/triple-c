@@ -11,7 +11,7 @@ use sqlx::PgPool;
 use triple_c_web::crypto::check_key;
 use triple_c_web::machines;
 use triple_c_web::platforms::{
-    self, Size, REQUIRED_ON_BRIDGE, REQUIRED_ON_POOL, REQUIRED_ON_STORAGE,
+    self, Size, FOR_SNAPSHOTS, REQUIRED_ON_BRIDGE, REQUIRED_ON_POOL, REQUIRED_ON_STORAGE,
 };
 use triple_c_web::routes::router;
 use triple_c_web::AppState;
@@ -453,6 +453,34 @@ async fn the_check_names_each_missing_privilege() {
         }
     }
     assert_eq!(looked_at, 16);
+    setup.finish().await;
+}
+
+/// An error would call a platform broken that is as good as before.
+#[tokio::test]
+async fn the_check_warns_without_the_right() {
+    let setup = Setup::new().await;
+    let pool = format!("/pool/{POOL}");
+    // One with only the privileges that were enough before is added as ever.
+    setup.fake.revoke(&pool, FOR_SNAPSHOTS);
+    let id = setup.create(setup.fake.platform("Home")).await;
+
+    let findings = setup.check(id).await;
+
+    let problems = problems(&findings);
+    assert_eq!(problems.len(), 1, "{findings:?}");
+    let expected = format!(
+        "warning: the token lacks the privilege VM.Snapshot on {pool}, so nobody can take \
+         snapshots; everything else works"
+    );
+    assert!(problems[0].starts_with(&expected), "{}", problems[0]);
+    let command = "pveum role modify TripleCVMs --append 1 --privs \"VM.Snapshot\"";
+    assert!(problems[0].contains(command), "{}", problems[0]);
+    assert!(!REQUIRED_ON_POOL.contains(&FOR_SNAPSHOTS));
+
+    setup.fake.grant(&pool, FOR_SNAPSHOTS);
+    let findings = setup.check(id).await;
+    assert!(!findings.iter().any(|text| text.contains("napshot")));
     setup.finish().await;
 }
 

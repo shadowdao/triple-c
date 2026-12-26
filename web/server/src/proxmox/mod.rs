@@ -12,13 +12,14 @@ mod proof;
 mod types;
 
 pub use change::{Allowed, Change, Firewall, IpConfig};
-pub use client::{Bridge, Number, Proxmox, MAX_FILE};
+pub use client::{Bridge, Force, Number, Proxmox, MAX_FILE};
 pub use proof::{
     description, installation_tag, is_mark, tags, Expected, Marks, Owned, PROOF_VALID,
 };
 pub use types::{
-    ApiToken, BridgeName, Digest, Disk, Listed, Mac, Malformed, Net0, NodeName, Permissions, Power,
-    StorageId, StorageState, TagRules, TaskState, Upid, Version, VmConfig, Vmid, VolumeId,
+    ApiToken, BridgeName, Digest, Disk, Listed, ListedSnapshot, Mac, Malformed, Net0, NodeName,
+    Permissions, Power, Settings, SnapshotName, Snapshots, StorageId, StorageState, TagRules,
+    TaskState, Unfinished, Upid, Version, VmConfig, Vmid, VolumeId, Why,
 };
 
 /// Why a call gave no result. What Proxmox said is only in the server's log.
