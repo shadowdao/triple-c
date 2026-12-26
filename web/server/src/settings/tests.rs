@@ -53,10 +53,15 @@ fn full(is_first: bool) -> Values {
         } else {
             SharedMemory::Read
         }),
+        web_ports: Some(if is_first {
+            WebPorts::Off
+        } else {
+            WebPorts::Allowed
+        }),
     }
 }
 
-const ALL: [Key; 15] = [
+const ALL: [Key; 16] = [
     Key::PermissionMode,
     Key::Instructions,
     Key::Tui,
@@ -72,6 +77,7 @@ const ALL: [Key; 15] = [
     Key::AgentMessages,
     Key::NotificationNames,
     Key::SharedMemory,
+    Key::WebPorts,
 ];
 
 #[test]

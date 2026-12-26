@@ -230,7 +230,7 @@ const SETTINGS: &str = r#"{"max_permission_mode": "plan", "settings": {"permissi
     "instructions": null, "tui": null, "effort": null, "auto_scroll": null, "focus_view": null,
     "thinking_summaries": null, "recap": null, "prompt_caching_1h": null, "git_name": null,
     "git_email": null, "time_zone": null, "agent_messages": null,
-    "notification_names": null, "shared_memory": null}}"#;
+    "notification_names": null, "shared_memory": null, "web_ports": null}}"#;
 const LIMITS: &str = r#"{"max_systems": 9, "max_cores": 9, "max_memory_mib": 9,
     "max_data_gib": 9, "sizes": null}"#;
 const GROUP_LIMITS: &str = r#"{"max_systems": 9, "max_cores": 9, "max_memory_mib": 9,

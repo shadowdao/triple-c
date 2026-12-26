@@ -258,7 +258,7 @@ const linesOfTitle = (page) =>
   });
 
 // Settings for Claude Code. `set` gives those that are, and all others are not.
-const SETTINGS = ["permission_mode", "instructions", "tui", "effort", "auto_scroll", "focus_view", "thinking_summaries", "recap", "prompt_caching_1h", "git_name", "git_email", "time_zone", "agent_messages", "notification_names", "shared_memory"];
+const SETTINGS = ["permission_mode", "instructions", "tui", "effort", "auto_scroll", "focus_view", "thinking_summaries", "recap", "prompt_caching_1h", "git_name", "git_email", "time_zone", "agent_messages", "notification_names", "shared_memory", "web_ports"];
 const allSettings = (set) => Object.fromEntries(SETTINGS.map((name) => [name, set[name] ?? null]));
 const ruled = (value, mode = "enforced") => ({ value, mode });
 const setForAll = async ({ way, api }, set, max_permission_mode = null) => {

@@ -109,6 +109,16 @@ pub enum SharedMemory {
     Write,
 }
 
+/// Whether what listens on ports of systems can have an address.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WebPorts {
+    Off,
+    /// Whoever runs the service has switched the feature on.
+    #[default]
+    Allowed,
+}
+
 /// The name of a setting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -129,6 +139,7 @@ pub enum Key {
     AgentMessages,
     NotificationNames,
     SharedMemory,
+    WebPorts,
 }
 
 /// What is set at one level. `None` leaves it to the next wider one.
@@ -153,6 +164,8 @@ pub struct Values {
     pub notification_names: Option<bool>,
     /// Asked at each use too, so a change applies to terminals that are open.
     pub shared_memory: Option<SharedMemory>,
+    /// The same, for addresses that are open.
+    pub web_ports: Option<WebPorts>,
 }
 
 fn invalid<T>(message: impl Into<String>) -> Result<T, ApiError> {
@@ -343,6 +356,7 @@ fn key_name(key: Key) -> &'static str {
         Key::AgentMessages => "agent_messages",
         Key::NotificationNames => "notification_names",
         Key::SharedMemory => "shared_memory",
+        Key::WebPorts => "web_ports",
     }
 }
 
@@ -391,6 +405,7 @@ pub struct Effective {
     pub agent_messages: Applied<Option<bool>>,
     pub notification_names: Applied<Option<bool>>,
     pub shared_memory: Applied<Option<SharedMemory>>,
+    pub web_ports: Applied<Option<WebPorts>>,
 }
 
 /// Decides what applies, and nothing else does: pages show this, and terminals
@@ -480,6 +495,7 @@ pub fn decide(
         shared_memory: pick(&levels, is_enforced(Key::SharedMemory), |v| {
             &v.shared_memory
         }),
+        web_ports: pick(&levels, is_enforced(Key::WebPorts), |v| &v.web_ports),
     }
 }
 
@@ -610,6 +626,12 @@ impl Effective {
     /// it. No terminal has to be told, since the service asks this at each use.
     pub fn shared_memory(&self) -> SharedMemory {
         self.shared_memory.value.unwrap_or_default()
+    }
+
+    /// Whether ports can have addresses: yes if nobody says anything about it. No
+    /// terminal has to be told of this either.
+    pub fn web_ports(&self) -> WebPorts {
+        self.web_ports.value.unwrap_or_default()
     }
 
     /// Whether any of it may not be missing in a terminal.
