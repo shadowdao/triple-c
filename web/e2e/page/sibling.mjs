@@ -35,6 +35,8 @@ export async function program(port, answer, upgrade = (request, socket) => socke
     const chunks = [];
     for await (const chunk of request) chunks.push(chunk);
     const { method, url, headers } = request;
+    // The whole Chromium asks for it by itself, the small one does not.
+    if (url === "/favicon.ico") return response.writeHead(404).end();
     heard.push({ method, url, headers, body: Buffer.concat(chunks).toString() });
     await answer(request, response);
   });

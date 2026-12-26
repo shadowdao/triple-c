@@ -16,7 +16,7 @@ const FOR_DOCKER = [
   ["Start the container in the network of this system, and leave out -p:", "docker run --network container:workspace IMAGE"],
   ["Or write this for its service in your compose file, and leave out its ports:", 'network_mode: "container:workspace"'],
   [
-    "Or lead a port to one that the container publishes, here 3000. GATEWAY is the address after \"default via\" that the command ip route shows:",
+    "Or lead a port to one that the container publishes, here 3000, but not with -p 127.0.0.1:3000:3000. GATEWAY is the address after \"default via\" that the command ip route shows:",
     "socat TCP-LISTEN:3000,bind=127.0.0.1,fork TCP:GATEWAY:3000",
   ],
 ];
@@ -46,7 +46,7 @@ function addPorts(place, { id, name }) {
   input.inputMode = "numeric";
   input.autocomplete = "off";
   input.maxLength = 5;
-  const submit = added(form, "button", "Give it an address");
+  const submit = added(form, "button", "Give it an address", "wraps");
   const again = addedButton(inside, "Look again", "", () => look());
 
   added(inside, "p", "A program that listens only inside a Docker container is not seen here.", "hint");
@@ -110,7 +110,7 @@ function addPorts(place, { id, name }) {
     said.role = "status";
     const actions = added(row, "div", "", "actions");
     const addAction = (text, onClick) => {
-      const button = addedButton(actions, text, "", () => onClick(button));
+      const button = addedButton(actions, text, "wraps", () => onClick(button));
       button.ariaLabel = `${text}, port ${port}`;
       return button;
     };

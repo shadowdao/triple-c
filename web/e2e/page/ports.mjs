@@ -568,11 +568,13 @@ const TESTS = {
     await until("the first is asked for", () => entered(way).length === 1);
     await goes(names[1], "two");
     await until("the second is asked for", () => entered(way).length === 2);
-    check(page.url() === `${SERVICE}/port`, `the address is ${page.url()}`);
+    // Playwright's own `page.url()` may be behind.
+    const isAt = () => page.evaluate(() => location.href);
+    await until("the address is clean", async () => (await isAt()) === `${SERVICE}/port`);
     release();
     await until("the first is answered", () => entered(way)[0].text);
     await pause(500);
-    check(page.url() === `${SERVICE}/port`, `it went to the first: ${page.url()}`);
+    check((await isAt()) === `${SERVICE}/port`, `it went to the first: ${await isAt()}`);
     way.hold = () => undefined;
     for (const done of more) done();
     await sees(page, "It was asked for /two");
@@ -606,6 +608,8 @@ const TESTS = {
       `__Host-tcw-port=planted; Path=/; Secure${domain}`,
       `__Host-tcw-ask-aaaaaaaa=${"a".repeat(43)}; Path=/; Secure${domain}`,
       `tcw=planted; Path=/; Secure${domain}`,
+      // Of a name that the service lets through, so that only its `Domain` is in the way.
+      `everywhere=planted; Path=/; Secure${domain}`,
     ];
     const hostile = (request, response) => {
       if (request.url === "/worker.js") {
@@ -632,7 +636,8 @@ const TESTS = {
     const session = await context.cookies(SERVICE);
     check(session.filter(({ name }) => name === "__Host-tcw").length === 1, JSON.stringify(session));
     // What the program set for the whole domain is not there: later a script plants the same.
-    check(!session.some(({ name }) => name === "tcw"), JSON.stringify(session));
+    check(!session.some(({ name }) => ["tcw", "everywhere"].includes(name)), JSON.stringify(session));
+    check((await cookiesAt(context, at)).includes("everywhere"), "the program's own cookie is gone altogether");
     // Long ago, so that any use of it shows.
     await db("UPDATE sessions SET last_seen_at = now() - interval '1 hour'");
     const THERE = `SELECT (SELECT json_agg(s) FROM (SELECT token_hash::text, last_seen_at FROM sessions ORDER BY 1) s) AS sessions,
@@ -904,7 +909,8 @@ const TESTS = {
       Object.assign(link, { href: url, textContent: "To the other" });
       document.body.append(link);
     }, `${other}/by-a-link`);
-    await page.getByRole("link", { name: "To the other" }).click();
+    // By keyboard: after all these frames, the whole Chromium loses the first click of the mouse.
+    await page.getByRole("link", { name: "To the other" }).press("Enter");
     await sees(page, "It was asked for /by-a-link");
   },
 
@@ -932,6 +938,19 @@ const TESTS = {
     await page.keyboard.press("Enter");
     await sees(page, "Port 3000 has an address now.");
     check((await focused(page)) === "Open", `the focus is on ${await focused(page)}`);
+    // With text of twice the size too.
+    for (const width of [320, 390]) {
+      await page.setViewportSize({ width, height: 700 });
+      await page.evaluate(() => (document.documentElement.style.fontSize = "200%"));
+      const out = await ports(page).first().evaluate((part) => {
+        const end = part.querySelector(".fields").getBoundingClientRect().right;
+        const all = [...part.querySelectorAll("button, a, input")].filter((one) => one.checkVisibility());
+        return all.map((one) => [one.textContent, one.getBoundingClientRect().right - end]).filter(([, by]) => by > 0.5);
+      });
+      check(out.length === 0, `at ${width}: ${JSON.stringify(out)}`);
+      await fits(page, width);
+    }
+    await page.evaluate(() => (document.documentElement.style.fontSize = ""));
     await page.getByText("What helps with Docker").click();
     // Both of these were tried without: Docker refuses them, or nothing is found any more.
     await sees(page, "Start the container in the network of this system, and leave out -p:");
