@@ -14,6 +14,7 @@ use uuid::Uuid;
 
 mod common;
 
+use common::ports::leads_to;
 use common::{add_user, config_with, send, Client, Reply, COOKIE, ORIGIN};
 
 /// That of a port, as far as its form goes.
@@ -350,7 +351,7 @@ async fn no_route_of_the_service_answers_at_a_ports_name() {
     admin.host = Some(AT_A_PORT.into());
     program.host = Some(AT_A_PORT.into());
     let mut answers = std::collections::HashSet::new();
-    let mut walked = 0;
+    let (mut walked, mut pages) = (0, 0);
     let id = Uuid::new_v4().to_string();
     let mut asked: Vec<_> = table()
         .iter()
@@ -370,8 +371,20 @@ async fn no_route_of_the_service_answers_at_a_ports_name() {
         for client in [&admin, &program] {
             let reply = client.send(method.clone(), &path, None).await;
             let case = format!("{method} {path}");
-            assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "{case}");
             is_sealed(&reply, &case);
+            if method == Method::GET {
+                // A page could be there, for whoever is let in.
+                let (name, _, there) = leads_to(&reply);
+                assert_eq!((&*name, &*there), (NAME, &*path), "{case}");
+                assert_eq!(reply.text(), "", "{case}");
+                let set: Vec<_> = reply.headers.get_all(header::SET_COOKIE).iter().collect();
+                assert_eq!(set.len(), 1, "{case}");
+                let set = set[0].to_str().unwrap();
+                assert!(set.starts_with("__Host-tcw-ask-"), "{case}: {set}");
+                pages += 1;
+                continue;
+            }
+            assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "{case}");
             assert!(!reply.headers.contains_key(header::SET_COOKIE), "{case}");
             // The server adds it where the router does not, as for "*".
             let mut reply = reply;
@@ -382,7 +395,7 @@ async fn no_route_of_the_service_answers_at_a_ports_name() {
         }
         walked += 1;
     }
-    assert!(walked > 90, "{walked}");
+    assert!(walked > 90 && pages > 90, "{walked} {pages}");
     assert_eq!(answers.len(), 1, "it says more than the 401: {answers:?}");
 
     // None of them did anything: signing out was among them.
@@ -525,10 +538,10 @@ async fn plain_http_leads_to_the_same_name() {
     }
     // Only if a proxy says so that is believed, and only if it was so.
     let reply = ask(&router, &Method::GET, "/", AT_A_PORT, "https").await;
-    assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
+    leads_to(&reply);
     let stranger = from("192.0.2.1", &[proxies, BASE]);
     let reply = ask(&stranger, &Method::GET, "/", AT_A_PORT, "http").await;
-    assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
+    leads_to(&reply);
     // Where there is nothing, there is nothing better either.
     let reply = ask(&router, &Method::GET, "/", "other.example.com", "http").await;
     assert_eq!(reply.status, StatusCode::NOT_FOUND);

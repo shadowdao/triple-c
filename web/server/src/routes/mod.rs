@@ -34,6 +34,7 @@ mod me;
 mod notes;
 mod page;
 mod platforms;
+mod ports;
 mod receive;
 mod secrets;
 mod settings;
@@ -888,7 +889,39 @@ pub fn table() -> Vec<Route> {
                 Method::GET,
                 "/api/systems/{id}/ports",
                 Access::SignedIn,
-                get(finish::ports),
+                get(ports::list),
+            )
+        },
+        Route {
+            object: true,
+            body_limit: JSON_BODY,
+            ..route(
+                Method::POST,
+                "/api/systems/{id}/ports",
+                Access::SignedIn,
+                post(ports::open),
+            )
+        },
+        Route {
+            object: true,
+            ..route(
+                Method::DELETE,
+                "/api/systems/{id}/ports/{port}",
+                Access::SignedIn,
+                delete(ports::close),
+            )
+        },
+        // The page that leads to a port asks this by itself, for whatever page there
+        // polls and lost its cookie.
+        Route {
+            object: true,
+            body_limit: JSON_BODY,
+            is_use: false,
+            ..route(
+                Method::POST,
+                "/api/ports/{name}/enter",
+                Access::SignedIn,
+                post(ports::enter),
             )
         },
         Route {

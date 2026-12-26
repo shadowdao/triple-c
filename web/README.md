@@ -148,7 +148,7 @@ Setting both is an error, and an empty value counts as unset.
 | `TCW_EXTENSION_CHROMIUM_URL` | empty | Where people get [the browser extension](#the-browser-extension) for Chrome, Edge and other Chromium browsers: an `https` address. |
 | `TCW_EXTENSION_FIREFOX_URL` | empty | The same for Firefox. It may be the signed `.xpi` itself. |
 | `TCW_PUSH_HOSTS` | empty | Up to 4 more names of hosts, separated by commas, that [notifications](#an-app-and-notifications) may be sent to, for browsers with a push service of their own. |
-| `TCW_PORTS_DOMAIN` | empty | **Not complete yet: leave it empty.** The name, such as `triple-c.example.com`, below which programs that listen on ports of systems will get addresses of their own. So far nothing can be opened there. With it set, the service answers 401 at each name that a port could have (26 random characters, one level below), and 404 at all others below it, but for the public URL's, and `/connect` and `/mcp` for systems. |
+| `TCW_PORTS_DOMAIN` | empty | **Not complete yet: leave it empty.** The name, such as `triple-c.example.com`, below which programs that listen on ports of systems get [addresses of their own](#web-ports). So far nothing is shown there. With it set, each name that a port could have (26 random characters, one level below) is one for ports, and the service answers 404 at all others below it, but for the public URL's, and `/connect` and `/mcp` for systems. |
 
 At least one of `TCW_ADMIN_GROUP` and `TCW_ADMIN_SUBJECT` must be set. Without
 `TCW_ALLOWED_GROUP` or `TCW_ALLOW_ALL_USERS=true`, only admins can sign in. **An allowed group
@@ -450,6 +450,7 @@ for one system. The narrower one wins, but for instructions, which add up from w
 | `agent_messages` | `true`, `false`: whether the [overview](#how-the-claude-terminals-are-doing) shows what Claude said last. Unset, it does. Unlike the others, turning it off applies at once, also to open terminals |
 | `notification_names` | `true`, `false`: whether a [notification](#an-app-and-notifications) names the terminal and the system. Unset, it does. Applies at once |
 | `shared_memory` | `off`, `read`, `write`: what Claude may do with the [notes](#shared-memory) that a person's agents keep for each other. Unset, `write`. Applies at once, but a terminal that was opened while it was `off` has no memory until it is opened anew |
+| `web_ports` | `off`, `allowed`: whether what listens on a port of a system can have [an address](#web-ports). Unset, `allowed`. Applies within 10 seconds, also to addresses that are open. Without `TCW_PORTS_DOMAIN` it changes nothing |
 
 One terminal can also be opened with another permission mode. What nobody set is left to Claude Code; its
 newer versions start in `auto`. `bypassPermissions` is never on unless somebody chooses it: Claude then does
@@ -507,12 +508,12 @@ to break them: whoever uses a system can become root there and undo it. Besides:
 - An enforced name for git counts in terminals and for Claude, until somebody sets the variables or uses
   `git -c` in a shell.
 
-**Going back to a version without `shared_memory`, `notification_names` or `agent_messages`.** That is only the one that brought settings: it cannot
+**Going back to a version without `web_ports`, `shared_memory`, `notification_names` or `agent_messages`.** That is only the one that brought settings: it cannot
 read any that were saved since the update. With the service stopped, run this in the database; it only takes
 those settings away. Later versions need nothing like it: they ignore settings that they do not know, and
 drop them when that level is saved.
-`UPDATE settings SET chosen = chosen - 'agent_messages' - 'notification_names' - 'shared_memory',
-    enforced = enforced - 'agent_messages' - 'notification_names' - 'shared_memory';`
+`UPDATE settings SET chosen = chosen - 'agent_messages' - 'notification_names' - 'shared_memory' - 'web_ports',
+    enforced = enforced - 'agent_messages' - 'notification_names' - 'shared_memory' - 'web_ports';`
 
 **Going back to a version without these settings.** With the [backup](#backups) from before the update, all
 that was saved since is lost, not only settings. To keep the rest, stop the service, and in the database run
@@ -546,7 +547,7 @@ With `tcw` from [below](#block-a-user), in a file `settings.json` for everybody:
     "instructions": {"value": "Write tests first.", "mode": "enforced"},
     "tui": null, "effort": null, "auto_scroll": null, "focus_view": null, "thinking_summaries": null,
     "recap": null, "prompt_caching_1h": null, "git_name": null, "git_email": null, "time_zone": null,
-    "agent_messages": null, "notification_names": null, "shared_memory": null}}
+    "agent_messages": null, "notification_names": null, "shared_memory": null, "web_ports": null}}
 ```
 
 ```sh
@@ -1464,6 +1465,27 @@ server {
 [extension/README.md](extension/README.md#firefox-signed-and-hosted-by-you) shows what is in it. After an update of the
 extension change the address in `.env` too. For Chrome a file of your own does not do, on Windows and macOS: there the
 link leads to the store.
+
+### Web ports
+
+**Not complete yet**: ports get addresses, and their owners are let in there, but nothing is passed on to the
+program so far. Leave `TCW_PORTS_DOMAIN` empty until it is.
+
+What listens on a port of a system, such as a dev server, gets an address with a random name, such as
+`https://NAME.triple-c.example.com`. Only the owner of the system can open it, while they are signed in here.
+A system can have 20 of them. The name stays until the port is closed, also when the system is started anew,
+and is never used again. Closing it, signing out, and stopping, disconnecting or deleting the system end the
+use of it, within 10 seconds at most. An admin sees in the activity log that somebody opened, entered or closed
+a port, and which, and cannot open it. [The setting](#settings-for-claude-code) `web_ports` turns them off.
+
+In the API, with a session and never with an API token: `GET /api/systems/{id}/ports` says what listens
+(`ports`) and what has an address (`open`), `POST` there with `{"port": 3000}` gives one, and
+`DELETE /api/systems/{id}/ports/3000` takes it away.
+
+**Going back to a version without web ports** needs the [backup](#backups) from before the update. To keep the
+rest, stop the service, and in the database run
+`DROP TABLE port_sessions, port_codes, ports; DELETE FROM _sqlx_migrations WHERE version = 20;`. Then all
+addresses are lost, and nothing else. That works only while no later migration was applied.
 
 ## Rebuild a system
 

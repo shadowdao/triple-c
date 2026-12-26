@@ -12,7 +12,8 @@ use triple_c_web::crypto::{self, Sealer};
 use triple_c_web::jobs::JobTiming;
 use triple_c_web::machines::{leftover, MachineWork};
 use triple_c_web::{
-    activity, db, jobs, log, notes, platforms, push, reconcile, reports, routes, serve, AppState,
+    activity, db, jobs, log, notes, platforms, ports, push, reconcile, reports, routes, serve,
+    AppState,
 };
 
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
@@ -127,7 +128,7 @@ async fn start() -> Result<(TcpListener, AppState), String> {
 }
 
 /// Prunes the activity log, finished jobs, expired sessions, unused
-/// devices, unfinished sign-ins, and what is old of notes and terminals' credentials at start, then once a day. A failure is logged and tried again the
+/// devices, unfinished sign-ins, unused codes for ports, and what is old of notes and terminals' credentials at start, then once a day. A failure is logged and tried again the
 /// next day.
 async fn prune_daily(pool: PgPool, session_max_age: TimeDelta) {
     let mut every_day = tokio::time::interval(DAY);
@@ -163,6 +164,11 @@ async fn prune_daily(pool: PgPool, session_max_age: TimeDelta) {
             Ok((versions, deleted)) => tracing::info!(
                 "removed {versions} old versions of notes and {deleted} deleted notes"
             ),
+            Err(e) => tracing::error!("{e:#}"),
+        }
+        match ports::prune(&pool, Utc::now()).await {
+            Ok(0) => {}
+            Ok(removed) => tracing::info!("removed {removed} unused codes for ports"),
             Err(e) => tracing::error!("{e:#}"),
         }
         match terminal::prune(&pool, Utc::now()).await {

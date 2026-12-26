@@ -20,7 +20,7 @@ use super::CurrentUser;
 use crate::users;
 
 /// A session not used for this long has expired.
-const MAX_IDLE: TimeDelta = TimeDelta::hours(12);
+pub(crate) const MAX_IDLE: TimeDelta = TimeDelta::hours(12);
 /// Use of a session is noted at most this often.
 const SEEN_EVERY: TimeDelta = TimeDelta::minutes(1);
 const COOKIE: &str = "tcw";
@@ -313,7 +313,7 @@ pub(crate) fn is_secure(public_url: &Url) -> bool {
 
 /// The full name of the cookie `name`. Browsers accept a `__Host-` cookie only
 /// from this host over HTTPS, so no other site can plant one.
-fn cookie_name(name: &str, public_url: &Url) -> String {
+pub(crate) fn cookie_name(name: &str, public_url: &Url) -> String {
     let prefix = if is_secure(public_url) { "__Host-" } else { "" };
     format!("{prefix}{name}")
 }
@@ -339,6 +339,22 @@ fn cookies<'a>(name: &'a str, headers: &'a HeaderMap) -> impl Iterator<Item = &'
         .filter_map(|pair| {
             let rest = pair.trim_ascii().strip_prefix(name.as_bytes())?;
             rest.strip_prefix(b"=")
+        })
+}
+
+/// The name and the value of every cookie of a request, each as it is there. Browsers
+/// can also send a value alone: its name is empty.
+pub(crate) fn all_cookies(headers: &HeaderMap) -> impl Iterator<Item = (&[u8], &[u8])> {
+    headers
+        .get_all(header::COOKIE)
+        .iter()
+        .flat_map(|header| header.as_bytes().split(|byte| *byte == b';'))
+        .map(|pair| {
+            let pair = pair.trim_ascii();
+            match pair.iter().position(|byte| *byte == b'=') {
+                Some(end) => (&pair[..end], &pair[end + 1..]),
+                None => (&pair[..0], pair),
+            }
         })
 }
 

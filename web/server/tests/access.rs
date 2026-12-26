@@ -15,6 +15,7 @@ use sqlx::PgPool;
 use triple_c_web::agent::AgentToken;
 use triple_c_web::auth::{session, Access, CurrentUser};
 use triple_c_web::error::ApiError;
+use triple_c_web::hosts::PortName;
 use triple_c_web::hub::Registration;
 use triple_c_web::routes::{router, router_from, table, Route, NO_BODY};
 use triple_c_web::settings::Values;
@@ -27,6 +28,7 @@ mod common;
 use common::enrol::{add_system, connect, enrol, with_credential, ADMITTED};
 use common::machine::{wire, AGENT_TOKEN};
 use common::notes::{add_team, Agent};
+use common::ports::BASE;
 use common::provider::Provider;
 use common::terminals::Fake;
 use common::{add_user, send, Client, ALL_AREAS, COOKIE, NO_SECRETS, NO_SET_UP, ORIGIN};
@@ -129,9 +131,30 @@ async fn fixture_for(
                 "/api/systems/{id}/sign-in" => {
                     json!({ "address": "http://localhost:8250/oidc/callback?code=fake" })
                 }
+                "/api/systems/{id}/ports" => json!({ "port": 3000 }),
                 _ => json!({ "kind": "bash", "name": "work" }),
             };
             return (url, body, live.ok());
+        }
+        "/api/systems/{id}/ports/{port}" | "/api/ports/{name}/enter" => {
+            let system = add_system(pool, owner, &Uuid::new_v4().to_string()).await;
+            let name = PortName::random().unwrap();
+            sqlx::query(
+                "INSERT INTO ports (id, name, system_id, owner_id, port)
+                 VALUES ($1, $2, $1, $3, 3000)",
+            )
+            .bind(system)
+            .bind(name.as_str())
+            .bind(owner)
+            .execute(pool)
+            .await
+            .unwrap();
+            let url = path
+                .replace("{id}", &system.0.to_string())
+                .replace("{port}", "3000")
+                .replace("{name}", name.as_str());
+            let asked = "not-a-real-token-00000000000000000000000000";
+            (url, json!({ "asked": asked, "path": "/" }))
         }
         "/api/systems/{id}"
         | "/api/systems/{id}/disconnect"
@@ -398,7 +421,7 @@ async fn every_route_enforces_its_access() {
 #[tokio::test]
 async fn every_object_route_hides_other_peoples_objects() {
     let pool = common::test_db().await;
-    let state = common::state(pool.clone());
+    let state = common::state_with(pool.clone(), &[BASE]);
     let router = router_from(state.clone(), routes());
     let a = add_user(&pool, "a", false, &[]).await;
     let b = add_user(&pool, "b", false, &[]).await;
@@ -491,7 +514,10 @@ fn body_for(method: &Method, path: &str) -> Value {
 }
 
 /// The routes that are not GET and do not spend the limit on changes.
-const NOT_LIMITED: [&str; 3] = [
+const NOT_LIMITED: [&str; 4] = [
+    // A page asks for it by itself, for each tab: 60 a minute, see `tests/ports.rs`. It is
+    // in the log only once in 10 minutes.
+    "POST /api/ports/{name}/enter",
     // An agent in a terminal is no user, and has the limits in `NotesLimit`: see
     // `tests/mcp.rs` and `tests/notes.rs`.
     "POST /mcp",
@@ -506,7 +532,7 @@ const NOT_LIMITED: [&str; 3] = [
 #[tokio::test]
 async fn every_change_is_limited() {
     let pool = common::test_db().await;
-    let state = common::state(pool.clone());
+    let state = common::state_with(pool.clone(), &[BASE]);
     let router = router_from(state.clone(), table());
     let mut walked = 0;
 
@@ -703,6 +729,7 @@ async fn exactly_these_routes_are_no_use_of_a_session() {
         "GET /api/systems/{id}/terminals",
         "GET /api/systems/{id}/terminals/{terminal}/attach",
         "GET /api/systems/{id}/ports",
+        "POST /api/ports/{name}/enter",
     ];
     assert_eq!(no_use, expected);
     common::drop_test_db(pool).await;

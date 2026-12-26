@@ -34,6 +34,7 @@ pub mod machines;
 pub mod memory;
 pub mod notes;
 pub mod platforms;
+pub mod ports;
 pub mod proxmox;
 pub mod push;
 pub mod reconcile;
@@ -78,6 +79,8 @@ pub struct AppState {
     pub notes_limit: Arc<routes::NotesLimit>,
     /// The room for that.
     pub notes_room: Arc<notes::Room>,
+    /// Who was let in at ports of systems.
+    pub ports: Arc<ports::Admissions>,
     /// Connections refused since [`routes::report_refused_connections`] last
     /// looked.
     pub refused_connections: Arc<AtomicU64>,
@@ -118,7 +121,7 @@ pub struct AppState {
     /// 1001.
     pub stopping: CancellationToken,
     /// Has a token of every WebSocket until it is closed, and what is still to be done
-    /// for agents that ask for notes.
+    /// for agents that ask for notes, and in the database for ports.
     pub sockets: TaskTracker,
 }
 
@@ -141,6 +144,7 @@ impl AppState {
             agent_limit: Arc::default(),
             notes_limit: Arc::default(),
             notes_room: Arc::default(),
+            ports: Arc::default(),
             refused_connections: Arc::default(),
             body_timeout: BODY_TIMEOUT,
             bodies: Arc::default(),

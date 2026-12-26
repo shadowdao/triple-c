@@ -18,6 +18,7 @@ use url::{Host, Url};
 use crate::auth::session::is_secure;
 use crate::config::Config;
 use crate::error::ApiError;
+use crate::ports;
 use crate::routes;
 use crate::AppState;
 
@@ -256,8 +257,7 @@ async fn sort(State(state): State<AppState>, request: Request, next: Next) -> Re
             Some(domain) if routes::came_in_the_clear(&state, &request) => {
                 routes::to_https(&domain.origin(&name), &request)
             }
-            // Nobody is let in yet.
-            _ => ApiError::Unauthenticated.into_response(),
+            _ => ports::pass::answer(state.clone(), name, request).await,
         },
     };
     sealed(answer, is_secure(&config.public_url))

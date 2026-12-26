@@ -15,6 +15,7 @@ use common::enrol::{add_system, enrol, with_credential};
 use common::jobs::{actor, age, ended, HOUR};
 use common::machine::{soon, stand_in, until, Machine};
 use common::managed::*;
+use common::ports::{add_used_port, count};
 use common::proxmox::{How, FIRST, POOL};
 use common::{add_user, process_id, wait_for_blocked};
 
@@ -26,9 +27,12 @@ async fn stop_and_start_keep_the_terminal_route_working() {
     let volumes = site.volumes();
     let terminal = site.setup.terminal().await;
     let mut browser = site.setup.attached(terminal).await;
+    add_used_port(site.pool(), site.setup.ann, system).await;
 
     assert_eq!(does(&site, Does::Stop, system).await, done());
     assert!(!site.proxmox.is_running(FIRST));
+    // It keeps its address, and nobody is let in there any more.
+    assert_eq!(count(site.pool(), system).await, (1, 0, 0));
     assert_eq!(browser.closed().await, 4503);
     let row = site.row(system).await;
     assert_eq!(
