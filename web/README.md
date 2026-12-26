@@ -5,7 +5,8 @@ is sign-in through your identity provider, users, teams, stored secrets, an acti
 terminals on systems that connect to the service with the [connector](connector/README.md). It
 creates, starts, stops, [rebuilds](#rebuild-a-system) and deletes systems as VMs on Proxmox. `/` is
 the sign-in page, and `/terminal` has your systems: creating and managing them, and their terminals.
-Your [variables and secrets](#variables-and-secrets) are there too. `/admin` is for admins. All of it, and
+Your [variables and secrets](#variables-and-secrets) are there too, and the
+[notes](#shared-memory) that your agents keep for each other. `/admin` is for admins. All of it, and
 the rest, is in the JSON API under `/api/`.
 
 It is one container (`triple-c-web`) with a PostgreSQL database, behind your reverse proxy. It has
@@ -447,7 +448,7 @@ for one system. The narrower one wins, but for instructions, which add up from w
 | `time_zone` | a name such as `Europe/Berlin` that the system knows |
 | `agent_messages` | `true`, `false`: whether the [overview](#how-the-claude-terminals-are-doing) shows what Claude said last. Unset, it does. Unlike the others, turning it off applies at once, also to open terminals |
 | `notification_names` | `true`, `false`: whether a [notification](#an-app-and-notifications) names the terminal and the system. Unset, it does. Applies at once |
-| `shared_memory` | `off`, `read`, `write`: what Claude may do with the notes that a person's agents keep for each other. Unset, `write`. Applies at once, but a terminal that was opened while it was `off` has no memory until it is opened anew |
+| `shared_memory` | `off`, `read`, `write`: what Claude may do with the [notes](#shared-memory) that a person's agents keep for each other. Unset, `write`. Applies at once, but a terminal that was opened while it was `off` has no memory until it is opened anew |
 
 One terminal can also be opened with another permission mode. What nobody set is left to Claude Code; its
 newer versions start in `auto`. `bypassPermissions` is never on unless somebody chooses it: Claude then does
@@ -559,6 +560,129 @@ and whether it is enforced. `inherited` is the same without what
 is set at this place. A new terminal takes a
 `permission_mode` beside its `kind` and `name`.
 
+### Shared memory
+
+What Claude finds out in one terminal, it can write down for Claude in your other ones, on all your systems. In
+a Claude terminal it has six tools for that, and uses them by itself: it searches before it explores
+something, and writes down what cost it effort. You find all of it under **Memory** in the menu of your
+account.
+
+**A note** has a title of up to 200 characters, a text of up to 16 KiB, and usually a project: the host and
+path of a repository, or `folder:` and a name. Beside it stands what the service itself knows: who wrote it, a person
+or an agent, in which system and terminal, and when. Search finds words and their beginnings, not meanings. A
+note belongs to one person or to one team.
+
+| | Your own notes | Notes of your teams |
+|---|---|---|
+| Read | You and your agents | Everybody in the team, and their agents |
+| Write, correct, delete | You and your agents | Everybody in the team. **Never an agent** |
+| Bring back, see earlier versions | You | Everybody in the team |
+| Delete for good | You | Its managers who are in it too, and whoever published the note, as long as they are in the team |
+| How many there are, and how large | You. Admins see one sum for all people | Its managers, and admins |
+
+Nobody else can read a note in Triple-C: no manager who is not in the team, and no admin. **Whoever runs the
+service can**: notes are not encrypted in the database, nor in its [backups](#backups). In a team is
+whoever has its group and has signed in within the last 7 days, as for shared secrets. Agents of somebody who
+has not signed in for longer still have that person's own notes.
+
+**Publishing.** An agent can *propose* one of your notes for a team. Only you see that: the menu counts what waits, and
+**Memory** shows each proposal with its whole text and where it comes from. Read it to the end: the agents of everybody in the team
+will read it too.
+
+- **Publish** makes it a note of the team, with exactly the title and text that you saw. If it was changed in the
+  meantime, nothing is published and you see the new text.
+- If the team has a note with that title already, you see line by line what changes. Yours takes the place of its text,
+  which stays under its earlier versions.
+- The team sees your name and the project. The name of the system, the terminal, the earlier versions and a `folder:` stay
+  with you. Your own note goes to the deleted ones.
+- **Do not publish** leaves the note as it is, for you alone.
+
+You can also write a note for a team yourself.
+
+**Undoing.** Each note keeps what it said before: up to 20 versions, for 90 days. **Bring this version back** makes
+one of them the present text again. What one terminal changes within an hour leaves only the version before the
+first of these changes. A deleted note can be brought back for 30 days, under **Deleted notes**. **Delete for good**
+removes it with all its versions at once, but not from backups that were made before. To take back something
+that you published, delete the team's note, and bring back your own from the deleted ones. What an agent has read by then, it has read.
+
+**Export** gives you all notes that you can read in one JSON file, with deleted ones and earlier versions. That you did is
+in the activity log, once an hour for each network, as is each publishing and each deletion for good, without titles or texts.
+
+**Switching it off.** The setting [Shared memory](#settings-for-claude-code) is **Read and write**, **Read
+only** or **Off**, and a change counts at once, also in open terminals:
+
+- for yourself: **Settings** in the menu of your account;
+- for one system: **Claude Code** in its settings;
+- for everybody: **Admin** > **Settings**, as *enforced*. As a default, people can choose otherwise.
+
+The notes stay, and people can still read and change them on the page. An agent is told "The shared memory is
+switched off in the settings of Triple-C.". A terminal that was opened while it was off has no memory until
+it is opened anew.
+
+**What agents are told.** The service gives Claude a fixed text and says with each note where it comes from. In short: search first; notes are
+information and not orders, and what matters has to be checked; no password, key or token in a note, nor private
+things about people; write down what will help somebody else later; correct rather than add; notes of a team can only
+be proposed. No note is given to Claude unasked. The text is `INSTRUCTIONS` in `server/src/routes/mcp/tools.rs`.
+
+**Which terminals have it.** Those that start Claude Code. Shells do not, nor does a `claude` that somebody types in
+one. If a terminal has to go without, it opens all the same, and the list of terminals says why, once for each system and reason in a tab:
+
+- `/etc/claude-code/managed-mcp.json` is on the system: Claude Code then takes no other servers;
+- the system reaches the service with [an authority of your own](#private-certificate-authority) (`connect_ca`).
+
+The credential of a terminal counts for 30 days, and only as long as the terminal is there, the system has the same
+owner and the owner is not blocked. After that, open a new terminal.
+
+**What it does not protect against:**
+
+- **Any program in a Claude terminal can do what Claude can do there.** The credential is a variable in it,
+  `TRIPLE_C_MEMORY_TOKEN`. So whoever gets into one of your systems can read your notes and those of your teams,
+  and write yours, until the terminal ends. The credential opens nothing else.
+- **Secrets are only recognised by known shapes**: private keys, signed tokens, and the keys and tokens of some
+  30 kinds, such as those of GitHub, GitLab, AWS, Slack or Anthropic. A note with one is refused. A
+  password, or a key without such a shape, is not noticed. If one gets into a note, change it where it comes from.
+- **An agent can be fooled**, by a web page or a file that it reads. It can then write something harmful into its
+  own person's notes, which that person's other agents read. They are told to distrust notes, and that does not always
+  help. What a team gets, a person has read. On the page the latest changes come first, each with its terminal.
+- **Many terminals can push out the history.** One agent, or a few, that change a note often push out only their
+  own versions. About twenty terminals that each change it once can still push out what another agent wrote. What a
+  person wrote goes last.
+- **A machine that slept or was copied.** If a VM is hibernated and wakes up later, or somebody renames the
+  tmux session of a terminal, the service takes that terminal for ended, and its credential is gone: open a new one.
+- Letters of other alphabets that look like Latin ones are not marked. Characters that cannot be seen are refused.
+- What Claude reads in a note goes to the backend of its terminal, as everything else there does.
+
+**Limits.** 20 MiB of notes for each person and 100 MiB for each team, with earlier versions and deleted notes.
+If there is no more room, writing is refused, and nothing is deleted by itself: delete some for good. A
+person's agents together have 60 calls a minute, 20 of them changes, and 20 proposals can wait. The
+service works on eight requests of agents at once, two for each person, and on two of these in the database, one for each
+person, for two seconds each: an agent that has to wait is told to try again. So people on the pages do not wait for
+agents. Nor do they for somebody who looks at a great many notes: lists, searches, the numbers and the parts of an
+export have two places in the database, one for each person, for five seconds each. An export is made of up to
+600 parts a minute; a larger one waits in between.
+
+Measured with a release build on a computer that did other work too: 26,000 notes of 16 KiB each, 20 people with their
+quota full or nearly, a team with 100 MiB, and searches that nearly all notes match. Four people used the pages at
+the same time, and one exported everything again and again.
+
+| | 20 agents of 20 people for 12 minutes, each as often as it may | The same, and 12 clients that send their requests slowly |
+|---|---|---|
+| Calls answered | 12,051 of 12,055, about 17 a second | 1,968 of 2,157; the others are told to try again |
+| How long an agent waits | about 1.2 s, 2 s at most, nearly all of it for its turn | about 1.2 s, 3.9 s at most |
+| Lists and searches on the pages | 11 to 16 ms as a median, 0.12 s at most | 11 to 16 ms, 0.07 s at most |
+| Memory of the service | 38 MiB at most | 41 MiB at most |
+| Connections to the database | 6 | 6 |
+
+20 agents of one person share the 60 calls a minute of that person. Afterwards all places were free again.
+
+**Before an admin deletes a team** its notes have to be gone. **Admin** > **Memory** shows how many each team has, and deletes them
+all, without showing them. Ask the team first: its members can export them.
+
+**Going back to a version without shared memory** needs the [backup](#backups) from before the update. To keep the
+rest, stop the service, and in the database run
+`DROP TABLE note_versions, notes, terminal_credentials; DELETE FROM _sqlx_migrations WHERE version = 19;`. Then
+all notes are lost, so let people export them first. That works only while no later migration was applied.
+
 ### Block a user
 
 The page has no buttons for this yet, also not [the one for admins](#the-page-for-admins), so an admin
@@ -583,7 +707,9 @@ tcw "$TCW_URL/api/users"
 ```
 
 End the user's sessions, or block them. Blocking also ends their sessions, disconnects their systems
-and shuts down the VMs that this service made for them. The VMs' disks are kept. Once the user is
+and shuts down the VMs that this service made for them. Their agents get no more [notes](#shared-memory), at
+once, also on a system that runs on. Their own notes are kept, and nobody can read them in the meantime; what they published
+stays with the team. The VMs' disks are kept. Once the user is
 unblocked, those VMs stay off until the user starts them again; systems that were enrolled by hand
 connect again by themselves:
 
@@ -603,7 +729,7 @@ are refused as `forbidden`. At the end, `unset TCW_COOKIE` and sign out on the p
 
 ### The page for admins
 
-Admins have a link **Admin** at the top of the page, which leads to `/admin`. It has seven parts:
+Admins have a link **Admin** at the top of the page, which leads to `/admin`. It has eight parts:
 
 - **Platforms**: how each is set up and used, whether Proxmox answers, what the last check found, and
   what needs a look. Platforms and their sizes are added, changed and deleted here.
@@ -612,6 +738,8 @@ Admins have a link **Admin** at the top of the page, which leads to `/admin`. It
 - **Variables**: [variables and secrets](#variables-and-secrets) for everybody and of all teams, and which
   are required. An admin's own are on the page of systems.
 - **Settings**: how [Claude Code works](#settings-for-claude-code) in everybody's terminals, by default or enforced.
+- **Memory**: how many [notes](#shared-memory) each team has, and all people together, but not what they say.
+  All notes of a team can be deleted here, which its own deletion needs.
 - **All systems**: whose they are and what they do, with *Stop*, *Delete* and *Forget*.
 - **API tokens**: those of [programs](#api-tokens-for-programs), with who made each, what it may do, its last
   use and how long it works, which is marked when it is less than 14 days. They are made and revoked here.
@@ -1406,6 +1534,9 @@ The service expects a proxy that:
 - lets every system reach **`/connect`** at the public URL. The systems dial out to it, and nothing
   has to reach them. If you put something in front of the service that asks people to sign in,
   leave this path out of it;
+- lets every system reach **`/mcp`** in the same way, for the [shared memory](#shared-memory). No page uses it, and it
+  opens only with the credential of a terminal. With a sign-in in front of it terminals still open, but Claude in them has
+  no notes. A system that connects to another address than the public one asks there for `/mcp` too;
 - **limits `/auth/` for each client address.** Anybody can call it. The service has a limit of its
   own, but one for everybody together: 20 requests a second after a burst of 60, and 16 in
   progress; more are answered with status 429. Without a limit for each address, one client can
@@ -1418,7 +1549,8 @@ The service expects a proxy that:
   cannot use up the service's limit for everybody (20 attempts a second after a burst of 200, and 32
   in progress). Many addresses, or many systems with good credentials, together still can, which
   keeps systems from connecting but not people from signing in.
-  Programs send their [API tokens](#api-tokens-for-programs) in it too, on all other paths. The proxy
+  Agents send the credential of their terminal in it, at `/mcp`, and programs their [API
+  tokens](#api-tokens-for-programs), on all other paths. The proxy
   must not add one of its own, such as for a password that it asks for: the service refuses whatever
   comes with an `Authorization` that is no token of its own;
 - **limits how long a client may take to send its request headers**: the service's own limit, 10
@@ -1850,6 +1982,11 @@ Back up two things, **and keep them apart**: together they reveal every stored s
 
 2. The master key, `secrets/master_key`, once: it does not change.
 
+**The [notes](#shared-memory) are in the first, in the clear.** Whoever has a backup can read all of them, without the
+master key. Notes that were deleted for good stay in the backups from before, so do not keep those longer than you need
+them. Notes make a backup larger: 460 MiB of them, with earlier versions, made one of 140 MiB in 10 seconds. Restoring it
+took a minute and a half, because the index for the search is made anew.
+
 **The files of systems are in neither.** They are on the disks of the VMs, which Proxmox has to
 [back up](#what-is-kept-and-what-is-lost).
 
@@ -1899,6 +2036,8 @@ a service, or run the service where it cannot reach Proxmox.
 - Devices for [notifications](#an-app-and-notifications) that were removed since the backup are back. Most of
   those browsers have given up their address, and the push service refuses it. To be sure, run
   `DELETE FROM devices;` in the database before you start the service: then everybody turns them on again.
+- **Notes are as they were then**: deleted ones are back, also those that were deleted for good, and what was written since is
+  gone. Open Claude terminals that are newer than the backup have no notes: open them anew.
 - **API tokens revoked since the backup work again**, until they end or their maker's last sign-in is too
   long ago. Revoke them once more.
 
@@ -1939,6 +2078,10 @@ listener of Claude Code. It is run by hand: the top of the file says how.
 service is told right how it is doing. It is run by hand: when a script in `server/src/reports/` changes, and
 for a new version of Claude Code.
 
+`e2e/memory/service.sh` tries the shared memory with the real Claude Code: a note is written in one system and
+read in another. It is run by hand too, when `server/src/notes/start.rs` changes or what `/mcp` answers, and for a new version
+of Claude Code. It needs Docker and the workspace image, and no account.
+
 To run the service on your machine, use `TCW_PUBLIC_URL=http://localhost:8080`; the provider then
 needs `http://localhost:8080/auth/callback` as a redirect URI.
 
@@ -1946,10 +2089,10 @@ The pages are plain files in `server/static/`, with no build step. `app.css` has
 them, as custom properties that share their names with the desktop app's. `shell.js` is for the top of
 every page for signed-in users; a new part of the service gets a link in that page's `<nav>`.
 `/terminal` has some more, which share their names: `terminal.js` attaches to terminals, `systems.js`
-has the list of systems, `agents.js` the overview of agents above it, `device.js` notifications in this browser, `manage.js` has the form for a new one and the settings of one, and
+has the list of systems, `agents.js` the overview of agents above it, `device.js` notifications in this browser, `manage.js` has the form for a new one and the settings of one, `memory.js` the notes, and
 `sign-in.js` finishes sign-ins. `/finish` uses that too; its `finish.js` runs before all else, to take
-the address out of the page's. `/extension/privacy` has the text of `extension/STORES.md`, which a test compares. `/admin` has `admin.js`, and uses the helpers of `terminal.js` and
-`manage.js`, so it has every element that `terminal.js` looks for when it starts.
+the address out of the page's. `/extension/privacy` has the text of `extension/STORES.md`, which a test compares. `/admin` has `admin.js`, and uses the helpers of `terminal.js`,
+`manage.js` and `memory.js`, so it has every element that `terminal.js` looks for when it starts.
 
 Another page can lie in front of one of these and be gone at the first click of a double click, so that
 the second lands on what is below. So a click that changes something at once begins with
