@@ -70,7 +70,7 @@ The browser must hand over something once, since the session cookie does not go 
 3. That page takes it out of the address and asks `POST /api/ports/{name}/enter`, with session and `Origin`. The service checks that the port is the user's, and answers with `https://NAME.base/.triple-c/enter#CODE/path`. The hash is saved with the code.
 4. The page there is the service's, not the program's. It takes the code out of the address and posts it to its own origin. The service wants an `ask` cookie that fits the hash, and sets `__Host-tcw-port`: `Secure`, `HttpOnly`, `SameSite=Lax`, 256 random bits. The page goes on to the path if that is still on the same origin.
 
-- **Several tabs at once:** each `ask` cookie has a name of its own (8 random characters), so none takes the place of another. If the browser brings one already, that one is used again and lengthened, so there are never more than tabs that began at the same moment. The code is what is good once, not the `ask` cookie.
+- **Several tabs at once:** each `ask` cookie has a name of its own (8 random characters), so none takes the place of another. If the browser brings one already, that one is used again and lengthened, so a browser has as many as tabs that began at the same moment. Only a whole page gets one (`Sec-Fetch-Dest: document`, or a browser without that header); all else at `/.triple-c/open` is 403. Otherwise a neighbour could fill the browser with them by `fetch`, 120 at once (*tried*). The code is what is good once, not the `ask` cookie.
 - **After a sign-in:** `/port` keeps name, hash and path in its tab's `sessionStorage` and signs in with `return_to=/port`. Never in the query: that is 512 bytes at most (`routes/sign_in.rs:29`), and in the proxy's log. It does not go to the provider by itself but shows "Sign in", because ten tabs that do would spoil each other's sign-in, which has one cookie (`:28`). The other tabs go on by themselves when somebody looks at them. If more than 10 minutes went by, step 4 fails and the tab begins again, now signed in.
 - **Can a sibling plant an `ask` cookie?** Not with `__Host-` in front: browsers refuse that with a `Domain`, and a page can set one only for its own host. A script *at that port's address* could, but it runs only in browsers that were let in there. The service takes only the whole name, compares the value's hash, and reads it as strictly as its own. On `http://localhost`, for development, there is no `__Host-`, and so no such protection.
 - **The hash is a secret too,** since whoever knows it can ask for a code that fits Bob's browser. It is only ever in fragments and in that tab.
@@ -79,7 +79,7 @@ The browser must hand over something once, since the session cookie does not go 
 - **It ends too** when the port is closed, the system is stopped, disconnected, deleted or belongs to somebody else, or the setting says off.
 - **How soon:** an answer of the database is used for 10 seconds, as an attached terminal is looked at every 10 (`TerminalTiming`). Closing a port forgets it at once, throws away an answer that is still on its way, and ends open connections. The end of all cookies of a system is part of `systems::revoke_all` and of saving that it stopped (`machines/power.rs:211`), so disconnecting, deleting and an undone creation have it too. Blocking, stopping and deleting also cut the system's connection, and all that runs through it. If the database cannot be asked, 30 seconds.
 - **No request to a port counts as use of the session,** nor does `enter`, which `/port` asks for by itself. A page that polls would keep it alive for ever. After 12 hours without the service's own pages one signs in again.
-- **Without a good cookie** a page's address leads (303) the way above and comes back to the same path, up to 2 KiB. What an app has behind `#` is lost then. Everything else gets 401. An unknown name gets the same two answers, so nobody can find out which exist. Twice within 10 seconds, the page stops and shows a button instead of going round in circles.
+- **Without a good cookie** a page's address leads (303) the way above and comes back to the same path, up to 2 KiB. What an app has behind `#` is lost then. Everything else gets 401. An unknown name gets the same two answers, so nobody can find out which exist. `/port` counts its tries in the tab: at the third within 10 minutes it stops and shows a button instead of going round in circles, however slow they are.
 - **Where a path may lead:** it begins with one `/`, has no `\`, blank or control character (the rule of `is_local`, `routes/sign_in.rs:336`), and does not begin with `/.triple-c/`; else it is `/`. `/\evil.example/` and `/<tab>/evil.example/` lead to another host (*tried*). `enter.js` compares the origin once more, since it also gets paths that the service never saw.
 - **Guessing and noise:** what has not the form of a cookie or code asks nobody. For the rest there is a limit like that of `/mcp` (`AgentLimit`, an instance of its own): 30 wrong ones in 10 minutes for each address, and the same wrong one counts once, or a forgotten tab that polls after a sign-out would shut its owner out. One that was good within the hour, or was just handed out, is never held up. Only good answers are remembered, so strangers cannot push them out.
 
@@ -113,14 +113,14 @@ The browser must hand over something once, since the session cookie does not go 
 | Allow list | Misses nothing. But apps read headers of their own: `X-Total-Count`, `HX-Redirect`, `x-action-redirect` and more of each framework. They would fail without a word, and each new framework needs a new version of the service |
 | **A rule on the name, and one in the proxy (chosen)** | A few harmless headers get lost, such as `X-Cache` |
 
-A header is dropped if its name has one of these in it: `accel`, `sendfile`, `send-file`, `reproxy`, `proxy`, `forwarded`, `cache`, `surrogate`, `cdn`, `edge-`, `lighttpd`, `litespeed`, `varnish`, `haproxy`, `envoy`, `akamai`, `fastly`, `cloudflare`, or begins with `cf-` or `x-amz`. So variants are covered that nobody listed. What no rule on names can know is covered where the order would be obeyed: nginx ignores the whole family with `proxy_ignore_headers` (*tried*: the file is not delivered), which the README's example gets, and it tells operators of other proxies to switch such orders off for port addresses.
+A header is dropped if its name has one of these in it: `accel`, `sendfile`, `send-file`, `reproxy`, `pagespeed`, `proxy`, `forwarded`, `cache`, `surrogate`, `cdn`, `edge-`, `lighttpd`, `litespeed`, `varnish`, `haproxy`, `envoy`, `akamai`, `fastly`, `cloudflare`, or begins with `cf-` or `x-amz`. One exception by its name: `x-middleware-cache`, which the client of Next.js reads. So variants are covered that nobody listed. What no rule on names can know is covered where the order would be obeyed: nginx ignores the whole family with `proxy_ignore_headers` (*tried*: the file is not delivered), which the README's example gets, and it tells operators of other proxies to switch such orders off for port addresses.
 
 **Caching.** `Cache-Control: public, immutable` is usual for built files. A cache in front would give them to anybody, and the browser would show them after sign-out. So the service says it itself:
 
-- pages and frames (`Sec-Fetch-Dest` `document`, `iframe`, `frame`): **`no-store`**. "Back" after signing out asks again, and gets no page. `no-cache` is not enough for that: browsers may show an old page on the way back without asking.
+- pages and frames (`Sec-Fetch-Dest` `document`, `iframe`, `frame`): **`no-store`**. it is not kept on the disk, and a page that is loaded anew after signing out is not there. `no-cache` is not enough for that: browsers may show an old page on the way back without asking.
 - everything else: **`private, no-cache`**, or `no-store` if the program said so. The browser keeps the file but asks each time, and after sign-out the answer is 401. `ETag` and `Last-Modified` pass, so the answer is mostly an empty 304.
 
-It costs dev servers one small request for each file on each reload, where Vite marks its bundled dependencies as good for a year. Vite does answer with 304 (*read* in its source). A page that is open stays on the screen until its next request. An operator's cache that is told to ignore `Cache-Control` must not be in front of ports; the README says so.
+It costs dev servers one small request for each file on each reload, where Vite marks its bundled dependencies as good for a year. Vite does answer with 304 (*read* in its source). **Accepted:** a page that is open stays on the screen until its next request, and "Back" can show one that was left some minutes ago from the browser's *memory*, in spite of `no-store` (*tried in Chrome 161*). Chrome would drop it if a cookie of that address changed, but signing out happens at another one, and no header forbids it. Whatever such a page asks for gets 401. Closing the tab helps. An operator's cache that is told to ignore `Cache-Control` must not be in front of ports; the README says so.
 
 **No service workers (mine).** One stays in the browser after the port was closed, could take the code on its way in, and goes on asking the service from a sibling name. The cost: offline apps, and mocks such as MSW, do not work there.
 
@@ -151,7 +151,8 @@ Two `Host` headers, or an absolute address in the request line with another host
 - **Headers:** 32 KiB and 100 of them each way; more is 431, or 502 from the program. HAProxy's own limit is 16 KiB.
 - **Bodies** stream both ways with no limit on their size. Each piece waits until the other side takes it.
 - **Server-sent events and WebSockets** may be silent for an hour. The service cuts ordinary connections after 2 minutes (`serve.rs:45,485`); those of ports leave that rule once they are let in. After an upgrade bytes are copied and not looked at.
-- **A program has 2 minutes** until its answer begins: the first page of a dev server is compiled then.
+- **A program has 2 minutes** until its answer begins: the first page of a dev server is compiled then. They begin anew with each piece of the request's body that is passed on, or a long upload would be cut off.
+- **An ordinary answer in which nothing passes for 2 minutes ends;** the hour is for lasting ones alone. Otherwise 12 long polls in one tab would shut a person out of their other ports for that hour. A hostile page can still do it with answers that drip, to its own owner's ports only, until its tab or port is closed.
 - **HTTP/1.1** towards the program. Browsers may speak HTTP/2 to the proxy.
 - The service's own pages here (not connected, nothing listens, too much open) are fixed texts without a script.
 
@@ -205,7 +206,7 @@ A quarter for fragmentation comes on the heap, as everywhere:
 - what is known of 200 cookies, with the names held back, and of wrong ones: 3 MiB × 1.25 = **3.75 MiB**
 - together **234.8 MiB**, so the sum becomes **2279.1 MiB**
 
-**The container's limit rises by 256 MiB, from 2048 to 2304.** 25 MiB stay free. An installation without the feature uses none of it and can keep `2g`.
+**The container's limit rises by 256 MiB, from 2048 to 2304.** 25 MiB stay free, of which the heads of the 32 that wait (section below) can take 2.5. An installation without the feature uses none of it and can keep `2g`.
 
 | | At most | Why |
 |---|---|---|
@@ -222,7 +223,7 @@ A system has one owner, so no limit for each system is needed until ports are sh
 **Two cases that have to work:**
 
 - *A Vite page of 400 files over HTTP/2.* The browser has 100 on their way, all fit, 12 at a time have a stream. At 50 ms each that is under 2 seconds. None is refused.
-- *A browser that starts again with ten tabs of one port.* Ten ways through `/port` at once, ten `ask` cookies, ten codes, ten rows; whichever cookie the browser keeps is good. Then ten WebSockets, and 12 streams for the files. A thirteenth tab works, without hot reload (*assumed* for Vite: its page goes on if the first connection fails).
+- *A browser that starts again with ten tabs of one port.* Ten ways through `/port` at once, ten `ask` cookies, ten codes, ten rows; whichever cookie the browser keeps is good. Then ten WebSockets, and 12 streams for the files. A thirteenth tab works, without hot reload (*read* in Vite's client: it writes an error and goes on if the first connection fails).
 
 **Apart from everything else:**
 
@@ -230,6 +231,8 @@ A system has one owner, so no limit for each system is needed until ports are sh
 - Each connection takes one of 128 places before a byte is read (`serve.rs`, `Door::enter`). A port's request leaves them *before* the database is asked, if its cookie was good within the hour: then it takes one of its owner's 112, which gives no right to anything. All others, at most **32 in all**, wait within the 128, and more get 503. So 96 are left for the service, also if the database hangs.
 - At most 1 question of ports is in the database, which has 5 connections in all; all requests with the same cookie share its answer.
 - The 32 connections of an address hold for whoever is not known by such a cookie.
+- After a restart of the service, or an hour of silence, nobody is known. A page that is loaded anew does not notice, since its first request comes alone. One that is open and asks for more than 32 files at once gets 503 for the rest.
+- Three people can take all 64 streams, and two all 200 requests and the 32 that wait. That harms ports only, and the README says so.
 
 **On the shared connection** yamux takes turns: a terminal's output waits behind at most one frame of 16 KiB for each stream that sends: 192 KiB for 12 downloads, 384 KiB if all lasting ones send too, and what the buffers hold. At 2 MiB a second that is 0.1 and 0.2 s (*calculated*). Task 6 measures it. If a key's echo then takes more than 250 ms in the median, 12 becomes 6. A slow uplink stays slow: at 200 KiB/s it is a second.
 
@@ -299,7 +302,7 @@ backend triple_c_ports
 
 ## It would be a failure if
 
-- anybody but the owner saw anything of a port, or the owner after signing out (but for a page that is still on the screen),
+- anybody but the owner saw anything of a port, or the owner after signing out (but for a page that is still on the screen, or in the memory of its tab for "Back"),
 - a link that somebody sends made a browser give its cookies to that person's program,
 - a program got a cookie, code or token of the service, or ended the user's session,
 - a page on a port did something at the service, or at another port, in the user's name (but for cookies set for the base, section 1),
@@ -313,6 +316,6 @@ Sharing; ports of Docker (section 5); raw TCP (the table says only which port of
 
 ## What was tried
 
-In a throwaway directory, removed since: a small HTTPS proxy with the rules of sections 1 and 4 in place of the service, headless Chromium 161, and the four dev servers. A page on a sibling name sent requests, planted cookies and cleared data. Two containers of `alpine` shared a network. For the check and after it: nginx with `X-Accel-Redirect`, with and without `proxy_ignore_headers`; paths in Node; opening tabs under the opener policy in Chromium; `Sec-Fetch-Site` in Firefox 162, which sends it with WebSockets too.
+In a throwaway directory, removed since: a small HTTPS proxy with the rules of sections 1 and 4 in place of the service, headless Chromium 161, and the four dev servers. A page on a sibling name sent requests, planted cookies and cleared data. Two containers of `alpine` shared a network. For the check and after it: nginx with `X-Accel-Redirect`, with and without `proxy_ignore_headers`; paths in Node; opening tabs under the opener policy in Chromium; "Back" to a page with `no-store`; many requests at once for `ask` cookies; `Sec-Fetch-Site` in Firefox 162, which sends it with WebSockets too.
 
 **Not verified:** Safari; the opener policy and planted cookies in Firefox; the real connector and its speed; HAProxy's timeouts with silent events; that every program ends when `socat` does; the 448 KiB, which task 4 measures (the check counted about 420).
