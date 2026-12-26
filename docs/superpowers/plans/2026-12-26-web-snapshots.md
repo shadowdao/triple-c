@@ -165,7 +165,8 @@ pub(super) async fn pause(tx: &mut Tx<'_>, system: SystemId) -> anyhow::Result<(
 async fn ask(&self, job: &mut Running, proven: &Proven, call: impl Future<Output = Result<Upid, NotOurs>>) -> Result<(), StepError>;
 /// How the task under `asked` ended. Waits at most `task_most` in one try, and then says `Retry`.
 async fn asked_end(&self, job: &mut Running, proxmox: &Proxmox, node: &NodeName) -> Result<End, StepError>;
-enum End { NoneNoted, Unknown, Ok, Failed(Why) }
+/// Unknown: nothing was asked for, or no task of it is known. Both are looked into in the same way.
+enum End { Unknown, Ok, Failed(Why) }
 ```
 
 `asked` is a note of its own. The note `task` of `work.rs` also has the tasks that switch the VM off: the good end of one of those must never pass for that of a rollback.
@@ -288,7 +289,9 @@ The table refuses `ready` together with `never_complete`. Nothing else ever sets
 
 `tidy` never needs the lock to be gone. It reads the list with a proof, without `look`:
 
-- not there → the row goes;
+- nothing was ever asked for (`calls` is 0) → the row of one that was to be taken goes, without a word with Proxmox;
+- not there, and the end of the call is known → the row goes;
+- not there, and the end is not known: the snapshot may still come, or go. A `taking` row becomes `broken`, others stay. A row that is forgotten too early leaves a snapshot that nobody knows;
 - there and complete → `ready`;
 - there and unfinished → `broken`;
 - no proof → see above.
