@@ -24,7 +24,9 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::time::{sleep, Instant};
 use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
 use triple_c_mux::{drive_service, Opener, Timing};
-use triple_c_web::agent::{AgentClient, AgentError, AgentToken, Attached, ExecSpec, Output};
+use triple_c_web::agent::{
+    AgentClient, AgentError, AgentToken, Attached, ExecSpec, Loopback, Output,
+};
 use triple_c_web::hub::{
     Hub, Registration, MOST_CONNECTIONS, MOST_PER_USER, MOST_STREAMS, MOST_STREAMS_PER_USER,
     MOST_TERMINALS, MOST_TERMINALS_PER_USER,
@@ -440,6 +442,82 @@ async fn one_user() {
     works(&anns).await;
     drop(waiting);
 }
+
+#[test]
+fn ports_take_nothing_from_terminals() {
+    alone(ports_beside_terminals());
+}
+
+/// With every place for ports taken by one user, and then by five, which are more than can
+/// have all. That user's are all on the connection that the terminals are on.
+async fn ports_beside_terminals() {
+    let hub = Hub::default();
+    let rooms = hub.ports();
+    let spec = spec();
+    let machines: Vec<_> = (0..5)
+        .map(|_| {
+            let owner = Uuid::new_v4();
+            let (client, live) = register(&hub, machine_of(owner), wire(stand_in("one"))).unwrap();
+            (owner, client, live)
+        })
+        .collect();
+    let another = machine_of(Uuid::new_v4());
+    let (anothers, _live) = register(&hub, another, wire(stand_in("another"))).unwrap();
+    let mut held = Vec::new();
+    let mut requests = Vec::new();
+    let mut waiting = Vec::new();
+    while let Ok(place) = rooms.waiting() {
+        waiting.push(place);
+    }
+    for (number, (owner, client, _)) in machines.iter().enumerate() {
+        while let Ok(request) = rooms.request(*owner) {
+            requests.push(request);
+        }
+        for lasts in [true, false] {
+            while let Ok(room) = rooms.stream(*owner, lasts, Duration::ZERO).await {
+                let channel = client.dial_in(room, 3000, Loopback::V4, 60 * MINUTE).await;
+                held.push(channel.unwrap());
+            }
+        }
+        if number == 0 {
+            assert_eq!((requests.len(), held.len()), (112, 18));
+            // All else that a person can have at once, on this system and another of theirs.
+            let second = machine_of(*owner);
+            let (second, _live) = register(&hub, second, wire(stand_in("second"))).unwrap();
+            let here = join_all((0..46).map(|_| client.attach(&spec, 80, 24)));
+            let there = MOST_TERMINALS_PER_USER - 46;
+            let there = join_all((0..there).map(|_| second.attach(&spec, 80, 24)));
+            let (here, there) = tokio::join!(here, there);
+            assert!(here.iter().chain(&there).all(Result::is_ok));
+            let calls = MOST_STREAMS_PER_USER - MOST_TERMINALS_PER_USER;
+            let calls = join_all((0..calls).map(|_| second.exec(&spec, 1000))).await;
+            assert!(calls.iter().all(Result::is_ok));
+            drop((here, there));
+            sleep(Duration::from_secs(1)).await;
+        }
+        if number == 0 || number == 4 {
+            for (_, client, _) in &machines {
+                // As many terminals as a person can have, and a list of them.
+                let attached = (0..MOST_ATTACHED).map(|_| client.attach(&spec, 80, 24));
+                let attached = join_all(attached).await;
+                assert!(attached.iter().all(Result::is_ok));
+                assert!(client.exec(&spec, 1000).await.is_ok());
+                // And as many calls as the connection still has places for.
+                let ids = attached.iter().flatten().map(|terminal| &terminal.id);
+                let resized = join_all(ids.map(|id| client.resize(id, 100, 30))).await;
+                assert!(resized.iter().all(|r| *r == Err(AgentError::Refused(404))));
+                drop(attached);
+                sleep(Duration::from_secs(1)).await;
+            }
+            works(&anothers).await;
+            sleep(Duration::from_secs(1)).await;
+        }
+    }
+    assert_eq!((requests.len(), held.len()), (200, 64));
+    drop(waiting);
+}
+
+const MINUTE: Duration = Duration::from_secs(60);
 
 #[test]
 fn an_answer_takes_no_more_room_than_it_may() {

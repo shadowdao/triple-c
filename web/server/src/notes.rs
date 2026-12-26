@@ -30,7 +30,7 @@ mod search;
 mod start;
 mod text;
 
-pub(crate) use room::{busy_or, to_the_end};
+pub(crate) use room::{busy_or, is_passing, to_the_end};
 pub use room::{Room, Work};
 pub use search::{search, Found, NoSearch, MOST};
 pub(crate) use start::{give, VARIABLE};

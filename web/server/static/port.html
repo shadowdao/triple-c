@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<!-- First, and at once: it takes the name of a port and a secret out of the browser's address. -->
+<script src="/port.js"></script>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Opening a port - Triple-C</title>
+<link rel="icon" type="image/svg+xml" href="/logo.svg">
+<link rel="stylesheet" href="/app.css">
+<script src="/shell.js" defer></script>
+</head>
+<body class="app-page">
+<header class="top">
+<a class="brand" href="/terminal"><img src="/logo.svg" alt="" width="28" height="28"><span>Triple-C</span></a>
+<nav aria-label="Main">
+<a href="/terminal">Systems</a>
+</nav>
+<details id="account" hidden>
+<summary><span id="who"></span></summary>
+<div class="menu">
+<dl id="me"></dl>
+<a class="button" href="/terminal#backends">Backends</a>
+<a class="button" href="/terminal#settings">Settings</a>
+<button id="sign-out" type="button">Sign out</button>
+<p id="sign-out-status" role="status"></p>
+</div>
+</details>
+</header>
+<main>
+<div class="bar">
+<h1 id="title" tabindex="-1">Opening a port</h1>
+</div>
+<noscript><p>This page needs JavaScript.</p></noscript>
+<div id="said" class="finish" role="status"></div>
+<div id="choices"></div>
+</main>
+</body>
+</html>

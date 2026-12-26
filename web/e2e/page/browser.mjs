@@ -28,7 +28,8 @@ export async function until(what, isSo, most = 10_000) {
 export const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 // The browser speaks to this in the clear, and it speaks to the service as a
-// proxy with a certificate would. `way.session` is whose cookie is sent.
+// proxy with a certificate would. `way.session` is whose cookie is sent. `way.asked`
+// has each request, with the `status` that the service answered.
 // `way.meddle` may return, for a request: "hang" (it never arrives), "lose" (it
 // arrives, and its answer does not), a wait in ms, an answer `{ status, body }`,
 // or a function that changes the service's answer, or holds it back.
@@ -36,7 +37,9 @@ export async function startProxy(session) {
   const way = { session, asked: [], meddle: () => undefined };
   const attached = new Set();
   const asTheProxy = (given) => {
-    const headers = { ...given, host: new URL(ORIGIN).host, cookie: `${COOKIE}=${way.session}` };
+    const headers = { ...given, host: new URL(ORIGIN).host };
+    // `null`: the browser's own.
+    if (way.session !== null) headers.cookie = `${COOKIE}=${way.session}`;
     if (headers.origin) headers.origin = ORIGIN;
     return headers;
   };
@@ -57,6 +60,7 @@ export async function startProxy(session) {
     const headers = asTheProxy(request.headers);
     const options = { ...SERVICE, method: request.method, path: request.url };
     const onward = http.request({ ...options, headers }, async (answer) => {
+      asked.status = answer.statusCode;
       const parts = [];
       for await (const part of answer) parts.push(part);
       let whole = Buffer.concat(parts);
@@ -100,8 +104,23 @@ export async function startProxy(session) {
   return way;
 }
 
+// A site of its own at `host`, with the page that `body` makes of a request.
+export async function elsewhere(host, body) {
+  const server = http.createServer(async (request, response) => {
+    if (request.url === "/favicon.ico") return response.writeHead(404).end();
+    response.writeHead(200, { "content-type": "text/html" });
+    response.end(await body(request));
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const stop = () => {
+    server.close();
+    server.closeAllConnections();
+  };
+  return { origin: `http://${host}:${server.address().port}`, stop };
+}
+
 // In the page: when something last came before the user, by the page's own clock.
-function noteWhatIsNew() {
+export function noteWhatIsNew() {
   globalThis.newSince = Infinity;
   const note = () => (globalThis.newSince = performance.now());
   // The scripts have run by then.

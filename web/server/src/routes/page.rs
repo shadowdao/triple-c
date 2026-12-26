@@ -3,12 +3,15 @@
 
 use std::sync::LazyLock;
 
+use axum::extract::State;
 use axum::http::{header, HeaderMap, HeaderName, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use sha2::{Digest, Sha256};
 
 use super::in_hex;
+use crate::error::ApiError;
 use crate::secrets;
+use crate::AppState;
 
 /// Where the terminal page is. It alone may have inline styles.
 pub const TERMINAL: &str = "/terminal";
@@ -44,6 +47,9 @@ const SYSTEMS: &str = include_str!("../../static/systems.js");
 const SIGN_IN: &str = include_str!("../../static/sign-in.js");
 const FINISH_PAGE: &str = include_str!("../../static/finish.html");
 const FINISH: &str = include_str!("../../static/finish.js");
+const PORTS: &str = include_str!("../../static/ports.js");
+const PORT_PAGE: &str = include_str!("../../static/port.html");
+const PORT: &str = include_str!("../../static/port.js");
 const EXTENSION_PRIVACY: &str = include_str!("../../static/extension-privacy.html");
 const ADMIN_PAGE: &str = include_str!("../../static/admin.html");
 const ADMIN: &str = include_str!("../../static/admin.js");
@@ -98,6 +104,9 @@ pub fn version() -> &'static str {
             SIGN_IN,
             FINISH_PAGE,
             FINISH,
+            PORTS,
+            PORT_PAGE,
+            PORT,
             EXTENSION_PRIVACY,
         ];
         let mut hash = Sha256::new();
@@ -237,6 +246,33 @@ pub async fn finish(headers: HeaderMap) -> Response {
 
 pub async fn finish_script(headers: HeaderMap) -> Response {
     file(&headers, SCRIPT, FINISH)
+}
+
+/// The addresses of a system's ports.
+pub async fn ports_script(headers: HeaderMap) -> Response {
+    file(&headers, SCRIPT, PORTS)
+}
+
+/// Where a browser is sent from the address of a port, with its name and more in the
+/// fragment. There is none without such addresses.
+pub async fn port(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    of_ports(&state, &headers, HTML, PORT_PAGE)
+}
+
+pub async fn port_script(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    of_ports(&state, &headers, SCRIPT, PORT)
+}
+
+fn of_ports(
+    state: &AppState,
+    headers: &HeaderMap,
+    kind: &'static str,
+    content: &'static str,
+) -> Response {
+    match state.config.ports_domain {
+        Some(_) => file(headers, kind, content),
+        None => ApiError::NotFound.into_response(),
+    }
 }
 
 /// What the browser extension does with data. The stores ask for its address, so

@@ -23,12 +23,13 @@ export npm_config_cache="$directory/npm"
 export PLAYWRIGHT_BROWSERS_PATH="$directory/browsers"
 npm ci --ignore-scripts --no-audit --no-fund
 playwright=node_modules/playwright-core/cli.js
-node "$playwright" install --only-shell chromium
-browser=$(find "$PLAYWRIGHT_BROWSERS_PATH" -name chrome-headless-shell -type f)
-if ldd "$browser" | grep 'not found'; then
+# Both: only the whole one can show a page from its memory when somebody goes back.
+node "$playwright" install chromium
+mapfile -t browsers < <(find "$PLAYWRIGHT_BROWSERS_PATH" \( -name chrome-headless-shell -o -name chrome \) -type f)
+if ldd "${browsers[@]}" | grep 'not found'; then
     echo 'APT::Get::Upgrade "false";' > "$directory/apt.conf"
     sudo env NEEDRESTART_SUSPEND=1 NEEDRESTART_MODE=l DEBIAN_FRONTEND=noninteractive \
-        APT_CONFIG="$directory/apt.conf" "$(command -v node)" "$playwright" install-deps chromium-headless-shell
+        APT_CONFIG="$directory/apt.conf" "$(command -v node)" "$playwright" install-deps chromium
 fi
 
 # Each has a browser of its own, and the runners are small.

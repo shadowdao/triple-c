@@ -6,28 +6,28 @@
 
 use std::any::Any;
 use std::future::{ready, Future};
-use std::io::{self, IoSlice};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::io::{self, ErrorKind, IoSlice};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr};
 use std::pin::{pin, Pin};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::task::{Context, Poll};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::task::{ready, Context, Poll};
 use std::time::Duration;
 
-use axum::http::{HeaderMap, Request, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue, Request, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::serve::Listener;
 use axum::Router;
 use futures_util::future::Either;
-use futures_util::TryFutureExt;
+use futures_util::{FutureExt, TryFutureExt};
 use hyper::body::Incoming;
 use hyper::server::conn::http1;
 use hyper::service::{service_fn, Service};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use hyper_util::service::TowerToHyperService;
 use ipnet::IpNet;
-use socket2::SockRef;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use socket2::{SockRef, TcpKeepalive};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, Interest, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::runtime::Handle;
 use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
@@ -35,12 +35,14 @@ use tokio::task::JoinSet;
 
 use crate::client_address;
 use crate::error::ApiError;
+use crate::hub::PortRequestRoom;
 use crate::memory::{
     Each, FullLog, Minutely, HTTP_BUFFER, MORE_FROM_HERE, MOST_PLAIN, MOST_PLAIN_PER_ADDRESS,
     SOCKET_BUFFER,
 };
 
-/// How long a connection may go on, unless it is a WebSocket. What is asked last
+/// How long a connection may go on, unless it is a WebSocket or one that lasts: see
+/// [`Place::lasts`]. What is asked last
 /// has as long again. Twice as long as any answer takes.
 const LONGEST: Duration = Duration::from_secs(120);
 /// What a connection is told for which there is no room, before anything is read
@@ -53,6 +55,13 @@ const NO_ROOM: &[u8] = b"HTTP/1.1 503 Service Unavailable\r\n\
 const CLOSING: Duration = Duration::from_secs(10);
 /// How long whoever has an answer waiting may take nothing of it.
 const UNREAD: Duration = Duration::from_secs(60);
+/// After how long a silence the kernel asks whether the other side is still there, and how
+/// often. Whoever has vanished without a word is so gone after [`Limits::unread`], also on
+/// a connection that lasts.
+const SILENT: Duration = Duration::from_secs(30);
+const ASKS: Duration = Duration::from_secs(10);
+/// How often it is looked whether the client of a connection that lasts has closed it.
+const LOOKS: Duration = Duration::from_secs(1);
 /// So much of an answer is nothing to wait for: the kernel sends it by itself.
 const LITTLE: usize = 4096;
 
@@ -82,7 +91,13 @@ pub struct Limits {
     pub trusted: Vec<IpNet>,
     /// Where it is noted that there is no room.
     pub full: FullLog,
+    /// Whether a request may go past the most that one address can have. It is asked for
+    /// each request that would, so it must be quick, and it gives no right to anything.
+    pub known: Option<Known>,
 }
+
+/// See [`Limits::known`].
+pub type Known = Arc<dyn Fn(&Request<Incoming>) -> bool + Send + Sync>;
 
 impl From<Duration> for Limits {
     fn from(header_timeout: Duration) -> Limits {
@@ -93,6 +108,7 @@ impl From<Duration> for Limits {
             closing: CLOSING,
             trusted: Vec::new(),
             full: FullLog::default(),
+            known: None,
         }
     }
 }
@@ -115,7 +131,10 @@ struct Held {
     /// And among those of its client.
     of_client: Option<OwnedSemaphorePermit>,
     rooms: Vec<Room>,
+    /// The connection's socket, which this does not keep open.
+    stream: Weak<TcpStream>,
     is_websocket: bool,
+    is_lasting: bool,
     is_in_a_hurry: bool,
 }
 
@@ -144,6 +163,44 @@ impl Place {
         held.rooms = vec![Box::new(room)];
     }
 
+    /// The connection counts as `room` from now on, and as nothing else, and may go on as
+    /// long as its handler wants. Its request is the last on it, or one that is for the
+    /// service itself could go on as long.
+    ///
+    /// Only what is passed on to a port has such a room, so no route of the service can
+    /// make its connection last.
+    ///
+    /// Call it as soon as there is the room: [`LONGEST`] counts from the start of the
+    /// connection, so on one that is used again a request has only that long for certain.
+    pub fn lasts(&self, room: PortRequestRoom) {
+        self.becomes(room);
+        self.held().is_lasting = true;
+    }
+
+    /// Returns once the client of a connection that lasts has closed it.
+    ///
+    /// Whoever reads from the connection sees that too, but only after all that came
+    /// before. hyper reads nothing while something of the client waits: a second request,
+    /// or a body that nobody takes. A place would then be taken by nobody for as long as the
+    /// answer is silent.
+    pub(crate) async fn has_gone(&self) {
+        loop {
+            tokio::time::sleep(LOOKS).await;
+            let stream = match &*self.held() {
+                held if held.is_lasting => held.stream.upgrade(),
+                _ => continue,
+            };
+            let Some(stream) = stream else {
+                return;
+            };
+            // What the kernel has said of it so far.
+            let state = stream.ready(Interest::READABLE).now_or_never();
+            if state.is_some_and(|state| state.is_ok_and(|state| state.is_read_closed())) {
+                return;
+            }
+        }
+    }
+
     /// There is no time to close the connection well: once it is dropped, what
     /// the other side has not taken yet is lost.
     pub(crate) fn hurry(&self) {
@@ -166,7 +223,7 @@ impl Place {
 /// connection off.
 struct Socket {
     /// There until this is dropped.
-    stream: Option<TcpStream>,
+    stream: Option<Arc<TcpStream>>,
     place: Place,
     written: usize,
     /// See [`Limits`].
@@ -175,17 +232,29 @@ struct Socket {
 }
 
 impl Socket {
-    fn stream(self: Pin<&mut Self>) -> Pin<&mut TcpStream> {
-        let stream = self.get_mut().stream.as_mut();
-        Pin::new(stream.expect("it is there until the socket is dropped"))
+    /// Only this and the last [`close`] keep it open.
+    fn stream(&self) -> &TcpStream {
+        let stream = self.stream.as_deref();
+        stream.expect("it is there until the socket is dropped")
     }
 
-    fn count(self: Pin<&mut Self>, done: Poll<io::Result<usize>>) -> Poll<io::Result<usize>> {
-        if let Poll::Ready(Ok(count)) = done {
-            let socket = self.get_mut();
-            socket.written = socket.written.saturating_add(count);
+    fn poll_send(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        send: impl Fn(&TcpStream) -> io::Result<usize>,
+    ) -> Poll<io::Result<usize>> {
+        let socket = self.get_mut();
+        loop {
+            ready!(socket.stream().poll_write_ready(cx))?;
+            match send(socket.stream()) {
+                Err(error) if error.kind() == ErrorKind::WouldBlock => {}
+                done => {
+                    let count = done?;
+                    socket.written = socket.written.saturating_add(count);
+                    return Poll::Ready(Ok(count));
+                }
+            }
         }
-        done
     }
 }
 
@@ -195,39 +264,56 @@ impl AsyncRead for Socket {
         cx: &mut Context<'_>,
         buffer: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        self.stream().poll_read(cx, buffer)
+        if buffer.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        loop {
+            ready!(self.stream().poll_read_ready(cx))?;
+            match self.stream().try_read_buf(buffer) {
+                Err(error) if error.kind() == ErrorKind::WouldBlock => {}
+                done => return Poll::Ready(done.map(drop)),
+            }
+        }
     }
 }
 
 impl AsyncWrite for Socket {
     fn poll_write(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         data: &[u8],
     ) -> Poll<io::Result<usize>> {
-        let done = self.as_mut().stream().poll_write(cx, data);
-        self.count(done)
+        self.poll_send(cx, |stream| stream.try_write(data))
     }
 
     fn poll_write_vectored(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         data: &[IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
-        let done = self.as_mut().stream().poll_write_vectored(cx, data);
-        self.count(done)
+        self.poll_send(cx, |stream| stream.try_write_vectored(data))
     }
 
     fn is_write_vectored(&self) -> bool {
         true
     }
 
-    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        self.stream().poll_flush(cx)
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        // The kernel has all of it.
+        Poll::Ready(Ok(()))
     }
 
-    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        self.stream().poll_shutdown(cx)
+    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(say_no_more(self.stream()))
+    }
+}
+
+/// Tells the other side that nothing more comes.
+fn say_no_more(stream: &TcpStream) -> io::Result<()> {
+    match SockRef::from(stream).shutdown(Shutdown::Write) {
+        // It has closed too.
+        Err(error) if error.kind() == ErrorKind::NotConnected => Ok(()),
+        done => done,
     }
 }
 
@@ -261,11 +347,17 @@ impl Drop for Socket {
 }
 
 /// Closes a socket, once the other side has too or `limit` is over.
-async fn close(mut stream: TcpStream, place: &Place, limit: Duration) {
+async fn close(stream: Arc<TcpStream>, place: &Place, limit: Duration) {
     let closing = async {
-        let _ = stream.shutdown().await;
+        let _ = say_no_more(&stream);
         let mut waste = [0; 1024];
-        while let Ok(1..) = stream.read(&mut waste).await {}
+        while stream.readable().await.is_ok() {
+            match stream.try_read(&mut waste) {
+                Ok(1..) => {}
+                Err(error) if error.kind() == ErrorKind::WouldBlock => {}
+                _ => break,
+            }
+        }
     };
     let _ = tokio::time::timeout(limit, closing).await;
     break_off(stream, place);
@@ -273,8 +365,8 @@ async fn close(mut stream: TcpStream, place: &Place, limit: Duration) {
 
 /// Closes a socket, and has the kernel forget at once what is not sent yet. If
 /// the other side has closed too, there is nothing left to forget.
-fn break_off(stream: TcpStream, place: &Place) {
-    let _ = SockRef::from(&stream).set_linger(Some(Duration::ZERO));
+fn break_off(stream: Arc<TcpStream>, place: &Place) {
+    let _ = SockRef::from(&*stream).set_linger(Some(Duration::ZERO));
     drop(stream);
     place.give_back();
 }
@@ -348,6 +440,12 @@ impl Door {
         }
     }
 
+    /// Whether the most that an address can have is not for this request.
+    fn is_known(&self, request: &Request<Incoming>) -> bool {
+        let known = self.limits.known.as_ref();
+        known.is_some_and(|known| known(request))
+    }
+
     /// Whose request it is that came through a proxy. `None` if it is the
     /// proxy's own, as far as anybody can say, or if it does not count: systems
     /// are not kept out for what others at their address do, and `/connect` has
@@ -408,7 +506,8 @@ pub async fn serve(
 }
 
 /// Serves one connection. When `stopping` closes, or it has gone on for too
-/// long, it ends after the request that is running. This returns once it is
+/// long, it ends after the request that is running, however long that takes if it lasts:
+/// see [`Place::lasts`]. This returns once it is
 /// over or a WebSocket. Its socket has `place` for as long as it is there.
 async fn connection(
     stream: TcpStream,
@@ -429,6 +528,8 @@ async fn connection(
     // the socket is closed. Only the kernel can tell that from a slow link.
     #[cfg(target_os = "linux")]
     let _ = socket.set_tcp_user_timeout(Some(door.limits.unread));
+    let alive = TcpKeepalive::new().with_time(SILENT).with_interval(ASKS);
+    let _ = socket.set_tcp_keepalive(&alive);
     let Limits {
         header_timeout,
         longest,
@@ -437,6 +538,8 @@ async fn connection(
         ..
     } = door.limits;
     let router = TowerToHyperService::new(router);
+    let stream = Arc::new(stream);
+    place.held().stream = Arc::downgrade(&stream);
     let socket = Socket {
         stream: Some(stream),
         place: place.clone(),
@@ -448,10 +551,17 @@ async fn connection(
     // Whose place it has is kept beyond the answer, which the client may not
     // have read yet, to the next request.
     let service = service_fn(move |mut request: Request<Incoming>| {
+        if of_requests.held().is_lasting {
+            // Its last request was told so.
+            let refusal = close_after(ApiError::Forbidden.into_response());
+            return Either::Left(ready(Ok::<Response, _>(refusal)));
+        }
+        let is_known = door.is_known(&request);
         if client_address::is_trusted(peer.ip(), &door.limits.trusted) {
             // First, or it could be in its own way.
             of_requests.held().of_client = None;
-            if let Some(client) = door.client_of(peer.ip(), &request) {
+            let client = door.client_of(peer.ip(), &request);
+            if let Some(client) = client.filter(|_| !is_known) {
                 let Some(of_client) = door.client(client) else {
                     let refusal = ApiError::TooMany(Duration::from_secs(1));
                     return Either::Left(ready(Ok::<Response, _>(refusal.into_response())));
@@ -460,14 +570,24 @@ async fn connection(
             }
         } else {
             door.look_for_a_proxy(peer.ip(), request.headers());
+            if is_known {
+                of_requests.held().of_client = None;
+            }
         }
         request.extensions_mut().insert(Peer(peer));
         request.extensions_mut().insert(of_requests.clone());
         let (answer, of_requests) = (router.call(request), of_requests.clone());
-        Either::Right(answer.inspect_ok(move |answer| {
+        Either::Right(answer.map_ok(move |answer| {
+            let mut held = of_requests.held();
             // Now, since its handler may drop the socket at any moment.
             if answer.status() == StatusCode::SWITCHING_PROTOCOLS {
-                of_requests.held().is_websocket = true;
+                held.is_websocket = true;
+                return answer;
+            }
+            // One that is known counts for no address, so it must not stay either.
+            match held.is_lasting || is_known {
+                true => close_after(answer),
+                false => answer,
             }
         }))
     });
@@ -477,15 +597,32 @@ async fn connection(
         .max_buf_size(HTTP_BUFFER)
         .serve_connection(TokioIo::new(socket), service)
         .with_upgrades();
-    let mut connection = pin!(connection);
-    // An error is the client's doing, and there is nobody to tell.
+    let to_its_end = async {
+        let mut connection = pin!(connection);
+        // An error is the client's doing, and there is nobody to tell.
+        tokio::select! {
+            _ = &mut connection => return,
+            _ = stopping.changed() => {}
+            () = tokio::time::sleep(longest) => {}
+        }
+        connection.as_mut().graceful_shutdown();
+        let rest = tokio::time::timeout(longest, connection.as_mut()).await;
+        if rest.is_err() && place.held().is_lasting {
+            // When the service stops, `serve` drops it after the grace.
+            let _ = connection.await;
+        }
+    };
     tokio::select! {
-        _ = &mut connection => return,
-        _ = stopping.changed() => {}
-        () = tokio::time::sleep(longest) => {}
+        () = to_its_end => {}
+        () = place.has_gone() => {}
     }
-    connection.as_mut().graceful_shutdown();
-    let _ = tokio::time::timeout(longest, connection).await;
+}
+
+/// Tells the client, and hyper, that this was the last request on the connection.
+fn close_after(mut answer: Response) -> Response {
+    let close = HeaderValue::from_static("close");
+    answer.headers_mut().insert(header::CONNECTION, close);
+    answer
 }
 
 /// Completes on SIGTERM or SIGINT. The handlers are in place as soon as this

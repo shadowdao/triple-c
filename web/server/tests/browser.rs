@@ -10,9 +10,10 @@ use uuid::Uuid;
 
 mod common;
 
-use common::browser::{in_browser, programs};
+use common::browser::{at_ports, in_browser, programs};
 use common::creation::{Site, NO_IMAGE};
 use common::notes::{add_team, add_team_note, id_of, Agent};
+use common::provider::Provider;
 use common::proxmox::FIRST;
 use common::rebuild::{in_use, set_image, WORK};
 
@@ -55,6 +56,7 @@ macro_rules! in_a_browser {
 }
 
 in_a_browser! {
+    a_neighbour_cannot_ask_with_the_session
     a_system_from_its_creation_to_its_end
     a_deletion_needs_the_name_and_is_sent_once
     a_session_that_ends_takes_nothing_that_was_typed
@@ -459,4 +461,59 @@ async fn the_extension_is_offered_where_it_runs() {
     .await;
     browse_on(&site, "the_extension_is_offered_where_it_runs").await;
     site.finish().await;
+}
+
+/// With a provider that people really go to.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a browser: run web/e2e/page/run.sh"]
+async fn a_sign_in_leads_to_the_provider_and_back() {
+    let provider = Provider::authentik().await;
+    let settings = [
+        ("TCW_OIDC_ISSUER", provider.issuer()),
+        ("TCW_ALLOWED_GROUP", "staff"),
+    ];
+    let site = Site::with_settings(|_| {}, |_| {}, &settings).await;
+    browse_on(&site, "a_sign_in_leads_to_the_provider_and_back").await;
+    site.finish().await;
+}
+
+macro_rules! at_ports {
+    ($($name:ident)*) => {$(
+        #[tokio::test(flavor = "multi_thread")]
+        #[ignore = "needs a browser: run web/e2e/page/run.sh"]
+        async fn $name() {
+            at_ports(stringify!($name), true).await;
+        }
+    )*};
+}
+
+// With ports of systems, and what programs there do: see `e2e/page/ports.mjs`.
+at_ports! {
+    a_port_gets_an_address_opens_and_closes
+    a_port_that_nothing_listens_on_can_be_opened
+    a_late_list_and_a_quick_click_change_nothing
+    a_page_that_was_to_be_loaded_ahead_is_whole
+    one_tab_can_go_to_many_ports
+    a_click_on_sign_in_is_not_lost
+    a_click_on_sign_in_does_not_lead_away_from_the_port
+    another_port_in_the_same_tab_takes_the_place_of_the_first
+    nothing_stays_of_a_port_that_is_not_there
+    going_back_to_the_way_to_a_port_goes_on
+    an_address_is_closed_while_its_system_is_away
+    a_page_comes_back_after_signing_in_again
+    ten_tabs_of_one_port_come_back
+    somebody_elses_link_gives_nothing_away
+    after_signing_out_a_page_gets_nothing_more
+    a_page_leads_only_to_its_own_address
+    the_way_to_a_port_does_not_go_in_circles
+    the_code_stays_nowhere
+    a_hostile_neighbour_gets_nowhere
+    ports_fit_a_small_screen_and_are_only_text
+    an_admin_forbids_ports
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a browser: run web/e2e/page/run.sh"]
+async fn without_the_setting_nothing_is_said_of_ports() {
+    at_ports("without_the_setting_nothing_is_said_of_ports", false).await;
 }

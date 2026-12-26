@@ -98,6 +98,19 @@ const SETTINGS = new Map([
       ],
     },
   ],
+  [
+    "web_ports",
+    {
+      title: "Web ports",
+      about:
+        "What listens on a port of a system, such as a dev server, can get an address that only the owner of the system can open. A change counts within seconds, also for pages that are open.",
+      nobody: "So it is allowed, if whoever runs this service has set up addresses for ports.",
+      values: [
+        ["off", "Off"],
+        ["allowed", "Allowed"],
+      ],
+    },
+  ],
 ]);
 const MOST_OF = "Most that is allowed";
 const ONLY_LATER = "A change applies to terminals that are opened after it.";
@@ -216,6 +229,7 @@ const GROUPS = [
   ["Overview of your terminals", ["agent_messages"]],
   ["Notifications", ["notification_names"]],
   ["Shared memory", ["shared_memory"]],
+  ["Web ports", ["web_ports"]],
 ];
 const ABOUT_GROUPS = new Map([
   ["What Claude may do", "Without asking first, in the terminals that Claude Code runs in."],

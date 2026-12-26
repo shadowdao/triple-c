@@ -15,6 +15,7 @@ use super::work::{failed, internal, note, noted, MachineWork, Off, Tried, Unused
 use super::{Machine, Power, Wanted};
 use crate::auth::terminal;
 use crate::jobs::{Job, Next, Phase, Running, StepError, To};
+use crate::ports;
 use crate::proxmox::Marks;
 use crate::systems::{self, SystemId};
 
@@ -209,6 +210,8 @@ pub(crate) async fn save(
     if power == Power::Stopped {
         // No terminal outlives that.
         terminal::withdraw_all(&mut **tx, system).await?;
+        // Nor does anybody who was let in at one of its ports.
+        ports::end_all(tx, system).await?;
     }
     Ok(())
 }

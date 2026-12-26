@@ -31,7 +31,7 @@ use std::time::{Duration, Instant};
 use axum::http::{header, Method};
 use chrono::Utc;
 use futures_util::{SinkExt, StreamExt};
-use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, IsCa, KeyPair};
+use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, DnType, IsCa, KeyPair};
 use serde_json::{json, Value};
 use sqlx::PgPool;
 use tokio::net::TcpStream;
@@ -86,6 +86,22 @@ fn build_connector() -> Vec<u8> {
     std::fs::read(to.path().join("triple-c-connector")).unwrap()
 }
 
+/// The README's example with a rule for ports, but for the service's address.
+fn proxy_config_with_ports(service: SocketAddr) -> String {
+    let readme = concat!(env!("CARGO_MANIFEST_DIR"), "/../README.md");
+    let readme = std::fs::read_to_string(readme).unwrap();
+    let mut examples = readme.split("```haproxy\n").skip(1);
+    let mut example = |with: &str| {
+        let found = examples.find(|rest| rest.split("```").next().unwrap().contains(with));
+        found.unwrap().split("```").next().unwrap()
+    };
+    // As the README says: `defaults` stays, and all after it is another.
+    let (defaults, _) = example("defaults\n").split_once("frontend https").unwrap();
+    let config = format!("{defaults}{}", example("backend triple_c_ports").trim_end());
+    assert_eq!(config.matches("127.0.0.1:8080").count(), 2);
+    config.replace("127.0.0.1:8080", &service.to_string()) + "\n"
+}
+
 /// The README's example, but for the service's address and `timeout tunnel`.
 fn proxy_config(service: SocketAddr) -> String {
     let readme = concat!(env!("CARGO_MANIFEST_DIR"), "/../README.md");
@@ -105,9 +121,12 @@ fn proxy_config(service: SocketAddr) -> String {
 fn certificates() -> (String, String) {
     let mut authority = CertificateParams::new([]).unwrap();
     authority.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    // Or OpenSSL takes a certificate that has the same one for its own issuer.
+    let name = "the authority of this test";
+    authority.distinguished_name.push(DnType::CommonName, name);
     let authority = CertifiedIssuer::self_signed(authority, KeyPair::generate().unwrap()).unwrap();
     let key = KeyPair::generate().unwrap();
-    let certificate = CertificateParams::new([HOST.to_owned()]).unwrap();
+    let certificate = CertificateParams::new([HOST.to_owned(), format!("*.{HOST}")]).unwrap();
     let certificate = certificate.signed_by(&key, &authority).unwrap();
     (certificate.pem() + &key.serialize_pem(), authority.pem())
 }
@@ -141,9 +160,15 @@ struct Setup {
 
 impl Setup {
     async fn new() -> Setup {
+        Setup::behind(proxy_config, false).await
+    }
+
+    /// Behind a proxy with this configuration, and with addresses for ports or without.
+    async fn behind(proxy_config: fn(SocketAddr) -> String, has_ports: bool) -> Setup {
         let connector = build_connector();
         let pool = common::test_db().await;
         let mut service = Service::new(&pool, HOST).await;
+        service.ports = has_ports.then(|| HOST.to_owned());
         let containers = Containers::new("connector");
         let names = ["connector", "workspace", "proxy", "network"];
         let [outside, workspace, proxy, network] = &names.map(|part| containers.name(part));
@@ -218,18 +243,24 @@ impl Setup {
         SocketAddr::new(address(&self.containers.name("proxy")), 443)
     }
 
+    /// What asks at `host`, which leads to the proxy, and follows no redirect.
+    fn http(&self, host: &str) -> reqwest::Client {
+        let authority = reqwest::Certificate::from_pem(self.authority.as_bytes()).unwrap();
+        reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(150))
+            .redirect(reqwest::redirect::Policy::none())
+            .tls_certs_only([authority])
+            .resolve(host, self.proxy())
+            .build()
+            .unwrap()
+    }
+
     /// A request as the page makes it: the status and the answer, or `None` if
     /// there was none.
     async fn ask(&self, method: Method, path: &str, body: Option<Value>) -> Option<(u16, Value)> {
-        let authority = reqwest::Certificate::from_pem(self.authority.as_bytes()).unwrap();
-        let http = reqwest::Client::builder()
-            .no_proxy()
-            .timeout(Duration::from_secs(30))
-            .tls_certs_only([authority])
-            .resolve(HOST, self.proxy())
-            .build()
-            .unwrap();
-        let mut request = http
+        let mut request = self
+            .http(HOST)
             .request(method, format!("https://{HOST}{path}"))
             .header(header::ORIGIN, format!("https://{HOST}"))
             .header(header::COOKIE, &self.cookie);
@@ -266,6 +297,13 @@ impl Setup {
 
     /// Opens a terminal as the page does. `None` if the way there is broken.
     async fn try_attach(&self, terminal: &str) -> Option<Browser> {
+        let path = format!("{terminal}/attach?cols=100&rows=30");
+        let socket = self.socket(HOST, &path, &self.cookie).await?;
+        Some(Browser { socket, shown: 0 })
+    }
+
+    /// A WebSocket at `host`, opened by a page there.
+    async fn socket(&self, host: &str, path: &str, cookie: &str) -> Option<Socket> {
         let mut trusted = RootCertStore::empty();
         let authority = CertificateDer::from_pem_slice(self.authority.as_bytes());
         trusted.add(authority.unwrap()).unwrap();
@@ -275,22 +313,71 @@ impl Setup {
             .unwrap()
             .with_root_certificates(trusted)
             .with_no_client_auth();
-        let url = format!("wss://{HOST}{terminal}/attach?cols=100&rows=30");
-        let mut request = url.into_client_request().unwrap();
-        let origin = format!("https://{HOST}").parse().unwrap();
+        let mut request = format!("wss://{host}{path}").into_client_request().unwrap();
+        let origin = format!("https://{host}").parse().unwrap();
         request.headers_mut().insert(header::ORIGIN, origin);
-        let cookie = self.cookie.parse().unwrap();
+        let cookie = cookie.parse().unwrap();
         request.headers_mut().insert(header::COOKIE, cookie);
         let open = async {
             let stream = TcpStream::connect(self.proxy()).await.ok()?;
             stream.set_nodelay(true).ok()?;
-            let host = ServerName::try_from(HOST).unwrap();
+            let host = ServerName::try_from(host.to_owned()).unwrap();
             let tls = TlsConnector::from(Arc::new(tls));
             let stream = tls.connect(host, stream).await.ok()?;
             client_async(request, stream).await.ok()
         };
-        let (socket, _) = timeout(Duration::from_secs(10), open).await.ok()??;
-        Some(Browser { socket, shown: 0 })
+        Some(timeout(Duration::from_secs(10), open).await.ok()??.0)
+    }
+
+    /// Gives a port an address and goes in there as a browser does: its host, and the
+    /// cookie that opens it.
+    async fn open_port(&self, port: u16) -> (String, String) {
+        let path = format!("/api/systems/{}/ports", self.system.0);
+        let made = self.ask(Method::POST, &path, Some(json!({ "port": port })));
+        let (_, made) = made.await.unwrap();
+        let name = made["name"].as_str().unwrap();
+        let host = format!("{name}.{HOST}");
+        let http = self.http(&host);
+        let cookie = |answer: &reqwest::Response| {
+            let set = answer.headers()[header::SET_COOKIE].to_str().unwrap();
+            set.split(';').next().unwrap().to_owned()
+        };
+
+        let begin = http
+            .get(format!("https://{host}/.triple-c/open"))
+            .header("sec-fetch-site", "same-site")
+            .header("sec-fetch-mode", "navigate")
+            .header("sec-fetch-dest", "document");
+        let begun = begin.send().await.unwrap();
+        assert_eq!(begun.status(), 303);
+        let to = begun.headers()[header::LOCATION].to_str().unwrap();
+        let start = format!("https://{HOST}/port#{name}.");
+        let hash = to.strip_prefix(&start).unwrap().strip_suffix('/').unwrap();
+        let body = json!({ "asked": hash, "path": "/" });
+        let enter = format!("/api/ports/{name}/enter");
+        let (status, let_in) = self.ask(Method::POST, &enter, Some(body)).await.unwrap();
+        assert_eq!(status, 200, "{let_in}");
+        let to = let_in["to"].as_str().unwrap();
+        let code = to.split_once('#').unwrap().1.strip_suffix('/').unwrap();
+        let enter = http
+            .post(format!("https://{host}/.triple-c/enter"))
+            .header(header::ORIGIN, format!("https://{host}"))
+            .header("sec-fetch-site", "same-origin")
+            .header(header::COOKIE, cookie(&begun))
+            .body(code.to_owned());
+        let entered = enter.send().await.unwrap();
+        assert_eq!(entered.status(), 204);
+        let cookie = cookie(&entered);
+        (host, cookie)
+    }
+
+    /// The workspace fills its home folder first, and starts the agent last.
+    async fn answers(&self) -> Duration {
+        within(Duration::from_secs(240), "the agent answers", async || {
+            let listing = self.ask(Method::GET, &self.terminals(), None).await;
+            matches!(listing, Some((200, _)))
+        })
+        .await
     }
 
     /// Opens a terminal again as often as it takes to get to `shell`, as the
@@ -325,9 +412,11 @@ impl Setup {
     }
 }
 
+type Socket = WebSocketStream<TlsStream<TcpStream>>;
+
 /// A browser's end of an attached terminal.
 struct Browser {
-    socket: WebSocketStream<TlsStream<TcpStream>>,
+    socket: Socket,
     /// How much output it has read.
     shown: usize,
 }
@@ -443,12 +532,7 @@ async fn a_terminal_through_everything() {
 async fn through_everything() {
     let mut setup = Setup::new().await;
 
-    // The workspace fills its home folder first, and starts the agent last.
-    let took = within(Duration::from_secs(240), "the agent answers", async || {
-        let listing = setup.ask(Method::GET, &setup.terminals(), None).await;
-        matches!(listing, Some((200, _)))
-    })
-    .await;
+    let took = setup.answers().await;
     eprintln!("the first terminal is possible after {took:.1?}");
     let connector = &setup.containers.name("connector");
     let files = "ls /run/triple-c; stat -c '%n %a' /var/lib/triple-c/credential";
@@ -519,5 +603,233 @@ async fn through_everything() {
     assert!(!setup.is_connected().await);
     let mut browser = setup.try_attach(&terminal).await.unwrap();
     assert_eq!(browser.closed().await, Some(4503));
+    setup.finish().await;
+}
+
+/// How long nothing passes on a port. Longer than what the proxy's `defaults` allow.
+const SILENT: Duration = Duration::from_secs(90);
+/// How many files the page has.
+const FILES: usize = 300;
+
+/// What runs in the workspace, on 127.0.0.1 and on ::1.
+const PROGRAM: &str = r##"
+import base64, hashlib, http.server, socket, sys, threading, time
+
+class Program(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    def log_message(self, *_): pass
+    def do_GET(self):
+        silent = float(sys.argv[1])
+        if self.path == "/events":
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(b"data: first\n\n")
+            time.sleep(silent)
+            self.wfile.write(b"data: second\n\n")
+            self.close_connection = True
+        elif self.path == "/endless":
+            self.send_response(200)
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(b"part")
+            time.sleep(1000)
+        elif self.path == "/socket":
+            key = self.headers["Sec-WebSocket-Key"] + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+            self.send_response(101)
+            self.send_header("Upgrade", "websocket")
+            self.send_header("Connection", "Upgrade")
+            accept = base64.b64encode(hashlib.sha1(key.encode()).digest()).decode()
+            self.send_header("Sec-WebSocket-Accept", accept)
+            self.end_headers()
+            self.wfile.write(b"\x81\x04here")
+            if self.rfile.read(1): self.wfile.write(b"\x81\x05heard")
+            self.close_connection = True
+        else:
+            body = f"{self.path} {self.headers['Host']} ".encode() + b"x" * 20000
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+class Server(http.server.ThreadingHTTPServer):
+    request_queue_size = 100
+class V6(Server):
+    address_family = socket.AF_INET6
+threading.Thread(target=V6(("::1", 3001), Program).serve_forever).start()
+Server(("127.0.0.1", 3000), Program).serve_forever()
+"##;
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Docker and takes minutes"]
+async fn a_port_through_haproxy() {
+    let done = timeout(WHOLE, port_through_haproxy()).await;
+    done.expect("it took too long");
+}
+
+async fn port_through_haproxy() {
+    let setup = Setup::behind(proxy_config_with_ports, true).await;
+    setup.answers().await;
+    let workspace = &setup.containers.name("workspace");
+    put(workspace, &[("/opt/program.py", PROGRAM.as_bytes())]);
+    let silent = SILENT.as_secs().to_string();
+    docker(&[
+        "exec",
+        "-d",
+        "-u",
+        "claude",
+        workspace,
+        "python3",
+        "/opt/program.py",
+        &silent,
+    ]);
+    let path = format!("/api/systems/{}/ports", setup.system.0);
+    until("the program listens", async || {
+        let listed = setup.ask(Method::GET, &path, None).await;
+        matches!(listed, Some((200, found)) if found["ports"] == json!([3000, 3001]))
+    })
+    .await;
+    // The README says how to find out whether the proxy passes `Host` on.
+    let nobody = format!("{}.{HOST}", "a".repeat(26));
+    let health = format!("https://{nobody}/healthz");
+    let asked = setup
+        .http(&nobody)
+        .get(health)
+        .header("sec-fetch-site", "none");
+    let answer = asked.send().await.unwrap();
+    assert_eq!(answer.status(), 303);
+    let to = answer.headers()[header::LOCATION].to_str().unwrap();
+    assert!(to.starts_with(&format!("https://{HOST}/port#")), "{to}");
+    assert_eq!(
+        setup.ask(Method::GET, "/healthz", None).await.unwrap().0,
+        200
+    );
+
+    // What it takes to be a browser with HTTP/2.
+    let network = &setup.containers.name("network");
+    let options = ["--network", network, "--entrypoint", "sleep"];
+    let containers = &setup.containers;
+    containers.make("browser", "512m", &options, WORKSPACE_IMAGE, &["infinity"]);
+    let browser = &containers.name("browser");
+    docker(&["start", browser]);
+
+    let mut endless = Vec::new();
+    for port in [3000, 3001] {
+        let (host, cookie) = &setup.open_port(port).await;
+        let http = setup.http(host);
+        // First the page itself. Until then nobody knows whose the rest would be.
+        let page = http
+            .get(format!("https://{host}/"))
+            .header(header::COOKIE, cookie)
+            .header("sec-fetch-site", "none")
+            .header("sec-fetch-dest", "document");
+        let page = page.send().await.unwrap().text().await.unwrap();
+        assert!(page.starts_with(&format!("/ localhost:{port} ")), "{page}");
+        // More than the proxy allows each address at the service's `/auth/`.
+        let files: String = (0..FILES)
+            .map(|n| format!("url = \"https://{host}/auth/{n}\"\noutput = \"/dev/null\"\n"))
+            .collect();
+        put(
+            browser,
+            &[
+                ("/ca.pem", setup.authority.as_bytes()),
+                ("/files", files.as_bytes()),
+            ],
+        );
+        let to_proxy = format!("::{HOST}:443");
+        let start = Instant::now();
+        let got = docker(&[
+            "exec",
+            browser,
+            "curl",
+            "-sS",
+            "--http2",
+            "--parallel",
+            "--parallel-max",
+            "100",
+            "--cacert",
+            "/ca.pem",
+            "--connect-to",
+            &to_proxy,
+            "-H",
+            &format!("cookie: {cookie}"),
+            "-H",
+            "sec-fetch-site: same-origin",
+            "-H",
+            "sec-fetch-dest: script",
+            "-w",
+            "%{http_code} %{http_version} %{size_download}\\n",
+            "-K",
+            "/files",
+        ]);
+        let took = start.elapsed();
+        let whole = got.lines().filter(|line| {
+            let size = line
+                .strip_prefix("200 2 ")
+                .map(|size| size.parse::<usize>());
+            matches!(size, Some(Ok(20_000..)))
+        });
+        assert_eq!(whole.count(), FILES, "{got}");
+        eprintln!("a page of {FILES} files from port {port}: {took:.1?}");
+
+        // Nothing passes for longer than the proxy's `defaults` allow.
+        let events = async {
+            let asked = http
+                .get(format!("https://{host}/events"))
+                .header(header::COOKIE, cookie)
+                .header("sec-fetch-site", "same-origin")
+                .header("sec-fetch-dest", "empty");
+            let mut answer = asked.send().await.unwrap();
+            assert_eq!(answer.status(), 200);
+            let start = Instant::now();
+            let first = answer.chunk().await.unwrap().unwrap();
+            assert_eq!(first, "data: first\n\n");
+            let at = start.elapsed();
+            assert!(at < SILENT / 2, "it came after {at:?}");
+            let second = answer.chunk().await.unwrap().unwrap();
+            assert_eq!(second, "data: second\n\n");
+            // Nothing said how long it is, and it is whole: the real agent says so.
+            assert_eq!(answer.chunk().await.unwrap(), None);
+        };
+        let socket = async {
+            let mut socket = setup.socket(host, "/socket", cookie).await.unwrap();
+            let next = async |socket: &mut Socket| {
+                let next = timeout(PATIENCE, socket.next())
+                    .await
+                    .expect("nothing comes");
+                next.unwrap().unwrap().into_text().unwrap().to_string()
+            };
+            assert_eq!(next(&mut socket).await, "here");
+            sleep(SILENT).await;
+            socket.send(Message::text("x")).await.unwrap();
+            assert_eq!(next(&mut socket).await, "heard");
+        };
+        tokio::join!(events, socket);
+
+        let asked = http
+            .get(format!("https://{host}/endless"))
+            .header(header::COOKIE, cookie)
+            .header("sec-fetch-site", "same-origin")
+            .header("sec-fetch-dest", "empty");
+        let mut answer = asked.send().await.unwrap();
+        assert_eq!(answer.chunk().await.unwrap().unwrap(), "part");
+        endless.push((port, answer));
+    }
+    // Nothing says how long these are. They are not whole when the system is cut off.
+    docker(&["kill", &setup.containers.name("connector")]);
+    for (port, mut answer) in endless {
+        let end = timeout(PATIENCE, answer.chunk()).await.expect("it stays");
+        assert!(end.is_err(), "from port {port}: {end:?}");
+    }
+
+    // The limit of the service's own `/auth/` has not begun, and is still there.
+    let mut answers = Vec::new();
+    for _ in 0..60 {
+        let answer = setup.ask(Method::GET, "/auth/nothing", None).await;
+        answers.push(answer.unwrap().0);
+    }
+    assert_eq!(answers[..50], [404; 50]);
+    assert_eq!(answers.last(), Some(&429));
     setup.finish().await;
 }

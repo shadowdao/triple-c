@@ -6,7 +6,7 @@ use std::time::Instant;
 use axum::extract::State;
 use axum::Json;
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::json;
 use zeroize::Zeroizing;
 
 use super::extract::{ApiJson, Id};
@@ -17,18 +17,6 @@ use crate::error::ApiError;
 use crate::finishing::{self, Address, Answer};
 use crate::systems::{self, SystemId};
 use crate::AppState;
-
-/// The ports on which programs on the system listen.
-pub async fn ports(
-    State(state): State<AppState>,
-    user: CurrentUser,
-    Id(id): Id,
-) -> Result<Json<Value>, ApiError> {
-    let system = systems::find(&state.pool, &user, SystemId(id)).await?;
-    let found = finishing::listeners(&state.hub.agent(system.id)?).await?;
-    let ports: Vec<u16> = found.into_keys().collect();
-    Ok(Json(json!({ "ports": ports })))
-}
 
 /// Never with Debug: the address has a code in it.
 #[derive(Deserialize)]

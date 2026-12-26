@@ -2,7 +2,7 @@
 // done for each start, with a service of its own: see
 // ../../server/tests/browser.rs.
 
-import { button, check, dialog, focused, isRead, pause, sees, setHidden, start, state, until } from "./browser.mjs";
+import { button, check, dialog, elsewhere, focused, isRead, pause, sees, setHidden, start, state, until } from "./browser.mjs";
 
 const MOST = 60_000;
 
@@ -258,7 +258,7 @@ const linesOfTitle = (page) =>
   });
 
 // Settings for Claude Code. `set` gives those that are, and all others are not.
-const SETTINGS = ["permission_mode", "instructions", "tui", "effort", "auto_scroll", "focus_view", "thinking_summaries", "recap", "prompt_caching_1h", "git_name", "git_email", "time_zone", "agent_messages", "notification_names", "shared_memory"];
+const SETTINGS = ["permission_mode", "instructions", "tui", "effort", "auto_scroll", "focus_view", "thinking_summaries", "recap", "prompt_caching_1h", "git_name", "git_email", "time_zone", "agent_messages", "notification_names", "shared_memory", "web_ports"];
 const allSettings = (set) => Object.fromEntries(SETTINGS.map((name) => [name, set[name] ?? null]));
 const ruled = (value, mode = "enforced") => ({ value, mode });
 const setForAll = async ({ way, api }, set, max_permission_mode = null) => {
@@ -800,14 +800,18 @@ const TESTS = {
     check((await page.evaluate(() => location.href)) === `${way.origin}/finish`, "the address is still shown");
     await sees(page, "Go on only if you have just started this sign-in yourself.");
     await button(page, "Finish it on <b>crate</b>, port 8250").waitFor();
-    // No page that opened this one can lead it on.
-    const opener = await world.open();
+    // No page of another site that opened this one can lead it on.
+    const another = await elsewhere("127.0.0.1", () => "<h1>Another site</h1>");
+    const opener = await world.context.newPage();
+    await opener.goto(another.origin);
     const [opened] = await Promise.all([
       world.context.waitForEvent("page"),
-      opener.evaluate(() => void window.open("/finish")),
+      opener.evaluate((origin) => void (window.theirs = window.open(`${origin}/finish`)), way.origin),
     ]);
     await sees(opened, "There is no address of a sign-in here.");
     check(await opened.evaluate(() => window.opener === null), "it still belongs to who opened it");
+    check(await opener.evaluate(() => window.theirs.closed), "whoever opened it can lead it on");
+    another.stop();
     await opened.close();
     await opener.close();
     // Neither a key nor a click that was meant for something before it.
@@ -6633,6 +6637,100 @@ const TESTS = {
     await isAt(page, "Systems");
   },
 
+  // With the browser's own cookies, and a provider on another site.
+  async a_sign_in_leads_to_the_provider_and_back(world) {
+    const { way, context } = world;
+    way.session = null;
+    let issuer;
+    const provider = await elsewhere("localhost", async ({ url }) => {
+      if (url === "/") return `<a href="${way.origin}/">Triple-C</a>`;
+      const answer = await fetch(`${issuer}${url}`, { redirect: "manual" });
+      const back = answer.headers.get("location").replace("https://tcw.example.com", way.origin);
+      return `<a href="${back.replaceAll("&", "&amp;")}">Yes, it is me</a>`;
+    });
+    way.meddle = ({ path }) =>
+      path.startsWith("/auth/sign-in")
+        ? (body, headers) => {
+            const { origin } = new URL(headers.location);
+            issuer = origin;
+            headers.location = headers.location.replace(origin, provider.origin);
+            return body;
+          }
+        : undefined;
+    const signIn = async (page) => {
+      await page.getByRole("link", { name: /^Sign in/ }).click();
+      await page.getByRole("link", { name: "Yes, it is me" }).click();
+    };
+    // A link on another site leads here.
+    const page = await context.newPage();
+    await page.goto(provider.origin);
+    await page.getByRole("link").click();
+    await signIn(page);
+    await isAt(page, "Systems");
+    const back = way.asked.find(({ path }) => path.startsWith("/auth/callback"));
+    check(back.headers["sec-fetch-site"] === "cross-site" && back.status === 303, JSON.stringify(back));
+    const cookies = await context.cookies(way.origin);
+    check(cookies.some(({ name, sameSite }) => name === "__Host-tcw" && sameSite === "Lax"), JSON.stringify(cookies));
+    // And a tab that has nothing but its address left.
+    await context.clearCookies();
+    await page.goto(`${way.origin}/terminal#settings`);
+    await page.reload();
+    await sees(page, "You are not signed in.");
+    await signIn(page);
+    await isAt(page, "Settings");
+    provider.stop();
+  },
+
+  // A page on another port of the same host is on the same site: it gets the session's
+  // cookie sent along, as one below the same domain does.
+  async a_neighbour_cannot_ask_with_the_session({ way, context, problems }) {
+    const cookie = `__Host-tcw=${way.session}; Path=/; Secure; HttpOnly; SameSite=Lax`;
+    way.meddle = () => (body, headers) => ((headers["set-cookie"] = cookie), body);
+    const before = await context.newPage();
+    await before.goto(`${way.origin}/healthz`);
+    await before.close();
+    way.meddle = () => undefined;
+    way.session = null;
+    way.asked.length = 0;
+    const neighbour = await elsewhere("127.0.0.1", () => "<h1>A neighbour</h1>");
+    const page = await context.newPage();
+    await page.goto(neighbour.origin);
+    await page.evaluate(async (origin) => {
+      const asks = ["/api/me", "/api/notes/export", "/api/systems"].map((path) =>
+        fetch(`${origin}${path}`, { mode: "no-cors", credentials: "include" }).catch(() => {}),
+      );
+      for (const [kind, path] of [["img", "/api/agents"], ["iframe", "/api/notes"], ["img", "/auth/sign-in"], ["iframe", "/auth/sign-in?a"]]) {
+        const element = document.createElement(kind);
+        asks.push(new Promise((done) => (element.onload = element.onerror = done)));
+        element.src = `${origin}${path}`;
+        document.body.append(element);
+      }
+      await Promise.all(asks);
+    }, way.origin);
+    check(way.asked.length === 7, JSON.stringify(way.asked));
+    for (const { path, status, headers } of way.asked) {
+      check(headers.cookie?.includes("__Host-tcw="), `${path} came without the session, which proves nothing`);
+      check(headers["sec-fetch-site"] === "same-site", `${path} came from ${headers["sec-fetch-site"]}`);
+      check(status === 403, `${path} was answered with ${status}`);
+    }
+    // Whoever opens the page has no hold on it.
+    const [opened] = await Promise.all([
+      context.waitForEvent("page"),
+      page.evaluate((origin) => void (window.theirs = window.open(`${origin}/terminal`)), way.origin),
+    ]);
+    await isAt(opened, "Systems");
+    check(await opened.evaluate(() => window.opener === null), "it still belongs to who opened it");
+    check(await page.evaluate(() => window.theirs.closed), "whoever opened it can lead it elsewhere");
+    // Its own page asks as before.
+    const own = await opened.evaluate(async () => (await fetch("/api/me")).status);
+    check(own === 200, `the page itself was answered with ${own}`);
+    // The two frames, which show nothing either.
+    const isFrame = (problem) => problem.includes("frame-ancestors 'none'");
+    check(problems.length === 2 && problems.every(isFrame), problems.join("\n"));
+    problems.length = 0;
+    neighbour.stop();
+  },
+
   async a_terminal_of_a_system_that_is_away_gets_its_name_later({ way, open, create, api }) {
     const id = await create("box");
     const path = `/api/systems/${id}/terminals`;
@@ -6775,6 +6873,7 @@ const TESTS = {
 };
 
 const OPEN_TABS = new Set([
+  "a_neighbour_cannot_ask_with_the_session",
   "terminals_open_in_tabs_of_their_own",
   "a_middle_click_in_a_moving_overview_opens_no_other_tab",
   "a_new_terminal_gets_the_tab_that_was_opened_for_it",

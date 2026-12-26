@@ -1,7 +1,9 @@
 //! The running service, a machine that knows little but tmux, and browsers.
 
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::net::{Ipv4Addr, SocketAddr};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -17,14 +19,15 @@ use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Map, Value};
 use sqlx::PgPool;
+use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 use tokio::net::TcpSocket;
 use tokio::sync::{broadcast, oneshot};
 use tokio::task::JoinHandle;
 use tokio_tungstenite::client_async;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::{Error, Message};
-use triple_c_web::routes::{router, ConnectTiming, TerminalTiming};
-use triple_c_web::serve::serve;
+use triple_c_web::routes::{ConnectTiming, TerminalTiming};
+use triple_c_web::serve::{serve, Limits};
 use triple_c_web::systems::SystemId;
 use triple_c_web::AppState;
 use uuid::Uuid;
@@ -148,7 +151,12 @@ pub struct Program {
     pub stays: bool,
     /// Whether it breaks off without a word instead of answering.
     pub resets: bool,
+    /// What it does with the whole connection, instead of all that.
+    pub talks: Option<Talk>,
 }
+
+/// What a program does with a connection. It ends with this.
+pub type Talk = Arc<dyn Fn(DuplexStream) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
 
 /// An agent on a machine where tmux is the only program, but for what tells
 /// whether the machine is well. What is typed in a
@@ -550,6 +558,18 @@ async fn tunnel(
     upgrade.on_upgrade(async move |socket| program(&fake, socket, false, port).await)
 }
 
+/// Whether that is a request with all of its body.
+fn is_whole(asked: &[u8]) -> bool {
+    let asked = String::from_utf8_lossy(asked).to_ascii_lowercase();
+    let Some((head, body)) = asked.split_once("\r\n\r\n") else {
+        return false;
+    };
+    let length = head
+        .lines()
+        .find_map(|line| line.strip_prefix("content-length: "));
+    body.len() >= length.map_or(0, |length| length.parse().unwrap())
+}
+
 /// Joins somebody who calls to the program there, as the agent's tunnel does,
 /// or the program between it and `::1`.
 async fn program(fake: &Fake, mut socket: WebSocket, is_v6: bool, port: u16) {
@@ -577,8 +597,42 @@ async fn program(fake: &Fake, mut socket: WebSocket, is_v6: bool, port: u16) {
         let _ = socket.send(AgentMessage::Close(None)).await;
         return;
     };
+    if let Some(talk) = program.talks {
+        let (near, far) = tokio::io::duplex(16 * 1024);
+        let mut talk = tokio::spawn(talk(far));
+        let (mut said, mut heard) = tokio::io::split(near);
+        let mut piece = vec![0; 16 * 1024];
+        loop {
+            tokio::select! {
+                message = socket.recv() => match message {
+                    Some(Ok(AgentMessage::Binary(bytes))) => {
+                        // It may listen no more, and still have something to say.
+                        let _ = heard.write_all(&bytes).await;
+                    }
+                    Some(Ok(_)) => {}
+                    _ => break,
+                },
+                count = said.read(&mut piece) => {
+                    let count = count.unwrap_or(0);
+                    if count == 0 || socket.send(wrapped(&piece[..count])).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+        talk.abort();
+        let _ = (&mut talk).await;
+        fake.gone.fetch_add(1, Ordering::SeqCst);
+        if is_v6 {
+            let _ = socket
+                .send(text(json!({ "type": "exit", "code": 0 })))
+                .await;
+        }
+        let _ = socket.send(AgentMessage::Close(None)).await;
+        return;
+    }
     let mut asked = Vec::new();
-    while !asked.ends_with(b"\r\n\r\n") {
+    while !is_whole(&asked) {
         match socket.recv().await {
             Some(Ok(AgentMessage::Binary(bytes))) => asked.extend_from_slice(&bytes),
             Some(Ok(_)) => {}
@@ -724,7 +778,8 @@ impl Setup {
             ..ConnectTiming::default()
         };
         change(&mut state);
-        let router = router(state.clone());
+        // As the program does it: ports of systems have names of their own.
+        let router = triple_c_web::app(state.clone());
         let socket = TcpSocket::new_v4().unwrap();
         // Those it accepts have the same.
         socket.set_send_buffer_size(SOCKET_BUFFER).unwrap();
@@ -740,7 +795,9 @@ impl Setup {
         let stopped = async move {
             let _ = stopped.await;
         };
-        let server = serve(listener, router.clone(), stopped, closing, hour, hour);
+        let mut limits = Limits::from(hour);
+        limits.known = triple_c_web::hosts::known(&state);
+        let server = serve(listener, router.clone(), stopped, closing, limits, hour);
         let server = tokio::spawn(server);
         let ann = add_user(&pool, "ann", false, &[]).await;
         Setup {

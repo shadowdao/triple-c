@@ -7,12 +7,15 @@ mod common;
 use common::cases::*;
 use common::jobs::{age, ended, HOUR};
 use common::machine::soon;
+use common::ports::{add_used_port, count};
 use common::proxmox::How;
 
 /// From the `call`-th call on everything goes wrong, until the job goes back.
 async fn leaves_nothing(call: At, how: How) -> Option<String> {
     let (site, system, before) = asked().await;
     let case = format!("from {call:?} {how:?}");
+    // Its owner need not wait for it with that.
+    add_used_port(site.pool(), site.setup.ann, system).await;
     call.when(&site, before, move |proxmox, n| proxmox.fail_from(n, how));
     let worker = site.worker();
     let state = soon(async {
@@ -51,6 +54,7 @@ async fn leaves_nothing(call: At, how: How) -> Option<String> {
         }
         assert_eq!(guests(&site), [0; 0], "{case}");
         assert_eq!(site.shown(system).await["state"], "failed", "{case}");
+        assert_eq!(count(site.pool(), system).await, (1, 0, 0), "{case}");
     }
     site.finish().await;
     hit

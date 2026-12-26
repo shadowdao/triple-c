@@ -76,6 +76,17 @@ pub struct Reach {
     v6: bool,
 }
 
+impl Reach {
+    /// Where to try it, one after another.
+    pub(crate) fn ways(self) -> impl Iterator<Item = Loopback> {
+        let ways = [
+            self.v4.then_some(Loopback::V4),
+            self.v6.then_some(Loopback::V6),
+        ];
+        ways.into_iter().flatten()
+    }
+}
+
 /// The ports on which programs on the system wait for a browser, but for the
 /// agent's own.
 pub async fn listeners(agent: &AgentClient) -> Result<BTreeMap<u16, Reach>, AgentError> {
@@ -222,11 +233,9 @@ impl Address {
 
     /// Where to try it, one after another, if this is where something listens.
     fn ways(&self, reach: Reach) -> impl Iterator<Item = Loopback> {
-        let ways = [
-            (reach.v4 && self.only != Some(Loopback::V6)).then_some(Loopback::V4),
-            (reach.v6 && self.only != Some(Loopback::V4)).then_some(Loopback::V6),
-        ];
-        ways.into_iter().flatten()
+        let only = self.only;
+        let ways = reach.ways();
+        ways.filter(move |way| only.is_none_or(|only| only == *way))
     }
 }
 

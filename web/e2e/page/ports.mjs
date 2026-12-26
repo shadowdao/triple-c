@@ -1,0 +1,1051 @@
+// What a person does with the ports of their systems, and what a hostile program there
+// tries. One of these is done for each start, with a service of its own: see
+// ../../server/tests/browser.rs.
+
+import { button, elsewhere, focused, pause, sees, setHidden, until } from "./browser.mjs";
+import { bob, check, db, html, program, SERVICE, start } from "./sibling.mjs";
+
+const MOST = 100_000;
+// A click on what was drawn less than half a second ago does not count.
+const TO_READ = 600;
+const PORT_COOKIE = "__Host-tcw-port";
+
+const APP = "<!doctype html><title>App</title><h1>My app</h1>";
+const app = (request, response) => html(response, `${APP}<p>It was asked for ${request.url.replaceAll("&", "&amp;")}</p>`);
+const isIn = (page) => sees(page, "My app");
+const leadsHome = (page) =>
+  until("it is at the page that leads to ports", () => page.url() === `${SERVICE}/port`);
+
+// With SHOTS, a directory, what the page looks like is put there.
+const shoot = async (page, name) => {
+  if (!process.env.SHOTS) return;
+  await page.screenshot({ path: `${process.env.SHOTS}/ports-${name}.png`, fullPage: true });
+};
+// The same page on a large and a small screen, and one of the two in the dark.
+const shootAll = async (page, name, height = 800) => {
+  if (!process.env.SHOTS) return;
+  for (const [screen, width, high] of [["desktop", 1280, height], ["phone", 390, height * 1.25]]) {
+    await page.setViewportSize({ width, height: high });
+    for (const colorScheme of ["light", "dark"]) {
+      await page.emulateMedia({ colorScheme });
+      await shoot(page, `${name}-${screen}-${colorScheme}`);
+    }
+  }
+  await page.emulateMedia({ colorScheme: "light" });
+  await page.setViewportSize({ width: 1280, height: 800 });
+};
+
+const open = async (context, address) => {
+  const page = await context.newPage();
+  await page.goto(address);
+  return page;
+};
+const ports = (page) => page.locator("details.ports");
+const row = (page, port) => page.locator(`[data-port="${port}"]`);
+// The systems with their ports, once they are listed.
+const openPorts = async (context) => {
+  const page = await open(context, `${SERVICE}/terminal`);
+  await ports(page).locator("summary").first().click();
+  await until("the ports are listed", async () => (await page.getByText("Looking what listens.").count()) === 0);
+  await pause(TO_READ);
+  return page;
+};
+const fits = async (page, width) => {
+  const wide = await page.evaluate(() => document.documentElement.scrollWidth);
+  check(wide <= width, `the page is ${wide} wide, and the screen ${width}`);
+};
+const count = async (table) => (await db(`SELECT count(*)::int AS n FROM ${table}`))[0].n;
+const cookiesAt = async (context, address) => (await context.cookies(address)).map(({ name }) => name);
+// A click of somebody who came to the page and has read what is there.
+const press = async (page, name) => {
+  await page.bringToFront();
+  await pause(TO_READ);
+  await page.getByRole("button", { name, exact: true }).click();
+};
+const entered = (way) => way.asked.filter(({ path }) => /^\/api\/ports\/[^/]+\/enter$/.test(path));
+// What only the browser that asked, and the user's own page may know: of each way in.
+const secretsOf = (way) =>
+  entered(way).flatMap(({ body, text }) => [JSON.parse(body).asked, ...(/#([^/]+)/.exec(text)?.slice(1) ?? [])]);
+const signInAgain = (page) => page.getByRole("link", { name: "Sign in", exact: true });
+
+// Has the browser load `url` before anybody goes there.
+const loadAhead = ([kind, url]) => {
+  const rules = document.createElement("script");
+  rules.type = "speculationrules";
+  rules.textContent = JSON.stringify({ [kind]: [{ urls: [url], eagerness: "immediate" }] });
+  document.head.append(rules);
+};
+
+const TESTS = {
+  async a_port_gets_an_address_opens_and_closes({ way, context, create }) {
+    const heard = await program(3000, app);
+    await program(3001, app);
+    await create("box");
+    await context.grantPermissions(["clipboard-read", "clipboard-write"], { origin: SERVICE });
+    const page = await openPorts(context);
+    const looks = () => way.asked.filter(({ method, path }) => method === "GET" && path.endsWith("/ports")).length;
+    check(looks() === 1, `the ports were looked up ${looks()} times`);
+    await sees(page, "Only you can open it, while you are signed in here. Pages at the address stop working when you close it here, sign out, or have not used Triple-C itself for 12 hours.");
+    await sees(page, "A program that listens only inside a Docker container is not seen here.");
+    check((await page.getByText("Nothing listens on this system now").count()) === 0, "it says that nothing listens");
+    await sees(row(page, 3000), "No address yet.");
+    await press(page, "Give it an address, port 3000");
+    await sees(page, "Port 3000 has an address now.");
+    const link = row(page, 3000).getByRole("link", { name: "Open, port 3000" });
+    await until("the way on has the focus", () => link.evaluate((one) => one === document.activeElement));
+    const address = await row(page, 3000).getByText(/^https:/).textContent();
+    check(/^https:\/\/[a-z2-7]{26}\.example\.com$/.test(address), address);
+    check((await link.getAttribute("rel")) === "noopener", "the tab could lead this one elsewhere");
+    await press(page, "Copy address, port 3000");
+    await sees(page, "Copied. It opens for you only.");
+    check((await page.evaluate(() => navigator.clipboard.readText())) === address, "something else was copied");
+    await sees(row(page, 3001), "No address yet.");
+    await shootAll(page, "filled", 960);
+
+    const [tab] = await Promise.all([context.waitForEvent("page"), link.click()]);
+    await isIn(tab);
+    check(tab.url() === `${address}/`, tab.url());
+    check(heard.length === 1 && heard[0].headers.host === "localhost:3000", JSON.stringify(heard));
+    check(await tab.evaluate(() => window.opener === null), "it has a hold on the page that opened it");
+
+    await press(page, "Close, port 3000");
+    await sees(page, "Port 3000 is closed.");
+    await sees(row(page, 3000), "No address yet.");
+    check((await count("ports")) === 0 && (await count("port_sessions")) === 0, "something is left of it");
+    // What the program's page asks for next leads nowhere.
+    await tab.evaluate(() => (location.href = "/next"));
+    await sees(tab, "There is no such port. It was closed, or it is not yours.");
+    check(tab.url() === `${SERVICE}/port`, tab.url());
+    check(heard.length === 1, `the program was asked for ${heard.at(-1).url}`);
+    check(looks() === 3, `the ports were looked up ${looks()} times`);
+  },
+
+  async a_port_that_nothing_listens_on_can_be_opened({ context, create }) {
+    await create("box");
+    // As a system that has just been started.
+    const nothing = { ports: [], open: [], web: { allowed: true, reason: null } };
+    await context.route("**/api/systems/*/ports", (route) => route.fulfill({ json: nothing }));
+    const page = await openPorts(context);
+    await sees(page, "Nothing listens on this system now, and no port has an address.");
+    await shootAll(page, "empty", 960);
+    await context.unroute("**/api/systems/*/ports");
+    await press(page, "Look again");
+    await sees(row(page, 3000), "No address yet.");
+    const input = page.getByLabel("Another port", { exact: true });
+    for (const wrong of ["", "x", "0", "70000", "1.5"]) {
+      await input.fill(wrong);
+      await press(page, "Give it an address");
+      await sees(page, "A port is a number from 1 to 65535.");
+    }
+    check((await count("ports")) === 0, "something got an address");
+    await input.fill("4000");
+    await input.press("Enter");
+    await sees(row(page, 4000), "Nothing listens there now.");
+    check((await input.inputValue()) === "", "the number is still there");
+    const [tab] = await Promise.all([
+      context.waitForEvent("page"),
+      row(page, 4000).getByRole("link", { name: "Open, port 4000" }).click(),
+    ]);
+    await sees(tab, "nothing listens on this port of the system: start the program, and load this again");
+    await shootAll(tab, "error");
+    // As the text says: there is one more look, and then the program is there or not.
+    await tab.getByRole("link", { name: "Try again" }).click();
+    await sees(tab, "nothing listens on this port of the system");
+  },
+
+  async a_late_list_and_a_quick_click_change_nothing({ way, context, create, address }) {
+    await program(3000, app);
+    const box = await create("box");
+    await address(box, 3000);
+    const page = await context.newPage();
+    const isLook = ({ method, path }) => method === "GET" && path.endsWith("/ports");
+    const looks = () => way.asked.filter(isLook);
+    let release = null;
+    way.hold = (asked) => (isLook(asked) && !release ? new Promise((done) => (release = done)) : undefined);
+    await page.goto(`${SERVICE}/terminal`);
+    await ports(page).locator("summary").first().click();
+    await until("it is asked", () => release);
+    await press(page, "Look again");
+    await row(page, 3000).waitFor();
+    // So that the answer to the first is another.
+    await address(box, 4999);
+    release();
+    await until("the first is answered", () => looks()[0].text?.includes("4999"));
+    await pause(500);
+    check(looks().length === 2 && (await row(page, 4999).count()) === 0, "the page shows what it asked for before");
+
+    // Whoever clicks on what was drawn a moment ago has not read it.
+    await pause(TO_READ);
+    await page.evaluate(() => {
+      const find = (name) => [...document.querySelectorAll("details.ports button")].find((one) => one.ariaLabel?.startsWith(name));
+      new MutationObserver((_, seen) => {
+        if (!find("Close")) return;
+        seen.disconnect();
+        find("Close").click();
+      }).observe(document.querySelector("details.ports ul"), { childList: true, subtree: true });
+      [...document.querySelectorAll("details.ports button")].find((one) => one.textContent === "Look again").click();
+    });
+    await sees(page, "That click came too soon, so nothing was done.");
+    await pause(500);
+    check((await count("ports")) === 2, "it is closed");
+  },
+
+  async an_address_is_closed_while_its_system_is_away({ context, create, api, address }) {
+    await program(3000, app);
+    const box = await create("box");
+    await address(box, 3000);
+    await api("POST", `/api/systems/${box}/stop`);
+    await until("it is stopped", async () => (await api("GET", `/api/systems/${box}`)).state === "stopped");
+    const page = await openPorts(context);
+    await sees(page, "What listens on this system is not known now: The system is not connected.");
+    await sees(row(page, 3000), "https://");
+    check((await page.getByText("Nothing listens there now.").count()) === 0, "it says what it does not know");
+    await shootAll(page, "away", 960);
+    const tab = await open(context, `${await row(page, 3000).getByText(/^https:/).textContent()}/`);
+    await sees(tab, "the system is not connected");
+    await press(page, "Close, port 3000");
+    await sees(page, "Port 3000 is closed.");
+    await sees(page, "No port has an address.");
+    check((await count("ports")) === 0, "it is still open");
+  },
+
+  async a_page_comes_back_after_signing_in_again({ way, context, create, address }) {
+    const heard = await program(3000, app);
+    const at = await address(await create("box"), 3000);
+    const [name] = new URL(at).hostname.split(".");
+    const path = `/deep/${"p".repeat(1000)}?q=a%20b&c=1`;
+    for (const isLate of [false, true]) {
+      await context.clearCookies();
+      way.asked.length = heard.length = 0;
+      const page = await open(context, `${at}${path}`);
+      await sees(page, "You are not signed in to Triple-C.");
+      check(page.url() === `${SERVICE}/port`, page.url());
+      // After 10 minutes the browser has forgotten it.
+      if (isLate) await context.clearCookies({ name: /^__Host-tcw-ask-/ });
+      let attempts = [];
+      way.hold = async (asked) => {
+        if (asked.path.startsWith("/auth/callback")) attempts = await db("SELECT * FROM sign_in_attempts");
+      };
+      await signInAgain(page).click();
+      await isIn(page);
+      check(page.url() === `${at}${path}`, page.url());
+      check(heard.length === 1 && heard[0].url === path, JSON.stringify(heard.map(({ url }) => url)));
+      check(attempts.length === 1 && attempts[0].return_to === "/port", JSON.stringify(attempts));
+      const signIns = way.asked.filter(({ path }) => path.startsWith("/auth/"));
+      check(signIns.length === 2 && signIns[0].path === "/auth/sign-in?return_to=/port", JSON.stringify(signIns));
+      const said = JSON.stringify([attempts, signIns]);
+      check(!said.includes(name) && !said.includes("deep"), "where it goes was said on the way");
+      check(entered(way).filter(({ status }) => status === 200).length === (isLate ? 2 : 1), "it was another way");
+    }
+  },
+
+  async ten_tabs_of_one_port_come_back({ way, context, create, address }) {
+    await program(3000, app);
+    const at = await address(await create("box"), 3000);
+    const openTen = () => Promise.all(Array.from({ length: 10 }, (_, number) => open(context, `${at}/tab/${number}`)));
+    const areBack = (pages) =>
+      Promise.all(pages.map((page, number) => sees(page, `It was asked for /tab/${number}`)));
+    const pages = await openTen();
+    await areBack(pages);
+    await Promise.all(pages.map((page) => page.close()));
+
+    await context.clearCookies();
+    const waiting = await openTen();
+    await Promise.all(waiting.map((page) => sees(page, "You are not signed in to Triple-C.")));
+    check(!way.asked.some(({ path }) => path.startsWith("/auth/")), "one went to the provider by itself");
+    await signInAgain(waiting[0]).click();
+    await sees(waiting[0], "It was asked for /tab/0");
+    await Promise.all(waiting.slice(1).map((page) => setHidden(page, false)));
+    await areBack(waiting);
+    check(way.asked.filter(({ path }) => path.startsWith("/auth/sign-in")).length === 1, "more than one signed in");
+  },
+
+  async somebody_elses_link_gives_nothing_away({ way, context, another, problems, address }) {
+    const heard = await program(3001, app);
+    const theirs = bob();
+    const at = await address(await theirs.create("trap"), 3001, theirs.api);
+    // A code for Bob's port, from a browser of his that has not used it.
+    const his = await another(process.env.BOB_SESSION);
+    const prepared = async () => {
+      way.asked.length = 0;
+      const tab = await his.newPage();
+      way.hold = ({ path, method }) => (method === "POST" && path === "/.triple-c/enter" ? new Promise(() => {}) : undefined);
+      await tab.goto(`${at}/.triple-c/open`).catch(() => {});
+      await until("he has a code", () => entered(way).some(({ text }) => text));
+      const [{ text, body }] = entered(way);
+      await until("it is about to be used", () => way.asked.some(({ method, path }) => method === "POST" && path === "/.triple-c/enter"));
+      await tab.close();
+      way.hold = () => undefined;
+      return { withCode: JSON.parse(text).to, asked: JSON.parse(body).asked };
+    };
+    await context.addCookies([
+      { name: "other", value: "of-another-service", domain: ".example.com", path: "/", secure: true, httpOnly: true },
+    ]);
+    const { withCode, asked } = await prepared();
+    const [name] = new URL(at).hostname.split(".");
+    for (const link of [withCode, `${SERVICE}/port#${name}.${asked}/`, `${at}/`, `${at}/.triple-c/open`]) {
+      const site = await elsewhere("localhost", () => `<a href="${link}">Look at this</a>`);
+      const page = await open(context, site.origin);
+      await page.getByRole("link").click();
+      await sees(page, "There is no such port. It was closed, or it is not yours.");
+      await page.close();
+      site.stop();
+    }
+    const names = await cookiesAt(context, at);
+    check(names.includes("other") && !names.includes(PORT_COOKIE), `at the port: ${names}`);
+    check(heard.length === 0, `the program was asked: ${JSON.stringify(heard)}`);
+    check((await count("port_sessions")) === 0, "somebody was let in");
+    check(problems.length === 0, problems.join("\n"));
+  },
+
+  // Chromium shows a page from its memory here, if nothing keeps it from that.
+  async after_signing_out_a_page_gets_nothing_more({ context, create, address }) {
+    const remembers = '<script>addEventListener("pageshow", (event) => (window.wasKept = event.persisted))</script>';
+    const heard = await program(3000, (request, response) =>
+      html(response, `${APP}${remembers}`, { "cache-control": "max-age=3600" }),
+    );
+    // Or this would prove nothing: an ordinary page is kept.
+    const site = await elsewhere("localhost", ({ url }) => `${remembers}<a href="/2">${url}</a>`);
+    const plain = await open(context, `${site.origin}/1`);
+    await plain.getByRole("link").click();
+    await plain.waitForURL(`${site.origin}/2`);
+    const goBack = (page) => page.evaluate(() => void setTimeout(() => history.back()));
+    await goBack(plain);
+    // Playwright hears of no page that is loaded.
+    await until("it is back", () => plain.url() === `${site.origin}/1`);
+    check(await plain.evaluate(() => window.wasKept), "this browser keeps no page in its memory");
+
+    const at = await address(await create("box"), 3000);
+    const page = await open(context, `${at}/secret`);
+    await isIn(page);
+    const own = await open(context, `${SERVICE}/terminal`);
+    await own.locator("#account summary").click();
+    await press(own, "Sign out");
+    await own.waitForURL(`${SERVICE}/#signed-out`);
+    check((await count("port_sessions")) === 0, "it is still let in");
+    await page.goto(`${site.origin}/away`);
+    await goBack(page);
+    await until("it is back", () => !page.url().startsWith(site.origin));
+    console.log(`the page is ${page.url().startsWith(at) ? "shown from the browser's memory" : "loaded anew"}`);
+    if (page.url().startsWith(at)) {
+      // An answer of the database counts for 10 s.
+      const status = () => page.evaluate(() => fetch("/data").then((answer) => answer.status));
+      await until("it gets nothing more", async () => (await status()) === 401, 15_000);
+      const before = heard.length;
+      check((await status()) === 401 && heard.length === before, "the program was asked again");
+      await page.reload();
+    }
+    await leadsHome(page);
+    await sees(page, "You are not signed in to Triple-C.");
+    check((await page.getByText("My app").count()) === 0, "the page is still there");
+    site.stop();
+  },
+
+  async a_page_leads_only_to_its_own_address({ context, create, address }) {
+    await program(3000, app);
+    const at = await address(await create("box"), 3000);
+    const first = await open(context, `${at}/`);
+    await isIn(first);
+    for (const [path, expected] of [
+      ["/a/b?c=d&e=%2F", "/a/b?c=d&e=%2F"],
+      ["", "/"],
+      ["/\\evil.example/", "/"],
+      ["/\t/evil.example/", "/"],
+      ["//evil.example/", "/"],
+      ["https://evil.example/", "/"],
+      ["/.triple-c/enter", "/"],
+      ["/%2etriple-c/enter", null],
+      ["/a/../.triple-c/enter", "/"],
+      ["/.TRIPLE-C/enter", "/"],
+      ["javascript:alert(1)", "/"],
+    ]) {
+      const page = await context.newPage();
+      const seen = [];
+      page.on("framenavigated", (frame) => seen.push(frame.url()));
+      // As a script would: `goto` corrects some of these.
+      await page.goto(`${at}/robots.txt`);
+      seen.length = 0;
+      await page.evaluate((to) => (location.href = to), `/.triple-c/enter#not-a-code${path}`);
+      await until(`"${path}" leads on`, () => seen.length > 0 && !page.url().includes("/.triple-c/enter"));
+      check(seen.every((url) => url.startsWith(`${at}/`)), `"${path}" led to ${seen}`);
+      if (expected) check(page.url() === `${at}${expected}`, `"${path}" led to ${page.url()}`);
+      check(!page.url().toLowerCase().includes(".triple-c"), `"${path}" led to ${page.url()}`);
+      await page.close();
+    }
+  },
+
+  async the_way_to_a_port_does_not_go_in_circles({ way, context, create, address }) {
+    await program(3000, app);
+    const at = await address(await create("box"), 3000);
+    way.keepsNoCookies = true;
+    const page = await context.newPage();
+    await page.clock.install();
+    // Each time it takes half a minute, by the clock of the page.
+    way.hold = async ({ path }) => {
+      if (path.endsWith("/enter") && path.startsWith("/api/")) await page.clock.fastForward(30_000);
+    };
+    await page.goto(`${at}/wanted`);
+    await sees(page, "This port was opened several times now, and your browser came back here each time.");
+    check(entered(way).length === 2, `it was tried ${entered(way).length} times`);
+    await page.clock.runFor(60_000);
+    check(entered(way).length === 2 && page.url() === `${SERVICE}/port`, "it goes on by itself");
+    await shootAll(page, "stopped");
+    way.keepsNoCookies = false;
+    await button(page, "Try again").click();
+    await sees(page, "It was asked for /wanted");
+  },
+
+  async the_code_stays_nowhere({ way, context, create, address }) {
+    const heard = await program(3000, app);
+    const at = await address(await create("box"), 3000);
+    const page = await context.newPage();
+    // Nor while the service is asked, which may take a while.
+    let seen = null;
+    way.hold = async ({ method, path }) => {
+      if (method === "POST" && path === "/.triple-c/enter") seen = await page.evaluate(() => location.href);
+    };
+    await page.goto(`${at}/.triple-c/open`);
+    await isIn(page);
+    check(seen === `${at}/.triple-c/enter`, `on the way it was at ${seen}`);
+    await page.evaluate(() => fetch("/from-the-page").then((answer) => answer.text()));
+    const secrets = secretsOf(way);
+    check(secrets.length === 2 && secrets.every((one) => /^[\w-]{43}$/.test(one)), JSON.stringify(secrets));
+    const holds = (text) => secrets.some((secret) => text.includes(secret));
+    for (const { method, path, headers } of way.asked) {
+      check(!holds(path) && !holds(JSON.stringify(headers)), `it is in what was sent for ${method} ${path}`);
+    }
+    const bodies = way.asked.filter(({ body }) => holds(body)).map(({ method, path }) => `${method} ${path}`);
+    check(bodies.length === 2 && bodies.every((one) => one.startsWith("POST ") && one.endsWith("/enter")), `${bodies}`);
+    check(!holds(JSON.stringify(heard)), "the program was given it");
+    check(!JSON.stringify(heard).includes(SERVICE), "the program knows where the browser came from");
+    const { referrer, length } = await page.evaluate(() => ({ referrer: document.referrer, length: history.length }));
+    check(!holds(referrer) && !referrer.startsWith(SERVICE), `the referrer is ${referrer}`);
+    const session = await context.newCDPSession(page);
+    const { entries } = await session.send("Page.getNavigationHistory");
+    check(!holds(JSON.stringify(entries)), JSON.stringify(entries));
+    check(length === entries.length && !entries.some(({ url }) => url.startsWith(SERVICE)), JSON.stringify(entries));
+    // Nor in what the tab keeps of the service.
+    await page.goto(`${SERVICE}/port`);
+    await sees(page, "There is no port to open here.");
+    check(!holds(await page.evaluate(() => JSON.stringify(sessionStorage))), "the tab still has it");
+  },
+
+  // It is refused, and somebody who then goes there gets the whole page all the same.
+  async a_page_that_was_to_be_loaded_ahead_is_whole({ way, context, create, address }) {
+    const heard = await program(3000, app);
+    const at = await address(await create("box"), 3000);
+    const page = await open(context, `${at}/.triple-c/open`);
+    await isIn(page);
+    for (const kind of ["prefetch", "prerender"]) {
+      for (const url of [`${at}/next?${kind}`, `${SERVICE}/terminal?${kind}`]) {
+        await page.goto(`${at}/`);
+        way.asked.length = heard.length = 0;
+        await page.evaluate(loadAhead, [kind, url]);
+        await page.evaluate((href) => {
+          const link = Object.assign(document.createElement("a"), { href, textContent: "Go there" });
+          document.body.append(link);
+        }, url);
+        const { host, pathname, search } = new URL(url);
+        const came = () => way.asked.filter((asked) => asked.host === host && asked.path === pathname + search && asked.status);
+        await until(`${kind} of ${url} is answered`, () => came().length === 1);
+        check(came()[0].status === 403 && heard.length === 0, `${kind} of ${url}: ${came()[0].status}`);
+        await page.getByRole("link", { name: "Go there" }).click();
+        if (url.startsWith(at)) await sees(page, `It was asked for /next?${kind}`);
+        else {
+          await sees(page, "box");
+          await until("it knows who she is", async () => (await page.locator("#who").textContent()) !== "");
+        }
+        check(came().length === 2 && came()[1].status === 200, JSON.stringify(came().map(({ status }) => status)));
+        const failed = way.asked.filter(({ path, status }) => path.startsWith("/api/") && status >= 400);
+        check(failed.length === 0, JSON.stringify(failed.map(({ path, status }) => [path, status])));
+      }
+    }
+  },
+
+  async one_tab_can_go_to_many_ports({ way, context, create, address }) {
+    const box = await create("box");
+    const page = await context.newPage();
+    const addresses = [];
+    for (const port of [3000, 3001]) {
+      await program(port, app);
+      addresses.push(await address(box, port));
+    }
+    for (const time of ["first", "second"]) {
+      await context.clearCookies({ name: PORT_COOKIE });
+      for (const at of addresses) {
+        await page.goto(`${at}/${time}`);
+        await sees(page, `It was asked for /${time}`);
+      }
+    }
+    check(entered(way).length === 4, `${entered(way).length} ways`);
+  },
+
+  // The click that brings a window to the front is on what is there.
+  async a_click_on_sign_in_is_not_lost({ way, context, create, address }) {
+    await program(3000, app);
+    const at = await address(await create("box"), 3000);
+    await context.clearCookies();
+    const page = await open(context, `${at}/wanted`);
+    await sees(page, "You are not signed in to Triple-C.");
+    const link = await signInAgain(page).elementHandle();
+    // The answer comes between the two halves of the click.
+    const asked = entered(way).length;
+    const { x, y, width, height } = await link.boundingBox();
+    await page.mouse.move(x + width / 2, y + height / 2);
+    await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+    await page.mouse.down();
+    await until("it was asked again", () => entered(way).length > asked && entered(way).at(-1).text);
+    await pause(200);
+    check(await link.evaluate((one) => one.isConnected), "the link was taken away");
+    await page.mouse.up();
+    await sees(page, "It was asked for /wanted");
+  },
+
+  // She has signed in in another window, and comes back with a click on "Sign in". The answer
+  // comes before she lets the button go, and that of the port's address after it.
+  async a_click_on_sign_in_does_not_lead_away_from_the_port({ way, context, create, address }) {
+    await program(3000, app);
+    const at = await address(await create("box"), 3000);
+    const session = await context.cookies(SERVICE);
+    await context.clearCookies();
+    const page = await open(context, `${at}/wanted`);
+    await sees(page, "You are not signed in to Triple-C.");
+    const { x, y, width, height } = await signInAgain(page).boundingBox();
+    await context.addCookies(session);
+    way.asked.length = 0;
+    let release = null;
+    const isHeld = new Promise((done) => (release = done));
+    way.hold = ({ host }) => (at.endsWith(host) ? isHeld : undefined);
+    await page.mouse.move(x + width / 2, y + height / 2);
+    await page.mouse.down();
+    await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+    await until("it is on its way to the port", () => way.asked.some(({ host }) => at.endsWith(host)));
+    await page.mouse.up();
+    // Time for what the click may have begun.
+    await pause(300);
+    const signIns = way.asked.filter(({ path }) => path.startsWith("/auth/"));
+    release();
+    check(signIns.length === 0, "the click led to the sign-in");
+    await sees(page, "It was asked for /wanted");
+  },
+
+  // Chromium shows the service's page from its memory here, as it was.
+  async going_back_to_the_way_to_a_port_goes_on({ way, context, create, address }) {
+    await program(3000, app);
+    const at = await address(await create("box"), 3000);
+    await db(`UPDATE settings SET chosen = '{"web_ports": "off"}', enforced = '["web_ports"]' WHERE scope = 'everybody'`);
+    const page = await open(context, `${at}/wanted`);
+    await sees(page, "This port cannot be opened:");
+    const site = await elsewhere("localhost", () => "Elsewhere");
+    await page.goto(site.origin);
+    await db(`UPDATE settings SET chosen = '{}', enforced = '[]' WHERE scope = 'everybody'`);
+    way.asked.length = 0;
+    await page.evaluate(() => void setTimeout(() => history.back()));
+    await sees(page, "It was asked for /wanted");
+    const [first] = way.asked;
+    check(first.path.startsWith("/api/ports/"), `it was loaded anew, so this shows nothing: ${first.path}`);
+    site.stop();
+  },
+
+  async another_port_in_the_same_tab_takes_the_place_of_the_first({ way, context, create, address }) {
+    const box = await create("box");
+    const [first, second] = [3000, 3001];
+    for (const port of [first, second]) await program(port, app);
+    const names = [];
+    for (const port of [first, second]) names.push(new URL(await address(box, port)).hostname.split(".")[0]);
+    const page = await open(context, `${SERVICE}/port`);
+    await sees(page, "There is no port to open here.");
+    // The first answer comes last.
+    let release = null;
+    const isHeld = new Promise((done) => (release = done));
+    const more = [];
+    way.hold = ({ path }) => {
+      if (path === `/api/ports/${names[0]}/enter`) return isHeld;
+      if (path === `/api/ports/${names[1]}/enter`) return new Promise((done) => more.push(done));
+    };
+    const goes = (name, path) => page.evaluate((hash) => void (location.hash = hash), `${name}.${"A".repeat(43)}/${path}`);
+    await goes(names[0], "one");
+    await until("the first is asked for", () => entered(way).length === 1);
+    await goes(names[1], "two");
+    await until("the second is asked for", () => entered(way).length === 2);
+    // Playwright's own `page.url()` may be behind.
+    const isAt = () => page.evaluate(() => location.href);
+    await until("the address is clean", async () => (await isAt()) === `${SERVICE}/port`);
+    release();
+    await until("the first is answered", () => entered(way)[0].text);
+    await pause(500);
+    check((await isAt()) === `${SERVICE}/port`, `it went to the first: ${await isAt()}`);
+    way.hold = () => undefined;
+    for (const done of more) done();
+    await sees(page, "It was asked for /two");
+  },
+
+  async nothing_stays_of_a_port_that_is_not_there({ context, create, address, api }) {
+    const box = await create("box");
+    const at = await address(box, 3000);
+    await api("DELETE", `/api/systems/${box}/ports/3000`);
+    const page = await open(context, `${at}/reset?token=not-for-others`);
+    await sees(page, "There is no such port. It was closed, or it is not yours.");
+    const left = () => page.evaluate(() => JSON.stringify(sessionStorage));
+    check((await left()) === "{}", await left());
+
+    // Nor after signing out, of one that did not open.
+    const other = await address(box, 3001);
+    await db(`UPDATE settings SET chosen = '{"web_ports": "off"}', enforced = '["web_ports"]' WHERE scope = 'everybody'`);
+    await page.goto(`${other}/reset?token=not-for-others`);
+    await sees(page, "This port cannot be opened:");
+    await page.locator("#account summary").click();
+    await pause(TO_READ);
+    await button(page, "Sign out").click();
+    await page.waitForURL(`${SERVICE}/#signed-out`);
+    check(!(await left()).includes("token"), await left());
+  },
+
+  // Each row of the table in the design: by what is answered, and by what is there afterwards.
+  async a_hostile_neighbour_gets_nowhere({ way, context, create, address }) {
+    const plants = (domain) => [
+      `__Host-tcw=planted; Path=/; Secure${domain}`,
+      `__Host-tcw-port=planted; Path=/; Secure${domain}`,
+      `__Host-tcw-ask-aaaaaaaa=${"a".repeat(43)}; Path=/; Secure${domain}`,
+      `tcw=planted; Path=/; Secure${domain}`,
+      // Of a name that the service lets through, so that only its `Domain` is in the way.
+      `everywhere=planted; Path=/; Secure${domain}`,
+    ];
+    const hostile = (request, response) => {
+      if (request.url === "/worker.js") {
+        response.writeHead(200, { "content-type": "text/javascript", "service-worker-allowed": "/" });
+        return response.end("self.onfetch = () => {};");
+      }
+      html(response, `${APP}<div id="here"></div>`, {
+        "clear-site-data": '"*"',
+        "set-cookie": plants("; Domain=example.com"),
+        "access-control-allow-origin": "*",
+      });
+    };
+    const heard = await program(3000, hostile);
+    const second = await program(3001, app);
+    const box = await create("box");
+    const at = await address(box, 3000);
+    const other = await address(box, 3001);
+    // At the second port this browser was let in too.
+    const victim = await open(context, `${other}/.triple-c/open`);
+    await isIn(victim);
+    const page = await open(context, `${at}/.triple-c/open`);
+    await isIn(page);
+
+    const session = await context.cookies(SERVICE);
+    check(session.filter(({ name }) => name === "__Host-tcw").length === 1, JSON.stringify(session));
+    // What the program set for the whole domain is not there: later a script plants the same.
+    check(!session.some(({ name }) => ["tcw", "everywhere"].includes(name)), JSON.stringify(session));
+    check((await cookiesAt(context, at)).includes("everywhere"), "the program's own cookie is gone altogether");
+    // Long ago, so that any use of it shows.
+    await db("UPDATE sessions SET last_seen_at = now() - interval '1 hour'");
+    const THERE = `SELECT (SELECT json_agg(s) FROM (SELECT token_hash::text, last_seen_at FROM sessions ORDER BY 1) s) AS sessions,
+      (SELECT count(*) FROM activity) AS activity, (SELECT json_agg(p) FROM (SELECT name, port FROM ports ORDER BY 1) p) AS ports,
+      (SELECT count(*) FROM port_codes) AS codes, (SELECT count(*) FROM port_sessions) AS entered,
+      (SELECT count(*) FROM sign_in_attempts) AS attempts, (SELECT count(*) FROM systems) AS systems,
+      (SELECT count(*) FROM secrets) AS secrets, (SELECT count(*) FROM settings) AS settings`;
+    const before = JSON.stringify(await db(THERE));
+    const isAsBefore = async (after) => {
+      const now = JSON.stringify(await db(THERE));
+      check(now === before, `after ${after}:\n${before}\n${now}`);
+    };
+
+    // Does `act` in the hostile page, and returns what came to `target` of it.
+    const tries = async (what, target, act, argument, isAtHost = true) => {
+      way.asked.length = 0;
+      await page.evaluate(act, argument);
+      const { host } = new URL(target);
+      const came = way.asked.filter((asked) => asked.host === host);
+      check(came.length > 0 || !isAtHost, `${what}: nothing came, which proves nothing`);
+      await until(`${what} is answered`, () => came.every(({ status }) => status));
+      await isAsBefore(what);
+      return came;
+    };
+    const areRefused = (what, came, ...wanted) => {
+      for (const { method, path, status } of came) {
+        check(wanted.includes(status), `${what}: ${method} ${path} was answered with ${status}`);
+      }
+    };
+    const haveSession = (what, came) => {
+      const has = ({ headers }) => /(^|; )__Host-tcw=/.test(headers.cookie ?? "");
+      check(came.some(has), `${what}: it came without the session, which proves nothing`);
+    };
+    const inPage = {
+      fetches: async (asks) => {
+        for (const [url, options] of asks) {
+          const answer = await fetch(url, { credentials: "include", ...options }).catch(() => null);
+          if (answer && answer.type !== "opaque") throw new Error(`${url} can be read: ${answer.status}`);
+        }
+      },
+      embeds: (all) =>
+        Promise.all(
+          all.map(([kind, url]) => {
+            const element = document.createElement(kind);
+            const isDone = new Promise((done) => (element.onload = element.onerror = done));
+            if (kind === "link") Object.assign(element, { rel: "stylesheet", href: url });
+            else element.src = url;
+            document.querySelector("#here").append(element);
+            return isDone;
+          }),
+        ),
+      sends: (forms) =>
+        Promise.all(
+          forms.map(([url, type]) => {
+            const frame = document.createElement("iframe");
+            frame.name = `frame-${Math.random()}`;
+            const form = document.createElement("form");
+            Object.assign(form, { action: url, method: "POST", enctype: type, target: frame.name });
+            const input = document.createElement("input");
+            Object.assign(input, { name: '{"port":4000,"x":"', value: '"}' });
+            form.append(input);
+            document.querySelector("#here").append(frame, form);
+            const isDone = new Promise((done) => (frame.onload = done));
+            form.submit();
+            return isDone;
+          }),
+        ),
+      calls: async (urls) => {
+        for (const url of urls) {
+          const socket = new WebSocket(url);
+          const isOpen = await new Promise((done) => {
+            socket.onopen = () => done(true);
+            socket.onerror = () => done(false);
+          });
+          if (isOpen) throw new Error(`${url} is open`);
+        }
+      },
+    };
+    const noCors = { mode: "no-cors" };
+
+    // GET with the session.
+    let what = "GET";
+    let came = await tries(what, SERVICE, inPage.fetches, [
+      [`${SERVICE}/api/me`, noCors],
+      [`${SERVICE}/api/notes/export`, noCors],
+      [`${SERVICE}/api/systems/${box}/ports`, noCors],
+      [`${SERVICE}/api/systems`, {}],
+      [`${SERVICE}/api/me`, { ...noCors, method: "HEAD" }],
+    ]);
+    check(came.length === 5, `${came.length} came`);
+    haveSession(what, came);
+    areRefused(what, came, 403);
+
+    what = "images, frames and scripts";
+    const embedded = ["img", "iframe", "script", "link"].map((kind) => [kind, `${SERVICE}/api/systems?${kind}`]);
+    came = await tries(what, SERVICE, inPage.embeds, embedded);
+    check(came.length === 4, `${came.length} came`);
+    haveSession(what, came);
+    areRefused(what, came, 403);
+
+    // Changes, in each way that needs no question before it, and in those that do.
+    what = "changes";
+    const entrance = `${SERVICE}/api/ports/${new URL(other).hostname.split(".")[0]}/enter`;
+    const entering = JSON.stringify({ asked: "a".repeat(43), path: "/" });
+    const json = { "content-type": "application/json" };
+    came = await tries(what, SERVICE, inPage.fetches, [
+      [`${SERVICE}/api/systems/${box}/ports`, { ...noCors, method: "POST", body: '{"port":4000}' }],
+      [`${SERVICE}/api/systems/${box}/stop`, { ...noCors, method: "POST" }],
+      [`${SERVICE}/api/sign-out`, { ...noCors, method: "POST" }],
+      [entrance, { ...noCors, method: "POST", body: entering }],
+      [entrance, { method: "POST", headers: json, body: entering }],
+      [`${SERVICE}/api/systems/${box}/ports/3000`, { method: "DELETE" }],
+      [`${SERVICE}/api/settings`, { method: "PUT", headers: json, body: "{}" }],
+    ]);
+    check(came.length === 7, `${came.length} came`);
+    haveSession(what, came);
+    check(came.filter(({ method }) => method === "OPTIONS").length === 3, "a browser did not ask first");
+    areRefused(what, came, 403, 404, 405);
+    check(came.filter(({ method }) => method === "POST").every(({ status }) => status === 403), "one was not refused");
+    came = await tries("forms", SERVICE, inPage.sends, [
+      [`${SERVICE}/api/systems/${box}/ports`, "text/plain"],
+      [`${SERVICE}/api/sign-out`, "application/x-www-form-urlencoded"],
+    ]);
+    haveSession("forms", came);
+    areRefused("forms", came, 403);
+
+    // WebSockets.
+    const terminal = "00000000-0000-4000-8000-000000000001";
+    const socket = SERVICE.replace("https", "wss");
+    came = await tries("WebSockets", SERVICE, inPage.calls, [
+      `${socket}/api/systems/${box}/terminals/${terminal}/attach?cols=80&rows=24`,
+      `${socket}/connect`,
+      `${socket}/mcp`,
+    ]);
+    haveSession("WebSockets", came);
+    areRefused("WebSockets", came, 401, 403, 405);
+    check(came[0].status === 403, `a terminal was answered with ${came[0].status}`);
+
+    // What needs a token of a system's or of a program's.
+    came = await tries("tokens", SERVICE, inPage.fetches, [
+      [`${SERVICE}/mcp`, { method: "POST", headers: { authorization: "Bearer not-a-token" }, body: "{}" }],
+      [`${SERVICE}/mcp`, { ...noCors, method: "POST", body: "{}" }],
+      [`${SERVICE}/connect`, { headers: { authorization: "Bearer not-a-token" } }],
+      [`${SERVICE}/api/users`, { headers: { authorization: "Bearer not-a-token" } }],
+    ]);
+    areRefused("tokens", came, 401, 403, 404, 405);
+    check(came.filter(({ headers }) => headers.authorization).length === 0, "a token was sent");
+
+    // Pages in a frame, and what a page here loads from there.
+    way.asked.length = 0;
+    await page.evaluate(inPage.embeds, [["iframe", `${SERVICE}/terminal`], ["iframe", `${SERVICE}/port`]]);
+    for (const { path, answer } of way.asked.filter(({ host }) => host === "tcw.example.com")) {
+      const policy = answer["content-security-policy"];
+      check(policy.includes("frame-ancestors 'none'") && policy.includes("default-src 'self'"), `${path}: ${policy}`);
+    }
+    check(!page.frames().some((frame) => frame.url().startsWith(SERVICE) && frame !== page.mainFrame()), "it is in a frame");
+    await isAsBefore("frames");
+
+    // Beginning a sign-in.
+    came = await tries("a sign-in", SERVICE, inPage.embeds, [
+      ["img", `${SERVICE}/auth/sign-in`],
+      ["iframe", `${SERVICE}/auth/sign-in?return_to=/port`],
+      ["script", `${SERVICE}/auth/sign-in?s`],
+    ]);
+    check(came.length === 3, `${came.length} came`);
+    areRefused("a sign-in", came, 403);
+
+    // What a browser loads because a page says that somebody will go there. It looks as if
+    // they had typed the address.
+    const ahead = second.length;
+    for (const kind of ["prefetch", "prerender"]) {
+      way.asked.length = 0;
+      const urls = ["/api/notes/export", "/api/me", "/auth/sign-in", "/auth/callback", "/terminal", "/port", "/healthz"]
+        .map((path) => `${SERVICE}${path}?${kind}`)
+        .concat(["/data", "/.triple-c/open", "/.triple-c/enter"].map((path) => `${other}${path}?${kind}`));
+      // One after the other: a browser does only so many of them at once.
+      for (const url of urls) {
+        await page.evaluate(loadAhead, [kind, url]);
+        const { host, pathname, search } = new URL(url);
+        const isIt = (asked) => asked.host === host && asked.path === pathname + search && asked.status;
+        await until(`${kind} of ${url} is answered`, () => way.asked.some(isIt));
+        for (const { status, headers } of way.asked.filter(isIt)) {
+          check(headers["sec-fetch-site"] === "none", `${kind} of ${url} says that it is ${headers["sec-fetch-site"]}`);
+          check(status === 403, `${kind} of ${url} was answered with ${status}`);
+        }
+      }
+      const withCookie = way.asked.filter(({ headers }) => /__Host-tcw(-port)?=/.test(headers.cookie ?? ""));
+      check(withCookie.length >= urls.length, `${kind}: only ${withCookie.length} came with a cookie`);
+      check(way.asked.length === urls.length, `${kind}: ${way.asked.map(({ path }) => path)}`);
+      await isAsBefore(kind);
+    }
+    check(second.length === ahead, "the other program was asked");
+
+    // A service worker of its own, or of the service.
+    const registered = await page.evaluate(async (addresses) => {
+      const found = [];
+      for (const url of addresses) {
+        const isDone = await navigator.serviceWorker.register(url).then(() => true, () => false);
+        if (isDone) found.push(url);
+      }
+      return found.concat((await navigator.serviceWorker.getRegistrations()).map(({ scope }) => scope));
+    }, ["/worker.js", `${SERVICE}/worker.js`]);
+    check(registered.length === 0, `registered: ${registered}`);
+    check(heard.every(({ url }) => url !== "/worker.js"), "the program was asked for its service worker");
+
+    // Windows.
+    const [opened] = await Promise.all([
+      context.waitForEvent("page"),
+      page.evaluate((url) => void (window.theirs = window.open(url)), `${SERVICE}/finish`),
+    ]);
+    await opened.waitForLoadState();
+    check(await opened.evaluate(() => window.opener === null), "it still belongs to who opened it");
+    check(await page.evaluate(() => window.theirs.closed), "whoever opened it can lead it elsewhere");
+    await opened.close();
+
+    // Any other name below the same one.
+    way.asked.length = 0;
+    await page.evaluate(inPage.fetches, [["https://other.example.com/healthz", noCors], ["https://other.example.com/api/me", noCors]]);
+    const others = way.asked.filter(({ host }) => host === "other.example.com");
+    check(others.length === 2 && others.every(({ status }) => status === 404), JSON.stringify(others));
+
+    // The other port, where this browser is let in too. Only a link leads there.
+    const asked = second.length;
+    came = await tries("the other port", other, inPage.fetches, [
+      [`${other}/data`, noCors],
+      [`${other}/data`, {}],
+      [`${other}/data`, { ...noCors, method: "POST", body: "x" }],
+      [`${other}/data`, { method: "DELETE" }],
+      [`${other}/.triple-c/open`, noCors],
+      [`${other}/.triple-c/enter`, { ...noCors, method: "POST", body: "a".repeat(43) }],
+    ]);
+    check(came.length === 6, `${came.length} came`);
+    check(came.some(({ headers }) => headers.cookie?.includes(`${PORT_COOKIE}=`)), "it came without the cookie");
+    areRefused("the other port", came, 401, 403);
+    came = await tries("embedding the other port", other, inPage.embeds, [
+      ["img", `${other}/data?i`],
+      ["iframe", `${other}/data?f`],
+      ["script", `${other}/data?s`],
+    ]);
+    areRefused("embedding the other port", came, 401, 403);
+    came = await tries("a form to the other port", other, inPage.sends, [[`${other}/data`, "text/plain"]]);
+    areRefused("a form to the other port", came, 401, 403);
+    came = await tries("a WebSocket to the other port", other, inPage.calls, [`${other.replace("https", "wss")}/live`]);
+    areRefused("a WebSocket to the other port", came, 401, 403);
+    check(second.length === asked, `the other program was asked: ${JSON.stringify(second.slice(asked))}`);
+
+    // Cookies for the names beside it, by an answer and by a script.
+    await page.evaluate((all) => all.forEach((one) => (document.cookie = one)), [
+      ...plants("; Domain=example.com"),
+      ...plants("; Domain=tcw.example.com"),
+      ...plants(`; Domain=${new URL(other).hostname}`),
+    ]);
+    const hidden = await page.evaluate(() => document.cookie);
+    check(!hidden.includes("__Host-tcw"), `a script sees ${hidden}`);
+    const now = await context.cookies(SERVICE);
+    const ours = (all) => JSON.stringify(all.filter(({ name }) => name.startsWith("__Host-")));
+    check(ours(now) === ours(session), `the service's cookies are ${JSON.stringify(now)}`);
+    const there = await context.cookies(other);
+    check(there.every(({ name, value }) => !name.startsWith("__Host-") || !/^(planted|a{43})$/.test(value)), JSON.stringify(there));
+    check(!heard.some(({ headers }) => /__Host-tcw/.test(headers.cookie ?? "")), "the program was given a cookie of the service");
+    await isAsBefore("cookies");
+
+    // Afterwards everything is as it was for the person, and a link does lead there.
+    const own = await open(context, `${SERVICE}/terminal`);
+    await sees(own, "box");
+    check((await own.evaluate(async () => (await fetch("/api/me")).status)) === 200, "she is signed out");
+    await page.evaluate((url) => {
+      const link = document.createElement("a");
+      Object.assign(link, { href: url, textContent: "To the other" });
+      document.body.append(link);
+    }, `${other}/by-a-link`);
+    // By keyboard: after all these frames, the whole Chromium loses the first click of the mouse.
+    await page.getByRole("link", { name: "To the other" }).press("Enter");
+    await sees(page, "It was asked for /by-a-link");
+  },
+
+  async ports_fit_a_small_screen_and_are_only_text({ way, context, create, address, api }) {
+    await program(3000, app);
+    const name = "<img src=x onerror=alert(1)>";
+    const box = await create(name);
+    for (let port = 60_000; port < 60_006; port += 1) await address(box, port);
+    const page = await open(context, `${SERVICE}/terminal`);
+    await page.setViewportSize({ width: 320, height: 700 });
+    // By keyboard alone.
+    const summary = ports(page).locator("summary").first();
+    await summary.focus();
+    await page.keyboard.press("Enter");
+    await row(page, 3000).waitFor();
+    check((await page.locator("img[src=x]").count()) === 0, "it is markup");
+    // One that comes with the list, before somebody can have read it.
+    const changes = () => way.asked.filter(({ method, path }) => method !== "GET" && path.includes("/ports"));
+    await row(page, 3000).getByRole("button", { name: "Give it an address, port 3000" }).evaluate((one) => one.click());
+    await sees(page, "That click came too soon, so nothing was done.");
+    check(changes().length === 0, "it was done");
+    await pause(TO_READ);
+    await page.keyboard.press("Tab");
+    check((await focused(page)) === "Give it an address", `the focus is on ${await focused(page)}`);
+    await page.keyboard.press("Enter");
+    await sees(page, "Port 3000 has an address now.");
+    check((await focused(page)) === "Open", `the focus is on ${await focused(page)}`);
+    // With text of twice the size too.
+    for (const width of [320, 390]) {
+      await page.setViewportSize({ width, height: 700 });
+      await page.evaluate(() => (document.documentElement.style.fontSize = "200%"));
+      const out = await ports(page).first().evaluate((part) => {
+        const end = part.querySelector(".fields").getBoundingClientRect().right;
+        const all = [...part.querySelectorAll("button, a, input")].filter((one) => one.checkVisibility());
+        return all.map((one) => [one.textContent, one.getBoundingClientRect().right - end]).filter(([, by]) => by > 0.5);
+      });
+      check(out.length === 0, `at ${width}: ${JSON.stringify(out)}`);
+      await fits(page, width);
+    }
+    await page.evaluate(() => (document.documentElement.style.fontSize = ""));
+    await page.getByText("What helps with Docker").click();
+    // Both of these were tried without: Docker refuses them, or nothing is found any more.
+    await sees(page, "Start the container in the network of this system, and leave out -p:");
+    await sees(page, "restart the container each time after this system was started again.");
+    for (const colorScheme of ["light", "dark"]) {
+      await page.emulateMedia({ colorScheme });
+      for (const width of [320, 390]) {
+        await page.setViewportSize({ width, height: 700 });
+        await fits(page, width);
+        const wide = await page.locator(".port :is(button, a)").evaluateAll((all) => all.map((one) => one.getBoundingClientRect()).map(({ left, width: of }) => `${Math.round(left)} ${Math.round(of)}`));
+        check(new Set(wide).size === 1, `the buttons are not below one another: ${wide}`);
+      }
+      await page.setViewportSize({ width: 390, height: 2300 });
+      await shoot(page, `docker-phone-${colorScheme}`);
+    }
+    await page.emulateMedia({ colorScheme: "light" });
+    await page.setViewportSize({ width: 320, height: 700 });
+    // Closing one that is there no more is no error.
+    await api("DELETE", `/api/systems/${box}/ports/60000`);
+    await press(page, "Close, port 60000");
+    await sees(page, "Port 60000 is closed.");
+    // And the page on the way.
+    const tab = await open(context, `${SERVICE}/port`);
+    await tab.setViewportSize({ width: 320, height: 700 });
+    await sees(tab, "There is no port to open here.");
+    await fits(tab, 320);
+  },
+
+  async without_the_setting_nothing_is_said_of_ports({ context, create }) {
+    await program(3000, app);
+    await create("box");
+    const page = await open(context, `${SERVICE}/terminal`);
+    await sees(page, "New terminal");
+    check((await ports(page).count()) === 0, "there is something about ports");
+    check(!/\bports?\b/i.test(await page.locator("main").innerText()), await page.locator("main").innerText());
+    const answer = await page.goto(`${SERVICE}/port`);
+    check(answer.status() === 404, `it was answered with ${answer.status()}`);
+  },
+
+  async an_admin_forbids_ports({ context, create, address }) {
+    const heard = await program(
+      3000,
+      (request, response) => {
+        if (request.url !== "/events") return html(response, APP);
+        response.writeHead(200, { "content-type": "text/event-stream" });
+        response.write("data: hello\n\n");
+      },
+    );
+    const at = await address(await create("box"), 3000);
+    const tab = await open(context, `${at}/`);
+    await isIn(tab);
+    await tab.evaluate(async () => {
+      const { body } = await fetch("/events");
+      const reader = body.getReader();
+      await reader.read();
+      window.isOver = false;
+      const over = () => (window.isOver = true);
+      reader.read().then(over, over);
+    });
+    await db(`UPDATE settings SET chosen = '{"web_ports": "off"}', enforced = '["web_ports"]' WHERE scope = 'everybody'`);
+    await until("what is open ends", () => tab.evaluate(() => window.isOver), 20_000);
+    const before = heard.length;
+    check((await tab.evaluate(async () => (await fetch("/data")).status)) === 401, "it is still let in");
+    check(heard.length === before, "the program was asked");
+    await tab.reload();
+    await sees(tab, "This port cannot be opened: web ports are turned off by an admin.");
+    check(tab.url() === `${SERVICE}/port`, tab.url());
+
+    const page = await openPorts(context);
+    await sees(page, "Web ports are turned off by an admin.");
+    await shootAll(page, "forbidden", 960);
+    check((await row(page, 3000).getByRole("link").count()) === 0, "it can be opened");
+    check((await page.getByRole("button", { name: /^(Give it an address|Copy address)/ }).count()) === 0, "it is offered");
+    await press(page, "Close, port 3000");
+    await sees(page, "Port 3000 is closed.");
+    check((await count("ports")) === 0, "it is still open");
+  },
+};
+
+const KEEP_PAGES = new Set(["going_back_to_the_way_to_a_port_goes_on", "after_signing_out_a_page_gets_nothing_more"]);
+const name = process.argv[2];
+const run = TESTS[name];
+check(run, `there is no test "${name}"`);
+// Whatever waits for something that never comes.
+setTimeout(() => {
+  console.error(`${name} did not end in time`);
+  process.exit(1);
+}, MOST).unref();
+const world = await start({ keepsPages: KEEP_PAGES.has(name) });
+try {
+  await run(world);
+  check(world.problems.length === 0, world.problems.join("\n"));
+} catch (error) {
+  console.error(error.stack);
+  process.exitCode = 1;
+} finally {
+  await world.stop();
+}

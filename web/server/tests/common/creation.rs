@@ -111,7 +111,8 @@ impl Site {
             state.machine_timing = quickly;
             state.report_timing.often = Duration::from_millis(200);
             state.report_timing.tick = Duration::from_millis(50);
-            state.config = super::state_with(state.pool.clone(), settings).config;
+            let set = super::state_with(state.pool.clone(), settings);
+            (state.config, state.provider) = (set.config, set.provider);
         })
         .await;
         // Only what the platform has is in the way, but in the tests of limits.

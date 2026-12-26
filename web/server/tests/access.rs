@@ -15,6 +15,7 @@ use sqlx::PgPool;
 use triple_c_web::agent::AgentToken;
 use triple_c_web::auth::{session, Access, CurrentUser};
 use triple_c_web::error::ApiError;
+use triple_c_web::hosts::PortName;
 use triple_c_web::hub::Registration;
 use triple_c_web::routes::{router, router_from, table, Route, NO_BODY};
 use triple_c_web::settings::Values;
@@ -27,6 +28,7 @@ mod common;
 use common::enrol::{add_system, connect, enrol, with_credential, ADMITTED};
 use common::machine::{wire, AGENT_TOKEN};
 use common::notes::{add_team, Agent};
+use common::ports::BASE;
 use common::provider::Provider;
 use common::terminals::Fake;
 use common::{add_user, send, Client, ALL_AREAS, COOKIE, NO_SECRETS, NO_SET_UP, ORIGIN};
@@ -129,9 +131,30 @@ async fn fixture_for(
                 "/api/systems/{id}/sign-in" => {
                     json!({ "address": "http://localhost:8250/oidc/callback?code=fake" })
                 }
+                "/api/systems/{id}/ports" => json!({ "port": 3000 }),
                 _ => json!({ "kind": "bash", "name": "work" }),
             };
             return (url, body, live.ok());
+        }
+        "/api/systems/{id}/ports/{port}" | "/api/ports/{name}/enter" => {
+            let system = add_system(pool, owner, &Uuid::new_v4().to_string()).await;
+            let name = PortName::random().unwrap();
+            sqlx::query(
+                "INSERT INTO ports (id, name, system_id, owner_id, port)
+                 VALUES ($1, $2, $1, $3, 3000)",
+            )
+            .bind(system)
+            .bind(name.as_str())
+            .bind(owner)
+            .execute(pool)
+            .await
+            .unwrap();
+            let url = path
+                .replace("{id}", &system.0.to_string())
+                .replace("{port}", "3000")
+                .replace("{name}", name.as_str());
+            let asked = "not-a-real-token-00000000000000000000000000";
+            (url, json!({ "asked": asked, "path": "/" }))
         }
         "/api/systems/{id}"
         | "/api/systems/{id}/disconnect"
@@ -398,7 +421,7 @@ async fn every_route_enforces_its_access() {
 #[tokio::test]
 async fn every_object_route_hides_other_peoples_objects() {
     let pool = common::test_db().await;
-    let state = common::state(pool.clone());
+    let state = common::state_with(pool.clone(), &[BASE]);
     let router = router_from(state.clone(), routes());
     let a = add_user(&pool, "a", false, &[]).await;
     let b = add_user(&pool, "b", false, &[]).await;
@@ -491,7 +514,10 @@ fn body_for(method: &Method, path: &str) -> Value {
 }
 
 /// The routes that are not GET and do not spend the limit on changes.
-const NOT_LIMITED: [&str; 3] = [
+const NOT_LIMITED: [&str; 4] = [
+    // A page asks for it by itself, for each tab: 60 a minute, see `tests/ports.rs`. It is
+    // in the log only once in 10 minutes.
+    "POST /api/ports/{name}/enter",
     // An agent in a terminal is no user, and has the limits in `NotesLimit`: see
     // `tests/mcp.rs` and `tests/notes.rs`.
     "POST /mcp",
@@ -506,7 +532,7 @@ const NOT_LIMITED: [&str; 3] = [
 #[tokio::test]
 async fn every_change_is_limited() {
     let pool = common::test_db().await;
-    let state = common::state(pool.clone());
+    let state = common::state_with(pool.clone(), &[BASE]);
     let router = router_from(state.clone(), table());
     let mut walked = 0;
 
@@ -703,6 +729,7 @@ async fn exactly_these_routes_are_no_use_of_a_session() {
         "GET /api/systems/{id}/terminals",
         "GET /api/systems/{id}/terminals/{terminal}/attach",
         "GET /api/systems/{id}/ports",
+        "POST /api/ports/{name}/enter",
     ];
     assert_eq!(no_use, expected);
     common::drop_test_db(pool).await;
@@ -1106,9 +1133,194 @@ fn assert_security_headers(headers: &HeaderMap, case: &str) {
         ("x-content-type-options", "nosniff"),
         ("referrer-policy", "same-origin"),
         ("strict-transport-security", "max-age=31536000"),
+        ("cross-origin-opener-policy", "same-origin"),
+        ("origin-agent-cluster", "?1"),
     ] {
         let found = headers.get(name).map(|v| v.to_str().unwrap());
         assert_eq!(found, Some(value), "{case}: {name}");
+    }
+}
+
+/// Another host of the same registered domain is no stranger to a browser: it sends the
+/// session with what a page there asks for, unless the page wants to change something.
+#[tokio::test]
+async fn another_site_cannot_ask_with_a_session() {
+    let pool = common::test_db().await;
+    let root = add_user(&pool, "root", true, &[]).await;
+    let mut routes = table();
+    routes.retain(|route| {
+        route.method == Method::GET && matches!(route.access, Access::SignedIn | Access::Admin)
+    });
+    let paths: Vec<_> = routes.iter().map(|route| any_url(route.path)).collect();
+    for route in &mut routes {
+        // Only what is done around the handler is of interest.
+        route.handler = get(|| async { StatusCode::OK });
+    }
+    assert!(paths.len() > 25, "{}", paths.len());
+    let router = router_from(common::state(pool.clone()), routes);
+    let client = Client::signed_in(&router, &pool, root).await;
+    let cookie = format!("{COOKIE}={}", client.token.as_ref().unwrap());
+    let ask = async |router: &Router, method: Method, path: &str, sites: &[&str]| {
+        let mut headers = vec![("cookie", &*cookie)];
+        headers.extend(sites.iter().map(|site| ("sec-fetch-site", *site)));
+        send(router, request(method, path, &headers)).await.status
+    };
+    let used = async || -> bool {
+        sqlx::query_scalar("SELECT last_seen_at > now() - interval '1 minute' FROM sessions")
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    };
+    sqlx::query("UPDATE sessions SET last_seen_at = now() - interval '1 hour'")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let elsewhere: [&[&str]; 8] = [
+        &["same-site"],
+        &["cross-site"],
+        &["same-origin", "cross-site"],
+        &["same-site", "none"],
+        &["same-origin, same-site"],
+        &["Same-Origin"],
+        &[""],
+        &["something-new"],
+    ];
+    for path in &paths {
+        for sites in elsewhere {
+            for method in [Method::GET, Method::HEAD] {
+                let status = ask(&router, method.clone(), path, sites).await;
+                assert_eq!(status, StatusCode::FORBIDDEN, "{method} {path} {sites:?}");
+            }
+        }
+    }
+    assert!(!used().await, "the session was used");
+    for path in &paths {
+        for sites in [&["same-origin"][..], &["none"], &[]] {
+            let status = ask(&router, Method::GET, path, sites).await;
+            assert_eq!(status, StatusCode::OK, "{path} {sites:?}");
+        }
+    }
+    assert!(used().await);
+    common::drop_test_db(pool).await;
+
+    // It is refused before anybody asks whose session it is.
+    let pool = PgPool::connect_lazy("postgres://127.0.0.1/none").unwrap();
+    pool.close().await;
+    let router = router_from(common::state(pool), table());
+    let status = ask(&router, Method::GET, "/api/me", &["same-site"]).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let status = ask(&router, Method::GET, "/api/me", &["same-origin"]).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+}
+
+/// Any page can have a browser do that with the session, and "none" is all it says of who
+/// wanted it.
+#[tokio::test]
+async fn nothing_is_done_ahead_of_a_click() {
+    let pool = PgPool::connect_lazy("postgres://127.0.0.1/none").unwrap();
+    pool.close().await;
+    let router = router(common::state(pool));
+    let cookie = format!("{COOKIE}={}", "a".repeat(43));
+    let mut paths: Vec<_> = table().iter().map(|route| any_url(route.path)).collect();
+    paths.push("/no-such-page".into());
+    for path in &paths {
+        for purpose in ["prefetch", "prefetch;prerender"] {
+            let headers = [
+                ("cookie", &*cookie),
+                ("sec-purpose", purpose),
+                ("sec-fetch-site", "none"),
+                ("sec-fetch-mode", "navigate"),
+                ("sec-fetch-dest", "document"),
+            ];
+            let reply = send(&router, request(Method::GET, path, &headers)).await;
+            assert_eq!(reply.status, StatusCode::FORBIDDEN, "{path} {purpose}");
+            assert_eq!(reply.headers["cache-control"], "no-store", "{path}");
+            assert!(!reply.headers.contains_key("set-cookie"), "{path}");
+        }
+    }
+}
+
+/// Links from elsewhere, the way back from the provider, programs, and what has a more
+/// exact check already.
+#[tokio::test]
+async fn what_may_come_from_another_site_still_does() {
+    let pool = common::test_db().await;
+    let router = router(common::state(pool.clone()));
+    let root = add_user(&pool, "root", true, &[]).await;
+    let client = Client::signed_in(&router, &pool, root).await;
+    let cookie = format!("{COOKIE}={}", client.token.as_ref().unwrap());
+    let elsewhere = ("sec-fetch-site", "cross-site");
+    let click = [
+        ("cookie", &*cookie),
+        elsewhere,
+        ("sec-fetch-mode", "navigate"),
+        ("sec-fetch-dest", "document"),
+    ];
+    for path in ["/", "/terminal", "/admin", "/finish", "/healthz"] {
+        let reply = send(&router, request(Method::GET, path, &click)).await;
+        assert_eq!(reply.status, StatusCode::OK, "{path}");
+    }
+    // It says what is missing, and not that it is forbidden.
+    let back = send(&router, request(Method::GET, "/auth/callback", &click)).await;
+    assert_eq!(back.status, StatusCode::BAD_REQUEST);
+
+    // Those have named their origin. Browsers differ in what else they send with it. No
+    // system has this ID.
+    let attach = any_url(ATTACH);
+    for (origin, status) in [
+        (ORIGIN, StatusCode::NOT_FOUND),
+        ("https://other.example.com", StatusCode::FORBIDDEN),
+    ] {
+        for site in ["same-origin", "same-site"] {
+            let headers = [
+                ("cookie", &*cookie),
+                ("origin", origin),
+                ("sec-fetch-site", site),
+                ("upgrade", "websocket"),
+                ("connection", "upgrade"),
+            ];
+            let reply = send(&router, request(Method::GET, &attach, &headers)).await;
+            assert_eq!(reply.status, status, "{origin} {site}: {}", reply.text());
+        }
+    }
+
+    // A browser sends no token by itself.
+    let (_, program) = Client::program(&router, &pool, root, &ALL_AREAS).await;
+    let token = format!("Bearer {}", program.api_token.unwrap());
+    let headers = [("authorization", &*token), elsewhere];
+    let reply = send(&router, request(Method::GET, "/api/teams", &headers)).await;
+    assert_eq!(reply.status, StatusCode::OK);
+
+    common::drop_test_db(pool).await;
+}
+
+/// `every_response_carries_the_security_headers` has the others.
+#[tokio::test]
+async fn pages_keep_other_sites_at_a_distance() {
+    let pool = PgPool::connect_lazy("postgres://127.0.0.1/none").unwrap();
+    let client = Client::anonymous(&router(common::state(pool)));
+    for (path, resource) in [
+        ("/", None),
+        ("/terminal", None),
+        ("/admin", None),
+        ("/finish", None),
+        ("/worker.js", None),
+        ("/apifoo", None),
+        // The provider leads back here, and an answer of these is a page too.
+        ("/auth/callback", None),
+        ("/api", Some("same-origin")),
+        ("/api/me", Some("same-origin")),
+        ("/api/nowhere", Some("same-origin")),
+    ] {
+        let headers = client.get(path).await.headers;
+        assert_eq!(
+            headers["cross-origin-opener-policy"], "same-origin",
+            "{path}"
+        );
+        assert_eq!(headers["origin-agent-cluster"], "?1", "{path}");
+        let found = headers.get("cross-origin-resource-policy");
+        assert_eq!(found.map(|v| v.to_str().unwrap()), resource, "{path}");
     }
 }
 

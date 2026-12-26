@@ -15,6 +15,7 @@ use common::creation::Site;
 use common::jobs::ended;
 use common::machine::{soon, until};
 use common::managed::*;
+use common::ports::{add_used_port, count};
 use common::proxmox::{How, FIRST, POOL, STORAGE};
 use common::{add_user, process_id, wait_for_blocked, Client};
 
@@ -50,9 +51,11 @@ async fn poweroff_inside_shows_as_stopped_and_frees_the_quota() {
     let ann = site.setup.ann().await;
     assert_eq!(site.ask(&ann, "other").await.status, StatusCode::CONFLICT);
 
+    add_used_port(site.pool(), site.setup.ann, system).await;
     site.proxmox.power_off(FIRST);
     reconcile::once(site.state()).await;
     assert_eq!(power(&site, system).await, IS_OFF);
+    assert_eq!(count(site.pool(), system).await, (1, 0, 0));
     until_shown(&site, system, "stopped").await;
     assert_eq!(does(&site, Does::Start, system).await, done());
     until_shown(&site, system, "running").await;

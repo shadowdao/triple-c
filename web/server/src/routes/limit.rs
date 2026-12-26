@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use axum::extract::{Request, State};
 use axum::middleware::Next;
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use uuid::Uuid;
 
@@ -25,6 +25,7 @@ use super::sign_in;
 use crate::auth::CurrentUser;
 use crate::client_address::network;
 use crate::error::ApiError;
+use crate::ports::PortId;
 use crate::systems::{CredentialKey, SystemId};
 use crate::terminals::TerminalId;
 
@@ -388,6 +389,24 @@ impl Attaching {
     }
 }
 
+/// Whose browser is let in at which port, and from where.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) struct Entering {
+    user: Uuid,
+    port: PortId,
+    from: Origin,
+}
+
+impl Entering {
+    pub(super) fn new(user: &CurrentUser, port: PortId) -> Entering {
+        Entering {
+            user: user.id,
+            port,
+            from: origin(user.address),
+        }
+    }
+}
+
 /// The limit on what users do that is recorded, and that costs them nothing.
 pub struct ActivityLimit {
     /// Everything that is changed: 30 a minute, for each user and each API token. A
@@ -404,6 +423,10 @@ pub struct ActivityLimit {
     /// Parts of an export of notes: 600 a minute, about 60 MiB. The page waits when it has
     /// had those, so that the largest gets through.
     exports: Mutex<Counts<Uuid>>,
+    /// Codes for ports: 60 a minute. A page asks for them by itself.
+    entering: Mutex<Counts<Uuid>>,
+    /// Who was recorded to enter which port: once in 10 minutes.
+    entered: Mutex<Counts<Entering>>,
 }
 
 impl Default for ActivityLimit {
@@ -421,6 +444,8 @@ impl ActivityLimit {
             attached: Mutex::new(Counts::new(1, TEN_MINUTES)),
             finishing: Mutex::new(Counts::new(10, MINUTE)),
             exports: Mutex::new(Counts::new(most, MINUTE)),
+            entering: Mutex::new(Counts::new(60, MINUTE)),
+            entered: Mutex::new(Counts::new(1, TEN_MINUTES)),
         }
     }
 }
@@ -465,6 +490,22 @@ impl ActivityLimit {
 
     pub(super) fn attached(&self, what: Attaching, now: Instant) {
         locked(&self.attached).add(what, now);
+    }
+
+    /// Counts a code for a port that `user` asks for, if they may have one more.
+    pub(super) fn enter(&self, user: Uuid, now: Instant) -> Result<(), ApiError> {
+        let spent = locked(&self.entering).spend(user, now);
+        spent.map_err(ApiError::TooMany)
+    }
+
+    /// Whether to record this. Once it is recorded, say so with
+    /// [`ActivityLimit::entered`].
+    pub(super) fn is_first_entry(&self, what: Entering, now: Instant) -> bool {
+        locked(&self.entered).wait(&what, now).is_none()
+    }
+
+    pub(super) fn entered(&self, what: Entering, now: Instant) {
+        locked(&self.entered).add(what, now);
     }
 }
 
@@ -568,6 +609,12 @@ pub(super) async fn sign_ins(
     request: Request,
     next: Next,
 ) -> Response {
+    // Any page can have pictures and frames, and would use up everybody's places with
+    // them. People get here by a link or from the provider.
+    let mut kinds = request.headers().get_all("sec-fetch-dest").iter();
+    if kinds.any(|kind| kind != "document") {
+        return ApiError::Forbidden.into_response();
+    }
     let Some(_place) = limit.admit(Instant::now()) else {
         return sign_in::busy();
     };

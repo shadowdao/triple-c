@@ -24,6 +24,7 @@ use crate::activity::{self, Actor, Entry, Outcome, Target};
 use crate::auth::session::{hash, is_token, random_token};
 use crate::auth::CurrentUser;
 use crate::error::ApiError;
+use crate::ports;
 use crate::users;
 
 /// How long an enrolment token is good for.
@@ -716,8 +717,8 @@ pub async fn is_let_in(
         .context("cannot look up credentials")
 }
 
-/// Revokes every credential of the system and removes its tokens. Says how
-/// many credentials were revoked.
+/// Revokes every credential of the system, removes its tokens, and ends the use of its
+/// ports. Says how many credentials were revoked.
 pub async fn revoke_all(tx: &mut Transaction<'_, Postgres>, system: SystemId) -> Result<u64> {
     lock(tx, system).await?;
     sqlx::query("DELETE FROM enrolments WHERE system_id = $1")
@@ -732,6 +733,7 @@ pub async fn revoke_all(tx: &mut Transaction<'_, Postgres>, system: SystemId) ->
     .execute(&mut **tx)
     .await
     .context("cannot revoke credentials")?;
+    ports::end_all(tx, system).await?;
     Ok(done.rows_affected())
 }
 

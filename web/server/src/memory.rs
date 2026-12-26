@@ -25,7 +25,10 @@ const KIB: usize = 1 << 10;
 const MIB: usize = 1 << 20;
 
 /// `mem_limit` in `compose.example.yml`.
-pub const LIMIT: usize = 2048 * MIB;
+pub const LIMIT: usize = 2304 * MIB;
+/// And before there were addresses for ports. It is still enough for whoever does not
+/// set `TCW_PORTS_DOMAIN`.
+const LIMIT_WITHOUT_PORTS: usize = 2048 * MIB;
 
 /// What a stream may take: see `triple_c_mux`.
 pub const STREAM: usize = 960 * KIB;
@@ -87,6 +90,44 @@ const MOST_LARGE: usize = 4;
 /// 1300 KiB were measured.
 const LARGE: usize = (5 * 256 + 64) * KIB;
 
+/// How many requests to ports there can be, with those that wait for a stream, until
+/// their sockets are closed. They are none of [`MOST_PLAIN`].
+pub const MOST_PORT_REQUESTS: usize = 200;
+/// How many of them can be to ports of one user: a browser sends 100 at once, and
+/// 12 last.
+pub const MOST_PORT_REQUESTS_PER_USER: usize = 112;
+/// How many can wait until it is known whose they are, or for one of those places. They
+/// are among [`MOST_PLAIN`], so there is nothing to add for them.
+pub const MOST_PORT_WAITING: usize = 32;
+/// How many streams to programs on systems there can be, with those that were given up
+/// and that their connection has not forgotten yet. They are none of [`MOST_STREAMS`].
+pub const MOST_PORT_STREAMS: usize = 64;
+/// How many of one user's can be for ordinary requests. Each that sends delays the terminals
+/// of its system: in most rounds a key was echoed after 353 ms with 12 of them over 2 MiB
+/// a second, and after 270 with 6. Much of the rest waits in the connector's send buffer.
+pub const MOST_PORT_STREAMS_PER_USER: usize = 6;
+/// How many of all streams can be for what lasts: WebSockets, and events. The others are
+/// kept for ordinary requests, which are short.
+pub const MOST_PORT_LASTING: usize = 36;
+/// How many of one user's can be, beside those for ordinary requests.
+pub const MOST_PORT_LASTING_PER_USER: usize = 12;
+/// What a request to a port takes beside its socket: its connection, and its head. 134 KiB
+/// were measured.
+pub const PORT_REQUEST: usize = PLAIN + 64 * KIB;
+/// What it takes on top of that once it has a stream: the stream, its WebSocket and pipes,
+/// both sides of HTTP, and the head of the answer. 1120 KiB were measured, with the request.
+pub const PORT_STREAM: usize = STREAM + 448 * KIB;
+/// What is remembered of who may see ports: 200 cookies with the names held back, for which
+/// 2240 KiB were measured, and the wrong ones.
+pub const ADMISSIONS: usize = 4 * MIB;
+const _: () = assert!(MOST_PORT_WAITING * 4 <= MOST_PLAIN);
+const _: () = assert!(MOST_PORT_STREAMS - MOST_PORT_LASTING > 2 * MOST_PORT_STREAMS_PER_USER);
+// Those on one connection are all of one user, and leave room for terminals and calls.
+const _: () = assert!(
+    MOST_PORT_STREAMS_PER_USER + MOST_PORT_LASTING_PER_USER + 40 <= triple_c_mux::MAX_STREAMS,
+    "ports may leave a system too few streams for its terminals"
+);
+
 /// What reading the answers to commands takes: 2 MiB for each processor, up to
 /// 16 of them.
 const ANSWERS: usize = 32 * MIB;
@@ -94,7 +135,10 @@ const ANSWERS: usize = 32 * MIB;
 /// answers to requests before they are sent.
 const REST: usize = 64 * MIB + MOST_PLAIN * ANSWER;
 
-/// What is allocated for users and their systems.
+/// What is allocated for requests to ports.
+const PORTS: usize =
+    MOST_PORT_REQUESTS * PORT_REQUEST + MOST_PORT_STREAMS * PORT_STREAM + ADMISSIONS;
+/// What is allocated for users and their systems beside that.
 const HEAP: usize = MOST_STREAMS * (STREAM + REQUEST)
     + MOST_CONNECTIONS * (CONNECTION + WEBSOCKET)
     + BODY * (MOST_OF_BODIES + MOST_OF_BODIES_OF_NOBODY)
@@ -109,14 +153,25 @@ const HEAP: usize = MOST_STREAMS * (STREAM + REQUEST)
 /// What the allocator cannot give back or use again, because something small is
 /// still in use between what is free. No bound follows from anything: this is a
 /// reserve.
-const FRAGMENTATION: usize = HEAP / 4;
+const fn fragmentation(heap: usize) -> usize {
+    heap / 4
+}
 /// What the kernel holds for the network. It counts too.
 const SOCKETS: usize =
     (MOST_CONNECTIONS + MOST_TERMINALS + MOST_PLAIN + MORE_FROM_HERE + MOST_SENT) * SOCKET;
 
+/// All of it without addresses for ports.
+const WITHOUT_PORTS: usize = HEAP + fragmentation(HEAP) + SOCKETS + REST;
+/// And what they add.
+const OF_PORTS: usize = PORTS + fragmentation(PORTS) + MOST_PORT_REQUESTS * SOCKET;
+
 const _: () = assert!(
-    HEAP + FRAGMENTATION + SOCKETS + REST <= LIMIT,
+    WITHOUT_PORTS + OF_PORTS <= LIMIT,
     "the service may take more memory than it has"
+);
+const _: () = assert!(
+    WITHOUT_PORTS <= LIMIT_WITHOUT_PORTS,
+    "an installation without addresses for ports needs more memory than before"
 );
 
 /// The same number of places for each user, or each of whatever `K` names.
@@ -153,7 +208,7 @@ pub(crate) struct Places {
 
 /// Why there is no place.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum NoPlace {
+pub enum NoPlace {
     /// The user has as many as one can.
     OfUser,
     /// All are taken.
@@ -211,6 +266,17 @@ impl UserPlaces {
         let of_user = self.of_user.clone().acquire_owned().await.ok()?;
         let of_all = self.of_all.clone().acquire_owned().await.ok()?;
         Some([of_user, of_all])
+    }
+
+    /// The same, and why there was none in time.
+    pub(crate) async fn wait_until(&self, end: Instant) -> Result<Taken, NoPlace> {
+        let wait = async |places: &Arc<Semaphore>| {
+            let place = tokio::time::timeout_at(end, places.clone().acquire_owned());
+            place.await.ok()?.ok()
+        };
+        let of_user = wait(&self.of_user).await.ok_or(NoPlace::OfUser)?;
+        let of_all = wait(&self.of_all).await.ok_or(NoPlace::AtAll)?;
+        Ok([of_user, of_all])
     }
 
     /// The same, and why there was none within `time`. Each of the two is waited for
@@ -361,5 +427,90 @@ mod tests {
         // Neither does a refusal use up what is left.
         assert_eq!(bob.take(2).err(), Some(NoPlace::AtAll));
         assert!(bob.take(1).is_ok());
+    }
+
+    /// The table under "Memory" in the README, and the example, say what is compiled.
+    #[test]
+    fn what_people_read_is_what_holds() {
+        let readme = include_str!("../../README.md");
+        let start = readme.find("| Requests to systems, among").unwrap();
+        let table = readme[start..].lines().take_while(|l| l.starts_with('|'));
+        let rows: Vec<Vec<&str>> = table
+            .map(|line| line.split('|').map(str::trim).collect())
+            .collect();
+        let sockets = MOST_CONNECTIONS
+            + MOST_TERMINALS
+            + MOST_PLAIN
+            + MORE_FROM_HERE
+            + MOST_SENT
+            + MOST_PORT_REQUESTS;
+        let bodies = MOST_OF_BODIES + MOST_OF_BODIES_OF_NOBODY;
+        // What each row begins with, how many of it there can be, how much each takes if
+        // that is a number of KiB, and all of them together.
+        let expected = [
+            ("Requests to systems", MOST_STREAMS, STREAM + REQUEST),
+            ("Connections of", MOST_CONNECTIONS, CONNECTION + WEBSOCKET),
+            ("Bodies", 8, BODY * bodies / 8),
+            ("Terminals that are given", MOST_LARGE, LARGE),
+            ("Other connections", MOST_PLAIN, 0),
+            ("Answers to commands", 0, 0),
+            ("What is known of", MOST_KEPT, 0),
+            ("Looks at them", MOST_LOOKS, LOOK),
+            ("[Notifications]", MOST_SENT, SENT),
+            ("Notifications that wait", 0, 0),
+            ("Requests to [ports]", MOST_PORT_REQUESTS, PORT_REQUEST),
+            ("Streams to programs", MOST_PORT_STREAMS, PORT_STREAM),
+            ("What is remembered", 200, 0),
+            ("Reserve", 0, 0),
+            ("What the kernel", sockets, SOCKET),
+            ("Answers to other", MOST_PLAIN, ANSWER),
+            ("The program itself", 0, 0),
+            ("**All**", 0, 0),
+        ];
+        assert_eq!(rows.len(), expected.len());
+        let together = |row: &[&str]| -> usize {
+            let number = row[4].trim_matches('*').strip_suffix(" MiB").unwrap();
+            number.parse().unwrap()
+        };
+        let in_mib = |bytes: usize| (bytes + MIB / 2) / MIB;
+        for (row, (begins, count, each)) in rows.iter().zip(expected) {
+            assert!(row[1].starts_with(begins), "{begins}: {row:?}");
+            if count > 0 {
+                let is_there = row[2].split([' ', ',']).next() == Some(&count.to_string());
+                assert!(is_there, "not {count}: {row:?}");
+            }
+            if each > 0 {
+                assert_eq!(together(row), in_mib(count * each), "{row:?}");
+                let is_there = row[3].starts_with(&format!("{} KiB", each / KIB));
+                assert!(is_there || begins == "Bodies", "{row:?}");
+            }
+        }
+        let of = |begins: &str| {
+            let row = rows.iter().find(|row| row[1].starts_with(begins));
+            together(row.unwrap())
+        };
+        let others = (MOST_PLAIN + MORE_FROM_HERE) * PLAIN;
+        assert_eq!(of("Other connections"), in_mib(others));
+        assert_eq!(of("Answers to commands"), in_mib(ANSWERS));
+        assert_eq!(
+            of("What is known of"),
+            in_mib(MOST_KEPT * KEPT + JUST_OPENED)
+        );
+        assert_eq!(of("Notifications that wait"), in_mib(WAITING));
+        assert_eq!(of("What is remembered"), in_mib(ADMISSIONS));
+        assert_eq!(of("Reserve"), in_mib(fragmentation(HEAP + PORTS)));
+        assert_eq!(of("The program"), in_mib(REST - MOST_PLAIN * ANSWER));
+        assert_eq!(of("**All**"), in_mib(WITHOUT_PORTS + OF_PORTS));
+
+        let of_ports = format!("**{} MiB of it are for", in_mib(OF_PORTS));
+        assert!(readme.contains(&of_ports), "{of_ports}");
+        let limit = format!("That is below the {} MiB to which", LIMIT / MIB);
+        assert!(readme.contains(&limit), "{limit}");
+        let compose = include_str!("../../compose.example.yml");
+        let limits: Vec<_> = compose
+            .lines()
+            .filter(|l| l.trim().starts_with("mem_limit:"))
+            .collect();
+        assert_eq!(limits, [format!("    mem_limit: {}m", LIMIT / MIB)]);
     }
 }

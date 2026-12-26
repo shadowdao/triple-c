@@ -17,6 +17,7 @@ use crate::auth::session::is_secure;
 use crate::auth::{guard, Access, Area, Rule};
 use crate::client_address;
 use crate::error::ApiError;
+use crate::hosts;
 use crate::serve::Peer;
 use crate::AppState;
 
@@ -34,6 +35,7 @@ mod me;
 mod notes;
 mod page;
 mod platforms;
+mod ports;
 mod receive;
 mod secrets;
 mod settings;
@@ -66,6 +68,17 @@ pub const SECRET_BODY: usize = (6 * 64 + 16) * 1024;
 /// JSON makes six times that of it, and up to 20 repositories. Also of one that
 /// reads settings, with instructions of the same length, or a note, which has half of it.
 pub const SET_UP_BODY: usize = (6 * 32 + 64) * 1024;
+
+/// Where systems dial in.
+const CONNECT: &str = "/connect";
+
+/// What `Strict-Transport-Security` says: a year.
+pub(crate) const ONLY_HTTPS: &str = "max-age=31536000";
+
+/// Whether systems and what runs on them ask for `path`, and never a browser.
+pub(crate) fn is_for_machines(path: &str) -> bool {
+    path == CONNECT || path == mcp::PATH
+}
 
 /// One method on one path.
 pub struct Route {
@@ -227,6 +240,19 @@ pub fn table() -> Vec<Route> {
             "/finish.js",
             Access::Public,
             get(page::finish_script),
+        ),
+        route(
+            Method::GET,
+            "/ports.js",
+            Access::Public,
+            get(page::ports_script),
+        ),
+        route(Method::GET, "/port", Access::Public, get(page::port)),
+        route(
+            Method::GET,
+            "/port.js",
+            Access::Public,
+            get(page::port_script),
         ),
         route(
             Method::GET,
@@ -877,7 +903,39 @@ pub fn table() -> Vec<Route> {
                 Method::GET,
                 "/api/systems/{id}/ports",
                 Access::SignedIn,
-                get(finish::ports),
+                get(ports::list),
+            )
+        },
+        Route {
+            object: true,
+            body_limit: JSON_BODY,
+            ..route(
+                Method::POST,
+                "/api/systems/{id}/ports",
+                Access::SignedIn,
+                post(ports::open),
+            )
+        },
+        Route {
+            object: true,
+            ..route(
+                Method::DELETE,
+                "/api/systems/{id}/ports/{port}",
+                Access::SignedIn,
+                delete(ports::close),
+            )
+        },
+        // The page that leads to a port asks this by itself, for whatever page there
+        // polls and lost its cookie.
+        Route {
+            object: true,
+            body_limit: JSON_BODY,
+            is_use: false,
+            ..route(
+                Method::POST,
+                "/api/ports/{name}/enter",
+                Access::SignedIn,
+                post(ports::enter),
             )
         },
         Route {
@@ -1036,7 +1094,7 @@ pub fn table() -> Vec<Route> {
         },
         route(
             Method::GET,
-            "/connect",
+            CONNECT,
             Access::Connector,
             get(connect::connect),
         ),
@@ -1132,6 +1190,9 @@ pub fn router_from(state: AppState, routes: Vec<Route>) -> Router {
         // Outside the access check: nothing is done with a request that
         // crossed the network in the clear.
         .layer(middleware::from_fn_with_state(state.clone(), https_only))
+        // Every path, also pages and what needs no session: a page that is shown later would
+        // else have asked for its data too early, and been refused that.
+        .layer(middleware::from_fn(not_ahead_of_a_click))
         // Last, so that it covers the fallback and refused requests too.
         .layer(middleware::from_fn_with_state(is_https, security_headers))
         .with_state(state)
@@ -1149,12 +1210,12 @@ fn in_hex(bytes: &[u8]) -> String {
 
 async fn security_headers(State(is_https): State<bool>, request: Request, next: Next) -> Response {
     let path = request.uri().path();
-    let is_private = path == "/api" || path.starts_with("/api/") || path.starts_with("/auth/");
+    let is_api = path == "/api" || path.starts_with("/api/");
+    let is_private = is_api || path.starts_with("/auth/");
     let policy = match path {
         page::TERMINAL => TERMINAL_POLICY,
         _ => POLICY,
     };
-    let is_finish = path == "/finish";
     let is_for_agents = path == mcp::PATH;
     let mut response = next.run(request).await;
     let mut set = |name: HeaderName, value| {
@@ -1165,16 +1226,24 @@ async fn security_headers(State(is_https): State<bool>, request: Request, next: 
     set(header::CONTENT_SECURITY_POLICY, policy);
     set(header::X_CONTENT_TYPE_OPTIONS, "nosniff");
     set(header::REFERRER_POLICY, "same-origin");
-    if is_finish {
-        // Whoever opened the tab could otherwise bring an address to it at the
-        // moment of a click.
+    // Whoever opened the tab could otherwise lead it elsewhere, or bring another address
+    // to `/finish` at the moment of a click.
+    set(
+        HeaderName::from_static("cross-origin-opener-policy"),
+        "same-origin",
+    );
+    // Browsers may else run it together with pages of other hosts of the same domain.
+    set(HeaderName::from_static("origin-agent-cluster"), "?1");
+    if is_api {
+        // Browsers then keep the answer from other sites' pages altogether, also those that
+        // do not say where a request comes from, which `guard` looks at.
         set(
-            HeaderName::from_static("cross-origin-opener-policy"),
+            HeaderName::from_static("cross-origin-resource-policy"),
             "same-origin",
         );
     }
     if is_https {
-        set(header::STRICT_TRANSPORT_SECURITY, "max-age=31536000");
+        set(header::STRICT_TRANSPORT_SECURITY, ONLY_HTTPS);
     }
     if is_private {
         set(header::CACHE_CONTROL, "no-store");
@@ -1187,12 +1256,28 @@ async fn security_headers(State(is_https): State<bool>, request: Request, next: 
     response
 }
 
-/// If the public URL is https and a trusted proxy says that a request reached
-/// it over plain HTTP, sends a GET or HEAD to the same place at the public URL
-/// and refuses anything else: what that carried has already been sent in the
-/// clear. The health check is answered all the same.
+async fn not_ahead_of_a_click(request: Request, next: Next) -> Response {
+    if !hosts::is_ahead_of_a_click(request.headers()) {
+        return next.run(request).await;
+    }
+    let not_kept = [(header::CACHE_CONTROL, "no-store")];
+    (not_kept, ApiError::Forbidden).into_response()
+}
+
+/// Sends what came over plain HTTP to the public URL. The health check is answered all
+/// the same.
 async fn https_only(State(state): State<AppState>, request: Request, next: Next) -> Response {
-    let public_url = &state.config.public_url;
+    if !came_in_the_clear(&state, &request) || request.uri().path() == "/healthz" {
+        return next.run(request).await;
+    }
+    // Never the request's Host, which is the sender's to choose.
+    let base = state.config.public_url.as_str().trim_end_matches('/');
+    to_https(base, &request)
+}
+
+/// Whether the public URL is https and a trusted proxy says that the request reached it
+/// over plain HTTP.
+pub(crate) fn came_in_the_clear(state: &AppState, request: &Request) -> bool {
     let from_proxy = request.extensions().get().is_some_and(|Peer(peer)| {
         client_address::is_trusted(peer.ip(), &state.config.trusted_proxies)
     });
@@ -1203,18 +1288,19 @@ async fn https_only(State(state): State<AppState>, request: Request, next: Next)
         .iter()
         .flat_map(|value| value.as_bytes().split(|byte| *byte == b','))
         .any(|scheme| scheme.trim_ascii().eq_ignore_ascii_case(b"http"));
-    if !(is_secure(public_url) && from_proxy && is_plain) || request.uri().path() == "/healthz" {
-        return next.run(request).await;
-    }
+    is_secure(&state.config.public_url) && from_proxy && is_plain
+}
+
+/// Sends a GET or HEAD that came over plain HTTP to the same place at `origin`, and
+/// refuses anything else: what that carried has already been sent in the clear.
+pub(crate) fn to_https(origin: &str, request: &Request) -> Response {
     if !matches!(*request.method(), Method::GET | Method::HEAD) {
         return ApiError::Forbidden.into_response();
     }
-    // Never the request's Host, which is the sender's to choose. Anything but
-    // a path could, put after the host, become part of it.
+    // Anything but a path could, put after the host, become part of it.
     let path = request.uri().path_and_query().map(|path| path.as_str());
     let path = path.filter(|path| path.starts_with('/')).unwrap_or("/");
-    let base = public_url.as_str().trim_end_matches('/');
-    Redirect::permanent(&format!("{base}{path}")).into_response()
+    Redirect::permanent(&format!("{origin}{path}")).into_response()
 }
 
 /// Logs, once in every `period`, how many of `what` there were in it, if there

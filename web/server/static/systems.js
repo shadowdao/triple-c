@@ -243,6 +243,7 @@ function addSystem(place, first, heading = null, asked = null) {
   const progress = added(side, "progress", "");
   const hint = added(side, "p", "", "none");
   const terminals = added(side, "div", "", "terminals");
+  const ports = first.has_web_ports ? addPorts(side, first) : null;
 
   const start = addedButton(actions, "Start", "", () => {
     if (isTooSoon(start)) return;
@@ -294,6 +295,9 @@ function addSystem(place, first, heading = null, asked = null) {
     progress.value = Math.max(0, numberOf(system.step, steps) - 1);
     progress.ariaLabel = `${isRebuilding ? "Rebuilding" : "Creating"} ${system.name}`;
     setText(hint, isCreating ? describeTime(system.created_at) : advice(system, !heading));
+
+    // Also of one that is away, or to close them one would have to wait for it.
+    if (ports) ports.hidden = ["creating", "deleting", "failed"].includes(system.state);
 
     // Before it is hidden, which takes the focus from it at once.
     const focused = [start, stop, finish].find((button) => button === document.activeElement);
@@ -689,6 +693,7 @@ const canRun =
   typeof showMyVariables === "function" &&
   typeof showMyNotes === "function" &&
   typeof askForAddress === "function" &&
+  typeof addPorts === "function" &&
   typeof addOverview === "function" &&
   typeof addDevice === "function" &&
   typeof setTitle === "function";

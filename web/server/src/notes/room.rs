@@ -169,7 +169,8 @@ pub(crate) fn busy_or(error: impl Into<ApiError>) -> ApiError {
     }
 }
 
-fn is_passing(cause: &anyhow::Error) -> bool {
+/// Whether the database had no time, or is away.
+pub(crate) fn is_passing(cause: &anyhow::Error) -> bool {
     let mut errors = cause
         .chain()
         .filter_map(|cause| cause.downcast_ref::<sqlx::Error>());
