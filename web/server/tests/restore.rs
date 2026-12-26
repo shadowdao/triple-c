@@ -591,6 +591,40 @@ async fn a_start_that_is_refused_ends_it() {
     site.finish().await;
 }
 
+/// Each time it is asked whether the machine runs, it has turned off again.
+fn turns_off_again(proxmox: &FakeProxmox, starts: usize) {
+    proxmox.on_first(
+        |call| call.contains("/status/current"),
+        move |proxmox, _| {
+            let calls = proxmox.calls();
+            let started = calls.iter().filter(|call| call.contains("/status/start"));
+            if started.count() > starts && proxmox.is_running(FIRST) {
+                proxmox.power_off(FIRST);
+            }
+            turns_off_again(proxmox, starts);
+        },
+    );
+}
+
+/// It is started again a few times, not for ever, and is not said to run.
+#[tokio::test]
+async fn a_machine_that_does_not_stay_on_ends_it() {
+    let (site, system, id) = site().await;
+    let starts = times(&site, 0, "/status/start");
+    turns_off_again(&site.proxmox, starts);
+    let error = failed(goes_back(&site, system, id).await);
+    assert!(error.starts_with(UNCHANGED), "{error}");
+    let tries = times(&site, 0, "/status/start") - starts;
+    assert!((2..=6).contains(&tries), "{tries}");
+    let row = site.row(system).await;
+    assert_eq!(
+        (row.wanted, row.power),
+        (Wanted::Stopped, Some(Power::Stopped))
+    );
+    never_two_moments(&site.proxmox);
+    site.finish().await;
+}
+
 #[tokio::test]
 async fn the_room_is_kept() {
     let short = Duration::from_millis(50);
