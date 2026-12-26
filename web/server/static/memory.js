@@ -745,6 +745,8 @@ function addNoteForm(place, note, teams, mine) {
     try {
       const now = await ask(pathOfNote(note.id));
       if (listing !== mine || !now) return;
+      // It has to be brought back first.
+      if (now.deleted_at) return go(`#note=${encodeURIComponent(note.id)}`, true);
       addNoteForm(place, now, teams, mine).focus();
     } catch (error) {
       if (listing === mine) problem.textContent = `What is saved cannot be loaded: ${error.message}.`;

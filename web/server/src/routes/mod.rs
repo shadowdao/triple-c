@@ -458,6 +458,7 @@ pub fn table() -> Vec<Route> {
         },
         Route {
             object: true,
+            body_limit: JSON_BODY,
             ..route(
                 Method::DELETE,
                 "/api/notes/{id}",
@@ -476,6 +477,7 @@ pub fn table() -> Vec<Route> {
         },
         Route {
             object: true,
+            body_limit: JSON_BODY,
             ..route(
                 Method::POST,
                 "/api/notes/{id}/restore",
@@ -485,6 +487,7 @@ pub fn table() -> Vec<Route> {
         },
         Route {
             object: true,
+            body_limit: JSON_BODY,
             ..route(
                 Method::POST,
                 "/api/notes/{id}/publish",
@@ -494,6 +497,7 @@ pub fn table() -> Vec<Route> {
         },
         Route {
             object: true,
+            body_limit: JSON_BODY,
             ..route(
                 Method::POST,
                 "/api/notes/{id}/decline",
@@ -503,6 +507,7 @@ pub fn table() -> Vec<Route> {
         },
         Route {
             object: true,
+            body_limit: JSON_BODY,
             ..route(
                 Method::DELETE,
                 "/api/notes/{id}/for-good",
@@ -511,12 +516,15 @@ pub fn table() -> Vec<Route> {
             )
         },
         // In no area: a token that manages teams must not delete what people wrote.
-        route(
-            Method::DELETE,
-            "/api/teams/{id}/notes",
-            Access::Admin,
-            delete(notes::delete_all),
-        ),
+        Route {
+            body_limit: JSON_BODY,
+            ..route(
+                Method::DELETE,
+                "/api/teams/{id}/notes",
+                Access::Admin,
+                delete(notes::delete_all),
+            )
+        },
         Route {
             area: Some(Area::Secrets),
             ..route(

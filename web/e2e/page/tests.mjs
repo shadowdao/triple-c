@@ -5298,6 +5298,17 @@ const TESTS = {
     await isAt(page, "Printer");
     await reads(page.locator("#systems"), "Written by you");
 
+    // Somebody deletes it, while another writes.
+    await linkTo(page, "Change").click();
+    await isAt(page, "Change a note");
+    await api("DELETE", `/api/notes/${id}`, { version: 3 });
+    await field(page, "Text").fill("The fourth tray.");
+    await button(page, "Save note").click();
+    await button(page, "Load what is saved").click();
+    await isAt(page, "Printer");
+    await button(page, "Bring it back").click();
+    await linkTo(page, "Change").waitFor();
+
     // What it said before, and back to it.
     await button(page, "Version 1").click();
     await reads(page.locator(".version", { hasText: "Version 1" }), "Out: The first tray.");
