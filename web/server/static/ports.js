@@ -42,7 +42,7 @@ function addPorts(place, { id, name }) {
   const form = added(inside, "form", "", "new-port");
   form.noValidate = true;
   form.hidden = true;
-  const input = addField(form, "Port", "input", "Also one on which nothing listens yet.");
+  const input = addField(form, "Another port", "input", "Also one on which nothing listens yet.");
   input.inputMode = "numeric";
   input.autocomplete = "off";
   input.maxLength = 5;

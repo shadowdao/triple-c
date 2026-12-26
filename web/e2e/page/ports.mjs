@@ -123,7 +123,7 @@ const TESTS = {
     await context.unroute("**/api/systems/*/ports");
     await press(page, "Look again");
     await sees(row(page, 3000), "No address yet.");
-    const input = page.getByLabel("Port", { exact: true });
+    const input = page.getByLabel("Another port", { exact: true });
     for (const wrong of ["", "x", "0", "70000", "1.5"]) {
       await input.fill(wrong);
       await press(page, "Give it an address");
