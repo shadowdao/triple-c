@@ -354,9 +354,14 @@ const TESTS = {
     const heard = await program(3000, app);
     const at = await address(await create("box"), 3000);
     const page = await context.newPage();
-    // Not only the one with the code: also what was loaded on the way.
+    // Nor while the service is asked, which may take a while.
+    let seen = null;
+    way.hold = async ({ method, path }) => {
+      if (method === "POST" && path === "/.triple-c/enter") seen = await page.evaluate(() => location.href);
+    };
     await page.goto(`${at}/.triple-c/open`);
     await isIn(page);
+    check(seen === `${at}/.triple-c/enter`, `on the way it was at ${seen}`);
     await page.evaluate(() => fetch("/from-the-page").then((answer) => answer.text()));
     const secrets = secretsOf(way);
     check(secrets.length === 2 && secrets.every((one) => /^[\w-]{43}$/.test(one)), JSON.stringify(secrets));
