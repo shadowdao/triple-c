@@ -597,14 +597,37 @@ async fn ports_through_both() {
         let machine = websocket(through, "/connect", &[("authorization", &authorization)]).await;
         let machine = Machine::on(machine, fake.agent()).await;
         let (host, port_cookie) = enters(through, system, &cookie).await;
+        let container = containers.name(name);
         checks.push(async move {
-            uses(name, through, &host, &port_cookie).await;
+            tokio::join!(
+                uses(name, through, &host, &port_cookie),
+                asks_whether_clients_are_there(&container),
+            );
             drop(machine);
         });
     }
     futures_util::future::join_all(checks).await;
     drop((containers, service));
     common::drop_test_db(pool).await;
+}
+
+/// Waits until the kernel has a timer to ask a silent client of this proxy whether it is
+/// still there. Nothing else ends the WebSocket of one that has vanished.
+async fn asks_whether_clients_are_there(container: &str) {
+    const KEEPALIVE: &str = "02:";
+    let is_asked = |line: &str| {
+        let fields: Vec<_> = line.split_whitespace().collect();
+        // Its own address with port 443, established, and the timer.
+        fields[1].ends_with(":01BB") && fields[3] == "01" && fields[5].starts_with(KEEPALIVE)
+    };
+    for _ in 0..100 {
+        let connections = docker(&["exec", container, "cat", "/proc/net/tcp"]);
+        if connections.lines().skip(1).any(is_asked) {
+            return;
+        }
+        sleep(Duration::from_millis(100)).await;
+    }
+    panic!("{container} never asks");
 }
 
 /// What runs on the port.

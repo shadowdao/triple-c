@@ -132,7 +132,7 @@ Setting both is an error, and an empty value counts as unset.
 | Variable | Default | Meaning |
 |---|---|---|
 | `TCW_PUBLIC_URL` | required | The address people use: scheme, host and perhaps port, with nothing after them. `https`, except on `localhost` and `127.0.0.1`. |
-| `TCW_DATABASE_URL` | required | PostgreSQL URL. Percent-encode special characters in the password. |
+| `TCW_DATABASE_URL` | required | PostgreSQL URL. Percent-encode special characters in the password. The database must allow the service at least 7 connections: 5 that it opens at the start and keeps, and 2 for jobs. With fewer than 5 it does not start, and the log ends with "pool timed out while waiting for an open connection". |
 | `TCW_OIDC_ISSUER` | required | The provider's issuer, exactly as it names itself. Same `https` rule. |
 | `TCW_OIDC_CLIENT_ID` | required | The client ID. |
 | `TCW_OIDC_CLIENT_SECRET` | required | The client secret. |
@@ -1270,8 +1270,9 @@ bounds that add up to more: they are in `server/src/memory.rs` and `server/src/h
 - **A connection counts until it is closed on both sides**, also a terminal that has ended or a system
   that has connected again. Whoever is told that a WebSocket is over has some seconds to close it too,
   and is then cut off; at once, if a new system of the same user finds no room otherwise. **Whoever takes
-  nothing of an answer for a minute is cut off**, and so is whoever has vanished without a word. A slow client that always takes a little is not, until
-  the 2 and 2 minutes above are over.
+  nothing of an answer for a minute is cut off**, and so is whoever has vanished without
+  a word. At a port the proxy has to notice that, as both [examples](#set-up-web-ports) do. A slow client that
+  always takes a little is not, until the 2 and 2 minutes above are over.
 - A system that has connected must say hello within 10 seconds. Until then it counts as one of the other
   connections: 2 for each credential, 8 for each user and 64 in all. More are told to come again in a
   second. After a restart all 300 systems are back in about 10 seconds, longer over slow connections.
@@ -2127,7 +2128,7 @@ In this order: until the last step, nothing changes for anybody.
 
    ```nginx
    server {
-       listen 443 ssl;
+       listen 443 ssl so_keepalive=30s:10s:3;
        server_name *.triple-c.example.com;
        ssl_certificate     /etc/nginx/tls/triple-c.crt;
        ssl_certificate_key /etc/nginx/tls/triple-c.key;
@@ -2153,6 +2154,10 @@ In this order: until the last step, nothing changes for anybody.
        }
    }
    ```
+
+   `so_keepalive` finds a client that went away without a word, such as a laptop that sleeps, after a minute. Its
+   WebSockets and events would otherwise keep their places for an hour. It stands in this `server` only and holds
+   for the other one too: nginx takes such options once for each address and port.
 
    The service leaves such orders out of the answers itself, as far as it knows them by their names. If another
    proxy of yours obeys headers in answers, such as `X-Sendfile`, switch that off for these names.
