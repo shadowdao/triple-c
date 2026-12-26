@@ -126,7 +126,7 @@ capture-pane)
     [ -e "$D/no-frame" ] || echo ──────────
     [ -s "$D/prompt" ] || echo '❯ '
     sed '1s/^/❯ /; 2,$s/^/  /' "$D/prompt"
-    echo ──────────
+    [ -e "$D/more-below" ] && echo '  2. No' || echo ──────────
     ;;
 load-buffer) cat > "$D/buffer" ;;
 paste-buffer)
@@ -270,6 +270,7 @@ fn nothing_is_done_where_no_message_can_go() {
         ("clock", "", "strange\n", "unknown\n"),
         ("prompt", "mine\n", "idle\n", "draft\n"),
         ("no-frame", "", "idle\n", "draft\n"),
+        ("more-below", "", "idle\n", "draft\n"),
     ] {
         let Some(machine) = Machine::new(states) else {
             return;

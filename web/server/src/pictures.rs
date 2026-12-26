@@ -244,9 +244,16 @@ mod tests {
         let mode = fs::metadata(folder.join(ID)).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o700);
 
+        // Also where there are few.
+        add(&folder.join("ended/day-old"), 25);
+        add(&folder.join("other/young"), 23);
+        assert_eq!(make_room(&folder).0, 0);
+        assert!(!folder.join("ended").exists());
+        assert!(folder.join("other/young").exists());
+        fs::remove_file(folder.join("other/young")).unwrap();
+
         let kept = place.path().join("kept");
         add(&kept, 100);
-        add(&folder.join("ended/day-old"), 25);
         // The path of another file is in its name.
         let evil = format!("evil\n0 {}", kept.to_str().unwrap().replace('/', "_"));
         add(&folder.join("other").join(evil), 23);
@@ -255,7 +262,6 @@ mod tests {
         }
         assert_eq!(make_room(&folder).0, 0);
         assert!(kept.exists());
-        assert!(!folder.join("ended").exists());
         assert!(folder.join(ID).exists(), "the folder it was asked for");
         let left = fs::read_dir(folder.join("other")).unwrap();
         let left: Vec<_> = left.map(|one| one.unwrap().file_name()).collect();

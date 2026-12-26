@@ -7370,9 +7370,13 @@ const TESTS = {
     await gives(page, "paste", "#message", [{ name: "small.png", width: 300, height: 200 }]);
     const small = await arrives(2);
     check(small[0] === 0x89 && String(await looks(small)) === "300,200", "it is another");
+    // Small in bytes, and larger than Claude looks at.
+    await gives(page, "paste", "#message", [{ name: "wide.png", width: 3000, height: 1500 }]);
+    const wide = await looks(await arrives(3));
+    check(String(wide) === "2000,1000", `it is ${wide}`);
     // Taken with the camera on its side, which is only in what goes away.
     await gives(page, "paste", "#message", [{ name: "photo.jpg", width: 300, height: 200, place: "s3cret-place" }]);
-    const photo = await arrives(3);
+    const photo = await arrives(4);
     check(!photo.includes("Exif") && !photo.includes("s3cret-place"), "it says where it was taken");
     check(String(await looks(photo)) === "200,300", `it does not stand upright: ${await looks(photo)}`);
   },

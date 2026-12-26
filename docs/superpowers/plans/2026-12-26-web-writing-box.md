@@ -428,7 +428,7 @@ All cases of the spec's section 2, and:
 
 The whole takes a few minutes. If Claude Code in a new image looks different, this step is what says so.
 
-### 7. [x] README, and a look with real browsers
+### 7. [ ] README (done), and a look with real browsers (open)
 
 **Files:** `web/README.md`.
 

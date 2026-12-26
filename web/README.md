@@ -2433,7 +2433,7 @@ for a new version of Claude Code.
 
 `e2e/writing/run.sh` does the same for the box under a terminal: messages and pictures of many kinds have to arrive as they
 were written, and no question may get what was meant for the prompt. Run it when `server/src/message/say.sh` changes,
-and for each new version of Claude Code. It takes about 7 minutes.
+and for each new version of Claude Code. It takes about 5 minutes.
 
 `e2e/memory/service.sh` tries the shared memory with the real Claude Code: a note is written in one system and
 read in another. It is run by hand too, when `server/src/notes/start.rs` changes or what `/mcp` answers, and for a new version
