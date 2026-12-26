@@ -1,6 +1,6 @@
 # Snapshots of a system: go back to how it was
 
-Status: 2026-12-26, revised the same day after an independent check. The user asked for snapshots on Proxmox and on AWS EC2. The roadmap puts Proxmox first; EC2 comes with the AWS phase. The user decided earlier that an admin can set limits for everybody, for a group and for a person. All other decisions here are **(mine)** and are for them to check.
+Status: checked twice, 2026-12-26. The user asked for snapshots on Proxmox and on AWS EC2. The roadmap puts Proxmox first; EC2 comes with the AWS phase. The user decided earlier that an admin can set limits for everybody, for a group and for a person. All other decisions here are **(mine)** and are for them to check.
 *Read* means read in the source, with a link. *Assumed* means that only a real Proxmox can show it: [What was not tried](#13-what-was-not-tried) lists all of that. Nothing was run.
 
 ## Why
@@ -182,9 +182,14 @@ A system disk of then with a data disk of now can destroy files when it starts. 
 It ends in two ways only:
 
 - A rollback whose good end was seen, in this job or a later one.
-- Proof that nothing was touched: this job set it, made one call only, and Proxmox either refused the call itself or ended its task with a reason that it gives before it locks anything (not the newest, not there, locked by something else). Any other error proves nothing, also if there is no lock: somebody may have removed it.
+- Proof that nothing was touched. The mark was set by this job, it made one call only, and one of these holds:
+  - Proxmox refused the call itself.
+  - The task ended with a reason that Proxmox gives before it locks anything: not the newest, not there, "VM is locked".
+  - The task ended badly, whatever it says, and the VM's settings, read after that and **within 30 seconds of the call**, show no lock. Proxmox writes the lock `rollback` before it touches the first disk, and leaves it after every error from then on. So without it nothing had begun, unless somebody took it away in these seconds.
 
-If a task ended badly without such a reason, and the VM is not locked, the service asks again, up to 4 times. With the lock `rollback` it does not. If neither comes, the job **ends**, and does not wait for an admin. The system is "Failed": "Going back was cut off, so the system is not started: its disks may be of two different moments. An administrator has to look at it first. Then go back again, or delete the system." Both are possible then, and nothing else: no start, no rebuild, no new snapshot, and no deletion of the one that is needed. After a later way back that ends well, the owner starts it.
+After the 30 seconds a missing lock proves nothing: somebody may have removed it. A text about a lock *file* or a storage's lock is never a proof by itself, since both also come after the first disk. The README forbids scripts on the server that remove locks by themselves.
+
+**One task for each request.** The service does not try again by itself after a task that ended badly. If there is no proof, the job **ends**, and does not wait for an admin. The system is "Failed": "Going back was cut off, so the system is not started: its disks may be of two different moments. An administrator has to look at it first. Then go back again, or delete the system." Both are possible then, and nothing else: no start, no rebuild, no new snapshot, and no deletion of the one that is needed. After a later way back that ends well, the owner starts it.
 
 ### What is of the past afterwards, and what is not
 
@@ -272,9 +277,11 @@ Three new kinds of job. Taking and deleting leave the system's state as it is, "
 
 **"Why"** is one of a few sentences of ours: not the newest, no longer there, no room, replication has to run first, the VM is locked. Everything else is "Proxmox refused; the reason is in the service's log." Proxmox's own words name VMIDs and storages, and stay in the log.
 
-**Deleting a broken one.** First without `force`. If that fails and leaves its lock, the row notes it. When an admin has removed the lock and the owner deletes it again, the service sends `force=1`: only for its own row, only after such a failure, and only if the list shows it as unfinished right before. Never for a complete one, and never for a foreign one.
+**Deleting a broken one.** Proxmox's list says what is unfinished about it. `prepare` was never complete, and an ordinary deletion of it would fail and lock the VM: the service sends `force=1` at once, for its own row, if the list says `prepare` right before. `delete` was complete once, and its deletion was cut off: it is deleted in the ordinary way again, which goes on where it stopped. If that keeps failing, an admin removes it with `qm delsnapshot VMID NAME --force`; the README has it. Never `force` for a complete one, and never for a foreign one.
 
-**What the admin sees.** `/api/admin/systems` and the page name the lock (`rollback`, `snapshot` or `snapshot-delete`) and the VMID, and say:
+**If the VM cannot be proven to be the system's any more**, because it was destroyed, lost a tag, or the token may not read it, each of the three jobs looks a few times and then ends: one that was being taken stays as *broken*, other rows stay as they are, and a system that is between stays so. Then the owner can delete the system, and if that fails too, an admin can have it forgotten, both as today.
+
+**What the admin sees.** `/api/admin/systems` and the page name the lock (`rollback`, `snapshot` or `snapshot-delete`), when it was seen, and the VMID. That stays until a later look finds no lock, whatever is done with the system meanwhile. They say:
 
 > Proxmox still has VM 123 locked (`rollback`). This can be right: the service cannot see tasks that others have begun. **First look in Proxmox**, at the VM under *Task History* and at the server's task list, whether a backup, a replication or another task of this VM still runs, and wait for it. Only if none does, unlock it on the server with `qm unlock 123`. Then the owner can try again.
 
@@ -344,6 +351,7 @@ From this follow four rules that cost nothing today. The row has our id, and not
 - Nobody can say how much space one takes.
 - With snapshots there is no rebuild, so also no newer template or image.
 - A VM that Proxmox left locked needs somebody with root on the node. On LVM-thin and volume chains, going back that was cut off may need a repair by hand; the README has it.
+- A system that is between keeps the work since the snapshot on its disks, if nothing was touched after all, but the service cannot know. An admin who has checked both disks can remove the mark; the README has how, and when it is wrong.
 - After an admin has changed the machine's settings in Proxmox, older snapshots cannot be gone back to.
 - **Snapshots that other tools make on ZFS** (`sanoid`, `zfs-auto-snapshot`) are not in Proxmox's list. The rollback is then refused only after the system was switched off, and it is started again. The README tells operators to leave the systems' disks out of such tools.
 
@@ -355,8 +363,8 @@ All of this is read in the source, and has to be seen on a real Proxmox before t
 2. That the guest agent of our template does hold the file systems still, with Docker running.
 3. That a system comes back after the rollback, with its connector, its workspace and the right time.
 4. What a task says that was killed between the two disks, and that a second rollback after `qm unlock` then works.
-5. That deleting an unfinished one fails and locks as read, that `force=1` then works, and what is left.
+5. That `force=1` deletes one that was cut off while being taken, and what is left.
 6. That a token with `VM.Snapshot` on the pool gets all three calls through, and what exactly one without it is told.
-7. The exact words of the refusals that the service recognizes: not the newest, no longer there, no room (ZFS without thin provisioning above all), replication. If one is not recognized, a refused rollback leaves the system between: safe, but a nuisance.
+7. The exact words of the refusals that the service recognizes: not the newest, no longer there, no room (ZFS without thin provisioning above all), replication. If one is not recognized, the lock decides, and only a task that ends more than 30 seconds after the call leaves the system between for nothing.
 8. That the settings of then and of now really are the same for a system that nobody touched, so that going back is not refused for nothing.
 9. That nothing is left on ZFS and on LVM-thin after a system with snapshots was deleted.
