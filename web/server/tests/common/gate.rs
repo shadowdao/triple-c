@@ -753,6 +753,9 @@ struct Made {
     /// The data disk that each VM was first seen with. It never gets another, and
     /// that one is destroyed only with its VM.
     data: BTreeMap<u32, String>,
+    /// The snapshots of which Proxmox said that they were never complete, each with its
+    /// VM.
+    never_complete: BTreeSet<(u32, String)>,
     journal: Journal,
     /// What was not let through, and why.
     refused: Vec<String>,
@@ -822,6 +825,7 @@ impl Gate {
                 vms,
                 gone: BTreeSet::new(),
                 data: BTreeMap::new(),
+                never_complete: BTreeSet::new(),
                 journal,
                 refused: Vec::new(),
             })),
@@ -1030,13 +1034,25 @@ impl Gate {
     }
 
     /// With `force` Proxmox forgets a snapshot also if a disk still has it. That is
-    /// right only for one of which Proxmox says now that it was never complete.
+    /// right only for one of which Proxmox says now that it was never complete, or said
+    /// so here before, and that is being deleted since.
     async fn was_never_complete(&self, vmid: u32, name: &str) -> Result<(), String> {
         let path = format!("nodes/{}/qemu/{vmid}/snapshot", self.rules.node);
         let (status, bytes) = self.ask(&path).await.map_err(|e| e.to_string())?;
         let answer: Value = serde_json::from_slice(&bytes).unwrap_or_default();
         let mut listed = answer["data"].as_array().into_iter().flatten();
-        let is_so = listed.any(|one| one["name"] == name && one["snapstate"] == "prepare");
+        let listed = listed.find(|one| one["name"] == name);
+        let state = listed.and_then(|one| one["snapstate"].as_str());
+        let key = (vmid, name.to_owned());
+        let seen = &mut self.made.lock().unwrap().never_complete;
+        let is_so = match state {
+            Some("prepare") => {
+                seen.insert(key);
+                true
+            }
+            Some("delete") => seen.contains(&key),
+            _ => false,
+        };
         match status.is_success() && is_so {
             true => Ok(()),
             false => Err("nothing says that this snapshot was never complete".into()),

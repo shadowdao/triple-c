@@ -570,8 +570,19 @@ async fn only_snapshots_of_the_service_are_let_through() {
     fake.unlock(7200);
     // That one is not complete says nothing of another.
     refused(&fake, &gate, "DELETE", &forced.replace("abc", "abd"), "").await;
+    // If that is cut off, Proxmox says only that it is being deleted. The gate knows
+    // more, but not of another.
+    fake.cut_next_task_after(0);
+    assert_eq!(call(&gate, "DELETE", &forced, "").await, 200);
+    until(|| fake.is_idle()).await;
+    fake.unlock(7200);
+    assert_eq!(fake.snapshots(7200)[ours]["snapstate"], "delete");
+    refused(&fake, &gate, "DELETE", &forced.replace("abc", "abd"), "").await;
     assert_eq!(call(&gate, "DELETE", &forced, "").await, 200);
     until(|| !has(ours) && fake.is_idle()).await;
+    // Nor of a complete one, whatever it has seen of the name.
+    fake.take_snapshot(7200, ours);
+    refused(&fake, &gate, "DELETE", &forced, "").await;
 }
 
 /// On, a VM takes whatever it has, also what nobody asked for.
