@@ -85,8 +85,11 @@ impl World {
         browser
     }
 
+    /// Also if the test closed the pool.
     pub async fn finish(self) {
-        super::drop_test_db(self.pool).await;
+        let options = (*self.pool.connect_options()).clone();
+        let pool = PgPool::connect_with(options).await.unwrap();
+        super::drop_test_db(pool).await;
     }
 }
 

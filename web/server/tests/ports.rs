@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use sqlx::{Connection, PgPool};
 use triple_c_web::hosts::PortName;
-use triple_c_web::ports::{Admitted, HeldBack, NotAdmitted};
+use triple_c_web::ports::{Admitted, AskedHash, Code, HeldBack, NotAdmitted};
 use url::Url;
 use uuid::Uuid;
 
@@ -301,6 +301,7 @@ async fn the_same_way_for_names_that_do_not_exist() {
     let reply = browser.asks(&name, "/", "document").await;
     assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE);
     assert!(!is_let_in(&reply));
+    world.finish().await;
 }
 
 /// As when a browser opens again what it had open.
@@ -540,10 +541,12 @@ async fn whoever_loses_the_right_is_out() {
         "sign-out",
         "end-sessions",
         "block",
+        "blocked, and the session is still there",
         "disconnect",
         "delete",
         "owner",
         "row of another owner",
+        "session of another",
         "expired",
         "too old",
         "off for the system",
@@ -601,7 +604,11 @@ async fn whoever_loses_the_right_is_out() {
                 .await
             }
             "owner" => drop(to_bob("UPDATE systems SET owner_id = $1").await.unwrap()),
+            "blocked, and the session is still there" => {
+                run(&world.pool, "UPDATE users SET blocked = true").await;
+            }
             "row of another owner" => drop(to_bob("UPDATE ports SET owner_id = $1").await.unwrap()),
+            "session of another" => drop(to_bob("UPDATE sessions SET user_id = $1").await.unwrap()),
             "expired" => {
                 let sql = "UPDATE sessions SET last_seen_at = now() - interval '12 hours'";
                 run(&world.pool, sql).await;
@@ -747,7 +754,9 @@ async fn what_is_open_ends_with_the_right() {
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert!(!ended.is_finished());
     world.close(3000).await;
-    soon(ended).await.unwrap();
+    // Well before the next look, which is 10 seconds after the last.
+    let ended = tokio::time::timeout(TEN_SECONDS / 2, ended).await;
+    ended.expect("it waits for the next look").unwrap();
     assert!(!stays.is_finished());
 
     // Whoever signs out: at the next look.
@@ -769,8 +778,10 @@ async fn what_is_open_ends_if_nobody_can_say_whether_it_may() {
     let start = tokio::time::Instant::now();
     world.state.ports.ended(&world.state, &admitted).await;
     let after = start.elapsed();
+    tokio::time::resume();
     let expected = Duration::from_secs(29)..=Duration::from_secs(31);
     assert!(expected.contains(&after), "{after:?}");
+    world.finish().await;
 }
 
 #[tokio::test]
@@ -1009,6 +1020,20 @@ async fn the_service_knows_which_cookies_are_foreign() {
     odd.insert(header::COOKIE, HeaderValue::from_bytes(b"\xe4=1").unwrap());
     assert!(HeldBack::of(&odd, &Url::parse(ORIGIN).unwrap()).is_err());
 
+    // None of what is secret shows itself.
+    let mut headers = HeaderMap::new();
+    headers.insert(header::COOKIE, HeaderValue::from_static("sso=1"));
+    let url = Url::parse(ORIGIN).unwrap();
+    let shown = format!(
+        "{:?} {:?} {:?} {:?}",
+        HeldBack::of(&headers, &url).unwrap(),
+        Code::parse(TOKEN).unwrap(),
+        AskedHash::parse(TOKEN).unwrap(),
+        triple_c_web::ports::ask(&headers, &url).unwrap(),
+    );
+    let expected = "HeldBack(<redacted>) Code(<redacted>) AskedHash(<redacted>) Asked(<redacted>)";
+    assert_eq!(shown, expected);
+
     // They are noted with the code, and known at each request.
     let world = World::new().await;
     let name = world.open(3000).await;
@@ -1066,6 +1091,7 @@ async fn a_hundred_requests_ask_the_database_once() {
     let reply = browser.asks(&name, "/file", "script").await;
     assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE);
     assert!(!is_let_in(&reply));
+    world.finish().await;
 }
 
 #[tokio::test]
@@ -1082,6 +1108,7 @@ async fn what_is_no_cookie_asks_nobody() {
     assert_eq!(asked.file(NOWHERE).await, StatusCode::SERVICE_UNAVAILABLE);
     let reply = asked.enters(NOWHERE, TOKEN).await;
     assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE);
+    world.finish().await;
 }
 
 #[tokio::test]
@@ -1135,6 +1162,7 @@ async fn strangers_push_nobody_out() {
     }
     world.pool.close().await;
     assert!(is_let_in(&good.asks(&name, "/file", "script").await));
+    world.finish().await;
 }
 
 /// Ports use one connection to it, whatever becomes of that.
@@ -1189,6 +1217,8 @@ async fn a_database_that_hangs_shuts_nobody_else_out() {
         );
         assert!(!reply.headers.contains_key(header::SET_COOKIE));
     }
+    // Nor does the database go on with what nobody waits for any more.
+    wait_for_blocked(&world.pool, held, 0).await;
     lock.commit().await.unwrap();
     soon(async {
         while browser.goes_in(&world.client, &name).await.status != DONE {
