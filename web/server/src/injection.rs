@@ -493,14 +493,12 @@ async fn find_backend(
             false => NO_BACKEND,
         }));
     };
-    if usable.backend.kind == backends::Kind::Bedrock {
-        return Ok(Backend::Gone(BEDROCK_LATER));
-    }
-    match usable.variables(&state.sealer) {
-        Ok(variables) => Ok(Backend::Other {
+    match usable.open(&state.sealer) {
+        Ok(backends::Opened::Variables(variables)) => Ok(Backend::Other {
             name: usable.backend.name,
             variables,
         }),
+        Ok(backends::Opened::Aws(_)) => Ok(Backend::Gone(BEDROCK_LATER)),
         Err(error) => {
             tracing::warn!("a terminal goes without its backend: {error:#}");
             Ok(Backend::Gone(UNREADABLE_BACKEND))

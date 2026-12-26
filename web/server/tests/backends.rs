@@ -5,6 +5,8 @@ use axum::body::Body;
 use axum::http::{header, Method, Request, StatusCode};
 use chrono::Utc;
 use serde_json::{json, Value};
+use triple_c_web::aws::Way;
+use triple_c_web::backends::Opened;
 use triple_c_web::injection::{self, Choice};
 use triple_c_web::terminals::Kind;
 use triple_c_web::{backends, systems};
@@ -1977,5 +1979,36 @@ async fn a_change_without_the_role_field_is_refused() {
     let body = change("ollama", "c", Some(ELSEWHERE));
     let reply = world.change(&world.ann, other.await, body).await;
     assert_eq!(reply.status, StatusCode::NO_CONTENT, "{}", reply.text());
+    world.setup.finish().await;
+}
+
+/// What of it a terminal could get has nothing of the key.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_key_of_aws_becomes_no_variable() {
+    let world = World::new().await;
+    let body = with(bedrock("user", "a"), "role_arn", json!(ROLE));
+    let backend = world.added(&world.ann, body).await;
+    let pool = &world.setup.pool;
+    let open = async || {
+        let ann = world.setup.ann;
+        let found = backends::usable_by(pool, ann, Utc::now(), Some(backend)).await;
+        let usable = found.unwrap().pop().unwrap();
+        usable.open(&world.setup.state.sealer)
+    };
+    let Ok(Opened::Aws(on_aws)) = open().await else {
+        panic!("it is no backend on AWS")
+    };
+    assert!(matches!(on_aws.way(), Way::KeyAndRole(..)));
+    assert_eq!(on_aws.region.as_str(), "eu-central-1");
+    assert!(on_aws.policy().contains(PROFILE));
+    assert!(!format!("{on_aws:?}").contains(AWS_MARKER));
+
+    // Nor does it open for another part of AWS, whatever the row says.
+    let other =
+        "UPDATE backends SET region = 'us-gov-west-1', role_arn = NULL, model = 'anthropic.m'";
+    sqlx::query(other).execute(pool).await.unwrap();
+    let error = format!("{:#}", open().await.err().unwrap());
+    assert!(error.contains("cannot open backend"), "{error}");
+    assert!(!error.contains(AWS_MARKER), "{error}");
     world.setup.finish().await;
 }

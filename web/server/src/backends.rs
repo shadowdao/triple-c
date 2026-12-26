@@ -433,35 +433,133 @@ pub struct Usable {
     sealed: Option<Vec<u8>>,
 }
 
+/// What makes a backend work, opened.
+pub enum Opened {
+    /// The variables that make Claude Code use it, with its key.
+    Variables(Vec<(&'static str, Zeroizing<String>)>),
+    /// Amazon Bedrock. **This stays in the service**, which asks AWS with it for what a
+    /// terminal may have: nobody but [`aws`] can read the secret of an [`AccessKey`].
+    Aws(OnAws),
+}
+
+/// What is needed to ask AWS for credentials for a backend.
+#[derive(Debug)]
+pub struct OnAws {
+    pub region: Region,
+    signs: Signs,
+    models: Vec<aws::Model>,
+}
+
+#[derive(Debug)]
+enum Signs {
+    Key(AccessKey),
+    KeyAndRole(AccessKey, RoleArn),
+    Role(RoleArn),
+}
+
+impl OnAws {
+    pub fn way(&self) -> aws::Way<'_> {
+        match &self.signs {
+            Signs::Key(key) => aws::Way::Key(key),
+            Signs::KeyAndRole(key, role) => aws::Way::KeyAndRole(key, role),
+            Signs::Role(role) => aws::Way::OwnAndRole(role),
+        }
+    }
+
+    /// What the credentials may do: use the models of the backend, and nothing else.
+    pub fn policy(&self) -> String {
+        aws::session_policy(&self.region, &self.models)
+    }
+}
+
 impl Usable {
-    /// The variables that make Claude Code use it, as the desktop app sets them
-    /// in `app/src-tauri/src/docker/workspace_env.rs`. An error names the backend
-    /// by its id alone.
-    pub fn variables(&self, sealer: &Sealer) -> Result<Vec<(&'static str, Zeroizing<String>)>> {
+    /// An error names the backend by its id alone.
+    pub fn open(&self, sealer: &Sealer) -> Result<Opened> {
+        match self.backend.kind {
+            Kind::Bedrock => self.on_aws(sealer).map(Opened::Aws),
+            Kind::OllamaCloud | Kind::Ollama | Kind::Compatible => {
+                self.variables(sealer).map(Opened::Variables)
+            }
+        }
+    }
+
+    fn key(&self, sealer: &Sealer) -> Result<Option<Zeroizing<String>>> {
         let Backend {
             id,
             kind,
             address,
-            model,
-            small_model,
             region,
             ..
         } = &self.backend;
-        let place = place(address, region.as_deref());
-        let key = match &self.sealed {
-            Some(sealed) => {
-                let opened = sealer.open(&context(*id, *kind, place), sealed);
-                let mut opened = opened.with_context(|| format!("cannot open backend {id}"))?;
-                // Without what it says, which can quote the key.
-                String::from_utf8(std::mem::take(&mut *opened))
-                    .map_err(|_| anyhow::anyhow!("the key of backend {id} is no text"))?
-            }
-            None => kind.placeholder().into(),
+        let Some(sealed) = &self.sealed else {
+            return Ok(None);
         };
+        let place = place(address, region.as_deref());
+        let opened = sealer.open(&context(*id, *kind, place), sealed);
+        let mut opened = opened.with_context(|| format!("cannot open backend {id}"))?;
+        // Without what it says, which can quote the key.
+        let key = String::from_utf8(std::mem::take(&mut *opened))
+            .map_err(|_| anyhow::anyhow!("the key of backend {id} is no text"))?;
+        Ok(Some(Zeroizing::new(key)))
+    }
+
+    /// The database keeps what is missing here from being there, and [`Fields::checked`]
+    /// what cannot be read.
+    fn on_aws(&self, sealer: &Sealer) -> Result<OnAws> {
+        let Backend {
+            id,
+            model,
+            small_model,
+            region,
+            role_arn,
+            ..
+        } = &self.backend;
+        let odd = |what: &str| format!("the {what} of backend {id} cannot be used");
+        let region = region.as_deref().and_then(Region::parse);
+        let region = region.with_context(|| odd("region"))?;
+        let role = match role_arn {
+            Some(role) => {
+                let role = RoleArn::parse(role, region.partition());
+                Some(role.with_context(|| odd("role"))?)
+            }
+            None => None,
+        };
+        let key = match self.key(sealer)? {
+            Some(key) => Some(AccessKey::parse(&key).ok().with_context(|| odd("key"))?),
+            None => None,
+        };
+        let signs = match (key, role) {
+            (Some(key), None) => Signs::Key(key),
+            (Some(key), Some(role)) => Signs::KeyAndRole(key, role),
+            (None, Some(role)) => Signs::Role(role),
+            (None, None) => anyhow::bail!(odd("key")),
+        };
+        let models = [Some(model), small_model.as_ref()];
+        let models = models.into_iter().flatten();
+        let models = models.map(|model| aws::Model::parse(model, &region));
+        let models: Option<Vec<_>> = models.collect();
+        Ok(OnAws {
+            models: models.with_context(|| odd("model"))?,
+            region,
+            signs,
+        })
+    }
+
+    /// As the desktop app sets them in `app/src-tauri/src/docker/workspace_env.rs`.
+    fn variables(&self, sealer: &Sealer) -> Result<Vec<(&'static str, Zeroizing<String>)>> {
+        let Backend {
+            kind,
+            address,
+            model,
+            small_model,
+            ..
+        } = &self.backend;
+        let key = self.key(sealer)?;
+        let key = key.unwrap_or_else(|| Zeroizing::new(kind.placeholder().into()));
         let plain = |text: &String| Zeroizing::new(text.clone());
         Ok(vec![
             ("ANTHROPIC_BASE_URL", plain(address)),
-            ("ANTHROPIC_AUTH_TOKEN", Zeroizing::new(key)),
+            ("ANTHROPIC_AUTH_TOKEN", key),
             ("ANTHROPIC_MODEL", plain(model)),
             ("ANTHROPIC_DEFAULT_OPUS_MODEL", plain(model)),
             ("ANTHROPIC_DEFAULT_SONNET_MODEL", plain(model)),
