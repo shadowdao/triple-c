@@ -163,6 +163,11 @@
     }
     if (current !== mine) return;
     if (status === 200 && typeof answer?.to === "string") {
+      // The port's address may take a while to answer. Until then a click on "Sign in", whose
+      // first half has already happened, would lead away from it, with nothing kept to come
+      // back to.
+      isSignedOut = false;
+      say("One moment.");
       keep(TRIES, [...tries(), { name, at: Date.now() }]);
       keep(WAITING, null);
       // This page is not one to go back to.

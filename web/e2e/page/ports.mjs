@@ -501,6 +501,34 @@ const TESTS = {
     await sees(page, "It was asked for /wanted");
   },
 
+  // She has signed in in another window, and comes back with a click on "Sign in". The answer
+  // comes before she lets the button go, and that of the port's address after it.
+  async a_click_on_sign_in_does_not_lead_away_from_the_port({ way, context, create, address }) {
+    await program(3000, app);
+    const at = await address(await create("box"), 3000);
+    const session = await context.cookies(SERVICE);
+    await context.clearCookies();
+    const page = await open(context, `${at}/wanted`);
+    await sees(page, "You are not signed in to Triple-C.");
+    const { x, y, width, height } = await signInAgain(page).boundingBox();
+    await context.addCookies(session);
+    way.asked.length = 0;
+    let release = null;
+    const isHeld = new Promise((done) => (release = done));
+    way.hold = ({ host }) => (at.endsWith(host) ? isHeld : undefined);
+    await page.mouse.move(x + width / 2, y + height / 2);
+    await page.mouse.down();
+    await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+    await until("it is on its way to the port", () => way.asked.some(({ host }) => at.endsWith(host)));
+    await page.mouse.up();
+    // Time for what the click may have begun.
+    await pause(300);
+    const signIns = way.asked.filter(({ path }) => path.startsWith("/auth/"));
+    release();
+    check(signIns.length === 0, "the click led to the sign-in");
+    await sees(page, "It was asked for /wanted");
+  },
+
   // Chromium shows the service's page from its memory here, as it was.
   async going_back_to_the_way_to_a_port_goes_on({ way, context, create, address }) {
     await program(3000, app);

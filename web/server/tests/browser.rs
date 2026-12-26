@@ -495,6 +495,7 @@ at_ports! {
     a_page_that_was_to_be_loaded_ahead_is_whole
     one_tab_can_go_to_many_ports
     a_click_on_sign_in_is_not_lost
+    a_click_on_sign_in_does_not_lead_away_from_the_port
     another_port_in_the_same_tab_takes_the_place_of_the_first
     nothing_stays_of_a_port_that_is_not_there
     going_back_to_the_way_to_a_port_goes_on
