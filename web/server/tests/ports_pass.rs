@@ -965,7 +965,7 @@ async fn silent_answers_give_their_places_back() {
         .await
         .unwrap();
     let mut open = Vec::new();
-    for _ in 0..12 {
+    for _ in 0..6 {
         let answer = site.streams(Method::GET, "/stops", Body::empty()).await;
         let mut body = answer.into_body();
         let first = soon(body.frame()).await.unwrap().unwrap();
@@ -979,7 +979,7 @@ async fn silent_answers_give_their_places_back() {
         _ = &mut next => panic!("there is no stream for it"),
         () = site.passes(Duration::from_secs(90)) => {}
     }
-    assert_eq!(begun.load(SeqCst), 12);
+    assert_eq!(begun.load(SeqCst), 6);
     let (answer, ()) =
         soon(async { tokio::join!(next, site.passes(Duration::from_secs(12))) }).await;
     assert_eq!(answer.status(), StatusCode::OK);
@@ -1026,7 +1026,7 @@ async fn events_come_as_they_are_sent() {
     // They have places of their own, and leave the others.
     let rooms = site.world.state.hub.ports();
     let mut free = Vec::new();
-    for _ in 0..12 {
+    for _ in 0..6 {
         let room = rooms.stream(site.world.ann, false, Duration::ZERO).await;
         free.push(room.unwrap());
     }

@@ -51,25 +51,27 @@ async fn no_stream(rooms: &PortRooms, owner: Uuid, lasts: bool) -> Option<NoPlac
 #[tokio::test(start_paused = true)]
 async fn lasting_ones_leave_room_for_the_others() {
     let rooms = Hub::default().ports();
-    let [ann, bob, eve, dan] = owners();
+    let [ann, bob, eve, dan, fay] = owners();
     let mut lasting = streams(&rooms, ann, true, 12).await;
     // At once: they do not end, so there is nothing to wait for.
     let start = Instant::now();
     let refused = rooms.stream(ann, true, MINUTE).await.err();
     assert_eq!(refused, Some(NoPlace::OfUser));
     assert_eq!(start.elapsed(), Duration::ZERO);
-    let anns = streams(&rooms, ann, false, 12).await;
+    let anns = streams(&rooms, ann, false, 6).await;
     drop(anns);
 
     lasting.extend(streams(&rooms, bob, true, 12).await);
     lasting.extend(streams(&rooms, eve, true, 12).await);
     assert_eq!(no_stream(&rooms, dan, true).await, Some(NoPlace::AtAll));
-    let mut ordinary = streams(&rooms, dan, false, 12).await;
+    let mut ordinary = streams(&rooms, dan, false, 6).await;
     assert_eq!(no_stream(&rooms, dan, false).await, Some(NoPlace::OfUser));
-    ordinary.extend(streams(&rooms, ann, false, 12).await);
-    ordinary.extend(streams(&rooms, bob, false, 4).await);
+    for owner in [ann, bob, eve] {
+        ordinary.extend(streams(&rooms, owner, false, 6).await);
+    }
+    ordinary.extend(streams(&rooms, fay, false, 4).await);
     // 64 in all.
-    assert_eq!(no_stream(&rooms, bob, false).await, Some(NoPlace::AtAll));
+    assert_eq!(no_stream(&rooms, fay, false).await, Some(NoPlace::AtAll));
     drop((lasting, ordinary));
     streams(&rooms, dan, true, 12).await;
 }
@@ -78,7 +80,7 @@ async fn lasting_ones_leave_room_for_the_others() {
 async fn an_answer_that_turns_out_to_last_changes_its_place() {
     let rooms = Hub::default().ports();
     let [ann, bob, eve, dan] = owners();
-    let anns = streams(&rooms, ann, false, 12).await;
+    let anns = streams(&rooms, ann, false, 6).await;
     assert_eq!(no_stream(&rooms, ann, false).await, Some(NoPlace::OfUser));
     // Another has it too: that of the stream itself.
     let first = anns[0].clone();
@@ -110,7 +112,7 @@ async fn an_answer_that_turns_out_to_last_changes_its_place() {
 async fn who_waits_for_a_stream_gets_the_next_one() {
     let rooms = Hub::default().ports();
     let [ann] = owners();
-    let mut taken = streams(&rooms, ann, false, 12).await;
+    let mut taken = streams(&rooms, ann, false, 6).await;
     let (served, mut order) = tokio::sync::mpsc::unbounded_channel();
     for number in 0..5 {
         let (rooms, served) = (rooms.clone(), served.clone());
@@ -144,23 +146,23 @@ async fn who_waits_for_a_stream_gets_the_next_one() {
     waits.abort();
     let _ = waits.await;
     drop((kept, taken));
-    streams(&rooms, ann, false, 12).await;
+    streams(&rooms, ann, false, 6).await;
 }
 
 /// With places of one's own, and none in all: it is the same time that is left.
 #[tokio::test(start_paused = true)]
 async fn nobody_waits_longer_than_they_said() {
     let rooms = Hub::default().ports();
-    let others: [_; 6] = owners();
+    let others: [_; 11] = owners();
     let mut taken = Vec::new();
-    for other in &others[..5] {
-        taken.extend(streams(&rooms, *other, false, 12).await);
+    for other in &others[..10] {
+        taken.extend(streams(&rooms, *other, false, 6).await);
     }
-    taken.extend(streams(&rooms, others[5], false, 4).await);
-    let own = streams(&rooms, others[5], false, 0).await;
+    taken.extend(streams(&rooms, others[10], false, 4).await);
+    let own = streams(&rooms, others[10], false, 0).await;
     let start = Instant::now();
     for lasts in [false, true] {
-        let refused = rooms.stream(others[5], lasts, MINUTE).await.err();
+        let refused = rooms.stream(others[10], lasts, MINUTE).await.err();
         assert_eq!(refused, Some(NoPlace::AtAll));
     }
     assert_eq!(start.elapsed().as_secs(), 120);
@@ -174,7 +176,7 @@ async fn nobody_waits_longer_than_they_said() {
     tokio::time::sleep(Duration::from_secs(40)).await;
     // Somebody else is first for it.
     let first = tokio::spawn({
-        let (rooms, owner) = (rooms.clone(), others[5]);
+        let (rooms, owner) = (rooms.clone(), others[10]);
         async move { rooms.stream(owner, false, MINUTE).await }
     });
     tokio::time::sleep(Duration::from_millis(1)).await;
@@ -241,7 +243,7 @@ async fn streams_that_are_ending_count() {
     let rooms = hub.ports();
     let [ann] = owners();
     let (client, live, connector) = stuck(&hub, ann);
-    for room in streams(&rooms, ann, false, 12).await {
+    for room in streams(&rooms, ann, false, 6).await {
         let dialing = client.dial_in(room, 3000, Loopback::V4, MINUTE);
         // Nobody answers, and whoever asked gives up.
         let gone = timeout(Duration::from_millis(10), dialing).await;
@@ -255,7 +257,7 @@ async fn streams_that_are_ending_count() {
     let start = Instant::now();
     let next = rooms.stream(ann, false, 2 * MINUTE).await;
     assert!(next.is_ok(), "{:?}", start.elapsed());
-    streams(&rooms, ann, false, 11).await;
+    streams(&rooms, ann, false, 5).await;
     drop((live, connector));
 }
 

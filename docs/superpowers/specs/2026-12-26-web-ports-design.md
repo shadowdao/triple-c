@@ -153,7 +153,7 @@ Two `Host` headers, or an absolute address in the request line with another host
 - **Bodies** stream both ways with no limit on their size. Each piece waits until the other side takes it.
 - **Server-sent events and WebSockets** may be silent for an hour. The service cuts ordinary connections after 2 minutes (`serve.rs:45,485`); those of ports leave that rule once they are let in. After an upgrade bytes are copied and not looked at.
 - **A program has 2 minutes** until its answer begins: the first page of a dev server is compiled then. They begin anew with each piece of the request's body that is passed on, or a long upload would be cut off.
-- **An ordinary answer in which nothing passes for 2 minutes ends;** the hour is for lasting ones alone. Otherwise 12 long polls in one tab would shut a person out of their other ports for that hour. A hostile page can still do it with answers that drip, to its own owner's ports only, until its tab or port is closed.
+- **An ordinary answer in which nothing passes for 2 minutes ends;** the hour is for lasting ones alone. Otherwise 6 long polls in one tab would shut a person out of their other ports for that hour. A hostile page can still do it with answers that drip, to its own owner's ports only, until its tab or port is closed.
 - **HTTP/1.1** towards the program. Browsers may speak HTTP/2 to the proxy.
 - The service's own pages here (not connected, nothing listens, too much open) are fixed texts without a script.
 
@@ -213,18 +213,18 @@ A quarter for fragmentation comes on the heap, as everywhere:
 |---|---|---|
 | With a stream, in all | 64 | the memory |
 | of those, lasting ones: WebSockets, and events (`text/event-stream`) | 36 | the other 28 are always for ordinary requests, which are short |
-| for each person | 12 ordinary and 12 lasting | every open tab of a dev server keeps one for ever. In one pool ten tabs would leave nothing to load a page with |
+| for each person | 6 ordinary (12 before it was measured) and 12 lasting | every open tab of a dev server keeps one for ever. In one pool ten tabs would leave nothing to load a page with |
 | There at once, with those that wait for a stream | 200, 112 for each person | a browser sends up to 100 at once over HTTP/2, and 12 lasting |
 | Not let in yet, or waiting for one of those 112 | 32, up to 30 seconds | see below |
 | Wait for a stream | 2 minutes, then 503 | the first requests may wait for a compiler |
 | Open ports for each system | 20 | |
 
-A system has one owner, so no limit for each system is needed until ports are shared; 40 of the 64 places on its connection (`mux`, `MAX_STREAMS`) are left for terminals and calls.
+A system has one owner, so no limit for each system is needed until ports are shared; 46 of the 64 places on its connection (`mux`, `MAX_STREAMS`) are left for terminals and calls.
 
 **Two cases that have to work:**
 
-- *A Vite page of 400 files over HTTP/2.* The browser has 100 on their way, all fit, 12 at a time have a stream. At 50 ms each that is under 2 seconds. None is refused.
-- *A browser that starts again with ten tabs of one port.* Ten ways through `/port` at once, ten `ask` cookies, ten codes, ten rows; whichever cookie the browser keeps is good. Then ten WebSockets, and 12 streams for the files. A thirteenth tab works, without hot reload (*read* in Vite's client: it writes an error and goes on if the first connection fails).
+- *A Vite page of 400 files over HTTP/2.* The browser has 100 on their way, all fit, 6 at a time have a stream. At 50 ms each that is about 3 seconds. None is refused.
+- *A browser that starts again with ten tabs of one port.* Ten ways through `/port` at once, ten `ask` cookies, ten codes, ten rows; whichever cookie the browser keeps is good. Then ten WebSockets, and 6 streams for the files. A thirteenth tab works, without hot reload (*read* in Vite's client: it writes an error and goes on if the first connection fails).
 
 **Apart from everything else:**
 
@@ -233,9 +233,11 @@ A system has one owner, so no limit for each system is needed until ports are sh
 - At most 1 question of ports is in the database, which has 5 connections in all; all requests with the same cookie share its answer.
 - The 32 connections of an address hold for whoever is not known by such a cookie.
 - After a restart of the service, or an hour of silence, nobody is known. A page that is loaded anew does not notice, since its first request comes alone. One that is open and asks for more than 32 files at once gets 503 for the rest.
-- Three people can take all 64 streams, and two all 200 requests and the 32 that wait. That harms ports only, and the README says so.
+- Five people can take all 64 streams, three all lasting ones, and two all 200 requests and the 32 that wait. That harms ports only, and the README says so.
 
-**On the shared connection** yamux takes turns: a terminal's output waits behind at most one frame of 16 KiB for each stream that sends: 192 KiB for 12 downloads, 384 KiB if all lasting ones send too, and what the buffers hold. At 2 MiB a second that is 0.1 and 0.2 s (*calculated*). Task 6 measures it. If a key's echo then takes more than 250 ms in the median, 12 becomes 6. A slow uplink stays slow: at 200 KiB/s it is a second.
+**On the shared connection** yamux takes turns: a terminal's output waits behind at most one frame of 16 KiB for each stream that sends: 192 KiB for 12 downloads, 384 KiB if all lasting ones send too, and what the buffers hold. At 2 MiB a second that is 0.1 and 0.2 s (*calculated*). The rule was: if a key's echo takes more than 250 ms in the median, 12 becomes 6.
+
+**Measured** in task 6, with 50 ms of delay: 252, 353 and 353 ms with 12, so it is 6 now. **With 6 it is 171, 244 and three times 270 ms: better, and not surely below 250.** One short round with 1, 3, 6 and 12 downloads gave 97, 146, 171 and 235 ms. The calculation left out the connector's own send buffer, 256 KiB that Linux doubles (`connector/src/link.rs`, `SEND_BUFFER`): 468 KiB were waiting on the slowed line. Less in it that is not yet sent (`TCP_NOTSENT_LOWAT`) should help more than fewer streams (*not tried*), but that is a change of the connector, which this plan leaves out. The price of 6 is a slower page over a slow line: 300 files took 5.8 s and not 4. At 200 KiB/s the echo takes 2.6 s, and 3.3 to 3.6 with 12.
 
 ## 7. Page, API, log, setting
 

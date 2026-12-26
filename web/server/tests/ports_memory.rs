@@ -208,7 +208,7 @@ async fn what_ports_hold_is_what_is_counted() {
 }
 
 async fn a_port_connection_holds_what_is_counted(other: &Handle, is_websocket: bool) {
-    const COUNT: usize = 12;
+    let count = if is_websocket { 12 } else { 6 };
     BEGUN.store(0, Relaxed);
     let world = World::new().await;
     let begins = match is_websocket {
@@ -232,16 +232,16 @@ async fn a_port_connection_holds_what_is_counted(other: &Handle, is_websocket: b
     let method = if is_websocket { "GET /" } else { "POST /" };
     let head = browser.head(&name, method, &format!("{more}{}", large(24 * KIB)));
     let before = settled().await;
-    let browsers: Vec<_> = (0..COUNT)
+    let browsers: Vec<_> = (0..count)
         .map(|_| other.spawn(floods(served.address, head.clone())))
         .collect();
     // Once every one of them has a stream.
-    until(|| BEGUN.load(Relaxed) == COUNT).await;
+    until(|| BEGUN.load(Relaxed) == count).await;
     let held = settled().await;
     let rooms = world.state.hub.ports();
     let another = rooms.stream(world.ann, is_websocket, Duration::ZERO).await;
     assert!(another.is_err(), "some of them are gone");
-    let each = (held - before) / COUNT;
+    let each = (held - before) / count;
     eprintln!(
         "a port connection: {} KiB, a WebSocket: {is_websocket}",
         each / KIB
