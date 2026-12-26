@@ -1119,7 +1119,19 @@ impl FakeProxmox {
         if let Some((what, number)) = first {
             what(self, number);
         }
-        let (number, how, is_lasting, answer, meanwhile) = {
+        let meanwhile = {
+            let mut state = self.lock();
+            let number = state.calls.len() + 1;
+            match state.is_away() {
+                true => None,
+                false => state.meanwhile.remove(&number),
+            }
+        };
+        if let Some(meanwhile) = meanwhile {
+            meanwhile(self);
+        }
+        // Counted and carried out at once: whoever sees the call sees what it did.
+        let (number, how, result) = {
             let mut state = self.lock();
             if state.is_away() {
                 return gone();
@@ -1128,7 +1140,6 @@ impl FakeProxmox {
             let number = state.calls.len();
             let from = state.fail_from.filter(|(from, _)| number >= *from);
             let how = state.failures.get(&number).copied();
-            let meanwhile = state.meanwhile.remove(&number);
             let is_lasting = how.is_none();
             let mut how = how.or(from.map(|(_, how)| how));
             if let Some((_, time)) = state.lose_answer_to.filter(|(t, _)| call.contains(t)) {
@@ -1144,44 +1155,41 @@ impl FakeProxmox {
             if state.node_is_dead && path.starts_with(&format!("/nodes/{NODE}/")) {
                 how = Some(How::Refuse(595));
             }
-            (number, how, is_lasting, state.answer.clone(), meanwhile)
+            if let Some(answer) = state.answer.clone() {
+                drop(state);
+                return Ok(answer(&Seen {
+                    call,
+                    headers: head.headers,
+                    body: String::from_utf8_lossy(&body).into(),
+                }));
+            }
+            if let Some(How::Away(time)) = how {
+                state.away_until = Some(Instant::now() + time);
+                return gone();
+            }
+            if let Some(How::Refuse(status)) = how {
+                return Ok(refusal(Refusal(status, "refused by the test".into())));
+            }
+            let expected = format!("PVEAPIToken={API_TOKEN}");
+            if head
+                .headers
+                .get(header::AUTHORIZATION)
+                .map(|v| v.as_bytes())
+                != Some(expected.as_bytes())
+            {
+                return Ok(refusal(Refusal(401, "invalid token value!".into())));
+            }
+            // Proxmox would take these from the URL, where they would be logged.
+            let is_change = matches!(head.method, Method::POST | Method::PUT);
+            assert!(!is_change || query.is_empty(), "in the URL: {call}");
+            if head.method == Method::DELETE && !body.is_empty() {
+                let message = "Unexpected content for method 'DELETE'";
+                return Ok(refusal(Refusal(501, message.into())));
+            }
+            let result = self.act(&mut state, &head.method, &path, parameters, how, is_lasting);
+            state.look_after(&call);
+            (number, how, result)
         };
-        if let Some(meanwhile) = meanwhile {
-            meanwhile(self);
-        }
-        if let Some(answer) = answer {
-            return Ok(answer(&Seen {
-                call,
-                headers: head.headers,
-                body: String::from_utf8_lossy(&body).into(),
-            }));
-        }
-        if let Some(How::Away(time)) = how {
-            self.lock().away_until = Some(Instant::now() + time);
-            return gone();
-        }
-        if let Some(How::Refuse(status)) = how {
-            return Ok(refusal(Refusal(status, "refused by the test".into())));
-        }
-        let expected = format!("PVEAPIToken={API_TOKEN}");
-        if head
-            .headers
-            .get(header::AUTHORIZATION)
-            .map(|v| v.as_bytes())
-            != Some(expected.as_bytes())
-        {
-            return Ok(refusal(Refusal(401, "invalid token value!".into())));
-        }
-        // Proxmox would take these from the URL, where they would be logged.
-        let is_change = matches!(head.method, Method::POST | Method::PUT);
-        assert!(!is_change || query.is_empty(), "in the URL: {call}");
-        if head.method == Method::DELETE && !body.is_empty() {
-            let message = "Unexpected content for method 'DELETE'";
-            return Ok(refusal(Refusal(501, message.into())));
-        }
-
-        let result = self.act(&head.method, &path, parameters, how, is_lasting);
-        self.lock().look_after(&call);
         if let Some(How::Late(time)) = how {
             tokio::time::sleep(time).await;
         }
@@ -1202,13 +1210,13 @@ impl FakeProxmox {
 
     fn act(
         &self,
+        state: &mut State,
         method: &Method,
         path: &str,
         parameters: Parameters,
         how: Option<How>,
         is_lasting: bool,
     ) -> Result<Value, Refusal> {
-        let mut state = self.lock();
         let parts: Vec<&str> = path.split('/').skip(1).collect();
         let done = state.call(method, &parts, parameters)?;
         let (kind, vmid, locks, effects) = match done {
