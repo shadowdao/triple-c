@@ -48,6 +48,8 @@ const ASKED: &str = "asked";
 const LOCK: &str = "lock";
 /// How often a VM was not proven to be ours, at the end.
 const UNPROVEN: &str = "unproven";
+/// Since when Proxmox has not answered.
+const SILENT: &str = "an answer";
 
 /// The locks that only a snapshot leaves, if it was cut off.
 const LOCKS: [&str; 3] = ["snapshot", "snapshot-delete", "rollback"];
@@ -64,6 +66,10 @@ const LEFT: &str = "Proxmox is still busy with another snapshot of the machine, 
                     it. An administrator has to look at the machine; then try again.";
 const NOT_COMPLETE: &str = "The snapshot was cut off, so it is not complete. An administrator has \
                             to look at the machine; then delete the snapshot.";
+/// What was asked for may be done or not, or be done later.
+const NO_ANSWER: &str =
+    "Proxmox has not answered for a long time, so it is not known whether that \
+                         was done. Look at the snapshots again when the platform is back.";
 const NOT_DELETED: &str = "It could not be deleted. An administrator has to look at the machine; \
                            then delete it again.";
 
@@ -74,8 +80,8 @@ pub(super) fn first(phase: Phase) -> &'static str {
     }
 }
 
-/// Only the first step has one. The others know whether a task is still running, and end
-/// by themselves.
+/// Only the first step has one. The others know whether a task is still running, however
+/// long that takes, and end by themselves: see [`MachineWork::ends_without_answers`].
 pub(super) fn limit(job: &Job, timing: &MachineTiming) -> Option<Duration> {
     (job.step == PREPARE).then(|| prepare_limit(timing))
 }
@@ -116,6 +122,26 @@ pub(super) fn id(job: &Job) -> Result<SnapshotId, StepError> {
     id.ok_or_else(|| StepError::Fail("the job does not say which snapshot".into()))
 }
 
+fn silence() -> String {
+    format!("waits for {SILENT}")
+}
+
+fn is_silence(error: NotOurs) -> bool {
+    matches!(error, NotOurs::Pve(error) if error.is_transient())
+}
+
+/// Whether [`refused`] gives this as the reason because there was no answer. While a task
+/// runs, or this service has trouble of its own, there is another one.
+fn is_no_answer(reason: &str) -> bool {
+    let without = [PveError::Unreachable, PveError::TimedOut];
+    let without = without
+        .into_iter()
+        .chain((595..=599).map(PveError::Refused));
+    without
+        .filter(|error| error.is_transient())
+        .any(|error| error.to_string() == reason)
+}
+
 /// What the owner is told of a call that did not do what it should.
 fn refusal(kind: JobKind, end: End) -> StepError {
     let why = match end {
@@ -133,11 +159,38 @@ impl MachineWork {
     pub(super) async fn snapshot(&self, job: &mut Running) -> Tried {
         match job.step.as_str() {
             PREPARE => self.prepare_snapshot(job).await,
-            TAKE => self.take_snapshot(job).await,
-            DROP => self.drop_snapshot(job).await,
+            TAKE => {
+                let tried = self.take_snapshot(job).await;
+                self.ends_without_answers(job, tried).await
+            }
+            DROP => {
+                let tried = self.drop_snapshot(job).await;
+                self.ends_without_answers(job, tried).await
+            }
             TIDY => self.tidy_snapshot(job).await,
             step => Err(StepError::Fail(format!("there is no step \"{step}\""))),
         }
+    }
+
+    /// Proxmox may be gone for good, and as long as there is a job the system can be neither
+    /// deleted nor forgotten. Only the time without an answer counts, not that in which a
+    /// task is known to run.
+    async fn ends_without_answers(&self, job: &mut Running, tried: Tried) -> Tried {
+        let is_silent = matches!(&tried, Err(StepError::Retry(reason)) if is_no_answer(reason));
+        if !is_silent {
+            if tried.is_err() && noted::<serde_json::Value>(job, &silence()).is_some() {
+                forget(job, &silence());
+                // The error would forget that.
+                job.save().await?;
+            }
+            return tried;
+        }
+        if waited(job, SILENT) >= self.state().machine_timing.lock {
+            return Err(StepError::Fail(NO_ANSWER.into()));
+        }
+        // The error would forget since when.
+        job.save().await?;
+        tried
     }
 
     /// Changes nothing at Proxmox, and asks for all that would be in the way.
@@ -346,8 +399,9 @@ impl MachineWork {
         job: &mut Running,
         call: impl Future<Output = Result<Upid, NotOurs>>,
     ) -> Result<(), StepError> {
+        let before = asked(job);
         let mut asked = Asked {
-            calls: asked(job).calls + 1,
+            calls: before.calls + 1,
             at: Some(Utc::now()),
             ..Asked::default()
         };
@@ -357,11 +411,13 @@ impl MachineWork {
         match call.await {
             Ok(task) => asked.upid = Some(task),
             Err(NotOurs::Pve(error)) if is_answer(error.into()) => asked.was_refused = true,
-            // It was not made. Or nobody knows, and then the next try looks.
+            // Nobody knows, and then the next try looks.
+            Err(error @ NotOurs::Pve(_)) => return Err(refused(job, error).await),
+            // The VM was not proven to be ours right before it, so it was not made.
             Err(error) => {
-                if is_answer(error) {
-                    job.answered();
-                }
+                job.answered();
+                note(job, ASKED, &before);
+                job.save().await?;
                 return Err(refused(job, error).await);
             }
         }
@@ -398,7 +454,8 @@ impl MachineWork {
     }
 
     /// Makes the row say what there is, also if the VM is locked. It never fails, and does
-    /// not look for tasks: one that is still being taken may be shown as broken.
+    /// not look for tasks: one that is still being taken may be shown as broken. Without an
+    /// answer it ends after a while, as if the VM could not be proven to be ours.
     async fn tidy_snapshot(&self, job: &mut Running) -> Tried {
         let id = id(job)?;
         let is_new = job.kind == JobKind::Snapshot;
@@ -434,11 +491,13 @@ impl MachineWork {
         };
         let listed = match found {
             Ok(all) => Some(all.find(&id.name()).cloned()),
-            Err(NotOurs::Pve(error)) if error.is_transient() => {
+            Err(NotOurs::Pve(error))
+                if error.is_transient() && job.step_age() < self.state().machine_timing.lock =>
+            {
                 return Err(StepError::Retry(error.to_string()))
             }
             // A listing can be wrong for a moment.
-            Err(error) if !is_enough(job, UNPROVEN).await? => {
+            Err(error) if !is_silence(error) && !is_enough(job, UNPROVEN).await? => {
                 return Err(StepError::Retry(error.to_string()))
             }
             Err(_) => None,

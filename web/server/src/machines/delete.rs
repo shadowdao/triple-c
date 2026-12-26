@@ -58,7 +58,8 @@ pub(super) fn limit(_: &Job) -> Option<Duration> {
 }
 
 /// Whether an admin may have the system forgotten, with whatever VM it has, or
-/// why not: if its deletion has failed and only stops and set-ups came after it.
+/// why not: if its deletion has failed and only stops, set-ups and work on snapshots came
+/// after it, none of which makes the VM any more this system's.
 /// Or if one is unfinished, in any step, while Proxmox `is_away`: it may be gone
 /// for good. **That deletion is given up here**, and so is a stop that nobody
 /// but the service asked for. Whoever runs it finds that it is not theirs any
@@ -81,7 +82,7 @@ pub(crate) async fn may_be_forgotten(
         let may: Option<bool> = sqlx::query_scalar(
             "SELECT kind = 'delete' AND state = 'failed'
              FROM jobs WHERE system_id = $1 AND finished_at IS NOT NULL
-                 AND kind NOT IN ('stop', 'setup')
+                 AND kind NOT IN ('stop', 'setup', 'snapshot', 'restore', 'drop_snapshot')
              ORDER BY finished_at DESC LIMIT 1",
         )
         .bind(system)

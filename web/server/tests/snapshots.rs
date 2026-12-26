@@ -6,6 +6,7 @@ use axum::http::{Method, StatusCode};
 use serde_json::{json, Value};
 use sqlx::PgPool;
 use triple_c_web::machines::Wanted;
+use triple_c_web::proxmox::PROOF_VALID;
 use triple_c_web::snapshots::{self, SnapshotId, SnapshotState};
 use triple_c_web::systems::SystemId;
 use uuid::Uuid;
@@ -18,7 +19,7 @@ use common::enrol::add_system;
 use common::jobs::ended;
 use common::machine::until;
 use common::managed::{self, does, done, until_it_waits, until_shown, Does};
-use common::proxmox::{Snaps, FIRST, POOL, STORAGE};
+use common::proxmox::{How, Snaps, FIRST, POOL, STORAGE};
 use common::snapshots::{
     add_row, admins, asked, asks_to_take, drop_as, drops, entries, failed, name, path, rows,
     states, take_as, taken, takes, there, to_the_end,
@@ -592,5 +593,97 @@ async fn one_that_comes_while_the_job_ends_is_not_forgotten() {
     let states = states(&site, system).await;
     assert_eq!(states.len(), 1);
     assert_eq!(states[0].0, id);
+    site.finish().await;
+}
+
+/// The job gives up, though its task ends well: it is there and can be gone back to. Also
+/// if Proxmox does not answer the one question about that at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_that_is_complete_when_the_job_gives_up_is_ready() {
+    for is_silent in [false, true] {
+        let site = Site::new().await;
+        let system = site.created("box").await;
+        site.proxmox.on_first(
+            |call| call.contains("/snapshot description="),
+            move |proxmox, _| {
+                proxmox.refuse("/tasks/UPID", 1_000_000);
+                proxmox.on_first(
+                    |call| call.starts_with("GET ") && call.trim_end().ends_with("/snapshot"),
+                    move |proxmox, n| {
+                        if is_silent {
+                            proxmox.fail(n, How::Refuse(595));
+                        }
+                        proxmox.meanwhile(n, |proxmox| {
+                            let start = std::time::Instant::now();
+                            tokio::task::block_in_place(|| {
+                                while !proxmox.is_idle()
+                                    && start.elapsed() < Duration::from_secs(30)
+                                {
+                                    std::thread::sleep(Duration::from_millis(1));
+                                }
+                            });
+                        });
+                    },
+                );
+            },
+        );
+        let (id, ended) = takes(&site, system).await;
+        failed(ended);
+        let ready = [(id, SnapshotState::Ready)];
+        assert_eq!(states(&site, system).await, ready, "{is_silent}");
+        site.finish().await;
+    }
+}
+
+/// It would keep a disk that is not the system's, or not as it is to be.
+#[tokio::test]
+async fn none_is_taken_of_a_vm_with_other_disks() {
+    let site = Site::new().await;
+    let system = site.created("box").await;
+    let foreign = format!("{STORAGE}:vm-{FIRST}-disk-7,size=1G");
+    site.proxmox.set(FIRST, "scsi2", &foreign);
+    assert_not_begun(&site, system, "left alone").await;
+    let unknown = admins(&site).await["unknown_disks"].to_string();
+    assert!(unknown.contains("scsi2"), "{unknown}");
+    site.proxmox.unset(FIRST, "scsi2");
+
+    let disk = site.proxmox.config(FIRST)["scsi1"].clone();
+    site.proxmox
+        .set_pending(FIRST, "scsi1", &format!("{disk},ssd=1"));
+    assert_not_begun(&site, system, "left alone").await;
+    site.finish().await;
+}
+
+/// How full a storage is only some tokens may ask. That is no reason to take none.
+#[tokio::test]
+async fn a_storage_that_the_token_may_not_ask_about_is_no_obstacle() {
+    let site = Site::new().await;
+    let system = site.created("box").await;
+    let path = format!("/storage/{STORAGE}");
+    for right in ["Datastore.Audit", "Datastore.AllocateSpace"] {
+        site.proxmox.revoke(&path, right);
+    }
+    taken(&site, system).await;
+    site.finish().await;
+}
+
+/// The last answer before it took so long that the VM may be somebody else's by now, so
+/// nothing was asked for. Then there is no row either.
+#[tokio::test]
+async fn a_call_that_was_not_made_is_not_counted() {
+    let site = Site::new().await;
+    let system = site.created("box").await;
+    let before = site.proxmox.calls().len();
+    asks_to_take(&site, system).await;
+    let lists = |call: &str| call.starts_with("GET ") && call.trim_end().ends_with("/snapshot");
+    site.proxmox.on_first(lists, move |proxmox, _| {
+        proxmox.on_first(lists, |proxmox, n| {
+            proxmox.fail(n, How::Late(PROOF_VALID + Duration::from_millis(500)));
+            proxmox.meanwhile(n, |proxmox| proxmox.set(FIRST, "tags", "triple-c"));
+        });
+    });
+    failed(to_the_end(&site, system).await);
+    assert_eq!(asked(&site, before), [""; 0]);
+    assert_eq!(rows(&site, system).await, []);
     site.finish().await;
 }
