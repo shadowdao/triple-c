@@ -103,8 +103,8 @@ pub const MOST_PORT_WAITING: usize = 32;
 /// and that their connection has not forgotten yet. They are none of [`MOST_STREAMS`].
 pub const MOST_PORT_STREAMS: usize = 64;
 /// How many of one user's can be for ordinary requests. Each that sends delays the terminals
-/// of its system: a key was echoed after 353 ms in the median with 12 of them over 2 MiB a
-/// second, and after 270 with 6. Much of the rest waits in the connector's send buffer.
+/// of its system: in most rounds a key was echoed after 353 ms with 12 of them over 2 MiB
+/// a second, and after 270 with 6. Much of the rest waits in the connector's send buffer.
 pub const MOST_PORT_STREAMS_PER_USER: usize = 6;
 /// How many of all streams can be for what lasts: WebSockets, and events. The others are
 /// kept for ordinary requests, which are short.
