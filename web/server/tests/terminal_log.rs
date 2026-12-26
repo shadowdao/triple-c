@@ -1,6 +1,7 @@
 //! That nothing of a terminal is in the log, whatever is logged. In a test
 //! binary of its own, which has the whole process's log to itself.
 
+use axum::body::Body;
 use axum::http::Method;
 use serde_json::json;
 use tracing_subscriber::util::SubscriberInitExt;
@@ -10,6 +11,7 @@ use uuid::Uuid;
 mod common;
 
 use common::log::Log;
+use common::send;
 use common::terminals::Setup;
 
 #[tokio::test(flavor = "multi_thread")]
@@ -50,6 +52,18 @@ async fn nothing_of_a_terminal_is_in_the_log() {
     }
     let body = json!({ "text": "s3cret-message", "send": "s3cret" });
     ann.send(Method::POST, &path, Some(body)).await;
+    let path = format!("{}/{agent}/pictures", setup.path());
+    for (no_room, takes_no_files) in [(None, false), (Some(3), false), (None, true)] {
+        setup.fake.tmux().no_room = no_room;
+        setup.fake.tmux().takes_no_files = takes_no_files;
+        let request = ann.request(Method::POST, &path);
+        let request = request.body(Body::from("\u{0}s3cret-no-picture"));
+        send(&setup.router, request.unwrap()).await;
+        let request = ann.request(Method::POST, &path);
+        let picture = b"\x89PNG\r\n\x1a\ns3cret-picture";
+        let request = request.body(Body::from(&picture[..]));
+        send(&setup.router, request.unwrap()).await;
+    }
     // What a broken system says is not repeated either.
     setup.fake.tmux().listing = Some("s3cret-listing\n".repeat(10_000));
     ann.get(&setup.path()).await;

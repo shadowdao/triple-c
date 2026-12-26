@@ -58,6 +58,7 @@ use crate::injection::Choice;
 use crate::jobs::{self, JobKind};
 use crate::machines;
 use crate::notes;
+use crate::pictures;
 use crate::serve::Place;
 use crate::settings::Mode;
 use crate::systems::{self, System, SystemId};
@@ -297,6 +298,8 @@ pub async fn end(
             return Err(error);
         }
         ended?;
+        // It is ended, whatever becomes of its pictures.
+        tokio::spawn(async move { pictures::forget(&agent, terminal).await });
         Ok(StatusCode::NO_CONTENT)
     })
     .await

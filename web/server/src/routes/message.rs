@@ -3,7 +3,9 @@
 use std::time::Instant;
 
 use axum::extract::State;
+use axum::http::StatusCode;
 use axum::Json;
+use bytes::Bytes;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use zeroize::Zeroizing;
@@ -12,7 +14,8 @@ use super::extract::ApiJson;
 use super::terminals::{authorize, see_through, Named};
 use crate::auth::CurrentUser;
 use crate::error::ApiError;
-use crate::message::{self, Problem, Said, MOST_TEXT};
+use crate::message::{self, Problem, Said, MOST_PICTURES, MOST_TEXT};
+use crate::pictures::{self, Picture, PictureKind};
 use crate::systems;
 use crate::terminals::{self, Kind};
 use crate::AppState;
@@ -22,6 +25,9 @@ use crate::AppState;
 #[serde(deny_unknown_fields)]
 pub struct Message {
     text: Zeroizing<String>,
+    /// As putting them into the system has named them.
+    #[serde(default)]
+    pictures: Vec<Picture>,
     /// Whether to press Enter.
     send: bool,
 }
@@ -31,12 +37,23 @@ pub async fn say(
     State(state): State<AppState>,
     user: CurrentUser,
     Named(system, terminal): Named,
-    ApiJson(Message { text, send }): ApiJson<Message>,
+    ApiJson(message): ApiJson<Message>,
 ) -> Result<Json<Value>, ApiError> {
     let system = systems::find(&state.pool, &user, system).await?;
-    let text = message::clean(&text)
-        .ok_or_else(|| ApiError::Invalid("there is nothing in the message".into()))?;
-    if text.len() > MOST_TEXT {
+    let Message {
+        text,
+        pictures,
+        send,
+    } = message;
+    let text = message::clean(&text);
+    if text.is_none() && pictures.is_empty() {
+        return Err(ApiError::Invalid("there is nothing in the message".into()));
+    }
+    if pictures.len() > MOST_PICTURES {
+        let reason = format!("a message can have at most {MOST_PICTURES} pictures");
+        return Err(ApiError::Invalid(reason));
+    }
+    if text.as_ref().is_some_and(|text| text.len() > MOST_TEXT) {
         let reason = format!("a message can have at most {MOST_TEXT} bytes");
         return Err(ApiError::Invalid(reason));
     }
@@ -54,7 +71,9 @@ pub async fn say(
             Some(_) => return Ok(Said::Elsewhere),
             None => return Ok(Said::Gone),
         }
-        let said = message::say(&agent, terminal, &text, send, state.message_timing).await;
+        let text = text.as_ref().map(|text| text.as_str());
+        let timing = state.message_timing;
+        let said = message::say(&agent, terminal, text, &pictures, send, timing).await;
         said.map_err(|problem| match problem {
             Problem::NotDone(error) => error.into(),
             Problem::NotKnown => {
@@ -69,4 +88,32 @@ pub async fn say(
         tracing::info!("a message was not sent to a terminal: {said:?}");
     }
     Ok(Json(json!({ "said": said })))
+}
+
+/// Puts a picture into the system, for a message to this terminal. Until one names it,
+/// Claude knows nothing of it.
+pub async fn add_picture(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Named(system, terminal): Named,
+    picture: Bytes,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let system = systems::find(&state.pool, &user, system).await?;
+    state.activity_limit.change(user.id, Instant::now())?;
+    let kind = PictureKind::of(&picture);
+    let kind = kind.ok_or(ApiError::OtherKind("this is no PNG and no JPEG"))?;
+    let agent = state.hub.agent(system.id)?;
+    authorize(&state, &user, system.id).await?;
+    if terminals::find(&agent, terminal).await? != Some(Kind::Claude) {
+        return Err(ApiError::NotFound);
+    }
+    let put = pictures::put(&agent, terminal, kind, picture).await;
+    let picture = put.map_err(|problem| match problem {
+        pictures::Problem::DiskFull => ApiError::DiskFull("the system has no room for the picture"),
+        pictures::Problem::TooOld => {
+            ApiError::Unavailable("the workspace of the system is too old to take pictures")
+        }
+        pictures::Problem::Agent(error) => error.into(),
+    })?;
+    Ok((StatusCode::CREATED, Json(json!({ "picture": picture }))))
 }

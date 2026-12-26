@@ -14,10 +14,13 @@ use tokio::time::sleep;
 use zeroize::Zeroizing;
 
 use crate::agent::{AgentClient, AgentError};
+use crate::pictures::Picture;
 use crate::terminals::{self, TerminalId};
 
 /// The longest message, in bytes, as [`clean`] leaves it.
 pub const MOST_TEXT: usize = 40_000;
+/// The most pictures with one.
+pub const MOST_PICTURES: usize = 6;
 
 const SCRIPT: &str = include_str!("message/say.sh");
 /// `timeout` ends the script after this, and 2 seconds later for good. It presses
@@ -119,22 +122,34 @@ pub enum Problem {
     NotKnown,
 }
 
-/// Puts `text` into the prompt and, if `send`, presses Enter. It has to be [`clean`]. A
-/// command is only put in.
+/// Puts pictures and then `text` into the prompt and, if `send`, presses Enter. The text
+/// has to be [`clean`]. A command is only put in; behind a picture it is none.
 pub async fn say(
     agent: &AgentClient,
     terminal: TerminalId,
-    text: &str,
+    text: Option<&str>,
+    pictures: &[Picture],
     send: bool,
     timing: MessageTiming,
 ) -> Result<Said, Problem> {
-    let send = send && !is_command(text);
+    let text = text.unwrap_or_default();
+    let looks_like_a_command = is_command(text);
+    let send = send && !(looks_like_a_command && pictures.is_empty());
     let how = if send { "send" } else { "put" };
     let mut command: Vec<String> = ["timeout", "-k", "2", SCRIPT_ENDS, "sh", "-c", SCRIPT, "say"]
         .map(String::from)
         .to_vec();
     command.extend([terminal.0.to_string(), how.into()]);
-    let env = [Zeroizing::new(format!("TRIPLE_C_TEXT={text}"))];
+    // Behind a picture, Enter would take the suggestion for a command: see `clean`.
+    let blank = match looks_like_a_command && !pictures.is_empty() {
+        true => " ",
+        false => "",
+    };
+    let paths: Vec<String> = pictures.iter().map(|one| one.path(terminal)).collect();
+    let env = [
+        Zeroizing::new(format!("TRIPLE_C_TEXT={text}{blank}")),
+        Zeroizing::new(format!("TRIPLE_C_PICTURES={}", paths.join("\n"))),
+    ];
     let done = match terminals::run_within(agent, command, &env, timing.answer).await {
         Ok(done) => done,
         // Before anything was asked of the system.

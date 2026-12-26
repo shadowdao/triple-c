@@ -1,6 +1,6 @@
 //! The running service, a machine that knows little but tmux, and browsers.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
@@ -13,7 +13,7 @@ use axum::extract::ws::{Message as AgentMessage, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, RawQuery, State};
 use axum::http::{header, HeaderMap, Method, StatusCode};
 use axum::response::Response;
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use bytes::Bytes;
@@ -137,6 +137,12 @@ pub struct Tmux {
     pub look: Option<(i64, String)>,
     /// What putting a message into a prompt prints, and how it ends, if it does not work.
     pub message: Option<(String, i64)>,
+    /// The files that were put there: what was asked for in the address, and what is in it.
+    pub files: Vec<(HashMap<String, String>, Bytes)>,
+    /// How making room for a picture ends, if not well.
+    pub no_room: Option<i64>,
+    /// Whether the agent is one from before there were files.
+    pub takes_no_files: bool,
     /// How often that was asked, and how often as something that is no use of the
     /// system.
     pub looks: (usize, usize),
@@ -188,6 +194,7 @@ impl Fake {
             .route("/v1/exec/{id}/resize", post(resize))
             .route("/v1/attach", get(attach))
             .route("/v1/tunnel", get(tunnel))
+            .route("/v1/files", put(put_file))
             .with_state(self.clone());
         let (fake, well) = (self.clone(), serving(router));
         Arc::new(move |stream| {
@@ -335,6 +342,17 @@ impl Fake {
                 let truth = || (format!("{word}\n"), 0);
                 return tmux.message.clone().unwrap_or_else(truth);
             }
+            ["sh", "-c", script, "triple-c-picture", _, "/tmp/triple-c-pictures"] => {
+                assert!(script.contains("mkdir"), "{script}");
+                return match tmux.no_room {
+                    Some(code) => (String::new(), code),
+                    None => ("1000 1001\n".into(), 0),
+                };
+            }
+            ["rm", "-rf", "--", folder] => {
+                assert!(folder.starts_with("/tmp/triple-c-pictures/"), "{folder}");
+                return (String::new(), 0);
+            }
             ["timeout", "3", "bash", "-c", _, _, _] => {
                 return (String::new(), tmux.probe.unwrap_or(1))
             }
@@ -474,6 +492,23 @@ fn look(tmux: &Tmux) -> String {
 async fn health(State(fake): State<Fake>) -> Json<Value> {
     let protocol = fake.tmux().protocol.unwrap_or(1);
     Json(json!({ "agent": "fake", "version": "0.0.0", "protocol": protocol }))
+}
+
+async fn put_file(
+    State(fake): State<Fake>,
+    RawQuery(asked): RawQuery,
+    bytes: Bytes,
+) -> Result<Json<Value>, StatusCode> {
+    let mut tmux = fake.tmux();
+    if tmux.takes_no_files {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    let asked = asked.unwrap_or_default();
+    let asked = url::form_urlencoded::parse(asked.as_bytes());
+    let asked: HashMap<String, String> = asked.into_owned().collect();
+    let path = format!("{}/{}", asked["dir"], asked["name"]);
+    tmux.files.push((asked, bytes));
+    Ok(Json(json!({ "path": path })))
 }
 
 async fn exec(

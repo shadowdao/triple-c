@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use axum::http::{Method, StatusCode};
 use serde_json::{json, Value};
-use triple_c_web::message::{MessageTiming, MOST_TEXT};
+use triple_c_web::message::{MessageTiming, MOST_PICTURES, MOST_TEXT};
 use uuid::Uuid;
 
 mod common;
@@ -70,7 +70,8 @@ impl World {
                 .unwrap();
             // What is in the arguments, every program on the system can read.
             assert_eq!(script, include_str!("../src/message/say.sh"));
-            assert!(!before.iter().any(|word| word.contains(text)));
+            let is_told = |word: &String| !text.is_empty() && word.contains(text);
+            assert!(!before.iter().any(is_told));
             (how == "send", text.to_owned())
         })
         .collect()
@@ -260,5 +261,48 @@ async fn only_a_terminal_of_claude_gets_one() {
     let path = format!("/api/systems/{}/terminals/{shell}/message", away.0);
     let reply = world.ann.send(Method::POST, &path, Some(body)).await;
     assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE);
+    world.setup.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pictures_go_as_paths_of_this_terminal() {
+    let world = World::new().await;
+    let names = [Uuid::new_v4(), Uuid::new_v4()].map(|id| format!("{id}.png"));
+    let paths = names
+        .each_ref()
+        .map(|name| format!("/tmp/triple-c-pictures/{}/{name}", world.terminal));
+    // Behind a picture nothing is a command. The blank keeps Enter from completing one.
+    for (text, expected) in [
+        ("what is this", "what is this"),
+        ("", ""),
+        ("/clear", "/clear "),
+        ("exit", "exit "),
+    ] {
+        let body = json!({ "text": text, "pictures": names, "send": true });
+        assert_eq!(said(&world.send(body).await), "sent", "{text}");
+        assert_eq!(world.scripts().pop().unwrap(), (true, expected.into()));
+        let tmux = world.setup.fake.tmux();
+        let environment = tmux.environments.last().unwrap();
+        let expected = format!("TRIPLE_C_PICTURES={}", paths.join("\n"));
+        assert!(environment.contains(&expected), "{environment:?}");
+    }
+    let before = world.scripts().len();
+    let one = names[0].as_str();
+    for pictures in [
+        json!([""]),
+        json!(["../x.png"]),
+        json!([format!("{one}/")]),
+        json!([format!("{one}\n")]),
+        json!([one.to_uppercase()]),
+        json!([one.replace("png", "svg")]),
+        json!([format!("/tmp/{one}")]),
+        json!(one),
+        json!(vec![one; MOST_PICTURES + 1]),
+    ] {
+        let body = json!({ "text": "hello", "pictures": pictures, "send": true });
+        let reply = world.send(body).await;
+        assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{pictures}");
+    }
+    assert_eq!(world.scripts().len(), before);
     world.setup.finish().await;
 }

@@ -13,7 +13,9 @@ use http_body::Frame;
 use serde_json::json;
 use tokio::task::JoinSet;
 use triple_c_web::auth::Access;
-use triple_c_web::routes::{router, table, JSON_BODY, NO_BODY, SECRET_BODY, SET_UP_BODY};
+use triple_c_web::routes::{
+    router, table, JSON_BODY, NO_BODY, PICTURE_BODY, SECRET_BODY, SET_UP_BODY,
+};
 use uuid::Uuid;
 
 mod common;
@@ -23,7 +25,7 @@ use common::machine::soon;
 use common::{add_user, send, Client, Reply, COOKIE, ORIGIN};
 
 /// The routes that take a body, each of which says so in the table.
-const WITH_A_BODY: [(Method, &str); 49] = [
+const WITH_A_BODY: [(Method, &str); 50] = [
     (Method::POST, "/api/me/devices"),
     (Method::POST, "/api/me/devices/visit"),
     (Method::PUT, "/api/me/devices/{id}"),
@@ -64,6 +66,10 @@ const WITH_A_BODY: [(Method, &str); 49] = [
         Method::POST,
         "/api/systems/{id}/terminals/{terminal}/message",
     ),
+    (
+        Method::POST,
+        "/api/systems/{id}/terminals/{terminal}/pictures",
+    ),
     (Method::POST, "/api/platforms"),
     (Method::PUT, "/api/platforms/{id}"),
     (Method::POST, "/api/platforms/{id}/sizes"),
@@ -93,6 +99,7 @@ fn only_the_routes_that_take_a_body_have_room_for_one() {
             }
             true if route.path.ends_with("/settings") => SET_UP_BODY,
             true if route.path.ends_with("/message") => SET_UP_BODY,
+            true if route.path.ends_with("/pictures") => PICTURE_BODY,
             // Those with a text.
             true if [
                 (Method::POST, "/api/notes"),
