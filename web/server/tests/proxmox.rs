@@ -2217,6 +2217,34 @@ async fn one_whose_deletion_was_cut_off_goes_on() {
     assert_eq!(setup.lock(), None);
 }
 
+/// Then Proxmox says that one is being deleted which was never complete, though nobody
+/// has asked for that. The lock is that of the taking.
+#[tokio::test]
+async fn a_failed_one_can_be_cut_off_while_proxmox_tidies_up() {
+    let error = "zfs error: cannot create snapshot 'x@y': out of space";
+    for tidied in [0, 1] {
+        let setup = Setup::with_vm().await;
+        setup.fake.fail_and_cut_next_snapshot(1, error, tidied);
+        assert_eq!(setup.take(1).await, FAILED);
+        assert_eq!(setup.lock().unwrap(), "snapshot");
+        let cut = setup.snapshots().await.find(&name(1)).unwrap().unfinished;
+        assert_eq!(cut, Some(Unfinished::Deleting));
+        let left = setup.fake.snapshots_on(&disk(0)).len();
+        assert_eq!(left, 1 - tidied);
+        assert_eq!(setup.fake.snapshots_on(&disk(1)), [""; 0]);
+
+        // One disk has none, which only `force` passes over.
+        setup.fake.unlock(VM);
+        assert_eq!(setup.drop_snapshot(1, Force::No).await, FAILED);
+        assert!(setup.snapshots().await.find(&name(1)).is_some());
+        setup.fake.unlock(VM);
+        let forced = setup.drop_snapshot(1, Force::NeverComplete).await;
+        assert_eq!(forced, TaskState::Ok);
+        assert_eq!((setup.lock(), setup.snapshots().await.all), (None, vec![]));
+        assert_eq!(setup.on_both(), both(THEN));
+    }
+}
+
 /// An error, unlike a cut: what tidies up, and what leaves the lock.
 #[tokio::test]
 async fn an_error_leaves_what_proxmox_leaves() {

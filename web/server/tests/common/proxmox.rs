@@ -135,6 +135,9 @@ enum Break {
     Cut,
     /// An error with this text.
     Error(&'static str),
+    /// The same, and while Proxmox tidies up after it, nothing does any more once it has
+    /// removed the snapshots of so many disks. Only of a snapshot that is taken.
+    CutAtTheEnd(&'static str, usize),
 }
 
 /// A VM that was started, as [`FakeProxmox::on_start`] sees it.
@@ -874,6 +877,24 @@ impl FakeProxmox {
     /// and otherwise after so many disks.
     pub fn fail_next_task(&self, disks: usize, text: &'static str) {
         self.lock().next_break = Some((disks, Break::Error(text)));
+    }
+
+    /// The next snapshot fails in these words after so many disks, and the node dies when
+    /// `tidied` of them are tidied up.
+    pub fn fail_and_cut_next_snapshot(&self, disks: usize, text: &'static str, tidied: usize) {
+        self.lock().next_break = Some((disks, Break::CutAtTheEnd(text, tidied)));
+    }
+
+    /// Somebody else begins to take a snapshot, whose task the token does not see. It is
+    /// complete once what this returns is called.
+    pub fn others_snapshot(&self, vmid: u32, name: &str) -> impl FnOnce() + use<> {
+        let mut state = self.lock();
+        state.prepare_snapshot(vmid, name, "").unwrap();
+        for (_, volume) in disks(&state.guests[&vmid].config) {
+            state.snap_disk(&volume, name).unwrap();
+        }
+        let (fake, name) = (self.clone(), name.to_owned());
+        move || fake.lock().commit_snapshot(vmid, &name).unwrap()
     }
 
     /// `qm unlock` on the node.
@@ -1918,13 +1939,22 @@ impl State {
                 let taken = broken
                     .after(at)
                     .and_then(|()| state.snap_disk(&all[at].1, &name));
-                // It tidies up what it has done, with `force`, and then has nothing left.
-                taken.inspect_err(|_| {
-                    for (_, volume) in &all[..at] {
-                        let _ = state.drop_disk_snapshot(volume, &name);
-                    }
-                    state.forget_snapshot(vmid, &name);
-                })
+                let Err(error) = taken else {
+                    return Ok(());
+                };
+                // It tidies up what it has done: `snapshot_delete` with `force` and
+                // `$drivehash`. The lock is still `snapshot`, and as always with `force`
+                // the entry goes on naming the disks that are done.
+                let guest = state.guests.get_mut(&vmid).unwrap();
+                let kept = guest.snapshots.get_mut(&name).unwrap();
+                kept.insert("snapstate".into(), "delete".into());
+                for (tidied, (_, volume)) in all[..at].iter().enumerate() {
+                    broken.while_tidying(tidied)?;
+                    let _ = state.drop_disk_snapshot(volume, &name);
+                }
+                broken.while_tidying(at)?;
+                state.forget_snapshot(vmid, &name);
+                Err(error)
             }));
         }
         effects.push(Box::new(move |state| {
@@ -2810,7 +2840,7 @@ impl Breaking {
     /// An error before anything is locked.
     fn before_the_lock(self) -> Result<(), String> {
         match self.0 {
-            Some((0, Break::Error(text))) => Err(text.into()),
+            Some((0, Break::Error(text) | Break::CutAtTheEnd(text, _))) => Err(text.into()),
             _ => Ok(()),
         }
     }
@@ -2823,7 +2853,17 @@ impl Breaking {
     fn after(self, disks: usize) -> Result<(), String> {
         match self.0 {
             Some((after, Break::Cut)) if after == disks => Err(CUT.into()),
-            Some((after, Break::Error(text))) if after == disks => Err(text.into()),
+            Some((after, Break::Error(text) | Break::CutAtTheEnd(text, _))) if after == disks => {
+                Err(text.into())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Whether that ends too, after so many disks.
+    fn while_tidying(self, tidied: usize) -> Result<(), String> {
+        match self.0 {
+            Some((_, Break::CutAtTheEnd(_, most))) if most == tidied => Err(CUT.into()),
             _ => Ok(()),
         }
     }
