@@ -1771,6 +1771,7 @@ async fn what_a_model_can_be() {
         "eu.anthropic.a[1m][1m]",
         "*",
         "arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.anthropic.m",
+        "arn:aws:bedrock:eu-central-2:123456789012:inference-profile/eu.anthropic.m",
         "arn:aws-us-gov:bedrock:eu-central-1:123456789012:inference-profile/eu.anthropic.m",
         "arn:aws:s3:eu-central-1:123456789012:inference-profile/eu.anthropic.m",
         "arn:aws:bedrock:eu-central-1:1234:inference-profile/eu.anthropic.m",
