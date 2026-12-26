@@ -1120,6 +1120,32 @@ async fn an_answer_on_its_way_ends_with_the_right() {
     site.finish().await;
 }
 
+#[tokio::test]
+async fn a_program_may_not_put_its_answer_off_without_end() {
+    const EARLY: &[u8] = b"HTTP/1.1 103 Early Hints\r\nLink: </a>\r\n\r\n";
+    let site = Site::new().await;
+    let program = talk(|mut stream| async move {
+        let few = head(&mut stream).await.starts_with("GET /few ");
+        for _ in 0..20 {
+            stream.write_all(EARLY).await.unwrap();
+        }
+        while !few && stream.write_all(EARLY).await.is_ok() {}
+        let _ = stream.write_all(OK.as_bytes()).await;
+    });
+    runs(&site.fake, 3000, program);
+    let reply = soon(site.gets("/few")).await;
+    assert_eq!((reply.status, &*reply.text()), (StatusCode::OK, "ok"));
+    let reply = soon(site.gets("/many")).await;
+    assert_eq!(reply.status, StatusCode::BAD_GATEWAY);
+    assert!(
+        reply.text().contains("no proper answer"),
+        "{}",
+        reply.text()
+    );
+    until(|| site.fake.gone.load(SeqCst) == 2).await;
+    site.finish().await;
+}
+
 /// Some programs answer 411 without it.
 #[tokio::test]
 async fn that_a_body_is_empty_is_passed_on() {

@@ -9,6 +9,7 @@
 
 use std::future::{pending, Future};
 use std::pin::{pin, Pin};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{ready, Context, Poll};
 use std::time::Duration;
@@ -25,6 +26,7 @@ use hyper::client::conn::http1;
 use hyper::upgrade::{OnUpgrade, Upgraded};
 use hyper_util::rt::TokioIo;
 use tokio::io::{split, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::sync::Notify;
 use tokio::time::{sleep_until, timeout, Instant};
 
 use super::programs::Way;
@@ -68,6 +70,9 @@ const LAST_WORDS: Duration = Duration::from_secs(5);
 const TRIES: usize = 4;
 /// What waits on its way to and from the program, in each direction.
 const PIPE: usize = 16 * 1024;
+/// How many answers may come before the real one, such as `103 Early Hints`. One that
+/// sends them without end would keep a processor busy.
+const MOST_EARLY: usize = 20;
 /// How much of a WebSocket is copied at a time.
 const PIECE: usize = 8 * 1024;
 /// After how many seconds somebody may ask again who found no room.
@@ -659,12 +664,21 @@ async fn call(
         end
     });
     let clock = Clock::new();
-    let mut answer = pin!(sender.send_request(request.request(&clock)));
+    let mut asked = request.request(&clock);
+    let (early, too_many) = (AtomicUsize::new(0), Arc::new(Notify::new()));
+    let says = too_many.clone();
+    hyper::ext::on_informational(&mut asked, move |_| {
+        if early.fetch_add(1, Ordering::Relaxed) == MOST_EARLY {
+            says.notify_one();
+        }
+    });
+    let mut answer = pin!(sender.send_request(asked));
     let mut end = None;
     let answer = loop {
         tokio::select! {
             biased;
             answer = &mut answer => break answer,
+            () = too_many.notified() => return Err(Problem::unreadable()),
             how = &mut work, if end.is_none() => end = Some(how),
             () = clock.quiet_for(FOR_HEAD) => return Err(Problem::silent()),
         }
