@@ -1,0 +1,596 @@
+"""Tests of the kit without root, a VM, apt or Docker: a directory stands for the
+machine's root, and the commands that it runs are answered here. What real apt and dpkg
+do is in test_apt.py.
+"""
+
+import importlib.machinery
+import importlib.util
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import types
+import unittest
+import uuid
+from contextlib import redirect_stdout
+from io import StringIO
+from pathlib import Path
+
+SOURCE = Path(__file__).resolve().parent.parent.parent / "server/src/updates"
+KIT = SOURCE / "triple-c-update"
+FIRST, SECOND = (str(uuid.UUID(int=n)) for n in (1, 2))
+WORKSPACE, OTHER = "a" * 64, "b" * 64
+OLD, NEW, NEWER = "7.0.0-9-generic", "7.0.0-10-generic", "7.0.0-11-generic"
+MENU = """
+set default="0"
+menuentry 'Ubuntu' --class ubuntu $menuentry_id_option 'gnulinux-simple-0a0a' {
+}
+submenu 'Advanced options for Ubuntu' $menuentry_id_option 'gnulinux-advanced-0a0a' {
+\tmenuentry 'Ubuntu, with Linux 7.0.0-10-generic' $menuentry_id_option 'gnulinux-7.0.0-10-generic-advanced-0a0a' {
+\t}
+\tmenuentry 'Ubuntu, with Linux 7.0.0-10-generic (recovery mode)' $menuentry_id_option 'gnulinux-7.0.0-10-generic-recovery-0a0a' {
+\t}
+\tmenuentry 'Ubuntu, with Linux 7.0.0-9-generic' $menuentry_id_option 'gnulinux-7.0.0-9-generic-advanced-0a0a' {
+\t}
+}
+"""
+
+
+def load():
+    loader = importlib.machinery.SourceFileLoader("kit", str(KIT))
+    kit = importlib.util.module_from_spec(importlib.util.spec_from_loader("kit", loader))
+    loader.exec_module(kit)
+    return kit
+
+
+sys.dont_write_bytecode = True
+
+
+class Test(unittest.TestCase):
+    def setUp(self):
+        self.root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.root)
+        self.kit = kit = load()
+        for name, value in list(vars(kit).items()):
+            if name.isupper() and isinstance(value, str) and value.startswith("/"):
+                setattr(kit, name, self.root + value)
+        kit.DPKG_LOCKS = tuple(self.root + path for path in kit.DPKG_LOCKS)
+        kit.PAUSE = 0.01
+        self.path(kit.LOG).parent.mkdir(parents=True)
+        self.path(kit.DPKG_LOCKS[0]).parent.mkdir(parents=True)
+        self.path(kit.BOOT_ID).parent.mkdir(parents=True)
+        self.path(kit.GRUB_CONFIG).parent.mkdir(parents=True)
+        self.path(kit.GRUB_CONFIG).write_text(MENU)
+        self.seconds = 1000.0
+        kit.clock = lambda: self.seconds + time.monotonic() - self.began
+        self.began = time.monotonic()
+        self.running = OLD
+        kit.os = types.SimpleNamespace(**vars(os))
+        kit.os.uname = lambda: types.SimpleNamespace(release=self.running)
+        self.kernels(OLD)
+        self.calls = []
+        self.answers = {}
+        self.has_docker = True
+        self.changed = 0
+        self.waiting = "Inst aa [1] (2 Ubuntu:26.04/x-security [all])\n1 upgraded, 0 newly installed, 0 to remove and 0 not upgraded.\n"
+        kit.tell = self.tell
+        self.start()
+
+    # The machine
+
+    def path(self, path):
+        return Path(path)
+
+    def tell(self, command, seconds=None, log=False):
+        """Answers like the program would. What a test sets comes first."""
+        said = " ".join(command)
+        self.calls.append(said)
+        for part, answer in self.answers.items():
+            if part in said:
+                return answer(said) if callable(answer) else answer
+        if command[0] == "docker" and not self.has_docker:
+            return 1, "Cannot connect"
+        if "container inspect" in said:
+            return 0, f"true {WORKSPACE}\n"
+        if "apt-get" in said and " -s " in said:
+            return 0, self.waiting
+        if "stat -c %Y" in said:
+            return 0, f"{int(self.changed)}\n"
+        if "is-active" in said:
+            return 3, ""
+        return 0, ""
+
+    def called(self, part):
+        return [call for call in self.calls if part in call]
+
+    def start(self, kernel=None):
+        self.path(self.kit.BOOT_ID).write_text(str(uuid.uuid4()) + "\n")
+        self.running = kernel or self.running
+
+    def kernels(self, *names):
+        for name in names:
+            Path(self.kit.BOOT, "vmlinuz-" + name).touch()
+
+    def process(self, number, group="0::/system.slice/x.service", name="x", tty=0, parent=1, exe="/usr/bin/x", maps="", arguments=()):
+        where = Path(self.kit.PROC, str(number))
+        where.mkdir()
+        (where / "cgroup").write_text(group + "\n")
+        (where / "stat").write_text(f"{number} ({name}) S {parent} 1 1 {tty} -1 0\n")
+        (where / "maps").write_text(maps)
+        (where / "cmdline").write_text("\0".join([name, *arguments, ""]))
+        (where / "exe").symlink_to(exe)
+
+    def obey(self, verb, *arguments):
+        out = StringIO()
+        with redirect_stdout(out):
+            self.kit.obey(verb, list(arguments))
+        self.assertEqual(out.getvalue().count("\n"), 1)
+        return json.loads(out.getvalue())
+
+    def ask(self, identity=FIRST, seconds=100, boot=None):
+        now = self.obey("state")
+        return self.obey("run", identity, boot or now["boot"], str(now["clock"] + seconds))["run"]
+
+    def step(self):
+        return self.obey("state")["run"]["step"]
+
+    # Beginning and calling off
+
+    def test_a_run_that_comes_after_it_was_called_off_never_begins(self):
+        self.obey("cancel", FIRST)
+        self.assertEqual(self.ask()["step"], "cancelled")
+        self.kit.run(FIRST)
+        self.assertEqual(self.called("systemd-run"), [])
+        self.assertEqual(self.called("upgrade"), [])
+
+    def test_a_run_that_comes_too_late_never_begins(self):
+        before = self.obey("state")
+        self.seconds += 200
+        self.assertEqual(self.obey("run", FIRST, before["boot"], str(before["clock"] + 100))["run"]["step"], "cancelled")
+        self.assertEqual(self.ask(SECOND, boot=str(uuid.uuid4()))["step"], "cancelled")
+        self.assertEqual(self.called("systemd-run"), [])
+
+    def test_a_run_that_had_not_begun_is_over_after_a_start(self):
+        self.ask()
+        self.start()
+        self.assertEqual(self.step(), "cancelled")
+        self.kit.run(FIRST)
+        self.assertEqual(self.step(), "cancelled")
+
+    def test_beginning_and_calling_off_at_the_same_moment(self):
+        both = set()
+        for n in range(200):
+            identity = str(uuid.UUID(int=100 + n))
+            self.ask(identity)
+            begun = []
+            barrier = threading.Barrier(2)
+
+            def begin():
+                barrier.wait()
+                if n % 2:
+                    time.sleep(0.0005)
+                begun.append(self.kit.begin(identity, 1, {}))
+
+            thread = threading.Thread(target=begin)
+            thread.start()
+            barrier.wait()
+            with self.kit.locked(self.kit.WORK):
+                step = self.obey_quietly_cancel(identity)
+            thread.join()
+            self.assertEqual(begun[0], step == "installing")
+            both.add(step)
+            self.kit.finish(identity, "ok")
+        self.assertEqual(both, {"installing", "cancelled"})
+
+    def obey_quietly_cancel(self, identity):
+        self.kit.cancel(identity)
+        return self.kit.load(self.kit.RUN)["run"]["step"]
+
+    def test_the_second_run_with_the_same_id_starts_nothing(self):
+        self.ask()
+        self.ask()
+        self.assertEqual(len(self.called("systemd-run")), 1)
+        self.kit.run(FIRST)
+        result = self.obey("state")["run"]
+        self.assertEqual((result["step"], result["result"]), ("ended", "ok"))
+        self.ask()
+        self.assertEqual(len(self.called("systemd-run")), 1)
+
+    def test_another_run_does_not_begin_beside_one_that_installs(self):
+        self.ask()
+        self.kit.begin(FIRST, 1, {})
+        with self.kit.locked(self.kit.WORK):
+            self.assertEqual(self.ask(SECOND)["id"], FIRST)
+
+    def test_a_shutdown_lets_nothing_begin(self):
+        self.ask()
+        self.kit.stop()
+        self.kit.run(FIRST)
+        self.assertEqual(self.called("--configure"), [])
+
+    def test_nothing_begins_while_it_is_being_prepared(self):
+        self.ask(seconds=1)
+        with self.kit.locked(self.kit.WORK):
+            self.kit.run(FIRST)
+        self.assertEqual(self.called("--configure"), [])
+
+    def test_the_unit_that_does_not_start_is_told(self):
+        self.answers["systemd-run"] = (1, "")
+        self.assertEqual(self.ask(), {"id": FIRST, "step": "ended", "count": None, "repairs": 0, "result": "failed"})
+
+    # What it says
+
+    def test_what_a_check_says(self):
+        self.answers["readlink"] = (0, "/home/claude/.local/share/claude/versions/2.1.0\n")
+        self.answers["os-release"] = (0, 'NAME="x"\nVERSION_ID="26.04"\n')
+        self.answers["docker.io"] = (0, "installed 29.1.3-0ubuntu4.1\n")
+        said = self.obey("check")
+        self.assertEqual(
+            said["vm"],
+            {"release": "26.04", "waiting": 1, "security": 1, "held": 0, "kept_back": 0, "kernel": OLD,
+             "kernel_new": OLD, "kernel_failed": None, "docker": "29.1.3-0ubuntu4.1", "docker_ce": False},
+        )  # fmt: skip
+        self.assertEqual(said["workspace"]["claude"], "2.1.0")
+        self.assertLess(len(json.dumps(said)), 2048)
+
+    def test_what_the_workspace_says_is_not_believed(self):
+        self.answers["readlink"] = (0, "/x/<b>1\n")
+        for text in ("x" * 100000, "1 upgraded, 0 and " + "9" * 5000 + " not upgraded.\n"):
+            self.answers["exec"] = (0, text)
+            said = self.obey("check", "--need", "aa=2")
+            self.assertIsNone(said["workspace"])
+        self.assertLess(len(json.dumps(said)), 2048)
+
+    def test_five_thousand_packages_are_a_number(self):
+        lines = [f"Inst p{n} [1] (2 Ubuntu:26.04/x [all])" for n in range(5000)]
+        self.waiting = "\n".join([*lines, "5000 upgraded, 0 newly installed, 0 to remove and 7 not upgraded.\n"])
+        said = self.obey("check")
+        self.assertEqual((said["vm"]["waiting"], said["vm"]["kept_back"]), (5000, 7))
+        self.assertLess(len(json.dumps(said)), 2048)
+
+    def test_without_a_workspace_the_vm_is_told(self):
+        self.has_docker = False
+        said = self.obey("check")
+        self.assertIsNone(said["workspace"])
+        self.assertEqual(said["vm"]["waiting"], 1)
+
+    def test_docker_is_asked_at_its_own_socket(self):
+        self.obey("check")
+        calls = [call for call in self.calls if call.startswith("docker")]
+        self.assertTrue(calls)
+        for call in calls:
+            self.assertTrue(call.startswith("docker -H unix:///var/run/docker.sock "), call)
+
+    def test_what_is_not_understood_is_refused(self):
+        for arguments in (
+            [], ["x"], ["check", "--need", "-x"], ["check", "--need", "a;b"], ["check", "--need", "aa=1 2"],
+            ["check", *["--need", "aa"] * 21], ["run", "x", FIRST, "1"], ["run", FIRST, FIRST, "x"],
+            ["run", FIRST], ["cancel", "../x"], ["state", "x"], ["_run", "x"],
+        ):  # fmt: skip
+            with self.subTest(arguments), self.assertRaises(ValueError):
+                self.kit.obey(*(arguments[:1] or [""]), arguments[1:])
+
+    def test_a_damaged_state_is_no_run(self):
+        self.path(self.kit.RUN).parent.mkdir(parents=True, exist_ok=True)
+        for text in ("", "[]", "{", '{"run": 5}'):
+            self.path(self.kit.RUN).write_text(text)
+            self.assertIsNone(self.obey("state")["run"])
+
+    # Preparing
+
+    def test_lists_are_fetched_once_in_20_hours(self):
+        self.kit.prepare_now(False)
+        fetched = len(self.called(" update"))
+        self.kit.prepare_now(False)
+        self.assertEqual((fetched, len(self.called(" update"))), (2, 2))
+        self.assertEqual(self.called("--configure"), [])
+        state = self.kit.load(self.kit.RUN)
+        state["lists"] = {key: at - 2 * 3600 for key, at in state["lists"].items()}
+        self.path(self.kit.RUN).write_text(json.dumps(state))
+        self.kit.prepare_now(False)
+        self.assertEqual(len(self.called(" update")), 2)
+        # For what is needed they may be an hour old.
+        self.kit.prepare_now(True)
+        self.assertEqual(len(self.called(" update")), 4)
+
+    def test_no_room(self):
+        for full, mount in (("/", False), ("/boot", True)):
+            with self.subTest(full):
+                self.kit.free_mib = lambda path, full=full: 0 if path == self.root + full else 9999
+                self.kit.os.path = types.SimpleNamespace(**vars(os.path))
+                self.kit.os.path.ismount = lambda path, mount=mount: mount
+                self.kit.prepare_now(False)
+                said = self.obey("state")
+                self.assertEqual((said["prepare_failed"], said["prepared_at"]), ("no_room", None))
+                identity = str(uuid.uuid4())
+                self.ask(identity)
+                self.kit.run(identity)
+                self.assertEqual(self.obey("state")["run"]["result"], "no_room")
+        self.assertEqual(self.called("--configure"), [])
+
+    def test_a_second_prepare_joins_the_first(self):
+        self.answers["is-active"] = (0, "")
+        self.assertTrue(self.obey("prepare")["preparing"])
+        self.answers["systemd-run"] = (1, "Unit triple-c-update-prepare.service already exists")
+        self.assertTrue(self.obey("prepare")["preparing"])
+
+    # Restarting
+
+    def installed_just_now(self):
+        self.changed = time.time() + 5
+
+    def test_it_restarts_only_if_something_old_runs(self):
+        self.ask()
+        self.kit.run(FIRST)
+        self.assertEqual(self.called("reboot"), [])
+        self.installed_just_now()
+        self.process(10, maps="7f0-7f1 r-xp 0 0:0 1    /usr/lib/x86_64-linux-gnu/libc.so.6 (deleted)\n")
+        self.ask(SECOND)
+        self.kit.run(SECOND)
+        self.assertEqual(self.called("reboot"), ["systemctl reboot"])
+        self.assertEqual(self.step(), "restarting")
+        self.start()
+        run = self.obey("state")["run"]
+        self.assertEqual((run["step"], run["result"]), ("ended", "ok"))
+
+    def test_the_result_is_on_the_disk_before_the_restart(self):
+        self.installed_just_now()
+        self.path(self.kit.REBOOT).parent.mkdir(parents=True, exist_ok=True)
+        self.path(self.kit.REBOOT).touch()
+
+        def reboot(_):
+            seen.append(self.kit.load(self.kit.RUN)["run"])
+            return 0, ""
+
+        seen = []
+        self.answers["reboot"] = reboot
+        self.ask()
+        self.kit.run(FIRST)
+        self.assertEqual((seen[0]["step"], seen[0]["result"]), ("restarting", "ok"))
+        self.assertEqual(os.listdir(self.kit.WANTS), [])
+
+    def test_a_shutdown_does_not_become_a_restart(self):
+        self.kernels(NEW)
+        self.ask()
+        self.answers["--configure"] = lambda _: (self.kit.stop(), (0, ""))[1]
+        self.kit.run(FIRST)
+        self.assertEqual(self.called("systemctl reboot"), [])
+        self.assertEqual(self.step(), "restarting")
+        self.start()
+        self.assertEqual(self.step(), "ended")
+
+    def test_a_program_that_always_looks_old_restarts_nothing(self):
+        # It replaces itself at each start, and no package was changed since.
+        self.changed = time.time() - 5000
+        self.process(10, exe="/usr/bin/server (deleted)")
+        self.ask()
+        self.kit.run(FIRST)
+        self.assertEqual(self.called("reboot"), [])
+        said = self.obey("check")
+        self.assertEqual((said["old_runs"], said["still_old"]), (False, True))
+
+    def test_whose_processes_count(self):
+        self.installed_just_now()
+        cases = {
+            f"0::/system.slice/docker-{OTHER}.scope": False,
+            f"0::/system.slice/docker-{WORKSPACE}.scope": True,
+            "0::/system.slice/systemd-resolved.service": True,
+        }
+        for number, (group, counts) in enumerate(cases.items(), 10):
+            with self.subTest(group):
+                self.process(number, group, exe="/usr/bin/x (deleted)")
+                self.assertEqual(self.obey("check")["old_runs"], counts)
+                shutil.rmtree(Path(self.kit.PROC, str(number)))
+
+    def test_what_is_an_old_file(self):
+        for exe, maps, is_old in (
+            ("/usr/bin/x", "", False),
+            ("/home/me/x (deleted)", "", False),
+            ("/usr/lib/systemd/systemd (deleted)", "", True),
+            ("/usr/bin/x", "7f-7f r--p 0 0:0 1  /usr/share/locale/x (deleted)\n", False),
+            ("/usr/bin/x", "7f-7f rw-s 0 0:0 1  /dev/zero (deleted)\n", False),
+        ):
+            with self.subTest(exe=exe, maps=maps):
+                self.process(10, exe=exe, maps=maps)
+                self.assertEqual(self.kit.runs_old_files("10"), is_old)
+                shutil.rmtree(Path(self.kit.PROC, "10"))
+
+    # Who works
+
+    def test_a_claude_without_a_terminal_works(self):
+        inside = f"0::/system.slice/docker-{WORKSPACE}.scope"
+        for case, processes, works in (
+            ("a scheduled task", [dict(name="claude", arguments=["-p", "x"])], True),
+            ("in a terminal", [dict(name="claude", tty=34817)], False),
+            ("started by one in a terminal", [dict(name="claude", tty=34817), dict(name="bash", parent=10), dict(name="claude", parent=11)], False),
+            ("our look", [dict(name="claude", arguments=["agents", "--json"])], False),
+            ("our update", [dict(name="claude", arguments=["update"])], False),
+            ("something else", [dict(name="node")], False),
+            ("in another container", [dict(name="claude", group=f"0::/system.slice/docker-{OTHER}.scope")], False),
+            ("in a loop", [dict(name="x", parent=11), dict(name="claude", parent=10)], True),
+        ):  # fmt: skip
+            with self.subTest(case):
+                for number, process in enumerate(processes, 10):
+                    self.process(number, **{"group": inside, **process})
+                self.assertEqual(self.obey("check")["works"], works)
+                for number in range(10, 10 + len(processes)):
+                    shutil.rmtree(Path(self.kit.PROC, str(number)))
+
+    # Repairing
+
+    def cut_off(self):
+        self.ask()
+        self.kit.begin(FIRST, 1, {"aa": "2"})
+        self.start()
+
+    def test_after_three_tries_it_says_so(self):
+        self.cut_off()
+        self.answers["--audit"] = (1, "The following are in a mess\n aa    nothing\n")
+        for number in (1, 2):
+            self.kit.repair()
+            run = self.kit.load(self.kit.RUN)["run"]
+            self.assertEqual((run["step"], run["repairs"]), ("installing", number))
+            self.assertEqual(os.listdir(self.kit.WANTS), [self.kit.REPAIR_UNIT])
+        self.kit.repair()
+        self.assertEqual(self.obey("state")["run"], {"id": FIRST, "step": "ended", "count": 1, "repairs": 3, "result": "failed"})
+        self.assertEqual(os.listdir(self.kit.WANTS), [])
+        self.assertEqual(self.called("reboot"), [])
+
+    def test_the_try_is_counted_before_it_begins(self):
+        self.cut_off()
+        counts = []
+
+        def configure(_):
+            counts.append(self.kit.load(self.kit.RUN)["run"]["repairs"])
+            raise KeyboardInterrupt
+
+        self.answers["--configure"] = configure
+        for _ in range(3):
+            with self.assertRaises(KeyboardInterrupt):
+                self.kit.repair()
+        self.kit.repair()
+        self.assertEqual(counts, [1, 2, 3])
+        self.assertEqual(self.obey("state")["run"]["result"], "failed")
+
+    def test_after_a_repair_the_vm_restarts_once(self):
+        self.cut_off()
+        self.installed_just_now()
+        self.process(10, exe="/usr/bin/dockerd (deleted)")
+        self.kit.repair()
+        self.assertEqual(self.called("reboot"), ["systemctl reboot"])
+        run = self.kit.load(self.kit.RUN)["run"]
+        self.assertEqual((run["step"], run["result"]), ("restarting", "cut_off"))
+
+    def test_without_a_restart_the_repair_starts_what_does_not_run(self):
+        self.cut_off()
+        self.kit.repair()
+        self.assertEqual(len(self.called("start --no-block docker.service triple-c-workspace.service")), 1)
+
+    def test_a_damaged_state_does_not_repair_for_ever(self):
+        self.cut_off()
+        self.path(self.kit.RUN).write_text("{")
+        self.kit.repair()
+        self.assertEqual(os.listdir(self.kit.WANTS), [])
+        self.assertEqual(self.called("--configure"), [])
+
+    def test_a_run_that_was_killed_alone_is_repaired(self):
+        self.ask()
+        self.kit.begin(FIRST, 1, {})
+        self.assertEqual(self.step(), "installing")
+        self.assertEqual(len(self.called("start triple-c-update-repair.service")), 1)
+        with self.kit.locked(self.kit.WORK):
+            self.step()
+        self.assertEqual(len(self.called("start triple-c-update-repair.service")), 1)
+
+    def test_its_units_are_good(self):
+        for unit in self.kit.UNIT_VERBS:
+            self.kit.enable(unit)
+            text = self.path(f"{self.kit.UNITS}/{unit}").read_text()
+            self.assertNotIn("docker", text)
+            self.assertNotIn("Before=", text)
+        done = subprocess.run(
+            ["systemd-analyze", "verify", "--man=no", *(f"{self.kit.UNITS}/{unit}" for unit in self.kit.UNIT_VERBS)],
+            env={**os.environ, "SYSTEMD_UNIT_PATH": self.kit.UNITS + ":"}, capture_output=True, text=True,
+        )  # fmt: skip
+        self.assertNotIn("triple-c-update", done.stderr)
+
+    # Kernels
+
+    def restart_with(self, new):
+        self.kernels(new)
+        self.ask(str(uuid.uuid4()))
+        self.kit.run(self.kit.load(self.kit.RUN)["run"]["id"])
+
+    def kernel(self):
+        said = self.obey("check")
+        return said["vm"]["kernel_new"], said["vm"]["kernel_failed"], said["old_runs"]
+
+    def test_a_new_kernel_is_tried_once(self):
+        # Whoever installed it: nothing else waits, and nothing was changed.
+        self.kernels(NEW)
+        self.assertEqual(self.kernel(), (NEW, None, True))
+        self.restart_with(NEW)
+        self.assertEqual(self.called("grub-set-default"), ["grub-set-default gnulinux-advanced-0a0a>gnulinux-7.0.0-9-generic-advanced-0a0a"])
+        self.assertEqual(self.called("grub-reboot"), ["grub-reboot gnulinux-advanced-0a0a>gnulinux-7.0.0-10-generic-advanced-0a0a"])
+        self.assertEqual(len(self.called("systemctl reboot")), 1)
+        self.assertEqual(os.listdir(self.kit.WANTS), [self.kit.KERNEL_UNIT])
+
+    def test_it_is_the_default_once_the_workspace_runs_with_it(self):
+        self.restart_with(NEW)
+        self.start(NEW)
+        self.calls.clear()
+        self.has_docker = False
+        thread = threading.Thread(target=self.kit.look_at_kernel)
+        thread.start()
+        time.sleep(0.2)
+        self.assertEqual(self.called("grub-set-default"), [])
+        self.has_docker = True
+        thread.join(20)
+        self.assertEqual(self.called("grub-set-default"), ["grub-set-default gnulinux-advanced-0a0a>gnulinux-7.0.0-10-generic-advanced-0a0a"])
+        self.assertEqual(os.listdir(self.kit.WANTS), [])
+        self.assertEqual(self.kernel(), (NEW, None, False))
+
+    def test_one_that_does_not_start_is_not_tried_again(self):
+        self.restart_with(NEW)
+        # It was switched off and on, and the old one came up.
+        self.start(OLD)
+        self.assertEqual(self.kernel(), (OLD, NEW, False))
+        self.kit.look_at_kernel()
+        self.assertEqual(self.kernel(), (OLD, NEW, False))
+        self.kernels(NEWER)
+        self.assertEqual(self.kernel(), (NEWER, NEW, True))
+
+    def test_one_without_a_workspace_does_not_become_the_default(self):
+        self.restart_with(NEW)
+        self.start(NEW)
+        self.calls.clear()
+        self.has_docker = False
+        self.kit.KERNEL_SECONDS = 0.1
+        self.kit.look_at_kernel()
+        self.assertEqual(self.called("grub-set-default"), [])
+        self.start(OLD)
+        self.assertEqual(self.kernel(), (OLD, NEW, False))
+
+    def test_one_that_was_cut_off_gets_one_more_try(self):
+        self.restart_with(NEW)
+        self.start(NEW)
+        self.answers["container inspect"] = lambda _: (_ for _ in ()).throw(KeyboardInterrupt)
+        with self.assertRaises(KeyboardInterrupt):
+            self.kit.look_at_kernel()
+        del self.answers["container inspect"]
+        self.start(OLD)
+        self.kit.look_at_kernel()
+        self.assertEqual(self.kernel(), (NEW, None, True))
+        self.restart_with(NEW)
+        self.start(OLD)
+        self.assertEqual(self.kernel(), (OLD, NEW, False))
+
+    def test_without_grub_the_vm_starts_as_it_always_did(self):
+        self.path(self.kit.GRUB_CONFIG).write_text("")
+        self.restart_with(NEW)
+        self.assertEqual(self.called("grub-reboot"), [])
+        self.assertFalse(self.path(self.kit.GRUB_DEFAULT).exists())
+        self.assertEqual(len(self.called("systemctl reboot")), 1)
+
+    def test_the_newest_kernel_is_not_the_last_by_name(self):
+        self.kernels(NEW, "9.0.0-1-other", "8.0.0-1-generic;x")
+        self.assertEqual(self.kernel()[0], NEW)
+
+    # How it gets there
+
+    def test_it_is_kept_and_run(self):
+        text = (SOURCE / "send.py").read_text().replace("/usr/local/lib/triple-c", self.root + "/kits")
+        for kit in ("import sys; print(sys.argv[1:])", "print('another')"):
+            env = {"KIT": kit}
+            for _ in range(2):
+                done = subprocess.run([sys.executable, "-I", "-c", text, "state", "x"], env=env, capture_output=True, text=True)
+                self.assertEqual(done.stdout, "['state', 'x']\n" if "argv" in kit else "another\n", done.stderr)
+        self.assertEqual(os.listdir(self.root + "/kits"), ["triple-c-update"])
+
+
+if __name__ == "__main__":
+    unittest.main()

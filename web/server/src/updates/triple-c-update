@@ -1,0 +1,1042 @@
+#!/usr/bin/python3 -I
+"""Updates a VM of Triple-C: its packages, those of its workspace, and Claude Code.
+The service sends it into the VM and runs it there as root.
+
+  check [--need NAME[=VERSION]]...      what is installed, what waits, how a run ended
+  state                                 only the run: cheap, for asking often
+  prepare [--need NAME[=VERSION]]...    begins to download; installs nothing
+  run ID BOOT SECONDS                   begins an update, if it can before CLOCK_BOOTTIME
+                                        is SECONDS in the start with the id BOOT
+  cancel ID                             calls it off, if installing has not begun
+
+Each of them returns soon and prints one line of JSON. The work is done by units of
+systemd, which run `_prepare`, `_run`, `_repair` and `_kernel`.
+
+What must hold, whatever is killed or cut off:
+- Installing begins in time or never, and never after `cancel` has said so.
+- `ended` and `cancelled` mean that nothing is installed any more.
+- An update that was cut off is finished at the next start, without Docker, a network
+  or package sources.
+"""
+
+import contextlib
+import fcntl
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+
+VERSION = 1
+
+STATE = "/var/lib/triple-c-update"
+RUN = STATE + "/state.json"
+KERNEL = STATE + "/kernel.json"
+# Held for a moment: who has it decides whether a run begins.
+LOCK = STATE + "/lock"
+# Held by whoever works, for as long as it works.
+WORK = STATE + "/work"
+# Our own, so that nobody else empties it or locks it. The same path in the workspace.
+ARCHIVES = STATE + "/archives"
+PREFERENCES = STATE + "/preferences"
+LOG = "/var/log/triple-c-update.log"
+
+PROC = "/proc"
+BOOT_ID = PROC + "/sys/kernel/random/boot_id"
+DPKG_STATUS = "/var/lib/dpkg/status"
+DPKG_LOCKS = ("/var/lib/dpkg/lock-frontend", "/var/lib/dpkg/lock")
+REBOOT = "/run/reboot-required"
+RELEASE = "/etc/os-release"
+THEIR_PREFERENCES = "/etc/apt/preferences"
+SYSTEM = "/"
+BOOT = "/boot"
+
+UNITS = "/etc/systemd/system"
+WANTS = UNITS + "/multi-user.target.wants"
+REPAIR_UNIT = "triple-c-update-repair.service"
+KERNEL_UNIT = "triple-c-update-kernel.service"
+SELF = "/usr/local/lib/triple-c/triple-c-update"
+
+GRUB_CONFIG = "/boot/grub/grub.cfg"
+GRUB_DEFAULT = "/etc/default/grub.d/90-triple-c.cfg"
+
+DOCKER = ("docker", "-H", "unix:///var/run/docker.sock")
+# Installed last: afterwards no container may start until the VM has restarted.
+DOCKER_PACKAGES = ("docker.io", "docker-ce", "containerd", "containerd.io", "runc")
+
+LISTS_SECONDS = 20 * 3600
+NEEDED_LISTS_SECONDS = 3600
+PREPARE_SECONDS = 600
+LOCK_SECONDS = 600
+WORKSPACE_LOCK_SECONDS = 120
+WORKSPACE_SECONDS = 1800
+KERNEL_SECONDS = 600
+PAUSE = 1.0
+FREE_MIB = 2048
+BOOT_FREE_MIB = 300
+MOST_REPAIRS = 3
+MOST_ROUNDS = 5
+MOST_KERNEL_TRIES = 2
+MOST_OUTPUT = 16 << 20
+
+ENVIRONMENT = {
+    "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+    "HOME": "/root",
+    "LC_ALL": "C",
+    "DEBIAN_FRONTEND": "noninteractive",
+    "APT_LISTCHANGES_FRONTEND": "none",
+    "NEEDRESTART_SUSPEND": "1",
+    "UCF_FORCE_CONFFOLD": "1",
+}
+KEEP_THEIRS = ("--force-confdef", "--force-confold")
+ID = r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}"
+NAME = r"[a-z0-9][a-z0-9+.-]{1,63}"
+VERSION_OF_PACKAGE = r"[A-Za-z0-9.+:~-]{1,64}"
+
+
+# The VM shuts down.
+is_stopping = False
+
+
+class Failed(Exception):
+    """One of our words for why it cannot go on."""
+
+
+# Files
+
+
+def read(path):
+    try:
+        with open(path, encoding="utf-8", errors="replace") as file:
+            return file.read()
+    except (FileNotFoundError, NotADirectoryError, ProcessLookupError, PermissionError):
+        return None
+
+
+def sync_directory(path):
+    descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def save(path, text, mode=0o600):
+    """After a cut at any point it is there as before or as a whole."""
+    os.makedirs(os.path.dirname(path), mode=0o755, exist_ok=True)
+    new = path + ".new"
+    remove(new)
+    with open(os.open(new, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode), "w") as file:
+        file.write(text)
+        file.flush()
+        os.fsync(file.fileno())
+    os.rename(new, path)
+    sync_directory(os.path.dirname(path))
+
+
+def remove(path):
+    with contextlib.suppress(FileNotFoundError):
+        os.remove(path)
+
+
+def load(path):
+    """A dictionary, empty if there is none or it is damaged."""
+    try:
+        found = json.loads(read(path) or "{}")
+    except ValueError:
+        return {}
+    return found if isinstance(found, dict) else {}
+
+
+@contextlib.contextmanager
+def locked(path, wait=True):
+    """Yields whether we have it. It goes with the process, however that ends."""
+    os.makedirs(STATE, mode=0o711, exist_ok=True)
+    with open(path, "a") as file:
+        try:
+            fcntl.flock(file, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+        except BlockingIOError:
+            yield False
+            return
+        yield True
+
+
+# Time
+
+
+def boot_id():
+    return (read(BOOT_ID) or "").strip()
+
+
+def clock():
+    """Seconds since the VM started. Nobody can set it."""
+    return time.clock_gettime(time.CLOCK_BOOTTIME)
+
+
+# Commands
+
+
+def tell(command, seconds=None, log=False):
+    """Runs a command without a shell and with nothing to read. Its code, 124 if it
+    took too long, and what it said. That goes through a file: a daemon that it starts
+    could keep a pipe open for ever."""
+    with tempfile.TemporaryFile() as said:
+        process = subprocess.Popen(
+            command, stdin=subprocess.DEVNULL, stdout=said, stderr=said,
+            env=ENVIRONMENT, start_new_session=True,
+        )  # fmt: skip
+        end = None if seconds is None else time.monotonic() + seconds
+        while True:
+            try:
+                code = process.wait(1 if end is None else max(0.0, min(1, end - time.monotonic())))
+                break
+            except subprocess.TimeoutExpired:
+                too_much = os.fstat(said.fileno()).st_size > MOST_OUTPUT
+                if (end is not None and time.monotonic() >= end) or (too_much and end):
+                    os.killpg(process.pid, signal.SIGKILL)
+                    process.wait()
+                    code = 124
+                    break
+        said.seek(0)
+        text = said.read(MOST_OUTPUT).decode(errors="replace")
+    if log:
+        with open(LOG, "a", encoding="utf-8") as file:
+            file.write(f"$ {' '.join(command)}\n{text}[{code}]\n")
+    return code, text
+
+
+def is_locked(text):
+    return "Could not get lock" in text or re.search(r"lock was locked by ", text) is not None
+
+
+class Place:
+    """The VM, or the workspace in it. Both have apt."""
+
+    def __init__(self, container=None):
+        self.container = container
+        self.is_vm = container is None
+
+    def tell(self, *command, seconds=60, log=False):
+        if self.is_vm:
+            return tell(list(command), seconds, log)
+        given = [part for key, value in ENVIRONMENT.items() for part in ("-e", f"{key}={value}")]
+        # `docker exec` that is killed leaves the command alone, so it ends itself.
+        limit = ["timeout", "-k", "10", str(int(seconds))] if seconds else []
+        whole = [*DOCKER, "exec", "-u", "0", *given, self.container, *limit, *command]
+        return tell(whole, seconds + 20 if seconds else None, log)
+
+    def patiently(self, *command, end, seconds, log=False):
+        """The same, again and again while somebody else has one of apt's locks: apt
+        itself waits only for some of them, and dpkg for none."""
+        while True:
+            code, text = self.tell(*command, seconds=seconds, log=log)
+            if code == 0 or not is_locked(text):
+                return code, text
+            if clock() >= end:
+                raise Failed("locked")
+            time.sleep(PAUSE)
+
+    def apt(self, *arguments, docker=True):
+        options = [
+            f"Dir::Cache::archives={ARCHIVES}", f"DPkg::Lock::Timeout={LOCK_SECONDS}",
+            "Dpkg::Use-Pty=0", *(f"Dpkg::Options::={option}" for option in KEEP_THEIRS),
+            "Acquire::Retries=2", "Acquire::http::Timeout=30", "Acquire::https::Timeout=30",
+        ]  # fmt: skip
+        if not docker:
+            options.append(f"Dir::Etc::Preferences={PREFERENCES}")
+        return ["apt-get", "-q", "-y", *(part for o in options for part in ("-o", o)), *arguments]
+
+    # What is there
+
+    def installed(self, name):
+        """The version, or None."""
+        code, text = self.tell(
+            "dpkg-query", "-W", "-f", "${db:Status-Status} ${Version}\\n", "--", name
+        )
+        for line in text.splitlines() if code == 0 else ():
+            status, _, version = line.partition(" ")
+            if status != "not-installed" and status != "config-files" and is_version(version):
+                return version
+        return None
+
+    def is_newer(self, version, than):
+        return self.tell("dpkg", "--compare-versions", version, "gt", than)[0] == 0
+
+    def broken(self):
+        """What dpkg says is not installed as it should be."""
+        code, text = self.tell("dpkg", "--audit")
+        if code == 0 and not text.strip():
+            return []
+        # Its lines are ` name  description`; the others say what is wrong.
+        names = re.findall(r"^ (\S+)", text, re.M)
+        return [name for name in names if re.fullmatch(NAME, name.split(":")[0])] or [""]
+
+    def waiting(self, docker=True):
+        """What an upgrade would install, as {name: (version, is it for security)}, and
+        how many packages it keeps back. None if apt cannot tell."""
+        code, text = self.tell(*self.apt("-s", "upgrade", "--with-new-pkgs", docker=docker))
+        end = re.search(r"^\d+ upgraded, .* and (\d{1,6}) not upgraded\.", text, re.M)
+        if code != 0 or not end:
+            return None
+        found = {}
+        for name, version, rest in re.findall(r"^Inst (\S+) (?:\[\S+\] )?\((\S+) (.*)", text, re.M):
+            if re.fullmatch(NAME, name.split(":")[0]) and is_version(version):
+                found[name] = (version, "-security" in rest.split("[")[0])
+        return found, int(end.group(1))
+
+    def held(self):
+        code, text = self.tell("apt-mark", "showhold")
+        return [n for n in text.split() if re.fullmatch(NAME, n.split(":")[0])] if code == 0 else []
+
+    def candidate(self, name):
+        found = re.search(r"^  Candidate: (\S+)", self.tell("apt-cache", "policy", "--", name)[1], re.M)
+        return found.group(1) if found and is_version(found.group(1)) else None
+
+    def changed_at(self):
+        code, text = self.tell("stat", "-c", "%Y", DPKG_STATUS)
+        return int(text) if code == 0 and re.fullmatch(r"\d{1,12}\s*", text) else 0
+
+
+def is_version(text):
+    return re.fullmatch(VERSION_OF_PACKAGE, text) is not None
+
+
+def workspace():
+    """The workspace, if it runs."""
+    code, text = tell(
+        [*DOCKER, "container", "inspect", "-f", "{{.State.Running}} {{.Id}}", "workspace"], 20
+    )
+    found = re.fullmatch(r"true ([0-9a-f]{64})\s*", text)
+    return Place(found.group(1)) if code == 0 and found else None
+
+
+# What still runs
+
+
+def processes(container):
+    """The VM's own processes and those of the workspace, not those of other
+    containers: a program there that replaces itself would look old for ever."""
+    for entry in os.listdir(PROC):
+        if not entry.isdigit() or int(entry) == os.getpid():
+            continue
+        group = read(f"{PROC}/{entry}/cgroup")
+        if group is None:
+            continue
+        found = re.search(r"docker[-/]([0-9a-f]{64})", group)
+        if found is None or found.group(1) == container:
+            yield entry, found is not None
+
+
+def runs_old_files(entry):
+    names = []
+    with contextlib.suppress(OSError):
+        names.append(os.readlink(f"{PROC}/{entry}/exe"))
+    names += re.findall(r"^\S+ ..x\S* \S+ \S+ \S+ +(/.*)$", read(f"{PROC}/{entry}/maps") or "", re.M)
+    return any(re.match(r"/(usr/)?(s?bin|lib(exec|64)?)/.* \(deleted\)$", name) for name in names)
+
+
+def something_old(place):
+    """Whether a restart would help, and whether something looks old all the same.
+    After a restart that brought no change it is not asked for again."""
+    old = any(runs_old_files(entry) for entry, _ in processes(place and place.container))
+    since = time.time() - clock()
+    changed = [Place().changed_at(), place.changed_at() if place else 0]
+    if any(at > since for at in changed) and (old or os.path.exists(REBOOT)):
+        return True, False
+    if kernel_to_try() is not None:
+        return True, False
+    return False, old
+
+
+def works(container):
+    """Whether a `claude` runs in the workspace without a terminal, as scheduled tasks
+    do. Not one that belongs to one with a terminal, nor what we run there ourselves."""
+    found = {}
+    for entry, is_workspace in processes(container):
+        fields = re.fullmatch(r"\d+ \((.*)\) (.*)\s*", read(f"{PROC}/{entry}/stat") or "", re.S)
+        if is_workspace and fields:
+            rest = fields.group(2).split()
+            found[entry] = (fields.group(1), rest[1], rest[4] != "0")
+    for entry, (name, parent, has_terminal) in found.items():
+        if name != "claude" or has_terminal:
+            continue
+        arguments = (read(f"{PROC}/{entry}/cmdline") or "").split("\0")[1:]
+        if arguments[:1] == ["update"] or arguments[:2] == ["agents", "--json"]:
+            continue
+        # /proc is not read in one moment, so the parents could go in a circle.
+        above = set()
+        while parent in found and parent not in above:
+            above.add(parent)
+            parent = found[parent][1]
+        if not any(found[one][0] == "claude" and found[one][2] for one in above):
+            return True
+    return False
+
+
+# Facts
+
+
+def facts_of(place):
+    found = place.waiting()
+    if found is None:
+        return None
+    waiting, back = found
+    held = place.held()
+    release = re.search(r'^VERSION_ID="?([0-9.]{1,10})"?$', place.tell("cat", RELEASE)[1], re.M)
+    return {
+        "release": release.group(1) if release else None,
+        "waiting": len(waiting),
+        "security": sum(is_security for _, is_security in waiting.values()),
+        "held": len(held),
+        "kept_back": back,
+    }
+
+
+def need(place, name, version):
+    """`met`, `absent`, `held`, `not_offered` or `old`."""
+    there = place.installed(name)
+    if there is None:
+        return "absent"
+    candidate = place.candidate(name)
+    if version is None:
+        if candidate is None or not place.is_newer(candidate, there):
+            return "met"
+    elif there == version or place.is_newer(there, version):
+        return "met"
+    elif candidate is None or (candidate != version and not place.is_newer(candidate, version)):
+        return "not_offered"
+    return "held" if name in (n.split(":")[0] for n in place.held()) else "old"
+
+
+def worse(one, other):
+    return min(one, other, key=("held", "not_offered", "old", "met", "absent").index)
+
+
+def free_mib(path):
+    found = os.statvfs(path)
+    return found.f_bavail * found.f_frsize >> 20
+
+
+def check(needs):
+    settle()
+    vm, place = Place(), workspace()
+    said = facts_of(vm)
+    if said is not None:
+        said["kernel"] = os.uname().release
+        said["kernel_new"] = newest_kernel()
+        said["kernel_failed"] = failed_kernel()
+        said["docker"] = vm.installed("docker.io")
+        said["docker_ce"] = vm.installed("docker-ce") is not None
+    inside = facts_of(place) if place else None
+    if inside is not None:
+        claude = place.tell("readlink", "/home/claude/.local/bin/claude")[1].strip()
+        claude = os.path.basename(claude)
+        inside["claude"] = claude if re.fullmatch(r"[0-9][0-9A-Za-z.-]{0,40}", claude) else None
+    old, still = something_old(place)
+    answer(
+        vm=said,
+        workspace=inside,
+        old_runs=old,
+        still_old=still,
+        works=works(place.container) if place else None,
+        free_mib=free_mib(SYSTEM),
+        boot_free_mib=free_mib(BOOT) if os.path.ismount(BOOT) else None,
+        needs=[
+            {"name": name, "is": worse(need(vm, name, version), need(place, name, version) if place else "absent")}
+            for name, version in needs
+        ],
+    )
+
+
+def answer(**more):
+    state = load(RUN)
+    run = state.get("run")
+    shown = ("id", "step", "count", "repairs", "result")
+    said = {
+        "kit": VERSION,
+        "boot": boot_id(),
+        "clock": int(clock()),
+        "at": int(time.time()),
+        "preparing": state.get("preparing") == boot_id() and is_active("prepare"),
+        "prepared_at": state.get("prepared_at"),
+        "prepare_failed": state.get("prepare_failed"),
+        "run": {key: run.get(key) for key in shown} if isinstance(run, dict) else None,
+        **more,
+    }
+    print(json.dumps(said, separators=(",", ":")), flush=True)
+
+
+# Runs
+
+
+def change(**new):
+    """Only with LOCK."""
+    state = {**load(RUN), **new}
+    save(RUN, json.dumps(state))
+    return state
+
+
+def settle():
+    """Says what is certain by now, whoever was cut off. Starts the repair if a run was
+    killed and the VM was not."""
+    with locked(LOCK):
+        run = load(RUN).get("run")
+        if not isinstance(run, dict):
+            return
+        is_same_start = run.get("boot") == boot_id()
+        if run.get("step") == "waiting" and (not is_same_start or clock() > run["begin_by"]):
+            change(run={**run, "step": "cancelled"})
+        elif run.get("step") == "restarting" and not is_same_start:
+            change(run={**run, "step": "ended"})
+        elif run.get("step") == "installing":
+            with locked(WORK, wait=False) as is_free:
+                pass
+            if is_free:
+                enable(REPAIR_UNIT)
+                tell(["systemctl", "daemon-reload"], 60)
+                tell(["systemctl", "--no-block", "start", REPAIR_UNIT], 60)
+
+
+def start_run(identity, boot, begin_by):
+    settle()
+    with locked(LOCK):
+        state = load(RUN)
+        run = state.get("run") or {}
+        if run.get("id") == identity or run.get("step") in ("installing", "restarting"):
+            return
+        new = {"id": identity, "boot": boot, "begin_by": begin_by, "repairs": 0}
+        new |= {"step": "waiting", "count": None, "result": None}
+        if identity in state.get("cancelled", []) or boot != boot_id() or clock() > begin_by:
+            # It was called off before it came, or it comes too late.
+            change(run={**new, "step": "cancelled"})
+            return
+        change(run=new)
+    if start_unit("run", identity) != 0:
+        finish(identity, "failed")
+
+
+def cancel(identity):
+    settle()
+    with locked(LOCK):
+        state = load(RUN)
+        run = state.get("run") or {}
+        if run.get("id") != identity:
+            # Its `run` may still be on its way.
+            change(cancelled=[*state.get("cancelled", []), identity][-20:])
+        elif run.get("step") == "waiting":
+            change(run={**run, "step": "cancelled"})
+
+
+def start_unit(name, *arguments):
+    """The work must not end with the call that asked for it. At a shutdown it is
+    stopped before Docker, and has time to finish."""
+    return tell([
+        "systemd-run", "--quiet", "--collect", f"--unit=triple-c-update-{name}",
+        "--property=After=docker.service", "--property=KillMode=mixed",
+        "--property=TimeoutStopSec=15min",
+        "/usr/bin/python3", "-I", SELF, "_" + name, *arguments,
+    ], 60)[0]  # fmt: skip
+
+
+def is_active(name):
+    return tell(["systemctl", "--quiet", "is-active", f"triple-c-update-{name}.service"], 20)[0] == 0
+
+
+def waits(identity):
+    run = load(RUN).get("run") or {}
+    is_waiting = run.get("id") == identity and run.get("step") == "waiting"
+    return is_waiting and not is_stopping and clock() <= run["begin_by"]
+
+
+def begin(identity, count, plan):
+    """The one place where it is decided. Whoever calls it off takes the same lock."""
+    with locked(LOCK):
+        if not waits(identity) or load(RUN)["run"]["boot"] != boot_id():
+            return False
+        change(run={**load(RUN)["run"], "step": "installing", "count": count, "plan": plan})
+    enable(REPAIR_UNIT)
+    return True
+
+
+def finish(identity, result, may_restart=False):
+    """Saves what came of it, then restarts the VM if that helps: once for each run."""
+    restarts = may_restart and something_old(workspace())[0]
+    if restarts:
+        try_new_kernel()
+    with locked(LOCK):
+        run = load(RUN).get("run") or {}
+        if run.get("id") != identity or run.get("step") in ("cancelled", "ended"):
+            return False
+        run = {**run, "step": "restarting" if restarts else "ended", "result": result, "boot": boot_id()}
+        run.pop("plan", None)
+        change(run=run)
+    disable(REPAIR_UNIT)
+    # If it shuts down already, that must not become a restart.
+    if restarts and not is_stopping:
+        os.sync()
+        tell(["systemctl", "reboot"], 60)
+    return restarts
+
+
+def run(identity):
+    with contextlib.suppress(OSError):
+        os.truncate(LOG, 0)
+    result = "failed"
+    has_begun = False
+    try:
+        while waits(identity):
+            with locked(WORK, wait=False) as is_ours:
+                if not is_ours:
+                    time.sleep(PAUSE)
+                    continue
+                end = load(RUN)["run"]["begin_by"]
+                vm, place = Place(), workspace()
+                result = download(vm, end)
+                # Somebody who has apt's lock there must not keep the VM from its update.
+                half = clock() + (end - clock()) / 2
+                inside = quietly(download, place, half) if place else "ok"
+                found = vm.waiting()
+                if found is None:
+                    raise Failed("dpkg")
+                plan = {name: version for name, (version, _) in found[0].items()}
+                others = place.waiting() if place else None
+                while not all(is_free(path) for path in DPKG_LOCKS):
+                    if not waits(identity):
+                        raise Failed("locked")
+                    time.sleep(PAUSE)
+                has_begun = begin(identity, len(plan) + len(others[0] if others else ()), plan)
+                if not has_begun:
+                    return
+                if place:
+                    inside = first(quietly(install, place), inside)
+                    update_claude(place)
+                result = first(quietly(install, vm), result, inside)
+                remove_old_kernels()
+                finish(identity, result, may_restart=True)
+                return
+    except Failed as failed:
+        result = str(failed)
+    except Exception as error:  # It must never look as if it still worked.
+        log(type(error).__name__)
+        result = "failed"
+    if has_begun:
+        # Left as it is: the repair decides what it came to.
+        settle()
+    else:
+        finish(identity, result)
+
+
+def first(*results):
+    return next((result for result in results if result != "ok"), "ok")
+
+
+def quietly(what, *arguments):
+    try:
+        return what(*arguments)
+    except Failed as failed:
+        return str(failed)
+
+
+def log(text):
+    with open(LOG, "a", encoding="utf-8") as file:
+        file.write(text + "\n")
+
+
+def is_free(path):
+    """Whether nobody has this lock of dpkg's."""
+    try:
+        with open(path, "a") as file:
+            fcntl.lockf(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return False
+    return True
+
+
+# Preparing
+
+
+def prepare(needs):
+    settle()
+    with locked(LOCK):
+        change(preparing=boot_id())
+    # If there is one already, this fails, and that one goes on.
+    start_unit("prepare", *(["--need"] if needs else []))
+
+
+def prepare_now(has_needs):
+    with locked(WORK, wait=False) as is_ours:
+        if not is_ours:
+            return
+        end = clock() + PREPARE_SECONDS
+        place = workspace()
+        result = quietly(download, Place(), end, has_needs)
+        if place:
+            result = first(result, quietly(download, place, end, has_needs))
+    with locked(LOCK):
+        new = {"prepare_failed": None if result == "ok" else result, "preparing": None}
+        if result in ("ok", "source"):
+            new["prepared_at"] = int(time.time())
+        change(**new)
+
+
+def download(place, end, has_needs=False):
+    """Fetches lists if they are old, and packages. `ok`, or `source` if only some
+    sources answered; Failed if there is nothing to go on with."""
+    code, _ = place.tell("install", "-d", "-m", "0711", STATE, ARCHIVES)
+    code += place.tell("install", "-d", "-m", "0700", "-o", "_apt", ARCHIVES + "/partial")[0]
+    if code != 0:
+        raise Failed("failed")
+    if place.is_vm and (free_mib(SYSTEM) < FREE_MIB or os.path.ismount(BOOT) and free_mib(BOOT) < BOOT_FREE_MIB):
+        raise Failed("no_room")
+    result = "ok"
+    where = "vm" if place.is_vm else place.container
+    fetched = load(RUN).get("lists", {}).get(where, 0)
+    if abs(time.time() - fetched) > (NEEDED_LISTS_SECONDS if has_needs else LISTS_SECONDS):
+        update = place.apt("-o", "APT::Update::Error-Mode=any", "update")
+        result = fetch(place, update, end)
+        with locked(LOCK):
+            lists = {"vm": load(RUN).get("lists", {}).get("vm", 0), where: int(time.time())}
+            change(lists=lists)
+    return first(fetch(place, place.apt("--download-only", "upgrade", "--with-new-pkgs"), end), result)
+
+
+def fetch(place, command, end):
+    left = max(1, end - clock())
+    code, text = place.patiently(*command, end=end, seconds=left, log=True)
+    if code == 0:
+        return "ok"
+    if "You don't have enough free space" in text or "No space left" in text:
+        raise Failed("no_room")
+    if code != 124 and re.search(r"^(Hit|Get):", text, re.M):
+        return "source"
+    raise Failed("no_network")
+
+
+# Installing
+
+
+def install(place):
+    """What was downloaded, and nothing else."""
+    seconds = None if place.is_vm else WORKSPACE_SECONDS
+    end = clock() + (LOCK_SECONDS if place.is_vm else WORKSPACE_LOCK_SECONDS)
+    place.patiently("dpkg", *KEEP_THEIRS, "--configure", "-a", end=end, seconds=seconds, log=True)
+    upgrade = ("--no-download", "--ignore-missing", "upgrade", "--with-new-pkgs")
+    codes = []
+    if place.is_vm:
+        keep_docker()
+        codes.append(place.patiently(*place.apt(*upgrade, docker=False), end=end, seconds=seconds, log=True)[0])
+    codes.append(place.patiently(*place.apt(*upgrade), end=end, seconds=seconds, log=True)[0])
+    broken = place.broken()
+    if any(broken):
+        # `--configure` and `--fix-broken` call a package good that was cut off while its
+        # files were exchanged.
+        place.tell(*place.apt("--reinstall", "install", *filter(None, broken)), seconds=seconds, log=True)
+        broken = place.broken()
+    if broken or (any(codes) and place.waiting() is None):
+        raise Failed("dpkg")
+    place.tell("find", ARCHIVES, "-maxdepth", "1", "-name", "*.deb", "-delete")
+    return "ok"
+
+
+def keep_docker():
+    """Preferences that keep Docker as it is, before those that are there."""
+    lines = []
+    for name in DOCKER_PACKAGES:
+        version = Place().installed(name)
+        if version:
+            lines.append(f"Package: {name}\nPin: version {version}\nPin-Priority: 1001\n")
+    save(PREFERENCES, "\n".join([*lines, read(THEIR_PREFERENCES) or ""]), 0o644)
+
+
+def update_claude(place):
+    # As before each new terminal. That it does not work is no reason to stop.
+    tell([
+        *DOCKER, "exec", "-u", "claude", "-e", "HOME=/home/claude",
+        "-e", "PATH=/home/claude/.local/bin:/usr/local/bin:/usr/bin:/bin", place.container,
+        "timeout", "-k", "5", "160",
+        "flock", "-w", "90", "-E", "0", "/tmp/.triple-c-claude-update.lock",
+        "timeout", "60", "claude", "update",
+    ], 180, log=True)  # fmt: skip
+
+
+# Repairing. It needs neither Docker nor a network nor package sources.
+
+
+def repair():
+    with locked(WORK) as _:
+        with locked(LOCK):
+            run = load(RUN).get("run") or {}
+            if run.get("step") != "installing":
+                # Also if the state is damaged: then there is nothing to go by.
+                disable(REPAIR_UNIT)
+                return
+            # On the disk before the work begins, so that it cannot go on for ever.
+            run["repairs"] = run.get("repairs", 0) + 1
+            change(run=run)
+        is_good = False
+        if run["repairs"] <= MOST_REPAIRS:
+            with contextlib.suppress(Failed):
+                is_good = mend(run.get("plan") or {})
+        if not is_good and run["repairs"] < MOST_REPAIRS:
+            return
+        # Never `ok`: nobody has looked at the workspace. The service lets it run again.
+        if not finish(run["id"], "cut_off" if is_good else "failed", may_restart=is_good):
+            tell(["systemctl", "start", "--no-block", "docker.service", "triple-c-workspace.service"], 60)
+
+
+def mend(plan):
+    """In rounds, since dpkg installs files in the order that it is given and refuses one
+    whose dependency comes later."""
+    vm, before = Place(), None
+    end = clock() + LOCK_SECONDS
+    for _ in range(MOST_ROUNDS):
+        vm.patiently("dpkg", *KEEP_THEIRS, "--configure", "-a", end=end, seconds=None, log=True)
+        broken = [name.split(":")[0] for name in vm.broken()]
+        files = missing(vm, plan, broken)
+        if not files and not broken:
+            return True
+        if (files, broken) == before:
+            return False
+        before = (files, broken)
+        is_docker = lambda path: os.path.basename(path).split("_")[0] in DOCKER_PACKAGES  # noqa: E731
+        for some in ([f for f in files if not is_docker(f)], [f for f in files if is_docker(f)]):
+            if some:
+                vm.patiently("dpkg", *KEEP_THEIRS, "--install", *some, end=end, seconds=None, log=True)
+    return False
+
+
+def missing(vm, plan, broken):
+    """The files of this run whose package is broken, or not there in this version. Never
+    an older one than what is installed."""
+    versions = {name.split(":")[0]: version for name, version in plan.items()}
+    found = []
+    for name in sorted(os.listdir(ARCHIVES) if os.path.isdir(ARCHIVES) else ()):
+        path = f"{ARCHIVES}/{name}"
+        if not name.endswith(".deb"):
+            continue
+        code, text = vm.tell("dpkg-deb", "-W", "--showformat", "${Package} ${Version}", path)
+        package, _, version = text.strip().partition(" ")
+        if code != 0 or versions.get(package) != version:
+            continue
+        there = vm.installed(package)
+        if there is None or vm.is_newer(version, there) or (package in broken and version == there):
+            found.append(path)
+    return found
+
+
+UNIT_TEXT = """[Unit]
+Description=Triple-C: {what}
+After=local-fs.target
+
+[Service]
+Type=exec
+ExecStart=/usr/bin/python3 -I {kit} {verb}
+KillMode=mixed
+TimeoutStopSec=15min
+
+[Install]
+WantedBy=multi-user.target
+"""
+UNIT_VERBS = {
+    REPAIR_UNIT: ("finish an update that was cut off", "_repair"),
+    KERNEL_UNIT: ("see whether a new kernel works", "_kernel"),
+}
+
+
+def enable(unit):
+    """Without systemctl, so that it is on the disk when this returns."""
+    what, verb = UNIT_VERBS[unit]
+    save(f"{UNITS}/{unit}", UNIT_TEXT.format(what=what, verb=verb, kit=SELF), 0o644)
+    os.makedirs(WANTS, mode=0o755, exist_ok=True)
+    with contextlib.suppress(FileExistsError):
+        os.symlink(f"../{unit}", f"{WANTS}/{unit}")
+    sync_directory(WANTS)
+
+
+def disable(unit):
+    remove(f"{WANTS}/{unit}")
+    if os.path.isdir(WANTS):
+        sync_directory(WANTS)
+
+
+# Kernels. This part can be taken out: then `kernel_to_try` is None, and a restart starts
+# what it did before.
+
+
+def kernel_key(version):
+    return [int(part) for part in re.findall(r"\d+", version)]
+
+
+def tries_of_kernels():
+    """How often each was tried. One that was started and does not run has failed, also
+    before `look_at_kernel` has seen it."""
+    kernel, running = load(KERNEL), os.uname().release
+    tries, new = dict(kernel.get("tries", {})), kernel.get("trying")
+    if new and new != running and kernel.get("boot") != boot_id() and not kernel.get("came_up"):
+        tries[new] = MOST_KERNEL_TRIES
+    return tries
+
+
+def newest_kernel():
+    """The newest one of the running one's flavour that is installed and has not failed."""
+    running = os.uname().release
+    flavour = running.rpartition("-")[2]
+    tries = tries_of_kernels()
+    names = [name.removeprefix("vmlinuz-") for name in os.listdir(BOOT) if name.startswith("vmlinuz-")]
+    good = [
+        name for name in names
+        if name.rpartition("-")[2] == flavour and re.fullmatch(r"[0-9][0-9A-Za-z.-]{1,60}", name)
+        and tries.get(name, 0) < MOST_KERNEL_TRIES
+    ]  # fmt: skip
+    return max([running, *good], key=kernel_key)
+
+
+def failed_kernel():
+    failed = [n for n, tries in tries_of_kernels().items() if tries >= MOST_KERNEL_TRIES]
+    return max(failed, key=kernel_key, default=None)
+
+
+def kernel_to_try():
+    newest = newest_kernel()
+    return None if newest == os.uname().release else newest
+
+
+def remove_old_kernels():
+    """Those that apt itself would remove: never the running one or the newest. Without
+    this /boot fills up. That it does not work is no reason to stop."""
+    vm = Place()
+    is_kernel = re.compile(r"linux-[a-z-]*\d+\.\d+\.\d+-\d+[a-z0-9-]*")
+    unused = re.findall(r"^(?:Remv|Purg) (\S+)", vm.tell(*vm.apt("-s", "autoremove"))[1], re.M)
+    old = [name for name in unused if is_kernel.fullmatch(name)]
+    if not old:
+        return
+    code, text = vm.tell(*vm.apt("-s", "purge", *old))
+    if code == 0 and set(re.findall(r"^(?:Remv|Purg|Inst) (\S+)", text, re.M)) <= set(old):
+        vm.tell(*vm.apt("purge", *old), seconds=None, log=True)
+
+
+def entry_of(version):
+    """How GRUB's menu calls this kernel, with the menu that it is in."""
+    menu = None
+    for line in (read(GRUB_CONFIG) or "").splitlines():
+        found = re.search(r"^(\s*)(submenu|menuentry) .*\$menuentry_id_option '([^']+)'", line)
+        if not found:
+            continue
+        indent, kind, name = found.groups()
+        if kind == "submenu":
+            menu = name
+        elif name.startswith(f"gnulinux-{version}-advanced-"):
+            return f"{menu}>{name}" if indent and menu else name
+    return None
+
+
+def try_new_kernel():
+    """Starts it once. What runs now stays the default until the new one has shown that
+    it works. If GRUB does not let us, the VM starts as it always did."""
+    new, running = kernel_to_try(), os.uname().release
+    if new is None:
+        return
+    save(GRUB_DEFAULT, "GRUB_DEFAULT=saved\n", 0o644)
+    ok = tell(["update-grub"], 120, log=True)[0] == 0
+    old_entry, new_entry = entry_of(running), entry_of(new)
+    ok = ok and old_entry and new_entry
+    ok = ok and tell(["grub-set-default", old_entry], 60, log=True)[0] == 0
+    ok = ok and tell(["grub-reboot", new_entry], 60, log=True)[0] == 0
+    if not ok:
+        remove(GRUB_DEFAULT)
+        tell(["update-grub"], 120, log=True)
+    tries = load(KERNEL).get("tries", {})
+    tries[new] = tries.get(new, 0) + 1
+    save(KERNEL, json.dumps({"tries": tries, "trying": new, "boot": boot_id(), "came_up": False}))
+    enable(KERNEL_UNIT)
+
+
+def look_at_kernel():
+    """At a start: makes a new kernel the default once the workspace runs with it."""
+    kernel, running = load(KERNEL), os.uname().release
+    # If it did not come up it has failed. If it did and the VM was cut off, it gets one
+    # more try.
+    new, tries = kernel.get("trying"), tries_of_kernels()
+    if new == running:
+        save(KERNEL, json.dumps({**kernel, "came_up": True}))
+        end = clock() + KERNEL_SECONDS
+        while clock() < end:
+            if workspace() and not Place().broken():
+                entry = entry_of(running)
+                if entry and os.path.exists(GRUB_DEFAULT):
+                    tell(["grub-set-default", entry], 60)
+                tries.pop(running, None)
+                break
+            time.sleep(PAUSE)
+        else:
+            tries[running] = MOST_KERNEL_TRIES
+    disable(KERNEL_UNIT)
+    save(KERNEL, json.dumps({"tries": tries}))
+
+
+# The command line
+
+
+def needs_of(arguments):
+    needs = []
+    while arguments:
+        if arguments[0] != "--need" or len(arguments) < 2 or len(needs) == 20:
+            raise ValueError
+        name, has_version, version = arguments[1].partition("=")
+        if not re.fullmatch(NAME, name) or (has_version and not is_version(version)):
+            raise ValueError
+        needs.append((name, version or None))
+        arguments = arguments[2:]
+    return needs
+
+
+def obey(verb, arguments):
+    if verb == "check":
+        return check(needs_of(arguments))
+    if verb == "_prepare" and arguments in ([], ["--need"]):
+        return prepare_now(bool(arguments))
+    if verb in ("_repair", "_kernel") and not arguments:
+        return repair() if verb == "_repair" else look_at_kernel()
+    if verb == "_run" and len(arguments) == 1 and re.fullmatch(ID, arguments[0]):
+        return run(arguments[0])
+    if verb == "prepare":
+        prepare(needs_of(arguments))
+    elif verb == "run" and len(arguments) == 3:
+        identity, boot, seconds = arguments
+        if not all(re.fullmatch(ID, value) for value in (identity, boot)):
+            raise ValueError
+        start_run(identity, boot, int(seconds))
+    elif verb == "cancel" and len(arguments) == 1 and re.fullmatch(ID, arguments[0]):
+        cancel(arguments[0])
+    elif verb == "state" and not arguments:
+        settle()
+    else:
+        raise ValueError
+    return answer()
+
+
+def stop(*_):
+    global is_stopping
+    is_stopping = True
+
+
+def main():
+    os.umask(0o022)
+    # At a shutdown systemd asks first. What has begun goes on; what has not is over.
+    signal.signal(signal.SIGTERM, stop)
+    try:
+        obey(*(sys.argv[1:2] or [""]), sys.argv[2:])
+    except ValueError:
+        print("triple-c-update: not understood", file=sys.stderr)
+        return 2
+    except OSError as error:
+        print(f"triple-c-update: {error.strerror}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -303,6 +303,9 @@ jobs:
       - name: Test
         run: web/proxmox/tests/run.sh
 
+      - name: Test what updates a VM
+        run: web/updates/tests/run.sh
+
   image:
     runs-on: ubuntu-latest
     steps:
