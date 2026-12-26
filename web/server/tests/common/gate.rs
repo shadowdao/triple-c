@@ -271,6 +271,8 @@ impl Rules {
                 "net0" => self.is_given_card(&value),
                 "nameserver" => value == self.gateway.to_string(),
                 "onboot" => value == "0",
+                // The snapshot that it comes from.
+                "parent" => is_snapshot(&value),
                 "serial0" => value == "socket",
                 "scsi0" | "scsi1" => self.is_volume_of(volume, vmid),
                 "ide2" => {
@@ -338,8 +340,14 @@ impl Rules {
             {
                 match rest {
                     ["config"] => fine(call.only(&[Rule::may("current", &is("1"))])),
-                    // Only the list of them, and only of a VM for tests.
+                    // Only of a VM for tests: the list of them, and what one of the
+                    // service's has kept.
                     ["snapshot"] if vmid(guest) != Some(self.template_vmid) => fine(call.only(&[])),
+                    ["snapshot", name, "config"]
+                        if vmid(guest) != Some(self.template_vmid) && is_snapshot(name) =>
+                    {
+                        fine(call.only(&[]))
+                    }
                     ["status", "current"] | ["firewall", "options" | "rules" | "ipset"] => {
                         fine(call.only(&[]))
                     }
@@ -427,6 +435,17 @@ impl Rules {
                 Rule::must("content", &|_| true),
                 Rule::must("encode", &is("1")),
             ])),
+            // Never with memory, and never started by Proxmox itself.
+            ("POST", ["snapshot"]) => fine(call.only(&[
+                Rule::must("snapname", &is_snapshot),
+                Rule::must("vmstate", &is("0")),
+                Rule::must("description", &|text| is_plain(text, " .-")),
+            ])),
+            ("POST", ["snapshot", name, "rollback"]) if is_snapshot(name) => fine(call.only(&[])),
+            // What `force` needs besides is asked of Proxmox: see `look_first`.
+            ("DELETE", ["snapshot", name]) if is_snapshot(name) => {
+                fine(call.only(&[Rule::may("force", &is("1"))]))
+            }
             // Proxmox refuses it with a body, so these are in the URL.
             ("DELETE", []) => fine(call.only(&[
                 Rule::must("purge", &is("1")),
@@ -532,6 +551,13 @@ fn is_number_to(text: &str, most: u32) -> bool {
 
 fn is_hex(text: &str) -> bool {
     !text.is_empty() && text.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+/// What the service calls a snapshot, and nobody else.
+fn is_snapshot(name: &str) -> bool {
+    let id = name.strip_prefix("tcw").unwrap_or_default();
+    let is_digit = |c: char| c.is_ascii_digit() || ('a'..='f').contains(&c);
+    id.len() == 32 && id.chars().all(is_digit)
 }
 
 /// Letters, digits and `others`, without two dots in a row.
@@ -990,10 +1016,30 @@ impl Gate {
                 return Err("what is in that slot was not made for this VM".into());
             }
         }
-        match is_start {
+        if is_start {
             // On, it takes whatever it has.
-            true => self.rules.may_start(&config, vm.vmid),
-            false => Ok(()),
+            self.rules.may_start(&config, vm.vmid)?;
+        }
+        let path: Vec<&str> = call.path.iter().map(String::as_str).collect();
+        match path[..] {
+            [_, _, _, _, "snapshot", name] if call.parameters.contains_key("force") => {
+                self.was_never_complete(vm.vmid, name).await
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// With `force` Proxmox forgets a snapshot also if a disk still has it. That is
+    /// right only for one of which Proxmox says now that it was never complete.
+    async fn was_never_complete(&self, vmid: u32, name: &str) -> Result<(), String> {
+        let path = format!("nodes/{}/qemu/{vmid}/snapshot", self.rules.node);
+        let (status, bytes) = self.ask(&path).await.map_err(|e| e.to_string())?;
+        let answer: Value = serde_json::from_slice(&bytes).unwrap_or_default();
+        let mut listed = answer["data"].as_array().into_iter().flatten();
+        let is_so = listed.any(|one| one["name"] == name && one["snapstate"] == "prepare");
+        match status.is_success() && is_so {
+            true => Ok(()),
+            false => Err("nothing says that this snapshot was never complete".into()),
         }
     }
 

@@ -170,16 +170,41 @@ async fn what_is_not_on_the_list_is_refused() {
     let with = |more: &str| format!("{good}&{more}");
     for (method, path, form) in [
         ("GET", "/nodes/node1/qemu/7110/config", ""),
-        // Snapshots are only listed, and only those of VMs for tests.
+        // Snapshots only of VMs for tests, and what one has kept only of the service's.
         ("GET", "/nodes/node1/qemu/7110/snapshot", ""),
         ("GET", "/nodes/node1/qemu/9000/snapshot", ""),
         ("GET", "/nodes/other/qemu/7200/snapshot", ""),
         ("GET", "/nodes/node1/qemu/7200/snapshot?a=b", ""),
         ("GET", "/nodes/node1/qemu/7200/snapshot/nightly/config", ""),
         (
+            "GET",
+            "/nodes/node1/qemu/7110/snapshot/tcw00000000000000000000000000000abc/config",
+            "",
+        ),
+        (
+            "GET",
+            "/nodes/node1/qemu/9000/snapshot/tcw00000000000000000000000000000abc/config",
+            "",
+        ),
+        (
             "POST",
             "/nodes/node1/qemu/7250/snapshot",
             "snapname=nightly",
+        ),
+        (
+            "POST",
+            "/nodes/node1/qemu/7250/snapshot",
+            "snapname=tcw00000000000000000000000000000abc&vmstate=0&description=x",
+        ),
+        (
+            "POST",
+            "/nodes/node1/qemu/7250/snapshot/tcw00000000000000000000000000000abc/rollback",
+            "",
+        ),
+        (
+            "DELETE",
+            "/nodes/node1/qemu/7250/snapshot/tcw00000000000000000000000000000abc",
+            "",
         ),
         (
             "GET",
@@ -482,6 +507,71 @@ async fn a_vm_of_ours_gets_only_what_it_may() {
     assert_eq!(call(&gate, "POST", &start, "").await, 200);
 }
 
+/// Only the service's own, never with memory, and `force` only for one that Proxmox
+/// says was never complete.
+#[tokio::test]
+async fn only_snapshots_of_the_service_are_let_through() {
+    let (fake, gate, _directory) = before_a_fake().await;
+    clones(&fake, &gate, 7200).await;
+    let snapshots = "/nodes/node1/qemu/7200/snapshot";
+    let ours = "tcw00000000000000000000000000000abc";
+    let (one, taken) = (
+        format!("{snapshots}/{ours}"),
+        format!("snapname={ours}&vmstate=0&description=Taken+by+Triple-C."),
+    );
+    let has = |name: &str| fake.snapshots(7200).contains_key(name);
+    for form in [
+        taken.replace("vmstate=0", "vmstate=1"),
+        taken.replace("&vmstate=0", ""),
+        taken.replace("&description=Taken+by+Triple-C.", ""),
+        taken.replace(ours, "nightly"),
+        taken.replace(ours, &ours[..34]),
+        taken.replace(ours, &format!("{ours}0")),
+        taken.replace("abc", "ABC"),
+        taken.replace("abc", "xyz"),
+        taken.replace("tcw", "abc"),
+        format!("{taken}&start=1"),
+    ] {
+        refused(&fake, &gate, "POST", snapshots, &form).await;
+    }
+    assert_eq!(call(&gate, "POST", snapshots, &taken).await, 200);
+    until(|| has(ours) && fake.is_idle()).await;
+    fake.take_snapshot(7200, "nightly");
+
+    let kept = format!("{one}/config");
+    assert_eq!(call(&gate, "GET", &kept, "").await, 200);
+    refused(&fake, &gate, "GET", &format!("{kept}?a=b"), "").await;
+    refused(&fake, &gate, "PUT", &kept, "description=x").await;
+    refused(&fake, &gate, "GET", &one, "").await;
+    let nightly = format!("{snapshots}/nightly");
+    let back = format!("{one}/rollback");
+    refused(&fake, &gate, "POST", &format!("{nightly}/rollback"), "").await;
+    refused(&fake, &gate, "POST", &back, "start=1").await;
+    refused(&fake, &gate, "DELETE", &nightly, "").await;
+    refused(&fake, &gate, "DELETE", &format!("{one}?force=0"), "").await;
+    // One that is complete, one that is not listed, and one that was complete.
+    let forced = format!("{one}?force=1");
+    refused(&fake, &gate, "DELETE", &forced, "").await;
+    refused(&fake, &gate, "DELETE", &forced.replace("abc", "abd"), "").await;
+    fake.remove_snapshot(7200, "nightly");
+    assert_eq!(call(&gate, "POST", &back, "").await, 200);
+    until(|| fake.is_idle()).await;
+    fake.cut_next_task_after(0);
+    assert_eq!(call(&gate, "DELETE", &one, "").await, 200);
+    until(|| fake.is_idle()).await;
+    fake.unlock(7200);
+    refused(&fake, &gate, "DELETE", &forced, "").await;
+    assert_eq!(call(&gate, "DELETE", &one, "").await, 200);
+    until(|| !has(ours) && fake.is_idle()).await;
+
+    fake.cut_next_task_after(0);
+    assert_eq!(call(&gate, "POST", snapshots, &taken).await, 200);
+    until(|| has(ours) && fake.is_idle()).await;
+    fake.unlock(7200);
+    assert_eq!(call(&gate, "DELETE", &forced, "").await, 200);
+    until(|| !has(ours) && fake.is_idle()).await;
+}
+
 /// On, a VM takes whatever it has, also what nobody asked for.
 #[tokio::test]
 async fn a_vm_starts_only_with_what_a_system_has() {
@@ -517,6 +607,7 @@ async fn a_vm_starts_only_with_what_a_system_has() {
         ("hookscript", "local:snippets/x"),
         ("cicustom", "network=local:snippets/x"),
         ("onboot", "1"),
+        ("parent", "nightly"),
         ("serial0", "/dev/ttyS0"),
         ("nameserver", "192.0.2.9"),
         ("scsi0", theirs),
@@ -548,6 +639,7 @@ async fn a_vm_starts_only_with_what_a_system_has() {
     fake.set(7200, "unused0", "local-zfs:base-9000-disk-0/vm-7200-disk-0");
     fake.unset(7200, "scsi1");
     fake.set_pending(7200, "scsi1", &good["scsi1"]);
+    fake.set(7200, "parent", "tcw00000000000000000000000000000abc");
     assert_eq!(call(&gate, "POST", start, "").await, 200);
 }
 
