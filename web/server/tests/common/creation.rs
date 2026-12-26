@@ -53,6 +53,7 @@ pub fn patient() -> MachineTiming {
         away: AWAY,
         task_most: NEVER,
         lock: NEVER,
+        busy: NEVER,
         untouched: Duration::from_secs(30),
     }
 }

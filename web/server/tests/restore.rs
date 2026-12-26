@@ -11,7 +11,7 @@ use triple_c_web::jobs::{self, JobKind};
 use triple_c_web::machines::{Power, Wanted};
 use triple_c_web::reconcile;
 use triple_c_web::snapshots::{SnapshotId, SnapshotState};
-use triple_c_web::systems::SystemId;
+use triple_c_web::systems::{self, SystemId};
 
 mod common;
 
@@ -84,6 +84,70 @@ async fn the_guard_holds_without_the_409() {
     assert!(is_marked(&site, system).await);
     // That was no attempt to go back.
     assert_eq!(site.shown(system).await["error"], BETWEEN);
+    site.finish().await;
+}
+
+/// The mark comes after the job has read the machine, right before the call.
+#[tokio::test]
+async fn the_mark_is_read_right_before_the_start() {
+    let (site, system, _) = site().await;
+    assert_eq!(does(&site, Does::Stop, system).await, done());
+    let before = site.proxmox.calls().len();
+    let mut tx = site.pool().begin().await.unwrap();
+    let asked = jobs::enqueue(&mut tx, system, JobKind::Start, json!({}), actor()).await;
+    asked.unwrap();
+    tx.commit().await.unwrap();
+    site.proxmox.on_first(
+        |call| call.contains("/status/current"),
+        |proxmox, n| proxmox.fail(n, How::Held),
+    );
+    let worker = site.worker();
+    until(|| times(&site, before, "/status/current") > 0).await;
+    mark(&site).await;
+    site.proxmox.recover();
+    assert_eq!(failed(ended(site.pool(), system).await), CUT_OFF);
+    worker.stop().await;
+    assert_eq!(times(&site, before, "/status/start"), 0);
+    site.finish().await;
+}
+
+/// Somebody deletes or renames the system at that moment.
+#[tokio::test]
+async fn the_mark_waits_for_whoever_has_the_system() {
+    let (site, system, id) = site().await;
+    asks_to_go_back(&site, system, id).await;
+    let before = site.proxmox.calls().len();
+    site.proxmox.on_first(
+        |call| call.contains("/status/shutdown"),
+        |proxmox, n| proxmox.fail(n, How::Held),
+    );
+    let worker = site.worker();
+    until(|| times(&site, before, "/status/shutdown") > 0).await;
+    let mut tx = site.pool().begin().await.unwrap();
+    systems::lock(&mut tx, system).await.unwrap();
+    site.proxmox.recover();
+    soon(async {
+        loop {
+            let waits: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+                 WHERE datname = current_database() AND wait_event_type = 'Lock'
+                   AND query LIKE '%FROM systems WHERE id = $1 FOR UPDATE%')",
+            )
+            .fetch_one(site.pool())
+            .await
+            .unwrap();
+            assert_eq!(site.place(system).await.0, "off");
+            if waits {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    assert!(!is_marked(&site, system).await);
+    tx.rollback().await.unwrap();
+    assert_eq!(ended(site.pool(), system).await, done());
+    worker.stop().await;
     site.finish().await;
 }
 

@@ -502,6 +502,10 @@ pub struct MachineTiming {
     /// How long a job for a snapshot waits while Proxmox has the VM locked, such as for a
     /// backup. Then it ends without having done anything.
     pub lock: Duration,
+    /// How long a system that was switched off to go back, and did not, waits for that lock
+    /// to be started again. A backup may take hours, and while there is a lock its owner
+    /// could neither start nor delete it anyway.
+    pub busy: Duration,
     /// How long after the call to go back a VM without a lock proves that no disk was
     /// touched. Later somebody may have taken the lock away.
     pub untouched: Duration,
@@ -528,6 +532,7 @@ impl Default for MachineTiming {
             away: minutes(10),
             task_most: minutes(1),
             lock: minutes(10),
+            busy: minutes(12 * 60),
             untouched: Duration::from_secs(30),
         }
     }

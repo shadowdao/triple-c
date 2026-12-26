@@ -23,7 +23,7 @@ use sqlx::{Postgres, Transaction};
 
 use super::snapshot::{asked, Asked, End};
 use super::work::{
-    failed, internal, note, noted, refused, waited, MachineWork, Off, Proven, Tried, Unused,
+    failed, forget, internal, note, noted, refused, waited, MachineWork, Off, Proven, Tried, Unused,
 };
 use super::{power, rebuild, snapshot, Machine, MachineTiming, Power};
 use crate::jobs::{Job, Next, Phase, Running, StepError, To};
@@ -70,6 +70,7 @@ const NO_ANSWER: &str = "Proxmox has not answered for a long time";
 const NOT_AS_IT_WAS: &str = "the machine went back, but is not as it was when the snapshot was \
                              taken";
 const NOT_STARTED: &str = "The system went back, but could not be started.";
+const STARTS_AGAIN: &str = "The system starts again as soon as Proxmox is done with that.";
 const OTHER_PARENT: &str = "an administrator has gone back to another snapshot in Proxmox";
 
 pub(super) fn first(phase: Phase) -> &'static str {
@@ -214,7 +215,12 @@ impl MachineWork {
             job.save().await?;
         }
         let how = Off::Gently(self.state().machine_timing.shutdown);
-        if self.power_off(job, &machine, Marks::Tags, how).await? {
+        let has_acted = match self.power_off(job, &machine, Marks::Tags, how).await {
+            // Locked only now. The next step waits for that, and starts the system again.
+            Err(StepError::Retry(_)) if self.is_off(job, &machine).await => false,
+            tried => tried?,
+        };
+        if has_acted {
             // Whether it is off shows at the next look.
             return Ok(To::Again(Duration::ZERO).into());
         }
@@ -292,7 +298,10 @@ impl MachineWork {
             found,
             self.state().machine_timing.untouched,
         );
+        let is_locked = matches!(&found.lock, Some((Some(_), _)));
+        let starts_again = is_locked && !self.stays_off(job).await?;
         let reason = match is_whole {
+            true if starts_again => format!("{} {STARTS_AGAIN}", unchanged(&reason)),
             true => unchanged(&reason),
             false => {
                 tracing::error!(
@@ -402,6 +411,12 @@ impl MachineWork {
         // An error would forget since when.
         job.save().await?;
         match self.runs_again(job, &machine).await {
+            Err(StepError::Retry(reason)) if self.is_busy(job, &machine).await => {
+                // Once it is not, there is time for a few tries.
+                forget(job, &format!("waits for {RESTART}"));
+                job.save().await?;
+                Err(StepError::Retry(reason))
+            }
             Err(StepError::Retry(reason)) if !is_long => Err(StepError::Retry(reason)),
             Err(StepError::Retry(reason) | StepError::Fail(reason)) => {
                 tracing::error!(
@@ -441,6 +456,23 @@ impl MachineWork {
         }
         note(job, STARTED, &true);
         Ok(To::Again(Duration::ZERO).into())
+    }
+
+    /// Whether Proxmox has the VM locked, and has not for too long. What it says of the VM's
+    /// power counts for nothing then: a backup starts one that is off, without the system in
+    /// it, and stops it again (`enforce_vm_running_for_backup` in `VZDump/QemuServer.pm`).
+    async fn is_busy(&self, job: &mut Running, machine: &Machine) -> bool {
+        // Before that the VM was not switched off.
+        if noted::<String>(job, GAVE_UP).is_none() {
+            return false;
+        }
+        let proven = self.prove(job, machine, Marks::Tags).await;
+        let is_locked = proven.is_ok_and(|proven| proven.config().lock.is_some());
+        is_locked && waited(job, snapshot::LOCK) < self.state().machine_timing.busy
+    }
+
+    async fn is_off(&self, job: &mut Running, machine: &Machine) -> bool {
+        matches!(self.does(job, machine).await, Ok(Power::Stopped))
     }
 
     /// What the VM does now, also if it is locked.

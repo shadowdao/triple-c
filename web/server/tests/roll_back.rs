@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use axum::http::StatusCode;
 use serde_json::{json, Value};
-use triple_c_web::machines::{Power, Wanted};
+use triple_c_web::machines::{MachineTiming, Power, Wanted};
 use triple_c_web::reconcile;
 use triple_c_web::snapshots::SnapshotId;
 use triple_c_web::systems::SystemId;
@@ -123,8 +123,26 @@ async fn a_system_goes_back() {
     write(&site, SINCE);
     assert_eq!(does(&site, Does::Stop, system).await, done());
     let before = starts(&site);
-    assert_eq!(goes_back(&site, system, id).await, done());
+    // It is never shown as one that starts, also not while that step is under way.
+    run(
+        &site,
+        "CREATE FUNCTION stay() RETURNS trigger LANGUAGE plpgsql AS
+         $$ BEGIN RAISE EXCEPTION 'held by the test'; END $$",
+    )
+    .await;
+    run(
+        &site,
+        "CREATE TRIGGER stay BEFORE UPDATE ON jobs FOR EACH ROW
+         WHEN (OLD.step = 'start' AND NEW.state = 'done') EXECUTE FUNCTION stay()",
+    )
+    .await;
+    asks_to_go_back(&site, system, id).await;
+    let worker = site.worker();
+    until_step(&site, system, "start").await;
+    assert_eq!(site.shown(system).await["state"], "restoring");
+    run(&site, "DROP TRIGGER stay ON jobs").await;
     assert_went_back(&site, system, id, false, "stopped").await;
+    worker.stop().await;
     assert_eq!(starts(&site), before);
     assert_eq!(site.shown(system).await["state"], "stopped");
     site.finish().await;
@@ -198,6 +216,185 @@ async fn a_refusal_changes_nothing() {
     }
 }
 
+/// Proxmox refuses the call itself, so whatever lock there is then is not of this call.
+#[tokio::test]
+async fn a_refused_call_is_a_proof_also_with_a_lock() {
+    let (site, system, id) = a_site().await;
+    site.proxmox.on_first(
+        |call| call.contains(ROLLBACK),
+        |proxmox, n| {
+            proxmox.meanwhile(n, |proxmox| proxmox.set(FIRST, "lock", "backup"));
+            proxmox.fail(n, How::Refuse(403));
+        },
+    );
+    asks_to_go_back(&site, system, id).await;
+    let worker = site.worker();
+    until_it_waits(&site, system, "restart").await;
+    assert!(!site.row(system).await.restore_unfinished);
+    site.proxmox.unlock(FIRST);
+    assert_as_before(&site, system, id, "").await;
+    worker.stop().await;
+    assert_eq!(times(&site, 0, ROLLBACK), 1);
+    site.finish().await;
+}
+
+const AGAIN: &str = "The system starts again as soon as Proxmox is done with that.";
+
+/// A backup begins once the machine is off, and takes hours.
+#[tokio::test]
+async fn a_backup_that_begins_once_it_is_off() {
+    // Seen by `off`, or only by the step after it.
+    for at in ["/status/current", ROLLBACK] {
+        let short = |timing: &mut MachineTiming| {
+            timing.lock = Duration::from_millis(50);
+            timing.busy = 12 * HOUR;
+        };
+        let (site, system, id) = site_of(Site::with(|_| {}, short).await).await;
+        if at == ROLLBACK {
+            hold(&site).await;
+        }
+        asks_to_go_back(&site, system, id).await;
+        if at != ROLLBACK {
+            site.proxmox.on_first(
+                |call| call.contains("/status/shutdown"),
+                |proxmox, _| locks_once_it_is_off(proxmox),
+            );
+        }
+        let worker = site.worker();
+        if at == ROLLBACK {
+            until_it_waits(&site, system, "roll_back").await;
+            site.proxmox.set(FIRST, "lock", "backup");
+            let_go(&site).await;
+        }
+        until_it_waits(&site, system, "restart").await;
+        let before = starts(&site);
+        // Proxmox runs it for the backup, without the system in it.
+        site.proxmox.power_on(FIRST);
+        for _ in 0..3 {
+            age(site.pool(), system, HOUR).await;
+            more_tries(&site, 3).await;
+        }
+        assert!(is_waiting(&site, system).await, "{at}");
+        assert!(!site.row(system).await.restore_unfinished, "{at}");
+        site.proxmox.power_off(FIRST);
+        // One answer that goes wrong is not the end of it.
+        site.proxmox.refuse(START, 1);
+        site.proxmox.unlock(FIRST);
+        let error = assert_as_before(&site, system, id, at).await;
+        assert!(error.contains("busy"), "{at}: {error}");
+        assert!(error.ends_with(AGAIN), "{at}: {error}");
+        assert_eq!(times(&site, 0, ROLLBACK), 0, "{at}");
+        assert_eq!(starts(&site) - before, 2, "{at}");
+        worker.stop().await;
+        site.finish().await;
+    }
+}
+
+fn locks_once_it_is_off(proxmox: &FakeProxmox) {
+    proxmox.on_first(
+        |call| call.contains("/status/current"),
+        |proxmox, n| match proxmox.is_running(FIRST) {
+            true => locks_once_it_is_off(proxmox),
+            false => {
+                proxmox.set(FIRST, "lock", "backup");
+                // `off` saw it off, but does not hear of it.
+                proxmox.fail(n, How::Refuse(500));
+            }
+        },
+    );
+}
+
+/// The running tries end, and that many more begin.
+async fn more_tries(site: &Site, more: i32) {
+    let tries = async || -> i32 {
+        let query = "SELECT tries FROM jobs WHERE state = 'waiting'";
+        let tries = sqlx::query_scalar(query).fetch_optional(site.pool());
+        tries.await.unwrap().unwrap_or(i32::MAX)
+    };
+    let begun = tries().await;
+    soon(async {
+        while tries().await < begun.saturating_add(more) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+}
+
+/// Somebody has to take that lock away. Not even that is waited for without an end.
+#[tokio::test]
+async fn a_lock_that_stays_ends_it() {
+    let short = |timing: &mut MachineTiming| {
+        timing.lock = Duration::from_millis(50);
+        timing.busy = 12 * HOUR;
+    };
+    let (site, system, id) = site_of(Site::with(|_| {}, short).await).await;
+    hold(&site).await;
+    asks_to_go_back(&site, system, id).await;
+    let worker = site.worker();
+    until_it_waits(&site, system, "roll_back").await;
+    site.proxmox.set(FIRST, "lock", "backup");
+    let_go(&site).await;
+    until_it_waits(&site, system, "restart").await;
+    soon(async {
+        while is_waiting(&site, system).await {
+            age(site.pool(), system, HOUR).await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+    worker.stop().await;
+    let row = site.row(system).await;
+    assert_eq!(
+        (row.wanted, row.power, row.restore_unfinished),
+        (Wanted::Stopped, Some(Power::Stopped), false)
+    );
+    site.proxmox.unlock(FIRST);
+    assert_eq!(does(&site, Does::Start, system).await, done());
+    site.finish().await;
+}
+
+/// One that was stopped stays so, and nobody is told otherwise.
+#[tokio::test]
+async fn a_backup_of_a_stopped_system() {
+    let short = |timing: &mut MachineTiming| timing.lock = Duration::from_millis(50);
+    let (site, system, id) = site_of(Site::with(|_| {}, short).await).await;
+    assert_eq!(does(&site, Does::Stop, system).await, done());
+    let before = starts(&site);
+    hold(&site).await;
+    asks_to_go_back(&site, system, id).await;
+    let worker = site.worker();
+    until_it_waits(&site, system, "roll_back").await;
+    site.proxmox.set(FIRST, "lock", "backup");
+    let_go(&site).await;
+    let error = failed(ended(site.pool(), system).await);
+    worker.stop().await;
+    assert!(error.starts_with(UNCHANGED), "{error}");
+    assert!(!error.contains(AGAIN), "{error}");
+    assert_eq!(starts(&site), before);
+    assert!(!site.row(system).await.restore_unfinished);
+    site.finish().await;
+}
+
+/// A job whose notes are not known proves nothing.
+#[tokio::test]
+async fn what_the_machine_was_before_is_not_known() {
+    let (site, system, id) = a_site().await;
+    hold(&site).await;
+    asks_to_go_back(&site, system, id).await;
+    let worker = site.worker();
+    until_it_waits(&site, system, "roll_back").await;
+    worker.kill().await;
+    run(&site, "UPDATE jobs SET data = data - 'was_unfinished'").await;
+    let_go(&site).await;
+    expire_leases(site.pool()).await;
+    site.proxmox.hide_snapshot(FIRST, "autosnap");
+    let before = starts(&site);
+    let worker = site.worker();
+    assert_between(&site, system, before, "").await;
+    worker.stop().await;
+    site.finish().await;
+}
+
 /// Something between this service and Proxmox gives up waiting, and nobody knows what became
 /// of the call.
 #[tokio::test]
@@ -258,6 +455,20 @@ async fn a_refusal_between_the_disks_is_no_proof() {
         assert_eq!(times(&site, 0, ROLLBACK), 1, "{case}");
         site.finish().await;
     }
+}
+
+/// The lock that is there soon after is another one: the first was taken away meanwhile.
+#[tokio::test]
+async fn another_lock_is_no_proof() {
+    let (site, system, id) = a_site().await;
+    site.proxmox.hide_snapshot_in_next_rollback("autosnap");
+    stops_after_the_call(&site, system, id).await;
+    site.proxmox.set(FIRST, "lock", "backup");
+    let before = starts(&site);
+    goes_on(&site, system).await;
+    assert_between(&site, system, before, "").await;
+    assert_eq!(bytes(&site), half());
+    site.finish().await;
 }
 
 /// Without a lock that proves nothing any more: somebody may have taken it away.
@@ -376,9 +587,13 @@ async fn unlocked_while_the_service_was_away() {
     stops_after_the_call(&site, system, id).await;
     site.proxmox.unlock(FIRST);
     asked_ago(&site, 31).await;
+    let seen = r#"{"name": "rollback", "at": "2026-01-01T00:00:00Z"}"#;
+    run(&site, &format!("UPDATE machines SET seen_lock = '{seen}'")).await;
     let before = starts(&site);
     goes_on(&site, system).await;
     assert_between(&site, system, before, "").await;
+    // Nobody has to look for it any more.
+    assert_eq!(site.row(system).await.seen_lock, None);
     // It does not try again by itself.
     assert_eq!(times(&site, 0, ROLLBACK), 1);
     goes_back_again(&site, system, id, "").await;
@@ -442,7 +657,7 @@ async fn it_is_looked_at_right_before_the_call() {
 #[tokio::test]
 async fn a_task_that_takes_longer_than_the_engine_waits() {
     for restarts in [false, true] {
-        let short = |timing: &mut triple_c_web::machines::MachineTiming| {
+        let short = |timing: &mut MachineTiming| {
             timing.task_most = Duration::from_millis(20);
         };
         let (site, system, id) = site_of(Site::with(|_| {}, short).await).await;
@@ -646,10 +861,12 @@ async fn it_went_back_but_does_not_start() {
     // Proxmox is too busy to start it, for longer than anybody waits.
     let (site, system, id) = a_site().await;
     site.proxmox.on_first(
-        |call| call.contains(START),
-        |proxmox, n| {
-            proxmox.meanwhile(n, |proxmox| proxmox.set(FIRST, "lock", "backup"));
-            proxmox.fail(n, How::Refuse(500));
+        |call| call.starts_with("POST ") && call.contains("/config"),
+        |proxmox, _| {
+            proxmox.on_first(
+                |call| call.contains("source=active"),
+                |proxmox, _| proxmox.set(FIRST, "lock", "backup"),
+            )
         },
     );
     asks_to_go_back(&site, system, id).await;
@@ -666,6 +883,38 @@ async fn it_went_back_but_does_not_start() {
     assert_stopped_then(&site, system, "busy").await;
     site.proxmox.unlock(FIRST);
     assert_eq!(does(&site, Does::Start, system).await, done());
+    site.finish().await;
+}
+
+/// Proxmox is gone right after that. One that stays off needs nothing more of it.
+#[tokio::test]
+async fn a_stopped_system_is_not_told_that_it_does_not_start() {
+    let short = |timing: &mut MachineTiming| timing.lock = Duration::from_millis(50);
+    let (site, system, id) = site_of(Site::with(|_| {}, short).await).await;
+    assert_eq!(does(&site, Does::Stop, system).await, done());
+    let before = starts(&site);
+    site.proxmox.on_first(
+        |call| call.starts_with("POST ") && call.contains("/config"),
+        |proxmox, _| {
+            proxmox.on_first(
+                |call| !call.contains("/tasks/UPID"),
+                |proxmox, n| proxmox.fail_from(n, How::Away(Duration::from_millis(1))),
+            )
+        },
+    );
+    asks_to_go_back(&site, system, id).await;
+    let worker = site.worker();
+    until(|| times(&site, 0, "/config") > 0).await;
+    soon(async {
+        while is_waiting(&site, system).await {
+            age(site.pool(), system, HOUR).await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+    worker.stop().await;
+    assert_eq!(ended(site.pool(), system).await, done());
+    assert_eq!(starts(&site), before);
     site.finish().await;
 }
 
@@ -765,12 +1014,17 @@ async fn the_vm_is_gone_in_the_middle() {
             let before = starts(&site);
             site.proxmox.on_first(
                 move |call| call.starts_with("POST ") && call.contains(at),
-                move |proxmox, n| {
-                    proxmox.meanwhile(n + 1, move |proxmox| match lost {
-                        Lost::Vm => proxmox.remove(FIRST),
-                        Lost::Tag => proxmox.set(FIRST, "tags", "triple-c"),
-                        Lost::Right => proxmox.revoke(&format!("/pool/{POOL}"), "VM.Audit"),
-                    })
+                move |proxmox, _| {
+                    // At the next look, once the task has ended: going back brings the tags
+                    // of then back too.
+                    proxmox.on_first(
+                        |call| call.contains("source=active"),
+                        move |proxmox, _| match lost {
+                            Lost::Vm => proxmox.remove(FIRST),
+                            Lost::Tag => proxmox.set(FIRST, "tags", "triple-c"),
+                            Lost::Right => proxmox.revoke(&format!("/pool/{POOL}"), "VM.Audit"),
+                        },
+                    )
                 },
             );
             let_go(&site).await;
@@ -779,9 +1033,7 @@ async fn the_vm_is_gone_in_the_middle() {
             assert!(!error.starts_with(UNCHANGED), "{case}: {error}");
             assert_eq!(starts(&site) - before, usize::from(at == START), "{case}");
             let row = site.row(system).await;
-            // The settings may be there before the machine is gone.
-            assert!(row.restore_unfinished || at != ROLLBACK, "{case}");
-            assert!(!row.restore_unfinished || at != START, "{case}");
+            assert_eq!(row.restore_unfinished, at == ROLLBACK, "{case}");
             assert_eq!(!row.restore_unfinished, error == NOT_STARTED, "{case}");
             never_two_moments(&site.proxmox);
             let ended = does(&site, Does::Delete, system).await;
