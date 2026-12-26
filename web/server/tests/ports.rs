@@ -1557,7 +1557,7 @@ async fn codes_that_nobody_used_are_removed() {
     world.finish().await;
 }
 
-/// Both commands are those of the README, on a database in which all of it was used.
+/// The commands are those of the README, on a database in which all of it was used.
 #[tokio::test]
 async fn the_way_back_keeps_the_rest() {
     let world = World::new().await;
@@ -1576,6 +1576,8 @@ async fn the_way_back_keeps_the_rest() {
         sqlx::raw_sql(sqlx::AssertSqlSafe(command[..end].to_owned()))
     };
     for start in [
+        // Of a later one, which goes first.
+        "DROP TABLE preferences;",
         "UPDATE settings SET chosen = chosen",
         "DROP TABLE port_sessions",
     ] {
