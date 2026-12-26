@@ -50,7 +50,8 @@ All three know [about 99 languages](https://huggingface.co/openai/whisper-large-
 - `getUserMedia({audio: {channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true}})`, only after a press. The microphone is let go as soon as the recording ends.
 - The `AudioContext` has the browser's own rate. Asking for 16 kHz fails in Firefox, which [refuses a microphone with another rate](https://bugzilla.mozilla.org/show_bug.cgi?id=1674892) (being changed). Afterwards an `OfflineAudioContext` makes 16 kHz, one channel, 16 bits: 32,000 bytes for each second.
 - At most **120 seconds**. From 110 on the page says so; at 120 it stops, and what was said is used. Less than 0.5 s, or silence, is not sent.
-- If the tab gets hidden, the recording goes on. If the microphone is taken away (a call on a phone), it stops, and what was said is used.
+- If the tab gets hidden, the recording goes on **as long as samples come**. If the microphone is taken away (a call on a phone), it stops, and what was said is used. On phones an app in the background can lose the microphone without a word (*read* in reports of WebKit, not tried), so `ended`, `mute` and two seconds without samples all end it.
+- **Each press on Dictate is an attempt with a number.** The browser's question about the microphone can stay open while the person presses again, leaves the terminal or signs out. A microphone that arrives for an attempt that is over is let go at once, before anything else is done with it.
 - If sending fails, the recording stays in the tab: **Try again** and **Discard**.
 - Browsers give a microphone only to [pages with HTTPS](https://developer.mozilla.org/en-US/docs/Web/API/MediaDevices/getUserMedia), or on `localhost`.
 
@@ -62,6 +63,8 @@ All three know [about 99 languages](https://huggingface.co/openai/whisper-large-
 
 **The recording is passed on and not collected.** Today a body is read as a whole, at most 1 MiB for each user. Two minutes are 3.8 MB, and `memory.rs` has less than 1 MiB left of 2 GiB. So this route is the first whose body is a stream, about 64 KiB at a time.
 
+**Work ends when nobody waits for it any more.** *Measured* with the container as it is: four recordings of 110 s, each given up after half a second, were all worked through, and a recording of 3 s after them took 84 s. So one person who starts and leaves would hold up everybody, within all limits. The container therefore looks whether its caller is still there before it begins, and again after each segment of the text (*read*: `transcribe` gives them one by one, each of at most 30 s of sound). The service closes the connection as soon as the browser is gone or the 115 s are over.
+
 **What several people at once meet, measured:** the container works on one recording at a time, since each takes all processors. Four sentences of 11 s at the same time took 1.7, 3.3, 4.9 and 6.6 s. That is what a queue has to be, and it is short because dictated sentences are.
 
 | Limit | |
@@ -72,9 +75,9 @@ All three know [about 99 languages](https://huggingface.co/openai/whisper-large-
 | from the press to the text | 115 s; a request may take 2 minutes here |
 | text | 32 KiB |
 
-These protect the machine. **There are no minutes for a month and no table of use (mine):** nothing is billed. Two people who speak for 2 minutes each at the same time come close to 115 s with `small`; a third may read "Others are dictating", with the recording still there.
+These protect the machine. **There are no minutes for a month and no table of use (mine):** nothing is billed. Two people who speak for 2 minutes each at the same time come close to 115 s with `small`; a third may read "Others are dictating", with the recording still there. With `turbo` one such recording takes 64 s, so already the second of two can read that. All times here are for 4 processors: with 2, about double (*assumed*). The README says so.
 
-Proxies often end an answer that is silent for a minute. So the answer begins at once, has a blank every 15 s, and ends with the JSON, which also says if it failed.
+**When the answer begins.** A refusal (403, 409, 413, 429, "busy") is known before 3.8 MB have arrived. If the service answered and closed then, the connection could be reset and the browser would only say "network error" (*assumed*; it is tried with Chromium). So a **bounded rest is read and thrown away** before each refusal: at most 3,840,000 bytes and 10 s, for at most 4 at a time. Whoever is beyond that gets the answer without it. Otherwise the answer begins after the last byte of the recording. Proxies often end an answer that is silent for a minute, so it then has a blank every 15 s, and ends with the JSON, which also says if it failed.
 
 **Memory:** 4 streams are about 5 MiB with the reserve. With web ports that fits into the 2304 MiB of the example file. Without them `2g` was enough until now; **with dictation the 2304 MiB are needed.**
 
@@ -96,12 +99,15 @@ The desktop app uses the same image, starts it itself with `WHISPER_MODEL`, and 
 
 | Change | Why | The desktop app |
 |---|---|---|
+| the work ends if its caller is gone: looked at before it begins and after each segment | section 4 | never leaves early; if it is closed, nobody wants its text |
 | the work is done in a thread, one at a time | *measured*: `/health` took 5.6 s while it worked, now 2 ms. Docker would call a busy container unhealthy | still gets one answer after the other |
 | a field `vad`, off if it is not there | silence, section 2 | does not send it |
 | `/health` also says the model | the page for admins | reads only the status, if at all |
 | `faster-whisper` and `ctranslate2` with versions | the same image from the same source | – |
 
-All of these were tried with a changed copy of `server.py`, also with everything taken from the container that it does not need (next section). An image from before has no `vad` and ignores the field; the service works with it, and the page for admins says that it is old.
+All but the first were tried with a changed copy of `server.py`, also with everything taken from the container that it does not need (next section). An image from before has no `vad` and ignores the field; the service works with it, and the page for admins says that it is old.
+
+**What the desktop app does notice, once:** `server.py` and the `Dockerfile` are compiled into it, and their hash names an image that somebody built on their own computer. Whoever did that has to build again after the update of the app. Whoever pulls the image has nothing to do. The release says so.
 
 ## 7. What the operator has to do
 
@@ -142,6 +148,8 @@ volumes:
   stt-models:
 ```
 
+- **Who reaches the container:** the service, and the machine that Docker runs on (*measured*: by the container's address, also without a published port). No other machine and no other network of containers.
+- **The digest comes later than the code.** It is known only when an image with these changes was published, which is after they are on `main`. So the changes of the container are a pull request of their own, before the one that has this file.
 - **The database is not on the network `voice`.** *Measured*: it starts and works with `read_only`, without capabilities, and in 2 GB with `small`.
 - **The first start fetches the model from Hugging Face.** After that it needs no way out: *measured*, 3 s to start in a network without one. Whoever wants that writes `internal: true` at `voice` then.
 - The service does not wait for it (`depends_on` is left out): terminals must not depend on dictation.
@@ -174,6 +182,7 @@ It is asked anew for each recording. Changes are in the activity log; dictating 
 | What | The smallest trial | Needs |
 |---|---|---|
 | How well `small` and `turbo` hear the people who will use it, with names of functions | the same ten sentences with both | a microphone. The desktop app has `small` in its settings today |
-| Recording in Firefox and Safari, on iOS and Android | 10 s on each | the devices |
+| Recording in Firefox and Safari, on iOS and Android; there also with the app in the background | 10 s on each | the devices |
+| Whether a refusal arrives while the browser still sends, direct and behind a proxy | 3.8 MB and a 403 | Chromium: in the tests; the proxy: by hand |
 | `Ctrl+.` where a desktop uses it for emoji | press it | the machines |
 | A graphics card | – | left out |
