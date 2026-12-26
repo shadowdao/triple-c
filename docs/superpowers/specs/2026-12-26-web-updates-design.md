@@ -1,7 +1,9 @@
 # Updates: systems, workspaces and the service itself
 
 Status: draft, 2026-12-26. Six points were agreed with the user; they are marked **(agreed)**. All other decisions are **(mine)** and are for them to check.
-*Read* means read in this repository's code, in the scripts of Ubuntu 26.04's own packages, or in documentation with a link. *Assumed* means that only a real machine can show it: [What was not tried](#14-what-was-not-tried) lists all of that. Nothing here was run on a VM, on Proxmox or on the deployed service.
+*Read* means read in this repository's code, in the scripts of Ubuntu 26.04's own packages, or in documentation with a link. *Assumed* means that only a real machine can show it: [What was not tried](#14-what-was-not-tried) lists all of that. Nothing here was run on a VM, on Proxmox or on the deployed service. What says *tried* was run in a throwaway container of Ubuntu 26.04.
+
+Revised the same day after an independent check. The biggest changes: the kit can be called off, it repairs itself without Docker, the door also ends what is open, and a new version of the service is held back until it is well.
 
 It is built after [snapshots](2026-12-26-web-snapshots-design.md) and uses its rule for starting VMs.
 
@@ -10,10 +12,10 @@ It is built after [snapshots](2026-12-26-web-snapshots-design.md) and uses its r
 1. **The service can already update every VM, also the old ones.** It may run commands as root in the workspace container, that container has the VM's Docker socket, and whoever has that is root in the VM. No new right at Proxmox, no new template and no guest agent is needed, and it is the same on EC2.
 2. A small program, the **kit**, is put into the VM each time. It updates Ubuntu in the VM, Ubuntu in the workspace, and Claude Code, and restarts the VM if something old still runs. It goes on if the connection or the service is lost.
 3. **Windows**: every night from 3 to 5 by default. Whoever still works is put off to the next window, for at most 7 days.
-4. **At start**: a system that was off is updated before anybody gets in.
+4. **At start**: a system that was off, is new or was rebuilt is updated before anybody gets in. If the update cannot begin within 5 minutes, people get in with a warning.
 5. **Emergency**: an admin says what and until when. At the deadline it happens in any case, and a system that could not be updated stays locked.
 6. **New workspace images and templates come only with a rebuild**, as today, because a rebuild loses what people installed. The page says who is behind. Nobody is rebuilt automatically.
-7. **Triple-C itself** is updated by a program on the server's host that takes only releases signed by the maintainer. The service can ask it for an update, and cannot tell it what to install.
+7. **Triple-C itself** is updated by a program on the server's host that takes only releases signed by the maintainer. The service can ask it for an update, and cannot tell it what to install. If the host itself needs a restart, it can do that too, as a switch of its own.
 
 ## 1. How it is today
 
@@ -24,7 +26,7 @@ It is built after [snapshots](2026-12-26-web-snapshots-design.md) and uses its r
 | Does the VM install updates by itself? | Yes, Ubuntu's `unattended-upgrades`, daily at 6:00 UTC within an hour. By default it takes the release, `-security` and ESM pockets, **not `-updates`** ([Ubuntu](https://ubuntu.com/server/docs/how-to/software/automatic-updates/); the same in the package's `50unattended-upgrades`) |
 | Does it ever restart by itself? | **No.** `Automatic-Reboot` is `false` by default, and `web/proxmox/guest/apt.conf` does not set it |
 | Does it get new kernels? | They are probably installed, and not used until the VM is next switched off and on. `linux-image-virtual` is in `-security`, and only Docker and containerd are left out. **`web/proxmox/README.md` says that kernels come only with a rebuild; that is not right** |
-| Docker and containerd? | Never, except with a rebuild |
+| Docker and containerd? | **Today** never, except with a rebuild: the template's `apt.conf` leaves them out. With this design the kit updates them, last of all, and then restarts the VM |
 | Old programs in memory? | needrestart restarts most services after an update. It leaves `docker` alone, and ignores what runs in containers (read in its configuration and `CONT/docker.pm`) |
 
 So a VM that runs for three months has a kernel and a Docker that are three months old, with nobody told.
@@ -64,11 +66,19 @@ It is built from source on its server, with version `0.1.0` since the beginning,
 | Template: connector, `triple-c-guest`, units | the VM was made from the platform's present template | rebuild |
 | What somebody installed without `apt` (pip, npm, their containers) | not known | the owner |
 | Triple-C Web | it is the newest signed release | the updater on its host |
-| The host of the service, and Proxmox | not known | the operator; the README says how |
+| The host of the service | it does not ask for a restart | itself; the updater restarts it, if that is switched on |
+| Proxmox's nodes | not known | the operator; the README says how |
 
 **Everything `apt` offers, not only security. (mine)** The user asked for "OS updates". With `-updates` also come fixes that are not called security fixes. The command is `apt-get upgrade --with-new-pkgs`: it installs new kernels and never removes a package. A new Ubuntu release is never installed.
 
-**"Nothing old still runs"** is measured in one way for the VM and the workspace together. `/run/reboot-required` exists, or a process has a file below `/usr` open that was deleted since, which is what an update leaves (`/proc/*/exe` and `maps`). The VM sees the processes of its containers too. If so, the VM is restarted. Restarting single services would be quicker, but leaves cases, and Docker is always one of them.
+**"Something old still runs"** if packages were changed since the VM started, and either `/run/reboot-required` exists or a process has a file below `/usr` open that was deleted since, which is what an update leaves (`/proc/*/exe` and `maps`). Then the VM is restarted. Restarting single services would be quicker, but leaves cases, and Docker is always one of them.
+
+- **Only processes of the VM itself and of the workspace count**, told apart by their control group. The owner's other containers do not: a server there that replaces its own program would look old for ever. The mount namespace would not do as the mark, since many of systemd's own services have one of their own.
+- **At most one restart for each run**, and none if no package was changed since the last start. So one program cannot make a system restart each night. If something still looks old after a restart, the page says so, and the update counts as done.
+
+**What waits** is what `apt-get -s upgrade --with-new-pkgs` would really install. What Ubuntu gives out in phases, or what would need a removal, is counted apart as "kept back", and is not "out of date".
+
+**Ubuntu's own daily security updates leave out Docker and containerd**, as today. A fix for these two waits for the next window or start, at most 7 days if somebody works. If that is too long, there is the emergency.
 
 ### Measured without starting VMs and without a load on mirrors
 
@@ -100,50 +110,88 @@ Partly, and it is not worth it.
 - Ubuntu's `docker.io` does not restart the daemon by default when it is upgraded (its question `docker.io/restart` has the default `false`). The question's text warns that Docker then "will often have trouble starting new containers". So without a restart one has an old daemon that runs, and may not work well.
 - containerd's package restarts containerd. Containers go on (`KillMode=process`).
 
-A new kernel needs a restart of the VM anyway. So there is **one way for everything: install, then restart the VM**. No live restore, and no second path that is rarely used and rarely tested.
+A new kernel needs a restart of the VM anyway. So there is **one way for everything: install, Docker last, then restart the VM** (always after Docker or a kernel, otherwise only if something old still runs). No live restore, and no second path that is rarely used and rarely tested.
 
 ## 4. The kit
 
 One Python file, `triple-c-update`, part of the service's program, for the Python that the VM has (`triple-c-guest` needs it too). The service runs, as root in the workspace:
 
 ```
-docker run --rm --privileged --pid=host --network=none --entrypoint nsenter
+docker --config <an empty directory> -H unix:///var/run/docker.sock
+    run --rm --privileged --pid=host --userns=host --network=none --entrypoint nsenter
     -e KIT  <the image that the workspace runs, by its id>
     -t 1 -m -u -i -n -p -- /usr/bin/python3 -I -c '<write KIT to its place, run it>'
 ```
 
-The image is there already, so nothing is pulled. **No secret is ever passed to the kit.**
+The image is there already, so nothing is pulled. The socket is named, so `DOCKER_HOST` or a Docker context in the workspace changes nothing. **No secret is ever passed to the kit.**
 
 | Verb | |
 |---|---|
-| `check` | Reads what is installed. Fetches lists if they are old, and downloads packages ahead if asked. Installs nothing |
-| `run ID` | Starts the update as a unit of systemd (`systemd-run`), and returns. The same ID a second time starts nothing new, unless the first was cut off |
-| `state` | What the last run came to |
+| `check` | Reads what is installed, and how the last run ended. Changes nothing |
+| `prepare` | Fetches lists, makes room, downloads the packages. Installs nothing, disturbs nobody |
+| `run ID, begin within N seconds` | Starts the update as a unit of systemd (`systemd-run`), and returns. The same ID a second time starts nothing new |
+| `cancel ID` | Calls it off if installing has not begun. Answers `cancelled` or `begun` |
 
-A run:
+### It can be called off until it begins
 
-1. `dpkg --configure -a`, which finishes what an earlier cut left.
-2. Is there room? 2 GB free on the system disk, or it ends with `no_room`.
-3. Lists and packages are **downloaded, for at most 10 minutes**. A download can be ended at any point without harm. Without internet it ends here with `no_network`, and nothing has changed.
-4. The workspace's packages are installed (`docker exec`), then `claude update` as `claude`, then the VM's packages, and **Docker's last**, because after that new containers may not start until the restart.
-5. What came of it is saved, on the VM's disk.
-6. If something old still runs, the kit restarts the VM itself.
+**Installing begins within the time given, or never.** Beginning and calling off take the same lock on a file, so exactly one of them wins, and the answer is always clear. The time runs on the VM's clock since its start, so a changed clock does not matter. A run that had not begun when the VM went off is over.
 
-It waits for up to 10 minutes for a lock of `apt`: Ubuntu's own timers often run right after a start. Configuration files that somebody changed are kept (`--force-confold`). needrestart is suspended for the run. **Once installing has begun nobody interrupts it**, whatever the clock says.
+**Once installing has begun, nobody interrupts it**, whatever the clock says. So:
+
+- the service opens the door only after `cancelled`, or after the run has ended;
+- a job never ends while the kit may still install. Only then may a snapshot, a stop or a rebuild begin.
+
+### Preparing
+
+1. **Room.** 2 GB free on the system disk, and 300 MB on `/boot` if that is a disk of its own. Kernels are removed that are neither the running nor the newest one nor the one that is started by default, and the kit's own old downloads. Nothing else is ever removed. If that is not enough: `no_room`.
+2. **Lists**, then **packages, into a directory of the kit's own** (`Dir::Cache::archives`), so nobody else empties it. This takes at most 10 minutes. Without internet: `no_network`.
+
+Until here nobody has noticed anything. If it fails, no terminal was ended for nothing.
+
+**Locks.** Ubuntu's own timers often run right after a start. `DPkg::Lock::Timeout` waits only for dpkg's lock, but not for that of the lists, and `dpkg --configure -a` does not wait at all (tried by the check). So the kit repeats these itself until its time is over. The third lock, that of the downloads, does not concern it with a directory of its own (tried).
+
+### Installing
+
+1. The repair is switched on (next section).
+2. What an earlier cut has left is finished.
+3. The workspace's packages (`docker exec`, input closed), then `claude update` as `claude`, then the VM's packages, and **Docker and containerd last**. After that new containers may not start until the restart.
+4. `dpkg --audit` has to be empty, in both. What it names is installed again from the downloaded files. Only then is the result `ok`.
+5. The result is saved on the VM's disk, and the repair is switched off.
+6. If something old still runs, the kit restarts the VM, once.
+
+`apt` and `dpkg` are never asked questions (`noninteractive`, `--force-confdef`, `--force-confold`): a configuration file that somebody changed is kept. needrestart is suspended for the run.
 
 **Packages on hold** (`apt-mark hold`) are respected and counted. That is how an owner keeps a version that they need. It is on the page.
 
 **The restart comes from inside**, not from Proxmox. **(mine)** So it is the same on every platform, needs no right, and starts no VM: the rule of the snapshots' `MachineWork::runs` is not touched. That the VM really has restarted shows in its boot id (`/proc/sys/kernel/random/boot_id`), which is another one after each start.
 
+### It repairs itself without Docker
+
+If the power fails while Docker is exchanged, there may be no Docker afterwards, so no workspace, no agent, and nobody whom the service could ask. So the repair may not depend on any of these:
+
+- Before the first package is installed, the kit switches on a unit of its own, `triple-c-update-repair`. It is switched off when the run has ended.
+- If the VM starts with a run that was not finished, the unit runs `dpkg --configure -a`, and then `dpkg --install` with the files that this run has downloaded. It needs neither network nor package sources. Then it starts Docker and the workspace, if they do not run. At most 3 starts, then `failed`.
+- The workspace does not wait for it, so an unfinished run never holds up a VM that is well.
+
+`dpkg --configure -a` alone is not enough: a package that was cut off at the wrong moment is reported as repaired with exit code 0, by this and by `apt-get --fix-broken install`, and is not there. Installing the downloaded file again does repair it (both tried, without network and without sources).
+
+**It does not help** if a new Docker is installed in full and does not start, for instance because of somebody's old `daemon.json`. That needs a rebuild, or going back to a snapshot.
+
+### A new kernel is tried once
+
+A new kernel is started one time only (`grub-reboot`), and becomes the default when the VM has come up with it. So if it does not come up, switching the VM off and on brings back the old one, with nobody at a console. For that the kit sets `GRUB_DEFAULT=saved`. It depends on the boot disk of our template, so **the trial on a real VM decides whether it stays.** If it does not work there: a rebuild, or for a system with snapshots, going back to one; the page says so.
+
 ### If it is cut off
 
 | Cut | What happens |
 |---|---|
-| Connection lost, service restarted | The kit goes on. The job asks for its state later |
-| VM loses power while downloading | Nothing has changed. The job starts the same run again |
-| VM loses power while installing | At the next run, `dpkg --configure -a` and then `apt-get --fix-broken install` finish it. At most 3 times, then "failed", with the kit's word for it |
-| The VM does not come back in 10 minutes | The service switches it off and starts it once more, through `runs`. If that does not help: "The system did not come back after an update. A rebuild keeps your files." |
-| A new kernel does not start | The same. An admin can choose the kernel before it at the console in Proxmox |
+| Connection lost, service restarted | The kit goes on. The job asks for its state later, and ends or calls it off by that |
+| VM off before installing has begun | Nothing has changed, the run is over. The start looks anew |
+| VM off while installing | The repair finishes it at the next start |
+| The VM does not answer at all for 10 minutes (Proxmox: its guest agent; EC2: the instance's check) | The service switches it off and starts it once more, through `runs`: it comes up with the old kernel |
+| The VM answers, but does not connect | It may be at the repair. After 40 minutes, off and on, once |
+| Installing takes more than 90 minutes | Off and on, once: only with the VM off is it certain that nothing goes on. The repair does the rest |
+| None of that helps | "The system did not come back after an update. A rebuild keeps your files." The admins are told |
 
 ### No snapshot before an update
 
@@ -162,7 +210,7 @@ A window has days of the week, a start time, a length from 1 to 12 hours, and a 
 | Set by | For | |
 |---|---|---|
 | Admin | everybody | always there; may be *enforced* |
-| Admin | a group | may be *enforced* |
+| Admin | a group | may be *enforced*. Built last |
 | Person | all of their systems | counts only if nothing that is enforced applies to them |
 
 Which one applies: an enforced one of the person's groups, else an enforced one for everybody, else the person's own, else one of their groups, else everybody's. **If several groups apply, all of their windows do**: the first that comes is used. "Update when a system starts" is a switch beside the window with the same rules, on by default; with several groups it is on if one has it on. **Nobody can switch updates off**, only choose when.
@@ -171,24 +219,31 @@ For each person and not for each system **(mine)**: people think "at night", not
 
 ### Who still works
 
-Looked at right before, and once more after the door is closed. A system is in use if one of these is true:
+Looked at after everything is downloaded, and once more after the door is closed. A system is in use if one of these is true:
 
 - a Claude terminal is *working*, *needs you* or *starting*, or nobody can say how it is doing;
 - a terminal has had input or output in the last 30 minutes;
 - a terminal has a program in front that is neither a shell nor Claude Code: a build, an editor, a server;
+- **a `claude` runs without a terminal**: that is how scheduled tasks run, and 3 o'clock is their time. A `claude` *with* a terminal does not count by itself, or each terminal that was forgotten open would;
+- **a port was used**: a request in the last 30 minutes, or an open WebSocket or stream of events with traffic in that time;
 - its set-up runs.
 
-An open browser tab alone is no work. A program in the background that no terminal has in front is not seen; the page says so.
+An open browser tab alone is no work. Other programs in the background are not seen; the page says so. **The owner sees what is in the way**, by name: "Terminal *build* is waiting for you". The admin sees only "in use".
 
 ### Put off, for at most 7 days **(agreed)**
 
-If somebody works, nothing at all is installed: also an update without a restart exchanges programs that are in use. The system is put off to its next window, and the time of the first putting-off is saved. The last window that begins within 7 days of that time is used **whatever runs**. With one window a week, that is the second.
+If somebody works, nothing at all is installed, only downloaded: also an update without a restart exchanges programs that are in use. The system is put off to its next window, and the time of the first putting-off is saved. The last window that begins within 7 days of that time is used **whatever runs**. With one window a week, that is the second. Terminals are ended only when everything is downloaded. If the mirror does not answer in the last window, nobody loses anything, and the next one is the last.
 
 From the first putting-off the owner sees: "Updates are waiting. They are installed on Tuesday at 3:00 at the latest, even if something runs then." In the last 24 hours it is a warning, also on the terminal's page.
 
 ### Many at once
 
-At most 2 systems of a platform are updated together in windows, in an order that is another one each time, and none begins in the last 20 minutes of a window. Whoever had no turn is next in the following window; that does not count as put off, and the page says "had no turn", so that an admin sees a window that is too short. Updates at start and after a deadline have 5 places of their own, so nobody who waits for their system stands behind the night's work.
+- **Downloading** disturbs nobody and begins up to an hour before the window, 4 systems at a time.
+- **Installing:** at most 2 systems of a platform together, and none begins in the last 20 minutes of a window.
+- **In this order:** those whose last window it is, then those that had no turn the last time, then the others by chance.
+- **Those whose last window it is** may also use the 5 places that updates at start and after a deadline have for themselves.
+
+At 15 minutes each (assumed), that is about 14 systems a night on a platform, and up to 50 whose time is over. If there are more, 7 days cannot be kept. The page then tells the admins that the window is too short, and for how many. Having no turn does not count as put off.
 
 Each system gets its packages from Ubuntu's servers, as today. A proxy for packages at the operator's place is a good idea for many systems, and is not part of this.
 
@@ -198,22 +253,24 @@ The database calculates with its own table of zones, so there is no new dependen
 
 ## 6. When a system starts **(agreed)**
 
-Whenever a system is seen to be off, it is noted that it has to be looked at. When it is connected again, **the door stays closed** until that is done:
+Whenever a system is seen to be off, it is noted that it has to be looked at. When it is connected again, **the door stays closed** until that is done. The same holds for a **new** and for a **rebuilt** system, whose template may be months old, and after **going back to a snapshot**: these jobs write the note themselves, because nobody else sees the system off in between.
 
 | | |
 |---|---|
 | Its last good update was less than 24 hours ago | open at once |
 | Nothing to install | open after about a minute |
 | Something to install | some minutes, with a restart if needed |
-| No internet, no room, `apt` fails, or no answer within 5 minutes | **normal: open, with a clear warning.** Emergency: section 7 |
+| It has not begun to install within **5 minutes** of the connection: no internet, slow downloads, a lock, no room, no answer | It is called off. **Normal: open, with a clear warning.** Emergency: section 7 |
+
+**The 5 minutes are until it begins.** An update that has begun is finished before anybody gets in, since nobody may interrupt `dpkg`. The page says so, with the number of packages.
 
 It is not the button "Start" that sets this off but what the machine did. So it holds also if an admin starts the VM in Proxmox, or if it was switched off from inside.
+
+In a new or rebuilt system this comes before the owner's repositories and script. It changes nothing about whether the creation went well.
 
 While it waits, the page shows **Updating** with its step: *looking for updates*, *downloading*, *installing 12 packages*, *restarting*. Each step says that it can take some minutes.
 
 After a failure the service tries again each hour, **in the background and only the download**, so that nobody is shut out a second time in the middle of work. When it works: "Updates are ready. Update now, or wait for tonight at 3:00."
-
-**New and rebuilt systems** are not held up. Their template may be some months old, so they are due in their next window. An emergency does hold them up.
 
 ## 7. Emergencies
 
@@ -226,11 +283,13 @@ An admin makes one at **Updates > Emergency**:
 
 **Until the deadline** everybody it concerns sees a banner on every page and at the terminal, and gets a notification on devices that have them switched on ("An urgent update is due by 17:00"; without names of systems). Everybody has **Update now**. Windows go on, too: a system that is updated tonight is done.
 
-**At the deadline** the door is closed for every system that is not done, and the update runs, whoever works.
+**At the deadline** the door is closed for every system that is not done, and the update runs, whoever works. The packages were downloaded before, so that a slow mirror does not cost time then.
 
-**Done** is a system if every package that was named is there in its lowest version or newer, or is not installed, in the VM **and** in the workspace, and nothing old still runs. For "all updates": if a run has ended well since the emergency was made. After a rebuild, or after going back to a snapshot, it is not done any more and is looked at again.
+**Done** is a system if every package that was named is there in its lowest version or newer, or is not installed, in the VM **and** in the workspace, and the VM was restarted if that was needed. Something that still looks old after that restart is shown and does not keep a system locked. For "all updates": if a run has ended well since the emergency was made. After a rebuild, or after going back to a snapshot, it is not done any more and is looked at again.
 
 **If it fails, the system stays locked.** It is tried again after 10 minutes, and later each hour. The admin's list says who is locked and why, with **Let through** for one system. That is in the activity log, with the admin's name, and ends with this emergency. A package on hold and one that Ubuntu does not have yet also mean "not done"; the list says which it is.
+
+**Some reasons do not go away by trying again:** no room, a package on hold, one that Ubuntu does not offer, a system that did not come back. For these **the admins are told at once**, by notification and with a sentence at the top of the page, since only the owner can make room or end a hold, and the owner cannot get in. **Let through** lets them in to do it. If the owner has Docker's own `docker-ce` instead of `docker.io`, the list says so beside "not installed", because then "done" says nothing about their Docker.
 
 The owner of a locked system can stop, start, rebuild and delete it, and take or go back to a snapshot. What runs in it goes on running: **locked means that nobody gets in through the service, not that the machine is off.** An admin can stop it, as today.
 
@@ -243,10 +302,12 @@ An admin ends an emergency at any time. Ended or not, it stays in the list.
 All that a person does on a system through the service needs `Hub::agent`: terminals, ports, finishing a sign-in. So **the door is there, in one place**, and a route that is added later cannot forget it. The service's own jobs use another method. A system's door is closed while
 
 1. an update runs on it, or
-2. it was off and has not been looked at yet (section 6), or
+2. it has to be looked at first (section 6), or
 3. it has an emergency whose deadline is over, that is not done, and that nobody has let through.
 
-This follows from the database, and is read anew when a system connects, after the connection is registered. So it is right after a restart of the service too, and there is no moment between "connected" and "closed". Terminals that are attached when the door closes are told why, and close.
+**Closing it also ends what is open or on its way.** What `Hub::agent` gives out today is a copy that goes on working. So each one belongs to one *opening* of the door. When the door closes, that opening is over: terminals, WebSockets and streams of events to ports end, commands under way end, and a new stream through an old copy is refused. A terminal that is being made in this moment is not made. People are told why.
+
+All this follows from the database. A system is registered with its door closed, and it is opened by what the database says. So it is right after a restart of the service too, and there is no moment between "connected" and "closed".
 
 ## 9. What is lost when a system restarts
 
@@ -274,14 +335,14 @@ After it, the page says what happened: "Updated today at 3:12 and restarted. 2 t
 
 None exists yet, so this has to come first. **(mine; nothing is published before the user agrees)**
 
-- A release is made by hand, as for the app: a workflow that is started on `main` with a version. The tag is `web-v1.2.3`. **Not `v1.2.3`**: `build.yml` and `build-stt.yml` take the newest tag of that form for the app's own release. And `cleanup-releases.yml` deletes releases with any other tag today, so it has to learn to leave ours alone first.
+- A release is made by hand, as for the app: a workflow that is started on `main` with a version. The tag is `web-v1.2.3`. **Not `v1.2.3`**: `build.yml` and `build-stt.yml` take the newest tag of that form for the app's own release. And `cleanup-releases.yml` deletes releases with any other tag today, and `backfill-releases.yml` copies all of them to GitHub, where ours could become the app's "latest". Both have to learn to leave ours alone first.
 - The image goes to the registry of this repository, as `triple-c-web:1.2.3`. There is no `latest`.
-- `release.json` says what belongs together: version, the digest of the image, the digest of the PostgreSQL image it was tested with, the highest migration, the oldest version from which one can update, whether it is critical, and whether somebody has to do something by hand first.
+- `release.json` says what belongs together: version, the digest of the image, the digest of the PostgreSQL image it was tested with, the highest migration, the oldest version from which one can update, the oldest updater that understands it, whether it is critical, and whether somebody has to do something by hand first.
 - **Its signature decides, not the registry.** The maintainer signs `release.json` with `ssh-keygen -Y sign`, namespace `triple-c-web-release`, and attaches it. The updater checks that with `ssh-keygen -Y verify` ([manual](https://man.openbsd.org/ssh-keygen.1#Y)) against a public key that is in its configuration since it was installed, and then pulls the image **by its digest**, which always names the same content ([Docker](https://docs.docker.com/reference/cli/docker/image/pull/#pull-an-image-by-digest-immutable-identifier)).
 
 [cosign](https://docs.sigstore.dev/cosign/verifying/verify/) signs images with the same result. It would be one more program to install and to keep up to date on each server. `ssh-keygen` is on every one of them. The signed file can also say more than an image can, and so it is one signature for all.
 
-**The key should not be in the CI. (question 1)** Whoever can push a workflow to this repository can use its secrets. The whole worth of the signature is that this is not enough.
+**The key is on the maintainer's own machine, not in the CI**, unless the user decides otherwise. Whoever can push a workflow to this repository can use its secrets. The whole worth of the signature is that this is not enough. For the updater it makes no difference: the public key is a line in its configuration. **There may be two**, so a key can be exchanged: first the new one is added, then the old one goes.
 
 ### The updater
 
@@ -289,37 +350,53 @@ A Python file and a timer of systemd on the server's host, as root, every 10 min
 
 - **What it installs** is only in its own configuration and in the signed file: address of the releases, public key, name of the image.
 - **Whether and when** it reads from one row in the service's database: on or off, window, "now". It reads each with a fixed query and accepts only what fits a fixed pattern.
-- It writes back to the same row: when it last looked, what there is, what came of it.
+- It writes back to the same row: its own version, when it last looked **with success**, what there is, what came of it, and since when the host needs a restart. If it has not looked with success for a day, the page says "not known" and not "up to date": so it shows if somebody holds releases back.
 
-So **somebody who has taken over the service can make a genuine, newer release be installed at a time of their choice, or stop updates.** Nothing else: no other image, no older version, no command, no file. `enabled = no` in the updater's file on the host stands above the row.
+So **somebody who has taken over the service can make a genuine, newer release be installed at a time of their choice, stop updates, or let the host restart once a day when it needs it anyway.** Nothing else: no other image, no older version, no command, no file. `updates = no` and `restart_host = no` in the updater's file on the host stand above the row.
+
+**The updater does not update itself.** A release that needs a newer one is only announced, with the command that the operator runs.
 
 What the updater gets from the database's container it treats as untrusted. Backups are read and restored only inside that container, never by a program on the host.
 
 ### One update
 
 1. Is there a newer release, signed, and can it be reached from this version? A release that needs somebody's hand is only announced, and so is everything if the service runs an image of the operator's own, as with a [private certificate authority](../../../web/README.md#private-certificate-authority).
-2. Pull by digest. Is there room for two backups?
+2. Pull by digest. A left-over `tcw_trial` is removed. **Is there room?** On PostgreSQL's disk: twice what `pg_database_size` says, and 2 GB, because the copy lies beside the running database, and a full disk would stop that one too. On the disk for backups: two of them.
 3. **Try it on a copy**: a backup is restored into a second database, `tcw_trial`, and the new version runs there with `--check`: it brings the database up to date, checks the master key, and ends. It opens no port, runs no job and calls no Proxmox. So the README's rule about a second service on a copy is not broken. The old version goes on meanwhile. Most bad updates end here, and nobody has noticed.
 4. Stop the service. **Only now the real backup**, so it has everything. Read it once (`pg_restore --list`).
-5. Start the new version. It is well if its health check is good three times within 3 minutes and it says the new version.
-6. If not: stop it, put the backup in place of the whole database, start the old version, and check that. The bad version is not tried again.
+5. Start the new version. **It starts held** (below). It is well if `/healthz` is good three times within 3 minutes and `--version` in its container says the new version.
+6. Well: the updater opens it. Not well: stop it, put the backup in place of the whole database, start the old version, and check that. The bad version is not tried again.
 7. Keep the last 5 backups, readable for root only.
 
-People see a gap of about half a minute. Terminals go on in their systems, and the page attaches again. Jobs go on where they were. So nobody who works has to be waited for, but there is a window here too, with its own switch **(agreed)**: off until an admin turns it on, and "critical releases at once" beside it.
+**Held** means: it has brought the database up to date and answers `/healthz`, and does nothing else. People get a page that says "being updated". No connector is let in, nobody signs in, no token is used, no job runs, and nothing calls a platform. What opens it is a file that only the host writes, mounted read-only, with the version that may open. After a normal restart the file is still right, so the service opens at once. If the host fails in between, the service stays held until the updater goes on.
+
+People see a gap of about a minute. Terminals go on in their systems, and the page attaches again. Jobs go on where they were. So nobody who works has to be waited for, but there is a window here too, with its own switch **(agreed)**: off until an admin turns it on, and "critical releases at once" beside it. By default it is from 2:00 to 3:00, before the systems' window, so that it does not stop the service in the middle of theirs.
 
 ### What going back loses
 
-- **In step 6: nearly nothing.** Between the backup and the return the service was closed, or not well. Jobs that the new version ran in these 3 minutes start again at the step before, and each step looks before it acts.
-- **Later, by hand:** everything since the backup: systems made since (their VMs stay in Proxmox, unknown to the service), notes, settings, blocks and revoked tokens. The README has the list. The other way is the README's SQL for going back one migration, as long as no later one was applied. So **the updater never goes back by itself after an update that was found to be well.**
+- **In step 6: nothing.** From the backup until then nobody and nothing could change anything but the migration.
+- **Once it was opened, the updater never goes back**, whatever happens. It looks for 3 more minutes, and if the service is not well then, it says so in its log on the host and in the row. The rest is a decision for a person:
+- **Later, by hand:** everything since the backup: systems made since (their VMs stay in Proxmox, unknown to the service), systems rebuilt since cannot connect any more, notes, settings, blocks and revoked tokens. The README has the list. The other way is the README's SQL for going back one migration, as long as no later one was applied.
 - The master key is not in the backup, and the updater does not touch it. The README's rule to keep the two apart now also concerns `/var/backups/triple-c-web`: it is on the same host as the key. That protects against a bad update, and is no backup against losing the server. The README says both.
 
-The host's own Ubuntu is not the updater's business. The README recommends `unattended-upgrades` with `Automatic-Reboot` for it, and Proxmox's own way for its nodes.
+### The host
+
+The host's own Ubuntu installs its updates by itself (`unattended-upgrades`; the README says how to check that), and like the VMs it never restarts by itself. The updater does that: **"Restart the server when it needs it"**, a switch beside the self-update, in the same window, off by default.
+
+- Only if the host itself says so (`/run/reboot-required`), and at most once a day, so that a host which asks again after each start does not go round in circles.
+- After an update of the service in the same window, never during one, and never while one waits to be finished.
+- Not while a system's update is installing: the kit would go on, but its owner would see nothing.
+- The service comes back by itself (`restart: unless-stopped`), and the updater looks whether it is well and says so.
+
+Everything else on that host restarts too, a proxy for instance. The page and the README say so. With the switch off the page still shows "the server needs a restart, since 3 days". A host with another system than Ubuntu or Debian does not have this file; then it says "not known".
+
+Proxmox's nodes are not the updater's business. The README names Proxmox's own way.
 
 ## 12. What is Proxmox's, and what is general
 
 | General | Proxmox's |
 |---|---|
-| kit, windows, who works, the door, emergencies, page, updater | switching a VM off and on if it does not come back (`power_off`, `runs`) |
+| kit with repair and kernel, windows, who works, the door, emergencies, page, updater | whether a VM answers (`agent_ping`), and switching it off and on if it does not come back (`power_off`, `runs`) |
 | restart from inside | "template behind": on EC2 it is the AMI |
 
 On EC2 nothing has to change as long as the instance gets its workspace with the Docker socket, as `triple-c-guest` does it. The updater works on any host with Docker Compose. A service on ECS with a database on RDS would need another one; releases and signature would be the same.
@@ -348,7 +425,7 @@ More security points:
 ## Known limits
 
 - Old images and templates stay until their owners rebuild. With snapshots they have to delete those first.
-- An update at start takes some minutes, each time a system was off for more than a day.
+- An update at start takes some minutes, each time a system was off for more than a day, and with every new system. If it has begun, it can take more than 5.
 - A system that is never started is never updated, and never dangerous either.
 - A development server in a terminal counts as work, so such a system is updated after 7 days, and not before.
 - Packages from sources that a person added are updated too. If one of these sources is broken, the rest is updated, and the page says "a package source does not answer".
@@ -357,13 +434,18 @@ More security points:
 
 ## 14. What was not tried
 
-1. That the kit's way in works on a VM of our template: `nsenter` from a privileged container, `systemd-run`, and writing below `/usr/local/lib`.
+On a real VM (task 1b of the plan):
+
+1. The kit's way in: `nsenter` from a privileged container, `systemd-run`, and writing below `/usr/local/lib`.
 2. That a kernel from `-security` really is installed in our VMs today, and used after a restart.
-3. How long a check and an update take on an ordinary system, and how much is downloaded.
-4. That deleted files in `/proc` find what an update leaves, and find nothing after a restart, with Docker's own files among them.
-5. That polling still works between the update of Docker and the restart. If not, the job only waits, and the boot id decides.
+3. How long looking, downloading and installing take on an ordinary system, and how much is downloaded.
+4. That deleted files in `/proc` find what an update leaves, and find nothing after a restart.
+5. That asking the kit still works between the update of Docker and the restart. If not, the job only waits, and the boot id decides.
 6. That the workspace, its connector and the owner's containers come back after a restart from inside.
-7. A power cut in the middle of `dpkg`.
-8. That Ubuntu's timers right after a start only cost time.
-9. That an `apt upgrade` in the workspace harms none of the image's tools (Node, Docker's client, `coreutils-from-gnu`).
-10. The whole updater, on a copy of a real server: a good release, one whose migration fails, and one that starts and is not well.
+7. A power cut while docker.io, containerd and the kernel are installed, and the repair after it.
+8. A kernel that does not start: that the old one comes back by switching off and on.
+9. Whether `/boot` is a disk of its own in our template.
+10. That Ubuntu's timers right after a start only cost time.
+11. That updating the workspace harms none of the image's tools (Node, Docker's client, `coreutils-from-gnu`).
+
+On a throwaway server (task 17): the whole updater. A good release, one whose migration fails, one that starts and is not well, a power cut, and a restart of the host.
