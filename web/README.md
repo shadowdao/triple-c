@@ -148,7 +148,7 @@ Setting both is an error, and an empty value counts as unset.
 | `TCW_EXTENSION_CHROMIUM_URL` | empty | Where people get [the browser extension](#the-browser-extension) for Chrome, Edge and other Chromium browsers: an `https` address. |
 | `TCW_EXTENSION_FIREFOX_URL` | empty | The same for Firefox. It may be the signed `.xpi` itself. |
 | `TCW_PUSH_HOSTS` | empty | Up to 4 more names of hosts, separated by commas, that [notifications](#an-app-and-notifications) may be sent to, for browsers with a push service of their own. |
-| `TCW_PORTS_DOMAIN` | empty | **Not complete yet: leave it empty.** The name, such as `triple-c.example.com`, below which programs that listen on ports of systems get [addresses of their own](#web-ports). So far no page here opens them. With it set, each name that a port could have (26 random characters, one level below) is one for ports, and the service answers 404 at all others below it, but for the public URL's, and `/connect` and `/mcp` for systems. |
+| `TCW_PORTS_DOMAIN` | empty | **Not complete yet: leave it empty.** The name, such as `triple-c.example.com`, below which programs that listen on ports of systems get [addresses of their own](#web-ports). How to set up the reverse proxy for it is not written down yet. With it set, each name that a port could have (26 random characters, one level below) is one for ports, and the service answers 404 at all others below it, but for the public URL's, and `/connect` and `/mcp` for systems. |
 
 At least one of `TCW_ADMIN_GROUP` and `TCW_ADMIN_SUBJECT` must be set. Without
 `TCW_ALLOWED_GROUP` or `TCW_ALLOW_ALL_USERS=true`, only admins can sign in. **An allowed group
@@ -1483,9 +1483,27 @@ link leads to the store.
 
 ### Web ports
 
-**Not complete yet**: ports get addresses, and what is asked for there is passed on to the program, but no page
-here shows or opens them so far. Leave `TCW_PORTS_DOMAIN` empty until one does. An installation from before
+**Not complete yet**: how to set up the reverse proxy, the name and the certificate for it is not written down
+here so far. Leave `TCW_PORTS_DOMAIN` empty until then. An installation from before
 needs [more memory](#terminals) for it: `mem_limit: 2304m` in your `compose.yml`.
+
+**To open a program of yours**, start it on your system, go to **Systems** and open **Ports** at that system. It
+lists the ports on which something listens. "Give it an address" makes an address for one, "Open" shows it in a
+new tab, and "Copy address" takes it along to another device of yours, where you sign in once more. "Close" takes the
+address away for good. You can also type the number of a port on which nothing listens yet. The list is looked up when
+you open it and with "Look again".
+
+- **Only you can open it.** Whoever else follows the link is told that there is no such port.
+- If you are signed out, the page offers "Sign in" and then goes on to where you wanted to go. In other tabs it goes on
+  as soon as you look at them.
+- While the system is stopped or away, its addresses stay in the list, and you can close them.
+- An admin, or you in the settings, can turn web ports off. Then "Ports" says so.
+- **A program inside a Docker container is not seen**, also with `-p 3000:3000`: that opens the port on the machine
+  around your terminals. Start the container with `docker run --network container:workspace`, or with
+  `network_mode: "container:workspace"` in a compose file. Or run
+  `socat TCP-LISTEN:3000,bind=127.0.0.1,fork TCP:GATEWAY:3000` in a terminal, with the address that `ip route` shows
+  after `default via` for `GATEWAY`.
+- If the browser says that the port was opened several times, it keeps no cookies for the address. Allow them.
 
 What listens on a port of a system, such as a dev server, gets an address with a random name, such as
 `https://NAME.triple-c.example.com`. Only the owner of the system can open it, while they are signed in here.
@@ -1515,7 +1533,8 @@ one, give them no cookies for all of it, or use a domain of its own. What differ
   events beside them. More requests wait for up to 2 minutes; another WebSocket is refused.
 
 In the API, with a session and never with an API token: `GET /api/systems/{id}/ports` says what listens
-(`ports`) and what has an address (`open`), `POST` there with `{"port": 3000}` gives one, and
+(`ports`) and what has an address (`open`). While the system does not answer, `ports` is `null` and `problem` says
+why. `POST` there with `{"port": 3000}` gives one, and
 `DELETE /api/systems/{id}/ports/3000` takes it away.
 
 **Going back to a version without web ports** needs the [backup](#backups) from before the update. To keep the

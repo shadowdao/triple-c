@@ -1,0 +1,215 @@
+"use strict";
+
+// The ports of a system: what listens there, and which of them have an address of their
+// own. It is looked up when somebody opens this part or asks for it, and never by itself.
+// As in the other scripts, all that comes from the service is put into the page as text only.
+
+// The system has 15 s to say what listens. Its open addresses come in the same answer.
+const LONGEST_LISTING = 25 * 1000;
+
+const ABOUT_PORTS = [
+  "A program that listens on a port of this system, such as a dev server, can be opened in your browser. Give its port an address first.",
+  "Only you can open it, while you are signed in here. It ends when you close it or sign out. After you sign in again, the address is still there, unless you have closed it.",
+];
+// What makes a program in a container listen where the system does.
+const FOR_DOCKER = [
+  ["Start the container in the network of this system:", "docker run --network container:workspace IMAGE"],
+  ["Or write this for its service in your compose file:", 'network_mode: "container:workspace"'],
+  [
+    "Or lead a port to one that the container publishes, here 3000. GATEWAY is the address after \"default via\" that the command ip route shows:",
+    "socat TCP-LISTEN:3000,bind=127.0.0.1,fork TCP:GATEWAY:3000",
+  ],
+];
+
+// Adds them to the place of a system, closed.
+function addPorts(place, { id, name }) {
+  const path = `/api/systems/${encodeURIComponent(id)}/ports`;
+  const mine = listing;
+  const part = added(place, "details", "", "more ports");
+  added(part, "summary", "Ports").ariaLabel = `Ports of ${name}`;
+  const inside = added(part, "div", "", "fields");
+  for (const text of ABOUT_PORTS) added(inside, "p", text, "hint");
+  const why = added(inside, "p", "", "why");
+  const state = added(inside, "p", "", "none");
+  state.role = "status";
+  const list = added(inside, "ul", "", "rows");
+  // Or a list without marks is none for some screen readers.
+  list.role = "list";
+  const problem = addProblem(inside);
+  const done = added(inside, "p", "", "done");
+  done.role = "status";
+
+  const form = added(inside, "form", "", "new-port");
+  form.noValidate = true;
+  form.hidden = true;
+  const input = addField(form, "Port", "input", "Also one on which nothing listens yet.");
+  input.inputMode = "numeric";
+  input.autocomplete = "off";
+  input.maxLength = 5;
+  const submit = added(form, "button", "Give it an address");
+  const again = addedButton(inside, "Look again", "", () => look());
+
+  added(inside, "p", "A program that listens only inside a Docker container is not seen here.", "hint");
+  const docker = added(inside, "details", "", "more");
+  added(docker, "summary", "What helps with Docker");
+  const ways = added(docker, "div", "", "fields");
+  for (const [text, line] of FOR_DOCKER) {
+    added(ways, "p", text, "hint");
+    added(ways, "code", line, "value");
+  }
+
+  let drawnAt = 0;
+  let looks = 0;
+  // Draws what there is now. Whatever was said before goes, unless it `isAfter` a change.
+  const look = async (isAfter = false) => {
+    looks += 1;
+    const number = looks;
+    if (!isAfter) problem.textContent = done.textContent = "";
+    setText(state, "Looking what listens.");
+    let found = null;
+    let failed = "";
+    try {
+      found = await ask(path, { signal: AbortSignal.timeout(LONGEST_LISTING) });
+    } catch (error) {
+      failed = `The ports cannot be listed: ${error.message}.`;
+    }
+    if (listing !== mine || number !== looks) return;
+    setText(state, "");
+    if (found) draw(found);
+    else if (failed) problem.textContent = `${problem.textContent} ${failed}`.trim();
+  };
+
+  const draw = ({ ports, open, web, problem: isAway }) => {
+    const addresses = new Map(open.map((one) => [one.port, one]));
+    const all = [...new Set([...(ports ?? []), ...addresses.keys()])].sort((one, other) => one - other);
+    setText(why, web.allowed ? "" : `${sentence(web.reason)} Addresses from before are kept, and open nothing meanwhile.`);
+    form.hidden = !web.allowed;
+    if (!ports) {
+      const rest = all.length > 0 ? " These have an address:" : " No port has an address.";
+      setText(state, `What listens on this system is not known now: ${isAway}.${rest}`);
+    } else if (all.length === 0) {
+      setText(state, "Nothing listens on this system now, and no port has an address.");
+    }
+    const hadFocus = list.contains(document.activeElement);
+    list.replaceChildren();
+    for (const port of all) addPort(port, addresses.get(port), !ports || ports.includes(port), web.allowed);
+    drawnAt = performance.now();
+    if (hadFocus) again.focus();
+  };
+
+  const addPort = (port, open, isListening, isAllowed) => {
+    const row = added(list, "li", "", "row port");
+    row.dataset.port = port;
+    const about = added(row, "div", "");
+    added(about, "span", `Port ${port}`, "title");
+    const address = added(about, "p", open?.address ?? "No address yet.", "seen");
+    if (!isListening) added(about, "p", "Nothing listens there now.", "seen");
+    // Here, since the list may be long.
+    const said = added(about, "p", "", "done");
+    said.role = "status";
+    const actions = added(row, "div", "", "actions");
+    const addAction = (text, onClick) => {
+      const button = addedButton(actions, text, "", () => onClick(button));
+      button.ariaLabel = `${text}, port ${port}`;
+      return button;
+    };
+    if (!open) {
+      if (isAllowed) addAction("Give it an address", (button) => give(button, port));
+      return;
+    }
+    if (isAllowed) {
+      // An ordinary link, which no blocker of windows stops.
+      const link = added(actions, "a", "Open", "button");
+      link.href = `${open.address}/.triple-c/open`;
+      link.target = "_blank";
+      link.rel = "noopener";
+      link.ariaLabel = `Open, port ${port}`;
+      addAction("Copy address", () => copy(address, said));
+    }
+    addAction("Close", (button) => close(button, port));
+  };
+
+  // To what somebody goes on with, unless they are somewhere else by now.
+  const goTo = (port) => {
+    if (![document.body, again].includes(document.activeElement)) return;
+    const next = list.querySelector(`[data-port="${port}"] :is(a, button)`);
+    (next ?? (form.hidden ? again : input)).focus();
+  };
+
+  // What went wrong is said below the list, which may be long.
+  const showWhy = async () => {
+    await look(true);
+    problem.scrollIntoView({ block: "nearest" });
+  };
+
+  const give = async (button, port) => {
+    if (isTooSoon(button, drawnAt)) return false;
+    done.textContent = "";
+    const isDone = await once(
+      button,
+      "Giving it an address",
+      problem,
+      `Port ${port} got no address`,
+      async () => {
+        const answer = await change("POST", path, { port });
+        if (answer) await look(true);
+        return answer;
+      },
+      showWhy,
+    );
+    if (!isDone || listing !== mine) return false;
+    done.textContent = `Port ${port} has an address now.`;
+    goTo(port);
+    return true;
+  };
+
+  const close = async (button, port) => {
+    if (isTooSoon(button, drawnAt)) return;
+    done.textContent = "";
+    const isDone = await once(
+      button,
+      "Closing",
+      problem,
+      `Port ${port} was not closed`,
+      async () => {
+        const answer = await change("DELETE", `${path}/${port}`).catch((error) => {
+          // In another tab, just now.
+          if (isGone(error)) return {};
+          throw error;
+        });
+        if (answer) await look(true);
+        return answer;
+      },
+      showWhy,
+    );
+    if (!isDone || listing !== mine) return;
+    done.textContent = `Port ${port} is closed.`;
+    goTo(port);
+  };
+
+  const copy = async (address, said) => {
+    problem.textContent = done.textContent = said.textContent = "";
+    try {
+      await navigator.clipboard.writeText(address.textContent);
+      said.textContent = "Copied. It opens for you only.";
+    } catch {
+      getSelection().selectAllChildren(address);
+      said.textContent = "It could not be copied. It is selected now: copy it with the keys or the menu of your browser.";
+    }
+  };
+
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const typed = input.value.trim();
+    const port = Number(typed);
+    if (!/^\d+$/.test(typed) || port < 1 || port > 65535) {
+      done.textContent = "";
+      problem.textContent = "A port is a number from 1 to 65535.";
+      input.focus();
+      return;
+    }
+    if (await give(submit, port)) input.value = "";
+  });
+  part.addEventListener("toggle", () => part.open && look());
+  return part;
+}

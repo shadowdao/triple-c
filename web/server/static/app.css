@@ -1579,6 +1579,48 @@ ul.rows {
   display: none;
 }
 
+/* The ports of a system: a number to type, and a line to copy into a terminal. */
+
+.new-port {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  max-width: 100%;
+}
+
+.new-port .field {
+  width: auto;
+}
+
+.new-port .field input {
+  width: 8rem;
+}
+
+.new-port button {
+  align-self: end;
+  min-height: 2.5rem;
+}
+
+.new-port .hint {
+  order: 1;
+  flex-basis: 100%;
+}
+
+/* An address has a line of its own, and what can be done is below it. */
+.port > :first-child {
+  flex-basis: 24rem;
+}
+
+.ports .why {
+  font-size: var(--text-small);
+}
+
+.ports .value {
+  max-width: 100%;
+  user-select: all;
+}
+
 /* What a program on a system says, and not this page. */
 .said {
   max-height: 14rem;
@@ -1904,6 +1946,12 @@ main:has(#terminal:not([hidden])) #notice:is([data-tone="ok"], [data-tone="busy"
 
   .terminal-row {
     grid-template-columns: minmax(0, 1fr) auto auto;
+  }
+
+  .port .actions {
+    flex-direction: column;
+    align-items: stretch;
+    width: 100%;
   }
 
   /* How it is and since when, then which it is, then why. */

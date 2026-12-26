@@ -8,6 +8,7 @@ use triple_c_web::routes::router;
 
 mod common;
 
+use common::ports::BASE;
 use common::{send, Reply};
 
 /// Without a database: the page is the same for everybody.
@@ -15,11 +16,16 @@ async fn get(path: &str) -> Reply {
     ask(Request::get(path).body(Body::empty()).unwrap()).await
 }
 
+/// Of a service that has addresses for ports, or there would be no page that leads to one.
 async fn ask(request: Request<Body>) -> Reply {
+    ask_with(&[BASE], request).await
+}
+
+async fn ask_with(settings: &[(&str, &str)], request: Request<Body>) -> Reply {
     let pool = PgPoolOptions::new()
         .connect_lazy("postgres://unused@127.0.0.1/unused")
         .unwrap();
-    send(&router(common::state(pool)), request).await
+    send(&router(common::state_with(pool, settings)), request).await
 }
 
 #[tokio::test]
@@ -49,6 +55,7 @@ async fn the_page_and_its_script_are_served_with_their_types() {
         ("/sign-in.js", "text/javascript; charset=utf-8"),
         ("/finish", "text/html; charset=utf-8"),
         ("/finish.js", "text/javascript; charset=utf-8"),
+        ("/ports.js", "text/javascript; charset=utf-8"),
         ("/extension/privacy", "text/html; charset=utf-8"),
         ("/admin", "text/html; charset=utf-8"),
         ("/admin.js", "text/javascript; charset=utf-8"),
@@ -168,6 +175,9 @@ async fn the_pages_need_nothing_from_elsewhere() {
         "/sign-in.js",
         "/finish",
         "/finish.js",
+        "/ports.js",
+        "/port",
+        "/port.js",
         "/extension/privacy",
         "/admin",
         "/admin.js",
@@ -199,6 +209,8 @@ async fn the_scripts_make_no_html() {
         "/systems.js",
         "/sign-in.js",
         "/finish.js",
+        "/ports.js",
+        "/port.js",
         "/admin.js",
     ] {
         let script = get(path).await;
@@ -387,6 +399,9 @@ async fn only_the_terminal_page_allows_inline_styles_and_none_inline_scripts() {
         "/sign-in.js",
         "/finish",
         "/finish.js",
+        "/ports.js",
+        "/port",
+        "/port.js",
         "/extension/privacy",
         "/admin",
         "/admin.js",
@@ -426,6 +441,7 @@ async fn the_terminal_page_has_its_scripts_and_nothing_inline() {
         "/terminal.js",
         "/manage.js",
         "/sign-in.js",
+        "/ports.js",
         "/backends.js",
         "/settings.js",
         "/variables.js",
@@ -468,6 +484,44 @@ async fn the_page_that_finishes_a_sign_in_takes_the_address_first() {
         for place in ["Storage", "cookie", "console", "indexedDB", "caches"] {
             assert!(!script.text().contains(place), "{place}");
         }
+    }
+}
+
+/// The same for the page that leads to a port. What it keeps is for its own tab.
+#[tokio::test]
+async fn the_page_that_leads_to_a_port_takes_what_it_got_first() {
+    let page = get("/port").await;
+    assert_eq!(page.status, StatusCode::OK);
+    assert_eq!(page.headers["cross-origin-opener-policy"], "same-origin");
+    let page = page.text();
+    assert!(has_nothing_inline(page));
+    let script = r#"<script src="/port.js"></script>"#;
+    let (before, _) = page.split_once(script).unwrap();
+    assert!(!before.contains("src=") && !before.contains("href="));
+    assert_eq!(page.matches("<script").count(), 2);
+    let script = get("/port.js").await;
+    assert!(script.text().contains("history.replaceState(null"));
+    for place in ["localStorage", "cookie =", "console", "indexedDB", "caches"] {
+        assert!(!script.text().contains(place), "{place}");
+    }
+}
+
+#[tokio::test]
+async fn without_addresses_for_ports_no_page_leads_to_one() {
+    for path in ["/port", "/port.js"] {
+        let request = Request::get(path).body(Body::empty()).unwrap();
+        let reply = ask_with(&[], request).await;
+        assert_eq!(reply.status, StatusCode::NOT_FOUND, "{path}");
+        assert_eq!(reply.json()["error"], "not found", "{path}");
+    }
+}
+
+/// The list of ports is asked for only when somebody opens it or asks.
+#[tokio::test]
+async fn the_ports_are_not_looked_up_by_the_page_itself() {
+    let script = get("/ports.js").await;
+    for way in ["setTimeout", "setInterval", "follow(", "visibilitychange"] {
+        assert!(!script.text().contains(way), "{way}");
     }
 }
 

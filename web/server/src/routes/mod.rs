@@ -242,6 +242,19 @@ pub fn table() -> Vec<Route> {
         ),
         route(
             Method::GET,
+            "/ports.js",
+            Access::Public,
+            get(page::ports_script),
+        ),
+        route(Method::GET, "/port", Access::Public, get(page::port)),
+        route(
+            Method::GET,
+            "/port.js",
+            Access::Public,
+            get(page::port_script),
+        ),
+        route(
+            Method::GET,
             "/extension/privacy",
             Access::Public,
             get(page::extension_privacy),
