@@ -1,0 +1,1 @@
+{"kit":1,"boot":"00000000-0000-0000-0000-000000000001","clock":5120,"at":1798250000,"preparing":false,"prepared_at":null,"prepare_failed":null,"run":{"id":"00000000-0000-0000-0000-000000000002","step":"ended","count":12,"repairs":0,"result":"dpkg"}}

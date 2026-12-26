@@ -8,11 +8,39 @@ cd "$(dirname "$0")/../.."
 export PYTHONDONTWRITEBYTECODE=1
 shellcheck updates/tests/*.sh
 [ "$(wc -c <server/src/updates/triple-c-update)" -le 49152 ]
-python3 -I updates/tests/test_kit.py
 
 NAME=${KIT_TEST_NAME:-triple-c-kit-test-$$}
+PARTS=4
+LOGS=$(mktemp -d)
+# Called by the trap.
+# shellcheck disable=SC2317,SC2329
+clean() {
+  for part in $(seq "$PARTS"); do
+    docker rm -f "$NAME-$part" >/dev/null 2>&1 || true
+  done
+  docker rmi "$NAME" >/dev/null 2>&1 || true
+  rm -f "$LOGS"/* && rmdir "$LOGS"
+}
+trap clean EXIT
 docker build -q --memory 2g -t "$NAME" updates/tests >/dev/null
-trap 'docker rm -f "$NAME" >/dev/null 2>&1 || true; docker rmi "$NAME" >/dev/null' EXIT
-tar -c updates/tests server/src/updates |
-  docker run --rm -i --init --name "$NAME" --network none --memory 2g --pids-limit 500 "$NAME" \
-    sh -c 'mkdir /t && tar -x -C /t && exec python3 -I /t/updates/tests/test_apt.py "$@"' sh "$@"
+
+# All at the same time: they mostly wait.
+apt_part() {
+  tar -c updates/tests server/src/updates |
+    docker run --rm -i --init --name "$NAME-$1" --network none --memory 1g --pids-limit 500 "$NAME" \
+      sh -c 'mkdir /t && tar -x -C /t && exec python3 -I /t/updates/tests/test_apt.py --part "$@"' sh "$1" "$PARTS"
+}
+declare -A RUNS
+python3 -I updates/tests/test_kit.py >"$LOGS/kit" 2>&1 &
+RUNS[kit]=$!
+for part in $(seq "$PARTS"); do
+  apt_part "$part" >"$LOGS/apt-$part" 2>&1 &
+  RUNS[apt-$part]=$!
+done
+failed=0
+for name in "${!RUNS[@]}"; do
+  wait "${RUNS[$name]}" || failed=1
+  echo "=== $name"
+  cat "$LOGS/$name"
+done
+exit "$failed"

@@ -7,6 +7,7 @@ import importlib.machinery
 import importlib.util
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -22,6 +23,8 @@ from pathlib import Path
 
 SOURCE = Path(__file__).resolve().parent.parent.parent / "server/src/updates"
 KIT = SOURCE / "triple-c-update"
+# What the kit says, for the tests of the service that reads it.
+EXAMPLES = SOURCE.parent.parent / "tests/fixtures/kit"
 FIRST, SECOND = (str(uuid.UUID(int=n)) for n in (1, 2))
 WORKSPACE, OTHER = "a" * 64, "b" * 64
 OLD, NEW, NEWER = "7.0.0-9-generic", "7.0.0-10-generic", "7.0.0-11-generic"
@@ -595,6 +598,71 @@ class Test(unittest.TestCase):
     def test_the_newest_kernel_is_not_the_last_by_name(self):
         self.kernels(NEW, "9.0.0-1-other", "8.0.0;x-1-generic")
         self.assertEqual(self.kernel()[0], NEW)
+
+    # What the service's tests read
+
+    def example(self, name, said):
+        """Compares it with the file, or writes that if it is asked to."""
+        fixed = {"boot": FIRST, "clock": 5120, "at": 1798250000, "prepared_at": 1798249000, "lists_at": 1798240000}
+
+        def fix(value):
+            if isinstance(value, list):
+                return [fix(one) for one in value]
+            if not isinstance(value, dict):
+                return value
+            return {key: fixed[key] if key in fixed and one is not None else fix(one) for key, one in value.items()}
+
+        text = json.dumps(fix(said), separators=(",", ":")) + "\n"
+        path = EXAMPLES / f"{name}.json"
+        if os.environ.get("WRITE_EXAMPLES"):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text)
+        self.examples.add(path.name)
+        self.assertEqual(path.read_text() if path.exists() else None, text, "run it with WRITE_EXAMPLES=1")
+
+    def test_the_examples_are_what_it_says(self):
+        self.examples = set()
+        self.kit.free_mib = lambda path: 9000
+        self.example("state-new", self.obey("state"))
+        self.has_docker = False
+        self.example("check-without-workspace", self.obey("check"))
+        self.has_docker = True
+        self.answers = {
+            "readlink": (0, "/home/claude/.local/share/claude/versions/2.1.0\n"),
+            "os-release": (0, 'VERSION_ID="26.04"\n'),
+            "-- docker.io": (0, "installed 29.1.3-0ubuntu4.1\n"),
+            "-- docker-ce": (1, ""),
+            "showhold": (0, "held\n"),
+            "dpkg-query": lambda said: (1, "") if said.endswith("absent") else (0, "installed 1:1.0~rc1-2ubuntu1+x\n"),
+            "policy": lambda said: (0, f"  Candidate: {'1:2.0' if 'away' not in said else '1:1.0~rc1-2ubuntu1+x'}\n"),
+            # Compared here: `2` is newer than `1`.
+            "--compare-versions": lambda said: (0 if said.split()[-3] > said.split()[-1] else 1, ""),
+        }  # fmt: skip
+        self.kernels(NEW)
+        self.kit.prepare_now(False)
+        needs = [part for name in ("old=1:2.0", "met=1:1.0", "absent=1", "held=1:2.0", "away=1:2.0") for part in ("--need", name)]
+        said = self.obey("check", *needs)
+        self.assertEqual([need["is"] for need in said["needs"]], ["old", "met", "absent", "held", "not_offered"])
+        self.example("check", said)
+
+        def run(name, **more):
+            self.kit.save(self.kit.RUN, json.dumps({"run": {"id": SECOND, "boot": self.kit.boot_id(), "begin_by": 10**9, "count": 12, "repairs": 0, "result": None, **more}}))
+            with self.kit.locked(self.kit.WORK):
+                self.example(name, self.obey("state"))
+
+        for step in ("waiting", "installing", "cancelled"):
+            run(f"state-{step}", step=step)
+        run("state-restarting", step="restarting", result="ok")
+        results = ("ok", "no_network", "no_room", "locked", "source", "dpkg", "cut_off", "failed")
+        for result in results:
+            run(f"state-ended-{result}", step="ended", result=result, repairs=int(result == "cut_off"))
+        # Every word that the program can say is among them.
+        words = set(re.findall(r'(?:Failed\(|return )"([a-z_]+)"', KIT.read_text()))
+        self.assertLessEqual(words, {*results, "met", "absent", "held", "not_offered", "old"})
+        self.kit.free_mib = lambda path: 0
+        self.kit.prepare_now(False)
+        self.example("state-prepare-failed", self.obey("state"))
+        self.assertEqual(self.examples, set(os.listdir(EXAMPLES)))
 
     # How it gets there
 

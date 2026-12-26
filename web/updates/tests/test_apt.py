@@ -520,5 +520,16 @@ class Test(unittest.TestCase):
         self.assertEqual(self.kit("check")["vm"]["security"], 3)
 
 
+def main():
+    if sys.argv[1:2] != ["--part"]:
+        return unittest.main(verbosity=2)
+    # `--part 2 4`: every fourth test, from the second one on. Together the parts are all.
+    part, parts = int(sys.argv[2]), int(sys.argv[3])
+    assert 1 <= part <= parts
+    names = unittest.TestLoader().getTestCaseNames(Test)[part - 1 :: parts]
+    done = unittest.TextTestRunner(verbosity=2).run(unittest.TestSuite(map(Test, names)))
+    sys.exit(not (names and done.wasSuccessful()))
+
+
 if __name__ == "__main__":
-    unittest.main(verbosity=2)
+    main()
