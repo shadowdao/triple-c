@@ -6768,7 +6768,7 @@ const TESTS = {
     const id = await create("box");
     const path = `/api/systems/${id}/terminals`;
     const STARTING = { status: 503, body: { error: "it is still starting", code: "starting" } };
-    const ABSENT = { status: 503, body: { error: "its workspace does not answer" } };
+    const ABSENT = { status: 503, body: { error: "its workspace does not answer", code: "absent" } };
     let instead = STARTING;
     let isOut = false;
     way.meddle = ({ method, path: asked }) => {
@@ -6780,22 +6780,24 @@ const TESTS = {
     const waits = "The workspace of this system is still starting.";
     const problem = page.getByRole("alert").getByText("The terminals cannot be listed: its workspace does not answer.");
     await sees(page, waits);
-    // For two minutes, second by second.
+    // For most of two minutes, second by second.
     const at = [];
-    for (let second = 0; second < 120; second += 1) {
+    for (let second = 0; second < 100; second += 1) {
       const before = looks();
       await page.clock.runFor(1000);
       // Whatever it has asked for has been answered, and so has this.
       await page.evaluate(() => fetch("/api/me").then((answer) => answer.text()));
       if (looks() > before) at.push(second);
     }
-    check(at.length >= 8 && at.length <= 14, `it asked at ${at}`);
+    check(at.length >= 7 && at.length <= 13, `it asked at ${at}`);
     const pauses = at.slice(1).map((one, index) => one - at[index]);
     check(pauses[0] < pauses[2] && Math.max(...pauses) <= 20, `it waited ${pauses}`);
     check((await page.locator(".problem").evaluateAll((all) => all.map((one) => one.textContent).join(""))) === "", "it is alarmed");
     check((await button(page, "Try again").count()) === 0, "there is something to try again");
 
     // Whoever signs in again in another window need not load it again.
+    await page.reload();
+    await sees(page, waits);
     isOut = true;
     await until("it is signed out", async () => {
       await page.clock.runFor(5000);
@@ -6824,6 +6826,8 @@ const TESTS = {
     }
 
     // Nobody is there, and then somebody is.
+    await page.reload();
+    await sees(page, waits);
     await setHidden(page, true);
     await page.clock.runFor(30_000);
     const before = looks();
@@ -6851,6 +6855,125 @@ const TESTS = {
     await page.reload();
     await sees(page, "The terminals cannot be listed: the system did not answer as expected.");
     check((await page.getByText(waits).count()) === 0, "it says that it is starting");
+  },
+
+  async a_passing_failure_does_not_end_the_wait_for_a_start({ way, open, create }) {
+    const id = await create("box");
+    const path = `/api/systems/${id}/terminals`;
+    const failing = (status, error, code) => ({ status, body: { error, code } });
+    const STARTING = failing(503, "it is still starting", "starting");
+    const AWAY = failing(503, "the system is not connected");
+    let instead = STARTING;
+    let isAway = false;
+    way.meddle = ({ method, path: asked }) => {
+      if (method !== "GET") return undefined;
+      if (isAway && asked === "/api/systems") {
+        return (text) => JSON.stringify(JSON.parse(text).map((one) => ({ ...one, state: "unreachable", connected: false })));
+      }
+      return asked === path ? instead : undefined;
+    };
+    const looks = () => count(way, "GET", path);
+    const waits = "The workspace of this system is still starting.";
+    const problem = (page) => page.getByRole("alert").getByText("The terminals cannot be listed:");
+    const page = await open("", true);
+    await sees(page, waits);
+    // Until it has asked, and has taken in what it was told.
+    const askedAgain = async () => {
+      const before = looks();
+      await until("it asks again", async () => {
+        await page.clock.runFor(1000);
+        return looks() > before;
+      });
+      await page.evaluate(() => fetch("/api/me").then((answer) => answer.text()));
+    };
+    for (const passing of [AWAY, failing(503, "the service is full"), failing(429, "too many"), { status: 502 }, "lose"]) {
+      instead = passing;
+      await askedAgain();
+      check((await problem(page).count()) === 0 && (await page.getByText(waits).isVisible()), `it is alarmed by ${JSON.stringify(passing)}`);
+    }
+    instead = undefined;
+    await askedAgain();
+    await sees(page, "No terminals.");
+    await button(page, "New terminal").waitFor();
+
+    // Not for ever: it ends when a start does, with what is wrong then.
+    for (const last of [AWAY, STARTING]) {
+      instead = STARTING;
+      await page.reload();
+      await sees(page, waits);
+      instead = last;
+      let seconds = 0;
+      await until("it gives up", async () => {
+        await page.clock.runFor(5000);
+        await page.evaluate(() => fetch("/api/me").then((answer) => answer.text()));
+        seconds += 5;
+        return (await problem(page).count()) > 0;
+      }, 20_000);
+      check(seconds >= 100 && seconds <= 160, `it gave up after ${seconds} s`);
+      await sees(page, `The terminals cannot be listed: ${last.body.error}.`);
+      const after = looks();
+      await page.clock.runFor(60_000);
+      check(looks() === after, "it goes on asking");
+    }
+
+    // Answers that do not come take from the same time: the page waits 15 s for each.
+    instead = STARTING;
+    await page.reload();
+    await sees(page, waits);
+    let slow = 0;
+    await page.route(`**${path}`, async (route) => {
+      slow += 1;
+      await page.clock.runFor(25_000);
+      return route.fulfill({ status: AWAY.status, json: AWAY.body });
+    });
+    await until("it gives up", async () => {
+      await page.clock.runFor(1000);
+      return (await problem(page).count()) > 0;
+    }, 20_000);
+    check(slow >= 4 && slow <= 7, `it asked ${slow} times`);
+    await page.unroute(`**${path}`);
+
+    // What time does not change is said at once.
+    for (const last of [failing(403, "forbidden"), failing(503, "its workspace does not answer", "absent")]) {
+      instead = STARTING;
+      await page.reload();
+      await sees(page, waits);
+      instead = last;
+      await askedAgain();
+      await sees(page, `The terminals cannot be listed: ${last.body.error}.`);
+    }
+
+    // A list that is not there any more asks for nothing.
+    instead = STARTING;
+    await page.reload();
+    await sees(page, waits);
+    isAway = true;
+    await page.evaluate(() => lookAgain());
+    await isIn(page, "Not connected");
+    const gone = looks();
+    await page.clock.runFor(60_000);
+    check(looks() === gone, "it asks for a system that is away");
+  },
+
+  async trying_again_leaves_the_focus_where_something_is({ way, open, create }) {
+    const id = await create("box");
+    const path = `/api/systems/${id}/terminals`;
+    let instead;
+    way.meddle = ({ method, path: asked }) => (method === "GET" && asked === path ? instead : undefined);
+    const page = await open();
+    await button(page, "New terminal").click();
+    await nameField(page).fill("typed");
+    for (const next of [{ status: 503, body: { error: "it is still starting", code: "starting" } }, undefined]) {
+      instead = { status: 503, body: { error: "it is busy" } };
+      await page.evaluate((id) => listsOf.get(id)(), id);
+      await button(page, "Try again").waitFor();
+      instead = next;
+      await button(page, "Try again").focus();
+      await page.keyboard.press("Enter");
+      await until("it is tried", async () => (await page.getByRole("button", { name: /^Try/ }).count()) === 0);
+      check(await nameField(page).evaluate((one) => one === document.activeElement), `the focus is on ${await focused(page)}`);
+      check((await nameField(page).inputValue()) === "typed", "what was typed is gone");
+    }
   },
 
   async a_tab_asks_for_its_name_again_when_somebody_comes_to_it({ way, open, create, api }) {

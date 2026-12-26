@@ -483,7 +483,7 @@ impl Wanted<'_> {
             count(room.clone());
             match self.open(&agent, room.clone()).await {
                 Ok(attached) => self.join(agent, attached, sink, stream, &used).await,
-                Err(ApiError::Unavailable(_)) => Some(self.lost().await),
+                Err(ApiError::Unavailable(_) | ApiError::Absent(_)) => Some(self.lost().await),
                 Err(ApiError::Starting(_)) => Some(match self.lost().await {
                     LOST => NOT_YET,
                     close => close,
@@ -650,7 +650,7 @@ fn close_for(error: ApiError) -> Close {
     match error {
         ApiError::Unauthenticated => OVER,
         ApiError::NotFound => GONE,
-        ApiError::Unavailable(_) => LOST,
+        ApiError::Unavailable(_) | ApiError::Absent(_) => LOST,
         ApiError::Starting(_) => NOT_YET,
         ApiError::TooMany(_) => BUSY,
         ApiError::Busy(_) => TOO_MUCH,

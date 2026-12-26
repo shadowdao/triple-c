@@ -11,10 +11,11 @@ use futures_util::SinkExt;
 use serde_json::{json, Value};
 use tokio::io::{copy, AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, watch, Semaphore};
 use tokio_tungstenite::tungstenite::Message;
 use triple_c_web::agent::AgentError;
 use triple_c_web::hub::MOST_TERMINALS_PER_USER;
+use triple_c_web::jobs::{enqueue, JobKind};
 use triple_c_web::memory::{MORE_FROM_HERE, MOST_PLAIN};
 use triple_c_web::routes::TerminalTiming;
 use triple_c_web::serve::health;
@@ -25,7 +26,8 @@ mod common;
 
 use common::add_user;
 use common::enrol::{add_system, enrol, with_credential};
-use common::machine::{dial, soon, until};
+use common::jobs::actor;
+use common::machine::{agent, dial, soon, until, Machine};
 use common::terminals::{Fake, Setup, FLOOD};
 
 const KIB: usize = 1024;
@@ -984,6 +986,50 @@ async fn a_system_that_is_still_starting_says_so() {
     setup.fake.tmux().absent = None;
     assert_eq!(ann.get(&setup.path()).await.status, StatusCode::OK);
     setup.attached(terminal).await;
+    setup.finish().await;
+}
+
+/// Whoever may not come back is not told to try again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_start_does_not_hide_that_a_terminal_is_over() {
+    let mut setup = Setup::empty(|_| {}).await;
+    setup.system = add_system(&setup.pool, setup.ann, "box").await;
+    let (credential, ..) = enrol(&setup.pool, setup.system).await;
+    // Each stream ends without an answer, once it is told to.
+    let (asked, go) = (Arc::new(AtomicUsize::new(0)), Arc::new(Semaphore::new(0)));
+    let (count, may_go) = (asked.clone(), go.clone());
+    let silent = agent(move |stream| {
+        count.fetch_add(1, Ordering::Relaxed);
+        let may_go = may_go.clone();
+        async move {
+            may_go.acquire().await.unwrap().forget();
+            drop(stream);
+        }
+    });
+    let authorization = with_credential(&credential);
+    setup.machine = Some(Machine::connect(setup.address, &authorization, silent).await);
+    let path = setup.attach_path(Uuid::new_v4());
+
+    let ann = setup.ann().await;
+    let mut browser = setup.open(&ann, &path).await.unwrap();
+    until(|| asked.load(Ordering::Relaxed) == 1).await;
+    sqlx::query("DELETE FROM sessions")
+        .execute(&setup.pool)
+        .await
+        .unwrap();
+    go.add_permits(1);
+    assert_eq!(browser.closed().await, 4401);
+
+    let ann = setup.ann().await;
+    let mut browser = setup.open(&ann, &path).await.unwrap();
+    until(|| asked.load(Ordering::Relaxed) == 2).await;
+    let mut tx = setup.pool.begin().await.unwrap();
+    enqueue(&mut tx, setup.system, JobKind::Delete, json!({}), actor())
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    go.add_permits(1);
+    assert_eq!(browser.closed().await, 4404);
     setup.finish().await;
 }
 
