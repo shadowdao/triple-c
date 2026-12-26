@@ -46,6 +46,7 @@ pub mod settings;
 pub mod systems;
 pub mod teams;
 pub mod terminals;
+pub mod updates;
 pub mod users;
 
 /// How long a request's body may take to arrive.

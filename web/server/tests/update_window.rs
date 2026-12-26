@@ -1,0 +1,337 @@
+//! When updates are installed: which rule counts, and its turns.
+
+use chrono::{DateTime, NaiveTime, TimeDelta, Utc};
+use sqlx::PgPool;
+use triple_c_web::updates::window::{last_turn, turns, which, Days, From, Row, Turn, Window, Zone};
+
+mod common;
+
+const MONDAY: i32 = 1;
+const SATURDAY: i32 = 32;
+const SUNDAY: i32 = 64;
+const DAILY: i32 = 127;
+
+fn at(text: &str) -> DateTime<Utc> {
+    text.parse().unwrap()
+}
+
+async fn window(db: &PgPool, days: i32, starts: &str, minutes: u16, zone: &str) -> Window {
+    Window {
+        days: Days::new(days).unwrap(),
+        starts: starts.parse::<NaiveTime>().unwrap(),
+        minutes,
+        zone: Zone::known(db, zone).await.unwrap().expect(zone),
+    }
+}
+
+/// The turns of one window, as `start/end`.
+async fn seen(db: &PgPool, window: Window, from: &str, until: &str) -> Vec<String> {
+    turns(db, &[window], at(from), at(until))
+        .await
+        .unwrap()
+        .iter()
+        .map(|turn| {
+            let format = "%m-%d %H:%M";
+            format!(
+                "{} / {}",
+                turn.starts_at.format(format),
+                turn.ends_at.format(format)
+            )
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_window_begins_once_on_the_night_the_clock_jumps() {
+    let db = common::test_db().await;
+    // On 28 March 2027 there is no 2:30 in Berlin: it begins at 3:30, which is 1:30 UTC.
+    let berlin = window(&db, DAILY, "02:30", 120, "Europe/Berlin").await;
+    assert_eq!(
+        seen(
+            &db,
+            berlin.clone(),
+            "2027-03-27T12:00:00Z",
+            "2027-03-29T12:00:00Z"
+        )
+        .await,
+        ["03-28 01:30 / 03-28 03:30", "03-29 00:30 / 03-29 02:30"]
+    );
+    // On 31 October 2:30 comes twice: it begins at the second one.
+    assert_eq!(
+        seen(&db, berlin, "2027-10-30T12:00:00Z", "2027-11-01T12:00:00Z").await,
+        ["10-31 01:30 / 10-31 03:30", "11-01 01:30 / 11-01 03:30"]
+    );
+    // The clock may jump by half an hour, and south of the equator the other way round.
+    let howe = window(&db, DAILY, "02:15", 60, "Australia/Lord_Howe").await;
+    assert_eq!(
+        seen(
+            &db,
+            howe.clone(),
+            "2027-10-02T00:00:00Z",
+            "2027-10-04T00:00:00Z"
+        )
+        .await,
+        ["10-02 15:45 / 10-02 16:45", "10-03 15:15 / 10-03 16:15"]
+    );
+    // Samoa left out 30 December 2011: its turn and that of the next day are one.
+    let apia = window(&db, DAILY, "03:00", 60, "Pacific/Apia").await;
+    assert_eq!(
+        seen(&db, apia, "2011-12-29T12:00:00Z", "2011-12-31T12:00:00Z").await,
+        ["12-29 13:00 / 12-29 14:00", "12-30 13:00 / 12-30 14:00"]
+    );
+    common::drop_test_db(db).await;
+}
+
+#[tokio::test]
+async fn utc_and_half_hours_work() {
+    let db = common::test_db().await;
+    for (zone, first, second) in [
+        // None of these changes its clock in the nights when others do.
+        (
+            "UTC",
+            "03-28 03:00 / 03-28 05:00",
+            "03-29 03:00 / 03-29 05:00",
+        ),
+        (
+            "Asia/Kolkata",
+            "03-28 21:30 / 03-28 23:30",
+            "03-29 21:30 / 03-29 23:30",
+        ),
+        (
+            "Asia/Kathmandu",
+            "03-28 21:15 / 03-28 23:15",
+            "03-29 21:15 / 03-29 23:15",
+        ),
+        (
+            "America/Phoenix",
+            "03-28 10:00 / 03-28 12:00",
+            "03-29 10:00 / 03-29 12:00",
+        ),
+        (
+            "Pacific/Kiritimati",
+            "03-28 13:00 / 03-28 15:00",
+            "03-29 13:00 / 03-29 15:00",
+        ),
+    ] {
+        let window = window(&db, DAILY, "03:00", 120, zone).await;
+        assert_eq!(
+            seen(&db, window, "2027-03-28T00:00:00Z", "2027-03-30T00:00:00Z").await,
+            [first, second],
+            "{zone}"
+        );
+    }
+    common::drop_test_db(db).await;
+}
+
+#[tokio::test]
+async fn a_window_across_midnight_belongs_to_the_day_it_begins() {
+    let db = common::test_db().await;
+    // 27 March 2027 is a Saturday, and the clock jumps while it is open: 5 hours are 5 hours.
+    let saturday = window(&db, SATURDAY, "23:00", 300, "Europe/Berlin").await;
+    let once = ["03-27 22:00 / 03-28 03:00"];
+    let until = "2027-04-03T00:00:00Z";
+    assert_eq!(
+        seen(&db, saturday.clone(), "2027-03-22T00:00:00Z", until).await,
+        once
+    );
+    // It is Sunday, and the turn is still open.
+    assert_eq!(
+        seen(&db, saturday.clone(), "2027-03-28T02:59:00Z", until).await,
+        once
+    );
+    assert!(seen(&db, saturday, "2027-03-28T03:00:00Z", until)
+        .await
+        .is_empty());
+    let sunday = window(&db, SUNDAY, "23:00", 720, "UTC").await;
+    assert_eq!(
+        seen(&db, sunday, "2027-03-29T10:59:00Z", "2027-03-30T00:00:00Z").await,
+        ["03-28 23:00 / 03-29 11:00"]
+    );
+    common::drop_test_db(db).await;
+}
+
+#[tokio::test]
+async fn each_day_of_the_week_is_the_right_one() {
+    let db = common::test_db().await;
+    for day in 0..7 {
+        let window = window(&db, MONDAY << day, "00:00", 60, "Asia/Tokyo").await;
+        // 1 March 2027 is a Monday. Midnight in Tokyo is on the day before in UTC.
+        let begins = at("2027-02-28T15:00:00Z") + TimeDelta::days(day);
+        let found = turns(
+            &db,
+            &[window],
+            at("2027-02-28T12:00:00Z"),
+            at("2027-03-07T12:00:00Z"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            found.iter().map(|turn| turn.starts_at).collect::<Vec<_>>(),
+            [begins]
+        );
+    }
+    common::drop_test_db(db).await;
+}
+
+#[tokio::test]
+async fn the_turns_of_several_windows_come_in_their_order() {
+    let db = common::test_db().await;
+    let windows = [
+        window(&db, DAILY, "05:00", 60, "UTC").await,
+        window(&db, DAILY, "03:00", 60, "UTC").await,
+        window(&db, DAILY, "03:00", 60, "UTC").await,
+        // One that begins just when the time asked for is over does not count.
+        window(&db, DAILY, "06:00", 60, "UTC").await,
+    ];
+    let (from, until) = (at("2027-03-01T00:00:00Z"), at("2027-03-01T06:00:00Z"));
+    let found = turns(&db, &windows, from, until).await.unwrap();
+    assert_eq!(
+        found.iter().map(|turn| turn.starts_at).collect::<Vec<_>>(),
+        [at("2027-03-01T03:00:00Z"), at("2027-03-01T05:00:00Z")]
+    );
+    assert!(turns(&db, &[], from, until).await.unwrap().is_empty());
+    common::drop_test_db(db).await;
+}
+
+#[tokio::test]
+async fn an_unknown_zone_is_refused() {
+    let db = common::test_db().await;
+    for zone in [
+        "",
+        "Europe/Atlantis",
+        // The database would calculate with these: the sign is the other way round than
+        // people think, and the others are not where somebody lives.
+        "UTC+5",
+        "Etc/GMT+5",
+        "<x>5",
+        "CEST",
+        "posix/Europe/Berlin",
+        "localtime",
+        "europe/berlin",
+        "Europe/Berlin ",
+        "Europe/Berlin'; --",
+    ] {
+        assert!(Zone::known(&db, zone).await.unwrap().is_none(), "{zone:?}");
+    }
+    // PostgreSQL refuses this byte in any text.
+    assert!(Zone::known(&db, "UTC\0").await.unwrap().is_none());
+    common::drop_test_db(db).await;
+}
+
+#[test]
+fn days_are_a_choice_of_seven() {
+    assert!(Days::new(1).is_some() && Days::new(127).is_some());
+    for none in [i32::MIN, -1, 0, 128, i32::MAX] {
+        assert!(Days::new(none).is_none());
+    }
+}
+
+#[tokio::test]
+async fn an_enforced_one_wins() {
+    let db = common::test_db().await;
+    let row = async |starts: &str, enforced, at_start| Row {
+        window: window(&db, DAILY, starts, 120, "UTC").await,
+        enforced,
+        at_start,
+    };
+    let own = row("13:00", false, false).await;
+    for (enforced, own, starts, at_start, from) in [
+        (false, None, "03:00", true, From::Everybody),
+        (true, None, "03:00", true, From::Enforced),
+        (false, Some(&own), "13:00", false, From::Own),
+        (true, Some(&own), "03:00", true, From::Enforced),
+    ] {
+        let rule = which(&row("03:00", enforced, true).await, own);
+        assert_eq!(rule.from, from);
+        assert_eq!(rule.at_start, at_start);
+        assert_eq!(rule.windows.len(), 1);
+        assert_eq!(rule.windows[0].starts, starts.parse().unwrap());
+    }
+    common::drop_test_db(db).await;
+}
+
+/// The turns that are not over `now`, for the next weeks.
+async fn from_now(db: &PgPool, window: &Window, now: &str) -> Vec<Turn> {
+    let now = at(now);
+    turns(
+        db,
+        std::slice::from_ref(window),
+        now,
+        now + TimeDelta::days(21),
+    )
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn the_last_turn_is_within_seven_days() {
+    let db = common::test_db().await;
+    let nightly = window(&db, DAILY, "03:00", 120, "UTC").await;
+    let weekly = window(&db, MONDAY, "03:00", 120, "UTC").await;
+    let since = at("2027-03-01T03:10:00Z");
+    let next_monday = Some(at("2027-03-08T03:00:00Z"));
+    for window in [&nightly, &weekly] {
+        // Asked in the turn in which it is put off, later on, and in the last turn itself.
+        for now in [
+            "2027-03-01T03:10:00Z",
+            "2027-03-04T12:00:00Z",
+            "2027-03-08T04:59:00Z",
+        ] {
+            let turns = from_now(&db, window, now).await;
+            assert_eq!(
+                last_turn(since, &turns).map(|turn| turn.starts_at),
+                next_monday,
+                "{now}"
+            );
+        }
+    }
+    // Put off in the last minute, and the next turn is just outside or inside of 7 days.
+    let turns = from_now(&db, &nightly, "2027-03-01T04:59:00Z").await;
+    for (since, last) in [
+        ("2027-03-01T03:00:00Z", "2027-03-08T03:00:00Z"),
+        ("2027-03-01T02:59:59Z", "2027-03-07T03:00:00Z"),
+    ] {
+        assert_eq!(
+            last_turn(at(since), &turns).map(|turn| turn.starts_at),
+            Some(at(last))
+        );
+    }
+    common::drop_test_db(db).await;
+}
+
+#[tokio::test]
+async fn the_turn_in_which_it_is_put_off_is_never_the_last() {
+    let db = common::test_db().await;
+    // In the week in which the clock goes back, a week has an hour more, so no other turn
+    // begins within 7 days.
+    let weekly = window(&db, MONDAY, "03:00", 120, "Europe/Berlin").await;
+    let turns = from_now(&db, &weekly, "2027-10-25T01:01:00Z").await;
+    assert_eq!(turns[0].starts_at, at("2027-10-25T01:00:00Z"));
+    assert_eq!(
+        last_turn(at("2027-10-25T01:01:00Z"), &turns).map(|turn| turn.starts_at),
+        Some(at("2027-11-01T02:00:00Z"))
+    );
+    common::drop_test_db(db).await;
+}
+
+#[tokio::test]
+async fn with_no_turn_left_the_next_one_is_the_last() {
+    let db = common::test_db().await;
+    let nightly = window(&db, DAILY, "03:00", 120, "UTC").await;
+    let since = at("2027-03-01T03:10:00Z");
+    // The system was off for 10 days.
+    for (now, last) in [
+        ("2027-03-11T12:00:00Z", "2027-03-12T03:00:00Z"),
+        // It comes back in the middle of a turn.
+        ("2027-03-11T04:00:00Z", "2027-03-11T03:00:00Z"),
+    ] {
+        let turns = from_now(&db, &nightly, now).await;
+        assert_eq!(
+            last_turn(since, &turns).map(|turn| turn.starts_at),
+            Some(at(last)),
+            "{now}"
+        );
+    }
+    assert!(last_turn(since, &[]).is_none());
+    common::drop_test_db(db).await;
+}
