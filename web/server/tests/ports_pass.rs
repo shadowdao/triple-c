@@ -1226,7 +1226,7 @@ async fn a_program_may_not_put_its_answer_off_without_end() {
     });
     runs(&site.fake, 3000, program);
     let reply = soon(site.gets("/few")).await;
-    assert_eq!((reply.status, &*reply.text()), (StatusCode::OK, "ok"));
+    assert_eq!((reply.status, reply.text()), (StatusCode::OK, "ok"));
     let reply = soon(site.gets("/many")).await;
     assert_eq!(reply.status, StatusCode::BAD_GATEWAY);
     assert!(
