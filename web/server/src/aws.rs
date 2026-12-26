@@ -4,6 +4,7 @@
 //! **No request, row or variable names a host**: each is made of a [`Region`], which is
 //! checked, or is a constant.
 
+mod own;
 mod policy;
 mod sign;
 mod sts;
@@ -12,6 +13,7 @@ use std::fmt;
 
 use zeroize::Zeroizing;
 
+pub use own::EcsPath;
 pub use policy::{session_policy, MOST as MOST_POLICY};
 pub use sts::{Elsewhere, Refusal, Session, Sts, Way, CALL, MOST_CALLS};
 

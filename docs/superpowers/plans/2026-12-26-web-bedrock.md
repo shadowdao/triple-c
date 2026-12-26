@@ -118,12 +118,15 @@ pub enum Way<'a> {
 pub enum Refusal { KeyUnknown, RoleRefused, NotAllowed, RegionOff, Clock, PolicyTooLarge, NoIdentity, Unreachable, Other }
 impl Refusal { pub fn sentence(self) -> &'static str; }
 impl Sts {
+    /// `elsewhere` only in tests: one address for STS and one for the metadata, and the time for each request.
+    pub fn new(ecs: Option<EcsPath>, elsewhere: Option<Elsewhere>) -> anyhow::Result<Sts>;
     /// `name`: the owner's ID, 32 hex digits. Always for 3600 seconds. `policy` is any text: it knows
     /// nothing of Bedrock.
     pub async fn issue(&self, region: &Region, way: Way<'_>, policy: &str, name: &str) -> Result<Session, Refusal>;
 }
 
 // aws/own.rs
+pub struct EcsPath(String);                          // `Config.ecs_path`, checked at the start
 pub(super) struct Own { … }                         // ECS, then EC2 with IMDSv2; kept until 5 minutes before its end
 
 // bedrock.rs
@@ -215,7 +218,7 @@ The fake STS checks the signature **by computing it itself**, in code of its own
 - `a_second_try_only_without_an_answer`, `an_answer_that_is_too_long_is_none`, `no_more_than_four_at_a_time`, `who_gets_no_place_is_told_so`.
 - `nothing_of_it_is_in_a_log`: key, secret, token and `Authorization` for each refusal, also in `Debug` of every type.
 
-### 3. [ ] The service's own identity
+### 3. [x] The service's own identity
 
 **Files:** `src/aws/own.rs` (new), `src/aws/sts.rs`, `src/config.rs` (`AWS_CONTAINER_CREDENTIALS_RELATIVE_URI`), `tests/aws.rs`, `tests/common/aws.rs`.
 

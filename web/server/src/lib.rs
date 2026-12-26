@@ -134,7 +134,7 @@ impl AppState {
     pub fn new(pool: PgPool, config: config::Config) -> Result<AppState> {
         let sealer = Arc::new(crypto::Sealer::new(&config.master_key));
         let push = Arc::new(push::Push::new(config.push_hosts.clone())?);
-        let sts = Arc::new(aws::Sts::new(None)?);
+        let sts = Arc::new(aws::Sts::new(config.ecs_path.clone(), None)?);
         Ok(AppState {
             secrets: secrets::DbSecretStore::new(pool.clone(), sealer.clone()),
             sealer,

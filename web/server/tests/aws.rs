@@ -5,13 +5,15 @@ use std::time::Duration;
 
 use chrono::{TimeDelta, Utc};
 use triple_c_web::aws::{
-    session_policy, AccessKey, Model, Partition, Refusal, RoleArn, Sts, Way, MAX_MODEL, MOST_CALLS,
-    MOST_POLICY,
+    session_policy, AccessKey, EcsPath, Model, Partition, Refusal, RoleArn, Sts, Way, MAX_MODEL,
+    MOST_CALLS, MOST_POLICY,
 };
 
 mod common;
 
-use common::aws::{allows, key, region, Answer, Aws, GIVEN_SECRET, GIVEN_TOKEN, ID};
+use common::aws::{
+    allows, key, region, Answer, Aws, Metadata, ECS_PATH, GIVEN_SECRET, GIVEN_TOKEN, ID,
+};
 use common::machine::until;
 
 const NAME: &str = "00000000000040008000000000000001";
@@ -50,6 +52,7 @@ async fn a_key_alone_asks_for_a_federation_token() {
     for (way, action, at) in [
         (Way::Key(&key), "GetFederationToken", "eu-central-1"),
         (Way::KeyAndRole(&key, &role), "AssumeRole", "us-gov-west-1"),
+        (Way::OwnAndRole(&role), "AssumeRole", "us-east-1"),
     ] {
         let given = sts.issue(&region(at), way, POLICY, NAME).await.unwrap();
         assert!(given.id.starts_with("ASIAFAKE"));
@@ -61,7 +64,9 @@ async fn a_key_alone_asks_for_a_federation_token() {
         let calls = aws.calls();
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].host, format!("sts.{at}.amazonaws.com"));
-        assert_eq!(calls[0].signed_by, ID);
+        let is_own = matches!(way, Way::OwnAndRole(_));
+        let by = if is_own { "ASIAFAKEOWN1" } else { ID };
+        assert_eq!(calls[0].signed_by, by);
         calls[0].is("Action", action);
         calls[0].is("Version", "2011-06-15");
         calls[0].is("DurationSeconds", "3600");
@@ -85,7 +90,12 @@ async fn every_call_has_a_policy() {
     let (sts, key, role) = (aws.sts(LONG), key(), role());
     let at = region("eu-central-1");
     let policy = session_policy(&at, &models("eu-central-1", &["eu.anthropic.m"]));
-    for way in [Way::Key(&key), Way::KeyAndRole(&key, &role)] {
+    let ways = [
+        Way::Key(&key),
+        Way::KeyAndRole(&key, &role),
+        Way::OwnAndRole(&role),
+    ];
+    for way in ways {
         sts.issue(&at, way, &policy, NAME).await.unwrap();
         aws.calls()[0].is("Policy", &policy);
     }
@@ -326,7 +336,7 @@ async fn a_second_try_only_without_an_answer() {
     let mut elsewhere = aws.elsewhere(LONG);
     elsewhere.address = gone.local_addr().unwrap();
     drop(gone);
-    let sts = Sts::new(Some(elsewhere)).unwrap();
+    let sts = Sts::new(None, Some(elsewhere)).unwrap();
     assert_eq!(refused(&sts, Way::Key(&key)).await, Refusal::Unreachable);
 }
 
@@ -401,4 +411,158 @@ async fn who_gets_no_place_is_told_so() {
     }
     assert!(begun.elapsed() < Duration::from_secs(12));
     aws.hold(false);
+}
+
+const TOKEN: &str = "PUT /latest/api/token";
+const NAMES: &str = "GET /latest/meta-data/iam/security-credentials/";
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ecs_is_asked_at_its_address() {
+    let aws = Aws::start().await;
+    let (sts, role) = (aws.sts_on_ecs(LONG), role());
+    let at = region("eu-central-1");
+    let way = Way::OwnAndRole(&role);
+    sts.issue(&at, way, POLICY, NAME).await.unwrap();
+    assert_eq!(aws.metadata_calls(), [format!("GET {ECS_PATH}")]);
+    aws.calls()[0].is("RoleArn", ROLE);
+}
+
+/// The fake refuses whoever comes without one.
+#[tokio::test(flavor = "multi_thread")]
+async fn ec2_is_asked_with_a_token() {
+    let aws = Aws::start().await;
+    let (sts, role) = (aws.sts(LONG), role());
+    let way = Way::OwnAndRole(&role);
+    let at = region("eu-central-1");
+    sts.issue(&at, way, POLICY, NAME).await.unwrap();
+    let of_role = format!("{NAMES}fake.role+name");
+    assert_eq!(aws.metadata_calls(), [TOKEN, NAMES, &of_role]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn it_is_kept_until_five_minutes_before_its_end() {
+    let aws = Aws::start().await;
+    let (sts, role) = (std::sync::Arc::new(aws.sts_on_ecs(LONG)), role());
+    let at = region("eu-central-1");
+    let ask = async || {
+        let way = Way::OwnAndRole(&role);
+        sts.issue(&at, way, POLICY, NAME).await.unwrap();
+        aws.calls().pop().unwrap().signed_by
+    };
+    // Those that ask at once ask once.
+    let all = futures_util::future::join_all((0..8).map(|_| {
+        let way = Way::OwnAndRole(&role);
+        sts.issue(&at, way, POLICY, NAME)
+    }));
+    assert!(all.await.iter().all(Result::is_ok));
+    assert_eq!(ask().await, "ASIAFAKEOWN1");
+    assert_eq!(aws.metadata_calls().len(), 1);
+
+    let sts = aws.sts_on_ecs(LONG);
+    let ask = async || {
+        let way = Way::OwnAndRole(&role);
+        sts.issue(&at, way, POLICY, NAME).await.unwrap();
+        aws.calls().pop().unwrap().signed_by
+    };
+    // One that ends soon is used, and asked for again the next time.
+    aws.set_metadata(Metadata::Good, TimeDelta::minutes(4));
+    assert_eq!(ask().await, "ASIAFAKEOWN2");
+    // As long as it is good, also if there is no other.
+    aws.set_metadata(Metadata::NotFound, TimeDelta::hours(6));
+    assert_eq!(ask().await, "ASIAFAKEOWN2");
+    aws.set_metadata(Metadata::Good, TimeDelta::minutes(9));
+    assert_eq!(ask().await, "ASIAFAKEOWN3");
+    aws.metadata_calls();
+    assert_eq!(ask().await, "ASIAFAKEOWN3");
+    assert_eq!(aws.metadata_calls(), Vec::<String>::new());
+
+    // AWS can take it back before.
+    aws.expire("ASIAFAKEOWN3");
+    assert_eq!(ask().await, "ASIAFAKEOWN4");
+    // But it is not asked again and again.
+    let expired = || Answer::No(403, "ExpiredToken", "it is expired".into());
+    aws.next([expired(), expired()]);
+    assert_eq!(refused(&sts, Way::OwnAndRole(&role)).await, Refusal::Other);
+    assert_eq!(aws.calls().len(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn without_an_identity_the_backend_needs_a_key() {
+    let aws = Aws::start().await;
+    let role = role();
+    let way = Way::OwnAndRole(&role);
+    for metadata in [
+        Metadata::NotFound,
+        Metadata::NoName,
+        Metadata::Odd,
+        Metadata::Never,
+    ] {
+        aws.set_metadata(metadata, TimeDelta::hours(6));
+        let begun = std::time::Instant::now();
+        assert_eq!(refused(&aws.sts(LONG), way).await, Refusal::NoIdentity);
+        if metadata == Metadata::Never {
+            assert!(begun.elapsed() < Duration::from_secs(5));
+        }
+    }
+    aws.set_metadata(Metadata::NotFound, TimeDelta::hours(6));
+    let on_ecs = refused(&aws.sts_on_ecs(LONG), way).await;
+    assert_eq!(on_ecs, Refusal::NoIdentity);
+    assert!(on_ecs.sentence().contains("needs a key"));
+    // One that has ended is none.
+    aws.set_metadata(Metadata::Good, TimeDelta::minutes(-1));
+    assert_eq!(refused(&aws.sts(LONG), way).await, Refusal::NoIdentity);
+    assert_eq!(aws.calls().len(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nobody_is_asked_for_a_backend_with_a_key() {
+    let aws = Aws::start().await;
+    let (key, role) = (key(), role());
+    let at = region("eu-central-1");
+    for sts in [aws.sts(LONG), aws.sts_on_ecs(LONG)] {
+        for way in [Way::Key(&key), Way::KeyAndRole(&key, &role)] {
+            sts.issue(&at, way, POLICY, NAME).await.unwrap();
+            // Nor instead of a key that is not good.
+            aws.next([Answer::No(403, "InvalidClientTokenId", "fake".into())]);
+            assert_eq!(refused(&sts, way).await, Refusal::KeyUnknown);
+        }
+    }
+    assert_eq!(aws.metadata_calls(), Vec::<String>::new());
+}
+
+/// A sentence about a key would lead nowhere: there is none.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refusal_of_the_service_itself_is_not_one_of_a_key() {
+    let aws = Aws::start().await;
+    let (sts, role) = (aws.sts(LONG), role());
+    let way = Way::OwnAndRole(&role);
+    for (code, expected) in [
+        ("AccessDenied", Refusal::RoleRefused),
+        ("InvalidClientTokenId", Refusal::Other),
+        ("SignatureDoesNotMatch", Refusal::Other),
+    ] {
+        aws.next([Answer::No(403, code, "fake".into())]);
+        assert_eq!(refused(&sts, way).await, expected, "{code}");
+    }
+}
+
+#[test]
+fn the_variable_cannot_name_another_host() {
+    assert!(EcsPath::parse(ECS_PATH).is_some());
+    for wrong in [
+        "",
+        "/",
+        "v2/credentials",
+        "//192.0.2.1/x",
+        "/\\192.0.2.1/x",
+        "http://192.0.2.1/",
+        "@192.0.2.1",
+        ":80@192.0.2.1/",
+        ".192.0.2.1/",
+        "/a b",
+        "/a\r\nHost: b",
+        "/a#b",
+    ] {
+        assert!(EcsPath::parse(wrong).is_none(), "{wrong}");
+    }
 }

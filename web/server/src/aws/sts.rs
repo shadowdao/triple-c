@@ -18,6 +18,7 @@ use tokio::sync::Semaphore;
 use url::form_urlencoded::Serializer;
 use zeroize::Zeroizing;
 
+use super::own::{EcsPath, Own};
 use super::sign::{self, Signer, ToSign};
 use super::{is_made_of, AccessKey, Region, RoleArn};
 
@@ -61,6 +62,8 @@ pub enum Way<'a> {
     Key(&'a AccessKey),
     /// As a role that this user may take on.
     KeyAndRole(&'a AccessKey, &'a RoleArn),
+    /// As a role that this service may take on, with what it is itself at AWS.
+    OwnAndRole(&'a RoleArn),
 }
 
 impl Way<'_> {
@@ -74,7 +77,7 @@ impl Way<'_> {
             Way::Key(_) => form
                 .append_pair("Action", "GetFederationToken")
                 .append_pair("Name", name),
-            Way::KeyAndRole(_, role) => form
+            Way::KeyAndRole(_, role) | Way::OwnAndRole(role) => form
                 .append_pair("Action", "AssumeRole")
                 .append_pair("RoleArn", role.as_str())
                 .append_pair("RoleSessionName", name),
@@ -92,6 +95,7 @@ pub enum Refusal {
     RegionOff,
     Clock,
     PolicyTooLarge,
+    NoIdentity,
     Unreachable,
     Other,
 }
@@ -118,6 +122,9 @@ impl Refusal {
             }
             Refusal::PolicyTooLarge => {
                 "the names of the backend's models are too long for AWS together"
+            }
+            Refusal::NoIdentity => {
+                "this service has no AWS role of its own: the backend needs a key"
             }
             Refusal::Unreachable => "AWS cannot be reached at the moment: try again later",
             Refusal::Other => {
@@ -146,10 +153,13 @@ impl Refusal {
             "InvalidClientTokenId"
             | "SignatureDoesNotMatch"
             | "InvalidSignatureException"
-            | "UnrecognizedClientException" => Refusal::KeyUnknown,
+            | "UnrecognizedClientException" => match way {
+                Way::Key(_) | Way::KeyAndRole(..) => Refusal::KeyUnknown,
+                Way::OwnAndRole(_) => Refusal::Other,
+            },
             "AccessDenied" | "AccessDeniedException" => match way {
                 Way::Key(_) => Refusal::NotAllowed,
-                Way::KeyAndRole(..) => Refusal::RoleRefused,
+                Way::KeyAndRole(..) | Way::OwnAndRole(_) => Refusal::RoleRefused,
             },
             "RegionDisabledException" | "RegionDisabled" => Refusal::RegionOff,
             "PackedPolicyTooLarge" | "PackedPolicyTooLargeException" => Refusal::PolicyTooLarge,
@@ -161,6 +171,8 @@ impl Refusal {
 /// Leads every request to one place, whatever its host is, for how long. Only for tests.
 pub struct Elsewhere {
     pub address: SocketAddr,
+    /// The same for whoever says who this service is, without TLS.
+    pub metadata: SocketAddr,
     /// The authority of its certificates.
     pub ca: String,
     /// How long it may take for each request.
@@ -183,10 +195,27 @@ pub struct Sts {
     http: reqwest::Client,
     places: Semaphore,
     limit: Duration,
+    own: Own,
+}
+
+/// Why AWS gave none, and whether what the request was signed with has ended.
+struct No {
+    why: Refusal,
+    is_expired: bool,
+}
+
+impl From<Refusal> for No {
+    fn from(why: Refusal) -> No {
+        No {
+            why,
+            is_expired: false,
+        }
+    }
 }
 
 impl Sts {
-    pub fn new(elsewhere: Option<Elsewhere>) -> Result<Sts> {
+    pub fn new(ecs: Option<EcsPath>, elsewhere: Option<Elsewhere>) -> Result<Sts> {
+        let own = Own::new(ecs, elsewhere.as_ref().map(|to| to.metadata))?;
         let limit = elsewhere.as_ref().map_or(LIMIT, |to| to.limit);
         let mut http = reqwest::Client::builder()
             .timeout(limit)
@@ -205,6 +234,7 @@ impl Sts {
             http: http.build().context("cannot set up requests to AWS")?,
             places: Semaphore::new(MOST_CALLS),
             limit,
+            own,
         })
     }
 
@@ -236,17 +266,47 @@ impl Sts {
         name: &str,
     ) -> Result<Session, Refusal> {
         let form = way.form(policy, name);
-        let (Way::Key(key) | Way::KeyAndRole(key, _)) = way;
-        let by = Signer {
-            id: &key.id,
-            secret: &key.secret,
-            token: None,
+        match way {
+            Way::Key(key) | Way::KeyAndRole(key, _) => {
+                let by = Signer {
+                    id: &key.id,
+                    secret: &key.secret,
+                    token: None,
+                };
+                let answer = self.ask_as(region, &way, &form, &by).await;
+                return answer.map_err(|no| no.why);
+            }
+            Way::OwnAndRole(_) => {}
+        }
+        let ask = async |own: &Session| {
+            let by = Signer {
+                id: &own.id,
+                secret: &own.secret,
+                token: Some(&own.token),
+            };
+            self.ask_as(region, &way, &form, &by).await
         };
-        let (status, text) = self.send(region, &form, &by).await?;
+        let own = self.own.get().await?;
+        let mut answer = ask(&own).await;
+        if matches!(&answer, Err(no) if no.is_expired) {
+            self.own.forget(&own.id).await;
+            answer = ask(&*self.own.get().await?).await;
+        }
+        answer.map_err(|no| no.why)
+    }
+
+    async fn ask_as(
+        &self,
+        region: &Region,
+        way: &Way<'_>,
+        form: &str,
+        by: &Signer<'_>,
+    ) -> Result<Session, No> {
+        let (status, text) = self.send(region, form, by).await?;
         if status.is_success() {
             return read(&text).ok_or_else(|| {
                 tracing::warn!("AWS gave temporary credentials that cannot be read");
-                Refusal::Other
+                Refusal::Other.into()
             });
         }
         let code = between(&text, "Code").unwrap_or_default();
@@ -254,10 +314,13 @@ impl Sts {
         tracing::warn!(
             "AWS gave no temporary credentials ({}, {}): {}",
             status.as_u16(),
-            for_log(code, &by),
-            for_log(message, &by)
+            for_log(code, by),
+            for_log(message, by)
         );
-        Err(Refusal::of(status, code, message, &way))
+        Err(No {
+            why: Refusal::of(status, code, message, way),
+            is_expired: matches!(code, "ExpiredToken" | "ExpiredTokenException"),
+        })
     }
 
     /// Once more if nothing came back, or AWS had a fault. Whatever it refuses, it would refuse
@@ -321,7 +384,7 @@ impl Sts {
 
 /// What it says, as far as it is text and not longer than `most`: otherwise nothing, which has
 /// none of the tags that are looked for.
-async fn read_all(
+pub(super) async fn read_all(
     answer: &mut reqwest::Response,
     most: usize,
 ) -> Result<Zeroizing<String>, reqwest::Error> {

@@ -1,0 +1,172 @@
+//! Who this service is at AWS: the role of its ECS task, or of the EC2 instance that it runs on.
+//!
+//! It is asked for only by a backend that has no key, and never leaves this service: with it
+//! others are asked for, which can do less.
+
+use std::fmt;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use axum::http::Method;
+use chrono::{DateTime, TimeDelta, Utc};
+use reqwest::redirect;
+use serde::Deserialize;
+use tokio::sync::Mutex;
+use zeroize::Zeroizing;
+
+use super::sts::{read_all, Session};
+use super::{is_made_of, Refusal};
+
+/// On ECS, for every task.
+const ECS: &str = "169.254.170.2";
+/// On EC2, for every instance.
+const EC2: &str = "169.254.169.254";
+const EC2_ROLES: &str = "/latest/meta-data/iam/security-credentials/";
+/// How long each question may take. The answer is on the same machine.
+const LIMIT: Duration = Duration::from_secs(2);
+const MOST_READ: usize = 16 * 1024;
+/// It is not used in its last minutes, if there is another.
+const SPARE: TimeDelta = TimeDelta::minutes(5);
+
+/// `AWS_CONTAINER_CREDENTIALS_RELATIVE_URI`, which ECS sets for a task with a role. Whoever
+/// knows it on the machine can ask for the role.
+#[derive(Clone)]
+pub struct EcsPath(String);
+
+impl EcsPath {
+    /// It is a path and leads to no other host.
+    pub fn parse(given: &str) -> Option<EcsPath> {
+        let rest = given.strip_prefix('/')?;
+        let is_good = given.len() <= 500 && !rest.starts_with('/') && is_made_of(rest, "/_.-");
+        is_good.then(|| EcsPath(given.into()))
+    }
+}
+
+impl fmt::Debug for EcsPath {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("EcsPath(<redacted>)")
+    }
+}
+
+pub(super) struct Own {
+    http: reqwest::Client,
+    ecs: Option<EcsPath>,
+    /// Instead of [`ECS`] and [`EC2`], in tests.
+    elsewhere: Option<SocketAddr>,
+    /// Stays locked while it is asked for, so that several at once ask once.
+    kept: Mutex<Option<Arc<Session>>>,
+}
+
+/// As both services write it.
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct Identity {
+    access_key_id: String,
+    secret_access_key: Zeroizing<String>,
+    token: Zeroizing<String>,
+    expiration: DateTime<Utc>,
+}
+
+impl Own {
+    pub(super) fn new(ecs: Option<EcsPath>, elsewhere: Option<SocketAddr>) -> Result<Own> {
+        let http = reqwest::Client::builder()
+            .timeout(LIMIT)
+            // Another machine would answer with its own.
+            .no_proxy()
+            .redirect(redirect::Policy::none())
+            .referer(false)
+            .pool_max_idle_per_host(0)
+            .build();
+        Ok(Own {
+            http: http.context("cannot set up questions to the metadata of AWS")?,
+            ecs,
+            elsewhere,
+            kept: Mutex::default(),
+        })
+    }
+
+    pub(super) async fn get(&self) -> Result<Arc<Session>, Refusal> {
+        let mut kept = self.kept.lock().await;
+        let lasts = |session: &Arc<Session>, spare| session.ends - Utc::now() > spare;
+        if let Some(session) = kept.as_ref().filter(|session| lasts(session, SPARE)) {
+            return Ok(session.clone());
+        }
+        match self.ask().await {
+            Ok(session) => *kept = Some(Arc::new(session)),
+            Err(why) => tracing::warn!("this service finds no role of its own at AWS: {why}"),
+        }
+        let good = kept
+            .as_ref()
+            .filter(|session| lasts(session, TimeDelta::zero()));
+        good.cloned().ok_or(Refusal::NoIdentity)
+    }
+
+    /// AWS does not take this one any more.
+    pub(super) async fn forget(&self, id: &str) {
+        let mut kept = self.kept.lock().await;
+        kept.take_if(|session| session.id == id);
+    }
+
+    async fn ask(&self) -> Result<Session, &'static str> {
+        let answer = match &self.ecs {
+            Some(path) => {
+                let answer = self.send(Method::GET, ECS, &path.0, None).await;
+                answer.map_err(|()| "ECS does not say which")?
+            }
+            None => {
+                let token = self.send(Method::PUT, EC2, "/latest/api/token", None).await;
+                let token = token.map_err(|()| {
+                    "it is not on ECS, and EC2 does not answer. In a container, the instance needs \
+                     a hop limit of 2 for its metadata"
+                })?;
+                let token = Some(token.as_str());
+                let role = self.send(Method::GET, EC2, EC2_ROLES, token).await;
+                let role = role.map_err(|()| "the EC2 instance has none")?;
+                let role = role.lines().next().unwrap_or_default().trim();
+                if !is_made_of(role, "+=,.@_-") {
+                    return Err("the EC2 instance has none");
+                }
+                let path = format!("{EC2_ROLES}{role}");
+                let answer = self.send(Method::GET, EC2, &path, token).await;
+                answer.map_err(|()| "EC2 gives no credentials for the instance's")?
+            }
+        };
+        // Without what is wrong with it, which can quote it.
+        let identity: Identity =
+            serde_json::from_str(&answer).map_err(|_| "the answer cannot be read")?;
+        Ok(Session {
+            id: identity.access_key_id,
+            secret: identity.secret_access_key,
+            token: identity.token,
+            ends: identity.expiration,
+        })
+    }
+
+    async fn send(
+        &self,
+        method: Method,
+        host: &str,
+        path: &str,
+        token: Option<&str>,
+    ) -> Result<Zeroizing<String>, ()> {
+        let host = self
+            .elsewhere
+            .map_or_else(|| host.to_owned(), |address| address.to_string());
+        let is_first = method == Method::PUT;
+        let mut request = self.http.request(method, format!("http://{host}{path}"));
+        if is_first {
+            // As long as the questions after it take.
+            request = request.header("x-aws-ec2-metadata-token-ttl-seconds", "60");
+        }
+        if let Some(token) = token {
+            request = request.header("x-aws-ec2-metadata-token", token);
+        }
+        let mut answer = request.send().await.map_err(|_| ())?;
+        if !answer.status().is_success() {
+            return Err(());
+        }
+        read_all(&mut answer, MOST_READ).await.map_err(|_| ())
+    }
+}

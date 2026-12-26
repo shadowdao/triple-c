@@ -1,17 +1,21 @@
-//! AWS inside the test process: temporary credentials (STS). **It checks signatures by itself,
+//! AWS inside the test process: temporary credentials (STS), and what tells a program on ECS or
+//! EC2 who it is. **It checks signatures by itself,
 //! with code of its own**, or both would make the same mistake.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use axum::body::{to_bytes, Body};
-use axum::http::{header, request::Parts, HeaderMap, Request, Response, StatusCode};
+use axum::http::{header, request::Parts, HeaderMap, Method, Request, Response, StatusCode, Uri};
+use axum::Router;
 use chrono::{NaiveDateTime, TimeDelta, Utc};
-use serde_json::Value;
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use tokio::net::TcpListener;
 use tokio::sync::watch;
-use triple_c_web::aws::{AccessKey, Elsewhere, Region, Sts};
+use triple_c_web::aws::{AccessKey, EcsPath, Elsewhere, Region, Sts};
 
 use super::https::Https;
 
@@ -61,7 +65,27 @@ pub enum Answer {
 struct Known {
     secret: String,
     token: Option<String>,
+    is_expired: bool,
 }
+
+/// Where a program finds out who it is.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Metadata {
+    #[default]
+    Good,
+    /// There is no role.
+    NotFound,
+    /// What names the role is empty.
+    NoName,
+    /// It is no answer that can be read.
+    Odd,
+    Never,
+}
+
+/// Where ECS says that a task finds its role.
+pub const ECS_PATH: &str = "/v2/credentials/fake-1234";
+const ROLE_NAME: &str = "fake.role+name";
+const EC2_PATH: &str = "/latest/meta-data/iam/security-credentials/";
 
 #[derive(Default)]
 struct Inside {
@@ -73,6 +97,11 @@ struct Inside {
     given: usize,
     at_once: usize,
     most_at_once: usize,
+    metadata: Metadata,
+    metadata_calls: Vec<String>,
+    identities: usize,
+    /// How long an identity is good from when it is asked for.
+    lasts: Option<TimeDelta>,
 }
 
 #[derive(Clone)]
@@ -80,6 +109,7 @@ pub struct Aws {
     inside: Arc<Mutex<Inside>>,
     held: watch::Sender<bool>,
     port: u16,
+    metadata: SocketAddr,
     ca: String,
 }
 
@@ -88,13 +118,21 @@ impl Aws {
         let hosts = ["eu-central-1", "us-east-1", "us-gov-west-1"];
         let hosts = hosts.map(|region| format!("sts.{region}.amazonaws.com"));
         let https = Https::listen_as(&hosts.each_ref().map(String::as_str)).await;
+        let plain = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let aws = Aws {
+            metadata: plain.local_addr().unwrap(),
             inside: Arc::default(),
             held: watch::Sender::new(false),
             port: https.url.port().unwrap(),
             ca: https.ca.clone(),
         };
         aws.knows(ID, SECRET, None);
+        let this = aws.clone();
+        let who = Router::new().fallback(move |method: Method, uri: Uri, headers: HeaderMap| {
+            let this = this.clone();
+            async move { this.who(&method, uri.path(), &headers).await }
+        });
+        tokio::spawn(async move { axum::serve(plain, who).await });
         let this = aws.clone();
         https.serve(
             || false,
@@ -117,12 +155,19 @@ impl Aws {
 
     /// Asks this one for whatever region is meant.
     pub fn sts(&self, limit: Duration) -> Sts {
-        Sts::new(Some(self.elsewhere(limit))).unwrap()
+        Sts::new(None, Some(self.elsewhere(limit))).unwrap()
+    }
+
+    /// The same on ECS.
+    pub fn sts_on_ecs(&self, limit: Duration) -> Sts {
+        let path = EcsPath::parse(ECS_PATH).unwrap();
+        Sts::new(Some(path), Some(self.elsewhere(limit))).unwrap()
     }
 
     pub fn elsewhere(&self, limit: Duration) -> Elsewhere {
         Elsewhere {
             address: ([127, 0, 0, 1], self.port).into(),
+            metadata: self.metadata,
             ca: self.ca.clone(),
             limit,
         }
@@ -132,6 +177,7 @@ impl Aws {
         let known = Known {
             secret: secret.into(),
             token: token.map(Into::into),
+            is_expired: false,
         };
         self.lock().keys.insert(id.into(), known);
     }
@@ -143,6 +189,75 @@ impl Aws {
     /// Whatever the last test left is gone, and so are the calls until now.
     pub fn calls(&self) -> Vec<Call> {
         std::mem::take(&mut self.lock().calls)
+    }
+
+    /// What tells a program who it is, and for how long.
+    pub fn set_metadata(&self, metadata: Metadata, lasts: TimeDelta) {
+        let mut inside = self.lock();
+        (inside.metadata, inside.lasts) = (metadata, Some(lasts));
+    }
+
+    /// What it was asked since the last look.
+    pub fn metadata_calls(&self) -> Vec<String> {
+        std::mem::take(&mut self.lock().metadata_calls)
+    }
+
+    pub fn expire(&self, id: &str) {
+        self.lock().keys.get_mut(id).unwrap().is_expired = true;
+    }
+
+    async fn who(&self, method: &Method, path: &str, headers: &HeaderMap) -> Response<Body> {
+        let status = |status: u16| {
+            let answer = Response::builder().status(status);
+            answer.body(Body::empty()).unwrap()
+        };
+        let metadata = {
+            let mut inside = self.lock();
+            inside.metadata_calls.push(format!("{method} {path}"));
+            inside.metadata
+        };
+        if metadata == Metadata::Never {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        }
+        if (method, path) == (&Method::PUT, "/latest/api/token") {
+            let lasts = "x-aws-ec2-metadata-token-ttl-seconds";
+            return match headers.contains_key(lasts) {
+                true => Response::new("marker-imds".into()),
+                false => status(400),
+            };
+        }
+        let is_ec2 = path.starts_with(EC2_PATH);
+        let token = headers.get("x-aws-ec2-metadata-token");
+        if is_ec2 && token.is_none_or(|token| token != "marker-imds") {
+            return status(401);
+        }
+        if metadata == Metadata::NotFound {
+            return status(404);
+        }
+        if path == EC2_PATH {
+            return Response::new(match metadata {
+                Metadata::NoName => Body::empty(),
+                _ => ROLE_NAME.into(),
+            });
+        }
+        if path != ECS_PATH && path != format!("{EC2_PATH}{ROLE_NAME}") {
+            return status(404);
+        }
+        if metadata != Metadata::Good {
+            return Response::new(r#"{"Code":"Failed"}"#.into());
+        }
+        let mut inside = self.lock();
+        inside.identities += 1;
+        let n = inside.identities;
+        let (id, secret) = (format!("ASIAFAKEOWN{n}"), format!("markerownsecret{n}"));
+        let token = format!("markerowntoken{n}==");
+        let ends = Utc::now() + inside.lasts.unwrap_or(TimeDelta::hours(6));
+        drop(inside);
+        self.knows(&id, &secret, Some(&token));
+        let answer = json!({ "Code": "Success", "Type": "AWS-HMAC", "AccessKeyId": id,
+            "SecretAccessKey": secret, "Token": token, "RoleArn": "fake",
+            "Expiration": ends.format("%Y-%m-%dT%H:%M:%SZ").to_string() });
+        Response::new(answer.to_string().into())
     }
 
     pub fn set_ahead(&self, by: TimeDelta) {
@@ -224,6 +339,13 @@ impl Aws {
         let token = parts.headers.get("x-amz-security-token");
         if token.map(|token| token.to_str().unwrap()) != known.token.as_deref() {
             return no(403, "InvalidClientTokenId", "The token is another one.");
+        }
+        if known.is_expired {
+            return no(
+                403,
+                "ExpiredToken",
+                "The security token included in the request is expired",
+            );
         }
         let sent = parts.headers["x-amz-date"].to_str().unwrap();
         let form = "%Y%m%dT%H%M%SZ";
