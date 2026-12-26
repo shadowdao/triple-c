@@ -1314,6 +1314,11 @@ it is open is remembered for you, on all your devices. The terminal works as bef
   or shows a menu, or while something is typed in the prompt already. Answer questions in the terminal.
 - **A command is only put in**: what begins with `/` or `!`, and `exit`, `quit`, `:q`, `:q!`, `:wq` and `:wq!`, which end Claude.
   Claude Code may run another command than you wrote, so look at it and press Enter in the terminal.
+- **Pictures** come with Ctrl+V, by dropping them on the box or the terminal, or with **Add pictures**: up to 6 with a
+  message. Ctrl+V of a picture in the terminal opens the box. If the clipboard has text too, the text is taken. Your browser
+  makes a large one smaller, 2000 pixels at most, and leaves out what else is in the file, such as where a photo was taken.
+- Pictures lie in the system in `/tmp/triple-c-pictures` until their terminal is ended on the page, for 24 hours at most, or until there
+  are more than 100. What is too old goes with the next new one. Claude Code keeps copies in its transcripts, for longer.
 - What is in the box is saved nowhere. It is lost with its tab, and a phone closes tabs by itself.
 - **Your browser's spell check can send what you write to its maker.** Chrome does that if somebody switched on its
   [enhanced spell check](https://support.google.com/chrome/answer/12027911); without it, Chrome checks with dictionaries
@@ -2425,6 +2430,10 @@ listener of Claude Code. It is run by hand: the top of the file says how.
 `e2e/reports/run.sh` tries with the real Claude Code, in a container and without an account, whether the
 service is told right how it is doing. It is run by hand: when a script in `server/src/reports/` changes, and
 for a new version of Claude Code.
+
+`e2e/writing/run.sh` does the same for the box under a terminal: messages and pictures of many kinds have to arrive as they
+were written, and no question may get what was meant for the prompt. Run it when `server/src/message/say.sh` changes,
+and for each new version of Claude Code. It takes about 7 minutes.
 
 `e2e/memory/service.sh` tries the shared memory with the real Claude Code: a note is written in one system and
 read in another. It is run by hand too, when `server/src/notes/start.rs` changes or what `/mcp` answers, and for a new version

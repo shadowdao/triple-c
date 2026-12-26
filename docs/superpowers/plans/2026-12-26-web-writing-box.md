@@ -45,7 +45,6 @@ They have migrations 0021, 0022 and 0023. **Nothing here needs any of them**, so
 | `src/settings.rs`, `static/settings.js` | `spell_check` | – | perhaps | – | 2 |
 | `tests/db.rs` | the way back | yes | yes | yes | 1 |
 | `web/e2e/page/tests.mjs` | its page | yes | yes | yes | 4, 5 |
-| `.gitea/workflows/web.yml` | one step | – | – | yes | 6 |
 | `web/README.md` | its sections | yes | yes | yes | 7 |
 
 "Perhaps" was not decided in their plans when this was written. `tests/db.rs` goes back from the newest migration: whoever merges later makes it one test for each number, newest first, and the README says the same.
@@ -82,26 +81,30 @@ pub fn clean(text: &str) -> Option<Zeroizing<String>>;
 /// for. Never with pictures before it, since then it does not begin the message.
 pub fn is_command(text: &str) -> bool;
 pub enum Said { Sent, Put, Left, Draft, Asks, Elsewhere, Gone, Unknown, NoPicture }
-/// Runs `say.sh`. `Err` if it is not known what happened, also for an answer that is no word of it;
-/// then only once the script has ended for sure.
-pub async fn say(agent: &AgentClient, terminal: TerminalId, text: Option<&str>, pictures: &[Picture], send: bool)
-    -> Result<Said, AgentError>;
+/// 35 s for the answer of the script, 30 s until it cannot run any more. Tests take less.
+pub struct MessageTiming { pub answer: Duration, pub over: Duration }
+pub enum Problem { NotDone(AgentError), NotKnown }
+/// Runs `say.sh` under `timeout -k 2 25`. `NotKnown` also for an answer that is no word of it, and
+/// only once the script has ended for sure.
+pub async fn say(agent: &AgentClient, terminal: TerminalId, text: Option<&str>, pictures: &[Picture], send: bool,
+    timing: MessageTiming) -> Result<Said, Problem>;
 /// One at a time for each terminal; the second gets `None` at once.
 pub struct Speaking(…);
-impl Speaking { pub fn take(&self, terminal: TerminalId) -> Option<Place>; }
+impl Speaking { pub fn take(self: &Arc<Self>, terminal: TerminalId) -> Option<Turn>; }
 
 // pictures.rs
 pub const MOST: usize = 700 * 1024;
 pub struct Picture { id: Uuid, kind: PictureKind } // `Display` and serde: "<uuid>.png", "<uuid>.jpg"; parsed strictly
 pub enum PictureKind { Png, Jpeg }                 // of(&[u8]) by the first bytes
 impl Picture { fn path(&self, terminal: TerminalId) -> String; }
-pub async fn put(agent: &AgentClient, terminal: TerminalId, bytes: Bytes) -> Result<Picture, Problem>;
-/// Best effort; an error is logged without a path.
+pub enum Problem { DiskFull, TooOld, Agent(AgentError) }
+pub async fn put(agent: &AgentClient, terminal: TerminalId, kind: PictureKind, bytes: Bytes) -> Result<Picture, Problem>;
+/// Best effort.
 pub async fn forget(agent: &AgentClient, terminal: TerminalId);
 
 // agent.rs
 /// `dir` must be there. Replaces what has the name.
-pub async fn put_file(&self, dir: &str, name: &str, owner: (u32, u32), bytes: Bytes) -> Result<(), AgentError>;
+pub async fn put_file(&self, folder: &str, name: &str, mode: u32, owner: (u32, u32), bytes: Bytes) -> Result<(), AgentError>;
 ```
 
 | Route | Access | Body, answer |
@@ -297,7 +300,7 @@ end sent
 
 1, 2, 4, 6 and 7 first, then the pictures: 3, 5, and what they add to 6 and 7. After task 4 it is useful already.
 
-### 1. [ ] What a person has chosen for the pages
+### 1. [x] What a person has chosen for the pages
 
 **Files:** `migrations/…_preferences.sql`, `src/preferences.rs`, `src/routes/preferences.rs`, `src/routes/mod.rs`, `src/lib.rs`, `tests/preferences.rs`, `tests/db.rs`, `tests/access.rs`.
 
@@ -308,7 +311,7 @@ end sent
 - `a_field_that_is_not_known_is_refused`: 400, and nothing changed.
 - `db.rs`, `the_way_back_from_preferences`: the README's SQL runs on a database with rows, and the migration can be applied again.
 
-### 2. [ ] The message
+### 2. [x] The message
 
 **Files:** `src/message.rs`, `src/message/say.sh`, `src/routes/message.rs`, `src/routes/mod.rs`, `src/lib.rs`, `tests/message.rs`, `tests/access.rs`, `tests/bodies.rs`, `tests/terminal_log.rs`.
 
@@ -333,7 +336,7 @@ Tests with a fake agent that plays `exec` (`tests/common/`):
 - The script itself, run in the test with a fake `tmux`, `claude` and `jq` first in `PATH`: skipped if `jq` is not there, but not in CI. For each word the calls of `tmux` in order: **`send-keys` is there only for `sent` and for a `left` after it, once, and nothing after it but looks.** With `claude` that answers `idle` first and `waiting` later: no `send-keys`. With a `tmux` that hangs: it ends in time, without `send-keys` after the time for it. All fakes write down their arguments, and the message is in none of them.
 - `settings`: `spell_check` can be enforced by an admin only, and the routes give the effective value.
 
-### 3. [ ] Pictures into the system
+### 3. [x] Pictures into the system
 
 **Files:** `src/pictures.rs`, `src/agent.rs`, `src/routes/message.rs`, `src/routes/terminals.rs`, `src/routes/mod.rs`, `tests/pictures.rs`, `tests/agent.rs`, `tests/access.rs`, `tests/bodies.rs`.
 
@@ -342,9 +345,12 @@ Tests with a fake agent that plays `exec` (`tests/common/`):
 `put`: the kind by the first bytes (`89 50 4E 47 0D 0A 1A 0A`, `FF D8 FF`), one of the terminal's own kind `Claude`, then one command as `claude` that makes room and says its IDs, and then `put_file`:
 
 ```sh
-umask 077; d=/tmp/triple-c-pictures; mkdir -p "$d/$1" && [ ! -L "$d" ] && [ ! -L "$d/$1" ] && [ -O "$d/$1" ] || exit 1
+# $1 is the terminal, $2 is /tmp/triple-c-pictures
+umask 077
+d=$2
+mkdir -p "$d/$1" && [ ! -L "$d" ] && [ ! -L "$d/$1" ] && [ -O "$d" ] && [ -O "$d/$1" ] || exit 1
 find "$d" -mindepth 2 -maxdepth 2 -type f -mmin +1440 -delete
-find "$d" -mindepth 2 -maxdepth 2 -type f -printf '%T@ %p\n' | sort -rn | tail -n +100 | cut -d' ' -f2- | tr '\n' '\0' | xargs -0r rm -f --
+find "$d" -mindepth 2 -maxdepth 2 -type f -printf '%T@ %p\0' | sort -zrn | tail -zn +100 | cut -zd' ' -f2- | xargs -0r rm -f --
 find "$d" -mindepth 1 -maxdepth 1 -type d ! -name "$1" -empty -delete
 [ "$(df --output=avail -k "$d" | tail -n 1)" -gt 10240 ] || exit 3
 echo "$(id -u) $(id -g)"
@@ -363,7 +369,7 @@ Exit 3 is 507. The agent writes as root, so whoever has the system could lead it
 - `a_full_disk_says_so`, `an_agent_without_files_says_so`.
 - `ending_a_terminal_forgets_its_pictures`, also if the system does not answer: ending works all the same.
 
-### 4. [ ] The box
+### 4. [x] The box
 
 **Files:** `static/write.js` (new), `static/terminal.{html,js}`, `static/app.css`, `src/routes/page.rs`, `tests/page.rs`, `web/e2e/page/tests.mjs`.
 
@@ -384,7 +390,7 @@ While a message is under way, Send says "Sending…", is not `disabled` but igno
 - `the_terminal_keeps_its_rows`: 320 × 568 and 1280 × 720; opening and closing changes `resize` once each, not in a loop; the last row is seen.
 - Light, dark, axe as the other pages have it.
 
-### 5. [ ] Pictures in the box
+### 5. [x] Pictures in the box
 
 **Files:** `static/write.js`, `static/terminal.js`, `static/app.css`, `web/e2e/page/tests.mjs`.
 
@@ -402,9 +408,9 @@ Send waits for uploads that are under way, and refuses while one has failed: "On
 - `no_policy_is_broken`: no `securitypolicyviolation` in any of these.
 - Each picture has a name for a screen reader ("Picture 1, screenshot.png") and a button to remove it; after removing, the focus goes to the next one or the field.
 
-### 6. [ ] Against the real Claude Code
+### 6. [x] Against the real Claude Code
 
-**Files:** `web/e2e/writing/{run.sh,check.py}`, `.gitea/workflows/web.yml`. `api.py` of `web/e2e/reports` is used as it is, with two additions there: it writes down what each request for an answer had (kinds, texts, sizes of pictures), and `DO:ask` answers with `AskUserQuestion`.
+**Files:** `web/e2e/writing/{run.sh,check.py}`. It is run by hand, as `web/e2e/reports` is: CI has no workspace image. `api.py` of `web/e2e/reports` is used as it is, with two additions there: it writes down what each request for an answer had (kinds, texts, sizes of pictures), and `DO:ask` answers with `AskUserQuestion`.
 
 Built like `web/e2e/reports/run.sh`: the sandbox image, `--memory 4g`, no network, a time limit, removed at the end, name `tcw-e2e-writing-…`. The check takes `say.sh` from the source and starts `claude` as the service does (own tmux server, `/etc/triple-c/tmux.conf`, `--settings`).
 
@@ -422,7 +428,7 @@ All cases of the spec's section 2, and:
 
 The whole takes a few minutes. If Claude Code in a new image looks different, this step is what says so.
 
-### 7. [ ] README, and a look with real browsers
+### 7. [x] README, and a look with real browsers
 
 **Files:** `web/README.md`.
 

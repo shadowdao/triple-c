@@ -96,7 +96,7 @@ Whenever 4 to 7 do not go as expected, the answer is `left`: **the text may stan
 
 **What acts at once is only put in, never sent (mine).** If the message begins with `/` or `!`, or is only one of the six words that end Claude, the service asks for `put`. The page says: "This is a command. It stands in Claude's prompt: check it, and press Enter there." The reason is the `/mod` above: what runs may not be what was written. For the six words it says: "This word ends Claude. It stands in Claude's prompt: press Enter there if you mean it, or clear it."
 
-What the service does with the text before: line ends become `\n`; all control characters but line end and tab go, so no text can end the brackets or press a key; blanks at the end go; if a backslash is last, or the last word begins with `/` or `:`, a blank follows, or Claude Code would make a new line or a suggestion of it. The page composes accents first (`normalize("NFC")`). Without that the script answers `left`, which is safe but useless.
+What the service does with the text before: line ends become `\n`; all control characters but line end and tab go, so no text can end the brackets or press a key; blanks at the end go; if a backslash is last, or the last word begins with `/`, `@` or `:`, a blank follows, or Claude Code would make a new line or a suggestion of it. The page composes accents first (`normalize("NFC")`). Without that the script answers `left`, which is safe but useless.
 
 At most 40,000 bytes for each message. One at a time for each terminal: two would type into each other.
 
@@ -136,7 +136,7 @@ When it was sent, the box empties, and the focus stays in it. In all other cases
 | `elsewhere` | "Claude does not run in this terminal any more." |
 | `gone` | "This terminal has ended." The text stays |
 | `unknown` | "Claude Code does not say how it is doing. Try again in a moment, or paste the text into the terminal." |
-| `no-picture` | "A picture is not in the system any more. Add it again." |
+| `no-picture` | "Not sent. A picture was not in the system any more. It is added again: send once more." The page puts all of them there again |
 | no answer, or cut off | "It is not known whether this was sent. Wait half a minute, then look in the terminal before you send it again." |
 | any answer that is none of these | as for "no answer" |
 
@@ -168,7 +168,7 @@ The files are not deleted right after sending: Claude gets the path too, and may
 | What | What the page says |
 |---|---|
 | the browser cannot read it (HEIC outside Safari, SVG, damaged) | "This browser cannot read “name”. Save it as PNG or JPEG." Nothing was sent |
-| the system does not answer, or is too old for files | "The system did not take the picture. Try again." |
+| the system does not answer, or is too old for files | "The system did not take the picture.", with a button **Try again** |
 | the disk is full | "The system has no room for the picture." |
 | Claude Code does not take it as one | `left`, after 10 s |
 
@@ -190,7 +190,7 @@ Nothing. No setting, no address, no new right, no more memory. The migration add
 
 ## 9. What happens when Claude Code changes
 
-The script reads the screen, and a later version can look different. Then the look at the screen fails, and the answer is `draft` or `left`: **a new look can only make the box stop working, not send something wrong.** The test against the real Claude Code (`web/e2e/writing`) runs in CI with the image's version. Claude Code updates itself in the systems, so it can be newer there: the README says what to do then (paste into the terminal), and the service logs `left` and `draft` with Claude Code's version, so that an operator sees it.
+The script reads the screen, and a later version can look different. Then the look at the screen fails, and the answer is `draft` or `left`: **a new look can only make the box stop working, not send something wrong.** The test against the real Claude Code (`web/e2e/writing`) is run by hand, as that of the reports: when the script changes, and for a new image. CI has no workspace image. Claude Code updates itself in the systems, so it can be newer there: the README says what to do then (paste into the terminal), and the service logs `left` and `draft` in its log, without the text, so that an operator sees it.
 
 An interface of Claude Code for this would be better. *Read*: hooks get messages and can add to one, but none can start one, so there is none for a running terminal.
 
