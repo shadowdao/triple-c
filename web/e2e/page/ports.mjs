@@ -153,28 +153,26 @@ const TESTS = {
     await sees(tab, "nothing listens on this port of the system");
   },
 
-  async a_late_list_and_a_quick_click_change_nothing({ context, create, address }) {
+  async a_late_list_and_a_quick_click_change_nothing({ way, context, create, address }) {
     await program(3000, app);
     const box = await create("box");
     await address(box, 3000);
     const page = await context.newPage();
-    const late = [];
-    let looks = 0;
-    await page.route("**/api/systems/*/ports", async (route) => {
-      looks += 1;
-      // The first one is older than the second, and comes after it.
-      if (looks === 1) await new Promise((done) => late.push(done));
-      if (looks !== 1) return route.continue();
-      return route.fulfill({ json: { ports: [4999], open: [], web: { allowed: true } } });
-    });
+    const isLook = ({ method, path }) => method === "GET" && path.endsWith("/ports");
+    const looks = () => way.asked.filter(isLook);
+    let release = null;
+    way.hold = (asked) => (isLook(asked) && !release ? new Promise((done) => (release = done)) : undefined);
     await page.goto(`${SERVICE}/terminal`);
     await ports(page).locator("summary").first().click();
-    await until("it is asked", () => late.length === 1);
+    await until("it is asked", () => release);
     await press(page, "Look again");
     await row(page, 3000).waitFor();
-    late[0]();
+    // So that the answer to the first is another.
+    await address(box, 4999);
+    release();
+    await until("the first is answered", () => looks()[0].text?.includes("4999"));
     await pause(500);
-    check((await row(page, 4999).count()) === 0 && (await row(page, 3000).count()) === 1, "it shows the older list");
+    check(looks().length === 2 && (await row(page, 4999).count()) === 0, "the page shows what it asked for before");
 
     // Whoever clicks on what was drawn a moment ago has not read it.
     await pause(TO_READ);
@@ -189,7 +187,7 @@ const TESTS = {
     });
     await sees(page, "That click came too soon, so nothing was done.");
     await pause(500);
-    check((await count("ports")) === 1, "it is closed");
+    check((await count("ports")) === 2, "it is closed");
   },
 
   async an_address_is_closed_while_its_system_is_away({ context, create, api, address }) {
