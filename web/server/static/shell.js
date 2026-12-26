@@ -215,6 +215,8 @@
         throw new Error(`/api/sign-out answered ${response.status}`);
       }
       tabs.postMessage("");
+      // What `port.js` keeps in this tab for whoever signs in.
+      sessionStorage.removeItem("port");
       const isLate = new Promise((resolve) => setTimeout(resolve, LONGEST_END));
       await Promise.race([endNotifications().catch(console.error), isLate]);
       // The session is over, so the browser must not ask whether to stay.

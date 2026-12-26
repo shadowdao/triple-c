@@ -443,6 +443,27 @@ const TESTS = {
     check(entered(way).length === 4, `${entered(way).length} ways`);
   },
 
+  async nothing_stays_of_a_port_that_is_not_there({ context, create, address, api }) {
+    const box = await create("box");
+    const at = await address(box, 3000);
+    await api("DELETE", `/api/systems/${box}/ports/3000`);
+    const page = await open(context, `${at}/reset?token=not-for-others`);
+    await sees(page, "There is no such port. It was closed, or it is not yours.");
+    const left = () => page.evaluate(() => JSON.stringify(sessionStorage));
+    check((await left()) === "{}", await left());
+
+    // Nor after signing out, of one that did not open.
+    const other = await address(box, 3001);
+    await db(`UPDATE settings SET chosen = '{"web_ports": "off"}', enforced = '["web_ports"]' WHERE scope = 'everybody'`);
+    await page.goto(`${other}/reset?token=not-for-others`);
+    await sees(page, "This port cannot be opened:");
+    await page.locator("#account summary").click();
+    await pause(TO_READ);
+    await button(page, "Sign out").click();
+    await page.waitForURL(`${SERVICE}/#signed-out`);
+    check(!(await left()).includes("token"), await left());
+  },
+
   // Each row of the table in the design: by what is answered, and by what is there afterwards.
   async a_hostile_neighbour_gets_nowhere({ way, context, create, address }) {
     const plants = (domain) => [
