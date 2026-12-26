@@ -493,6 +493,7 @@ at_ports! {
     a_port_that_nothing_listens_on_can_be_opened
     a_page_that_was_to_be_loaded_ahead_is_whole
     one_tab_can_go_to_many_ports
+    a_click_on_sign_in_is_not_lost
     nothing_stays_of_a_port_that_is_not_there
     an_address_is_closed_while_its_system_is_away
     a_page_comes_back_after_signing_in_again

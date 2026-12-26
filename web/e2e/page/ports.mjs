@@ -443,6 +443,27 @@ const TESTS = {
     check(entered(way).length === 4, `${entered(way).length} ways`);
   },
 
+  // The click that brings a window to the front is on what is there.
+  async a_click_on_sign_in_is_not_lost({ way, context, create, address }) {
+    await program(3000, app);
+    const at = await address(await create("box"), 3000);
+    await context.clearCookies();
+    const page = await open(context, `${at}/wanted`);
+    await sees(page, "You are not signed in to Triple-C.");
+    const link = await signInAgain(page).elementHandle();
+    // The answer comes between the two halves of the click.
+    const asked = entered(way).length;
+    const { x, y, width, height } = await link.boundingBox();
+    await page.mouse.move(x + width / 2, y + height / 2);
+    await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+    await page.mouse.down();
+    await until("it was asked again", () => entered(way).length > asked && entered(way).at(-1).text);
+    await pause(200);
+    check(await link.evaluate((one) => one.isConnected), "the link was taken away");
+    await page.mouse.up();
+    await sees(page, "It was asked for /wanted");
+  },
+
   async nothing_stays_of_a_port_that_is_not_there({ context, create, address, api }) {
     const box = await create("box");
     const at = await address(box, 3000);

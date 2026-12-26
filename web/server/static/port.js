@@ -125,11 +125,13 @@
     addLink("Show my systems", "/terminal");
   }
 
-  async function start() {
+  // `isQuiet`: what is there stays until an answer says something else. Somebody may be
+  // clicking on it.
+  async function start(isQuiet = false) {
     const mine = {};
     current = mine;
-    isSignedOut = false;
     const wanted = kept(WAITING);
+    if (!isQuiet) isSignedOut = false;
     if (!wanted) {
       say("There is no port to open here.", "Open Ports at one of your systems, and choose \"Open\" there.");
       return addLink("Show my systems", "/terminal", "button primary");
@@ -143,7 +145,7 @@
       addAgain("Try again", name, "primary");
       return addLink("Show my systems", "/terminal");
     }
-    say("One moment.");
+    if (!isQuiet) say("One moment.");
     let status = 0;
     let answer = null;
     try {
@@ -166,6 +168,7 @@
       // This page is not one to go back to.
       return location.replace(answer.to);
     }
+    if (isQuiet && (status === 401 || status === 0)) return;
     if (status === 401) return askToSignIn();
     isSignedOut = false;
     sayWhyNot(status, typeof answer?.error === "string" ? answer.error : null, name);
@@ -173,10 +176,10 @@
 
   // Signed in again in another tab: this one goes on when somebody looks at it.
   function lookAgain() {
-    if (isSignedOut && !document.hidden) start();
+    if (isSignedOut && !document.hidden) start(true);
   }
 
-  document.addEventListener("DOMContentLoaded", start);
+  document.addEventListener("DOMContentLoaded", () => start());
   document.addEventListener("visibilitychange", lookAgain);
   window.addEventListener("focus", lookAgain);
   // Another port, with this page still open.
