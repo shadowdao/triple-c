@@ -13,8 +13,8 @@ const ABOUT_PORTS = [
 ];
 // What makes a program in a container listen where the system does.
 const FOR_DOCKER = [
-  ["Start the container in the network of this system:", "docker run --network container:workspace IMAGE"],
-  ["Or write this for its service in your compose file:", 'network_mode: "container:workspace"'],
+  ["Start the container in the network of this system, and leave out -p:", "docker run --network container:workspace IMAGE"],
+  ["Or write this for its service in your compose file, and leave out its ports:", 'network_mode: "container:workspace"'],
   [
     "Or lead a port to one that the container publishes, here 3000. GATEWAY is the address after \"default via\" that the command ip route shows:",
     "socat TCP-LISTEN:3000,bind=127.0.0.1,fork TCP:GATEWAY:3000",
@@ -57,6 +57,7 @@ function addPorts(place, { id, name }) {
     added(ways, "p", text, "hint");
     added(ways, "code", line, "value");
   }
+  added(ways, "p", "In the first two ways, restart the container each time after this system was started again.", "hint");
 
   let drawnAt = 0;
   let looks = 0;

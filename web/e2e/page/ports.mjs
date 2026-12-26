@@ -911,6 +911,9 @@ const TESTS = {
     await sees(page, "Port 3000 has an address now.");
     check((await focused(page)) === "Open", `the focus is on ${await focused(page)}`);
     await page.getByText("What helps with Docker").click();
+    // Both of these were tried without: Docker refuses them, or nothing is found any more.
+    await sees(page, "Start the container in the network of this system, and leave out -p:");
+    await sees(page, "restart the container each time after this system was started again.");
     for (const colorScheme of ["light", "dark"]) {
       await page.emulateMedia({ colorScheme });
       for (const width of [320, 390]) {
