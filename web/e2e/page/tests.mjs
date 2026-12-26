@@ -6916,6 +6916,23 @@ const TESTS = {
       check(looks() === after, "it goes on asking");
     }
 
+    // Answers that do not come take from the same time: the page waits 15 s for each.
+    instead = STARTING;
+    await page.reload();
+    await sees(page, waits);
+    let slow = 0;
+    await page.route(`**${path}`, async (route) => {
+      slow += 1;
+      await page.clock.runFor(25_000);
+      return route.fulfill({ status: AWAY.status, json: AWAY.body });
+    });
+    await until("it gives up", async () => {
+      await page.clock.runFor(1000);
+      return (await problem(page).count()) > 0;
+    }, 20_000);
+    check(slow >= 4 && slow <= 7, `it asked ${slow} times`);
+    await page.unroute(`**${path}`);
+
     // What time does not change is said at once.
     for (const last of [failing(403, "forbidden"), failing(503, "its workspace does not answer", "absent")]) {
       instead = STARTING;
