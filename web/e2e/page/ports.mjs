@@ -2,6 +2,7 @@
 // tries. One of these is done for each start, with a service of its own: see
 // ../../server/tests/browser.rs.
 
+import { rmSync, writeFileSync } from "node:fs";
 import { button, elsewhere, focused, pause, sees, setHidden, until } from "./browser.mjs";
 import { bob, check, db, html, program, SERVICE, start } from "./sibling.mjs";
 
@@ -9,6 +10,7 @@ const MOST = 100_000;
 // A click on what was drawn less than half a second ago does not count.
 const TO_READ = 600;
 const PORT_COOKIE = "__Host-tcw-port";
+const ABSENT = `${process.env.SOCKETS}/absent`;
 
 const APP = "<!doctype html><title>App</title><h1>My app</h1>";
 const app = (request, response) => html(response, `${APP}<p>It was asked for ${request.url.replaceAll("&", "&amp;")}</p>`);
@@ -54,6 +56,8 @@ const fits = async (page, width) => {
   const wide = await page.evaluate(() => document.documentElement.scrollWidth);
   check(wide <= width, `the page is ${wide} wide, and the screen ${width}`);
 };
+// Whether nothing listens in the place of the agents.
+const setAbsent = (is) => (is ? writeFileSync(ABSENT, "") : rmSync(ABSENT));
 const count = async (table) => (await db(`SELECT count(*)::int AS n FROM ${table}`))[0].n;
 const cookiesAt = async (context, address) => (await context.cookies(address)).map(({ name }) => name);
 // A click of somebody who came to the page and has read what is there.
@@ -207,7 +211,97 @@ const TESTS = {
     await press(page, "Remove address, port 3000");
     await sees(page, "Port 3000 has no address any more.");
     await sees(page, "No port has an address.");
-    check((await count("ports")) === 0, "it is still open");
+    check((await count("ports")) === 0, "it still has one");
+  },
+
+  // Its connector is there before its agent listens.
+  async a_system_that_was_just_started_shows_what_it_has_by_itself({ way, context, create, api, address }) {
+    await program(3000, app);
+    const box = await create("box");
+    await address(box, 3000);
+    await api("POST", `/api/systems/${box}/stop`);
+    await until("it is stopped", async () => (await api("GET", `/api/systems/${box}`)).state === "stopped");
+    setAbsent(true);
+    const page = await open(context, `${SERVICE}/terminal`);
+    await press(page, "Start");
+    await until("it runs", async () => (await page.locator(".state").textContent()) === "Running", 20_000);
+    await sees(page, "The workspace of this system is still starting. Its terminals are shown here as soon as it answers.");
+    await ports(page).locator("summary").first().click();
+    await sees(page, "What listens on this system is not known yet: its workspace is still starting. These have an address:");
+    const wrong = () => page.locator(".problem").evaluateAll((all) => all.map((one) => one.textContent).join(""));
+    check((await wrong()) === "", `it says that something is wrong: ${await wrong()}`);
+    check((await page.locator("p[role=status]").getByText("still starting").count()) === 2, "it is not read out");
+    await shootAll(page, "starting", 960);
+    // What else is asked of it says so too.
+    const refused = await api("POST", `/api/systems/${box}/terminals`, { kind: "bash", name: "x" }).catch(String);
+    check(/503: .*still starting/.test(refused), refused);
+    setAbsent(false);
+    await button(page, "New terminal").waitFor({ timeout: 40_000 });
+    await sees(page, "No terminals.");
+    await until("the ports are looked up", async () => (await page.getByText("is not known").count()) === 0, 40_000);
+    check((await page.getByText("Nothing listens there now.").count()) === 0, "it does not know that something listens");
+    check((await wrong()) === "", `it says that something is wrong: ${await wrong()}`);
+    const looks = (end) => way.asked.filter(({ method, path }) => method === "GET" && path.endsWith(end)).length;
+    const before = [looks("/terminals"), looks("/ports")];
+    await pause(5000);
+    check(`${[looks("/terminals"), looks("/ports")]}` === `${before}`, "it goes on asking");
+  },
+
+  async ports_of_a_system_that_is_starting_are_looked_up_until_it_answers({ context, create, api, address }) {
+    await program(3000, app);
+    const box = await create("box");
+    await address(box, 3000);
+    const starts = { ports: null, problem: "it is still starting", code: "starting" };
+    let [asked, instead] = [0, starts];
+    await context.route("**/api/systems/*/ports", async (route) => {
+      asked += 1;
+      const now = instead;
+      return route.fulfill({ json: { ...(await api("GET", `/api/systems/${box}/ports`)), ...now } });
+    });
+    let release = null;
+    await context.route("**/api/systems/*/ports/3000", async (route) => {
+      await new Promise((done) => (release = done));
+      return route.continue();
+    });
+    const page = await openPorts(context);
+    const waits = "What listens on this system is not known yet: its workspace is still starting. These have an address:";
+    await sees(page, waits);
+    // What somebody is about to press stays there.
+    const remove = page.getByRole("button", { name: "Remove address, port 3000" });
+    await remove.focus();
+    await remove.evaluate((one) => (one.isTheSame = true));
+    const before = asked;
+    await until("it is looked up again", () => asked > before + 1, 20_000);
+    check(await remove.evaluate((one) => one.isTheSame && one === document.activeElement), "the button is another one");
+    // It never comes up.
+    instead = { ports: null, problem: "its workspace does not answer" };
+    await until("it says what is wrong", () => page.getByRole("alert").getByText("What listens on this system cannot be found out: its workspace does not answer.").isVisible(), 40_000);
+    check((await page.getByText(waits).count()) === 0, "it still says that it is starting");
+    await shootAll(page, "absent", 960);
+    await until("the focus is where it was", () => remove.evaluate((one) => one === document.activeElement));
+    await sees(page, "These have an address:");
+    instead = starts;
+    await press(page, "Look again");
+    await sees(page, waits);
+    check((await page.getByText("cannot be found out").count()) === 0, "it still says what was wrong");
+    // Closed, it asks no more.
+    await ports(page).locator("summary").first().click();
+    await pause(500);
+    const last = asked;
+    await pause(6000);
+    check(asked === last, "it asks though nobody sees it");
+    await ports(page).locator("summary").first().click();
+    await sees(page, waits);
+    // A change that is on its way keeps its button, whatever is found meanwhile.
+    await press(page, "Remove address, port 3000");
+    await until("it is on its way", () => release);
+    instead = {};
+    const then = asked;
+    await until("it is looked up meanwhile", () => asked > then + 1, 40_000);
+    check(await page.getByText("Removing address").isVisible(), "the button is gone");
+    release();
+    await sees(page, "Port 3000 has no address any more.");
+    await sees(row(page, 3000), "No address yet.");
   },
 
   async a_page_comes_back_after_signing_in_again({ way, context, create, address }) {

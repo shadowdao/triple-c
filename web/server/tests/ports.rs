@@ -1415,6 +1415,7 @@ async fn the_open_ports_are_listed_also_while_the_system_is_away() {
     let shown = shown.json();
     assert_eq!(shown["ports"], Value::Null);
     assert_eq!(shown["problem"], "the system is not connected");
+    assert_eq!(shown.get("code"), None);
     assert_eq!(shown["open"][0]["port"], 3000);
     assert_eq!(shown["open"][0]["name"], name);
     assert_eq!(shown["web"]["allowed"], true);
@@ -1424,7 +1425,12 @@ async fn the_open_ports_are_listed_also_while_the_system_is_away() {
     let _connection = world.connects_to(common::machine::wire(agent));
     let shown = world.client.get(&world.path()).await.json();
     assert_eq!(shown["ports"], Value::Null);
-    assert_eq!(shown["problem"], "the system did not answer as expected");
+    assert_eq!(
+        shown["problem"],
+        "the workspace of the system is still starting; try again in a moment"
+    );
+    // By which the page knows that it can wait for it.
+    assert_eq!(shown["code"], "starting");
     assert_eq!(shown["open"][0]["port"], 3000);
 
     world.close(3000).await;

@@ -278,7 +278,9 @@ impl NotYet {
     /// For the owner.
     fn reason(&self) -> String {
         match &self.error {
-            ApiError::Unavailable(reason) | ApiError::Busy(reason) => (*reason).into(),
+            ApiError::Unavailable(reason) | ApiError::Starting(reason) | ApiError::Busy(reason) => {
+                (*reason).into()
+            }
             ApiError::Conflict(reason) => reason.clone(),
             ApiError::Full => "the service is full".into(),
             _ => "the terminal could not be started".into(),

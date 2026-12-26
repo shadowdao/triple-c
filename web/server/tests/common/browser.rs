@@ -81,7 +81,7 @@ const PORTS: [u16; 2] = [3000, 3001];
 /// Does what is called `name` in `ports.mjs`, on a service where ports have addresses, or not.
 /// The browser calls all of them by their real names, over TLS. What asks a program on one of
 /// [`PORTS`] is led to a socket of the script's, and another socket answers what is in the
-/// database.
+/// database. No agent listens while the script has a file `absent` beside them.
 pub async fn at_ports(name: &str, has_ports: bool) {
     let provider = Provider::authentik().await;
     let mut settings = vec![
@@ -120,6 +120,7 @@ pub async fn at_ports(name: &str, has_ports: bool) {
         });
         runs(fake, port, leads);
     }
+    fake.tmux().absent = Some(sockets.path().join("absent"));
     let database = UnixListener::bind(sockets.path().join("database")).unwrap();
     let answers = Router::new().fallback(query).with_state(pool);
     let database = tokio::spawn(async move { axum::serve(database, answers).await });

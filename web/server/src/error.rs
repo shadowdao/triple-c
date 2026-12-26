@@ -8,6 +8,9 @@ use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 
+/// The code of [`ApiError::Starting`].
+pub(crate) const STARTING: &str = "starting";
+
 #[derive(Debug)]
 pub enum ApiError {
     NotFound,
@@ -29,6 +32,9 @@ pub enum ApiError {
     TooMany(Duration),
     /// A system cannot do its part now. Never what the system itself said.
     Unavailable(&'static str),
+    /// The same, and only because it was just started. With a code, so that a page can
+    /// wait for it.
+    Starting(&'static str),
     /// A system was given its part, and nobody knows what came of it, for this
     /// reason. A page must not say that nothing was done.
     Unknown(&'static str),
@@ -81,6 +87,7 @@ impl IntoResponse for ApiError {
         let code = match self {
             ApiError::BackendUnavailable(_) => Some("backend_unavailable"),
             ApiError::NotInArea => Some("not_in_area"),
+            ApiError::Starting(_) => Some(STARTING),
             _ => None,
         };
         let (status, message) = match self {
@@ -107,9 +114,9 @@ impl IntoResponse for ApiError {
                 StatusCode::TOO_MANY_REQUESTS,
                 "too many attempts; try again later".into(),
             ),
-            ApiError::Unavailable(message) | ApiError::Busy(message) => {
-                (StatusCode::SERVICE_UNAVAILABLE, message.into())
-            }
+            ApiError::Unavailable(message)
+            | ApiError::Starting(message)
+            | ApiError::Busy(message) => (StatusCode::SERVICE_UNAVAILABLE, message.into()),
             ApiError::Unknown(message) => (StatusCode::BAD_GATEWAY, message.into()),
             ApiError::TooSlow(message) => (StatusCode::GATEWAY_TIMEOUT, message.into()),
             ApiError::Full => (

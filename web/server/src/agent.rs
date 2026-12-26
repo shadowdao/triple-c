@@ -21,6 +21,7 @@ use std::convert::Infallible;
 use std::fmt;
 use std::future::{pending, Future};
 use std::pin::pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
@@ -37,6 +38,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::io::{split, AsyncReadExt, AsyncWriteExt, DuplexStream};
 use tokio::sync::Semaphore;
+use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::{self, Message};
@@ -55,6 +57,9 @@ const MOST_COMMANDS: usize = 4;
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long everything else may take, and a terminal to start.
 const TIMEOUT: Duration = Duration::from_secs(15);
+/// How long after a system has connected its workspace may still be starting. The
+/// connector is there first.
+const STARTS_WITHIN: Duration = Duration::from_secs(120);
 /// The largest head of an answer, and the largest body of a small one.
 const MAX_SMALL: usize = 16 * 1024;
 /// The port on which the agent listens on a system. See
@@ -87,6 +92,10 @@ impl AgentToken {
 pub enum AgentError {
     /// The connection to the system has ended.
     NotConnected,
+    /// Nothing has answered on this connection yet, which is new: time will tell.
+    Starting,
+    /// The same, for longer than a start takes.
+    Absent,
     /// As many streams are open as there can be on the connection or for its
     /// user.
     Busy,
@@ -112,6 +121,12 @@ impl AgentError {
     fn message(self) -> &'static str {
         match self {
             AgentError::NotConnected => "the system is not connected",
+            AgentError::Starting => {
+                "the workspace of the system is still starting; try again in a moment"
+            }
+            AgentError::Absent => {
+                "the workspace of the system does not answer; if that stays so, restart the system"
+            }
             AgentError::Busy => "too much is going on on your systems; try again later",
             AgentError::Full => "the service is full; try again later",
             AgentError::TimedOut => "the system did not answer in time",
@@ -131,8 +146,8 @@ impl AgentError {
     /// Whether the agent could not be asked, or went away meanwhile: something
     /// that time may change.
     pub fn is_out_of_reach(self) -> bool {
-        use AgentError::{Busy, Full, NotConnected};
-        matches!(self, NotConnected | Busy | Full)
+        use AgentError::{Busy, Full, NotConnected, Starting};
+        matches!(self, NotConnected | Starting | Busy | Full)
     }
 }
 
@@ -149,6 +164,7 @@ impl From<AgentError> for ApiError {
         match error {
             AgentError::Busy => ApiError::Busy(error.message()),
             AgentError::Full => ApiError::Full,
+            AgentError::Starting => ApiError::Starting(error.message()),
             _ => ApiError::Unavailable(error.message()),
         }
     }
@@ -227,6 +243,9 @@ pub struct AgentClient {
     streams: Streams,
     token: Weak<AgentToken>,
     commands: Arc<Semaphore>,
+    connected: Instant,
+    /// Whether anything has answered since.
+    has_answered: Arc<AtomicBool>,
 }
 
 impl AgentClient {
@@ -237,6 +256,8 @@ impl AgentClient {
             streams,
             token: Arc::downgrade(token),
             commands: Arc::new(Semaphore::new(MOST_COMMANDS)),
+            connected: Instant::now(),
+            has_answered: Arc::default(),
         }
     }
 
@@ -396,6 +417,15 @@ impl AgentClient {
             .max_frame_size(Some(MAX_PIECE));
         let stream = self.stream(room).await?;
         let opened = client_async_with_config(request, stream, Some(config)).await;
+        // Without an agent the stream just ends.
+        let is_silence = |error: &tungstenite::Error| {
+            use tungstenite::error::ProtocolError::HandshakeIncomplete;
+            use tungstenite::Error::{Io, Protocol};
+            matches!(error, Io(_) | Protocol(HandshakeIncomplete))
+        };
+        if !opened.as_ref().is_err_and(is_silence) {
+            self.answered();
+        }
         let (socket, _) = opened.map_err(|error| match error {
             tungstenite::Error::Http(answer) => AgentError::Refused(answer.status().as_u16()),
             _ => self.broken(),
@@ -447,11 +477,21 @@ impl AgentClient {
         })
     }
 
-    /// Why an answer broke off.
+    /// Something listens in the agent's place, whatever it says.
+    fn answered(&self) {
+        self.has_answered.store(true, Ordering::Relaxed);
+    }
+
+    /// Why an answer broke off, or did not even begin.
     fn broken(&self) -> AgentError {
-        match self.token.strong_count() {
-            0 => AgentError::NotConnected,
-            _ => AgentError::Broken,
+        if self.token.strong_count() == 0 {
+            AgentError::NotConnected
+        } else if self.has_answered.load(Ordering::Relaxed) {
+            AgentError::Broken
+        } else if self.connected.elapsed() < STARTS_WITHIN {
+            AgentError::Starting
+        } else {
+            AgentError::Absent
         }
     }
 
@@ -485,6 +525,13 @@ impl AgentClient {
             .map_err(|_| self.broken())?;
         let exchange = async {
             let answer = sender.send_request(request).await;
+            // Without an agent the stream just ends.
+            if answer
+                .as_ref()
+                .map_or_else(|error| error.is_parse(), |_| true)
+            {
+                self.answered();
+            }
             let answer = answer.map_err(|_| self.broken())?;
             if !answer.status().is_success() {
                 return Err(AgentError::Refused(answer.status().as_u16()));
@@ -771,6 +818,8 @@ mod tests {
         use AgentError::*;
         for (error, is) in [
             (NotConnected, true),
+            (Starting, true),
+            (Absent, false),
             (Busy, true),
             (Full, true),
             (TimedOut, false),

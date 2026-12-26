@@ -1282,6 +1282,10 @@ ul.rows {
   padding: 0;
 }
 
+.rows > button {
+  align-self: start;
+}
+
 /* Variables and secrets: what is said first, a value that can be seen, and the lines
    that were not understood. */
 .intro {

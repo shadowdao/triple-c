@@ -6764,6 +6764,83 @@ const TESTS = {
     await sees(page, "Shell on box");
   },
 
+  async a_system_that_is_starting_is_asked_seldom_and_not_for_ever({ way, open, create }) {
+    const id = await create("box");
+    const path = `/api/systems/${id}/terminals`;
+    const STARTING = { status: 503, body: { error: "it is still starting", code: "starting" } };
+    const ABSENT = { status: 503, body: { error: "its workspace does not answer" } };
+    let instead = STARTING;
+    let isOut = false;
+    way.meddle = ({ method, path: asked }) => {
+      if (isOut && asked.startsWith("/api/")) return { status: 401, body: { error: "not signed in" } };
+      return method === "GET" && asked === path ? instead : undefined;
+    };
+    const looks = () => count(way, "GET", path);
+    const page = await open("", true);
+    const waits = "The workspace of this system is still starting.";
+    const problem = page.getByRole("alert").getByText("The terminals cannot be listed: its workspace does not answer.");
+    await sees(page, waits);
+    // For two minutes, second by second.
+    const at = [];
+    for (let second = 0; second < 120; second += 1) {
+      const before = looks();
+      await page.clock.runFor(1000);
+      // Whatever it has asked for has been answered, and so has this.
+      await page.evaluate(() => fetch("/api/me").then((answer) => answer.text()));
+      if (looks() > before) at.push(second);
+    }
+    check(at.length >= 8 && at.length <= 14, `it asked at ${at}`);
+    const pauses = at.slice(1).map((one, index) => one - at[index]);
+    check(pauses[0] < pauses[2] && Math.max(...pauses) <= 20, `it waited ${pauses}`);
+    check((await page.locator(".problem").evaluateAll((all) => all.map((one) => one.textContent).join(""))) === "", "it is alarmed");
+    check((await button(page, "Try again").count()) === 0, "there is something to try again");
+
+    // Whoever signs in again in another window need not load it again.
+    isOut = true;
+    await until("it is signed out", async () => {
+      await page.clock.runFor(5000);
+      return page.locator("#sign-in").isVisible();
+    });
+    const out = looks();
+    await page.clock.runFor(60_000);
+    check(looks() <= out + 1, "it asks for nobody");
+    isOut = false;
+    await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+    await until("it goes on", async () => {
+      await page.clock.runFor(1000);
+      return looks() > out + 1;
+    });
+
+    // Nobody is there, and then somebody is.
+    await setHidden(page, true);
+    await page.clock.runFor(30_000);
+    const before = looks();
+    await page.clock.runFor(60_000);
+    check(looks() === before, "it asked in the background");
+    instead = ABSENT;
+    await setHidden(page, false);
+    await problem.waitFor();
+    check((await page.getByText(waits).count()) === 0, "it still says that it is starting");
+    const after = looks();
+    await page.clock.runFor(60_000);
+    check(looks() === after, "it goes on asking");
+    await button(page, "Try again").click();
+    await until("it is tried", () => looks() === after + 1);
+    await problem.waitFor();
+    check((await focused(page)) === "Try again", `the focus is on ${await focused(page)}`);
+    instead = undefined;
+    await button(page, "Try again").click();
+    await sees(page, "No terminals.");
+    await hasFocus(page, "New terminal");
+    check(!(await button(page, "Try again").isVisible()), "it can be tried again");
+
+    // Long after the start nothing is hidden: it is said at once.
+    instead = { status: 503, body: { error: "the system did not answer as expected" } };
+    await page.reload();
+    await sees(page, "The terminals cannot be listed: the system did not answer as expected.");
+    check((await page.getByText(waits).count()) === 0, "it says that it is starting");
+  },
+
   async a_tab_asks_for_its_name_again_when_somebody_comes_to_it({ way, open, create, api }) {
     const id = await create("box");
     const { id: shell } = await api("POST", `/api/systems/${id}/terminals`, { kind: "bash", name: "logs" });

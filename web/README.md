@@ -1493,7 +1493,7 @@ lists the ports on which something listens. "Give it an address" makes an addres
 new tab, and "Copy address" takes it along to another device of yours, where you sign in once more. "Remove address"
 takes the address away for good: it leads nowhere from then on, and the port gets another one if you give it one again.
 The program goes on. You can also type the number of a port on which nothing listens yet. The list is looked up when
-you open it and with "Look again".
+you open it and with "Look again", and by itself while the system is still starting.
 
 - **Only you can open it.** Whoever else follows the link is told that there is no such port.
 - If you are signed out, the page offers "Sign in" and then goes on to where you wanted to go. In other tabs it goes on
