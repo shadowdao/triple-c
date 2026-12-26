@@ -744,6 +744,18 @@ enum Effect {
     Change(Entry, bool),
 }
 
+/// A VM's snapshot.
+type Snap = (u32, String);
+
+/// How a snapshot was asked for.
+#[derive(Default)]
+struct AskedFor {
+    takings: u32,
+    /// The task of the last one.
+    task: Option<String>,
+    is_deleted: bool,
+}
+
 struct Made {
     may_clone: bool,
     /// The VMs of this run, or of the one that it cleans up after.
@@ -755,7 +767,9 @@ struct Made {
     data: BTreeMap<u32, String>,
     /// The snapshots of which Proxmox said that they were never complete, each with its
     /// VM.
-    never_complete: BTreeSet<(u32, String)>,
+    never_complete: BTreeSet<Snap>,
+    /// What this gate has let through for a snapshot.
+    asked: BTreeMap<Snap, AskedFor>,
     journal: Journal,
     /// What was not let through, and why.
     refused: Vec<String>,
@@ -826,6 +840,7 @@ impl Gate {
                 gone: BTreeSet::new(),
                 data: BTreeMap::new(),
                 never_complete: BTreeSet::new(),
+                asked: BTreeMap::new(),
                 journal,
                 refused: Vec::new(),
             })),
@@ -921,7 +936,7 @@ impl Gate {
         let body = to_bytes(Body::new(body), 1 << 20).await;
         let body = body.map_err(io::Error::other)?;
         let said = format!("{} {}", head.method, head.uri.path());
-        let (effect, mut request) = match self.admit(&head, &body).await {
+        let (effect, taken, mut request) = match self.admit(&head, &body).await {
             Ok(admitted) => admitted,
             Err(why) => return Ok(self.refuse(&said, &why)),
         };
@@ -934,6 +949,11 @@ impl Gate {
         let bytes = answer.bytes().await.map_err(io::Error::other)?;
         let shown = [reason.as_ref().map_or(&b""[..], |r| r.as_bytes()), &bytes].concat();
         let shown = String::from_utf8_lossy(&shown);
+        if let Some(key) = taken {
+            let answer: Value = serde_json::from_slice(&bytes).unwrap_or_default();
+            let task = answer["data"].as_str().map(str::to_owned);
+            self.made.lock().unwrap().asked.entry(key).or_default().task = task;
+        }
         if let Effect::Made(vm) = effect {
             let saved = self.settle(vm, status, &shown);
             saved.map_err(io::Error::other)?;
@@ -955,7 +975,7 @@ impl Gate {
         &self,
         head: &axum::http::request::Parts,
         body: &[u8],
-    ) -> Result<(Effect, reqwest::Request), String> {
+    ) -> Result<(Effect, Option<Snap>, reqwest::Request), String> {
         let sent = head.uri.path_and_query().ok_or("an odd path")?;
         let url = Url::parse(&format!("https://gate{sent}")).map_err(|_| "an odd URL")?;
         // It resolves dots, also encoded ones, and turns `\` around.
@@ -989,10 +1009,32 @@ impl Gate {
             }
             effect
         };
+        let mut taken = None;
         if let Effect::Change(vm, is_start) = &effect {
             self.look_first(vm, *is_start, &asked).await?;
+            taken = self.note_snapshot(vm.vmid, &asked);
         }
-        Ok((effect, request))
+        Ok((effect, taken, request))
+    }
+
+    /// Before the call, as its answer may be lost. Gives the snapshot that is to be taken.
+    fn note_snapshot(&self, vmid: u32, call: &Asked) -> Option<Snap> {
+        let path: Vec<&str> = call.path.iter().map(String::as_str).collect();
+        let all = &mut self.made.lock().unwrap().asked;
+        match (call.method.as_str(), &path[..]) {
+            ("POST", [_, _, _, _, "snapshot"]) => {
+                let key = (vmid, call.parameters["snapname"].clone());
+                let one = all.entry(key.clone()).or_default();
+                (one.takings, one.task) = (one.takings + 1, None);
+                Some(key)
+            }
+            ("DELETE", [_, _, _, _, "snapshot", name]) => {
+                let one = all.entry((vmid, (*name).to_owned())).or_default();
+                one.is_deleted = true;
+                None
+            }
+            _ => None,
+        }
     }
 
     /// What has to be seen of a VM before it is changed.
@@ -1040,8 +1082,12 @@ impl Gate {
 
     /// With `force` Proxmox forgets a snapshot also if a disk still has it. That is
     /// right only for one of which Proxmox says now that it was never complete, or said
-    /// so here before, and that is being deleted since. The VM has no lock.
+    /// so here before, and that is being deleted since. Or that was asked for just once,
+    /// with a task that has failed, and that nobody has asked to delete: Proxmox was cut
+    /// off while it tidied up. The VM has no lock.
     async fn was_never_complete(&self, vmid: u32, name: &str) -> Result<(), String> {
+        // Before the list is read.
+        let has_failed = self.has_failed_to_take(vmid, name).await?;
         let path = format!("nodes/{}/qemu/{vmid}/snapshot", self.rules.node);
         let (status, bytes) = self.ask(&path).await.map_err(|e| e.to_string())?;
         let answer: Value = serde_json::from_slice(&bytes).unwrap_or_default();
@@ -1055,13 +1101,38 @@ impl Gate {
                 seen.insert(key);
                 true
             }
-            Some("delete") => seen.contains(&key),
+            Some("delete") => {
+                if has_failed {
+                    seen.insert(key.clone());
+                }
+                seen.contains(&key)
+            }
             _ => false,
         };
         match status.is_success() && is_so {
             true => Ok(()),
             false => Err("nothing says that this snapshot was never complete".into()),
         }
+    }
+
+    async fn has_failed_to_take(&self, vmid: u32, name: &str) -> Result<bool, String> {
+        let task = {
+            let made = self.made.lock().unwrap();
+            let asked = made.asked.get(&(vmid, name.to_owned()));
+            let asked = asked.filter(|one| one.takings == 1 && !one.is_deleted);
+            asked.and_then(|one| one.task.clone())
+        };
+        let Some(task) = task else {
+            return Ok(false);
+        };
+        let path = format!("nodes/{}/tasks/{task}/status", self.rules.node);
+        let (status, bytes) = self.ask(&path).await.map_err(|e| e.to_string())?;
+        let answer: Value = serde_json::from_slice(&bytes).unwrap_or_default();
+        let ended = &answer["data"];
+        let is_bad = ended["exitstatus"]
+            .as_str()
+            .is_some_and(|how| how != "OK" && !how.starts_with("WARNINGS"));
+        Ok(status.is_success() && ended["status"] == "stopped" && is_bad)
     }
 
     /// What the answer to a clone says of the VM. It counts as made unless

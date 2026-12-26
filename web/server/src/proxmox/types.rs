@@ -766,9 +766,10 @@ pub enum Unfinished {
     /// It is not complete, but may still become that. Only one that is read after the VM
     /// was seen without a lock never does.
     Taking,
-    /// Or something that is not known here, so that nobody takes it for one that
-    /// was never complete.
     Deleting,
+    /// Something that is not known here, so that nobody takes it for one that was never
+    /// complete.
+    Other,
 }
 
 /// All snapshots of a VM.
@@ -794,7 +795,8 @@ impl Snapshots {
                 unfinished: match &entry["snapstate"] {
                     Value::Null => None,
                     state if state == "prepare" => Some(Unfinished::Taking),
-                    _ => Some(Unfinished::Deleting),
+                    state if state == "delete" => Some(Unfinished::Deleting),
+                    _ => Some(Unfinished::Other),
                 },
                 taken_at: number(&entry["snaptime"])?,
             });

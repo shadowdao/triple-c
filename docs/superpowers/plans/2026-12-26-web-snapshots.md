@@ -37,7 +37,8 @@ CREATE TABLE snapshots (
     state text NOT NULL DEFAULT 'taking' CHECK (state IN ('taking', 'ready', 'broken')),
     -- Proxmox has said so while nothing was at work on the VM, and does not any more once a
     -- deletion with `force` was asked for: saved right before that, it allows another one.
-    -- Never of one that is complete.
+    -- Or the one call that took it is known to have failed, and Proxmox was cut off while it
+    -- tidied up. Never of one that is complete.
     never_complete boolean NOT NULL DEFAULT false CHECK (NOT never_complete OR state <> 'ready'),
     created_at timestamptz NOT NULL DEFAULT clock_timestamp()
 );
@@ -245,7 +246,7 @@ A test's end, for all files that start VMs with snapshots: `never_two_moments(&f
 - `settings_that_differ`: `net0` with another tag, `hostpci0` on either side, `scsi2`, a disk of another size, a change that is pending: their names. A new `vmgenid`, `meta`, `unused0`, `cores`: nothing. `1` and `"1"`: nothing. A list or `null` as a value: its name.
 - `no_snapshot_call_without_a_fresh_proof`: a proof that is too old, and one for another platform, make no call.
 - `the_check_warns_without_the_right`: without `VM.Snapshot` there is one *warning* with the `pveum` command and the role as `TripleCVMs`, and no error; with it, none. Platforms with only the 13 rights of today can still be added.
-- `tests/gate.rs`: the gate lets the three changes through only for a VM of this run and a name of the form `tcw` + 32 hex, with exactly `snapname`, `vmstate=0` and `description`, and `GET snapshot/{name}/config`. `force=1` only if the gate looks itself right before: first at the VM's settings, which must have no `lock`, and then at the list. That has this name with `snapstate: prepare`, or with `delete` if the gate has seen `prepare` at it before in that way. `nightly`, `vmstate=1` and `start=1` stay refused.
+- `tests/gate.rs`: the gate lets the three changes through only for a VM of this run and a name of the form `tcw` + 32 hex, with exactly `snapname`, `vmstate=0` and `description`, and `GET snapshot/{name}/config`. `force=1` only if the gate looks itself right before: first at the VM's settings, which must have no `lock`, and then at the list. That has this name with `snapstate: prepare`, or with `delete` if the gate has seen `prepare` at it before in that way, or if it has let through exactly one call that took it and none that deletes it, and Proxmox says that its task has failed. `nightly`, `vmstate=1` and `start=1` stay refused.
 
 ### 2. [ ] The table and the limit
 
@@ -285,7 +286,7 @@ So `drop` decides about `force` between 4 and 5, for its own row:
 - It shows `Unfinished::Deleting`, and the row has `never_complete`: an earlier deletion with `force` was cut off. `Force::NeverComplete`.
 - `Unfinished::Deleting` without it: `Force::No`.
 
-The table refuses `ready` together with `never_complete`. Nothing else ever sets the column. `tidy` reads the list without a look, so what it makes `broken` may still become complete, and that says nothing about `force`.
+The table refuses `ready` together with `never_complete`. `take` sets the column too, and only if all three hold: this job made exactly one call; its own task is known to have failed; and the list, read after that, shows the snapshot as `delete`. Then Proxmox was cut off while it tidied up after the failure: `__snapshot_commit` is the last thing that the task does, so it completed none, and nobody has asked for a deletion since. If one of them is not certain, the column stays as it is. Nothing else ever sets it, and never `tidy`. `tidy` reads the list without a look, so what it makes `broken` may still become complete, and that says nothing about `force`.
 
 `tidy` never needs the lock to be gone. It reads the list with a proof, without `look`:
 
@@ -295,6 +296,8 @@ The table refuses `ready` together with `never_complete`. Nothing else ever sets
 - there and complete → `ready`;
 - there and unfinished → `broken`;
 - no proof → see above.
+
+**These jobs always end**, also if Proxmox is gone for good: with a job the system can be neither deleted nor forgotten. `take` and `drop` give up once Proxmox has not answered for `timing.lock`; the time in which a task is known to run does not count. `tidy` gives up after the same time, as if there were no proof. `restore` ends by itself in the same way, and keeps `restore_unfinished`. Work on snapshots after a deletion that failed does not take the admin's `forget` away.
 
 `state()`: for `snapshot` and `drop_snapshot` as if there were no job, like `SetUp`. `step` still shows. Look through every place that takes "has a job" for "cannot be used".
 

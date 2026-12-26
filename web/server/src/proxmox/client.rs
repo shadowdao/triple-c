@@ -861,7 +861,9 @@ pub enum Force {
     /// [`Unfinished::Taking`](super::Unfinished::Taking), read after the VM was seen
     /// without a lock and without a task: it says the same while one is being taken. Or
     /// if that was so before the first such call: from that on it says `Deleting`, also
-    /// if it was cut off. Of any other this could leave something on a storage that
+    /// if it was cut off. Or if Proxmox had failed to take it, and was cut off while it
+    /// tidied up: the one task that was asked for is known to have failed, and the list
+    /// said `Deleting` right after that. Of any other this could leave something on a storage that
     /// Proxmox no longer lists.
     NeverComplete,
 }

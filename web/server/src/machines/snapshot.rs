@@ -64,8 +64,9 @@ const BUSY: &str = "Proxmox is busy with the machine, for example with a backup.
 /// For a lock among [`LOCKS`]. Which one, and what to do, is for administrators.
 const LEFT: &str = "Proxmox is still busy with another snapshot of the machine, or was cut off at \
                     it. An administrator has to look at the machine; then try again.";
-const NOT_COMPLETE: &str = "The snapshot was cut off, so it is not complete. An administrator has \
-                            to look at the machine; then delete the snapshot.";
+const NOT_COMPLETE: &str = "The snapshot was cut off, so it is not complete. An administrator may \
+                            have to unlock the machine in Proxmox first (`qm unlock`); then delete \
+                            the snapshot.";
 /// What was asked for may be done or not, or be done later.
 const NO_ANSWER: &str =
     "Proxmox has not answered for a long time, so it is not known whether that \
@@ -265,7 +266,22 @@ impl MachineWork {
                 saved.map_err(internal)?;
                 Ok(self.over(tx))
             }
-            (Some(_), _) => Err(StepError::Fail(NOT_COMPLETE.into())),
+            (Some(one), end) => {
+                // The tidying up after this very call was cut off. `__snapshot_commit` is the
+                // last thing that its task does, so one that has failed made none complete
+                // (`snapshot_create` in `AbstractConfig.pm`), and nobody has asked for a
+                // deletion since: a system has one job at a time.
+                let asked = asked(job);
+                let is_own_failure = asked.calls == 1
+                    && asked.upid.is_some()
+                    && matches!(end, End::Failed(_))
+                    && one.unfinished == Some(Unfinished::Deleting);
+                if is_own_failure {
+                    let saved = snapshots::set_never_complete(&self.state().pool, id).await;
+                    saved.map_err(internal)?;
+                }
+                Err(StepError::Fail(NOT_COMPLETE.into()))
+            }
             (None, End::Unknown) => {
                 let proxmox = &proven.proxmox;
                 let name = id.name();
@@ -322,8 +338,9 @@ impl MachineWork {
                 saved.map_err(internal)?;
                 Ok(Force::NeverComplete)
             }
-            Some(Unfinished::Deleting) if row.never_complete => Ok(Force::NeverComplete),
-            Some(Unfinished::Deleting) => Ok(Force::No),
+            // Or it is known from the taking.
+            Some(_) if row.never_complete => Ok(Force::NeverComplete),
+            Some(_) => Ok(Force::No),
         }
     }
 

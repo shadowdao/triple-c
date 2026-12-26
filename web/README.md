@@ -859,6 +859,27 @@ That answers what the token may do, and with `works_until` how long. For the res
 For Terraform and OpenTofu there is [a provider](terraform/README.md), which manages teams, limits and shared
 backends.
 
+### A snapshot that was cut off
+
+If the node dies while Proxmox takes or deletes a snapshot, the VM stays locked. The owner reads that an
+administrator may have to unlock it first, and can delete the snapshot only after that. Look in Proxmox whether
+a task of the VM is still running, also a backup. If there is none, and the VM shows the lock `snapshot` or
+`snapshot-delete`, run on the node:
+
+```sh
+qm unlock VMID
+```
+
+Then the owner deletes the snapshot on the page once more. If that fails again and leaves the VM locked again,
+the service does not know for certain that the snapshot was never complete. Then unlock the VM and remove it on
+the node, with the name that `qm listsnapshot VMID` shows; it begins with `tcw`:
+
+```sh
+qm delsnapshot VMID NAME --force
+```
+
+After that the owner deletes it on the page, which only removes it from the list.
+
 ### Forget a system that cannot be deleted
 
 The service removes a VM only if it is certain that it is the system's: in the platform's pool, with

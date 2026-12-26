@@ -1,6 +1,7 @@
 //! How a snapshot is deleted, also one that was cut off: `force` is only for one that was
 //! never complete, and the VM's other snapshots stay.
 
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use axum::http::{Method, StatusCode};
@@ -88,14 +89,13 @@ async fn one_that_was_cut_off_is_broken() {
     assert_eq!(asked(&site, before), [""; 0]);
     assert_eq!(states(&site, system).await, [(id, BROKEN)]);
     assert_eq!(admins(&site).await["lock"]["at"], seen);
-    for text in [&error, &later, &shown.to_string()] {
+    let help = "An administrator may have to unlock the machine in Proxmox first (`qm unlock`); \
+                then delete the snapshot.";
+    assert!(error.contains(help), "{error}");
+    for text in [&error, &later, &shown.to_string()].map(|text| text.replace(help, "")) {
         assert!(!text.contains("lock"), "{text}");
         assert!(!text.contains(&FIRST.to_string()), "{text}");
     }
-    assert!(
-        error.contains("An administrator has to look at the machine"),
-        "{error}"
-    );
 
     site.proxmox.unlock(FIRST);
     assert_eq!(drops(&site, system, id).await, done());
@@ -345,6 +345,120 @@ async fn without_a_look_at_the_lock_and_the_tasks_nothing_is_deleted() {
     }
 }
 
+/// The next snapshot fails, and the node dies while Proxmox tidies up after that. Then
+/// this happens, before the service hears how it ended.
+fn fails_to_tidy_up(site: &Site, then: impl FnOnce(&FakeProxmox, &str) + Send + 'static) {
+    site.proxmox.fail_and_cut_next_snapshot(1, OUT_OF_SPACE, 1);
+    let is_end =
+        |one: &BTreeMap<String, String>| one.get("snapstate").is_some_and(|w| w == "delete");
+    when_it_is(&site.proxmox, 0, is_end, then);
+}
+
+/// Does this at the first call for which the VM's only snapshot is like that.
+fn when_it_is(
+    proxmox: &FakeProxmox,
+    last: usize,
+    is_so: impl Fn(&BTreeMap<String, String>) -> bool + Send + 'static,
+    then: impl FnOnce(&FakeProxmox, &str) + Send + 'static,
+) {
+    let next = last.max(proxmox.calls().len()) + 1;
+    proxmox.meanwhile(next, move |proxmox| {
+        let one = proxmox.snapshots(FIRST).into_iter().next();
+        match one.filter(|(_, one)| is_so(one) && proxmox.is_idle()) {
+            Some((name, _)) => then(proxmox, &name),
+            None => when_it_is(proxmox, next, is_so, then),
+        }
+    });
+}
+
+/// The owner can delete it once the VM is unlocked, as often as that is cut off.
+#[tokio::test]
+async fn one_that_failed_and_was_not_tidied_up_is_deleted_with_force() {
+    let (site, system) = site().await;
+    site.proxmox.fail_and_cut_next_snapshot(1, OUT_OF_SPACE, 1);
+    let (id, ended) = takes(&site, system).await;
+    let error = failed(ended);
+    assert!(error.contains("`qm unlock`"), "{error}");
+    let state = site.proxmox.snapshots(FIRST)[&name(id)]["snapstate"].clone();
+    assert_eq!(state, "delete");
+    let row = rows(&site, system).await.remove(0);
+    assert_eq!((row.state, row.never_complete), (BROKEN, true));
+    let before = site.proxmox.calls().len();
+    failed(drops(&site, system, id).await);
+    assert_eq!(asked(&site, before), [""; 0]);
+    for is_cut in [true, false] {
+        site.proxmox.unlock(FIRST);
+        if is_cut {
+            site.proxmox.cut_next_task_after(1);
+        }
+        let ended = drops(&site, system, id).await;
+        assert_eq!(ended.0 == "failed", is_cut, "{ended:?}");
+    }
+    let calls = asked(&site, before);
+    assert_eq!(calls.len(), 2);
+    assert!(calls.iter().all(|call| forced(call)), "{calls:?}");
+    assert_none(&site, system).await;
+    site.finish().await;
+}
+
+/// Each of the things that prove it together is missing once.
+#[tokio::test]
+async fn without_a_proof_that_it_failed_there_is_no_force() {
+    for missing in [
+        "that there was one call",
+        "the end of the task",
+        "that the task failed",
+        "that it is being deleted",
+        "that it is not complete",
+    ] {
+        let (site, system) = site().await;
+        watch(&site).await;
+        let id = asks_to_take(&site, system).await;
+        match missing {
+            // Nobody heard of the first one, which might have been made.
+            "that there was one call" => {
+                site.proxmox.on_first(
+                    |call| call.starts_with("POST ") && call.contains("/snapshot"),
+                    |proxmox, n| {
+                        proxmox.fail(n, How::Away(Duration::from_millis(1)));
+                        proxmox.fail_and_cut_next_snapshot(1, OUT_OF_SPACE, 1);
+                    },
+                );
+            }
+            "the end of the task" => fails_to_tidy_up(&site, |proxmox, _| {
+                proxmox.forget_tasks();
+                proxmox.unlock(FIRST);
+            }),
+            // Somebody begins to delete it in Proxmox.
+            "that the task failed" => when_it_is(
+                &site.proxmox,
+                0,
+                |one| !one.contains_key("snapstate"),
+                |proxmox, name| proxmox.set_snapstate(FIRST, name, "delete"),
+            ),
+            "that it is being deleted" => fails_to_tidy_up(&site, |proxmox, name| {
+                proxmox.set_snapstate(FIRST, name, "a-new-word");
+            }),
+            _ => fails_to_tidy_up(&site, |proxmox, name| {
+                proxmox.unlock(FIRST);
+                proxmox.remove_snapshot(FIRST, name);
+                proxmox.take_snapshot(FIRST, name);
+            }),
+        }
+        let (state, error) = to_the_end(&site, system).await;
+        let is_complete = missing == "that it is not complete";
+        assert_eq!(state == "done", is_complete, "{missing}: {error:?}");
+        assert_never_saved(&site, missing).await;
+        site.proxmox.unlock(FIRST);
+        let before = site.proxmox.calls().len();
+        drops(&site, system, id).await;
+        let calls = asked(&site, before);
+        let is_good = calls.len() == 1 && !calls[0].contains("force");
+        assert!(is_good, "{missing}: {calls:?}");
+        site.finish().await;
+    }
+}
+
 #[tokio::test]
 async fn force_is_never_for_anything_else() {
     let (site, system) = site().await;
@@ -365,14 +479,16 @@ async fn force_is_never_for_anything_else() {
     assert_eq!(states(&site, system).await, [(id, READY)]);
     assert_eq!(drops(&site, system, id).await, done());
 
-    // One that Proxmox says is being deleted, though nobody has asked for that. It was
-    // never complete, but that is not known, so an administrator has to see to it.
+    // One that Proxmox says is being deleted, though nobody has asked for that, and of
+    // which it is not known that it was never complete: an administrator has to see to it.
     site.proxmox.fail_and_cut_next_snapshot(1, OUT_OF_SPACE, 1);
     let (id, ended) = takes(&site, system).await;
     let error = failed(ended);
     assert!(error.contains("not complete"), "{error}");
     let still = site.proxmox.snapshots(FIRST)[&name(id)]["snapstate"].clone();
     assert_eq!(still, "delete");
+    run(&site, "UPDATE snapshots SET never_complete = false").await;
+    run(&site, "DELETE FROM seen").await;
     for word in ["delete", "delete", "a-new-word"] {
         site.proxmox.unlock(FIRST);
         site.proxmox.set_snapstate(FIRST, &name(id), word);

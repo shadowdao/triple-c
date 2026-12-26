@@ -595,6 +595,51 @@ async fn only_snapshots_of_the_service_are_let_through() {
     refused(&fake, &gate, "DELETE", &forced.replace("abc", "abd"), "").await;
     assert_eq!(call(&gate, "DELETE", &forced, "").await, 200);
     until(|| !has(ours) && fake.is_idle()).await;
+    // One that Proxmox failed to take, and was cut off while it tidied up. Only the one
+    // task that was asked for says so.
+    let space = "out of space";
+    fake.set(7200, "scsi1", "local-zfs:vm-7200-disk-1,size=1G");
+    for (abc, is_known) in [
+        ("abe", true),
+        ("abf", false),
+        ("ab0", false),
+        ("ab1", false),
+    ] {
+        let [ours, taken, one] = [ours, &taken, &one].map(|text| text.replace("abc", abc));
+        fake.fail_and_cut_next_snapshot(1, space, 1);
+        assert_eq!(call(&gate, "POST", snapshots, &taken).await, 200);
+        until(|| has(&ours) && fake.is_idle()).await;
+        assert_eq!(fake.snapshots(7200)[&ours]["snapstate"], "delete");
+        fake.unlock(7200);
+        match abc {
+            // It was asked for twice.
+            "abf" => {
+                call(&gate, "POST", snapshots, &taken).await;
+                until(|| fake.is_idle()).await;
+            }
+            // Somebody has begun to delete it.
+            "ab0" => {
+                fake.cut_next_task_after(0);
+                assert_eq!(call(&gate, "DELETE", &one, "").await, 200);
+                until(|| fake.is_idle()).await;
+                fake.unlock(7200);
+            }
+            "ab1" => fake.forget_tasks(),
+            _ => {}
+        }
+        let forced = format!("{one}?force=1");
+        match is_known {
+            true => {
+                assert_eq!(call(&gate, "DELETE", &forced, "").await, 200);
+                until(|| !has(&ours) && fake.is_idle()).await;
+            }
+            false => {
+                refused(&fake, &gate, "DELETE", &forced, "").await;
+                fake.remove_snapshot(7200, &ours);
+            }
+        }
+    }
+    fake.unset(7200, "scsi1");
     // Nor of a complete one, whatever it has seen of the name.
     fake.take_snapshot(7200, ours);
     refused(&fake, &gate, "DELETE", &forced, "").await;

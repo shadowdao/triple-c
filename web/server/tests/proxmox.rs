@@ -1874,7 +1874,7 @@ async fn a_list_of_snapshots_is_read_with_care() {
     for (state, expected) in [
         ("prepare", Unfinished::Taking),
         ("delete", Unfinished::Deleting),
-        ("something", Unfinished::Deleting),
+        ("something", Unfinished::Other),
     ] {
         let one = json!({ "name": ours, "snaptime": 5, "snapstate": state });
         let found = answers(json!([one, { "name": "current" }])).await.unwrap();
