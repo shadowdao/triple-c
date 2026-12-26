@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use axum::http::{HeaderMap, Request, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue, Request, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::serve::Listener;
 use axum::Router;
@@ -26,7 +26,7 @@ use hyper::service::{service_fn, Service};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use hyper_util::service::TowerToHyperService;
 use ipnet::IpNet;
-use socket2::SockRef;
+use socket2::{SockRef, TcpKeepalive};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::runtime::Handle;
@@ -35,12 +35,14 @@ use tokio::task::JoinSet;
 
 use crate::client_address;
 use crate::error::ApiError;
+use crate::hub::PortRequestRoom;
 use crate::memory::{
     Each, FullLog, Minutely, HTTP_BUFFER, MORE_FROM_HERE, MOST_PLAIN, MOST_PLAIN_PER_ADDRESS,
     SOCKET_BUFFER,
 };
 
-/// How long a connection may go on, unless it is a WebSocket. What is asked last
+/// How long a connection may go on, unless it is a WebSocket or one that lasts: see
+/// [`Place::lasts`]. What is asked last
 /// has as long again. Twice as long as any answer takes.
 const LONGEST: Duration = Duration::from_secs(120);
 /// What a connection is told for which there is no room, before anything is read
@@ -53,6 +55,11 @@ const NO_ROOM: &[u8] = b"HTTP/1.1 503 Service Unavailable\r\n\
 const CLOSING: Duration = Duration::from_secs(10);
 /// How long whoever has an answer waiting may take nothing of it.
 const UNREAD: Duration = Duration::from_secs(60);
+/// After how long a silence the kernel asks whether the other side is still there, and how
+/// often. Whoever has vanished without a word is so gone after [`Limits::unread`], also on
+/// a connection that lasts.
+const SILENT: Duration = Duration::from_secs(30);
+const ASKS: Duration = Duration::from_secs(10);
 /// So much of an answer is nothing to wait for: the kernel sends it by itself.
 const LITTLE: usize = 4096;
 
@@ -82,7 +89,13 @@ pub struct Limits {
     pub trusted: Vec<IpNet>,
     /// Where it is noted that there is no room.
     pub full: FullLog,
+    /// Whether a request may go past the most that one address can have. It is asked for
+    /// each request that would, so it must be quick, and it gives no right to anything.
+    pub known: Option<Known>,
 }
+
+/// See [`Limits::known`].
+pub type Known = Arc<dyn Fn(&Request<Incoming>) -> bool + Send + Sync>;
 
 impl From<Duration> for Limits {
     fn from(header_timeout: Duration) -> Limits {
@@ -93,6 +106,7 @@ impl From<Duration> for Limits {
             closing: CLOSING,
             trusted: Vec::new(),
             full: FullLog::default(),
+            known: None,
         }
     }
 }
@@ -116,6 +130,7 @@ struct Held {
     of_client: Option<OwnedSemaphorePermit>,
     rooms: Vec<Room>,
     is_websocket: bool,
+    is_lasting: bool,
     is_in_a_hurry: bool,
 }
 
@@ -142,6 +157,17 @@ impl Place {
         let mut held = self.held();
         (held.of_all, held.of_client) = (None, None);
         held.rooms = vec![Box::new(room)];
+    }
+
+    /// The connection counts as `room` from now on, and as nothing else, and may go on as
+    /// long as its handler wants. Its request is the last on it, or one that is for the
+    /// service itself could go on as long.
+    ///
+    /// Only what is passed on to a port has such a room, so no route of the service can
+    /// make its connection last.
+    pub fn lasts(&self, room: PortRequestRoom) {
+        self.becomes(room);
+        self.held().is_lasting = true;
     }
 
     /// There is no time to close the connection well: once it is dropped, what
@@ -348,6 +374,12 @@ impl Door {
         }
     }
 
+    /// Whether the most that an address can have is not for this request.
+    fn is_known(&self, request: &Request<Incoming>) -> bool {
+        let known = self.limits.known.as_ref();
+        known.is_some_and(|known| known(request))
+    }
+
     /// Whose request it is that came through a proxy. `None` if it is the
     /// proxy's own, as far as anybody can say, or if it does not count: systems
     /// are not kept out for what others at their address do, and `/connect` has
@@ -408,7 +440,8 @@ pub async fn serve(
 }
 
 /// Serves one connection. When `stopping` closes, or it has gone on for too
-/// long, it ends after the request that is running. This returns once it is
+/// long, it ends after the request that is running, however long that takes if it lasts:
+/// see [`Place::lasts`]. This returns once it is
 /// over or a WebSocket. Its socket has `place` for as long as it is there.
 async fn connection(
     stream: TcpStream,
@@ -429,6 +462,8 @@ async fn connection(
     // the socket is closed. Only the kernel can tell that from a slow link.
     #[cfg(target_os = "linux")]
     let _ = socket.set_tcp_user_timeout(Some(door.limits.unread));
+    let alive = TcpKeepalive::new().with_time(SILENT).with_interval(ASKS);
+    let _ = socket.set_tcp_keepalive(&alive);
     let Limits {
         header_timeout,
         longest,
@@ -448,10 +483,17 @@ async fn connection(
     // Whose place it has is kept beyond the answer, which the client may not
     // have read yet, to the next request.
     let service = service_fn(move |mut request: Request<Incoming>| {
+        if of_requests.held().is_lasting {
+            // Its last request was told so.
+            let refusal = close_after(ApiError::Forbidden.into_response());
+            return Either::Left(ready(Ok::<Response, _>(refusal)));
+        }
+        let is_known = door.is_known(&request);
         if client_address::is_trusted(peer.ip(), &door.limits.trusted) {
             // First, or it could be in its own way.
             of_requests.held().of_client = None;
-            if let Some(client) = door.client_of(peer.ip(), &request) {
+            let client = door.client_of(peer.ip(), &request);
+            if let Some(client) = client.filter(|_| !is_known) {
                 let Some(of_client) = door.client(client) else {
                     let refusal = ApiError::TooMany(Duration::from_secs(1));
                     return Either::Left(ready(Ok::<Response, _>(refusal.into_response())));
@@ -460,14 +502,24 @@ async fn connection(
             }
         } else {
             door.look_for_a_proxy(peer.ip(), request.headers());
+            if is_known {
+                of_requests.held().of_client = None;
+            }
         }
         request.extensions_mut().insert(Peer(peer));
         request.extensions_mut().insert(of_requests.clone());
         let (answer, of_requests) = (router.call(request), of_requests.clone());
-        Either::Right(answer.inspect_ok(move |answer| {
+        Either::Right(answer.map_ok(move |answer| {
+            let mut held = of_requests.held();
             // Now, since its handler may drop the socket at any moment.
             if answer.status() == StatusCode::SWITCHING_PROTOCOLS {
-                of_requests.held().is_websocket = true;
+                held.is_websocket = true;
+                return answer;
+            }
+            // One that is known counts for no address, so it must not stay either.
+            match held.is_lasting || is_known {
+                true => close_after(answer),
+                false => answer,
             }
         }))
     });
@@ -485,7 +537,18 @@ async fn connection(
         () = tokio::time::sleep(longest) => {}
     }
     connection.as_mut().graceful_shutdown();
-    let _ = tokio::time::timeout(longest, connection).await;
+    let rest = tokio::time::timeout(longest, connection.as_mut()).await;
+    if rest.is_err() && place.held().is_lasting {
+        // When the service stops, `serve` drops it after the grace.
+        let _ = connection.await;
+    }
+}
+
+/// Tells the client, and hyper, that this was the last request on the connection.
+fn close_after(mut answer: Response) -> Response {
+    let close = HeaderValue::from_static("close");
+    answer.headers_mut().insert(header::CONNECTION, close);
+    answer
 }
 
 /// Completes on SIGTERM or SIGINT. The handlers are in place as soon as this
