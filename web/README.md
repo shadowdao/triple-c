@@ -148,6 +148,7 @@ Setting both is an error, and an empty value counts as unset.
 | `TCW_EXTENSION_CHROMIUM_URL` | empty | Where people get [the browser extension](#the-browser-extension) for Chrome, Edge and other Chromium browsers: an `https` address. |
 | `TCW_EXTENSION_FIREFOX_URL` | empty | The same for Firefox. It may be the signed `.xpi` itself. |
 | `TCW_PUSH_HOSTS` | empty | Up to 4 more names of hosts, separated by commas, that [notifications](#an-app-and-notifications) may be sent to, for browsers with a push service of their own. |
+| `TCW_PORTS_DOMAIN` | empty | **Not complete yet: leave it empty.** The name, such as `triple-c.example.com`, below which programs that listen on ports of systems will get addresses of their own. So far nothing can be opened there. With it set, the service answers 401 at each name that a port could have (26 random characters, one level below), and 404 at all others below it, but for the public URL's, and `/connect` and `/mcp` for systems. |
 
 At least one of `TCW_ADMIN_GROUP` and `TCW_ADMIN_SUBJECT` must be set. Without
 `TCW_ALLOWED_GROUP` or `TCW_ALLOW_ALL_USERS=true`, only admins can sign in. **An allowed group

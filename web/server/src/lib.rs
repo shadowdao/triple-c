@@ -24,6 +24,7 @@ pub mod db;
 pub mod error;
 pub mod finishing;
 pub mod git_access;
+pub mod hosts;
 pub mod hub;
 pub mod injection;
 pub mod jobs;
@@ -180,7 +181,8 @@ impl AppState {
     }
 }
 
-/// The application: the routes of [`routes::table`] and nothing else.
+/// The application: the routes of [`routes::table`], for whoever calls the service by
+/// its name. See [`hosts`] for the rest.
 pub fn app(state: AppState) -> Router {
-    routes::router(state)
+    hosts::router(state.clone(), routes::router(state))
 }

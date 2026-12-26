@@ -11,6 +11,7 @@ use ipnet::IpNet;
 use url::Url;
 use zeroize::Zeroizing;
 
+use crate::hosts::PortsDomain;
 use crate::push::hosts;
 
 const REDACTED: &str = "<redacted>";
@@ -35,6 +36,8 @@ pub struct Config {
     pub extension_firefox_url: Option<Url>,
     /// Hosts that notifications may be sent to beside those of the browsers' makers.
     pub push_hosts: Vec<String>,
+    /// The name below which ports of systems have theirs. `None`: they have none.
+    pub ports_domain: Option<PortsDomain>,
 }
 
 pub struct OidcConfig {
@@ -71,6 +74,7 @@ impl fmt::Debug for Config {
                 &self.extension_firefox_url.as_ref().map(Url::as_str),
             )
             .field("push_hosts", &self.push_hosts)
+            .field("ports_domain", &self.ports_domain)
             .finish()
     }
 }
@@ -188,6 +192,11 @@ impl Config {
             })
             .collect::<Result<_, _>>()?;
 
+        let ports_domain = vars
+            .optional("TCW_PORTS_DOMAIN")?
+            .map(|given| PortsDomain::parse(&given, &public_url))
+            .transpose()?;
+
         let admin_group = vars.optional("TCW_ADMIN_GROUP")?;
         let admin_subject = vars.optional("TCW_ADMIN_SUBJECT")?;
         if admin_group.is_none() && admin_subject.is_none() {
@@ -218,6 +227,7 @@ impl Config {
             extension_chromium_url: vars.link("TCW_EXTENSION_CHROMIUM_URL")?,
             extension_firefox_url: vars.link("TCW_EXTENSION_FIREFOX_URL")?,
             push_hosts: push_hosts(vars.optional("TCW_PUSH_HOSTS")?)?,
+            ports_domain,
         })
     }
 }

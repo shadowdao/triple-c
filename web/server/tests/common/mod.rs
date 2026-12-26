@@ -103,10 +103,9 @@ pub async fn drop_test_db(pool: PgPool) {
     pool.close().await;
 }
 
-/// The service with `settings` on top of the usual ones; an empty value
-/// removes one.
-pub fn state_with(pool: PgPool, settings: &[(&str, &str)]) -> AppState {
-    let config = Config::from_vars(|name| {
+/// `settings` on top of the usual ones; an empty value removes one.
+pub fn config_with(settings: &[(&str, &str)]) -> Result<Config, String> {
+    Config::from_vars(|name| {
         if let Some((_, value)) = settings.iter().find(|(key, _)| *key == name) {
             return Some(value.to_string());
         }
@@ -122,7 +121,11 @@ pub fn state_with(pool: PgPool, settings: &[(&str, &str)]) -> AppState {
         };
         Some(value.into())
     })
-    .expect("the test configuration is valid");
+}
+
+/// The service with the settings of [`config_with`].
+pub fn state_with(pool: PgPool, settings: &[(&str, &str)]) -> AppState {
+    let config = config_with(settings).expect("the test configuration is valid");
     let mut state = AppState::new(pool, config).expect("cannot set up the service");
     // No test sends anything to the push service of a browser's maker.
     state.push = push::to_nobody();
@@ -248,6 +251,8 @@ pub struct Client {
     pub token: Option<String>,
     /// The API token, instead of a session.
     pub api_token: Option<String>,
+    /// The `Host` that is named, if any.
+    pub host: Option<String>,
 }
 
 /// All areas, to change where that can be.
@@ -267,6 +272,7 @@ impl Client {
             router: router.clone(),
             token: None,
             api_token: None,
+            host: None,
         }
     }
 
@@ -293,6 +299,7 @@ impl Client {
             router: router.clone(),
             token: None,
             api_token: Some(value.expose().into()),
+            host: None,
         };
         (id, client)
     }
@@ -306,12 +313,16 @@ impl Client {
             router: router.clone(),
             token: Some(token.expose().into()),
             api_token: None,
+            host: None,
         }
     }
 
     /// A request with what proves who it is from. Only a browser names its origin.
     pub fn request(&self, method: Method, path: &str) -> Builder {
-        let request = Request::builder().method(method).uri(path);
+        let mut request = Request::builder().method(method).uri(path);
+        if let Some(host) = &self.host {
+            request = request.header(header::HOST, host);
+        }
         if let Some(token) = &self.api_token {
             return request.header(header::AUTHORIZATION, format!("Bearer {token}"));
         }

@@ -67,6 +67,17 @@ pub const SECRET_BODY: usize = (6 * 64 + 16) * 1024;
 /// reads settings, with instructions of the same length, or a note, which has half of it.
 pub const SET_UP_BODY: usize = (6 * 32 + 64) * 1024;
 
+/// Where systems dial in.
+const CONNECT: &str = "/connect";
+
+/// What `Strict-Transport-Security` says: a year.
+pub(crate) const ONLY_HTTPS: &str = "max-age=31536000";
+
+/// Whether systems and what runs on them ask for `path`, and never a browser.
+pub(crate) fn is_for_machines(path: &str) -> bool {
+    path == CONNECT || path == mcp::PATH
+}
+
 /// One method on one path.
 pub struct Route {
     /// The only method served, whatever else `handler` answers. GET includes
@@ -1036,7 +1047,7 @@ pub fn table() -> Vec<Route> {
         },
         route(
             Method::GET,
-            "/connect",
+            CONNECT,
             Access::Connector,
             get(connect::connect),
         ),
@@ -1187,12 +1198,20 @@ async fn security_headers(State(is_https): State<bool>, request: Request, next: 
     response
 }
 
-/// If the public URL is https and a trusted proxy says that a request reached
-/// it over plain HTTP, sends a GET or HEAD to the same place at the public URL
-/// and refuses anything else: what that carried has already been sent in the
-/// clear. The health check is answered all the same.
+/// Sends what came over plain HTTP to the public URL. The health check is answered all
+/// the same.
 async fn https_only(State(state): State<AppState>, request: Request, next: Next) -> Response {
-    let public_url = &state.config.public_url;
+    if !came_in_the_clear(&state, &request) || request.uri().path() == "/healthz" {
+        return next.run(request).await;
+    }
+    // Never the request's Host, which is the sender's to choose.
+    let base = state.config.public_url.as_str().trim_end_matches('/');
+    to_https(base, &request)
+}
+
+/// Whether the public URL is https and a trusted proxy says that the request reached it
+/// over plain HTTP.
+pub(crate) fn came_in_the_clear(state: &AppState, request: &Request) -> bool {
     let from_proxy = request.extensions().get().is_some_and(|Peer(peer)| {
         client_address::is_trusted(peer.ip(), &state.config.trusted_proxies)
     });
@@ -1203,18 +1222,19 @@ async fn https_only(State(state): State<AppState>, request: Request, next: Next)
         .iter()
         .flat_map(|value| value.as_bytes().split(|byte| *byte == b','))
         .any(|scheme| scheme.trim_ascii().eq_ignore_ascii_case(b"http"));
-    if !(is_secure(public_url) && from_proxy && is_plain) || request.uri().path() == "/healthz" {
-        return next.run(request).await;
-    }
+    is_secure(&state.config.public_url) && from_proxy && is_plain
+}
+
+/// Sends a GET or HEAD that came over plain HTTP to the same place at `origin`, and
+/// refuses anything else: what that carried has already been sent in the clear.
+pub(crate) fn to_https(origin: &str, request: &Request) -> Response {
     if !matches!(*request.method(), Method::GET | Method::HEAD) {
         return ApiError::Forbidden.into_response();
     }
-    // Never the request's Host, which is the sender's to choose. Anything but
-    // a path could, put after the host, become part of it.
+    // Anything but a path could, put after the host, become part of it.
     let path = request.uri().path_and_query().map(|path| path.as_str());
     let path = path.filter(|path| path.starts_with('/')).unwrap_or("/");
-    let base = public_url.as_str().trim_end_matches('/');
-    Redirect::permanent(&format!("{base}{path}")).into_response()
+    Redirect::permanent(&format!("{origin}{path}")).into_response()
 }
 
 /// Logs, once in every `period`, how many of `what` there were in it, if there
