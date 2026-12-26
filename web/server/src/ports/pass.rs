@@ -159,7 +159,9 @@ impl Problem {
         match is_page {
             true => {
                 let page = include_str!("../../static/port-problem.html");
-                (status, again, Html(page.replace("TEXT", text))).into_response()
+                let (first, rest) = text.split_at(1);
+                let sentence = format!("{}{rest}.", first.to_uppercase());
+                (status, again, Html(page.replace("TEXT", &sentence))).into_response()
             }
             false => (status, again, text).into_response(),
         }

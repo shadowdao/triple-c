@@ -1607,7 +1607,14 @@ async fn what_goes_wrong_is_said() {
             assert_eq!(reply.status.as_u16(), status, "{}", reply.text());
             let given = reply.headers[header::CONTENT_TYPE].to_str().unwrap();
             assert!(given.starts_with(kind), "{given}");
-            assert!(reply.text().contains(says), "{}", reply.text());
+            let text = reply.text().to_lowercase();
+            assert!(text.contains(&says.to_lowercase()), "{}", reply.text());
+            // On a page it is a sentence.
+            let text = reply.text().split("<p>").nth(1);
+            let is_sentence = text.is_some_and(|text| {
+                text.starts_with(|c: char| c.is_ascii_uppercase()) && text.contains(".</p>")
+            });
+            assert_eq!(is_sentence, kind == "text/html", "{}", reply.text());
             assert!(!reply.text().contains("<script"));
             assert_eq!(reply.headers[header::CACHE_CONTROL], "no-store");
             let policy = reply.headers[header::CONTENT_SECURITY_POLICY].to_str();
