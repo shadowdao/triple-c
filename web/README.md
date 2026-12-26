@@ -2329,6 +2329,41 @@ line get the older source and run `docker compose up -d --build`. The older imag
 it does not start on a database that the newer version has changed. What was saved since the backup is
 lost. The newer version can be started on the restored database at any time, and changes it again.
 
+**To go back to the version from before snapshots**, no backup is needed, as long as no later version has
+changed the database. First delete all snapshots on the page, and wait until that is done: the older version
+cannot, and does not rebuild systems that have some. Then stop the service (`docker compose stop web`), and
+save this as `before-snapshots.sql`:
+
+```sql
+BEGIN;
+DO $$ BEGIN
+    IF EXISTS (SELECT FROM snapshots)
+        OR EXISTS (SELECT FROM machines WHERE restore_unfinished)
+        OR EXISTS (SELECT FROM jobs WHERE state = 'waiting'
+                   AND kind IN ('snapshot', 'restore', 'drop_snapshot'))
+    THEN RAISE EXCEPTION 'there are still snapshots, or work on them: finish that first';
+    END IF;
+END $$;
+DELETE FROM jobs WHERE kind IN ('snapshot', 'restore', 'drop_snapshot');
+ALTER TABLE jobs DROP CONSTRAINT jobs_kind_check;
+ALTER TABLE jobs ADD CONSTRAINT jobs_kind_check
+    CHECK (kind IN ('create', 'start', 'stop', 'rebuild', 'delete', 'setup'));
+ALTER TABLE machines DROP COLUMN restore_unfinished, DROP COLUMN seen_lock;
+ALTER TABLE limits DROP COLUMN max_snapshots;
+ALTER TABLE group_limits DROP COLUMN max_snapshots;
+DROP TABLE snapshots;
+DELETE FROM _sqlx_migrations WHERE version = 21;
+COMMIT;
+```
+
+```sh
+docker compose exec -T db psql -v ON_ERROR_STOP=1 -U tcw -d tcw < before-snapshots.sql
+```
+
+If a snapshot, a system that did not come back whole, or unfinished work is there, it says so and changes
+nothing. After it, get the older source and run `docker compose up -d --build`. The right `VM.Snapshot` may
+stay. How many snapshots were allowed is forgotten.
+
 **Never run a second service on a copy of the database**, such as to try out a backup while the first
 one runs. Both would believe that the same VMs are theirs: each starts, stops and deletes them, and both
 give the same VMIDs and addresses to new ones. To look into a backup, restore it into a database without

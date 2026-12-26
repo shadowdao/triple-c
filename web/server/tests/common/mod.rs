@@ -104,6 +104,17 @@ pub async fn drop_test_db(pool: PgPool) {
     pool.close().await;
 }
 
+/// The SQL of the README that takes back migration 21.
+pub fn before_snapshots() -> String {
+    let readme = concat!(env!("CARGO_MANIFEST_DIR"), "/../README.md");
+    let readme = std::fs::read_to_string(readme).unwrap();
+    let begin = "save this as `before-snapshots.sql`:\n\n```sql\n";
+    let (_, sql) = readme
+        .split_once(begin)
+        .expect("the README has no such SQL");
+    sql.split_once("```").unwrap().0.into()
+}
+
 /// `settings` on top of the usual ones; an empty value removes one.
 pub fn config_with(settings: &[(&str, &str)]) -> Result<Config, String> {
     Config::from_vars(|name| {
