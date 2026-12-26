@@ -118,6 +118,8 @@ pub struct AppState {
     pub seen: Arc<reconcile::Results>,
     /// How the agents in the terminals are doing. Never in the database.
     pub reports: Arc<reports::Reports>,
+    /// Asks AWS for temporary credentials.
+    pub sts: Arc<aws::Sts>,
     /// Tells people of it on their devices.
     pub push: Arc<push::Push>,
     /// Cancelled when the service stops. Every WebSocket must then close with
@@ -132,6 +134,7 @@ impl AppState {
     pub fn new(pool: PgPool, config: config::Config) -> Result<AppState> {
         let sealer = Arc::new(crypto::Sealer::new(&config.master_key));
         let push = Arc::new(push::Push::new(config.push_hosts.clone())?);
+        let sts = Arc::new(aws::Sts::new(None)?);
         Ok(AppState {
             secrets: secrets::DbSecretStore::new(pool.clone(), sealer.clone()),
             sealer,
@@ -166,6 +169,7 @@ impl AppState {
             wake_leftovers: Arc::default(),
             seen: Arc::default(),
             reports: Arc::default(),
+            sts,
             push,
             stopping: CancellationToken::new(),
             sockets: TaskTracker::new(),

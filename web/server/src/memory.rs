@@ -16,6 +16,7 @@ use tokio::time::Instant;
 use triple_c_mux::MAX_MESSAGE;
 use uuid::Uuid;
 
+use crate::aws::{CALL, MOST_CALLS};
 use crate::hub::{MOST_CONNECTIONS, MOST_STREAMS, MOST_TERMINALS};
 use crate::push::{MOST_SENT, SENT, WAITING};
 use crate::reports::{JUST_OPENED, KEPT, LOOK, MOST_KEPT, MOST_LOOKS};
@@ -70,6 +71,11 @@ const _: () = assert!(PLAIN >= 3 * HTTP_BUFFER + 32 * KIB);
 /// The largest answer to a request, as an estimate. A list of secrets could be
 /// larger and is sent in pieces: see `routes/secrets.rs`.
 const ANSWER: usize = 512 * KIB;
+// Whoever needs credentials of AWS gets an answer of a few KiB, and not before AWS has answered.
+const _: () = assert!(
+    CALL <= ANSWER,
+    "asking AWS may take more than the answer to a request has"
+);
 
 /// How much of request bodies there can be in all, counted by the most that
 /// each may have, from before the first byte is read to the answer.
@@ -158,7 +164,8 @@ const fn fragmentation(heap: usize) -> usize {
 }
 /// What the kernel holds for the network. It counts too.
 const SOCKETS: usize =
-    (MOST_CONNECTIONS + MOST_TERMINALS + MOST_PLAIN + MORE_FROM_HERE + MOST_SENT) * SOCKET;
+    (MOST_CONNECTIONS + MOST_TERMINALS + MOST_PLAIN + MORE_FROM_HERE + MOST_SENT + MOST_CALLS)
+        * SOCKET;
 
 /// All of it without addresses for ports.
 const WITHOUT_PORTS: usize = HEAP + fragmentation(HEAP) + SOCKETS + REST;
@@ -443,6 +450,7 @@ mod tests {
             + MOST_PLAIN
             + MORE_FROM_HERE
             + MOST_SENT
+            + MOST_CALLS
             + MOST_PORT_REQUESTS;
         let bodies = MOST_OF_BODIES + MOST_OF_BODIES_OF_NOBODY;
         // What each row begins with, how many of it there can be, how much each takes if

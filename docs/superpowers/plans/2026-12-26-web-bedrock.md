@@ -109,7 +109,7 @@ pub fn session_policy(region: &Region, models: &[Model]) -> String;
 pub(super) fn authorization(request: &ToSign<'_>, by: &Signer<'_>, at: DateTime<Utc>) -> String;
 
 // aws/sts.rs
-pub struct Sts { … }                                // one client, 8 places
+pub struct Sts { … }                                // one client, 4 places
 pub enum Way<'a> {
     Key(&'a AccessKey),                             // GetFederationToken
     KeyAndRole(&'a AccessKey, &'a RoleArn),
@@ -135,7 +135,7 @@ pub async fn may_use(pool: &PgPool, owner: Uuid, backend: Uuid, now: DateTime<Ut
 pub async fn issue(state: &AppState, by: &Asking, backend: &Usable, now: DateTime<Utc>) -> Result<Arc<Session>, Problem>;
 /// Who asks: the terminal's credential by its hash, and the owner.
 pub struct Asking { hash: [u8; 32], owner: Uuid }
-/// `AppState.sessions`: at most 512, each at most 8 KiB, the oldest make room.
+/// `AppState.sessions`: at most 400, each at most 4 KiB, the oldest make room.
 pub struct Sessions { … }
 /// Right before a terminal starts, as `notes::give`: asks once, keeps what it got for
 /// the first request of the terminal, and adds the terminal's credential.
@@ -197,11 +197,11 @@ Until task 5 a terminal with such a backend gets `Backend::Gone` with "Bedrock i
 - `tests/db.rs`: the way back above, on a database with backends of each kind and credentials of both sorts; the others are as before; the migration can be applied again. The constraint refuses each wrong row by itself.
 - `a_terminal_can_have_a_credential_of_each_sort` (`tests/db.rs`): one for the memory and one for a backend; a second of either is refused; after the way back a second one of any sort is.
 
-### 2. [ ] STS and the session policy
+### 2. [x] STS and the session policy
 
-**Files:** `src/aws/{sign,sts,policy}.rs` (new), `src/aws.rs`, `src/lib.rs` (`AppState.sts`), `src/memory.rs`, `Cargo.toml`, the three lock files, `tests/common/aws.rs` (new), `tests/aws.rs` (new).
+**Files:** `src/aws/{sign,sts,policy}.rs` (new), `src/aws.rs`, `src/lib.rs` (`AppState.sts`), `src/memory.rs`, `Cargo.toml`, the three lock files, `tests/common/aws.rs` (new), `tests/aws.rs` (new), `tests/aws_log.rs` (new), `web/README.md` (the table under "Memory").
 
-One `reqwest` client like that of `push/client.rs`: https only, no proxy, no redirects, no pool. 5 seconds each, a second try after no answer or a 5xx, never after a 4xx. Answers up to 64 KiB. Of the XML only the text between known tags is taken; a missing one is `Other`. `ends` comes from the answer. `memory.rs` counts the 8 places.
+One `reqwest` client like that of `push/client.rs`: https only, no proxy, no redirects, no pool. 5 seconds each, a second try after no answer or a 5xx, never after a 4xx. Answers up to 64 KiB. Of the XML only the text between known tags is taken; a missing one is `Other`. `ends` comes from the answer. `memory.rs` counts the sockets of the 4 places, and shows that the rest of a call is no more than the answer of the request that needs it.
 
 The fake STS checks the signature **by computing it itself**, in code of its own that shares nothing with `sign.rs`. It keeps each call's parameters, and can answer with each error code, slowly, not at all, with a cut or too long body.
 
@@ -212,7 +212,7 @@ The fake STS checks the signature **by computing it itself**, in code of its own
 - `the_longest_policy_fits`: both models as long as `Model::parse` allows, of each form, in GovCloud.
 - `each_refusal_has_its_sentence`: the table of the spec, section 9. An unknown code gives `Other`.
 - `a_wrong_clock_is_no_wrong_key`: `SignatureDoesNotMatch` with each of the two messages in AWS's own form, against the same code with its usual message.
-- `a_second_try_only_without_an_answer`, `an_answer_that_is_too_long_is_none`, `no_more_than_eight_at_a_time`.
+- `a_second_try_only_without_an_answer`, `an_answer_that_is_too_long_is_none`, `no_more_than_four_at_a_time`, `who_gets_no_place_is_told_so`.
 - `nothing_of_it_is_in_a_log`: key, secret, token and `Authorization` for each refusal, also in `Debug` of every type.
 
 ### 3. [ ] The service's own identity
@@ -229,7 +229,7 @@ Asked for only by `Way::OwnAndRole`. With the ECS variable only ECS is asked, ot
 
 ### 4. [ ] Credentials for a terminal
 
-**Files:** `src/auth/{mod,terminal}.rs`, `src/bedrock.rs` (new: `may_use`, `issue`, `Sessions`), `src/memory.rs` (4 MiB for the kept ones), `src/routes/{mod,limit}.rs`, `src/routes/aws.rs` (new), `src/platforms.rs` (`memory_url` becomes a use of one function for both paths), `src/lib.rs`, `tests/bedrock.rs` (new), `tests/{access,mcp,notes_start}.rs`.
+**Files:** `src/auth/{mod,terminal}.rs`, `src/bedrock.rs` (new: `may_use`, `issue`, `Sessions`), `src/memory.rs` (400 times 4 KiB for the kept ones; without ports there are 2.4 MiB left), `src/routes/{mod,limit}.rs`, `src/routes/aws.rs` (new), `src/platforms.rs` (`memory_url` becomes a use of one function for both paths), `src/lib.rs`, `tests/bedrock.rs` (new), `tests/{access,mcp,notes_start}.rs`.
 
 `terminal::create` takes the backend, and the prefix follows from it. The one query of `find` stays; for the memory it adds `backend_id IS NULL`, for this route `IS NOT NULL`. All `withdraw…` and `prune` stay as they are and cover both. The new route has an `AgentLimit` of its own, does not go through `mcp::enter`, and counts among `is_for_machines`. 120 requests a minute for one terminal, 60 requests to STS a minute for one person. The log line: terminal, system, `AccessKeyId`, end.
 
@@ -239,10 +239,10 @@ Asked for only by `Way::OwnAndRole`. With the ECS variable only ECS is asked, ot
 - `a_new_key_counts_for_a_terminal_that_is_open`, at once, although the old credentials are kept; a changed model is in the next policy.
 - `the_last_credentials_are_given_again`: 100 requests in a row lead to one at STS; with 29 minutes left there are new ones. **In each case of `it_ends_at_once` with kept credentials too**: none are given.
 - `who_asks_again_at_once_gets_new_ones`: a second request within a minute when the kept ones are older than a minute; not when they are younger.
-- `kept_credentials_are_for_one_terminal`: another terminal of the same person and backend gets its own. The 513th takes the place of the oldest.
+- `kept_credentials_are_for_one_terminal`: another terminal of the same person and backend gets its own. The 401st takes the place of the oldest.
 - `who_asks_too_often_waits`: one terminal after 120 requests, while another of the same person goes on; one person after 60 at STS over two systems, while another person goes on.
 - `a_terminal_with_memory_and_bedrock_has_both`: opened with the usual settings, both routes answer it; ended, neither does.
-- `no_connection_to_the_database_is_held_meanwhile`: 8 requests wait at a slow STS, and `/api/me` answers.
+- `no_connection_to_the_database_is_held_meanwhile`: 4 requests wait at a slow STS, and 8 for a place, and `/api/me` answers.
 - `aws_does_not_answer`: 503 with `Retry-After`; `wrong_key_at_aws`: 403; neither body says more than the other refusals here.
 
 ### 5. [ ] The terminal

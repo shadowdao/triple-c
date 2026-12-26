@@ -1,0 +1,368 @@
+//! AWS inside the test process: temporary credentials (STS). **It checks signatures by itself,
+//! with code of its own**, or both would make the same mistake.
+
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+
+use axum::body::{to_bytes, Body};
+use axum::http::{header, request::Parts, HeaderMap, Request, Response, StatusCode};
+use chrono::{NaiveDateTime, TimeDelta, Utc};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use tokio::sync::watch;
+use triple_c_web::aws::{AccessKey, Elsewhere, Region, Sts};
+
+use super::https::Https;
+
+pub const ID: &str = "AKIAFAKEFAKE1234";
+pub const SECRET: &str = "marker+not/a/real/secret=";
+/// What every secret that it gives out begins with, and every token.
+pub const GIVEN_SECRET: &str = "markergivensecret";
+pub const GIVEN_TOKEN: &str = "markergiventoken";
+
+pub fn key() -> AccessKey {
+    AccessKey::parse(&format!("{ID}:{SECRET}")).unwrap()
+}
+
+pub fn region(name: &str) -> Region {
+    Region::parse(name).unwrap()
+}
+
+/// What it was asked for.
+#[derive(Debug, Clone)]
+pub struct Call {
+    pub host: String,
+    pub signed_by: String,
+    pub parameters: BTreeMap<String, String>,
+}
+
+impl Call {
+    pub fn is(&self, name: &str, value: &str) {
+        assert_eq!(self.parameters[name], value, "{name}");
+    }
+
+    pub fn policy(&self) -> Value {
+        serde_json::from_str(&self.parameters["Policy"]).unwrap()
+    }
+}
+
+/// What the next call gets, whoever asks.
+pub enum Answer {
+    /// `code` and `message` as AWS writes them.
+    No(u16, &'static str, String),
+    Text(u16, String),
+    /// The connection ends in the middle.
+    Cut,
+    /// Nothing, until the client gives up.
+    Never,
+}
+
+struct Known {
+    secret: String,
+    token: Option<String>,
+}
+
+#[derive(Default)]
+struct Inside {
+    keys: HashMap<String, Known>,
+    calls: Vec<Call>,
+    next: VecDeque<Answer>,
+    /// By how much its clock is ahead.
+    ahead: TimeDelta,
+    given: usize,
+    at_once: usize,
+    most_at_once: usize,
+}
+
+#[derive(Clone)]
+pub struct Aws {
+    inside: Arc<Mutex<Inside>>,
+    held: watch::Sender<bool>,
+    port: u16,
+    ca: String,
+}
+
+impl Aws {
+    pub async fn start() -> Aws {
+        let hosts = ["eu-central-1", "us-east-1", "us-gov-west-1"];
+        let hosts = hosts.map(|region| format!("sts.{region}.amazonaws.com"));
+        let https = Https::listen_as(&hosts.each_ref().map(String::as_str)).await;
+        let aws = Aws {
+            inside: Arc::default(),
+            held: watch::Sender::new(false),
+            port: https.url.port().unwrap(),
+            ca: https.ca.clone(),
+        };
+        aws.knows(ID, SECRET, None);
+        let this = aws.clone();
+        https.serve(
+            || false,
+            move |request: Request<_>| {
+                let this = this.clone();
+                async move {
+                    let (parts, body) = request.into_parts();
+                    let body = to_bytes(Body::new(body), 1 << 20).await.unwrap();
+                    this.answer(parts, String::from_utf8(body.to_vec()).unwrap())
+                        .await
+                }
+            },
+        );
+        aws
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Inside> {
+        self.inside.lock().unwrap()
+    }
+
+    /// Asks this one for whatever region is meant.
+    pub fn sts(&self, limit: Duration) -> Sts {
+        Sts::new(Some(self.elsewhere(limit))).unwrap()
+    }
+
+    pub fn elsewhere(&self, limit: Duration) -> Elsewhere {
+        Elsewhere {
+            address: ([127, 0, 0, 1], self.port).into(),
+            ca: self.ca.clone(),
+            limit,
+        }
+    }
+
+    pub fn knows(&self, id: &str, secret: &str, token: Option<&str>) {
+        let known = Known {
+            secret: secret.into(),
+            token: token.map(Into::into),
+        };
+        self.lock().keys.insert(id.into(), known);
+    }
+
+    pub fn next(&self, answers: impl IntoIterator<Item = Answer>) {
+        self.lock().next.extend(answers);
+    }
+
+    /// Whatever the last test left is gone, and so are the calls until now.
+    pub fn calls(&self) -> Vec<Call> {
+        std::mem::take(&mut self.lock().calls)
+    }
+
+    pub fn set_ahead(&self, by: TimeDelta) {
+        self.lock().ahead = by;
+    }
+
+    /// Answers nobody until it is let go.
+    pub fn hold(&self, is_held: bool) {
+        self.held.send_replace(is_held);
+    }
+
+    /// How many ask at the moment, and the most there ever were.
+    pub fn at_once(&self) -> (usize, usize) {
+        let inside = self.lock();
+        (inside.at_once, inside.most_at_once)
+    }
+
+    async fn answer(&self, parts: Parts, body: String) -> std::io::Result<Response<Body>> {
+        {
+            let mut inside = self.lock();
+            inside.at_once += 1;
+            inside.most_at_once = inside.most_at_once.max(inside.at_once);
+        }
+        let _ = self.held.subscribe().wait_for(|held| !held).await;
+        let answer = self.decide(&parts, &body);
+        if matches!(answer, Answer::Never) {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        }
+        self.lock().at_once -= 1;
+        let (status, text) = match answer {
+            Answer::Text(status, text) => (status, text),
+            Answer::No(status, code, message) => (
+                status,
+                format!(
+                    "<ErrorResponse xmlns=\"https://sts.amazonaws.com/doc/2011-06-15/\">\n  \
+                     <Error>\n    <Type>Sender</Type>\n    <Code>{code}</Code>\n    \
+                     <Message>{message}</Message>\n  </Error>\n  <RequestId>fake</RequestId>\n\
+                     </ErrorResponse>\n"
+                ),
+            ),
+            Answer::Cut | Answer::Never => {
+                let parts = [
+                    Ok("<GetFederationTokenResponse>".to_owned()),
+                    Err(std::io::Error::other("cut")),
+                ];
+                let body = Body::from_stream(futures_util::stream::iter(parts));
+                return Ok(Response::new(body));
+            }
+        };
+        let answer = Response::builder().status(StatusCode::from_u16(status).unwrap());
+        Ok(answer.body(text.into()).unwrap())
+    }
+
+    fn decide(&self, parts: &Parts, body: &str) -> Answer {
+        let mut inside = self.lock();
+        let host = parts.headers[header::HOST].to_str().unwrap().to_owned();
+        let parameters: BTreeMap<String, String> = url::form_urlencoded::parse(body.as_bytes())
+            .into_owned()
+            .collect();
+        let authorization = parts.headers[header::AUTHORIZATION].to_str().unwrap();
+        let (_, id) = authorization.split_once("Credential=").unwrap();
+        let id = id.split('/').next().unwrap().to_owned();
+        inside.calls.push(Call {
+            host: host.clone(),
+            signed_by: id.clone(),
+            parameters: parameters.clone(),
+        });
+        if let Some(answer) = inside.next.pop_front() {
+            return answer;
+        }
+        let no = |status, code, message: &str| Answer::No(status, code, message.into());
+        let Some(known) = inside.keys.get(&id) else {
+            return no(
+                403,
+                "InvalidClientTokenId",
+                "The security token included in the request is invalid.",
+            );
+        };
+        let token = parts.headers.get("x-amz-security-token");
+        if token.map(|token| token.to_str().unwrap()) != known.token.as_deref() {
+            return no(403, "InvalidClientTokenId", "The token is another one.");
+        }
+        let sent = parts.headers["x-amz-date"].to_str().unwrap();
+        let form = "%Y%m%dT%H%M%SZ";
+        let sent = NaiveDateTime::parse_from_str(sent, form).unwrap().and_utc();
+        let (now, most) = (Utc::now() + inside.ahead, TimeDelta::minutes(15));
+        let (said, here) = (sent.format(form), now.format(form));
+        // In AWS's own words: IAM User Guide, "Troubleshoot Signature Version 4".
+        if sent < now - most {
+            let until = (now - most).format(form);
+            let message =
+                format!("Signature expired: {said} is now earlier than {until} ({here} - 15 min.)");
+            return Answer::No(403, "SignatureDoesNotMatch", message);
+        }
+        if sent > now + most {
+            let from = (now + most).format(form);
+            let message = format!(
+                "Signature not yet current: {said} is still later than {from} ({here} + 15 min.)"
+            );
+            return Answer::No(403, "SignatureDoesNotMatch", message);
+        }
+        let region = host.split('.').nth(1).unwrap();
+        let expected = authorization_of(&parts.headers, body, &id, &known.secret, region);
+        if authorization != expected {
+            return no(
+                403,
+                "SignatureDoesNotMatch",
+                "The request signature we calculated does not match the signature you provided. \
+                 Check your AWS Secret Access Key and signing method.",
+            );
+        }
+        inside.given += 1;
+        let ends = Utc::now() + TimeDelta::seconds(parameters["DurationSeconds"].parse().unwrap());
+        let action = &parameters["Action"];
+        Answer::Text(
+            200,
+            format!(
+                "<{action}Response xmlns=\"https://sts.amazonaws.com/doc/2011-06-15/\">\n\
+                 <{action}Result>\n<Credentials>\n\
+                 <SessionToken>{GIVEN_TOKEN}{n}//+==</SessionToken>\n\
+                 <SecretAccessKey>{GIVEN_SECRET}{n}</SecretAccessKey>\n\
+                 <Expiration>{ends}</Expiration>\n\
+                 <AccessKeyId>ASIAFAKE{n}</AccessKeyId>\n\
+                 </Credentials>\n</{action}Result>\n</{action}Response>\n",
+                n = inside.given,
+                ends = ends.format("%Y-%m-%dT%H:%M:%SZ"),
+            ),
+        )
+    }
+}
+
+fn hash(bytes: &[u8]) -> String {
+    let hash = Sha256::digest(bytes);
+    hash.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// HMAC as RFC 2104 writes it down.
+fn mac(key: &[u8], text: &[u8]) -> Vec<u8> {
+    let mut block = [0; 64];
+    match key.len() > 64 {
+        true => block[..32].copy_from_slice(&Sha256::digest(key)),
+        false => block[..key.len()].copy_from_slice(key),
+    }
+    let inner = Sha256::digest([&block.map(|byte| byte ^ 0x36)[..], text].concat());
+    Sha256::digest([&block.map(|byte| byte ^ 0x5c)[..], &inner].concat()).to_vec()
+}
+
+/// The header that a request must have that was signed right. The headers that AWS needs are
+/// signed, whatever the request says was.
+fn authorization_of(
+    headers: &HeaderMap,
+    body: &str,
+    id: &str,
+    secret: &str,
+    region: &str,
+) -> String {
+    let of = |name: &str| headers[name].to_str().unwrap();
+    let mut names = vec!["content-type", "host", "x-amz-date"];
+    if headers.contains_key("x-amz-security-token") {
+        names.push("x-amz-security-token");
+    }
+    let lines: String = names
+        .iter()
+        .map(|name| format!("{name}:{}\n", of(name)))
+        .collect();
+    let names = names.join(";");
+    let request = format!("POST\n/\n\n{lines}\n{names}\n{}", hash(body.as_bytes()));
+    let time = of("x-amz-date");
+    let day = &time[..8];
+    let scope = format!("{day}/{region}/sts/aws4_request");
+    let text = format!(
+        "AWS4-HMAC-SHA256\n{time}\n{scope}\n{}",
+        hash(request.as_bytes())
+    );
+    let key = mac(format!("AWS4{secret}").as_bytes(), day.as_bytes());
+    let key = mac(&key, region.as_bytes());
+    let key = mac(&mac(&key, b"sts"), b"aws4_request");
+    let signature = mac(&key, text.as_bytes());
+    let signature: String = signature.iter().map(|byte| format!("{byte:02x}")).collect();
+    format!(
+        "AWS4-HMAC-SHA256 Credential={id}/{scope}, SignedHeaders={names}, Signature={signature}"
+    )
+}
+
+/// Whether a policy allows this, by the rules of AWS as far as this service uses them.
+/// `profile` is the inference profile that a request for a model comes through.
+pub fn allows(policy: &Value, action: &str, resource: &str, profile: Option<&str>) -> bool {
+    let list = |value: &Value| -> Vec<String> {
+        match value {
+            Value::String(one) => vec![one.clone()],
+            _ => serde_json::from_value(value.clone()).unwrap(),
+        }
+    };
+    let any = |value: &Value, wanted: &str| list(value).iter().any(|one| fits(one, wanted));
+    policy["Statement"].as_array().unwrap().iter().any(|one| {
+        let known = ["Effect", "Action", "Resource", "Condition"];
+        let one = one.as_object().unwrap();
+        assert!(
+            one.keys().all(|key| known.contains(&key.as_str())),
+            "{one:?}"
+        );
+        assert_eq!(one["Effect"], "Allow");
+        let holds = one.get("Condition").is_none_or(|condition| {
+            let profiles = &condition["ArnLike"]["bedrock:InferenceProfileArn"];
+            assert_eq!(
+                condition,
+                &serde_json::json!({ "ArnLike": { "bedrock:InferenceProfileArn": profiles } })
+            );
+            profile.is_some_and(|profile| any(profiles, profile))
+        });
+        holds && any(&one["Action"], action) && any(&one["Resource"], resource)
+    })
+}
+
+/// `*` is any text, also none.
+fn fits(pattern: &str, text: &str) -> bool {
+    match pattern.split_once('*') {
+        None => pattern == text,
+        Some((begin, rest)) => text.strip_prefix(begin).is_some_and(|text| {
+            (0..=text.len()).any(|at| text.is_char_boundary(at) && fits(rest, &text[at..]))
+        }),
+    }
+}

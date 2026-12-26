@@ -1234,10 +1234,10 @@ hostile one can make it hold as much as it allows. What it allows is bounded for
 | Streams to programs on ports | 64 | 1408 KiB: 960 for the stream, 448 for its WebSocket, its pipes, both sides of HTTP and the head of the answer | 88 MiB |
 | What is remembered of who may see ports | 200 cookies, and wrong ones | 11 KiB, with the names of 64 other cookies | 4 MiB |
 | Reserve for fragmentation | | a quarter of all the above | 365 MiB |
-| What the kernel holds for the connections of systems, attached terminals, push services, requests to ports and all others | 1044 | 320 KiB: 192 to send, 128 received | 326 MiB |
-| Answers to other requests | 128 | 512 KiB, an estimate. A list of secrets can be larger, and is read and sent in parts | 64 MiB |
+| What the kernel holds for the connections of systems, attached terminals, push services, AWS, requests to ports and all others | 1048 | 320 KiB: 192 to send, 128 received | 328 MiB |
+| Answers to other requests | 128 | 512 KiB, an estimate. A list of secrets can be larger, and is read and sent in parts. For the few that need access to AWS first, asking for it is in this | 64 MiB |
 | The program itself and its jobs | | an estimate | 64 MiB |
-| **All** | | | **2280 MiB** |
+| **All** | | | **2282 MiB** |
 
 That is below the 2304 MiB to which `compose.example.yml` limits the service. **236 MiB of it are for
 [ports](#web-ports)**: without `TCW_PORTS_DOMAIN` nothing takes them, and `mem_limit: 2g`, which the example

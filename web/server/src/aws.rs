@@ -4,9 +4,16 @@
 //! **No request, row or variable names a host**: each is made of a [`Region`], which is
 //! checked, or is a constant.
 
+mod policy;
+mod sign;
+mod sts;
+
 use std::fmt;
 
 use zeroize::Zeroizing;
+
+pub use policy::{session_policy, MOST as MOST_POLICY};
+pub use sts::{Elsewhere, Refusal, Session, Sts, Way, CALL, MOST_CALLS};
 
 /// The most characters of a model's name. A session policy has room for only 2,048 with two of
 /// them, and says each twice.
@@ -95,10 +102,6 @@ fn is_account(text: &str) -> bool {
 #[derive(Clone)]
 pub struct AccessKey {
     pub id: String,
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "signing comes with the next step")
-    )]
     secret: Zeroizing<String>,
 }
 

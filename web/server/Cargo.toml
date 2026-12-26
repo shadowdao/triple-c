@@ -29,6 +29,8 @@ futures-util = { version = "0.3", default-features = false, features = ["sink", 
 getrandom = "0.4"
 # Notifications in a browser: see `src/push/crypt.rs`.
 hkdf = "0.13"
+# Signs requests to AWS: see `src/aws/sign.rs`.
+hmac = "0.13"
 http-body-util = "0.1"
 # What axum serves with, for the time limit that axum::serve does not have; and
 # the client for a system's agent.
