@@ -271,6 +271,9 @@ pub async fn end(
     state
         .activity_limit
         .change(user.id, Instant::now().into_std())?;
+    // Whatever the system answers, and if it is not connected: whoever has got into it
+    // could see to that.
+    auth::terminal::ended(&state.pool, system.id, terminal).await;
     let agent = state.hub.agent(system.id)?;
     let found = terminals::find(&agent, terminal).await?;
     let kind = found.ok_or(ApiError::NotFound)?;
@@ -278,7 +281,7 @@ pub async fn end(
         let (actor, system) = authorize(&state, &user, system.id).await?;
         let ended = terminals::end(&agent, terminal).await;
         if ended.is_ok() {
-            gone(&state, system.id, terminal).await;
+            state.reports.closed(system.id, terminal);
         }
         let result = match ended {
             Ok(true) => Outcome::Ok,
@@ -295,12 +298,6 @@ pub async fn end(
         Ok(StatusCode::NO_CONTENT)
     })
     .await
-}
-
-/// What there is to do once a terminal has ended.
-async fn gone(state: &AppState, system: SystemId, terminal: TerminalId) {
-    state.reports.closed(system, terminal);
-    auth::terminal::ended(&state.pool, system, terminal).await;
 }
 
 /// Does `what` to its end, even if the client hangs up meanwhile: otherwise
@@ -556,11 +553,18 @@ impl Wanted<'_> {
         }
     }
 
+    /// tmux says so too when it fails for another reason, for want of memory for example.
+    /// So the credential of the terminal stays until the next look at the system, which
+    /// tells the two apart.
+    fn seems_gone(&self) {
+        self.state.reports.closed(self.system, self.terminal);
+    }
+
     /// Attaches to the terminal, if it is there.
     async fn open(&self, agent: &AgentClient, room: TerminalRoom) -> Result<Attached, ApiError> {
         let found = terminals::find(agent, self.terminal).await?;
         let Some(kind) = found else {
-            gone(self.state, self.system, self.terminal).await;
+            self.seems_gone();
             return Err(ApiError::NotFound);
         };
         let (actor, system) = authorize(self.state, self.user, self.system).await?;
@@ -609,7 +613,7 @@ impl Wanted<'_> {
             let end = match terminals::find(&agent, self.terminal).await {
                 Ok(None) => {
                     // Whoever is attached is told.
-                    gone(self.state, self.system, self.terminal).await;
+                    self.seems_gone();
                     Ok(code)
                 }
                 Ok(Some(_)) => Err(DETACHED),

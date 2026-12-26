@@ -65,7 +65,7 @@ The service starts `claude` itself, so nobody sets anything up:
 - Claude Code's own memory stays as it is, for what concerns one system.
 
 **The setting "Shared memory"** is `off`, `read` or `write`, for everybody, a user or a system, and an admin can enforce it, like the others. It is `write` if nobody chose (mine): nothing leaves a person's own notes by itself.
-A change counts at once, also in open terminals. Only one that was opened while it was `off` has no memory until it is opened anew.
+A change counts at once, also in open terminals; a note that is just being saved at that moment can still be. Only one that was opened while it was `off` has no memory until it is opened anew.
 
 A terminal opens without memory, and says why, if
 - the system has `/etc/claude-code/managed-mcp.json`: Claude Code would refuse to start with an additional server,
@@ -73,6 +73,9 @@ A terminal opens without memory, and says why, if
 - the system does not say whether it has that file.
 
 Shells, and a `claude` typed in one, have no memory. The README says so.
+
+**The credential ends** at once when somebody ends the terminal, whether its system answers or not. If the terminal ends by itself, the next look at the system withdraws it: an attempt to attach that fails proves nothing, since tmux
+also fails for want of memory. Accepted: a terminal whose tmux session somebody renames counts as gone, and a machine that Proxmox suspended to disk counts as turned off. Their Claude has no memory any more; a new terminal does.
 
 ## Tools
 

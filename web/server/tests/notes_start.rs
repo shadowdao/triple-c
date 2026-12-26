@@ -6,6 +6,9 @@ use std::time::Duration;
 use axum::http::{Method, StatusCode};
 use serde_json::{json, Value};
 use sqlx::PgPool;
+use tokio::task::JoinHandle;
+use triple_c_web::machines::Power;
+use triple_c_web::reconcile;
 use triple_c_web::reports::{self, ReportTiming};
 use triple_c_web::settings::Values;
 use triple_c_web::systems::SystemId;
@@ -19,6 +22,7 @@ use common::machine::soon;
 use common::managed::{does, done, until_shown, Does};
 use common::notes::Agent;
 use common::terminals::{Fake, Setup};
+use common::{add_user, Client};
 
 const VARIABLE: &str = "TRIPLE_C_MEMORY_TOKEN=";
 
@@ -234,7 +238,14 @@ async fn a_machine_is_given_the_address_that_it_calls_itself() {
     assert!(problem.contains("private authority"), "{problem}");
     assert_eq!(credential(&site.setup.fake, id_of(&opened)), None);
 
-    // What is turned off has no terminals. This one also had one that is young.
+    // What is seen running keeps them. What is turned off has no terminals; this one
+    // also had one that is young.
+    sqlx::query("UPDATE machines SET power = NULL")
+        .execute(site.pool())
+        .await
+        .unwrap();
+    reconcile::once(site.state()).await;
+    assert_eq!(site.row(system).await.power, Some(Power::Running));
     assert_eq!(with_credentials(site.pool()).await, terminals);
     assert_eq!(does(&site, Does::Stop, system).await, done());
     assert!(with_credentials(site.pool()).await.is_empty());
@@ -284,7 +295,7 @@ async fn a_terminal_that_does_not_start_leaves_no_credential() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_credential_ends_with_its_terminal() {
-    let setup = Setup::new().await;
+    let (setup, looks) = with_looks().await;
     let ann = setup.ann().await;
     let mut all = Vec::new();
     for _ in 0..4 {
@@ -306,7 +317,9 @@ async fn a_credential_ends_with_its_terminal() {
     let refused = agents[0].ask("ping", json!({})).await;
     assert_eq!(refused.status, StatusCode::UNAUTHORIZED);
 
-    // It ends while somebody looks, and before somebody comes to look.
+    // It ends while somebody watches, and before somebody comes to do so. Then the
+    // next look finds out.
+    old(&setup.pool, &[exits, gone, stays]).await;
     let mut browser = setup.attached(exits).await;
     kill(&setup.fake, exits);
     browser.closed().await;
@@ -317,6 +330,76 @@ async fn a_credential_ends_with_its_terminal() {
     until_with_credentials(&setup.pool, &[stays]).await;
     let served = agents[3].ask("ping", json!({})).await;
     assert_eq!(served.status, StatusCode::OK);
+    setup.state.stopping.cancel();
+    soon(looks).await.unwrap();
+    setup.finish().await;
+}
+
+/// tmux can also fail for want of memory or files, while the terminal goes on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_terminal_that_cannot_be_asked_for_a_moment_keeps_its_credential() {
+    let (setup, looks) = with_looks().await;
+    let ann = setup.ann().await;
+    let terminal = id_of(&open(&setup, setup.system, "claude").await);
+    let agent = agent(&setup, &setup.fake, setup.system, terminal);
+    old(&setup.pool, &[terminal]).await;
+    // Once as a page attaches, and once as what it was attached to ends.
+    for detaches in [false, true] {
+        let mut browser = match detaches {
+            false => {
+                setup.fake.tmux().broken = Some("display-message");
+                let path = setup.attach_path(terminal);
+                setup.open(&ann, &path).await.unwrap()
+            }
+            true => {
+                let browser = setup.attached(terminal).await;
+                common::machine::until(|| setup.fake.clients(terminal) == Some(1)).await;
+                setup.fake.tmux().broken = Some("display-message");
+                setup.fake.detach(terminal);
+                browser
+            }
+        };
+        browser.closed().await;
+        setup.fake.tmux().broken = None;
+        looked(&setup.fake).await;
+        let served = agent.ask("ping", json!({})).await;
+        assert_eq!(served.status, StatusCode::OK, "{detaches}");
+    }
+    setup.state.stopping.cancel();
+    soon(looks).await.unwrap();
+    setup.finish().await;
+}
+
+/// Whoever has got into a system could keep it from answering.
+#[tokio::test(flavor = "multi_thread")]
+async fn whoever_ends_a_terminal_withdraws_its_credential_whatever_the_system_says() {
+    let mut setup = Setup::new().await;
+    let (ann, bob) = (setup.ann().await, {
+        let bob = add_user(&setup.pool, "bob", false, &[]).await;
+        setup.client(bob).await
+    });
+    let mut all = Vec::new();
+    for _ in 0..3 {
+        all.push(id_of(&open(&setup, setup.system, "claude").await));
+    }
+    let end = async |client: &Client, terminal: Uuid| {
+        let path = format!("{}/{terminal}", setup.path());
+        client.send(Method::DELETE, &path, None).await.status
+    };
+    assert_eq!(end(&bob, all[0]).await, StatusCode::NOT_FOUND);
+    assert_eq!(with_credentials(&setup.pool).await, all);
+    for (at, broken) in ["display-message", "kill-server"].into_iter().enumerate() {
+        setup.fake.tmux().broken = Some(broken);
+        assert!(!end(&ann, all[at]).await.is_success(), "{broken}");
+        assert_eq!(with_credentials(&setup.pool).await, all[at + 1..]);
+    }
+    let hub = setup.state.hub.clone();
+    hub.disconnect_system(setup.system);
+    common::machine::until(|| hub.agent(setup.system).is_err()).await;
+    let answer = end(&ann, all[2]).await;
+    assert_eq!(answer, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(with_credentials(&setup.pool).await.is_empty());
+    setup.machine = None;
     setup.finish().await;
 }
 
@@ -329,18 +412,7 @@ fn kill(fake: &Fake, terminal: Uuid) {
 /// Nobody has a page open, and the service knows nothing of before it started.
 #[tokio::test(flavor = "multi_thread")]
 async fn each_look_at_a_system_withdraws_what_is_left_of_terminals_that_are_gone() {
-    let mut setup = Setup::empty(|state| {
-        state.report_timing = ReportTiming {
-            often: Duration::from_millis(50),
-            seldom: Duration::from_millis(50),
-            longest: Duration::from_millis(100),
-            tick: Duration::from_millis(20),
-            ..ReportTiming::default()
-        }
-    })
-    .await;
-    let (system, machine) = setup.system(setup.ann, "box", &setup.fake).await;
-    (setup.system, setup.machine) = (system, Some(machine));
+    let setup = with_short_looks().await;
     let other = Fake::default();
     let (second, _machine) = setup.system(setup.ann, "second", &other).await;
     let mut all = Vec::new();
@@ -351,17 +423,10 @@ async fn each_look_at_a_system_withdraws_what_is_left_of_terminals_that_are_gone
     let [there, hangs, gone, young, elsewhere] = all[..] else {
         unreachable!()
     };
-    let age = async |terminals: &[Uuid]| {
-        let old = "UPDATE terminal_credentials SET made_at = made_at - interval '2 minutes'
-                   WHERE terminal = ANY($1)";
-        let done = sqlx::query(old).bind(terminals).execute(&setup.pool).await;
-        assert_eq!(done.unwrap().rows_affected() as usize, terminals.len());
-    };
-    age(&[there, hangs, gone, elsewhere]).await;
+    old(&setup.pool, &[there, hangs, gone, elsewhere]).await;
     // What the first look says: nothing, as if the system was too busy.
     setup.fake.tmux().look = Some((124, String::new()));
-    let looks = reports::run(setup.state.clone(), setup.state.stopping.clone());
-    let looks = tokio::spawn(looks);
+    let looks = look_on(&setup);
     looked(&setup.fake).await;
     assert_eq!(with_credentials(&setup.pool).await.len(), 5);
 
@@ -375,12 +440,47 @@ async fn each_look_at_a_system_withdraws_what_is_left_of_terminals_that_are_gone
     // It might only be about to start.
     let left = with_credentials(&setup.pool).await;
     assert_eq!(left, [there, hangs, elsewhere, young]);
-    age(&[young]).await;
+    old(&setup.pool, &[young]).await;
     until_with_credentials(&setup.pool, &[there, hangs, elsewhere]).await;
 
     setup.state.stopping.cancel();
     soon(looks).await.unwrap();
     setup.finish().await;
+}
+
+async fn with_short_looks() -> Setup {
+    let mut setup = Setup::empty(|state| {
+        state.report_timing = ReportTiming {
+            often: Duration::from_millis(50),
+            seldom: Duration::from_millis(50),
+            longest: Duration::from_millis(100),
+            tick: Duration::from_millis(20),
+            ..ReportTiming::default()
+        }
+    })
+    .await;
+    let (system, machine) = setup.system(setup.ann, "box", &setup.fake).await;
+    (setup.system, setup.machine) = (system, Some(machine));
+    setup
+}
+
+fn look_on(setup: &Setup) -> JoinHandle<()> {
+    let looks = reports::run(setup.state.clone(), setup.state.stopping.clone());
+    tokio::spawn(looks)
+}
+
+async fn with_looks() -> (Setup, JoinHandle<()>) {
+    let setup = with_short_looks().await;
+    let looks = look_on(&setup);
+    (setup, looks)
+}
+
+/// Makes them old enough that they are no more about to start.
+async fn old(pool: &PgPool, terminals: &[Uuid]) {
+    let sql = "UPDATE terminal_credentials SET made_at = made_at - interval '2 minutes'
+               WHERE terminal = ANY($1)";
+    let done = sqlx::query(sql).bind(terminals).execute(pool).await;
+    assert_eq!(done.unwrap().rows_affected() as usize, terminals.len());
 }
 
 /// After at least one whole look more.

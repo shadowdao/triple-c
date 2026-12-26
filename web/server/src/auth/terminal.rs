@@ -253,11 +253,14 @@ pub async fn withdraw(
     Ok(())
 }
 
-/// [`withdraw`] for a terminal that is gone. If that fails, the next look at its system
+/// [`withdraw`] for a terminal that somebody ends, or that never was. If that fails, the next look at its system
 /// makes up for it: see [`withdraw_others`].
 pub async fn ended(pool: &PgPool, system: SystemId, terminal: TerminalId) {
     if let Err(error) = withdraw(pool, system, terminal).await {
-        tracing::error!("terminal {} is gone: {error:#}", terminal.0);
+        tracing::error!(
+            "terminal {} keeps its credential for now: {error:#}",
+            terminal.0
+        );
     }
 }
 
