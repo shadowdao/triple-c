@@ -403,6 +403,12 @@ async fn what_cannot_be_loaded_hides_nothing_else() {
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs a browser: run web/e2e/page/run.sh"]
+async fn what_was_published_goes_away_also_if_the_rest_is_busy() {
+    browse_with_notes("what_was_published_goes_away_also_if_the_rest_is_busy").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a browser: run web/e2e/page/run.sh"]
 async fn many_notes_are_shown_part_by_part() {
     browse_with_notes("many_notes_are_shown_part_by_part").await;
 }

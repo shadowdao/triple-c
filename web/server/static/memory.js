@@ -34,10 +34,23 @@ function isPartOfWriting(before, sign, after) {
   return sign === "\u200c" && takesOne(before) && takesOne(after);
 }
 
-// Puts `text` into `place`, with its number instead of each character that is not seen.
+// Spaces, and signs that are drawn as nothing. The service takes them.
+const BLANK = String.raw`[ \t\xa0\u1680\u2000-\u200a\u202f\u205f\u3000\u{13441}\u{13442}\u{16fe4}\u{1d159}]`;
+// Many of them would push what comes after them out of sight, as many empty lines do.
+const MOST_BLANKS = 20;
+const NOT_AS_IT_IS = new RegExp(`${NOT_SEEN_IN_TEXT.source}|${BLANK}{${MOST_BLANKS + 1},}`, "gu");
+
+// Puts `text` into `place`, with its number instead of each character that is not seen,
+// and how many there are instead of a long gap.
 function putForeign(place, text) {
   let at = 0;
-  for (const { 0: sign, index } of text.matchAll(NOT_SEEN_IN_TEXT)) {
+  for (const { 0: sign, index } of text.matchAll(NOT_AS_IT_IS)) {
+    if (!IS_NOT_SEEN.test(sign)) {
+      place.append(text.slice(at, index));
+      added(place, "span", `${[...sign].length} blank characters`, "odd");
+      at = index + sign.length;
+      continue;
+    }
     const before = [...text.slice(Math.max(0, index - 2), index)].at(-1);
     const [after] = text.slice(index + sign.length, index + sign.length + 2);
     if (isPartOfWriting(before, sign, after)) continue;
@@ -73,7 +86,7 @@ const quoted = (text) => `\u2068\u201c${inSigns(text)}\u201d\u2069`;
 
 // Many empty lines would push what comes after them out of sight.
 const MOST_EMPTY = 3;
-const IS_EMPTY = /^[ \t\xa0\u1680\u2000-\u200a\u202f\u205f\u3000]*$/;
+const IS_EMPTY = new RegExp(`^${BLANK}*$`, "u");
 
 // Of what `lineOf` gives for each of `lines`: calls `run` with where many empty ones
 // begin and end, and `other` with the place of each other line.
@@ -367,6 +380,11 @@ function addProposal(place, note, since, done, problem) {
           added(done, "a", "Look at it").href = `#note=${encodeURIComponent(answered.id)}`;
         }
         await lookAgain();
+        // The proposals could not be loaded, but this one is none any more.
+        if (box.isConnected) {
+          element("title").focus();
+          box.remove();
+        }
         return answered;
       },
       // What is here is not what it was about any more.
@@ -413,11 +431,14 @@ function loadNotes(filter, after = null) {
 }
 
 // `first` is the beginning of the list as it is now. What had been loaded after that
-// stays, without what is in the beginning by now.
+// stays, without what is in the beginning by now. But only if the beginning goes on to a
+// note that is as it was: else others are between the two, and nobody would know.
 function withTheRest(first, had) {
   const last = first.next && first.notes.at(-1);
   if (!last || !had) return first;
   const when = ({ deleted_at, changed_at }) => Date.parse(deleted_at ?? changed_at);
+  const before = new Map(had.notes.map((one) => [one.id, when(one)]));
+  if (!first.notes.some((one) => before.get(one.id) === when(one))) return first;
   const isThere = new Set(first.notes.map(({ id }) => id));
   const rest = had.notes.filter((one) => !isThere.has(one.id) && when(one) <= when(last));
   if (rest.length === 0) return first;
@@ -593,11 +614,9 @@ function showNotes() {
     turn += 1;
     const now = turn;
     // What cannot be had must not hide the rest.
-    const all = [loadNotes(narrowed), loadProposals(), ask("/api/notes/numbers"), ask("/api/me/settings")];
+    const all = [loadNotes(narrowed), loadProposals(), loadNumbersOfMine(), ask("/api/me/settings")];
     const [found, proposals, numbers, settings] = await Promise.all(all.map((one) => one.catch((error) => error)));
     if (!found || !proposals || !numbers || !settings) return null;
-    // What is there already is better than nothing, and it is said that it may be old.
-    if (had && found instanceof Error) throw found;
     return { found: now === turn ? found : null, proposals, numbers, settings };
   };
   const showAll = ({ found, proposals, numbers, settings }) => {
@@ -607,7 +626,9 @@ function showNotes() {
     const setting = settings.effective?.shared_memory;
     may = setting?.value ?? null;
     if (setting) showSetting(setting);
-    if (found instanceof Error) sayWhyNot(found);
+    // What is there already is better than nothing, and it is said that it may be old.
+    if (found instanceof Error && had) sayWithRetry(problem, `This list may be old: ${found.message}`);
+    else if (found instanceof Error) sayWhyNot(found);
     else if (found) show(withTheRest(found, had));
   };
   return showOnce(mine, load, showAll);
@@ -666,12 +687,13 @@ function showNoteIsGone() {
 // people at once.
 const PATIENCE = 5000;
 
-async function askPatiently(path, isWanted) {
+async function askPatiently(path, isWanted, sayWaiting) {
   for (let tries = 0; ; tries += 1) {
     try {
       return await ask(path);
     } catch (error) {
       if (![429, 503].includes(error.status) || tries > 15 || !isWanted()) throw error;
+      sayWaiting();
       await new Promise((resolve) => setTimeout(resolve, PATIENCE));
     }
   }
@@ -686,8 +708,10 @@ function addExport(actions, place, mine) {
       said.textContent = "";
       const notes = new Map();
       let next = "";
+      const isWanted = () => listing === mine;
+      const sayWaiting = () => putText(said, "The service is busy. This goes on by itself.");
       do {
-        const part = await askPatiently(`/api/notes/export${next && `?after=${encodeURIComponent(next)}`}`, () => listing === mine);
+        const part = await askPatiently(`/api/notes/export${next && `?after=${encodeURIComponent(next)}`}`, isWanted, sayWaiting);
         if (!part || listing !== mine) return part;
         for (const { is_old, ...note } of part.notes) {
           if (!is_old) notes.set(note.id, { ...note, versions: [] });
@@ -708,7 +732,7 @@ function addExport(actions, place, mine) {
       setTimeout(() => URL.revokeObjectURL(link.href), 60 * 1000);
       said.textContent = `${countOfNotes(notes.size)} exported, with deleted ones and earlier versions. The file is for whoever may read all of them.`;
       return all;
-    }),
+    }, () => putText(said, "")),
   );
   button.ariaDescription = "All notes that you can read, in one JSON file";
 }
@@ -925,8 +949,12 @@ async function showNoteForm(id) {
     else addNoteForm(element("systems"), id ? found : null, found.teams ?? [], mine);
   } catch (error) {
     if (listing !== mine) return;
-    if (isGone(error)) showNoteIsGone();
-    else say(`This cannot be shown: ${error.message}.`, "stop");
+    if (isGone(error)) return showNoteIsGone();
+    say(`This cannot be shown: ${error.message}.`, "stop");
+    addedButton(element("systems"), "Try again", "", () => {
+      element("title").focus();
+      showNoteForm(id);
+    });
   }
 }
 
@@ -1059,6 +1087,17 @@ function addNumberRows(place, teams, addMore = () => {}) {
 
 const ONLY_NUMBERS = "Who manages a team sees how much there is, and nothing of what it says, unless they are in the team.";
 
+// If there are none to be had, that is only said to whoever would see some.
+async function loadNumbersOfMine() {
+  try {
+    return await ask("/api/notes/numbers");
+  } catch (error) {
+    const [me, teams] = await Promise.all(["/api/me", "/api/teams"].map((path) => ask(path).catch(() => null)));
+    const isForThem = me && teams && !me.is_admin && teams.some(({ can_manage }) => can_manage);
+    return isForThem ? error : { teams: [], own: null };
+  }
+}
+
 // For those who manage teams and are no administrators, who have a page of their own.
 function addNumbersOfMine(place) {
   const part = addPart(place, "Teams that you manage", ONLY_NUMBERS);
@@ -1070,7 +1109,7 @@ function addNumbersOfMine(place) {
   part.parentElement.hidden = true;
   return (numbers) => {
     const isFailed = numbers instanceof Error;
-      if (isFailed) sayWithRetry(problem, `How much your teams have cannot be shown: ${numbers.message}`);
+    if (isFailed) sayWithRetry(problem, `How much your teams have cannot be shown: ${numbers.message}`);
     else problem.textContent = "";
     const { teams, own } = isFailed ? { teams: [], own: null } : numbers;
     part.parentElement.hidden = !isFailed && (teams.length === 0 || own !== null);

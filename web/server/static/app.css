@@ -1341,6 +1341,17 @@ ul.rows {
   font-size: var(--text-small);
 }
 
+/* Of what others wrote: two spaces are not one. */
+#title,
+.confirm p,
+.proposal h3,
+.notes .title,
+.part bdi,
+.proposals bdi,
+.changed bdi {
+  white-space: pre-wrap;
+}
+
 .proposals,
 .notes {
   display: grid;
