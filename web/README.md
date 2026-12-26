@@ -21,6 +21,7 @@ no TLS of its own and writes no files.
 - [Terminals](#terminals)
 - [Rebuild a system](#rebuild-a-system)
 - [Reverse proxy](#reverse-proxy)
+- [Set up web ports](#set-up-web-ports)
 - [Private certificate authority](#private-certificate-authority)
 - [Backups](#backups)
 - [Development](#development)
@@ -148,7 +149,7 @@ Setting both is an error, and an empty value counts as unset.
 | `TCW_EXTENSION_CHROMIUM_URL` | empty | Where people get [the browser extension](#the-browser-extension) for Chrome, Edge and other Chromium browsers: an `https` address. |
 | `TCW_EXTENSION_FIREFOX_URL` | empty | The same for Firefox. It may be the signed `.xpi` itself. |
 | `TCW_PUSH_HOSTS` | empty | Up to 4 more names of hosts, separated by commas, that [notifications](#an-app-and-notifications) may be sent to, for browsers with a push service of their own. |
-| `TCW_PORTS_DOMAIN` | empty | **Not complete yet: leave it empty.** The name, such as `triple-c.example.com`, below which programs that listen on ports of systems get [addresses of their own](#web-ports). How to set up the reverse proxy for it is not written down yet. With it set, each name that a port could have (26 random characters, one level below) is one for ports, and the service answers 404 at all others below it, but for the public URL's, and `/connect` and `/mcp` for systems. |
+| `TCW_PORTS_DOMAIN` | empty | The name, such as `triple-c.example.com`, below which programs that listen on ports of systems get [addresses of their own](#web-ports). It needs a DNS name, a certificate, a rule in the proxy and more memory: see [Set up web ports](#set-up-web-ports) first. With it set, each name that a port could have (26 random characters, one level below) is one for ports, and the service answers 404 at all others below it, but for the public URL's, and `/connect` and `/mcp` for systems. |
 
 At least one of `TCW_ADMIN_GROUP` and `TCW_ADMIN_SUBJECT` must be set. Without
 `TCW_ALLOWED_GROUP` or `TCW_ALLOW_ALL_USERS=true`, only admins can sign in. **An allowed group
@@ -1258,13 +1259,13 @@ bounds that add up to more: they are in `server/src/memory.rs` and `server/src/h
 - A connection has 10 seconds for the headers of a request. After 2 minutes it is closed, or once the
   request that runs then is answered, for which it has 2 minutes more. That is not for WebSockets, nor
   for what is passed on to a port.
-- **Requests to ports take no place from anything else.** One person can have 112 of the 200, and 12 of the
+- **Requests to ports take no place from anything else.** One person can have 112 of the 200, and 6 of the
   64 streams for ordinary requests, beside 12 for what lasts: WebSockets, and events. At most 36 of all streams
   can last, so the other 28 are always for ordinary requests, which wait for a stream if there is none. A
   request that comes when the 200 or the 112 are taken, or of which nobody knows yet whose it is, waits among
-  the 128 other connections: 32 at most, and more are refused. **Three people together can take all streams,
-  and two all requests**, which harms ports only.
-- On the connection of one system, ports take at most 24 of its 64 streams. That leaves 40 for its terminals
+  the 128 other connections: 32 at most, and more are refused. **Five people together can take all streams,
+  three of them all that last, and two all requests**, which harms ports only.
+- On the connection of one system, ports take at most 18 of its 64 streams. That leaves 46 for its terminals
   and calls.
 - **A connection counts until it is closed on both sides**, also a terminal that has ended or a system
   that has connected again. Whoever is told that a WebSocket is over has some seconds to close it too,
@@ -1483,9 +1484,8 @@ link leads to the store.
 
 ### Web ports
 
-**Not complete yet**: how to set up the reverse proxy, the name and the certificate for it is not written down
-here so far. Leave `TCW_PORTS_DOMAIN` empty until then. An installation from before
-needs [more memory](#terminals) for it: `mem_limit: 2304m` in your `compose.yml`.
+They are there once somebody who runs the service has [set them up](#set-up-web-ports). Until then no page
+speaks of them.
 
 **To open a program of yours**, start it on your system, go to **Systems** and open **Ports** at that system. It
 lists the ports on which something listens. "Give it an address" makes an address for one, "Open" shows it in a
@@ -1499,17 +1499,19 @@ you open it and with "Look again".
 - While the system is stopped or away, its addresses stay in the list, and you can close them.
 - An admin, or you in the settings, can turn web ports off. Then "Ports" says so.
 - **A program inside a Docker container is not seen**, also with `-p 3000:3000`: that opens the port on the machine
-  around your terminals. Start the container with `docker run --network container:workspace`, or with
-  `network_mode: "container:workspace"` in a compose file. Or run
+  around your terminals. Start the container with `docker run --network container:workspace` and without `-p`, or
+  with `network_mode: "container:workspace"` and without `ports` in a compose file. After the system was started
+  again, restart that container too: it is still in the network from before. Or run
   `socat TCP-LISTEN:3000,bind=127.0.0.1,fork TCP:GATEWAY:3000` in a terminal, with the address that `ip route` shows
-  after `default via` for `GATEWAY`.
+  after `default via` for `GATEWAY`. That does not reach what is published with `-p 127.0.0.1:3000:3000`.
 - If the browser says that the port was opened several times, it keeps no cookies for the address. Allow them.
 
 What listens on a port of a system, such as a dev server, gets an address with a random name, such as
 `https://NAME.triple-c.example.com`. Only the owner of the system can open it, while they are signed in here.
 A system can have 20 of them. The name stays until the port is closed, also when the system is started anew,
 and is never used again. Closing it, signing out, and stopping, disconnecting or deleting the system end the
-use of it, within 10 seconds at most. An admin sees in the activity log that somebody opened, entered or closed
+use of it, within 10 seconds at most. So do 12 hours in which you have not used Triple-C itself: what a page at a
+port asks for does not count as use. An admin sees in the activity log that somebody opened, entered or closed
 a port, and which, and cannot open it. [The setting](#settings-for-claude-code) `web_ports` turns them off.
 
 The program sees requests as from a browser on the same system: to `localhost`, with its port. It can listen on
@@ -1525,12 +1527,18 @@ one, give them no cookies for all of it, or use a domain of its own. What differ
 - Pages elsewhere, also at the address of another port, can only link to it. They cannot embed it, load files
   from it or send forms to it.
 - The browser has to say where a request comes from (`Sec-Fetch-Site`), as those from 2023 and later do. A reverse
-  proxy must leave that, `Sec-Fetch-Mode`, `Sec-Fetch-Dest` and `Origin` as they are.
+  proxy must leave that, `Sec-Fetch-Mode`, `Sec-Fetch-Dest`, `Sec-Purpose` and `Origin` as they are.
+- What a browser wants to load before somebody has clicked is refused, unless a page of the same port asks for it.
 - Headers can have 32 KiB, and be 100, in each direction.
 - The program has 2 minutes to begin an answer, counted from the last piece of an upload. An answer ends if
   nothing passes for 2 minutes; WebSockets and events end after an hour.
-- Each person can have 12 requests in progress on all their ports together, and 12 WebSockets and streams of
-  events beside them. More requests wait for up to 2 minutes; another WebSocket is refused.
+- Each person can have 6 requests in progress on all their ports together, and 12 WebSockets and streams of
+  events beside them. More requests wait for up to 2 minutes; another WebSocket is refused. So the 13th tab of a
+  dev server works, but does not show changes by itself.
+
+Vite, Next.js and Django work as they are, with changes that show at once in the first two. For that,
+webpack-dev-server needs one setting, since its page otherwise calls the port at `localhost`:
+`devServer: { client: { webSocketURL: "auto://0.0.0.0:0/ws" } }`.
 
 In the API, with a session and never with an API token: `GET /api/systems/{id}/ports` says what listens
 (`ports`) and what has an address (`open`). While the system does not answer, `ports` is `null` and `problem` says
@@ -2030,6 +2038,217 @@ the connections and so keep the proxy out.
 `GET /healthz` answers 200 while the service is up. The image's `HEALTHCHECK` runs
 `triple-c-web --health`, which asks it.
 
+## Set up web ports
+
+With [web ports](#web-ports), people open what listens on their systems, such as a dev server, in their
+browser. **You need none of this without them.** As long as `TCW_PORTS_DOMAIN` is empty, an installation from
+before has nothing to change: not its proxy, its certificate, its `compose.yml` or its `mem_limit`.
+
+### What the name costs
+
+Every page at such an address was made by whatever runs on a system, so take it for hostile. The service keeps
+it away from itself and from the ports of others. **What else is below the same registered domain it cannot
+protect**, and no setting can. With addresses such as `NAME.triple-c.example.com` that is all of `example.com`:
+
+- **Your other services there get a hostile neighbour.** To a browser, pages below one registered domain are the
+  same site. If a service relies on `SameSite` cookies alone, a page at a port can act there as whoever looks at
+  it.
+- **Cookies that are set for all of `example.com` reach the ports**, such as those of one sign-in for several
+  services. The service holds back from the program those that the browser had when the port was opened. **One
+  that is set later, or for certain paths only, does go to the program**, until the port is opened again. A
+  script in the page can read all that are not `HttpOnly`, at any time.
+- **A page can set cookies for all of `example.com`**, also for the other ports of the same person, and so many
+  or such large ones that your proxy refuses that browser's requests. Deleting the cookies of the domain helps.
+  **It can also sign that person out here**: a browser keeps only so many cookies for one domain, and 700 new ones
+  pushed that of the service out of Chromium. They sign in again.
+- A password manager may offer passwords for `example.com` there.
+
+**A registered domain for ports alone avoids all four**, such as `triple-c-ports.example`. It is the choice at
+work, and wherever other services with a sign-in are below the same domain. The steps are the same, with that
+name instead of `triple-c.example.com` in all but `TCW_PUBLIC_URL`.
+
+### Switch it on
+
+In this order: until the last step, nothing changes for anybody.
+
+1. **DNS.** `*.triple-c.example.com` leads to your proxy, as `triple-c.example.com` does. All addresses are one
+   level below the name.
+
+2. **A certificate** for `*.triple-c.example.com` *and* `triple-c.example.com`: the first does not cover the
+   second. Let's Encrypt gives one with a `*` only [through DNS](https://letsencrypt.org/docs/challenge-types/).
+   The names of ports are then in no public log of certificates. With one certificate for both, a browser may
+   use one connection for the service and for ports, so that a page with many files can hold up the same
+   person's other pages for a moment. Two certificates avoid that.
+
+3. **A rule in the proxy.** It passes on `Host` as it is, and chooses by it, **never by the name in the TLS
+   handshake (SNI)**: over one connection come requests for several names. It lets WebSockets and events be
+   silent for an hour, as pages of dev servers load anew when they lose them. It holds nothing back, limits
+   neither uploads nor `/auth/` there, and **has no cache and no sign-in of its own in front of these names**: a
+   cache that ignores `Cache-Control` would give one person's files to others.
+
+   **For HAProxy**, this replaces `frontend https` and `backend triple_c` of the [example above](#reverse-proxy).
+   `defaults` stays:
+
+   ```haproxy
+   frontend https
+       bind :443 ssl crt /etc/haproxy/certs/triple-c.pem
+       # Ends what a client leaves that went away without a word.
+       option clitcpka
+       clitcpka-idle 30s
+       clitcpka-intvl 10s
+       clitcpka-cnt 3
+       stick-table type ipv6 size 100k expire 2m store http_req_rate(1m)
+       acl is_port hdr(host),host_only,lower -m reg '^[a-z2-7]{26}\.triple-c\.example\.com$'
+       # Programs may have such paths too, and do not count.
+       acl auth path_beg /auth/
+       http-request track-sc0 src if auth !is_port
+       http-request deny deny_status 429 if auth !is_port { sc_http_req_rate(0) gt 50 }
+       http-request set-header X-Forwarded-Proto https
+       option forwardfor
+       use_backend triple_c_ports if is_port
+       use_backend triple_c if { hdr(host) -i triple-c.example.com }
+
+   backend triple_c
+       option http-server-close   # keeps no idle connections to the service
+       server web 127.0.0.1:8080
+
+   backend triple_c_ports
+       option http-server-close
+       timeout server 1h          # events
+       timeout tunnel 1h          # WebSockets
+       server web 127.0.0.1:8080
+   ```
+
+   All headers of a request or an answer together can have about 15 KiB in HAProxy, unless you change
+   `tune.bufsize`. The service allows 32.
+
+   **For nginx**, this is one more `server` beside that of the [example above](#reverse-proxy), whose `map` it
+   uses:
+
+   ```nginx
+   server {
+       listen 443 ssl;
+       server_name *.triple-c.example.com;
+       ssl_certificate     /etc/nginx/tls/triple-c.crt;
+       ssl_certificate_key /etc/nginx/tls/triple-c.key;
+       client_header_timeout 10s;
+       client_max_body_size 0;        # uploads
+
+       location / {
+           proxy_pass http://127.0.0.1:8080;
+           proxy_http_version 1.1;
+           proxy_set_header Host $host;
+           proxy_set_header Upgrade $http_upgrade;
+           proxy_set_header Connection $tcw_connection;
+           proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+           proxy_set_header X-Forwarded-Proto $scheme;
+           proxy_read_timeout 1h;     # WebSockets and events
+           proxy_send_timeout 1h;
+           proxy_buffering off;       # or events wait
+           proxy_request_buffering off;
+           proxy_buffer_size 32k;     # for the headers of an answer
+           proxy_buffers 8 32k;
+           # Orders that a program gives to nginx, such as to send a file of this machine.
+           proxy_ignore_headers X-Accel-Redirect X-Accel-Expires X-Accel-Limit-Rate X-Accel-Buffering X-Accel-Charset;
+       }
+   }
+   ```
+
+   The service leaves such orders out of the answers itself, as far as it knows them by their names. If another
+   proxy of yours obeys headers in answers, such as `X-Sendfile`, switch that off for these names.
+
+   With [TLS to a proxy on another machine](#tls-with-two-certificates), change `server web` or `proxy_pass` here
+   too, and add the lines for nginx to this `server` as well. The HAProxy beside the service needs its new
+   configuration and more memory: compare your `compose.tls.yml` with the example, where `mem_limit` of `tls` is
+   `960m` now, and run `docker compose up -d --force-recreate tls`.
+
+4. **An exception in the web application firewall**, if you have one: for `*.triple-c.example.com` only, not for
+   the service. Dev servers send source code and get SQL every day, which such rules refuse. A limit on requests
+   for each address has to allow some hundreds in a few seconds, and 18 at the same time for each person. The firewall
+   of the network needs nothing new: ports come over the same way as the service.
+
+5. **More memory.** In your `compose.yml`, set `mem_limit: 2304m` for `web`, if it says `2g`. If it has no
+   `mem_limit`, add it. And if you made that file before there were web ports, add this line to `environment`
+   there, or the setting never reaches the service:
+
+   ```yaml
+         TCW_PORTS_DOMAIN: ${TCW_PORTS_DOMAIN:-}
+   ```
+
+6. **The setting.** In `.env`:
+
+   ```sh
+   TCW_PORTS_DOMAIN=triple-c.example.com
+   ```
+
+   Then run `docker compose up -d`. The service starts again; terminals go on and are attached again by
+   themselves.
+
+7. **Check it.** The first name looks like that of a port, and no port has it:
+
+   ```sh
+   curl -sS -o /dev/null -w '%{http_code} %{redirect_url}\n' -H 'Sec-Fetch-Site: none' \
+       https://aaaaaaaaaaaaaaaaaaaaaaaaaa.triple-c.example.com/healthz
+   curl -sS https://triple-c.example.com/healthz
+   ```
+
+   The first must say `303` and an address that begins with `https://triple-c.example.com/port#`. **If it says
+   `200`, the proxy does not pass on `Host`, or the service does not have
+   the setting**: names of ports then lead to the service's own pages. 502, 503 or 504 come from the proxy, which
+   has no rule for the name or does not reach the service. The second answers `{"status":"ok"}`, as before. A
+   health check of your proxy has to use the service's own name or none: at a port's name `/healthz` belongs to
+   the program.
+
+   Then try it with a system of yours. In a terminal there, run `python3 -m http.server 3000 --bind 127.0.0.1`,
+   and open port 3000 under "Ports" of that system.
+
+Everybody has web ports then. With [the setting](#settings-for-claude-code) `web_ports` you can turn them off for
+some, or for all but some.
+
+### What to expect
+
+Measured with a real system behind HAProxy, whose connection to the service was slowed down and delayed by 50 ms:
+
+| | Not slowed | 2 MiB a second | 200 KiB a second |
+|---|---|---|---|
+| A page with 300 files, 6 MB, from a program on `127.0.0.1` | 0.1 s | 5.8 s | 35 s |
+| The same from `::1`, where a program is started for each file | 2.6 s | 8.6 s | 37 s |
+| From a key in a terminal to what it shows, in the median | 1 ms | 51 ms | 52 ms |
+| The same beside 12 downloads from ports of that system, of which 6 run at a time | 1 ms | 170 to 270 ms | 2.6 s |
+
+So a download over a slow line is felt in the terminals of the same system. Vite listens on `::1` by itself, and
+its pages come sooner with `--host 127.0.0.1`.
+
+200 requests that sent all they could and took nothing, 66 of them with a stream, made the service's own memory
+grow by 112 MiB. What the kernel holds for their connections comes on top; the container's limit counts both.
+
+- **A page gets status 503** if one of its requests waits for more than 2 minutes, or if there are too many at
+  once: how many there can be is under [Terminals](#terminals). A few people together can take all there is for
+  ports, and terminals keep theirs.
+- After a restart of the service, a page that was open may have to be loaded anew: files that it asks for before
+  can get 429 or 503.
+- After signing out, "Back" can still show a page that somebody has just left, from the browser's memory. It
+  gets nothing new. Closing the tab ends that.
+
+### Switch it off
+
+**For now, and at once:** set `web_ports` to `off` for everybody, and enforce it. Within 10 seconds no address
+answers with a program any more, and what is open there ends. The addresses are kept, and work again when you
+allow them.
+
+**For good:**
+
+1. Take the rule out of the proxy first, and the DNS name. Without the setting the service does not look at the
+   name any more, and would answer with its own pages there. Nobody is signed in at them.
+2. Empty `TCW_PORTS_DOMAIN` in `.env`, and run `docker compose up -d`. "Ports" is gone from the pages. What was open
+   ends with the restart, and links to it lead nowhere.
+3. `mem_limit` can go back to `2g`.
+
+The service still remembers the addresses. If you set the same name again, they are the same as before; with
+another name they are the same below that one, and the old links stay dead. People close those they do not want
+under "Ports" while it is on. To go back to an *older version* of the service, see the end of
+[Web ports](#web-ports).
+
 ## Private certificate authority
 
 The service checks the provider's certificate against the system's authorities. If yours was
@@ -2150,9 +2369,10 @@ some minutes:
 
 - `live_authentik` signs in through a real Authentik.
 - `live_connector` uses a terminal through HAProxy, set up as above, the connector and the workspace
-  image, and cuts and restarts everything in between. It needs that image, and builds the connector.
+  image, and cuts and restarts everything in between. A second test opens ports the same way: files, events
+  and WebSockets. It needs that image, and builds the connector.
 - `live_tls` tries certificates and forged addresses at the HAProxy of `compose.tls.example.yml`, also
-  through the examples for HAProxy and nginx above.
+  through the examples for HAProxy and nginx above, and opens a port through both.
 
 They run on Docker's default bridge, where every other container can reach them. To keep them apart, run
 the tests in a container on a network of its own, and name that network in `TCW_TEST_NETWORK`.
