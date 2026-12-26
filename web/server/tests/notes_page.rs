@@ -1,14 +1,17 @@
 //! What people do with notes on the page, and above all what they get to see.
 
 use std::collections::BTreeSet;
+use std::net::SocketAddr;
 use std::sync::Arc;
 
+use axum::body::Body;
 use axum::http::{Method, StatusCode};
 use axum::Router;
 use chrono::TimeDelta;
 use serde_json::{json, Value};
 use sqlx::PgPool;
 use triple_c_web::routes::{router, ActivityLimit};
+use triple_c_web::serve::Peer;
 use uuid::Uuid;
 
 mod common;
@@ -947,10 +950,31 @@ async fn an_export_leaves_one_entry_an_hour_wherever_it_begins() {
     done(bobs.get(&made_up).await);
     assert_eq!(count(&office.pool, entries).await, 2);
 
+    // Somebody elsewhere may be somebody else, with a session that is not theirs. All in
+    // one network are one, and so are those of whom it is not known.
+    for (address, entered) in [
+        ("192.0.2.7", 3),
+        ("192.0.2.7", 3),
+        ("192.0.2.8", 4),
+        ("2001:db8:0:1::1", 5),
+        ("2001:db8:0:1::2", 5),
+        ("2001:db8:0:2::1", 6),
+        ("192.0.2.7", 6),
+    ] {
+        let mut request = page.request(Method::GET, &made_up);
+        let peer = Peer(SocketAddr::new(address.parse().unwrap(), 4000));
+        request.extensions_mut().unwrap().insert(peer);
+        let request = request.body(Body::empty()).unwrap();
+        done(common::send(&office.router, request).await);
+        assert_eq!(count(&office.pool, entries).await, entered, "{address:?}");
+    }
+    done(page.get(&made_up).await);
+    assert_eq!(count(&office.pool, entries).await, 6);
+
     let earlier = "UPDATE activity SET at = at - interval '61 minutes' WHERE actor_id = $1";
     run(&office.pool, earlier, office.ann).await;
     done(page.get(&made_up).await);
-    assert_eq!(count(&office.pool, entries).await, 3);
+    assert_eq!(count(&office.pool, entries).await, 7);
 
     // There is an end to it, which leaves the changes alone.
     let mut state = common::state(office.pool.clone());

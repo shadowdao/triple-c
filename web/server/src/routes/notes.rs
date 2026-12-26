@@ -26,7 +26,8 @@ use crate::{teams, AppState};
 /// The longest part of an export.
 const PART: usize = 200 * 1024;
 const EXPORT: &str = "export_notes";
-/// What somebody exports in this time is in the activity log once.
+/// What somebody exports in this time is in the activity log once, for each network that
+/// they do it from. No API token gets here.
 const ONE_EXPORT: Duration = Duration::from_secs(60 * 60);
 
 /// The parameters of a query, all of which must be among `known`: a filter that is
@@ -215,9 +216,10 @@ pub async fn export(
     let user = authorize_change(&mut tx, &user, Access::SignedIn, None).await?;
     state.activity_limit.export(user.id, Instant::now())?;
     // Not by whether this is the first part: whoever asks says where it begins.
-    if !activity::did_lately(&mut tx, user.id, EXPORT, ONE_EXPORT).await? {
+    let actor = user.clone().into();
+    if !activity::did_lately(&mut tx, &actor, EXPORT, ONE_EXPORT).await? {
         let entry = Entry {
-            actor: user.clone().into(),
+            actor,
             action: EXPORT,
             target: None,
             result: Outcome::Ok,

@@ -11,6 +11,8 @@ use serde::Serialize;
 use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
+use crate::client_address::network;
+
 /// The most rows one call to [`list`] returns.
 const MAX_PAGE: u32 = 200;
 
@@ -122,24 +124,29 @@ pub async fn record(tx: &mut Transaction<'_, Postgres>, entry: Entry) -> Result<
     Ok(())
 }
 
-/// Whether there is an entry of this user having done that within this time, by the
-/// database's clock, which also dates the entries.
+/// Whether there is an entry of `actor` having done that within this time, by the
+/// database's clock, which also dates the entries, and from the same [`network`]: from
+/// elsewhere it may be somebody else, with a session that is not theirs.
 pub async fn did_lately(
     tx: &mut Transaction<'_, Postgres>,
-    actor: Uuid,
+    actor: &Actor,
     action: &str,
     within: Duration,
 ) -> Result<bool> {
-    sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM activity
-             WHERE at > now() - make_interval(secs => $3) AND actor_id = $1 AND action = $2)",
+    let addresses: Vec<Option<String>> = sqlx::query_scalar(
+        "SELECT DISTINCT address FROM activity
+         WHERE at > now() - make_interval(secs => $3) AND actor_id = $1 AND action = $2",
     )
-    .bind(actor)
+    .bind(actor.id)
     .bind(action)
     .bind(within.as_secs_f64())
-    .fetch_one(&mut **tx)
+    .fetch_all(&mut **tx)
     .await
-    .context("cannot look into the activity log")
+    .context("cannot look into the activity log")?;
+    let here = actor.address.map(network);
+    // An unknown address is the same only as an unknown one.
+    let from = |address: Option<String>| address.map(|text| text.parse().map(network)).transpose();
+    Ok(addresses.into_iter().any(|one| from(one) == Ok(here)))
 }
 
 /// Entries newest first, at most 200. `before` is the last id of the page
