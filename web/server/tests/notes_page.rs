@@ -209,6 +209,13 @@ async fn a_persons_notes_are_theirs_and_a_teams_its_members() {
     let deleted = agent.write("Old needle", "an old needle").await;
     let version = json!({ "id": deleted, "version": 1 });
     agent.tool("delete_note", version).await.done();
+    // What they said before is as much theirs.
+    let said_before = "INSERT INTO note_versions
+             (note_id, version, title, text, by_user, by_agent, changed_at, replaced_at)
+         SELECT id, 0, 'Earlier needle', 'an earlier needle', by_user, by_agent, changed_at,
+             changed_at
+         FROM notes WHERE id = $1";
+    run(&office.pool, said_before, own).await;
     for (user, what) in [
         (office.bob, "a colleague"),
         (office.mia, "a manager"),
@@ -222,6 +229,7 @@ async fn a_persons_notes_are_theirs_and_a_teams_its_members() {
     }
 
     let teams = office.team_note("Teams needle", "the teams needle").await;
+    run(&office.pool, said_before, teams).await;
     for user in [office.bob, office.max] {
         let page = office.page(user).await;
         let read = done(page.get(&format!("/api/notes/{teams}")).await);
@@ -561,6 +569,9 @@ async fn whoever_says_no_keeps_the_note() {
     for _ in 0..2 {
         done(post(&page, path.clone(), office.publishing(1)).await);
     }
+    // The second no is only one to what was read.
+    let reply = post(&page, path.clone(), office.publishing(2)).await;
+    refused(reply, StatusCode::CONFLICT);
     let read = done(page.get(&format!("/api/notes/{id}")).await);
     assert_eq!(
         (&read["text"], &read["proposed_for"]),
@@ -1204,6 +1215,30 @@ async fn membership_counts_at_the_moment_of_the_change() {
     assert_eq!(publishing.await.unwrap(), StatusCode::FORBIDDEN);
     let teams = "SELECT count(*) FROM notes WHERE team_id IS NOT NULL";
     assert_eq!(count(&office.pool, teams).await, 0);
+    office.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn whoever_is_no_admin_by_then_deletes_nothing() {
+    let office = Office::new().await;
+    office.team_note("Build", "text").await;
+    let page = office.page(office.rita).await;
+    let mut held = office.pool.begin().await.unwrap();
+    sqlx::query("UPDATE users SET is_admin = false WHERE id = $1")
+        .bind(office.rita)
+        .execute(&mut *held)
+        .await
+        .unwrap();
+    let holder = process_id(&mut held).await;
+    let path = format!("/api/teams/{}/notes", office.team);
+    let deleting = tokio::spawn(async move {
+        let named = json!({ "name": "Dev" });
+        page.send(Method::DELETE, &path, Some(named)).await.status
+    });
+    wait_for_blocked(&office.pool, holder, 1).await;
+    held.commit().await.unwrap();
+    assert_eq!(deleting.await.unwrap(), StatusCode::FORBIDDEN);
+    assert_eq!(count(&office.pool, "SELECT count(*) FROM notes").await, 1);
     office.finish().await;
 }
 
