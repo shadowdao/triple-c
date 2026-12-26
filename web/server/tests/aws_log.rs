@@ -61,6 +61,8 @@ async fn nothing_of_it_is_in_a_log() {
     }
     let log = log.take();
     assert!(log.contains("AccessDenied): User: fake"), "{log}");
+    // Nor more than the first line, which could have parts of the request.
+    assert!(!log.contains("is not authorized"), "{log}");
     assert!(log.contains("repeats what is secret"), "{log}");
     for text in [&log, &debug] {
         assert!(!text.contains("marker"), "{text}");
