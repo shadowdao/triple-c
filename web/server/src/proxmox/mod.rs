@@ -53,6 +53,12 @@ impl PveError {
             _ => false,
         }
     }
+
+    /// Whether a proxy between this service and Proxmox may have said it. The call may have
+    /// come through all the same.
+    pub fn may_be_a_proxys(self) -> bool {
+        matches!(self, PveError::Refused(502..=504))
+    }
 }
 
 impl fmt::Display for PveError {

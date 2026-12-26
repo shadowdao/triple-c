@@ -91,6 +91,8 @@ async fn proxmox_is_gone_for_good_at_each_step() {
         (What::Drop, "/tasks/UPID"),
         (What::Restore, "/permissions"),
         (What::Restore, "/status/shutdown"),
+        (What::Restore, "/rollback"),
+        (What::Restore, "/tasks/UPID"),
         (What::Restore, "/status/start"),
         (What::RestoreAgain, "/permissions"),
         (What::RestoreAgain, "/status/current"),
@@ -117,7 +119,9 @@ async fn proxmox_is_gone_for_good_at_each_step() {
             );
             let error = ends(&site, system, &case).await;
             let is_marked = site.row(system).await.restore_unfinished;
-            assert_eq!(is_marked, what == What::RestoreAgain, "{case}");
+            // Nobody knows what became of the call.
+            let is_unknown = what == What::RestoreAgain || at == "/rollback";
+            assert_eq!(is_marked, is_unknown, "{case}");
             if is_marked {
                 assert!(!error.contains("Nothing was changed"), "{case}: {error}");
             }

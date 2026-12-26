@@ -312,6 +312,9 @@ struct Task {
     is_forgotten: bool,
 }
 
+/// No call to Proxmox, but it counts like one.
+const LET_GO: &str = "GET the test lets the task go";
+
 /// Why a call is refused, in the words of Proxmox.
 struct Refusal(u16, String);
 
@@ -608,6 +611,15 @@ impl FakeProxmox {
     /// takes: for a test that has to see it running.
     pub fn next_task_waits_for(&self, call: &'static str) {
         self.lock().next_task_waits_for = Some(call);
+    }
+
+    /// The next task runs until [`Self::let_task_go`].
+    pub fn hold_next_task(&self) {
+        self.next_task_waits_for(LET_GO);
+    }
+
+    pub fn let_task_go(&self) {
+        self.lock().calls.push(LET_GO.into());
     }
 
     /// Whether VMs do nothing when they are asked to shut down.
@@ -1020,6 +1032,12 @@ impl FakeProxmox {
             .get_mut(volume)
             .expect("there is no such volume");
         *content = bytes.into();
+    }
+
+    /// An administrator puts an empty volume where one is missing.
+    pub fn make_volume(&self, volume: &str) {
+        let before = self.lock().volumes.insert(volume.into(), Vec::new());
+        assert_eq!(before, None, "there is one");
     }
 
     /// A file on the VM's present OS disk.

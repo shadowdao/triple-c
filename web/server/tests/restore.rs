@@ -1,5 +1,6 @@
 //! Going back to a snapshot, up to the call to Proxmox: what is found out while the system
-//! still runs, and that a machine that may have disks of two moments is never started.
+//! still runs, and that a machine that may have disks of two moments is never started. The
+//! call and what follows are in `roll_back.rs`.
 
 use std::time::Duration;
 
@@ -23,7 +24,8 @@ use common::notes::Agent;
 use common::ports::{add_used_port, count};
 use common::proxmox::{never_two_moments, FakeProxmox, How, FIRST, POOL, STORAGE};
 use common::restore::{
-    assert_all_bytes, assert_as_before, site_of, times, write, SINCE, UNCHANGED,
+    assert_all_bytes, assert_as_before, assert_went_back, hold, let_go, site_of, times, until_step,
+    write, SINCE, UNCHANGED,
 };
 use common::snapshots::{
     add_row, asks_to_go_back, entries, failed, goes_back, name, restore_as, rows, run, take_as,
@@ -57,36 +59,6 @@ async fn data(site: &Site, system: SystemId) -> Value {
     let query = "SELECT data FROM jobs WHERE system_id = $1 ORDER BY created_at DESC LIMIT 1";
     let data = sqlx::query_scalar(query).bind(system);
     data.fetch_one(site.pool()).await.unwrap()
-}
-
-/// From now on no mark can be taken away, so that a job stays at `roll_back`.
-async fn hold(site: &Site) {
-    run(
-        site,
-        "CREATE FUNCTION hold() RETURNS trigger LANGUAGE plpgsql AS
-         $$ BEGIN RAISE EXCEPTION 'held by the test'; END $$",
-    )
-    .await;
-    run(
-        site,
-        "CREATE TRIGGER hold BEFORE UPDATE ON machines FOR EACH ROW
-         WHEN (OLD.restore_unfinished AND NOT NEW.restore_unfinished) EXECUTE FUNCTION hold()",
-    )
-    .await;
-}
-
-async fn let_go(site: &Site) {
-    run(site, "DROP TRIGGER hold ON machines").await;
-}
-
-async fn until_step(site: &Site, system: SystemId, step: &str) {
-    soon(async {
-        while site.place(system).await.0 != step {
-            assert!(is_waiting(site, system).await, "it ended before {step}");
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
-    })
-    .await;
 }
 
 /// Nothing was asked of the VM, not even to turn itself off.
@@ -191,7 +163,8 @@ async fn a_marked_system() {
     assert!(!shown.as_str().unwrap().contains("Nothing was changed"));
     site.proxmox.unset(FIRST, "hostpci0");
 
-    // Nor when it comes further than that.
+    // Nor when it comes further than that, and only Proxmox refuses.
+    site.proxmox.hide_snapshot(FIRST, "autosnap");
     let error = failed(goes_back(&site, system, id).await);
     assert!(!error.contains("Nothing was changed"), "{error}");
     assert!(is_marked(&site, system).await);
@@ -248,9 +221,14 @@ async fn the_system_has_to_be_named() {
     // One thing at a time.
     let reply = restore_as(&ann, system, id).await;
     assert_eq!(reply.status, StatusCode::CONFLICT);
-    let error = failed(to_the_end(&site, system).await);
-    let ended = ("failed".into(), json!({ "error": error, "snapshot": id.0 }));
-    assert_eq!(entries(&site, "restore_finished").await, [ended]);
+    assert_eq!(to_the_end(&site, system).await, done());
+    let went = ("ok".into(), json!({ "snapshot": id.0 }));
+    let ended = entries(&site, "restore_finished").await;
+    assert_eq!(ended, std::slice::from_ref(&went));
+    site.proxmox.hide_snapshot(FIRST, "autosnap");
+    let error = failed(goes_back(&site, system, id).await);
+    let not = ("failed".into(), json!({ "error": error, "snapshot": id.0 }));
+    assert_eq!(entries(&site, "restore_finished").await, [went, not]);
     site.finish().await;
 }
 
@@ -432,11 +410,10 @@ async fn what_is_no_obstacle() {
         &[("unused0", Some(unused))],
     )
     .await;
-    let error = failed(ended);
-    assert!(
-        error.contains("cannot go back to a snapshot yet"),
-        "{error}"
-    );
+    assert_eq!(ended, done());
+    let config = site.proxmox.config(FIRST);
+    assert_eq!(config["hostpci0"], "0000:01:00.0");
+    assert_eq!(config["unused0"], unused);
     let calls = &site.proxmox.changes()[changes..];
     assert!(calls[0].contains("/status/shutdown"), "{calls:?}");
     assert!(site.proxmox.is_running(FIRST));
@@ -500,7 +477,7 @@ async fn it_is_off_and_marked_before_proxmox_is_asked() {
     let_go(&site).await;
     expire_leases(site.pool()).await;
     let worker = site.worker();
-    assert_as_before(&site, system, id, "").await;
+    assert_went_back(&site, system, id, true, "").await;
     worker.stop().await;
     assert_eq!(times(&site, before, "/status/start"), 1);
     site.finish().await;
@@ -529,6 +506,7 @@ async fn the_notes_of_off_are_saved_first() {
         assert_eq!(data["was_unfinished"], was_marked, "{data}");
         site.proxmox.recover();
         expire_leases(site.pool()).await;
+        site.proxmox.hide_snapshot(FIRST, "autosnap");
         let error = failed(to_the_end(&site, system).await);
         assert_eq!(error.contains("Nothing was changed"), !was_marked);
         assert_eq!(is_marked(&site, system).await, was_marked);
@@ -545,6 +523,7 @@ async fn the_notes_of_off_are_saved_first() {
 async fn after_a_way_that_was_not_gone() {
     // One that runs.
     let (site, system, id) = site().await;
+    site.proxmox.hide_snapshot(FIRST, "autosnap");
     failed(goes_back(&site, system, id).await);
     let error = assert_as_before(&site, system, id, "running").await;
     let shown = until_shown(&site, system, "running").await;
@@ -557,7 +536,11 @@ async fn after_a_way_that_was_not_gone() {
     assert_eq!(does(&site, Does::Stop, system).await, done());
     let changes = site.proxmox.changes().len();
     failed(goes_back(&site, system, id).await);
-    assert_eq!(site.proxmox.changes()[changes..], [""; 0]);
+    let asked = &site.proxmox.changes()[changes..];
+    assert!(
+        asked.iter().all(|call| call.contains("/rollback")),
+        "{asked:?}"
+    );
     let row = site.row(system).await;
     assert_eq!(
         (row.wanted, row.power, row.restore_unfinished),
@@ -591,6 +574,7 @@ async fn after_a_way_that_was_not_gone() {
 #[tokio::test]
 async fn a_start_that_is_refused_ends_it() {
     let (site, system, id) = site().await;
+    site.proxmox.hide_snapshot(FIRST, "autosnap");
     site.proxmox.refuse("/status/start", 100);
     let before = site.proxmox.calls().len();
     let error = failed(goes_back(&site, system, id).await);
@@ -629,6 +613,7 @@ fn turns_off_again(proxmox: &FakeProxmox, starts: usize) {
 #[tokio::test]
 async fn a_machine_that_does_not_stay_on_ends_it() {
     let (site, system, id) = site().await;
+    site.proxmox.hide_snapshot(FIRST, "autosnap");
     let starts = times(&site, 0, "/status/start");
     turns_off_again(&site.proxmox, starts);
     let error = failed(goes_back(&site, system, id).await);
@@ -683,7 +668,7 @@ async fn the_room_is_kept() {
     let reply = Does::Start.ask(&site.setup.ann().await, other).await;
     assert_eq!(reply.status, StatusCode::CONFLICT, "{}", reply.text());
     let_go(&site).await;
-    assert_as_before(&site, system, id, "").await;
+    assert_went_back(&site, system, id, true, "").await;
     worker.stop().await;
     let given: i64 = sqlx::query_scalar("SELECT count(*) FROM given_away")
         .fetch_one(site.pool())
@@ -716,7 +701,7 @@ async fn terminals_and_ports_end() {
     assert_eq!(count(site.pool(), system).await, (1, 0, 0));
     assert_eq!(browser.closed().await, 4503);
     let_go(&site).await;
-    assert_as_before(&site, system, id, "").await;
+    assert_went_back(&site, system, id, true, "").await;
     worker.stop().await;
     assert_eq!(ping().await, StatusCode::UNAUTHORIZED);
     site.finish().await;

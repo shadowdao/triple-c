@@ -62,8 +62,9 @@ const FULL: &str = "There is too little room left on the platform's storage to t
                     Ask an administrator.";
 const BUSY: &str = "Proxmox is busy with the machine, for example with a backup. Try again later.";
 /// For a lock among [`LOCKS`]. Which one, and what to do, is for administrators.
-const LEFT: &str = "Proxmox is still busy with another snapshot of the machine, or was cut off at \
-                    it. An administrator has to look at the machine; then try again.";
+pub(super) const LEFT: &str =
+    "Proxmox is still busy with another snapshot of the machine, or was cut off at it. An \
+     administrator has to look at the machine; then try again.";
 const NOT_COMPLETE: &str = "The snapshot was cut off, so it is not complete. An administrator may \
                             have to unlock the machine in Proxmox first (`qm unlock`); then delete \
                             the snapshot.";
@@ -95,23 +96,23 @@ pub(super) fn prepare_limit(timing: &MachineTiming) -> Duration {
 /// What the job has asked Proxmox for, saved before and after the call. Not the note
 /// `task` of [`MachineWork::act`], which other tasks have too.
 #[derive(Debug, Default, Serialize, Deserialize)]
-struct Asked {
+pub(super) struct Asked {
     /// How often. Without any, nothing at Proxmox has changed.
-    calls: u32,
+    pub(super) calls: u32,
     /// The rest is about the last one.
-    at: Option<DateTime<Utc>>,
-    upid: Option<Upid>,
+    pub(super) at: Option<DateTime<Utc>>,
+    pub(super) upid: Option<Upid>,
     /// Proxmox refused the call itself, so that there is no task.
-    was_refused: bool,
+    pub(super) was_refused: bool,
 }
 
-fn asked(job: &Job) -> Asked {
+pub(super) fn asked(job: &Job) -> Asked {
     noted(job, ASKED).unwrap_or_default()
 }
 
 /// How what was asked for last has ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum End {
+pub(super) enum End {
     /// Nothing was asked for, or no task of it is known.
     Unknown,
     Ok,
@@ -162,11 +163,11 @@ impl MachineWork {
             PREPARE => self.prepare_snapshot(job).await,
             TAKE => {
                 let tried = self.take_snapshot(job).await;
-                self.ends_without_answers(job, tried).await
+                self.ends_without_answers(job, tried, NO_ANSWER).await
             }
             DROP => {
                 let tried = self.drop_snapshot(job).await;
-                self.ends_without_answers(job, tried).await
+                self.ends_without_answers(job, tried, NO_ANSWER).await
             }
             TIDY => self.tidy_snapshot(job).await,
             step => Err(StepError::Fail(format!("there is no step \"{step}\""))),
@@ -175,8 +176,13 @@ impl MachineWork {
 
     /// Proxmox may be gone for good, and as long as there is a job the system can be neither
     /// deleted nor forgotten. Only the time without an answer counts, not that in which a
-    /// task is known to run.
-    async fn ends_without_answers(&self, job: &mut Running, tried: Tried) -> Tried {
+    /// task is known to run. `reason` is what is said then.
+    pub(super) async fn ends_without_answers(
+        &self,
+        job: &mut Running,
+        tried: Tried,
+        reason: &str,
+    ) -> Tried {
         let is_silent = matches!(&tried, Err(StepError::Retry(reason)) if is_no_answer(reason));
         if !is_silent {
             if tried.is_err() && noted::<serde_json::Value>(job, &silence()).is_some() {
@@ -187,7 +193,7 @@ impl MachineWork {
             return tried;
         }
         if waited(job, SILENT) >= self.state().machine_timing.lock {
-            return Err(StepError::Fail(NO_ANSWER.into()));
+            return Err(StepError::Fail(reason.into()));
         }
         // The error would forget since when.
         job.save().await?;
@@ -375,10 +381,21 @@ impl MachineWork {
         machine: &Machine,
     ) -> Result<Proven, StepError> {
         let proven = self.look_past_lock(job, machine, Marks::Tags).await?;
+        self.not_locked_for_long(job, machine, &proven).await?;
+        Ok(proven)
+    }
+
+    /// Fails while Proxmox has the VM locked, and for good once that is too long.
+    pub(super) async fn not_locked_for_long(
+        &self,
+        job: &mut Running,
+        machine: &Machine,
+        proven: &Proven,
+    ) -> Result<(), StepError> {
         let Some(lock) = proven.config().lock.as_deref() else {
             forget(job, &format!("waits for {LOCK}"));
             self.forget_lock(machine).await?;
-            return Ok(proven);
+            return Ok(());
         };
         if waited(job, LOCK) < self.state().machine_timing.lock {
             // The error would forget since when.
@@ -391,7 +408,7 @@ impl MachineWork {
 
     /// For an administrator, if it is one that a snapshot leaves, and says whether it is.
     /// Nothing is said of others: a backup takes its lock away itself.
-    async fn save_lock(&self, machine: &Machine, lock: &str) -> Result<bool, StepError> {
+    pub(super) async fn save_lock(&self, machine: &Machine, lock: &str) -> Result<bool, StepError> {
         if !LOCKS.contains(&lock) {
             return Ok(false);
         }
@@ -411,7 +428,7 @@ impl MachineWork {
 
     /// Makes the call that begins the one task, and does not wait for that. `call` is not
     /// awaited yet, as for [`Self::act`].
-    async fn ask(
+    pub(super) async fn ask(
         &self,
         job: &mut Running,
         call: impl Future<Output = Result<Upid, NotOurs>>,
@@ -427,7 +444,9 @@ impl MachineWork {
         job.act_now().await?;
         match call.await {
             Ok(task) => asked.upid = Some(task),
-            Err(NotOurs::Pve(error)) if is_answer(error.into()) => asked.was_refused = true,
+            Err(NotOurs::Pve(error)) if is_answer(error.into()) && !error.may_be_a_proxys() => {
+                asked.was_refused = true
+            }
             // Nobody knows, and then the next try looks.
             Err(error @ NotOurs::Pve(_)) => return Err(refused(job, error).await),
             // The VM was not proven to be ours right before it, so it was not made.
@@ -445,7 +464,11 @@ impl MachineWork {
 
     /// How what was asked for last has ended. Waits for a task that runs, as long as a
     /// job may at a time.
-    async fn asked_end(&self, job: &mut Running, machine: &Machine) -> Result<End, StepError> {
+    pub(super) async fn asked_end(
+        &self,
+        job: &mut Running,
+        machine: &Machine,
+    ) -> Result<End, StepError> {
         let asked = asked(job);
         if asked.was_refused {
             return Ok(End::Failed(Why::Other));

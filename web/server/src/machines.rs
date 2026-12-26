@@ -442,6 +442,7 @@ pub fn state(
             JobKind::Start => SystemState::Starting,
             JobKind::Stop => SystemState::Stopping,
             JobKind::Rebuild => SystemState::Rebuilding,
+            JobKind::Restore if restore::is_starting(job) => SystemState::Starting,
             JobKind::Restore => SystemState::Restoring,
             JobKind::Delete => SystemState::Deleting,
             // Not asked for these.
@@ -501,6 +502,9 @@ pub struct MachineTiming {
     /// How long a job for a snapshot waits while Proxmox has the VM locked, such as for a
     /// backup. Then it ends without having done anything.
     pub lock: Duration,
+    /// How long after the call to go back a VM without a lock proves that no disk was
+    /// touched. Later somebody may have taken the lock away.
+    pub untouched: Duration,
 }
 
 impl Default for MachineTiming {
@@ -524,6 +528,7 @@ impl Default for MachineTiming {
             away: minutes(10),
             task_most: minutes(1),
             lock: minutes(10),
+            untouched: Duration::from_secs(30),
         }
     }
 }
