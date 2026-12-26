@@ -6811,6 +6811,18 @@ const TESTS = {
       return looks() > out + 1;
     });
 
+    // Also if it is this that hears of it first.
+    instead = { status: 401, body: { error: "not signed in" } };
+    for (const now of [instead, STARTING]) {
+      instead = now;
+      const so = looks();
+      await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+      await until("it asks", async () => {
+        await page.clock.runFor(1000);
+        return looks() > so;
+      });
+    }
+
     // Nobody is there, and then somebody is.
     await setHidden(page, true);
     await page.clock.runFor(30_000);
