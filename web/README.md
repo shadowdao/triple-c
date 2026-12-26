@@ -577,7 +577,7 @@ note belongs to one person or to one team.
 | Read | You and your agents | Everybody in the team, and their agents |
 | Write, correct, delete | You and your agents | Everybody in the team. **Never an agent** |
 | Bring back, see earlier versions | You | Everybody in the team |
-| Delete for good | You | Its managers who are in it too, and whoever published the note, as long as they are in the team |
+| Delete for good | You | Its managers and admins, if they are in it too, and whoever published the note, as long as they are in the team |
 | How many there are, and how large | You. Admins see one sum for all people | Its managers, and admins |
 
 Nobody else can read a note in Triple-C: no manager who is not in the team, and no admin. **Whoever runs the
@@ -606,7 +606,8 @@ removes it with all its versions at once, but not from backups that were made be
 that you published, delete the team's note, and bring back your own from the deleted ones. What an agent has read by then, it has read.
 
 **Export** gives you all notes that you can read in one JSON file, with deleted ones and earlier versions. That you did is
-in the activity log, once an hour for each network, as is each publishing and each deletion for good, without titles or texts.
+in the activity log, once an hour for each network. So is each publishing and each deletion for good, and whoever corrects,
+deletes or brings back a note of a team. It never has a title or a text.
 
 **Switching it off.** The setting [Shared memory](#settings-for-claude-code) is **Read and write**, **Read
 only** or **Off**, and a change counts at once, also in open terminals:
@@ -628,6 +629,7 @@ be proposed. No note is given to Claude unasked. The text is `INSTRUCTIONS` in `
 one. If a terminal has to go without, it opens all the same, and the list of terminals says why, once for each system and reason in a tab:
 
 - `/etc/claude-code/managed-mcp.json` is on the system: Claude Code then takes no other servers;
+- the system does not say whether that file is there;
 - the system reaches the service with [an authority of your own](#private-certificate-authority) (`connect_ca`).
 
 The credential of a terminal counts for 30 days, and only as long as the terminal is there, the system has the same
@@ -658,10 +660,11 @@ person's agents together have 60 calls a minute, 20 of them changes, and 20 prop
 service works on eight requests of agents at once, two for each person, and on two of these in the database, one for each
 person, for two seconds each: an agent that has to wait is told to try again. So people on the pages do not wait for
 agents. Nor do they for somebody who looks at a great many notes: lists, searches, the numbers and the parts of an
-export have two places in the database, one for each person, for five seconds each. An export is made of up to
+export have two places in the database, one for each person, for five seconds each. If these are taken for longer than
+two seconds, the page says that the service is busy and offers to try again; an export goes on by itself. An export is made of up to
 600 parts a minute; a larger one waits in between.
 
-Measured with a release build on a computer that did other work too: 26,000 notes of 16 KiB each, 20 people with their
+Measured with a release build on a computer that did other work too: 27,000 notes of 16 KiB each, 20 people with their
 quota full or nearly, a team with 100 MiB, and searches that nearly all notes match. Four people used the pages at
 the same time, and one exported everything again and again.
 
@@ -671,9 +674,10 @@ the same time, and one exported everything again and again.
 | How long an agent waits | about 1.2 s, 2 s at most, nearly all of it for its turn | about 1.2 s, 3.9 s at most |
 | Lists and searches on the pages | 11 to 16 ms as a median, 0.12 s at most | 11 to 16 ms, 0.07 s at most |
 | Memory of the service | 38 MiB at most | 41 MiB at most |
-| Connections to the database | 6 | 6 |
+| Connections to the database | 7 at most | 7 at most |
 
-20 agents of one person share the 60 calls a minute of that person. Afterwards all places were free again.
+The service itself has 6 connections: five that it shares out and one of its own. In an earlier run the seventh was a worker
+of the database itself. 20 agents of one person share the 60 calls a minute of that person. Afterwards all places were free again.
 
 **Before an admin deletes a team** its notes have to be gone. **Admin** > **Memory** shows how many each team has, and deletes them
 all, without showing them. Ask the team first: its members can export them.
