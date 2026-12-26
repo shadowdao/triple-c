@@ -8,7 +8,7 @@ use anyhow::Context;
 use axum::extract::{RawQuery, State};
 use axum::http::StatusCode;
 use axum::Json;
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use serde_json::{json, Value};
 use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
@@ -20,7 +20,7 @@ use crate::activity::{self, Entry, Outcome, Target};
 use crate::auth::{authorize_change_in_area, Access, Area, CurrentUser, Principal};
 use crate::error::ApiError;
 use crate::hub::MOST_PER_USER;
-use crate::limits::{self, GroupLimits, Limits, Source};
+use crate::limits::{self, GroupLimits, Limits, Source, DEFAULT_SNAPSHOTS, MOST_SNAPSHOTS};
 use crate::machines::{self, By};
 use crate::users;
 use crate::AppState;
@@ -124,6 +124,18 @@ fn with_version(limits: &Limits) -> Value {
     shown
 }
 
+/// Limits as they were sent. Without `max_snapshots`, which older programs do not know,
+/// the number that is there or applies now stays: nobody gets another by accident.
+struct Sent<T> {
+    limits: T,
+    max_snapshots: Option<i32>,
+}
+
+/// A field that may be left out, but is not `null`.
+fn number<'de, D: Deserializer<'de>>(from: D) -> Result<Option<i32>, D::Error> {
+    i32::deserialize(from).map(Some)
+}
+
 /// [`Limits`], and which state the change was made from. Without that, whatever is
 /// there is replaced.
 #[derive(Deserialize)]
@@ -133,19 +145,26 @@ pub struct Fields {
     max_cores: i32,
     max_memory_mib: i32,
     max_data_gib: i32,
+    #[serde(default, deserialize_with = "number")]
+    max_snapshots: Option<i32>,
     #[serde(deserialize_with = "Option::deserialize")]
     sizes: Option<Vec<Uuid>>,
     version: Option<String>,
 }
 
 impl Fields {
-    fn into_limits(self) -> Result<Limits, ApiError> {
-        checked(Limits {
+    fn into_limits(self) -> Result<Sent<Limits>, ApiError> {
+        let limits = checked(Limits {
             max_systems: self.max_systems,
             max_cores: self.max_cores,
             max_memory_mib: self.max_memory_mib,
             max_data_gib: self.max_data_gib,
+            max_snapshots: self.max_snapshots.unwrap_or(DEFAULT_SNAPSHOTS),
             sizes: self.sizes,
+        })?;
+        Ok(Sent {
+            limits,
+            max_snapshots: self.max_snapshots,
         })
     }
 }
@@ -201,23 +220,30 @@ pub struct GroupFields {
     max_cores: i32,
     max_memory_mib: i32,
     max_data_gib: i32,
+    #[serde(default, deserialize_with = "number")]
+    max_snapshots: Option<i32>,
     #[serde(deserialize_with = "Option::deserialize")]
     sizes: Option<Vec<Uuid>>,
     version: Option<String>,
 }
 
 impl GroupFields {
-    fn into_limits(self) -> Result<GroupLimits, ApiError> {
+    fn into_limits(self) -> Result<Sent<GroupLimits>, ApiError> {
         let given = self.name.filter(|name| !name.trim().is_empty());
-        Ok(GroupLimits {
+        let limits = GroupLimits {
             name: given.as_deref().map(name).transpose()?,
             limits: checked(Limits {
                 max_systems: self.max_systems,
                 max_cores: self.max_cores,
                 max_memory_mib: self.max_memory_mib,
                 max_data_gib: self.max_data_gib,
+                max_snapshots: self.max_snapshots.unwrap_or(DEFAULT_SNAPSHOTS),
                 sizes: self.sizes,
             })?,
+        };
+        Ok(Sent {
+            limits,
+            max_snapshots: self.max_snapshots,
         })
     }
 }
@@ -257,17 +283,30 @@ async fn of_group(
     state: &AppState,
     admin: &Principal,
     group: String,
-    new: Option<GroupLimits>,
+    new: Option<Sent<GroupLimits>>,
     seen: Option<String>,
 ) -> Result<StatusCode, ApiError> {
     let context = "cannot change a group's limits";
     let mut tx = state.pool.begin().await.context(context)?;
     let admin = authorize_change_in_area(&mut tx, admin, Access::Admin, None).await?;
-    check_sizes(&mut tx, new.as_ref().map(|new| &new.limits)).await?;
+    check_sizes(&mut tx, new.as_ref().map(|new| &new.limits.limits)).await?;
     let old = limits::find_group_for_update(&mut tx, &group).await?;
     if let Some(seen) = seen {
         check_version(&seen, &version(&old))?;
     }
+    let new = match new {
+        Some(Sent {
+            mut limits,
+            max_snapshots: None,
+        }) => {
+            limits.limits.max_snapshots = match &old {
+                Some(old) => old.limits.max_snapshots,
+                None => limits::of_everybody(&mut *tx).await?.max_snapshots,
+            };
+            Some(limits)
+        }
+        sent => sent.map(|new| new.limits),
+    };
     if old == new {
         return Ok(StatusCode::NO_CONTENT);
     }
@@ -298,7 +337,7 @@ async fn of_user(
     state: &AppState,
     admin: &Principal,
     id: Uuid,
-    new: Option<Limits>,
+    new: Option<Sent<Limits>>,
     seen: Option<String>,
 ) -> Result<StatusCode, ApiError> {
     let context = "cannot change a user's limits";
@@ -326,14 +365,28 @@ async fn change(
     tx: &mut Transaction<'_, Postgres>,
     admin: Principal,
     target: Target,
-    new: Option<Limits>,
+    new: Option<Sent<Limits>>,
     seen: Option<String>,
 ) -> Result<(), ApiError> {
-    check_sizes(tx, new.as_ref()).await?;
+    check_sizes(tx, new.as_ref().map(|new| &new.limits)).await?;
     let old = limits::find_for_update(tx, target.id).await?;
     if let Some(seen) = seen {
         check_version(&seen, &version(&old))?;
     }
+    let new = match new {
+        Some(Sent {
+            mut limits,
+            max_snapshots: None,
+        }) => {
+            limits.max_snapshots = match (&old, target.id) {
+                (Some(old), _) => old.max_snapshots,
+                (None, Some(user)) => limits::of(&mut **tx, user).await?.max_snapshots,
+                (None, None) => limits.max_snapshots,
+            };
+            Some(limits)
+        }
+        sent => sent.map(|new| new.limits),
+    };
     if old == new {
         return Ok(());
     }
@@ -381,6 +434,11 @@ fn checked(mut limits: Limits) -> Result<Limits, ApiError> {
         return Err(ApiError::Invalid(
             "max_cores, max_memory_mib and max_data_gib must not be below 0".into(),
         ));
+    }
+    if !(0..=MOST_SNAPSHOTS).contains(&limits.max_snapshots) {
+        return Err(ApiError::Invalid(format!(
+            "max_snapshots must be from 0 to {MOST_SNAPSHOTS}"
+        )));
     }
     if let Some(sizes) = &mut limits.sizes {
         // As the database gives them.

@@ -9,6 +9,11 @@ use serde::{Deserialize, Serialize};
 use sqlx::{FromRow, PgExecutor, PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
+/// How many snapshots a system may have, if nobody has said otherwise.
+pub const DEFAULT_SNAPSHOTS: i32 = 2;
+/// The most that anybody can be allowed: each may grow to the size of the disks.
+pub const MOST_SNAPSHOTS: i32 = 10;
+
 /// As the API writes it. All fields have to be there: one that was forgotten
 /// must not become no limit.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, FromRow)]
@@ -20,6 +25,8 @@ pub struct Limits {
     pub max_memory_mib: i32,
     /// Of the data disks of all systems, stopped ones too.
     pub max_data_gib: i32,
+    /// Of each system.
+    pub max_snapshots: i32,
     /// The sizes that can be chosen for a new system; `None` for all.
     #[serde(deserialize_with = "Option::deserialize")]
     pub sizes: Option<Vec<Uuid>>,
@@ -46,6 +53,7 @@ impl Limits {
             max_cores: self.max_cores.max(other.max_cores),
             max_memory_mib: self.max_memory_mib.max(other.max_memory_mib),
             max_data_gib: self.max_data_gib.max(other.max_data_gib),
+            max_snapshots: self.max_snapshots.max(other.max_snapshots),
             sizes,
         }
     }
@@ -64,7 +72,7 @@ pub enum Source {
 /// The columns of [`Limits`] in `l`, without the sizes that are gone.
 macro_rules! columns {
     () => {
-        "l.max_systems, l.max_cores, l.max_memory_mib, l.max_data_gib,
+        "l.max_systems, l.max_cores, l.max_memory_mib, l.max_data_gib, l.max_snapshots,
          CASE WHEN l.sizes IS NOT NULL THEN
              ARRAY(SELECT id FROM sizes WHERE id = ANY(l.sizes) ORDER BY id)
          END AS sizes"
@@ -92,6 +100,15 @@ macro_rules! select_groups {
 /// row is locked, unless the default or a group's limits are changed.
 pub async fn of(db: impl PgExecutor<'_>, user: Uuid) -> Result<Limits> {
     Ok(of_with_source(db, user).await?.0)
+}
+
+/// What whoever has no limits of their own or by a group may have.
+pub async fn of_everybody(db: impl PgExecutor<'_>) -> Result<Limits> {
+    let row: Row = sqlx::query_as(select!("WHERE l.user_id IS NULL"))
+        .fetch_one(db)
+        .await
+        .context("cannot look up the limits for everybody")?;
+    Ok(row.limits)
 }
 
 /// Limits that a user could have, and where they come from.
@@ -207,12 +224,13 @@ pub async fn save(
 ) -> Result<()> {
     sqlx::query(
         "INSERT INTO limits
-             (user_id, max_systems, max_cores, max_memory_mib, max_data_gib, sizes)
-         VALUES ($1, $2, $3, $4, $5, $6)
+             (user_id, max_systems, max_cores, max_memory_mib, max_data_gib, sizes,
+              max_snapshots)
+         VALUES ($1, $2, $3, $4, $5, $6, $7)
          ON CONFLICT ON CONSTRAINT limits_user DO UPDATE SET
              max_systems = excluded.max_systems, max_cores = excluded.max_cores,
              max_memory_mib = excluded.max_memory_mib, max_data_gib = excluded.max_data_gib,
-             sizes = excluded.sizes",
+             sizes = excluded.sizes, max_snapshots = excluded.max_snapshots",
     )
     .bind(user)
     .bind(limits.max_systems)
@@ -220,6 +238,7 @@ pub async fn save(
     .bind(limits.max_memory_mib)
     .bind(limits.max_data_gib)
     .bind(&limits.sizes)
+    .bind(limits.max_snapshots)
     .execute(&mut **tx)
     .await
     .context("cannot save limits")?;
@@ -296,13 +315,14 @@ pub async fn save_group(
     let limits = &new.limits;
     sqlx::query(
         "INSERT INTO group_limits
-             (oidc_group, name, max_systems, max_cores, max_memory_mib, max_data_gib, sizes)
-         VALUES ($1, $2, $3, $4, $5, $6, $7)
+             (oidc_group, name, max_systems, max_cores, max_memory_mib, max_data_gib, sizes,
+              max_snapshots)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
          ON CONFLICT (oidc_group) DO UPDATE SET
              name = excluded.name,
              max_systems = excluded.max_systems, max_cores = excluded.max_cores,
              max_memory_mib = excluded.max_memory_mib, max_data_gib = excluded.max_data_gib,
-             sizes = excluded.sizes",
+             sizes = excluded.sizes, max_snapshots = excluded.max_snapshots",
     )
     .bind(group)
     .bind(&new.name)
@@ -311,6 +331,7 @@ pub async fn save_group(
     .bind(limits.max_memory_mib)
     .bind(limits.max_data_gib)
     .bind(&limits.sizes)
+    .bind(limits.max_snapshots)
     .execute(&mut **tx)
     .await
     .context("cannot save a group's limits")?;

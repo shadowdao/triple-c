@@ -1266,7 +1266,7 @@ async fn limits_say_who_users_are_only_to_a_token_that_may_know() {
     let of = |n: i32| {
         json!({
             "max_systems": n, "max_cores": n, "max_memory_mib": n, "max_data_gib": n,
-            "sizes": null,
+            "max_snapshots": 2, "sizes": null,
         })
     };
     let path = "/api/limits/groups?group=secret-project";

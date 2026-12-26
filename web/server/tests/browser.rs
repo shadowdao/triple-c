@@ -78,6 +78,7 @@ in_a_browser! {
     closing_and_deleting_a_platform_ask_first
     an_admin_sees_what_a_platform_has_and_needs
     an_admin_says_what_users_may_have
+    the_number_of_snapshots_is_set_without_a_mouse_on_a_small_screen
     an_admin_stops_deletes_and_forgets_systems
     who_is_no_admin_is_told_so
     the_admin_page_asks_no_more_than_it_has_to

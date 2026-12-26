@@ -52,6 +52,7 @@ const NO_SETTINGS = new Set([
 const BLOCKED = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "169.254.0.0/16"];
 const IMAGE = "ghcr.io/shadowdao/triple-c-sandbox:latest";
 const MOST_SYSTEMS = 50;
+const MOST_SNAPSHOTS = 10;
 const LARGEST = 2 ** 31 - 1;
 
 const BYTE = "(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])";
@@ -71,6 +72,7 @@ const FIELDS = new Map([
   ["max_cores", "Processor cores"],
   ["max_memory_mib", "Memory in MiB"],
   ["max_data_gib", "Disks in GB"],
+  ["max_snapshots", "Snapshots for each system"],
   ["memory_mib", "Memory in MiB"],
   ["data_gib", "Disk in GB"],
 ]);
@@ -1105,13 +1107,14 @@ function deleteSize({ id, name }) {
 
 // Limits
 
-function limitsOf({ max_systems, max_cores, max_memory_mib, max_data_gib, sizes }) {
-  return { max_systems, max_cores, max_memory_mib, max_data_gib, sizes };
+function limitsOf({ max_systems, max_cores, max_memory_mib, max_data_gib, max_snapshots, sizes }) {
+  return { max_systems, max_cores, max_memory_mib, max_data_gib, max_snapshots, sizes };
 }
 
-function limitsInWords({ max_systems, max_cores, max_memory_mib, max_data_gib, sizes }, chosenInWords = ({ length }) => count(length, "size")) {
+function limitsInWords({ max_systems, max_cores, max_memory_mib, max_data_gib, max_snapshots, sizes }, chosenInWords = ({ length }) => count(length, "size")) {
   const chosen = sizes === null ? "all sizes" : sizes.length === 0 ? "no size" : chosenInWords(sizes);
-  return `${count(max_systems, "system")}, ${coresInWords(max_cores)}, ${gigabytes(max_memory_mib)} memory, ${max_data_gib} GB disks, ${chosen}.`;
+  const snapshots = max_snapshots === 0 ? "no snapshots" : `${count(max_snapshots, "snapshot")} for each system`;
+  return `${count(max_systems, "system")}, ${coresInWords(max_cores)}, ${gigabytes(max_memory_mib)} memory, ${max_data_gib} GB disks, ${snapshots}, ${chosen}.`;
 }
 
 // `path` is where they are saved. `was` is what `find` made of the answer at
@@ -1127,6 +1130,14 @@ function addLimitsForm(place, limits, platforms, { path, from = path, find, was,
   const cores = addNumber(pair, "Processor cores", limits.max_cores, "Of systems that run, or are to.", 0);
   const memory = addNumber(pair, "Memory in MiB", limits.max_memory_mib, "The same. 1024 are 1 GB.", 0);
   const data = addNumber(pair, "Disks in GB", limits.max_data_gib, "Of all, also stopped and failed ones.", 0);
+  const snapshots = addNumber(
+    form,
+    "Snapshots for each system",
+    limits.max_snapshots,
+    "0 switches them off. Each can grow to the size of the system's disks: with 2, a system may take three times its space.",
+    0,
+    { max: MOST_SNAPSHOTS },
+  );
   const choices = added(form, "fieldset", "", "choices");
   added(choices, "legend", "Sizes for new systems", "title");
   const way = (title, about) => {
@@ -1164,6 +1175,7 @@ function addLimitsForm(place, limits, platforms, { path, from = path, find, was,
       max_cores: Number(cores.value),
       max_memory_mib: Number(memory.value),
       max_data_gib: Number(data.value),
+      max_snapshots: Number(snapshots.value),
       sizes: isAll.checked ? null : chosen.filter(([, input]) => input.checked).map(([id]) => id),
     });
   };

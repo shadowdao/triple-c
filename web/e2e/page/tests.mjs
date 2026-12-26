@@ -2379,6 +2379,57 @@ const TESTS = {
     check((await api("GET", "/api/limits")).users.length === 0, "they are still there");
   },
 
+  async the_number_of_snapshots_is_set_without_a_mouse_on_a_small_screen(world) {
+    const { way, api } = world;
+    const page = await openAsAdmin(world, "#limits");
+    await isAt(page, "Limits");
+    const number = field(page, "Snapshots for each system");
+    check((await number.inputValue()) === "2", "it does not begin with 2");
+    const hint = "0 switches them off. Each can grow to the size of the system's disks: with 2, a system may take three times its space.";
+    for (const colorScheme of ["light", "dark"]) {
+      await page.emulateMedia({ colorScheme });
+      for (const width of [320, 1280]) {
+        await page.setViewportSize({ width, height: 900 });
+        await sees(page, hint);
+        await fitsIn(page, width);
+      }
+    }
+    await page.setViewportSize({ width: 320, height: 900 });
+    // By the keyboard alone, from the field before it.
+    const enter = async (value) => {
+      await field(page, "Disks in GB").focus();
+      await page.keyboard.press("Tab");
+      check(await number.evaluate((one) => one === document.activeElement), "it is not the next field");
+      await page.keyboard.press("ControlOrMeta+a");
+      await page.keyboard.type(value);
+      // Whatever is pressed right after something has moved counts for nothing.
+      await pause(600);
+      await page.keyboard.press("Enter");
+    };
+    for (const bad of ["11", "-1"]) {
+      await enter(bad);
+      await mustFill(number);
+    }
+    check(count(way, "PUT", "/api/limits") === 0, "a number that cannot be was sent");
+    const before = (await api("GET", "/api/limits")).default;
+    await enter("0");
+    await sees(page, "Saved.");
+    const { version, ...after } = (await api("GET", "/api/limits")).default;
+    check(JSON.stringify(inOrder([after])) === JSON.stringify(inOrder([{ ...noVersion(before), max_snapshots: 0 }])), JSON.stringify(after));
+
+    // The same for one user, and in the list.
+    const ann = (await api("GET", "/api/users")).find(({ label }) => label === "ann@example.com").id;
+    for (const [so_many, words] of [
+      [0, "no snapshots, all sizes."],
+      [1, "1 snapshot for each system, all sizes."],
+    ]) {
+      await api("PUT", `/api/users/${ann}/limits`, { ...noVersion(before), max_snapshots: so_many });
+      await button(page, "Refresh").click();
+      await sees(page, words);
+      await fitsIn(page, 320);
+    }
+  },
+
   async an_admin_stops_deletes_and_forgets_systems(world) {
     const { way, api, create } = world;
     const id = await create("box");
@@ -3073,7 +3124,7 @@ const TESTS = {
     await sees(page, "It has none yet: these are the ones for everybody.");
     check((await field(page, "Name (optional)").inputValue()) === "Developers", "the name has to be typed again");
     check((await field(page, "Disks in GB").inputValue()) === "100", "it does not begin with those for everybody");
-    await fill(page, { Systems: 5, "Processor cores": 16, "Memory in MiB": 32768, "Disks in GB": 400 });
+    await fill(page, { Systems: 5, "Processor cores": 16, "Memory in MiB": 32768, "Disks in GB": 400, "Snapshots for each system": 5 });
     await page.getByRole("radio", { name: "Only these" }).check();
     await page.getByRole("checkbox", { name: "Small" }).check();
     const path = "/api/limits/groups?group=developers";
@@ -3088,6 +3139,7 @@ const TESTS = {
       max_cores: 16,
       max_memory_mib: 32768,
       max_data_gib: 400,
+      max_snapshots: 5,
       sizes: [home.sizes[0].id],
     };
     const isNow = async (...all) => {
@@ -3095,7 +3147,7 @@ const TESTS = {
       check(JSON.stringify(inOrder(groups.map(noVersion))) === JSON.stringify(inOrder(all)), JSON.stringify(groups));
     };
     await isNow(wanted);
-    await sees(page, "5 systems, 16 processor cores, 32 GB memory, 400 GB disks, 1 size. Group developers.");
+    await sees(page, "5 systems, 16 processor cores, 32 GB memory, 400 GB disks, 5 snapshots for each system, 1 size. Group developers.");
     await names("qa");
 
     await page.getByRole("link", { name: "Change the limits of Developers (developers)" }).click();
