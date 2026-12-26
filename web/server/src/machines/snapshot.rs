@@ -45,7 +45,7 @@ const TIDY: &str = "tidy";
 /// What was asked of Proxmox: see [`Asked`].
 const ASKED: &str = "asked";
 /// Since when Proxmox has the VM locked.
-const LOCK: &str = "lock";
+pub(super) const LOCK: &str = "lock";
 /// How often a VM was not proven to be ours, at the end.
 const UNPROVEN: &str = "unproven";
 /// Since when Proxmox has not answered.
@@ -185,10 +185,12 @@ impl MachineWork {
     ) -> Tried {
         let is_silent = matches!(&tried, Err(StepError::Retry(reason)) if is_no_answer(reason));
         if !is_silent {
-            if tried.is_err() && noted::<serde_json::Value>(job, &silence()).is_some() {
+            if noted::<serde_json::Value>(job, &silence()).is_some() {
                 forget(job, &silence());
-                // The error would forget that.
-                job.save().await?;
+                if tried.is_err() {
+                    // The error would forget that.
+                    job.save().await?;
+                }
             }
             return tried;
         }

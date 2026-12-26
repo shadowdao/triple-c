@@ -14,10 +14,11 @@ mod common;
 
 use common::cases::all;
 use common::creation::{Site, AWAY};
-use common::jobs::{age, ended, HOUR};
-use common::machine::soon;
+use common::jobs::{age, ended, expire_leases, HOUR};
+use common::machine::{soon, until};
 use common::managed::{asks, does, done, is_there, is_waiting, reason, until_it_waits, Does};
 use common::proxmox::{never_two_moments, How};
+use common::restore::site_of;
 use common::snapshots::{asks_to_drop, asks_to_go_back, asks_to_take, failed, run, states, taken};
 
 /// How long Proxmox may be silent: less than an hour.
@@ -170,18 +171,13 @@ async fn a_task_that_runs_for_hours_is_waited_for() {
             })
             .await;
         };
-        let tries = async || -> i32 {
-            let query = "SELECT tries FROM jobs WHERE state = 'waiting'";
-            let tries = sqlx::query_scalar(query).fetch_one(site.pool());
-            tries.await.unwrap()
-        };
         for _ in 0..3 {
             says("still running at Proxmox").await;
             age(site.pool(), system, HOUR).await;
             // A try that runs already does not notice, so the next one has to begin.
-            let begun = tries().await;
+            let begun = tries(&site).await;
             soon(async {
-                while tries().await < begun + 2 {
+                while tries(&site).await < begun + 2 {
                     tokio::time::sleep(Duration::from_millis(5)).await;
                 }
             })
@@ -196,6 +192,82 @@ async fn a_task_that_runs_for_hours_is_waited_for() {
         worker.stop().await;
         site.finish().await;
     }
+}
+
+/// Each answer that came begins the time anew, also one to a call that went well.
+#[tokio::test]
+async fn an_answer_forgets_the_silence_before() {
+    for what in [What::Take, What::Restore] {
+        let long = |timing: &mut MachineTiming| timing.lock = 10 * MINUTE;
+        let (site, system, old) = site_of(Site::with(|_| {}, long).await).await;
+        let (step, call) = match what {
+            What::Restore => ("roll_back", "/rollback"),
+            _ => ("take", "/snapshot description="),
+        };
+        site.proxmox.on_first(
+            move |seen| seen.contains(call),
+            |proxmox, n| proxmox.fail_from(n, How::Away(Duration::from_millis(1))),
+        );
+        what.asks(&site, system, old).await;
+        let worker = site.worker();
+        until_silent(&site, system, step).await;
+        worker.kill().await;
+        age(site.pool(), system, 9 * MINUTE).await;
+        // The call is taken now, and what follows is not answered again.
+        site.proxmox.recover();
+        let calls = site.proxmox.calls().len();
+        site.proxmox.on_first(
+            |call| call.contains("/tasks/UPID"),
+            |proxmox, n| proxmox.fail_from(n, How::Away(Duration::from_millis(1))),
+        );
+        expire_leases(site.pool()).await;
+        let worker = site.worker();
+        until(|| {
+            // Only the next try asks for the task, so the one that made the call is saved.
+            let is_made = |seen: &String| seen.contains("/tasks/UPID");
+            site.proxmox.calls()[calls..].iter().any(is_made)
+        })
+        .await;
+        until_silent(&site, system, step).await;
+        worker.kill().await;
+        age(site.pool(), system, 2 * MINUTE).await;
+        expire_leases(site.pool()).await;
+        let worker = site.worker();
+        let begun = tries(&site).await;
+        soon(async {
+            while tries(&site).await < begun + 3 {
+                tokio::time::sleep(Duration::from_millis(5)).await
+            }
+        })
+        .await;
+        assert_eq!(site.place(system).await.0, step, "{what:?}");
+        site.proxmox.recover();
+        assert_eq!(ended(site.pool(), system).await, done(), "{what:?}");
+        worker.stop().await;
+        site.finish().await;
+    }
+}
+
+const MINUTE: Duration = Duration::from_secs(60);
+
+async fn tries(site: &Site) -> i32 {
+    let query = "SELECT tries FROM jobs WHERE state = 'waiting'";
+    let tries = sqlx::query_scalar(query).fetch_one(site.pool());
+    tries.await.unwrap()
+}
+
+/// The last try of `step` was not answered, and that is saved.
+async fn until_silent(site: &Site, system: SystemId, step: &str) {
+    soon(async {
+        loop {
+            let why = reason(site, system).await.unwrap_or_default();
+            if site.place(system).await.0 == step && why.contains("Proxmox cannot be reached") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
 }
 
 /// Its VM is not proven to be ours any more, so its deletion has failed. That the owner
