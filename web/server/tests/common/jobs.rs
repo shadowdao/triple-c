@@ -9,7 +9,7 @@ use futures_util::future::BoxFuture;
 use sqlx::postgres::PgPoolOptions;
 use sqlx::PgPool;
 use tokio::sync::Notify;
-use tokio::task::JoinHandle;
+use tokio::task::{AbortHandle, JoinHandle};
 use tokio_util::sync::CancellationToken;
 use triple_c_web::activity::Actor;
 use triple_c_web::jobs::{
@@ -105,6 +105,18 @@ pub struct Worker {
     name: String,
     stopping: CancellationToken,
     task: JoinHandle<()>,
+    _end: EndWithIt,
+}
+
+/// Ends the worker of a test that has failed. It would go on in the background, and its
+/// connections to the database would be missing for the other tests of the binary: they
+/// would fail too, and hide which one it was.
+struct EndWithIt(AbortHandle);
+
+impl Drop for EndWithIt {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 impl Worker {
@@ -121,11 +133,13 @@ impl Worker {
         let options = options.application_name(&name);
         let named = PgPoolOptions::new().connect_lazy_with(options);
         let run = jobs::work(named, work, wake, timing, stopping.clone());
+        let task = tokio::spawn(run);
         Worker {
             pool: pool.clone(),
             name,
             stopping,
-            task: tokio::spawn(run),
+            _end: EndWithIt(task.abort_handle()),
+            task,
         }
     }
 
