@@ -1529,7 +1529,8 @@ one, give them no cookies for all of it, or use a domain of its own. What differ
   from it or send forms to it.
 - The browser has to say where a request comes from (`Sec-Fetch-Site`), as those from 2023 and later do. A reverse
   proxy must leave that, `Sec-Fetch-Mode`, `Sec-Fetch-Dest`, `Sec-Purpose` and `Origin` as they are.
-- What a browser wants to load before somebody has clicked is refused, unless a page of the same port asks for it.
+- What a browser wants to load before somebody has clicked is refused, unless it says that a page of the same port
+  asks for it. Chromium does not say so for speculation rules, so a page's own do nothing: that costs only speed.
 - Headers can have 32 KiB, and be 100, in each direction.
 - The program has 2 minutes to begin an answer, counted from the last piece of an upload. An answer ends if
   nothing passes for 2 minutes; WebSockets and events end after an hour.
