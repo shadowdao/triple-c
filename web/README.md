@@ -928,6 +928,7 @@ So much for all systems of a user together, unless an admin says otherwise:
 | `max_cores` | 8 | systems that run, or are to |
 | `max_memory_mib` | 16384 | the same |
 | `max_data_gib` | 200 | the data disks of all, also of those that are stopped or failed |
+| `max_snapshots` | 2, from 0 to 10 | the snapshots of each system, for itself |
 | `sizes` | `null`: all | which sizes can be chosen for a new system |
 
 A lower limit stops nothing: it refuses the next system, or the next start. What a creation that
@@ -955,7 +956,13 @@ If somebody else has changed the limits since you opened the page, it saves noth
 *Remove* says what they are now before it removes them. It looks just before it saves or removes: of two
 admins who do that at the same moment, the later one still wins.
 
-The same with `tcw` from above. All fields have to be there. `/api/sizes` lists the sizes with their IDs.
+The same with `tcw` from above. All fields have to be there, except `max_snapshots`. `/api/sizes` lists the
+sizes with their IDs.
+
+If `max_snapshots` is left out, it stays as it is. For a group without limits of its own it is then the number
+for everybody. For a user without limits of their own it is the number that holds for them, also by a group;
+but if an API token sets it that may not read `users`, it is the number for everybody, whether or not the user is in a
+group. Otherwise the token could find out which group that is. With such a token, send the number.
 
 ```sh
 tcw "$TCW_URL/api/limits"

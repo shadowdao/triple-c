@@ -249,12 +249,13 @@ A test's end, for all files that start VMs with snapshots: `never_two_moments(&f
 
 **Files:** `migrations/0021_snapshots.sql`, `src/limits.rs`, `src/routes/limits.rs`, `src/snapshots.rs` (types, `list`, `count`), `src/lib.rs`, `static/admin.js`, `tests/{db,limits,tokens,authority}.rs`, `web/e2e/page/tests.mjs`.
 
-`Fields` and `GroupFields` get `#[serde(default)] max_snapshots: Option<i32>`. A deserializer of its own refuses `null`. `None` keeps the row's value, read in the same transaction with the row locked. Without a row it is what applies now: `limits::of` for a user, the default's for a group. The version of a state includes the new number.
+`Fields` and `GroupFields` get `#[serde(default)] max_snapshots: Option<i32>`. A deserializer of its own refuses `null`. `None` keeps the row's value, read in the same transaction with the row locked. Without a row it is what applies now: the default's for a group, and `limits::of` for a user, but only if the caller `may_read(Area::Users)`. For any other token it is `limits::of_everybody`, whether or not the user is in a group: it can read back what was saved, and would learn the group by it. That is no refusal, so that older programs go on working. The version of a state includes the new number.
 
 - `db.rs`, `the_newest_migration_can_be_taken_back`: on a database with rows in `limits`, `group_limits` and `jobs`, the README's SQL runs, the rows are as before, and the migration can be applied again.
 - `limits_have_a_number_of_snapshots`: default 2; a user's own beats the groups'; of two groups with 1 and 5 it is 5; 0 and 10 are good; -1, 11 and `null` are 400.
 - `limits_without_the_new_number_keep_it`: a `PUT` as version 0020 sent it leaves 5 at 5, for everybody, a group and a user; a user without a row whose group allows 5 gets 5, not 2; a group without a row gets the default's.
-- `/api/limits` (own) has `max_snapshots`.
+- `limits_say_who_users_are_only_to_a_token_that_may_know`, without `max_snapshots`: for a user in a group with another number and for one in none, a token without `users` gets the same status, number, version and entry in the activity log; one with `users` gets the group's number.
+- `/api/me/limits` has `max_snapshots`.
 - Page: the field "Snapshots for each system", with the hint "0 switches them off. Each can grow to the size of the system's disks: with 2, a system may take three times its space."; 320 px, keyboard, light and dark.
 
 ### 3. [ ] Take and delete

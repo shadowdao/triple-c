@@ -313,7 +313,7 @@ For a lock with another name, such as `backup`, it says only that Proxmox is bus
 
 Activity log: `take_snapshot`, `restore_snapshot`, `delete_snapshot`, and how each ended. It has the snapshot's id and never its name, because admins read it.
 
-**Limits:** `max_snapshots` may be left out when limits are set. Then the present value stays. If there is no row yet, it is what applies to that user or group at that moment, so nobody gets less by it. An older Terraform provider or script goes on working and changes nothing by accident.
+**Limits:** `max_snapshots` may be left out when limits are set. Then the present value stays. If there is no row yet, it is what applies to that user or group at that moment, so nobody gets less by it. One exception: if an API token without the area `users` sets a user's limits, it is the number for everybody, in a group or not. The token can read back what was saved, and must not learn from it which group somebody is in. An older Terraform provider or script goes on working and changes nothing by accident.
 **Terraform** gets `max_snapshots` in its three resources for limits, optional. There is no resource for a snapshot: it is an event in time, not a wanted state, and `terraform destroy` would take somebody's way back.
 
 **EC2 is not built now**, but nothing here may be in its way. The jobs need four things of a platform: take under our id, list, go back, drop.

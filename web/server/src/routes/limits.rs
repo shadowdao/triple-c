@@ -380,7 +380,11 @@ async fn change(
         }) => {
             limits.max_snapshots = match (&old, target.id) {
                 (Some(old), _) => old.max_snapshots,
-                (None, Some(user)) => limits::of(&mut **tx, user).await?.max_snapshots,
+                // What is saved can be read back, and would say which group they are in.
+                (None, Some(user)) if admin.may_read(Area::Users) => {
+                    limits::of(&mut **tx, user).await?.max_snapshots
+                }
+                (None, Some(_)) => limits::of_everybody(&mut **tx).await?.max_snapshots,
                 (None, None) => limits.max_snapshots,
             };
             Some(limits)
