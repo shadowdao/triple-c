@@ -77,3 +77,16 @@ async fn the_last_migrations_keep_what_there_is_in_either_order() {
         common::drop_test_db(pool).await;
     }
 }
+
+/// Whoever finds none ready has to open one, which takes seconds on a busy machine.
+#[tokio::test]
+async fn all_connections_are_open_before_somebody_needs_them() {
+    let pool = common::test_db().await;
+    let options = pool.options();
+    let most = options.get_max_connections();
+    assert_eq!(pool.size(), most);
+    assert_eq!(options.get_min_connections(), most);
+    assert_eq!(options.get_idle_timeout(), None);
+    assert_eq!(options.get_max_lifetime(), None);
+    common::drop_test_db(pool).await;
+}

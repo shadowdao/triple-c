@@ -6,7 +6,10 @@ use anyhow::{anyhow, bail, Context, Result};
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::PgPool;
 
-const MAX_CONNECTIONS: u32 = 5;
+/// All are opened at the start and kept. Opening one gives its thread away some 800 times,
+/// for the password, and waits each time until everything else that is ready has run. That is 2
+/// seconds if somebody keeps all processors busy, for whoever asked for something then.
+const CONNECTIONS: u32 = 5;
 
 /// Connects to the database at `url` and brings its schema up to date.
 ///
@@ -26,7 +29,10 @@ pub async fn connect(url: &str) -> Result<PgPool> {
     let options = PgConnectOptions::from_str(url)
         .map_err(|_| anyhow!("the database URL is not a valid PostgreSQL URL"))?;
     let pool = PgPoolOptions::new()
-        .max_connections(MAX_CONNECTIONS)
+        .max_connections(CONNECTIONS)
+        .min_connections(CONNECTIONS)
+        .idle_timeout(None)
+        .max_lifetime(None)
         .connect_with(options)
         .await
         .context("cannot connect to the database")?;
