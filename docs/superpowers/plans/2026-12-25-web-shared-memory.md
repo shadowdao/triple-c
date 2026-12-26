@@ -63,15 +63,15 @@ The answer to opening a terminal gets `memory_problem`, beside `settings_problem
 
 One implementer; an independent review after each task.
 
-1. [ ] **The way in, with the real Claude Code first.** A small stand-in server in `web/e2e/memory/`, with fake keys and no account, as `web/e2e/reports/run.sh` does. Known from a first trial with 2.1.358: `--mcp-config` as text works, the
+1. [x] **The way in, with the real Claude Code first.** A small stand-in server in `web/e2e/memory/`, with fake keys and no account, as `web/e2e/reports/run.sh` does. Known from a first trial with 2.1.358: `--mcp-config` as text works, the
    variable is put in, plain JSON and 405 are enough, instructions reach the model, and an unset variable is sent as the text `${…}`. To find out: together with `--settings` and the guard hook; the workspace's image instead of this one;
    a project's or user's server of the same name, which must not win; how long a start waits for a server that hangs; what Claude is told at 401, 429 and 503; `managed-mcp.json`. **If a hanging server delays the start, stop and report.**
    Then the migration, `terminal_credentials`, `Access::Terminal`, the order above, `/mcp` with `initialize`, `ping` and an empty list of tools.
-2. [ ] **Notes and tools.** `notes.rs`: rules, versions, limits, cleaning, shapes of secrets, project from remote, search, the six tools, the instructions (below 4,096 characters, the most important first, since Claude Code cuts them there).
+2. [x] **Notes and tools.** `notes.rs`: rules, versions, limits, cleaning, shapes of secrets, project from remote, search, the six tools, the instructions (below 4,096 characters, the most important first, since Claude Code cuts them there).
    Cleaning up of versions, deleted notes and credentials with the daily work in `main.rs`. Tests first, those of review focus 1, 2, 4 and 6 above all.
 3. [x] **The start of a terminal, and the setting.** Variable, option, rules, `memory_problem`; the setting on the three levels with "enforced", at once when it is less; withdrawal at each place that ends a terminal, a system or an
    owner, and when the reports see `Ended`. Since those forget everything at a restart, each look also removes credentials of that system, older than a minute, whose terminal is not in its list. A run from a terminal of a test system to a note and back in a second system: `web/e2e/memory/service.sh`.
 4. [x] **The pages.** Routes, list, note, versions, proposals, export, the numbers, a team that cannot be deleted because of notes, and an admin's deletion of these. `isTooSoon` on publishing, `confirmFirst` on deleting for good. Phone and 320 px, light and dark, keyboard,
    texts in other scripts. Browser tests.
-5. [ ] **README and measurement.** A section on shared memory: who reads what, what a program in a terminal can do with the credential, no encryption and the backups, shells without memory. "Reverse proxy": `/mcp` must reach the service without
+5. [x] **README and measurement.** A section on shared memory: who reads what, what a program in a terminal can do with the credential, no encryption and the backups, shells without memory. "Reverse proxy": `/mcp` must reach the service without
    a sign-in in front, as `/connect` does. "Block a user", "Backups". A measurement for review focus 5, with the numbers in the text.

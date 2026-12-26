@@ -41,6 +41,8 @@ system, each costs 1.6 MiB, and the other direction needs a new protocol and new
 - Every request stands alone: no session, no open stream, answers as plain JSON, `GET` is refused with 405. The real Claude Code is content with that.
 - **Memory costs nothing new.** The sum in `memory.rs` already pays for 128 ordinary connections with an answer of 512 KiB each, and for 8 MiB of bodies. A request is at most 64 KiB, an answer 128 KiB, and
   at most 8 are handled at once, 2 for each person; more wait for a moment. Two at a time may use the database, one for each person, for 2 seconds each: it has 5 connections in all, and the pages need them.
+- **People can ask for much, too.** Lists, searches, the numbers and each part of an export have two places in the database together, one for each person, for 5 seconds each. With those of agents that leaves one connection for everything else. Who waits
+  longer than 2 seconds gets 429 or 503, and the page tries again or offers it. A place is kept until the database is done, also if the browser has gone. An export finds the notes that its reader can read first, so its cost does not grow with everybody else's.
 - The service closes the connection after each answer, so that idle agents do not hold the 32 places of an address, which people behind it need for their pages.
 
 **The credential is for one Claude terminal.** It is 32 random bytes with a prefix of its own. The service stores only the hash, with terminal, system and owner. It opens `/mcp` and nothing else, and nothing else opens `/mcp`.
@@ -115,7 +117,8 @@ with other words. If it comes, only with a server that an admin sets up.
 
 **Memory**, beside the settings: search, filter by owner and project, latest first; a note with its origin and versions; correct, delete, bring back, delete for good. Proposals stand on top, with the whole text and
 "Publish for TEAM" and "Do not publish". The menu shows how many there are, and so does a number beside the user's name.
-If the team has a note with that title already, the page shows line by line what changes, and publishing puts the text in its place; the earlier one stays under its versions. The name of a folder does not go to the team. Members can also write a note for the team themselves. A character that cannot be seen is shown as its number. **Export** gives everything that one can read as one JSON file.
+If the team has a note with that title already, the page shows line by line what changes, and publishing puts the text in its place; the earlier one stays under its versions. The name of a folder does not go to the team. Members can also write a note for the team themselves. Nothing of a text is folded or scrolls in a box of its own; a long gap of empty lines is shown as their number. If a proposal changed since it was on the page, that is said, with what changed, before anybody can publish it.
+Two members who save at the same moment take the same lock, which serves the whole service: after a second one of them can get 409 "another change got in the way; try again". Nothing is saved then, the page keeps what was typed, and it is only pressed again. A character that cannot be seen is shown as its number. **Export** gives everything that one can read as one JSON file.
 
 **Numbers for managers and admins:** for each team how many notes, how much room, published in the last 30 days, and the day of the last change. For admins also the sum of all own notes. No titles, no projects, nobody named.
 No API token gets any of this.
