@@ -568,6 +568,8 @@ async fn only_snapshots_of_the_service_are_let_through() {
     assert_eq!(call(&gate, "POST", snapshots, &taken).await, 200);
     until(|| has(ours) && fake.is_idle()).await;
     fake.unlock(7200);
+    // That one is not complete says nothing of another.
+    refused(&fake, &gate, "DELETE", &forced.replace("abc", "abd"), "").await;
     assert_eq!(call(&gate, "DELETE", &forced, "").await, 200);
     until(|| !has(ours) && fake.is_idle()).await;
 }
