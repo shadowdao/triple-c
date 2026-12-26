@@ -406,6 +406,7 @@ async fn one_that_failed_and_was_not_tidied_up_is_deleted_with_force() {
 async fn without_a_proof_that_it_failed_there_is_no_force() {
     for missing in [
         "that there was one call",
+        "that there was a task",
         "the end of the task",
         "that the task failed",
         "that it is being deleted",
@@ -425,6 +426,17 @@ async fn without_a_proof_that_it_failed_there_is_no_force() {
                     },
                 );
             }
+            // Proxmox refuses the call, and somebody has one of that name.
+            "that there was a task" => site.proxmox.on_first(
+                |call| call.starts_with("POST ") && call.contains("/snapshot"),
+                move |proxmox, n| {
+                    proxmox.fail(n, How::Refuse(500));
+                    proxmox.meanwhile(n + 1, move |proxmox| {
+                        proxmox.take_snapshot(FIRST, &name(id));
+                        proxmox.set_snapstate(FIRST, &name(id), "delete");
+                    });
+                },
+            ),
             "the end of the task" => fails_to_tidy_up(&site, |proxmox, _| {
                 proxmox.forget_tasks();
                 proxmox.unlock(FIRST);

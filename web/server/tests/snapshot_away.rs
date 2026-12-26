@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use axum::http::{Method, StatusCode};
 use serde_json::json;
+use triple_c_web::machines::MachineTiming;
 use triple_c_web::reconcile;
 use triple_c_web::snapshots::{SnapshotId, SnapshotState};
 use triple_c_web::systems::SystemId;
@@ -17,9 +18,10 @@ use common::jobs::{age, ended, HOUR};
 use common::machine::soon;
 use common::managed::{asks, does, done, is_there, is_waiting, reason, until_it_waits, Does};
 use common::proxmox::{never_two_moments, How};
-use common::snapshots::{
-    asks_to_drop, asks_to_go_back, asks_to_take, failed, rows, run, states, taken,
-};
+use common::snapshots::{asks_to_drop, asks_to_go_back, asks_to_take, failed, run, states, taken};
+
+/// How long Proxmox may be silent: less than an hour.
+const LOCK: Duration = Duration::from_secs(600);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum What {
@@ -101,7 +103,7 @@ async fn proxmox_is_gone_for_good_at_each_step() {
         cases,
         |(what, at, how): (What, &'static str, How)| async move {
             let case = format!("{what:?} {at} {how:?}");
-            let site = Site::new().await;
+            let site = Site::with(|_| {}, |timing| timing.lock = LOCK).await;
             let system = site.created("box").await;
             let old = taken(&site, system).await;
             if what == What::RestoreAgain {
@@ -140,35 +142,46 @@ async fn proxmox_is_gone_for_good_at_each_step() {
 /// Only silence counts. A task may take as long as it takes, whatever is lost in between.
 #[tokio::test]
 async fn a_task_that_runs_for_hours_is_waited_for() {
-    let site = Site::with(
-        |_| {},
-        |timing| timing.task_most = Duration::from_millis(20),
-    )
-    .await;
-    let system = site.created("box").await;
-    for what in [What::Take, What::Drop] {
-        let old = rows(&site, system).await.first().map(|row| row.id);
+    for (what, step) in [(What::Take, "take"), (What::Drop, "drop")] {
+        let short = |timing: &mut MachineTiming| {
+            timing.task_most = Duration::from_millis(20);
+            timing.lock = LOCK;
+        };
+        let site = Site::with(|_| {}, short).await;
+        let system = site.created("box").await;
+        let old = taken(&site, system).await;
         site.proxmox.tasks_take(HOUR);
-        match old {
-            None => drop(asks_to_take(&site, system).await),
-            Some(old) => what.asks(&site, system, old).await,
-        }
+        what.asks(&site, system, old).await;
         let worker = site.worker();
-        for _ in 0..3 {
-            let says = async |text: &str| {
-                soon(async {
-                    while !reason(&site, system)
-                        .await
-                        .is_some_and(|why| why.contains(text))
-                    {
-                        assert!(is_waiting(&site, system).await, "{what:?}");
-                        tokio::time::sleep(Duration::from_millis(5)).await;
+        let says = async |text: &str| {
+            soon(async {
+                loop {
+                    let (at, why) = (site.place(system).await.0, reason(&site, system).await);
+                    if at == step && why.is_some_and(|why| why.contains(text)) {
+                        break;
                     }
-                })
-                .await;
-            };
+                    assert!(is_waiting(&site, system).await, "{what:?}");
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await;
+        };
+        let tries = async || -> i32 {
+            let query = "SELECT tries FROM jobs WHERE state = 'waiting'";
+            let tries = sqlx::query_scalar(query).fetch_one(site.pool());
+            tries.await.unwrap()
+        };
+        for _ in 0..3 {
             says("still running at Proxmox").await;
             age(site.pool(), system, HOUR).await;
+            // A try that runs already does not notice, so the next one has to begin.
+            let begun = tries().await;
+            soon(async {
+                while tries().await < begun + 2 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await;
             let next = site.proxmox.calls().len() + 1;
             let short = How::Away(Duration::from_millis(1));
             site.proxmox.fail_from(next, short);
@@ -177,11 +190,8 @@ async fn a_task_that_runs_for_hours_is_waited_for() {
         }
         assert!(is_waiting(&site, system).await, "{what:?}");
         worker.stop().await;
-        run(&site, "DELETE FROM jobs WHERE state = 'waiting'").await;
-        site.proxmox.unlock(common::proxmox::FIRST);
-        run(&site, "UPDATE snapshots SET state = 'ready'").await;
+        site.finish().await;
     }
-    site.finish().await;
 }
 
 /// Its VM is not proven to be ours any more, so its deletion has failed. That the owner
