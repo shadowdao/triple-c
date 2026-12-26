@@ -44,7 +44,7 @@ use tokio_tungstenite::{client_async_with_config, WebSocketStream};
 use triple_c_mux::{Kind, MuxStream, Opener};
 
 use crate::error::ApiError;
-use crate::hub::{Streams, TerminalRoom};
+use crate::hub::{PortRoom, Streams, TerminalRoom};
 
 /// The most output of a command that [`AgentClient::exec`] takes, whatever its
 /// caller allows.
@@ -65,7 +65,7 @@ pub const AGENT_PORT: u16 = 47900;
 const BACKGROUND: &str = "X-Triple-C-Background";
 /// How long the program between the agent and `::1` may live. More than
 /// whoever asks for it waits, and only for when nobody can end it.
-const RELAY_SECONDS: &str = "90";
+const RELAY_LASTS: Duration = Duration::from_secs(90);
 /// The largest message of a terminal, either way. The agent sends up to 32 KiB.
 pub(crate) const MAX_PIECE: usize = 64 * 1024;
 
@@ -339,12 +339,34 @@ impl AgentClient {
     /// is in the workspace image. The port is all that others on the system can
     /// see of that: what is sent goes through its input.
     pub async fn dial(&self, port: u16, at: Loopback) -> Result<Channel, AgentError> {
+        let room = self.streams.take()?;
+        self.dial_with(room, port, at, RELAY_LASTS).await
+    }
+
+    /// The same for what is passed on to a port, in `room` instead: it is taken for at least
+    /// as long as the stream holds anything. It ends after `longest` if `at` is `::1`.
+    pub async fn dial_in(
+        &self,
+        room: PortRoom,
+        port: u16,
+        at: Loopback,
+        longest: Duration,
+    ) -> Result<Channel, AgentError> {
+        self.dial_with(room, port, at, longest).await
+    }
+
+    async fn dial_with(
+        &self,
+        room: impl Send + Sync + 'static,
+        port: u16,
+        at: Loopback,
+        longest: Duration,
+    ) -> Result<Channel, AgentError> {
         within(TIMEOUT, async {
-            let room = self.streams.take()?;
             let is_relayed = at == Loopback::V6;
             let socket = if is_relayed {
                 let mut socket = self.socket(room, "/v1/attach").await?;
-                let spec = relay(port).to_json(false, json!({ "attach_stdin": true }));
+                let spec = relay(port, longest).to_json(false, json!({ "attach_stdin": true }));
                 self.start(&mut socket, Message::text(spec)).await?;
                 socket
             } else {
@@ -553,10 +575,12 @@ pub enum Loopback {
 }
 
 /// Copies between its input and output and what listens there. The end of its
-/// input ends it, also if the other side goes on.
-fn relay(port: u16) -> ExecSpec {
+/// input ends it, also if the other side goes on, and so does `longest`.
+fn relay(port: u16, longest: Duration) -> ExecSpec {
     let to = format!("TCP6:[::1]:{port},connect-timeout=10");
-    let command = ["timeout", "-k", "5", RELAY_SECONDS, "socat", "-", &to];
+    // 0 would be for ever.
+    let seconds = longest.as_secs().max(1).to_string();
+    let command = ["timeout", "-k", "5", &seconds, "socat", "-", &to];
     ExecSpec {
         cmd: command.map(String::from).to_vec(),
         user: "claude".into(),

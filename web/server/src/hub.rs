@@ -9,15 +9,19 @@
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use tokio::sync::OwnedSemaphorePermit;
-use tokio::time::timeout;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::time::{timeout, timeout_at, Instant};
 use tokio_util::sync::{CancellationToken, DropGuard};
 use triple_c_mux::Opener;
 use uuid::Uuid;
 
 use crate::agent::{AgentClient, AgentError, AgentToken};
 use crate::error::ApiError;
-use crate::memory::{Each, FullLog, NoPlace, Places, Taken, UserPlaces, MOST_PLAIN};
+use crate::memory::{
+    Each, FullLog, NoPlace, Places, Taken, UserPlaces, MOST_PLAIN, MOST_PORT_LASTING,
+    MOST_PORT_LASTING_PER_USER, MOST_PORT_REQUESTS, MOST_PORT_REQUESTS_PER_USER, MOST_PORT_STREAMS,
+    MOST_PORT_STREAMS_PER_USER, MOST_PORT_WAITING,
+};
 use crate::reports::Connected;
 use crate::systems::{Caller, CredentialId, State, SystemId};
 
@@ -71,11 +75,13 @@ struct Connections {
     waiting_with: Each<CredentialId>,
     /// Of connections, until their sockets are closed: longer than in `live`.
     sockets: Places,
+    ports: PortRooms,
     full: FullLog,
 }
 
 impl Default for Connections {
     fn default() -> Connections {
+        let full = FullLog::default();
         Connections {
             last: 0,
             live: Vec::new(),
@@ -84,7 +90,8 @@ impl Default for Connections {
             waiting: Places::new(MOST_WAITING, MOST_WAITING_PER_USER),
             waiting_with: Each::new(MOST_WAITING_PER_CREDENTIAL),
             sockets: Places::new(MOST_CONNECTIONS, MOST_PER_USER),
-            full: FullLog::default(),
+            ports: PortRooms::new(full.clone()),
+            full,
         }
     }
 }
@@ -150,6 +157,144 @@ impl Streams {
 /// the browser. Taken until all clones of it are dropped.
 #[derive(Clone)]
 pub struct TerminalRoom(#[allow(dead_code)] Arc<[Taken; 2]>);
+
+/// The room for requests to ports of systems, and for their streams.
+///
+/// Each is counted by its owner, whichever of their systems it is for. A stream counts
+/// from before it is opened until its connection has forgotten it: see
+/// [`crate::agent::AgentClient::dial_in`].
+#[derive(Clone)]
+pub struct PortRooms(Arc<Rooms>);
+
+struct Rooms {
+    requests: Places,
+    waiting: Arc<Semaphore>,
+    streams: Arc<Semaphore>,
+    /// Of the streams, those that are for ordinary requests. How many there are of them in
+    /// all follows from the two others.
+    ordinary: Each<Uuid>,
+    /// And those that last.
+    lasting: Places,
+    full: FullLog,
+}
+
+/// A request to a port waits, for as long as this is there.
+pub struct Waiting(#[allow(dead_code)] OwnedSemaphorePermit);
+
+/// Room for one request to a port, until this is dropped: see
+/// [`crate::serve::Place::lasts`].
+pub struct PortRequestRoom(#[allow(dead_code)] Taken);
+
+/// Room for one stream to a program. Taken until all clones of it are dropped.
+#[derive(Clone)]
+pub struct PortRoom(Arc<StreamRoom>);
+
+struct StreamRoom {
+    kind: Mutex<StreamKind>,
+    lasting: UserPlaces,
+    _of_all: OwnedSemaphorePermit,
+}
+
+enum StreamKind {
+    Ordinary(#[allow(dead_code)] OwnedSemaphorePermit),
+    Lasting(#[allow(dead_code)] Taken),
+}
+
+impl PortRooms {
+    fn new(full: FullLog) -> PortRooms {
+        PortRooms(Arc::new(Rooms {
+            requests: Places::new(MOST_PORT_REQUESTS, MOST_PORT_REQUESTS_PER_USER),
+            waiting: Arc::new(Semaphore::new(MOST_PORT_WAITING)),
+            streams: Arc::new(Semaphore::new(MOST_PORT_STREAMS)),
+            ordinary: Each::new(MOST_PORT_STREAMS_PER_USER),
+            lasting: Places::new(MOST_PORT_LASTING, MOST_PORT_LASTING_PER_USER),
+            full,
+        }))
+    }
+
+    /// Room for a request to a port of `owner`, if there is some now. Whoever waits already
+    /// comes first.
+    pub fn request(&self, owner: Uuid) -> Result<PortRequestRoom, NoPlace> {
+        let room = self.0.requests.of(owner).take(1);
+        let room = room.map_err(|why| self.refuse(why, "requests to ports"))?;
+        Ok(PortRequestRoom(room))
+    }
+
+    /// The same, as soon as there is some, but not after `time`.
+    pub async fn request_soon(
+        &self,
+        _waiting: &Waiting,
+        owner: Uuid,
+        time: Duration,
+    ) -> Result<PortRequestRoom, NoPlace> {
+        let places = self.0.requests.of(owner);
+        let room = places.wait_until(Instant::now() + time).await;
+        let room = room.map_err(|why| self.refuse(why, "requests to ports"))?;
+        Ok(PortRequestRoom(room))
+    }
+
+    /// For a request that has no room yet. It is still one of the connections that are
+    /// there for everybody, so there are only few of these.
+    pub fn waiting(&self) -> Result<Waiting, NoPlace> {
+        let place = self.0.waiting.clone().try_acquire_owned();
+        let place = place.map_err(|_| self.refuse(NoPlace::AtAll, "requests that wait for ports"));
+        Ok(Waiting(place?))
+    }
+
+    /// Room for a stream to a port of `owner`, as soon as there is some, but not after
+    /// `time`: first come, first served. Nobody waits for a lasting one of which there are
+    /// too many, since they do not end.
+    pub async fn stream(
+        &self,
+        owner: Uuid,
+        lasts: bool,
+        time: Duration,
+    ) -> Result<PortRoom, NoPlace> {
+        let until = Instant::now() + time;
+        let lasting = self.0.lasting.of(owner);
+        // The user's own comes first, so that nobody takes anything from the others by
+        // waiting.
+        let kind = match lasts {
+            true => {
+                let place = lasting.take(1);
+                StreamKind::Lasting(place.map_err(|why| self.refuse(why, "lasting streams"))?)
+            }
+            false => {
+                let place = self.0.ordinary.of(owner).acquire_owned();
+                let place = timeout_at(until, place).await.ok().and_then(Result::ok);
+                StreamKind::Ordinary(place.ok_or(NoPlace::OfUser)?)
+            }
+        };
+        let of_all = timeout_at(until, self.0.streams.clone().acquire_owned()).await;
+        let of_all = of_all.ok().and_then(Result::ok);
+        let of_all = of_all.ok_or_else(|| self.refuse(NoPlace::AtAll, "streams to ports"))?;
+        Ok(PortRoom(Arc::new(StreamRoom {
+            kind: Mutex::new(kind),
+            lasting,
+            _of_all: of_all,
+        })))
+    }
+
+    fn refuse(&self, why: NoPlace, what: &str) -> NoPlace {
+        if why == NoPlace::AtAll {
+            self.0.full.note(what);
+        }
+        why
+    }
+}
+
+impl PortRoom {
+    /// Its stream counts as a lasting one from now on, and its ordinary place is free. If
+    /// there is no room, nothing changes, and the stream must end. For an answer that turns
+    /// out to be events.
+    pub fn lasts(&self) -> Result<(), NoPlace> {
+        let mut kind = self.0.kind.lock().unwrap_or_else(PoisonError::into_inner);
+        if let StreamKind::Ordinary(_) = *kind {
+            *kind = StreamKind::Lasting(self.0.lasting.take(1)?);
+        }
+        Ok(())
+    }
+}
 
 /// Room for one connection on which nothing has been said yet.
 pub(crate) struct WaitingRoom(
@@ -300,6 +445,11 @@ impl Hub {
             number,
             end,
         })
+    }
+
+    /// The room for what is passed on to ports. None of it is that of anything else.
+    pub fn ports(&self) -> PortRooms {
+        self.lock().ports.clone()
     }
 
     /// Where it is noted that the service is full.

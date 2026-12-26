@@ -1229,13 +1229,19 @@ hostile one can make it hold as much as it allows. What it allows is bounded for
 | Looks at them, until they are judged | 8 | 256 KiB | 2 MiB |
 | [Notifications](#an-app-and-notifications) while they are sent | 12 | 512 KiB: TLS, and the headers of the answer. Nothing else is read of it | 6 MiB |
 | Notifications that wait, and the devices of 16 people while they are looked up | 500 for each of 8 push services | about 100 bytes: neither text nor address. 7 KiB for each device | 1 MiB |
-| Reserve for fragmentation | | a quarter of all the above | 330 MiB |
-| What the kernel holds for the connections of systems, attached terminals, push services and all others | 844 | 320 KiB: 192 to send, 128 received | 264 MiB |
+| Requests to [ports](#web-ports), with those that wait for a stream | 200 | 240 KiB: a connection as above, and 64 for its head | 47 MiB |
+| Streams to programs on ports | 64 | 1408 KiB: 960 for the stream, 448 for its WebSocket, its pipes, both sides of HTTP and the head of the answer, an estimate | 88 MiB |
+| What is remembered of who may see ports | 200 cookies, and wrong ones | an estimate | 3 MiB |
+| Reserve for fragmentation | | a quarter of all the above | 365 MiB |
+| What the kernel holds for the connections of systems, attached terminals, push services, requests to ports and all others | 1044 | 320 KiB: 192 to send, 128 received | 326 MiB |
 | Answers to other requests | 128 | 512 KiB, an estimate. A list of secrets can be larger, and is read and sent in parts | 64 MiB |
 | The program itself and its jobs | | an estimate | 64 MiB |
-| **All** | | | **2044 MiB** |
+| **All** | | | **2279 MiB** |
 
-That is below the 2 GiB to which `compose.example.yml` limits the service. It does not compile with
+That is below the 2304 MiB to which `compose.example.yml` limits the service. **235 MiB of it are for
+[ports](#web-ports)**: without `TCW_PORTS_DOMAIN` nothing takes them, and `mem_limit: 2g`, which the example
+had before, is still enough. Raise it to `2304m` before you set that variable: the service does not look
+whether you have. It does not compile with
 bounds that add up to more: they are in `server/src/memory.rs` and `server/src/hub.rs`.
 
 - **Fragmentation** is memory that is free but cannot be used again or given back, because something
@@ -1250,11 +1256,20 @@ bounds that add up to more: they are in `server/src/memory.rs` and `server/src/h
   proxy, or if all are taken. Systems at the same address are not kept out by the first: `/connect` does
   not count for it. Four connections are kept for the health check.
 - A connection has 10 seconds for the headers of a request. After 2 minutes it is closed, or once the
-  request that runs then is answered, for which it has 2 minutes more. That is not for WebSockets.
+  request that runs then is answered, for which it has 2 minutes more. That is not for WebSockets, nor
+  for what is passed on to a port.
+- **Requests to ports take no place from anything else.** One person can have 112 of the 200, and 12 of the
+  64 streams for ordinary requests, beside 12 for what lasts: WebSockets, and events. At most 36 of all streams
+  can last, so the other 28 are always for ordinary requests, which wait for a stream if there is none. A
+  request that comes when the 200 or the 112 are taken, or of which nobody knows yet whose it is, waits among
+  the 128 other connections: 32 at most, and more are refused. **Three people together can take all streams,
+  and two all requests**, which harms ports only.
+- On the connection of one system, ports take at most 24 of its 64 streams. That leaves 40 for its terminals
+  and calls.
 - **A connection counts until it is closed on both sides**, also a terminal that has ended or a system
   that has connected again. Whoever is told that a WebSocket is over has some seconds to close it too,
   and is then cut off; at once, if a new system of the same user finds no room otherwise. **Whoever takes
-  nothing of an answer for a minute is cut off.** A slow client that always takes a little is not, until
+  nothing of an answer for a minute is cut off**, and so is whoever has vanished without a word. A slow client that always takes a little is not, until
   the 2 and 2 minutes above are over.
 - A system that has connected must say hello within 10 seconds. Until then it counts as one of the other
   connections: 2 for each credential, 8 for each user and 64 in all. More are told to come again in a
@@ -1282,7 +1297,7 @@ takes 50 ms, and 1 MiB where it takes 100.
 
 If the service reaches its limit all the same, it is ended and started again: people are attached
 again by themselves, and nothing in the terminals is lost. If you made your `compose.yml` before that
-limit was in the example, add `mem_limit: 2g` to `web`.
+limit was in the example, add `mem_limit: 2304m` to `web`, or `2g` without `TCW_PORTS_DOMAIN`.
 
 ### How the Claude terminals are doing
 
@@ -1469,7 +1484,8 @@ link leads to the store.
 ### Web ports
 
 **Not complete yet**: ports get addresses, and their owners are let in there, but nothing is passed on to the
-program so far. Leave `TCW_PORTS_DOMAIN` empty until it is.
+program so far. Leave `TCW_PORTS_DOMAIN` empty until it is. An installation from before needs [more
+memory](#terminals) for it: `mem_limit: 2304m` in your `compose.yml`.
 
 What listens on a port of a system, such as a dev server, gets an address with a random name, such as
 `https://NAME.triple-c.example.com`. Only the owner of the system can open it, while they are signed in here.

@@ -86,6 +86,7 @@ pub fn stand_in(name: &str) -> Agent {
             }),
         )
         .route("/v1/attach", get(terminal))
+        .route("/v1/tunnel", get(tunnel))
         .layer(middleware::from_fn_with_state(AGENT_TOKEN, bearer));
     serving(router)
 }
@@ -109,6 +110,17 @@ async fn bearer(State(token): State<&'static str>, request: Request, next: Next)
         Some(value) if value.as_bytes() == expected.as_bytes() => next.run(request).await,
         _ => StatusCode::UNAUTHORIZED.into_response(),
     }
+}
+
+/// What listens on every port repeats what it gets.
+async fn tunnel(upgrade: WebSocketUpgrade) -> Response {
+    upgrade.on_upgrade(async |mut socket| {
+        while let Some(Ok(message)) = socket.recv().await {
+            if matches!(message, AgentMessage::Binary(_)) && socket.send(message).await.is_err() {
+                return;
+            }
+        }
+    })
 }
 
 async fn terminal(upgrade: WebSocketUpgrade) -> Response {

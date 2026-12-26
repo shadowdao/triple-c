@@ -17,7 +17,7 @@ use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::task::JoinSet;
 use triple_c_web::agent::{
-    AgentClient, AgentError, AgentToken, Attached, ExecSpec, Output, MAX_OUTPUT,
+    AgentClient, AgentError, AgentToken, Attached, ExecSpec, Loopback, Output, MAX_OUTPUT,
 };
 use triple_c_web::error::ApiError;
 use triple_c_web::hub::{Hub, Registration};
@@ -422,4 +422,51 @@ fn a_command_does_not_show_what_is_in_it() {
         shown.contains("claude") && !shown.contains("s3cret"),
         "{shown}"
     );
+}
+
+/// What the agent is told to run to reach `::1`.
+#[tokio::test(start_paused = true)]
+async fn a_way_to_ipv6_lasts() {
+    let (ran, mut commands) = tokio::sync::mpsc::unbounded_channel();
+    let attach = any(async move |upgrade: WebSocketUpgrade| {
+        upgrade.on_upgrade(async move |mut socket| {
+            let Some(Ok(Message::Text(spec))) = socket.recv().await else {
+                return;
+            };
+            let spec: Value = serde_json::from_str(&spec).unwrap();
+            ran.send(spec["cmd"].clone()).unwrap();
+            started(&mut socket).await;
+        })
+    });
+    let hub = Hub::default();
+    let caller = Caller {
+        owner: Uuid::new_v4(),
+        system: SystemId(Uuid::new_v4()),
+        credential: CredentialId(Uuid::new_v4()),
+        state: State::Active,
+    };
+    let agent = serving(Router::new().route("/v1/attach", attach));
+    let token = AgentToken::new(AGENT_TOKEN).unwrap();
+    let _live = hub.register(caller, wire(agent), token).unwrap();
+    let client = hub.agent(caller.system).unwrap();
+    for (longest, seconds) in [
+        (None, "90"),
+        (Some(Duration::from_secs(86400)), "86400"),
+        // It would last for ever with 0.
+        (Some(Duration::from_millis(1)), "1"),
+    ] {
+        let channel = match longest {
+            None => client.dial(3000, Loopback::V6).await,
+            Some(longest) => {
+                let room = hub.ports().stream(caller.owner, true, longest).await;
+                client
+                    .dial_in(room.unwrap(), 3000, Loopback::V6, longest)
+                    .await
+            }
+        };
+        assert!(channel.is_ok());
+        let to = "TCP6:[::1]:3000,connect-timeout=10";
+        let expected = json!(["timeout", "-k", "5", seconds, "socat", "-", to]);
+        assert_eq!(commands.recv().await.unwrap(), expected);
+    }
 }

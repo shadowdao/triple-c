@@ -37,8 +37,8 @@ services:
     read_only: true
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
-    # See "Memory" in README.md.
-    mem_limit: 2g
+    # See "Memory" in README.md. 2g is enough without TCW_PORTS_DOMAIN.
+    mem_limit: 2304m
     # Running requests get 10 seconds to finish.
     stop_grace_period: 15s
     logging:
