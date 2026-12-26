@@ -128,6 +128,14 @@ in_a_browser! {
     a_tab_asks_for_its_name_again_when_somebody_comes_to_it
     a_wrong_address_is_said_also_after_an_answer_that_said_nothing
     a_tab_with_a_terminal_asks_only_while_somebody_is_there
+    a_box_to_write_in_is_there_only_for_claude
+    enter_makes_a_line_and_only_ctrl_enter_sends
+    the_box_empties_only_when_a_message_was_sent_or_put
+    the_box_is_there_on_the_next_page
+    what_is_written_is_not_lost_by_leaving
+    keys_lead_from_the_terminal_to_the_box_and_back
+    spell_check_follows_the_setting
+    the_box_leaves_room_for_the_terminal
 }
 
 /// The same with a user who is in groups.

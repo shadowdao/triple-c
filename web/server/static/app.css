@@ -2015,3 +2015,106 @@ main:has(#terminal:not([hidden])) #notice:is([data-tone="ok"], [data-tone="busy"
     display: none;
   }
 }
+
+/* The box under a terminal of Claude. The terminal gets what it leaves. */
+
+main:has(#terminal:not([hidden])) #write {
+  flex: none;
+  order: 3;
+  min-height: 2rem;
+  margin-left: auto;
+}
+
+main:has(#terminal:not([hidden])) #write:not([hidden]) + #finish {
+  margin-left: 0;
+}
+
+#writing:not([hidden]) {
+  flex: none;
+  display: grid;
+  gap: var(--space-2);
+  padding: var(--space-3) var(--space-4);
+  border-top: 1px solid var(--border-color);
+}
+
+#writing textarea {
+  width: 100%;
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--border-control);
+  border-radius: var(--radius-control);
+  background: var(--bg-overlay);
+  color: inherit;
+  /* iOS zooms in on anything smaller. */
+  font: var(--text-body) var(--font);
+  resize: none;
+}
+
+#writing .actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+#writing .actions p {
+  flex: 1 1 12rem;
+}
+
+#writing p {
+  margin: 0;
+  font-size: var(--text-small);
+}
+
+#writing :is(.keys, .checks) {
+  color: var(--text-secondary);
+}
+
+@media (max-width: 40rem) {
+  #writing:not([hidden]) {
+    padding: var(--space-2) var(--space-3);
+  }
+
+  /* Where one types with the thumbs. */
+  #writing .keys {
+    display: none;
+  }
+
+  /* With this button there is no room for "Attached". Its sign has a shape for each. */
+  main:has(#write:not([hidden])) .bar {
+    padding-right: 2.5rem;
+  }
+
+  main:has(#write:not([hidden])) #notice:is([data-tone="ok"], [data-tone="busy"]) {
+    right: var(--space-1);
+  }
+
+  main:has(#write:not([hidden])) #notice:is([data-tone="ok"], [data-tone="busy"]) #status {
+    overflow: hidden;
+    width: 0.625rem;
+    white-space: nowrap;
+  }
+
+  main:has(#terminal:not([hidden])) #write:not([hidden]) + #finish {
+    margin-right: 0;
+  }
+}
+
+/* A phone on its side. */
+@media (max-height: 30rem) {
+  #writing:not([hidden]) {
+    gap: var(--space-1);
+    padding: var(--space-1) var(--space-3);
+  }
+
+  #writing .title {
+    position: absolute;
+    overflow: hidden;
+    width: 1px;
+    height: 1px;
+    clip-path: inset(50%);
+  }
+
+  #writing .keys {
+    display: none;
+  }
+}

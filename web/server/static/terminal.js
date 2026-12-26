@@ -226,7 +226,8 @@ async function sayLater(mine, most = NAME_TRIES) {
     if (shown !== mine) return;
     if (found?.kind) {
       mine.system = found.system;
-      return sayTerminal(found);
+      sayTerminal(found);
+      return startWriting(mine, found.kind);
     }
     await new Promise((resolve) => setTimeout(resolve, FIRST_WAIT * 2 ** tries));
     if (shown !== mine || !isOpen(mine.socket)) break;
@@ -336,6 +337,7 @@ function attachLater(mine, why) {
 
 function leave() {
   noteSeen();
+  stopWriting();
   const left = shown;
   shown = null;
   clearTimeout(left?.timer);
@@ -532,6 +534,7 @@ function openTerminal(terminal, find = null) {
   shown = newTerminal(`/api/systems/${encodeURIComponent(system.id)}/terminals/${encodeURIComponent(id)}`);
   shown.system = system;
   shown.find = find;
+  startWriting(shown, terminal.kind);
   showAgents();
   attach(shown);
   shown.term.focus();
@@ -942,11 +945,16 @@ function addCreation(place, path, system, load, latest) {
 
 // Ctrl+C copies what is selected, and otherwise goes to the terminal. Ctrl+V
 // pastes. The browser does both, if xterm.js leaves the key alone.
-// Ctrl+Shift+Up leaves the terminal, which takes every other key, Tab too.
+// Ctrl+Shift+Up leaves the terminal, which takes every other key, Tab too. Only while
+// there is a box below it, Ctrl+Shift+Down goes there.
 function isForTerminal(term, event) {
   if (event.key === "ArrowUp" && event.ctrlKey && event.shiftKey && !event.altKey && !event.metaKey) {
     if (event.type === "keydown") element("list").focus();
     return false;
+  }
+  if (event.key === "ArrowDown" && event.ctrlKey && event.shiftKey && !event.altKey && !event.metaKey) {
+    if (event.type === "keydown") return !goToWriting();
+    return element("writing").hidden;
   }
   const isControl = event.ctrlKey && !event.altKey && !event.metaKey && !event.shiftKey;
   if (event.type !== "keydown" || !isControl) return true;
