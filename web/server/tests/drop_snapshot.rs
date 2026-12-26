@@ -13,7 +13,7 @@ mod common;
 
 use common::cases::At;
 use common::creation::{Site, AWAY};
-use common::jobs::{ended, expire_leases};
+use common::jobs::{age, ended, expire_leases, HOUR};
 use common::machine::{soon, until};
 use common::managed::{die, does, done, is_there, is_waiting, until_it_waits, Dies, Does};
 use common::proxmox::{FakeProxmox, How, FIRST, POOL};
@@ -190,13 +190,26 @@ async fn a_crash_at_a_forced_deletion_does_no_harm() {
     }
 }
 
-/// From now on the job cannot save that a snapshot was never complete.
-async fn never_forced(site: &Site) {
-    run(
-        site,
-        "ALTER TABLE snapshots ADD CONSTRAINT never CHECK (NOT never_complete)",
-    )
-    .await;
+/// From now on it is noted if a job saves that a snapshot was never complete. An error
+/// would not do: the job would try again, and see it complete then.
+async fn watch(site: &Site) {
+    for sql in [
+        "CREATE TABLE seen (id uuid)",
+        "CREATE FUNCTION note() RETURNS trigger LANGUAGE plpgsql AS
+         $$ BEGIN INSERT INTO seen VALUES (NEW.id); RETURN NULL; END $$",
+        "CREATE TRIGGER watch AFTER UPDATE ON snapshots FOR EACH ROW
+         WHEN (NEW.never_complete) EXECUTE FUNCTION note()",
+    ] {
+        run(site, sql).await;
+    }
+}
+
+async fn assert_never_saved(site: &Site, case: &str) {
+    let seen: i64 = sqlx::query_scalar("SELECT count(*) FROM seen")
+        .fetch_one(site.pool())
+        .await
+        .unwrap();
+    assert_eq!(seen, 0, "{case}");
 }
 
 /// The answer to the taking was lost, and its task still runs. Proxmox lists that as it
@@ -206,7 +219,7 @@ async fn one_that_becomes_complete_is_never_deleted_with_force() {
     let few = Duration::from_millis(50);
     let site = Site::with(|_| {}, |timing| timing.task_most = few).await;
     let system = site.created("box").await;
-    never_forced(&site).await;
+    watch(&site).await;
     let id = add_row(&site, system, "broken", false).await;
     let end_task = site.proxmox.begin_task(FIRST);
     let complete = site.proxmox.others_snapshot(FIRST, &name(id));
@@ -226,6 +239,7 @@ async fn one_that_becomes_complete_is_never_deleted_with_force() {
     worker.stop().await;
     let calls = asked(&site, before);
     assert!(calls.len() == 1 && !calls[0].contains("force"), "{calls:?}");
+    assert_never_saved(&site, "").await;
     assert_none(&site, system).await;
     site.finish().await;
 }
@@ -235,7 +249,7 @@ async fn one_that_becomes_complete_is_never_deleted_with_force() {
 async fn one_that_becomes_complete_between_two_questions_has_no_force() {
     let site = Site::new().await;
     let system = site.created("box").await;
-    never_forced(&site).await;
+    watch(&site).await;
     for number in 1..=16 {
         let id = add_row(&site, system, "broken", false).await;
         let complete = site.proxmox.others_snapshot(FIRST, &name(id));
@@ -246,6 +260,36 @@ async fn one_that_becomes_complete_between_two_questions_has_no_force() {
         let calls = asked(&site, before);
         let is_good = calls.len() == 1 && !calls[0].contains("force");
         assert!(is_good, "{number}: {calls:?}");
+        assert_never_saved(&site, &number.to_string()).await;
+        assert_none(&site, system).await;
+    }
+    site.finish().await;
+}
+
+/// The same again, once the job has come to the deletion itself. Between the list and the
+/// look nothing may change without being noticed.
+#[tokio::test]
+async fn the_list_that_decides_is_from_after_the_look() {
+    let site = Site::new().await;
+    let system = site.created("box").await;
+    watch(&site).await;
+    for number in 1..=14 {
+        let id = add_row(&site, system, "broken", false).await;
+        asks_to_drop(&site, system, id).await;
+        let before = site.proxmox.calls().len();
+        // The last call before it.
+        site.proxmox.on_first(
+            |call| call.starts_with("GET /access/permissions"),
+            move |proxmox, n| {
+                let complete = proxmox.others_snapshot(FIRST, &name(id));
+                proxmox.meanwhile(n + number, move |_| complete());
+            },
+        );
+        assert_eq!(to_the_end(&site, system).await, done(), "{number}");
+        let calls = asked(&site, before);
+        let is_good = calls.len() == 1 && !calls[0].contains("force");
+        assert!(is_good, "{number}: {calls:?}");
+        assert_never_saved(&site, &number.to_string()).await;
         assert_none(&site, system).await;
     }
     site.finish().await;
@@ -304,7 +348,7 @@ async fn without_a_look_at_the_lock_and_the_tasks_nothing_is_deleted() {
 #[tokio::test]
 async fn force_is_never_for_anything_else() {
     let (site, system) = site().await;
-    never_forced(&site).await;
+    watch(&site).await;
     let id = taken(&site, system).await;
     let foreign = "before-upgrade";
     let _never = site.proxmox.others_snapshot(FIRST, foreign);
@@ -349,6 +393,7 @@ async fn force_is_never_for_anything_else() {
         site.proxmox.snapshots(FIRST)[foreign]["snapstate"],
         "prepare"
     );
+    assert_never_saved(&site, "").await;
     site.finish().await;
 }
 
@@ -557,5 +602,23 @@ async fn a_lock_that_is_left_is_waited_for_and_then_shown() {
     assert_eq!(states(&site, system).await, []);
     assert_eq!(there(&site), [""; 0], "{id:?}");
     assert_eq!(admins(&site).await["lock"]["name"], "snapshot-delete");
+    site.finish().await;
+}
+
+/// Nobody wants it hours later.
+#[tokio::test]
+async fn none_is_taken_long_after_it_was_asked_for() {
+    let (site, system) = site().await;
+    let before = site.proxmox.calls().len();
+    site.proxmox.fail_from(before + 1, How::Refuse(595));
+    asks_to_take(&site, system).await;
+    let worker = site.worker();
+    until_it_waits(&site, system, "prepare").await;
+    worker.stop().await;
+    age(site.pool(), system, HOUR).await;
+    failed(to_the_end(&site, system).await);
+    assert_eq!(rows(&site, system).await, []);
+    assert_eq!(asked(&site, before), [""; 0]);
+    site.proxmox.recover();
     site.finish().await;
 }
