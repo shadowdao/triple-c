@@ -2,7 +2,7 @@
 
 use chrono::{DateTime, NaiveTime, TimeDelta, Utc};
 use sqlx::PgPool;
-use triple_c_web::updates::window::{last_turn, turns, which, Days, From, Row, Turn, Window, Zone};
+use triple_c_web::updates::window::{last_turn, turns, which, Days, From, Row, Window, Zone};
 
 mod common;
 
@@ -256,17 +256,20 @@ async fn an_enforced_one_wins() {
     common::drop_test_db(db).await;
 }
 
-/// The turns that are not over `now`, for the next weeks.
-async fn from_now(db: &PgPool, window: &Window, now: &str) -> Vec<Turn> {
+/// The last turn, for somebody who has this window `now`.
+async fn last(db: &PgPool, since: &str, window: &Window, now: &str) -> (String, String) {
     let now = at(now);
-    turns(
-        db,
-        std::slice::from_ref(window),
-        now,
-        now + TimeDelta::days(21),
+    let windows = std::slice::from_ref(window);
+    let turns = turns(db, windows, now, now + TimeDelta::days(21))
+        .await
+        .unwrap();
+    let last = last_turn(at(since), &turns, now);
+    assert!(last.ends_at > now);
+    let format = "%m-%d %H:%M";
+    (
+        last.starts_at.format(format).to_string(),
+        last.ends_at.format(format).to_string(),
     )
-    .await
-    .unwrap()
 }
 
 #[tokio::test]
@@ -274,8 +277,6 @@ async fn the_last_turn_is_within_seven_days() {
     let db = common::test_db().await;
     let nightly = window(&db, DAILY, "03:00", 120, "UTC").await;
     let weekly = window(&db, MONDAY, "03:00", 120, "UTC").await;
-    let since = at("2027-03-01T03:10:00Z");
-    let next_monday = Some(at("2027-03-08T03:00:00Z"));
     for window in [&nightly, &weekly] {
         // Asked in the turn in which it is put off, later on, and in the last turn itself.
         for now in [
@@ -283,61 +284,82 @@ async fn the_last_turn_is_within_seven_days() {
             "2027-03-04T12:00:00Z",
             "2027-03-08T04:59:00Z",
         ] {
-            let turns = from_now(&db, window, now).await;
             assert_eq!(
-                last_turn(since, &turns).map(|turn| turn.starts_at),
-                next_monday,
+                last(&db, "2027-03-01T03:10:00Z", window, now).await.0,
+                "03-08 03:00",
                 "{now}"
             );
         }
     }
-    // Put off in the last minute, and the next turn is just outside or inside of 7 days.
-    let turns = from_now(&db, &nightly, "2027-03-01T04:59:00Z").await;
-    for (since, last) in [
-        ("2027-03-01T03:00:00Z", "2027-03-08T03:00:00Z"),
-        ("2027-03-01T02:59:59Z", "2027-03-07T03:00:00Z"),
+    // The next turn is just inside or just outside of 7 days.
+    for (since, begins) in [
+        ("2027-03-01T03:00:00Z", "03-08 03:00"),
+        ("2027-03-01T02:59:59Z", "03-07 03:00"),
     ] {
         assert_eq!(
-            last_turn(at(since), &turns).map(|turn| turn.starts_at),
-            Some(at(last))
+            last(&db, since, &nightly, "2027-03-01T04:59:00Z").await.0,
+            begins
         );
     }
+    common::drop_test_db(db).await;
+}
+
+#[tokio::test]
+async fn moving_the_window_moves_no_deadline() {
+    let db = common::test_db().await;
+    // Put off on Monday, 1 March, at 3:10. The latest is Monday, 8 March, at 3:10.
+    let since = "2027-03-01T03:10:00Z";
+    let latest = ("03-08 03:10".to_owned(), "03-08 05:10".to_owned());
+    // On Sunday it is moved to the day after the 7 days, and then again and again.
+    for (days, now) in [
+        (MONDAY << 1, "2027-03-07T12:00:00Z"),
+        (MONDAY << 2, "2027-03-08T03:09:00Z"),
+        (MONDAY << 3, "2027-03-08T05:09:00Z"),
+    ] {
+        let moved = window(&db, days, "14:00", 120, "UTC").await;
+        assert_eq!(last(&db, since, &moved, now).await, latest, "{now}");
+    }
+    // If that time was not used, for instance because the mirror did not answer, it is
+    // the same hour of the next day, and not the window of the week after.
+    let moved = window(&db, MONDAY << 3, "14:00", 120, "UTC").await;
+    assert_eq!(
+        last(&db, since, &moved, "2027-03-08T05:10:00Z").await.0,
+        "03-09 03:10"
+    );
+    // To an earlier time it can be moved.
+    let friday = window(&db, MONDAY << 4, "14:00", 120, "UTC").await;
+    assert_eq!(
+        last(&db, since, &friday, "2027-03-03T12:00:00Z").await.0,
+        "03-05 14:00"
+    );
     common::drop_test_db(db).await;
 }
 
 #[tokio::test]
 async fn the_turn_in_which_it_is_put_off_is_never_the_last() {
     let db = common::test_db().await;
-    // In the week in which the clock goes back, a week has an hour more, so no other turn
-    // begins within 7 days.
+    // The clock goes back on Sunday, so the next turn begins an hour after the 7 days.
     let weekly = window(&db, MONDAY, "03:00", 120, "Europe/Berlin").await;
-    let turns = from_now(&db, &weekly, "2027-10-25T01:01:00Z").await;
-    assert_eq!(turns[0].starts_at, at("2027-10-25T01:00:00Z"));
-    assert_eq!(
-        last_turn(at("2027-10-25T01:01:00Z"), &turns).map(|turn| turn.starts_at),
-        Some(at("2027-11-01T02:00:00Z"))
-    );
+    let since = "2027-10-25T01:01:00Z";
+    assert_eq!(last(&db, since, &weekly, since).await.0, "11-01 01:01");
     common::drop_test_db(db).await;
 }
 
 #[tokio::test]
-async fn with_no_turn_left_the_next_one_is_the_last() {
+async fn after_the_seven_days_it_is_the_next_time_at_that_hour() {
     let db = common::test_db().await;
     let nightly = window(&db, DAILY, "03:00", 120, "UTC").await;
-    let since = at("2027-03-01T03:10:00Z");
-    // The system was off for 10 days.
-    for (now, last) in [
-        ("2027-03-11T12:00:00Z", "2027-03-12T03:00:00Z"),
-        // It comes back in the middle of a turn.
-        ("2027-03-11T04:00:00Z", "2027-03-11T03:00:00Z"),
+    // The system was off for 10 days, and comes back between two of them or in one.
+    for (now, begins) in [
+        ("2027-03-11T12:00:00Z", "03-12 03:10"),
+        ("2027-03-11T04:00:00Z", "03-11 03:10"),
+        ("2029-03-11T04:00:00Z", "03-11 03:10"),
     ] {
-        let turns = from_now(&db, &nightly, now).await;
         assert_eq!(
-            last_turn(since, &turns).map(|turn| turn.starts_at),
-            Some(at(last)),
+            last(&db, "2027-03-01T03:10:00Z", &nightly, now).await.0,
+            begins,
             "{now}"
         );
     }
-    assert!(last_turn(since, &[]).is_none());
     common::drop_test_db(db).await;
 }

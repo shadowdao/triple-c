@@ -8,6 +8,8 @@ use sqlx::PgPool;
 
 /// How long somebody who works can put an update off.
 const PUT_OFF: TimeDelta = TimeDelta::days(7);
+/// How long a turn is that nobody has chosen.
+const LAST_TURN: TimeDelta = TimeDelta::hours(2);
 
 /// At least one day of the week. Monday is 1, Tuesday 2, Wednesday 4, and so on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -147,16 +149,30 @@ pub async fn turns(
 }
 
 /// The turn that is used whatever runs: the last that begins within seven days after it was
-/// put off for the first time. If there is none, the next one. It is never the turn in
-/// which it is put off. `turns` are those that are not over now.
-pub fn last_turn(put_off_since: DateTime<Utc>, turns: &[Turn]) -> Option<&Turn> {
-    let mut later = turns
+/// put off for the first time, and never the one in which it is put off. `turns` are the
+/// person's, from `now` on.
+///
+/// People can move their window, so if they have none in that time, it is the end of the
+/// seven days itself, and then the same hour of each day. It is an hour that they had
+/// chosen: they were put off in it.
+pub fn last_turn(put_off_since: DateTime<Utc>, turns: &[Turn], now: DateTime<Utc>) -> Turn {
+    let latest = put_off_since + PUT_OFF;
+    let of_theirs = turns
         .iter()
-        .filter(|turn| turn.starts_at > put_off_since)
-        .peekable();
-    let next = later.peek().copied();
-    later
-        .take_while(|turn| turn.starts_at <= put_off_since + PUT_OFF)
-        .last()
-        .or(next)
+        .filter(|turn| turn.starts_at > put_off_since && turn.starts_at <= latest)
+        .rfind(|turn| turn.ends_at > now);
+    if let Some(turn) = of_theirs {
+        return *turn;
+    }
+    let over_since = now - (latest + LAST_TURN);
+    let days_over = if over_since < TimeDelta::zero() {
+        0
+    } else {
+        over_since.num_days() + 1
+    };
+    let starts_at = latest + TimeDelta::days(days_over);
+    Turn {
+        starts_at,
+        ends_at: starts_at + LAST_TURN,
+    }
 }
