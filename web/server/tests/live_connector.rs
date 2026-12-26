@@ -789,6 +789,8 @@ async fn port_through_haproxy() {
             assert!(at < SILENT / 2, "it came after {at:?}");
             let second = answer.chunk().await.unwrap().unwrap();
             assert_eq!(second, "data: second\n\n");
+            // Nothing said how long it is, and it is whole: the real agent says so.
+            assert_eq!(answer.chunk().await.unwrap(), None);
         };
         let socket = async {
             let mut socket = setup.socket(host, "/socket", cookie).await.unwrap();
