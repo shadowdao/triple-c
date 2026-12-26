@@ -15,8 +15,9 @@ use triple_c_web::systems::SystemId;
 mod common;
 
 use common::creation::{Site, AWAY};
+use common::enrol::{enrol, with_credential};
 use common::jobs::{actor, age, ended, expire_leases, HOUR};
-use common::machine::{soon, until};
+use common::machine::{soon, stand_in, until, Machine};
 use common::managed::{does, done, is_there, is_waiting, reason, until_shown, Does};
 use common::notes::Agent;
 use common::ports::{add_used_port, count};
@@ -109,6 +110,8 @@ async fn the_guard_holds_without_the_409() {
     assert_eq!(times(&site, before, "/status/start"), 0);
     assert!(!site.proxmox.is_running(FIRST));
     assert!(is_marked(&site, system).await);
+    // That was no attempt to go back.
+    assert_eq!(site.shown(system).await["error"], BETWEEN);
     site.finish().await;
 }
 
@@ -329,6 +332,22 @@ async fn it_needs_the_right_and_its_own_disks() {
     failed(goes_back(&site, system, id).await);
     site.proxmox.put_back(FIRST, "scsi1", &disk);
     assert_not_touched(&site, changes, "");
+
+    // The disk that is in its slot is not the one that the service knows as its own.
+    let volume = format!("{STORAGE}:vm-{FIRST}-disk-7");
+    let saved = site.proxmox.volume(FIRST, "scsi1").unwrap();
+    for volume in [&volume, &saved] {
+        run(
+            &site,
+            &format!("UPDATE machines SET data_volume = '{volume}'"),
+        )
+        .await;
+        if *volume != saved {
+            let error = failed(goes_back(&site, system, id).await);
+            assert!(error.contains("left alone"), "{error}");
+            assert_not_touched(&site, changes, "");
+        }
+    }
 
     // A backup takes longer than is waited for.
     let end = site.proxmox.others_task(FIRST, "backup");
@@ -779,8 +798,33 @@ async fn the_vm_of_a_marked_system_is_gone_in_the_middle() {
     let before = site.proxmox.calls().len();
     let error = failed(to_the_end(&site, system).await);
     assert!(!error.contains("Nothing was changed"), "{error}");
-    assert!(is_marked(&site, system).await);
     assert_eq!(times(&site, before, "/status/start"), 0);
+    let row = site.row(system).await;
+    assert_eq!(
+        (row.wanted, row.power, row.restore_unfinished),
+        (Wanted::Stopped, Some(Power::Stopped), true)
+    );
+    site.finish().await;
+}
+
+/// Such as one whose plug was pulled: its connection seems to live on.
+#[tokio::test]
+async fn a_system_that_goes_back_is_disconnected() {
+    let (site, system, id) = site().await;
+    assert_eq!(does(&site, Does::Stop, system).await, done());
+    // A machine that does not go off with the VM.
+    run(&site, "UPDATE credentials SET state = 'revoked'").await;
+    let (credential, ..) = enrol(site.pool(), system).await;
+    let authorization = with_credential(&credential);
+    let agent = stand_in("stays");
+    let mut machine = Machine::connect(site.setup.address, &authorization, agent).await;
+    until(|| site.state().hub.is_connected(system)).await;
+    hold(&site).await;
+    asks_to_go_back(&site, system, id).await;
+    let worker = site.worker();
+    until_step(&site, system, "roll_back").await;
+    soon(machine.closed()).await;
+    worker.stop().await;
     site.finish().await;
 }
 
