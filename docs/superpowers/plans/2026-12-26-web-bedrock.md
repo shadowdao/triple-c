@@ -12,8 +12,8 @@
 
 - **The key of a backend, and the service's own identity, never leave the service.** Terminals get only what STS gave out for them.
 - **No credentials without a session policy** made from the backend's row as it is at that moment. If the policy cannot be made, there are none.
-- **Nothing takes the place of a Bedrock backend that cannot be used**: no other AWS login, no Claude.
-- Each request for credentials asks the database anew, with `backends::usable_by`. Credentials that were given out are not kept anywhere.
+- **Nothing takes the place of a Bedrock backend that cannot be used**: no other AWS login, no Claude, and no server that a settings file names.
+- Each request for credentials asks the database anew, with `backends::usable_by`. Credentials that were given out are kept only in memory, for the terminal that got them and for the `version` of the backend they were made from, and are given again only after that question.
 - No secret in arguments, `--settings`, logs, errors, the activity log or `Debug`. An `AccessKeyId` of temporary credentials may be in the log, and in nothing else.
 - What AWS says goes to the log. A person reads only sentences of ours.
 - No database connection is held while STS or the metadata service is asked.
@@ -33,6 +33,8 @@ Snapshots has migration 0021 and is merged first; then this branch takes `main` 
 | File | Snapshots | Here | Task |
 | --- | --- | --- | --- |
 | `src/lib.rs` | A field, modules | Fields, modules | 2, 4 |
+| `src/platforms.rs` | One line | `memory_url` becomes a use of one function for both paths | 4 |
+| `src/memory.rs`, `src/config.rs` | Perhaps | One more use in the sum; one variable | 2, 3, 4 |
 | `src/routes/mod.rs` | Routes in the table | One route, one kind of access | 4 |
 | `tests/db.rs` | `the_newest_migration_can_be_taken_back` | The same test for 0022 | 1 |
 | `tests/access.rs`, `tests/tokens.rs` | Lists of routes | One route more; a backend's body | 1, 4 |
@@ -61,14 +63,23 @@ ALTER TABLE backends ADD CONSTRAINT backends_bedrock CHECK (
 -- The backend for which a terminal may ask for AWS credentials. Null for one of the shared
 -- memory. No foreign key: if the backend is gone, there is nothing to ask for.
 ALTER TABLE terminal_credentials ADD COLUMN backend_id uuid;
+-- One for the memory and one for each backend. As it was, a terminal could not have both.
+ALTER TABLE terminal_credentials DROP CONSTRAINT terminal_credentials_one_each;
+ALTER TABLE terminal_credentials ADD CONSTRAINT terminal_credentials_one_each
+    UNIQUE NULLS NOT DISTINCT (system_id, terminal, backend_id);
 ```
+
+What else counts on one row for each terminal: nothing in `src/`. `withdraw`, `ended`, `withdraw_all`, `withdraw_others` and `prune` delete by system, terminal or age, so they take both. `find` asks by hash. In the tests, `tests/notes.rs` reads one owner for a terminal as a single value and `web/e2e/memory/service.py` counts rows; both have only terminals without Bedrock, and get `AND backend_id IS NULL` in task 4 so that this stays true. The way back of 0019 in the README drops the whole table.
 
 **Going back to the version before**, as long as no later migration was applied. Stop the service, and with `psql -v ON_ERROR_STOP=1`:
 
 ```sql
 BEGIN;
 DELETE FROM terminal_credentials WHERE backend_id IS NOT NULL;
+ALTER TABLE terminal_credentials DROP CONSTRAINT terminal_credentials_one_each;
 ALTER TABLE terminal_credentials DROP COLUMN backend_id;
+ALTER TABLE terminal_credentials ADD CONSTRAINT terminal_credentials_one_each
+    UNIQUE (system_id, terminal);
 DELETE FROM backends WHERE kind = 'bedrock';
 ALTER TABLE backends DROP CONSTRAINT backends_bedrock, DROP COLUMN region, DROP COLUMN role_arn;
 ALTER TABLE backends DROP CONSTRAINT backends_kind_check;
@@ -88,12 +99,14 @@ pub enum Partition { Aws, UsGov }                   // as_str(): "aws", "aws-us-
 pub struct AccessKey { pub id: String, secret: Zeroizing<String> }   // parse("AKIA…:…")
 pub struct Session { pub id: String, pub secret: Zeroizing<String>, pub token: Zeroizing<String>, pub ends: DateTime<Utc> }
 pub struct RoleArn(String);
-pub struct Model { … }                              // parse(&str, &Region): the three forms, `[1m]` cut off for the policy
+pub struct Model { … }                              // parse(&str, &Region): the three forms, at most 150 characters, `[1m]` cut off for the policy
 /// At most 2,048 characters for all that `Model::parse` lets through.
 pub fn session_policy(region: &Region, models: &[Model]) -> String;
 
 // aws/sign.rs
-pub(super) fn authorization(request: &ToSign<'_>, by: Signer<'_>, at: DateTime<Utc>) -> String;
+/// `ToSign` has the name of the AWS service, host, path, the headers and the body, and nothing of STS.
+/// With a session token the header `x-amz-security-token` is signed too.
+pub(super) fn authorization(request: &ToSign<'_>, by: &Signer<'_>, at: DateTime<Utc>) -> String;
 
 // aws/sts.rs
 pub struct Sts { … }                                // one client, 8 places
@@ -102,10 +115,11 @@ pub enum Way<'a> {
     KeyAndRole(&'a AccessKey, &'a RoleArn),
     OwnAndRole(&'a RoleArn),
 }
-pub enum Refusal { KeyUnknown, RoleRefused, NotAllowed, RegionOff, Clock, NoIdentity, Unreachable, Other }
+pub enum Refusal { KeyUnknown, RoleRefused, NotAllowed, RegionOff, Clock, PolicyTooLarge, NoIdentity, Unreachable, Other }
 impl Refusal { pub fn sentence(self) -> &'static str; }
 impl Sts {
-    /// `name`: the owner's ID, 32 hex digits. Always for 3600 seconds.
+    /// `name`: the owner's ID, 32 hex digits. Always for 3600 seconds. `policy` is any text: it knows
+    /// nothing of Bedrock.
     pub async fn issue(&self, region: &Region, way: Way<'_>, policy: &str, name: &str) -> Result<Session, Refusal>;
 }
 
@@ -113,10 +127,18 @@ impl Sts {
 pub(super) struct Own { … }                         // ECS, then EC2 with IMDSv2; kept until 5 minutes before its end
 
 // bedrock.rs
-/// What `owner` may have from this backend at `now`. Not found, blocked and late are told apart only
-/// for the start of a terminal, as with other backends.
-pub async fn issue(state: &AppState, owner: Uuid, backend: Uuid, now: DateTime<Utc>) -> Result<Session, Problem>;
-/// Right before a terminal starts, as `notes::give`: asks once, and adds the credential of the terminal.
+/// Whether `owner` may use this backend at `now`: the only place that decides it. Not found, blocked and
+/// late are told apart only for the start of a terminal, as with other backends. Agents that work while
+/// nobody is signed in get a function of their own beside it, later.
+pub async fn may_use(pool: &PgPool, owner: Uuid, backend: Uuid, now: DateTime<Utc>) -> Result<Usable, Problem>;
+/// The credentials for one that may: kept ones or new ones. It asks nobody's rights.
+pub async fn issue(state: &AppState, by: &Asking, backend: &Usable, now: DateTime<Utc>) -> Result<Arc<Session>, Problem>;
+/// Who asks: the terminal's credential by its hash, and the owner.
+pub struct Asking { hash: [u8; 32], owner: Uuid }
+/// `AppState.sessions`: at most 512, each at most 8 KiB, the oldest make room.
+pub struct Sessions { … }
+/// Right before a terminal starts, as `notes::give`: asks once, keeps what it got for
+/// the first request of the terminal, and adds the terminal's credential.
 pub(crate) async fn give(state: &AppState, system: &System, terminal: TerminalId, kind: Kind, given: &mut Injected)
     -> Result<Option<&'static str>, ApiError>;
 
@@ -130,7 +152,12 @@ pub enum Kind { OllamaCloud, Ollama, Compatible, Bedrock }
 pub const RESERVED_BY_BEDROCK: [&str; 12];          // in addition to RESERVED_BY_BACKEND: the spec, section 6
 
 // settings.rs
-// Start gets `pub aws: bool`: arguments() then puts `awsCredentialExport` into the one `--settings`.
+// Start gets `pub aws: Option<Vec<(String, String)>>`: the variables that are not secret, and those that
+// have to be empty. arguments() then puts `awsCredentialExport` into the one `--settings`, and them into its `env`,
+// beside the options of the user that are there.
+/// Must be empty beside Bedrock, in addition to the names that are withheld and not set.
+const EMPTY_BESIDE_BEDROCK: [&str; 3] =
+    ["AWS_ENDPOINT_URL", "AWS_ENDPOINT_URL_BEDROCK", "AWS_ENDPOINT_URL_BEDROCK_RUNTIME"];
 ```
 
 | Route | Access | Body, answer |
@@ -144,13 +171,14 @@ pub const RESERVED_BY_BEDROCK: [&str; 12];          // in addition to RESERVED_B
 1. Can a request get credentials for a backend that its owner may not use now, or for another terminal's?
 2. Can any text from a row change the session policy's meaning? Is every way to credentials without a policy closed?
 3. Can a person who is no admin make the service use its own identity, or a role of their choice with it?
-4. Is there a path where Claude Code falls back to another login?
+4. Is there a path where Claude Code falls back to another login, or a settings file leads it to another server? Which key signs then?
 5. Is a key, a session or a proof in a log, argument, error or `Debug`?
-6. Do terminals with other backends or a Bedrock secret get exactly what they got before?
+6. Can kept credentials be given to another terminal, after access was taken away, or for an older row of the backend?
+7. Do terminals with other backends or a Bedrock secret get exactly what they got before?
 
 ## Tasks
 
-1 and 2 do not need each other. 3 needs 2. 4 needs 1 and 2. 5 needs 4. 6 and 7 need 1. 8 comes after them, 9 is the last.
+1 and 2 do not need each other. 3 needs 2. 4 needs 1 and 2. 5 needs 4. 6 and 7 need 1. 8 comes after them, then 9. 1 to 3 can be built beside snapshots; 4 and 5 better after it is merged. 10 needs none of them but 1, and may be a pull request of its own.
 
 ### 1. [ ] The kind, its fields and its key
 
@@ -160,13 +188,14 @@ Until task 5 a terminal with such a backend gets `Backend::Gone` with "Bedrock i
 
 - `a_bedrock_backend_is_saved_and_shown`: each scope; the address is made of the region; the key is nowhere in the answer or the activity log; of a user's own the log has kind and address only.
 - `what_a_region_can_be`: `us-east-1`, `eu-central-2`, `us-gov-west-1` are good. `cn-north-1`, `eusc-de-east-1`, `us-iso-east-1`, `US-EAST-1`, `us-east-1.example.com`, `us-east-1/`, an empty one: 400 with the sentence for it.
-- `what_a_model_can_be`: the three forms, each with and without `[1m]`. Refused: `claude-opus-5-6` (the sentence says how Bedrock calls it), an ARN of another region, partition or service, `*`, `?`, `$`, `"`, a provisioned model.
+- `what_a_model_can_be`: the three forms, each with and without `[1m]`. Refused: `claude-opus-5-6` (the sentence says how Bedrock calls it), an ARN of another region, partition or service, `*`, `?`, `$`, `"`, a provisioned model, more than 150 characters.
 - `what_a_key_can_be`: `AKIA…:…`. Refused with their own sentences: `ASIA…`, a Bedrock API key, one without a colon.
 - `a_role_alone_is_only_for_shared_backends`: 400 for a user's own, also for an admin's; and removing the key of one's own with a role. Neither key nor role: 400.
 - `managers_of_a_team_cannot_add_or_change_one`: 403 as for `ollama`; the same through a token with the area `backends`, which may.
 - `another_region_keeps_the_key_and_another_partition_does_not`: and from `compatible` to `bedrock` and back the key must be entered again. The key does not open for the other partition.
 - `a_change_without_the_role_field_is_refused`, and for the other kinds a body as version 0021 sent it works as before.
 - `tests/db.rs`: the way back above, on a database with backends of each kind and credentials of both sorts; the others are as before; the migration can be applied again. The constraint refuses each wrong row by itself.
+- `a_terminal_can_have_a_credential_of_each_sort` (`tests/db.rs`): one for the memory and one for a backend; a second of either is refused; after the way back a second one of any sort is.
 
 ### 2. [ ] STS and the session policy
 
@@ -176,12 +205,13 @@ One `reqwest` client like that of `push/client.rs`: https only, no proxy, no red
 
 The fake STS checks the signature **by computing it itself**, in code of its own that shares nothing with `sign.rs`. It keeps each call's parameters, and can answer with each error code, slowly, not at all, with a cut or too long body.
 
-- `the_signature_is_that_of_the_documentation`: the canonical request, text to sign and key of AWS's published example, with its values as constants.
+- `the_signature_is_that_of_aws_own_examples`: `post-x-www-form-urlencoded` and `post-sts-header-before` (with `x-amz-security-token`) of [AWS's published suite](https://github.com/awslabs/aws-c-auth/tree/main/tests/aws-signing-test-suite/v4), with their values as constants: canonical request, text to sign, signature.
 - `a_key_alone_asks_for_a_federation_token`: the action, 3600 seconds, a name of 32 characters, a policy; with a role it is `AssumeRole`, the ARN and the same name.
 - `every_call_has_a_policy`: `Way` in each form.
 - `the_policy_allows_only_what_was_chosen`: read as JSON and judged by a small matcher in the test: the chosen profile, its models in another region only with the condition; not another profile, the same model without a profile, another action, another account's application profile. For the three forms, one model and two.
-- `the_longest_policy_fits`: both models as long as `Model::parse` allows, in GovCloud.
+- `the_longest_policy_fits`: both models as long as `Model::parse` allows, of each form, in GovCloud.
 - `each_refusal_has_its_sentence`: the table of the spec, section 9. An unknown code gives `Other`.
+- `a_wrong_clock_is_no_wrong_key`: `SignatureDoesNotMatch` with each of the two messages in AWS's own form, against the same code with its usual message.
 - `a_second_try_only_without_an_answer`, `an_answer_that_is_too_long_is_none`, `no_more_than_eight_at_a_time`.
 - `nothing_of_it_is_in_a_log`: key, secret, token and `Authorization` for each refusal, also in `Debug` of every type.
 
@@ -199,15 +229,19 @@ Asked for only by `Way::OwnAndRole`. With the ECS variable only ECS is asked, ot
 
 ### 4. [ ] Credentials for a terminal
 
-**Files:** `src/auth/{mod,terminal}.rs`, `src/bedrock.rs` (new: `issue`), `src/routes/{mod,limit}.rs`, `src/routes/aws.rs` (new), `src/platforms.rs` (`memory_url` becomes a use of one function for both paths), `src/lib.rs`, `tests/bedrock.rs` (new), `tests/{access,mcp,notes_start}.rs`.
+**Files:** `src/auth/{mod,terminal}.rs`, `src/bedrock.rs` (new: `may_use`, `issue`, `Sessions`), `src/memory.rs` (4 MiB for the kept ones), `src/routes/{mod,limit}.rs`, `src/routes/aws.rs` (new), `src/platforms.rs` (`memory_url` becomes a use of one function for both paths), `src/lib.rs`, `tests/bedrock.rs` (new), `tests/{access,mcp,notes_start}.rs`.
 
-`terminal::create` takes the backend, and the prefix follows from it. The one query of `find` stays; for the memory it adds `backend_id IS NULL`, for this route `IS NOT NULL`. All `withdraw…` and `prune` stay as they are and cover both. The new route has an `AgentLimit` of its own, does not go through `mcp::enter`, and counts among `is_for_machines`. 60 issues a minute for one person. The log line: terminal, system, `AccessKeyId`, end.
+`terminal::create` takes the backend, and the prefix follows from it. The one query of `find` stays; for the memory it adds `backend_id IS NULL`, for this route `IS NOT NULL`. All `withdraw…` and `prune` stay as they are and cover both. The new route has an `AgentLimit` of its own, does not go through `mcp::enter`, and counts among `is_for_machines`. 120 requests a minute for one terminal, 60 requests to STS a minute for one person. The log line: terminal, system, `AccessKeyId`, end.
 
 - `a_terminal_gets_credentials_for_its_backend`: both `Token` and `SessionToken`, `no-store`, and the policy that the fake STS got is that of the backend.
 - `the_two_credentials_do_not_open_each_others_route`, and no session, API token or connector opens this one. `Origin` or `Cookie`: 403.
 - `it_ends_at_once`, one case each: terminal ended, system off, system given away, owner blocked, backend removed, out of the team, 8 days after the last sign-in (and good again after a new one), 30 days old. In each STS is **not** asked.
-- `a_new_key_counts_for_a_terminal_that_is_open`; a changed model is in the next policy.
-- `who_asks_too_often_waits`: for one person over two systems; another person does not wait.
+- `a_new_key_counts_for_a_terminal_that_is_open`, at once, although the old credentials are kept; a changed model is in the next policy.
+- `the_last_credentials_are_given_again`: 100 requests in a row lead to one at STS; with 29 minutes left there are new ones. **In each case of `it_ends_at_once` with kept credentials too**: none are given.
+- `who_asks_again_at_once_gets_new_ones`: a second request within a minute when the kept ones are older than a minute; not when they are younger.
+- `kept_credentials_are_for_one_terminal`: another terminal of the same person and backend gets its own. The 513th takes the place of the oldest.
+- `who_asks_too_often_waits`: one terminal after 120 requests, while another of the same person goes on; one person after 60 at STS over two systems, while another person goes on.
+- `a_terminal_with_memory_and_bedrock_has_both`: opened with the usual settings, both routes answer it; ended, neither does.
 - `no_connection_to_the_database_is_held_meanwhile`: 8 requests wait at a slow STS, and `/api/me` answers.
 - `aws_does_not_answer`: 503 with `Retry-After`; `wrong_key_at_aws`: 403; neither body says more than the other refusals here.
 
@@ -215,12 +249,14 @@ Asked for only by `Way::OwnAndRole`. With the ECS variable only ECS is asked, ot
 
 **Files:** `src/injection.rs`, `src/bedrock.rs` (`give`), `src/backends.rs` (`variables`), `src/settings.rs`, `src/routes/terminals.rs`, `tests/{injection,terminals,injection_log,bedrock}.rs`.
 
-`give` runs right before `terminals::create`, for shells too. It calls `issue` once and drops the result. A refusal: `BackendUnavailable` for Claude, `backend_problem` for a shell, which then gets none of the backend's variables. A platform with `connect_ca` is such a refusal. The credential is withdrawn if the terminal does not start, by the code that is there. The two variables count in the size of all values.
+`give` runs right before `terminals::create`, for shells too. It calls `may_use` and `issue` once, and what comes is kept for the terminal. A refusal: `BackendUnavailable` for Claude, `backend_problem` for a shell, which then gets none of the backend's variables. A platform with `connect_ca` is such a refusal. The credential is withdrawn if the terminal does not start, by the code that is there. The two variables count in the size of all values.
 
 - `what_a_terminal_with_bedrock_has`: exactly the variables of the spec, section 3, and for Claude the command in the one `--settings`, together with the memory's permissions. A shell has no arguments.
 - `nothing_secret_is_in_the_arguments`.
+- `no_settings_file_leads_elsewhere`: `env` of `--settings` has each value that is set and an empty text for each other name of `RESERVED_BY_BACKEND`, `RESERVED_BY_BEDROCK` and `EMPTY_BESIDE_BEDROCK`, but not the proof; a user's option that is a variable is still there; none of the names is one that `Effective::file` writes into the enforced file.
 - `the_command_prints_what_the_service_answers`: the real text in the real `sh` against the running service, with a `HOME` whose `.curlrc` names another host. `jq` reads the result.
-- `the_command_never_fails`: 401, 403, 503, no such host, an empty variable, a cut answer: exit code 0 and the credentials that AWS does not know.
+- `the_command_never_fails`: 401, 403, 503, no such host, an empty variable, an answer that is cut in the middle, a web page with 200: exit code 0, and exactly the credentials that AWS does not know, as one JSON.
+- `the_users_own_login_never_signs` (ignored, run by hand in the image with the real Claude Code and a fake Bedrock without a network; part of `web/e2e`): a `[default]` in `~/.aws/credentials`, and for each case of the test before the key ID in the `Authorization` of the next request. The same with settings of a user and a project that name another server, bearer key, model and command: nothing arrives there.
 - `a_wrong_key_is_known_before_claude_opens`: 409 with the sentence, no terminal and no credential left; the shell opens and says it.
 - `secrets_beside_bedrock`: the 12 names are withheld with a reason; `AWS_ACCESS_KEY_ID` and `AWS_PROFILE` are not; the Bedrock secret and an API key are.
 - `the_other_backends_are_as_before`: `AWS_REGION` as a secret reaches a terminal with Ollama. `a_bedrock_secret_is_as_before`, with Claude as backend.
@@ -250,7 +286,7 @@ Texts: "Systems get temporary access that ends after an hour and is only for the
 
 **Files:** `web/README.md`, `web/proxmox/README.md`.
 
-A section "Amazon Bedrock": what is needed once in the account (form, subscription, data retention); three ready policies and trust policies, for the key alone, the key and a role, and the role on EC2 or ECS, each with the smallest rights and with `123456789012`; the hop limit of 2; that a key of the account's root user must not be used; what root in a system can do; the table of how fast access ends, and the `Deny` for "now"; who it was, from the ID to the person and from the `AccessKeyId` to the terminal; Claude Code's messages; `claude` in a shell, `~/.aws` and `claude --bg`; ways out through a firewall, and `/aws-credentials` beside `/mcp` at every place that speaks of proxies; that GovCloud was never tried. The way back from 0022. The sentence "Bedrock credentials work only as a user's own" points here.
+A section "Amazon Bedrock": what is needed once in the account (form, subscription, data retention); three ready policies and trust policies, for the key alone, the key and a role, and the role on EC2 or ECS, each with the smallest rights and with `123456789012`; the hop limit of 2; that a key of the account's root user must not be used; that the service's own identity may take on only roles by name, and why (a token for backends can add one); that systems of a person can use a backend from elsewhere for an hour; what root in a system can do; the table of how fast access ends, and the `Deny` for "now"; who it was, from the ID to the person and from the `AccessKeyId` to the terminal; Claude Code's messages, and why CloudTrail shows older models as refused; `claude` in a shell, `~/.aws` and `claude --bg`; ways out through a firewall, and `/aws-credentials` beside `/mcp` at every place that speaks of proxies; that GovCloud was never tried. The way back from 0022. The sentence "Bedrock credentials work only as a user's own" points here.
 
 - Every policy in it is read by a test and is JSON; the variables in it are those of the code.
 
@@ -262,10 +298,52 @@ Only after the user has agreed and given what is listed; never by an implementer
 
 1. A key alone: open a terminal, ask something. Then a key and a role. Then `global.` and the application profile.
 2. With the credentials that a terminal got: another model, another region, `s3 ls`, `iam get-user`. All must be refused.
-3. An interactive session for 70 minutes: its next answer comes without a word, and the log shows a second issue.
+3. An interactive session for 70 minutes: its next answer comes without a word, and the log shows a second issue. CloudTrail shows whether it asked for models that were not chosen.
 4. Remove the backend: a new terminal does not open; the open one ends within the hour. The time is noted.
 5. A wrong secret, a role that does not trust, a region that is off, a model without access: the words are compared with the README and its table corrected.
 6. CloudTrail and the next day's cost report show the person's ID.
 7. The role on EC2 or ECS, when there is one. Until then the README says that it was not tried.
 
 Afterwards the user removes the key in AWS.
+
+### 10. [ ] Only these backends
+
+May be a pull request of its own; the spec, section 12, decides. Its migration takes the next free number.
+
+**Files:** a migration, `src/backends/rules.rs` (new), `src/backends.rs` (`usable_by`, `choose`), `src/injection.rs`, `src/bedrock.rs` (`may_use`), `src/routes/backend_rules.rs` (new), `src/routes/{mod,terminals}.rs`, `static/{admin,backends}.js`, `web/terraform` (`triplec_backend_rule`), README, `tests/backend_rules.rs` (new), `tests/{access,tokens,authority}.rs`.
+
+```sql
+CREATE TABLE backend_rules (
+    id           uuid PRIMARY KEY,
+    -- Null: everybody.
+    oidc_group   text,
+    own_backends boolean NOT NULL,
+    own_keys     boolean NOT NULL,
+    claude_login boolean NOT NULL,
+    version      bigint NOT NULL DEFAULT 1,
+    CONSTRAINT backend_rules_one_each UNIQUE NULLS NOT DISTINCT (oidc_group)
+);
+CREATE TABLE backend_rule_backends (
+    rule_id    uuid NOT NULL REFERENCES backend_rules ON DELETE CASCADE,
+    backend_id uuid NOT NULL REFERENCES backends ON DELETE CASCADE,
+    PRIMARY KEY (rule_id, backend_id)
+);
+```
+
+```rust
+/// What the rules leave to a user. `None`: no rule applies.
+pub struct Allowed { pub backends: HashSet<Uuid>, pub own_backends: bool, pub own_keys: bool, pub claude_login: bool }
+pub async fn of(db: impl PgExecutor<'_>, user: Uuid) -> Result<Option<Allowed>>;
+```
+
+`GET`, `POST /api/backend-rules`, `PUT`, `DELETE /api/backend-rules/{id}`: admins only, with `version` as for limits. `GET /api/backends` says of each whether the person may use it.
+
+- `without_a_rule_nothing_changes`: the tests that exist for backends and injection, unchanged.
+- `only_what_a_rule_names_can_be_used`: choosing, opening with the system's and with a chosen backend, and `GET /aws-credentials` with kept credentials; for a person, for a group, for everybody.
+- `two_teams_have_the_backends_of_both`, `each_permission_needs_all_rules`.
+- `an_empty_rule_allows_none`: also after its last backend was removed.
+- `own_keys_stay_out`: Anthropic key, Bedrock secret and each reserved variable of a person, with a reason; a shared key still arrives.
+- `claude_without_a_login_of_ones_own`: "Claude" opens only with a shared key.
+- `a_rule_counts_for_what_was_chosen_before`: no Claude Code, a sentence, no other backend; a shell opens. When the rule goes, it works again.
+- `who_may_set_a_rule`: admins, tokens of an area of its own; not managers.
+- The page says that it is no limit of the network, and leads to the README's section on that.
