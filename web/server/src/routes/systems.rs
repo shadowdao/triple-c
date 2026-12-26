@@ -30,6 +30,7 @@ use crate::machines::{self, leftover, Machine, Needs, Power, SystemState, Wanted
 use crate::platforms;
 use crate::reconcile::request_stop;
 use crate::secrets::{Scope, SecretView};
+use crate::snapshots;
 use crate::systems::{self, Listed, System, SystemId};
 use crate::AppState;
 
@@ -911,6 +912,12 @@ pub async fn list_all(State(state): State<AppState>) -> Result<Json<Value>, ApiE
     let machines = machines::find_all(&state.pool, &ids).await?;
     let gone = deleted_meanwhile(&state, &ids, &jobs, &machines).await?;
     let mut leftovers = leftover::of(&state.pool, &ids).await?;
+    let mut snapshots: HashMap<SystemId, Vec<Value>> = HashMap::new();
+    for one in snapshots::list_of(&state.pool, &ids).await? {
+        // Not what the owner calls it.
+        let shown = json!({ "id": one.id.0, "created_at": one.created_at.to_rfc3339() });
+        snapshots.entry(one.system).or_default().push(shown);
+    }
     let now = Utc::now();
     let there = systems.into_iter().filter(|one| !gone.contains(&one.id));
     let each = there.map(|system| {
@@ -937,6 +944,9 @@ pub async fn list_all(State(state): State<AppState>) -> Result<Json<Value>, ApiE
             "address": machine.and_then(|machine| machine.address),
             "leftovers": left.collect::<Vec<_>>(),
             "unknown_disks": machine.map_or(json!([]), |machine| machine.unknown_disks.clone()),
+            "snapshots": snapshots.remove(&id).unwrap_or_default(),
+            // `null` unless a snapshot has left one.
+            "lock": machine.and_then(|machine| machine.seen_lock.as_ref()),
             "error": error(machine, jobs.get(&id), finished.get(&id)),
         })
     });

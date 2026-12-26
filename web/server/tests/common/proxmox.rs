@@ -897,6 +897,14 @@ impl FakeProxmox {
         move || fake.lock().commit_snapshot(vmid, &name).unwrap()
     }
 
+    /// What Proxmox says that is under way with a snapshot, in a word of its own.
+    pub fn set_snapstate(&self, vmid: u32, name: &str, word: &str) {
+        let mut state = self.lock();
+        let guest = state.guests.get_mut(&vmid).unwrap();
+        let kept = guest.snapshots.get_mut(name).unwrap();
+        kept.insert("snapstate".into(), word.into());
+    }
+
     /// `qm unlock` on the node.
     pub fn unlock(&self, vmid: u32) {
         self.unset(vmid, "lock");

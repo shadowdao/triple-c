@@ -186,6 +186,24 @@ async fn fixture_for(
             add_machine(pool, system).await;
             (path.replace("{id}", &system.0.to_string()), json!({}))
         }
+        "/api/systems/{id}/snapshots"
+        | "/api/systems/{id}/snapshots/{snapshot}"
+        | "/api/admin/systems/{id}/snapshots/{snapshot}" => {
+            let name = Uuid::new_v4().simple().to_string();
+            let system = add_system(pool, owner, &name).await;
+            add_machine(pool, system).await;
+            let snapshot = Uuid::new_v4();
+            sqlx::query("INSERT INTO snapshots (id, system_id, state) VALUES ($1, $2, 'ready')")
+                .bind(snapshot)
+                .bind(system)
+                .execute(pool)
+                .await
+                .unwrap();
+            let url = path
+                .replace("{id}", &system.0.to_string())
+                .replace("{snapshot}", &snapshot.to_string());
+            (url, json!({ "label": "before the upgrade" }))
+        }
         "/api/me/devices/{id}" | "/api/me/devices/{id}/test" => {
             let id = common::push::add(state, owner).await;
             let body = json!({ "needs_you": false, "ended": true });
@@ -725,6 +743,7 @@ async fn exactly_these_routes_are_no_use_of_a_session() {
         "POST /api/me/devices/visit",
         "GET /api/systems",
         "GET /api/systems/{id}",
+        "GET /api/systems/{id}/snapshots",
         "GET /api/systems/{id}/setup",
         "GET /api/systems/{id}/terminals",
         "GET /api/systems/{id}/terminals/{terminal}/attach",
