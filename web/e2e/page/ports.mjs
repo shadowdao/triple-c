@@ -274,7 +274,7 @@ const TESTS = {
     await until("it is looked up again", () => asked > before + 1, 20_000);
     check(await remove.evaluate((one) => one.isTheSame && one === document.activeElement), "the button is another one");
     // It never comes up.
-    instead = { ports: null, problem: "its workspace does not answer" };
+    instead = { ports: null, problem: "its workspace does not answer", code: "absent" };
     await until("it says what is wrong", () => page.getByRole("alert").getByText("What listens on this system cannot be found out: its workspace does not answer.").isVisible(), 40_000);
     check((await page.getByText(waits).count()) === 0, "it still says that it is starting");
     await shootAll(page, "absent", 960);
@@ -302,6 +302,79 @@ const TESTS = {
     release();
     await sees(page, "Port 3000 has no address any more.");
     await sees(row(page, 3000), "No address yet.");
+  },
+
+  async a_passing_failure_does_not_end_the_wait_for_ports({ context, create, address }) {
+    await program(3000, app);
+    const at = await address(await create("box"), 3000);
+    const open = [{ port: 3000, address: at }];
+    const said = (more) => ({ json: { open, web: { allowed: true, reason: null }, ports: null, ...more } });
+    const starts = said({ problem: "it is still starting", code: "starting" });
+    const away = said({ problem: "the system is not connected" });
+    let [asked, instead] = [0, starts];
+    await context.route("**/api/systems/*/ports", (route) => {
+      asked += 1;
+      return instead === "abort" ? route.abort() : route.fulfill(instead);
+    });
+    const page = await context.newPage();
+    await page.clock.install();
+    const begin = async () => {
+      instead = starts;
+      await page.goto(`${SERVICE}/terminal`);
+      await ports(page).locator("summary").first().click();
+      await sees(page, waits);
+    };
+    const waits = "What listens on this system is not known yet: its workspace is still starting. These have an address:";
+    const wrong = () => ports(page).locator(".problem").first().textContent();
+    const step = async (ms) => {
+      await page.clock.runFor(ms);
+      await page.evaluate(() => fetch("/api/me").then((answer) => answer.text()));
+    };
+    const askedAgain = async () => {
+      const before = asked;
+      await until("it asks again", async () => {
+        await step(1000);
+        return asked > before;
+      });
+      await step(0);
+    };
+    await begin();
+    const remove = page.getByRole("button", { name: "Remove address, port 3000" });
+    await remove.evaluate((one) => (one.isTheSame = true));
+    const full = { status: 503, json: { error: "the service is full" } };
+    for (const passing of [away, full, { status: 502, body: "" }, "abort"]) {
+      instead = passing;
+      await askedAgain();
+      check((await wrong()) === "" && (await page.getByText(waits).isVisible()), `it is alarmed: ${await wrong()}`);
+      check(await remove.evaluate((one) => one.isTheSame), "the button is another one");
+    }
+    instead = said({ ports: [3000] });
+    await askedAgain();
+    await until("it is known", async () => (await page.getByText(waits).count()) === 0);
+
+    for (const [last, text] of [
+      [away, "What listens on this system cannot be found out: the system is not connected."],
+      [full, "The ports cannot be listed: the service is full."],
+    ]) {
+      await begin();
+      instead = last;
+      let seconds = 0;
+      await until("it gives up", async () => {
+        await step(5000);
+        seconds += 5;
+        return (await wrong()) !== "";
+      }, 20_000);
+      check((await wrong()) === text, await wrong());
+      check(seconds >= 100 && seconds <= 160, `it gave up after ${seconds} s`);
+      check((await page.getByText(waits).count()) === 0, "it still says that it is starting");
+      const after = asked;
+      await step(60_000);
+      check(asked === after, "it goes on asking");
+    }
+    await begin();
+    instead = { status: 403, json: { error: "forbidden" } };
+    await askedAgain();
+    check((await wrong()) === "The ports cannot be listed: forbidden.", await wrong());
   },
 
   async a_page_comes_back_after_signing_in_again({ way, context, create, address }) {

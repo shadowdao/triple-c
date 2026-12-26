@@ -125,6 +125,8 @@ in_a_browser! {
     a_tab_comes_back_to_its_terminal_after_signing_in
     a_terminal_of_a_system_that_is_away_gets_its_name_later
     a_system_that_is_starting_is_asked_seldom_and_not_for_ever
+    a_passing_failure_does_not_end_the_wait_for_a_start
+    trying_again_leaves_the_focus_where_something_is
     a_tab_asks_for_its_name_again_when_somebody_comes_to_it
     a_wrong_address_is_said_also_after_an_answer_that_said_nothing
     a_tab_with_a_terminal_asks_only_while_somebody_is_there
@@ -503,6 +505,7 @@ at_ports! {
     an_address_is_removed_while_its_system_is_away
     a_system_that_was_just_started_shows_what_it_has_by_itself
     ports_of_a_system_that_is_starting_are_looked_up_until_it_answers
+    a_passing_failure_does_not_end_the_wait_for_ports
     a_page_comes_back_after_signing_in_again
     ten_tabs_of_one_port_come_back
     somebody_elses_link_gives_nothing_away
