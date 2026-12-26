@@ -219,7 +219,7 @@ For each person and not for each system **(mine)**: people think "at night", not
 
 ### Who still works
 
-Looked at after everything is downloaded, and once more after the door is closed. A system is in use if one of these is true:
+Looked at after everything is downloaded. Then the door lets nothing new through, and it is looked at once more. Only if nobody works then is what is open ended. A system is in use if one of these is true:
 
 - a Claude terminal is *working*, *needs you* or *starting*, or nobody can say how it is doing;
 - a terminal has had input or output in the last 30 minutes;

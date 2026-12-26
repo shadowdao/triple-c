@@ -234,6 +234,9 @@ pub enum Why { Asked, Window { last: bool, ends_at: DateTime<Utc> }, Start, Emer
 /// `close` ends its streams and commands, and it opens no new ones.
 pub fn agent(&self, system) -> Result<AgentClient, ApiError>;
 pub(crate) fn agent_behind(&self, system) -> Result<AgentClient, ApiError>; // for jobs and looks of the service
+/// Nothing new is opened; what is open goes on.
+pub fn bar(&self, system: SystemId, why: Closed);
+/// The same, and ends what is open.
 pub fn close(&self, system: SystemId, why: Closed);
 pub fn open(&self, system: SystemId);
 ```
@@ -246,7 +249,7 @@ The types for time are chrono's, which the crate has already, without `chrono-tz
 |---|---|---|
 | `look` | Connected? Allowed (constraints above)? `Window`: is the turn still open for 20 minutes? | not connected: end, nothing changed |
 | `prepare` | `prepare`, unless that is less than 2 hours old. Nothing waits and nothing old runs: done | saves the failure, end. **No terminal was ended, no door closed** (except at start) |
-| `close` | `Window`: waits for one of its places. Who works? Counts and ends terminals; B: closes the door. Looks once more who works, unless `last`, `Asked`, `Start` or `Emergency` | in use: save `put_off_since`, open, end |
+| `close` | `Window`: waits for one of its places. Who works? B: `bar`, so nothing new is opened. Looks once more who works, unless `last`, `Asked`, `Start` or `Emergency`. **Only then** counts and ends terminals; B: `close` | in use: save `put_off_since`, open, end. No terminal was ended |
 | `run` | `run <job id> --begin-within 300`; at `Start` what is left of the 5 minutes. The kit's ID is the job's, so a second call starts nothing new | |
 | `wait` | Asks every 5 s. No answer is no failure: it may be restarting. Over if `step` is `ended` or `cancelled` and, if it restarted, `boot` is another one than before. Not begun when the time is over: `cancel`, and what that answers counts | the VM does not answer for 10 minutes, answers and is not connected for 40, is connected and the kit does not answer for 10, or installs for 90: `back` |
 | `back` | Off: `Gently` for 2 minutes, then the plug. Then `runs`. **Once** | 40 more minutes: failed, "did not come back"; counts for the platform, admins are told |
@@ -451,7 +454,7 @@ In this pull request the steps `close` and `open` only count and end terminals; 
 - `after_seven_days_it_happens_anyway`: with work going on, in the last turn; the page was warned 24 hours before.
 - `two_at_a_time_on_a_platform`; `none_begins_at_the_end`.
 - `the_last_ones_go_first` (M9): 10 systems, two turns, three in their last window: these first, then those that had no turn. `the_last_ones_may_use_the_other_places`. `a_window_that_is_too_short_is_told`.
-- `work_that_begins_in_between_is_noticed`: between `prepare` and `close`, and right after `close`.
+- `work_that_begins_in_between_is_noticed`: between `prepare` and `close`, and between the two looks of `close`: put off, and every terminal and stream that was open still is.
 - `three_in_a_row_stop_the_windows`, `an_admin_lets_them_go_on`; "Update now" works meanwhile.
 - `a_window_while_the_service_was_away` is not made up for.
 
