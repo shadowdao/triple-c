@@ -373,6 +373,42 @@ async fn a_proposal_that_was_changed_is_not_published_unread() {
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs a browser: run web/e2e/page/run.sh"]
+async fn nothing_of_a_text_is_hidden_from_whoever_publishes_it() {
+    browse_with_notes("nothing_of_a_text_is_hidden_from_whoever_publishes_it").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a browser: run web/e2e/page/run.sh"]
+async fn a_proposal_that_changed_says_so_until_somebody_acts() {
+    browse_with_notes("a_proposal_that_changed_says_so_until_somebody_acts").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a browser: run web/e2e/page/run.sh"]
+async fn a_note_that_changed_meanwhile_is_shown_and_can_be_tried_again() {
+    browse_with_notes("a_note_that_changed_meanwhile_is_shown_and_can_be_tried_again").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a browser: run web/e2e/page/run.sh"]
+async fn the_page_says_what_claude_may_do_with_notes() {
+    browse_with_notes("the_page_says_what_claude_may_do_with_notes").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a browser: run web/e2e/page/run.sh"]
+async fn what_cannot_be_loaded_hides_nothing_else() {
+    browse_with_notes("what_cannot_be_loaded_hides_nothing_else").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a browser: run web/e2e/page/run.sh"]
+async fn many_notes_are_shown_part_by_part() {
+    browse_with_notes("many_notes_are_shown_part_by_part").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a browser: run web/e2e/page/run.sh"]
 async fn notes_are_found_corrected_and_deleted() {
     browse_with_notes("notes_are_found_corrected_and_deleted").await;
 }

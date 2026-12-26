@@ -22,15 +22,25 @@ const countOfNotes = (number) => `${number} ${number === 1 ? "note" : "notes"}`;
 // that. Not the end of a line and a tab.
 const NOT_SEEN_IN_TEXT =
   /[\0-\x08\v-\x1f\x7f-\x9f\xad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180b-\u180f\u200b-\u200f\u2028-\u202e\u2060-\u206f\u2800\u3164\ufe00-\ufe0f\ufeff\uffa0\ufff0-\ufffb\u{1bca0}-\u{1bca3}\u{1d173}-\u{1d17a}\u{e0000}-\u{e0fff}]/gu;
-// Some scripts and emojis need these, after one of their characters.
-const IS_JOINING = /^[\u200c\u200d\ufe0e\ufe0f]$/;
-const TAKES_A_SIGN = /[\u0300-\u{10ffff}\xa9\xae#*0-9]$/u;
+// The same without a place where it goes on.
+const IS_NOT_SEEN = new RegExp(NOT_SEEN_IN_TEXT.source, "u");
+
+// Some scripts and emojis need a joiner, or a sign for how a character is drawn. As
+// `is_part_of_writing` in the service.
+function isPartOfWriting(before, sign, after) {
+  const takesOne = (one) => one !== undefined && one.codePointAt(0) >= 0x300 && !IS_NOT_SEEN.test(one);
+  if (sign === "\ufe0e" || sign === "\ufe0f") return takesOne(before) || /^[\xa9\xae#*0-9]$/.test(before ?? "");
+  if (sign === "\u200d") return (takesOne(before) || before === "\ufe0f") && takesOne(after);
+  return sign === "\u200c" && takesOne(before) && takesOne(after);
+}
 
 // Puts `text` into `place`, with its number instead of each character that is not seen.
 function putForeign(place, text) {
   let at = 0;
   for (const { 0: sign, index } of text.matchAll(NOT_SEEN_IN_TEXT)) {
-    if (IS_JOINING.test(sign) && TAKES_A_SIGN.test(text.slice(Math.max(0, index - 2), index))) continue;
+    const before = [...text.slice(Math.max(0, index - 2), index)].at(-1);
+    const [after] = text.slice(index + sign.length, index + sign.length + 2);
+    if (isPartOfWriting(before, sign, after)) continue;
     place.append(text.slice(at, index));
     added(place, "span", `U+${sign.codePointAt(0).toString(16).toUpperCase().padStart(4, "0")}`, "odd");
     at = index + sign.length;
@@ -56,8 +66,55 @@ function addLine(place, parts, className = "seen") {
   return line;
 }
 
+// The same for where only text can be, such as the title of a tab.
+const inSigns = (text) => putForeign(document.createElement("span"), text).textContent;
+// For a sentence of a question. The signs around it keep its direction inside.
+const quoted = (text) => `\u2068\u201c${inSigns(text)}\u201d\u2069`;
+
+// Many empty lines would push what comes after them out of sight.
+const MOST_EMPTY = 3;
+const IS_EMPTY = /^[ \t\xa0\u1680\u2000-\u200a\u202f\u205f\u3000]*$/;
+
+// Of what `lineOf` gives for each of `lines`: calls `run` with where many empty ones
+// begin and end, and `other` with the place of each other line.
+function withoutEmpty(lines, lineOf, run, other) {
+  for (let at = 0; at < lines.length; ) {
+    let end = at;
+    while (end < lines.length && IS_EMPTY.test(lineOf(lines[end]))) end += 1;
+    if (end - at > MOST_EMPTY) {
+      run(at, end);
+      at = end;
+    } else {
+      other(at);
+      at += 1;
+    }
+  }
+}
+
+// All of it is seen at once: what is hidden further down, somebody could publish
+// without knowing.
 function addNoteText(place, text) {
-  return addForeign(place, "pre", text, "note-text");
+  const lines = text.split("\n");
+  added(place, "p", `${lines.length} ${lines.length === 1 ? "line" : "lines"}:`, "seen");
+  const box = added(place, "pre", "", "note-text");
+  // Each paragraph in the direction of its own script.
+  box.dir = "auto";
+  let whole = [];
+  const put = () => {
+    if (whole.length > 0) putForeign(box, whole.join("\n"));
+    whole = [];
+  };
+  withoutEmpty(
+    lines,
+    (line) => line,
+    (from, to) => {
+      put();
+      added(box, "span", `${to - from} empty lines`, "stays");
+    },
+    (at) => whole.push(lines[at]),
+  );
+  put();
+  return box;
 }
 
 // Who wrote what is shown. The service knows it, whatever the note says.
@@ -142,21 +199,48 @@ function addDifference(place, before, after) {
     if (left > 0) added(box, "p", left === 1 ? "One line that stays" : `${left} lines that stay`, "stays");
     left = 0;
   };
-  lines.forEach(([kind, line], index) => {
-    if (kind === " " && !isNear(index)) {
-      left += 1;
-      return;
-    }
+  const addRow = (kind) => {
     sayLeft();
     const row = added(box, { "-": "del", "+": "ins", " ": "div" }[kind], "", "line");
     // A sign and a word, so that it is not only by the colour.
     const sign = added(row, "span", { "-": "\u2212", "+": "+", " ": "" }[kind], "sign");
     sign.ariaHidden = "true";
     if (kind !== " ") added(row, "span", kind === "-" ? "Out: " : "In: ", "unheard");
-    addForeign(row, "span", line, "what");
-  });
+    return row;
+  };
+  // Those of one kind after each other.
+  for (let at = 0; at < lines.length; ) {
+    const [kind] = lines[at];
+    let end = at;
+    while (end < lines.length && lines[end][0] === kind) end += 1;
+    if (kind === " ") {
+      for (; at < end; at += 1) {
+        if (isNear(at)) addForeign(addRow(kind), "span", lines[at][1], "what");
+        else left += 1;
+      }
+      continue;
+    }
+    const these = lines.slice(at, end);
+    withoutEmpty(
+      these,
+      ([, line]) => line,
+      (from, to) => added(addRow(kind), "span", `${to - from} empty lines`, "what stays"),
+      (one) => addForeign(addRow(kind), "span", these[one][1], "what"),
+    );
+    at = end;
+  }
   sayLeft();
   return box;
+}
+
+// Says why something is not shown, and tries it again if somebody wants that.
+function sayWithRetry(problem, text) {
+  problem.textContent = `${text}. `;
+  addedButton(problem, "Try again", "", () => {
+    // The button goes away.
+    element("title").focus();
+    lookAgain();
+  });
 }
 
 // Proposals
@@ -180,10 +264,31 @@ async function loadProposals() {
   return proposals;
 }
 
+// How each proposal was when it was first shown here, until somebody decides about it.
+// Whoever has read that must not publish something else without being told.
+const readProposals = new Map();
+const seenOfProposal = ({ version, proposed_for, there }) =>
+  JSON.stringify([version, proposed_for.id, there?.id, there?.version]);
+
+// What of it is not as somebody has read it.
+function addWhatChanged(place, { title, text, proposed_for: team, there }, before) {
+  const box = added(place, "div", "", "changed");
+  added(box, "p", "This was changed since you saw it. Read it again.", "why").role = "status";
+  if (before.proposed_for.id !== team.id) {
+    addLine(box, ["It was proposed for ", [before.proposed_for.name], ", and is for ", [team.name], " now."]);
+  }
+  if (before.title !== title || before.text !== text) addDifference(box, before, { title, text });
+  const isOther = before.there?.id !== there?.id || before.there?.version !== there?.version;
+  if (isOther && there) addLine(box, ["The note of ", [team.name], " was changed since you saw it: see below what becomes of it."]);
+  else if (isOther) addLine(box, ["The note of ", [team.name], " with this title is not there any more."]);
+}
+
 function addProposals(place) {
   const part = added(place, "section", "", "proposals");
+  // Whether there are any is not known yet.
+  part.hidden = true;
   added(part, "h2", "Proposals");
-  added(
+  const about = added(
     part,
     "p",
     "Your agents want to share these with a team. Nobody else sees them until you publish them. Read them first: the agents of others will read them too, and an agent can have been fooled into writing something.",
@@ -198,6 +303,16 @@ function addProposals(place) {
     for (const note of proposals) addProposal(area, note, since, done, problem);
   });
   return (proposals) => {
+    // Of what nobody knows nothing is said.
+    about.hidden = proposals instanceof Error && readProposals.size === 0;
+    if (proposals instanceof Error) {
+      part.hidden = false;
+      sayWithRetry(problem, `The proposals cannot be shown: ${proposals.message}`);
+      return;
+    }
+    if (problem.textContent.startsWith("The proposals cannot be shown")) problem.textContent = "";
+    for (const id of readProposals.keys()) if (!proposals.some((one) => one.id === id)) readProposals.delete(id);
+    for (const one of proposals) if (!readProposals.has(one.id)) readProposals.set(one.id, one);
     // What was done last is still said, if there is nothing more to do.
     part.hidden = proposals.length === 0 && !done.textContent && !problem.textContent;
     show(proposals);
@@ -210,6 +325,8 @@ function addProposal(place, note, since, done, problem) {
   const heading = addForeign(box, "h3", note.title);
   box.ariaLabelledByElements = [heading];
   addOrigin(box, note);
+  const before = readProposals.get(id);
+  if (seenOfProposal(before) !== seenOfProposal(note)) addWhatChanged(box, note, before);
   addNoteText(box, note.text);
   if (team.is_member) {
     const words = there
@@ -218,7 +335,7 @@ function addProposal(place, note, since, done, problem) {
     addLine(box, words, there ? "why" : "seen");
     if (there) {
       addDifference(box, there, note);
-      addLine(box, ["That one: written by ", ...authorOf(there), `, ${moment(there.changed_at)}.`]);
+      addLine(box, ["That one: written by ", ...authorOf(there), `, ${moment(there.changed_at)}. What it says now stays under its earlier versions.`]);
     }
     const isFolder = project?.startsWith("folder:");
     if (isFolder) addLine(box, ["It gets no project: the name of the folder, ", [project], ", stays with you."]);
@@ -228,6 +345,8 @@ function addProposal(place, note, since, done, problem) {
     addLine(box, ["You are not in ", [team.name], " now, so you cannot publish it there. If you should be, sign out and in again."], "why");
   }
   const actions = added(box, "div", "", "actions");
+  // The focus does not come back to a button that is about something else by now.
+  const key = `${id}:${seenOfProposal(note)}`;
   const answer = (button, what, doing, body, said) => {
     // Another proposal may have been here a moment ago.
     if (isTooSoon(button, since)) return;
@@ -240,8 +359,14 @@ function addProposal(place, note, since, done, problem) {
       "Nothing was done",
       async () => {
         const answered = await change("POST", `${pathOfNote(id)}/${what}`, seen);
-        if (answered) done.textContent = said;
-        if (answered) await lookAgain();
+        if (!answered) return answered;
+        readProposals.delete(id);
+        done.textContent = said;
+        if (answered.id) {
+          done.append(" ");
+          added(done, "a", "Look at it").href = `#note=${encodeURIComponent(answered.id)}`;
+        }
+        await lookAgain();
         return answered;
       },
       // What is here is not what it was about any more.
@@ -249,18 +374,18 @@ function addProposal(place, note, since, done, problem) {
     );
   };
   if (team.is_member) {
-    const publish = addKeyed(actions, `Publish for ${team.name}`, "primary", `publish:${id}`, () =>
+    const publish = addKeyed(actions, `Publish for ${team.name}`, "primary", `publish:${key}`, () =>
       answer(
         publish,
         "publish",
         "Publishing",
         there ? { over: { id: there.id, version: there.version } } : {},
-        `Published for ${team.name}.`,
+        `Published for ${team.name}.${there ? " What its note said before stays under its earlier versions." : ""}`,
       ),
     );
     publish.ariaDescribedByElements = [heading];
   }
-  const decline = addKeyed(actions, "Do not publish", "", `decline:${id}`, () =>
+  const decline = addKeyed(actions, "Do not publish", "", `decline:${key}`, () =>
     answer(decline, "decline", "Saving", {}, "Not published. The note stays your own."),
   );
   decline.ariaDescribedByElements = [heading];
@@ -280,18 +405,23 @@ function queryOf({ words, owner, project, deleted }) {
   return given;
 }
 
-// `pages` times 50 of them, in one list.
-async function loadNotes(filter, pages) {
+// 50 of them, from `after` on.
+function loadNotes(filter, after = null) {
   const given = queryOf(filter);
-  const all = await ask(`/api/notes?${given}`);
-  for (let page = 1; all?.next && page < pages; page += 1) {
-    given.set("after", all.next);
-    const more = await ask(`/api/notes?${given}`);
-    if (!more) return null;
-    all.notes.push(...more.notes);
-    all.next = more.next;
-  }
-  return all;
+  if (after) given.set("after", after);
+  return ask(`/api/notes?${given}`);
+}
+
+// `first` is the beginning of the list as it is now. What had been loaded after that
+// stays, without what is in the beginning by now.
+function withTheRest(first, had) {
+  const last = first.next && first.notes.at(-1);
+  if (!last || !had) return first;
+  const when = ({ deleted_at, changed_at }) => Date.parse(deleted_at ?? changed_at);
+  const isThere = new Set(first.notes.map(({ id }) => id));
+  const rest = had.notes.filter((one) => !isThere.has(one.id) && when(one) <= when(last));
+  if (rest.length === 0) return first;
+  return { ...first, notes: [...first.notes, ...rest], next: had.next };
 }
 
 function addNoteRow(rows, note) {
@@ -357,10 +487,31 @@ function addNarrowing(place, onChange) {
   };
 }
 
+// What Claude may do with notes, if that is not all, and from where that comes.
+function addMemorySetting(place) {
+  return addArea(place, (area, { value, source, enforced }) => {
+    area.className = "memory-setting";
+    if (value !== "off" && value !== "read") return;
+    const from = enforced ? "enforced by an admin for everybody" : FROM.get(source);
+    const [is, does] =
+      value === "off" ? ["off", "Claude neither reads nor writes notes"] : ["read only", "Claude reads notes and writes none"];
+    const other = enforced ? "" : " A system can have a setting of its own.";
+    const line = added(area, "p", `The shared memory is ${is}, ${from}: ${does}.${other} `, "why");
+    added(line, "a", enforced ? "See the settings" : "Change it in the settings").href = "#settings";
+  });
+}
+
+const NOTHING_YET = new Map([
+  ["off", "There are no notes yet. While the shared memory is off, Claude writes none."],
+  ["read", "There are no notes yet. Claude may only read them, so it writes none."],
+]);
+
 function showNotes() {
   const mine = begin("Memory");
   const place = element("systems");
-  let pages = 1;
+  // What is in the list, and what Claude may do with notes: `null` if it is not known.
+  let had = null;
+  let may = null;
   const intro = added(place, "div", "", "intro");
   added(
     intro,
@@ -370,12 +521,13 @@ function showNotes() {
   added(intro, "p", NO_SECRETS_HERE, "hint");
   const actions = added(intro, "div", "", "actions");
   added(actions, "a", "Write a note", "button").href = "#new-note";
+  const showSetting = addMemorySetting(intro);
   const showProposals = addProposals(place);
   const part = added(place, "section", "", "notes");
   added(part, "h2", "Notes");
   const problem = addProblem(part);
   const showChoices = addNarrowing(part, () => {
-    pages = 1;
+    had = null;
     look();
   });
   const said = added(part, "p", "", "seen");
@@ -384,17 +536,15 @@ function showNotes() {
     const rows = added(area, "ul", "", "rows");
     for (const note of notes) addNoteRow(rows, note);
     if (!next) return;
-    addKeyed(area, "Show more", "", "more", () => {
-      pages += 1;
-      look();
-    });
+    addKeyed(area, "Show more", "", "more", showMore);
   });
   const showNumbers = addNumbersOfMine(place);
   addExport(actions, intro, mine);
 
   let turn = 0;
   const sayWhyNot = (error) => {
-    problem.textContent = `The notes cannot be shown: ${error.message}.`;
+    sayWithRetry(problem, `The notes cannot be shown: ${error.message}`);
+    had = null;
     // What was found before is not what is asked for now.
     putText(said, "");
     showRows({ notes: [], next: false });
@@ -407,35 +557,58 @@ function showNotes() {
     const now = turn;
     problem.textContent = "";
     try {
-      const found = await loadNotes(narrowed, pages);
+      const found = await loadNotes(narrowed);
       if (listing === mine && now === turn && found) show(found);
     } catch (error) {
       if (listing === mine && now === turn) sayWhyNot(error);
     }
   };
+  const showMore = async () => {
+    turn += 1;
+    const now = turn;
+    problem.textContent = "";
+    const { notes, next } = had;
+    try {
+      const more = await loadNotes(narrowed, next);
+      if (listing !== mine || now !== turn || !more) return;
+      const isThere = new Set(notes.map(({ id }) => id));
+      show({ ...had, notes: [...notes, ...more.notes.filter(({ id }) => !isThere.has(id))], next: more.next });
+    } catch (error) {
+      if (listing === mine && now === turn) problem.textContent = `No more notes can be shown: ${error.message}.`;
+    }
+  };
   const show = (found) => {
+    had = found;
     problem.textContent = "";
     // What was chosen may be gone from the lists by now.
     showChoices(found);
     const { length } = found.notes;
     const isNarrow = [...queryOf(narrowed)].length > 0;
-    const none = isNarrow ? "No note is like that." : "There are no notes yet. Claude writes them by itself in terminals that you open.";
+    const usual = "There are no notes yet. Claude writes them by itself in terminals that you open.";
+    const none = isNarrow ? "No note is like that." : (NOTHING_YET.get(may) ?? usual);
     putText(said, length === 0 ? none : `${countOfNotes(length)}${found.next ? ", and there are more" : ""}, the latest first.`);
     showRows({ notes: found.notes, next: Boolean(found.next) });
   };
   const load = async () => {
     turn += 1;
     const now = turn;
-    // A filter that the service refuses must not hide the rest.
-    const notes = loadNotes(narrowed, pages).catch((error) => error);
-    const [found, proposals, numbers] = await Promise.all([notes, loadProposals(), ask("/api/notes/numbers")]);
-    return found && proposals && numbers && { found: now === turn ? found : null, proposals, numbers };
+    // What cannot be had must not hide the rest.
+    const all = [loadNotes(narrowed), loadProposals(), ask("/api/notes/numbers"), ask("/api/me/settings")];
+    const [found, proposals, numbers, settings] = await Promise.all(all.map((one) => one.catch((error) => error)));
+    if (!found || !proposals || !numbers || !settings) return null;
+    // What is there already is better than nothing, and it is said that it may be old.
+    if (had && found instanceof Error) throw found;
+    return { found: now === turn ? found : null, proposals, numbers, settings };
   };
-  const showAll = ({ found, proposals, numbers }) => {
+  const showAll = ({ found, proposals, numbers, settings }) => {
     showProposals(proposals);
     showNumbers(numbers);
+    // Without it nothing is said about it.
+    const setting = settings.effective?.shared_memory;
+    may = setting?.value ?? null;
+    if (setting) showSetting(setting);
     if (found instanceof Error) sayWhyNot(found);
-    else if (found) show(found);
+    else if (found) show(withTheRest(found, had));
   };
   return showOnce(mine, load, showAll);
 }
@@ -443,25 +616,40 @@ function showNotes() {
 // Shows what `load` gives, and again after something that somebody does here: looking
 // again by itself would count as use of the session.
 async function showOnce(mine, load, show) {
-  say("Loading.", "busy");
-  try {
-    const found = await load();
-    if (listing !== mine || !found) return;
-    say("");
+  // Is there as long as nothing could be shown.
+  let again = null;
+  const showFound = (found) => {
+    if (again) say("");
+    again?.remove();
+    again = null;
     show(found);
-    const loadAgain = () =>
-      load().catch((error) => {
-        if (!isGone(error)) throw error;
-        if (listing === mine) showNoteIsGone();
-        return null;
+  };
+  const loadAgain = () =>
+    load().catch((error) => {
+      if (!isGone(error)) throw error;
+      if (listing === mine) showNoteIsGone();
+      return null;
+    });
+  // Before the first time, so that whoever comes back to the page after a failure sees it.
+  follow(mine, loadAgain, showFound, () => false);
+  following.isStill = true;
+  const first = async () => {
+    say("Loading.", "busy");
+    try {
+      const found = await loadAgain();
+      if (listing !== mine || !found) return;
+      say("");
+      showFound(found);
+    } catch (error) {
+      if (listing !== mine) return;
+      say(`This cannot be shown: ${error.message}.`, "stop");
+      again ??= addedButton(element("systems"), "Try again", "", () => {
+        element("title").focus();
+        first();
       });
-    follow(mine, loadAgain, show, () => false);
-    following.isStill = true;
-  } catch (error) {
-    if (listing !== mine) return;
-    if (isGone(error)) showNoteIsGone();
-    else say(`This cannot be shown: ${error.message}.`, "stop");
-  }
+    }
+  };
+  return first();
 }
 
 function showNoteIsGone() {
@@ -474,7 +662,8 @@ function showNoteIsGone() {
 
 // All in one file
 
-// Of a very large export the service gives only so much in a minute.
+// Of a very large export the service gives only so much in a minute, and to only so many
+// people at once.
 const PATIENCE = 5000;
 
 async function askPatiently(path, isWanted) {
@@ -482,7 +671,7 @@ async function askPatiently(path, isWanted) {
     try {
       return await ask(path);
     } catch (error) {
-      if (error.status !== 429 || tries > 15 || !isWanted()) throw error;
+      if (![429, 503].includes(error.status) || tries > 15 || !isWanted()) throw error;
       await new Promise((resolve) => setTimeout(resolve, PATIENCE));
     }
   }
@@ -526,27 +715,65 @@ function addExport(actions, place, mine) {
 
 // One note
 
+const NOT_DELETED = "It was not deleted";
+
 function showNote(id) {
   const mine = begin("Note");
   const load = async () => {
     const both = await Promise.all([ask(pathOfNote(id)), ask(`${pathOfNote(id)}/versions`)]);
     return both.includes(null) ? null : both;
   };
+  // What went wrong stays when the note is drawn anew.
+  const { act, showChange } = addActing(element("systems"), mine);
   const show = addArea(element("systems"), (place, note, versions) => {
-    drawNote(place, note);
-    drawVersions(place, note, versions, mine);
+    drawNote(place, note, act);
+    drawVersions(place, note, versions, mine, act);
   });
   return showOnce(mine, load, ([note, { versions }]) => {
-    // The title of a tab has no directions and no signs of its own.
-    const title = putForeign(document.createElement("span"), note.title).textContent;
     element("title").replaceChildren();
     putForeign(element("title"), note.title);
-    setTitle(title);
+    setTitle(inSigns(note.title));
+    showChange(note);
     show(note, versions);
   });
 }
 
-function drawNote(place, note) {
+// For what is done with the note that is shown. If it is not as it was any more, it is
+// loaded, and what is different is said: then somebody can read it and try again.
+function addActing(place, mine) {
+  const problem = addProblem(place);
+  const changed = added(place, "div", "", "changed");
+  changed.hidden = true;
+  let latest = null;
+  const act = async (note, failed, run) => {
+    problem.textContent = "";
+    changed.hidden = true;
+    changed.replaceChildren();
+    try {
+      return await run();
+    } catch (error) {
+      if (![403, 404, 409].includes(error.status)) throw error;
+      // The question was about what it was before. First, since it gives the focus back.
+      document.querySelector("dialog[open]")?.close();
+      await lookAgain();
+      if (listing !== mine) return true;
+      problem.textContent = `${failed}: ${error.message}.`;
+      if (latest.version === note.version && Boolean(latest.deleted_at) === Boolean(note.deleted_at)) return true;
+      changed.hidden = false;
+      if (latest.deleted_at && !note.deleted_at) added(changed, "p", "It was deleted meanwhile.", "why");
+      if (!latest.deleted_at && note.deleted_at) added(changed, "p", "It was brought back meanwhile.", "why");
+      if (latest.version !== note.version) {
+        added(changed, "p", "This is different from what you saw. Below is what it says now.", "why");
+        addDifference(changed, note, latest);
+      }
+      return true;
+    }
+  };
+  return { act, showChange: (note) => (latest = note) };
+}
+
+function drawNote(place, note, act) {
+  const since = performance.now();
   const { id, version, team, deleted_at, proposed_for, published_by, can_delete_for_good } = note;
   const part = addPart(place, "What it says", []);
   const left = part.parentElement.firstChild;
@@ -567,12 +794,15 @@ function drawNote(place, note) {
   const actions = added(part, "div", "", "actions");
   if (deleted_at) {
     const back = addKeyed(actions, "Bring it back", "primary", "back", () => {
-      if (isTooSoon(back)) return;
-      once(back, "Bringing it back", problem, "It was not brought back", async () => {
-        const done = await change("POST", `${pathOfNote(id)}/restore`, { version });
-        if (done) await lookAgain();
-        return done;
-      });
+      if (isTooSoon(back, since)) return;
+      const failed = "It was not brought back";
+      once(back, "Bringing it back", problem, failed, () =>
+        act(note, failed, async () => {
+          const done = await change("POST", `${pathOfNote(id)}/restore`, { version });
+          if (done) await lookAgain();
+          return done;
+        }),
+      );
     });
   } else {
     const link = added(actions, "a", "Change", "button");
@@ -582,40 +812,43 @@ function drawNote(place, note) {
       confirmFirst({
         title: "Delete this note?",
         texts: [
-          team ? "Nobody in the team finds it any more, nor do their agents." : "Your agents do not find it any more.",
+          `It is called ${quoted(note.title)}.`,
+          team ? `Nobody in ${inSigns(team.name)} finds it any more, nor do their agents.` : "Your agents do not find it any more.",
           "It can be brought back for 30 days, under Deleted notes.",
         ],
         action: "Delete it",
         doing: "Deleting",
-        run: () => change("DELETE", pathOfNote(id), { version }),
+        run: () => act(note, NOT_DELETED, () => change("DELETE", pathOfNote(id), { version })),
       }),
     );
   }
   if (can_delete_for_good) {
     addKeyed(actions, "Delete for good", "danger", "for-good", () =>
       confirmFirst({
-        title: "Delete this note for good?",
+        title: team ? `Delete this note for everybody in ${inSigns(team.name)}, for good?` : "Delete this note for good?",
         texts: [
+          `It is called ${quoted(note.title)}.`,
           "It is removed with all its earlier versions, and nobody can bring it back.",
           "It stays in backups of the database that were made before. If it had a password or a key, change that where it comes from.",
         ],
         action: "Delete it for good",
         doing: "Deleting",
         isDanger: true,
-        run: async () => {
-          const done = await change("DELETE", `${pathOfNote(id)}/for-good`, { version });
-          if (!done) return done;
-          // First, since it gives the focus back.
-          document.querySelector("dialog[open]").close();
-          go("#memory", true);
-          return done;
-        },
+        run: () =>
+          act(note, NOT_DELETED, async () => {
+            const done = await change("DELETE", `${pathOfNote(id)}/for-good`, { version });
+            if (!done) return done;
+            // First, since it gives the focus back.
+            document.querySelector("dialog[open]").close();
+            go("#memory", true);
+            return done;
+          }),
       }),
     );
   }
 }
 
-function drawVersions(place, note, versions, mine) {
+function drawVersions(place, note, versions, mine, act) {
   const part = addPart(place, "Earlier versions", "What it said before, for 90 days and at most 20 of them. Many quick changes of one agent leave fewer.");
   if (versions.length === 0) {
     added(part, "p", "There are none.", "none");
@@ -644,7 +877,7 @@ function drawVersions(place, note, versions, mine) {
         const whole = await ask(`${pathOfNote(note.id)}/versions?version=${old.version}`);
         if (!whole || listing !== mine) return whole;
         isLoaded = true;
-        drawVersion(shown, note, whole);
+        drawVersion(shown, note, whole, act);
         return whole;
       });
       if (isLoaded) setOpen(true);
@@ -655,7 +888,8 @@ function drawVersions(place, note, versions, mine) {
   }
 }
 
-function drawVersion(place, note, old) {
+function drawVersion(place, note, old, act) {
+  const since = performance.now();
   addNoteText(place, old.text);
   added(place, "h3", "If it is brought back");
   addDifference(place, note, old);
@@ -666,12 +900,15 @@ function drawVersion(place, note, old) {
   const problem = addProblem(place);
   const actions = added(place, "div", "", "actions");
   const button = addedButton(actions, "Bring this version back", "", () => {
-    if (isTooSoon(button)) return;
-    once(button, "Bringing it back", problem, "It was not brought back", async () => {
-      const done = await change("POST", `${pathOfNote(note.id)}/restore`, { version: note.version, to: old.version });
-      if (done) await lookAgain();
-      return done;
-    });
+    if (isTooSoon(button, since)) return;
+    const failed = "It was not brought back";
+    once(button, "Bringing it back", problem, failed, () =>
+      act(note, failed, async () => {
+        const done = await change("POST", `${pathOfNote(note.id)}/restore`, { version: note.version, to: old.version });
+        if (done) await lookAgain();
+        return done;
+      }),
+    );
   });
 }
 
@@ -728,42 +965,70 @@ function addNoteForm(place, note, teams, mine) {
   };
   text.addEventListener("input", sayLength);
   const problem = addProblem(part);
+  // What somebody else has saved meanwhile, and what one's own text would make of it.
+  const other = added(part, "div", "", "changed");
+  other.hidden = true;
   const actions = added(part, "div", "", "actions");
   const submit = added(actions, "button", note ? "Save note" : "Add note", "primary");
   added(actions, "a", "Cancel", "button").href = note ? `#note=${encodeURIComponent(note.id)}` : "#memory";
   watch(form, () => [title.value, text.value, project?.value, owner?.value]);
   let made = note?.id;
-  const save = async () => {
+  const save = async (version) => {
     const says = { title: title.value, text: text.value };
-    if (note) return change("PUT", pathOfNote(note.id), { ...says, version: note.version });
+    if (note) return change("PUT", pathOfNote(note.id), { ...says, version });
     const more = { project: project.value.trim() || null, team: owner.value || null };
     const answer = await change("POST", "/api/notes", { ...says, ...more });
     made = answer?.id;
     return answer;
   };
-  const loadOther = async () => {
-    try {
-      const now = await ask(pathOfNote(note.id));
-      if (listing !== mine || !now) return;
-      // It has to be brought back first.
-      if (now.deleted_at) return go(`#note=${encodeURIComponent(note.id)}`, true);
-      addNoteForm(place, now, teams, mine).focus();
-    } catch (error) {
-      if (listing === mine) problem.textContent = `What is saved cannot be loaded: ${error.message}.`;
-    }
-  };
-  form.addEventListener("submit", async (event) => {
-    event.preventDefault();
-    if (isTooSoon(submit)) return;
-    const isSaved = await once(submit, note ? "Saving" : "Adding", problem, "The note was not saved", save, async (error) => {
+  const loadOther = () =>
+    confirmFirst({
+      title: "Load what is saved?",
+      texts: ["What you have entered is lost."],
+      action: "Load it",
+      doing: "Loading",
+      run: async () => {
+        const now = await ask(pathOfNote(note.id));
+        if (listing !== mine || !now) return now;
+        // First, since it gives the focus back.
+        document.querySelector("dialog[open]").close();
+        // It has to be brought back first.
+        if (now.deleted_at) go(`#note=${encodeURIComponent(note.id)}`, true);
+        else addNoteForm(place, now, teams, mine).focus();
+        return true;
+      },
+    });
+  const send = async (button, doing, version) => {
+    const isSaved = await once(button, doing, problem, "The note was not saved", () => save(version), async (error) => {
       // There are other reasons for this answer.
       if (!note || error.status !== 409) return;
       const now = await ask(pathOfNote(note.id)).catch(() => null);
-      if (!now || (now.version === note.version && !now.deleted_at)) return;
-      problem.textContent = `Nothing was saved: ${MEANWHILE}. What you have entered is still here. `;
-      addedButton(problem, "Load what is saved", "", loadOther);
+      if (!now || (now.version === version && !now.deleted_at)) return;
+      problem.textContent = `Nothing was saved: ${MEANWHILE}. What you have entered is still here.`;
+      showOther(now);
     });
     if (isSaved && listing === mine) go(`#note=${encodeURIComponent(made)}`, true);
+  };
+  const showOther = (now) => {
+    const since = performance.now();
+    other.hidden = false;
+    other.replaceChildren();
+    if (now.deleted_at) added(other, "p", "It was deleted meanwhile.", "why");
+    else {
+      added(other, "p", "If yours takes the place of what is saved now:", "why");
+      addDifference(other, now, { title: title.value, text: text.value });
+    }
+    const choices = added(other, "div", "", "actions");
+    if (!now.deleted_at) {
+      const over = addedButton(choices, "Save mine over it", "", () => {
+        if (!isTooSoon(over, since)) send(over, "Saving", now.version);
+      });
+    }
+    addedButton(choices, "Load what is saved", "", loadOther);
+  };
+  form.addEventListener("submit", (event) => {
+    event.preventDefault();
+    if (!isTooSoon(submit)) send(submit, note ? "Saving" : "Adding", note?.version);
   });
   return title;
 }
@@ -801,9 +1066,15 @@ function addNumbersOfMine(place) {
     area.className = "fields";
     addNumberRows(area, teams);
   });
-  return ({ teams, own }) => {
-    part.parentElement.hidden = teams.length === 0 || own !== null;
-    show(teams);
+  const problem = addProblem(part);
+  part.parentElement.hidden = true;
+  return (numbers) => {
+    const isFailed = numbers instanceof Error;
+      if (isFailed) sayWithRetry(problem, `How much your teams have cannot be shown: ${numbers.message}`);
+    else problem.textContent = "";
+    const { teams, own } = isFailed ? { teams: [], own: null } : numbers;
+    part.parentElement.hidden = !isFailed && (teams.length === 0 || own !== null);
+    if (!isFailed) show(teams);
   };
 }
 
