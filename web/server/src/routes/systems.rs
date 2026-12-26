@@ -30,7 +30,7 @@ use crate::machines::{self, leftover, Machine, Needs, Power, SystemState, Wanted
 use crate::platforms;
 use crate::reconcile::request_stop;
 use crate::secrets::{Scope, SecretView};
-use crate::snapshots;
+use crate::snapshots::{self, CUT_OFF};
 use crate::systems::{self, Listed, System, SystemId};
 use crate::AppState;
 
@@ -175,6 +175,11 @@ fn size(machine: &Machine) -> Value {
     })
 }
 
+/// Of a machine that is between two moments, and of which nothing is under way.
+const BETWEEN: &str = "Going back was cut off, so the system is not started: its disks may be of \
+                       two different moments. An administrator has to look at it first. Then go \
+                       back again, or delete the system.";
+
 /// What went wrong last, if nothing has gone well since.
 fn error(machine: Option<&Machine>, job: Option<&Job>, last: Option<&Finished>) -> Option<String> {
     if let Some(job) = job {
@@ -196,6 +201,13 @@ fn error(machine: Option<&Machine>, job: Option<&Job>, last: Option<&Finished>) 
     let failed = last.filter(|last| last.has_failed);
     let is_missing = machine.is_some_and(|machine| machine.power == Some(Power::Missing));
     let missing = || "its machine is no longer in Proxmox".to_owned();
+    if machine.is_some_and(|machine| machine.restore_unfinished) {
+        if is_missing {
+            return Some(missing());
+        }
+        // Whatever was done last.
+        return Some(BETWEEN.into());
+    }
     // Why it was given up is of no use to somebody whose machine is gone.
     if is_missing && failed.is_some_and(|last| last.job.kind == JobKind::Rebuild) {
         return Some(missing());
@@ -691,6 +703,9 @@ pub async fn start(
         return Err(ApiError::Conflict(
             "this system cannot be used, so it is not started".into(),
         ));
+    }
+    if machine.restore_unfinished {
+        return Err(ApiError::Conflict(CUT_OFF.into()));
     }
     if machine.wanted == Wanted::Stopped {
         let needs = Needs {

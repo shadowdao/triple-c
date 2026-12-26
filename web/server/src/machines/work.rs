@@ -31,6 +31,7 @@ use crate::proxmox::{
     Expected, Marks, NotOurs, Owned, Power, Proxmox, PveError, TaskState, Upid, VmConfig, Vmid,
     VolumeId, MAX_FILE,
 };
+use crate::snapshots::CUT_OFF;
 use crate::systems::{self, CredentialId, SystemId};
 use crate::AppState;
 
@@ -439,6 +440,9 @@ impl MachineWork {
     /// Starting makes every change that is pending, so it fails if one is to a
     /// disk, or if a disk is not the one it should be: `os`, the data disk of
     /// `machine`, and in no slot those that `unused` says.
+    ///
+    /// **This is the only place that starts a VM**, and it starts none whose disks may be of
+    /// two moments, whoever asks.
     pub async fn runs(
         &self,
         job: &mut Running,
@@ -468,6 +472,11 @@ impl MachineWork {
         }
         if self.power(job, &proven).await? == Power::Running {
             return Ok(true);
+        }
+        // `machine` may be from before somebody marked it.
+        let now = self.machine(job.system).await?;
+        if now.restore_unfinished {
+            return Err(StepError::Fail(CUT_OFF.into()));
         }
         // Saved right before the call.
         note(job, START_CALLED, &true);

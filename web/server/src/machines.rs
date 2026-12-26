@@ -447,7 +447,7 @@ pub fn state(
         .power_since
         .is_some_and(|since| now - since < CONNECTS_WITHIN);
     match machine.power {
-        _ if machine.failure.is_some() => SystemState::Failed,
+        _ if machine.failure.is_some() || machine.restore_unfinished => SystemState::Failed,
         Some(Power::Missing) => SystemState::Failed,
         Some(Power::Stopped) => SystemState::Stopped,
         _ if connected => SystemState::Running,

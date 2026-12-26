@@ -23,8 +23,8 @@ pub(crate) const SNAPSHOT: &str = "snapshot";
 /// The most characters of what a person calls one.
 pub const LONGEST_LABEL: usize = 60;
 
-/// Of a machine with `restore_unfinished`.
-const CUT_OFF: &str = "Going back was cut off. Go back again, or delete the system.";
+/// Of a machine with `restore_unfinished`, to whoever asks for something else.
+pub(crate) const CUT_OFF: &str = "Going back was cut off. Go back again, or delete the system.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, sqlx::Type)]
 #[sqlx(transparent)]

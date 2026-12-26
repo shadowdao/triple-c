@@ -34,6 +34,7 @@ use crate::error::ApiError;
 use crate::jobs::{self, Job, JobKind, Next, Phase, Running, StepError, To};
 use crate::platforms;
 use crate::proxmox::{self, Change, Marks, NotOurs, VmConfig, Vmid, VolumeId};
+use crate::snapshots::CUT_OFF;
 use crate::systems::{self, CredentialId, System};
 
 const PREPARE: &str = "prepare";
@@ -123,6 +124,9 @@ pub async fn ask(
         return Err(conflict(
             "this system was never ready to be used, so there is nothing to rebuild",
         ));
+    }
+    if machine.restore_unfinished {
+        return Err(conflict(CUT_OFF));
     }
     let was_stopped = machine.wanted == Wanted::Stopped;
     if was_stopped {
