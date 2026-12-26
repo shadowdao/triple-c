@@ -425,6 +425,24 @@ const TESTS = {
     }
   },
 
+  async one_tab_can_go_to_many_ports({ way, context, create, address }) {
+    const box = await create("box");
+    const page = await context.newPage();
+    const addresses = [];
+    for (const port of [3000, 3001]) {
+      await program(port, app);
+      addresses.push(await address(box, port));
+    }
+    for (const time of ["first", "second"]) {
+      await context.clearCookies({ name: PORT_COOKIE });
+      for (const at of addresses) {
+        await page.goto(`${at}/${time}`);
+        await sees(page, `It was asked for /${time}`);
+      }
+    }
+    check(entered(way).length === 4, `${entered(way).length} ways`);
+  },
+
   // Each row of the table in the design: by what is answered, and by what is there afterwards.
   async a_hostile_neighbour_gets_nowhere({ way, context, create, address }) {
     const plants = (domain) => [

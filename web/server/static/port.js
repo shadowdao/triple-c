@@ -10,8 +10,8 @@
   const LONGEST = 60 * 1000;
   const WAITING = "port";
   const TRIES = "port-tries";
-  // A browser that keeps no cookies comes back here each time. So the third way within
-  // this time begins only at a click, however long each takes.
+  // A browser that keeps no cookies comes back here each time. So the third way to the same
+  // port within this time begins only at a click, however long each takes.
   const MOST_TRIES = 2;
   const WITHIN = 10 * 60 * 1000;
   const FORM = /^([a-z2-7]{26})\.([A-Za-z0-9_-]{43})(\/.*)$/;
@@ -52,10 +52,15 @@
   }
   take();
 
+  // The ways that led to a port from this tab, each with the port's name.
   function tries() {
     const found = kept(TRIES);
     const now = Date.now();
-    return Array.isArray(found) ? found.filter((at) => at <= now && now - at < WITHIN) : [];
+    return Array.isArray(found) ? found.filter(({ at }) => at <= now && now - at < WITHIN) : [];
+  }
+  function forget(name) {
+    const others = tries().filter((one) => one.name !== name);
+    keep(TRIES, others.length > 0 ? others : null);
   }
 
   const element = (id) => document.getElementById(id);
@@ -83,11 +88,11 @@
     addChoice("a", text, className).href = href;
   }
 
-  function addAgain(text, className = "") {
+  function addAgain(text, name, className = "") {
     const again = addChoice("button", text, className);
     again.type = "button";
     again.addEventListener("click", () => {
-      keep(TRIES, null);
+      forget(name);
       // It goes.
       element("title").focus();
       start();
@@ -102,7 +107,7 @@
   }
 
   // `error` is null if the answer is not the service's own.
-  function sayWhyNot(status, error) {
+  function sayWhyNot(status, error, name) {
     if (status === 404 && error) {
       say("There is no such port. It was closed, or it is not yours.", "If you need it again, open Ports at your system and give it an address. That is a new one.");
       return addLink("Show my systems", "/terminal", "button primary");
@@ -113,7 +118,7 @@
     }
     const why = status === 0 ? "the service cannot be reached" : `the service answered ${status}`;
     say(`This port cannot be opened now: ${error ?? why}.`);
-    addAgain("Try again", "primary");
+    addAgain("Try again", name, "primary");
     addLink("Show my systems", "/terminal");
   }
 
@@ -126,20 +131,20 @@
       say("There is no port to open here.", "Open Ports at one of your systems, and choose \"Open\" there.");
       return addLink("Show my systems", "/terminal", "button primary");
     }
-    const before = tries();
-    if (before.length >= MOST_TRIES) {
+    const { name } = wanted;
+    if (tries().filter((one) => one.name === name).length >= MOST_TRIES) {
       say(
         "This port was opened several times now, and your browser came back here each time.",
         "Its address needs a cookie. Allow cookies for it in your browser, then try again.",
       );
-      addAgain("Try again", "primary");
+      addAgain("Try again", name, "primary");
       return addLink("Show my systems", "/terminal");
     }
     say("One moment.");
     let status = 0;
     let answer = null;
     try {
-      const response = await fetch(`/api/ports/${wanted.name}/enter`, {
+      const response = await fetch(`/api/ports/${name}/enter`, {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ asked: wanted.asked, path: wanted.path }),
@@ -153,13 +158,14 @@
     }
     if (current !== mine) return;
     if (status === 200 && typeof answer?.to === "string") {
-      keep(TRIES, [...before, Date.now()]);
+      keep(TRIES, [...tries(), { name, at: Date.now() }]);
       keep(WAITING, null);
       // This page is not one to go back to.
       return location.replace(answer.to);
     }
     if (status === 401) return askToSignIn();
-    sayWhyNot(status, typeof answer?.error === "string" ? answer.error : null);
+    isSignedOut = false;
+    sayWhyNot(status, typeof answer?.error === "string" ? answer.error : null, name);
   }
 
   // Signed in again in another tab: this one goes on when somebody looks at it.
