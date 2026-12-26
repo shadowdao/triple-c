@@ -2330,6 +2330,30 @@ line get the older source and run `docker compose up -d --build`. The older imag
 it does not start on a database that the newer version has changed. What was saved since the backup is
 lost. The newer version can be started on the restored database at any time, and changes it again.
 
+**To go back to the version from before Bedrock**, no backup is needed, as long as no later version has changed the
+database. Backends on Amazon Bedrock are lost with their keys, and systems that had one say that it is gone. Stop the
+service (`docker compose stop web`), and save this as `before-bedrock.sql`:
+
+```sql
+BEGIN;
+DELETE FROM terminal_credentials WHERE backend_id IS NOT NULL;
+ALTER TABLE terminal_credentials DROP CONSTRAINT terminal_credentials_one_each;
+ALTER TABLE terminal_credentials DROP COLUMN backend_id;
+ALTER TABLE terminal_credentials ADD CONSTRAINT terminal_credentials_one_each UNIQUE (system_id, terminal);
+DELETE FROM backends WHERE kind = 'bedrock';
+ALTER TABLE backends DROP CONSTRAINT backends_bedrock, DROP COLUMN region, DROP COLUMN role_arn;
+ALTER TABLE backends DROP CONSTRAINT backends_kind_check;
+ALTER TABLE backends ADD CONSTRAINT backends_kind_check CHECK (kind IN ('ollama_cloud', 'ollama', 'compatible'));
+DELETE FROM _sqlx_migrations WHERE version = 22;
+COMMIT;
+```
+
+```sh
+docker compose exec -T db psql -v ON_ERROR_STOP=1 -U tcw -d tcw < before-bedrock.sql
+```
+
+Then get the older source and run `docker compose up -d --build`.
+
 **Never run a second service on a copy of the database**, such as to try out a backup while the first
 one runs. Both would believe that the same VMs are theirs: each starts, stops and deletes them, and both
 give the same VMIDs and addresses to new ones. To look into a backup, restore it into a database without

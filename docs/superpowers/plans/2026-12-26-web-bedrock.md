@@ -180,7 +180,7 @@ const EMPTY_BESIDE_BEDROCK: [&str; 3] =
 
 1 and 2 do not need each other. 3 needs 2. 4 needs 1 and 2. 5 needs 4. 6 and 7 need 1. 8 comes after them, then 9. 1 to 3 can be built beside snapshots; 4 and 5 better after it is merged. 10 needs none of them but 1, and may be a pull request of its own.
 
-### 1. [ ] The kind, its fields and its key
+### 1. [x] The kind, its fields and its key
 
 **Files:** `migrations/0022_bedrock.sql`, `src/backends.rs`, `src/routes/backends.rs`, `src/aws.rs` (only `Region`, `Partition`, `RoleArn`, `AccessKey::parse`, `Model::parse`), `src/lib.rs` (the module), `tests/{backends,db,tokens}.rs`.
 

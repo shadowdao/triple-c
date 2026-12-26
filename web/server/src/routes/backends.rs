@@ -47,6 +47,8 @@ pub struct New {
     address: Option<String>,
     model: String,
     small_model: Option<String>,
+    region: Option<String>,
+    role_arn: Option<String>,
     key: Option<Zeroizing<String>>,
 }
 
@@ -58,7 +60,15 @@ pub async fn create(
     let context = "cannot create a backend";
     let scope = scope(new.scope, new.team_id, &user)?;
     let (name, address) = (name(&new.name)?, new.address.as_deref());
-    let fields = Fields::checked(new.kind, name, address, new.model, new.small_model)?;
+    let fields = Fields::checked(
+        new.kind,
+        name,
+        address,
+        new.model,
+        new.small_model,
+        new.region,
+        new.role_arn,
+    )?;
     let mut tx = state.pool.begin().await.context(context)?;
     let actor = authorize_change_in_area(&mut tx, &user, Access::SignedIn, None).await?;
     backends::require_writer(&mut tx, &actor, scope, fields.kind).await?;
@@ -92,6 +102,11 @@ pub struct Change {
     model: String,
     #[serde(deserialize_with = "Option::deserialize")]
     small_model: Option<String>,
+    region: Option<String>,
+    /// May be left out where there is none. For Bedrock it must be said, or whoever does not
+    /// know of it would take the role away.
+    #[serde(default, deserialize_with = "present")]
+    role_arn: Option<Option<String>>,
     /// Stays as it is if absent, and is removed by `null`.
     #[serde(default, deserialize_with = "present")]
     key: Option<Option<Zeroizing<String>>>,
@@ -114,7 +129,20 @@ pub async fn update(
         .map(|scope_name| scope(scope_name, change.team_id, &user))
         .transpose()?;
     let (name, address) = (name(&change.name)?, change.address.as_deref());
-    let fields = Fields::checked(change.kind, name, address, change.model, change.small_model)?;
+    if change.kind == Kind::Bedrock && change.role_arn.is_none() {
+        return Err(ApiError::Invalid(
+            "role_arn must be given for Amazon Bedrock, and is null if there is none".into(),
+        ));
+    }
+    let fields = Fields::checked(
+        change.kind,
+        name,
+        address,
+        change.model,
+        change.small_model,
+        change.region,
+        change.role_arn.flatten(),
+    )?;
     let key = match &change.key {
         None => KeyChange::Keep,
         Some(None) => KeyChange::Remove,
@@ -180,6 +208,8 @@ fn shown(backend: &Backend, can_use: bool, can_manage: bool) -> Value {
         "address": backend.address,
         "model": backend.model,
         "small_model": backend.small_model,
+        "region": backend.region,
+        "role_arn": backend.role_arn,
         "has_key": backend.has_key,
         "version": backend.version.to_string(),
         "can_use": can_use,
@@ -199,6 +229,10 @@ fn values(scope: Scope, fields: &Fields) -> Value {
         values["name"] = json!(fields.name);
         values["model"] = json!(fields.model);
         values["small_model"] = json!(fields.small_model);
+        if fields.kind == Kind::Bedrock {
+            values["region"] = json!(fields.region);
+            values["role_arn"] = json!(fields.role_arn);
+        }
     }
     values
 }

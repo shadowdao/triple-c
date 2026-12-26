@@ -155,6 +155,8 @@ const LATE_FOR_BACKEND: &str = "you signed in too long ago to use the backend th
                                 sign in again, or choose another";
 const UNREADABLE_BACKEND: &str =
     "the key of the backend cannot be read: save it again, or choose another backend";
+/// Until a terminal can ask for its credentials.
+const BEDROCK_LATER: &str = "Bedrock is not ready yet: choose another backend";
 const NOT_CLAUDE: &str = "another backend than Claude is chosen";
 const OF_SETTING: &str = "a setting of Claude Code, git or the time zone says the same or the \
                           opposite of its variable";
@@ -491,6 +493,9 @@ async fn find_backend(
             false => NO_BACKEND,
         }));
     };
+    if usable.backend.kind == backends::Kind::Bedrock {
+        return Ok(Backend::Gone(BEDROCK_LATER));
+    }
     match usable.variables(&state.sealer) {
         Ok(variables) => Ok(Backend::Other {
             name: usable.backend.name,

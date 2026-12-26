@@ -16,6 +16,7 @@ use uuid::Uuid;
 pub mod activity;
 pub mod agent;
 pub mod auth;
+pub mod aws;
 pub mod backends;
 pub mod client_address;
 pub mod config;

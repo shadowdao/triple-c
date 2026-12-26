@@ -1538,3 +1538,443 @@ async fn a_change_that_nobody_has_seen_is_not_undone() {
     assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{}", reply.text());
     world.setup.finish().await;
 }
+
+const REGION: &str = "eu-central-1";
+const PROFILE: &str = "eu.anthropic.claude-fake-v1";
+const ROLE: &str = "arn:aws:iam::123456789012:role/triple-c/bedrock";
+/// Its second half is the secret one.
+const AWS_KEY: &str = "AKIAFAKEFAKE1234:marker5c0e/fake+secret";
+
+const AWS_MARKER: &str = "marker5c0e";
+
+fn bedrock(scope: &str, name: &str) -> Value {
+    json!({ "scope": scope, "kind": "bedrock", "name": name, "region": REGION, "model": PROFILE,
+        "key": AWS_KEY })
+}
+
+/// All that a change of one says, but for the key.
+fn change_bedrock(name: &str) -> Value {
+    json!({ "kind": "bedrock", "name": name, "region": REGION, "role_arn": null,
+        "model": PROFILE, "small_model": null })
+}
+
+fn without(mut body: Value, field: &str) -> Value {
+    body.as_object_mut().unwrap().remove(field);
+    body
+}
+
+impl World {
+    /// Refused as malformed, and what the answer says.
+    async fn refuses(&self, by: &Client, body: Value) -> String {
+        let reply = self.add(by, body.clone()).await;
+        assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(!reply.text().contains(AWS_MARKER), "{}", reply.text());
+        error(&reply)
+    }
+
+    /// Whether the key that is stored opens for this place.
+    async fn opens(&self, id: Uuid, place: &str) -> bool {
+        let sealed: Vec<u8> = sqlx::query_scalar("SELECT sealed FROM backends WHERE id = $1")
+            .bind(id)
+            .fetch_one(&self.setup.pool)
+            .await
+            .unwrap();
+        let context = format!("backend:{id}:{place}");
+        let opened = self.setup.state.sealer.open(&context, &sealed);
+        opened.is_ok_and(|key| key.as_slice() == AWS_KEY.as_bytes())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bedrock_backend_is_saved_and_shown() {
+    let world = World::new().await;
+    let address = "https://bedrock-runtime.eu-central-1.amazonaws.com";
+    let mut answers = String::new();
+    for (by, scope) in [
+        (&world.ann, "user"),
+        (&world.root, "team"),
+        (&world.root, "global"),
+    ] {
+        let body = with(bedrock(scope, scope), "role_arn", json!(ROLE));
+        let body = with(body, "small_model", json!("eu.anthropic.small-v1:0"));
+        let made = world.add(by, body).await;
+        answers += made.text();
+        let shown = world.shown(by, id(&made)).await.unwrap();
+        for (field, expected) in [
+            ("scope", json!(scope)),
+            ("kind", json!("bedrock")),
+            ("name", json!(scope)),
+            ("address", json!(address)),
+            ("region", json!(REGION)),
+            ("role_arn", json!(ROLE)),
+            ("model", json!(PROFILE)),
+            ("small_model", json!("eu.anthropic.small-v1:0")),
+            ("has_key", json!(true)),
+            ("is_private", json!(false)),
+            ("is_plain", json!(false)),
+        ] {
+            assert_eq!(shown[field], expected, "{field}");
+            assert_eq!(made.json()[field], expected, "{field}");
+        }
+        assert!(world.opens(id(&made), "bedrock:aws").await);
+        answers += &shown.to_string();
+    }
+    // The others have the two fields too, and nothing in them.
+    let other = world.added(&world.ann, cloud("user", "b", MARKER)).await;
+    let shown = world.shown(&world.ann, other).await.unwrap();
+    assert_eq!(
+        (&shown["region"], &shown["role_arn"]),
+        (&Value::Null, &Value::Null)
+    );
+    assert!(shown.as_object().unwrap().contains_key("region"));
+
+    let logged = entries(&world.setup.pool).await;
+    let logged: Vec<_> = logged
+        .iter()
+        .filter(|row| row.action == "create_backend")
+        .map(|row| row.detail.clone())
+        .collect();
+    assert_eq!(logged[0], json!({ "kind": "bedrock", "address": address }));
+    assert_eq!(
+        logged[2],
+        json!({ "kind": "bedrock", "address": address, "scope": "global", "team_id": null,
+            "name": "global", "model": PROFILE, "small_model": "eu.anthropic.small-v1:0",
+            "region": REGION, "role_arn": ROLE })
+    );
+    answers += &Value::from(logged).to_string();
+    assert!(!answers.contains(AWS_MARKER), "{answers}");
+    assert!(!answers.contains("AKIA"), "{answers}");
+    world.setup.finish().await;
+}
+
+/// Until a terminal can ask for credentials, it is told so, and gets nothing else.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_terminal_uses_bedrock_yet() {
+    let world = World::new().await;
+    let secret = json!({ "anthropic_api_key": { "key": "x" } });
+    world.secret(&world.ann, "user", "sign-in", secret).await;
+    let backend = world.added(&world.ann, bedrock("user", "aws")).await;
+    world.chooses(backend).await;
+    let reply = world.open("claude", None).await;
+    assert_eq!(reply.status, StatusCode::CONFLICT, "{}", reply.text());
+    assert!(
+        reply.text().contains("Bedrock is not ready yet"),
+        "{}",
+        reply.text()
+    );
+    let shell = world.open("bash", None).await;
+    assert_eq!(world.given_to(&shell), Vec::<String>::new());
+    world.setup.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_a_region_can_be() {
+    let world = World::new().await;
+    for (region, model) in [
+        ("us-east-1", "us.anthropic.m"),
+        ("eu-central-2", "eu.anthropic.m"),
+        ("ap-southeast-10", "apac.anthropic.m"),
+        ("us-gov-west-1", "us-gov.anthropic.m"),
+    ] {
+        let body = with(bedrock("user", region), "region", json!(region));
+        let made = world
+            .add(&world.ann, with(body, "model", json!(model)))
+            .await;
+        assert_eq!(
+            made.status,
+            StatusCode::CREATED,
+            "{region}: {}",
+            made.text()
+        );
+        let address = format!("https://bedrock-runtime.{region}.amazonaws.com");
+        assert_eq!(made.json()["address"], json!(address));
+    }
+    for region in [
+        "cn-north-1",
+        "eusc-de-east-1",
+        "us-iso-east-1",
+        "us-isob-east-1",
+        "eu-isoe-west-1",
+        "US-EAST-1",
+        "us-east-1.example.com",
+        "us-east-1/",
+        "us-east-1\n",
+        "us-east-",
+        "us-east-123",
+        "us-east-1-x",
+        "us--1",
+        "us-gov-1",
+        "",
+    ] {
+        let body = with(bedrock("user", "x"), "region", json!(region));
+        let said = world.refuses(&world.ann, body).await;
+        assert!(said.starts_with("region must be"), "{region}: {said}");
+    }
+    let said = world.refuses(&world.ann, without(bedrock("user", "x"), "region"));
+    assert!(said.await.starts_with("region must be"));
+    // The address follows from it, and the others have neither.
+    let body = with(bedrock("user", "x"), "address", json!(ELSEWHERE));
+    assert!(world.refuses(&world.ann, body).await.contains("address"));
+    for (field, value) in [("region", REGION), ("role_arn", ROLE)] {
+        for other in [
+            cloud("user", "x", MARKER),
+            server("user", "compatible", "x", ELSEWHERE),
+        ] {
+            let said = world
+                .refuses(&world.ann, with(other, field, json!(value)))
+                .await;
+            assert!(said.contains(field) && said.contains("Bedrock"), "{said}");
+        }
+    }
+    world.setup.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_a_model_can_be() {
+    let world = World::new().await;
+    let arn = "arn:aws:bedrock:eu-central-1:123456789012";
+    let good = [
+        "anthropic.claude-fake-20260101-v1:0".to_owned(),
+        PROFILE.into(),
+        "global.anthropic.claude-fake".into(),
+        format!("{arn}:inference-profile/{PROFILE}"),
+        format!("{arn}:application-inference-profile/a1b2c3"),
+        format!("anthropic.{}", "a".repeat(140)),
+    ];
+    for (index, model) in good.iter().enumerate() {
+        for (field, ending) in [("model", ""), ("model", "[1m]"), ("small_model", "")] {
+            let model = format!("{model}{ending}");
+            if model.len() > 150 {
+                continue;
+            }
+            let name = format!("{index}{field}{ending}");
+            let body = with(bedrock("user", &name), field, json!(model));
+            let shown = world.added(&world.ann, body).await;
+            let shown = world.shown(&world.ann, shown).await.unwrap();
+            assert_eq!(shown[field], json!(model));
+        }
+    }
+    for wrong in [
+        "claude-opus-5-6",
+        "opus",
+        "meta.llama-fake",
+        "eu.meta.llama-fake",
+        "a.b.anthropic.claude",
+        "eu.anthropic.",
+        "eu.anthropic.*",
+        "eu.anthropic.a?",
+        "eu.anthropic.${aws:username}",
+        "eu.anthropic.a\"",
+        "eu.anthropic.a\\",
+        "eu.anthropic.a/b",
+        "eu.anthropic.a[2m]",
+        "eu.anthropic.a[1m][1m]",
+        "*",
+        "arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.anthropic.m",
+        "arn:aws-us-gov:bedrock:eu-central-1:123456789012:inference-profile/eu.anthropic.m",
+        "arn:aws:s3:eu-central-1:123456789012:inference-profile/eu.anthropic.m",
+        "arn:aws:bedrock:eu-central-1:1234:inference-profile/eu.anthropic.m",
+        "arn:aws:bedrock:eu-central-1:*:inference-profile/eu.anthropic.m",
+        "arn:aws:bedrock:eu-central-1:123456789012:inference-profile/*",
+        "arn:aws:bedrock:eu-central-1:123456789012:application-inference-profile/",
+        "arn:aws:bedrock:eu-central-1:123456789012:application-inference-profile/a/b",
+        "arn:aws:bedrock:eu-central-1:123456789012:provisioned-model/a1b2",
+        "arn:aws:bedrock:eu-central-1::foundation-model/anthropic.m",
+    ] {
+        for field in ["model", "small_model"] {
+            let body = with(bedrock("user", "x"), field, json!(wrong));
+            let said = world.refuses(&world.ann, body).await;
+            assert!(
+                said.starts_with(&format!("{field} must be")),
+                "{wrong}: {said}"
+            );
+            assert!(said.contains("eu.anthropic."), "{wrong}: {said}");
+        }
+    }
+    let long = format!("anthropic.{}", "a".repeat(141));
+    let body = with(bedrock("user", "x"), "model", json!(long));
+    assert!(world.refuses(&world.ann, body).await.contains("150"));
+    // Elsewhere that is still a good name.
+    let body = with(cloud("user", "long", MARKER), "model", json!(long));
+    world.added(&world.ann, body).await;
+    world.setup.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_a_key_can_be() {
+    let world = World::new().await;
+    let secret = "marker5c0e/fake+secret";
+    for (wrong, says) in [
+        (format!("ASIAFAKEFAKE1234:{secret}"), "temporary"),
+        (format!("ABSKfake{secret}"), "API key"),
+        (format!("bedrock-api-key-{secret}"), "API key"),
+        (secret.to_owned(), "ACCESS_KEY_ID:SECRET_ACCESS_KEY"),
+        ("AKIAFAKEFAKE1234".into(), "ACCESS_KEY_ID:SECRET_ACCESS_KEY"),
+        (
+            "AKIAFAKEFAKE1234:".into(),
+            "ACCESS_KEY_ID:SECRET_ACCESS_KEY",
+        ),
+        (
+            "AKIAFAKEFAKE1234:short".into(),
+            "ACCESS_KEY_ID:SECRET_ACCESS_KEY",
+        ),
+        (format!("{AWS_KEY}:more"), "ACCESS_KEY_ID:SECRET_ACCESS_KEY"),
+        (
+            format!("akiafakefake1234:{secret}"),
+            "ACCESS_KEY_ID:SECRET_ACCESS_KEY",
+        ),
+        (format!("{AWS_KEY}\n"), "without spaces"),
+    ] {
+        let body = with(bedrock("user", "x"), "key", json!(wrong));
+        let said = world.refuses(&world.ann, body).await;
+        assert!(said.contains(says), "{said}");
+    }
+    // The same when one is changed.
+    let backend = world.added(&world.ann, bedrock("user", "a")).await;
+    let body = with(change_bedrock("a"), "key", json!(secret));
+    let reply = world.change(&world.ann, backend, body).await;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST);
+    assert!(!reply.text().contains(AWS_MARKER));
+    // Of another kind it is whatever it was.
+    let other = world.added(&world.ann, cloud("user", "b", secret)).await;
+    assert!(world.shown(&world.ann, other).await.is_some());
+    world.setup.finish().await;
+}
+
+/// The role would be taken on with what the service itself is at AWS.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_role_alone_is_only_for_shared_backends() {
+    let world = World::new().await;
+    let role_alone = |scope| {
+        let body = with(bedrock(scope, scope), "role_arn", json!(ROLE));
+        without(body, "key")
+    };
+    for by in [&world.ann, &world.root] {
+        let said = world.refuses(by, role_alone("user")).await;
+        assert!(said.contains("key is required"), "{said}");
+    }
+    let mut shared = Vec::new();
+    for scope in ["team", "global"] {
+        shared.push(world.added(&world.root, role_alone(scope)).await);
+        let neither = without(bedrock(scope, "x"), "key");
+        assert!(world.refuses(&world.root, neither).await.contains("key"));
+    }
+    // Not by a change either.
+    let own = with(bedrock("user", "own"), "role_arn", json!(ROLE));
+    let own = world.added(&world.root, own).await;
+    let change = with(change_bedrock("own"), "role_arn", json!(ROLE));
+    let removal = with(change, "key", Value::Null);
+    let reply = world.change(&world.root, own, removal.clone()).await;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{}", reply.text());
+    let reply = world.change(&world.root, shared[0], removal).await;
+    assert_eq!(reply.status, StatusCode::NO_CONTENT, "{}", reply.text());
+    // Without the role there would be nothing left.
+    let nothing = change_bedrock("x");
+    let reply = world.change(&world.root, shared[1], nothing).await;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{}", reply.text());
+
+    for wrong in [
+        "",
+        "triple-c",
+        "arn:aws:iam::123456789012:user/a",
+        "arn:aws:iam::123456789012:role/",
+        "arn:aws:iam::123456789012:role//a",
+        "arn:aws:iam::123456789012:role/a/",
+        "arn:aws:iam::123456789012:role/a b",
+        "arn:aws:iam::123456789012:role/*",
+        "arn:aws:iam::12345678901:role/a",
+        "arn:aws-us-gov:iam::123456789012:role/a",
+        "arn:aws:sts::123456789012:role/a",
+        "arn:aws:iam:eu-central-1:123456789012:role/a",
+    ] {
+        let body = with(bedrock("user", "x"), "role_arn", json!(wrong));
+        let said = world.refuses(&world.ann, body).await;
+        assert!(said.starts_with("role_arn must be"), "{wrong}: {said}");
+    }
+    world.setup.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn managers_of_a_team_cannot_add_or_change_one() {
+    let world = World::new().await;
+    let reply = world.add(&world.lea, bedrock("team", "a")).await;
+    assert_eq!(reply.status, StatusCode::FORBIDDEN, "{}", reply.text());
+    let theirs = world.added(&world.root, bedrock("team", "b")).await;
+    let ours = world.added(&world.lea, cloud("team", "c", MARKER)).await;
+    for (backend, body) in [
+        (theirs, change_bedrock("new")),
+        (theirs, change("ollama_cloud", "new", None)),
+        (ours, with(change_bedrock("new"), "key", json!(AWS_KEY))),
+    ] {
+        let reply = world.change(&world.lea, backend, body).await;
+        assert_eq!(reply.status, StatusCode::FORBIDDEN, "{}", reply.text());
+    }
+    let reply = world.delete(&world.lea, theirs).await;
+    assert_eq!(reply.status, StatusCode::FORBIDDEN);
+    world.setup.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn another_region_keeps_the_key_and_another_partition_does_not() {
+    let world = World::new().await;
+    let backend = world.added(&world.ann, bedrock("user", "a")).await;
+    let elsewhere = with(change_bedrock("a"), "region", json!("us-east-1"));
+    let elsewhere = with(elsewhere, "model", json!("us.anthropic.m"));
+    let reply = world.change(&world.ann, backend, elsewhere).await;
+    assert_eq!(reply.status, StatusCode::NO_CONTENT, "{}", reply.text());
+    assert!(world.opens(backend, "bedrock:aws").await);
+
+    let gov = with(change_bedrock("a"), "region", json!("us-gov-west-1"));
+    let of_server = change("compatible", "a", Some("https://llm.example.com"));
+    for body in [&gov, &of_server] {
+        let reply = world.change(&world.ann, backend, body.clone()).await;
+        assert_eq!(reply.status, StatusCode::CONFLICT, "{}", reply.text());
+        assert!(error(&reply).contains("entered again"));
+    }
+    let reply = world.change(&world.ann, backend, with(gov, "key", json!(AWS_KEY)));
+    assert_eq!(reply.await.status, StatusCode::NO_CONTENT);
+    assert!(world.opens(backend, "bedrock:aws-us-gov").await);
+    assert!(!world.opens(backend, "bedrock:aws").await);
+
+    let reply = world.change(&world.ann, backend, with(of_server, "key", json!(AWS_KEY)));
+    assert_eq!(reply.await.status, StatusCode::NO_CONTENT);
+    let shown = world.shown(&world.ann, backend).await.unwrap();
+    assert_eq!(
+        (&shown["region"], &shown["role_arn"]),
+        (&Value::Null, &Value::Null)
+    );
+    let reply = world.change(&world.ann, backend, change_bedrock("a")).await;
+    assert_eq!(reply.status, StatusCode::CONFLICT, "{}", reply.text());
+    let body = with(change_bedrock("a"), "key", json!(AWS_KEY));
+    let reply = world.change(&world.ann, backend, body).await;
+    assert_eq!(reply.status, StatusCode::NO_CONTENT, "{}", reply.text());
+    world.setup.finish().await;
+}
+
+/// Or who does not know the field would take the role away without a word.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_without_the_role_field_is_refused() {
+    let world = World::new().await;
+    let body = with(bedrock("user", "a"), "role_arn", json!(ROLE));
+    let backend = world.added(&world.ann, body).await;
+    let forgotten = without(change_bedrock("b"), "role_arn");
+    let reply = world.change(&world.ann, backend, forgotten).await;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{}", reply.text());
+    assert!(error(&reply).contains("role_arn"), "{}", reply.text());
+    let shown = world.shown(&world.ann, backend).await.unwrap();
+    assert_eq!(shown["role_arn"], json!(ROLE));
+    // Said, it is a change, and the only one.
+    let reply = world.change(&world.ann, backend, change_bedrock("a")).await;
+    assert_eq!(reply.status, StatusCode::NO_CONTENT, "{}", reply.text());
+    let shown = world.shown(&world.ann, backend).await.unwrap();
+    assert_eq!(
+        (&shown["role_arn"], &shown["version"]),
+        (&Value::Null, &json!("2"))
+    );
+    // Of the other kinds nobody has to say it.
+    let other = world.added(&world.ann, server("user", "ollama", "b", ELSEWHERE));
+    let body = change("ollama", "c", Some(ELSEWHERE));
+    let reply = world.change(&world.ann, other.await, body).await;
+    assert_eq!(reply.status, StatusCode::NO_CONTENT, "{}", reply.text());
+    world.setup.finish().await;
+}
