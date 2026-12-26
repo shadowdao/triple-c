@@ -953,6 +953,40 @@ async fn a_system_that_goes_away_closes_with_4503() {
     setup.finish().await;
 }
 
+/// Its connector is there before its agent listens.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_system_that_is_still_starting_says_so() {
+    let mut setup = Setup::empty(|_| {}).await;
+    let (terminal, folder) = (Uuid::new_v4(), tempfile::tempdir().unwrap());
+    setup.fake.add(terminal);
+    setup.fake.tmux().absent = Some(folder.path().into());
+    let (system, machine) = setup.system(setup.ann, "box", &setup.fake).await;
+    (setup.system, setup.machine) = (system, Some(machine));
+
+    let ann = setup.ann().await;
+    let path = format!("{}/{terminal}", setup.path());
+    let body = json!({ "kind": "bash", "name": "x" });
+    for (method, path, body) in [
+        (Method::GET, setup.path(), None),
+        (Method::POST, setup.path(), Some(body)),
+        (Method::DELETE, path, None),
+    ] {
+        let reply = ann.send(method, &path, body).await;
+        assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE);
+        let error = "the workspace of the system is still starting; try again in a moment";
+        assert_eq!(reply.json(), json!({ "error": error, "code": "starting" }));
+    }
+    let attach = setup.attach_path(terminal);
+    let mut browser = setup.open(&ann, &attach).await.unwrap();
+    let not_yet = Some((4425, "the workspace is still starting".to_owned()));
+    assert_eq!(browser.rest().await.2, not_yet);
+
+    setup.fake.tmux().absent = None;
+    assert_eq!(ann.get(&setup.path()).await.status, StatusCode::OK);
+    setup.attached(terminal).await;
+    setup.finish().await;
+}
+
 /// That is not the same as a system that is gone.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_full_service_says_so_and_still_answers_short_calls() {

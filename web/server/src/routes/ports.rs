@@ -16,7 +16,7 @@ use super::extract::{ApiJson, Id};
 use super::limit::Entering;
 use crate::activity::{self, Entry, Outcome};
 use crate::auth::{authorize_change, Access, CurrentUser};
-use crate::error::ApiError;
+use crate::error::{ApiError, STARTING};
 use crate::finishing;
 use crate::hosts::{PortName, PortsDomain};
 use crate::ports::{self, rules, AskedHash, Code, HeldBack, Open};
@@ -50,9 +50,12 @@ pub async fn list(
     let Ok(domain) = domain(&state) else {
         return Ok(Json(json!({ "ports": listening? })));
     };
+    let is_starting = matches!(listening, Err(ApiError::Starting(_)));
     let (listening, problem) = match listening {
         Ok(ports) => (Some(ports), None),
-        Err(ApiError::Unavailable(why) | ApiError::Busy(why)) => (None, Some(why)),
+        Err(ApiError::Unavailable(why) | ApiError::Starting(why) | ApiError::Busy(why)) => {
+            (None, Some(why))
+        }
         Err(ApiError::Full) => (None, Some("the service is full; try again later")),
         Err(error) => return Err(error),
     };
@@ -67,6 +70,9 @@ pub async fn list(
     });
     if let Some(why) = problem {
         answer["problem"] = why.into();
+    }
+    if is_starting {
+        answer["code"] = STARTING.into();
     }
     Ok(Json(answer))
 }

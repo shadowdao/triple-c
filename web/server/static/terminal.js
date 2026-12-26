@@ -22,6 +22,10 @@ const FIRST_WAIT = 1000;
 const LONGEST_WAIT = 30 * 1000;
 // A connection that lasted this long begins again with the first wait.
 const SETTLED = 10 * 1000;
+// Waits before a system whose workspace is still starting is asked again: doubling between
+// these, and spread by a quarter.
+const FIRST_PAUSE = 2 * 1000;
+const LONGEST_PAUSE = 15 * 1000;
 // How often it is asked what a terminal is called that is attached already.
 const NAME_TRIES = 5;
 // How often in a row attaching may fail before the page guesses why.
@@ -265,6 +269,9 @@ function afterClose(mine, code) {
       break;
     case 4503:
       attachLater(mine, "The system is not connected.");
+      break;
+    case 4425:
+      attachLater(mine, "The workspace of the system is still starting.");
       break;
     case 4429:
       attachLater(mine, "Too much is going on on your systems.");
@@ -606,13 +613,49 @@ function kindName(kind) {
   return KINDS.get(kind) ?? (kind === SET_UP_KIND ? "Set-up" : kind);
 }
 
+// Whether something is only not known because the system has just been started. The service says so for two
+// minutes at most, and only until something answers there: then it says what is wrong.
+const isStarting = ({ code }) => code === "starting";
+
+// Has `askAgain` ask a system again that is still starting, as long as it `isWanted`. While
+// nobody sees the page, or is signed in, nothing is asked.
+function addPatience(askAgain, isWanted) {
+  let tries = 0;
+  let timer = 0;
+  const stop = () => {
+    tries = 0;
+    clearTimeout(timer);
+    document.removeEventListener("visibilitychange", goOn);
+  };
+  const wait = () => {
+    const pause = Math.min(LONGEST_PAUSE, FIRST_PAUSE * 2 ** tries) * (0.75 + Math.random() / 2);
+    tries += 1;
+    clearTimeout(timer);
+    timer = setTimeout(goOn, pause);
+  };
+  const goOn = () => {
+    document.removeEventListener("visibilitychange", goOn);
+    if (!isWanted()) return stop();
+    if (document.hidden) return document.addEventListener("visibilitychange", goOn);
+    if (isSignedOut()) return wait();
+    askAgain();
+  };
+  return { wait, stop, isWaiting: () => tries > 0 };
+}
+
 // The terminals of a system that is connected, and the form for a new one.
 // `latest` gives the system as it was seen last, and `first` is what they were asked for
 // with already. Returns what lists them again.
 function addTerminals(place, system, latest, first = null) {
   const path = `/api/systems/${encodeURIComponent(system.id)}/terminals`;
   const list = added(place, "div", "", "rows");
+  const problem = addProblem(list);
+  const again = addedButton(list, "Try again", "", () =>
+    once(again, "Trying again", problem, "The terminals cannot be listed", load),
+  );
+  again.hidden = true;
   const note = added(list, "p", "Loading terminals.", "none");
+  note.role = "status";
   const isPressed = addPresses(list);
   const mine = listing;
   let hasForm = false;
@@ -667,14 +710,20 @@ function addTerminals(place, system, latest, first = null) {
       if (last.nextElementSibling !== row) last.after(row);
       last = row;
     }
-    note.className = "none";
     setText(note, terminals.length === 0 ? "No terminals." : "");
     note.hidden = terminals.length > 0;
     // One that is moved loses it.
     if (list.contains(had) && had !== document.activeElement) had.focus({ preventScroll: true });
   };
+  // What is wrong, if anything is, with a way to try it again.
+  const sayWrong = (text) => {
+    setText(problem, text);
+    const hadFocus = again === document.activeElement;
+    again.hidden = text === "";
+    if (hadFocus && again.hidden) (list.querySelector("a") ?? place.querySelector(":scope > button") ?? element("title")).focus();
+  };
   let asked = 0;
-  const load = async () => {
+  const look = async () => {
     if (listing !== mine) return;
     asked += 1;
     const turn = asked;
@@ -682,18 +731,30 @@ function addTerminals(place, system, latest, first = null) {
       const answer = first ?? ask(path);
       first = null;
       const terminals = await answer;
-      if (!terminals || listing !== mine || turn !== asked) return;
+      if (listing !== mine || turn !== asked) return;
+      if (!terminals) return patience.isWaiting() && patience.wait();
+      patience.stop();
       noteMoves(() => show(terminals));
       if (!hasForm) addCreation(place, path, system, load, latest);
       hasForm = true;
+      noteMoves(() => sayWrong(""));
     } catch (error) {
       if (listing !== mine || turn !== asked) return;
+      const old = rows.size > 0 ? " What you see may be old." : "";
+      if (isStarting(error)) patience.wait();
+      else patience.stop();
       noteMoves(() => {
-        note.hidden = false;
-        note.className = "problem";
-        setText(note, `The terminals cannot be listed: ${error.message}.${rows.size > 0 ? " What you see may be old." : ""}`);
+        const waits = `The workspace of this system is still starting. Its terminals are shown here as soon as it answers.${old}`;
+        note.hidden = !isStarting(error);
+        setText(note, isStarting(error) ? waits : "");
+        sayWrong(isStarting(error) ? "" : `The terminals cannot be listed: ${error.message}.${old}`);
       });
     }
+  };
+  const patience = addPatience(look, () => listing === mine && list.checkVisibility());
+  const load = () => {
+    patience.stop();
+    return look();
   };
   listsOf.set(system.id, load);
   load();

@@ -124,6 +124,7 @@ in_a_browser! {
     without_tabs_a_terminal_is_shown_in_the_page
     a_tab_comes_back_to_its_terminal_after_signing_in
     a_terminal_of_a_system_that_is_away_gets_its_name_later
+    a_system_that_is_starting_is_asked_seldom_and_not_for_ever
     a_tab_asks_for_its_name_again_when_somebody_comes_to_it
     a_wrong_address_is_said_also_after_an_answer_that_said_nothing
     a_tab_with_a_terminal_asks_only_while_somebody_is_there
@@ -489,7 +490,7 @@ macro_rules! at_ports {
 
 // With ports of systems, and what programs there do: see `e2e/page/ports.mjs`.
 at_ports! {
-    a_port_gets_an_address_opens_and_closes
+    a_port_gets_an_address_opens_and_loses_it
     a_port_that_nothing_listens_on_can_be_opened
     a_late_list_and_a_quick_click_change_nothing
     a_page_that_was_to_be_loaded_ahead_is_whole
@@ -499,7 +500,9 @@ at_ports! {
     another_port_in_the_same_tab_takes_the_place_of_the_first
     nothing_stays_of_a_port_that_is_not_there
     going_back_to_the_way_to_a_port_goes_on
-    an_address_is_closed_while_its_system_is_away
+    an_address_is_removed_while_its_system_is_away
+    a_system_that_was_just_started_shows_what_it_has_by_itself
+    ports_of_a_system_that_is_starting_are_looked_up_until_it_answers
     a_page_comes_back_after_signing_in_again
     ten_tabs_of_one_port_come_back
     somebody_elses_link_gives_nothing_away

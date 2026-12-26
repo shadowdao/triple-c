@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::net::{Ipv4Addr, SocketAddr};
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -137,6 +138,9 @@ pub struct Tmux {
     /// How often that was asked, and how often as something that is no use of the
     /// system.
     pub looks: (usize, usize),
+    /// Nothing listens in the agent's place as long as there is this file: the workspace is
+    /// still starting.
+    pub absent: Option<PathBuf>,
     /// The answer to the next command says that it is there, and waits.
     held: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
 }
@@ -183,7 +187,14 @@ impl Fake {
             .route("/v1/attach", get(attach))
             .route("/v1/tunnel", get(tunnel))
             .with_state(self.clone());
-        serving(router)
+        let (fake, well) = (self.clone(), serving(router));
+        Arc::new(move |stream| {
+            let absent = fake.tmux().absent.clone();
+            // Dropped, the stream is reset, as by the connector.
+            if !absent.is_some_and(|file| file.exists()) {
+                well(stream);
+            }
+        })
     }
 
     /// Adds a terminal that was there before.

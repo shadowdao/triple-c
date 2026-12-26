@@ -84,6 +84,8 @@ const OVER: Close = (4401, "the session is over");
 const GONE: Close = (4404, "the terminal is gone");
 /// It may try again.
 const LOST: Close = (4503, "the system is not connected");
+/// The same: its agent does not listen yet.
+const NOT_YET: Close = (4425, "the workspace is still starting");
 /// Somebody detached it, as with `tmux detach`. The terminal is still there,
 /// but attaching again by itself would undo what was asked for.
 const DETACHED: Close = (4410, "detached from the terminal");
@@ -482,6 +484,10 @@ impl Wanted<'_> {
             match self.open(&agent, room.clone()).await {
                 Ok(attached) => self.join(agent, attached, sink, stream, &used).await,
                 Err(ApiError::Unavailable(_)) => Some(self.lost().await),
+                Err(ApiError::Starting(_)) => Some(match self.lost().await {
+                    LOST => NOT_YET,
+                    close => close,
+                }),
                 Err(error) => Some(close_for(error)),
             }
         };
@@ -645,6 +651,7 @@ fn close_for(error: ApiError) -> Close {
         ApiError::Unauthenticated => OVER,
         ApiError::NotFound => GONE,
         ApiError::Unavailable(_) => LOST,
+        ApiError::Starting(_) => NOT_YET,
         ApiError::TooMany(_) => BUSY,
         ApiError::Busy(_) => TOO_MUCH,
         ApiError::Full => FULL,

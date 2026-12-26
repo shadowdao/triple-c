@@ -147,7 +147,7 @@ pub async fn open(
     }
     if there.len() as i64 >= MOST_PER_SYSTEM {
         return Err(ApiError::Conflict(format!(
-            "{MOST_PER_SYSTEM} ports of this system have an address already; close one first"
+            "{MOST_PER_SYSTEM} ports of this system have an address already; remove one of them first"
         )));
     }
     let row: Row = sqlx::query_as(
