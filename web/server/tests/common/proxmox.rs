@@ -199,6 +199,8 @@ struct State {
     makes_volumes_anew: bool,
     /// After how many disks the next task for a snapshot ends, and how.
     next_break: Option<(usize, Break)>,
+    /// See [`FakeProxmox::hide_snapshot_in_next_rollback`].
+    hides_later: Option<String>,
     /// When the last snapshot was taken. Each is a second later.
     snapped_at: u64,
     /// The free and total bytes of each storage.
@@ -290,6 +292,8 @@ struct DiskSnapshot {
     bytes: Vec<u8>,
     /// By their path.
     files: BTreeMap<String, String>,
+    /// The older snapshot that this content was of already, as in [`State::moments`].
+    moment: Option<String>,
 }
 
 struct Task {
@@ -349,6 +353,7 @@ impl FakeProxmox {
                 snaps: Snaps::NewestOnly,
                 makes_volumes_anew: false,
                 next_break: None,
+                hides_later: None,
                 snapped_at: 1_766_000_000,
                 space: BTreeMap::from([(STORAGE.into(), (800 << 30, 1000 << 30))]),
                 tasks: Vec::new(),
@@ -831,6 +836,11 @@ impl FakeProxmox {
         }
     }
 
+    /// The same, right after the next rollback has taken the first disk back.
+    pub fn hide_snapshot_in_next_rollback(&self, name: &str) {
+        self.lock().hides_later = Some(name.into());
+    }
+
     /// The snapshots in Proxmox's list, by name, with what each has kept.
     pub fn snapshots(&self, vmid: u32) -> BTreeMap<String, BTreeMap<String, String>> {
         self.lock().guests[&vmid].snapshots.clone()
@@ -885,10 +895,10 @@ impl FakeProxmox {
         }
     }
 
-    /// Proxmox removes the logs of all tasks that there are, and knows them no more.
+    /// Proxmox removes the logs of all tasks that have ended, and knows them no more.
     pub fn forget_tasks(&self) {
         for task in &mut self.lock().tasks {
-            task.is_forgotten = true;
+            task.is_forgotten = task.end.is_some();
         }
     }
 
@@ -1234,26 +1244,8 @@ impl FakeProxmox {
         // One for a snapshot has the lock file only for moments, and otherwise a lock in
         // the configuration (`lock_config` in `snapshot_create`, `snapshot_delete` and
         // `snapshot_rollback` in `AbstractConfig.pm`).
-        let is_locked = state.held.contains(&vmid)
-            || before
-                .clone()
-                .any(|task| !OF_SNAPSHOTS.contains(&task.kind));
-        // These two exclude each other as long as they run (`guest_migration_lock` in
-        // `rollback` and `delsnapshot` of `Qemu.pm`). It is waited for before the
-        // lock file is. (With `force` a deletion does not wait for it, and then finds the
-        // other's lock in the configuration: it fails too.)
-        let excludes = ["qmrollback", "qmdelsnapshot"];
-        let is_excluded =
-            excludes.contains(&kind) && before.any(|task| excludes.contains(&task.kind));
-        if is_first && is_excluded {
-            return Err(match kind {
-                "qmrollback" => {
-                    let file = format!("/var/lock/pve-manager/pve-migrate-{vmid}");
-                    format!("can't lock file '{file}' - got timeout")
-                }
-                _ => "Failed to obtain guest migration lock - replication running?".into(),
-            });
-        }
+        let is_locked =
+            state.held.contains(&vmid) || before.any(|task| !OF_SNAPSHOTS.contains(&task.kind));
         // It has the lock file until it ends.
         if is_first && is_locked {
             clean_up(&mut state);
@@ -1572,6 +1564,7 @@ impl State {
                 assert_eq!(p["source"], "active", "ended tasks are not kept apart");
                 let tasks = self.tasks.iter();
                 let tasks = tasks.filter(|task| task.vmid.to_string() == p["vmid"]);
+                let tasks = tasks.filter(|task| !task.is_forgotten);
                 // Those that ended lately are among them (`API2/Tasks.pm`).
                 let shown = tasks.map(|task| match &task.end {
                     None => json!({ "upid": task.upid, "status": "RUNNING" }),
@@ -1962,6 +1955,7 @@ impl State {
             return refused(500, format!("snapshot '{name}' does not exist"));
         };
         let count = disks(kept).len();
+        let own = self.tasks.len();
         if guest.off.is_some() {
             self.needs(vmid, &["VM.PowerMgmt"])?;
         }
@@ -1971,6 +1965,10 @@ impl State {
         effects.push({
             let name = name.clone();
             Box::new(move |state| {
+                if state.has_migration_lock(own, vmid) {
+                    let file = format!("/var/lock/pve-manager/pve-migrate-{vmid}");
+                    return Err(format!("can't lock file '{file}' - got timeout"));
+                }
                 broken.before_the_lock()?;
                 state.prepare_rollback(vmid, &name)
             })
@@ -1986,7 +1984,13 @@ impl State {
                     return Err(CUT.into());
                 }
                 broken.after(at)?;
-                state.roll_back_disk(&volume, &name)
+                state.roll_back_disk(&volume, &name)?;
+                if let Some(hidden) = state.hides_later.take() {
+                    for (_, volume) in disks(&state.guests[&vmid].config) {
+                        state.snap_disk(&volume, &hidden)?;
+                    }
+                }
+                Ok(())
             }));
         }
         effects.push(Box::new(move |state| {
@@ -2017,12 +2021,18 @@ impl State {
             .map(|(slot, _)| slot)
             .collect();
         let count = slots.len();
+        let own = self.tasks.len();
         let broken = Breaking::of(self.next_break.take(), count);
         let name = name.to_owned();
         let mut effects: Vec<Effect> = Vec::new();
         effects.push({
             let name = name.clone();
             Box::new(move |state| {
+                // With `force` it does not wait for that.
+                if !is_forced && state.has_migration_lock(own, vmid) {
+                    let text = "Failed to obtain guest migration lock - replication running?";
+                    return Err(text.into());
+                }
                 state.kept(vmid, &name)?;
                 // Such as that replication needs it, which it looks for here.
                 broken.before_the_lock()?;
@@ -2229,6 +2239,7 @@ impl State {
             name: name.into(),
             bytes,
             files,
+            moment: self.moments.get(volume).cloned(),
         });
         Ok(())
     }
@@ -2263,13 +2274,27 @@ impl State {
         }
     }
 
-    /// `volume_snapshot_rollback` of a storage.
+    /// Whether a rollback or an ordinary deletion of the VM runs that began before the
+    /// task `own`. They exclude each other (`guest_migration_lock` in `rollback` and
+    /// `delsnapshot` of `Qemu.pm`).
+    fn has_migration_lock(&self, own: usize, vmid: u32) -> bool {
+        let mut before = self.tasks[..own].iter();
+        before.any(|task| {
+            task.end.is_none()
+                && task.locks == vmid
+                && ["qmrollback", "qmdelsnapshot"].contains(&task.kind)
+        })
+    }
+
+    /// `volume_snapshot_rollback` of a storage. It asks once more whether this one can go
+    /// back (`volume_snapshot_rollback` in `Storage.pm`).
     fn roll_back_disk(&mut self, volume: &str, name: &str) -> Result<(), String> {
         if self.makes_volumes_anew && !self.volumes.contains_key(volume) {
             return Err(format!(
                 "lvremove '{volume}' error: Failed to find logical volume \"{volume}\""
             ));
         }
+        self.may_be_rolled_back(volume, name)?;
         let on_disk = self.disk_snapshots.get(volume).into_iter().flatten();
         let mut on_disk = on_disk.filter(|one| one.name == name);
         let Some(kept) = on_disk.next() else {
@@ -2279,12 +2304,13 @@ impl State {
             return Err(format!("rollback of '{volume}' error: no such snapshot"));
         };
         let (bytes, files) = (kept.bytes.clone(), kept.files.clone());
+        let moment = kept.moment.clone().unwrap_or(name.into());
         self.volumes.insert(volume.into(), bytes);
         self.files.retain(|(on, _), _| on != volume);
         for (path, content) in files {
             self.files.insert((volume.into(), path), content);
         }
-        self.moments.insert(volume.into(), name.into());
+        self.moments.insert(volume.into(), moment);
         Ok(())
     }
 

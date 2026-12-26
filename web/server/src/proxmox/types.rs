@@ -624,8 +624,7 @@ impl Why {
             return Why::Locked;
         }
         // `volume_rollback_is_possible` in `ZFSPoolPlugin.pm`, `LVMPlugin.pm` and
-        // `Plugin.pm` of the storages. All disks are asked before the first is
-        // changed.
+        // `Plugin.pm` of the storages.
         let refused = said.strip_prefix("can't rollback, ").unwrap_or_default();
         let is_older = refused
             .strip_prefix('\'')
@@ -677,10 +676,12 @@ impl Why {
     }
 
     /// Whether a rollback says this only before it locks or touches anything
-    /// (`snapshot_rollback` in `AbstractConfig.pm`). It is not so for `Busy`: the
-    /// lock of a storage is also waited for between two disks.
+    /// (`snapshot_rollback` in `AbstractConfig.pm`). It is not so for `NotNewest` and
+    /// `Gone`: each disk is asked once more right before it is taken back
+    /// (`volume_snapshot_rollback` in `Storage.pm`), when others may be back already.
+    /// Nor for `Busy`: the lock of a storage is also waited for between two disks.
     pub fn is_before_the_first_change(self) -> bool {
-        matches!(self, Why::Locked | Why::NotNewest | Why::Gone)
+        self == Why::Locked
     }
 
     /// For a person.
@@ -699,7 +700,8 @@ impl Why {
             Why::Gone => "Proxmox no longer has this snapshot.",
             Why::NoSpace => "Proxmox has too little room on the machine's storage.",
             Why::Replication => {
-                "Proxmox has to replicate the machine to another server first. Try again later."
+                "Proxmox replicates the machine, has to do that first, or changes another of its \
+                 snapshots. Try again later."
             }
             Why::Other => "Proxmox refused; the reason is in the service's log.",
         }

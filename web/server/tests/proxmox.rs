@@ -2039,6 +2039,117 @@ async fn a_start_with_two_moments_is_noticed() {
     assert!(noticed.is_err());
 }
 
+/// The same words as before the first change, but one disk is back already.
+#[tokio::test]
+async fn a_disk_may_refuse_after_another_is_back() {
+    let setup = Setup::with_vm().await;
+    setup.take(1).await;
+    setup.start().await;
+    setup.write_both(LATER);
+    setup.fake.hide_snapshot_in_next_rollback("autosnap");
+
+    assert_eq!(setup.roll_back(1).await, failed(Why::NotNewest));
+
+    assert!(!Why::NotNewest.is_before_the_first_change());
+    assert_eq!(setup.lock().unwrap(), "rollback");
+    let mixed = [THEN[0], LATER[1]];
+    assert_eq!(setup.on_both(), both(mixed));
+}
+
+/// With disks of two moments, whatever was done with them before the start.
+#[tokio::test]
+async fn a_snapshot_of_two_moments_stays_one() {
+    let setup = Setup::with_vm().await;
+    let fake = &setup.fake;
+    setup.take(1).await;
+    setup.start().await;
+    setup.write_both(LATER);
+    fake.cut_next_task_after(1);
+    assert_eq!(setup.roll_back(1).await, FAILED);
+    fake.unlock(VM);
+    setup.take(2).await;
+    assert_eq!(setup.roll_back(2).await, TaskState::Ok);
+    never_two_moments(fake);
+    setup.start().await;
+    let started = fake.clone();
+    assert!(std::panic::catch_unwind(move || never_two_moments(&started)).is_err());
+
+    // One of a single moment is none of those, also if it is taken again.
+    let setup = Setup::with_vm().await;
+    setup.take(1).await;
+    assert_eq!(setup.roll_back(1).await, TaskState::Ok);
+    setup.take(2).await;
+    assert_eq!(setup.roll_back(2).await, TaskState::Ok);
+    setup.start().await;
+    never_two_moments(&setup.fake);
+}
+
+/// Unlike an ordinary one, a deletion with `force` leaves the disks that are done in the
+/// entry (`snapshot_delete` in `AbstractConfig.pm`): only `force` helps after it.
+#[tokio::test]
+async fn a_forced_deletion_that_was_cut_off_needs_force_again() {
+    let setup = Setup::with_vm().await;
+    // On both disks, but not complete.
+    setup.fake.cut_next_task_after(2);
+    assert_eq!(setup.take(1).await, FAILED);
+    setup.fake.unlock(VM);
+    setup.fake.cut_next_task_after(1);
+    let forced = async || setup.drop_snapshot(1, Force::NeverComplete).await;
+    assert_eq!(forced().await, FAILED);
+    assert_eq!(setup.lock().unwrap(), "snapshot-delete");
+    assert_eq!(setup.fake.snapshots_on(&disk(0)), [""; 0]);
+    assert_eq!(setup.fake.snapshots_on(&disk(1)).len(), 1);
+    let found = setup.snapshots().await;
+    let unfinished = found.find(&name(1)).unwrap().unfinished;
+    assert_eq!(unfinished, Some(Unfinished::Deleting));
+
+    for _ in 0..2 {
+        setup.fake.unlock(VM);
+        assert_eq!(setup.drop_snapshot(1, Force::No).await, FAILED);
+        assert_eq!(setup.lock().unwrap(), "snapshot-delete");
+    }
+    setup.fake.unlock(VM);
+    assert_eq!(forced().await, TaskState::Ok);
+    assert_eq!(setup.lock(), None);
+    assert_eq!(setup.snapshots().await.all, []);
+    assert_eq!(setup.fake.snapshots_on(&disk(1)), [""; 0]);
+}
+
+/// Before either has locked the VM in its configuration.
+#[tokio::test]
+async fn a_rollback_and_a_deletion_wait_for_each_other() {
+    let setup = Setup::with_vm().await;
+    setup.take(1).await;
+    let owned = setup.prove().await.unwrap();
+    let (proxmox, one) = (&setup.proxmox, name(1));
+    // The first of each pair begins only after the second has ended.
+    for (is_rollback, end) in [(true, WAITS), (false, failed(Why::Replication))] {
+        setup.fake.next_task_waits_for("a call that nobody makes");
+        let first = proxmox.drop_snapshot(&owned, &one, Force::No).await;
+        let second = match is_rollback {
+            true => proxmox.roll_back(&owned, &one).await,
+            false => proxmox.drop_snapshot(&owned, &one, Force::No).await,
+        };
+        assert_eq!(setup.done(second.unwrap()).await, end);
+        drop(first);
+    }
+}
+
+/// Also if the settings of now are the same.
+#[tokio::test]
+async fn a_look_from_before_a_snapshot_went_is_an_old_one() {
+    let setup = Setup::with_vm().await;
+    setup.take(1).await;
+    setup.take(2).await;
+    let owned = setup.prove().await.unwrap();
+    let before = setup.fake.config(VM);
+    setup.fake.remove_snapshot(VM, name(1).as_str());
+    assert_eq!(setup.fake.config(VM), before);
+    let result = setup.proxmox.configure(&owned, &[Change::Cores(4)]).await;
+    assert_eq!(result, Err(NotOurs::Pve(PveError::TimedOut)));
+    assert_eq!(setup.fake.config(VM), before);
+}
+
 #[tokio::test]
 async fn one_that_was_never_complete_is_deleted_only_with_force() {
     let setup = Setup::with_vm().await;
@@ -2180,7 +2291,12 @@ async fn a_task_that_proxmox_has_forgotten_is_no_failure() {
     assert_eq!(setup.done(task.clone()).await, TaskState::Ok);
     let ask = async || setup.proxmox.task_if_known(&node(), &task).await;
     assert_eq!(ask().await, Ok(Some(TaskState::Ok)));
+    // One that runs is not forgotten.
+    let end = setup.fake.begin_task(VM);
     setup.fake.forget_tasks();
+    let running = setup.proxmox.running_tasks(&node(), vmid(VM)).await;
+    assert_eq!(running.unwrap().len(), 1);
+    end();
     assert_eq!(ask().await, Ok(None));
     let as_before = setup.proxmox.task(&node(), &task).await;
     assert_eq!(as_before, Err(PveError::Refused(400)));
@@ -2293,8 +2409,8 @@ async fn why_a_task_failed() {
     let all = [
         (Why::Locked, true, true),
         (Why::Busy, true, false),
-        (Why::NotNewest, false, true),
-        (Why::Gone, false, true),
+        (Why::NotNewest, false, false),
+        (Why::Gone, false, false),
         (Why::NoSpace, false, false),
         (Why::Replication, true, false),
         (Why::Other, false, false),
