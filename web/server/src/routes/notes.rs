@@ -3,7 +3,7 @@
 //! text; what somebody does with their own notes is only in there if it is for good.
 
 use std::collections::HashMap;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use axum::extract::{RawQuery, State};
@@ -25,6 +25,9 @@ use crate::{teams, AppState};
 
 /// The longest part of an export.
 const PART: usize = 200 * 1024;
+const EXPORT: &str = "export_notes";
+/// What somebody exports in this time is in the activity log once.
+const ONE_EXPORT: Duration = Duration::from_secs(60 * 60);
 
 /// The parameters of a query, all of which must be among `known`: a filter that is
 /// misspelled would show more than was asked for.
@@ -208,11 +211,14 @@ pub async fn export(
         None => None,
     };
     let mut tx = state.pool.begin().await.context("cannot export notes")?;
-    if after.is_none() {
-        state.activity_limit.change(user.id, Instant::now())?;
+    // Held, so that parts asked for at once leave one entry together.
+    let user = authorize_change(&mut tx, &user, Access::SignedIn, None).await?;
+    state.activity_limit.export(user.id, Instant::now())?;
+    // Not by whether this is the first part: whoever asks says where it begins.
+    if !activity::did_lately(&mut tx, user.id, EXPORT, ONE_EXPORT).await? {
         let entry = Entry {
             actor: user.clone().into(),
-            action: "export_notes",
+            action: EXPORT,
             target: None,
             result: Outcome::Ok,
             detail: json!({}),

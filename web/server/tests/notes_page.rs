@@ -1,12 +1,14 @@
 //! What people do with notes on the page, and above all what they get to see.
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use axum::http::{Method, StatusCode};
 use axum::Router;
 use chrono::TimeDelta;
 use serde_json::{json, Value};
 use sqlx::PgPool;
+use triple_c_web::routes::{router, ActivityLimit};
 use uuid::Uuid;
 
 mod common;
@@ -916,9 +918,53 @@ async fn an_export_has_everything_in_parts_of_at_most_200_kib() {
     assert_eq!(of(|one| one["is_old"] == true), 25);
     assert_eq!(of(|one| !one["deleted_at"].is_null()), 22);
     assert_eq!(of(|one| one["team"]["name"] == "Dev"), 1);
-    // Once, and not for each part.
+    office.finish().await;
+}
+
+/// Whoever asks chooses `after`, so nothing may depend on it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_export_leaves_one_entry_an_hour_wherever_it_begins() {
+    let office = Office::new().await;
+    office.team_note("Teams", "needle").await;
     let entries = "SELECT count(*) FROM activity WHERE action = 'export_notes'";
+    let made_up = format!("/api/notes/export?after={}.0", Uuid::nil());
+    let page = office.page(office.ann).await;
+    // Also of parts that are asked for at the same time.
+    let parts = (0..5).map(|_| page.get(&made_up));
+    for reply in futures_util::future::join_all(parts).await {
+        assert!(done(reply).to_string().contains("needle"));
+    }
     assert_eq!(count(&office.pool, entries).await, 1);
+
+    // More parts than there can be changes in a minute.
+    for _ in 0..100 {
+        done(page.get(&made_up).await);
+    }
+    done(page.get("/api/notes/export").await);
+    assert_eq!(count(&office.pool, entries).await, 1);
+    // Each person has their own.
+    let bobs = office.page(office.bob).await;
+    done(bobs.get(&made_up).await);
+    assert_eq!(count(&office.pool, entries).await, 2);
+
+    let earlier = "UPDATE activity SET at = at - interval '61 minutes' WHERE actor_id = $1";
+    run(&office.pool, earlier, office.ann).await;
+    done(page.get(&made_up).await);
+    assert_eq!(count(&office.pool, entries).await, 3);
+
+    // There is an end to it, which leaves the changes alone.
+    let mut state = common::state(office.pool.clone());
+    state.activity_limit = Arc::new(ActivityLimit::with_exports(2));
+    let page = Client::signed_in(&router(state), &office.pool, office.ann).await;
+    for _ in 0..2 {
+        done(page.get(&made_up).await);
+    }
+    for path in [&*made_up, "/api/notes/export"] {
+        let reply = page.get(path).await;
+        assert_eq!(reply.status, StatusCode::TOO_MANY_REQUESTS);
+    }
+    let new = json!({ "title": "New", "text": "text" });
+    done(post(&page, String::new(), new).await);
     office.finish().await;
 }
 

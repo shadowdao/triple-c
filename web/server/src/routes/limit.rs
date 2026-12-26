@@ -401,15 +401,26 @@ pub struct ActivityLimit {
     attached: Mutex<Counts<Attaching>>,
     /// Sign-ins on systems that are finished, or tried to be: 10 a minute.
     finishing: Mutex<Counts<Uuid>>,
+    /// Parts of an export of notes: 600 a minute, about 60 MiB. The page waits when it has
+    /// had those, so that the largest gets through.
+    exports: Mutex<Counts<Uuid>>,
 }
 
 impl Default for ActivityLimit {
     fn default() -> ActivityLimit {
+        ActivityLimit::with_exports(600)
+    }
+}
+
+impl ActivityLimit {
+    /// The usual one, but with so many parts of an export in a minute.
+    pub fn with_exports(most: u32) -> ActivityLimit {
         ActivityLimit {
             changes: Mutex::new(Counts::new(30, MINUTE)),
             attaching: Mutex::new(Counts::new(30, MINUTE)),
             attached: Mutex::new(Counts::new(1, TEN_MINUTES)),
             finishing: Mutex::new(Counts::new(10, MINUTE)),
+            exports: Mutex::new(Counts::new(most, MINUTE)),
         }
     }
 }
@@ -419,6 +430,12 @@ impl ActivityLimit {
     /// they may.
     pub(super) fn change(&self, user: Uuid, now: Instant) -> Result<(), ApiError> {
         let spent = locked(&self.changes).spend(user, now);
+        spent.map_err(ApiError::TooMany)
+    }
+
+    /// Counts a part of an export of notes, if `user` may have one more.
+    pub(super) fn export(&self, user: Uuid, now: Instant) -> Result<(), ApiError> {
+        let spent = locked(&self.exports).spend(user, now);
         spent.map_err(ApiError::TooMany)
     }
 

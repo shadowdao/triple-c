@@ -122,6 +122,26 @@ pub async fn record(tx: &mut Transaction<'_, Postgres>, entry: Entry) -> Result<
     Ok(())
 }
 
+/// Whether there is an entry of this user having done that within this time, by the
+/// database's clock, which also dates the entries.
+pub async fn did_lately(
+    tx: &mut Transaction<'_, Postgres>,
+    actor: Uuid,
+    action: &str,
+    within: Duration,
+) -> Result<bool> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM activity
+             WHERE at > now() - make_interval(secs => $3) AND actor_id = $1 AND action = $2)",
+    )
+    .bind(actor)
+    .bind(action)
+    .bind(within.as_secs_f64())
+    .fetch_one(&mut **tx)
+    .await
+    .context("cannot look into the activity log")
+}
+
 /// Entries newest first, at most 200. `before` is the last id of the page
 /// already seen.
 pub async fn list(pool: &PgPool, before: Option<i64>, limit: u32) -> Result<Vec<Row>> {
