@@ -741,14 +741,15 @@ def update(identity):
         return
     stayed = 0
     if place:
-        word = quietly(install, place, others)
+        word = quietly(install, place)
         stayed += place.stayed_old(others)
         inside = first(word, inside)
         update_claude(place)
-    word = quietly(install, vm, plan)
+    word = quietly(install, vm)
     stayed += vm.stayed_old(plan)
     result = first(word, downloaded, inside)
     if stayed and result == "ok":
+        # Its own script refused, or there was no room to unpack it.
         result = "dpkg"
     if not stayed:
         remove_old_kernels()
@@ -878,9 +879,9 @@ def fetch(place, command, end):
 # Installing
 
 
-def install(place, plan):
-    """What was downloaded, and nothing else. What did not get there is counted
-    afterwards; this says why: `dpkg`, or `source` if a file was missing."""
+def install(place):
+    """What was downloaded, and nothing else. `ok` means that dpkg finds nothing broken; a
+    package may still have stayed old."""
     seconds = None if place.is_vm else WORKSPACE_SECONDS
     end = clock() + (LOCK_SECONDS if place.is_vm else WORKSPACE_LOCK_SECONDS)
     configure = ("dpkg", *KEEP_THEIRS, "--configure", "-a")
@@ -889,7 +890,7 @@ def install(place, plan):
     if place.is_vm:
         keep_docker()
         place.patiently(*place.apt(*upgrade, docker=False), end=end, seconds=seconds, log=True)
-    code = place.patiently(*place.apt(*upgrade), end=end, seconds=seconds, log=True)[0]
+    place.patiently(*place.apt(*upgrade), end=end, seconds=seconds, log=True)
     # If one package refuses, apt stops and leaves others that are only unpacked.
     place.tell(*configure, seconds=seconds, log=True)
     broken = place.broken()
@@ -900,8 +901,6 @@ def install(place, plan):
         broken = place.broken()
     if broken:
         raise Failed("dpkg")
-    if place.stayed_old(plan):
-        return "source" if code == 0 else "dpkg"
     place.tell("find", ARCHIVES, "-maxdepth", "1", "-name", "*.deb", "-delete")
     return "ok"
 
