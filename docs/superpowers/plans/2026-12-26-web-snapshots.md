@@ -35,8 +35,9 @@ CREATE TABLE snapshots (
     label text,
     -- `broken`: it was cut off, and can only be deleted.
     state text NOT NULL DEFAULT 'taking' CHECK (state IN ('taking', 'ready', 'broken')),
-    -- Proxmox has said so, and does not any more once a deletion with `force` was asked for:
-    -- saved before that, it allows another one. Never of one that is complete.
+    -- Proxmox has said so while nothing was at work on the VM, and does not any more once a
+    -- deletion with `force` was asked for: saved right before that, it allows another one.
+    -- Never of one that is complete.
     never_complete boolean NOT NULL DEFAULT false CHECK (NOT never_complete OR state <> 'ready'),
     created_at timestamptz NOT NULL DEFAULT clock_timestamp()
 );
@@ -88,7 +89,7 @@ With `psql -v ON_ERROR_STOP=1`. `never_complete` goes with its table: no row is 
 // proxmox/types.rs
 pub struct SnapshotName(String);             // `tcw` + 32 hex digits; made only by SnapshotId::name()
 pub struct Listed { pub name: String, pub unfinished: Option<Unfinished>, pub taken_at: i64 }
-pub enum Unfinished { Taking, Deleting }     // `snapstate`: `prepare`; `delete`, and any word that is not known
+pub enum Unfinished { Taking, Deleting }     // `snapstate`: `prepare`, also while it is still being taken; `delete`, and any word that is not known
 pub struct Snapshots { pub all: Vec<Listed>, pub parent: Option<String> }  // `parent` is that of `current`
 impl Snapshots {
     pub fn find(&self, name: &SnapshotName) -> Option<&Listed>;
@@ -197,7 +198,7 @@ The engine's limit is 5 minutes more than `timing.lock` for `prepare`, 10 minute
 2. **What proves that nothing was touched?** Only what task 5 lists. "No lock" is a proof only within 30 seconds of the only call.
 3. **Is a call made twice** while the first task runs, however long that takes?
 4. **Does every job end**, with the lock left behind, with a VM that is not ours any more, with the snapshot gone, with a VM that does not start? What can the person do then?
-5. **`force`:** every condition for it, that no foreign or complete snapshot can meet them, and that `never_complete` is saved before the first call with it.
+5. **`force`:** every condition for it, that no foreign or complete snapshot can meet them, also not one that becomes complete meanwhile (`look` first, then the list), and that `never_complete` is saved right before the first call with it.
 6. **Does the room stay?** `wanted` through the whole of `restore`, also with a crash, a refusal and a blocked owner.
 7. **Do the older things still hold?** Rebuild, leftovers, deletion and forgetting, the texts, and limits that are set without the new field.
 8. **Does anybody but the owner see a label, or anybody but an admin a VMID?** Admin list, activity, logs, errors, Proxmox.
@@ -243,7 +244,7 @@ A test's end, for all files that start VMs with snapshots: `never_two_moments(&f
 - `settings_that_differ`: `net0` with another tag, `hostpci0` on either side, `scsi2`, a disk of another size, a change that is pending: their names. A new `vmgenid`, `meta`, `unused0`, `cores`: nothing. `1` and `"1"`: nothing. A list or `null` as a value: its name.
 - `no_snapshot_call_without_a_fresh_proof`: a proof that is too old, and one for another platform, make no call.
 - `the_check_warns_without_the_right`: without `VM.Snapshot` there is one *warning* with the `pveum` command and the role as `TripleCVMs`, and no error; with it, none. Platforms with only the 13 rights of today can still be added.
-- `tests/gate.rs`: the gate lets the three changes through only for a VM of this run and a name of the form `tcw` + 32 hex, with exactly `snapname`, `vmstate=0` and `description`, and `GET snapshot/{name}/config`. `force=1` only if the gate asks for the list itself right before, and that has this name with `snapstate: prepare`, or with `delete` if the gate has seen `prepare` at it before. `nightly`, `vmstate=1` and `start=1` stay refused.
+- `tests/gate.rs`: the gate lets the three changes through only for a VM of this run and a name of the form `tcw` + 32 hex, with exactly `snapname`, `vmstate=0` and `description`, and `GET snapshot/{name}/config`. `force=1` only if the gate looks itself right before: first at the VM's settings, which must have no `lock`, and then at the list. That has this name with `snapstate: prepare`, or with `delete` if the gate has seen `prepare` at it before in that way. `nightly`, `vmstate=1` and `start=1` stay refused.
 
 ### 2. [ ] The table and the limit
 
@@ -269,16 +270,21 @@ A test's end, for all files that start VMs with snapshots: `never_two_moments(&f
 `take` and `drop`, each try:
 
 1. `asked_end`. Still running: `Retry`, no call.
-2. The list. `take`: there and complete → `ready`, end. `drop`: not there → the row goes, end.
-3. If a call was made before in this job: `Fail`, with `Why::sentence` (**one task for each request**). Only if no name of a task was noted, the VM is not locked, and none of ours runs, the call never arrived or did nothing: go on.
-4. `look`, `ask`.
+2. **The end of a call is known** (`Ok`, `Failed`, or the call itself was refused): no other one follows (**one task for each request**). The list alone decides. `take`: there and complete → `ready`, end. `drop`: not there → the row goes, end. Otherwise `Fail`, with `Why::sentence`. No `look` here: it would only wait for a lock that the task has left.
+3. **`look`, and only after it the list.** `look` ends well only without a lock and without a running task of ours for the VM. So an earlier call whose answer was lost, or whose task Proxmox has forgotten, has no more effect then. If one of the two cannot be read, nothing is asked for.
+4. The list decides as in 2. If `take` finds an unfinished one under its name, an earlier call was cut off: `Fail`.
+5. `ask`.
 
-`drop` uses `Force::NeverComplete` for its own row, which is not `ready`, in two cases:
+**Why this order.** Proxmox lists `prepare` also while the snapshot is still being taken, so by itself that does not say "never complete". It becomes complete only through `__snapshot_commit`, which needs the lock `snapshot`. So a `prepare` that is read **after** a look without a lock stays one. A list that is read before the look proves nothing: the snapshot may have become complete in between, and then the look finds no lock either.
 
-- The list of the same try shows it as `Unfinished::Taking`. Then `never_complete = true` is **committed before the call**, and a row that is still `taking` becomes `broken` with it.
-- The list shows it as `Unfinished::Deleting`, and the row has `never_complete`: an earlier deletion with `force` was cut off.
+So `drop` decides about `force` between 4 and 5, for its own row:
 
-Otherwise `Force::No`. A row that becomes `ready` loses `never_complete` in the same statement; the table refuses both together.
+- **The list shows it as complete: the row becomes `ready` and loses `never_complete`, in one statement and before anything else.** Then `Force::No`, always.
+- It shows `Unfinished::Taking`: `never_complete = true` is **committed right before the call**, and a row that is still `taking` becomes `broken` with it. `Force::NeverComplete`.
+- It shows `Unfinished::Deleting`, and the row has `never_complete`: an earlier deletion with `force` was cut off. `Force::NeverComplete`.
+- `Unfinished::Deleting` without it: `Force::No`.
+
+The table refuses `ready` together with `never_complete`. Nothing else ever sets the column. `tidy` reads the list without a look, so what it makes `broken` may still become complete, and that says nothing about `force`.
 
 `tidy` never needs the lock to be gone. It reads the list with a proof, without `look`:
 
@@ -301,6 +307,7 @@ Otherwise `Force::No`. A row that becomes `ready` loses `never_complete` in the 
 - `one_that_was_cut_off_is_broken`: cut after one disk: the job has ended, the row is `broken`, the system runs. The admin's list has `lock: {"name": "snapshot", "at": …}` and the VMID; the owner's text has neither. After `unlock`, Delete: exactly one `DELETE`, with `force=1`; row, entry and lock are gone, and so is `lock` in the admin's list.
 - `a_deletion_that_was_cut_off_goes_on`: `broken`, and after `unlock` a second one without `force` works.
 - `a_forced_deletion_that_was_cut_off_goes_on`: cut while it was taken, `unlock`; the deletion with `force=1` is cut after one disk, `unlock`; deleting again sends `force=1` once more, and row, entry and lock are gone. The same with a restart of the service in between, and with a crash right after `never_complete` was saved and before the call.
+- `one_that_becomes_complete_is_never_deleted_with_force`: the answer to the taking is lost, its task is slow, and the list says `prepare`; then it becomes complete. The deletion waits for that, has no `force`, and `never_complete` is never set. The same for one that becomes complete between two questions of the same try, and for a row with `never_complete` that the list shows as complete. While the lock or the list of tasks cannot be read there is no `DELETE` at all.
 - `force_is_never_for_anything_else`: a complete one whose deletion is refused for replication: no lock, still `ready`, and the next try has no `force`. One that is `snapstate: delete`, or has a word that is not known, and has no `never_complete`: no `force`, also after it has failed twice. A foreign one that is unfinished: never touched.
 - `the_vm_is_gone_in_the_middle`, for `snapshot` and `drop_snapshot`, each with the VM destroyed, one of its tags gone, and `VM.Audit` taken away: the job ends without another change; a `taking` row is `broken`, a `ready` one is still there. Then the owner deletes the system, or that fails and an admin has it forgotten, as today for such a VM.
 - `a_backup_is_waited_for`: `others_task(…, "backup")`: no call while it lasts; it ends within `timing.lock`: done. It lasts longer: the job ends, the row of one that was to be taken is gone, and **nowhere is `qm unlock` or `lock`**, neither for the owner nor for the admin.
