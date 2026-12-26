@@ -688,7 +688,8 @@ all, without showing them. Ask the team first: its members can export them.
 **Going back to a version without shared memory** needs the [backup](#backups) from before the update. To keep the
 rest, stop the service, and in the database run
 `DROP TABLE note_versions, notes, terminal_credentials; DELETE FROM _sqlx_migrations WHERE version = 19;`. Then
-all notes are lost, so let people export them first. That works only while no later migration was applied.
+all notes are lost, so let people export them first. That works only while no later migration was applied: take
+back that of [snapshots](#backups), 21, and then that of [web ports](#web-ports), 20, first.
 
 ### Block a user
 
@@ -1557,7 +1558,8 @@ why. `POST` there with `{"port": 3000}` gives one, and
 **Going back to a version without web ports** needs the [backup](#backups) from before the update. To keep the
 rest, stop the service, and in the database run
 `DROP TABLE port_sessions, port_codes, ports; DELETE FROM _sqlx_migrations WHERE version = 20;`. Then all
-addresses are lost, and nothing else. That works only while no later migration was applied.
+addresses are lost, and nothing else. That works only while no later migration was applied: take back that of
+[snapshots](#backups), 21, first.
 
 ## Rebuild a system
 

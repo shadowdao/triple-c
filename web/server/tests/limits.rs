@@ -704,6 +704,49 @@ async fn a_changed_number_of_snapshots_is_a_change() {
     common::drop_test_db(pool).await;
 }
 
+/// Both have seen the same state, and would replace it at the same moment.
+#[tokio::test]
+async fn of_two_changes_at_once_to_everybodys_limits_one_gets_through() {
+    let pool = common::test_db().await;
+    let router = router(common::state(pool.clone()));
+    let mut admins = Vec::new();
+    // Of one admin, each request waits for the one before anyway.
+    for name in ["root", "other"] {
+        let admin = add_user(&pool, name, true, &[]).await;
+        admins.push(Client::signed_in(&router, &pool, admin).await);
+    }
+    let seen = admins[0].get("/api/limits").await.json()["default"]["version"].clone();
+    let mut meanwhile = pool.begin().await.unwrap();
+    let holder = process_id(&mut meanwhile).await;
+    sqlx::query("SELECT 1 FROM limits WHERE user_id IS NULL FOR UPDATE")
+        .execute(&mut *meanwhile)
+        .await
+        .unwrap();
+    let mut both = Vec::new();
+    for (admin, systems) in admins.into_iter().zip([4, 5]) {
+        let limits = with(usual(), "max_systems", systems);
+        let limits = with(limits, "version", seen.clone());
+        both.push(tokio::spawn(async move {
+            let reply = admin.send(Method::PUT, "/api/limits", Some(limits)).await;
+            (reply.status, systems)
+        }));
+    }
+    wait_for_blocked(&pool, holder, 2).await;
+    meanwhile.commit().await.unwrap();
+    let mut ended = Vec::new();
+    for one in both {
+        ended.push(one.await.unwrap());
+    }
+    ended.sort();
+    let statuses = ended.iter().map(|(status, _)| *status);
+    let expected = [StatusCode::NO_CONTENT, StatusCode::CONFLICT];
+    assert_eq!(statuses.collect::<Vec<_>>(), expected);
+    let kept = limits::of_everybody(&pool).await.unwrap();
+    assert_eq!(kept.max_systems, ended[0].1);
+    assert_eq!(count(&pool, "activity").await, 1);
+    common::drop_test_db(pool).await;
+}
+
 /// Nobody stops two groups from having one name, or that of another group.
 #[tokio::test]
 async fn groups_with_the_same_name_are_told_apart() {
