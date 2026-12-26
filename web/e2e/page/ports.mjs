@@ -77,7 +77,7 @@ const loadAhead = ([kind, url]) => {
 };
 
 const TESTS = {
-  async a_port_gets_an_address_opens_and_closes({ way, context, create }) {
+  async a_port_gets_an_address_opens_and_loses_it({ way, context, create }) {
     const heard = await program(3000, app);
     await program(3001, app);
     await create("box");
@@ -85,7 +85,7 @@ const TESTS = {
     const page = await openPorts(context);
     const looks = () => way.asked.filter(({ method, path }) => method === "GET" && path.endsWith("/ports")).length;
     check(looks() === 1, `the ports were looked up ${looks()} times`);
-    await sees(page, "Only you can open it, while you are signed in here. Pages at the address stop working when you close it here, sign out, or have not used Triple-C itself for 12 hours.");
+    await sees(page, "Only you can open it, while you are signed in here. Pages at the address stop working when you remove it here, sign out, or have not used Triple-C itself for 12 hours.");
     await sees(page, "A program that listens only inside a Docker container is not seen here.");
     check((await page.getByText("Nothing listens on this system now").count()) === 0, "it says that nothing listens");
     await sees(row(page, 3000), "No address yet.");
@@ -108,13 +108,13 @@ const TESTS = {
     check(heard.length === 1 && heard[0].headers.host === "localhost:3000", JSON.stringify(heard));
     check(await tab.evaluate(() => window.opener === null), "it has a hold on the page that opened it");
 
-    await press(page, "Close, port 3000");
-    await sees(page, "Port 3000 is closed.");
+    await press(page, "Remove address, port 3000");
+    await sees(page, "Port 3000 has no address any more.");
     await sees(row(page, 3000), "No address yet.");
     check((await count("ports")) === 0 && (await count("port_sessions")) === 0, "something is left of it");
     // What the program's page asks for next leads nowhere.
     await tab.evaluate(() => (location.href = "/next"));
-    await sees(tab, "There is no such port. It was closed, or it is not yours.");
+    await sees(tab, "There is no such port. Its address was removed, or it is not yours.");
     check(tab.url() === `${SERVICE}/port`, tab.url());
     check(heard.length === 1, `the program was asked for ${heard.at(-1).url}`);
     check(looks() === 3, `the ports were looked up ${looks()} times`);
@@ -142,6 +142,7 @@ const TESTS = {
     await input.press("Enter");
     await sees(row(page, 4000), "Nothing listens there now.");
     check((await input.inputValue()) === "", "the number is still there");
+    await shootAll(page, "nothing-listens", 960);
     const [tab] = await Promise.all([
       context.waitForEvent("page"),
       row(page, 4000).getByRole("link", { name: "Open, port 4000" }).click(),
@@ -179,18 +180,18 @@ const TESTS = {
     await page.evaluate(() => {
       const find = (name) => [...document.querySelectorAll("details.ports button")].find((one) => one.ariaLabel?.startsWith(name));
       new MutationObserver((_, seen) => {
-        if (!find("Close")) return;
+        if (!find("Remove address")) return;
         seen.disconnect();
-        find("Close").click();
+        find("Remove address").click();
       }).observe(document.querySelector("details.ports ul"), { childList: true, subtree: true });
       [...document.querySelectorAll("details.ports button")].find((one) => one.textContent === "Look again").click();
     });
     await sees(page, "That click came too soon, so nothing was done.");
     await pause(500);
-    check((await count("ports")) === 2, "it is closed");
+    check((await count("ports")) === 2, "its address is gone");
   },
 
-  async an_address_is_closed_while_its_system_is_away({ context, create, api, address }) {
+  async an_address_is_removed_while_its_system_is_away({ context, create, api, address }) {
     await program(3000, app);
     const box = await create("box");
     await address(box, 3000);
@@ -203,8 +204,8 @@ const TESTS = {
     await shootAll(page, "away", 960);
     const tab = await open(context, `${await row(page, 3000).getByText(/^https:/).textContent()}/`);
     await sees(tab, "the system is not connected");
-    await press(page, "Close, port 3000");
-    await sees(page, "Port 3000 is closed.");
+    await press(page, "Remove address, port 3000");
+    await sees(page, "Port 3000 has no address any more.");
     await sees(page, "No port has an address.");
     check((await count("ports")) === 0, "it is still open");
   },
@@ -287,7 +288,7 @@ const TESTS = {
       const site = await elsewhere("localhost", () => `<a href="${link}">Look at this</a>`);
       const page = await open(context, site.origin);
       await page.getByRole("link").click();
-      await sees(page, "There is no such port. It was closed, or it is not yours.");
+      await sees(page, "There is no such port. Its address was removed, or it is not yours.");
       await page.close();
       site.stop();
     }
@@ -585,7 +586,7 @@ const TESTS = {
     const at = await address(box, 3000);
     await api("DELETE", `/api/systems/${box}/ports/3000`);
     const page = await open(context, `${at}/reset?token=not-for-others`);
-    await sees(page, "There is no such port. It was closed, or it is not yours.");
+    await sees(page, "There is no such port. Its address was removed, or it is not yours.");
     const left = () => page.evaluate(() => JSON.stringify(sessionStorage));
     check((await left()) === "{}", await left());
 
@@ -968,10 +969,10 @@ const TESTS = {
     }
     await page.emulateMedia({ colorScheme: "light" });
     await page.setViewportSize({ width: 320, height: 700 });
-    // Closing one that is there no more is no error.
+    // Removing one that is there no more is no error.
     await api("DELETE", `/api/systems/${box}/ports/60000`);
-    await press(page, "Close, port 60000");
-    await sees(page, "Port 60000 is closed.");
+    await press(page, "Remove address, port 60000");
+    await sees(page, "Port 60000 has no address any more.");
     // And the page on the way.
     const tab = await open(context, `${SERVICE}/port`);
     await tab.setViewportSize({ width: 320, height: 700 });
@@ -1024,8 +1025,8 @@ const TESTS = {
     await shootAll(page, "forbidden", 960);
     check((await row(page, 3000).getByRole("link").count()) === 0, "it can be opened");
     check((await page.getByRole("button", { name: /^(Give it an address|Copy address)/ }).count()) === 0, "it is offered");
-    await press(page, "Close, port 3000");
-    await sees(page, "Port 3000 is closed.");
+    await press(page, "Remove address, port 3000");
+    await sees(page, "Port 3000 has no address any more.");
     check((await count("ports")) === 0, "it is still open");
   },
 };

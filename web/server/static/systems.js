@@ -296,7 +296,7 @@ function addSystem(place, first, heading = null, asked = null) {
     progress.ariaLabel = `${isRebuilding ? "Rebuilding" : "Creating"} ${system.name}`;
     setText(hint, isCreating ? describeTime(system.created_at) : advice(system, !heading));
 
-    // Also of one that is away, or to close them one would have to wait for it.
+    // Also of one that is away, or to remove an address one would have to wait for it.
     if (ports) ports.hidden = ["creating", "deleting", "failed"].includes(system.state);
 
     // Before it is hidden, which takes the focus from it at once.

@@ -1490,14 +1490,15 @@ speaks of them.
 
 **To open a program of yours**, start it on your system, go to **Systems** and open **Ports** at that system. It
 lists the ports on which something listens. "Give it an address" makes an address for one, "Open" shows it in a
-new tab, and "Copy address" takes it along to another device of yours, where you sign in once more. "Close" takes the
-address away for good. You can also type the number of a port on which nothing listens yet. The list is looked up when
+new tab, and "Copy address" takes it along to another device of yours, where you sign in once more. "Remove address"
+takes the address away for good: it leads nowhere from then on, and the port gets another one if you give it one again.
+The program goes on. You can also type the number of a port on which nothing listens yet. The list is looked up when
 you open it and with "Look again".
 
 - **Only you can open it.** Whoever else follows the link is told that there is no such port.
 - If you are signed out, the page offers "Sign in" and then goes on to where you wanted to go. In other tabs it goes on
   as soon as you look at them.
-- While the system is stopped or away, its addresses stay in the list, and you can close them.
+- While the system is stopped or away, its addresses stay in the list, and you can remove them.
 - An admin, or you in the settings, can turn web ports off. Then "Ports" says so.
 - **A program inside a Docker container is not seen**, also with `-p 3000:3000`: that opens the port on the machine
   around your terminals. Start the container with `docker run --network container:workspace` and without `-p`, or
@@ -1509,11 +1510,11 @@ you open it and with "Look again".
 
 What listens on a port of a system, such as a dev server, gets an address with a random name, such as
 `https://NAME.triple-c.example.com`. Only the owner of the system can open it, while they are signed in here.
-A system can have 20 of them. The name stays until the port is closed, also when the system is started anew,
-and is never used again. Closing it, signing out, and stopping, disconnecting or deleting the system end the
+A system can have 20 of them. The name stays until the address is removed, also when the system is started anew,
+and is never used again. Removing it, signing out, and stopping, disconnecting or deleting the system end the
 use of it, within 10 seconds at most. So do 12 hours in which you have not used Triple-C itself: what a page at a
-port asks for does not count as use. An admin sees in the activity log that somebody opened, entered or closed
-a port, and which, and cannot open it. [The setting](#settings-for-claude-code) `web_ports` turns them off.
+port asks for does not count as use. An admin sees in the activity log that somebody gave a port an address
+(`open_port`), entered it or removed the address (`close_port`), and which port, and cannot open it. [The setting](#settings-for-claude-code) `web_ports` turns them off.
 
 The program sees requests as from a browser on the same system: to `localhost`, with its port. It can listen on
 `127.0.0.1` or `::1`. WebSockets, uploads, downloads and server-sent events work, and redirects to `localhost`
@@ -2251,7 +2252,7 @@ allow them.
 3. `mem_limit` can go back to `2g`.
 
 The service still remembers the addresses. If you set the same name again, they are the same as before; with
-another name they are the same below that one, and the old links stay dead. People close those they do not want
+another name they are the same below that one, and the old links stay dead. People remove those they do not want
 under "Ports" while it is on. To go back to an *older version* of the service, see the end of
 [Web ports](#web-ports).
 

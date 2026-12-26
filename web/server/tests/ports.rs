@@ -103,7 +103,7 @@ async fn a_system_has_20_ports_at_most() {
     let refused = all
         .iter()
         .find(|reply| reply.status == StatusCode::CONFLICT);
-    assert!(refused.unwrap().text().contains("close one first"));
+    assert!(refused.unwrap().text().contains("remove one of them first"));
     // What is there already is still found, and one that goes makes room.
     let open = (3000..3025).find(|port| all[usize::from(port - 3000)].status.is_success());
     let open = open.unwrap();

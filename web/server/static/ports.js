@@ -9,7 +9,7 @@ const LONGEST_LISTING = 25 * 1000;
 
 const ABOUT_PORTS = [
   "A program that listens on a port of this system, such as a dev server, can be opened in your browser. Give its port an address first.",
-  "Only you can open it, while you are signed in here. Pages at the address stop working when you close it here, sign out, or have not used Triple-C itself for 12 hours. After you sign in again, the address is still there, unless you have closed it.",
+  "Only you can open it, while you are signed in here. Pages at the address stop working when you remove it here, sign out, or have not used Triple-C itself for 12 hours. After you sign in again, the address is still there, unless you have removed it.",
 ];
 // What makes a program in a container listen where the system does.
 const FOR_DOCKER = [
@@ -127,7 +127,7 @@ function addPorts(place, { id, name }) {
       link.ariaLabel = `Open, port ${port}`;
       addAction("Copy address", () => copy(address, said));
     }
-    addAction("Close", (button) => close(button, port));
+    addAction("Remove address", (button) => remove(button, port));
   };
 
   // To what somebody goes on with, unless they are somewhere else by now.
@@ -164,14 +164,14 @@ function addPorts(place, { id, name }) {
     return true;
   };
 
-  const close = async (button, port) => {
+  const remove = async (button, port) => {
     if (isTooSoon(button, drawnAt)) return;
     done.textContent = "";
     const isDone = await once(
       button,
-      "Closing",
+      "Removing address",
       problem,
-      `Port ${port} was not closed`,
+      `The address of port ${port} was not removed`,
       async () => {
         const answer = await change("DELETE", `${path}/${port}`).catch((error) => {
           // In another tab, just now.
@@ -184,7 +184,7 @@ function addPorts(place, { id, name }) {
       showWhy,
     );
     if (!isDone || listing !== mine) return;
-    done.textContent = `Port ${port} is closed.`;
+    done.textContent = `Port ${port} has no address any more.`;
     goTo(port);
   };
 

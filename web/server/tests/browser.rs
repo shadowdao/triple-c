@@ -489,7 +489,7 @@ macro_rules! at_ports {
 
 // With ports of systems, and what programs there do: see `e2e/page/ports.mjs`.
 at_ports! {
-    a_port_gets_an_address_opens_and_closes
+    a_port_gets_an_address_opens_and_loses_it
     a_port_that_nothing_listens_on_can_be_opened
     a_late_list_and_a_quick_click_change_nothing
     a_page_that_was_to_be_loaded_ahead_is_whole
@@ -499,7 +499,7 @@ at_ports! {
     another_port_in_the_same_tab_takes_the_place_of_the_first
     nothing_stays_of_a_port_that_is_not_there
     going_back_to_the_way_to_a_port_goes_on
-    an_address_is_closed_while_its_system_is_away
+    an_address_is_removed_while_its_system_is_away
     a_page_comes_back_after_signing_in_again
     ten_tabs_of_one_port_come_back
     somebody_elses_link_gives_nothing_away

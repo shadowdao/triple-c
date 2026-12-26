@@ -112,7 +112,7 @@
       // Nothing comes of it any more, and the path may have a secret of the program's.
       keep(WAITING, null);
       forget(name);
-      say("There is no such port. It was closed, or it is not yours.", "If you need it again, open Ports at your system and give it an address. That is a new one.");
+      say("There is no such port. Its address was removed, or it is not yours.", "If you need it again, open Ports at your system and give it an address. That is a new one.");
       return addLink("Show my systems", "/terminal", "button primary");
     }
     if (status === 403 && error) {
