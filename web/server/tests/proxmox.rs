@@ -2131,8 +2131,12 @@ async fn a_rollback_and_a_deletion_wait_for_each_other() {
             false => proxmox.drop_snapshot(&owned, &one, Force::No).await,
         };
         assert_eq!(setup.done(second.unwrap()).await, end);
-        drop(first);
+        first.unwrap();
     }
+    // With `force` it does not wait.
+    assert_eq!(setup.lock(), None);
+    let forced = setup.drop_snapshot(1, Force::NeverComplete).await;
+    assert_eq!(forced, TaskState::Ok);
 }
 
 /// Also if the settings of now are the same.
