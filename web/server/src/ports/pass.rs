@@ -36,7 +36,7 @@ use crate::agent::{AgentClient, AgentError, ChannelEnd};
 use crate::auth::session::is_secure;
 use crate::client_address;
 use crate::error::ApiError;
-use crate::hosts::{sealed, PortName};
+use crate::hosts::{is_ahead_of_a_click, sealed, PortName};
 use crate::hub::{PortRequestRoom, PortRoom};
 use crate::memory::NoPlace;
 use crate::routes::ONLY_HTTPS;
@@ -226,6 +226,9 @@ impl From<AgentError> for Problem {
 
 /// Whatever is the service's own at this address.
 async fn way_in(state: &AppState, name: &PortName, request: Request) -> Result<Response, ApiError> {
+    if is_ahead_of_a_click(request.headers()) {
+        return Err(ApiError::Forbidden);
+    }
     let is_get = matches!(*request.method(), Method::GET | Method::HEAD);
     let script = [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")];
     match request.uri().path() {

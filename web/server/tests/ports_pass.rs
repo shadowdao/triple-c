@@ -622,6 +622,24 @@ fn only_a_click_leads_in_from_elsewhere() {
         let asker = rules::is_allowed_from(method, &headers(&pairs), ORIGIN);
         assert_eq!(asker, expected, "{method} {pairs:?}");
     }
+    // Before anybody has clicked. The first is what a browser sends for a page elsewhere.
+    for (site, expected) in [
+        ("none", Elsewhere),
+        ("same-site", Elsewhere),
+        ("", Elsewhere),
+        ("same-origin", Allowed),
+    ] {
+        for purpose in ["prefetch", "prefetch;prerender"] {
+            let mut pairs = vec![
+                ("sec-purpose", purpose),
+                ("sec-fetch-mode", "navigate"),
+                ("sec-fetch-dest", "document"),
+            ];
+            pairs.extend((!site.is_empty()).then_some(("sec-fetch-site", site)));
+            let asker = rules::is_allowed_from(&get, &headers(&pairs), ORIGIN);
+            assert_eq!(asker, expected, "{pairs:?}");
+        }
+    }
     let two = headers(&[SAME, ("sec-fetch-site", "cross-site")]);
     assert_eq!(rules::is_allowed_from(&get, &two, ORIGIN), Elsewhere);
     // For a WebSocket nothing but the origin counts: Chromium says nothing else.
@@ -648,6 +666,35 @@ fn only_a_click_leads_in_from_elsewhere() {
         ("origin", ORIGIN),
     ]);
     assert_eq!(rules::is_allowed_from(&get, &two, ORIGIN), Elsewhere);
+}
+
+/// The way in changes something too: it hands out cookies.
+#[tokio::test]
+async fn nobody_is_led_in_ahead_of_a_click() {
+    let site = Site::new().await;
+    site.fake.listen(false, 3000, OK);
+    let ahead = [
+        ("sec-purpose", "prefetch;prerender"),
+        ("sec-fetch-site", "none"),
+        ("sec-fetch-dest", "document"),
+    ];
+    let stranger = site.world.browser();
+    for path in ["/", "/.triple-c/open", "/.triple-c/enter"] {
+        for browser in [&site.browser, &stranger] {
+            let sent = browser.sends(Method::GET, &site.name, path, &ahead, "");
+            let reply = soon(sent).await;
+            assert_eq!(reply.status, StatusCode::FORBIDDEN, "{path}");
+            assert!(!reply.headers.contains_key(header::SET_COOKIE), "{path}");
+            assert_eq!(reply.headers[header::CACHE_CONTROL], "no-store");
+        }
+    }
+    assert!(site
+        .fake
+        .tmux()
+        .called
+        .iter()
+        .all(|call| !call.contains("GET")));
+    site.finish().await;
 }
 
 #[tokio::test]

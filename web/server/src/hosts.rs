@@ -231,6 +231,15 @@ fn host_in(given: &[u8]) -> Option<String> {
     (is_host && is_port).then(|| host.to_ascii_lowercase())
 }
 
+/// Whether a browser sends this before anybody has clicked, because a page asked it to or
+/// because it guesses where somebody is going. A page beside the service can so have the
+/// service, or another port, asked with the cookies of whoever looks at it, and
+/// `Sec-Fetch-Site` says "none" then, as if they had typed the address. No page can leave
+/// this header out. A browser that is refused asks again once somebody does go there.
+pub(crate) fn is_ahead_of_a_click(headers: &HeaderMap) -> bool {
+    headers.contains_key("sec-purpose")
+}
+
 /// Whether a request will take one of the places for ports that its owner has, for
 /// [`crate::serve::Limits::known`]: a page asks for hundreds of files at once. That lets
 /// nobody in.

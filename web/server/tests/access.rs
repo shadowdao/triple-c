@@ -1214,6 +1214,33 @@ async fn another_site_cannot_ask_with_a_session() {
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
 }
 
+/// Any page can have a browser do that with the session, and "none" is all it says of who
+/// wanted it.
+#[tokio::test]
+async fn nothing_is_done_ahead_of_a_click() {
+    let pool = PgPool::connect_lazy("postgres://127.0.0.1/none").unwrap();
+    pool.close().await;
+    let router = router(common::state(pool));
+    let cookie = format!("{COOKIE}={}", "a".repeat(43));
+    let mut paths: Vec<_> = table().iter().map(|route| any_url(route.path)).collect();
+    paths.push("/no-such-page".into());
+    for path in &paths {
+        for purpose in ["prefetch", "prefetch;prerender"] {
+            let headers = [
+                ("cookie", &*cookie),
+                ("sec-purpose", purpose),
+                ("sec-fetch-site", "none"),
+                ("sec-fetch-mode", "navigate"),
+                ("sec-fetch-dest", "document"),
+            ];
+            let reply = send(&router, request(Method::GET, path, &headers)).await;
+            assert_eq!(reply.status, StatusCode::FORBIDDEN, "{path} {purpose}");
+            assert_eq!(reply.headers["cache-control"], "no-store", "{path}");
+            assert!(!reply.headers.contains_key("set-cookie"), "{path}");
+        }
+    }
+}
+
 /// Links from elsewhere, the way back from the provider, programs, and what has a more
 /// exact check already.
 #[tokio::test]

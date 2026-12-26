@@ -68,6 +68,14 @@ const secretsOf = (way) =>
   entered(way).flatMap(({ body, text }) => [JSON.parse(body).asked, ...(/#([^/]+)/.exec(text)?.slice(1) ?? [])]);
 const signInAgain = (page) => page.getByRole("link", { name: "Sign in", exact: true });
 
+// Has the browser load `url` before anybody goes there.
+const loadAhead = ([kind, url]) => {
+  const rules = document.createElement("script");
+  rules.type = "speculationrules";
+  rules.textContent = JSON.stringify({ [kind]: [{ urls: [url], eagerness: "immediate" }] });
+  document.head.append(rules);
+};
+
 const TESTS = {
   async a_port_gets_an_address_opens_and_closes({ way, context, create }) {
     const heard = await program(3000, app);
@@ -385,6 +393,38 @@ const TESTS = {
     check(!holds(await page.evaluate(() => JSON.stringify(sessionStorage))), "the tab still has it");
   },
 
+  // It is refused, and somebody who then goes there gets the whole page all the same.
+  async a_page_that_was_to_be_loaded_ahead_is_whole({ way, context, create, address }) {
+    const heard = await program(3000, app);
+    const at = await address(await create("box"), 3000);
+    const page = await open(context, `${at}/.triple-c/open`);
+    await isIn(page);
+    for (const kind of ["prefetch", "prerender"]) {
+      for (const url of [`${at}/next?${kind}`, `${SERVICE}/terminal?${kind}`]) {
+        await page.goto(`${at}/`);
+        way.asked.length = heard.length = 0;
+        await page.evaluate(loadAhead, [kind, url]);
+        await page.evaluate((href) => {
+          const link = Object.assign(document.createElement("a"), { href, textContent: "Go there" });
+          document.body.append(link);
+        }, url);
+        const { host, pathname, search } = new URL(url);
+        const came = () => way.asked.filter((asked) => asked.host === host && asked.path === pathname + search && asked.status);
+        await until(`${kind} of ${url} is answered`, () => came().length === 1);
+        check(came()[0].status === 403 && heard.length === 0, `${kind} of ${url}: ${came()[0].status}`);
+        await page.getByRole("link", { name: "Go there" }).click();
+        if (url.startsWith(at)) await sees(page, `It was asked for /next?${kind}`);
+        else {
+          await sees(page, "box");
+          await until("it knows who she is", async () => (await page.locator("#who").textContent()) !== "");
+        }
+        check(came().length === 2 && came()[1].status === 200, JSON.stringify(came().map(({ status }) => status)));
+        const failed = way.asked.filter(({ path, status }) => path.startsWith("/api/") && status >= 400);
+        check(failed.length === 0, JSON.stringify(failed.map(({ path, status }) => [path, status])));
+      }
+    }
+  },
+
   // Each row of the table in the design: by what is answered, and by what is there afterwards.
   async a_hostile_neighbour_gets_nowhere({ way, context, create, address }) {
     const plants = (domain) => [
@@ -583,6 +623,32 @@ const TESTS = {
     ]);
     check(came.length === 3, `${came.length} came`);
     areRefused("a sign-in", came, 403);
+
+    // What a browser loads because a page says that somebody will go there. It looks as if
+    // they had typed the address.
+    const ahead = second.length;
+    for (const kind of ["prefetch", "prerender"]) {
+      way.asked.length = 0;
+      const urls = ["/api/notes/export", "/api/me", "/auth/sign-in", "/auth/callback", "/terminal", "/port", "/healthz"]
+        .map((path) => `${SERVICE}${path}?${kind}`)
+        .concat(["/data", "/.triple-c/open", "/.triple-c/enter"].map((path) => `${other}${path}?${kind}`));
+      // One after the other: a browser does only so many of them at once.
+      for (const url of urls) {
+        await page.evaluate(loadAhead, [kind, url]);
+        const { host, pathname, search } = new URL(url);
+        const isIt = (asked) => asked.host === host && asked.path === pathname + search && asked.status;
+        await until(`${kind} of ${url} is answered`, () => way.asked.some(isIt));
+        for (const { status, headers } of way.asked.filter(isIt)) {
+          check(headers["sec-fetch-site"] === "none", `${kind} of ${url} says that it is ${headers["sec-fetch-site"]}`);
+          check(status === 403, `${kind} of ${url} was answered with ${status}`);
+        }
+      }
+      const withCookie = way.asked.filter(({ headers }) => /__Host-tcw(-port)?=/.test(headers.cookie ?? ""));
+      check(withCookie.length >= urls.length, `${kind}: only ${withCookie.length} came with a cookie`);
+      check(way.asked.length === urls.length, `${kind}: ${way.asked.map(({ path }) => path)}`);
+      await isAsBefore(kind);
+    }
+    check(second.length === ahead, "the other program was asked");
 
     // A service worker of its own, or of the service.
     const registered = await page.evaluate(async (addresses) => {

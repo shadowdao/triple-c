@@ -248,7 +248,8 @@ fn asks_for_websocket(headers: &HeaderMap) -> bool {
 /// they say here.
 fn is_from_elsewhere(headers: &HeaderMap) -> bool {
     let mut sites = headers.get_all("sec-fetch-site").iter();
-    // "none" is an address that somebody typed or has kept.
+    // "none" is an address that somebody typed or has kept, or one that is loaded ahead,
+    // which is refused before.
     sites.any(|site| site != "same-origin" && site != "none")
 }
 

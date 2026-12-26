@@ -17,6 +17,7 @@ use crate::auth::session::is_secure;
 use crate::auth::{guard, Access, Area, Rule};
 use crate::client_address;
 use crate::error::ApiError;
+use crate::hosts;
 use crate::serve::Peer;
 use crate::AppState;
 
@@ -1189,6 +1190,9 @@ pub fn router_from(state: AppState, routes: Vec<Route>) -> Router {
         // Outside the access check: nothing is done with a request that
         // crossed the network in the clear.
         .layer(middleware::from_fn_with_state(state.clone(), https_only))
+        // Every path, also pages and what needs no session: a page that is shown later would
+        // else have asked for its data too early, and been refused that.
+        .layer(middleware::from_fn(not_ahead_of_a_click))
         // Last, so that it covers the fallback and refused requests too.
         .layer(middleware::from_fn_with_state(is_https, security_headers))
         .with_state(state)
@@ -1250,6 +1254,14 @@ async fn security_headers(State(is_https): State<bool>, request: Request, next: 
         mcp::finish(&mut response);
     }
     response
+}
+
+async fn not_ahead_of_a_click(request: Request, next: Next) -> Response {
+    if !hosts::is_ahead_of_a_click(request.headers()) {
+        return next.run(request).await;
+    }
+    let not_kept = [(header::CACHE_CONTROL, "no-store")];
+    (not_kept, ApiError::Forbidden).into_response()
 }
 
 /// Sends what came over plain HTTP to the public URL. The health check is answered all

@@ -10,6 +10,7 @@ use url::{Host, Url};
 
 use super::HeldBack;
 use crate::auth::session;
+use crate::hosts::is_ahead_of_a_click;
 
 /// The longest path that is kept on the way in.
 const LONGEST: usize = 2048;
@@ -90,6 +91,12 @@ pub enum Asker {
 /// Whether the browser may ask for this, by what it says of who made it ask. Of what comes
 /// from another address, also that of another port, only a link that leads here is.
 pub fn is_allowed_from(method: &Method, headers: &HeaderMap, own_origin: &str) -> Asker {
+    // The program's own pages may load files ahead, but "none" can be any page then.
+    let is_own_page =
+        only(headers, SITE).is_ok_and(|site| site.is_some_and(|s| s == "same-origin"));
+    if is_ahead_of_a_click(headers) && !is_own_page {
+        return Asker::Elsewhere;
+    }
     let origin = match only(headers, header::ORIGIN.as_str()) {
         Ok(origin) => origin,
         Err(()) => return Asker::Elsewhere,
