@@ -603,6 +603,8 @@ pub enum ChannelEnd {
     Unreached,
     /// It was closed, by whichever side.
     Closed,
+    /// The way to the program broke off. It may have had more to say.
+    BrokenOff,
 }
 
 impl Channel {
@@ -655,7 +657,9 @@ impl Channel {
                     (Some(Ok(Message::Ping(_) | Message::Pong(_) | Message::Frame(_))), _) => {
                         continue
                     }
-                    (Some(Ok(Message::Close(_)) | Err(_)) | None, _) => return ChannelEnd::Closed,
+                    (Some(Ok(Message::Close(_))), _) => return ChannelEnd::Closed,
+                    // The agent always says so when a program has hung up.
+                    (Some(Err(_)) | None, _) => return ChannelEnd::BrokenOff,
                 };
                 is_reached |= !data.is_empty();
                 if taken.write_all(&data).await.is_err() {

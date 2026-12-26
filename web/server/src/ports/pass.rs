@@ -9,7 +9,7 @@
 
 use std::future::{pending, Future};
 use std::pin::{pin, Pin};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{ready, Context, Poll};
 use std::time::Duration;
@@ -328,6 +328,7 @@ async fn pass(
         answer,
         work,
         clock,
+        is_broken,
         room: stream_room,
     } = reached;
     let (mut head, body) = answer.into_parts();
@@ -346,6 +347,9 @@ async fn pass(
         true if status != StatusCode::NO_CONTENT => rules::length_without_body(&head.headers),
         _ => None,
     };
+    // Nothing but the end of the connection says that such a body is whole.
+    let ends_with_connection =
+        body.size_hint().exact().is_none() && !head.headers.contains_key(header::TRANSFER_ENCODING);
     let answers = std::mem::take(&mut head.headers);
     let is_upgrade = is_the_websocket(&answers);
     let mut headers = rules::to_browser(answers, &origin, admitted.number, kind.as_deref());
@@ -424,6 +428,7 @@ async fn pass(
     });
     let body = FromProgram {
         body,
+        is_broken: ends_with_connection.then_some(is_broken),
         clock,
         _keeper: Keeper(keeper.abort_handle()),
         _room: room,
@@ -599,6 +604,8 @@ struct Reached {
     /// Moves the bytes, and ends with the connection to the program.
     work: Work,
     clock: Clock,
+    /// Set before the answer ends because the way to the program broke off.
+    is_broken: Arc<AtomicBool>,
     room: PortRoom,
 }
 
@@ -659,8 +666,16 @@ async fn call(
         .handshake(TokioIo::new(near))
         .await;
     let (mut sender, connection) = handshake.map_err(|_| Problem::unreadable())?;
+    let is_broken = Arc::new(AtomicBool::new(false));
+    let broken = is_broken.clone();
     let mut work: Work = Box::pin(async move {
-        let (end, _) = tokio::join!(channel.join(far), connection.with_upgrades());
+        let joined = async {
+            let end = channel.join(far).await;
+            // Before hyper is asked again, which then sees the end.
+            broken.store(end == ChannelEnd::BrokenOff, Ordering::SeqCst);
+            end
+        };
+        let (end, _) = tokio::join!(joined, connection.with_upgrades());
         end
     });
     let clock = Clock::new();
@@ -693,6 +708,7 @@ async fn call(
                 answer,
                 work,
                 clock,
+                is_broken,
                 room,
             }));
         }
@@ -795,6 +811,8 @@ impl HttpBody for Pieces {
 /// The body of an answer, on its way to the browser.
 struct FromProgram {
     body: Incoming,
+    /// Whether the way to the program broke off, if the body cannot tell.
+    is_broken: Option<Arc<AtomicBool>>,
     clock: Clock,
     _keeper: Keeper,
     _room: Option<Room>,
@@ -802,15 +820,23 @@ struct FromProgram {
 
 impl HttpBody for FromProgram {
     type Data = Bytes;
-    type Error = hyper::Error;
+    type Error = axum::Error;
 
     fn poll_frame(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
-    ) -> Poll<Option<Result<Frame<Bytes>, hyper::Error>>> {
+    ) -> Poll<Option<Result<Frame<Bytes>, axum::Error>>> {
         let piece = ready!(Pin::new(&mut self.body).poll_frame(cx));
         self.clock.begin_anew();
-        Poll::Ready(only_data(piece))
+        let is_broken = |is: Arc<AtomicBool>| is.load(Ordering::SeqCst);
+        if piece.is_none() && self.is_broken.take().is_some_and(is_broken) {
+            // Or a browser takes the half for the whole, and keeps it.
+            let error = axum::Error::new("the way to the program broke off");
+            return Poll::Ready(Some(Err(error)));
+        }
+        Poll::Ready(only_data(
+            piece.map(|piece| piece.map_err(axum::Error::new)),
+        ))
     }
 
     fn is_end_stream(&self) -> bool {

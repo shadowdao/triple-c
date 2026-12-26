@@ -25,6 +25,7 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{client_async, WebSocketStream};
 use tower::ServiceExt;
+use triple_c_mux::{drive_connector, drive_service, Timing};
 use triple_c_web::hosts::PortName;
 use triple_c_web::hub::Registration;
 use triple_c_web::ports::rules::{self, Asker, Refused};
@@ -1117,6 +1118,50 @@ async fn an_answer_on_its_way_ends_with_the_right() {
         soon(async { while body.frame().await.unwrap().is_ok() {} }).await;
     }
     until(|| site.fake.gone.load(SeqCst) == 2).await;
+    site.finish().await;
+}
+
+/// Only the end of the connection says that such an answer is whole.
+#[tokio::test]
+async fn an_answer_without_a_length_is_not_whole_if_the_system_goes_away() {
+    let mut site = Site::new().await;
+    let go_on = Arc::new(Notify::new());
+    let may_end = go_on.clone();
+    let program = talk(move |mut stream| {
+        let may_end = may_end.clone();
+        async move {
+            head(&mut stream).await;
+            let answer = b"HTTP/1.1 200 OK\r\nETag: \"1\"\r\n\r\npart";
+            stream.write_all(answer).await.unwrap();
+            may_end.notified().await;
+        }
+    });
+    runs(&site.fake, 3000, program);
+    let (near, far) = tokio::io::duplex(64 * 1024);
+    let (opener, driver) = drive_service(near, Timing::default());
+    let driver = tokio::spawn(driver);
+    let agent = site.fake.agent();
+    let connector = drive_connector(far, Timing::default(), move |stream| agent(stream));
+    let connector = tokio::spawn(connector);
+    site.machine = None;
+    site.machine = Some(site.world.connects_to(opener));
+    // The program hangs up, and then the system is cut off.
+    for is_whole in [true, false] {
+        let answer = site.streams(Method::GET, "/", Body::empty()).await;
+        assert_eq!(answer.status(), StatusCode::OK);
+        let mut body = answer.into_body();
+        let first = soon(body.frame()).await.unwrap().unwrap();
+        assert_eq!(first.into_data().unwrap(), "part");
+        match is_whole {
+            true => go_on.notify_one(),
+            false => connector.abort(),
+        }
+        match soon(body.frame()).await {
+            None => assert!(is_whole, "it looks whole"),
+            Some(end) => assert!(end.is_err() && !is_whole, "{end:?}"),
+        }
+    }
+    let _ = soon(driver).await;
     site.finish().await;
 }
 
