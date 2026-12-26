@@ -78,17 +78,6 @@ async fn the_last_migrations_keep_what_there_is_in_either_order() {
     }
 }
 
-/// The SQL of the README that takes back migration 22.
-fn before_bedrock() -> String {
-    let readme = concat!(env!("CARGO_MANIFEST_DIR"), "/../README.md");
-    let readme = std::fs::read_to_string(readme).unwrap();
-    let begin = "save this as `before-bedrock.sql`:\n\n```sql\n";
-    let (_, sql) = readme
-        .split_once(begin)
-        .expect("the README has no such SQL");
-    sql.split_once("```").unwrap().0.into()
-}
-
 /// On one connection, which may be left in a transaction that has failed.
 async fn run(pool: &sqlx::PgPool, sql: &str) -> Result<(), sqlx::Error> {
     let mut connection = pool.acquire().await.unwrap().detach();
@@ -113,7 +102,7 @@ const FOR_BEDROCK: &str = "
 
 #[tokio::test]
 async fn bedrock_can_be_taken_back() {
-    let sql = &before_bedrock();
+    let sql = &common::before_bedrock();
     assert!(sql.contains("version = 22;"));
     let pool = common::test_db().await;
     run(&pool, BEFORE_BEDROCK).await.unwrap();
