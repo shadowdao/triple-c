@@ -7,9 +7,13 @@ FROM python:3.11-slim
 # CVE-2026-13346) and setuptools sdist/legacy-wheel path issues
 # (CVE-2026-59890, GHSA-xmj3-9gf7-h52w). Upgrade them first, so the installs
 # below also run under a patched pip.
+#
+# faster-whisper and the engine below it have versions, or what is in the image
+# would depend on the build's cache.
 RUN pip install --no-cache-dir --upgrade "pip>=26.2" "setuptools>=84.1" \
     && pip install --no-cache-dir \
-    faster-whisper \
+    faster-whisper==1.2.1 \
+    ctranslate2==4.8.5 \
     fastapi \
     uvicorn[standard] \
     python-multipart

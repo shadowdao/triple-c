@@ -21,6 +21,7 @@ on:
 env:
   REGISTRY: repo.anhonesthost.net
   IMAGE_NAME: cybercovellc/triple-c/triple-c-stt
+  TEST_NAME: triple-c-stt-test-${{ gitea.run_id }}
 
 jobs:
   build-stt-container:
@@ -87,6 +88,24 @@ jobs:
             echo "ghcr.io/shadowdao/triple-c-stt:$SHA"
             echo "EOF"
           } >> "$GITHUB_OUTPUT"
+
+      # In the image itself, on this machine's architecture. No model is fetched.
+      - name: Test the server
+        run: |
+          set -euo pipefail
+          # A release from before has none.
+          [ -f stt-container/test_server.py ] || exit 0
+          docker build -t "$TEST_NAME" ./stt-container
+          docker create --name "$TEST_NAME" "$TEST_NAME" \
+            timeout 300 python -m unittest -v app.test_server
+          docker cp ./stt-container/test_server.py "$TEST_NAME":/app/
+          docker start -a "$TEST_NAME"
+
+      - name: Remove what was tested
+        if: always()
+        run: |
+          docker rm -f "$TEST_NAME" || true
+          docker rmi -f "$TEST_NAME" || true
 
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v3
