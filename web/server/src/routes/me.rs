@@ -11,19 +11,22 @@ use serde_json::json;
 use crate::activity::{self, Entry, Outcome};
 use crate::auth::{self, session, CurrentUser};
 use crate::error::ApiError;
-use crate::{users, AppState};
+use crate::{notes, users, AppState};
 
 pub async fn show(
     State(state): State<AppState>,
     user: CurrentUser,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let email = users::email(&state.pool, user.id).await?;
+    let proposals = notes::page::waiting(&state.pool, user.id).await?;
     Ok(Json(json!({
         "id": user.id,
         "label": user.label,
         "email": email,
         "is_admin": user.is_admin,
         "groups": user.groups,
+        // Notes that agents want to have published.
+        "proposals": proposals,
         // For the page, which knows the browser.
         "extension": {
             "chromium": state.config.extension_chromium_url,

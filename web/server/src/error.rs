@@ -41,6 +41,17 @@ pub enum ApiError {
     Internal(anyhow::Error),
 }
 
+impl ApiError {
+    /// Somebody else was faster, and what the change was made from is no more.
+    pub(crate) fn changed() -> ApiError {
+        ApiError::Conflict(
+            "this was changed meanwhile, in another window or by somebody else, so nothing was \
+             done; look at it again first"
+                .into(),
+        )
+    }
+}
+
 impl From<anyhow::Error> for ApiError {
     fn from(cause: anyhow::Error) -> ApiError {
         if is_deadlock(&cause) {

@@ -139,6 +139,13 @@ pub async fn delete(
             "this team still has {backends} backend{plural}"
         )));
     }
+    let notes = teams::notes(&mut tx, id).await?;
+    if notes > 0 {
+        let plural = if notes == 1 { "" } else { "s" };
+        return Err(ApiError::Conflict(format!(
+            "this team still has {notes} note{plural}, deleted ones included"
+        )));
+    }
     teams::delete(&mut tx, id).await?;
     let entry = entry(admin, "delete_team", &team, values(&team));
     activity::record(&mut tx, entry).await?;

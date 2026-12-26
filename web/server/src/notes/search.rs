@@ -122,13 +122,13 @@ const PUNCTUATION: &str = r##"!"#$%&'()*+,-./:;<=>?@[\]^_`{|}~"##;
 
 /// The words with spaces for ASCII's punctuation, which `notes.search` has none of, and
 /// for what the database would not take.
-fn apart(words: &str) -> String {
+pub(super) fn apart(words: &str) -> String {
     let is_between = |c: char| c.is_control() || PUNCTUATION.contains(c);
     words.replace(is_between, " ")
 }
 
 /// A piece of `text` around the first of `words`, or its beginning.
-fn excerpt(text: &str, words: &[String]) -> String {
+pub(super) fn excerpt(text: &str, words: &[String]) -> String {
     let chars: Vec<char> = text.chars().collect();
     if chars.len() <= EXCERPT {
         return text.into();

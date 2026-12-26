@@ -330,11 +330,7 @@ fn version_of_set_up(set_up: &SetUp) -> String {
 pub(super) fn check_version(given: &str, now: &str) -> Result<(), ApiError> {
     match given == now {
         true => Ok(()),
-        false => Err(ApiError::Conflict(
-            "this was changed meanwhile, in another window or by somebody else, so nothing was \
-             done; look at it again first"
-                .into(),
-        )),
+        false => Err(ApiError::changed()),
     }
 }
 

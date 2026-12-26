@@ -31,6 +31,7 @@ mod limit;
 mod limits;
 mod mcp;
 mod me;
+mod notes;
 mod page;
 mod platforms;
 mod receive;
@@ -63,7 +64,7 @@ pub const SECRET_BODY: usize = (6 * 64 + 16) * 1024;
 
 /// The body limit of a route that reads a set-up script, of up to 32 KiB before
 /// JSON makes six times that of it, and up to 20 repositories. Also of one that
-/// reads settings, with instructions of the same length.
+/// reads settings, with instructions of the same length, or a note, which has half of it.
 pub const SET_UP_BODY: usize = (6 * 32 + 64) * 1024;
 
 /// One method on one path.
@@ -403,6 +404,113 @@ pub fn table() -> Vec<Route> {
                 delete(teams::delete),
             )
         },
+        route(
+            Method::GET,
+            "/api/notes",
+            Access::SignedIn,
+            get(notes::list),
+        ),
+        Route {
+            body_limit: SET_UP_BODY,
+            ..route(
+                Method::POST,
+                "/api/notes",
+                Access::SignedIn,
+                post(notes::create),
+            )
+        },
+        route(
+            Method::GET,
+            "/api/notes/export",
+            Access::SignedIn,
+            get(notes::export),
+        ),
+        route(
+            Method::GET,
+            "/api/notes/numbers",
+            Access::SignedIn,
+            get(notes::numbers),
+        ),
+        Route {
+            object: true,
+            ..route(
+                Method::GET,
+                "/api/notes/{id}",
+                Access::SignedIn,
+                get(notes::show),
+            )
+        },
+        Route {
+            object: true,
+            body_limit: SET_UP_BODY,
+            ..route(
+                Method::PUT,
+                "/api/notes/{id}",
+                Access::SignedIn,
+                put(notes::update),
+            )
+        },
+        Route {
+            object: true,
+            ..route(
+                Method::DELETE,
+                "/api/notes/{id}",
+                Access::SignedIn,
+                delete(notes::delete),
+            )
+        },
+        Route {
+            object: true,
+            ..route(
+                Method::GET,
+                "/api/notes/{id}/versions",
+                Access::SignedIn,
+                get(notes::versions),
+            )
+        },
+        Route {
+            object: true,
+            ..route(
+                Method::POST,
+                "/api/notes/{id}/restore",
+                Access::SignedIn,
+                post(notes::restore),
+            )
+        },
+        Route {
+            object: true,
+            ..route(
+                Method::POST,
+                "/api/notes/{id}/publish",
+                Access::SignedIn,
+                post(notes::publish),
+            )
+        },
+        Route {
+            object: true,
+            ..route(
+                Method::POST,
+                "/api/notes/{id}/decline",
+                Access::SignedIn,
+                post(notes::decline),
+            )
+        },
+        Route {
+            object: true,
+            ..route(
+                Method::DELETE,
+                "/api/notes/{id}/for-good",
+                Access::SignedIn,
+                delete(notes::delete_for_good),
+            )
+        },
+        // In no area: a token that manages teams must not delete what people wrote.
+        route(
+            Method::DELETE,
+            "/api/teams/{id}/notes",
+            Access::Admin,
+            delete(notes::delete_all),
+        ),
         Route {
             area: Some(Area::Secrets),
             ..route(

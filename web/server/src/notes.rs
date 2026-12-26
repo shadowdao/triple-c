@@ -22,6 +22,8 @@ use crate::secrets::SHARED_FOR;
 use crate::teams::{is_member, may_share};
 
 mod history;
+pub(crate) mod numbers;
+pub(crate) mod page;
 pub mod project;
 mod room;
 mod search;
@@ -35,7 +37,10 @@ pub(crate) use start::{give, VARIABLE};
 pub use text::MAX_TEXT;
 
 /// What the notes of one person may take, with old versions and deleted ones.
-const ROOM: i64 = 20 * 1024 * 1024;
+const ROOM: i64 = 20 * MIB;
+/// The same for a team.
+const TEAM_ROOM: i64 = 100 * MIB;
+const MIB: i64 = 1024 * 1024;
 /// What each note and each version counts beside its title and text.
 const COST: i32 = 512;
 /// How many proposals of one person can wait.
@@ -242,14 +247,43 @@ async fn row(
     .context("cannot read a note")
 }
 
-/// Until `tx` ends, nobody else changes any of this person's own notes. So whoever
-/// comes second sees what the first one did, and their sum and titles stay right.
-async fn hold(tx: &mut Transaction<'_, Postgres>, user: Uuid) -> Result<()> {
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('notes:' || $1::text, 0))")
-        .bind(user)
+/// Whose notes they are.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Owner {
+    Person(Uuid),
+    Team(Uuid),
+}
+
+impl Owner {
+    /// For `user_id = … OR team_id = …`: one of them is null, which is equal to nothing.
+    fn ids(self) -> (Option<Uuid>, Option<Uuid>) {
+        match self {
+            Owner::Person(id) => (Some(id), None),
+            Owner::Team(id) => (None, Some(id)),
+        }
+    }
+
+    fn room(self) -> i64 {
+        match self {
+            Owner::Person(_) => ROOM,
+            Owner::Team(_) => TEAM_ROOM,
+        }
+    }
+}
+
+/// Until `tx` ends, nobody else changes any of the owner's notes. So whoever comes
+/// second sees what the first one did, and sums and titles stay right. Whoever needs two
+/// owners holds the person first.
+async fn hold(tx: &mut Transaction<'_, Postgres>, owner: Owner) -> Result<()> {
+    let key = match owner {
+        Owner::Person(id) => format!("notes:{id}"),
+        Owner::Team(id) => format!("notes of team:{id}"),
+    };
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(key)
         .execute(&mut **tx)
         .await
-        .context("cannot hold the notes of a user")?;
+        .context("cannot hold somebody's notes")?;
     Ok(())
 }
 
@@ -260,7 +294,7 @@ async fn own(
     id: Uuid,
     now: DateTime<Utc>,
 ) -> Result<Row, Refused> {
-    hold(tx, author.user).await?;
+    hold(tx, Owner::Person(author.user)).await?;
     match row(tx, author.user, id, now).await? {
         Some(row) if row.user_id == Some(author.user) => Ok(row),
         Some(_) => because(
@@ -288,8 +322,16 @@ pub async fn add(
     let text = text::text(text).map_err(Refused::Because)?;
     let project = project.map(project::label).transpose();
     let project = project.map_err(Refused::Because)?;
-    hold(tx, author.user).await?;
-    if let Some(id) = titled(tx, author.user, project.as_deref(), &title, None).await? {
+    hold(tx, Owner::Person(author.user)).await?;
+    if let Some(id) = titled(
+        tx,
+        Owner::Person(author.user),
+        project.as_deref(),
+        &title,
+        None,
+    )
+    .await?
+    {
         let there = row(tx, author.user, id, now).await?;
         return match there {
             Some(row) if row.title == title && row.text == text => Ok(Done {
@@ -299,7 +341,7 @@ pub async fn add(
             _ => because(taken(id)),
         };
     }
-    let before = size(tx, author.user).await?;
+    let before = size(tx, Owner::Person(author.user)).await?;
     let id = Uuid::new_v4();
     let agent = author.agent;
     sqlx::query(
@@ -386,10 +428,10 @@ pub async fn change(
         return Err(Refused::Changed(Box::new(row.into())));
     }
     let project = row.project.as_deref();
-    if let Some(other) = titled(tx, author.user, project, &title, Some(id)).await? {
+    if let Some(other) = titled(tx, Owner::Person(author.user), project, &title, Some(id)).await? {
         return because(taken(other));
     }
-    let before = size(tx, author.user).await?;
+    let before = size(tx, Owner::Person(author.user)).await?;
     let agent = author.agent;
     // Whether this is one more of the changes that the same terminal just made.
     let same_agent = agent.is_some() && agent.map(|agent| agent.terminal.0) == row.terminal;
@@ -591,22 +633,25 @@ async fn done(
     }
 }
 
-/// Which of a person's notes about this project has the title already.
+/// Which of the owner's notes about this project has the title already.
 async fn titled(
     tx: &mut Transaction<'_, Postgres>,
-    user: Uuid,
+    owner: Owner,
     project: Option<&str>,
     title: &str,
     but: Option<Uuid>,
 ) -> Result<Option<Uuid>> {
+    let (user, team) = owner.ids();
     sqlx::query_scalar(
-        "SELECT id FROM notes WHERE user_id = $1 AND project IS NOT DISTINCT FROM $2
+        "SELECT id FROM notes WHERE (user_id = $1 OR team_id = $5)
+             AND project IS NOT DISTINCT FROM $2
              AND lower(title) = lower($3) AND deleted_at IS NULL AND id IS DISTINCT FROM $4",
     )
     .bind(user)
     .bind(project)
     .bind(title)
     .bind(but)
+    .bind(team)
     .fetch_optional(&mut **tx)
     .await
     .context("cannot look for a title")
@@ -637,36 +682,47 @@ fn replaced(text: &str, old: &str, new: &str) -> Result<String, &'static str> {
     Ok([&text[..first], new, &text[first + old.len()..]].concat())
 }
 
-/// How much the notes of a person take, with old versions and deleted ones.
-async fn size(tx: &mut Transaction<'_, Postgres>, user: Uuid) -> Result<i64> {
+/// How much the owner's notes take, with old versions and deleted ones.
+async fn size(tx: &mut Transaction<'_, Postgres>, owner: Owner) -> Result<i64> {
+    let (user, team) = owner.ids();
     sqlx::query_scalar(
         "SELECT coalesce(sum(octet_length(title) + octet_length(text) + $2), 0)::bigint FROM (
-             SELECT title, text FROM notes WHERE user_id = $1
+             SELECT title, text FROM notes WHERE user_id = $1 OR team_id = $3
              UNION ALL
              SELECT v.title, v.text FROM note_versions v JOIN notes n ON n.id = v.note_id
-             WHERE n.user_id = $1
+             WHERE n.user_id = $1 OR n.team_id = $3
          ) t",
     )
     .bind(user)
     .bind(COST)
+    .bind(team)
     .fetch_one(&mut **tx)
     .await
-    .context("cannot measure the notes of a user")
+    .context("cannot measure somebody's notes")
 }
 
-/// Refuses a change that takes more than there is, unless it took more before.
+/// Whether they take more than they may, and more than the `before` of this change.
+async fn is_too_much(
+    tx: &mut Transaction<'_, Postgres>,
+    owner: Owner,
+    before: i64,
+) -> Result<bool> {
+    let after = size(tx, owner).await?;
+    Ok(after > owner.room() && after > before)
+}
+
+/// Refuses an agent's change that takes more than there is, unless it took more before.
 async fn check_size(
     tx: &mut Transaction<'_, Postgres>,
     user: Uuid,
     before: i64,
 ) -> Result<(), Refused> {
-    let after = size(tx, user).await?;
-    if after > ROOM && after > before {
+    if is_too_much(tx, Owner::Person(user), before).await? {
         return because(format!(
             "There is no room for this: the notes of your person can take {} MiB, with old \
              versions and deleted ones. Tell them: on the Memory page they can delete some for \
              good.",
-            ROOM / (1024 * 1024)
+            ROOM / MIB
         ));
     }
     Ok(())
