@@ -98,6 +98,7 @@ A role cannot call `GetFederationToken`, and handing out the service's own crede
 
 - **The last ones are kept in memory for each terminal** and given again while they are good for 30 more minutes and the backend's row is still the same (`version`). Otherwise a loop with 60 `aws` calls would use up what a person may ask for, and stop all their terminals. The ones from the test at opening are kept as well.
 - **If a terminal asks again within a minute of an answer, it gets new ones**, but only if those that are kept are older than a minute: Claude Code asks at once after Bedrock has refused them, for example because they were blocked in AWS. So a terminal causes at most one request to STS a minute, however often it asks.
+- If AWS cannot be reached then, or the person has asked too often, it gets the kept ones once more: they may still be good. If AWS says no, it does not.
 - 120 requests a minute for one terminal, answered from memory or not, and 60 requests to STS a minute for one person.
 - They are kept nowhere else, never written down, and gone when the service restarts. Sealing them in memory would gain nothing, since the key would lie beside them.
 
@@ -107,17 +108,33 @@ The answer:
 {"AccessKeyId": "…", "SecretAccessKey": "…", "Token": "…", "SessionToken": "…", "Expiration": "2026-12-26T13:00:00Z"}
 ```
 
-**The command** is always the same text, since everybody on the system can read arguments. It takes address and proof from the environment, passes the proof to `curl` through a pipe, **collects the whole answer and looks at its form before it prints anything**, and otherwise prints credentials that AWS does not know. `curl` is in the image. The tries again bridge a restart of the service.
+**The command** is always the same text, since everybody on the system can read arguments. It takes address and proof from the environment and passes the proof to `curl` through a pipe. **Each try is collected on its own and looked at before anything is printed.** What is printed is always one whole object, and the command always ends well: if there are no credentials, it prints some that AWS does not know. `curl` is in the image. The tries again bridge a restart of the service.
 
 ```sh
-c=$(printf 'Authorization: %s' "$AWS_CONTAINER_AUTHORIZATION_TOKEN" | curl -qsf --max-time 20 --retry 4 --retry-connrefused --retry-max-time 45 -H @- "$AWS_CONTAINER_CREDENTIALS_FULL_URI") && case $c in '{"AccessKeyId"'*'}') printf %s "$c";; *) false;; esac || printf '{"AccessKeyId":"NOACCESSNOACCESS","SecretAccessKey":"none","SessionToken":"none"}'
+for t in 0 1 2 4 8; do sleep $t; c=$(printf 'Authorization: %s' "$AWS_CONTAINER_AUTHORIZATION_TOKEN" | curl -qsf --max-time 20 -w ' %{http_code}' -H @- "$AWS_CONTAINER_CREDENTIALS_FULL_URI"); case $?$c in '0{'*'{'*) ;; '0{"AccessKeyId":"'*'"} 200') printf %s "${c% 200}"; exit;; '22 40'[13]) break;; 28*) [ $t = 0 ] || break;; esac; done; printf '{"AccessKeyId":"NOACCESSNOACCESS","SecretAccessKey":"none","SessionToken":"none"}'
 ```
 
-The service writes `AccessKeyId` first and no space before the colon.
+The service writes `AccessKeyId` first, and no spaces. 401 and 403 end it at once; 429, 503 and whatever is no whole answer are tried again, 5 times in 15 seconds, and a second try that takes 20 seconds is the last. So it takes less than two minutes, whatever happens.
+
+**Printing nothing, or a failure code, would be wrong**: Claude Code then takes whatever key it finds. *Tried* with Claude Code 2.1.346 and `curl` 8.18.0 of the image, without a network, against a stand-in for this service and for Bedrock, with an invented key of the person in `~/.aws`:
+
+| The command | Bedrock gets requests signed with |
+| --- | --- |
+| Prints ours, exit 0 | ours |
+| Prints nothing, exit 0 or 1 | **the person's key** |
+| Prints credentials that AWS does not know, exit 1 | **the person's key** |
+| Prints half an answer and then those, exit 0 | **the person's key** |
+| Prints credentials that AWS does not know, exit 0 | those, so nobody's |
+| The first form of this command, if a try stalls and the next is good: it printed one and a half answers | **the person's key**, then ours |
+| This one in the same case, also after 503 twice | ours |
+| This one, if the service cuts, stalls, sends half, two or a web page, or 401, 403, 429, 503 | credentials that AWS does not know |
+| Takes 100 seconds and then prints ours | ours |
+
+`tests/aws_command.rs` runs it in a real `sh`. What is left: if Claude Code could not run it at all, or gave it up, it might use the person's key as well. It waits for 100 seconds at least (*tried*).
 
 **In the terminal's environment:** `CLAUDE_CODE_USE_BEDROCK`, `AWS_REGION`, the five model variables, `AWS_CONTAINER_CREDENTIALS_FULL_URI`, `AWS_CONTAINER_AUTHORIZATION_TOKEN`.
 
-**In `env` of our `--settings`, for a Claude terminal:** the same but for the proof, which is secret; and as empty texts every name that could lead elsewhere: the rest of the withheld names of section 6, `AWS_ENDPOINT_URL`, `AWS_ENDPOINT_URL_BEDROCK`, `AWS_ENDPOINT_URL_BEDROCK_RUNTIME`, and the names that all backends withhold. An empty text counts as not set (*tried*). They are merged with the options of the user that are in `env` already; no name is in both.
+**In `env` of our `--settings`, for a Claude terminal:** the same but for the proof, which is secret; and as empty texts every name that could lead elsewhere: the rest of the withheld names of section 6 but two, `AWS_ENDPOINT_URL`, `AWS_ENDPOINT_URL_BEDROCK`, `AWS_ENDPOINT_URL_BEDROCK_RUNTIME`, and the names that all backends withhold. An empty text counts as not set (*tried*). **The two are `AWS_CONTAINER_CREDENTIALS_RELATIVE_URI` and `AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE`**: for the AWS CLI 2.43.7 an empty one is there, and it then finds no credentials (*tried*; the empty `AWS_ENDPOINT_URL…` do it no harm). They are withheld from secrets all the same, and Claude Code itself does not look at them, since it has the command. They are merged with the options of the user that are in `env` already; no name is in both.
 
 - The proof is not in it, so a project can replace it. Then the service refuses, and nothing goes elsewhere.
 - This is against settings that a repository brings along, not against root. A repository that the user trusts can run hooks, which can read the proof.
@@ -139,7 +156,7 @@ A session policy goes along with every request, built from the backend's row at 
 - The same two on foundation models in any region, **only if the request came through one of these profiles** (`bedrock:InferenceProfileArn`). Bedrock [checks the model in each region](https://docs.aws.amazon.com/bedrock/latest/userguide/geographic-cross-region-inference.html) a profile may lead to. The condition saves us a list of regions, which AWS changes.
 - For a plain model ID: that model in that region.
 - `bedrock:ListInferenceProfiles`, which Claude Code asks at its start. It shows names only.
-- `bedrock:CountTokens`, for `/context`. On all models, not only the chosen ones (mine): it takes a foundation model and no profile, so the condition above could never hold; it is free and answers with a number.
+- `bedrock:CountTokens`, for `/context`. On all foundation models in the region, not only the chosen ones (mine): it takes a foundation model and no profile, so the condition above could never hold; it is free and answers with a number.
 
 Not in it: subscribing to a model in the AWS Marketplace, which [Claude Code's example policy](https://code.claude.com/docs/en/amazon-bedrock#iam-configuration) has. It makes a contract for the account, and somebody with rights there does it once. Until then a new model answers "no access".
 
@@ -205,7 +222,7 @@ It is kept in memory until 5 minutes before its end. EKS and `AssumeRoleWithWebI
 
 **Ways out.** The service needs `sts.REGION.amazonaws.com:443` for the region of each backend; a [private endpoint](https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_sts_vpc_endpoint_create.html) with private DNS works under the same name. Systems need `bedrock-runtime.REGION.amazonaws.com` and `bedrock.REGION.amazonaws.com`, both on 443, and the address of this service. The firewall on Proxmox lets public addresses through. If a private endpoint is used from there, its network has to be in the platform's `allowed`. A Bedrock endpoint under another name is not supported.
 
-**Limits.** 4 requests to STS at a time, 5 seconds each and 15 for all of it with the wait for a place, a second try only if there was no answer or a 5xx. Answers up to 64 KiB. (4 and not 8, and fewer kept ones: an installation without addresses for ports has to do with the 2 GiB it has, and of these 3.7 MiB were left. What a request to STS takes is counted with the answer of the request that needs it, which is small.) Requests of terminals have the limits of section 3, and an `AgentLimit` of their own for wrong proofs. Credentials of 400 terminals are kept at most, 4 KiB each; the oldest make room, and larger ones are not kept. No database connection is held while STS is asked: there are only five.
+**Limits.** 4 requests to STS at a time, of which 2 can be for one person, 2 for one backend, and one for both together: a region that does not answer holds each place for some seconds. Who the service itself is, is asked before there is a place, and that there is no answer is remembered for 10 seconds, so a role alone without an identity is refused at once. If AWS does not know that identity any more, since its role was replaced, it is asked for again, once. 5 seconds each and 15 for all of it with the wait for a place, a second try only if there was no answer or a 5xx. Answers up to 64 KiB. (4 and not 8, and fewer kept ones: an installation without addresses for ports has to do with the 2 GiB it has, and of these 3.7 MiB were left. What a request to STS takes is counted with the answer of the request that needs it, which is small.) Requests of terminals have the limits of section 3, and an `AgentLimit` of their own for wrong proofs. Credentials of 400 terminals are kept at most, and 1600 KiB of them; the oldest make room. So large ones are kept too, of fewer terminals. 32 requests of terminals are worked on at once, 8 of one person's, and one of each terminal. No database connection is held while STS is asked: there are only five.
 
 ## 9. Errors in words
 
