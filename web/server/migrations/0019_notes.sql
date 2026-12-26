@@ -48,7 +48,9 @@ CREATE INDEX notes_user ON notes (user_id);
 CREATE INDEX notes_by_user ON notes (by_user);
 CREATE INDEX notes_published_by ON notes (published_by);
 CREATE INDEX notes_proposed_for ON notes (proposed_for);
-CREATE INDEX notes_search ON notes USING gin (search);
+-- Without the list of entries that wait to be put in, which each search has to read as a
+-- whole: that made searches some 200 ms slower while notes were written.
+CREATE INDEX notes_search ON notes USING gin (search) WITH (fastupdate = off);
 
 -- What a note said before.
 CREATE TABLE note_versions (

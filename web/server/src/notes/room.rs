@@ -125,10 +125,12 @@ async fn begin_with(
         .context("cannot begin with the notes")
         .map_err(busy_or)?;
     // One process for each: more would take what others need, and the shared memory that
-    // a container has.
+    // a container has. And a plan for what is asked: one for whatever could be asked makes
+    // a search many times slower, and a connection that has taken to it keeps it.
     sqlx::query(
         "SELECT set_config('statement_timeout', $1, true),
-             set_config('max_parallel_workers_per_gather', '0', true)",
+             set_config('max_parallel_workers_per_gather', '0', true),
+             set_config('plan_cache_mode', 'force_custom_plan', true)",
     )
     .bind(most)
     .execute(&mut *tx)

@@ -795,6 +795,45 @@ async fn a_deleted_note_that_comes_back_is_a_new_beginning_for_its_agent() {
     office.finish().await;
 }
 
+/// A plan for whatever could be asked reads all that there is, and a list of new entries
+/// that wait is read by each search: both made searches many times slower.
+#[tokio::test]
+async fn searches_stay_quick_however_often_and_while_notes_are_written() {
+    let office = Office::new().await;
+    office
+        .agent(office.ann)
+        .await
+        .write("Build", "needle")
+        .await;
+    let page = office.page(office.ann).await;
+    for _ in 0..40 {
+        assert_eq!(ids(&list(&page, "words=needle").await).len(), 1);
+    }
+    // Each one that the service can have, or one of them could be missed.
+    let mut all = Vec::new();
+    for _ in 0..office.pool.options().get_max_connections() {
+        all.push(office.pool.acquire().await.unwrap());
+    }
+    let (mut own, mut general) = (0, 0);
+    for connection in &mut all {
+        let (a, b): (i64, i64) = sqlx::query_as(
+            "SELECT coalesce(sum(custom_plans), 0)::bigint, coalesce(sum(generic_plans), 0)::bigint
+             FROM pg_prepared_statements WHERE statement LIKE '%n.search @@%'
+                 AND statement NOT LIKE '%pg_prepared_statements%'",
+        )
+        .fetch_one(&mut **connection)
+        .await
+        .unwrap();
+        (own, general) = (own + a, general + b);
+    }
+    assert_eq!((own, general), (40, 0));
+    drop(all);
+    let options = "SELECT count(*) FROM pg_class WHERE oid = 'notes_search'::regclass
+                       AND 'fastupdate=off' = ANY(reloptions)";
+    assert_eq!(count(&office.pool, options).await, 1);
+    office.finish().await;
+}
+
 /// Else one person could keep the database busy for all, with nothing of their own.
 #[tokio::test]
 async fn an_export_costs_what_its_reader_can_read_and_not_what_there_is() {
