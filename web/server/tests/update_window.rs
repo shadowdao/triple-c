@@ -142,6 +142,12 @@ async fn a_window_across_midnight_belongs_to_the_day_it_begins() {
     assert!(seen(&db, saturday, "2027-03-28T03:00:00Z", until)
         .await
         .is_empty());
+    // In Nuuk the clock jumps from 23:00 to midnight: Saturday's turn begins on Sunday.
+    let nuuk = window(&db, SATURDAY, "23:30", 60, "America/Nuuk").await;
+    assert_eq!(
+        seen(&db, nuuk, "2027-03-28T02:00:00Z", until).await,
+        ["03-28 01:30 / 03-28 02:30"]
+    );
     let sunday = window(&db, SUNDAY, "23:00", 720, "UTC").await;
     assert_eq!(
         seen(&db, sunday, "2027-03-29T10:59:00Z", "2027-03-30T00:00:00Z").await,

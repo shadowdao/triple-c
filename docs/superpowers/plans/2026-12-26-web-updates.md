@@ -214,11 +214,14 @@ DELETE FROM _sqlx_migrations WHERE version = 25;
 ```rust
 // updates/window.rs. No table: works on values, and on the database only for its time zones.
 pub struct Window { pub days: Days, pub starts: NaiveTime, pub minutes: u16, pub zone: Zone }
-pub struct Rule { pub windows: Vec<Window>, pub at_start: bool, pub from: From } // From: Enforced | Own | Group | Everybody
+pub struct Row { pub window: Window, pub enforced: bool, pub at_start: bool }
+pub struct Rule { pub windows: Vec<Window>, pub at_start: bool, pub from: From } // From: Enforced | Own | Everybody; Group with task 11
 pub struct Turn { pub starts_at: DateTime<Utc>, pub ends_at: DateTime<Utc> }
 pub fn which(everybody: &Row, own: Option<&Row>) -> Rule;   // task 11 adds groups, and From::Group
+/// Those that are not over at `from` and begin before `until`.
 pub async fn turns(db, windows: &[Window], from: DateTime<Utc>, until: DateTime<Utc>) -> Result<Vec<Turn>>;
 /// The last turn that begins within seven days of the first putting-off.
+/// Never the turn in which it is put off; without one, the next. Of the turns that are not over now.
 pub fn last_turn(put_off_since: DateTime<Utc>, turns: &[Turn]) -> Option<&Turn>;
 
 // updates/facts.rs
@@ -360,7 +363,7 @@ On a VM made for this from today's template, with nothing of anybody's in it. `p
 
 **`way` to `again` decide about everything: if one of them fails, 6–15 stop and the design is looked at again.** If a cut fails, the kit goes back to its builder. If `kernel` or `broken-kernel` fails, the part about kernels is taken out, and the spec says "rebuild". Times go into the spec; addresses and names go nowhere.
 
-### 2. [ ] Windows — *now*
+### 2. [x] Windows — *now*
 
 **Files:** `web/server/src/updates.rs`, `src/updates/window.rs` (new), `src/lib.rs` (one line), `tests/update_window.rs` (new).
 
@@ -370,7 +373,7 @@ On a VM made for this from today's template, with nothing of anybody's in it. `p
 - `an_enforced_one_wins`: everybody's and one's own, enforced and not. Groups come with task 11.
 - `the_last_turn_is_within_seven_days`: nightly, weekly, and one a day later than allowed. `with_no_turn_left_the_next_one_is_the_last`: put off, then off for 10 days.
 
-### 3. [ ] Facts — *now, after 1 and 2*
+### 3. [x] Facts — *now, after 1 and 2*
 
 **Files:** `src/updates/facts.rs`, `tests/update_facts.rs` (new). The kit's tests get one that writes an example of each answer to `web/server/tests/fixtures/kit/`; this task reads them, so the two cannot drift apart.
 
