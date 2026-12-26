@@ -608,6 +608,7 @@ function showPart() {
   if (part.startsWith("new-backend=")) return showBackend({ key: part.slice("new-backend=".length) });
   if (part === "settings") return showMySettings();
   if (isPartWithVariables(part)) return showMyVariables(part);
+  if (isPartWithNotes(part)) return showMyNotes(part);
   if (part.startsWith("terminal=")) return showTerminal(part);
   if (part === "new") return showCreation();
   if (part.startsWith("system=")) return showSettings(part.slice("system=".length));
@@ -686,6 +687,7 @@ const canRun =
   typeof addBackendChoice === "function" &&
   typeof addModeChoice === "function" &&
   typeof showMyVariables === "function" &&
+  typeof showMyNotes === "function" &&
   typeof askForAddress === "function" &&
   typeof addOverview === "function" &&
   typeof addDevice === "function" &&

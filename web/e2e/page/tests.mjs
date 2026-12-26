@@ -411,6 +411,18 @@ const reads = (place, text) =>
   until(`"${text}" is there`, async () => (await place.innerText()).replaceAll(/\s+/g, " ").includes(text));
 const secretCalled = async (api, name) => (await api("GET", "/api/secrets")).find((one) => one.name === name);
 
+// Of the shared memory.
+const proposal = (page, title) => page.getByRole("article", { name: title, exact: true });
+const noteRow = (page, title) => page.locator(".notes .row", { has: linkTo(page, title) });
+const titlesOf = async (page) => String(await page.locator(".notes .row .title").allTextContents());
+const finds = (page, ...titles) => until(`these are found: ${titles}`, async () => (await titlesOf(page)) === String(titles));
+const notesOf = async (api, query = "") => (await api("GET", `/api/notes?${query}`)).notes;
+const noteCalled = async (api, title, query) => (await notesOf(api, query)).find((one) => one.title === title);
+const openNote = async (page, title) => {
+  await linkTo(page, title).click();
+  await isAt(page, title);
+};
+
 // Stands in for the push service of the browser's maker, which no test may ask.
 // What a browser has is kept as the browser would, for all tabs.
 const withPushService = async (context, permission = "granted") => {
@@ -1822,7 +1834,7 @@ const TESTS = {
     check((await nameField(page).inputValue()) === "next", "the page was reloaded by itself");
 
     // Each of them can be missing.
-    for (const name of ["/xterm.js", "/xterm-addon-fit.js", "/shell.js", "/terminal.js", "/manage.js", "/backends.js", "/sign-in.js", "/systems.js"]) {
+    for (const name of ["/xterm.js", "/xterm-addon-fit.js", "/shell.js", "/terminal.js", "/manage.js", "/backends.js", "/memory.js", "/sign-in.js", "/systems.js"]) {
       way.meddle = ({ path }) => (path === name ? { status: 503 } : undefined);
       const broken = await open();
       await broken.waitForLoadState();
@@ -2536,7 +2548,7 @@ const TESTS = {
     check((await asks(page, 5)).length === 5, "it does not go on for somebody who is there");
 
     // Each of its scripts can be missing.
-    for (const name of ["/shell.js", "/terminal.js", "/manage.js", "/backends.js", "/admin.js"]) {
+    for (const name of ["/shell.js", "/terminal.js", "/manage.js", "/backends.js", "/memory.js", "/admin.js"]) {
       way.meddle = ({ path }) => (path === name ? { status: 503 } : undefined);
       const broken = await openAsAdmin(world);
       await broken.waitForLoadState();
@@ -5147,6 +5159,297 @@ const TESTS = {
     await choiceOf(page, /^Their values/).check();
     await sees(page, "1 variable understood.");
     await fitsIn(page, 390);
+  },
+
+  async a_proposal_is_read_before_it_is_published_or_not({ way, open, api }) {
+    const page = await open();
+    // Nobody looks into the menu for them.
+    await reads(page.locator("#account summary"), "3 proposals for a team");
+    await page.locator("#account summary").click();
+    await linkTo(page, "Memory (3 proposals)").click();
+    await isAt(page, "Memory");
+    const release = proposal(page, "Release");
+    await reads(release, "Then push to production.");
+    await reads(release, "Written by an agent of yours in box-");
+    await reads(release, "Dev has a note with this title already. If you publish this one, it takes the place of that text:");
+    const texts = (kind) => release.locator(`.difference ${kind} .what`).allTextContents();
+    check(String(await texts("del")) === "Then push to staging.", `out: ${await texts("del")}`);
+    check(String(await texts("ins")) === "Then push to production.", `in: ${await texts("ins")}`);
+    check((await release.locator("ins .unheard").textContent()) === "In: ", "it is only a colour");
+    const database = proposal(page, "Database");
+    await reads(database, "If you publish it, Dev gets a new note with exactly this title and text.");
+    await reads(database, "the name of the folder, folder:shop, stays with you.");
+    await reads(database, "Everybody in Dev can read it then, and so can their agents.");
+
+    // A click that was meant for what was there before.
+    await setInFront(page, false);
+    await setInFront(page, true);
+    await button(database, "Publish for Dev").click({ isAtOnce: true });
+    await sees(page, TOO_SOON);
+    check(changes(way).length === 0, `it was done: ${changes(way)}`);
+
+    // Once, however often it is clicked.
+    await isRead(page);
+    await pause(600);
+    way.meddle = ({ method }) => (method === "POST" ? 500 : undefined);
+    const publish = button(database, "Publish for Dev");
+    const where = await middleOf(publish);
+    await page.mouse.dblclick(where.x, where.y);
+    await sees(page, "Published for Dev.");
+    way.meddle = () => undefined;
+    await until("it is gone from here", async () => (await database.count()) === 0);
+    check(changes(way).length === 1, `it was done: ${changes(way)}`);
+    const { id, project, team } = await noteCalled(api, "Database", "words=migrations");
+    check(team?.name === "Dev" && project === null, `it is of ${team?.name}, in ${project}`);
+    check((await api("GET", `/api/notes/${id}`)).text === "Migrations run by hand.", "it says something else");
+    await reads(page.locator("#account summary"), "2 proposals for a team");
+
+    await pause(600);
+    await button(release, "Publish for Dev").click();
+    await until("it is gone from here", async () => (await release.count()) === 0);
+    const releases = (await notesOf(api, "words=lamp")).filter((one) => one.title === "Release");
+    check(releases.length === 1 && releases[0].team?.name === "Dev", `there are ${releases.length}`);
+    check((await api("GET", `/api/notes/${releases[0].id}`)).text.includes("production"), "it is still the old one");
+
+    // By keyboard, and the note stays with whoever has it.
+    await pause(600);
+    const no = button(proposal(page, "Markup"), "Do not publish");
+    await no.focus();
+    await page.keyboard.press("Enter");
+    await sees(page, "Not published. The note stays your own.");
+    await until("there is none any more", async () => (await page.getByRole("article").count()) === 0);
+    check((await noteCalled(api, "Markup")).team === null, "it is not one's own any more");
+    check((await focused(page)) !== "BODY", "the focus is lost");
+    await until("the menu says so", async () => (await page.locator("#account .waiting").count()) === 0);
+  },
+
+  async a_proposal_that_was_changed_is_not_published_unread({ way, open, api }) {
+    const page = await open("#memory");
+    const database = proposal(page, "Database");
+    const { id, version, title } = await noteCalled(api, "Database");
+    await database.waitFor();
+    // An agent writes on, while somebody reads.
+    await api("PUT", `/api/notes/${id}`, { version, title, text: "Something else." });
+    // The page wants what it has drawn to be read.
+    await pause(600);
+    await button(database, "Publish for Dev").click();
+    await sees(page, "Nothing was done: this was changed meanwhile");
+    check((await notesOf(api, "words=else")).every(({ team }) => team === null), "it was published unread");
+    // What it says now is there to read, if it is still proposed.
+    await until("the old text is gone", async () => !(await page.locator(".proposals").innerText()).includes("Migrations run by hand."));
+
+    // So may the note of the team that it would take the place of.
+    const release = proposal(page, "Release");
+    const theirs = (await notesOf(api, "words=staging")).find(({ team }) => team);
+    await api("PUT", `/api/notes/${theirs.id}`, { version: theirs.version, title: "Release", text: "Corrected by Bob." });
+    await pause(600);
+    await button(release, "Publish for Dev").click();
+    await sees(page, "Nothing was done:");
+    await reads(release.locator(".difference"), "Out: Corrected by Bob.");
+    check((await api("GET", `/api/notes/${theirs.id}`)).text === "Corrected by Bob.", "it was replaced unread");
+
+    // Whoever is not in the team any more is told so.
+    way.meddle = ({ method, path }) =>
+      method === "GET" && path.startsWith("/api/notes/") ? (body) => body.replaceAll('"is_member":true', '"is_member":false') : undefined;
+    const other = await open("#memory");
+    await reads(proposal(other, "Markup"), "You are not in Dev now, so you cannot publish it there.");
+    check((await button(proposal(other, "Markup"), "Publish for Dev").count()) === 0, "it offers it all the same");
+    await button(proposal(other, "Markup"), "Do not publish").waitFor();
+  },
+
+  async notes_are_found_corrected_and_deleted({ open, api }) {
+    const page = await open("#memory");
+    await finds(page, "Release", "Markup", "Database", "Flaky test", "Printer", "Release");
+    await sees(page, "No password, key or token belongs in a note.");
+    const [search, whose, project] = [field(page, "Search"), listOf(page, "Whose"), listOf(page, "Project")];
+    check(!(await optionsOf(whose)).includes("Ops"), "it offers a team that one is not in");
+    await search.fill("tray");
+    await search.press("Enter");
+    await finds(page, "Printer");
+    await search.fill("...");
+    await button(page, "Search").click();
+    await sees(page, "The notes cannot be shown:");
+    await search.fill("");
+    await whose.selectOption("Dev");
+    await finds(page, "Release");
+    await whose.selectOption("Mine");
+    await project.selectOption("folder:shop");
+    await finds(page, "Database");
+    await project.selectOption("All");
+    await finds(page, "Release", "Markup", "Database", "Flaky test", "Printer");
+
+    // Corrected, and somebody else was faster once.
+    await openNote(page, "Printer");
+    await reads(page.locator("#systems"), "Your own note.");
+    await reads(page.locator("#systems"), "Written by an agent of yours in box-");
+    await sees(page, "There are none.");
+    await linkTo(page, "Change").click();
+    await isAt(page, "Change a note");
+    const { id } = await noteCalled(api, "Printer");
+    await api("PUT", `/api/notes/${id}`, { version: 1, title: "Printer", text: "The third tray." });
+    await field(page, "Text").fill("The first tray.");
+    await button(page, "Save note").click();
+    await sees(page, "Nothing was saved: it was changed meanwhile");
+    check((await field(page, "Text").inputValue()) === "The first tray.", "what was typed is gone");
+    await button(page, "Load what is saved").click();
+    await until("it is there", async () => (await field(page, "Text").inputValue()) === "The third tray.");
+    await field(page, "Text").fill("The first tray.");
+    await button(page, "Save note").click();
+    await isAt(page, "Printer");
+    await reads(page.locator("#systems"), "Written by you");
+
+    // What it said before, and back to it.
+    await button(page, "Version 1").click();
+    await reads(page.locator(".version", { hasText: "Version 1" }), "Out: The first tray.");
+    await reads(page.locator(".version", { hasText: "Version 1" }), "In: It needs the second tray.");
+    await button(page, "Bring this version back").click();
+    await until("it is back", async () => (await api("GET", `/api/notes/${id}`)).text === "It needs the second tray.");
+    await sees(page, "Version 4.");
+
+    // Deleted, brought back, and gone for good.
+    await button(page, "Delete").click();
+    await button(dialog(page), "Delete it").click();
+    await sees(page, "It was deleted ");
+    check((await noteCalled(api, "Printer")) === undefined, "it is still there");
+    await linkTo(page, "All notes").click();
+    await isAt(page, "Memory");
+    await page.getByRole("checkbox", { name: /^Deleted notes/ }).check();
+    await finds(page, "Printer");
+    await openNote(page, "Printer");
+    await button(page, "Bring it back").click();
+    await linkTo(page, "Change").waitFor();
+    check((await noteCalled(api, "Printer")) !== undefined, "it is not back");
+    await button(page, "Delete for good").click();
+    await reads(dialog(page), "It stays in backups of the database that were made before.");
+    check((await focused(page)) === "Cancel", `the focus is on ${await focused(page)}`);
+    await button(dialog(page), "Delete it for good").click();
+    await isAt(page, "Memory");
+    for (const query of ["", "deleted=yes"]) {
+      check((await noteCalled(api, "Printer", query)) === undefined, `it is still there: ${query}`);
+    }
+    await page.goto(`${page.url().split("#")[0]}#note=${id}`);
+    await sees(page, "This note is gone, or you cannot read it.");
+
+    // One that somebody writes.
+    await page.evaluate(() => (location.hash = "#new-note"));
+    await isAt(page, "New note");
+    await field(page, "Title").fill("Release");
+    await field(page, "Text").fill("x".repeat(16 * 1024 + 1));
+    await sees(page, "The text is too long: it takes 16385 bytes, and can take 16384.");
+    await field(page, "Text").fill("By hand.");
+    await listOf(page, "For").selectOption("Dev");
+    await button(page, "Add note").click();
+    await sees(page, "The note was not saved:");
+    await field(page, "Title").fill("Release by hand");
+    await button(page, "Add note").click();
+    await isAt(page, "Release by hand");
+    await reads(page.locator("#systems"), "A note of Dev.");
+    check((await noteCalled(api, "Release by hand")).team?.name === "Dev", "it is not the team's");
+  },
+
+  async what_a_note_says_is_only_text_and_hides_nothing({ way, open, api }) {
+    // The service takes none of these. The page has to be right without it.
+    const hides = "pay\u202eevil\u200b now\u2066 \u{e0041} 1\ufe0f\u20e3 \u{1f469}\u200d\u{1f4bb} \u0645\u06cc\u200c\u062e";
+    const shown = "payU+202EevilU+200B nowU+2066 U+E0041 1\ufe0f\u20e3 \u{1f469}\u200d\u{1f4bb} \u0645\u06cc\u200c\u062e";
+    const lies = (text) => JSON.stringify(text).slice(1, -1);
+    const odd = (body) => body.replaceAll("Run it alone.", lies(hides)).replaceAll("Flaky test", lies("Flaky\u202e test"));
+    way.meddle = ({ method, path }) => (method === "GET" && path.startsWith("/api/notes") ? odd : undefined);
+    const page = await open("#memory");
+    const markup = proposal(page, "Markup");
+    await reads(markup, "</script><img src=x onerror=alert(1)> <b>bold</b> https://example.com/");
+    await reads(page.locator(".notes"), shown);
+    const { id } = await noteCalled(api, "Flaky test");
+    check((await page.locator(".proposals :is(img, b, script, a), .notes :is(img, b, script)").count()) === 0, "it is markup");
+    const long = `${"w".repeat(200)}`;
+    await api("POST", "/api/notes", { title: long, text: `${"v".repeat(3000)}\n\u0634\u0628\u06a9\u0647 \u4e2d\u6587` });
+    for (const part of ["#memory", `#note=${id}`, `#note=${(await noteCalled(api, long)).id}`, "#new-note", `#change-note=${id}`]) {
+      await page.evaluate((hash) => (location.hash = hash), part);
+      await until(`${part} is there`, async () => (await page.locator("#status").textContent()) === "" && (await page.locator("#systems").textContent()) !== "");
+      if (part === `#note=${id}`) {
+        await reads(page.locator(".note-text"), shown);
+        check((await page.title()).startsWith("FlakyU+202E test"), await page.title());
+        check((await page.locator(".note-text").getAttribute("dir")) === "auto", "it has the direction of the page");
+      }
+      await isWithin(page, part, "body");
+      for (const width of [320, 390]) {
+        await page.setViewportSize({ width, height: 800 });
+        await fitsIn(page, width);
+      }
+    }
+  },
+
+  async all_notes_are_exported_in_one_file({ way, open, api }) {
+    for (let at = 0; at < 14; at += 1) {
+      await api("POST", "/api/notes", { title: `Note ${at}`, text: `${at} `.repeat(4000) });
+    }
+    const { id } = await noteCalled(api, "Printer");
+    await api("PUT", `/api/notes/${id}`, { version: 1, title: "Printer", text: "The third tray." });
+    const page = await open("#memory");
+    await button(page, "Export").waitFor();
+    // More than the service gives in a minute: the page waits.
+    let isFull = true;
+    way.meddle = ({ path }) => {
+      if (!path.startsWith("/api/notes/export")) return undefined;
+      // Small parts.
+      if (path.includes("?") && isFull) {
+        isFull = false;
+        return { status: 429, body: { error: "too many" } };
+      }
+      return (body) => {
+        const { notes, next } = JSON.parse(body);
+        const some = notes.slice(0, 5);
+        const last = some.at(-1);
+        return JSON.stringify({ notes: some, next: some.length < notes.length ? `${last.id}.${last.version}` : next });
+      };
+    };
+    const download = page.waitForEvent("download", { timeout: 40_000 });
+    await button(page, "Export").click();
+    const file = await download;
+    check(/^triple-c-notes-\d{4}-\d\d-\d\d\.json$/.test(file.suggestedFilename()), file.suggestedFilename());
+    const chunks = [];
+    for await (const chunk of await file.createReadStream()) chunks.push(chunk);
+    const { notes } = JSON.parse(Buffer.concat(chunks).toString());
+    check(!isFull, "it came in one part");
+    check(new Set(notes.map((one) => one.id)).size === 20 && notes.length === 20, `there are ${notes.length}`);
+    const printer = notes.find((one) => one.id === id);
+    check(printer.text === "The third tray." && printer.versions.length === 1, "it is not as it is now");
+    check(printer.versions[0].text === "It needs the second tray.", "it lacks what it said before");
+    await sees(page, "20 notes exported");
+  },
+
+  async whoever_manages_sees_how_much_there_is_and_not_what(world) {
+    const { way, open } = world;
+    const page = await open("#memory");
+    const managed = partOf(page, "Teams that you manage");
+    await reads(managed, "Ops 1 note, 1 KB with earlier versions. 1 published in the last 30 days. Last change on ");
+    check(!(await managed.innerText()).includes("Dev"), "it tells of a team that one does not manage");
+    check(!(await page.locator("#systems").innerText()).includes("Not for managers"), "it tells what a note is called");
+    check((await button(page, "Delete all notes of Ops").count()) === 0, "a manager is offered to delete them");
+
+    const admin = await openAsAdmin(world, "#memory");
+    await isAt(admin, "Memory");
+    await reads(partOf(admin, "Notes of people"), "5 notes, 3 KB with earlier versions.");
+    const teams = partOf(admin, "Notes of teams");
+    await reads(teams, "Dev 1 note");
+    for (const title of ["Not for managers", "Release", "Database"]) {
+      check(!(await admin.locator("main").innerText()).includes(title), `it says ${title}`);
+    }
+    for (const width of [320, 390]) {
+      await admin.setViewportSize({ width, height: 800 });
+      await fitsIn(admin, width);
+    }
+    await button(admin, "Delete all notes of Ops").click();
+    const question = dialog(admin);
+    await reads(question, "1 note, with all earlier versions, for everybody in the team.");
+    await question.getByRole("textbox").fill("Dev");
+    await button(question, "Delete all of them").click();
+    await sees(admin, "That is not its name.");
+    check(changes(way).length === 0, `it was done: ${changes(way)}`);
+    await question.getByRole("textbox").fill("Ops");
+    await button(question, "Delete all of them").click();
+    await until("they are gone", async () => (await button(admin, "Delete all notes of Ops").count()) === 0);
+    await reads(teams, "Ops 0 notes");
+    await reads(teams, "Dev 1 note");
   },
 
   async notifications_are_turned_on_tried_changed_and_turned_off({ way, context, open, api }) {

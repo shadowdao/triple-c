@@ -5,12 +5,14 @@
 use std::time::Duration;
 
 use serde_json::json;
+use triple_c_web::routes::router;
 use uuid::Uuid;
 
 mod common;
 
 use common::browser::{in_browser, programs};
 use common::creation::{Site, NO_IMAGE};
+use common::notes::{add_team, add_team_note, id_of, Agent};
 use common::proxmox::FIRST;
 use common::rebuild::{in_use, set_image, WORK};
 
@@ -307,6 +309,90 @@ async fn the_page_says_what_somebody_has_before_them() {
 #[ignore = "needs a browser: run web/e2e/page/run.sh"]
 async fn terminals_open_in_tabs_of_their_own() {
     browse_with_agents("terminals_open_in_tabs_of_their_own").await;
+}
+
+/// The same with notes: Ann is in one team, manages another without being in it, and an
+/// agent of hers has written some and proposes three.
+async fn browse_with_notes(name: &'static str) {
+    let site = Site::with(|_| {}, |timing| timing.look = Duration::from_millis(20)).await;
+    let (pool, ann) = (site.pool(), site.setup.ann);
+    sqlx::query("UPDATE users SET groups = '{dev,leads}' WHERE id = $1")
+        .bind(ann)
+        .execute(pool)
+        .await
+        .unwrap();
+    let bob = common::add_user(pool, "bob", false, &["dev"]).await;
+    let dev = add_team(pool, "Dev", "dev", None).await;
+    let ops = add_team(pool, "Ops", "ops", Some("leads")).await;
+    add_team_note(
+        pool,
+        ops,
+        bob,
+        "Not for managers",
+        "Only Ops can read this.",
+    )
+    .await;
+    let old = "Run the tests first.\nThen push to staging.\nWait for the lamp.\nAsk before Friday.";
+    add_team_note(pool, dev, bob, "Release", old).await;
+    let agent = Agent::new(&router(site.state().clone()), pool, ann).await;
+    let markup = "</script><img src=x onerror=alert(1)>\n<b>bold</b> https://example.com/";
+    for (title, text, project, proposed) in [
+        ("Printer", "It needs the second tray.", None, false),
+        ("Flaky test", "Run it alone.", Some("https://git.example.com/dev/shop.git"), false),
+        ("Database", "Migrations run by hand.", Some("folder:shop"), true),
+        ("Markup", markup, None, true),
+        (
+            "Release",
+            "Run the tests first.\nThen push to production.\nWait for the lamp.\nAsk before Friday.",
+            None,
+            true,
+        ),
+    ] {
+        let note = json!({ "title": title, "text": text, "project": project });
+        let id = id_of(&agent.tool("write_note", note).await.done()["id"]);
+        if proposed {
+            let wanted = json!({ "id": id, "team": "Dev" });
+            agent.tool("propose_note", wanted).await.done();
+        }
+    }
+    browse_on(&site, name).await;
+    site.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a browser: run web/e2e/page/run.sh"]
+async fn a_proposal_is_read_before_it_is_published_or_not() {
+    browse_with_notes("a_proposal_is_read_before_it_is_published_or_not").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a browser: run web/e2e/page/run.sh"]
+async fn a_proposal_that_was_changed_is_not_published_unread() {
+    browse_with_notes("a_proposal_that_was_changed_is_not_published_unread").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a browser: run web/e2e/page/run.sh"]
+async fn notes_are_found_corrected_and_deleted() {
+    browse_with_notes("notes_are_found_corrected_and_deleted").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a browser: run web/e2e/page/run.sh"]
+async fn what_a_note_says_is_only_text_and_hides_nothing() {
+    browse_with_notes("what_a_note_says_is_only_text_and_hides_nothing").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a browser: run web/e2e/page/run.sh"]
+async fn all_notes_are_exported_in_one_file() {
+    browse_with_notes("all_notes_are_exported_in_one_file").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a browser: run web/e2e/page/run.sh"]
+async fn whoever_manages_sees_how_much_there_is_and_not_what() {
+    browse_with_notes("whoever_manages_sees_how_much_there_is_and_not_what").await;
 }
 
 /// Of a service that says where the extension is.

@@ -1822,6 +1822,7 @@ function showPart() {
   if (part === "new-backend" && id) return showBackend({ key: id });
   if (part === "settings") return showSharedSettings();
   if (isPartWithVariables(location.hash.slice(1))) return showSharedVariables(location.hash.slice(1));
+  if (part === "memory") return showAllNumbers();
   if (part === "all-systems") return showAllSystems();
   if (part === "tokens") return showTokens();
   if (part === "new-token") return showNewToken();
@@ -1881,6 +1882,7 @@ document.addEventListener("visibilitychange", () => {
 // As in systems.js: whether each of the other scripts is there.
 const canRun =
   typeof element === "function" && typeof confirmFirst === "function" && typeof addBackends === "function" &&
-  typeof addSharedSettings === "function" && typeof showSharedVariables === "function";
+  typeof addSharedSettings === "function" && typeof showSharedVariables === "function" &&
+  typeof showAllNumbers === "function";
 if (canRun) showPart();
 if (canRun && element("account").dataset.isReady) element("broken").remove();
