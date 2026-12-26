@@ -61,6 +61,25 @@
     showTitle();
   };
 
+  // How many notes of the user's agents wait to be published or not: beside the name,
+  // since nobody opens the menu to look for them, and in it.
+  globalThis.setProposals = (count) => {
+    const link = account.querySelector('[href="/terminal#memory"]');
+    if (!link) return;
+    link.textContent = "Memory";
+    const name = document.getElementById("who");
+    name.parentElement.querySelector(".waiting")?.remove();
+    if (count === 0) return;
+    link.textContent = `Memory (${count} ${count === 1 ? "proposal" : "proposals"})`;
+    const sign = document.createElement("span");
+    sign.className = "waiting";
+    const words = document.createElement("span");
+    words.className = "unheard";
+    words.textContent = count === 1 ? " proposal for a team" : " proposals for a team";
+    sign.append(String(count), words);
+    name.after(sign);
+  };
+
   function shown(value) {
     if (Array.isArray(value)) return value.join(", ") || "none";
     if (typeof value === "boolean") return value ? "yes" : "no";
@@ -83,6 +102,7 @@
       }
       document.getElementById("who").textContent = shown(me.label);
       if (me.is_admin) addAdminLink();
+      setProposals(me.proposals);
       tellExtension(me.extension[kindOfBrowser()]);
     } catch (error) {
       // Signing out must be possible all the same.

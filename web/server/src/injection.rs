@@ -629,7 +629,7 @@ impl Injected {
 }
 
 /// `name=value`, without a copy left behind by a text that grew.
-fn pair(name: &str, value: &str) -> Zeroizing<String> {
+pub(crate) fn pair(name: &str, value: &str) -> Zeroizing<String> {
     let mut pair = Zeroizing::new(String::with_capacity(name.len() + 1 + value.len()));
     pair.push_str(name);
     pair.push('=');

@@ -30,6 +30,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::agent::AgentError;
+use crate::auth::terminal;
 use crate::settings;
 use crate::systems::SystemId;
 use crate::terminals::{self, TerminalId, MAX_NAME, MOST_PER_SYSTEM};
@@ -1037,7 +1038,7 @@ async fn look_at(state: AppState, one: Connected) -> (Result<(Look, bool), Agent
     };
     let messages = showing().await;
     let hung = state.reports.hung(one.system);
-    let began = Instant::now();
+    let (began, asked) = (Instant::now(), Utc::now());
     let look = look::take(&agent, messages, &hung);
     let look = tokio::time::timeout(state.report_timing.look, look).await;
     let took = began.elapsed();
@@ -1045,6 +1046,11 @@ async fn look_at(state: AppState, one: Connected) -> (Result<(Look, bool), Agent
         Ok(look) => look,
         Err(error) => return (Err(error), took),
     };
+    let there: Vec<TerminalId> = look.terminals.keys().chain(&look.stuck).copied().collect();
+    let done = terminal::withdraw_others(&state.pool, one.system, &there, asked).await;
+    if let Err(error) = done {
+        tracing::warn!("{error:#}");
+    }
     // It may have been turned off meanwhile. If nobody can say whether they may be
     // kept, they are not.
     let keeps = messages == Some(true) && showing().await == Some(true);

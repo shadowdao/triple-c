@@ -23,7 +23,7 @@ use common::machine::soon;
 use common::{add_user, send, Client, Reply, COOKIE, ORIGIN};
 
 /// The routes that take a body, each of which says so in the table.
-const WITH_A_BODY: [(Method, &str); 36] = [
+const WITH_A_BODY: [(Method, &str); 45] = [
     (Method::POST, "/api/me/devices"),
     (Method::POST, "/api/me/devices/visit"),
     (Method::PUT, "/api/me/devices/{id}"),
@@ -38,6 +38,14 @@ const WITH_A_BODY: [(Method, &str); 36] = [
     (Method::POST, "/api/backends"),
     (Method::PUT, "/api/backends/{id}"),
     (Method::DELETE, "/api/backends/{id}"),
+    (Method::POST, "/api/notes"),
+    (Method::PUT, "/api/notes/{id}"),
+    (Method::DELETE, "/api/notes/{id}"),
+    (Method::POST, "/api/notes/{id}/restore"),
+    (Method::POST, "/api/notes/{id}/publish"),
+    (Method::POST, "/api/notes/{id}/decline"),
+    (Method::DELETE, "/api/notes/{id}/for-good"),
+    (Method::DELETE, "/api/teams/{id}/notes"),
     (Method::PUT, "/api/settings"),
     (Method::PUT, "/api/me/settings"),
     (Method::PUT, "/api/systems/{id}/settings"),
@@ -60,6 +68,7 @@ const WITH_A_BODY: [(Method, &str); 36] = [
     (Method::PUT, "/api/users/{id}/limits"),
     (Method::DELETE, "/api/users/{id}/limits"),
     (Method::POST, "/api/tokens"),
+    (Method::POST, "/mcp"),
 ];
 
 #[test]
@@ -76,6 +85,15 @@ fn only_the_routes_that_take_a_body_have_room_for_one() {
                 SET_UP_BODY
             }
             true if route.path.ends_with("/settings") => SET_UP_BODY,
+            // Those with a text.
+            true if [
+                (Method::POST, "/api/notes"),
+                (Method::PUT, "/api/notes/{id}"),
+            ]
+            .contains(&(route.method.clone(), route.path)) =>
+            {
+                SET_UP_BODY
+            }
             true => JSON_BODY,
             false => NO_BODY,
         };

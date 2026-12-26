@@ -177,6 +177,16 @@ impl Places {
             of_all: self.of_all.clone(),
         }
     }
+
+    /// One place for whoever it is, if there is one within `time`.
+    pub(crate) async fn wait_for_any(
+        &self,
+        time: Duration,
+    ) -> Result<OwnedSemaphorePermit, NoPlace> {
+        let place = tokio::time::timeout(time, self.of_all.clone().acquire_owned());
+        let place = place.await.ok().and_then(Result::ok);
+        place.ok_or(NoPlace::AtAll)
+    }
 }
 
 /// The places that one user may still take.
@@ -201,6 +211,18 @@ impl UserPlaces {
         let of_user = self.of_user.clone().acquire_owned().await.ok()?;
         let of_all = self.of_all.clone().acquire_owned().await.ok()?;
         Some([of_user, of_all])
+    }
+
+    /// The same, and why there was none within `time`. Each of the two is waited for
+    /// so long.
+    pub(crate) async fn wait_for(&self, time: Duration) -> Result<Taken, NoPlace> {
+        let wait = async |places: &Arc<Semaphore>| {
+            let place = tokio::time::timeout(time, places.clone().acquire_owned());
+            place.await.ok()?.ok()
+        };
+        let of_user = wait(&self.of_user).await.ok_or(NoPlace::OfUser)?;
+        let of_all = wait(&self.of_all).await.ok_or(NoPlace::AtAll)?;
+        Ok([of_user, of_all])
     }
 
     pub(crate) fn is_any_left(&self) -> bool {

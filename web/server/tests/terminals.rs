@@ -117,7 +117,7 @@ async fn a_claude_terminal_runs_claude() {
     let id = reply.json()["id"].as_str().unwrap().to_owned();
     assert_eq!(
         reply.json(),
-        json!({ "id": id, "git_problem": null, "backend_problem": null, "settings_problem": null })
+        json!({ "id": id, "git_problem": null, "backend_problem": null, "settings_problem": null, "memory_problem": null })
     );
     {
         let tmux = setup.fake.tmux();

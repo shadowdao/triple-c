@@ -733,6 +733,16 @@ function openEmptyTab(name) {
   };
 }
 
+// That a terminal has no shared memory is said once in a tab for each system and
+// reason: it works all the same. In the tab's own storage it outlasts reloading. It is
+// only noted once it is shown.
+const memorySaid = (system, why) => `memory-said:${system}:${why}`;
+const isNewsOfMemory = (system, why) => !sessionStorage.getItem(memorySaid(system, why));
+const noteMemorySaid = (system, why) => sessionStorage.setItem(memorySaid(system, why), "yes");
+// What is still to be said where terminals of a system are created, once somebody
+// comes back from the one that is shown here.
+const toSay = new Map();
+
 // A button, and the form it opens.
 function addCreation(place, path, system, load, latest) {
   const ofSystem = path.replace(/\/terminals$/, "");
@@ -752,7 +762,10 @@ function addCreation(place, path, system, load, latest) {
     offerBackends();
     mode.load(ofSystem);
   });
-  const without = added(place, "p", "", "problem");
+  const unsaid = toSay.get(system.id);
+  const without = added(place, "p", unsaid?.text ?? "", "problem");
+  if (unsaid) noteMemorySaid(system.id, unsaid.why);
+  toSay.delete(system.id);
   without.role = "alert";
   form.className = "new-terminal";
   form.hidden = true;
@@ -812,7 +825,7 @@ function addCreation(place, path, system, load, latest) {
     let tab = openEmptyTab(name);
     try {
       const created = await change("POST", path, wanted);
-      const { git_problem, backend_problem, settings_problem } = created ?? {};
+      const { git_problem, backend_problem, settings_problem, memory_problem } = created ?? {};
       const isFine = created && !git_problem && !backend_problem && !settings_problem;
       const hasTab = tab !== null;
       if (isFine && tab) {
@@ -823,20 +836,25 @@ function addCreation(place, path, system, load, latest) {
       // Not if the user has gone somewhere else meanwhile.
       if (listing !== mine) return;
       if (!created) return askToSignIn(problem);
+      const isNews = memory_problem && isNewsOfMemory(system.id, memory_problem);
+      const forgets = isNews ? `"${name}" was created, but without the shared memory: ${memory_problem}.` : "";
       if (isFine && !hasTab && !hasDraft()) {
         const part = partOf(system.id, created.id);
+        if (forgets) toSay.set(system.id, { text: forgets, why: memory_problem });
         history.pushState(null, "", `#${part}`);
         return openTerminal({ id: created.id, kind, name, backend: nameOfBackend, system });
       }
       await load();
       form.reset();
       show(false);
+      if (isNews) noteMemorySaid(system.id, memory_problem);
       // In the terminal nobody would read it.
       without.textContent = [
         git_problem && `"${name}" was created, but without your git secrets: ${git_problem}.`,
         backend_problem &&
           `"${name}" was created, but without its backend: ${backend_problem}. If you start claude in it, ${ANY_LOGIN}.`,
         settings_problem && `"${name}" was created, but not all settings are in place: ${settings_problem}.`,
+        forgets,
       ]
         .filter(Boolean)
         .join(" ");

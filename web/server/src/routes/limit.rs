@@ -5,8 +5,9 @@
 //! for each credential, and for each address from which they fail to prove
 //! which system they are.
 //!
-//! And how often somebody can come with a wrong API token, and how much a user or
-//! a token can add to the activity log, which is kept for a year.
+//! And how often agents ask for notes, and with which credentials, how often somebody can
+//! come with a wrong API token, and how much a user or a token can add to the activity
+//! log, which is kept for a year.
 
 use std::collections::{HashMap, VecDeque};
 use std::hash::Hash;
@@ -173,24 +174,33 @@ impl ConnectLimit {
 
     /// Remembers that `credential` is good now.
     pub(super) fn is_good(&self, credential: CredentialKey, now: Instant) {
-        let mut good = locked(&self.good);
-        if !good.contains_key(&credential) {
-            good.retain(|_, at| now.saturating_duration_since(*at) < GOOD_FOR);
-            if good.len() >= MOST_KEYS {
-                let oldest = good.iter().min_by_key(|(_, at)| **at);
-                if let Some(oldest) = oldest.map(|(key, _)| *key) {
-                    good.remove(&oldest);
-                }
-            }
-        }
-        good.insert(credential, now);
+        remember(&mut locked(&self.good), credential, now, MOST_KEYS);
     }
 
     fn was_good(&self, credential: CredentialKey, now: Instant) -> bool {
-        let good = locked(&self.good);
-        let at = good.get(&credential);
-        at.is_some_and(|at| now.saturating_duration_since(*at) < GOOD_FOR)
+        is_remembered(&locked(&self.good), credential, now)
     }
+}
+
+type Good = HashMap<CredentialKey, Instant>;
+
+/// Of more than `most`, the one that was not seen for the longest is forgotten.
+fn remember(good: &mut Good, credential: CredentialKey, now: Instant, most: usize) {
+    if !good.contains_key(&credential) {
+        good.retain(|_, at| now.saturating_duration_since(*at) < GOOD_FOR);
+        if good.len() >= most {
+            let oldest = good.iter().min_by_key(|(_, at)| **at);
+            if let Some(oldest) = oldest.map(|(key, _)| *key) {
+                good.remove(&oldest);
+            }
+        }
+    }
+    good.insert(credential, now);
+}
+
+fn is_remembered(good: &Good, credential: CredentialKey, now: Instant) -> bool {
+    let at = good.get(&credential);
+    at.is_some_and(|at| now.saturating_duration_since(*at) < GOOD_FOR)
 }
 
 /// The limit on wrong API tokens: 30 in 10 minutes for each address, and for
@@ -234,6 +244,128 @@ impl TokenLimit {
     }
 }
 
+/// The limit on looking up the credentials of agents at `/mcp`. It is apart from that on
+/// API tokens, so that neither can shut out the other.
+///
+/// The Claude of a terminal that has ended goes on and asks again and again, and that is
+/// no guessing. So a wrong credential counts once for its address, however often it
+/// comes, and is held up by itself. One that was good within the hour is not held up by
+/// others at its address, nor by strangers.
+pub struct AgentLimit {
+    /// For those that were not good lately: 20 a second, 60 at once, 16 in progress.
+    everybody: Rate,
+    /// The wrong ones of each address: 30 in 10 minutes.
+    failures: Mutex<Counts<Origin>>,
+    /// Those that were counted there.
+    counted: Mutex<Counts<CredentialKey>>,
+    /// How often each was wrong: 10 times a minute.
+    wrong: Mutex<Counts<CredentialKey>>,
+    /// How often each was asked for, good or not: 300 a minute, as many requests as a
+    /// person has.
+    asked: Mutex<Counts<CredentialKey>>,
+    good: Mutex<Good>,
+}
+
+/// How many credentials and addresses each part of [`AgentLimit`] remembers: together at
+/// most about 1 MiB. Whoever makes it forget some has gained a few more tries.
+const MOST_OF_AGENTS: usize = 2_000;
+
+impl Default for AgentLimit {
+    fn default() -> AgentLimit {
+        AgentLimit {
+            everybody: Rate::new(20, 60, 16),
+            failures: Mutex::new(Counts::of_few(30, TEN_MINUTES)),
+            counted: Mutex::new(Counts::of_few(1, TEN_MINUTES)),
+            wrong: Mutex::new(Counts::of_few(10, MINUTE)),
+            asked: Mutex::new(Counts::of_few(300, MINUTE)),
+            good: Mutex::default(),
+        }
+    }
+}
+
+impl AgentLimit {
+    /// Lets a credential be looked up, or says how long to wait. What is returned is held
+    /// until that is done; one that was good lately needs no place.
+    pub(crate) fn admit(
+        &self,
+        address: Option<IpAddr>,
+        credential: CredentialKey,
+        now: Instant,
+    ) -> Result<Option<OwnedSemaphorePermit>, Duration> {
+        // Held to the end, or two at once could both be the last.
+        let mut asked = locked(&self.asked);
+        if let Some(wait) = asked.wait(&credential, now) {
+            return Err(wait);
+        }
+        let place = if is_remembered(&locked(&self.good), credential, now) {
+            None
+        } else {
+            // First what is its own, which says best how long to wait.
+            let wait = locked(&self.wrong).wait(&credential, now);
+            let wait = wait.or_else(|| locked(&self.failures).wait(&origin(address), now));
+            if let Some(wait) = wait {
+                return Err(wait);
+            }
+            Some(self.everybody.admit(now).ok_or(Duration::from_secs(1))?)
+        };
+        asked.add(credential, now);
+        Ok(place)
+    }
+
+    pub(crate) fn failed(&self, address: Option<IpAddr>, credential: CredentialKey, now: Instant) {
+        locked(&self.good).remove(&credential);
+        locked(&self.wrong).add(credential, now);
+        if locked(&self.counted).spend(credential, now).is_ok() {
+            locked(&self.failures).add(origin(address), now);
+        }
+    }
+
+    pub(crate) fn is_good(&self, credential: CredentialKey, now: Instant) {
+        remember(&mut locked(&self.good), credential, now, MOST_OF_AGENTS);
+    }
+}
+
+/// The limit on what a person's agents ask at `/mcp`, all of them together.
+pub struct NotesLimit {
+    /// Uses of a tool: 60 a minute, of which 20 can be changes.
+    calls: Mutex<Counts<Uuid>>,
+    changes: Mutex<Counts<Uuid>>,
+    /// Requests of whatever sort: 300 a minute. Each terminal that opens sends about
+    /// five before anything is asked for.
+    requests: Mutex<Counts<Uuid>>,
+}
+
+impl Default for NotesLimit {
+    fn default() -> NotesLimit {
+        NotesLimit {
+            requests: Mutex::new(Counts::new(300, MINUTE)),
+            calls: Mutex::new(Counts::new(60, MINUTE)),
+            changes: Mutex::new(Counts::new(20, MINUTE)),
+        }
+    }
+}
+
+impl NotesLimit {
+    /// Counts a request, or says how long to wait.
+    pub(super) fn request(&self, owner: Uuid, now: Instant) -> Result<(), Duration> {
+        locked(&self.requests).spend(owner, now)
+    }
+
+    /// The same for the use of a tool. One that is refused does not count.
+    pub(super) fn call(&self, owner: Uuid, is_change: bool, now: Instant) -> Result<(), Duration> {
+        // Held to the end, or two at once could both be the last.
+        let mut changes = locked(&self.changes);
+        if let Some(wait) = changes.wait(&owner, now).filter(|_| is_change) {
+            return Err(wait);
+        }
+        locked(&self.calls).spend(owner, now)?;
+        if is_change {
+            changes.add(owner, now);
+        }
+        Ok(())
+    }
+}
+
 /// Who attaches to what. The machine chooses which terminals it says it has, so
 /// the same one on two systems is not the same; and somebody elsewhere may be
 /// somebody else.
@@ -269,15 +401,26 @@ pub struct ActivityLimit {
     attached: Mutex<Counts<Attaching>>,
     /// Sign-ins on systems that are finished, or tried to be: 10 a minute.
     finishing: Mutex<Counts<Uuid>>,
+    /// Parts of an export of notes: 600 a minute, about 60 MiB. The page waits when it has
+    /// had those, so that the largest gets through.
+    exports: Mutex<Counts<Uuid>>,
 }
 
 impl Default for ActivityLimit {
     fn default() -> ActivityLimit {
+        ActivityLimit::with_exports(600)
+    }
+}
+
+impl ActivityLimit {
+    /// The usual one, but with so many parts of an export in a minute.
+    pub fn with_exports(most: u32) -> ActivityLimit {
         ActivityLimit {
             changes: Mutex::new(Counts::new(30, MINUTE)),
             attaching: Mutex::new(Counts::new(30, MINUTE)),
             attached: Mutex::new(Counts::new(1, TEN_MINUTES)),
             finishing: Mutex::new(Counts::new(10, MINUTE)),
+            exports: Mutex::new(Counts::new(most, MINUTE)),
         }
     }
 }
@@ -287,6 +430,12 @@ impl ActivityLimit {
     /// they may.
     pub(super) fn change(&self, user: Uuid, now: Instant) -> Result<(), ApiError> {
         let spent = locked(&self.changes).spend(user, now);
+        spent.map_err(ApiError::TooMany)
+    }
+
+    /// Counts a part of an export of notes, if `user` may have one more.
+    pub(super) fn export(&self, user: Uuid, now: Instant) -> Result<(), ApiError> {
+        let spent = locked(&self.exports).spend(user, now);
         spent.map_err(ApiError::TooMany)
     }
 
@@ -333,11 +482,12 @@ fn origin(address: Option<IpAddr>) -> Origin {
 
 /// How often each of many did something lately. Each is remembered for
 /// `period` from its first time, and then starts afresh. Of more than
-/// [`MOST_KEYS`], the oldest is forgotten.
+/// `most_keys`, the oldest is forgotten.
 struct Counts<K> {
     /// How often each may within `period`.
     most: u32,
     period: Duration,
+    most_keys: usize,
     /// How many times there were, and when the first was.
     counts: HashMap<K, (u32, Instant)>,
     /// The keys of `counts` in the order they came, which is also that in
@@ -350,8 +500,16 @@ impl<K: Copy + Eq + Hash> Counts<K> {
         Counts {
             most,
             period,
+            most_keys: MOST_KEYS,
             counts: HashMap::new(),
             order: VecDeque::new(),
+        }
+    }
+
+    fn of_few(most: u32, period: Duration) -> Counts<K> {
+        Counts {
+            most_keys: MOST_OF_AGENTS,
+            ..Counts::new(most, period)
         }
     }
 
@@ -385,7 +543,7 @@ impl<K: Copy + Eq + Hash> Counts<K> {
             *count = count.saturating_add(1);
             return;
         }
-        if self.order.len() >= MOST_KEYS {
+        if self.order.len() >= self.most_keys {
             self.forget_oldest();
         }
         self.counts.insert(key, (1, now));
@@ -636,6 +794,71 @@ mod tests {
         // One that was good lately has a place all the same.
         limit.is_good(key(2), start);
         assert!(limit.admit(None, Some(key(2)), start).is_ok());
+    }
+
+    #[test]
+    fn a_wrong_credential_of_an_agent_counts_once_for_its_address() {
+        let limit = AgentLimit::default();
+        let start = Instant::now();
+        let after = |seconds| start + Duration::from_secs(seconds);
+        let [here, there] = [[192, 0, 2, 1], [198, 51, 100, 1]].map(|ip| Some(ip.into()));
+        let ask = |address, number, now| limit.admit(address, key(number), now).map(drop);
+        limit.is_good(key(100), start);
+        for minute in 0..5 {
+            for _ in 0..10 {
+                assert_eq!(ask(here, 0, after(minute * 60)), Ok(()));
+                limit.failed(here, key(0), after(minute * 60));
+            }
+            // It waits for a minute, and nobody else does.
+            let wait = Duration::from_secs(50);
+            assert_eq!(ask(here, 0, after(minute * 60 + 10)), Err(wait));
+            assert_eq!(ask(here, 1, after(minute * 60 + 10)), Ok(()));
+        }
+        // 30 different ones are guessing.
+        for number in 1..30 {
+            limit.failed(here, key(number), after(300));
+        }
+        assert_eq!(ask(here, 99, after(300)), Err(Duration::from_secs(300)));
+        assert_eq!(ask(there, 99, after(300)), Ok(()));
+        assert_eq!(ask(here, 100, after(300)), Ok(()));
+        // It is wrong now.
+        limit.failed(here, key(100), after(300));
+        assert!(ask(here, 100, after(300)).is_err());
+        assert_eq!(ask(here, 99, after(600)), Ok(()));
+    }
+
+    #[test]
+    fn a_credential_of_an_agent_is_looked_up_300_times_a_minute() {
+        let limit = AgentLimit::default();
+        let start = Instant::now();
+        limit.is_good(key(1), start);
+        // Good ones take no place, and the others 16.
+        let ask = |number| limit.admit(None, key(number), start);
+        assert!((0..300).all(|_| matches!(ask(1), Ok(None))));
+        assert_eq!(ask(1).map(drop), Err(MINUTE));
+        let places: Vec<_> = (100..200).filter_map(|number| ask(number).ok()).collect();
+        assert_eq!(places.len(), 16);
+    }
+
+    #[test]
+    fn what_is_remembered_of_agents_is_bounded() {
+        let limit = AgentLimit::default();
+        let start = Instant::now();
+        for number in 0..MOST_OF_AGENTS as u32 + 10 {
+            let now = start + Duration::from_millis(u64::from(number) * 50);
+            let address = Some(IpAddr::from(number.to_be_bytes()));
+            limit.is_good(key(number), now);
+            assert!(limit.admit(address, key(number), now).is_ok());
+            limit.failed(address, key(number), now);
+            limit.is_good(key(number), now);
+        }
+        assert_eq!(locked(&limit.good).len(), MOST_OF_AGENTS);
+        for counts in [&limit.counted, &limit.wrong, &limit.asked] {
+            let counts = locked(counts);
+            let kept = (counts.counts.len(), counts.order.len());
+            assert!(kept.0 <= MOST_OF_AGENTS && kept.0 == kept.1, "{kept:?}");
+        }
+        assert_eq!(locked(&limit.failures).counts.len(), MOST_OF_AGENTS);
     }
 
     #[test]

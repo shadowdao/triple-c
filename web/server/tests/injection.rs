@@ -158,7 +158,7 @@ async fn an_api_key_reaches_claude_and_no_argument() {
         let tmux = world.setup.fake.tmux();
         let session = &tmux.sessions[&terminal];
         assert_eq!(session.kind, "claude");
-        assert_eq!(session.env, ["TERM=xterm-256color", &expected]);
+        assert_eq!(session.given(), [&*expected]);
         let mut with_it = 0;
         for ((_, command), env) in tmux.commands.iter().zip(&tmux.environments) {
             assert!(!command.join(" ").contains(MARKER), "{command:?}");

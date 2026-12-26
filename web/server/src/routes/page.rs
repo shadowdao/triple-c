@@ -35,6 +35,7 @@ static VARIABLES: LazyLock<String> = LazyLock::new(|| {
     let file = include_str!("../../static/variables.js");
     format!("{file}\nconst VARIABLE_RULES = {};\n", secrets::rules())
 });
+const MEMORY: &str = include_str!("../../static/memory.js");
 const AGENTS: &str = include_str!("../../static/agents.js");
 const DEVICE: &str = include_str!("../../static/device.js");
 const WORKER: &str = include_str!("../../static/worker.js");
@@ -83,6 +84,7 @@ pub fn version() -> &'static str {
             BACKENDS,
             SETTINGS,
             &VARIABLES,
+            MEMORY,
             AGENTS,
             DEVICE,
             WORKER,
@@ -182,6 +184,11 @@ pub async fn settings_script(headers: HeaderMap) -> Response {
 /// Variables and secrets, for both pages that have them.
 pub async fn variables_script(headers: HeaderMap) -> Response {
     file(&headers, SCRIPT, VARIABLES.as_str())
+}
+
+/// The shared memory, for both pages that have it.
+pub async fn memory_script(headers: HeaderMap) -> Response {
+    file(&headers, SCRIPT, MEMORY)
 }
 
 /// How the user's agents are doing.

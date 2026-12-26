@@ -196,6 +196,29 @@ pub fn connect_url(state: &AppState, platform: &Platform) -> Url {
     url
 }
 
+/// Where Claude Code on a system finds the shared memory: beside where the connector
+/// calls, since that is known to be in its reach. `None` is for one that somebody else
+/// set up.
+pub fn memory_url(state: &AppState, platform: Option<&Platform>) -> Url {
+    let of_platform = platform.and_then(|platform| platform.connect_url.clone());
+    let Some(mut url) = of_platform else {
+        let mut url = state.config.public_url.clone();
+        url.set_path("/mcp");
+        return url;
+    };
+    let scheme = if url.scheme() == "ws" {
+        "http"
+    } else {
+        "https"
+    };
+    url.set_scheme(scheme)
+        .expect("a WebSocket's URL can be a web URL");
+    if let Ok(mut path) = url.path_segments_mut() {
+        path.pop().push("mcp");
+    }
+    url
+}
+
 pub async fn find(db: impl PgExecutor<'_>, id: Uuid) -> Result<Platform, ApiError> {
     let found = sqlx::query_as("SELECT * FROM platforms WHERE id = $1")
         .bind(id)

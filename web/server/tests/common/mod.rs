@@ -30,6 +30,7 @@ pub mod journal;
 pub mod log;
 pub mod machine;
 pub mod managed;
+pub mod notes;
 pub mod page;
 pub mod provider;
 pub mod proxmox;
@@ -134,6 +135,11 @@ pub fn state_at(pool: PgPool, public_url: &str) -> AppState {
 
 pub fn state(pool: PgPool) -> AppState {
     state_with(pool, &[])
+}
+
+/// A new service on the same database.
+pub fn router_on(pool: &PgPool) -> Router {
+    triple_c_web::routes::router(state(pool.clone()))
 }
 
 /// Adds a user whose subject is `name` and whose email is `name@example.com`.

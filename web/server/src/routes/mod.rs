@@ -29,7 +29,9 @@ mod extract;
 mod finish;
 mod limit;
 mod limits;
+mod mcp;
 mod me;
+mod notes;
 mod page;
 mod platforms;
 mod receive;
@@ -43,7 +45,7 @@ mod tokens;
 mod users;
 
 pub use connect::{report_refused as report_refused_connections, ConnectTiming};
-pub use limit::{ActivityLimit, ConnectLimit, SignInLimit, TokenLimit};
+pub use limit::{ActivityLimit, AgentLimit, ConnectLimit, NotesLimit, SignInLimit, TokenLimit};
 pub use sign_in::{prune as prune_sign_ins, report_turned_away};
 pub use terminals::TerminalTiming;
 
@@ -62,7 +64,7 @@ pub const SECRET_BODY: usize = (6 * 64 + 16) * 1024;
 
 /// The body limit of a route that reads a set-up script, of up to 32 KiB before
 /// JSON makes six times that of it, and up to 20 repositories. Also of one that
-/// reads settings, with instructions of the same length.
+/// reads settings, with instructions of the same length, or a note, which has half of it.
 pub const SET_UP_BODY: usize = (6 * 32 + 64) * 1024;
 
 /// One method on one path.
@@ -151,6 +153,12 @@ pub fn table() -> Vec<Route> {
             "/variables.js",
             Access::Public,
             get(page::variables_script),
+        ),
+        route(
+            Method::GET,
+            "/memory.js",
+            Access::Public,
+            get(page::memory_script),
         ),
         route(
             Method::GET,
@@ -400,6 +408,121 @@ pub fn table() -> Vec<Route> {
                 "/api/teams/{id}",
                 Access::Admin,
                 delete(teams::delete),
+            )
+        },
+        route(
+            Method::GET,
+            "/api/notes",
+            Access::SignedIn,
+            get(notes::list),
+        ),
+        Route {
+            body_limit: SET_UP_BODY,
+            ..route(
+                Method::POST,
+                "/api/notes",
+                Access::SignedIn,
+                post(notes::create),
+            )
+        },
+        route(
+            Method::GET,
+            "/api/notes/export",
+            Access::SignedIn,
+            get(notes::export),
+        ),
+        route(
+            Method::GET,
+            "/api/notes/numbers",
+            Access::SignedIn,
+            get(notes::numbers),
+        ),
+        Route {
+            object: true,
+            ..route(
+                Method::GET,
+                "/api/notes/{id}",
+                Access::SignedIn,
+                get(notes::show),
+            )
+        },
+        Route {
+            object: true,
+            body_limit: SET_UP_BODY,
+            ..route(
+                Method::PUT,
+                "/api/notes/{id}",
+                Access::SignedIn,
+                put(notes::update),
+            )
+        },
+        Route {
+            object: true,
+            body_limit: JSON_BODY,
+            ..route(
+                Method::DELETE,
+                "/api/notes/{id}",
+                Access::SignedIn,
+                delete(notes::delete),
+            )
+        },
+        Route {
+            object: true,
+            ..route(
+                Method::GET,
+                "/api/notes/{id}/versions",
+                Access::SignedIn,
+                get(notes::versions),
+            )
+        },
+        Route {
+            object: true,
+            body_limit: JSON_BODY,
+            ..route(
+                Method::POST,
+                "/api/notes/{id}/restore",
+                Access::SignedIn,
+                post(notes::restore),
+            )
+        },
+        Route {
+            object: true,
+            body_limit: JSON_BODY,
+            ..route(
+                Method::POST,
+                "/api/notes/{id}/publish",
+                Access::SignedIn,
+                post(notes::publish),
+            )
+        },
+        Route {
+            object: true,
+            body_limit: JSON_BODY,
+            ..route(
+                Method::POST,
+                "/api/notes/{id}/decline",
+                Access::SignedIn,
+                post(notes::decline),
+            )
+        },
+        Route {
+            object: true,
+            body_limit: JSON_BODY,
+            ..route(
+                Method::DELETE,
+                "/api/notes/{id}/for-good",
+                Access::SignedIn,
+                delete(notes::delete_for_good),
+            )
+        },
+        // In no area: a token that manages teams must not delete what people wrote.
+        Route {
+            body_limit: JSON_BODY,
+            ..route(
+                Method::DELETE,
+                "/api/teams/{id}/notes",
+                Access::Admin,
+                delete(notes::delete_all),
             )
         },
         Route {
@@ -917,6 +1040,11 @@ pub fn table() -> Vec<Route> {
             Access::Connector,
             get(connect::connect),
         ),
+        // The agents in terminals ask for notes here.
+        Route {
+            body_limit: JSON_BODY,
+            ..route(Method::POST, mcp::PATH, Access::Terminal, post(mcp::answer))
+        },
         Route {
             area: Some(Area::Activity),
             ..route(
@@ -977,17 +1105,25 @@ pub fn router_from(state: AppState, routes: Vec<Route>) -> Router {
         // The last one added runs first: a body is read only after the access
         // check. That lets anybody through on a public route, so each route
         // also says how much of a body it takes.
-        let handler = handler
-            .layer::<_, Infallible>(middleware::from_fn_with_state(
-                receive::Limits {
-                    most: route.body_limit,
-                    time: state.body_timeout,
-                    room: state.bodies.clone(),
-                    full: state.hub.full(),
-                },
-                receive::body,
-            ))
-            .layer(middleware::from_fn_with_state(rule, guard));
+        let is_for_agents = route.access == Access::Terminal;
+        let time = match is_for_agents {
+            true => state.body_timeout.min(mcp::BODY_TIME),
+            false => state.body_timeout,
+        };
+        let mut handler = handler.layer::<_, Infallible>(middleware::from_fn_with_state(
+            receive::Limits {
+                most: route.body_limit,
+                time,
+                room: state.bodies.clone(),
+                full: state.hub.full(),
+            },
+            receive::body,
+        ));
+        if is_for_agents {
+            // Between the two: who has no place yet sends no body.
+            handler = handler.layer(middleware::from_fn_with_state(state.clone(), mcp::enter));
+        }
+        let handler = handler.layer(middleware::from_fn_with_state(rule, guard));
         router = router.route(route.path, handler);
     }
     let is_https = is_secure(&state.config.public_url);
@@ -1019,6 +1155,7 @@ async fn security_headers(State(is_https): State<bool>, request: Request, next: 
         _ => POLICY,
     };
     let is_finish = path == "/finish";
+    let is_for_agents = path == mcp::PATH;
     let mut response = next.run(request).await;
     let mut set = |name: HeaderName, value| {
         response
@@ -1043,6 +1180,9 @@ async fn security_headers(State(is_https): State<bool>, request: Request, next: 
         set(header::CACHE_CONTROL, "no-store");
         // For a page that is older than the service.
         set(page::VERSION_HEADER, page::version());
+    }
+    if is_for_agents {
+        mcp::finish(&mut response);
     }
     response
 }

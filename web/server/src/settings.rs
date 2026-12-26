@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use sqlx::types::Json;
 use sqlx::{PgExecutor, PgPool, Postgres, Transaction};
+use url::Url;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
@@ -26,6 +27,7 @@ use crate::agent::{AgentClient, AgentError};
 use crate::backends::is_unseen;
 use crate::error::ApiError;
 use crate::injection::json_size;
+use crate::notes;
 use crate::systems::SystemId;
 use crate::terminals;
 
@@ -97,6 +99,16 @@ pub enum Tui {
     Fullscreen,
 }
 
+/// What agents may do with the shared memory.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SharedMemory {
+    Off,
+    Read,
+    #[default]
+    Write,
+}
+
 /// The name of a setting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -116,6 +128,7 @@ pub enum Key {
     TimeZone,
     AgentMessages,
     NotificationNames,
+    SharedMemory,
 }
 
 /// What is set at one level. `None` leaves it to the next wider one.
@@ -138,6 +151,8 @@ pub struct Values {
     pub agent_messages: Option<bool>,
     /// Whether a notification says which terminal and system it is about.
     pub notification_names: Option<bool>,
+    /// Asked at each use too, so a change applies to terminals that are open.
+    pub shared_memory: Option<SharedMemory>,
 }
 
 fn invalid<T>(message: impl Into<String>) -> Result<T, ApiError> {
@@ -327,6 +342,7 @@ fn key_name(key: Key) -> &'static str {
         Key::TimeZone => "time_zone",
         Key::AgentMessages => "agent_messages",
         Key::NotificationNames => "notification_names",
+        Key::SharedMemory => "shared_memory",
     }
 }
 
@@ -374,6 +390,7 @@ pub struct Effective {
     pub time_zone: Applied<Option<String>>,
     pub agent_messages: Applied<Option<bool>>,
     pub notification_names: Applied<Option<bool>>,
+    pub shared_memory: Applied<Option<SharedMemory>>,
 }
 
 /// Decides what applies, and nothing else does: pages show this, and terminals
@@ -459,6 +476,9 @@ pub fn decide(
         }),
         notification_names: pick(&levels, is_enforced(Key::NotificationNames), |v| {
             &v.notification_names
+        }),
+        shared_memory: pick(&levels, is_enforced(Key::SharedMemory), |v| {
+            &v.shared_memory
         }),
     }
 }
@@ -586,6 +606,12 @@ impl Effective {
         self.agent_messages.value.unwrap_or(true)
     }
 
+    /// What agents may do with the shared memory: all if nobody says anything about
+    /// it. No terminal has to be told, since the service asks this at each use.
+    pub fn shared_memory(&self) -> SharedMemory {
+        self.shared_memory.value.unwrap_or_default()
+    }
+
     /// Whether any of it may not be missing in a terminal.
     fn is_enforced(&self) -> bool {
         self.max_permission_mode < Mode::BypassPermissions
@@ -610,6 +636,7 @@ impl Effective {
         Start {
             mode: self.permission_mode.value,
             settings,
+            memory: None,
         }
     }
 
@@ -732,7 +759,12 @@ pub struct Start {
     /// to be added here: of two `--settings` Claude Code drops the first without a
     /// word.
     pub settings: Map<String, Value>,
+    /// Where the shared memory is, if the terminal has its credential.
+    pub memory: Option<Url>,
 }
+
+/// What Claude Code calls the shared memory.
+pub(crate) const MEMORY: &str = "triple-c-memory";
 
 impl Start {
     /// The arguments. Only this makes them, once, right before the start.
@@ -741,8 +773,21 @@ impl Start {
         if let Some(mode) = self.mode {
             arguments.extend(["--permission-mode", mode.as_str()].map(String::from));
         }
-        if !self.settings.is_empty() {
-            let settings = Value::from(self.settings.clone()).to_string();
+        let mut settings = self.settings.clone();
+        if let Some(url) = &self.memory {
+            // Claude Code puts the value in. Here everybody on the system can read it.
+            let token = format!("Bearer ${{{}}}", notes::VARIABLE);
+            let headers = json!({ "Authorization": token });
+            let server = json!({ "type": "http", "url": url, "headers": headers });
+            let servers = json!({ "mcpServers": { MEMORY: server } });
+            arguments.extend(["--mcp-config".into(), servers.to_string()]);
+            // Looking needs no question. Whether changing does is for the mode to say.
+            let allowed = ["search_notes", "read_note"];
+            let allowed = allowed.map(|tool| format!("mcp__{MEMORY}__{tool}"));
+            settings.insert("permissions".into(), json!({ "allow": allowed }));
+        }
+        if !settings.is_empty() {
+            let settings = Value::from(settings).to_string();
             arguments.extend(["--settings".into(), settings]);
         }
         arguments
@@ -765,6 +810,8 @@ pub struct Prepared {
     is_enforced: bool,
     /// See [`Effective::shows_messages`].
     pub shows_messages: bool,
+    /// See [`Effective::shared_memory`].
+    pub shared_memory: SharedMemory,
 }
 
 /// They hold what goes into the files, and the time zone. No secret can have such
@@ -802,6 +849,7 @@ impl Prepared {
             is_zone_enforced: effective.time_zone.enforced,
             is_enforced: effective.is_enforced(),
             shows_messages: effective.shows_messages(),
+            shared_memory: effective.shared_memory(),
         }
     }
 

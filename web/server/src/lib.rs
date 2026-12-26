@@ -31,6 +31,7 @@ pub mod limits;
 pub mod log;
 pub mod machines;
 pub mod memory;
+pub mod notes;
 pub mod platforms;
 pub mod proxmox;
 pub mod push;
@@ -70,6 +71,12 @@ pub struct AppState {
     pub activity_limit: Arc<routes::ActivityLimit>,
     /// For wrong API tokens.
     pub token_limit: Arc<routes::TokenLimit>,
+    /// For the credentials of agents at `/mcp`.
+    pub agent_limit: Arc<routes::AgentLimit>,
+    /// For what agents ask at `/mcp`.
+    pub notes_limit: Arc<routes::NotesLimit>,
+    /// The room for that.
+    pub notes_room: Arc<notes::Room>,
     /// Connections refused since [`routes::report_refused_connections`] last
     /// looked.
     pub refused_connections: Arc<AtomicU64>,
@@ -109,7 +116,8 @@ pub struct AppState {
     /// Cancelled when the service stops. Every WebSocket must then close with
     /// 1001.
     pub stopping: CancellationToken,
-    /// Has a token of every WebSocket until it is closed.
+    /// Has a token of every WebSocket until it is closed, and what is still to be done
+    /// for agents that ask for notes.
     pub sockets: TaskTracker,
 }
 
@@ -129,6 +137,9 @@ impl AppState {
             connect_limit: Arc::default(),
             activity_limit: Arc::default(),
             token_limit: Arc::default(),
+            agent_limit: Arc::default(),
+            notes_limit: Arc::default(),
+            notes_room: Arc::default(),
             refused_connections: Arc::default(),
             body_timeout: BODY_TIMEOUT,
             bodies: Arc::default(),
@@ -153,7 +164,8 @@ impl AppState {
     }
 
     /// Tells every WebSocket that the service stops, and waits until each has
-    /// told its client, or for a little longer than that may take.
+    /// told its client, or for a little longer than that may take. So does what an
+    /// agent asked for, whether its client waits for it or not.
     pub async fn close_sockets(&self) {
         self.stopping.cancel();
         self.sockets.close();

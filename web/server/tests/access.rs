@@ -26,6 +26,7 @@ mod common;
 
 use common::enrol::{add_system, connect, enrol, with_credential, ADMITTED};
 use common::machine::{wire, AGENT_TOKEN};
+use common::notes::{add_team, Agent};
 use common::provider::Provider;
 use common::terminals::Fake;
 use common::{add_user, send, Client, ALL_AREAS, COOKIE, NO_SECRETS, NO_SET_UP, ORIGIN};
@@ -167,6 +168,41 @@ async fn fixture_for(
             let body = json!({ "needs_you": false, "ended": true });
             (path.replace("{id}", &id.to_string()), body)
         }
+        "/api/notes/{id}"
+        | "/api/notes/{id}/versions"
+        | "/api/notes/{id}/restore"
+        | "/api/notes/{id}/publish"
+        | "/api/notes/{id}/decline"
+        | "/api/notes/{id}/for-good" => {
+            let id = Uuid::new_v4();
+            let team = add_team(pool, &id.to_string(), &id.to_string(), None).await;
+            // So the user is in it. More of all this in `tests/notes_page.rs`.
+            sqlx::query("UPDATE users SET groups = groups || $2::text WHERE id = $1")
+                .bind(owner)
+                .bind(id.to_string())
+                .execute(pool)
+                .await
+                .unwrap();
+            sqlx::query(
+                "INSERT INTO notes (id, user_id, title, text, by_agent, proposed_for, created_at,
+                     changed_at)
+                 VALUES ($1, $2, $1::text, 'text', false, $3, now(), now())",
+            )
+            .bind(id)
+            .bind(owner)
+            .bind(team)
+            .execute(pool)
+            .await
+            .unwrap();
+            let body = match path.rsplit('/').next() {
+                Some("publish" | "decline") => json!({ "version": 1, "team": team }),
+                Some("{id}") if method == Method::PUT => {
+                    json!({ "version": 1, "title": id.to_string(), "text": "other" })
+                }
+                _ => json!({ "version": 1 }),
+            };
+            (path.replace("{id}", &id.to_string()), body)
+        }
         TEST_OBJECT | "/api/secrets/{id}" => {
             let id = Uuid::new_v4();
             sqlx::query(
@@ -257,7 +293,8 @@ async fn every_route_enforces_its_access() {
     let (credential, ..) = enrol(&pool, system).await;
     let (mut public, mut signed_in, mut admins, mut connectors) = (0, 0, 0, 0);
     let (_, program) = Client::program(&router, &pool, admin, &ALL_AREAS).await;
-    let mut in_areas = 0;
+    let (mut in_areas, mut terminals) = (0, 0);
+    let user_id = user;
 
     for route in routes() {
         let name = format!("{} {}", route.method, route.path);
@@ -315,6 +352,16 @@ async fn every_route_enforces_its_access() {
                 assert!(served(machine), "{name}: {machine}");
                 connectors += 1;
             }
+            Access::Terminal => {
+                // More of it in `tests/mcp.rs`. A browser is refused as one.
+                assert_eq!(anonymous, StatusCode::FORBIDDEN, "{name}");
+                assert_eq!(user, StatusCode::FORBIDDEN, "{name}");
+                assert_eq!((&route.method, &*url), (&Method::POST, "/mcp"));
+                let agent = Agent::on(&router, &pool, user_id, system, Utc::now()).await;
+                let agent = agent.ask("ping", json!({})).await.status;
+                assert!(served(agent), "{name}: {agent}");
+                terminals += 1;
+            }
             Access::Token => {
                 assert_eq!(anonymous, StatusCode::UNAUTHORIZED, "{name}");
                 assert_eq!(user, StatusCode::UNAUTHORIZED, "{name}");
@@ -342,6 +389,7 @@ async fn every_route_enforces_its_access() {
             "{name} names something: mark it `object`, so that its ownership check is tested"
         );
     }
+    assert_eq!(terminals, 1);
     assert!(public > 0 && signed_in > 0 && admins > 0 && connectors > 0 && in_areas > 30);
 
     common::drop_test_db(pool).await;
@@ -414,6 +462,8 @@ fn body_for(method: &Method, path: &str) -> Value {
         ("POST", "/api/secrets/several") => {
             json!({ "scope": "user", "variables": [{ "variable": "A", "value": "a" }] })
         }
+        ("DELETE", "/api/teams/{id}/notes") => json!({ "name": "any" }),
+        ("POST", "/api/notes") => json!({ "title": "New", "text": "text" }),
         ("POST", "/api/backends") => json!({
             "scope": "user", "kind": "ollama", "name": "New", "address": "http://127.0.0.1:1",
             "model": "m",
@@ -441,7 +491,10 @@ fn body_for(method: &Method, path: &str) -> Value {
 }
 
 /// The routes that are not GET and do not spend the limit on changes.
-const NOT_LIMITED: [&str; 2] = [
+const NOT_LIMITED: [&str; 3] = [
+    // An agent in a terminal is no user, and has the limits in `NotesLimit`: see
+    // `tests/mcp.rs` and `tests/notes.rs`.
+    "POST /mcp",
     // Every page sends it, and it changes when a device was seen. It adds to the log
     // only as it removes a device of somebody else, which spent the limit.
     "POST /api/me/devices/visit",
@@ -801,6 +854,7 @@ async fn me_shows_the_signed_in_user() {
         "email": "ann@example.com",
         "is_admin": true,
         "groups": ["admins", "ops"],
+        "proposals": 0,
         "extension": { "chromium": null, "firefox": null },
     });
     assert_eq!(reply.json(), expected);

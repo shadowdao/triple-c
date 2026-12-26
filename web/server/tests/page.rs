@@ -35,6 +35,7 @@ async fn the_page_and_its_script_are_served_with_their_types() {
         ("/manage.js", "text/javascript; charset=utf-8"),
         ("/backends.js", "text/javascript; charset=utf-8"),
         ("/settings.js", "text/javascript; charset=utf-8"),
+        ("/memory.js", "text/javascript; charset=utf-8"),
         ("/agents.js", "text/javascript; charset=utf-8"),
         ("/device.js", "text/javascript; charset=utf-8"),
         ("/worker.js", "text/javascript; charset=utf-8"),
@@ -159,6 +160,7 @@ async fn the_pages_need_nothing_from_elsewhere() {
         "/backends.js",
         "/settings.js",
         "/variables.js",
+        "/memory.js",
         "/agents.js",
         "/device.js",
         "/worker.js",
@@ -190,6 +192,7 @@ async fn the_scripts_make_no_html() {
         "/backends.js",
         "/settings.js",
         "/variables.js",
+        "/memory.js",
         "/agents.js",
         "/device.js",
         "/worker.js",
@@ -376,6 +379,7 @@ async fn only_the_terminal_page_allows_inline_styles_and_none_inline_scripts() {
         "/backends.js",
         "/settings.js",
         "/variables.js",
+        "/memory.js",
         "/agents.js",
         "/device.js",
         "/worker.js",
@@ -425,6 +429,7 @@ async fn the_terminal_page_has_its_scripts_and_nothing_inline() {
         "/backends.js",
         "/settings.js",
         "/variables.js",
+        "/memory.js",
         "/agents.js",
         "/device.js",
         "/systems.js",
@@ -513,6 +518,7 @@ async fn the_admin_page_has_its_scripts_and_nothing_inline() {
         "/backends.js",
         "/settings.js",
         "/variables.js",
+        "/memory.js",
         "/admin.js",
     ];
     assert_eq!(page.matches("<script").count(), scripts.len());
@@ -647,5 +653,33 @@ async fn the_page_has_the_rules_for_variables_from_the_service() {
     for name in ["TMUX", "TRIPLEC_", "_PASSPHRASE", "AWS_"] {
         assert!(rules().to_string().contains(name));
         assert!(!file.contains(name), "{name} is in two places");
+    }
+}
+
+/// The scripts of a page share their names, and a function takes the place of one of
+/// before it without a word.
+#[tokio::test]
+async fn no_two_scripts_of_a_page_have_a_function_of_the_same_name() {
+    for page in ["/terminal", "/admin"] {
+        let whole = get(page).await;
+        let mut known = std::collections::HashMap::new();
+        for part in whole.text().split("<script src=\"").skip(1) {
+            let path = part.split('"').next().unwrap();
+            if path.starts_with("/xterm") {
+                continue;
+            }
+            let script = get(path).await;
+            for line in script.text().lines() {
+                let line = line.strip_prefix("async ").unwrap_or(line);
+                let Some(rest) = line.strip_prefix("function ") else {
+                    continue;
+                };
+                let name = rest.split('(').next().unwrap().to_owned();
+                if let Some(other) = known.insert(name.clone(), path.to_owned()) {
+                    panic!("{page}: {name} is in {other} and in {path}");
+                }
+            }
+        }
+        assert!(known.len() > 50, "{page}: {}", known.len());
     }
 }

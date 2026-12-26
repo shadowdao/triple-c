@@ -1290,6 +1290,153 @@ ul.rows {
   margin-top: var(--space-2);
 }
 
+/* The shared memory: what a note says, what is different in it, and the proposals. */
+.note-text,
+.difference {
+  width: 100%;
+  margin: 0;
+  padding: var(--space-3);
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-control);
+  background: var(--bg-overlay);
+  font: var(--text-small) / 1.5 ui-monospace, Menlo, Consolas, monospace;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.difference .line {
+  display: grid;
+  grid-template-columns: 1.25rem minmax(0, 1fr);
+  text-decoration: none;
+}
+
+.difference .what {
+  grid-column: 2;
+}
+
+.difference ins {
+  color: var(--success);
+}
+
+.difference del {
+  color: var(--error);
+}
+
+.note-text .stays {
+  display: block;
+}
+
+.note-text .stays,
+.difference .stays {
+  color: var(--text-secondary);
+  font-family: var(--font);
+}
+
+/* The number of a character that would not be seen. */
+.odd {
+  padding: 0 var(--space-1);
+  border: 1px solid var(--warning);
+  border-radius: var(--radius-control);
+  color: var(--warning);
+  font-size: var(--text-small);
+}
+
+/* Of what others wrote: two spaces are not one. */
+#title,
+.confirm p,
+.proposal h3,
+.notes .title,
+.part bdi,
+.proposals bdi,
+.changed bdi {
+  white-space: pre-wrap;
+}
+
+.proposals,
+.notes {
+  display: grid;
+  gap: var(--space-3);
+  margin: var(--space-6) 0;
+}
+
+.proposals h2,
+.notes h2 {
+  font-size: var(--text-large);
+}
+
+.proposal {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--space-3);
+  padding: var(--space-4);
+  border: 1px solid var(--border-color);
+  border-left: 3px solid var(--warning);
+  border-radius: var(--radius-control);
+  background: var(--bg-secondary);
+}
+
+.changed {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-2);
+  width: 100%;
+  overflow-wrap: anywhere;
+}
+
+.intro .actions {
+  margin-top: var(--space-3);
+}
+
+.row a.title,
+.part .seen a {
+  color: var(--accent);
+}
+
+.proposal h3 {
+  font-size: var(--text-body);
+}
+
+.proposal > :is(h3, p),
+.notes > p {
+  max-width: 65ch;
+  overflow-wrap: anywhere;
+}
+
+.narrowing {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 14rem), 1fr));
+  align-items: end;
+  gap: var(--space-3);
+}
+
+.narrowing > .field:first-child {
+  grid-column: 1 / -1;
+}
+
+.narrowing > button {
+  justify-self: start;
+}
+
+.excerpt {
+  margin: var(--space-1) 0;
+}
+
+.row > .fields {
+  flex: 1 1 100%;
+}
+
+.waiting {
+  flex: none;
+  min-width: 1.25rem;
+  padding: 0 var(--space-1);
+  border-radius: 1rem;
+  background: var(--accent-emphasis);
+  color: #ffffff;
+  font-size: var(--text-small);
+  text-align: center;
+}
+
 .value {
   max-height: 8.5rem;
   margin: var(--space-1) 0;

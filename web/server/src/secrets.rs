@@ -41,9 +41,11 @@ const MAX_VISIBLE: usize = 4 * 1024;
 macro_rules! may_use {
     ($after:literal) => {
         concat!(
-            "(s.user_id = u.id OR (NOT u.blocked AND u.last_sign_in > ",
-            $after,
-            " AND (s.scope = 'global' OR t.oidc_group = ANY(u.groups))))"
+            "(s.user_id = u.id OR (",
+            $crate::teams::may_share!($after),
+            " AND (s.scope = 'global' OR ",
+            $crate::teams::is_member!(),
+            ")))"
         )
     };
 }

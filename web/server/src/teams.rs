@@ -9,6 +9,27 @@ use uuid::Uuid;
 use crate::auth::Principal;
 use crate::error::ApiError;
 
+/// Whether the user `u` is in the team `t`.
+macro_rules! is_member {
+    () => {
+        "(t.oidc_group = ANY(u.groups))"
+    };
+}
+/// Whether the user `u` may use anything at all that is shared, if they signed in after
+/// the parameter that is named: see [`crate::secrets::SHARED_FOR`].
+macro_rules! may_share {
+    ($after:literal) => {
+        concat!("(NOT u.blocked AND u.last_sign_in > ", $after, ")")
+    };
+}
+/// Whether the user `u` manages the team `t`: [`manages`], for a query.
+macro_rules! is_manager {
+    () => {
+        "(u.is_admin OR coalesce(t.manager_group = ANY(u.groups), false))"
+    };
+}
+pub(crate) use {is_manager, is_member, may_share};
+
 #[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
 pub struct Team {
     pub id: Uuid,
@@ -89,8 +110,8 @@ pub async fn require_manager(
     Ok(team)
 }
 
-/// The team with this id, whose row stays locked until `tx` ends: no secret or
-/// backend can be added to it in the meantime.
+/// The team with this id, whose row stays locked until `tx` ends: no secret,
+/// backend or note can be added to it in the meantime.
 pub async fn find_for_update(tx: &mut Transaction<'_, Postgres>, id: Uuid) -> Result<Option<Team>> {
     sqlx::query_as("SELECT id, name, oidc_group, manager_group FROM teams WHERE id = $1 FOR UPDATE")
         .bind(id)
@@ -143,7 +164,16 @@ pub async fn backends(tx: &mut Transaction<'_, Postgres>, id: Uuid) -> Result<i6
         .context("cannot count a team's backends")
 }
 
-/// The database refuses to delete a team that has secrets or backends.
+/// How many notes the team has, with those that can still be brought back.
+pub async fn notes(tx: &mut Transaction<'_, Postgres>, id: Uuid) -> Result<i64> {
+    sqlx::query_scalar("SELECT count(*) FROM notes WHERE team_id = $1")
+        .bind(id)
+        .fetch_one(&mut **tx)
+        .await
+        .context("cannot count a team's notes")
+}
+
+/// The database refuses to delete a team that has secrets, backends or notes.
 pub async fn delete(tx: &mut Transaction<'_, Postgres>, id: Uuid) -> Result<()> {
     sqlx::query("DELETE FROM teams WHERE id = $1")
         .bind(id)
