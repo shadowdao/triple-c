@@ -1,6 +1,6 @@
 # Snapshots of a system: go back to how it was
 
-Status: 2026-12-26, not reviewed yet. The user asked for snapshots on Proxmox and on AWS EC2. The roadmap puts Proxmox first; EC2 comes with the AWS phase. The user decided earlier that an admin can set limits for everybody, for a group and for a person. All other decisions here are **(mine)** and are for them to check.
+Status: 2026-12-26, revised the same day after an independent check. The user asked for snapshots on Proxmox and on AWS EC2. The roadmap puts Proxmox first; EC2 comes with the AWS phase. The user decided earlier that an admin can set limits for everybody, for a group and for a person. All other decisions here are **(mine)** and are for them to check.
 *Read* means read in the source, with a link. *Assumed* means that only a real Proxmox can show it: [What was not tried](#13-what-was-not-tried) lists all of that. Nothing was run.
 
 ## Why
@@ -10,7 +10,7 @@ Claude works on a system with full rights. Sometimes it breaks it: a package upg
 ## In short
 
 1. At a system, **Snapshots** has one button, "Take a snapshot". It takes seconds on most storages, and the system goes on running.
-2. "Go back" returns **both disks** to that moment. Everything done since then is lost. The system is switched off for it, and started again if it was running.
+2. "Go back" returns **both disks** to that moment. Everything done since then is lost. The snapshot itself stays, and can be used again. The system is switched off for it, and started again if it was running.
 3. Only the **newest** snapshot can be gone back to. To reach an older one, the newer ones are deleted first.
 4. Only the owner takes snapshots and goes back. An admin can see that there are some, and delete them.
 5. Each system may have 2 by default. An admin changes that, down to 0, which switches snapshots off.
@@ -25,6 +25,7 @@ Claude works on a system with full rights. Sometimes it breaks it: a package upg
 | take, go back, delete | the three things that can be done; in code `take`, `restore`, `drop` |
 | ours | a snapshot that the service took: its name in Proxmox is that of a row in the database |
 | foreign | any other snapshot of the VM, made by an admin or a tool |
+| between | what a system is after a rollback that began and was not seen to end well: its disks may be of two different moments |
 | newest | the snapshot that nothing was taken after, ours or foreign |
 
 ## 1. How it is today
@@ -46,6 +47,7 @@ Links go to the source at one commit, so that they stay true. Versions: qemu-ser
 | `POST snapshot` ([source](https://github.com/proxmox/qemu-server/blob/f3896e47bef4c01587ecd38656f1ef22d4d40e3e/src/PVE/API2/Qemu.pm#L6493)) | `VM.Snapshot` | `snapname`, `vmstate`, `description`; a task |
 | `POST snapshot/{name}/rollback` ([source](https://github.com/proxmox/qemu-server/blob/f3896e47bef4c01587ecd38656f1ef22d4d40e3e/src/PVE/API2/Qemu.pm#L6696)) | `VM.Snapshot` or `VM.Snapshot.Rollback` | also `VM.PowerMgmt` if it changes whether the VM runs; a task |
 | `DELETE snapshot/{name}` ([source](https://github.com/proxmox/qemu-server/blob/f3896e47bef4c01587ecd38656f1ef22d4d40e3e/src/PVE/API2/Qemu.pm#L6796)) | `VM.Snapshot` | a task |
+| `GET snapshot/{name}/config` ([source](https://github.com/proxmox/qemu-server/blob/f3896e47bef4c01587ecd38656f1ef22d4d40e3e/src/PVE/API2/Qemu.pm#L6654)) | `VM.Audit` is enough | the VM's settings of then |
 | `GET feature?feature=snapshot` ([source](https://github.com/proxmox/qemu-server/blob/f3896e47bef4c01587ecd38656f1ef22d4d40e3e/src/PVE/API2/Qemu.pm#L4562)) | `VM.Audit` | whether every disk of the VM is on a storage that can |
 
 **`VM.Snapshot` is the one right that is new.** None of the three changes takes a digest, so the service cannot say "only if nothing has changed". It looks right before each call instead, as it does for destroying a VM.
@@ -68,7 +70,19 @@ A name is at most 40 characters, starts with a letter and has only letters, digi
 3. It takes the disks back, one after the other.
 4. It puts the VM's settings of then in place of the present ones, and unlocks. The list of snapshots, the description and the unused disks stay as they are now.
 
-If it fails in step 3 the lock stays, and one disk may be of then and the other of now.
+If it fails in step 3 or 4 the lock stays, and one disk may be of then and the other of now.
+
+**Can it be repeated after that?** Read for each storage:
+
+| Storage | A second rollback after one that was cut off |
+|---|---|
+| ZFS, Ceph RBD | works: the same command again |
+| qcow2 without a chain | the same command again; that a file cut off in the middle takes it is assumed |
+| Btrfs | works: the new volume is made first, and then exchanged with the old one |
+| LVM-thin | [removes the volume and makes it anew](https://github.com/proxmox/pve-storage/blob/3ac027fd9fcd8fdfe6bb3acb1e4b58e8cd1cfde8/src/PVE/Storage/LvmThinPlugin.pm#L400). Cut off in between, the volume is missing, and every further rollback fails at removing it |
+| volume chains | the same: [on a directory](https://github.com/proxmox/pve-storage/blob/3ac027fd9fcd8fdfe6bb3acb1e4b58e8cd1cfde8/src/PVE/Storage/Plugin.pm#L1665) always; [on LVM](https://github.com/proxmox/pve-storage/blob/3ac027fd9fcd8fdfe6bb3acb1e4b58e8cd1cfde8/src/PVE/Storage/LVMPlugin.pm#L2171) Proxmox puts the old one back after an error, but not after a cut |
+
+The content of the snapshot is not harmed in any of these cases. But on the last two, somebody with root may have to make the volume again before it can go on.
 
 ### Storages
 
@@ -94,7 +108,12 @@ On a directory, taking or deleting a snapshot inside a qcow2 file [blocks a runn
 
 ### Failing halfway
 
-Proxmox tidies up by itself if taking one fails. If its task is killed, for example because the node loses power, the VM stays locked, and a new snapshot keeps `snapstate`. Only root can take the lock away, with [`qm unlock`](https://github.com/proxmox/pve-docs/blob/a253d3b3f2488a87286ff0e4b444b75ef9c2a970/qm.adoc#L2551) on the node. The service never can.
+- **Taking:** Proxmox tidies up by itself after an error. If the task is killed, for example because the node loses power, the VM stays locked, and the snapshot is in the list with `snapstate`.
+- **Deleting:** [`snapshot_delete`](https://github.com/proxmox/pve-guest-common/blob/72546145d88bc4321b1108c75eeab7fa1a297a64/src/PVE/AbstractConfig.pm#L1159) locks the VM first and removes the disks' snapshots then. **An error there leaves the lock.** So deleting one that was cut off while it was taken fails at the disk that has none, and locks the VM again. With `force=1` such errors are only warnings, the entry goes, and the lock too.
+- **What `force` leaves**, if the storage really had something there and could not remove it: a snapshot of that disk that Proxmox does not list any more. On ZFS it is in the way of going back to an older one. On a volume chain it stays a part of the disk, and must not be removed by hand. On all storages it goes when the disk is destroyed.
+- **Replication** refuses a deletion before anything is locked, until it has run again.
+- Only root can take a lock away, with [`qm unlock`](https://github.com/proxmox/pve-docs/blob/a253d3b3f2488a87286ff0e4b444b75ef9c2a970/qm.adoc#L2551) on the node. The service never can.
+- The service sees [only the tasks of its own token](https://github.com/proxmox/pve-manager/blob/ca3bcb0f76d464d365294baa4e571388a6f21912/PVE/API2/Tasks.pm#L27). A backup by root shows only as the lock `backup`. The end of its own task it can ask for by the task's name (UPID) at any time later.
 
 ### Space
 
@@ -122,7 +141,7 @@ On a ZFS storage without "thin provision", a snapshot needs as much free space a
 
 **No memory, ever. (mine)** Memory holds what the service takes care never to write to a disk: chosen secrets, variables, git tokens, the credential for shared memory. A snapshot with memory would put them on the storage, and going back would bring them to life after they were withdrawn. It would also cost twice the memory, and the VM would wake up with the wrong time. The service always sends `vmstate=0`, and there is no switch for it.
 
-**The system runs on. (mine)** Terminals stay open, and everything stands still for a moment. The result is like a computer whose plug was pulled just after it had saved its files: file systems and databases can handle that. Somebody who wants to be quite sure stops the system first, and then takes one; that is allowed. On a directory with qcow2 the system can stand still for long and lose its connection; it comes back by itself. The README says so.
+**The system runs on. (mine)** Terminals stay open, and everything stands still for a moment. The result is like a computer whose plug was pulled just after it had saved its files: file systems and databases can handle that. If the repositories and the script of a new system are still waiting to begin, it is refused: "Its set-up has not begun yet." Somebody who wants to be quite sure stops the system first, and then takes one; that is allowed. On a directory with qcow2 the system can stand still for long and lose its connection; it comes back by itself. The README says so.
 
 The person may give it a name of at most 60 characters. Without one it is called by its time. **The name stays in the service's database.** In Proxmox a snapshot is called `tcw` and its id without dashes, and the description says that the service made it.
 
@@ -144,14 +163,28 @@ The person may give it a name of at most 60 characters. Without one it is called
 
 ### What happens
 
-1. The page says what will be lost and asks for the system's name, as for deleting a system: the files since then are gone for good.
-2. The service checks everything that can be checked while the system still runs: that the snapshot is there, complete and the newest.
-3. It shuts the system down gently, and after 90 seconds pulls the plug. **Always itself, before the rollback**, because Proxmox gives the system only a moment. If the rollback is then refused, nothing is lost and the system is started again.
-4. Proxmox goes back.
-5. The service checks the machine: its tags, its two disks, no others, and its protection against deletion. Cores and memory are set to what the database says.
-6. It starts the system if it was running. A system that was stopped stays stopped. The room for a running system is kept all the time, so it cannot happen that there is none left at the end.
+1. The page says what will be lost and asks for the system's name, as for deleting a system: the files since then are gone for good. It also says that the snapshot stays.
+2. **The service checks while the system still runs**, and refuses with "Nothing was changed":
+   - the snapshot is there, complete and the newest;
+   - the system's own two disks are where they should be;
+   - **the VM's settings of then and of now are the same**, network card, devices and further disks included. Only cores, memory and protection may differ, because the service sets those itself; and a few that Proxmox writes by itself (`parent`, `description`, `meta`, `vmgenid`, unused disks). If something else differs: "An administrator has changed the machine since this snapshot (`net0`), and going back would undo that. Ask them, or delete the snapshot." Putting such things right would mean to guess what the admin wants.
+3. It shuts the system down gently, and after 90 seconds pulls the plug. **Always itself, before the rollback**, because Proxmox gives the system only a moment.
+4. It saves that the system is **between**, and only then asks Proxmox to go back.
+5. It sees the good end of that task, looks at the settings once more, and sets protection, cores and memory. Now the system is no longer between.
+6. It starts the system if it was running. A system that was stopped stays stopped. The room for a running system is kept all the time, so it cannot happen that there is none left at the end. If it cannot be started all the same, for example because the server has too little memory, the job ends: "The system went back, but could not be started." It is then stopped like any other.
 
 All terminals end, with what runs in them. Whoever has a page of a [port](2026-12-26-web-ports-design.md) open signs in to it anew; its address stays.
+
+### Between two moments
+
+A system disk of then with a data disk of now can destroy files when it starts. So one rule stands above the others: **a system that is between is never started by the service, whoever asks and however long ago it was.** It is a column of the machine and not of the job, and every start looks at it.
+
+It ends in two ways only:
+
+- A rollback whose good end was seen, in this job or a later one.
+- Proof that nothing was touched: this job set it, made one call only, and Proxmox either refused the call itself or ended its task with a reason that it gives before it locks anything (not the newest, not there, locked by something else). Any other error proves nothing, also if there is no lock: somebody may have removed it.
+
+If a task ended badly without such a reason, and the VM is not locked, the service asks again, up to 4 times. With the lock `rollback` it does not. If neither comes, the job **ends**, and does not wait for an admin. The system is "Failed": "Going back was cut off, so the system is not started: its disks may be of two different moments. An administrator has to look at it first. Then go back again, or delete the system." Both are possible then, and nothing else: no start, no rebuild, no new snapshot, and no deletion of the one that is needed. After a later way back that ends well, the owner starts it.
 
 ### What is of the past afterwards, and what is not
 
@@ -166,9 +199,10 @@ All terminals end, with what runs in them. Whoever has a page of a [port](2026-1
 | Credential for shared memory | withdrawn with the terminals; a new terminal gets a new one |
 | Enforced settings for Claude Code | the files are of then until the first terminal starts: the service writes them anew before each one |
 | Notes in shared memory, set-up, ports, limits | of now: they are in the service's database |
-| Firewall | of now: Proxmox keeps it apart from the VM's settings |
+| Firewall and network card | of now: Proxmox keeps the rules apart, and going back is refused if the card is another one |
 | Time | of now: the VM starts afresh and takes it from the server |
 | Address, VMID | the same |
+| The snapshot | still there |
 
 ### The credential
 
@@ -188,15 +222,15 @@ If the two ever differ, for example after an old backup of the database was rest
 
 ZFS forces it. LVM-thin and others could do more, but then the page would behave differently from platform to platform, and going back to an older one leaves branches that nobody can picture. One rule holds everywhere: only the newest has "Go back". An older one has the text "Delete the newer ones first to go back to this one." There is no "delete all newer ones and go back" in one step, because that destroys several things with one click.
 
-A **foreign** snapshot that is newer is in the way too. The service never deletes one, and says that an admin has to.
+A **foreign** snapshot that is newer is in the way too. The service never deletes one, and says that an admin has to. If there is none, but an admin went back to an older one in Proxmox, the text is "An administrator has gone back to another snapshot in Proxmox."
 
 ## 7. Limits
 
 - **`max_snapshots`, for each system**, beside the other limits: for everybody, for a group, for a person. Of several groups the highest counts, as for all limits. Default **2** (one to rely on and one before the next risk), from 0 to 10. 0 means none can be taken; those that exist stay, and can be gone back to and deleted.
 - It counts for each system and not for each person, because the space depends on the system.
 - **Snapshots do not count toward the limit for data disks.** Their size cannot be measured, and a guess would refuse people for no reason they could see. The admin's page says beside the limit what 2 snapshots can cost.
-- **None is taken if less than 10% of the platform's storage is free.** A full storage stops the systems of everybody. This checks only the start: a snapshot that is there can still fill a storage. The README says that the operator has to watch the space.
-- **Nothing expires.** The page shows the age, and from 14 days on says "This one is old and may take a lot of space. Delete it if you do not need it." Deleting somebody's only way back without asking would be worse than the space.
+- **None is taken if less than 10% is free** on a storage that holds one of the system's disks. A full storage stops the systems of everybody. This checks only the start: a snapshot that is there can still fill a storage. The README says that the operator has to watch the space.
+- **Nothing expires.** The page shows the age. Deleting somebody's only way back without asking would be worse than the space.
 
 ## 8. What the operator has to do
 
@@ -218,36 +252,43 @@ Both are asked by the job's first step, about a second after the click, and not 
 
 ## 9. While it runs, and when something fails
 
-Three new kinds of job. Taking and deleting leave the system's state as it is, "Running" or "Stopped", with a line below it: "Taking a snapshot". Going back has the state **Going back** (`restoring`) with its steps. During any of them, starting, stopping, rebuilding and deleting are refused as for every job.
+Three new kinds of job. Taking and deleting leave the system's state as it is, "Running" or "Stopped", with a line below it: "Taking a snapshot". Going back has the state **Going back** (`restoring`) with its steps, and "Starting" at the end. During any of them, starting, stopping, rebuilding and deleting are refused as for every job.
+
+**No job waits for an admin.** Each ends, says what it found, and leaves the system in a state from which there is a next step. So nobody is stuck with a job that never ends.
 
 | What happens | What the service does | What the person sees |
 |---|---|---|
 | Proxmox refuses to take one | removes the row; does not try again | "No snapshot was taken", and why |
-| Proxmox refuses to go back | nothing has changed; starts the system again | "Nothing was changed", and why |
-| Proxmox does not answer | asks again until it does | the step goes on |
-| The answer to a call is lost, or **the service restarts** | waits for the task of the VM, then looks at the list | the step goes on |
+| Proxmox refuses to go back, and that is proven | starts the system again | "Nothing was changed", and why |
+| Going back was cut off, or that cannot be ruled out | ends; the system is between | see section 6 |
+| A task takes long, for hours if it has to | asks for its end by its name, and makes no second call | the step goes on |
+| **The service restarts** | the same: the task's name is saved | the step goes on |
+| The answer to a call is lost, and with it the task's name | waits until no task of its own runs for the VM, then looks at the list; going back is asked for again | the step goes on |
 | Taking was cut off | keeps the row as *broken* | "This one is not complete", with Delete only |
-| The VM stays locked for 10 minutes and no task runs | waits, for as long as it takes, and goes on by itself once the lock is gone | "An administrator has to look at it"; the admin sees the VMID and `qm unlock` |
-| Going back was cut off between the disks | as the line above, and then goes back once more: that is safe, since the system was not started in between | the same |
+| Deleting was cut off, or failed halfway | keeps the row as *broken* | "It could not be deleted. An administrator has to look at the machine; then delete it again." |
+| Something else has the VM locked, such as a backup | waits up to 10 minutes, then ends without having done anything | "Proxmox is busy with the machine, for example with a backup. Try again later." |
+| Proxmox is away | waits; meanwhile an admin can have the system forgotten, as one that is being deleted | the step goes on |
 | An admin deleted it in Proxmox | removes the row at the next job | "That snapshot is no longer in Proxmox" |
 
-How the service knows what has happened:
+**"Why"** is one of a few sentences of ours: not the newest, no longer there, no room, replication has to run first, the VM is locked. Everything else is "Proxmox refused; the reason is in the service's log." Proxmox's own words name VMIDs and storages, and stay in the log.
 
-- **Taken:** the list has the name, without `snapstate`.
-- **Deleted:** the list does not have it.
-- **Gone back:** only the task's own good end proves it. `parent` in the VM's settings does not, since it has that value before as well. So if the end was not seen, it goes back again. That changes nothing as long as the VM has not run since, and the service starts it only after it has saved that the way back is complete.
-- **Refused, nothing changed:** the task has failed **and** the VM is not locked. With the lock `rollback` it was cut off.
+**Deleting a broken one.** First without `force`. If that fails and leaves its lock, the row notes it. When an admin has removed the lock and the owner deletes it again, the service sends `force=1`: only for its own row, only after such a failure, and only if the list shows it as unfinished right before. Never for a complete one, and never for a foreign one.
 
-While the VM is locked, the service changes nothing on it. So deleting the system has to wait too.
+**What the admin sees.** `/api/admin/systems` and the page name the lock (`rollback`, `snapshot` or `snapshot-delete`) and the VMID, and say:
+
+> Proxmox still has VM 123 locked (`rollback`). This can be right: the service cannot see tasks that others have begun. **First look in Proxmox**, at the VM under *Task History* and at the server's task list, whether a backup, a replication or another task of this VM still runs, and wait for it. Only if none does, unlock it on the server with `qm unlock 123`. Then the owner can try again.
+
+For a lock with another name, such as `backup`, it says only that Proxmox is busy, and no command.
 
 ## 10. With the other things a person can do
 
 - **Rebuild:** refused while there are snapshots: "This system has 2 snapshots. A rebuild gives it a new system disk, and they belong to the old one. Delete them first." For a foreign one the text of today stays. The alternative, deleting them silently, takes away the way back at the moment in which it matters most.
-- **Take, shortly after a rebuild:** refused while the old system disk is still being removed: "The service is still tidying up after the rebuild. Try again in a few minutes." The snapshot would stop that work.
+- **Take, shortly after a rebuild:** refused while the old system disk is still being removed: "The service is still tidying up after the rebuild. Try again in a few minutes." The snapshot would stop that work. If that work has failed, the text is "An old disk of a rebuild could not be removed yet. The service tries again once a day; an administrator can see why."
 - **Start and stop:** no difference.
 - **Disconnect:** snapshots stay.
+- **A system that is between:** only going back again, and deleting the system.
 - **Delete the system:** they are destroyed with it. The dialog says "Its 2 snapshots are destroyed too."
-- **Forget a system** (admin): the rows go; in Proxmox nothing changes.
+- **Forget a system** (admin): the rows go; in Proxmox nothing changes. It is also possible while one of these jobs is unfinished and Proxmox has been away for 10 minutes, as for a deletion; and a job for a snapshot after a failed deletion does not prevent it.
 - **A blocked owner:** the system is not started after going back.
 - **Restoring an old database:** snapshots taken since then are foreign to the service, and block a rebuild. An admin removes them in Proxmox. Rows whose snapshot is gone vanish at the next job.
 
@@ -264,7 +305,7 @@ While the VM is locked, the service changes nothing on it. So deleting the syste
 
 Activity log: `take_snapshot`, `restore_snapshot`, `delete_snapshot`, and how each ended. It has the snapshot's id and never its name, because admins read it.
 
-**Limits:** `max_snapshots` may be left out when limits are set. Then the present value stays, or 2 if there is none. An older Terraform provider or script goes on working and changes nothing by accident.
+**Limits:** `max_snapshots` may be left out when limits are set. Then the present value stays. If there is no row yet, it is what applies to that user or group at that moment, so nobody gets less by it. An older Terraform provider or script goes on working and changes nothing by accident.
 **Terraform** gets `max_snapshots` in its three resources for limits, optional. There is no resource for a snapshot: it is an event in time, not a wanted state, and `terraform destroy` would take somebody's way back.
 
 **EC2 is not built now**, but nothing here may be in its way. The jobs need four things of a platform: take under our id, list, go back, drop.
@@ -286,11 +327,12 @@ From this follow four rules that cost nothing today. The row has our id, and not
 2. **Nothing revoked comes back** (section 6). Whether something is valid is decided in the database. Before the rollback, the terminals' credentials are withdrawn, and the cookies for ports.
 3. **A secret in a file comes back.** The dialog says it: "Passwords and tokens that you have deleted from files since then are there again." The service cannot prevent this, since it does not know the files. Whoever wants to be rid of a secret revokes it where it came from, and deletes the snapshots.
 4. **Old security updates.** The dialog says that updates since then are gone. The README recommends to update after going back.
-5. **Never somebody else's VM.** Each call needs the proof that the VM is ours (tags, pool, node), not older than 10 seconds, as for every change today. After the rollback it is proven again before the VM is started, since its settings are of the past. A disk, card or device that is not ours stops the job.
-6. **Never a foreign snapshot.** The name for each call is made from a row's id, and no name from the network ever gets into a path.
-7. **One more right for the token.** `VM.Snapshot` lets whoever steals the token take, delete and go back, for all VMs in the pool. The token can already destroy these VMs, so it adds little: **going back without a trace on the machine** is new. It is still a reason to have only the service's VMs in that pool, which the README already says.
-8. **Filling the storage.** Limited by number, by the 10% and by the 30 changes a minute that everybody has. Not fully prevented: 2 snapshots and a system that writes all day fill three times its disks.
-9. **Names are text** from a person: checked like a system's name, shown only as text, not in logs, not in Proxmox.
+5. **Never somebody else's VM.** Each call needs the proof that the VM is ours (tags, pool, node), not older than 10 seconds, as for every change today. The settings of then are compared with those of now before anything happens, and once more before the VM is started.
+6. **Never two moments in one system.** Section 6: saved before the call, and every start looks at it.
+7. **Never a foreign snapshot.** The name for each call is made from a row's id, and no name from the network ever gets into a path.
+8. **One more right for the token.** `VM.Snapshot` lets whoever steals the token take, delete and go back, for all VMs in the pool. The token can already destroy these VMs, so it adds little: **going back without a trace on the machine** is new. It is still a reason to have only the service's VMs in that pool, which the README already says.
+9. **Filling the storage.** Limited by number, by the 10% and by the 30 changes a minute that everybody has. Not fully prevented: 2 snapshots and a system that writes all day fill three times its disks.
+10. **Names are text** from a person: checked like a system's name, shown only as text, not in logs, not in Proxmox.
 
 ## Known limits
 
@@ -301,7 +343,9 @@ From this follow four rules that cost nothing today. The row has our id, and not
 - The page does not know of foreign snapshots until a job meets one.
 - Nobody can say how much space one takes.
 - With snapshots there is no rebuild, so also no newer template or image.
-- A VM that Proxmox left locked needs somebody with root on the node.
+- A VM that Proxmox left locked needs somebody with root on the node. On LVM-thin and volume chains, going back that was cut off may need a repair by hand; the README has it.
+- After an admin has changed the machine's settings in Proxmox, older snapshots cannot be gone back to.
+- **Snapshots that other tools make on ZFS** (`sanoid`, `zfs-auto-snapshot`) are not in Proxmox's list. The rollback is then refused only after the system was switched off, and it is started again. The README tells operators to leave the systems' disks out of such tools.
 
 ## 13. What was not tried
 
@@ -310,8 +354,9 @@ All of this is read in the source, and has to be seen on a real Proxmox before t
 1. How long everything stands still when one is taken on ZFS, with an ordinary load, and whether the connection and terminals survive it.
 2. That the guest agent of our template does hold the file systems still, with Docker running.
 3. That a system comes back after the rollback, with its connector, its workspace and the right time.
-4. What Proxmox writes and leaves when a rollback is refused, and when its task is killed between the two disks. That a second rollback after `qm unlock` then works.
-5. That one that was cut off while being taken can be deleted through the API. It may need `force`, which only an admin should use; then the text for *broken* has to say so.
+4. What a task says that was killed between the two disks, and that a second rollback after `qm unlock` then works.
+5. That deleting an unfinished one fails and locks as read, that `force=1` then works, and what is left.
 6. That a token with `VM.Snapshot` on the pool gets all three calls through, and what exactly one without it is told.
-7. How a ZFS storage without thin provisioning says that there is no room.
-8. That nothing is left on ZFS and on LVM-thin after a system with snapshots was deleted.
+7. The exact words of the refusals that the service recognizes: not the newest, no longer there, no room (ZFS without thin provisioning above all), replication. If one is not recognized, a refused rollback leaves the system between: safe, but a nuisance.
+8. That the settings of then and of now really are the same for a system that nobody touched, so that going back is not refused for nothing.
+9. That nothing is left on ZFS and on LVM-thin after a system with snapshots was deleted.
