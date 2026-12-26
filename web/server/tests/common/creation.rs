@@ -52,6 +52,7 @@ pub fn patient() -> MachineTiming {
         unproven: Duration::from_millis(500),
         away: AWAY,
         task_most: NEVER,
+        lock: NEVER,
     }
 }
 

@@ -62,6 +62,10 @@ pub enum JobKind {
     /// Runs the owner's repositories and script again.
     #[sqlx(rename = "setup")]
     SetUp,
+    /// Takes a snapshot of the system.
+    Snapshot,
+    #[sqlx(rename = "drop_snapshot")]
+    DropSnapshot,
 }
 
 impl JobKind {
@@ -74,6 +78,8 @@ impl JobKind {
             JobKind::Rebuild => "rebuild_finished",
             JobKind::Delete => "delete_finished",
             JobKind::SetUp => "set_up_finished",
+            JobKind::Snapshot => "snapshot_finished",
+            JobKind::DropSnapshot => "drop_snapshot_finished",
         }
     }
 }
@@ -1206,10 +1212,14 @@ fn too_long(step: &str, last: Option<&str>) -> String {
 
 /// The activity entry at the end of a job.
 fn finished(job: &Job, label: &str, error: Option<&str>) -> Entry {
-    let (result, detail) = match job.phase {
+    let (result, mut detail) = match job.phase {
         Phase::Forward => (Outcome::Ok, json!({})),
         Phase::Back => (Outcome::Failed, json!({ "error": error })),
     };
+    if matches!(job.kind, JobKind::Snapshot | JobKind::DropSnapshot) {
+        // Which one. What its owner calls it is not in the job.
+        detail["snapshot"] = job.data["snapshot"].clone();
+    }
     Entry {
         actor: job.actor.clone(),
         action: job.kind.finished(),

@@ -22,7 +22,7 @@ use zeroize::Zeroizing;
 
 use super::power::START_CALLED;
 use super::set_up::SET_UP;
-use super::{create, delete, leftover, power, rebuild, Machine};
+use super::{create, delete, leftover, power, rebuild, snapshot, Machine};
 use crate::agent::{AgentClient, ExecSpec};
 use crate::error::ApiError;
 use crate::jobs::{Job, JobKind, Next, Phase, Running, StepError, To, Work};
@@ -48,7 +48,7 @@ const MAX_SMALL: usize = 1024;
 /// are the waits that jobs make.
 const MOST_REFUSALS: u32 = 4;
 /// What is said while a task takes longer than a job waits for it at a time.
-const STILL_BUSY: &str = "a task of the machine is still running at Proxmox";
+pub(super) const STILL_BUSY: &str = "a task of the machine is still running at Proxmox";
 /// How long going back may be in somebody's way before that counts as stuck.
 const STUCK: Duration = Duration::from_secs(10 * 60);
 /// Whether going back needs an admin.
@@ -69,6 +69,7 @@ impl Work for MachineWork {
             JobKind::Stop => power::first_of_stop(phase),
             JobKind::Delete => delete::first(phase),
             JobKind::SetUp => SET_UP,
+            JobKind::Snapshot | JobKind::DropSnapshot => snapshot::first(phase),
         }
     }
 
@@ -79,6 +80,9 @@ impl Work for MachineWork {
             JobKind::Start | JobKind::Stop => power::limit(job),
             JobKind::Delete => delete::limit(job),
             JobKind::SetUp => None,
+            JobKind::Snapshot | JobKind::DropSnapshot => {
+                snapshot::limit(job, &self.0.machine_timing)
+            }
         }
     }
 
@@ -86,6 +90,8 @@ impl Work for MachineWork {
         Box::pin(async move {
             let is_back = job.phase == Phase::Back;
             let tried = match job.kind {
+                // Nor do they ever need an admin to end: see `snapshot`.
+                JobKind::Snapshot | JobKind::DropSnapshot => return self.snapshot(job).await,
                 JobKind::Create => self.create(job).await,
                 JobKind::Rebuild => self.rebuild(job).await,
                 JobKind::Start => self.start_system(job).await,
@@ -205,11 +211,36 @@ impl MachineWork {
         machine: &Machine,
         marks: Marks,
     ) -> Result<Proven, StepError> {
+        let proven = self.look_past_lock(job, machine, marks).await?;
+        is_unlocked(proven.config())?;
+        self.forget_lock(machine).await?;
+        Ok(proven)
+    }
+
+    /// The first half of [`Self::look`]: Proxmox may have the VM locked.
+    pub(super) async fn look_past_lock(
+        &self,
+        job: &mut Running,
+        machine: &Machine,
+        marks: Marks,
+    ) -> Result<Proven, StepError> {
         let place = self.place(machine).await?;
         self.settle(job, &place.proxmox, &place.expected).await?;
-        let proven = place.prove(job, marks).await?;
-        is_unlocked(proven.config())?;
-        Ok(proven)
+        place.prove(job, marks).await
+    }
+
+    /// The VM was seen without a lock, so an admin need not look for one any more.
+    pub(super) async fn forget_lock(&self, machine: &Machine) -> Result<(), StepError> {
+        if machine.seen_lock.is_none() {
+            return Ok(());
+        }
+        sqlx::query("UPDATE machines SET seen_lock = NULL WHERE system_id = $1")
+            .bind(machine.system)
+            .execute(&self.0.pool)
+            .await
+            .context("cannot save that a machine is not locked any more")
+            .map_err(internal)?;
+        Ok(())
     }
 
     pub(super) async fn place(&self, machine: &Machine) -> Result<Place, StepError> {

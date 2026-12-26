@@ -31,6 +31,7 @@ pub mod leftover;
 pub(crate) mod power;
 pub mod rebuild;
 pub mod set_up;
+mod snapshot;
 pub mod work;
 
 pub(crate) use delete::may_be_forgotten;
@@ -87,6 +88,12 @@ pub struct Machine {
     pub power_since: Option<DateTime<Utc>>,
     /// Why it cannot be used at all.
     pub failure: Option<String>,
+    /// Going back to a snapshot was begun and has not ended well, so its disks may be of
+    /// two moments.
+    pub restore_unfinished: bool,
+    /// The `name` of a lock that a snapshot has left at Proxmox, and when that was seen
+    /// first (`at`). For an admin.
+    pub seen_lock: Option<Value>,
 }
 
 impl<'r> FromRow<'r, PgRow> for Machine {
@@ -124,6 +131,8 @@ impl<'r> FromRow<'r, PgRow> for Machine {
             power: row.try_get("power")?,
             power_since: row.try_get("power_since")?,
             failure: row.try_get("failure")?,
+            restore_unfinished: row.try_get("restore_unfinished")?,
+            seen_lock: row.try_get("seen_lock")?,
         })
     }
 }
@@ -410,6 +419,11 @@ impl SystemState {
     }
 }
 
+/// Whether the system can be used while this is done with it, as if there were no job.
+fn is_in_nobodys_way(job: &Job) -> bool {
+    set_up::is_for(job) || matches!(job.kind, JobKind::Snapshot | JobKind::DropSnapshot)
+}
+
 /// What a system with this machine does. `job` is its unfinished one.
 pub fn state(
     machine: &Machine,
@@ -417,8 +431,7 @@ pub fn state(
     connected: bool,
     now: DateTime<Utc>,
 ) -> SystemState {
-    // It can be used while it is being set up.
-    let job = job.filter(|job| !set_up::is_for(job));
+    let job = job.filter(|job| !is_in_nobodys_way(job));
     if let Some(job) = job {
         return match job.kind {
             JobKind::Create => SystemState::Creating,
@@ -426,7 +439,8 @@ pub fn state(
             JobKind::Stop => SystemState::Stopping,
             JobKind::Rebuild => SystemState::Rebuilding,
             JobKind::Delete => SystemState::Deleting,
-            JobKind::SetUp => SystemState::Running,
+            // Not asked for these.
+            JobKind::SetUp | JobKind::Snapshot | JobKind::DropSnapshot => SystemState::Running,
         };
     }
     let is_new = machine
@@ -479,6 +493,9 @@ pub struct MachineTiming {
     /// How long a job keeps its place among those that run while it waits for a
     /// task at Proxmox. Then it lets others go first, and looks again later.
     pub task_most: Duration,
+    /// How long a job for a snapshot waits while Proxmox has the VM locked, such as for a
+    /// backup. Then it ends without having done anything.
+    pub lock: Duration,
 }
 
 impl Default for MachineTiming {
@@ -501,6 +518,7 @@ impl Default for MachineTiming {
             unproven: minutes(10),
             away: minutes(10),
             task_most: minutes(1),
+            lock: minutes(10),
         }
     }
 }

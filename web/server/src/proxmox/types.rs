@@ -151,6 +151,14 @@ checked_text!(
     "the name of a volume",
     is_volume
 );
+
+impl VolumeId {
+    /// The storage that it is on.
+    pub fn storage(&self) -> StorageId {
+        let (storage, _) = self.0.split_once(':').expect("a volume names its storage");
+        StorageId(storage.into())
+    }
+}
 checked_text!(
     /// Names a task.
     Upid,

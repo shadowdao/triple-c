@@ -43,6 +43,8 @@ fn machine(power: Option<Power>, since: DateTime<Utc>) -> Machine {
         power,
         power_since: Some(since),
         failure: None,
+        restore_unfinished: false,
+        seen_lock: None,
     }
 }
 
@@ -103,15 +105,24 @@ fn states_are_told_apart() {
                 JobKind::SetUp,
                 machines::state(&machine, None, connected, now),
             ),
+            (
+                JobKind::Snapshot,
+                machines::state(&machine, None, connected, now),
+            ),
+            (
+                JobKind::DropSnapshot,
+                machines::state(&machine, None, connected, now),
+            ),
         ] {
             for phase in [Phase::Forward, Phase::Back] {
                 let job = || Some(job(kind, phase));
                 assert_eq!(state(&machine, job()), expected, "{kind:?}");
-                let of_broken = if kind == JobKind::SetUp {
-                    Failed
-                } else {
-                    expected
-                };
+                let of_broken =
+                    if [JobKind::SetUp, JobKind::Snapshot, JobKind::DropSnapshot].contains(&kind) {
+                        Failed
+                    } else {
+                        expected
+                    };
                 assert_eq!(state(&broken, job()), of_broken, "{kind:?}");
             }
         }

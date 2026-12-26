@@ -1,0 +1,465 @@
+//! Takes and deletes snapshots of a system, while it runs or not.
+//!
+//! **One task for each request.** A task at Proxmox may take hours, and nobody asks for
+//! another one meanwhile, or after one that ended badly. Only a call of which no task is
+//! known is made again: its answer was lost, or Proxmox has forgotten the task. It is
+//! made once the VM has no lock and no task of ours.
+//!
+//! **First a look at the VM, and only then the list of its snapshots.** Proxmox lists one
+//! as `prepare` while it is being taken, and also for ever if that was cut off. It
+//! becomes complete only with the lock (`__snapshot_commit` in `AbstractConfig.pm`). So
+//! what the list says after a look without a lock stays so, and what it said before
+//! proves nothing. That decides whether a deletion has `force`: see
+//! [`MachineWork::force_for`].
+//!
+//! **Neither job waits for an administrator.** If a task leaves the VM locked, the job
+//! ends and says so, and the next request goes on from there.
+
+use std::collections::BTreeSet;
+use std::future::Future;
+use std::time::{Duration, Instant};
+
+use anyhow::Context;
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use sqlx::{Postgres, Transaction};
+
+use super::work::{
+    forget, internal, is_answer, is_enough, note, noted, refused, waited, MachineWork, Place,
+    Proven, Tried, STILL_BUSY,
+};
+use super::{rebuild, Machine, MachineTiming};
+use crate::jobs::{Job, JobKind, Next, Phase, Running, StepError, To};
+use crate::platforms::FOR_SNAPSHOTS;
+use crate::proxmox::{
+    Force, ListedSnapshot, Marks, NotOurs, PveError, TaskState, Unfinished, Upid, Why,
+};
+use crate::snapshots::{self, Snapshot, SnapshotId, SnapshotState, SNAPSHOT};
+
+const PREPARE: &str = "prepare";
+const TAKE: &str = "take";
+const DROP: &str = "drop";
+/// Going back.
+const TIDY: &str = "tidy";
+
+/// What was asked of Proxmox: see [`Asked`].
+const ASKED: &str = "asked";
+/// Since when Proxmox has the VM locked.
+const LOCK: &str = "lock";
+/// How often a VM was not proven to be ours, at the end.
+const UNPROVEN: &str = "unproven";
+
+/// The locks that only a snapshot leaves, if it was cut off.
+const LOCKS: [&str; 3] = ["snapshot", "snapshot-delete", "rollback"];
+
+const NOT_GRANTED: &str = "Snapshots are not switched on for this platform. An administrator can \
+                           do that; Admin > Platforms > Check says how.";
+const CANNOT: &str = "The storage of this system cannot take snapshots.";
+const FULL: &str = "There is too little room left on the platform's storage to take a snapshot. \
+                    Ask an administrator.";
+const BUSY: &str = "Proxmox is busy with the machine, for example with a backup. Try again later.";
+/// For a lock among [`LOCKS`]. Which one, and what to do, is for administrators.
+const LEFT: &str = "Proxmox is still busy with another snapshot of the machine, or was cut off at \
+                    it. An administrator has to look at the machine; then try again.";
+const NOT_COMPLETE: &str = "The snapshot was cut off, so it is not complete. An administrator has \
+                            to look at the machine; then delete the snapshot.";
+const NOT_DELETED: &str = "It could not be deleted. An administrator has to look at the machine; \
+                           then delete it again.";
+
+pub(super) fn first(phase: Phase) -> &'static str {
+    match phase {
+        Phase::Forward => PREPARE,
+        Phase::Back => TIDY,
+    }
+}
+
+/// Only the first step has one. The others know whether a task is still running, and end
+/// by themselves.
+pub(super) fn limit(job: &Job, timing: &MachineTiming) -> Option<Duration> {
+    let more = Duration::from_secs(5 * 60);
+    (job.step == PREPARE).then(|| timing.lock.saturating_add(more))
+}
+
+/// What the job has asked Proxmox for, saved before and after the call. Not the note
+/// `task` of [`MachineWork::act`], which other tasks have too.
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct Asked {
+    /// How often. Without any, nothing at Proxmox has changed.
+    calls: u32,
+    /// The rest is about the last one.
+    at: Option<DateTime<Utc>>,
+    upid: Option<Upid>,
+    /// Proxmox refused the call itself, so that there is no task.
+    was_refused: bool,
+}
+
+fn asked(job: &Job) -> Asked {
+    noted(job, ASKED).unwrap_or_default()
+}
+
+/// How what was asked for last has ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum End {
+    /// Nothing was asked for, or no task of it is known.
+    Unknown,
+    Ok,
+    Failed(Why),
+}
+
+fn id(job: &Job) -> Result<SnapshotId, StepError> {
+    let id = noted(job, SNAPSHOT).map(SnapshotId);
+    id.ok_or_else(|| StepError::Fail("the job does not say which snapshot".into()))
+}
+
+/// What the owner is told of a call that did not do what it should.
+fn refusal(kind: JobKind, end: End) -> StepError {
+    let why = match end {
+        End::Failed(why) => why.sentence(),
+        // The task ended well, and somebody else came after it.
+        End::Ok | End::Unknown => Why::Other.sentence(),
+    };
+    StepError::Fail(match kind {
+        JobKind::DropSnapshot => format!("The snapshot was not deleted. {why}"),
+        _ => format!("No snapshot was taken. {why}"),
+    })
+}
+
+impl MachineWork {
+    pub(super) async fn snapshot(&self, job: &mut Running) -> Tried {
+        match job.step.as_str() {
+            PREPARE => self.prepare_snapshot(job).await,
+            TAKE => self.take_snapshot(job).await,
+            DROP => self.drop_snapshot(job).await,
+            TIDY => self.tidy_snapshot(job).await,
+            step => Err(StepError::Fail(format!("there is no step \"{step}\""))),
+        }
+    }
+
+    /// Changes nothing at Proxmox, and asks for all that would be in the way.
+    async fn prepare_snapshot(&self, job: &mut Running) -> Tried {
+        let machine = self.machine(job.system).await?;
+        let pool = self.platform(&machine).await?.pool;
+        let proven = self.look_for_long(job, &machine).await?;
+        let proxmox = &proven.proxmox;
+        match proxmox.permissions_on(&format!("/pool/{pool}")).await {
+            Ok(granted) if granted.contains(FOR_SNAPSHOTS) => {}
+            Ok(_) => return Err(StepError::Fail(NOT_GRANTED.into())),
+            Err(error) => return Err(refused(job, error.into()).await),
+        }
+        if job.kind == JobKind::DropSnapshot {
+            return Ok(To::Step(DROP).into());
+        }
+        let machine = self.settled(&machine, proven.config()).await?;
+        self.save_unknown(&machine, None, proven.config()).await?;
+        rebuild::is_as_saved(&machine, proven.config())?;
+        match proxmox.can_snapshot(&proven.owned).await {
+            Ok(true) => {}
+            Ok(false) => return Err(StepError::Fail(CANNOT.into())),
+            Err(error) => return Err(refused(job, error.into()).await),
+        }
+        self.has_room(job, &proven).await?;
+        let there = match proxmox.snapshots(&proven.owned).await {
+            Ok(there) => there,
+            Err(error) => return Err(refused(job, error.into()).await),
+        };
+        // Somebody has deleted them in Proxmox.
+        let known = snapshots::list(&self.state().pool, job.system).await;
+        for one in known.map_err(internal)? {
+            if one.state == SnapshotState::Ready && there.find(&one.id.name()).is_none() {
+                let removed = snapshots::remove(&self.state().pool, one.id).await;
+                removed.map_err(internal)?;
+            }
+        }
+        Ok(To::Step(TAKE).into())
+    }
+
+    /// Whether a tenth of each storage with a disk of the VM is free. A full one would
+    /// stop the systems of everybody.
+    async fn has_room(&self, job: &mut Running, proven: &Proven) -> Result<(), StepError> {
+        let disks = ["scsi0", "scsi1"].map(|slot| proven.config().volume(slot));
+        let storages: BTreeSet<_> = disks.iter().flatten().map(|disk| disk.storage()).collect();
+        for storage in storages {
+            let node = &proven.owned.expected().node;
+            match proven.proxmox.storage(node, &storage).await {
+                Ok(state) => {
+                    if let (Some(free), Some(total)) = (state.free, state.total) {
+                        if free.saturating_mul(10) < total {
+                            return Err(StepError::Fail(FULL.into()));
+                        }
+                    }
+                }
+                // One that the token may not ask about.
+                Err(PveError::Denied) => {}
+                Err(error) => return Err(refused(job, error.into()).await),
+            }
+        }
+        Ok(())
+    }
+
+    async fn take_snapshot(&self, job: &mut Running) -> Tried {
+        let id = id(job)?;
+        let machine = self.machine(job.system).await?;
+        let (end, proven, listed) = self.found(job, &machine, id).await?;
+        match (listed, end) {
+            (Some(one), _) if one.unfinished.is_none() => {
+                let mut tx = self.begin().await?;
+                let saved = snapshots::set_ready(&mut *tx, id).await;
+                saved.map_err(internal)?;
+                Ok(self.over(tx))
+            }
+            (Some(_), _) => Err(StepError::Fail(NOT_COMPLETE.into())),
+            (None, End::Unknown) => {
+                let proxmox = &proven.proxmox;
+                let name = id.name();
+                self.ask(job, proxmox.take_snapshot(&proven.owned, &name))
+                    .await?;
+                Ok(To::Again(Duration::ZERO).into())
+            }
+            (None, end) => Err(refusal(job.kind, end)),
+        }
+    }
+
+    async fn drop_snapshot(&self, job: &mut Running) -> Tried {
+        let id = id(job)?;
+        let machine = self.machine(job.system).await?;
+        let (end, proven, listed) = self.found(job, &machine, id).await?;
+        let Some(listed) = listed else {
+            let mut tx = self.begin().await?;
+            let removed = snapshots::remove(&mut *tx, id).await;
+            removed.map_err(internal)?;
+            return Ok(self.over(tx));
+        };
+        if end != End::Unknown {
+            return Err(match listed.unfinished {
+                Some(_) => StepError::Fail(NOT_DELETED.into()),
+                None => refusal(job.kind, end),
+            });
+        }
+        let row = snapshots::find(&self.state().pool, job.system, id).await;
+        let row = row.map_err(internal)?;
+        let row = row.ok_or_else(|| StepError::Fail("the snapshot is not known".into()))?;
+        let force = self.force_for(&row, &listed).await?;
+        let proxmox = &proven.proxmox;
+        let name = id.name();
+        self.ask(job, proxmox.drop_snapshot(&proven.owned, &name, force))
+            .await?;
+        Ok(To::Again(Duration::ZERO).into())
+    }
+
+    /// **`listed` must be from after a look that found no lock and no task.** Whether the
+    /// deletion that follows at once is to pass over disks that have no snapshot, which
+    /// is right only for one that was never complete. That is saved here, right before the
+    /// call: from then on Proxmox says no more than that it is being deleted.
+    async fn force_for(&self, row: &Snapshot, listed: &ListedSnapshot) -> Result<Force, StepError> {
+        let pool = &self.state().pool;
+        match listed.unfinished {
+            // Whatever was thought of it before.
+            None => {
+                let saved = snapshots::set_ready(pool, row.id).await;
+                saved.map_err(internal)?;
+                Ok(Force::No)
+            }
+            Some(Unfinished::Taking) => {
+                let saved = snapshots::set_never_complete(pool, row.id).await;
+                saved.map_err(internal)?;
+                Ok(Force::NeverComplete)
+            }
+            Some(Unfinished::Deleting) if row.never_complete => Ok(Force::NeverComplete),
+            Some(Unfinished::Deleting) => Ok(Force::No),
+        }
+    }
+
+    /// How the last call ended, and what Proxmox lists under the snapshot's name. If no
+    /// end is known, that is from after a look at the VM: so another call may follow, and
+    /// what is unfinished will not become complete. Otherwise none follows, and a lock
+    /// that the task has left is not waited for.
+    async fn found(
+        &self,
+        job: &mut Running,
+        machine: &Machine,
+        id: SnapshotId,
+    ) -> Result<(End, Proven, Option<ListedSnapshot>), StepError> {
+        let end = self.asked_end(job, machine).await?;
+        let proven = match end {
+            End::Unknown => self.look_for_long(job, machine).await?,
+            _ => self.prove(job, machine, Marks::Tags).await?,
+        };
+        match proven.proxmox.snapshots(&proven.owned).await {
+            Ok(all) => {
+                let listed = all.find(&id.name()).cloned();
+                Ok((end, proven, listed))
+            }
+            Err(error) => Err(refused(job, error.into()).await),
+        }
+    }
+
+    /// As [`Self::look`], but fails once Proxmox has had the VM locked for too long.
+    async fn look_for_long(
+        &self,
+        job: &mut Running,
+        machine: &Machine,
+    ) -> Result<Proven, StepError> {
+        let proven = self.look_past_lock(job, machine, Marks::Tags).await?;
+        let Some(lock) = proven.config().lock.as_deref() else {
+            forget(job, &format!("waits for {LOCK}"));
+            self.forget_lock(machine).await?;
+            return Ok(proven);
+        };
+        if waited(job, LOCK) < self.state().machine_timing.lock {
+            // The error would forget since when.
+            job.save().await?;
+            return Err(StepError::Retry(BUSY.into()));
+        }
+        let was_left = self.save_lock(machine, lock).await?;
+        Err(StepError::Fail(if was_left { LEFT } else { BUSY }.into()))
+    }
+
+    /// For an administrator, if it is one that a snapshot leaves, and says whether it is.
+    /// Nothing is said of others: a backup takes its lock away itself.
+    async fn save_lock(&self, machine: &Machine, lock: &str) -> Result<bool, StepError> {
+        if !LOCKS.contains(&lock) {
+            return Ok(false);
+        }
+        // When it was seen first counts.
+        sqlx::query(
+            "UPDATE machines SET seen_lock = jsonb_build_object('name', $2::text, 'at', now())
+             WHERE system_id = $1 AND seen_lock ->> 'name' IS DISTINCT FROM $2",
+        )
+        .bind(machine.system)
+        .bind(lock)
+        .execute(&self.state().pool)
+        .await
+        .context("cannot save that a machine is locked")
+        .map_err(internal)?;
+        Ok(true)
+    }
+
+    /// Makes the call that begins the one task, and does not wait for that. `call` is not
+    /// awaited yet, as for [`Self::act`].
+    async fn ask(
+        &self,
+        job: &mut Running,
+        call: impl Future<Output = Result<Upid, NotOurs>>,
+    ) -> Result<(), StepError> {
+        let mut asked = Asked {
+            calls: asked(job).calls + 1,
+            at: Some(Utc::now()),
+            ..Asked::default()
+        };
+        note(job, ASKED, &asked);
+        // Saves that too: whoever finds the job after a crash knows that there was one.
+        job.act_now().await?;
+        match call.await {
+            Ok(task) => asked.upid = Some(task),
+            Err(NotOurs::Pve(error)) if is_answer(error.into()) => asked.was_refused = true,
+            // It was not made. Or nobody knows, and then the next try looks.
+            Err(error) => {
+                if is_answer(error) {
+                    job.answered();
+                }
+                return Err(refused(job, error).await);
+            }
+        }
+        job.answered();
+        note(job, ASKED, &asked);
+        job.save().await
+    }
+
+    /// How what was asked for last has ended. Waits for a task that runs, as long as a
+    /// job may at a time.
+    async fn asked_end(&self, job: &mut Running, machine: &Machine) -> Result<End, StepError> {
+        let asked = asked(job);
+        if asked.was_refused {
+            return Ok(End::Failed(Why::Other));
+        }
+        let Some(task) = asked.upid else {
+            return Ok(End::Unknown);
+        };
+        let Place { proxmox, expected } = self.place(machine).await?;
+        let timing = self.state().machine_timing;
+        let begun = Instant::now();
+        loop {
+            match proxmox.task_if_known(&expected.node, &task).await {
+                Ok(None) => return Ok(End::Unknown),
+                Ok(Some(TaskState::Ok)) => return Ok(End::Ok),
+                Ok(Some(TaskState::Failed { why })) => return Ok(End::Failed(why)),
+                Ok(Some(TaskState::Running)) if begun.elapsed() >= timing.task_most => {
+                    return Err(StepError::Retry(STILL_BUSY.into()))
+                }
+                Ok(Some(TaskState::Running)) => tokio::time::sleep(timing.task).await,
+                Err(error) => return Err(refused(job, error.into()).await),
+            }
+        }
+    }
+
+    /// Makes the row say what there is, also if the VM is locked. It never fails, and does
+    /// not look for tasks: one that is still being taken may be shown as broken.
+    async fn tidy_snapshot(&self, job: &mut Running) -> Tried {
+        let id = id(job)?;
+        let is_new = job.kind == JobKind::Snapshot;
+        if is_new && asked(job).calls == 0 {
+            let mut tx = self.begin().await?;
+            let removed = snapshots::remove(&mut *tx, id).await;
+            removed.map_err(internal)?;
+            return Ok(self.over(tx));
+        }
+        let machine = self.machine(job.system).await?;
+        let Place { proxmox, expected } = self.place(&machine).await?;
+        let found = match proxmox.prove(&expected, Marks::Tags).await {
+            Ok(owned) => {
+                if let Some(lock) = &owned.config().lock {
+                    self.save_lock(&machine, lock).await?;
+                }
+                proxmox.snapshots(&owned).await.map_err(NotOurs::from)
+            }
+            Err(error) => Err(error),
+        };
+        let listed = match found {
+            Ok(all) => Some(all.find(&id.name()).cloned()),
+            Err(NotOurs::Pve(error)) if error.is_transient() => {
+                return Err(StepError::Retry(error.to_string()))
+            }
+            // A listing can be wrong for a moment.
+            Err(error) if !is_enough(job, UNPROVEN).await? => {
+                return Err(StepError::Retry(error.to_string()))
+            }
+            Err(_) => None,
+        };
+        let has_ended = match asked(job) {
+            Asked {
+                was_refused: true, ..
+            } => true,
+            Asked {
+                upid: Some(task), ..
+            } => {
+                let ended = proxmox.task_if_known(&expected.node, &task).await;
+                matches!(ended, Ok(Some(TaskState::Ok | TaskState::Failed { .. })))
+            }
+            _ => false,
+        };
+        let mut tx = self.begin().await?;
+        let saved = match listed {
+            Some(None) if has_ended => snapshots::remove(&mut *tx, id).await,
+            // It may still come: a row that is forgotten too early leaves a snapshot that
+            // nobody knows, and that is in the way of every rebuild.
+            Some(None) if !is_new => Ok(()),
+            Some(Some(one)) if one.unfinished.is_none() => snapshots::set_ready(&mut *tx, id).await,
+            Some(Some(_)) => snapshots::set_broken(&mut *tx, id).await,
+            // Nobody can say whether there is one now, or will be.
+            _ if is_new => snapshots::set_broken(&mut *tx, id).await,
+            _ => Ok(()),
+        };
+        saved.map_err(internal)?;
+        Ok(self.over(tx))
+    }
+
+    /// The end of the job. What the VM does was not looked at meanwhile.
+    fn over(&self, tx: Transaction<'static, Postgres>) -> Next {
+        let wake = self.state().wake_reconcile.clone();
+        Next {
+            to: To::Done,
+            tx: Some(tx),
+            after: Some(Box::new(move || wake.notify_one())),
+        }
+    }
+}

@@ -623,7 +623,7 @@ async fn set_wanted(
 
 /// Fails unless the VM has just the disks that the database names, and no change
 /// of any is pending.
-fn is_as_saved(machine: &Machine, config: &VmConfig) -> Result<(), StepError> {
+pub(super) fn is_as_saved(machine: &Machine, config: &VmConfig) -> Result<(), StepError> {
     let os = machine.os_volume.as_ref();
     let is_so = has_its_data(machine, config)
         && os.is_some()
