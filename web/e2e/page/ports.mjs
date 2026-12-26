@@ -505,21 +505,17 @@ const TESTS = {
   async going_back_to_the_way_to_a_port_goes_on({ way, context, create, address }) {
     await program(3000, app);
     const at = await address(await create("box"), 3000);
-    const session = await context.cookies(SERVICE);
-    await context.clearCookies();
+    await db(`UPDATE settings SET chosen = '{"web_ports": "off"}', enforced = '["web_ports"]' WHERE scope = 'everybody'`);
     const page = await open(context, `${at}/wanted`);
-    await sees(page, "You are not signed in to Triple-C.");
-    await page.evaluate(() => (window.isTheSame = true));
+    await sees(page, "This port cannot be opened:");
     const site = await elsewhere("localhost", () => "Elsewhere");
     await page.goto(site.origin);
-    await context.addCookies(session);
-    let isTheSame = null;
-    way.hold = async ({ path }) => {
-      if (path.startsWith("/api/ports/")) isTheSame ??= await page.evaluate(() => window.isTheSame ?? false);
-    };
+    await db(`UPDATE settings SET chosen = '{}', enforced = '[]' WHERE scope = 'everybody'`);
+    way.asked.length = 0;
     await page.evaluate(() => void setTimeout(() => history.back()));
     await sees(page, "It was asked for /wanted");
-    check(isTheSame, "it was loaded anew, so this shows nothing");
+    const [first] = way.asked;
+    check(first.path.startsWith("/api/ports/"), `it was loaded anew, so this shows nothing: ${first.path}`);
     site.stop();
   },
 
