@@ -1088,6 +1088,60 @@ async fn a_request_on_an_old_connection_has_as_long_as_it_needs() {
     site.finish().await;
 }
 
+/// What has begun ends with the right too, and is not taken for whole.
+#[tokio::test]
+async fn an_answer_on_its_way_ends_with_the_right() {
+    let site = Site::with(
+        Router::new()
+            .route(
+                "/events",
+                get(async || {
+                    let first = futures_util::stream::iter([Ok::<_, Infallible>("data: 1\n\n")]);
+                    let body = first.chain(futures_util::stream::pending());
+                    let kind = [("content-type", "text/event-stream")];
+                    (kind, Body::from_stream(body))
+                }),
+            )
+            .route("/file", get(async || pieces(usize::MAX).0)),
+    )
+    .await;
+    let mut open = Vec::new();
+    for path in ["/events", "/file"] {
+        let answer = site.streams(Method::GET, path, Body::empty()).await;
+        let mut body = answer.into_body();
+        assert!(soon(body.frame()).await.unwrap().is_ok());
+        open.push(body);
+    }
+    site.world.close(3000).await;
+    for body in &mut open {
+        soon(async { while body.frame().await.unwrap().is_ok() {} }).await;
+    }
+    until(|| site.fake.gone.load(SeqCst) == 2).await;
+    site.finish().await;
+}
+
+/// Strangers can take all places for those of whom nobody knows who they are.
+#[tokio::test]
+async fn whoever_is_known_does_not_wait_with_strangers() {
+    let site = Site::new().await;
+    site.fake.listen(false, 3000, OK);
+    let rooms = site.world.state.hub.ports();
+    let mut waiting = Vec::new();
+    while let Ok(place) = rooms.waiting() {
+        waiting.push(place);
+    }
+    let refused = site.gets("/").await;
+    assert_eq!(refused.status, StatusCode::SERVICE_UNAVAILABLE);
+    drop(waiting);
+    assert_eq!(site.gets("/").await.status, StatusCode::OK);
+    let mut waiting = Vec::new();
+    while let Ok(place) = rooms.waiting() {
+        waiting.push(place);
+    }
+    assert_eq!(site.gets("/").await.status, StatusCode::OK);
+    site.finish().await;
+}
+
 /// Also if something of it is left that nobody reads, and for a WebSocket whose program takes
 /// nothing.
 #[tokio::test]
@@ -1117,11 +1171,12 @@ async fn whoever_has_gone_leaves_no_place_taken() {
         }
         (requests.len(), streams.len())
     };
-    let much = "x".repeat(300_000);
+    // More than fits anywhere on the way.
+    let much = "x".repeat(4_000_000);
     for (answer, line, more, rest) in [
         (quiet, "GET /", "", "x"),
         (quiet, "GET /", "", "GET / HTTP/1.1\r\nHost: a\r\n\r\n"),
-        (quiet, "POST /", "Content-Length: 1000000\r\n", &much),
+        (quiet, "POST /", "Content-Length: 9000000\r\n", &much),
         (websocket, "GET /", upgrade, &much),
     ] {
         site.fake.tmux().programs.clear();
@@ -1239,6 +1294,22 @@ async fn a_program_that_moved_is_found_again() {
     let reply = soon(asks).await.0;
     assert_eq!(reply.status, StatusCode::BAD_GATEWAY);
     assert!(reply.text().contains("nothing listens"), "{}", reply.text());
+    site.finish().await;
+}
+
+/// Also if each of them is for another port.
+#[tokio::test]
+async fn a_system_is_not_asked_again_at_once() {
+    let site = Site::new().await;
+    site.fake.listen(false, 3000, OK);
+    site.fake.listen(false, 3001, OK);
+    let name = site.world.open(3001).await;
+    let browser = site.world.let_in(&name).await;
+    let start = Instant::now();
+    assert_eq!(site.gets("/").await.status, StatusCode::OK);
+    assert_eq!(browser.file(&name).await, StatusCode::OK);
+    assert_eq!(listings(&site.fake), 2);
+    assert!(start.elapsed() >= Duration::from_secs(2));
     site.finish().await;
 }
 
