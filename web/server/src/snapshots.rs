@@ -13,7 +13,7 @@ use crate::activity::Actor;
 use crate::error::ApiError;
 use crate::jobs::{self, JobKind};
 use crate::limits;
-use crate::machines::{self, leftover, set_up, Machine};
+use crate::machines::{self, leftover, restore, set_up, Machine, Wanted};
 use crate::platforms;
 use crate::proxmox::SnapshotName;
 use crate::systems::{self, System, SystemId};
@@ -242,6 +242,41 @@ pub async fn ask_take(
         .await
         .context("cannot add a snapshot")?;
     Ok(id)
+}
+
+/// Adds the job that takes the system back to its newest snapshot, for its owner, who has
+/// said what is lost with that. Also of a machine that is between two moments: it is the
+/// one way out of that.
+pub async fn ask_restore(
+    tx: &mut Transaction<'_, Postgres>,
+    system: &System,
+    id: SnapshotId,
+    actor: Actor,
+) -> Result<(), ApiError> {
+    let found = find(&mut **tx, system.id, id).await?;
+    found.ok_or(ApiError::NotFound)?;
+    let machine = machine_of(tx, system).await?;
+    set_up::go_ahead(tx, system.id).await?;
+    let data = json!({
+        SNAPSHOT: id.0,
+        restore::WAS_STOPPED: machine.wanted == Wanted::Stopped,
+    });
+    // First, so that no job changes the rows any more.
+    jobs::enqueue(tx, system.id, JobKind::Restore, data, actor).await?;
+    let all = list(&mut **tx, system.id).await?;
+    let at = all.iter().position(|one| one.id == id);
+    let at = at.ok_or(ApiError::NotFound)?;
+    if all[at].state != SnapshotState::Ready {
+        return Err(conflict(
+            "This snapshot is not complete, so it can only be deleted.",
+        ));
+    }
+    if at != 0 {
+        return Err(conflict(
+            "Delete the newer ones first to go back to this one.",
+        ));
+    }
+    Ok(())
 }
 
 /// Adds the job that deletes a snapshot of this system, which the caller may change.

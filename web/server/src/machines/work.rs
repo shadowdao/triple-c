@@ -22,7 +22,7 @@ use zeroize::Zeroizing;
 
 use super::power::START_CALLED;
 use super::set_up::SET_UP;
-use super::{create, delete, leftover, power, rebuild, snapshot, Machine};
+use super::{create, delete, leftover, power, rebuild, restore, snapshot, Machine};
 use crate::agent::{AgentClient, ExecSpec};
 use crate::error::ApiError;
 use crate::jobs::{Job, JobKind, Next, Phase, Running, StepError, To, Work};
@@ -71,6 +71,7 @@ impl Work for MachineWork {
             JobKind::Delete => delete::first(phase),
             JobKind::SetUp => SET_UP,
             JobKind::Snapshot | JobKind::DropSnapshot => snapshot::first(phase),
+            JobKind::Restore => restore::first(phase),
         }
     }
 
@@ -84,6 +85,7 @@ impl Work for MachineWork {
             JobKind::Snapshot | JobKind::DropSnapshot => {
                 snapshot::limit(job, &self.0.machine_timing)
             }
+            JobKind::Restore => restore::limit(job, &self.0.machine_timing),
         }
     }
 
@@ -93,6 +95,7 @@ impl Work for MachineWork {
             let tried = match job.kind {
                 // Nor do they ever need an admin to end: see `snapshot`.
                 JobKind::Snapshot | JobKind::DropSnapshot => return self.snapshot(job).await,
+                JobKind::Restore => return self.restore_snapshot(job).await,
                 JobKind::Create => self.create(job).await,
                 JobKind::Rebuild => self.rebuild(job).await,
                 JobKind::Start => self.start_system(job).await,

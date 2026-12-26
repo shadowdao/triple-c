@@ -30,6 +30,7 @@ mod delete;
 pub mod leftover;
 pub(crate) mod power;
 pub mod rebuild;
+pub(crate) mod restore;
 pub mod set_up;
 mod snapshot;
 pub mod work;
@@ -398,6 +399,8 @@ pub enum SystemState {
     Stopping,
     Stopped,
     Rebuilding,
+    /// It goes back to a snapshot.
+    Restoring,
     Deleting,
     /// It cannot be used.
     Failed,
@@ -413,6 +416,7 @@ impl SystemState {
             SystemState::Stopping => "stopping",
             SystemState::Stopped => "stopped",
             SystemState::Rebuilding => "rebuilding",
+            SystemState::Restoring => "restoring",
             SystemState::Deleting => "deleting",
             SystemState::Failed => "failed",
         }
@@ -438,6 +442,7 @@ pub fn state(
             JobKind::Start => SystemState::Starting,
             JobKind::Stop => SystemState::Stopping,
             JobKind::Rebuild => SystemState::Rebuilding,
+            JobKind::Restore => SystemState::Restoring,
             JobKind::Delete => SystemState::Deleting,
             // Not asked for these.
             JobKind::SetUp | JobKind::Snapshot | JobKind::DropSnapshot => SystemState::Running,

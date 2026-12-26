@@ -820,6 +820,16 @@ pub fn table() -> Vec<Route> {
         },
         Route {
             object: true,
+            body_limit: JSON_BODY,
+            ..route(
+                Method::POST,
+                "/api/systems/{id}/snapshots/{snapshot}/restore",
+                Access::SignedIn,
+                post(snapshots::restore),
+            )
+        },
+        Route {
+            object: true,
             ..route(
                 Method::DELETE,
                 "/api/systems/{id}/snapshots/{snapshot}",

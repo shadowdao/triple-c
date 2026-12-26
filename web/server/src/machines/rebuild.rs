@@ -696,7 +696,7 @@ fn with_copy(machine: &Machine, job: &Job) -> Machine {
 }
 
 /// `machine`, as if all that is unused in `config` were known.
-fn with_all_unused(machine: &Machine, config: &VmConfig) -> Machine {
+pub(super) fn with_all_unused(machine: &Machine, config: &VmConfig) -> Machine {
     let mut machine = machine.clone();
     machine.leftovers.extend(config.unused.values().cloned());
     machine

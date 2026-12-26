@@ -64,6 +64,8 @@ pub enum JobKind {
     SetUp,
     /// Takes a snapshot of the system.
     Snapshot,
+    /// Goes back to one.
+    Restore,
     #[sqlx(rename = "drop_snapshot")]
     DropSnapshot,
 }
@@ -79,6 +81,7 @@ impl JobKind {
             JobKind::Delete => "delete_finished",
             JobKind::SetUp => "set_up_finished",
             JobKind::Snapshot => "snapshot_finished",
+            JobKind::Restore => "restore_finished",
             JobKind::DropSnapshot => "drop_snapshot_finished",
         }
     }
@@ -1216,7 +1219,8 @@ fn finished(job: &Job, label: &str, error: Option<&str>) -> Entry {
         Phase::Forward => (Outcome::Ok, json!({})),
         Phase::Back => (Outcome::Failed, json!({ "error": error })),
     };
-    if matches!(job.kind, JobKind::Snapshot | JobKind::DropSnapshot) {
+    let kinds = [JobKind::Snapshot, JobKind::Restore, JobKind::DropSnapshot];
+    if kinds.contains(&job.kind) {
         // Which one. What its owner calls it is not in the job.
         detail["snapshot"] = job.data["snapshot"].clone();
     }

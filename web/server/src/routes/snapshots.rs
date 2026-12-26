@@ -13,6 +13,7 @@ use sqlx::{Postgres, Transaction};
 
 use super::commit_then;
 use super::extract::{check_text, ApiJson, Id};
+use super::systems::{check_name, Named};
 use crate::activity::{self, Actor, Entry, Outcome};
 use crate::auth::{authorize_change, Access, CurrentUser};
 use crate::error::ApiError;
@@ -98,6 +99,31 @@ type Both = Path<(String, String)>;
 fn ids(Path((system, snapshot)): Both) -> Result<(SystemId, SnapshotId), ApiError> {
     let read = |id: String| id.parse().map_err(|_| ApiError::NotFound);
     Ok((SystemId(read(system)?), SnapshotId(read(snapshot)?)))
+}
+
+/// What was written since the snapshot is lost, so the system has to be named, as when it is
+/// deleted. Only its owner knows what that is: there is no such route for admins.
+pub async fn restore(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    both: Both,
+    ApiJson(named): ApiJson<Named>,
+) -> Result<StatusCode, ApiError> {
+    let context = "cannot go back to a snapshot";
+    let (system, id) = ids(both)?;
+    let mut tx = state.pool.begin().await.context(context)?;
+    let user = authorize_change(&mut tx, &user, Access::SignedIn, None).await?;
+    let system = systems::find(&mut *tx, &user, system).await?;
+    check_name(&named, &system)?;
+    state.activity_limit.change(user.id, Instant::now())?;
+    let actor = Actor::from(user);
+    snapshots::ask_restore(&mut tx, &system, id, actor.clone()).await?;
+    activity::record(&mut tx, entry(actor, "restore_snapshot", &system, id)).await?;
+    let wake = state.wake_jobs.clone();
+    commit_then(tx, move || wake.notify_one())
+        .await
+        .context(context)?;
+    Ok(StatusCode::ACCEPTED)
 }
 
 pub async fn delete(

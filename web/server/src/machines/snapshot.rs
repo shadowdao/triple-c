@@ -52,7 +52,8 @@ const UNPROVEN: &str = "unproven";
 /// The locks that only a snapshot leaves, if it was cut off.
 const LOCKS: [&str; 3] = ["snapshot", "snapshot-delete", "rollback"];
 
-const NOT_GRANTED: &str = "Snapshots are not switched on for this platform. An administrator can \
+pub(super) const NOT_GRANTED: &str =
+    "Snapshots are not switched on for this platform. An administrator can \
                            do that; Admin > Platforms > Check says how.";
 const CANNOT: &str = "The storage of this system cannot take snapshots.";
 const FULL: &str = "There is too little room left on the platform's storage to take a snapshot. \
@@ -76,8 +77,12 @@ pub(super) fn first(phase: Phase) -> &'static str {
 /// Only the first step has one. The others know whether a task is still running, and end
 /// by themselves.
 pub(super) fn limit(job: &Job, timing: &MachineTiming) -> Option<Duration> {
-    let more = Duration::from_secs(5 * 60);
-    (job.step == PREPARE).then(|| timing.lock.saturating_add(more))
+    (job.step == PREPARE).then(|| prepare_limit(timing))
+}
+
+/// Long enough to say that the VM was locked all the time.
+pub(super) fn prepare_limit(timing: &MachineTiming) -> Duration {
+    timing.lock.saturating_add(Duration::from_secs(5 * 60))
 }
 
 /// What the job has asked Proxmox for, saved before and after the call. Not the note
@@ -106,7 +111,7 @@ enum End {
     Failed(Why),
 }
 
-fn id(job: &Job) -> Result<SnapshotId, StepError> {
+pub(super) fn id(job: &Job) -> Result<SnapshotId, StepError> {
     let id = noted(job, SNAPSHOT).map(SnapshotId);
     id.ok_or_else(|| StepError::Fail("the job does not say which snapshot".into()))
 }
@@ -294,7 +299,7 @@ impl MachineWork {
     }
 
     /// As [`Self::look`], but fails once Proxmox has had the VM locked for too long.
-    async fn look_for_long(
+    pub(super) async fn look_for_long(
         &self,
         job: &mut Running,
         machine: &Machine,
@@ -455,7 +460,7 @@ impl MachineWork {
     }
 
     /// The end of the job. What the VM does was not looked at meanwhile.
-    fn over(&self, tx: Transaction<'static, Postgres>) -> Next {
+    pub(super) fn over(&self, tx: Transaction<'static, Postgres>) -> Next {
         let wake = self.state().wake_reconcile.clone();
         Next {
             to: To::Done,

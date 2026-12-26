@@ -205,8 +205,13 @@ fn error(machine: Option<&Machine>, job: Option<&Job>, last: Option<&Finished>) 
         if is_missing {
             return Some(missing());
         }
-        // Whatever was done last.
-        return Some(BETWEEN.into());
+        // Whatever was done last. If that was to go back, why it failed comes after it.
+        let own = failed.filter(|last| last.job.kind == JobKind::Restore);
+        let own = own.and_then(|last| last.job.error.as_deref());
+        return Some(match own {
+            Some(own) => format!("{BETWEEN} The last attempt failed: {own}"),
+            None => BETWEEN.into(),
+        });
     }
     // Why it was given up is of no use to somebody whose machine is gone.
     if is_missing && failed.is_some_and(|last| last.job.kind == JobKind::Rebuild) {
@@ -795,7 +800,7 @@ pub struct Named {
     name: String,
 }
 
-fn check_name(named: &Named, system: &System) -> Result<(), ApiError> {
+pub(super) fn check_name(named: &Named, system: &System) -> Result<(), ApiError> {
     match named.name == system.name {
         true => Ok(()),
         false => Err(ApiError::Invalid(

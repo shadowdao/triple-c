@@ -99,6 +99,7 @@ fn states_are_told_apart() {
             (JobKind::Start, Starting),
             (JobKind::Stop, Stopping),
             (JobKind::Rebuild, Rebuilding),
+            (JobKind::Restore, Restoring),
             (JobKind::Delete, Deleting),
             // As if there was none.
             (
@@ -135,6 +136,7 @@ fn states_are_told_apart() {
         Stopping,
         Stopped,
         Rebuilding,
+        Restoring,
         Deleting,
         Failed,
     ];

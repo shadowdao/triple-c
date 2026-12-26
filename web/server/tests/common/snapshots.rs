@@ -40,6 +40,23 @@ pub async fn asks_to_drop(site: &Site, system: SystemId, id: SnapshotId) {
     assert_eq!(reply.status, StatusCode::ACCEPTED, "{}", reply.text());
 }
 
+/// The system's name must be `box`.
+pub async fn restore_as(client: &Client, system: SystemId, id: SnapshotId) -> Reply {
+    let path = format!("{}/{}/restore", path(system), id.0);
+    let body = Some(json!({ "name": "box" }));
+    client.send(Method::POST, &path, body).await
+}
+
+pub async fn asks_to_go_back(site: &Site, system: SystemId, id: SnapshotId) {
+    let reply = restore_as(&site.setup.ann().await, system, id).await;
+    assert_eq!(reply.status, StatusCode::ACCEPTED, "{}", reply.text());
+}
+
+pub async fn goes_back(site: &Site, system: SystemId, id: SnapshotId) -> Ended {
+    asks_to_go_back(site, system, id).await;
+    to_the_end(site, system).await
+}
+
 /// Tries the system's last job to the end.
 pub async fn to_the_end(site: &Site, system: SystemId) -> Ended {
     let worker = site.worker();

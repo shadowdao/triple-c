@@ -585,6 +585,7 @@ async fn starting_stopping_and_deleting_need_authority_when_they_are_done() {
         (Method::POST, "admin/systems/{id}/forget", true),
         (Method::POST, "systems/{id}/snapshots", false),
         (Method::DELETE, "systems/{id}/snapshots/{id}", false),
+        (Method::POST, "systems/{id}/snapshots/{id}/restore", false),
         (Method::DELETE, "admin/systems/{id}/snapshots/{id}", true),
     ] {
         let mut losses = vec![
@@ -620,7 +621,7 @@ async fn starting_stopping_and_deleting_need_authority_when_they_are_done() {
                 .await
                 .unwrap();
             let has_name = method == Method::DELETE || path.ends_with("/forget");
-            let body = match has_name && !path.contains("snapshots") {
+            let body = match has_name && !path.contains("snapshots") || path.ends_with("/restore") {
                 true => json!({ "name": "box" }).to_string(),
                 false if path.ends_with("/snapshots") => "{}".into(),
                 false => String::new(),
