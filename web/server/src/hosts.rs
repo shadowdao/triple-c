@@ -231,8 +231,8 @@ fn host_in(given: &[u8]) -> Option<String> {
     (is_host && is_port).then(|| host.to_ascii_lowercase())
 }
 
-/// Whether a request is to a port and brings a cookie that was good there within the hour,
-/// for [`crate::serve::Limits::known`]: a page asks for hundreds of files at once. That lets
+/// Whether a request will take one of the places for ports that its owner has, for
+/// [`crate::serve::Limits::known`]: a page asks for hundreds of files at once. That lets
 /// nobody in.
 pub fn known(state: &AppState) -> Option<Known> {
     state.config.ports_domain.as_ref()?;
@@ -240,7 +240,7 @@ pub fn known(state: &AppState) -> Option<Known> {
     Some(Arc::new(move |request| {
         let headers = request.headers();
         match called(&state.config, request.uri(), headers) {
-            Called::Port(name) => state.ports.knows(&state, &name, headers).is_some(),
+            Called::Port(name) => ports::pass::is_known(&state, &name, request),
             _ => false,
         }
     }))

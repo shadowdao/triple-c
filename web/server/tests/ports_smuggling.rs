@@ -451,6 +451,11 @@ async fn nothing_but_a_websocket_is_opened() {
         assert!(seen.contains("upgrade: websocket\r\n"), "{seen}");
         assert_eq!(seen.matches("connection: ").count(), 1, "{seen}");
     }
+    // Nor if the browser asked for something else, which the program was not told.
+    let other = browser.head(&name, "GET /", "Connection: Upgrade\r\nUpgrade: h2c\r\n");
+    let answer = b"HTTP/1.1 101 X\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n";
+    let _seen = says(&fake, answer);
+    assert_eq!(status(&served.tells(other.as_bytes()).await), 502);
     // Both sides then get exactly what the other says, from the first byte.
     runs(
         &fake,

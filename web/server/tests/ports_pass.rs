@@ -391,6 +391,9 @@ fn a_program_gives_no_orders_to_a_proxy() {
         "x-accel-buffering",
         "X-ACCEL-EXPIRES",
         "X_Accel_Redirect",
+        "X_Lighttpd_Send_File",
+        "X_Send_File",
+        "CF_Order",
         "X-Sendfile",
         "X-Sendfile-Type",
         "X-LIGHTTPD-send-file",
@@ -1342,6 +1345,67 @@ async fn a_page_of_400_files_comes_whole() {
         assert_eq!(files.len(), 400);
     }
     assert_eq!(listings(&site.fake), 1);
+    site.finish().await;
+}
+
+/// Only what takes a place of its owner's goes past the limit of its address. The rest would
+/// take those that are for everybody.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_known_cookie_helps_only_where_it_takes_room() {
+    use triple_c_web::memory::MOST_PLAIN_PER_ADDRESS;
+    let site = Site::with(Router::new().fallback(async || "a file")).await;
+    assert_eq!(site.gets("/").await.status, StatusCode::OK);
+    let trusted = |limits: &mut triple_c_web::serve::Limits| {
+        limits.trusted = vec!["127.0.0.0/8".parse().unwrap()];
+    };
+    let served = site.world.serves(trusted).await;
+    let from = "X-Forwarded-For: 198.51.100.1\r\n";
+    // All that one address can have, with requests whose bodies do not come.
+    let mut open = Vec::new();
+    for _ in 0..MOST_PLAIN_PER_ADDRESS {
+        let mut stream = TcpStream::connect(served.address).await.unwrap();
+        let asks = format!(
+            "POST /.triple-c/enter HTTP/1.1\r\nHost: {0}.example.com\r\n\
+             Origin: https://{0}.example.com\r\nSec-Fetch-Site: same-origin\r\n{from}\
+             Expect: 100-continue\r\nContent-Length: 43\r\n\r\n",
+            site.name
+        );
+        stream.write_all(asks.as_bytes()).await.unwrap();
+        // It waits for the body now.
+        let begun = soon(head(&mut stream)).await;
+        assert!(begun.starts_with("HTTP/1.1 100 "), "{begun}");
+        open.push(stream);
+    }
+    let known = |line: &str| {
+        let more = format!("{from}Connection: close\r\n");
+        site.browser.head(&site.name, line, &more)
+    };
+    let status = async |asks: String| {
+        let answer = served.tells(asks.as_bytes()).await;
+        answer[9..12].parse::<u16>().unwrap()
+    };
+    assert_eq!(status(known("GET /a.js")).await, 200);
+    for line in [
+        "GET /.triple-c/enter",
+        "GET /.triple-c/enter.js",
+        "TRACE /a.js",
+    ] {
+        assert_eq!(status(known(line)).await, 429, "{line}");
+    }
+    let elsewhere = known("GET /a.js").replace("same-origin", "same-site");
+    assert_eq!(status(elsewhere).await, 429);
+    let of_the_service = known("GET /a.js").replace(&format!("Host: {}", site.name), "Host: tcw");
+    assert_eq!(status(of_the_service).await, 429);
+
+    // Once the session has ended, it is forgotten with the first request that is asked about.
+    let out = site.world.client.send(Method::POST, "/api/sign-out", None);
+    assert!(out.await.status.is_success());
+    soon(async {
+        while status(known("GET /a.js")).await != 429 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await;
     site.finish().await;
 }
 

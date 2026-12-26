@@ -234,6 +234,21 @@ async fn way_in(state: &AppState, name: &PortName, request: Request) -> Result<R
     }
 }
 
+/// Whether [`pass`] would take a place for this request that is its owner's. All else is
+/// answered from the places for everybody, so it has to count for its address: also what is
+/// the service's own here, and what is refused.
+///
+/// One whose session has ended is remembered only until its next request, which asks the
+/// database and has it forgotten.
+pub(crate) fn is_known<B>(state: &AppState, name: &PortName, request: &Request<B>) -> bool {
+    let Some(domain) = &state.config.ports_domain else {
+        return false;
+    };
+    !rules::is_reserved(request.uri().path())
+        && may_ask(request, &domain.origin(name)).is_ok()
+        && state.ports.knows(state, name, request.headers()).is_some()
+}
+
 /// Everything else, which is the program's.
 async fn pass(
     state: &AppState,
@@ -434,7 +449,7 @@ impl Room {
 }
 
 /// Refuses what no program gets, whoever asks and whatever the name is.
-fn may_ask(request: &Request, origin: &str) -> Result<(), Problem> {
+fn may_ask<B>(request: &Request<B>, origin: &str) -> Result<(), Problem> {
     let (headers, uri) = (request.headers(), request.uri());
     if matches!(*request.method(), Method::CONNECT | Method::TRACE) {
         return Err(Problem::new(

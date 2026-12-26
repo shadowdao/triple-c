@@ -1496,8 +1496,10 @@ a port, and which, and cannot open it. [The setting](#settings-for-claude-code) 
 
 The program sees requests as from a browser on the same system: to `localhost`, with its port. It can listen on
 `127.0.0.1` or `::1`. WebSockets, uploads, downloads and server-sent events work, and redirects to `localhost`
-lead to the address. **It never gets the cookies and tokens of this service**, nor cookies that other services
-below the same domain have set. What differs from a direct connection:
+lead to the address. **It never gets the cookies and tokens of this service.** Nor does it get cookies that other
+services have set for the whole domain, if your browser had them when you opened the port. **One that is set
+later does go to the program**, until you open the port here again. If other services share a domain with this
+one, give them no cookies for all of it, or use a domain of its own. What differs from a direct connection:
 
 - Cookies that the program sets are for its address alone, whatever `Domain` says.
 - Pages are not kept in any cache, and other files are checked for changes each time. Service workers do not
