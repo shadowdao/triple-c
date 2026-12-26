@@ -12,14 +12,16 @@
 
 - **Enter is pressed in one place only**: the last step of `say.sh`, at most once for each request, and only after both looks. No other code of this plan sends a key.
 - The script never clears a prompt, and never sends Escape, Ctrl+C or a digit. `paste-buffer` always has `-p`.
-- Text and paths go in the environment, never in arguments. The script unsets them before it starts anything.
+- Text and paths go in the environment or through a pipe, never in arguments, also not of what the script starts. The script unsets them before it starts anything, and gives them only to the one `jq` that compares.
+- Two looks protect against a question: Claude Code's own word, and the whole prompt with its frame. Each has a test in which the other is taken out.
+- Without the box open the terminal has the same pixels and the same keys as before.
 - An answer of the script that is not one of its words is "not known", never "sent".
 - Text, names of pictures and paths are in no log, no error, no activity entry and no `Debug`.
 - No name from a request gets into a path: only a `Uuid` that was parsed, and an extension from a closed list.
 - `Content-Security-Policy` stays as it is. No `blob:`, no `data:`, no inline style.
 - No new dependency. No change in the connector, the agent, the image, the template, `app/` or `container/`.
 - The sum in `memory.rs` does not grow: less than 1 MiB is free there.
-- Migration `0024_preferences.sql`; if another branch takes the number first, this one is renumbered at the merge.
+- One migration, `…_preferences.sql`, after 0021 snapshots, 0022 Bedrock and 0023 updates A. **Its number is given at the merge.** No code, test name or text has the number: tests find the migration by its name.
 - Tests first. Each check that is new is taken out once in a scratch copy, and the report names the test that fails then. No test gives a slow machine less than two seconds. Own Postgres container, `cargo -j 4 --locked`, `cargo fmt --check`, `clippy -D warnings`, and the tests of `message` and `pictures` once more under `ulimit -Sn 1024`.
 - Pages: light and dark, phone, keyboard, screen reader; no redesign.
 - Public repository: `192.0.2.x`, invented names, pictures that the tests make themselves.
@@ -40,7 +42,8 @@ They have migrations 0021, 0022 and 0023. **Nothing here needs any of them**, so
 | `static/terminal.js` | open, close, keys, paste | yes | – | perhaps | 4 |
 | `static/app.css` | the box, at the end | yes | perhaps | yes | 4 |
 | `tests/access.rs`, `tests/bodies.rs` | lists of routes | yes | yes | yes | 1, 2, 3 |
-| `tests/db.rs` | the way back from 0024 | yes | yes | yes | 1 |
+| `src/settings.rs`, `static/settings.js` | `spell_check` | – | perhaps | – | 2 |
+| `tests/db.rs` | the way back | yes | yes | yes | 1 |
 | `web/e2e/page/tests.mjs` | its page | yes | yes | yes | 4, 5 |
 | `.gitea/workflows/web.yml` | one step | – | – | yes | 6 |
 | `web/README.md` | its sections | yes | yes | yes | 7 |
@@ -52,7 +55,7 @@ Files of its own: `src/{message,pictures,preferences}.rs`, `src/message/say.sh`,
 ## Interfaces
 
 ```sql
--- 0024_preferences.sql
+-- …_preferences.sql
 -- What a person has chosen for the pages themselves. Without a row all is as at first.
 CREATE TABLE preferences (
     user_id     uuid PRIMARY KEY REFERENCES users ON DELETE CASCADE,
@@ -65,7 +68,7 @@ CREATE TABLE preferences (
 ```sql
 BEGIN;
 DROP TABLE preferences;
-DELETE FROM _sqlx_migrations WHERE version = 24;
+DELETE FROM _sqlx_migrations WHERE description = 'preferences';
 COMMIT;
 ```
 
@@ -75,11 +78,12 @@ pub const MOST_TEXT: usize = 40_000;               // bytes, after `clean`
 pub const MOST_PICTURES: usize = 6;
 /// As section 3 of the spec says. `None` if nothing is left.
 pub fn clean(text: &str) -> Option<Zeroizing<String>>;
-/// Begins with `/` or `!`: only put in, whatever was asked for. Never with pictures before it,
-/// since then it does not begin the message.
+/// Begins with `/` or `!`, or is only a word that ends Claude: only put in, whatever was asked
+/// for. Never with pictures before it, since then it does not begin the message.
 pub fn is_command(text: &str) -> bool;
 pub enum Said { Sent, Put, Left, Draft, Asks, Elsewhere, Gone, Unknown, NoPicture }
-/// Runs `say.sh`. `Err` if it is not known what happened, also for an answer that is no word of it.
+/// Runs `say.sh`. `Err` if it is not known what happened, also for an answer that is no word of it;
+/// then only once the script has ended for sure.
 pub async fn say(agent: &AgentClient, terminal: TerminalId, text: Option<&str>, pictures: &[Picture], send: bool)
     -> Result<Said, AgentError>;
 /// One at a time for each terminal; the second gets `None` at once.
@@ -111,7 +115,7 @@ pub async fn put_file(&self, dir: &str, name: &str, owner: (u32, u32), bytes: By
 
 ### The script
 
-`src/message/say.sh`, run as `sh -c <script> say <terminal> send|put`. It was run in this form on 2026-12-26 with Claude Code 2.1.346: 40 cases, all as the spec says. A change to it needs task 6's check.
+`src/message/say.sh`, run as `timeout -k 2 25 sh -c <script> say <terminal> send|put`. It was run in this form on 2026-12-26 with Claude Code 2.1.346; task 6 has the cases. A change to it needs task 6's check.
 
 ```sh
 # Puts a message into the prompt of a terminal of Claude and, if $2 is "send",
@@ -122,9 +126,15 @@ pub async fn put_file(&self, dir: &str, name: &str, owner: (u32, u32), bytes: By
 # left     it may stand in the prompt, and nothing was pressed or it was not taken
 # draft    somebody has typed something there: nothing was done
 # asks     Claude Code asks something, or shows a menu: nothing was done
-# elsewhere, gone, unknown, no-picture: nothing was done
+# gone     there is no such terminal, or it ended just now
+# elsewhere, unknown, no-picture: nothing was done
 #
-# $1 is the terminal. TRIPLE_C_PICTURES are paths, one in each line.
+# $1 is the terminal. TRIPLE_C_PICTURES are paths, one in each line. The message
+# is in no argument of any program: everybody on the system can read those.
+#
+# Two looks have to agree before Enter: what Claude Code says of itself, and what
+# is on the screen. Each alone keeps a question from getting the message. Whoever
+# starts this ends it after 25 s, and Enter is not pressed later than after 15.
 export LC_ALL=C.UTF-8
 text=$TRIPLE_C_TEXT
 pictures=$TRIPLE_C_PICTURES
@@ -132,6 +142,10 @@ unset TRIPLE_C_TEXT TRIPLE_C_PICTURES
 id=$1
 how=$2
 faint=$(printf '\033[')
+newline='
+'
+now() { date +%s; }
+until=$(($(now) + 15))
 end() {
     echo "$1"
     exit 0
@@ -147,70 +161,87 @@ state() {
 }
 is_free() { case $(state) in idle | busy) ;; *) return 1 ;; esac; }
 
-# The row with the cursor, and its column.
+# The prompt: the rows from the one with the sign to the one with the cursor, without
+# the sign and what stands under it. There is a line right above and right below it.
+# An answer to a question has neither, and is further to the right. If the prompt is
+# higher than the screen, its sign is not to be seen, and only its end is.
 look() {
     at=$(t display-message -p -t "$pane" '#{cursor_x} #{cursor_y}') && [ -n "$at" ] || return 1
     column=${at% *}
     row=${at#* }
-    line=$(rows -S "$row" -E "$row")
+    typed=$(rows -S 0 -E "$((row + 1))" | awk -v last="$((row + 1))" '
+        { line[NR] = $0 }
+        END {
+            if (NR != last + 1 || line[NR] !~ /^──/) exit 1
+            for (first = last; first > 1 && line[first] !~ /^❯( |$)/; first--)
+                if (line[first] !~ /^(  |$)/) exit 1
+            if (first > 1 && line[first - 1] !~ /^──/) exit 1
+            if (first == 1) {
+                for (i = 1; i <= last; i++) if (line[i] !~ /^(❯ |  )[^ ]|^ *$/) exit 1
+                print "end"
+            } else print "all"
+            for (i = first; i <= last; i++) {
+                sub(/^(❯ ?|  )/, "", line[i])
+                print line[i]
+            }
+        }') || return 1
+    part=${typed%%"$newline"*}
+    typed=${typed#"$part"}
+    typed=${typed#"$newline"}
 }
 # Nothing is typed: the sign alone, or with a hint, which is faint.
 is_empty() {
-    look && [ "$column" = 2 ] || return 1
-    case $(rows -S "$((row + 1))" -E "$((row + 1))") in '──'*) ;; *) return 1 ;; esac
-    case $line in
-    '❯' | '❯ ') ;;
-    '❯ '*) case $(rows -e -S "$row" -E "$row") in *"${faint}2m"* | *"${faint}0;2m"*) ;; *) return 1 ;; esac ;;
-    *) return 1 ;;
-    esac
+    look && [ "$part" = all ] && [ "$column" = 2 ] || return 1
+    [ -n "$typed" ] || return 0
+    case $(rows -e -S "$row" -E "$row") in *"${faint}2m"* | *"${faint}0;2m"*) ;; *) return 1 ;; esac
 }
 paste() { printf '%s' "$1" | t load-buffer -b triple-c - && t paste-buffer -p -r -d -b triple-c -t "$pane"; }
-# Waits until $1 is so, for $2 tenths of a second.
+# Waits until $1 is so, for $2 seconds, and not after the time for Enter.
 wait_for() {
-    left=$2
+    most=$(($(now) + $2))
+    [ "$most" -lt "$until" ] || most=$until
     until $1; do
-        left=$((left - 1))
-        [ "$left" -gt 0 ] || return 1
+        [ "$(now)" -lt "$most" ] || return 1
         sleep 0.1
     done
 }
-# The prompt, from the last sign to the cursor, has all pictures and nothing after them.
+# The prompt has all pictures and nothing else.
 has_pictures() {
-    look || return 1
-    case $line in *']' | *'] ') ;; *) return 1 ;; esac
-    rows -S 0 -E "$row" | awk '/^❯ / { all = "" } { all = all " " $0 } END { print gsub(/\[Image #[0-9]+\]/, "", all) }' |
-        grep -qx "$count"
+    look && [ "$part" = all ] && typed=$typed count=$count jq -en '
+        env.typed | [scan("\\[Image\\s+#[0-9]+\\]")] as $all
+        | ($all | length | tostring) == env.count
+            and (gsub("\\[Image\\s+#[0-9]+\\]"; "") | test("^\\s*$"))' > /dev/null
 }
-# What stands before the cursor is what was pasted, or its end, or stands for it. A row
-# of the prompt begins with the sign or two spaces; an answer to a question does not
-# look like that, as it has a number.
+# The prompt has the message and nothing else, or what stands for a long one. Where
+# lines were broken is not to be seen, nor how a language is written from right to
+# left, nor signs without a width, nor the colour of a hand. So the characters are
+# counted, and not their order; at the end of a high prompt they have to be the last.
 has_text() {
-    look && [ "$column" -ge 2 ] && jq -en --arg line "$line" --arg text "$text" '
-        def plain: gsub("[^A-Za-z0-9]"; "");
-        ($line | sub("\\s+$"; "")) as $seen
-        | ($text | gsub("\t"; "    ") | sub("^\\s+"; "") | sub("\\s+$"; "")) as $all
-        | if $seen | startswith("❯ ") then
-            ($seen[2:] | sub("^(\\[Image #[0-9]+\\] ?)+"; "") | sub("^\\s+"; "")) as $rest
-            | $rest != "" and (
-                ($rest | test("^\\[Pasted text #[0-9]+( \\+[0-9]+ lines)?\\]$"))
-                or ($all | startswith($rest))
-                or (($rest | test("[^ -~]")) and (($rest | plain) as $r | $all | plain | startswith($r))))
-          elif $seen | startswith("  ") then
-            $seen[2:] as $rest
-            | $rest != "" and (
-                ($all | endswith($rest))
-                or (($rest | test("[^ -~]")) and (($rest | plain) as $r | $all | plain | endswith($r))))
-          else false end' > /dev/null
+    look && typed=$typed count=${count:-0} part=$part text=$text jq -en '
+        def signs: gsub("[\\s\\p{M}\\p{Cf}]"; "") | explode | map(select(. < 127995 or . > 127999));
+        env.typed as $typed
+        | (env.text | signs) as $text
+        | if env.part == "end" then
+            ($typed | signs) as $seen
+            | ($seen | length) as $n
+            | $n > 0 and $n <= ($text | length) and $text[-$n:] == $seen
+          else
+            [$typed | scan("\\[Image\\s+#[0-9]+\\]")][:env.count | tonumber] as $pictures
+            | (reduce $pictures[] as $one ($typed; ltrimstr(" ") | ltrimstr("\n") | ltrimstr($one))) as $rest
+            | ($rest | test("^\\s*\\[Pasted\\s+text\\s+#[0-9]+(\\s+\\+[0-9]+\\s+lines)?\\]\\s*$"))
+                or ($rest | signs | sort) == ($text | sort)
+          end' > /dev/null
 }
-is_taken() { is_empty || [ "$(state)" = waiting ]; }
+is_there() { t has-session; }
+is_taken() { ! is_there || is_empty || [ "$(state)" = waiting ]; }
 
 # The first pane is the one that the terminal was opened with.
-first=$(t list-panes -s -F '#{pane_id} #{pane_pid} #{pane_current_command}' | head -n 1)
+first=$(t list-panes -s -F '#{pane_id} #{pane_pid} #{session_name} #{pane_current_command}' | head -n 1)
 [ -n "$first" ] || end gone
 pane=${first%% *}
 first=${first#* }
 pid=${first%% *}
-[ "${first#* }" = claude ] || end elsewhere
+[ "${first#* }" = 'claude claude' ] || end elsewhere
 case $(state) in
 idle | busy) ;;
 waiting) end asks ;;
@@ -227,20 +258,25 @@ if [ -n "$pictures" ]; then
 $pictures
 EOF
     paste "$pictures" || end left
-    wait_for has_pictures 100 || end left
+    wait_for has_pictures 10 || end left
 fi
 if [ -n "$text" ]; then
     [ -z "$pictures" ] || text=" $text"
     is_free || end left
     paste "$text" || end left
-    wait_for has_text 30 || end left
+    wait_for has_text 3 || end left
 fi
 [ "$how" = send ] || end put
-# A question can have come meanwhile. It would not get this Enter, since the message
-# stands in the prompt, but the person should answer it first.
+# A question can have come meanwhile.
 is_free || end left
+[ "$(now)" -lt "$until" ] || end left
 t send-keys -t "$pane" Enter || end left
-wait_for is_taken 30 || end left
+most=$(($(now) + 3))
+until is_taken; do
+    [ "$(now)" -lt "$most" ] || end left
+    sleep 0.1
+done
+is_there || end gone
 end sent
 ```
 
@@ -259,18 +295,18 @@ end sent
 
 ## Tasks
 
-1 first. Then 2 and 3 in either order; 4 needs 1 and 2; 5 needs 3 and 4; 6 needs 2 and 3; 7 is the last. After task 4 it is useful already.
+1, 2, 4, 6 and 7 first, then the pictures: 3, 5, and what they add to 6 and 7. After task 4 it is useful already.
 
 ### 1. [ ] What a person has chosen for the pages
 
-**Files:** `migrations/0024_preferences.sql`, `src/preferences.rs`, `src/routes/preferences.rs`, `src/routes/mod.rs`, `src/lib.rs`, `tests/preferences.rs`, `tests/db.rs`, `tests/access.rs`.
+**Files:** `migrations/…_preferences.sql`, `src/preferences.rs`, `src/routes/preferences.rs`, `src/routes/mod.rs`, `src/lib.rs`, `tests/preferences.rs`, `tests/db.rs`, `tests/access.rs`.
 
 `PUT` is one `INSERT … ON CONFLICT DO UPDATE` that keeps fields which are not in the body. No entry in the activity log. API tokens may not use it.
 
 - `without_a_choice_the_box_is_closed`.
 - `a_choice_is_kept_for_the_person_and_nobody_else`: two users, two sessions of one of them.
 - `a_field_that_is_not_known_is_refused`: 400, and nothing changed.
-- `db.rs`, `the_way_back_from_0024`: the README's SQL runs on a database with rows, and the migration can be applied again.
+- `db.rs`, `the_way_back_from_preferences`: the README's SQL runs on a database with rows, and the migration can be applied again.
 
 ### 2. [ ] The message
 
@@ -278,20 +314,24 @@ end sent
 
 The handler: owner (404 for others), the system is connected, `clean`, limits, the terminal is there and of kind `Claude` (`terminals::find`; else `elsewhere` without running the script), a place in `Speaking`, `say`, the use of session and system. `activity_limit.change` as for `create`.
 
-**Time.** The script's waits are at most 10 + 3 + 3 s, and each call to tmux and Claude Code has its own limit. The exec gets 40 s, not the 20 of `COMMAND_TIMEOUT`: if it is over, the answer is 504 "not known". The place in `Speaking` is kept until the exec has ended or its time is over, also if the browser is gone: the handler runs in its own task, as others here that must end.
+**Time.** Enter is not pressed later than 15 s after the script's start; `timeout` ends it after 25 s, with `-k 2`; the exec gets 35 s. If the connection breaks before, `say` waits until 30 s are over since it began, and then gives the error. The place in `Speaking` is kept until then, also if the browser is gone: the handler runs in its own task, as others here that must end.
+
+**`spell_check`** becomes a setting beside `notification_names` in `settings.rs` and `static/settings.js`: a switch, on at first, enforceable, not for terminals. It needs no migration, since settings are JSON.
 
 Tests with a fake agent that plays `exec` (`tests/common/`):
 
-- `text_is_cleaned`: a table. `"a\r\nb"`, `"\u{1b}[201~x"` becomes `"[201~x"`, a tab stays, `U+0085` and `U+009B` go, blanks at the end go, `"C:\\"` gets a blank, only blanks are `None`, `U+2028` and `U+2029` become line ends. An emoji of several characters (`U+200D`, `U+FE0F`) stays whole: `backends::is_unseen` is not for this text.
+- `text_is_cleaned`: a table. `"a\r\nb"`, `"\u{1b}[201~x"` becomes `"[201~x"`, a tab stays, `U+0085` and `U+009B` go, blanks at the end go, `"C:\\"`, `"run /mod"` and `"see :smi"` get a blank, `"/clear"` does not, only blanks are `None`, `U+2028` and `U+2029` become line ends. An emoji of several characters (`U+200D`, `U+FE0F`) stays whole: `backends::is_unseen` is not for this text.
 - `the_text_is_only_in_the_environment`: the fake's `cmd` has the script, `say`, the ID and `send`, and nothing of the text.
-- `a_command_is_only_put_in`: `/clear`, `!ls` and ` /clear` go with `put`, although `send` is true. `/etc/hosts is wrong` too. With a picture `send` stays.
+- `a_command_is_only_put_in`: `/clear`, `!ls` and ` /clear` go with `put`, although `send` is true. So do `exit`, `quit`, `:q`, `:q!`, `:wq`, `:wq!`, also with blanks around them; `exit now`, `Exit` and `one\nexit` are sent. `/etc/hosts is wrong` too. With a picture `send` stays.
 - `each_word_of_the_script_is_passed_on`, and `another_word_is_not_known`: `""`, `"sent\nleft"`, `"SENT"`, 1 KiB, a failed exit: 504.
 - `two_at_once_for_one_terminal`: the second is 409, and the fake saw one exec. Another terminal is not held up.
+- `not_known_is_said_only_once_enter_cannot_come`: the connection breaks during the exec: the answer comes not before 30 s, by a stopped clock, and the terminal is taken until then.
 - `a_browser_that_leaves_does_not_free_the_terminal`: cut off, then a second message while the first runs: 409.
 - `a_shell_gets_no_message`: kind `bash` and `setup`: `elsewhere`, no exec with the script.
 - `others_find_no_terminal`: another user, an admin, no session: as `tests/access.rs` for `object`.
 - `terminal_log.rs`: neither text nor picture is in a log at any level, for each of the nine words and each failure.
-- The script itself, run in the test with a fake `tmux`, `claude` and `jq` first in `PATH`: skipped if `jq` is not there, but not in CI. For each word the calls of `tmux` in order: **`send-keys` is there only for `sent` and for a `left` after it, once, and nothing after it but looks.** With `claude` that answers `idle` first and `waiting` later: no `send-keys`.
+- The script itself, run in the test with a fake `tmux`, `claude` and `jq` first in `PATH`: skipped if `jq` is not there, but not in CI. For each word the calls of `tmux` in order: **`send-keys` is there only for `sent` and for a `left` after it, once, and nothing after it but looks.** With `claude` that answers `idle` first and `waiting` later: no `send-keys`. With a `tmux` that hangs: it ends in time, without `send-keys` after the time for it. All fakes write down their arguments, and the message is in none of them.
+- `settings`: `spell_check` can be enforced by an admin only, and the routes give the effective value.
 
 ### 3. [ ] Pictures into the system
 
@@ -329,7 +369,7 @@ Exit 3 is 507. The agent writes as root, so whoever has the system could lead it
 
 `openTerminal` calls `addWriting(place, terminal)` for kind `claude`, as soon as `sayTerminal` has said the kind. It adds its `isTyped` to `drafts`, and gives back `open()`, `focus()` and `addPictures(files)`. `leave()` takes it away. The button **Write** has `aria-expanded` and `aria-controls`. Opening saves the preference in the background; if that fails, the box is open all the same.
 
-`isForTerminal` gets Ctrl+Shift+Down. The field's `keydown` looks at `isComposing` and `keyCode === 229` first.
+`isForTerminal` gets Ctrl+Shift+Down, while the box is open. The field's `keydown` looks at `isComposing` and `keyCode === 229` first.
 
 While a message is under way, Send says "Sending…", is not `disabled` but ignores presses, so that the focus stays, and the field is `readonly`. A 401 does what other requests do (`signedOut`), and the text stays.
 
@@ -338,7 +378,9 @@ While a message is under way, Send says "Sending…", is not `disabled` but igno
 - `the_box_empties_only_when_it_was_sent_or_put`: each word, with its sentence in `role="status"`; 409, 502, 504, no network: the text stays.
 - `the_box_is_there_on_the_next_page`: opened, loaded again: open. With another user: closed.
 - `leaving_with_text_asks_first`; signing out and in again keeps the text.
-- `keys_between_terminal_and_box`: Ctrl+Shift+Down, Esc, Tab goes on to Send.
+- `keys_between_terminal_and_box`: Ctrl+Shift+Down, Esc, Tab goes on to Send. With the box closed Ctrl+Shift+Down goes to the terminal's program as before.
+- `spell_check_follows_the_setting`: off until it is known; on by default, with the line about it; off when enforced, without the line. The field has `lang=""`.
+- `a_closed_box_takes_nothing`: the terminal's rectangle, rows and columns are the same as without the feature.
 - `the_terminal_keeps_its_rows`: 320 × 568 and 1280 × 720; opening and closing changes `resize` once each, not in a loop; the last row is seen.
 - Light, dark, axe as the other pages have it.
 
@@ -371,17 +413,19 @@ All cases of the spec's section 2, and:
 - text: one line, wrapped, 38 columns, 12 rows, an empty line within, 40 lines, 20,000 characters, tab, emoji, Japanese in 38 columns, Hebrew, a backslash with its blank, blanks first; vim in both modes; `"tui": "fullscreen"`. `sent`, **and the API got exactly this text**.
 - pictures: one, two with text, three and six in 38 columns, one of 9 MB: `sent`, and the API got as many pictures. A path that is missing: `no-picture`. A file that is none: `left`.
 - nothing by mistake: a permission question (Bash with `touch`), choices, a plan, `/model`, the question at the first start in a folder: `asks` or `elsewhere`, the file of `touch` is not there, the screen is as before.
-- **the race**: the same with a copy of the script in which the first look at `state` and `is_empty` is taken out: `left`, nothing approved, nothing answered, nothing chosen.
+- **the race**: a permission question, choices with the answer field chosen, and a plan are open. The check first waits until the question is on the screen, or fails: a newer Claude Code refuses `ExitPlanMode` without a plan file. Then three copies of the script: without its own look at `state`; without that and the first look at the prompt; without any look at the text. German, Japanese, several lines, rows with blanks first, `1` and 300 characters, in 30 rows of 60 and 12 rows of 38: nothing approved, nothing answered, nothing chosen, the question is still there.
+- `exit`, `quit`, `:q`, `:q!`, `:wq`, `:wq!`: with `send` each ends Claude and the answer is `gone`; with `put` Claude lives. This is what keeps the list right.
+- `please run /mod` and `see :smi` with their blank: sent as written. 300 characters in 12 rows: sent.
 - a draft, also with the cursor at its beginning; shell mode after `!`: `draft`.
 - while Claude works: two messages, both arrive, in order.
 - after Claude has ended and in a shell: `elsewhere`; no terminal: `gone`.
 
-The whole takes about a minute. If Claude Code in a new image looks different, this step is what says so.
+The whole takes a few minutes. If Claude Code in a new image looks different, this step is what says so.
 
 ### 7. [ ] README, and a look with real browsers
 
 **Files:** `web/README.md`.
 
-A section "Write to Claude in a box": the keys, that commands are only put in, what the sentences mean, pictures and their limits, that nothing of it is kept, and what to do if the box stops working after an update of Claude Code. The way back from 0024 at "Backups".
+A section "Write to Claude in a box": the keys, that commands are only put in, what the sentences mean, pictures and their limits, what is kept and by whom (24 hours in `/tmp`; Claude Code's own transcripts and history longer), that a draft is lost with its tab, enhanced spell check and the setting for it, and what to do if the box stops working after an update of Claude Code. The way back at "Backups", with the migration found by its name.
 
 By hand, by the controller, in Chromium, Firefox and Safari as far as they are there: spell check marks a word; a screenshot by Ctrl+V in box and terminal; on a phone the keyboard leaves box and terminal to see, and the camera works. What could not be looked at is said in the pull request.
