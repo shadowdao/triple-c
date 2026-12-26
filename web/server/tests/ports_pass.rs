@@ -1120,6 +1120,26 @@ async fn an_answer_on_its_way_ends_with_the_right() {
     site.finish().await;
 }
 
+/// Some programs answer 411 without it.
+#[tokio::test]
+async fn that_a_body_is_empty_is_passed_on() {
+    let site = Site::with(Router::new().fallback(async |request: Request| {
+        let length = request.headers().get(header::CONTENT_LENGTH);
+        format!("{length:?}")
+    }))
+    .await;
+    for (given, seen) in [
+        (vec![SAME, ("content-length", "0")], "Some(\"0\")"),
+        (vec![SAME], "None"),
+    ] {
+        let sent = site
+            .browser
+            .sends(Method::POST, &site.name, "/", &given, "");
+        assert_eq!(soon(sent).await.text(), seen);
+    }
+    site.finish().await;
+}
+
 /// Strangers can take all places for those of whom nobody knows who they are.
 #[tokio::test]
 async fn whoever_is_known_does_not_wait_with_strangers() {
