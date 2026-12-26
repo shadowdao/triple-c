@@ -83,11 +83,12 @@ Exactly one line of JSON on stdout:
  "old_runs": true, "still_old": false, "works": false, "free_mib": 9000, "boot_free_mib": 700,
  "prepared_at": 1798249000, "prepare_failed": null,
  "needs": [{"name": "openssl", "is": "met"}],
- "run": {"id": "<uuid>", "step": "installing", "count": 12, "repairs": 0, "result": null}}
+ "run": {"id": "<uuid>", "step": "installing", "count": 12, "repairs": 0, "stayed": null, "result": null}}
 ```
 
 - `step`: `waiting`, `installing`, `restarting`, `cancelled`, `ended`.
 - `result` and `prepare_failed`: `ok`, `no_network`, `no_room`, `locked`, `source`, `dpkg`, `cut_off`, `failed`. With `source` the rest was updated.
+- `stayed`: how many of the planned packages are not there in the planned version. **A system is updated only if `result` is `ok` or `source` and `stayed` is 0.**
 - `old_runs`: something old runs, and a restart would help. `still_old`: it was restarted for that, and it looks old again.
 - `works`: a process `claude` without a controlling terminal runs in the workspace.
 - `needs[].is`: `met`, `absent`, `held`, `not_offered`, `old`. The worse one of VM and workspace.
@@ -221,8 +222,9 @@ pub fn which(everybody: &Row, own: Option<&Row>) -> Rule;   // task 11 adds grou
 /// Those that are not over at `from` and begin before `until`.
 pub async fn turns(db, windows: &[Window], from: DateTime<Utc>, until: DateTime<Utc>) -> Result<Vec<Turn>>;
 /// The last turn that begins within seven days of the first putting-off.
-/// Never the turn in which it is put off; without one, the next. Of the turns that are not over now.
-pub fn last_turn(put_off_since: DateTime<Utc>, turns: &[Turn]) -> Option<&Turn>;
+/// Never the turn in which it is put off. If none of theirs is left in that time: the end of
+/// the seven days itself, for 2 hours, then the same hour of each day. Nobody can move it.
+pub fn last_turn(put_off_since: DateTime<Utc>, turns: &[Turn], now: DateTime<Utc>) -> Turn;
 
 // updates/facts.rs
 pub fn read(said: &[u8]) -> Result<Said, Unreadable>;   // Unreadable says nothing of what was in it
@@ -261,6 +263,19 @@ The types for time are chrono's, which the crate has already, without `chrono-tz
 | `back` | Off: `Gently` for 2 minutes, then the plug. Then `runs`. **Once** | the kit says `ended`: go on. 40 more minutes: switched off, and only then failed, "did not come back"; counts for the platform, admins are told |
 | `check` | `check`, saves facts, `updated_at`, clears `put_off_since`, `off_since` and `failure` | saves what is known |
 | `open` | B: opens the door, or leaves it closed for an emergency | |
+
+**No answer.** What is not one line that `facts::read` can read is *no answer*, whatever the reason: Docker's 125 while systemd executes itself anew, a connection that is gone, a command that took too long. It never means "failed" or "nothing is going on". It is asked again every 5 seconds, for each verb:
+
+| Verb | Asked again until | Then |
+|---|---|---|
+| `check`, `state` | 10 minutes with a connected VM | in `look` and `prepare`: end, nothing changed, "could not be asked". Later: `back` |
+| `prepare` | 2 minutes; a second one joins the first | end, nothing changed |
+| `run` | its own time is over, with the same ID, boot id and moment: a second one starts nothing new | `cancel` |
+| `cancel` | it answers, or `state` says `cancelled` or `ended`: after its time a run that has not begun never begins | 10 minutes: `back`, with the door closed |
+
+If `state` answers and does not know the ID of a `run` that was sent, `run` did not arrive: it is sent again.
+
+**`restarting`** has a limit too: the kit gives up after 20 minutes and says `ended`. If the VM answers with the same boot id after 30: `back`.
 
 `Asked` begins at once: the person has confirmed that their terminals end. All steps go forward only; an update has no way back. Whether a VM answers is a new `MachineWork::answers`: at Proxmox the ping of the guest agent, which the client has already.
 
@@ -359,7 +374,13 @@ On a VM made for this from today's template, with nothing of anybody's in it. `p
 | `cut-containerd`, `cut-docker`, `cut-kernel` | power cut in the middle of each: repaired, `dpkg --audit` empty, `ok` after once more. `cut-docker` without a network until it is repaired |
 | `cut-workspace` | the same during the workspace's packages |
 | `self` | a program that always looks old: one restart, then `still_old`, then none |
+| `refuses` | a package in the VM and one in the workspace whose script refuses: `dpkg`, 2 stayed old, the others are new; afterwards `ok` |
+| `refused-restart` | systemd refuses the restart: the kit uses force after 5 minutes |
 | `broken-kernel` | the newest one with an initrd of zeros: the old one comes back by switching off and on; the kit names the other and does not try it again |
+
+`python3 FILE only NAME...` tries single steps.
+
+First time, 26 December 2026: all YES but `cut-workspace` and `self`, both faults of the kit. These two and the two new steps have to be tried again.
 
 **`way` to `again` decide about everything: if one of them fails, 6–15 stop and the design is looked at again.** If a cut fails, the kit goes back to its builder. If `kernel` or `broken-kernel` fails, the part about kernels is taken out, and the spec says "rebuild". Times go into the spec; addresses and names go nowhere.
 
@@ -396,6 +417,8 @@ The workflow is started by hand with a version. It checks: on `main`, `web.yml` 
 - `it_publishes_nothing_off_main`: each step that publishes has the condition, checked by reading the workflow.
 - `the_tag_is_not_one_of_the_app`: `web-v…` does not match the patterns in `build.yml`, `build-stt.yml` and `cleanup-releases.yml`. **`cleanup-releases.yml` today deletes every release whose tag does not begin with `v` and a digit, with its tag, as "legacy". It would delete all of ours. This task makes it leave out `web-v*`, before there is a first release. `backfill-releases.yml` copies every release to GitHub, where ours could become "latest": it leaves them out as well.** `neither_touches_ours`: both filters, taken out of the workflows, over a list with releases of the app, old ones and `web-v1.2.3`.
 
+- `no_answer_publishes_nothing`: the registry or the forge answers with an error, half a page or not at all: it asks again a few times and then stops, with the draft as it was. "Not found" counts only if it was said.
+
 **Not in this task:** the first real release and the key. That release comes after task 16 and the user's answer.
 
 ### 5. [ ] The updater — *now, after the format in 4*
@@ -417,6 +440,7 @@ Its state is on disk before each step (`trying`, `stopped`, `backed_up`, `starte
 - `one_that_is_not_well_goes_back`: old digest, and the whole database equal to the one of before (two dumps compared). The version is not tried again.
 - **`opened` is on the disk before `go` is written** (N8). After a cut between the two, `go` is written again. When going back, `go` names the old version before that one is started. `cut_between_opened_and_go`: the new version runs, open, and no backup was put back.
 - `once_open_it_never_goes_back`: not well one minute after `go`: it says so, and changes nothing.
+- `no_answer_is_no_answer`: Docker, Compose or the database do not answer for a moment, or say something that cannot be read, at each step: it asks again for 2 minutes, and only then goes the way of a failure. It never takes that for "not well" or for "nothing is installing".
 - `cut_off_at_every_step`: killed after each, then run again: the old or the new version runs, open, with all rows. **This is question 7.**
 - `five_backups_are_kept`, `only_root_reads_them`, `two_at_once`: the second one ends at once.
 - `a_window_is_kept`; `critical_goes_at_once_only_if_allowed`.
@@ -435,6 +459,9 @@ A worker as in `reconcile.rs`: each minute, whichever system is due for its dail
 - `a_look_is_no_use`: it does not count as activity.
 - `it_prepares_an_hour_before`, and nobody's Stop is refused meanwhile.
 - `no_answer_keeps_what_was_known`; `a_system_without_docker_says_so`.
+- `an_answer_that_cannot_be_read_is_asked_again`: the made-up agent answers with 125, with nothing, with half a line and not at all, then well. Facts and dates that were known stay meanwhile.
+- **What a system says may be wrong**, `facts::read` checks only its form: `a_date_in_the_future_is_not_recent` (`prepared_at` and `lists_at` in 2099 count as never), `sums_do_not_overflow` (`waiting` of 4294967295 on a hundred systems: sums are `u64`). Dates that count, like `updated_at`, are the service's own.
+- `Said` becomes the column `facts`: only the fields of the page, and reading it back is tested with each example.
 - `the_newest_migration_can_be_taken_back`, and the test that compares the constraint with `JobKind`.
 
 ### 7. [ ] The job
@@ -451,6 +478,8 @@ In this pull request the steps `close` and `open` only count and end terminals; 
 - `one_that_does_not_answer_is_switched_on_once_more`: 10 minutes; exactly one `stop` and one `start` at the fake. `one_that_answers_is_given_time_to_repair` (H2): the ping works, no connection: 40 minutes. `installing_for_90_minutes`: off and on, and only then failed.
 - `the_service_stops_at_every_step`: starts again, and the kit has run once.
 - `one_that_was_cut_off_runs_once_more` (N4): `cut_off`, then `ok`; the door opens only after the second. `a_cancel_without_an_answer_opens_nothing` (N1).
+- `no_answer_is_asked_again`, for `check`, `prepare`, `run`, `state` and `cancel` each: 125, half a line, a connection that ends after the command was sent. The kit has run once, and the door stays as it was. `an_answer_that_was_lost_begins_nothing_twice`.
+- `one_that_stayed_old_is_not_updated`: `ok` with `stayed` 2, and `dpkg`: `updated_at` stays, the page names the number. `a_restart_that_does_not_come`: `restarting` with the same boot id for 30 minutes: `back`.
 - `it_does_not_fail_while_something_installs` (N7): after `back` the kit answers `installing` for an hour: the job is not over.
 - `not_beside_another_job`, `not_with_an_unfinished_restore`, `not_of_a_blocked_owner`; with snapshots it works.
 - `only_the_owner`: another person gets the same answer as for a system that does not exist.
@@ -463,6 +492,7 @@ In this pull request the steps `close` and `open` only count and end terminals; 
 - `the_owner_is_told_which_terminal`, and the admin only "in use".
 - `it_is_put_off_and_nothing_is_changed`: the kit was never called with `run`.
 - `after_seven_days_it_happens_anyway`: with work going on, in the last turn; the page was warned 24 hours before.
+- `moving_the_window_moves_no_deadline`: with the rule's row changed while a system is put off, also by deleting it.
 - `two_at_a_time_on_a_platform`; `none_begins_at_the_end`.
 - `the_last_ones_go_first` (M9): 10 systems, two turns, three in their last window: these first, then those that had no turn. `the_last_ones_may_use_the_other_places`. `a_window_that_is_too_short_is_told`.
 - `work_that_begins_in_between_is_noticed`: between `prepare` and `close`, and between the two looks of `close`: put off, and every terminal and stream that was open still is.
@@ -531,6 +561,7 @@ A system is registered with its door **closed**, and it is opened by what the da
 
 **Files:** `migrations/0024_emergencies.sql`, `src/updates/emergency.rs`, `src/machines/{rebuild,snapshot}.rs`, `src/routes/{mod,updates}.rs`, `src/activity.rs`, `tests/emergency.rs` (new).
 
+- `done_needs_an_answer_for_each`: exactly one `met` or `absent` for each name that was asked for. One that is missing, there twice, or another name: not done.
 - `no_program_of_the_owner_keeps_it_locked` (H5): `still_old` with all packages right is done; one restart, not one each hour.
 - `admins_are_told_at_once` (M4): no room, held, not offered, did not come back: one notification each, not one each hour. `let_through_the_owner_makes_room`: gets in, removes images, updates, done.
 - `at_the_deadline_whoever_works`, with what was downloaded before; `before_it_only_who_wants_to`; `one_that_was_updated_in_its_window_is_done`.

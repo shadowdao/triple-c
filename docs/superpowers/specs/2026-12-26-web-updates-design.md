@@ -71,7 +71,7 @@ It is built from source on its server, with version `0.1.0` since the beginning,
 
 **Everything `apt` offers, not only security. (mine)** The user asked for "OS updates". With `-updates` also come fixes that are not called security fixes. The command is `apt-get upgrade --with-new-pkgs`: it installs new kernels and never removes a package. A new Ubuntu release is never installed.
 
-**"Something old still runs"** if packages were changed since the VM started, and either `/run/reboot-required` exists or a process has a file below `/usr` open that was deleted since, which is what an update leaves (`/proc/*/exe` and `maps`). Then the VM is restarted. Restarting single services would be quicker, but leaves cases, and Docker is always one of them.
+**"Something old still runs"** if a package was unpacked since the VM started (`dpkg` then writes its list of files; its status it also writes if there was nothing to do), and either `/run/reboot-required` exists or a process has a file below `/usr` open that was deleted since, which is what an update leaves (`/proc/*/exe` and `maps`). Then the VM is restarted. Restarting single services would be quicker, but leaves cases, and Docker is always one of them.
 
 - **Only processes of the VM itself and of the workspace count**, told apart by their control group. The owner's other containers do not: a server there that replaces its own program would look old for ever. The mount namespace would not do as the mark, since many of systemd's own services have one of their own.
 - **At most one restart for each run**, and none if no package was changed since the last start. So one program cannot make a system restart each night. If something still looks old after a restart, the page says so, and the update counts as done.
@@ -152,7 +152,8 @@ Everything that takes long is a unit, because a command of the service may take 
 ### Preparing
 
 1. **Room.** 2 GB free on the system disk, and 300 MB on `/boot` if that is a disk of its own, otherwise `no_room`. Old kernels are removed after each update that went well: those that `apt` itself would remove, which are never the running one or the newest. Nothing else is ever removed.
-2. **Lists**, then **packages, into a directory of the kit's own** (`Dir::Cache::archives`), so nobody else empties it. This takes at most 10 minutes. Without internet: `no_network`.
+2. **Lists**, then **packages, into a directory of the kit's own** (`Dir::Cache::archives`), so nobody else empties it. This takes at most 10 minutes. Without internet: `no_network`. If a cut has left `dpkg` interrupted, `apt` downloads nothing, so that is finished first (`dpkg --configure -a`).
+3. **It ends at once if the VM shuts down or the run is called off.** Only what installs is given time.
 
 Until here nobody has noticed anything. If it fails, no terminal was ended for nothing.
 
@@ -163,9 +164,9 @@ Until here nobody has noticed anything. If it fails, no terminal was ended for n
 1. The repair is switched on (next section).
 2. What an earlier cut has left is finished.
 3. The workspace's packages (`docker exec`, input closed), then `claude update` as `claude`, then the VM's packages, and **Docker and containerd last**. After that new containers may not start until the restart.
-4. `dpkg --audit` has to be empty, in both. What it names is installed again from the downloaded files. Only then is the result `ok`.
+4. `dpkg --audit` has to be empty, in both. What it names is installed again from the downloaded files. And **each package that was planned has to be there**, in the planned version or a newer one. Only then is the result `ok`; otherwise the kit says how many stayed old. A package may refuse in its own script: then `apt` says so, and `dpkg` finds nothing wrong.
 5. The result is saved on the VM's disk, and the repair is switched off.
-6. If something old still runs, or a newer kernel lies unused, the kit restarts the VM, once.
+6. If something old still runs, or a newer kernel lies unused, the kit restarts the VM, once. If systemd refuses, it asks again for 5 minutes, then with `--force`; after 20 minutes it gives up and says that something old runs.
 
 `apt` and `dpkg` are never asked questions (`noninteractive`, `--force-confdef`, `--force-confold`): a configuration file that somebody changed is kept. needrestart is suspended for the run.
 
@@ -250,7 +251,7 @@ An open browser tab alone is no work. Other programs in the background are not s
 
 ### Put off, for at most 7 days **(agreed)**
 
-If somebody works, nothing at all is installed, only downloaded: also an update without a restart exchanges programs that are in use. The system is put off to its next window, and the time of the first putting-off is saved. The last window that begins within 7 days of that time is used **whatever runs**. With one window a week, that is the second. Terminals are ended only when everything is downloaded. If the mirror does not answer in the last window, nobody loses anything, and the next one is the last.
+If somebody works, nothing at all is installed, only downloaded: also an update without a restart exchanges programs that are in use. The system is put off to its next window, and the time of the first putting-off is saved. The last window that begins within 7 days of that time is used **whatever runs**. With one window a week, that is the second. **Moving the window does not move this**: if none of the person's windows begins in what is left of the 7 days, the end of the 7 days is itself the turn, for 2 hours, and after that the same hour of each day. That is an hour that they had chosen, since they were put off in it. Terminals are ended only when everything is downloaded. If the mirror does not answer in the last window, nobody loses anything, and the next turn after the 7 days is the last.
 
 From the first putting-off the owner sees: "Updates are waiting. They are installed on Tuesday at 3:00 at the latest, even if something runs then." In the last 24 hours it is a warning, also on the terminal's page.
 
@@ -452,7 +453,9 @@ More security points:
 
 ## 14. What was not tried
 
-On a real VM (task 1b of the plan):
+**On a real VM on 26 December 2026** (task 1b of the plan; 2 cores, 4 GB): the way in, preparing, calling off, an update with a new Docker (59 s with the restart), one with nothing to do (11 s), a newer kernel, power cuts during containerd, docker.io and a kernel, the second without a network, and a kernel that does not start. All as described. A power cut in the workspace and a program that always looks old showed two faults, which are mended and have to be tried again, together with packages that refuse and a refused restart. While systemd executes itself anew, `docker run` fails with 125 for a moment.
+
+What was to be shown there:
 
 1. The kit's way in: `nsenter` from a privileged container, `systemd-run`, and writing below `/usr/local/lib`.
 2. That a kernel from `-security` really is installed in our VMs today, and used after a restart.

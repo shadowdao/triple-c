@@ -9,11 +9,14 @@ In the workspace of the VM, as root:
   python3 FILE next         the next step; again and again, also after each restart
   python3 FILE show         what came of the steps
   python3 FILE skip         goes on with the step after this one
+  python3 FILE only NAME... only these steps from now on, from the first of them
 
 Each step ends with YES or NO. If the VM restarts, or its power is cut, the connection
-is lost: connect again and call `next`. Notes are in /workspace/.triple-c-trial.
+is lost: connect again and call `next`. Notes are in /workspace/.triple-c-trial, and
+`output.txt` there has everything that was printed.
 """
 
+import builtins
 import json
 import os
 import re
@@ -47,6 +50,16 @@ def expect(is_so, text, *seen):
     print(f"    good: {text}")
 
 
+def print(*what, **how):  # noqa: A001
+    """Also into a file, and at once: the power may be cut next."""
+    builtins.print(*what, flush=True, **how)
+    if os.path.isdir(os.path.dirname(NOTES)):
+        with open(os.path.dirname(NOTES) + "/output.txt", "a") as file:
+            builtins.print(*what, file=file, **how)
+            file.flush()
+            os.fsync(file.fileno())
+
+
 # In the VM and in the workspace
 
 
@@ -62,6 +75,21 @@ def image_of_workspace():
     return image.strip()
 
 
+def go_in(options, *command, env=None):
+    """125 is Docker's own: the command has not begun. So it is while systemd executes
+    itself anew, for a second or so."""
+    end = time.monotonic() + 3 * MINUTE
+    while True:
+        try:
+            done = run([*way_in(*options), *command], env=env)
+        except No:
+            done = 125, "", "Docker does not answer"
+        if done[0] != 125 or time.monotonic() > end:
+            return done
+        print("    (Docker says 125, once more)")
+        time.sleep(2)
+
+
 def way_in(*more):
     """What the service will do: from the workspace into the VM."""
     os.makedirs("/tmp/triple-c-trial-docker", exist_ok=True)
@@ -74,10 +102,10 @@ def way_in(*more):
 
 def kit(*arguments, env=None):
     """Calls it like the service will, and reads its line."""
-    code, out, said = run(
-        [*way_in("-e", "KIT"), "/usr/bin/python3", "-I", "-c", SEND, *arguments],
+    code, out, said = go_in(
+        ("-e", "KIT"), "/usr/bin/python3", "-I", "-c", SEND, *arguments,
         env={**os.environ, "KIT": KIT, **(env or {})},
-    )
+    )  # fmt: skip
     if code != 0 or out.count("\n") != 1:
         raise No(f"the kit said {code}: {out[:300]} {said[:500]}")
     if len(out) > 2048:
@@ -86,7 +114,7 @@ def kit(*arguments, env=None):
 
 
 def vm(script, *arguments, may_fail=False):
-    code, out, said = run([*way_in("-e", f"PATH={PATH}"), "/bin/bash", "-euc", script, "trial", *arguments])
+    code, out, said = go_in(("-e", f"PATH={PATH}"), "/bin/bash", "-euc", script, "trial", *arguments)
     if code != 0 and not may_fail:
         raise No(f"in the VM: {script[:80]!r} said {code}: {said[-500:]}")
     return out
@@ -122,7 +150,7 @@ def restart():
 
 NEWER = r"""
 import glob, hashlib, os, re, subprocess, sys
-number, names = sys.argv[1], sys.argv[2:]
+number, refuses, names = sys.argv[1], sys.argv[2] == "refuses", sys.argv[3:]
 here = "/var/tmp/triple-c-trial"
 for part in ("base", "repo"):
     os.makedirs(f"{here}/{part}", exist_ok=True)
@@ -136,6 +164,9 @@ for name in names:
     control = open(made + "/DEBIAN/control").read()
     control = re.sub(r"(?m)^(Version: .*)$", rf"\1+trial{number}", control)
     open(made + "/DEBIAN/control", "w").write(control)
+    if refuses:
+        open(made + "/DEBIAN/preinst", "w").write("#!/bin/sh\nexit 1\n")
+        os.chmod(made + "/DEBIAN/preinst", 0o755)
     run("rm", "-f", *glob.glob(f"{here}/repo/{name}_*"))
     run("dpkg-deb", "-Zgzip", "-z1", "-b", made, f"{here}/repo/{name}_{number}.deb")
     run("rm", "-r", made)
@@ -149,14 +180,14 @@ run("apt-get", "-o", "DPkg::Lock::Timeout=600", "update")
 """
 
 
-def newer(notes, *names, in_workspace=False):
+def newer(notes, *names, in_workspace=False, refuses=False):
     notes["newer"] = notes.get("newer", 0) + 1
     print(f"    packing again as newer: {' '.join(names)}")
     if in_workspace:
-        workspace('exec /usr/bin/python3 -I -c "$@"', NEWER, str(notes["newer"]), *names)
+        workspace('exec /usr/bin/python3 -I -c "$@"', NEWER, str(notes["newer"]), "refuses" if refuses else "", *names)
     else:
         idle()
-        vm_python(NEWER, str(notes["newer"]), *names)
+        vm_python(NEWER, str(notes["newer"]), "refuses" if refuses else "", *names)
     return f"+trial{notes['newer']}"
 
 
@@ -216,7 +247,10 @@ def idle():
     """After a start Ubuntu's own timers and the workspace come first."""
     end = time.monotonic() + 15 * MINUTE
     while time.monotonic() < end:
-        if vm("pgrep -x 'apt-get|dpkg|unattended-upgr' || true").strip() == "":
+        # The names are cut to 15 characters, so this one also finds a service of Ubuntu's
+        # that always runs, and only waits for a shutdown.
+        found = vm("pgrep -ax 'apt-get|dpkg|unattended-upgr' || true")
+        if all("unattended-upgrade-shutdown" in line for line in found.splitlines()):
             return
         time.sleep(3)
     raise No("something else installs packages for 15 minutes")
@@ -538,17 +572,74 @@ def cut(names, words, in_workspace=False, offline=False):
 # A program that looks old after each start
 
 SELF_UNIT = """[Service]
-ExecStart=/bin/sh -c 'cp /usr/bin/sleep /usr/bin/triple-c-trial-self; /usr/bin/triple-c-trial-self infinity & sleep 1; rm /usr/bin/triple-c-trial-self; wait'
+ExecStart=/bin/sh -c 'cp "$$(readlink -f /usr/bin/python3)" /usr/bin/triple-c-trial-self; /usr/bin/triple-c-trial-self -c "import time; time.sleep(1e8)" & sleep 2; rm /usr/bin/triple-c-trial-self; wait'
 [Install]
 WantedBy=multi-user.target
 """
 
 
+def small_one(ask):
+    return next(name for name in LOOSE if ask("dpkg-query -W $1 2>/dev/null || true", name).strip())
+
+
+def refuses(notes):
+    notes["vm"], notes["ws"] = small_one(vm), "git"
+    newer(notes, notes["vm"], refuses=True)
+    newer(notes, notes["ws"], refuses=True, in_workspace=True)
+    notes["other"] = newer(notes, "containerd")
+    print("    The VM restarts soon. Connect again, then: next")
+    advance(notes)
+    begin(notes)
+    wait(notes)
+
+
+def says_so(notes):
+    now = expect_run(notes, "dpkg")
+    expect(now["stayed"] == 2, "it says that 2 packages stayed old", now)
+    expect_new(vm, notes["other"], "containerd")
+    expect(workspace("dpkg --audit") == "", "dpkg --audit is empty in the workspace")
+    notes["new_vm"] = newer(notes, notes["vm"])
+    notes["new_ws"] = newer(notes, notes["ws"], in_workspace=True)
+    print("    The same packages, which refuse no more. The VM may restart. Connect again, then: next")
+    advance(notes)
+    begin(notes)
+    wait(notes)
+
+
+def goes_well_then(notes):
+    now = expect_run(notes, "ok")
+    expect(now["stayed"] == 0, "nothing stayed old")
+    expect_new(vm, notes["new_vm"], notes["vm"])
+    expect_new(workspace, notes["new_ws"], notes["ws"])
+
+
+def refused_restart(notes):
+    # Only until the next start, whoever brings that about.
+    vm("systemctl mask --runtime reboot.target")
+    newer(notes, "containerd")
+    print("    systemd refuses the restart now. The kit asks for 5 minutes and then uses force:\n"
+          "    the VM restarts after 6 to 8 minutes. If it has not after 25, there is a NO.\n"
+          "    Connect again, then: next")  # fmt: skip
+    advance(notes)
+    begin(notes)
+    wait(notes)
+
+
+def came_all_the_same(notes):
+    now = expect_run(notes, "ok")
+    if boot() == notes["boot"]:
+        vm("systemctl unmask --runtime reboot.target")
+        raise No(f"it did not restart, but it ended {json.dumps(now)}")
+    said = kit("check")
+    expect(not said["old_runs"], "it restarted, and nothing old runs")
+    print(vm("grep -c 'systemctl reboot' /var/log/triple-c-update.log; grep -A3 -- '--force reboot' /var/log/triple-c-update.log || true"))
+    expect("--force reboot" in vm("cat /var/log/triple-c-update.log"), "it needed force")
+
+
 def replaces_itself(notes):
     vm_python(WRITE, "/etc/systemd/system/triple-c-trial-self.service", SELF_UNIT)
-    vm("systemctl daemon-reload; systemctl enable --now triple-c-trial-self.service; sleep 2")
-    small = next(name for name in LOOSE if vm("dpkg-query -W $1 2>/dev/null || true", name).strip())
-    notes["new"] = newer(notes, small)
+    vm("systemctl daemon-reload; systemctl enable --now triple-c-trial-self.service; sleep 4; pgrep -f /usr/bin/triple-c-trial-self >/dev/null")
+    notes["new"] = newer(notes, small_one(vm))
     print("    The VM restarts soon. Connect again, then: next")
     advance(notes)
     begin(notes)
@@ -580,6 +671,8 @@ STEPS = [
     ("cut-kernel", "Power cut while a kernel is set up", cut(["linux-image-KERNEL"], r"status half-configured linux-image-")),
     ("cut-workspace", "Power cut during the workspace's packages", cut(["git"], r"status half-installed git:", in_workspace=True)),
     ("self", "A program that always looks old", [replaces_itself, only_once]),
+    ("refuses", "Packages that refuse to be installed", [refuses, says_so, goes_well_then]),
+    ("refused-restart", "A restart that systemd refuses", [refused_restart, came_all_the_same]),
     ("broken-kernel", "A kernel that does not start", [broken_kernel, break_it, old_is_back]),
 ]  # fmt: skip
 
@@ -613,22 +706,29 @@ def advance(notes):
     save(notes)
 
 
+def steps(notes):
+    only = notes.get("only")
+    return [step for step in STEPS if not only or step[0] in only]
+
+
 def finish(notes, result):
-    name, title, _ = STEPS[notes["step"]]
+    name, title, _ = steps(notes)[notes["step"]]
     notes["results"][name] = result
     notes["step"] += 1
     notes["part"] = 0
     save(notes)
     print(f"{result.split(':')[0]}  {name}: {title}{result.partition(':')[1]}{result.partition(':')[2]}")
-    if notes["step"] < len(STEPS):
-        print(f"Then: next  ({STEPS[notes['step']][0]}: {STEPS[notes['step']][1]})")
+    if notes["step"] < len(steps(notes)):
+        name, title, _ = steps(notes)[notes["step"]]
+        print(f"Then: next  ({name}: {title})")
 
 
 def go_on(notes):
-    if notes["step"] >= len(STEPS):
+    mine = steps(notes)
+    if notes["step"] >= len(mine):
         return show(notes)
-    name, title, parts = STEPS[notes["step"]]
-    print(f"--- {notes['step'] + 1} of {len(STEPS)}, {name}: {title} (part {notes['part'] + 1} of {len(parts)})")
+    name, title, parts = mine[notes["step"]]
+    print(f"--- {notes['step'] + 1} of {len(mine)}, {name}: {title} (part {notes['part'] + 1} of {len(parts)})")
     try:
         while notes["part"] < len(parts):
             part = notes["part"]
@@ -645,7 +745,7 @@ def go_on(notes):
 
 
 def show(notes):
-    for name, title, _ in STEPS:
+    for name, title, _ in steps(notes):
         result, _, why = notes["results"].get(name, "-").partition(": ")
         print(f"{result:7}  {name}: {title}" + (f"\n         {why}" if why else ""))
 
@@ -673,6 +773,13 @@ def main():
         return go_on(load())
     if verb == ["show"]:
         return show(load())
+    if verb[:1] == ["only"] and verb[1:]:
+        if unknown := set(verb[1:]) - {name for name, _, _ in STEPS}:
+            sys.exit(f"There is no step {', '.join(sorted(unknown))}.")
+        notes = load()
+        notes |= {"only": verb[1:], "step": 0, "part": 0}
+        save(notes)
+        return print("Then: next")
     if verb == ["skip"]:
         return finish(load(), "skipped")
     sys.exit(__doc__)
