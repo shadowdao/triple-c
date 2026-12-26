@@ -91,7 +91,7 @@ async fn describe(
         let job = jobs.get(&system.id);
         let does = does(&state.hub, system.id, machine, job, now);
         let step = job.map(|job| job.step.as_str());
-        json!({
+        let mut shown = json!({
             "id": system.id.0,
             "name": system.name,
             "state": does.as_str(),
@@ -106,7 +106,12 @@ async fn describe(
             "step": step.filter(|step| !step.is_empty()),
             "error": error(machine, job, finished.get(&system.id)),
             "error_of": error_of(machine, job, finished.get(&system.id)),
-        })
+        });
+        // So that the page knows it before it shows the system.
+        if state.config.ports_domain.is_some() {
+            shown["has_web_ports"] = true.into();
+        }
+        shown
     });
     Ok(each.collect())
 }

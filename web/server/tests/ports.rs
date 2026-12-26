@@ -1405,6 +1405,64 @@ async fn the_list_says_what_has_an_address() {
     setup.finish().await;
 }
 
+/// Whoever wants to close one need not wait for the system, nor know which there are.
+#[tokio::test]
+async fn the_open_ports_are_listed_also_while_the_system_is_away() {
+    let world = World::new().await;
+    let name = world.open(3000).await;
+    let shown = world.client.get(&world.path()).await;
+    assert_eq!(shown.status, StatusCode::OK, "{}", shown.text());
+    let shown = shown.json();
+    assert_eq!(shown["ports"], Value::Null);
+    assert_eq!(shown["problem"], "the system is not connected");
+    assert_eq!(shown["open"][0]["port"], 3000);
+    assert_eq!(shown["open"][0]["name"], name);
+    assert_eq!(shown["web"]["allowed"], true);
+
+    // Nor from one that is there and gives no answer.
+    let agent = common::machine::agent(|stream| async move { drop(stream) });
+    let _connection = world.connects_to(common::machine::wire(agent));
+    let shown = world.client.get(&world.path()).await.json();
+    assert_eq!(shown["ports"], Value::Null);
+    assert_eq!(shown["problem"], "the system did not answer as expected");
+    assert_eq!(shown["open"][0]["port"], 3000);
+
+    world.close(3000).await;
+    let shown = world.client.get(&world.path()).await.json();
+    assert_eq!(shown["open"], json!([]));
+    // Somebody else learns nothing.
+    let bob = common::add_user(&world.pool, "bob", false, &[]).await;
+    let bob = Client::signed_in(&world.router, &world.pool, bob).await;
+    assert_eq!(bob.get(&world.path()).await.status, StatusCode::NOT_FOUND);
+
+    // Without the setting it is as before.
+    let plain = triple_c_web::app(common::state(world.pool.clone()));
+    let ann = Client::signed_in(&plain, &world.pool, world.ann).await;
+    let away = ann.get(&world.path()).await;
+    assert_eq!(away.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        away.json(),
+        json!({ "error": "the system is not connected" })
+    );
+    world.finish().await;
+}
+
+/// The page shows them only then, and has to know it before it shows the system.
+#[tokio::test]
+async fn a_system_says_whether_its_ports_can_have_addresses() {
+    let world = World::new().await;
+    let plain = triple_c_web::app(common::state(world.pool.clone()));
+    let ann = Client::signed_in(&plain, &world.pool, world.ann).await;
+    let one = format!("/api/systems/{}", world.system.0);
+    let shown = world.client.get("/api/systems").await.json();
+    assert_eq!(shown[0]["has_web_ports"], true);
+    assert_eq!(world.client.get(&one).await.json()["has_web_ports"], true);
+    let shown = ann.get("/api/systems").await.json();
+    assert_eq!(shown[0].get("has_web_ports"), None);
+    assert_eq!(ann.get(&one).await.json().get("has_web_ports"), None);
+    world.finish().await;
+}
+
 #[tokio::test]
 async fn sixty_codes_a_minute_for_each_person() {
     let world = World::new().await;

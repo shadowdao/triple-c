@@ -38,25 +38,42 @@ fn shown(domain: &PortsDomain, open: &Open) -> Value {
     })
 }
 
-/// The ports on which programs on the system listen, and those that have an address.
+/// The ports on which programs on the system listen, and those that have an address. The
+/// latter also if the system is away: whoever wants to close one need not wait for it.
 pub async fn list(
     State(state): State<AppState>,
     user: CurrentUser,
     Id(id): Id,
 ) -> Result<Json<Value>, ApiError> {
     let system = systems::find(&state.pool, &user, SystemId(id)).await?;
-    let found = finishing::listeners(&state.hub.agent(system.id)?).await?;
-    let listening: Vec<u16> = found.into_keys().collect();
-    let mut answer = json!({ "ports": listening });
-    if let Ok(domain) = domain(&state) {
-        let open = ports::list(&state.pool, &user, system.id).await?;
-        let open: Vec<Value> = open.iter().map(|one| shown(domain, one)).collect();
-        let levels = settings::find(&state.pool, Some(user.id), Some(system.id)).await?;
-        let reason = ports::why_off(&levels.effective().web_ports);
-        answer["open"] = open.into();
-        answer["web"] = json!({ "allowed": reason.is_none(), "reason": reason });
+    let listening = listening(&state, system.id).await;
+    let Ok(domain) = domain(&state) else {
+        return Ok(Json(json!({ "ports": listening? })));
+    };
+    let (listening, problem) = match listening {
+        Ok(ports) => (Some(ports), None),
+        Err(ApiError::Unavailable(why) | ApiError::Busy(why)) => (None, Some(why)),
+        Err(ApiError::Full) => (None, Some("the service is full; try again later")),
+        Err(error) => return Err(error),
+    };
+    let open = ports::list(&state.pool, &user, system.id).await?;
+    let open: Vec<Value> = open.iter().map(|one| shown(domain, one)).collect();
+    let levels = settings::find(&state.pool, Some(user.id), Some(system.id)).await?;
+    let reason = ports::why_off(&levels.effective().web_ports);
+    let mut answer = json!({
+        "ports": listening,
+        "open": open,
+        "web": { "allowed": reason.is_none(), "reason": reason },
+    });
+    if let Some(why) = problem {
+        answer["problem"] = why.into();
     }
     Ok(Json(answer))
+}
+
+async fn listening(state: &AppState, system: SystemId) -> Result<Vec<u16>, ApiError> {
+    let found = finishing::listeners(&state.hub.agent(system)?).await?;
+    Ok(found.into_keys().collect())
 }
 
 #[derive(Deserialize)]
