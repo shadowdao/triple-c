@@ -65,12 +65,13 @@ pub async fn say(
     // To its end, whether the browser waits or not: until then no other may begin.
     let said = see_through(async move {
         let _turn = turn;
-        authorize(&state, &user, system.id).await?;
         match terminals::find(&agent, terminal).await? {
             Some(Kind::Claude) => {}
             Some(_) => return Ok(Said::Elsewhere),
             None => return Ok(Said::Gone),
         }
+        // After the system answered, which can take as long as it likes.
+        authorize(&state, &user, system.id).await?;
         let text = text.as_ref().map(|text| text.as_str());
         let timing = state.message_timing;
         let said = message::say(&agent, terminal, text, &pictures, send, timing).await;
@@ -103,10 +104,10 @@ pub async fn add_picture(
     let kind = PictureKind::of(&picture);
     let kind = kind.ok_or(ApiError::OtherKind("this is no PNG and no JPEG"))?;
     let agent = state.hub.agent(system.id)?;
-    authorize(&state, &user, system.id).await?;
     if terminals::find(&agent, terminal).await? != Some(Kind::Claude) {
         return Err(ApiError::NotFound);
     }
+    authorize(&state, &user, system.id).await?;
     let put = pictures::put(&agent, terminal, kind, picture).await;
     let picture = put.map_err(|problem| match problem {
         pictures::Problem::DiskFull => ApiError::DiskFull("the system has no room for the picture"),
