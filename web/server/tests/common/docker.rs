@@ -188,6 +188,8 @@ pub fn own_address() -> IpAddr {
 pub struct Service {
     pub listen: SocketAddr,
     host: String,
+    /// The name below which ports have theirs.
+    pub ports: Option<String>,
     database: String,
     running: Option<Child>,
 }
@@ -209,6 +211,7 @@ impl Service {
         Service {
             listen: SocketAddr::new(own_address(), port),
             host: host.into(),
+            ports: None,
             database: database.into(),
             running: None,
         }
@@ -230,6 +233,8 @@ impl Service {
             )
             .env("TCW_ADMIN_GROUP", "admins")
             .env("TCW_TRUSTED_PROXIES", proxies)
+            // Empty is the same as unset.
+            .env("TCW_PORTS_DOMAIN", self.ports.as_deref().unwrap_or(""))
             .stdout(Stdio::inherit())
             .spawn()
             .expect("cannot run the service");

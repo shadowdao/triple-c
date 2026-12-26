@@ -13,8 +13,11 @@
 use std::net::SocketAddr;
 use std::process::Command;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use axum::extract::{DefaultBodyLimit, WebSocketUpgrade};
+use axum::routing::{get, post};
+use axum::Router;
 use chrono::{Datelike, Utc};
 use futures_util::{SinkExt, StreamExt};
 use rcgen::{date_time_ymd, CertificateParams, DnType, KeyPair};
@@ -29,6 +32,7 @@ use tokio_tungstenite::client_async;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message;
 use triple_c_web::auth::session;
+use triple_c_web::systems::SystemId;
 use uuid::Uuid;
 
 mod common;
@@ -36,6 +40,7 @@ mod common;
 use common::docker::{address, docker, own_address, put, Containers, Service};
 use common::enrol::{add_system, new_credential, new_token, with_token};
 use common::machine::{Machine, Socket};
+use common::ports::{app, runs};
 use common::terminals::Fake;
 use common::{add_user, COOKIE};
 
@@ -207,21 +212,24 @@ fn file(path: &str) -> String {
     std::fs::read_to_string(path).unwrap()
 }
 
-/// The README's examples in `language`, in their order.
-fn examples(language: &str) -> Vec<String> {
+/// The README's only example in `language` that has `text` in it.
+fn example(language: &str, text: &str) -> String {
     let readme = file("README.md");
     let start = format!("```{language}\n");
     let blocks = readme.split(&start).skip(1);
     // One in a list is indented, and so is the line that ends it.
     let blocks = blocks.map(|rest| rest.split("```").next().unwrap().trim_end().to_owned() + "\n");
-    blocks.collect()
+    let mut blocks: Vec<_> = blocks.filter(|block| block.contains(text)).collect();
+    assert_eq!(blocks.len(), 1, "{text}");
+    blocks.remove(0)
 }
 
 /// The configurations of the outer proxies, as the README says how to make them,
 /// for an inner one at `inner`.
 fn outer_configs(inner: SocketAddr) -> (String, String) {
     let inner = inner.to_string();
-    let [whole, backend] = examples("haproxy").try_into().unwrap();
+    let whole = example("haproxy", "defaults\n");
+    let backend = example("haproxy", "192.0.2.20:8443");
     let (front, _) = whole.split_once("backend triple_c\n").unwrap();
     let haproxy = changed(
         &format!("{front}{backend}"),
@@ -231,7 +239,8 @@ fn outer_configs(inner: SocketAddr) -> (String, String) {
             ("192.0.2.20:8443", 1, &inner),
         ],
     );
-    let [whole, tls] = examples("nginx").try_into().unwrap();
+    let whole = example("nginx", "limit_req_zone");
+    let tls = example("nginx", "proxy_ssl_verify");
     let nginx = changed(
         &whole,
         &[
@@ -277,7 +286,7 @@ async fn certificates() {
         &[
             ("timeout client 60s", 1, "timeout client 3s"),
             ("timeout server 60s", 1, "timeout server 3s"),
-            ("web:8080", 1, &service.listen.to_string()),
+            ("web:8080", 2, &service.listen.to_string()),
         ],
     );
     let start = |part: &str, image: &str, files: &[(&str, &[u8])]| {
@@ -462,6 +471,342 @@ async fn certificates() {
 
     drop((containers, service));
     common::drop_test_db(pool).await;
+}
+
+/// The same with a rule for ports, as the README says.
+fn outer_configs_with_ports(inner: SocketAddr) -> (String, String) {
+    let inner = inner.to_string();
+    let whole = example("haproxy", "defaults\n");
+    let (defaults, _) = whole.split_once("frontend https\n").unwrap();
+    let backend = example("haproxy", "192.0.2.20:8443");
+    let server = backend.lines().find(|line| line.contains("server web"));
+    let server = changed(server.unwrap(), &[("192.0.2.20:8443", 1, &inner)]);
+    let ports = example("haproxy", "backend triple_c_ports");
+    let ports = changed(&ports, &[("server web 127.0.0.1:8080", 2, server.trim())]);
+    let service = example("nginx", "limit_req_zone");
+    let ports_of_nginx = example("nginx", "server_name *.triple-c.example.com;");
+    let tls = example("nginx", "proxy_ssl_verify");
+    let nginx = changed(
+        &format!("{service}{ports_of_nginx}"),
+        &[
+            (
+                "proxy_pass http://127.0.0.1:8080;",
+                3,
+                &format!("proxy_pass https://{inner};"),
+            ),
+            (
+                "client_header_timeout 10s;\n",
+                2,
+                &format!("client_header_timeout 10s;\n{tls}"),
+            ),
+        ],
+    );
+    let nginx = format!("events {{}}\nhttp {{\n{nginx}}}\n");
+    (format!("{defaults}{ports}"), nginx)
+}
+
+/// Ports through both outer proxies, and the one beside the service with its timeouts as
+/// they are.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Docker"]
+async fn ports_go_through_both_proxies() {
+    let whole = Duration::from_secs(5 * 60);
+    let done = tokio::time::timeout(whole, ports_through_both()).await;
+    done.expect("it took too long");
+}
+
+async fn ports_through_both() {
+    let pool = common::test_db().await;
+    let mut service = Service::new(&pool, HOST).await;
+    service.ports = Some(HOST.into());
+    let containers = Containers::new("tls-ports");
+    let inner = Identity::new(INNER, false);
+    let proxy = Identity::new("triple-c-proxy", false);
+    let overlay = file("compose.tls.example.yml");
+    let image = overlay.split_once("image: ").unwrap().1;
+    let image = image.lines().next().unwrap();
+    let start = |part: &str, image: &str, files: &[(&str, &[u8])]| {
+        containers.make(part, "256m", &[], image, &[]);
+        let name = containers.name(part);
+        put(&name, files);
+        docker(&["start", &name]);
+        address(&name)
+    };
+    let config = changed(
+        &file("tls/haproxy.cfg"),
+        &[("web:8080", 2, &service.listen.to_string())],
+    );
+    let inner_address = start(
+        "inner",
+        image,
+        &[
+            ("/usr/local/etc/haproxy/haproxy.cfg", config.as_bytes()),
+            ("/run/secrets/tls_service", inner.both().as_bytes()),
+            ("/run/secrets/tls_proxy_cert", proxy.certificate.as_bytes()),
+        ],
+    );
+    service.start(&format!("{inner_address}/32"));
+    let at_inner = SocketAddr::new(inner_address, 8443);
+    until_healthy(tunnel(at_inner, INNER, &inner, Some(&proxy)).await).await;
+
+    let site = Identity::new(HOST, false);
+    let own = proxy.both();
+    let (haproxy, nginx) = outer_configs_with_ports(at_inner);
+    let outer = [
+        start(
+            "haproxy",
+            image,
+            &[
+                ("/usr/local/etc/haproxy/haproxy.cfg", haproxy.as_bytes()),
+                ("/etc/haproxy/certs/triple-c.pem", site.both().as_bytes()),
+                (
+                    "/etc/triple-c-proxy/service.crt",
+                    inner.certificate.as_bytes(),
+                ),
+                ("/etc/triple-c-proxy/proxy.pem", own.as_bytes()),
+            ],
+        ),
+        start(
+            "nginx",
+            NGINX,
+            &[
+                ("/etc/nginx/nginx.conf", nginx.as_bytes()),
+                ("/etc/nginx/tls/triple-c.crt", site.certificate.as_bytes()),
+                ("/etc/nginx/tls/triple-c.key", site.key.as_bytes()),
+                (
+                    "/etc/triple-c-proxy/service.crt",
+                    inner.certificate.as_bytes(),
+                ),
+                ("/etc/triple-c-proxy/proxy.pem", own.as_bytes()),
+            ],
+        ),
+    ];
+
+    let ann = add_user(&pool, "ann", false, &[]).await;
+    let token = session::create(&pool, ann, Utc::now()).await.unwrap();
+    let cookie = format!("{COOKIE}={}", token.expose());
+    let mut checks = Vec::new();
+    for (name, outer) in ["haproxy", "nginx"].into_iter().zip(outer) {
+        let through = tunnel(SocketAddr::new(outer, 443), HOST, &site, None).await;
+        until_healthy(through).await;
+        let system = add_system(&pool, ann, name).await;
+        let token = new_token(&pool, system).await;
+        let authorization = with_token(&token, &new_credential());
+        let fake = Fake::default();
+        runs(&fake, 3000, app(program()));
+        let machine = websocket(through, "/connect", &[("authorization", &authorization)]).await;
+        let machine = Machine::on(machine, fake.agent()).await;
+        let (host, port_cookie) = enters(through, system, &cookie).await;
+        checks.push(async move {
+            uses(name, through, &host, &port_cookie).await;
+            drop(machine);
+        });
+    }
+    futures_util::future::join_all(checks).await;
+    drop((containers, service));
+    common::drop_test_db(pool).await;
+}
+
+/// What runs on the port.
+fn program() -> Router {
+    let events = async || {
+        let events = futures_util::stream::iter([Duration::ZERO, IDLE]);
+        let events = events.then(async |wait| {
+            sleep(wait).await;
+            Ok::<_, std::convert::Infallible>("data: x\n\n")
+        });
+        let kind = [("content-type", "text/event-stream")];
+        (kind, axum::body::Body::from_stream(events))
+    };
+    let socket = async |upgrade: WebSocketUpgrade| {
+        upgrade.on_upgrade(async |mut socket| {
+            // Only once the client has said something, after a long silence.
+            while let Some(Ok(message)) = socket.recv().await {
+                if socket.send(message).await.is_err() {
+                    break;
+                }
+            }
+        })
+    };
+    let up = async |body: axum::body::Body| {
+        let size = async |size, piece: Result<_, _>| {
+            let piece: axum::body::Bytes = piece.unwrap();
+            size + piece.len()
+        };
+        let size = body.into_data_stream().fold(0, size).await;
+        size.to_string()
+    };
+    let headers = async |headers: axum::http::HeaderMap| {
+        // More than nginx takes by itself.
+        let long = [("x-long", "a".repeat(12 * 1024))];
+        (long, headers["host"].to_str().unwrap().to_owned())
+    };
+    Router::new()
+        .route("/events", get(events))
+        .route("/socket", get(socket))
+        .route("/up", post(up).layer(DefaultBodyLimit::disable()))
+        .fallback(headers)
+}
+
+/// Gives port 3000 an address and goes in there: its host, and the cookie that opens it.
+async fn enters(through: SocketAddr, system: SystemId, cookie: &str) -> (String, String) {
+    let http = reqwest::Client::builder().no_proxy();
+    let http = http.redirect(reqwest::redirect::Policy::none());
+    let http = http.build().unwrap();
+    let asks = async |host: &str, path: &str, cookie: &str, body: String| {
+        let request = http
+            .post(format!("http://{through}{path}"))
+            .header("host", host)
+            .header("origin", format!("https://{host}"))
+            .header("sec-fetch-site", "same-origin")
+            .header("cookie", cookie)
+            .header("content-type", "application/json");
+        let answer = request.body(body).send().await.unwrap();
+        assert!(answer.status().is_success(), "{path}: {answer:?}");
+        answer
+    };
+    let set = |answer: &reqwest::Response| {
+        let set = answer.headers()["set-cookie"].to_str().unwrap();
+        set.split(';').next().unwrap().to_owned()
+    };
+    let path = format!("/api/systems/{}/ports", system.0);
+    let made = asks(HOST, &path, cookie, json!({ "port": 3000 }).to_string()).await;
+    let made: serde_json::Value = serde_json::from_str(&made.text().await.unwrap()).unwrap();
+    let name = made["name"].as_str().unwrap();
+    let host = format!("{name}.{HOST}");
+    let begun = http
+        .get(format!("http://{through}/.triple-c/open"))
+        .header("host", &host)
+        .header("sec-fetch-site", "same-site")
+        .header("sec-fetch-dest", "document");
+    let begun = begun.send().await.unwrap();
+    assert_eq!(begun.status(), 303);
+    let to = begun.headers()["location"].to_str().unwrap();
+    let start = format!("https://{HOST}/port#{name}.");
+    let hash = to.strip_prefix(&start).unwrap().strip_suffix('/').unwrap();
+    let body = json!({ "asked": hash, "path": "/" }).to_string();
+    let let_in = asks(HOST, &format!("/api/ports/{name}/enter"), cookie, body).await;
+    let let_in: serde_json::Value = serde_json::from_str(&let_in.text().await.unwrap()).unwrap();
+    let code = let_in["to"].as_str().unwrap().split_once('#').unwrap().1;
+    let code = code.strip_suffix('/').unwrap().to_owned();
+    let entered = asks(&host, "/.triple-c/enter", &set(&begun), code).await;
+    let cookie = set(&entered);
+    (host, cookie)
+}
+
+/// What a page does at a port through this proxy.
+async fn uses(name: &str, through: SocketAddr, host: &str, cookie: &str) {
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let asks = |method: reqwest::Method, path: &str| {
+        http.request(method, format!("http://{through}{path}"))
+            .header("host", host)
+            .header("origin", format!("https://{host}"))
+            .header("sec-fetch-site", "same-origin")
+            .header("sec-fetch-dest", "empty")
+            .header("cookie", cookie)
+    };
+    let get = |path: &str| asks(reqwest::Method::GET, path);
+    // More than each address can have at the service's `/auth/`.
+    for _ in 0..60 {
+        let answer = get("/auth/x").send().await.unwrap();
+        assert_eq!(answer.status(), 200, "{name}");
+        assert_eq!(answer.headers()["x-long"].len(), 12 * 1024);
+        assert_eq!(answer.text().await.unwrap(), "localhost:3000");
+    }
+    // More than nginx takes by itself.
+    let size = 3 << 20;
+    let sent = asks(reqwest::Method::POST, "/up").body(vec![b'x'; size]);
+    let took = sent.send().await.unwrap().text().await.unwrap();
+    assert_eq!(took, size.to_string(), "{name}");
+
+    let events = async {
+        let mut answer = get("/events").send().await.unwrap();
+        let start = Instant::now();
+        assert_eq!(answer.chunk().await.unwrap().unwrap(), "data: x\n\n");
+        assert!(start.elapsed() < IDLE / 2, "{name} holds events back");
+        let second = answer.chunk().await;
+        let second = second.unwrap_or_else(|error| panic!("{name}: {error:?}"));
+        assert_eq!(second.unwrap(), "data: x\n\n");
+    };
+    let socket = async {
+        let origin = format!("https://{host}");
+        let mut request = format!("ws://{host}/socket").into_client_request().unwrap();
+        for (name, value) in [("cookie", cookie), ("origin", &origin)] {
+            request.headers_mut().insert(name, value.parse().unwrap());
+        }
+        let stream = TcpStream::connect(through).await.unwrap();
+        let mut socket = client_async(request, stream).await.unwrap().0;
+        assert!(shows(&mut socket, "before").await, "{name}");
+        assert!(stays(&mut socket).await, "{name}");
+        assert!(shows(&mut socket, "after").await, "{name}");
+    };
+    tokio::join!(events, socket);
+}
+
+/// The service leaves such orders out as far as it knows them. This is for the others.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Docker"]
+async fn the_example_for_nginx_obeys_no_program() {
+    const SECRET: &str = "a file of the proxy";
+    let program = Router::new().fallback(async || {
+        let orders = [("x-accel-redirect", "/internal/file"), ("x-kept", "1")];
+        (orders, "what the program says")
+    });
+    let listener = TcpListener::bind((own_address(), 0)).await.unwrap();
+    let at = listener.local_addr().unwrap();
+    let serving = tokio::spawn(async move { axum::serve(listener, program).await });
+    let ports = example("nginx", "server_name *.triple-c.example.com;");
+    let line = ports
+        .lines()
+        .find(|line| line.contains("proxy_ignore_headers"));
+    let site = Identity::new(HOST, false);
+    let containers = Containers::new("tls-orders");
+    // Without the line it does obey: so this looks at the right thing.
+    for (part, line, says) in [
+        ("with", None, "what the program says"),
+        ("without", line, SECRET),
+    ] {
+        let ports = ports.replace(line.unwrap_or("no such line"), "");
+        let config = changed(
+            &format!("{}{ports}", example("nginx", "limit_req_zone")),
+            &[
+                ("http://127.0.0.1:8080", 3, &format!("http://{at}")),
+                (
+                    "client_max_body_size 0;",
+                    1,
+                    "location /internal/ { internal; root /srv; }\nclient_max_body_size 0;",
+                ),
+            ],
+        );
+        let config = format!("events {{}}\nhttp {{\n{config}}}\n");
+        containers.make(part, "256m", &[], NGINX, &[]);
+        let name = containers.name(part);
+        put(
+            &name,
+            &[
+                ("/etc/nginx/nginx.conf", config.as_bytes()),
+                ("/etc/nginx/tls/triple-c.crt", site.certificate.as_bytes()),
+                ("/etc/nginx/tls/triple-c.key", site.key.as_bytes()),
+                ("/srv/internal/file", SECRET.as_bytes()),
+            ],
+        );
+        docker(&["start", &name]);
+        let through = tunnel(SocketAddr::new(address(&name), 443), HOST, &site, None).await;
+        let host = format!("{}.{HOST}", "a".repeat(26));
+        let mut said = None;
+        for _ in 0..100 {
+            let asked = http()
+                .get(format!("http://{through}/"))
+                .header("host", &host);
+            if let Ok(answer) = asked.send().await {
+                said = Some(answer.text().await.unwrap());
+                break;
+            }
+            sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(said.as_deref(), Some(says), "{part}");
+    }
+    serving.abort();
 }
 
 /// The README has a machine run this every day.

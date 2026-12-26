@@ -37,7 +37,8 @@ services:
     read_only: true
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
-    # See "Memory" in README.md. 2g is enough without TCW_PORTS_DOMAIN.
+    # See "Memory" in README.md. 2g is enough without TCW_PORTS_DOMAIN, and a file
+    # from before that has it needs no change until you set that variable.
     mem_limit: 2304m
     # Running requests get 10 seconds to finish.
     stop_grace_period: 15s
@@ -68,6 +69,7 @@ services:
       TCW_EXTENSION_CHROMIUM_URL: ${TCW_EXTENSION_CHROMIUM_URL:-}
       TCW_EXTENSION_FIREFOX_URL: ${TCW_EXTENSION_FIREFOX_URL:-}
       TCW_PUSH_HOSTS: ${TCW_PUSH_HOSTS:-}
+      # First read "Set up web ports" in README.md.
       TCW_PORTS_DOMAIN: ${TCW_PORTS_DOMAIN:-}
       RUST_LOG: ${RUST_LOG:-info}
     secrets:
