@@ -475,6 +475,10 @@ async fn without_the_setting_every_name_is_the_services() {
         let reply = ask(&router, &uri, &hosts).await;
         assert_eq!(reply.status, StatusCode::OK, "{uri} {hosts:?}");
     }
+    let config = config_with(&[]).unwrap();
+    for host in [AT_A_PORT, "other.example.com", &dot, "x y"] {
+        assert_eq!(leads(&config, host), Called::Service, "{host}");
+    }
 
     common::drop_test_db(pool).await;
 }
