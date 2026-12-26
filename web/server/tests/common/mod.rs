@@ -38,6 +38,7 @@ pub mod proxmox;
 pub mod push;
 pub mod rebuild;
 pub mod restore;
+pub mod restore_calls;
 pub mod service;
 pub mod sign_in;
 pub mod snapshots;
