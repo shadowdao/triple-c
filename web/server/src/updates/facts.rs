@@ -102,6 +102,9 @@ pub struct Run {
     /// How many packages it installs. Not known before it begins.
     pub count: Option<u32>,
     pub repairs: u32,
+    /// How many packages it should have installed and did not. Unless this is 0, the
+    /// system is not up to date, whatever `result` is. Not known before it has ended.
+    pub stayed: Option<u32>,
     /// Always there if it has ended.
     pub result: Option<Outcome>,
 }

@@ -12,7 +12,8 @@ except FileNotFoundError:
 if there != sent:
     os.makedirs(DIRECTORY, mode=0o755, exist_ok=True)
     new = f"{KIT}.{os.getpid()}"
-    with open(new, "xb") as file:
+    # One of a call that was killed may be there.
+    with open(new, "wb") as file:
         file.write(sent)
         file.flush()
         os.fsync(file.fileno())

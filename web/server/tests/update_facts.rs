@@ -128,6 +128,8 @@ fn each_step_and_result_is_read() {
         assert_eq!(run.id, Uuid::from_u128(2));
         assert_eq!((run.step, run.result), (step, result), "{name}");
         assert_eq!(run.count, Some(12));
+        let stayed = if result == Some(Outcome::Dpkg) { 3 } else { 0 };
+        assert_eq!(run.stayed, Some(stayed));
         assert_eq!(run.repairs, u32::from(result == Some(Outcome::CutOff)));
     }
     let failed = read_example("state-prepare-failed");

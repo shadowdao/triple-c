@@ -55,6 +55,8 @@ subprocess.Popen(command, start_new_session=True, stdin=-3, stdout=-3, stderr=-3
 SYSTEMCTL = """#!/usr/bin/python3 -I
 import subprocess, sys
 open("/tmp/systemctl", "a").write(" ".join(sys.argv[1:]) + "\\n")
+if sys.argv[-1] == "reboot":
+    subprocess.run(["pkill", "-TERM", "-f", "triple-c-update _"])  # this container's own
 if "is-active" in sys.argv:
     verb = "_" + sys.argv[-1].removeprefix("triple-c-update-").removesuffix(".service")
     sys.exit(subprocess.run(["pgrep", "-f", f"triple-c-update {verb}"], stdout=-3).returncode)
@@ -401,6 +403,35 @@ class Test(unittest.TestCase):
             self.assertEqual((version("aa", root), content("aa", root)), ("2", "2"))
             self.assertEqual(sh("dpkg", "--audit", root=root).stdout, "")
 
+    def test_a_package_that_refuses_is_not_ok(self):
+        for root in ("/", "/ws"):
+            with self.subTest(root):
+                self.clean()
+                self.setUp()
+                make("aa", "2", root, scripts={"preinst": "exit 1\n"})
+                index(root)
+                self.run_kit()
+                run = self.until("ended", "restarting")
+                self.assertEqual((run["result"], run["stayed"]), ("dpkg", 1))
+                self.assertEqual(version("aa", root), "1")
+                # It harms no other package, and Docker least of all.
+                for name in ("containerd", "docker.io"):
+                    self.assertEqual((version(name), content(name)), ("2", "2"))
+                self.assertEqual(version("aa", "/ws" if root == "/" else "/"), "2")
+                for one in ("/", "/ws"):
+                    self.assertEqual(sh("dpkg", "--audit", root=one).stdout, "")
+
+    def test_a_package_that_was_not_downloaded_is_not_ok(self):
+        self.kit("prepare")
+        while self.kit("state")["preparing"]:
+            time.sleep(0.1)
+        next((STATE / "archives").glob("aa_*")).unlink()
+        Path("/repo/aa_2_all.deb").unlink()
+        self.run_kit()
+        run = self.until("ended", "restarting")
+        self.assertEqual((run["result"], run["stayed"], version("aa")), ("source", 1, "1"))
+        self.assertEqual(version("docker.io"), "2")
+
     def test_a_package_that_cannot_be_installed_is_told(self):
         make("aa", "2", scripts={"postinst": "exit 1\n"})
         index()
@@ -495,6 +526,64 @@ class Test(unittest.TestCase):
         self.cut()
         self.assertEqual(self.until("ended", "restarting")["result"], "cut_off")
         self.assertEqual(version("aa"), "2")
+
+    def interrupt(self, root):
+        """What a cut leaves while dpkg notes something down: then apt does nothing."""
+        Path(root, "var/lib/dpkg/updates/0001").touch()
+        self.assertIn("dpkg was interrupted", sh("apt-get", "--download-only", "upgrade", root=root).stderr)
+
+    def prepared(self):
+        self.kit("prepare")
+        end = time.monotonic() + LONG
+        while (said := self.kit("state"))["preparing"]:
+            self.assertLess(time.monotonic(), end)
+            time.sleep(0.1)
+        return said["prepare_failed"]
+
+    def test_dpkg_was_interrupted(self):
+        for root in ("/", "/ws"):
+            with self.subTest(root):
+                self.clean()
+                self.setUp()
+                self.interrupt(root)
+                self.assertIsNone(self.prepared())
+                self.interrupt(root)
+                self.assertEqual(self.update(), "ok")
+                self.assertEqual(version("aa", root), "2")
+
+    def test_what_apt_refuses_is_not_the_network(self):
+        make("needy", "1", fields="Depends: nobody-has-it\n")
+        index()
+        put("needy", "1")
+        self.assertEqual(self.prepared(), "dpkg")
+
+    def test_what_changed_since_the_start(self):
+        # The program that always looks old is this test's python, copied and deleted.
+        shutil.copy(os.path.realpath(sys.executable), "/usr/bin/looks-old")
+        old = subprocess.Popen(["/usr/bin/looks-old", "-c", "import time; time.sleep(600)"])
+        self.addCleanup(old.wait)
+        self.addCleanup(old.kill)
+        time.sleep(0.5)
+        os.remove("/usr/bin/looks-old")
+        # The VM started just now, and after everything that was installed.
+        time.sleep(1.1)
+        text = Path(KIT).read_text()
+        clock = "    return time.clock_gettime(time.CLOCK_BOOTTIME)\n"
+        self.assertIn(clock, text)
+        Path(KIT).write_text(text.replace(clock, f"    return time.time() - {time.time()}\n"))
+        time.sleep(1.1)
+        for root in ("/", "/ws"):
+            before = Path(root, "var/lib/dpkg/status").stat().st_mtime
+            self.assertEqual(sh("dpkg", "--configure", "-a", root=root).returncode, 0)
+            self.assertGreater(Path(root, "var/lib/dpkg/status").stat().st_mtime, before)
+        said = self.kit("check")
+        self.assertEqual((said["old_runs"], said["still_old"]), (False, True))
+        for root in ("/", "/ws"):
+            put("aa", "2", root)
+            self.assertEqual(self.kit("check")["old_runs"], True)
+            for path in Path(root, "var/lib/dpkg/info").glob("aa.*"):
+                os.utime(path, (1, 1))
+            self.assertEqual(self.kit("check")["old_runs"], False)
 
     # Sources
 

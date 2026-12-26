@@ -84,6 +84,7 @@ class Test(unittest.TestCase):
         self.has_docker = True
         self.changed = 0
         self.waiting = "Inst aa [1] (2 Ubuntu:26.04/x-security [all])\n1 upgraded, 0 newly installed, 0 to remove and 0 not upgraded.\n"
+        self.real_tell = kit.tell
         kit.tell = self.tell
         self.start()
 
@@ -105,10 +106,15 @@ class Test(unittest.TestCase):
             return 0, f"true {WORKSPACE}\n"
         if "apt-get" in said and " -s " in said:
             return 0, self.waiting
-        if "stat -c %Y" in said:
-            return 0, f"{int(self.changed)}\n"
+        if "-newermt" in said:
+            since = float(said.split("-newermt @")[1].split()[0])
+            return 0, "/var/lib/dpkg/info/aa.list\n" if self.changed > since else ""
         if "is-active" in said:
             return 3, ""
+        if said.endswith("systemctl reboot"):
+            self.kit.stop()
+        if "${Architecture}" in said:
+            return 0, "aa all installed 2\n"
         return 0, ""
 
     def called(self, part):
@@ -117,6 +123,7 @@ class Test(unittest.TestCase):
     def start(self, kernel=None):
         self.path(self.kit.BOOT_ID).write_text(str(uuid.uuid4()) + "\n")
         self.running = kernel or self.running
+        self.kit.is_stopping = False
 
     def kernels(self, *names):
         for name in names:
@@ -238,7 +245,102 @@ class Test(unittest.TestCase):
 
     def test_the_unit_that_does_not_start_is_told(self):
         self.answers["systemd-run"] = (1, "")
-        self.assertEqual(self.ask(), {"id": FIRST, "step": "ended", "count": None, "repairs": 0, "result": "failed"})
+        self.kit.START_SECONDS = 0.1
+        run = self.ask()
+        self.assertEqual((run["step"], run["result"]), ("ended", "failed"))
+        said = self.obey("prepare")
+        self.assertEqual((said["preparing"], said["prepare_failed"]), (False, "failed"))
+
+    def test_a_unit_is_asked_for_again(self):
+        # systemd executes itself anew, or the unit of the run before is not gone yet.
+        codes = iter([1, 1, 0, 1, 1, 0])
+        self.answers["systemd-run"] = lambda _: (next(codes), "Transport endpoint is not connected")
+        self.assertEqual(self.ask()["step"], "waiting")
+        self.assertEqual(len(self.called("systemd-run")), 3)
+        self.assertIsNone(self.obey("prepare")["prepare_failed"])
+        self.assertEqual(len(self.called("systemd-run")), 6)
+
+    def test_a_lost_answer_ends_nothing_that_has_begun(self):
+        def begins(_):
+            self.kit.begin(FIRST, 1, {"aa": "2"})
+            return 1, "Failed to start transient service unit: Connection reset by peer"
+
+        self.answers["systemd-run"] = begins
+        with self.kit.locked(self.kit.WORK):
+            run = self.ask()
+        self.assertEqual((run["step"], run["result"]), ("installing", None))
+        self.assertEqual(os.listdir(self.kit.WANTS), [self.kit.REPAIR_UNIT])
+        self.assertEqual(self.kit.load(self.kit.RUN)["run"]["plan"], {"aa": "2"})
+        self.assertEqual(len(self.called("systemd-run")), 1)
+
+    def test_a_lost_answer_ends_nothing_that_still_downloads(self):
+        def starts(_):
+            self.kit.note_start(FIRST)
+            return 1, ""
+
+        self.answers["systemd-run"] = starts
+        self.kit.START_SECONDS = 0.1
+        self.assertEqual(self.ask()["step"], "waiting")
+
+    def test_a_run_ends_only_itself(self):
+        self.ask(SECOND)
+        self.kit.begin(SECOND, 1, {})
+        with self.kit.locked(self.kit.WORK):
+            self.kit.finish(FIRST, "ok")
+            self.kit.give_up(FIRST, "failed")
+            self.kit.give_up(SECOND, "failed")
+            self.assertEqual(self.step(), "installing")
+        self.assertEqual(os.listdir(self.kit.WANTS), [self.kit.REPAIR_UNIT])
+
+    def test_a_download_ends_at_once(self):
+        """If the VM shuts down, or the run is called off."""
+        for case in ("prepare", "shutdown", "cancel"):
+            with self.subTest(case):
+                self.kit.is_stopping = False
+                self.path(self.kit.RUN).unlink(missing_ok=True)
+                identity = str(uuid.uuid4())
+                self.ask(identity) if case != "prepare" else self.obey("state")
+
+                def fetch(_, case=case, identity=identity):
+                    self.kit.cancel(identity) if case == "cancel" else self.kit.stop()
+                    return self.real_tell(["sleep", "300"])
+
+                self.answers = {" update": fetch}
+                began = time.monotonic()
+                self.kit.prepare_now(False) if case == "prepare" else self.kit.run(identity)
+                self.assertLess(time.monotonic() - began, 60)
+                self.assertEqual(self.called("--configure"), [])
+                said = self.obey("state")
+                self.assertIsNone(said["prepare_failed"])
+                self.assertEqual(said["run"] and said["run"]["step"], {"prepare": None, "shutdown": "waiting", "cancel": "cancelled"}[case])
+
+    def test_what_installs_goes_on_at_a_shutdown(self):
+        done = []
+
+        def configure(_):
+            self.kit.stop()
+            done.append(self.real_tell(["sh", "-c", "sleep 2; echo done"]))
+            return 0, ""
+
+        self.answers["--configure"] = configure
+        self.ask()
+        self.kit.run(FIRST)
+        self.assertEqual(done[0], (0, "done\n"))
+        self.assertEqual(self.obey("state")["run"]["result"], "ok")
+
+    def test_it_is_on_the_disk_before_it_counts(self):
+        done = []
+        for name in ("fsync", "rename"):
+            real = getattr(os, name)
+
+            def note(what, *more, name=name, real=real):
+                kind = "directory" if name == "fsync" and os.path.isdir(f"/proc/self/fd/{what}") else "file"
+                done.append((name, kind))
+                return real(what, *more)
+
+            setattr(self.kit.os, name, note)
+        self.kit.save(self.kit.RUN, "{}")
+        self.assertEqual(done, [("fsync", "file"), ("rename", "file"), ("fsync", "directory")])
 
     # What it says
 
@@ -337,6 +439,17 @@ class Test(unittest.TestCase):
         self.answers["systemd-run"] = (1, "Unit triple-c-update-prepare.service already exists")
         self.assertTrue(self.obey("prepare")["preparing"])
 
+    def test_it_prepares_also_if_systemd_does_not_say_so(self):
+        self.obey("prepare")
+        self.assertFalse(self.obey("state")["preparing"])
+        with self.kit.locked(self.kit.WORK):
+            self.assertTrue(self.obey("state")["preparing"])
+
+    def test_the_log_does_not_grow_for_ever(self):
+        self.path(self.kit.LOG).write_text("x" * (self.kit.MOST_LOG + 1))
+        self.kit.prepare_now(False)
+        self.assertLess(self.path(self.kit.LOG).stat().st_size, self.kit.MOST_LOG)
+
     # Restarting
 
     def installed_just_now(self):
@@ -366,11 +479,58 @@ class Test(unittest.TestCase):
             return 0, ""
 
         seen = []
-        self.answers["reboot"] = reboot
+        self.answers["reboot"] = lambda said: (self.kit.stop(), reboot(said))[1]
         self.ask()
         self.kit.run(FIRST)
         self.assertEqual((seen[0]["step"], seen[0]["result"]), ("restarting", "ok"))
         self.assertEqual(os.listdir(self.kit.WANTS), [])
+
+    def test_a_restart_that_is_refused_is_asked_for_again(self):
+        self.kernels(NEW)
+        self.kit.RESTART_SECONDS = 0.2
+        self.answers["systemctl reboot"] = (1, "Transport endpoint is not connected")
+        self.answers["systemctl --force reboot"] = lambda _: (self.kit.stop(), (0, ""))[1]
+        self.ask()
+        self.kit.run(FIRST)
+        self.assertGreater(len(self.called("systemctl reboot")), 1)
+        self.assertEqual(self.called("systemctl")[-1], "systemctl --force reboot")
+        self.assertEqual(self.step(), "restarting")
+
+    def test_a_restart_that_never_comes_ends(self):
+        self.kernels(NEW)
+        self.kit.RESTART_SECONDS = 0.05
+        self.answers["reboot"] = (1, "")
+        self.ask()
+        self.kit.run(FIRST)
+        # Somebody may have killed the kit before it asked: the next question asks again.
+        self.assertEqual(self.step(), "restarting")
+        self.assertEqual(self.called("systemd-run")[-1].split()[-1], "_restart")
+        with self.kit.locked(self.kit.WORK):
+            before = len(self.called("_restart"))
+            self.seconds += 86400
+            self.assertEqual(self.step(), "restarting")
+            self.assertEqual(len(self.called("_restart")), before)
+        run = self.obey("check")
+        self.assertTrue(run["old_runs"])
+        self.assertEqual((run["run"]["step"], run["run"]["result"]), ("ended", "ok"))
+        # One that comes late restarts nothing any more.
+        self.calls.clear()
+        self.kit.restart_again()
+        self.assertEqual(self.called("reboot"), [])
+        self.assertEqual(self.ask(SECOND)["id"], SECOND)
+
+    def test_the_next_question_asks_for_the_restart(self):
+        self.kernels(NEW)
+        self.ask()
+        self.kit.begin(FIRST, 1, {})
+        self.answers["systemctl reboot"] = lambda _: (_ for _ in ()).throw(Cut)
+        with self.assertRaises(Cut):
+            self.kit.finish(FIRST, "ok", may_restart=True)
+        self.answers["systemctl reboot"] = lambda _: (self.kit.stop(), (0, ""))[1]
+        self.assertEqual(self.step(), "restarting")
+        self.calls.clear()
+        self.kit.restart_again()
+        self.assertEqual(self.called("systemctl reboot"), ["systemctl reboot"])
 
     def test_a_shutdown_does_not_become_a_restart(self):
         self.kernels(NEW)
@@ -455,7 +615,8 @@ class Test(unittest.TestCase):
             self.assertEqual((run["step"], run["repairs"]), ("installing", number))
             self.assertEqual(os.listdir(self.kit.WANTS), [self.kit.REPAIR_UNIT])
         self.kit.repair()
-        self.assertEqual(self.obey("state")["run"], {"id": FIRST, "step": "ended", "count": 1, "repairs": 3, "result": "failed"})
+        run = self.obey("state")["run"]
+        self.assertEqual((run["step"], run["repairs"], run["result"]), ("ended", 3, "failed"))
         self.assertEqual(os.listdir(self.kit.WANTS), [])
         self.assertEqual(self.called("reboot"), [])
 
@@ -588,6 +749,24 @@ class Test(unittest.TestCase):
         self.start(OLD)
         self.assertEqual(self.kernel(), (OLD, NEW, False))
 
+    def test_a_stop_condemns_no_kernel(self):
+        self.has_docker = True
+        for _ in range(4):
+            self.kit.is_stopping = False
+            self.restart_with(NEW)
+            self.assertEqual(self.step(), "restarting")
+            self.start(NEW)
+            self.has_docker = False
+            self.kit.stop()
+            began = time.monotonic()
+            self.kit.look_at_kernel()
+            self.assertLess(time.monotonic() - began, 60)
+            self.assertEqual(os.listdir(self.kit.WANTS), [self.kit.KERNEL_UNIT])
+            self.start(OLD)
+            self.has_docker = True
+            self.kit.look_at_kernel()
+            self.assertEqual(self.kernel(), (NEW, None, True))
+
     def test_without_grub_the_vm_starts_as_it_always_did(self):
         self.path(self.kit.GRUB_CONFIG).write_text("")
         self.restart_with(NEW)
@@ -646,7 +825,7 @@ class Test(unittest.TestCase):
         self.example("check", said)
 
         def run(name, **more):
-            self.kit.save(self.kit.RUN, json.dumps({"run": {"id": SECOND, "boot": self.kit.boot_id(), "begin_by": 10**9, "count": 12, "repairs": 0, "result": None, **more}}))
+            self.kit.save(self.kit.RUN, json.dumps({"run": {"id": SECOND, "boot": self.kit.boot_id(), "begin_by": 10**9, "restart_by": 10**9, "count": 12, "repairs": 0, "stayed": 0, "result": None, **more}}))
             with self.kit.locked(self.kit.WORK):
                 self.example(name, self.obey("state"))
 
@@ -655,7 +834,7 @@ class Test(unittest.TestCase):
         run("state-restarting", step="restarting", result="ok")
         results = ("ok", "no_network", "no_room", "locked", "source", "dpkg", "cut_off", "failed")
         for result in results:
-            run(f"state-ended-{result}", step="ended", result=result, repairs=int(result == "cut_off"))
+            run(f"state-ended-{result}", step="ended", result=result, repairs=int(result == "cut_off"), stayed=3 * (result == "dpkg"))
         # Every word that the program can say is among them.
         words = set(re.findall(r'(?:Failed\(|return )"([a-z_]+)"', KIT.read_text()))
         self.assertLessEqual(words, {*results, "met", "absent", "held", "not_offered", "old"})
@@ -674,6 +853,15 @@ class Test(unittest.TestCase):
                 done = subprocess.run([sys.executable, "-I", "-c", text, "state", "x"], env=env, capture_output=True, text=True)
                 self.assertEqual(done.stdout, "['state', 'x']\n" if "argv" in kit else "another\n", done.stderr)
         self.assertEqual(os.listdir(self.root + "/kits"), ["triple-c-update"])
+
+    def test_a_file_that_was_left_does_not_stop_the_next_one(self):
+        text = (SOURCE / "send.py").read_text().replace("/usr/local/lib/triple-c", self.root + "/kits")
+        os.makedirs(self.root + "/kits")
+        # Whatever number it gets, a file with it is there.
+        text = text.replace("os.getpid()", "1")
+        Path(self.root, "kits/triple-c-update.1").write_text("half of a k" * 9)
+        done = subprocess.run([sys.executable, "-I", "-c", text], env={"KIT": "print(1)"}, capture_output=True, text=True)
+        self.assertEqual((done.stdout, done.stderr), ("1\n", ""))
 
 
 if __name__ == "__main__":
