@@ -8572,6 +8572,20 @@ const TESTS = {
     await isSpoken(second, "talk: failed.");
   },
 
+  async without_locks_the_tab_in_front_speaks(world) {
+    const { way, context } = world;
+    await context.addInitScript(() => Object.defineProperty(navigator, "locks", { value: undefined }));
+    const page = await readsAloud(world);
+    await reads(partOf(page, "Announcements"), "This device says them.");
+    await becomes(way, page, agent("talk", "done", { change: 2 }));
+    await isSpoken(page, "talk: done.");
+    await setHidden(page, true);
+    await becomes(way, page, agent("talk", "failed", { change: 3 }));
+    await pause(300);
+    await isSpoken(page, "talk: done.");
+    await isAt(page, "Reading aloud");
+  },
+
   async one_device_speaks(world) {
     const { way, api } = world;
     const page = await readsAloud(world);

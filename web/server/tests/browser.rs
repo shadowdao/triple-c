@@ -154,6 +154,7 @@ in_a_browser! {
     it_is_off_until_somebody_switches_it_on
     done_needs_you_and_failed_are_said_once
     one_tab_speaks
+    without_locks_the_tab_in_front_speaks
     one_device_speaks
     stop_is_at_once
     after_loading_again_it_asks_for_a_press

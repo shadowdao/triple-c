@@ -591,7 +591,7 @@ async function listen(steal = false) {
   if (aloudSays.textContent === PRESS_FIRST) tellAloud("");
   if (speaksHere() || (isWaitingToSpeak && !steal)) return;
   // Without locks nobody knows of the other tabs: then the one in front says them.
-  if (!navigator.locks) return begin(() => {});
+  if (!navigator.locks) return beginToListen(() => {});
   isWaitingToSpeak = true;
   await navigator.locks
     .request(SPEAKER, steal ? { steal: true } : {}, () => {
