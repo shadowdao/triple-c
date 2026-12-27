@@ -250,17 +250,22 @@ async fn a_call_that_is_under_way_is_waited_for() {
 
 #[tokio::test]
 async fn blocking_its_owner_stops_it_in_the_middle_of_an_update() {
-    let (site, system, worker) = installing().await;
-    site.setup.fake.tmux().kit.lies = Some(Lie::Waits);
-    let path = format!("/api/users/{}/blocked", site.setup.ann);
-    let body = json!({ "blocked": true });
-    let reply = site.admin.send(Method::PUT, &path, Some(body)).await;
-    assert_eq!(reply.status, StatusCode::NO_CONTENT, "{}", reply.text());
-    reconcile::once(site.state()).await;
-    assert_eq!(ended(site.pool(), system).await, done());
-    worker.stop().await;
-    assert!(!site.proxmox.is_running(FIRST));
-    site.finish().await;
+    for first in [None, Some(New::Made), Some(New::Rebuilt)] {
+        let (site, system, worker) = match first {
+            None => installing().await,
+            Some(how) => first_updates(how, FIRST_INSTALLS).await,
+        };
+        site.setup.fake.tmux().kit.lies = Some(Lie::Waits);
+        let path = format!("/api/users/{}/blocked", site.setup.ann);
+        let body = json!({ "blocked": true });
+        let reply = site.admin.send(Method::PUT, &path, Some(body)).await;
+        assert_eq!(reply.status, StatusCode::NO_CONTENT, "{}", reply.text());
+        reconcile::once(site.state()).await;
+        assert_eq!(ended(site.pool(), system).await, done(), "{first:?}");
+        worker.stop().await;
+        assert!(!site.proxmox.is_running(FIRST), "{first:?}");
+        site.finish().await;
+    }
 }
 
 /// Somebody has deleted it there. Nothing can be installing.
