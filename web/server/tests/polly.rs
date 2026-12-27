@@ -59,9 +59,8 @@ impl World {
         let root = add_user(&setup.pool, "root", true, &[]).await;
         let (ann, admin) = (setup.ann().await, setup.client(root).await);
         let terminal = Uuid::new_v4();
-        let mut tmux = setup.fake.tmux();
-        tmux.answers.insert(terminal.to_string(), TEXT.into());
-        drop(tmux);
+        let answers = [(terminal.to_string(), TEXT.into())];
+        setup.fake.tmux().answers.extend(answers);
         let rule = json!({ "dictation": false, "service_voices": true });
         let path = "/api/admin/voice/everybody";
         let ruled = admin.send(Method::PUT, path, Some(rule)).await;

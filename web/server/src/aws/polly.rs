@@ -1,5 +1,5 @@
 //! Requests to Amazon Polly, which turns text into sound: how they are signed, and what they
-//! may be. What is asked and what the answers mean is known to `voice/polly.rs`.
+//! may be. What is asked and what the answers mean is known to `voice/speak/polly.rs`.
 
 use axum::http::{header, HeaderMap, HeaderValue};
 use chrono::Utc;
