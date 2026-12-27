@@ -24,6 +24,7 @@ const TOO_SLOW = `It took too long to write this down. Try again, or say less at
 const NO_ANSWER = `Dictation does not answer. ${HERE}`;
 const NOTHING = "Nothing was heard.";
 const DONE = "Written down. Read it before you send it.";
+const DOUBTFUL = "Some of it may be noise, and something may be missing.";
 const TOO_LONG = "A recording has two minutes at most. What was said until then is in the box.";
 const BROKE_OFF = "The microphone stopped by itself. What was said until then is in the box.";
 const CANNOT = "This browser cannot record. Reload the page, or try another browser.";
@@ -274,7 +275,9 @@ async function startDictating(place, box) {
         kept = null;
         become("idle");
         mine.put(answer.text);
-        box.say(answer.text ? mine.then : NOTHING);
+        // Whatever it is, all of it is in the box: only who has spoken can tell.
+        const then = answer.doubtful ? `${mine.then} ${DOUBTFUL}` : mine.then;
+        box.say(answer.text ? then : NOTHING);
         return;
       }
       if (answer !== null) words = answer.trouble === "slow" ? TOO_SLOW : NO_ANSWER;

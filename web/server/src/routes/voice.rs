@@ -18,7 +18,6 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::sync::{mpsc, OwnedSemaphorePermit};
 use tokio::time::{sleep, sleep_until, timeout, timeout_at, Instant};
-use zeroize::Zeroizing;
 
 use super::extract::{check_text, parameters, ApiJson, Seen};
 use super::systems::{check_version, version};
@@ -26,13 +25,13 @@ use super::teams::MAX_GROUP;
 use crate::activity::{self, Entry, Outcome, Target};
 use crate::auth::{authorize_change, Access, CurrentUser};
 use crate::dictation::{
-    Dictation, Language, Place, Trouble, LANGUAGES, LEAST_BYTES, MOST_BYTES, PIECE,
+    Dictation, Language, Place, Said, Trouble, LANGUAGES, LEAST_BYTES, MOST_BYTES, PIECE,
 };
 use crate::error::ApiError;
 use crate::voice::{self, Rule};
 use crate::{limits, message, users, AppState};
 
-type Text = Result<Zeroizing<String>, Trouble>;
+type Text = Result<Said, Trouble>;
 
 /// What the container does for somebody. Dropped, it is left alone, and then the places
 /// are given back.
@@ -216,15 +215,15 @@ fn in_time(dictation: std::sync::Arc<Dictation>, work: Work, end: Instant) -> Re
 
 fn in_words(dictation: &Dictation, text: Text) -> Value {
     match text {
-        Ok(text) => {
-            let text = message::plain(&text);
+        Ok(said) => {
+            let text = message::plain(&said.text);
             // The container puts one more between its pieces, which begin with one.
             let words: Vec<&str> = text
                 .trim()
                 .split(' ')
                 .filter(|one| !one.is_empty())
                 .collect();
-            json!({ "text": words.join(" ") })
+            json!({ "text": words.join(" "), "doubtful": said.doubtful })
         }
         Err(trouble) => {
             dictation.note(trouble);

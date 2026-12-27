@@ -143,7 +143,7 @@ async fn each_recording_has_a_connection_that_ends_with_it() {
     world.stt.act(Act::Stay("Hello.".into()));
     for n in 1..=2 {
         let reply = ann.dictates(sound(SECOND)).await;
-        assert_eq!(reply.json(), json!({ "text": "Hello." }));
+        assert_eq!(reply.json(), json!({ "text": "Hello.", "doubtful": false }));
         until(|| world.stt.closed() == n).await;
     }
     assert_eq!(world.stt.begun(), 2);
@@ -201,6 +201,22 @@ fn slowly(
     (sender, Body::new(body), taken)
 }
 
+/// All of it, with a word that somebody has to look at it.
+#[tokio::test]
+async fn what_may_be_noise_comes_back_with_a_mark() {
+    let world = World::new().await;
+    let ann = world.person("ann").await;
+    for doubtful in [true, false] {
+        let said = json!({ "text": "Yes yes yes.", "language": "en", "doubtful": doubtful });
+        let said = said.to_string().into_bytes();
+        world.stt.act(Act::Answer(200, String::new(), said));
+        let reply = ann.dictates(sound(SECOND)).await;
+        let expected = json!({ "text": "Yes yes yes.", "doubtful": doubtful });
+        assert_eq!(reply.json(), expected);
+    }
+    world.finish().await;
+}
+
 #[tokio::test]
 async fn what_was_said_comes_back() {
     let world = World::new().await;
@@ -212,7 +228,7 @@ async fn what_was_said_comes_back() {
     // As the writing box would have it: nothing that is a key.
     assert_eq!(
         reply.json(),
-        json!({ "text": "Run the tests.\nThen commit." })
+        json!({ "text": "Run the tests.\nThen commit.", "doubtful": false })
     );
     assert_eq!(reply.headers["content-type"], "application/json");
     let heard = Heard {
@@ -298,7 +314,7 @@ async fn a_recording_is_passed_on_while_it_arrives() {
     }
     drop(browser);
     let reply = soon(reply).await.unwrap();
-    assert_eq!(reply.json(), json!({ "text": "Hello." }));
+    assert_eq!(reply.json(), json!({ "text": "Hello.", "doubtful": false }));
     assert_eq!(world.stt.heard()[0].sound, sound);
     world.finish().await;
 }
@@ -686,7 +702,7 @@ async fn the_answer_is_never_silent_for_long() {
     world.stt.answers(true);
     let rest = soon(body.collect()).await.unwrap().to_bytes();
     let answer: Value = serde_json::from_slice(&rest).unwrap();
-    assert_eq!(answer, json!({ "text": "Hello." }));
+    assert_eq!(answer, json!({ "text": "Hello.", "doubtful": false }));
     world.finish().await;
 }
 
@@ -727,7 +743,11 @@ async fn each_trouble_has_its_answer() {
         // Nothing holds the place any more.
         world.stt.says("Hello.");
         let reply = person.dictates(sound(SECOND)).await;
-        assert_eq!(reply.json(), json!({ "text": "Hello." }), "{n}");
+        assert_eq!(
+            reply.json(),
+            json!({ "text": "Hello.", "doubtful": false }),
+            "{n}"
+        );
     }
     assert_eq!(elsewhere.begun(), 0);
     // Nobody is there.
@@ -735,7 +755,7 @@ async fn each_trouble_has_its_answer() {
     world.stt.act(Act::Say(String::new()));
     assert_eq!(
         ann.dictates(sound(SECOND)).await.json(),
-        json!({ "text": "" })
+        json!({ "text": "", "doubtful": false })
     );
     let World { pool, state, stt } = world;
     drop(stt);
@@ -953,7 +973,7 @@ async fn one_large_piece_is_passed_on_in_small_ones() {
     let ann = world.person("ann").await;
     let all = sound(MOST_BYTES as usize);
     let reply = ann.dictates(all.clone()).await;
-    assert_eq!(reply.json(), json!({ "text": "Hello." }));
+    assert_eq!(reply.json(), json!({ "text": "Hello.", "doubtful": false }));
     assert!(world.stt.heard()[0].sound == all);
     world.finish().await;
 }

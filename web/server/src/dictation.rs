@@ -86,6 +86,15 @@ pub(crate) struct Place {
     _place: OwnedSemaphorePermit,
 }
 
+/// What was heard. Without Debug, which would show the text.
+#[derive(Deserialize)]
+pub(crate) struct Said {
+    pub(crate) text: Zeroizing<String>,
+    /// Some of it may be noise that was taken for words. An older container does not say.
+    #[serde(default)]
+    pub(crate) doubtful: bool,
+}
+
 /// Why there is no text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Trouble {
@@ -161,19 +170,13 @@ impl Dictation {
         length: u64,
         language: Option<Language>,
         pieces: mpsc::Receiver<Bytes>,
-    ) -> impl Future<Output = Result<Zeroizing<String>, Trouble>> + Send + 'static {
+    ) -> impl Future<Output = Result<Said, Trouble>> + Send + 'static {
         let mut url = self.url.clone();
         url.set_path("/transcribe");
         let (kind, form) = Form::new(length, language, pieces);
         let request = self.client.post(url).header(header::CONTENT_TYPE, kind);
         let request = request.body(reqwest::Body::wrap(form));
         async move {
-            /// Without Debug, which would show the text.
-            #[derive(Deserialize)]
-            struct Said {
-                text: Zeroizing<String>,
-            }
-
             // An error can quote nothing but the address.
             let answer = request.send().await.map_err(|_| Trouble::NotReached)?;
             if answer.status() != reqwest::StatusCode::OK {
@@ -182,7 +185,7 @@ impl Dictation {
             let answer = whole(answer).await?;
             let said: Said = serde_json::from_slice(&answer).map_err(|_| Trouble::Broken)?;
             match said.text.len() <= MOST_TEXT {
-                true => Ok(said.text),
+                true => Ok(said),
                 false => Err(Trouble::Broken),
             }
         }

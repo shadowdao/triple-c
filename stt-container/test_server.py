@@ -170,13 +170,15 @@ class Serves(unittest.TestCase):
         # One try for each piece: with noise the others would take most of the time.
         self.assertEqual(self.model.calls, [{"vad_filter": True, "temperature": 0}, {}])
 
-    def test_what_only_repeats_itself_is_no_speech(self):
+    def test_what_repeats_itself_is_not_left_out_but_marked(self):
         self.model.segments = 3
-        self.model.repeats = [1.2, 9.0, 2.4]
-        self.lets_go_on(6)
-        self.assertEqual(self.ask(vad="true").answer()[1]["text"], "word0  word2")
-        # The desktop gets what it always got.
-        self.assertEqual(self.ask().answer()[1]["text"], "word0  word1  word2")
+        whole = {"text": "word0  word1  word2", "language": "de"}
+        for repeats, is_doubtful in [([1.2, 9.0, 1.2], True), ([28.0], True), ([1.2, 2.4, 1.2], False)]:
+            self.model.repeats = repeats
+            self.lets_go_on(6)
+            self.assertEqual(self.ask(vad="true").answer(), (200, {**whole, "doubtful": is_doubtful}))
+            # The desktop gets what it always got.
+            self.assertEqual(self.ask().answer(), (200, whole))
 
     def test_a_recording_is_in_no_file_that_could_be_left(self):
         # Larger than what the server itself keeps in memory of a request.

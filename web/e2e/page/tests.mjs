@@ -546,7 +546,8 @@ const record = async (page, seconds = 1) => {
   await hear(page, seconds);
   await stopButton(page).click();
 };
-const writes = (way, text) => (way.meddle = ({ path }) => (path === TRANSCRIPTIONS ? { status: 200, body: { text } } : undefined));
+const writes = (way, text, more = {}) =>
+  (way.meddle = ({ path }) => (path === TRANSCRIPTIONS ? { status: 200, body: { text, ...more } } : undefined));
 // Holds the answers back. What this gives lets the next one go.
 const holdRecordings = (way) => {
   const waiting = [];
@@ -8366,6 +8367,30 @@ const TESTS = {
     check(peakOf(bytes) > 1000, `the tone is not there: ${peakOf(bytes)}`);
   },
 
+  async what_may_be_noise_stands_in_the_box_too({ way, open, create, api, context }) {
+    const { part } = await withClaude({ create, api });
+    await withMicrophone(context, { isFed: true });
+    const page = await openBox(open, part);
+    const list = "Run the tests. ".repeat(5).trim();
+    writes(way, list, { doubtful: true });
+    await record(page);
+    await boxSays(page, "Written down. Read it before you send it. Some of it may be noise, and something may be missing.");
+    check((await message(page).inputValue()) === list, await message(page).inputValue());
+    // How it ended is still said.
+    await dictateButton(page).click();
+    await boxSays(page, "Recording.");
+    await hear(page, 125);
+    await boxSays(page, "A recording has two minutes at most. What was said until then is in the box. Some of it may be noise, and something may be missing.");
+    // It is said of that one only.
+    writes(way, "Hello.");
+    await record(page);
+    await until("it is not said any more", async () => !(await page.locator("#writing").innerText()).includes("noise"));
+    await boxSays(page, "Written down. Read it before you send it.");
+    writes(way, "", { doubtful: true });
+    await record(page);
+    await boxSays(page, "Nothing was heard.");
+  },
+
   async a_recording_is_sent_as_it_was_heard({ way, open, create, api, context }) {
     const { part } = await withClaude({ create, api });
     await withMicrophone(context, { isFed: true });
@@ -8927,10 +8952,16 @@ const TESTS = {
       check((await page.evaluate(() => shown.term.rows)) >= 4, `${what} at ${width}: the terminal has ${await page.evaluate(() => shown.term.rows)} rows`);
       await shoot(what, width);
     };
-    way.meddle = ({ path }) => (path === TRANSCRIPTIONS ? { status: 200, body: { trouble: "gone" } } : undefined);
     for (const [width, height] of [[1280, 720], [390, 664], [320, 568]]) {
       await page.setViewportSize({ width, height });
       await isInside("before", width);
+      writes(way, "Hello.", { doubtful: true });
+      await dictateButton(page).click();
+      await boxSays(page, "Recording.");
+      await hear(page, 125);
+      await boxSays(page, "A recording has two minutes at most.");
+      await isInside("doubtful", width);
+      way.meddle = ({ path }) => (path === TRANSCRIPTIONS ? { status: 200, body: { trouble: "gone" } } : undefined);
       await dictateButton(page).click();
       await boxSays(page, "Recording.");
       await hear(page, 5);

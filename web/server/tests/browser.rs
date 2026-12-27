@@ -288,6 +288,7 @@ dictating! {
     dictation_is_switched_on_and_off_for_a_group
     dictation_says_in_one_sentence_how_it_is
     a_recording_is_sent_as_it_was_heard
+    what_may_be_noise_stands_in_the_box_too
     what_was_said_lands_at_the_cursor
     what_was_said_is_not_lost_while_a_message_is_sent
     the_microphone_goes_off_on_every_way_out

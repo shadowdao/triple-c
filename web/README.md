@@ -1453,7 +1453,9 @@ a fast, busy machine, with recordings of people who read aloud; a small server c
 - The container works on one recording at a time. Up to 4 people can be there at once and 8 more wait, each for 30 seconds
   at most: whoever gets no place reads that others are dictating. All of it may take 115 seconds: whoever is over that reads that
   it took too long, and can try again. If that happens to somebody who is alone, take a smaller model or more processors.
-- Noise and many voices at once give little or no text: what only repeats itself is left out, and nothing is tried twice.
+- Noise and many voices at once can give text that nobody said, often a few words again and again. **Nothing is left out**, since a list of similar
+  orders looks the same to the program. The page says when that may have happened. After the same word said many times the program can also stick to it and miss what comes next: the page says the
+  same then. Nothing is sent by itself, so read it, and delete or add what is wrong.
   When somebody leaves, the work for them ends within half a minute of sound, and no work goes on for much longer than 2 minutes.
 - `WHISPER_PINNED` in the file takes only the models that this version was made with, and compares their files. If one is another, the container
   does not start, and its log says which.
