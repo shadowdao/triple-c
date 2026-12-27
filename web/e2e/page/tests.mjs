@@ -3661,7 +3661,7 @@ const TESTS = {
     const add = (name) => api("POST", "/api/backends", { scope: "global", kind: "ollama", name, address: "http://192.0.2.1", model: "m" });
     const [house, other] = [await add("House"), await add("Other")];
     await button(page, "Make a rule for everybody").click();
-    await isAt(page, "Rule for Everybody");
+    await isAt(page, "Rule for everybody");
     await hasFocus(page, "title");
     await sees(page, "It is for administrators too, so also for you.");
     await sees(page, "It does not stop somebody who wants to get around it.");
@@ -3694,8 +3694,8 @@ const TESTS = {
     check(!(await button(page, "Make a rule for everybody").isVisible()), "there can be two for everybody");
 
     // Somebody else changes it meanwhile: nothing of theirs is undone unseen.
-    await page.getByRole("link", { name: "Change the rule for Everybody" }).click();
-    await isAt(page, "Rule for Everybody");
+    await page.getByRole("link", { name: "Change the rule for everybody" }).click();
+    await isAt(page, "Rule for everybody");
     await areChecked(true, false, false, false, false);
     const { group, user, ...body } = everybody;
     await api("PUT", "/api/backend-rules?everybody", { ...body, backends: [house.id, other.id] });
@@ -3715,7 +3715,7 @@ const TESTS = {
     const odd = "a=b & c/ü%20";
     await field(page, "Group").fill(odd);
     await button(page, "Make a rule for this group").click();
-    await isAt(page, `Rule for Group ${odd}`);
+    await isAt(page, `Rule for group ${odd}`);
     await sees(page, "Nobody had this group when they last signed in.");
     await field(page, "Name of the group (optional)").fill("Odd ones");
     await box(/^Claude with a login/).check();
@@ -3725,8 +3725,8 @@ const TESTS = {
     const ofGroup = { ...everybody, name: "Odd ones", backends: [], claude_login: true, group: odd };
     await isNow(everybody, ofGroup);
     await page.reload();
-    await page.getByRole("link", { name: `Change the rule for Group Odd ones (${odd})` }).click();
-    await isAt(page, `Rule for Group Odd ones (${odd})`);
+    await page.getByRole("link", { name: `Change the rule for group Odd ones (${odd})` }).click();
+    await isAt(page, `Rule for group Odd ones (${odd})`);
     await areChecked(false, false, false, false, true);
     check((await field(page, "Name of the group (optional)").inputValue()) === "Odd ones", "the name is gone");
 
@@ -3744,7 +3744,7 @@ const TESTS = {
     check(ofAnn.own_backends && ofAnn.own_keys && ofAnn.claude_login && ofAnn.backends.length === 0, JSON.stringify(ofAnn));
 
     // Asked first. What was changed since is said before it goes.
-    await button(page, "Remove the rule for Everybody").click();
+    await button(page, "Remove the rule for everybody").click();
     await api("PUT", "/api/backend-rules?everybody", { ...body, own_keys: true });
     await button(dialog(page), "Remove it").click();
     await sees(page, "It now says: Allows House and their own keys. Not their own backends and their own login at Claude.");

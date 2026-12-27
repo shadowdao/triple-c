@@ -337,22 +337,11 @@ async fn claude_opens_only_with_a_key_if_no_login_is_allowed() {
     let (reply, _) = world.open("bash", None).await;
     assert_eq!(reply.status, StatusCode::CREATED);
     assert_eq!(reply.json()["backend_problem"], Value::Null);
-    // What does not sign in is no key, nor is one without a value.
-    let note = world
-        .secret(&world.root, "global", "note", env("NOTE", "x"))
-        .await;
-    let empty = env("Anthropic_Auth_Token", "");
-    let body = json!({ "scope": "global", "name": "empty", "value": empty });
-    let reply = world.root.send(Method::POST, "/api/secrets", Some(body));
-    let reply = reply.await;
-    if reply.status == StatusCode::CREATED {
-        sqlx::query("INSERT INTO system_secrets VALUES ($1, $2)")
-            .bind(world.setup.system)
-            .bind(id(&reply))
-            .execute(&world.setup.pool)
-            .await
-            .unwrap();
-    }
+    // What does not sign in is no key, nor is one in other letters.
+    let note = env("NOTE", "x");
+    let note = world.secret(&world.root, "global", "note", note).await;
+    let small = env("anthropic_api_key", "x");
+    world.secret(&world.root, "global", "small", small).await;
     world.is_refused(None, NO_LOGIN).await;
 
     let own = json!({ "anthropic_api_key": { "key": "own" } });
@@ -595,5 +584,36 @@ async fn only_admins_make_rules_and_each_change_is_in_the_log() {
     let reply = world.root.send(Method::DELETE, &gone, None).await;
     assert_eq!(reply.status, StatusCode::NO_CONTENT);
     assert_eq!(world.rules().await[1]["backends"], json!([]));
+    world.setup.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_token_does_not_learn_who_users_are_and_changes_count() {
+    let world = World::new().await;
+    world.set(&world.of_ann(), rule(&[], true)).await;
+    let (router, pool) = (&world.setup.router, &world.setup.pool);
+    let maker = add_user(pool, "boss", true, &["bosses"]).await;
+    for (areas, label, known) in [
+        (vec![("backends", false)], Value::Null, json!([])),
+        (
+            vec![("backends", false), ("users", false)],
+            json!("ann@example.com"),
+            json!(["bosses", "dev"]),
+        ),
+    ] {
+        let program = Client::program(router, pool, maker, &areas).await.1;
+        let shown = program.get(PATH).await.json();
+        assert_eq!(shown["rules"][0]["label"], label);
+        assert_eq!(shown["known_groups"], known);
+    }
+
+    // Two were made with the world: the team and the rule.
+    for n in 2..30 {
+        world.set("everybody", rule(&[], n % 2 == 0)).await;
+    }
+    let reply = world.try_set("everybody", rule(&[], true)).await;
+    assert_eq!(reply.status, StatusCode::TOO_MANY_REQUESTS);
+    // The same as before is no change.
+    world.set("everybody", rule(&[], false)).await;
     world.setup.finish().await;
 }

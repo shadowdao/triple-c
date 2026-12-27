@@ -49,8 +49,8 @@ function whomOf({ group, user }) {
 }
 
 function whomInWords(rule, users) {
-  if (rule.group !== null) return `Group ${groupInWords(rule)}`;
-  if (rule.user === null) return "Everybody";
+  if (rule.group !== null) return `group ${groupInWords(rule)}`;
+  if (rule.user === null) return "everybody";
   return userInWords(users.find(({ id }) => id === rule.user) ?? { label: rule.label ?? rule.user });
 }
 
@@ -80,7 +80,7 @@ function addNotPrevented(place) {
 function showBackendRules() {
   const goTo = (whom) => mayLeave(() => go(`#backend-rule=${encodeURIComponent(whom)}`));
   const draw = (place) => {
-    const part = addPart(place, "Only these backends", [
+    const part = addPart(place, "Rules", [
       "What people may open Claude Code with. Without a rule everybody can use what there is for them, and what they add themselves.",
       HOW_RULES_ADD_UP,
     ]);
@@ -92,7 +92,7 @@ function showBackendRules() {
         const [whom, name] = [whomOf(rule), whomInWords(rule, users)];
         const row = added(rows, "li", "", "row");
         const words = added(row, "div", "");
-        added(words, "span", name, "title");
+        added(words, "span", rule.user === null ? name[0].toUpperCase() + name.slice(1) : name, "title");
         added(words, "p", ruleInWords(rule, shared), "seen");
         const actions = added(row, "div", "", "actions");
         const link = added(actions, "a", "Change", "button");
@@ -102,10 +102,12 @@ function showBackendRules() {
         const remove = addKeyed(actions, "Remove", "", `remove:${whom}`, () => removeBackendRule(rule, name));
         remove.ariaLabel = `Remove the rule for ${name}`;
       }
-      if (!rules.some((rule) => whomOf(rule) === "everybody")) {
-        const make = addKeyed(area, "Make a rule", "", "everybody", () => goTo("everybody"));
-        make.ariaLabel = "Make a rule for everybody";
-      }
+    });
+    const ofAll = addPart(place, "For everybody", "For administrators too, so also for you.");
+    const showOfAll = addArea(ofAll, (area, isThere) => {
+      area.className = "fields";
+      if (isThere) added(area, "p", "There is one already: see above.", "none");
+      else addKeyed(area, "Make a rule", "", "everybody", () => goTo("everybody")).ariaLabel = "Make a rule for everybody";
     });
     const ofGroup = addPart(place, "For a group", [
       "For the members of a group of the sign-in. Who is added to a group has its rule after signing in again.",
@@ -140,6 +142,7 @@ function showBackendRules() {
     addNotPrevented(place);
     return ({ rules, shared, users, known_groups }) => {
       showRows(rules, shared, users);
+      showOfAll(rules.some((rule) => whomOf(rule) === "everybody"));
       showUsers(users.filter(({ id }) => !rules.some(({ user }) => user === id)));
       suggestions.replaceChildren();
       const has = new Set(rules.map((rule) => rule.group));

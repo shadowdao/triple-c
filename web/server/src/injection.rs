@@ -683,13 +683,12 @@ fn room(state: &AppState, owner: Uuid) -> Result<Taken, ApiError> {
 impl Injected {
     /// Whether Claude Code has what it signs in with.
     fn signs_in(&self) -> bool {
-        let is_set = |pair: &Zeroizing<String>| match pair.split_once('=') {
-            Some((name, value)) => {
-                !value.is_empty() && SIGN_IN.iter().any(|one| one.eq_ignore_ascii_case(name))
-            }
-            None => false,
+        // Written in another way it is another variable, which Claude Code does not read.
+        let is_key = |pair: &Zeroizing<String>| {
+            let pair = pair.split_once('=');
+            pair.is_some_and(|(name, _)| SIGN_IN.contains(&name))
         };
-        self.env.iter().any(is_set)
+        self.env.iter().any(is_key)
     }
 
     fn set(&mut self, everybody: settings::Everybody, effective: &Effective) {
