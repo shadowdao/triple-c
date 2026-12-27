@@ -22,7 +22,7 @@ use zeroize::Zeroizing;
 
 use super::power::START_CALLED;
 use super::set_up::SET_UP;
-use super::{create, delete, leftover, power, rebuild, Machine};
+use super::{create, delete, leftover, power, rebuild, restore, snapshot, Machine};
 use crate::agent::{AgentClient, ExecSpec};
 use crate::error::ApiError;
 use crate::jobs::{Job, JobKind, Next, Phase, Running, StepError, To, Work};
@@ -31,6 +31,7 @@ use crate::proxmox::{
     Expected, Marks, NotOurs, Owned, Power, Proxmox, PveError, TaskState, Upid, VmConfig, Vmid,
     VolumeId, MAX_FILE,
 };
+use crate::snapshots::CUT_OFF;
 use crate::systems::{self, CredentialId, SystemId};
 use crate::AppState;
 
@@ -48,7 +49,7 @@ const MAX_SMALL: usize = 1024;
 /// are the waits that jobs make.
 const MOST_REFUSALS: u32 = 4;
 /// What is said while a task takes longer than a job waits for it at a time.
-const STILL_BUSY: &str = "a task of the machine is still running at Proxmox";
+pub(super) const STILL_BUSY: &str = "a task of the machine is still running at Proxmox";
 /// How long going back may be in somebody's way before that counts as stuck.
 const STUCK: Duration = Duration::from_secs(10 * 60);
 /// Whether going back needs an admin.
@@ -69,6 +70,8 @@ impl Work for MachineWork {
             JobKind::Stop => power::first_of_stop(phase),
             JobKind::Delete => delete::first(phase),
             JobKind::SetUp => SET_UP,
+            JobKind::Snapshot | JobKind::DropSnapshot => snapshot::first(phase),
+            JobKind::Restore => restore::first(phase),
         }
     }
 
@@ -79,6 +82,10 @@ impl Work for MachineWork {
             JobKind::Start | JobKind::Stop => power::limit(job),
             JobKind::Delete => delete::limit(job),
             JobKind::SetUp => None,
+            JobKind::Snapshot | JobKind::DropSnapshot => {
+                snapshot::limit(job, &self.0.machine_timing)
+            }
+            JobKind::Restore => restore::limit(job, &self.0.machine_timing),
         }
     }
 
@@ -86,6 +93,9 @@ impl Work for MachineWork {
         Box::pin(async move {
             let is_back = job.phase == Phase::Back;
             let tried = match job.kind {
+                // Nor do they ever need an admin to end: see `snapshot`.
+                JobKind::Snapshot | JobKind::DropSnapshot => return self.snapshot(job).await,
+                JobKind::Restore => return self.restore_snapshot(job).await,
                 JobKind::Create => self.create(job).await,
                 JobKind::Rebuild => self.rebuild(job).await,
                 JobKind::Start => self.start_system(job).await,
@@ -205,11 +215,36 @@ impl MachineWork {
         machine: &Machine,
         marks: Marks,
     ) -> Result<Proven, StepError> {
+        let proven = self.look_past_lock(job, machine, marks).await?;
+        is_unlocked(proven.config())?;
+        self.forget_lock(machine).await?;
+        Ok(proven)
+    }
+
+    /// The first half of [`Self::look`]: Proxmox may have the VM locked.
+    pub(super) async fn look_past_lock(
+        &self,
+        job: &mut Running,
+        machine: &Machine,
+        marks: Marks,
+    ) -> Result<Proven, StepError> {
         let place = self.place(machine).await?;
         self.settle(job, &place.proxmox, &place.expected).await?;
-        let proven = place.prove(job, marks).await?;
-        is_unlocked(proven.config())?;
-        Ok(proven)
+        place.prove(job, marks).await
+    }
+
+    /// The VM was seen without a lock, so an admin need not look for one any more.
+    pub(super) async fn forget_lock(&self, machine: &Machine) -> Result<(), StepError> {
+        if machine.seen_lock.is_none() {
+            return Ok(());
+        }
+        sqlx::query("UPDATE machines SET seen_lock = NULL WHERE system_id = $1")
+            .bind(machine.system)
+            .execute(&self.0.pool)
+            .await
+            .context("cannot save that a machine is not locked any more")
+            .map_err(internal)?;
+        Ok(())
     }
 
     pub(super) async fn place(&self, machine: &Machine) -> Result<Place, StepError> {
@@ -297,12 +332,10 @@ impl MachineWork {
     ) -> Result<(), StepError> {
         let longest = self.0.machine_timing.task_most;
         match self.ended(job, proven, task, longest).await? {
-            TaskState::Failed { transient: true } => {
+            TaskState::Failed { why } if why.is_transient() => {
                 Err(StepError::Retry(PveError::TimedOut.to_string()))
             }
-            TaskState::Failed { transient: false } => {
-                Err(failed(job, format!("{name} failed at Proxmox")).await)
-            }
+            TaskState::Failed { .. } => Err(failed(job, format!("{name} failed at Proxmox")).await),
             TaskState::Ok | TaskState::Running => Ok(()),
         }
     }
@@ -384,7 +417,7 @@ impl MachineWork {
             let task = self.call(job, call).await?;
             let longest = left + self.0.machine_timing.task_most;
             let ended = self.ended(job, &proven, &task, longest).await?;
-            if ended == (TaskState::Failed { transient: true }) {
+            if matches!(ended, TaskState::Failed { why } if why.is_transient()) {
                 return Err(StepError::Retry(PveError::TimedOut.to_string()));
             }
             // Failing otherwise is the usual way for it to say that the time was
@@ -410,6 +443,9 @@ impl MachineWork {
     /// Starting makes every change that is pending, so it fails if one is to a
     /// disk, or if a disk is not the one it should be: `os`, the data disk of
     /// `machine`, and in no slot those that `unused` says.
+    ///
+    /// **This is the only place that starts a VM**, and it starts none whose disks may be of
+    /// two moments, whoever asks.
     pub async fn runs(
         &self,
         job: &mut Running,
@@ -439,6 +475,11 @@ impl MachineWork {
         }
         if self.power(job, &proven).await? == Power::Running {
             return Ok(true);
+        }
+        // `machine` may be from before somebody marked it.
+        let now = self.machine(job.system).await?;
+        if now.restore_unfinished {
+            return Err(StepError::Fail(CUT_OFF.into()));
         }
         // Saved right before the call.
         note(job, START_CALLED, &true);
@@ -607,7 +648,7 @@ impl MachineWork {
         job.act_now().await?;
         let written = proven.proxmox.agent_write(&proven.owned, ENROL_FILE, file);
         if let Err(error) = written.await {
-            if is_answer(error) {
+            if !matches!(error, NotOurs::Pve(error) if !error.ends_a_call()) {
                 job.answered();
             }
             // Not counted: early after the start there is no place for it yet.
@@ -804,10 +845,10 @@ pub(super) fn is_unlocked(config: &VmConfig) -> Result<(), StepError> {
     }
 }
 
-/// Whether the call has certainly no effect later than now.
+/// Whether a call that begins a task has certainly no effect later than now.
 pub(super) fn is_answer(error: NotOurs) -> bool {
     match error {
-        NotOurs::Pve(error) => !error.is_transient() && error != PveError::Broken,
+        NotOurs::Pve(error) => error.is_refusal(),
         // It was not made.
         _ => true,
     }

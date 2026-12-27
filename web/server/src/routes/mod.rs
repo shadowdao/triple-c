@@ -44,6 +44,7 @@ mod receive;
 mod secrets;
 mod settings;
 mod sign_in;
+mod snapshots;
 mod speaking;
 mod systems;
 mod teams;
@@ -1031,6 +1032,51 @@ pub fn table() -> Vec<Route> {
                 post(systems::rebuild),
             )
         },
+        Route {
+            object: true,
+            is_use: false,
+            ..route(
+                Method::GET,
+                "/api/systems/{id}/snapshots",
+                Access::SignedIn,
+                get(snapshots::list),
+            )
+        },
+        Route {
+            object: true,
+            body_limit: JSON_BODY,
+            ..route(
+                Method::POST,
+                "/api/systems/{id}/snapshots",
+                Access::SignedIn,
+                post(snapshots::take),
+            )
+        },
+        Route {
+            object: true,
+            body_limit: JSON_BODY,
+            ..route(
+                Method::POST,
+                "/api/systems/{id}/snapshots/{snapshot}/restore",
+                Access::SignedIn,
+                post(snapshots::restore),
+            )
+        },
+        Route {
+            object: true,
+            ..route(
+                Method::DELETE,
+                "/api/systems/{id}/snapshots/{snapshot}",
+                Access::SignedIn,
+                delete(snapshots::delete),
+            )
+        },
+        route(
+            Method::DELETE,
+            "/api/admin/systems/{id}/snapshots/{snapshot}",
+            Access::Admin,
+            delete(snapshots::delete_any),
+        ),
         Route {
             object: true,
             is_use: false,

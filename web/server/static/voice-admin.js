@@ -23,7 +23,7 @@ const voiceOf = (group) => `${VOICE}/groups?group=${encodeURIComponent(group)}`;
 
 function voiceInWords({ is_set_up, answers, model, is_old }) {
   if (!is_set_up) return "Dictation is not set up. “Dictation” in the README says what to do.";
-  if (!answers) return "The speech container does not answer. After its first start it fetches the model, which can take some minutes. Its log says more.";
+  if (!answers) return "The speech container does not answer. After a start it may need a minute. Its log says more.";
   if (is_old) return "The speech container answers, but it is an old one, which goes on with recordings that nobody waits for any more. Build it again.";
   return `Dictation works. The speech container answers${model ? `, with the model ${model}` : ""}.`;
 }

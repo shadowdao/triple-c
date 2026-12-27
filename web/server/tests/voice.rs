@@ -134,6 +134,22 @@ impl Person {
     }
 }
 
+/// Or a connection that nobody uses would stay for a minute and a half, and the next recording
+/// would share its fate.
+#[tokio::test]
+async fn each_recording_has_a_connection_that_ends_with_it() {
+    let world = World::new().await;
+    let ann = world.person("ann").await;
+    world.stt.act(Act::Stay("Hello.".into()));
+    for n in 1..=2 {
+        let reply = ann.dictates(sound(SECOND)).await;
+        assert_eq!(reply.json(), json!({ "text": "Hello." }));
+        until(|| world.stt.closed() == n).await;
+    }
+    assert_eq!(world.stt.begun(), 2);
+    world.finish().await;
+}
+
 /// Samples of which no two parts are the same.
 fn sound(bytes: usize) -> Vec<u8> {
     let samples = (0..bytes as u32 / 2).map(|n| (n.wrapping_mul(2_654_435_761) >> 16) as u16);
@@ -534,6 +550,32 @@ async fn a_refusal_waits_only_so_long_and_only_for_four() {
     let start = Instant::now();
     soon(send(&router, request)).await;
     assert!(start.elapsed() >= timing.rest);
+    world.finish().await;
+}
+
+/// What is refused is read to its end, but not for ever.
+#[tokio::test]
+async fn no_more_is_read_of_what_is_refused_than_a_recording_can_have() {
+    let timing = DictationTiming {
+        rest: Duration::from_secs(60),
+        ..DictationTiming::default()
+    };
+    let world = World::with(timing).await;
+    let ann = world.person("ann").await;
+    let most = MOST_BYTES as usize;
+    let (browser, body, taken) = slowly(Some(10 * most));
+    let (router, request) = (ann.router.clone(), ann.request(body));
+    let reply = tokio::spawn(async move { send(&router, request).await });
+    let piece = Bytes::from(vec![0; SECOND]);
+    let mut sent = 0;
+    while sent < 4 * most && browser.send(Ok(piece.clone())).await.is_ok() {
+        sent += piece.len();
+    }
+    drop(browser);
+    let reply = soon(reply).await.unwrap();
+    assert_eq!(reply.status, StatusCode::PAYLOAD_TOO_LARGE);
+    let taken = taken.load(Ordering::SeqCst);
+    assert!(taken >= most && taken <= most + SECOND, "{taken}");
     world.finish().await;
 }
 

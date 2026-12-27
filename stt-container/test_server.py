@@ -12,6 +12,9 @@ import http.client
 import json
 import os
 import pathlib
+import socket
+import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -39,11 +42,17 @@ class Model:
         self.most_at_once = 0
         self.go_on = threading.Semaphore(0)
         self.fails = False
+        # Like noise: it works on each piece, and has nothing to say of any.
+        self.is_noise = False
+        # How often each piece says the same, as Whisper measures it.
+        self.repeats = [1.2]
 
-    def transcribe(self, path, **how):
+    def encode(self, features):
+        return features
+
+    def transcribe(self, sound, **how):
         self.calls.append(how)
-        self.path = path
-        self.heard.append(pathlib.Path(path).read_bytes())
+        self.heard.append(sound.read())
         if self.fails:
             raise ValueError("this is no sound")
         info = types.SimpleNamespace(language=how.get("language", "de"))
@@ -54,10 +63,15 @@ class Model:
         self.most_at_once = max(self.most_at_once, self.at_once)
         try:
             for number in range(self.segments):
-                if not self.go_on.acquire(timeout=PATIENCE):
+                # Longer than any test waits, or it would look as if the work was given up.
+                if not self.go_on.acquire(timeout=3 * PATIENCE):
                     raise TimeoutError("the test let nobody go on")
+                self.encode(number)
                 self.given += 1
-                yield types.SimpleNamespace(text=f" word{number}")
+                if self.is_noise:
+                    continue
+                repeats = self.repeats[number % len(self.repeats)]
+                yield types.SimpleNamespace(text=f" word{number}", compression_ratio=repeats)
         finally:
             self.at_once -= 1
 
@@ -153,16 +167,31 @@ class Serves(unittest.TestCase):
         self.lets_go_on(4)
         self.assertEqual(self.ask(vad="true").answer()[0], 200)
         self.assertEqual(self.ask(vad="false").answer()[0], 200)
-        self.assertEqual(self.model.calls, [{"vad_filter": True}, {}])
+        # One try for each piece: with noise the others would take most of the time.
+        self.assertEqual(self.model.calls, [{"vad_filter": True, "temperature": 0}, {}])
 
-    def test_the_file_is_gone_afterwards(self):
+    def test_what_only_repeats_itself_is_no_speech(self):
+        self.model.segments = 3
+        self.model.repeats = [1.2, 9.0, 2.4]
+        self.lets_go_on(6)
+        self.assertEqual(self.ask(vad="true").answer()[1]["text"], "word0  word2")
+        # The desktop gets what it always got.
+        self.assertEqual(self.ask().answer()[1]["text"], "word0  word1  word2")
+
+    def test_a_recording_is_in_no_file_that_could_be_left(self):
+        # Larger than what the server itself keeps in memory of a request.
+        sound = SOUND * 300_000
+        before = set(os.listdir(tempfile.gettempdir()))
+        asked = self.ask(sound)
+        until("it works", lambda: self.model.at_once == 1)
+        self.assertEqual(self.model.heard, [sound])
+        self.assertEqual(set(os.listdir(tempfile.gettempdir())), before)
         self.lets_go_on(2)
-        self.ask().answer()
-        self.assertFalse(os.path.exists(self.model.path))
+        self.assertEqual(asked.answer()[0], 200)
+
+    def test_after_a_recording_that_is_none_it_goes_on(self):
         self.model.fails = True
         self.assertEqual(self.ask().answer()[0], 500)
-        self.assertFalse(os.path.exists(self.model.path))
-        # And it goes on.
         self.model.fails = False
         self.lets_go_on(2)
         self.assertEqual(self.ask().answer()[0], 200)
@@ -202,6 +231,40 @@ class Serves(unittest.TestCase):
         self.assertNotIn(b"waits", self.model.heard)
         self.model.segments = 1
         last.leave()
+
+    def test_noise_ends_with_its_sender_too(self):
+        self.model.segments = 1000
+        self.model.is_noise = True
+        first = self.ask(vad="true")
+        self.lets_go_on(2)
+        until("two are there", lambda: self.model.given == 2)
+        first.leave()
+        time.sleep(3)
+        # Two more would be enough to notice. The next one needs no more than its own.
+        self.lets_go_on(2)
+        until("nothing is worked on", lambda: self.model.at_once == 0)
+        self.assertLessEqual(self.model.given, 4)
+        self.model.segments = 1
+        self.lets_go_on(1)
+        self.assertEqual(self.ask(vad="true").answer()[1]["text"], "")
+
+    def test_one_that_takes_too_long_is_given_up(self):
+        self.model.segments = 1000
+        self.model.is_noise = True
+        with unittest.mock.patch.object(server, "LONGEST", 2):
+            asked = self.ask(vad="true")
+            self.lets_go_on(1)
+            until("one is there", lambda: self.model.given == 1)
+            time.sleep(2.5)
+            self.lets_go_on(2)
+            self.assertEqual(asked.answer()[0], 504)
+            # The desktop has asked for no such thing, and its recordings can be longer.
+            self.model.segments = 3
+            asked = self.ask()
+            until("it works", lambda: self.model.at_once == 1)
+            time.sleep(2.5)
+            self.lets_go_on(3)
+            self.assertEqual(asked.answer()[0], 200)
 
     def test_a_caller_that_stays_gets_all_of_it(self):
         self.model.segments = 20
@@ -253,6 +316,92 @@ class Pinned(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "WHISPER_MODEL"):
             server.fetched("somebody/else")
         self.assertEqual(self.asked, [])
+
+
+class Names:
+    """Stands in for the name server: notes what is asked for, and says that all of it is
+    this machine itself, where nobody answers."""
+
+    PLACE = pathlib.Path("/etc/resolv.conf")
+
+    def __enter__(self):
+        self.asked = set()
+        self.before = self.PLACE.read_text()
+        self.socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.socket.bind(("127.0.0.1", 53))
+        self.thread = threading.Thread(target=self.answer)
+        self.thread.start()
+        self.PLACE.write_text("nameserver 127.0.0.1\n")
+        return self
+
+    def __exit__(self, *_):
+        self.PLACE.write_text(self.before)
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as last:
+            last.sendto(b"", ("127.0.0.1", 53))
+        self.thread.join(PATIENCE)
+        self.socket.close()
+
+    def answer(self):
+        while True:
+            question, whoever = self.socket.recvfrom(512)
+            if not question:
+                return
+            at, words = 12, []
+            while question[at]:
+                words.append(question[at + 1 : at + 1 + question[at]].decode())
+                at += 1 + question[at]
+            self.asked.add(".".join(words))
+            is_v4 = question[at + 1 : at + 3] == b"\0\1"
+            head = question[:2] + b"\x81\x80\0\1" + bytes([0, is_v4]) + bytes(4)
+            found = b"\xc0\x0c\0\1\0\1" + bytes(4) + b"\0\4\x7f\0\0\1" if is_v4 else b""
+            self.socket.sendto(head + question[12 : at + 5] + found, whoever)
+
+
+def others():
+    """The addresses that connections of this container lead to, but for itself."""
+    found = set()
+    for name, here in [("tcp", ("0100007F",)), ("tcp6", ("0" * 24 + "01000000",))]:
+        for line in pathlib.Path("/proc/net", name).read_text().splitlines()[1:]:
+            address = line.split()[2].split(":")[0]
+            if address.strip("0") and address not in here and not address.endswith("0100007F"):
+                found.add(address)
+    return found
+
+
+class SpeaksToNobody(unittest.TestCase):
+    """What looks for speech is really used here: the one that would tell its maker."""
+
+    WORK = """
+import numpy, sys, time
+from faster_whisper.vad import get_speech_timestamps
+noise = numpy.random.default_rng(1).normal(0, 0.1, 16000 * 20).astype("float32")
+get_speech_timestamps(noise)
+assert "onnxruntime" in sys.modules
+time.sleep(float(sys.argv[1]))
+"""
+
+    def spoken_to(self, seconds, **more):
+        """Which names it asks for, and which addresses it speaks to."""
+        addresses = set()
+        with Names() as names:
+            command = [sys.executable, "-c", self.WORK, str(seconds)]
+            work = subprocess.Popen(command, env={**os.environ, **more})
+            end = time.monotonic() + seconds + 60
+            while work.poll() is None and time.monotonic() < end:
+                addresses |= others()
+                time.sleep(0.1)
+            work.kill()
+            self.assertEqual(work.wait(), 0)
+        return names.asked, addresses
+
+    def test_a_question_would_be_noticed(self):
+        with Names() as names:
+            ask = "import socket; print(socket.gethostbyname('somebody.example'))"
+            said = subprocess.check_output([sys.executable, "-c", ask], text=True)
+        self.assertEqual((said.strip(), names.asked), ("127.0.0.1", {"somebody.example"}))
+
+    def test_nobody_is_told_that_it_works(self):
+        self.assertEqual(self.spoken_to(40), (set(), set()))
 
 
 if __name__ == "__main__":

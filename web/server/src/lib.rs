@@ -48,6 +48,7 @@ pub mod routes;
 pub mod secrets;
 pub mod serve;
 pub mod settings;
+pub mod snapshots;
 pub mod speech;
 pub mod systems;
 pub mod teams;

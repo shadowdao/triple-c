@@ -558,7 +558,8 @@ async fn a_snapshot_is_waited_for_and_the_vm_stays_protected() {
     site.finish().await;
 }
 
-/// Between the look and the drop. Proxmox says no only in the task.
+/// Between the look and the drop. Proxmox sees that the configuration is another by
+/// then; that it would keep the disk all the same is in `proxmox.rs`.
 #[tokio::test]
 async fn a_snapshot_at_the_last_moment_keeps_the_disk() {
     let (site, before) = rebuilt().await;
@@ -578,8 +579,15 @@ async fn a_snapshot_at_the_last_moment_keeps_the_disk() {
         },
     );
     leftover::once(site.state()).await;
-    assert_still_there(&site, &before, "").await;
-    assert_ne!(error(&site, before.system).await, "");
+    // The digest is another then, and the service cannot tell whether this disk is
+    // still the one that it meant: it leaves it to an admin.
+    assert_eq!(leftovers(&site, before.system).await, []);
+    assert_eq!(site.proxmox.destroyed(), [""; 0]);
+    assert_eq!(site.proxmox.config(FIRST)["protection"], "1");
+    let shown = seen_as(&site, "unknown_disks").await;
+    let expected = json!([{ "slot": "unused0", "volume": before.os }]);
+    assert_eq!(shown, expected);
+    assert_kept(&site, &before, "");
     site.finish().await;
 }
 
@@ -1394,7 +1402,7 @@ async fn a_drop_that_was_refused_leaves_no_doubt_if_nothing_answers_after_it() {
     let (site, before) = rebuilt().await;
     site.proxmox.on_first(
         |call| call.contains("delete="),
-        |proxmox, number| proxmox.fail_from(number, How::Refuse(500)),
+        |proxmox, number| proxmox.fail_from(number, How::Refuse(403)),
     );
     leftover::once(site.state()).await;
     assert!(site.proxmox.volumes().contains(&before.os));

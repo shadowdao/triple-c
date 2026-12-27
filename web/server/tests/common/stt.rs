@@ -27,6 +27,8 @@ pub enum Act {
     Say(String),
     /// Answers with this status, these headers and this body.
     Answer(u16, String, Vec<u8>),
+    /// Answers with this text, and leaves it to the caller to close the connection.
+    Stay(String),
     /// Closes as soon as it has this many bytes of the body.
     CloseAfter(usize),
 }
@@ -47,6 +49,8 @@ struct Inside {
     /// Those that are waiting for one now.
     waiting: usize,
     most_waiting: usize,
+    /// Connections that the caller closed after [`Act::Stay`].
+    closed: usize,
 }
 
 pub struct Stt {
@@ -155,6 +159,10 @@ impl Stt {
         self.see(|inside| inside.most_waiting)
     }
 
+    pub fn closed(&self) -> usize {
+        self.see(|inside| inside.closed)
+    }
+
     pub async fn until_waiting(&self, count: usize) {
         until(|| self.waiting() == count).await;
     }
@@ -244,6 +252,13 @@ impl One {
             }
             Act::Answer(status, headers, body) => {
                 answer(&mut stream, status, &headers, &body).await;
+            }
+            Act::Stay(text) => {
+                let said = serde_json::json!({ "text": text, "language": "en" }).to_string();
+                let head = format!("HTTP/1.1 200 Any\r\nContent-Length: {}\r\n\r\n", said.len());
+                let _ = stream.write_all((head + &said).as_bytes()).await;
+                let _ = stream.read_u8().await;
+                self.note(|inside| inside.closed += 1);
             }
             Act::CloseAfter(_) => {}
         }

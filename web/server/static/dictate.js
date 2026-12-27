@@ -13,17 +13,21 @@ const LEAST_SECONDS = 0.5;
 const SILENCE = 0.003;
 // So long the microphone may give nothing. A phone can take it away without a word.
 const LONGEST_NOTHING = 2000;
+// So long the page waits for what records, and for the browser to let it run.
+const LONGEST_UNTIL_READY = 10 * 1000;
 // The service itself gives up after two minutes.
 const LONGEST_ANSWER = 150 * 1000;
 
 const HERE = "Your recording is still here.";
 const OTHERS = `Others are dictating. Try again in a moment. ${HERE}`;
+const TOO_SLOW = `It took too long to write this down. Try again, or say less at once. ${HERE}`;
 const NO_ANSWER = `Dictation does not answer. ${HERE}`;
 const NOTHING = "Nothing was heard.";
 const DONE = "Written down. Read it before you send it.";
 const TOO_LONG = "A recording has two minutes at most. What was said until then is in the box.";
 const BROKE_OFF = "The microphone stopped by itself. What was said until then is in the box.";
 const CANNOT = "This browser cannot record. Reload the page, or try another browser.";
+const NOT_THERE = "What it takes to record did not arrive. Try again.";
 const NEEDS_HTTPS = "Browsers give the microphone only to pages with https.";
 
 // The dictation of the box that is shown, if this person may dictate.
@@ -49,6 +53,14 @@ function whyNotWritten(error) {
     return `${error.message[0].toUpperCase()}${error.message.slice(1)}. ${HERE}`;
   }
   return `Not written down: ${error.message}. ${HERE}`;
+}
+
+// Fails if it takes too long.
+function beforeLong(promise, time) {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error("too late")), time);
+    promise.then(resolve, reject).finally(() => clearTimeout(timer));
+  });
 }
 
 // The pieces as the service takes them: 16 kHz, one channel, 16 bits.
@@ -148,15 +160,26 @@ async function startDictating(place, box) {
     const one = { context, over, endQuiet: keepQuiet(), stream: null, node: null, timer: 0, pieces: [], length: 0, loudest: 0, isNear: false };
     running = one;
     become("asking");
+    // What was said of the last one is over.
+    box.say("");
+    // Before there is a microphone, which would be on while nothing records.
+    try {
+      await beforeLong(context.audioWorklet.addModule("/capture.js"), LONGEST_UNTIL_READY);
+      if (mine !== attempt) return;
+    } catch {
+      if (mine !== attempt) return;
+      stop();
+      become("idle");
+      box.say(NOT_THERE);
+      return;
+    }
     box.say("Allow the microphone, if the browser asks.");
     try {
       const audio = { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true };
       const stream = await navigator.mediaDevices.getUserMedia({ audio });
       if (mine !== attempt) return stream.getTracks().forEach((track) => track.stop());
       one.stream = stream;
-      await context.audioWorklet.addModule("/capture.js");
-      if (mine !== attempt) return;
-      await context.resume();
+      await beforeLong(context.resume(), LONGEST_UNTIL_READY);
       if (mine !== attempt) return;
     } catch (error) {
       if (mine !== attempt) return;
@@ -255,7 +278,7 @@ async function startDictating(place, box) {
         box.say(answer.text ? mine.then : NOTHING);
         return;
       }
-      if (answer !== null) words = answer.trouble === "slow" ? OTHERS : NO_ANSWER;
+      if (answer !== null) words = answer.trouble === "slow" ? TOO_SLOW : NO_ANSWER;
     } catch (error) {
       if (kept !== mine) return;
       words = whyNotWritten(error);

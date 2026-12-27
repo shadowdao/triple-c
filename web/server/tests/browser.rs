@@ -7,8 +7,9 @@ use std::time::Duration;
 use axum::http::{Method, StatusCode};
 use serde_json::json;
 use triple_c_web::routes::router;
-use triple_c_web::voice::speak::SpeakTiming;
 use triple_c_web::AppState;
+use triple_c_web::systems::SystemId;
+use triple_c_web::voice::speak::SpeakTiming;
 use uuid::Uuid;
 
 mod common;
@@ -18,8 +19,10 @@ use common::creation::{Site, NO_IMAGE};
 use common::elevenlabs::{self, ElevenLabs};
 use common::notes::{add_team, add_team_note, id_of, Agent};
 use common::provider::Provider;
-use common::proxmox::FIRST;
+use common::proxmox::{FIRST, STORAGE};
 use common::rebuild::{in_use, set_image, WORK};
+use common::restore::{both, bytes, write, DISKS, SINCE, THEN};
+use common::snapshots::{failed, goes_back, taken};
 use common::stt::Stt;
 use common::terminals::ANY;
 
@@ -84,7 +87,15 @@ in_a_browser! {
     closing_and_deleting_a_platform_ask_first
     an_admin_sees_what_a_platform_has_and_needs
     an_admin_says_what_users_may_have
+    the_number_of_snapshots_is_set_without_a_mouse_on_a_small_screen
     an_admin_stops_deletes_and_forgets_systems
+    the_page_says_what_a_snapshot_is_not
+    only_the_newest_can_be_gone_back_to
+    at_the_limit_the_page_says_so
+    a_broken_one_can_only_be_deleted
+    loading_anew_in_the_middle_shows_the_step
+    a_system_with_snapshots_says_what_becomes_of_them
+    an_admin_is_told_of_a_lock_that_was_left
     who_is_no_admin_is_told_so
     the_admin_page_asks_no_more_than_it_has_to
     a_platform_with_a_range_is_made_as_it_was_entered
@@ -309,6 +320,8 @@ dictating! {
     the_microphone_goes_off_on_every_way_out
     what_is_being_written_down_ends_with_the_terminal
     a_permission_that_comes_late_records_nothing
+    no_microphone_is_on_before_the_page_can_use_it
+    an_answer_for_a_recording_that_was_given_up_is_not_used
     a_recording_survives_a_failure
     a_refusal_has_its_words_while_much_is_sent
     silence_is_not_sent
@@ -377,6 +390,102 @@ async fn a_snapshot_keeps_a_system_from_being_rebuilt() {
         async |site| site.proxmox.take_snapshot(FIRST, "before"),
     )
     .await;
+}
+
+/// The same with a system called `box` that is ready.
+async fn browse_with_a_system(
+    name: &'static str,
+    before: impl AsyncFnOnce(&Site, SystemId),
+) -> Site {
+    let site = Site::with(|_| {}, |timing| timing.look = Duration::from_millis(20)).await;
+    let system = site.created("box").await;
+    before(&site, system).await;
+    browse_on(&site, name).await;
+    site
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a browser: run web/e2e/page/run.sh"]
+async fn a_snapshot_from_the_first_click_to_going_back() {
+    let name = "a_snapshot_from_the_first_click_to_going_back";
+    let site = browse_with_a_system(name, async |site, _| {
+        write(site, THEN);
+        // It is seen being taken, until the script has a secret with this name.
+        site.proxmox.hold_next_task();
+        let (proxmox, pool) = (site.proxmox.clone(), site.pool().clone());
+        tokio::spawn(async move {
+            let query = "SELECT EXISTS (SELECT 1 FROM secrets WHERE name = 'Go on')";
+            let has_come = async || sqlx::query_scalar(query).fetch_one(&pool).await;
+            // The row is there before Proxmox is asked.
+            let is_asked = || {
+                let calls = proxmox.calls();
+                calls
+                    .iter()
+                    .any(|call| call.contains("/snapshot description="))
+            };
+            while !matches!(has_come().await, Ok(true)) || !is_asked() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            proxmox.let_task_go();
+        });
+        // Somebody works on until it is switched off.
+        site.proxmox.on_first(
+            |call| call.contains("/status/shutdown"),
+            |proxmox, _| {
+                for slot in DISKS {
+                    let volume = proxmox.volume(FIRST, slot).unwrap();
+                    proxmox.write(&volume, SINCE);
+                }
+            },
+        );
+    })
+    .await;
+    assert_eq!(bytes(&site), both(THEN));
+    assert!(site.proxmox.is_running(FIRST));
+    site.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a browser: run web/e2e/page/run.sh"]
+async fn after_a_cut_it_can_go_back_again() {
+    let name = "after_a_cut_it_can_go_back_again";
+    let site = browse_with_a_system(name, async |site, system| {
+        write(site, THEN);
+        let id = taken(site, system).await;
+        write(site, SINCE);
+        site.proxmox.cut_next_task_after(1);
+        failed(goes_back(site, system, id).await);
+        site.proxmox.unlock(FIRST);
+        assert_ne!(bytes(site), both(THEN));
+    })
+    .await;
+    assert_eq!(bytes(&site), both(THEN));
+    site.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a browser: run web/e2e/page/run.sh"]
+async fn an_error_stays_until_the_next_try() {
+    let full = async |site: &Site, _| site.proxmox.set_free(STORAGE, 5, 100);
+    let site = browse_with_a_system("an_error_stays_until_the_next_try", full).await;
+    site.finish().await;
+}
+
+macro_rules! with_a_system_in_a_browser {
+    ($($name:ident)*) => {$(
+        #[tokio::test(flavor = "multi_thread")]
+        #[ignore = "needs a browser: run web/e2e/page/run.sh"]
+        async fn $name() {
+            let site = browse_with_a_system(stringify!($name), async |_, _| {}).await;
+            site.finish().await;
+        }
+    )*};
+}
+
+with_a_system_in_a_browser! {
+    the_name_of_a_snapshot_is_only_text
+    snapshots_need_no_mouse_and_fit_a_small_screen
+    an_admin_sees_snapshots_and_deletes_them
 }
 
 /// The same with agents at work in terminals that are there already.

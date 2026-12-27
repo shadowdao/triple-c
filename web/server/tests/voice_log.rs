@@ -19,6 +19,11 @@ const SOUND: &[u8] = b"Mauersegler-Rufe";
 
 #[tokio::test]
 async fn what_was_said_is_nowhere() {
+    // Nobody's: a proxy from the environment would get each recording, and no text would
+    // come back below.
+    for name in ["HTTP_PROXY", "http_proxy", "ALL_PROXY"] {
+        std::env::set_var(name, "http://127.0.0.1:1");
+    }
     let log = Log::capture(Level::TRACE);
     let pool = common::test_db().await;
     let stt = Stt::start().await;

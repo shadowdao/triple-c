@@ -6,7 +6,8 @@ use axum::http::{header, Response};
 use hyper::ext::ReasonPhrase;
 use serde_json::json;
 use tracing::Level;
-use triple_c_web::proxmox::{ApiToken, Expected, Marks, NotOurs, Proxmox, PveError};
+use triple_c_web::proxmox::{ApiToken, Expected, Force, Marks, NotOurs, Proxmox, PveError, Upid};
+use triple_c_web::snapshots::SnapshotId;
 use triple_c_web::systems::SystemId;
 use uuid::Uuid;
 use zeroize::Zeroizing;
@@ -81,6 +82,35 @@ async fn the_token_is_in_no_text() {
     texts.push(format!("{owned:?}"));
     proxmox.start(&owned).await.unwrap();
     until(|| fake.is_running(8200)).await;
+
+    // What is asked and done about snapshots.
+    let snapshot = SnapshotId(Uuid::new_v4()).name();
+    let task = Upid::new("UPID:node1:0001:0002:0003:qmrollback:8200:tcw@pve!web:").unwrap();
+    for status in [200, 400, 403, 500] {
+        fake.answer(move |seen| repeat(seen, status, |text| text.into()));
+        let errors = [
+            NotOurs::from(proxmox.snapshots(&owned).await.unwrap_err()),
+            proxmox.can_snapshot(&owned).await.unwrap_err().into(),
+            proxmox.settings(&owned).await.unwrap_err().into(),
+            proxmox
+                .settings_of(&owned, &snapshot)
+                .await
+                .unwrap_err()
+                .into(),
+            proxmox
+                .task_if_known(&node(), &task)
+                .await
+                .unwrap_err()
+                .into(),
+            proxmox.take_snapshot(&owned, &snapshot).await.unwrap_err(),
+            proxmox.roll_back(&owned, &snapshot).await.unwrap_err(),
+            proxmox
+                .drop_snapshot(&owned, &snapshot, Force::NeverComplete)
+                .await
+                .unwrap_err(),
+        ];
+        texts.push(format!("{errors:?}"));
+    }
 
     // Every kind of failure, in several ways of writing.
     let written: [fn(&str) -> String; 5] = [

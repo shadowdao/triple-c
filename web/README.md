@@ -3,8 +3,9 @@
 A multi-user version of Triple-C that runs in a browser. It is being built in stages. So far there
 is sign-in through your identity provider, users, teams, stored secrets, an activity log, and
 terminals on systems that connect to the service with the [connector](connector/README.md). It
-creates, starts, stops, [rebuilds](#rebuild-a-system) and deletes systems as VMs on Proxmox. `/` is
-the sign-in page, and `/terminal` has your systems: creating and managing them, and their terminals.
+creates, starts, stops, [rebuilds](#rebuild-a-system) and deletes systems as VMs on Proxmox, and
+takes them back to a [snapshot](#snapshots). `/` is the sign-in page, and `/terminal` has your
+systems: creating and managing them, and their terminals.
 Your [variables and secrets](#variables-and-secrets) are there too, and the
 [notes](#shared-memory) that your agents keep for each other. `/admin` is for admins. All of it, and
 the rest, is in the JSON API under `/api/`.
@@ -20,6 +21,7 @@ no TLS of its own and writes no files.
 - [Systems on Proxmox](#systems-on-proxmox)
 - [Terminals](#terminals)
 - [Rebuild a system](#rebuild-a-system)
+- [Snapshots](#snapshots)
 - [Reverse proxy](#reverse-proxy)
 - [Set up web ports](#set-up-web-ports)
 - [Private certificate authority](#private-certificate-authority)
@@ -102,7 +104,8 @@ The database password is set when the database is first created. Changing the tw
 not change it in the database.
 
 To update: [back up the database](#backups), get the new source, then
-`docker compose up -d --build`. With an image of your own for a
+`docker compose up -d --build`. The first version with [snapshots](#snapshots) needs one more right
+in Proxmox for them. With an image of your own for a
 [private certificate authority](#private-certificate-authority), that is not enough: follow the
 steps there instead. With [TLS to the proxy](#tls-with-two-certificates), first compare
 `compose.tls.yml` with the new example: new versions of its HAProxy come only that way. Sessions
@@ -690,7 +693,8 @@ all, without showing them. Ask the team first: its members can export them.
 **Going back to a version without shared memory** needs the [backup](#backups) from before the update. To keep the
 rest, stop the service, and in the database run
 `DROP TABLE note_versions, notes, terminal_credentials; DELETE FROM _sqlx_migrations WHERE version = 19;`. Then
-all notes are lost, so let people export them first. That works only while no later migration was applied.
+all notes are lost, so let people export them first. That works only while no later migration was applied: take
+back all that came after it first, in the order under "To go back to an older version" in [Backups](#backups).
 
 ### Block a user
 
@@ -861,6 +865,45 @@ That answers what the token may do, and with `works_until` how long. For the res
 For Terraform and OpenTofu there is [a provider](terraform/README.md), which manages teams, limits and shared
 backends.
 
+### A snapshot that was cut off
+
+If the node dies while Proxmox takes or deletes a snapshot, the VM stays locked. The owner reads that an
+administrator may have to unlock it first, and can delete the snapshot only after that. Look in Proxmox whether
+a task of the VM is still running, also a backup. If there is none, and the VM shows the lock `snapshot` or
+`snapshot-delete`, run on the node:
+
+```sh
+qm unlock VMID
+```
+
+Then the owner deletes the snapshot on the page once more. If that fails again and leaves the VM locked again,
+the service does not know for certain that the snapshot was never complete. Then unlock the VM and remove it on
+the node, with the name that `qm listsnapshot VMID` shows; it begins with `tcw`:
+
+```sh
+qm delsnapshot VMID NAME --force
+```
+
+After that the owner deletes it on the page, which only removes it from the list. **`--force` removes the snapshot from
+Proxmox's list also if a disk still has it**, and then nobody else will remove it there. Look on the node, and remove
+what has that NAME:
+
+| Storage | Shows it | Removes it |
+|---|---|---|
+| ZFS | `zfs list -t snapshot \| grep vm-VMID-` | `zfs destroy POOL/vm-VMID-disk-N@NAME` |
+| LVM-thin | `lvs \| grep snap_vm-VMID-` | `lvremove VG/snap_vm-VMID-disk-N_NAME` |
+| Ceph RBD | `rbd snap ls POOL/vm-VMID-disk-N` | `rbd snap rm POOL/vm-VMID-disk-N@NAME` |
+| qcow2, with the VM off | `qemu-img snapshot -l FILE` | `qemu-img snapshot -d NAME FILE` |
+
+On Ceph, only if `rbd snap ls` shows the snapshot as protected, first run `rbd snap unprotect` with the same name:
+for others it fails. For a cluster outside of Proxmox both commands also need `-m MONITORS -n client.USER --keyring
+/etc/pve/priv/ceph/STORAGE.keyring`.
+
+On ZFS one that is left keeps the system from going back to an older one.
+
+A system that was cut off while it went **back** to a snapshot, with the lock `rollback`, is another case: see
+[A system between two moments](#a-system-between-two-moments).
+
 ### Forget a system that cannot be deleted
 
 The service removes a VM only if it is certain that it is the system's: in the platform's pool, with
@@ -931,9 +974,11 @@ So much for all systems of a user together, unless an admin says otherwise:
 | `max_cores` | 8 | systems that run, or are to |
 | `max_memory_mib` | 16384 | the same |
 | `max_data_gib` | 200 | the data disks of all, also of those that are stopped or failed |
+| `max_snapshots` | 2, from 0 to 10 | the snapshots of each system, for itself |
 | `sizes` | `null`: all | which sizes can be chosen for a new system |
 
-A lower limit stops nothing: it refuses the next system, or the next start. What a creation that
+A lower limit stops nothing: it refuses the next system, start or snapshot. Snapshots do not count toward
+`max_data_gib`, but [need room](#room-and-storage). What a creation that
 failed left behind counts as running until its VM was seen to be off or gone. A size that is kept
 from somebody is not on their list; systems that have it already go on as before.
 
@@ -958,7 +1003,13 @@ If somebody else has changed the limits since you opened the page, it saves noth
 *Remove* says what they are now before it removes them. It looks just before it saves or removes: of two
 admins who do that at the same moment, the later one still wins.
 
-The same with `tcw` from above. All fields have to be there. `/api/sizes` lists the sizes with their IDs.
+The same with `tcw` from above. All fields have to be there, except `max_snapshots`. `/api/sizes` lists the
+sizes with their IDs.
+
+If `max_snapshots` is left out, it stays as it is. For a group without limits of its own it is then the number
+for everybody. For a user without limits of their own it is the number that holds for them, also by a group;
+but if an API token sets it that may not read `users`, it is the number for everybody, whether or not the user is in a
+group. Otherwise the token could find out which group that is. With such a token, send the number.
 
 ```sh
 tcw "$TCW_URL/api/limits"
@@ -1057,7 +1108,8 @@ Then, on the page:
    never shown again. The page empties the field when it sends the token: if the service refuses
    something, enter it anew. Do not let the browser keep it as a password, should it offer that.
 2. The service looks at Proxmox at once, changes nothing there, and says what is wrong. Put that right
-   and press **Check**, until there are no errors, and read the warnings.
+   and press **Check**, until there are no errors, and read the warnings. One of them is that the token
+   lacks `VM.Snapshot`: then there are no [snapshots](#snapshots), and everything else works.
 3. Add **sizes**, which users choose from. A size cannot be changed, only deleted and added anew;
    systems that have it stay as they are.
 4. **Open to users.** Read [what must be so before](#before-anybody-but-you-gets-a-system).
@@ -1178,7 +1230,8 @@ be removed. How much each user may have, and a platform in all, is under
 | Stop and start, or a restart of the VM | kept | kept | lost |
 | The service or the proxy restarts, a connection is lost | kept | kept | kept |
 | [Rebuild](#rebuild-a-system) | kept | **lost** | lost |
-| Delete | **lost** | **lost** | lost |
+| Going back to a [snapshot](#snapshots) | **as they were then** | as they were then | lost |
+| Delete, also its snapshots | **lost** | **lost** | lost |
 
 **Systems do not start by themselves after their node restarts**, such as after a power cut: they show
 as stopped, and their owners start them. The service decides what runs, so that the limits hold. Do
@@ -1192,6 +1245,7 @@ system's, with no disks but its own; if not, see
 **The service makes no backups of systems.** Their files are on the VMs' disks in Proxmox, and not in
 the service's database. Include the VMs in a backup job of Proxmox if they matter, by the pool, so that
 new ones are in it. While a VM is backed up it is locked, and whatever is asked of it waits.
+A [snapshot](#snapshots) is no backup: it is on the same storage, and gone with the system.
 
 ## Terminals
 
@@ -1356,7 +1410,9 @@ as "a message was not sent to a terminal", without their text.
 **Going back to a version without the box** needs the [backup](#backups) from before the update. To keep the rest, stop
 the service, and in the database run
 `DROP TABLE preferences; DELETE FROM _sqlx_migrations WHERE description = 'preferences';`. Then it is lost who
-had the box open, and nothing else. That works only while no later migration was applied.
+had the box open, and nothing else. No version without the box knows
+what came after it, as [dictation](#dictation) and [snapshots](#backups): take that back first, in the order under
+"To go back to an older version" in [Backups](#backups).
 
 ### Dictation
 
@@ -1380,33 +1436,41 @@ too. There is no key and no bill.
    after the other files that stand there.
 2. In your `compose.yml`, `mem_limit` of `web` has to be `2560m`: see "Memory" under [Terminals](#terminals), also for what a machine
    with 4 GB can carry. With less, leave dictation off.
-3. Run `docker compose up -d --build`. **The first start fetches the model** from Hugging Face, half a gigabyte for `small`: a
-   minute or much longer. Later starts take seconds.
+3. Run `docker compose up -d --build`. **This fetches the model** from Hugging Face into the image, half a gigabyte for `small`: a
+   minute or much longer. The container itself fetches nothing, and starts in seconds.
 4. **Allow it.** At first nobody can dictate. On `/admin`, under **Voice**, an admin allows it for everybody, or first for one group.
    What is set for a group counts for its members instead of what is set for everybody. If somebody is in several groups that
    have a rule, off wins. It is asked for each recording. Changes are in the activity log; dictating is not.
 
-**Which model** is chosen with `TCW_WHISPER_MODEL` in `.env`. Measured with 4 processors of a busy machine, with
-recordings of people who read aloud:
+**Which model** is chosen with `TCW_WHISPER_MODEL` in `.env`. After a change run `docker compose up -d --build` again. Measured on
+a fast, busy machine, with recordings of people who read aloud; a small server can take twice as long or more:
 
-| Model | 12 s of speech | 2 minutes | Memory at most | To fetch |
-|---|---|---|---|---|
-| `base` | 1 to 2 s | 6 to 7 s | 0.5 GB | 0.15 GB |
-| `small` | 2 to 4 s | 23 to 43 s | 1.1 GB | 0.5 GB |
-| `turbo` | 6 s | 64 s | 1.7 GB | 1.6 GB |
+| Model | 12 s of speech, 1 processor | 2 minutes, 1 processor | 2 minutes, 2 processors | Memory at most | To fetch |
+|---|---|---|---|---|---|
+| `base` | 2 s | 15 s | 5 s | 0.5 GB | 0.15 GB |
+| `small` | 5 to 7 s | 29 s | 24 s | 1.1 GB | 0.5 GB |
+| `turbo` | 12 to 13 s | 57 s | 38 s | 1.7 GB | 1.6 GB |
 
 - `small` is the default. All know about 99 languages. For other languages than English `turbo` makes fewer errors, and
   needs `mem_limit: 3g`. `base` is quick, and often wrong.
-- With 2 processors it takes about twice as long. Change `cpus` in the file if you have others.
+- It uses one processor. `TCW_DICTATION_CPUS=2` in `.env` gives it more: a whole number, and not more than the machine has, or Docker does
+  not start it. While others want the processors, such as the terminals, they come first, and dictation takes longer.
 - The container works on one recording at a time. Up to 4 people can be there at once and 8 more wait, each for 30 seconds
-  at most. All of it may take 115 seconds: whoever is over that reads that others are dictating, and can try again.
+  at most: whoever gets no place reads that others are dictating. All of it may take 115 seconds: whoever is over that reads that
+  it took too long, and can try again. If that happens to somebody who is alone, take a smaller model or more processors.
+- Noise and many voices at once give little or no text: what only repeats itself is left out, and nothing is tried twice.
+  When somebody leaves, the work for them ends within half a minute of sound, and no work goes on for much longer than 2 minutes.
 - `WHISPER_PINNED` in the file takes only the models that this version was made with, and compares their files. If one is another, the container
   does not start, and its log says which.
 
 **Who reaches the container can use it**: it has no password. In the example that is the service, and the machine that Docker
 runs on; not the database, and no other machine. It can stand elsewhere, with `TCW_DICTATION_URL` in the environment of `web`: then recordings go there
-unencrypted unless it has `https`, and a firewall has to let only the service through. After the first start it needs no way to the
-internet: `internal: true` under `voice` takes that away, and has to go when you choose another model.
+unencrypted unless it has `https`, and a firewall has to let only the service through.
+
+**It has no way to the internet**: `internal: true` under `voice` in the file takes it away. Without that, onnxruntime, the part that looks
+for speech, would tell Microsoft that it is used, though nothing of what was said. This version switches that off in the image too. **Images from
+before it do not**: if you run one elsewhere, set `ORT_DISABLE_TELEMETRY=1` in its environment, or build it again. The desktop app does
+not use that part.
 
 **A proxy must not collect the answer.** It begins when the recording has arrived, and has a blank every 15 seconds until the text is there. nginx does as
 the service asks it. For another one, switch buffering of answers off for `/api/voice/transcriptions`, and let it take a request of
@@ -1418,7 +1482,8 @@ the service asks it. For another one, switch buffering of answers off for `/api/
 **Going back to a version without dictation** needs the [backup](#backups) from before the update. To keep the rest, stop
 the service, and in the database run
 `DROP TABLE voice_rules; ALTER TABLE preferences DROP COLUMN dictation_language; DELETE FROM _sqlx_migrations WHERE description = 'dictation';`.
-Then it is lost who may dictate and which language each has chosen, and nothing else. That works only while no later migration was applied.
+Then it is lost who may dictate and which language each has chosen, and nothing else. That works only while no later version has changed the
+database. [Snapshots](#backups) and the box stay: the version before dictation has them.
 
 ### Reading aloud
 
@@ -1451,7 +1516,7 @@ The answer comes from the system when somebody asks for it: a hook writes up to 
 **Going back to a version without reading aloud** needs the [backup](#backups) from before the update. To keep the rest, stop
 the service, and in the database run
 `ALTER TABLE voice_rules DROP COLUMN reading; ALTER TABLE preferences DROP COLUMN speak, DROP COLUMN speaks_on; DELETE FROM _sqlx_migrations WHERE description = 'reading';`.
-Then it is lost who may not have answers read and what each has chosen for it. That works only while no later migration was applied.
+Then it is lost who may not have answers read and what each has chosen for it. That works only while no later version has changed the database.
 
 #### Voices of ElevenLabs
 
@@ -1481,7 +1546,7 @@ If a voice service fails in the middle of an answer, the page says why and offer
 **Going back to a version without voice services** needs the [backup](#backups) from before the update. To keep the rest, stop
 the service, and in the database run
 `DROP TABLE voice_use, voice_services; ALTER TABLE voice_rules DROP COLUMN service_voices, DROP COLUMN services, DROP COLUMN speak_characters; ALTER TABLE preferences DROP COLUMN told; UPDATE preferences SET speak = speak - 'service'; DELETE FROM _sqlx_migrations WHERE description = 'voice services';`.
-Then the keys, the counts and who may use them are lost. That works only while no later migration was applied.
+Then the keys, the counts and who may use them are lost. That works only while no later version has changed the database.
 
 ### How the Claude terminals are doing
 
@@ -1733,7 +1798,8 @@ why. `POST` there with `{"port": 3000}` gives one, and
 **Going back to a version without web ports** needs the [backup](#backups) from before the update. To keep the
 rest, stop the service, and in the database run
 `DROP TABLE port_sessions, port_codes, ports; DELETE FROM _sqlx_migrations WHERE version = 20;`. Then all
-addresses are lost, and nothing else. That works only while no later migration was applied.
+addresses are lost, and nothing else. That works only while no later migration was applied: take back
+all that came after it first, in the order under "To go back to an older version" in [Backups](#backups).
 
 ## Rebuild a system
 
@@ -1764,8 +1830,9 @@ does not come up, the one from before is put back and started, and the system's 
 What the new one did to the home folder or the workspace by then stays. A system that was stopped runs
 afterwards, so there must be room for it on its platform; one whose creation failed cannot be rebuilt.
 
-**A system whose VM has a snapshot is not rebuilt**, and nothing is changed: Proxmox keeps every
-disk that a snapshot has. An administrator removes the snapshot in Proxmox first.
+**A system whose VM has a [snapshot](#snapshots) is not rebuilt**, and nothing is changed: Proxmox keeps
+every disk that a snapshot has. Delete its snapshots on the page first. One that somebody took in Proxmox
+an administrator removes there.
 
 The disk with the machine that is not used any more is destroyed after the rebuild, while the system
 is in use. If Proxmox refuses that, the system is not affected and can be rebuilt again. The service
@@ -1792,6 +1859,120 @@ If the error says that **an administrator has to look at it**, a disk of the VM 
 service left it, or the VM is out of its reach. The service changes nothing then, looks again every
 minute, and goes on by itself once that is put right. If the VM is gone from Proxmox, bring it back
 from a backup with the same number.
+
+## Snapshots
+
+A snapshot keeps a system as it is at one moment, both of its disks, and its owner can go back to it: before an update,
+or before an agent tries something bold. It takes seconds, and the system runs on.
+
+**After an update from a version without snapshots**, run this once on a node of each Proxmox cluster, with the name of
+the role that the service's token has on the pool:
+
+```bash
+pveum role modify TripleCVMs --append 1 --privs "VM.Snapshot"
+```
+
+Until then nobody can take one, and **Admin > Platforms > Check** says so in a warning. Everything else works without it.
+
+### Take one, and go back
+
+The page has them with each system, under *Snapshots*. Only the owner can take one and go back to it. An admin sees how
+many there are and since when, without their names, and can delete them. There are at most
+[`max_snapshots`](#what-each-user-may-have) for each system.
+
+- **A snapshot is no backup.** It is on the same storage as the system. If that breaks, or the system is deleted, all of
+  its snapshots are gone too.
+- It is as if the plug had been pulled at that moment, after files were saved. File systems and databases can cope with
+  that. **If in doubt, stop the system first**, take the snapshot, and start it again.
+- What is in the memory is never kept: programs that run, and terminals.
+- **Going back loses everything since then**, on both disks, for good, and ends all terminals. To save something, copy it
+  away first. Single files cannot be fetched from a snapshot.
+- The snapshot stays, so one can go back to it again. Only the newest one can be gone back to: for an older one,
+  delete the newer ones first.
+- While there is a snapshot, the system [cannot be rebuilt](#rebuild-a-system). Delete it when it is no longer needed: it
+  also takes up more room every day.
+
+| | After going back |
+|---|---|
+| Files, installed packages, containers and volumes of Docker | of then |
+| **Security updates** | of then. The machine under the system installs its own by itself. **Install those of the system again**, with `sudo apt update && sudo apt upgrade` |
+| Claude's own sign-in | of then. If it has ended meanwhile, Claude asks for it again |
+| Passwords and tokens in files | of then: **what was deleted from a file since is there again** |
+| Chosen secrets, variables, access to git | of now: each new terminal gets them, and they are on no disk |
+| [Notes](#shared-memory), ports, limits, address | of now |
+| The clock | of now |
+
+A secret that must not come back has to be revoked where it was made, and the snapshots that have it be deleted.
+
+**After a break-in**: [disconnect](#rebuild-a-system) the system, go back to a snapshot from before it, delete all
+snapshots, and rebuild. The files are then those from before, and a system that was disconnected stays shut out until it is
+rebuilt. Revoke all secrets that were on it.
+
+### Room and storage
+
+- ZFS, LVM-thin, Ceph RBD, and a directory with qcow2 can take them. With a directory, the system may stand still for
+  a while and lose its connection, which comes back by itself.
+- **A directory with *Snapshots as Volume-Chain* is not supported.** Leave that off for the storage of systems. Snapshots
+  are other files then, and what is said here of qcow2 does not hold. If going back is cut off, a disk can be missing.
+- **A system can need up to `1 + max_snapshots` times its disks**: with 2 snapshots three times. A snapshot is almost empty at
+  first, and grows with everything that is changed or deleted since. Nobody can say how much one has.
+- None is taken if less than 10% of a storage is free. That does not keep the ones that are there from filling it, and **a
+  full storage stops the systems of everybody**. So watch it, and lower `max_snapshots` if need be: 0 allows no new
+  ones, and those that are there stay.
+- On ZFS without *Thin provision* each snapshot needs as much free room as the disk has content, or it is refused.
+- **Leave the disks of systems out of `sanoid`, `zfs-auto-snapshot` and the like.** Proxmox does not know those
+  snapshots. ZFS then refuses to go back, and only once the system was switched off; it is started again.
+- One that somebody takes in Proxmox belongs to nobody here. The service never deletes it, and while it is there the
+  system cannot be rebuilt, nor be taken back to an older one.
+- **No script on the node may remove locks by itself** (`qm unlock`). The service tells by the lock whether a disk was
+  touched. Without it, a system could be started whose disks are of two different moments.
+- [Backups](#backups) of the VMs are needed as before.
+
+### A system between two moments
+
+If the node dies while Proxmox takes a system back, or somebody ends that task, one disk may be of then and the other of
+now. Such a system is never started: that could destroy its files. It shows as failed, with "Going back was cut off".
+**Admin > All systems** has the VMID and the lock. In this order:
+
+1. **Look whether a task of this VM is still running**, at the VM under *Task History* and in the list of the node's
+   tasks: also a backup or a replication, whoever began it. If one is, wait for it. The service sees only its own tasks,
+   so it cannot tell.
+2. If none runs and the VM has the lock `rollback`, unlock it on the node:
+
+   ```sh
+   qm unlock VMID
+   ```
+
+   **From now on nobody may start the VM in Proxmox**, until the owner has gone back in the next step. The service does
+   not start it, but without the lock nothing in Proxmox keeps an administrator from it.
+
+3. **The owner goes back to the snapshot once more.** That takes back both disks, whatever they are now. Then the owner starts
+   the system. If this ends badly too, the reason is in the log of the service and in that of the task.
+
+**On LVM-thin** Proxmox removes a disk and makes it anew from the snapshot. If it was cut off in between, the disk is
+missing, and going back fails with `lvremove … error`. See which of the two is missing (`qm config VMID`, `lvs`), make it as
+Proxmox would have, and do the three steps again. NAME is that of the snapshot in `qm listsnapshot VMID`:
+
+```sh
+lvcreate -kn -n VOLUME -s VG/snap_VOLUME_NAME
+```
+
+If nobody can go back, the owner can only delete the system. **There is one last way**, for an admin who has looked at
+both disks and seen that they are of the same moment, both of then or both of now. While nothing is being done with the
+system, and with its id from `/api/admin/systems`:
+
+```sh
+docker compose exec -T db psql -U tcw -d tcw <<'SQL'
+UPDATE machines SET restore_unfinished = false
+WHERE system_id = '00000000-0000-0000-0000-000000000000';
+SQL
+```
+
+Then the owner starts it. **This is wrong, and can destroy files at the next start,**
+
+- if one disk is of then and the other of now,
+- if it is only believed that nothing was touched, or
+- if the VM is still locked.
 
 ## Reverse proxy
 
@@ -2512,6 +2693,46 @@ line get the older source and run `docker compose up -d --build`. The older imag
 it does not start on a database that the newer version has changed. What was saved since the backup is
 lost. The newer version can be started on the restored database at any time, and changes it again.
 
+**If you go back by more than one of the ways in this file**, take the newest first: voice services, reading aloud,
+dictation, snapshots, the box, web ports, shared memory, settings. The numbers of their migrations are not in that order. Each older version starts only
+once all that it does not know is taken back.
+
+**To go back to the version from before snapshots**, no backup is needed, as long as no later version has
+changed the database, or what it changed is taken back, as [for voice services, reading
+aloud](#reading-aloud) and [dictation](#dictation). First delete all
+snapshots on the page, and wait until that is done: the older version cannot, and does not rebuild systems that have some. Then stop the service (`docker compose stop web`), and
+save this as `before-snapshots.sql`:
+
+```sql
+BEGIN;
+DO $$ BEGIN
+    IF EXISTS (SELECT FROM snapshots)
+        OR EXISTS (SELECT FROM machines WHERE restore_unfinished)
+        OR EXISTS (SELECT FROM jobs WHERE state = 'waiting'
+                   AND kind IN ('snapshot', 'restore', 'drop_snapshot'))
+    THEN RAISE EXCEPTION 'there are still snapshots, or work on them: finish that first';
+    END IF;
+END $$;
+DELETE FROM jobs WHERE kind IN ('snapshot', 'restore', 'drop_snapshot');
+ALTER TABLE jobs DROP CONSTRAINT jobs_kind_check;
+ALTER TABLE jobs ADD CONSTRAINT jobs_kind_check
+    CHECK (kind IN ('create', 'start', 'stop', 'rebuild', 'delete', 'setup'));
+ALTER TABLE machines DROP COLUMN restore_unfinished, DROP COLUMN seen_lock;
+ALTER TABLE limits DROP COLUMN max_snapshots;
+ALTER TABLE group_limits DROP COLUMN max_snapshots;
+DROP TABLE snapshots;
+DELETE FROM _sqlx_migrations WHERE version = 21;
+COMMIT;
+```
+
+```sh
+docker compose exec -T db psql -v ON_ERROR_STOP=1 -U tcw -d tcw < before-snapshots.sql
+```
+
+If a snapshot, a system that did not come back whole, or unfinished work is there, it says so and changes
+nothing. After it, get the older source and run `docker compose up -d --build`. The right `VM.Snapshot` may
+stay. How many snapshots were allowed is forgotten.
+
 **Never run a second service on a copy of the database**, such as to try out a backup while the first
 one runs. Both would believe that the same VMs are theirs: each starts, stops and deletes them, and both
 give the same VMIDs and addresses to new ones. To look into a backup, restore it into a database without
@@ -2529,6 +2750,14 @@ a service, or run the service where it cannot reach Proxmox.
 - **Systems rebuilt since the backup** cannot connect, and their VMs have another system disk than the
   database says. The service changes nothing on a VM with disks that it does not know, so their files
   have to be saved in Proxmox, from the disk `scsi1`.
+- **Snapshots taken since the backup** are in Proxmox and not on the page. The service leaves them alone, and
+  while they are there the system cannot be rebuilt, nor go back to an older one. Remove them in Proxmox. Those deleted
+  since are on the page again, and go from there with the next thing that is done with them.
+- **Systems that went back to a snapshot since the backup** are as they are in Proxmox. One that was
+  [between two moments](#a-system-between-two-moments) at the time of the backup is taken for that still: go back again.
+  One that has been so only since then the database **does not know** about. So look in Proxmox for VMs with the
+  lock `rollback`. Before you unlock one, set the mark that keeps it from being started, with the command from there
+  and `restore_unfinished = true`.
 - Blocks, limits, secrets and platforms are as they were then. Set again what has changed.
 - Devices for [notifications](#an-app-and-notifications) that were removed since the backup are back. Most of
   those browsers have given up their address, and the push service refuses it. To be sure, run
