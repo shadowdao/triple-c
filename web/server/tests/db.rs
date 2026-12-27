@@ -914,7 +914,13 @@ async fn emergencies_change_nothing_that_was_set_and_can_be_taken_back() {
     run(
         "INSERT INTO update_windows (id, days, starts, minutes, zone)
              VALUES (gen_random_uuid(), 127, '03:00', 120, 'UTC');
-         UPDATE update_windows SET at_start = true",
+         UPDATE update_windows SET at_start = true;
+         INSERT INTO users (id, issuer, subject) VALUES (gen_random_uuid(), 'i', 's');
+         INSERT INTO systems (id, owner_id, name)
+             SELECT gen_random_uuid(), u.id, n FROM users u, unnest(ARRAY['one', 'two']) n;
+         INSERT INTO system_updates (system_id, failure, failed_at)
+             SELECT id, CASE name WHEN 'one' THEN 'workspace' ELSE 'no_network' END, now()
+             FROM systems",
     )
     .await;
     let of_all = "SELECT string_agg(concat_ws('|', days, starts, minutes, at_start), ';')
@@ -924,6 +930,12 @@ async fn emergencies_change_nothing_that_was_set_and_can_be_taken_back() {
     for _ in 0..2 {
         sqlx::migrate!().run(&pool).await.unwrap();
         assert_eq!(of_all().await.unwrap(), "127|03:00:00|120|f");
+        // One that has failed waits its days to the end, and one that had no network does not.
+        let paused = "SELECT count(*), count(*) FILTER (WHERE paused_by = 'workspace'
+                          AND paused_at = failed_at AND paused_at IS NOT NULL)
+                      FROM system_updates WHERE paused_by IS NOT NULL";
+        let paused = sqlx::query_as::<_, (i64, i64)>(paused).fetch_one(&pool);
+        assert_eq!(paused.await.unwrap(), (1, 1));
         run(
             "INSERT INTO emergencies (id, reason, for_all, created_label, starts_at)
                  VALUES (gen_random_uuid(), 'why', true, 'a', now())",

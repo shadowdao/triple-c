@@ -244,7 +244,7 @@ async fn an_enforced_one_wins() {
     for (enforced, own, starts, at_start, from) in [
         (false, None, "03:00", true, From::Everybody),
         (true, None, "03:00", true, From::Enforced),
-        (false, Some(&own), "13:00", false, From::Own),
+        (false, Some(&own), "13:00", true, From::Own),
         (true, Some(&own), "03:00", true, From::Enforced),
     ] {
         let rule = which(&row("03:00", enforced, true).await, own);

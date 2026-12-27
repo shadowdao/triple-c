@@ -15,7 +15,7 @@ mod common;
 
 use common::creation::Site;
 use common::jobs::ended;
-use common::kit::Stage;
+use common::kit::{Stage, Trouble};
 use common::machine::{soon, until};
 use common::managed::{asks, done, is_waiting, until_it_waits, Does};
 use common::proxmox::How;
@@ -423,7 +423,7 @@ async fn what_cannot_be_installed_is_not_tried_each_night() {
     }
     // Or it was long ago.
     let set = "UPDATE system_updates SET facts = jsonb_set(facts, '{vm,waiting}', to_jsonb(1)),
-                   failed_at = now() - interval '8 days'";
+                   paused_at = now() - interval '8 days'";
     run(&site, set).await;
     assert_eq!(begun(&site).await.len(), 1);
     site.finish().await;
@@ -507,6 +507,11 @@ async fn the_last_ones_go_first_and_two_at_a_time() {
     until(|| site.state().hub.connected().len() == 10).await;
     site.setup.fake.tmux().kit.waits(1);
     opens(&site).await;
+    // Or it is not about the order.
+    let asked = "SELECT count(*) FROM system_updates WHERE facts IS NOT NULL";
+    let asked = sqlx::query_scalar::<_, i64>(asked).fetch_one(site.pool());
+    let connected = site.state().hub.connected().len();
+    assert_eq!((asked.await.unwrap(), connected), (10, 10));
     let last = TimeDelta::hours(7 * 24 - 4);
     for system in &systems[..3] {
         put_off_for(&site, *system, last).await;
@@ -630,7 +635,7 @@ async fn are_lost_in_windows(site: &Site, systems: &[SystemId]) {
     for system in systems {
         a_night_passes(site).await;
         // Only this one has something to do, and what has failed before was long ago.
-        let set = "UPDATE system_updates SET failed_at = failed_at - interval '8 days', facts =
+        let set = "UPDATE system_updates SET paused_at = paused_at - interval '8 days', facts =
                        jsonb_set(facts, '{vm,waiting}', to_jsonb((system_id = $1)::int))";
         let set = sqlx::query(set).bind(system);
         set.execute(site.pool()).await.unwrap();
@@ -826,14 +831,14 @@ async fn what_fails_again_and_again_ends_no_terminals() {
             a_night_passes(&site).await;
             assert_eq!(begun(&site).await, [], "{failure:?}");
         }
-        let failed_at = known(&site, system).await.failed_at.unwrap();
+        let paused_at = known(&site, system).await.paused_at.unwrap();
         for shown in [
             page(&site, system).await,
             site.admin.get("/api/admin/updates").await.json()["systems"][0].clone(),
         ] {
             assert_eq!(shown["pause"]["unless_new"], false, "{failure:?}");
             let next = shown["next_window"].as_str().unwrap();
-            let next = next.parse::<DateTime<Utc>>().unwrap() - failed_at;
+            let next = next.parse::<DateTime<Utc>>().unwrap() - paused_at;
             // The window is two hours long and began 25 minutes ago.
             let week = TimeDelta::days(7);
             assert!(
@@ -841,12 +846,127 @@ async fn what_fails_again_and_again_ends_no_terminals() {
                 "{failure:?}: {next}"
             );
         }
-        let long_ago = "UPDATE system_updates SET failed_at = now() - interval '8 days'";
+        let long_ago = "UPDATE system_updates SET paused_at = now() - interval '8 days'";
         run(&site, long_ago).await;
         assert_eq!(page(&site, system).await["pause"], Value::Null);
         assert_eq!(begun(&site).await.len(), 1, "{failure:?}");
         site.finish().await;
     }
+}
+
+/// Other failures come and go in these days, and say nothing about the one that counts.
+#[tokio::test]
+async fn a_pause_outlives_other_failures_and_ends_with_an_update_that_works() {
+    let (site, system) = tonight().await;
+    plays(&site, &[&[Stage::Ended("failed", None)]]);
+    assert_eq!(begun(&site).await.len(), 1);
+    failed(to_the_end(&site, system).await);
+    let paused_at = known(&site, system).await.paused_at;
+    assert!(paused_at.is_some());
+
+    // Docker is away when it is looked at, and there again the next time.
+    site.setup.fake.tmux().kit.trouble = [("check", Trouble::Code(96))].into();
+    for failure in [Some(Failure::NoDocker), None] {
+        let long_ago = "UPDATE system_updates SET checked_at = now() - interval '2 days'";
+        run(&site, long_ago).await;
+        // It does not remember that it asked in vain a moment ago.
+        let mut state = site.state().clone();
+        state.looks = Default::default();
+        look::once(&state).await.unwrap();
+        assert_eq!(known(&site, system).await.failure, failure);
+    }
+    // Ann tries it, and there is no network.
+    site.setup.fake.tmux().kit.prepare_failed = Some("no_network");
+    failed(updated(&site, system).await);
+    let now = known(&site, system).await;
+    assert_eq!(
+        (now.failure, now.paused_by, now.paused_at),
+        (Some(Failure::NoNetwork), Some(Failure::Failed), paused_at)
+    );
+    a_night_passes(&site).await;
+    assert_eq!(begun(&site).await, []);
+
+    {
+        let mut tmux = site.setup.fake.tmux();
+        tmux.kit.prepare_failed = None;
+        tmux.kit.run = None;
+    }
+    plays(&site, &[]);
+    assert_eq!(updated(&site, system).await, done());
+    let now = known(&site, system).await;
+    assert_eq!(
+        (now.failure, now.paused_by, now.paused_at),
+        (None, None, None)
+    );
+    site.finish().await;
+}
+
+/// Or an admin reads the time of another system.
+#[tokio::test]
+async fn each_system_has_its_own_next_time_in_the_list() {
+    let (site, first) = tonight().await;
+    let systems = some(&site, first, 2).await;
+    let pause =
+        "UPDATE system_updates SET paused_by = 'failed', paused_at = now() WHERE system_id = $1";
+    let pause = sqlx::query(pause).bind(systems[1]);
+    let paused = pause.execute(site.pool()).await.unwrap();
+    assert_eq!(paused.rows_affected(), 1);
+    let shown = async |system: SystemId| {
+        let list = site.admin.get("/api/admin/updates").await.json();
+        let mut list = list["systems"].as_array().unwrap().iter();
+        list.find(|one| one["id"] == json!(system.0))
+            .unwrap()
+            .clone()
+    };
+    let time = |one: &Value| {
+        let time = one["next_window"].as_str().unwrap();
+        time.parse::<DateTime<Utc>>().unwrap()
+    };
+    let (soon, later) = (shown(systems[0]).await, shown(systems[1]).await);
+    assert!(time(&later) - time(&soon) >= TimeDelta::days(5));
+    assert_eq!(soon["pause"], Value::Null);
+    assert_eq!(later["pause"]["unless_new"], false);
+    // As its owner reads it.
+    for (system, shown) in systems.iter().zip([soon, later]) {
+        let page = page(&site, *system).await;
+        assert_eq!(page["pause"], shown["pause"]);
+        assert_eq!(time(&page), time(&shown));
+    }
+
+    // Without a time there is nothing that pauses.
+    run(&site, "DELETE FROM update_windows").await;
+    for one in [shown(systems[1]).await, page(&site, systems[1]).await] {
+        assert_eq!(
+            (&one["next_window"], &one["pause"]),
+            (&Value::Null, &Value::Null)
+        );
+    }
+    site.finish().await;
+}
+
+/// The time that is said is one that is used: nothing begins in the last minutes of a turn.
+#[tokio::test]
+async fn the_next_turn_after_a_pause_can_be_used() {
+    let (site, _) = tonight().await;
+    let ann = site.setup.ann;
+    let rules = updates::rules::of(site.pool(), &[ann]).await.unwrap();
+    let now = updates::now(site.pool()).await.unwrap();
+    let next = async |until: Option<DateTime<Utc>>| {
+        let pause = until.map(|until| due::Pause {
+            until,
+            unless_new: false,
+        });
+        let next = due::next_turn(site.pool(), &rules[&ann], pause, now).await;
+        next.unwrap().unwrap()
+    };
+    // One is open now, for 90 more minutes, and there is one each day.
+    let tomorrow = next(None).await;
+    assert!(tomorrow.starts_at > now);
+    let open = next(Some(now + TimeDelta::minutes(5))).await;
+    assert!(open.starts_at < now && open.ends_at > now, "{open:?}");
+    let too_late = open.ends_at - TimeDelta::minutes(10);
+    assert_eq!(next(Some(too_late)).await.starts_at, tomorrow.starts_at);
+    site.finish().await;
 }
 
 /// Nothing was changed and nobody has lost anything, so there is no reason to wait a week.

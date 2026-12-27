@@ -2027,6 +2027,7 @@ What users chose is kept then, and counts again later, also if it was off meanwh
   also tried once something new has come; the workspace; an update that failed as a whole; a restart that did not happen; and
   a system that did not come back. **Security updates that come in these 7 days wait too**, except after single packages. The page and
   the list for admins say so, and name the time. *Update now* does not wait, and neither does an update [at a start](#at-a-start) or in an [emergency](#emergencies). A download that failed is tried again the next time.
+  Only an update that works, a rebuild, or going back to a snapshot ends these days earlier.
 - **If systems do not come back, it stops.** After 3 of one person on a platform nothing more is installed by itself in theirs
   there, until *Update now* has worked in one of them, also if there was nothing left to install. The page for admins names them. After systems of 3 different people, with none
   that came back in between, it stops for everybody on the platform. Look what happened, and then press *Let updates go on*.
@@ -3035,7 +3036,8 @@ DO $$ BEGIN
 END $$;
 DROP VIEW open_emergencies;
 DROP TABLE emergency_systems, emergencies;
-ALTER TABLE system_updates DROP COLUMN waits_since;
+ALTER TABLE system_updates DROP COLUMN waits_since, DROP COLUMN paused_by, DROP COLUMN paused_at;
+ALTER TABLE update_windows ALTER COLUMN at_start SET DEFAULT true;
 DELETE FROM _sqlx_migrations WHERE version = 30;
 COMMIT;
 ```

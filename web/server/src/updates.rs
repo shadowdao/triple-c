@@ -76,6 +76,18 @@ impl Failure {
         })
     }
 
+    /// Whether it has cost somebody something, and would do so again the next night.
+    fn pauses(self) -> bool {
+        matches!(
+            self,
+            Failure::Dpkg
+                | Failure::Failed
+                | Failure::Workspace
+                | Failure::NoRestart
+                | Failure::NotBack
+        )
+    }
+
     /// For somebody who has never looked after such a system.
     pub fn sentence(self) -> &'static str {
         match self {
@@ -123,8 +135,8 @@ impl Failure {
                  are they all in use. Stop it and start it again when it suits you."
             }
             Failure::NotBegun => {
-                "The update did not begin in time, so it was called off. Nothing was \
-                 installed. Try again in a few minutes."
+                "The updates could not be made ready, or installing did not begin in time. \
+                 Nothing was installed. Try again in a few minutes."
             }
             Failure::NotBack => {
                 "The system did not come back after an update, so it was switched off. Start it \
@@ -236,6 +248,9 @@ pub struct Known {
     pub updated_at: Option<DateTime<Utc>>,
     pub failure: Option<Failure>,
     pub failed_at: Option<DateTime<Utc>>,
+    /// The last one after which nothing is installed by itself for some days.
+    pub paused_by: Option<Failure>,
+    pub paused_at: Option<DateTime<Utc>>,
     pub terminals_ended: Option<i32>,
     pub put_off_since: Option<DateTime<Utc>>,
     pub last_turn_from: Option<DateTime<Utc>>,
@@ -245,7 +260,7 @@ pub struct Known {
 impl Known {
     /// For how long nothing is installed by itself after what has failed last.
     pub fn pause(&self, now: DateTime<Utc>) -> Option<due::Pause> {
-        due::Pause::after(self.facts.as_deref(), self.failure, self.failed_at, now)
+        due::Pause::after(self.facts.as_deref(), self.paused_by, self.paused_at, now)
     }
 }
 
@@ -262,7 +277,8 @@ pub enum StoppedFor {
 /// `None` if nobody has asked it yet.
 pub async fn known(db: impl PgExecutor<'_>, system: SystemId) -> Result<Option<Known>> {
     sqlx::query_as(
-        "SELECT facts, checked_at, updated_at, failure, failed_at, terminals_ended,
+        "SELECT facts, checked_at, updated_at, failure, failed_at, paused_by, paused_at,
+                terminals_ended,
                 put_off_since, last_turn_from, last_turn_until
          FROM system_updates WHERE system_id = $1",
     )
@@ -290,7 +306,9 @@ pub(crate) async fn save(db: &PgPool, system: SystemId, said: &Said, counts: boo
              last_turn_from = CASE WHEN $3 THEN NULL ELSE u.last_turn_from END,
              last_turn_until = CASE WHEN $3 THEN NULL ELSE u.last_turn_until END,
              failure = CASE WHEN $3 OR u.failure = $4 THEN NULL ELSE u.failure END,
-             failed_at = CASE WHEN $3 OR u.failure = $4 THEN NULL ELSE u.failed_at END",
+             failed_at = CASE WHEN $3 OR u.failure = $4 THEN NULL ELSE u.failed_at END,
+             paused_by = CASE WHEN $3 THEN NULL ELSE u.paused_by END,
+             paused_at = CASE WHEN $3 THEN NULL ELSE u.paused_at END",
     )
     .bind(system)
     .bind(Json(&facts))
@@ -334,20 +352,26 @@ pub(crate) async fn save_end(
 ) -> Result<()> {
     sqlx::query(
         "INSERT INTO system_updates AS u
-             (system_id, failure, failed_at, updated_at, terminals_ended)
+             (system_id, failure, failed_at, updated_at, terminals_ended, paused_by, paused_at)
          VALUES ($1, $2, CASE WHEN $2 IS NOT NULL THEN clock_timestamp() END,
-                 CASE WHEN $3 THEN clock_timestamp() END, $4)
+                 CASE WHEN $3 THEN clock_timestamp() END, $4,
+                 CASE WHEN $5 THEN $2 END, CASE WHEN $5 THEN clock_timestamp() END)
          ON CONFLICT (system_id) DO UPDATE SET
              failure = excluded.failure,
              failed_at = excluded.failed_at,
              updated_at = coalesce(excluded.updated_at, u.updated_at),
              put_off_since = NULL, last_turn_from = NULL, last_turn_until = NULL,
-             terminals_ended = excluded.terminals_ended",
+             terminals_ended = excluded.terminals_ended,
+             paused_by = CASE WHEN $5 OR $3 OR $2 IS NULL
+                 THEN excluded.paused_by ELSE u.paused_by END,
+             paused_at = CASE WHEN $5 OR $3 OR $2 IS NULL
+                 THEN excluded.paused_at ELSE u.paused_at END",
     )
     .bind(system)
     .bind(failure)
     .bind(counts)
     .bind(terminals_ended)
+    .bind(failure.is_some_and(Failure::pauses))
     .execute(db)
     .await
     .context("cannot save what came of an update")?;
@@ -584,7 +608,8 @@ pub async fn ask_update(
 pub(crate) async fn forget(tx: &mut Transaction<'_, Postgres>, system: SystemId) -> Result<()> {
     sqlx::query(
         "UPDATE system_updates SET facts = NULL, checked_at = NULL, updated_at = NULL,
-             failure = NULL, failed_at = NULL, terminals_ended = NULL WHERE system_id = $1",
+             failure = NULL, failed_at = NULL, terminals_ended = NULL,
+             paused_by = NULL, paused_at = NULL WHERE system_id = $1",
     )
     .bind(system)
     .execute(&mut **tx)

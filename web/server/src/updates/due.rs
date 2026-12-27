@@ -65,7 +65,8 @@ struct Row {
     platform: Uuid,
     facts: Option<Json<Facts>>,
     failure: Option<Failure>,
-    failed_at: Option<DateTime<Utc>>,
+    paused_by: Option<Failure>,
+    paused_at: Option<DateTime<Utc>>,
     put_off_since: Option<DateTime<Utc>>,
     last_turn_from: Option<DateTime<Utc>>,
     last_turn_until: Option<DateTime<Utc>>,
@@ -87,7 +88,7 @@ impl Row {
             return false;
         }
         let facts = Some(&**facts);
-        let pause = Pause::after(facts, self.failure, self.failed_at, self.now);
+        let pause = Pause::after(facts, self.paused_by, self.paused_at, self.now);
         pause.is_none()
     }
 }
@@ -106,11 +107,11 @@ impl Pause {
     /// `None` if there is none, or it is over.
     pub fn after(
         facts: Option<&Facts>,
-        failure: Option<Failure>,
-        failed_at: Option<DateTime<Utc>>,
+        paused_by: Option<Failure>,
+        paused_at: Option<DateTime<Utc>>,
         now: DateTime<Utc>,
     ) -> Option<Pause> {
-        let unless_new = match failure? {
+        let unless_new = match paused_by? {
             // What stayed old is known here, so it can be compared with what waits.
             Failure::Dpkg => {
                 let facts = facts?;
@@ -120,10 +121,9 @@ impl Pause {
                 is_the_same.then_some(true)?
             }
             // Here nobody can say whether something new would make a difference.
-            Failure::Workspace | Failure::Failed | Failure::NoRestart | Failure::NotBack => false,
-            _ => return None,
+            _ => false,
         };
-        let until = failed_at? + SAME_AGAIN;
+        let until = paused_at? + SAME_AGAIN;
         (until > now).then_some(Pause { until, unless_new })
     }
 }
@@ -209,7 +209,7 @@ async fn candidates(state: &AppState) -> Result<Vec<Row>> {
     }
     let rows: Vec<Row> = sqlx::query_as(
         "SELECT s.id AS system, s.owner_id AS owner, m.platform_id AS platform, u.facts,
-                u.failure, u.failed_at, u.put_off_since, u.last_turn_from, u.last_turn_until,
+                u.failure, u.paused_by, u.paused_at, u.put_off_since, u.last_turn_from, u.last_turn_until,
                 u.no_turn_at,
                 (SELECT max(created_at) FROM jobs j
                  WHERE j.system_id = s.id AND j.kind = 'update') AS tried_at,

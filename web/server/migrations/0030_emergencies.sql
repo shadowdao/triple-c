@@ -2,8 +2,15 @@
 -- connection after that. Null if nobody has to wait.
 ALTER TABLE system_updates ADD COLUMN waits_since timestamptz;
 
+-- The last failure after which nothing is installed by itself for some days. Others that come
+-- later, as that nobody answered, change `failure`, and not this.
+ALTER TABLE system_updates ADD COLUMN paused_by text, ADD COLUMN paused_at timestamptz;
+UPDATE system_updates SET paused_by = failure, paused_at = failed_at
+    WHERE failure IN ('dpkg', 'failed', 'workspace', 'no_restart', 'not_back');
+
 -- Whoever has set a time so far was not told that a start would wait for updates too.
 UPDATE update_windows SET at_start = false;
+ALTER TABLE update_windows ALTER COLUMN at_start SET DEFAULT false;
 
 -- What an admin has declared urgent: all updates, for everybody or for some systems.
 CREATE TABLE emergencies (

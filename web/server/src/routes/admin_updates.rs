@@ -65,7 +65,8 @@ pub async fn list(State(state): State<AppState>) -> Result<Json<Value>, ApiError
     let rows: Vec<Row> = sqlx::query_as(
         "SELECT m.system_id AS system, m.platform_id AS platform, m.image <> p.image AS is_image_old,
                 m.template_vmid <> p.template_vmid AS is_template_old, u.no_turn_at,
-                u.facts, u.checked_at, u.updated_at, u.failure, u.failed_at, u.terminals_ended,
+                u.facts, u.checked_at, u.updated_at, u.failure, u.failed_at, u.paused_by,
+                u.paused_at, u.terminals_ended,
                 u.put_off_since, u.last_turn_from, u.last_turn_until, u.lost_at IS NOT NULL AS is_lost
          FROM machines m JOIN platforms p ON p.id = m.platform_id
              LEFT JOIN system_updates u ON u.system_id = m.system_id",
