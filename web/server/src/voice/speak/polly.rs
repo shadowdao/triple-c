@@ -222,3 +222,32 @@ impl Clients {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use zeroize::Zeroizing;
+
+    use super::*;
+
+    #[test]
+    fn credentials_of_a_service_that_was_changed_or_deleted_do_not_stay_in_memory() {
+        let sts = Sts::new(None, None).unwrap();
+        let clients = Clients::new(Default::default(), sts.into(), None).unwrap();
+        let session = || {
+            Arc::new(Session {
+                id: "ASIAEXAMPLE".into(),
+                secret: Zeroizing::new("not-a-secret".into()),
+                token: Zeroizing::new("not-a-token".into()),
+                ends: Utc::now() + TimeDelta::hours(1),
+            })
+        };
+        let [gone, other] = [Uuid::new_v4(), Uuid::new_v4()];
+        let of_gone = session();
+        clients.access.lock().insert(gone, (1, of_gone.clone()));
+        clients.access.lock().insert(other, (1, session()));
+        clients.forget(gone);
+        let kept: Vec<Uuid> = clients.access.lock().keys().copied().collect();
+        assert_eq!(kept, [other]);
+        assert_eq!(Arc::strong_count(&of_gone), 1);
+    }
+}
