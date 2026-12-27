@@ -98,6 +98,8 @@ function addVersions(place, facts) {
   }
 }
 
+const WITH_SNAPSHOT = "With a snapshot you can go back to how the system is now, if something does not work after the update. It stays until you delete it, and takes up more room with time.";
+
 // `parts.system` is as it was seen last. Returns what shows them as they are.
 function addUpdates(place, path, parts) {
   const part = addPart(place, "Updates", [
@@ -131,7 +133,7 @@ function addUpdates(place, path, parts) {
     const send = () => changeAndLook("POST", `${path}/snapshots`, { label: "Before an update" });
     once(first, "Asking", problem, "No snapshot was taken", send).then(show);
   });
-  const about = added(part, "p", "With a snapshot you can go back to how the system is now, if something does not work after the update.", "hint");
+  const about = added(part, "p", "", "hint");
   const problem = addProblem(part);
   const more = added(part, "details", "", "more");
   added(more, "summary", "Versions");
@@ -159,7 +161,8 @@ function addUpdates(place, path, parts) {
     more.hidden = !updates.facts;
     showVersions(updates.facts);
     setText(failed, failure && !job ? `${failure.text} (${moment(failure.at)})` : "");
-    const ended = updated_at && terminals_ended ? ` ${terminals_ended === 1 ? "1 terminal" : `${terminals_ended} terminals`} ended for the last update.` : "";
+    // Also if nothing was installed in the end: they are gone all the same.
+    const ended = terminals_ended ? ` ${terminals_ended === 1 ? "1 terminal" : `${terminals_ended} terminals`} ended for the last update.` : "";
     const times = [
       checked_at && `The system was last asked ${ageOf(checked_at)}, and this is what it says.`,
       updated_at && `It was last known to be up to date on ${moment(updated_at)}.`,
@@ -176,9 +179,11 @@ function addUpdates(place, path, parts) {
     actions.hidden = Boolean(job);
     // One that is disabled would lose the focus.
     now.ariaDisabled = whyNot ? "true" : null;
-    const canTake = Boolean(system.snapshots) && whyNoMore(system) === "" && !whyNot;
-    first.hidden = !canTake || Boolean(job);
-    about.hidden = first.hidden;
+    const isPossible = Boolean(system.snapshots) && !whyNot && !job;
+    const noMore = isPossible ? whyNoMore(system) : "";
+    first.hidden = !isPossible || noMore !== "";
+    about.hidden = !isPossible;
+    setText(about, noMore ? `There can be no snapshot before the update. ${noMore}` : WITH_SNAPSHOT);
     if (focused && (actions.hidden || document.activeElement.hidden)) element("title").focus();
   };
   return show;
@@ -191,7 +196,7 @@ function askToUpdate(path, { name }, terminals) {
   confirmFirst({
     title: `Update ${name} now?`,
     texts: [
-      names.length > 0 ? ending : terminals ? "No terminal is open. Whatever else runs in the system ends." : "All its terminals end, with what runs in them.",
+      names.length > 0 ? `${ending} Whatever else runs in the system ends too, such as servers and containers.` : terminals ? "No terminal is open. Whatever else runs in the system ends." : "All its terminals end, with what runs in them.",
       "They end once all is downloaded. Then the updates are installed, and the system starts anew. This takes about two to three minutes, longer with many updates, and the system cannot be used meanwhile.",
       "Once installing has begun it is not interrupted. It goes on if you close this page.",
       "Your files are kept.",

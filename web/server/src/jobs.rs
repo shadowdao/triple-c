@@ -357,6 +357,49 @@ pub(crate) async fn end_early(
     Ok(())
 }
 
+/// The same for the update that this system has, whatever step it is at, if it has one. Says
+/// whether somebody was running it at that moment.
+pub(crate) async fn end_update(
+    tx: &mut Transaction<'_, Postgres>,
+    system: SystemId,
+    reason: &str,
+) -> Result<Option<(Job, bool)>> {
+    let context = "cannot end an update";
+    // From here on whoever runs it has to wait, and then finds that it is not theirs.
+    let row: Option<Row> = sqlx::query_as(
+        "SELECT *, 0::float8 AS step_age FROM jobs
+         WHERE system_id = $1 AND kind = 'update' AND state = 'waiting' FOR UPDATE",
+    )
+    .bind(system)
+    .fetch_optional(&mut **tx)
+    .await
+    .context(context)?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let is_held = row.lease.is_some();
+    let job = row.job();
+    end_early(tx, &job, reason).await?;
+    Ok(Some((job, is_held)))
+}
+
+/// Lets nobody begin this job before that.
+pub(crate) async fn not_before(
+    tx: &mut Transaction<'_, Postgres>,
+    job: JobId,
+    wait: Duration,
+) -> Result<()> {
+    sqlx::query(
+        "UPDATE jobs SET not_before = clock_timestamp() + make_interval(secs => $2) WHERE id = $1",
+    )
+    .bind(job)
+    .bind(wait.as_secs_f64())
+    .execute(&mut **tx)
+    .await
+    .context("cannot let a job wait")?;
+    Ok(())
+}
+
 /// Whether the system has a job, or had one that finished after `since` by the
 /// database's clock: then nothing that was seen of it since is certain.
 pub async fn was_busy(

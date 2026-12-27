@@ -2280,7 +2280,7 @@ const TESTS = {
     const now = button(part, "Update now");
     await now.click();
     const question = dialog(page);
-    for (const text of ["This terminal ends, with what runs in it: work.", "it is not interrupted", "Your files are kept."]) {
+    for (const text of ["This terminal ends, with what runs in it: work. Whatever else runs in the system ends too, such as servers and containers.", "it is not interrupted", "Your files are kept."]) {
       await reads(question, text);
     }
     await isWithin(page, "the question", "dialog");
@@ -2330,11 +2330,49 @@ const TESTS = {
       [{ is_up_to_date: false, waiting: 0, needs_restart: true }, "some programs still run in their old version"],
       [{ is_up_to_date: true, waiting: 0, kept_back: 3, held: 1 }, "Up to date", "3 updates are given out by Ubuntu bit by bit", "1 update is left out"],
       [{ failure: { kind: "no_room", text: "There is <b>no</b> room.", at } }, "There is <b>no</b> room."],
+      // They are gone, though nothing was installed.
+      [{ failure: { kind: "not_begun", text: "It did not begin.", at }, terminals_ended: 2 }, "It did not begin.", "2 terminals ended for the last update."],
     ]) {
       says(updates);
       await look();
       for (const text of texts) await reads(part, text);
     }
+    // Whether there can be a snapshot first.
+    const first = button(part, "Snapshot first");
+    await reads(part, "It stays until you delete it");
+    check(await first.isVisible(), "there can be no snapshot first");
+    const one = { id: "00000000-0000-0000-0000-000000000001", state: "ready", label: null, created_at: at };
+    for (const [snapshots, text] of [
+      [{ max: 1, snapshots: [one] }, "There can be no snapshot before the update. It has 1 of 1 snapshots. Delete one to take another."],
+      [{ max: 0, snapshots: [] }, "There can be no snapshot before the update. An administrator has set that your systems have no snapshots."],
+    ]) {
+      says({}, { snapshots });
+      await look();
+      await reads(part, text);
+      check(!(await first.isVisible()), "a snapshot is offered that cannot be taken");
+    }
+    // It is off by the time that the terminals are known.
+    says({});
+    await look();
+    await until("it can be updated", async () => (await button(part, "Update now").getAttribute("aria-disabled")) !== "true");
+    const usual = way.meddle;
+    let go;
+    const isKnown = new Promise((done) => (go = done));
+    way.meddle = (asked) => (asked.method === "GET" && asked.path === `/api/systems/${id}/terminals` ? async (body) => (await isKnown, body) : usual(asked));
+    await button(part, "Update now").click();
+    await until("the terminals are asked for", () => count(way, "GET", `/api/systems/${id}/terminals`) > 0);
+    const slow = way.meddle;
+    says({}, { state: "stopped", connected: false });
+    const isOff = way.meddle;
+    way.meddle = (asked) => (asked.path === `/api/systems/${id}/terminals` ? slow(asked) : isOff(asked));
+    await look();
+    await reads(part, "It is off.");
+    go();
+    await pause(500);
+    check((await dialog(page).count()) === 0, "it asks about one that is off by now");
+    says({}, { state: "failed", is_between: true });
+    await look();
+    await reads(part, "Going back to a snapshot was cut off. Go back again first.");
     says({}, { state: "stopped", connected: false });
     await look();
     await reads(part, "It is off. Start it first, then update it.");
@@ -2550,6 +2588,41 @@ const TESTS = {
     await reads(main, "Up to date: there is nothing to install.");
     check(String(sent()) === "false,false,true", `it was sent: ${sent()}`);
     check((await dialog(page).count()) === 0, "a question is left");
+  },
+
+  async an_admin_need_not_wait_for_an_update(world) {
+    const { way, api } = world;
+    const [{ id }] = await api("GET", "/api/systems");
+    const path = `/api/admin/systems/${id}`;
+    const page = await openAsAdmin(world, "#all-systems");
+    await isIn(page, "Being updated");
+    const which = "box of ann@example.com";
+    await button(page, `Delete ${which}`).click();
+    await reads(dialog(page), "Updates are being installed in it. The deletion does not wait for that.");
+    await button(dialog(page), "Cancel").click();
+    const stop = button(page, `Stop ${which}`);
+    await stop.focus();
+    await page.keyboard.press("Enter");
+    for (const text of ["in the middle of an update?", "The system may not start again.", "only a rebuild helps, which keeps its files"]) await reads(dialog(page), text);
+    await isWithin(page, "the question", "dialog");
+    await isRead(page);
+    check(count(way, "POST", `${path}/stop`) === 0, "it was sent before anybody said so");
+    await button(dialog(page), "Stop it").click();
+    await isIn(page, "Stopped");
+    check(bodies(way, "POST", `${path}/stop`)[0].even_if_updating === true, "it does not say that it knows");
+    // The same for the deletion, which nobody carries out here.
+    way.meddle = (asked) => {
+      if (asked.method === "GET" && asked.path === "/api/admin/systems") return (body) => body.replace('"stopped"', '"updating"');
+      return asked.method === "DELETE" && asked.path === path ? { status: 409, body: { error: { code: "conflict", message: "not here" } } } : undefined;
+    };
+    await button(page, "Refresh").click();
+    await isIn(page, "Being updated");
+    await button(page, `Delete ${which}`).click();
+    await dialog(page).getByRole("textbox").fill("box");
+    await button(dialog(page), "Delete for good").click();
+    await until("it is sent", () => count(way, "DELETE", path) === 1);
+    const [{ name, even_if_updating }] = bodies(way, "DELETE", path);
+    check(name === "box" && even_if_updating === true, "it does not say that it knows");
   },
 
   async what_waits_on_all_systems_is_said_in_words(world) {

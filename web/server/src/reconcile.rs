@@ -25,7 +25,7 @@ use uuid::Uuid;
 use crate::activity::{self, Actor, Entry, Outcome};
 use crate::error::ApiError;
 use crate::jobs::{self, JobKind};
-use crate::machines::{self, power, set_up, Machine, Power};
+use crate::machines::{self, power, set_up, update, Machine, Power};
 use crate::platforms::{self, Platform};
 use crate::proxmox::{self, Listed, NodeName, Number, Proxmox, PveError, Vmid};
 use crate::systems::{self, System, SystemId};
@@ -492,7 +492,9 @@ async fn stop_blocked(state: &AppState) -> Result<()> {
              -- A set-up is no reason to wait: see `set_up::is_for`.
              AND NOT EXISTS (SELECT 1 FROM jobs j
                  WHERE j.system_id = s.id AND j.state = 'waiting'
-                     AND j.kind <> 'setup' AND j.step <> $3)
+                     AND j.kind <> 'setup' AND j.step <> $3
+                     -- Whoever is blocked could make one last for hours.
+                     AND j.kind <> 'update')
              AND (failed.count = 0 OR failed.last <= now() - make_interval(secs =>
                  least($1 * 2::float8 ^ least(failed.count - 1, 30), $2)))",
     )
@@ -544,6 +546,7 @@ async fn stop(state: &AppState, system: &System) -> Result<(), ApiError> {
         system,
         service(),
         json!({ "reason": "its owner is blocked" }),
+        true,
     )
     .await?;
     tx.commit().await.context("cannot stop a system")?;
@@ -551,16 +554,25 @@ async fn stop(state: &AppState, system: &System) -> Result<(), ApiError> {
     Ok(())
 }
 
-/// Adds the job and its entry, ahead of a set-up that waits. The caller has
-/// locked the system.
+/// Adds the job and its entry, ahead of a set-up that waits, and also of an update if
+/// `even_if_updating`. The caller has locked the system.
 pub(crate) async fn request_stop(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     system: &System,
     actor: Actor,
-    detail: serde_json::Value,
+    mut detail: serde_json::Value,
+    even_if_updating: bool,
 ) -> Result<(), ApiError> {
     set_up::go_ahead(tx, system.id).await?;
-    jobs::enqueue(tx, system.id, JobKind::Stop, json!({}), actor.clone()).await?;
+    let wait = match even_if_updating {
+        true => update::interrupt(tx, system.id, "the system is stopped").await?,
+        false => None,
+    };
+    let job = jobs::enqueue(tx, system.id, JobKind::Stop, json!({}), actor.clone()).await?;
+    if let Some(wait) = wait {
+        jobs::not_before(tx, job, wait).await?;
+        detail["update_interrupted"] = true.into();
+    }
     let entry = Entry {
         actor,
         action: "stop_system",

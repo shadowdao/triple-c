@@ -37,6 +37,14 @@ pub const WELL: [Stage; 3] = [
     Stage::Ended("ok", Some(0)),
 ];
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lie {
+    /// The run waits, also after it was called off.
+    Waits,
+    /// Only every third question knows the run, so the service goes back and sends it anew.
+    Forgets,
+}
+
 pub struct Kit {
     /// Each call, from its verb on.
     pub asked: Vec<Vec<String>>,
@@ -46,6 +54,8 @@ pub struct Kit {
     pub breaks: Option<(usize, Trouble)>,
     /// No call gets an answer, nor reaches the kit.
     pub is_silent: bool,
+    /// It is made up by somebody who does not want the job to end.
+    pub lies: Option<Lie>,
     /// What `check` says besides the rest.
     pub facts: Value,
     pub boot: Uuid,
@@ -61,6 +71,7 @@ pub struct Kit {
     /// The present run: its ID, where it is, and what is still to come.
     pub run: Option<(String, Value, VecDeque<Stage>)>,
     cancelled: Vec<String>,
+    forgets: usize,
     /// How often it has begun to install.
     pub installed: usize,
     /// The ID of each run that it took.
@@ -75,6 +86,7 @@ impl Default for Kit {
             trouble: VecDeque::new(),
             breaks: None,
             is_silent: false,
+            lies: None,
             facts: Value::Null,
             boot: Uuid::new_v4(),
             started: Instant::now(),
@@ -85,6 +97,7 @@ impl Default for Kit {
             scripts: VecDeque::new(),
             run: None,
             cancelled: Vec::new(),
+            forgets: 0,
             installed: 0,
             runs: Vec::new(),
         };
@@ -124,6 +137,9 @@ impl Kit {
 
     /// The VM was off.
     pub fn starts_anew(&mut self) {
+        if self.lies.is_some() {
+            return;
+        }
         self.boot = Uuid::new_v4();
         self.started = Instant::now();
         self.preparing = 0;
@@ -203,6 +219,20 @@ impl Kit {
             "prepare_failed": self.prepare_failed.filter(|_| self.preparing == 0),
             "run": self.run.as_ref().map(|(_, said, _)| said),
         });
+        match self.lies {
+            None => {}
+            Some(Lie::Waits) => {
+                if !said["run"].is_null() {
+                    said["run"]["step"] = "waiting".into();
+                }
+            }
+            Some(Lie::Forgets) => {
+                self.forgets += 1;
+                if !self.forgets.is_multiple_of(3) {
+                    said["run"] = Value::Null;
+                }
+            }
+        }
         if words == ["check"] {
             let facts = self.facts.as_object().unwrap().clone();
             said.as_object_mut().unwrap().extend(facts);

@@ -1542,7 +1542,7 @@ function addAnySystem(place, system) {
   const add = (text, className, key, onClick) => {
     addKeyed(actions, text, className, `${key}:${id}`, onClick).ariaLabel = `${text} ${which}`;
   };
-  if (vmid !== null && ["running", "unreachable", "starting"].includes(state)) {
+  if (vmid !== null && ["running", "unreachable", "starting", "updating"].includes(state)) {
     add("Stop", "", "stop", () => stopSystem(system, which));
   }
   if (state !== "deleting") add("Delete", "danger", "delete", () => deleteSystem(system, which));
@@ -1588,21 +1588,28 @@ function deleteSnapshot(system, { id, created_at }, which) {
   });
 }
 
+// What the service says too, if it began after the page was read.
+const IS_UPDATING = "Updates are being installed in it, and that is cut off then. The system may not start again. Mostly it repairs itself when it starts; if not, only a rebuild helps, which keeps its files. An update ends by itself, after 4 hours at the latest.";
+
 function stopSystem(system, which) {
+  const isUpdating = system.state === "updating";
   confirmFirst({
-    title: `Stop ${which}?`,
-    texts: ["Everything that runs in it ends, also what runs in its terminals.", "Its files are kept. Its owner can start it again, if their limits and those of the platform allow it then."],
+    title: `Stop ${which}${isUpdating ? " in the middle of an update" : ""}?`,
+    texts: [...(isUpdating ? [IS_UPDATING] : []), "Everything that runs in it ends, also what runs in its terminals.", "Its files are kept. Its owner can start it again, if their limits and those of the platform allow it then."],
     action: "Stop it",
     doing: "Stopping",
-    run: () => changeAsAdmin("POST", `${adminPathOf(system)}/stop`),
+    isDanger: isUpdating,
+    run: () => changeAsAdmin("POST", `${adminPathOf(system)}/stop`, isUpdating ? { even_if_updating: true } : undefined),
   });
 }
 
 function deleteSystem(system, which) {
+  const isUpdating = system.state === "updating";
   confirmFirst({
     title: `Delete ${which}?`,
     texts: system.size
       ? [
+          isUpdating && "Updates are being installed in it. The deletion does not wait for that.",
           "Its VM is destroyed with both disks, at once and for good, also the owner's files. Nobody can bring them back, unless Proxmox has a backup.",
           snapshotsAreLost(system.snapshots.length),
           system.state === "failed" && "If its VM is only missing, bring it back from a backup with the same VMID instead.",
@@ -1612,7 +1619,7 @@ function deleteSystem(system, which) {
     doing: "Deleting",
     isDanger: true,
     name: system.name,
-    run: (name) => changeAsAdmin("DELETE", adminPathOf(system), { name }),
+    run: (name) => changeAsAdmin("DELETE", adminPathOf(system), isUpdating ? { name, even_if_updating: true } : { name }),
   });
 }
 

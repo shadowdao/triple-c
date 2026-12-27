@@ -604,6 +604,7 @@ async fn the_admin_page_has_its_scripts_and_nothing_inline() {
         "/settings.js",
         "/variables.js",
         "/memory.js",
+        "/updates.js",
         "/admin.js",
     ];
     assert_eq!(page.matches("<script").count(), scripts.len());

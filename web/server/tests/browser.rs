@@ -408,6 +408,25 @@ async fn an_update_from_the_first_click_to_the_end() {
     site.finish().await;
 }
 
+/// It installs, and would for a long time.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a browser: run web/e2e/page/run.sh"]
+async fn an_admin_need_not_wait_for_an_update() {
+    let name = "an_admin_need_not_wait_for_an_update";
+    let mut site = Site::with(|_| {}, |timing| timing.look = Duration::from_millis(20)).await;
+    site.setup.state.update_timing = quick();
+    let system = site.created("box").await;
+    until(|| site.state().hub.is_connected(system)).await;
+    site.setup.fake.tmux().kit.waits(12);
+    plays(&site, &[&[Stage::Installing]]);
+    common::updates::asks_to_update(&site, system).await;
+    let worker = site.worker();
+    common::updates::until_waits_for(&site, system, "wait", "the installation").await;
+    worker.stop().await;
+    browse_on(&site, name).await;
+    site.finish().await;
+}
+
 /// Somebody is in the middle of something, in a terminal whose name says something.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs a browser: run web/e2e/page/run.sh"]

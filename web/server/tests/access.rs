@@ -182,6 +182,7 @@ async fn fixture_for(
                 }
                 "/api/systems/{id}/settings" => json!({ "settings": settings() }),
                 "/api/admin/systems/{id}/update" => json!({ "even_if_in_use": true }),
+                "/api/admin/systems/{id}/stop" => json!({ "even_if_updating": true }),
                 // What deleting and forgetting it ask for, and nobody else looks at.
                 _ => json!({ "name": name }),
             };
@@ -504,6 +505,7 @@ fn settings() -> Value {
 fn body_for(method: &Method, path: &str) -> Value {
     match (method.as_str(), path) {
         ("PUT", "/api/users/{id}/blocked") => json!({ "blocked": true }),
+        ("POST", "/api/admin/systems/{id}/stop") => json!({}),
         ("POST", "/api/me/devices") => json!({
             "subscription": common::push::Device::new("https://updates.push.services.mozilla.com/x")
                 .subscription(),

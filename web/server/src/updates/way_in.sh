@@ -5,6 +5,8 @@ unset DOCKER_HOST DOCKER_CONTEXT DOCKER_CONFIG DOCKER_TLS_VERIFY DOCKER_CERT_PAT
 command -v docker > /dev/null && [ -S /var/run/docker.sock ] || exit 96
 own=$(mktemp -d) || exit 1
 trap 'rm -rf "$own"' EXIT
+# `timeout` ends it with a signal, and then the shell does not do that by itself.
+trap 'exit 143' HUP INT TERM
 mkdir "$own/config" || exit 1
 ask() { docker --config "$own/config" -H unix:///var/run/docker.sock "$@" < /dev/null; }
 image=$(ask container inspect -f '{{.Image}}' workspace 2> "$own/said") || {

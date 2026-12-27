@@ -48,7 +48,14 @@ pub enum Failure {
     NoRestart,
     NotBegun,
     NotBack,
+    /// An admin did not wait for the end.
+    Stopped,
+    /// Its VM is no longer in Proxmox.
+    Gone,
 }
+
+const DPKG: &str = "Some updates could not be installed. The system can be used. Try again; if it \
+                    does not work then either, a rebuild brings a new system and keeps your files.";
 
 impl Failure {
     /// `None` if it went well.
@@ -76,7 +83,7 @@ impl Failure {
             }
             Failure::NoAnswer => {
                 "The system did not answer when it was asked about its updates. Nothing was \
-                 changed. Try again in a few minutes."
+                 installed. Try again in a few minutes."
             }
             Failure::NoNetwork => {
                 "The updates could not be downloaded. The system may have no internet \
@@ -96,7 +103,7 @@ impl Failure {
                 "One of the places that the system gets its software from does not answer. All \
                  the others were used."
             }
-            Failure::Dpkg => "Some updates could not be installed. The system can be used.",
+            Failure::Dpkg => DPKG,
             Failure::CutOff => {
                 "The update was cut off, and the system has repaired itself. Update it once \
                  more to be sure that all is there."
@@ -114,11 +121,22 @@ impl Failure {
                  are they all in use. Stop it and start it again when it suits you."
             }
             Failure::NotBegun => {
-                "The update did not begin in time, so it was called off. Nothing was changed. \
-                 Try again in a few minutes."
+                "The update did not begin in time, so it was called off. Nothing was \
+                 installed. Try again in a few minutes."
             }
             Failure::NotBack => {
-                "The system did not come back after an update. A rebuild keeps your files."
+                "The system did not come back after an update, so it was switched off. Start it \
+                 again. If that does not help, a rebuild brings a new system and keeps your files."
+            }
+            Failure::Stopped => {
+                "The system was stopped while updates were being installed. When it starts, it \
+                 repairs itself, which can take some minutes. If it does not start, a rebuild \
+                 brings a new system and keeps your files."
+            }
+            Failure::Gone => {
+                "The system's machine is no longer in Proxmox, so it was not updated. Ask an \
+                 administrator: they may have a backup of it. Without one, only deleting the \
+                 system is left."
             }
         }
     }
@@ -128,11 +146,9 @@ impl Failure {
     /// [`Self::sentence`], with how many packages stayed old, if that is known.
     pub fn with_number(self, stayed: Option<u32>) -> String {
         match (self, stayed) {
-            (Failure::Dpkg, Some(1)) => {
-                "One update could not be installed. The system can be used.".into()
-            }
+            (Failure::Dpkg, Some(1)) => DPKG.replacen("Some updates", "One update", 1),
             (Failure::Dpkg, Some(count @ 2..)) => {
-                format!("{count} updates could not be installed. The system can be used.")
+                DPKG.replacen("Some updates", &format!("{count} updates"), 1)
             }
             _ => self.sentence().into(),
         }

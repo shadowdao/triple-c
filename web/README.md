@@ -721,7 +721,8 @@ tcw "$TCW_URL/api/users"
 End the user's sessions, or block them. Blocking also ends their sessions, disconnects their systems
 and shuts down the VMs that this service made for them. Their agents get no more [notes](#shared-memory), at
 once, also on a system that runs on. Their own notes are kept, and nobody can read them in the meantime; what they published
-stays with the team. The VMs' disks are kept. Once the user is
+stays with the team. The VMs' disks are kept. **If updates are being installed in one, they are cut off**, and
+[it may not start again](#if-an-update-does-not-end) without a rebuild. Once the user is
 unblocked, those VMs stay off until the user starts them again; systems that were enrolled by hand
 connect again by themselves:
 
@@ -1727,7 +1728,8 @@ was known last, and when that was.
 
 **An update ends all terminals**, and the machine starts anew if something old would run on otherwise. Files are kept.
 It takes about two to three minutes, longer with many updates. All is downloaded before anything ends, and until then it
-can fail without any harm. Once installing has begun, nothing interrupts it, also no stop of the service.
+can fail without any harm. Once installing has begun, nothing interrupts it, also no stop of the service, except
+[an admin who does not wait](#if-an-update-does-not-end).
 
 **No snapshot is taken for it.** Whoever wants one presses *Snapshot first*, which is beside *Update now*.
 
@@ -1747,6 +1749,23 @@ and counts again later. Nobody can switch updates off.
   for admins says how many: choose a longer time then.
 - If 3 systems in a row on a platform do not come back, nothing more is installed there by itself. Look what happened, and
   then press *Let updates go on*. *Update now* works meanwhile.
+
+### If an update does not end
+
+It ends by itself, after 4 hours at the latest, whatever the system says. A system that gives no sign for 10 minutes, or is
+still installing after 90, is switched off and on once at Proxmox. Then it repairs itself and goes on. If that does not
+help either, it is switched off and stays off: its owner can start it again, or [rebuild](#rebuild-a-system) it. If its VM
+is no longer in Proxmox, the update ends at once, and the system can be deleted.
+
+An admin need not wait. *Stop* and *Delete* under **Admin > All systems** ask first and then go through, and so does
+[blocking its owner](#block-a-user), **which asks nothing**. What is being installed is cut off then. Mostly the system repairs
+itself when it starts. If it does not start, only a rebuild helps, which keeps its files. With `tcw`, a stop says that you
+know:
+
+```sh
+tcw -X POST "$TCW_URL/api/admin/systems/$TCW_SYSTEM/stop" -H 'content-type: application/json' \
+  -d '{"even_if_updating": true}'
+```
 
 ### What admins see
 
@@ -2608,6 +2627,9 @@ save this as `before-snapshots.sql`:
 ```sql
 BEGIN;
 DO $$ BEGIN
+    IF EXISTS (SELECT FROM _sqlx_migrations WHERE version = 23)
+    THEN RAISE EXCEPTION 'take back that of updates first, with before-updates.sql';
+    END IF;
     IF EXISTS (SELECT FROM snapshots)
         OR EXISTS (SELECT FROM machines WHERE restore_unfinished)
         OR EXISTS (SELECT FROM jobs WHERE state = 'waiting'

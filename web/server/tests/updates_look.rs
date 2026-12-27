@@ -428,6 +428,36 @@ esac
     write("said", "Cannot connect to the Docker daemon");
     assert_eq!(run(&script).0, 1);
     assert_eq!(run(&script.replace("docker.sock ]", "none ]")).0, 96);
+    // Docker gives no answer, and the call is ended from outside.
+    write("said", "");
+    write(
+        "bin/docker",
+        "#!/bin/sh\n: > \"$HOME/calls\"; exec sleep 60\n",
+    );
+    let mut slow = std::process::Command::new("timeout")
+        .args(["-k", "30", "60", "sh", "-c", &script, "triple-c-update"])
+        .env("HOME", &home)
+        .env("TMPDIR", &own)
+        .spawn()
+        .unwrap();
+    let _ = std::fs::remove_file(home.join("calls"));
+    let begun = std::time::Instant::now();
+    while std::fs::read_dir(&own).unwrap().count() == 0 {
+        assert!(begun.elapsed().as_secs() < 30, "it does not begin");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    // What `timeout` does itself when the time is up.
+    let pid = slow.id().to_string();
+    let ended = std::process::Command::new("sh")
+        .args(["-c", "kill -TERM \"$1\"", "sh", &pid])
+        .status();
+    assert!(ended.unwrap().success());
+    slow.wait().unwrap();
+    // The shell may be a moment behind.
+    while std::fs::read_dir(&own).unwrap().count() > 0 {
+        assert!(begun.elapsed().as_secs() < 60, "it left something");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
     std::fs::remove_dir_all(&home).unwrap();
 }
 

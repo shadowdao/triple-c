@@ -791,12 +791,15 @@ pub fn table() -> Vec<Route> {
             Access::Admin,
             get(systems::list_all),
         ),
-        route(
-            Method::POST,
-            "/api/admin/systems/{id}/stop",
-            Access::Admin,
-            post(systems::stop_any),
-        ),
+        Route {
+            body_limit: JSON_BODY,
+            ..route(
+                Method::POST,
+                "/api/admin/systems/{id}/stop",
+                Access::Admin,
+                post(systems::stop_any),
+            )
+        },
         Route {
             body_limit: JSON_BODY,
             ..route(

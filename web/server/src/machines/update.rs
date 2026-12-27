@@ -14,6 +14,10 @@
 //! The VM starts anew by itself, from inside. Only one that gives no sign for long is
 //! switched off and on at Proxmox, once. If Proxmox does not answer either, that proves
 //! nothing, and is waited for.
+//!
+//! **But whoever has root in the VM can make the kit say anything**, and must not keep the
+//! system from its owner and the admins. So all of it together has a limit by our own
+//! clock, [`WHOLE`], and an admin can interrupt it at any time: see [`interrupt`].
 
 use std::time::Duration;
 
@@ -21,15 +25,20 @@ use anyhow::Context;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
 
 use super::snapshot::BUSY;
-use super::work::{forget, internal, note, noted, waited, MachineWork, Off, Tried, Unused};
+use super::work::{
+    forget, internal, is_enough, note, noted, waited, MachineWork, Off, Tried, Unused,
+};
 use super::Machine;
 use crate::auth;
-use crate::jobs::{Job, Next, Phase, Running, StepError, To};
-use crate::proxmox::{Marks, Power};
+use crate::error::ApiError;
+use crate::jobs::{self, Job, JobKind, JobTiming, Next, Phase, Running, StepError, To};
+use crate::proxmox::{Marks, NotOurs, Power};
 use crate::snapshots::CUT_OFF;
+use crate::systems::SystemId;
 use crate::terminals;
 use crate::updates::facts::{Outcome, Run, Said, Step};
 use crate::updates::in_use::{self, Work};
@@ -73,8 +82,14 @@ const OFF: &str = "is_off";
 const SWITCHED: &str = "switched";
 /// What came of it, unless it went well: [`Failure`].
 const FAILURE: &str = "failure";
+/// How long the steps since [`RUN`] took that are over.
+const SPENT: &str = "spent";
 /// How many packages stayed old.
 const STAYED: &str = "stayed";
+/// The kit did not know the run when it was asked last.
+const UNKNOWN: &str = "unknown";
+/// How often in a row Proxmox had no such VM.
+const MISSING: &str = "missing";
 
 const fn minutes(minutes: u64) -> Duration {
     Duration::from_secs(60 * minutes)
@@ -90,6 +105,9 @@ const SILENT: Duration = minutes(10);
 const REPAIRS: Duration = minutes(40);
 const INSTALLS: Duration = minutes(90);
 const RESTARTS: Duration = minutes(30);
+/// From [`RUN`] on, whatever is answered: a slow update, one that was cut off and repaired
+/// itself, and the second run after that fit in.
+const WHOLE: Duration = minutes(4 * 60);
 /// How long after it was asked for a run may begin to install. By the VM's clock.
 const BEGINS_SECONDS: u32 = 5 * 60;
 /// When it is called off, if it says that it still waits.
@@ -156,10 +174,19 @@ pub(crate) fn progress(job: &Job) -> Value {
 /// Goes on with that step. What was waited for in this one is forgotten, or it would count
 /// when the job comes here again.
 fn go(job: &mut Running, step: &'static str) -> Tried {
+    if [RUN, WAIT, BACK].contains(&job.step.as_str()) {
+        let spent = whole(job);
+        note(job, SPENT, &spent);
+    }
     if let Some(data) = job.data.as_object_mut() {
         data.retain(|key, _| !key.starts_with("waits for "));
     }
     Ok(To::Step(step).into())
+}
+
+/// How long it has gone on since [`RUN`], without the time that the service was away.
+fn whole(job: &Running) -> Duration {
+    noted::<Duration>(job, SPENT).unwrap_or_default() + job.step_age()
 }
 
 fn forget_waiting(job: &mut Running, what: &str) {
@@ -197,8 +224,58 @@ fn is_only_a_hint(failure: Failure) -> bool {
     failure == Failure::Source
 }
 
+/// What an admin has to know before they interrupt it.
+const MAY_BREAK: &str = "If it is not waited for, what is being installed is cut off, and the \
+                         system may not start again: then only a rebuild helps, which keeps its \
+                         files. With \"even_if_updating\" it is done all the same";
+
+/// For a stop or a deletion that does not wait. Ends the update of this system if there is
+/// one, and gives how long to wait before anything else is done, since a call to Proxmox may
+/// still come through. `None` if there is none. The caller has locked the system.
+pub(crate) async fn interrupt(
+    tx: &mut Transaction<'_, Postgres>,
+    system: SystemId,
+    reason: &str,
+) -> Result<Option<Duration>, ApiError> {
+    let Some((job, is_held)) = jobs::end_update(tx, system, reason).await? else {
+        return Ok(None);
+    };
+    if is_in_the_way(&job) {
+        // As if it had failed: it does not count, and the page says how many terminals ended.
+        let ended = noted::<i32>(&job, TERMINALS).unwrap_or(0);
+        updates::save_end(&mut **tx, system, Some(Failure::Stopped), false, ended).await?;
+    }
+    let is_calling = is_held && [BACK, LEAVE].contains(&job.step.as_str());
+    Ok(Some(match is_calling {
+        true => JobTiming::default().call,
+        false => Duration::ZERO,
+    }))
+}
+
+/// Refuses once the terminals are ended for an update, and says what would come of it.
+/// Before that nothing can break.
+pub(crate) async fn may_break(
+    tx: &mut Transaction<'_, Postgres>,
+    system: SystemId,
+) -> Result<(), ApiError> {
+    let job = jobs::unfinished(&mut **tx, system).await?;
+    if !job.is_some_and(|job| job.kind == JobKind::Update && is_in_the_way(&job)) {
+        return Ok(());
+    }
+    let what = jobs::in_the_way(tx, system).await?;
+    Err(ApiError::Conflict(format!("{what}. {MAY_BREAK}")))
+}
+
 impl MachineWork {
     pub(super) async fn update(&self, job: &mut Running) -> Tried {
+        if [RUN, WAIT].contains(&job.step.as_str()) && whole(job) >= WHOLE {
+            tracing::error!(
+                "system {}: its update did not end in {} hours, so it is switched off",
+                job.system.0,
+                WHOLE.as_secs() / 3600
+            );
+            return go(job, LEAVE);
+        }
         match job.step.as_str() {
             LOOK => {
                 let tried = self.may_be_updated(job).await;
@@ -525,7 +602,13 @@ impl MachineWork {
         if let Some(answer) = &said {
             if !is_known(answer) {
                 if noted(job, CANCEL) != Some(true) {
-                    // It did not arrive.
+                    // It did not arrive. Asking once more keeps a kit that says so again and
+                    // again from being asked without a pause.
+                    if noted(job, UNKNOWN) != Some(true) {
+                        note(job, UNKNOWN, &true);
+                        return self.asks_again();
+                    }
+                    forget(job, UNKNOWN);
                     return go(job, RUN);
                 }
                 // The kit remembers it, should it still come.
@@ -544,6 +627,7 @@ impl MachineWork {
         for what in ["the kit", "a connection", "the machine", "the end"] {
             forget_waiting(job, what);
         }
+        forget(job, UNKNOWN);
         let Some(run) = said.run.filter(|run| run.id == sent.id) else {
             return self.asks_again();
         };
@@ -556,6 +640,11 @@ impl MachineWork {
             Step::Waiting => {
                 if waited(job, "the beginning") >= BEGINS {
                     note(job, CANCEL, &true);
+                }
+                // It says that it waits, though it was called off. The kit never does.
+                let is_off = noted(job, CANCEL) == Some(true);
+                if is_off && waited(job, "the calling off") >= ANSWERS {
+                    return self.gives_no_sign(job);
                 }
                 self.asks_again()
             }
@@ -603,6 +692,10 @@ impl MachineWork {
 
     async fn gives_no_answer(&self, job: &mut Running) -> Tried {
         if noted(job, SWITCHED) == Some(true) {
+            let machine = self.machine(job.system).await?;
+            if self.is_gone(job, &machine).await? {
+                return self.has_no_machine(job);
+            }
             return match waited(job, "the end") >= REPAIRS {
                 true => self.gives_no_sign(job),
                 false => self.asks_again(),
@@ -615,6 +708,9 @@ impl MachineWork {
         forget_waiting(job, other);
         let is_long = waited(job, now) >= most;
         let machine = self.machine(job.system).await?;
+        if self.is_gone(job, &machine).await? {
+            return self.has_no_machine(job);
+        }
         let is_silent = match self.answers(job, &machine).await {
             Some(false) => waited(job, "the machine") >= SILENT,
             // Or Proxmox did not say, which proves nothing.
@@ -627,6 +723,27 @@ impl MachineWork {
             true => self.gives_no_sign(job),
             false => self.asks_again(),
         }
+    }
+
+    /// Whether Proxmox says for certain, some times in a row, that there is no such VM. Then
+    /// nothing can be installing in it.
+    async fn is_gone(&self, job: &mut Running, machine: &Machine) -> Result<bool, StepError> {
+        // An error here would forget since when it is silent.
+        let Ok(place) = self.place(machine).await else {
+            return Ok(false);
+        };
+        match place.proxmox.prove(&place.expected, Marks::Tags).await {
+            Err(NotOurs::Gone) => is_enough(job, MISSING).await,
+            _ => {
+                forget(job, MISSING);
+                Ok(false)
+            }
+        }
+    }
+
+    fn has_no_machine(&self, job: &mut Running) -> Tried {
+        note(job, FAILURE, &Failure::Gone);
+        go(job, OPEN)
     }
 
     /// Whether the VM itself gives a sign, whatever is with its connection. `None` if nobody
@@ -699,6 +816,12 @@ impl MachineWork {
     /// Without Proxmox nothing can be done for the VM, and while there is a job the system
     /// can be neither deleted nor forgotten.
     async fn never_for_ever(&self, job: &mut Running, tried: Tried) -> Tried {
+        if tried.is_err() {
+            let machine = self.machine(job.system).await?;
+            if self.is_gone(job, &machine).await? {
+                return self.has_no_machine(job);
+            }
+        }
         if tried.is_err() && job.step_age() >= self.state().machine_timing.busy {
             return self.is_lost(job).await;
         }
@@ -731,7 +854,7 @@ impl MachineWork {
         // The others say nothing about that.
         let has_run = !matches!(
             failure,
-            Some(Failure::NotBack | Failure::NotBegun | Failure::NoAnswer)
+            Some(Failure::NotBack | Failure::NotBegun | Failure::NoAnswer | Failure::Gone)
         );
         if has_run {
             let saved = updates::came_back(&self.state().pool, job.system).await;

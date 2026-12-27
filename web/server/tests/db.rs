@@ -134,6 +134,11 @@ async fn the_way_back_from_snapshots() {
     };
     let before = rows().await;
 
+    // That of updates came later, and the older version would not know it.
+    let error = run(sql).await.unwrap_err().to_string();
+    assert!(error.contains("before-updates.sql"), "{error}");
+    run(&common::before_updates()).await.unwrap();
+
     // Not while there is something that the older version could not go on with.
     for (add, take_away) in [
         (
@@ -210,10 +215,10 @@ async fn snapshots_come_after_preferences_and_go_without_them() {
     for _ in 0..2 {
         sqlx::migrate!().run(&pool).await.unwrap();
         assert_eq!(there().await, (true, true));
-        sqlx::raw_sql(sqlx::AssertSqlSafe(common::before_snapshots()))
-            .execute(&pool)
-            .await
-            .unwrap();
+        for newer in [common::before_updates(), common::before_snapshots()] {
+            let newer = sqlx::AssertSqlSafe(newer);
+            sqlx::raw_sql(newer).execute(&pool).await.unwrap();
+        }
         assert_eq!(there().await, (false, true));
         // The version before starts.
         older.run(&pool).await.unwrap();
