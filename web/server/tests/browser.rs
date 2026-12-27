@@ -4,19 +4,24 @@
 
 use std::time::Duration;
 
+use axum::http::{Method, StatusCode};
 use serde_json::json;
 use triple_c_web::routes::router;
+use triple_c_web::voice::speak::SpeakTiming;
+use triple_c_web::AppState;
 use uuid::Uuid;
 
 mod common;
 
 use common::browser::{at_ports, in_browser, programs};
 use common::creation::{Site, NO_IMAGE};
+use common::elevenlabs::{self, ElevenLabs};
 use common::notes::{add_team, add_team_note, id_of, Agent};
 use common::provider::Provider;
 use common::proxmox::FIRST;
 use common::rebuild::{in_use, set_image, WORK};
 use common::stt::Stt;
+use common::terminals::ANY;
 
 /// Does what is called `name` in `tests.mjs`, which has to end well.
 async fn browse(name: &'static str) {
@@ -629,4 +634,54 @@ async fn reading_aloud_is_switched_off_and_on_for_a_group() {
 #[ignore = "needs a browser: run web/e2e/page/run.sh"]
 async fn dictating_makes_it_silent() {
     browse_dictating("dictating_makes_it_silent").await;
+}
+
+/// The same where Claude has given an answer of three pieces everywhere, and everybody may
+/// use the voices of a service that is not real. `voices` is how it sounds.
+async fn browse_with_voices(name: &'static str) -> ElevenLabs {
+    let eleven = ElevenLabs::start().await;
+    let voices = eleven.clients(SpeakTiming::default());
+    let look = Duration::from_millis(20);
+    let change = |state: &mut AppState| state.voices = voices;
+    let site = Site::changed(|_| {}, |timing| timing.look = look, &[], change).await;
+    let pieces = ["First", "Second", "Third"].map(|one| format!("{one} {}", "word ".repeat(170)));
+    let answer = pieces.map(|one| one.trim().to_owned() + ".").join(" ");
+    site.setup.fake.tmux().answers.insert(ANY.into(), answer);
+    let service = json!({ "kind": "elevenlabs", "name": "Office", "region": "global",
+        "model": "eleven_flash_v2_5", "no_logging": false, "key": elevenlabs::KEY });
+    let path = "/api/admin/voice/services";
+    let made = site.admin.send(Method::POST, path, Some(service)).await;
+    assert_eq!(made.status, StatusCode::CREATED, "{}", made.text());
+    let rule = json!({ "dictation": false, "service_voices": true });
+    let path = "/api/admin/voice/everybody";
+    site.admin.send(Method::PUT, path, Some(rule)).await;
+    browse_on(&site, name).await;
+    site.finish().await;
+    eleven
+}
+
+macro_rules! with_voices {
+    ($($name:ident: $spoken:expr;)*) => {$(
+        #[tokio::test(flavor = "multi_thread")]
+        #[ignore = "needs a browser: run web/e2e/page/run.sh"]
+        async fn $name() {
+            let eleven = browse_with_voices(stringify!($name)).await;
+            // What was asked for, by its first word. The rest costs somebody something.
+            let texts = eleven.texts();
+            let words = texts.iter().map(|one| one.split(' ').next().unwrap());
+            assert_eq!(words.collect::<Vec<_>>(), $spoken as &[&str]);
+        }
+    )*};
+}
+
+with_voices! {
+    a_voice_service_reads_after_somebody_has_agreed: &["This", "First", "Second", "Third"];
+    who_does_not_agree_hears_the_device: &[];
+    a_voice_service_that_fails_offers_the_device: &["First"];
+    stopping_asks_for_no_more: &["First", "Second"];
+    another_region_is_asked_about_in_the_middle: &["First", "Second", "Third"];
+    a_voice_service_says_announcements: &["This", "This"];
+    a_voice_service_is_added_tried_and_removed: &["This"];
+    voice_services_are_allowed_and_limited: &[];
+    a_voice_that_is_gone_says_so: &[];
 }

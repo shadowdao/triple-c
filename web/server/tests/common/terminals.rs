@@ -81,6 +81,9 @@ enum Shown {
     Exit,
 }
 
+/// In [`Tmux::answers`]: any terminal.
+pub const ANY: &str = "any";
+
 #[derive(Default)]
 pub struct Tmux {
     pub sessions: BTreeMap<String, Session>,
@@ -132,6 +135,7 @@ pub struct Tmux {
     /// how many seconds ago as `ago`.
     pub agents: BTreeMap<String, Value>,
     /// What the hooks have left of the last answer of a terminal.
+    /// That of [`ANY`] is for all that have none.
     pub answers: BTreeMap<String, String>,
     /// Whether the hooks there must not write what Claude says.
     pub is_quiet: bool,
@@ -351,7 +355,7 @@ impl Fake {
             // It obeys nobody, as somebody's own system can do.
             ["sh", "-c", script, "triple-c-said", id] => {
                 assert!(script.contains("./$1.said"), "{script}");
-                let said = tmux.answers.get(id).cloned();
+                let said = tmux.answers.get(id).or(tmux.answers.get(ANY)).cloned();
                 return said.map_or((String::new(), 4), |said| (said, 0));
             }
             ["timeout", "-k", "2", "25", "sh", "-c", script, "say", id, how] => {

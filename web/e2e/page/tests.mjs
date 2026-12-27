@@ -651,6 +651,56 @@ const newsIs = (way, ...agents) => {
 const answerIs = (way, ...texts) => (way.answer = { status: 200, body: { texts, why: null } });
 const announced = (way) => bodies(way, "POST", ANNOUNCEMENTS);
 const speaksNow = (page) => until("it is the tab that speaks", () => page.evaluate(() => speaksHere() && knownChanges !== null && chosenStates !== null));
+// The sound of a voice service, which the browser itself decodes and plays.
+const withSound = (context) =>
+  context.addInitScript(() => {
+    const played = (globalThis.played = []);
+    const { start, stop } = AudioBufferSourceNode.prototype;
+    const entries = new WeakMap();
+    AudioBufferSourceNode.prototype.start = function () {
+      const one = { length: this.buffer.duration, isRunning: this.context.state === "running", isOver: false, isStopped: false };
+      entries.set(this, one);
+      played.push(one);
+      this.addEventListener("ended", () => (one.isOver = true));
+      start.call(this);
+    };
+    AudioBufferSourceNode.prototype.stop = function () {
+      const one = entries.get(this);
+      one.isStopped = !one.isOver;
+      stop.call(this);
+    };
+  });
+const hasPlayed = (page, count) =>
+  until(`${count} pieces are played`, async () => (await page.evaluate(() => played.filter(({ isOver }) => isOver).length)) === count, 20_000);
+const begunToPlay = (page, count) => until(`piece ${count} is played`, () => page.evaluate((count) => played.length >= count, count));
+// Chooses a voice of the service for the person, who has agreed or not.
+const usesOffice = async ({ api }, hasAgreed = true) => {
+  const { services: [office] } = await api("GET", "/api/me/voice");
+  const { voices: [anna] } = await api("GET", `/api/voice/services/${office.service}/voices`);
+  await api("PUT", "/api/me/voice", { speak: { voice: null, states: ["done", "needs_you", "failed"], service: { service: office.service, voice: anna.id } } });
+  if (hasAgreed) await api("PUT", "/api/me/voice/told", { service: office.service, told: office.told });
+  return office;
+};
+const asAnAdmin = async ({ way, api }, ...asked) => {
+  way.session = process.env.ADMIN_SESSION;
+  const answer = await api(...asked);
+  way.session = process.env.SESSION;
+  return answer;
+};
+const spokenPieces = (way) => way.asked.map(({ path }) => /^\/api\/voice\/readings\/[^/]+\/(\d+)$/.exec(path)?.[1]).filter(Boolean);
+const question = (page) => page.getByRole("dialog");
+// At a terminal whose last answer has three pieces.
+const atAnAnswer = async (world, how = {}) => {
+  await withVoices(world.context, how);
+  await withSound(world.context);
+  const { part, ...rest } = await withClaude(world);
+  const page = await world.open(part);
+  await isAttached(page);
+  await isOffered(page, "Read the last answer");
+  return { page, ...rest };
+};
+const WHERE = "What is read aloud is sent to ElevenLabs (“Office”), which may keep it.";
+
 const switchOn = async (page) => {
   await button(page, "Switch on for this device").click();
   await isSpoken(page, "Reading aloud is on.");
@@ -8880,6 +8930,282 @@ const TESTS = {
     await reads(groups, "They may not have answers read aloud.");
     check((await mine()) === false, "a member still may");
     await isWithin(page, "the page about voice");
+  },
+
+  async a_voice_service_reads_after_somebody_has_agreed(world) {
+    const { way, open, api } = world;
+    const { page: terminal } = await atAnAnswer(world);
+    const page = await open("#aloud");
+    const part = partOf(page, "Voice");
+    const select = listOf(page, "Voice");
+    await select.waitFor();
+    const offered = await optionsOf(select);
+    check(String(offered.slice(-2)) === "Bert,English: Anna", String(offered));
+    check(offered.includes("American English: Samantha"), "those of the device are gone");
+    await reads(part, `“Office”: ${WHERE}`);
+    await reads(part, "This month voice services have read 0 of 100,000 characters for you.");
+    await select.selectOption("English: Anna");
+    await reads(part, "Saved.");
+    // Before it is known where that goes, nothing is sent.
+    await button(page, "Try it").click();
+    await reads(question(page), WHERE);
+    check(way.asked.every(({ path }) => !path.startsWith("/api/voice/readings")), "sound was asked for");
+    await isRead(page);
+    await question(page).getByRole("button", { name: "I know, use it" }).click();
+    await hasPlayed(page, 1);
+    check((await spokenBy(page)).length === 0, "the device spoke as well");
+    // In another tab, which knows of it.
+    await button(terminal, "Read the last answer").click();
+    await aloudButton(terminal).getByText("1 of 3").waitFor();
+    check(spokenPieces(way).filter((at) => at === "2").length === 0, "all is asked for at once");
+    await hasPlayed(terminal, 3);
+    await saidAloud(terminal, "That was all.");
+    const lengths = await terminal.evaluate(() => played.map(({ length, isRunning }) => isRunning && length > 1.9 && length < 2.2));
+    check(String(lengths) === "true,true,true", `not all of it was heard: ${lengths}`);
+    check((await question(terminal).count()) === 0, "it asks again");
+    await until("the sound rests", () => terminal.evaluate(() => sounds.state === "suspended"));
+    const { characters } = await api("GET", "/api/me/voice");
+    check(characters.used > 2500 && characters.used < 2800, `${characters.used} were counted`);
+    const admin = await openAsAdmin(world, "#voice");
+    const used = characters.used.toLocaleString("en");
+    await reads(partOf(admin, "Read this month"), `${used} characters in all, about $0.1`);
+    await reads(partOf(admin, "Read this month"), `${used} characters by “Office”.`);
+  },
+
+  async who_does_not_agree_hears_the_device(world) {
+    const { page } = await atAnAnswer(world);
+    await usesOffice(world, false);
+    await page.reload();
+    await isOffered(page, "Read the last answer");
+    for (const turn of [1, 2]) {
+      await button(page, "Read the last answer").click();
+      await reads(question(page), WHERE);
+      await isRead(page);
+      await button(page, "Use a voice of this device").click();
+      await isOffered(page, "Read the last answer");
+      await until("the device has read it", async () => (await spokenBy(page)).filter((text) => text.startsWith("Third")).length === turn);
+    }
+    const before = (await spokenBy(page)).length;
+    await button(page, "Read the last answer").click();
+    await reads(question(page), WHERE);
+    await page.keyboard.press("Escape");
+    await isOffered(page, "Read the last answer");
+    check((await spokenBy(page)).length === before, "it reads though nobody agreed");
+    // The key stops it as well.
+    await button(page, "Read the last answer").click();
+    await question(page).waitFor();
+    await page.keyboard.press("Control+Shift+Comma");
+    await question(page).waitFor({ state: "detached" });
+    await isOffered(page, "Read the last answer");
+    check((await page.evaluate(() => played.length)) === 0, "something was played");
+  },
+
+  async a_voice_service_that_fails_offers_the_device(world) {
+    const { way } = world;
+    const { page } = await atAnAnswer(world);
+    await usesOffice(world);
+    await page.reload();
+    await isOffered(page, "Read the last answer");
+    const fails = (at, status, code) =>
+      (way.meddle = ({ path }) => (/readings/.test(path) && path.endsWith(`/${at}`) ? { status, body: { error: "it does not", code } } : undefined));
+    fails(1, 502, "key_refused");
+    await button(page, "Read the last answer").click();
+    await reads(question(page), "“Office” refuses the key of this installation. An admin can enter another. Shall a voice of this device go on?");
+    await hasPlayed(page, 1);
+    await isRead(page);
+    await button(page, "Go on with this device").click();
+    await until("the device has read the rest", async () => (await spokenBy(page)).some((text) => text.startsWith("Third")));
+    await saidAloud(page, "That was all.");
+    const spoken = await spokenBy(page);
+    check(spoken[0].startsWith("Second"), `it goes on with ${spoken[0]}`);
+    fails(0, 402, "used_up");
+    await button(page, "Read the last answer").click();
+    await reads(question(page), "Your characters for this month are used up.");
+    await isRead(page);
+    await question(page).getByRole("button", { name: "Stop", exact: true }).click();
+    await isOffered(page, "Read the last answer");
+    check((await spokenBy(page)).length === spoken.length, "it goes on");
+    // An admin has switched it off.
+    fails(0, 403, undefined);
+    await button(page, "Read the last answer").click();
+    await saidAloud(page, "Reading aloud was switched off by an admin.");
+  },
+
+  async stopping_asks_for_no_more(world) {
+    const { way } = world;
+    const { page } = await atAnAnswer(world);
+    await usesOffice(world);
+    await page.reload();
+    await isOffered(page, "Read the last answer");
+    await button(page, "Read the last answer").click();
+    await begunToPlay(page, 1);
+    await until("the second is there", () => way.asked.some(({ path, status }) => /readings\/[^/]+\/1$/.test(path) && status === 200));
+    await page.getByRole("button", { name: "Stop reading", exact: true }).click();
+    const [first] = await page.evaluate(() => played);
+    check(first.isStopped, "it was not stopped, or had ended before");
+    await pause(2500);
+    check((await page.evaluate(() => played.length)) === 1, "it goes on");
+    check(String(spokenPieces(way)) === "0,1", `asked for were ${spokenPieces(way)}`);
+  },
+
+  async another_region_is_asked_about_in_the_middle(world) {
+    const { way, api } = world;
+    const { page } = await atAnAnswer(world);
+    const { service } = await usesOffice(world);
+    await page.reload();
+    await isOffered(page, "Read the last answer");
+    let isHeld = true;
+    way.meddle = ({ path }) => (isHeld && /readings\/[^/]+\/1$/.test(path) ? 1500 : undefined);
+    await button(page, "Read the last answer").click();
+    await begunToPlay(page, 1);
+    const changed = { kind: "elevenlabs", name: "Office", region: "eu", model: "eleven_flash_v2_5", no_logging: false, key: "not-a-real-key-of-elevenlabs" };
+    await asAnAdmin(world, "PUT", `/api/admin/voice/services/${service}`, changed);
+    isHeld = false;
+    await reads(question(page), "What is read aloud is sent to ElevenLabs in the EU (“Office”), which may keep it.");
+    await isRead(page);
+    await button(page, "I know, use it").click();
+    await hasPlayed(page, 3);
+    await saidAloud(page, "That was all.");
+    check((await api("GET", "/api/me/voice")).services[0].is_told, "it is not remembered");
+  },
+
+  async a_voice_service_says_announcements(world) {
+    const { way, open, context, api } = world;
+    await withVoices(context);
+    await withSound(context);
+    const { service } = await usesOffice(world);
+    newsIs(way, agent("talk", "working", { change: 1 }));
+    const page = await open("#aloud");
+    await button(page, "Switch on for this device").click();
+    await hasPlayed(page, 1);
+    await speaksNow(page);
+    // The service makes the sentences. Here it is one that it has.
+    const made = async () => ({ status: 200, body: await api("POST", "/api/voice/try", { service, voice: (await api("GET", "/api/me/voice")).speak.service.voice }) });
+    way.announce = await made();
+    await becomes(way, page, agent("talk", "done", { change: 2 }));
+    await hasPlayed(page, 2);
+    check((await spokenBy(page)).length === 0, "the device spoke as well");
+    check(await page.evaluate(() => sounds.state === "running"), "it may not wake without a press");
+    // Nobody is asked anything when it fails.
+    way.announce = await made();
+    const { meddle } = way;
+    way.meddle = (asked) => (/readings\/[^/]+\/0$/.test(asked.path) ? { status: 503, body: { error: "it does not", code: "busy" } } : meddle(asked));
+    await becomes(way, page, agent("talk", "failed", { change: 3 }));
+    await isSpoken(page, "This is how it sounds when something is read aloud.");
+    await saidAloud(page, "“Office” is busy. A voice of this device says this.");
+    check((await question(page).count()) === 0, "it asks somebody who may not be there");
+  },
+
+  async a_voice_that_is_gone_says_so(world) {
+    const { open } = world;
+    const { page } = await atAnAnswer(world, { isHeld: true });
+    const { service } = await usesOffice(world);
+    await asAnAdmin(world, "DELETE", `/api/admin/voice/services/${service}`);
+    await button(page, "Read the last answer").click();
+    await until("the device reads", async () => (await spokenBy(page)).length === 1);
+    await saidAloud(page, "The voice that you have chosen is not there any more. A voice of this device reads.");
+    const about = await open("#aloud");
+    await reads(partOf(about, "Voice"), "The voice that you have chosen is not there now.");
+    check((await optionsOf(listOf(about, "Voice"))).length === 3, "there are other voices");
+  },
+
+  async a_voice_service_is_added_tried_and_removed(world) {
+    const { way, api } = world;
+    const page = await openAsAdmin(world, "#voice");
+    const part = partOf(page, "Voice services");
+    await reads(part, "ElevenLabs, model eleven_flash_v2_5. It may keep what it is sent.");
+    const add = button(page, "Add this voice service");
+    await isRead(page);
+    await add.click();
+    await mustFill(field(page, "Name"));
+    await field(page, "Name").fill("Home");
+    await field(page, "Key of ElevenLabs").fill("not-a-real-key-either");
+    await part.getByText("Region, model and what it keeps").click();
+    await listOf(page, "Region").selectOption("in the EU");
+    await part.getByLabel("It is not to keep what it is sent").check();
+    await add.click();
+    await reads(part, "ElevenLabs in the EU, model eleven_flash_v2_5. It is not to keep what it is sent.");
+    await isNowhere(page, "not-a-real-key-either");
+    const [sent] = bodies(way, "POST", "/api/admin/voice/services");
+    check(sent.key === "not-a-real-key-either" && sent.region === "eu" && sent.no_logging, JSON.stringify(sent));
+    await button(page, "Test Home").click();
+    await reads(part, "“Home” does not work. It refuses the key, or the key has not the rights for this.");
+    await button(page, "Test Office").click();
+    await reads(part, "“Office” works. It has 2 voices.");
+    // Another region needs the key again, and a new name does not.
+    await button(page, "Change Office").click();
+    check(await field(page, "Name").evaluate((one) => one === document.activeElement && one.value === "Office"), "it is not there to be changed");
+    check((await field(page, "Key of ElevenLabs").inputValue()) === "", "the key is there");
+    await listOf(page, "Region").selectOption("in India");
+    await isRead(page);
+    await button(page, "Save").click();
+    await reads(part, "This was not saved: the kind or region is another one, so the key must be entered again.");
+    await listOf(page, "Region").selectOption("Anywhere");
+    await field(page, "Name").fill("Work");
+    await button(page, "Save").click();
+    await reads(part, "“Work” is saved.");
+    await isWithin(page, "the page about voice");
+    for (const colorScheme of process.env.SHOTS ? ["light", "dark"] : []) {
+      await page.emulateMedia({ colorScheme });
+      for (const width of [320, 1280]) {
+        await page.setViewportSize({ width, height: 720 });
+        await page.screenshot({ path: `${process.env.SHOTS}/services-${width}-${colorScheme}.png`, fullPage: true });
+      }
+    }
+    await button(page, "Remove Home").click();
+    await isRead(page);
+    await question(page).getByRole("button", { name: "Remove", exact: true }).click();
+    await until("it is gone", async () => (await api("GET", "/api/admin/voice/services")).length === 1);
+    await until("it is not shown", async () => !(await part.innerText()).includes("Home"));
+    await reads(part, "Work");
+  },
+
+  async voice_services_are_allowed_and_limited(world) {
+    const { way, api } = world;
+    const page = await openAsAdmin(world, "#voice");
+    const everybody = partOf(page, "For everybody");
+    const summary = everybody.getByText("Voices of voice services:");
+    await reads(everybody, "Voices of voice services: up to 100,000 characters a month");
+    await summary.click();
+    await reads(everybody, "That is $4.00 a month for each person at most. An estimate");
+    const number = everybody.getByLabel("Characters a month for each person");
+    await number.fill("0");
+    await reads(everybody, "Without a limit there is no bound to what it costs");
+    await number.fill("5000");
+    await reads(everybody, "That is $0.20 a month");
+    check(await everybody.getByLabel("Office").isHidden(), "it is offered though all are chosen");
+    await everybody.getByLabel("All voice services").uncheck();
+    await everybody.getByLabel("Office").uncheck();
+    const save = button(page, "Save the voices for everybody");
+    await isRead(page);
+    await save.click();
+    await reads(everybody, "Voices of voice services: up to 5,000 characters a month");
+    const rule = async () => (await api("GET", "/api/admin/voice")).everybody;
+    let now = await rule();
+    check(now.speak_characters === 5000 && String(now.services) === "" && now.service_voices && now.reading, JSON.stringify(now));
+    // It stays open, and what else is set there does not change it.
+    check(await number.isVisible(), "it was closed");
+    await button(page, "Forbid reading aloud for everybody").click();
+    await reads(everybody, "Nobody may have answers read aloud");
+    now = await rule();
+    check(now.speak_characters === 5000 && !now.reading, JSON.stringify(now));
+    await everybody.getByLabel("They are allowed").uncheck();
+    await save.click();
+    await reads(everybody, "Voices of voice services: not allowed");
+    // A group has its own.
+    await field(page, "Group").fill("developers");
+    await button(page, "Add this rule").click();
+    const groups = partOf(page, "For groups");
+    await reads(groups, "Voices of voice services: not allowed");
+    await groups.getByText("Voices of voice services:").click();
+    await groups.getByLabel("They are allowed").check();
+    await isRead(page);
+    await button(page, "Save the voices for developers").click();
+    await reads(groups, "Voices of voice services: up to 100,000 characters a month");
+    await reads(partOf(page, "Read this month"), "Nothing.");
+    await isWithin(page, "the page about voice");
+    if (process.env.SHOTS) await page.screenshot({ path: `${process.env.SHOTS}/voice-rules.png`, fullPage: true });
+    way.session = process.env.SESSION;
   },
 };
 
