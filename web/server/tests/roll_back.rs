@@ -286,6 +286,26 @@ async fn a_backup_that_begins_once_it_went_back() {
         let lock = row.seen_lock.unwrap();
         assert_eq!(lock["name"], "backup", "{step}");
         assert_eq!(lock, first, "since when it is there, for {step}");
+        // It is not said to be cut off, which it is not.
+        let ann = site.setup.ann().await;
+        let path = |what: &str| format!("/api/systems/{}/{what}", system.0);
+        for what in ["start", "snapshots", "rebuild"] {
+            // That one names the snapshots, once it went back.
+            if what == "rebuild" && step == "start" {
+                continue;
+            }
+            let body = (what == "snapshots").then(|| json!({}));
+            let reply = ann.send(Method::POST, &path(what), body).await;
+            assert_eq!(reply.status, StatusCode::CONFLICT, "{step}: {what}");
+            let said = reply.text();
+            assert!(
+                said.contains("is being taken back to a snapshot (since 20")
+                    && said.contains("waits for a backup"),
+                "{step}: {what}: {said}"
+            );
+        }
+        let reply = drop_as(&ann, system, id).await.text().to_owned();
+        assert!(reply.contains("waits for a backup"), "{step}: {reply}");
         worker.stop().await;
         site.proxmox.power_off(FIRST);
         site.proxmox.unlock(FIRST);

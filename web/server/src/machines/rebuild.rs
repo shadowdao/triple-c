@@ -34,7 +34,7 @@ use crate::error::ApiError;
 use crate::jobs::{self, Job, JobKind, Next, Phase, Running, StepError, To};
 use crate::platforms;
 use crate::proxmox::{self, Change, Marks, NotOurs, VmConfig, Vmid, VolumeId};
-use crate::snapshots::{self, CUT_OFF};
+use crate::snapshots;
 use crate::systems::{self, CredentialId, System};
 
 const PREPARE: &str = "prepare";
@@ -138,7 +138,7 @@ pub async fn ask(
         ));
     }
     if machine.restore_unfinished {
-        return Err(conflict(CUT_OFF));
+        return Err(snapshots::not_whole(tx, system.id).await?);
     }
     // Seen again in the job, which finds those of others too: see [`HAS_SNAPSHOT`].
     match snapshots::count(&mut **tx, system.id).await? {

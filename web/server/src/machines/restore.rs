@@ -30,7 +30,7 @@ use super::work::{
 use super::{power, rebuild, snapshot, Machine, MachineTiming, Power};
 use crate::jobs::{Job, Next, Phase, Running, StepError, To};
 use crate::platforms::FOR_SNAPSHOTS;
-use crate::proxmox::{self, Change, Marks, SnapshotName, Snapshots, Why};
+use crate::proxmox::{self, Change, Marks, SnapshotName, Snapshots, VmConfig, Why};
 use crate::snapshots;
 use crate::systems::{self, SystemId};
 
@@ -54,6 +54,9 @@ const WAS_UNFINISHED: &str = "was_unfinished";
 const GAVE_UP: &str = "gave_up";
 /// Whether the machine went back, and is of one moment.
 const WENT_BACK: &str = "went_back";
+/// The [`VmConfig::generation`](crate::proxmox::VmConfig::generation) while another rollback
+/// had the VM locked, after this job's own was over. Empty if the VM has none.
+const OTHER_FROM: &str = "other_from";
 /// Whether this job has started the VM again already.
 const STARTED: &str = "started";
 
@@ -69,6 +72,7 @@ const NEWER: &str = "somebody has taken a newer snapshot of the machine in Proxm
                      administrator has to delete that one there first";
 const SWITCHED_ON: &str = "somebody has switched the machine on in Proxmox";
 const NO_ANSWER: &str = "Proxmox has not answered for a long time";
+const OTHER_CUT_OFF: &str = "another rollback of the machine, begun in Proxmox, was cut off";
 const NOT_AS_IT_WAS: &str = "the machine went back, but is not as it was when the snapshot was \
                              taken";
 const NOT_STARTED: &str = "The system went back, but could not be started.";
@@ -126,6 +130,15 @@ impl Since {
             _ => Since::Other,
         }
     }
+}
+
+/// Notes a rollback that has the VM locked, though this job's own is over. Says whether one has.
+fn note_other(job: &mut Running, config: &VmConfig) -> bool {
+    let is_locked = config.lock.as_deref() == Some(ROLLBACK_LOCK);
+    if is_locked {
+        note(job, OTHER_FROM, &Vec::from_iter(&config.generation));
+    }
+    is_locked
 }
 
 /// Only for a machine whose disks were all of one moment before.
@@ -302,6 +315,10 @@ impl MachineWork {
         }
         // If another one runs, `check` waits for it.
         if found.since == Since::Other {
+            if note_other(job, proven.config()) {
+                // An error would forget it.
+                job.save().await?;
+            }
             let all = match proven.proxmox.snapshots(&proven.owned).await {
                 Ok(all) => all,
                 Err(error) => return Err(refused(job, error.into()).await),
@@ -376,6 +393,10 @@ impl MachineWork {
         let name = snapshot::id(job)?.name();
         let machine = self.machine(job.system).await?;
         let proven = self.look_past_lock(job, &machine, Marks::Tags).await?;
+        if note_other(job, proven.config()) {
+            // An error would forget it.
+            job.save().await?;
+        }
         // A backup may have begun meanwhile. The system is off then already.
         let most = match self.waits_for(&machine, &proven).await? {
             true => self.state().machine_timing.busy,
@@ -383,6 +404,12 @@ impl MachineWork {
         };
         self.not_locked_for(job, &machine, &proven, most).await?;
         let config = proven.config();
+        // Without its lock it was over, or somebody took that away.
+        if let Some(before) = noted::<Vec<String>>(job, OTHER_FROM) {
+            if Since::of(&before.into_iter().next(), &config.generation) != Since::Other {
+                return Err(StepError::Fail(OTHER_CUT_OFF.into()));
+            }
+        }
         let is_own =
             |slot: &str, own: &Option<_>| own.is_some() && config.volume(slot) == own.as_ref();
         let has_its_own = is_own("scsi0", &machine.os_volume)

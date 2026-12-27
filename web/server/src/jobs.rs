@@ -274,7 +274,7 @@ pub async fn enqueue(
 
 /// Why nothing else can be done with this system now. What is done with a snapshot may wait
 /// for hours for a backup, so that is named, and since when.
-async fn in_the_way(
+pub(crate) async fn in_the_way(
     tx: &mut Transaction<'_, Postgres>,
     system: SystemId,
 ) -> Result<String, ApiError> {
@@ -288,10 +288,25 @@ async fn in_the_way(
     Ok(match (what, job) {
         (Some(what), Some(job)) => {
             let since = job.created_at.format("%Y-%m-%d %H:%M UTC");
-            format!("{what} (since {since}); wait until that is finished")
+            let waits = match waits_for_backup(tx, system).await? {
+                true => ", which waits for a backup of the machine",
+                false => "",
+            };
+            format!("{what} (since {since}){waits}; wait until that is finished")
         }
         _ => "something else is being done with this system; wait until it is finished".into(),
     })
+}
+
+async fn waits_for_backup(
+    tx: &mut Transaction<'_, Postgres>,
+    system: SystemId,
+) -> Result<bool, ApiError> {
+    let sql = "SELECT EXISTS (SELECT FROM machines
+                              WHERE system_id = $1 AND seen_lock ->> 'name' = 'backup')";
+    let waits = sqlx::query_scalar(sql).bind(system).fetch_one(&mut **tx);
+    let waits = waits.await;
+    Ok(waits.context("cannot look up what a machine is locked for")?)
 }
 
 /// Ends a job that somebody may be running, as if it had just finished. Whoever

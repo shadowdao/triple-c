@@ -182,6 +182,19 @@ async fn machine_of(
     machine.ok_or(ApiError::NotFound)
 }
 
+/// Why nothing can be done with a system that is between two moments: it is still being taken
+/// back, or that was cut off.
+pub(crate) async fn not_whole(
+    tx: &mut Transaction<'_, Postgres>,
+    system: SystemId,
+) -> Result<ApiError, ApiError> {
+    let job = jobs::unfinished(&mut **tx, system).await?;
+    Ok(ApiError::Conflict(match job {
+        Some(_) => jobs::in_the_way(tx, system).await?,
+        None => CUT_OFF.into(),
+    }))
+}
+
 /// Adds a snapshot and the job that takes it, for a system that the caller may change.
 /// Fails as a conflict, with the reason, if none can be taken now. What only Proxmox
 /// knows the job asks first.
@@ -198,7 +211,7 @@ pub async fn ask_take(
         ));
     }
     if machine.restore_unfinished {
-        return Err(conflict(CUT_OFF));
+        return Err(not_whole(tx, system.id).await?);
     }
     // It is not ended for this: its repositories would never be cloned.
     let job = jobs::unfinished(&mut **tx, system.id).await?;
@@ -291,7 +304,7 @@ pub async fn ask_drop(
     let machine = machine_of(tx, system).await?;
     if machine.restore_unfinished {
         // It may be the one that is needed.
-        return Err(conflict(CUT_OFF));
+        return Err(not_whole(tx, system.id).await?);
     }
     set_up::go_ahead(tx, system.id).await?;
     let kind = JobKind::DropSnapshot;

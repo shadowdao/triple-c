@@ -29,6 +29,8 @@ use common::snapshots::{
 
 const ROLLBACK: &str = "/rollback";
 const START: &str = "/status/start";
+/// What Proxmox writes at the end of another rollback.
+const LATER: &str = "00000000-0000-4000-8000-000000008299";
 const TAKE: &str = "/snapshot description=";
 
 async fn a_site() -> (Site, SystemId, SnapshotId) {
@@ -223,7 +225,7 @@ async fn another_generation_is_not_always_ours() {
             |call| call.contains(ROLLBACK),
             move |proxmox, n| {
                 proxmox.meanwhile(n, |proxmox| {
-                    proxmox.set(FIRST, "vmgenid", "00000000-0000-4000-8000-000000008299");
+                    proxmox.set(FIRST, "vmgenid", LATER);
                     proxmox.set(FIRST, "parent", "another");
                 });
                 if says.is_none() {
@@ -248,11 +250,57 @@ async fn a_rollback_that_runs_after_the_first_is_waited_for() {
     site.proxmox.set(FIRST, "lock", "rollback");
     let worker = site.worker();
     until_it_waits(&site, system, "check").await;
+    // The last write of a rollback does both.
+    site.proxmox.set(FIRST, "vmgenid", LATER);
     site.proxmox.unlock(FIRST);
     assert_went_back(&site, system, id, true, "").await;
     assert_eq!(times(&site, 0, ROLLBACK), 1);
     worker.stop().await;
     site.finish().await;
+}
+
+/// It was cut off too, and an administrator unlocks the VM while it is waited for. One disk may
+/// be of now. Its lock may be seen only before `check`, or in it.
+#[tokio::test]
+async fn another_rollback_that_was_cut_off_is_not_taken_for_done() {
+    for (is_seen_at_check, has_generation) in [(false, true), (true, true), (true, false)] {
+        let case = format!("{is_seen_at_check} {has_generation}");
+        let (site, system, id) = a_site().await;
+        let before = times(&site, 0, START);
+        if !is_seen_at_check {
+            site.proxmox
+                .fail_next_rollback_after_all("cannot write: Input/output error");
+        }
+        stops_after_the_call(&site, system, id).await;
+        if !has_generation {
+            site.proxmox.unset(FIRST, "vmgenid");
+        }
+        site.proxmox.set(FIRST, "lock", "rollback");
+        let worker = if is_seen_at_check {
+            let worker = site.worker();
+            until_it_waits(&site, system, "check").await;
+            worker.stop().await;
+            site.proxmox.unlock(FIRST);
+            site.worker()
+        } else {
+            site.proxmox.on_first(
+                |call| call.starts_with("GET") && call.ends_with("/snapshot"),
+                |proxmox, n| {
+                    proxmox.unlock(FIRST);
+                    proxmox.fail(n, How::Refuse(500));
+                },
+            );
+            site.worker()
+        };
+        let error = assert_between(&site, system, before, &case).await;
+        assert!(error.contains("another rollback"), "{case}: {error}");
+        worker.stop().await;
+
+        // The owner goes back again.
+        assert_eq!(goes_back(&site, system, id).await, done(), "{case}");
+        assert!(!site.row(system).await.restore_unfinished, "{case}");
+        site.finish().await;
+    }
 }
 
 /// On a storage that can, a second call would go back past it.

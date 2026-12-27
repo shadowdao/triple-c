@@ -30,7 +30,7 @@ use crate::machines::{self, leftover, Machine, Needs, Power, SystemState, Wanted
 use crate::platforms;
 use crate::reconcile::request_stop;
 use crate::secrets::{Scope, SecretView};
-use crate::snapshots::{self, CUT_OFF};
+use crate::snapshots;
 use crate::systems::{self, Listed, System, SystemId};
 use crate::AppState;
 
@@ -717,7 +717,7 @@ pub async fn start(
         ));
     }
     if machine.restore_unfinished {
-        return Err(ApiError::Conflict(CUT_OFF.into()));
+        return Err(snapshots::not_whole(&mut tx, system.id).await?);
     }
     if machine.wanted == Wanted::Stopped {
         let needs = Needs {
