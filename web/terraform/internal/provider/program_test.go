@@ -117,6 +117,11 @@ func TestAccTheFirstLimitsForEverybodyAreNotReplacedInSilence(t *testing.T) {
 	if output := f.mustRun("plan", "-no-color", "-out", "first.plan"); !strings.Contains(output, "They are: max_systems 7, max_cores 8, max_memory_mib 9, max_data_gib 10, max_snapshots 4, sizes all") {
 		t.Error(output)
 	}
+	// The number stays without this, so it is not replaced.
+	without := newFolder(t, fromFile+at(serviceURL)+limits(`default_limits" "it" {`, 3, ""), token)
+	if output := without.mustRun("plan", "-no-color"); !strings.Contains(output, "max_data_gib 10, sizes all") {
+		t.Error(output)
+	}
 	// As the README says of a change after the plan.
 	p.do("PUT", "/api/limits", fields{"max_systems": 6, "max_cores": 5, "max_memory_mib": 4, "max_data_gib": 3, "sizes": nil})
 	if output := f.mustRun("apply", "-no-color", "first.plan"); !strings.Contains(output, "They are: max_systems 6, max_cores 5") {
