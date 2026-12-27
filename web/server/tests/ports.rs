@@ -1576,7 +1576,8 @@ async fn the_way_back_keeps_the_rest() {
         sqlx::raw_sql(sqlx::AssertSqlSafe(command[..end].to_owned()))
     };
     for start in [
-        // Of a later one, which goes first.
+        // Of later ones, which go first.
+        "DROP TABLE voice_rules;",
         "DROP TABLE preferences;",
         "UPDATE settings SET chosen = chosen",
         "DROP TABLE port_sessions",

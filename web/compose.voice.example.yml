@@ -1,0 +1,53 @@
+# Dictation: people speak, and the text stands in the box under a terminal. See
+# "Dictation" in README.md: copy this file to compose.voice.yml, and name both in .env:
+#
+#   COMPOSE_FILE=compose.yml:compose.voice.yml
+#
+# Nobody can dictate until an admin allows it on the page.
+
+services:
+  web:
+    networks: [default, voice]
+    environment:
+      TCW_DICTATION_URL: http://stt:9876
+
+  stt:
+    # Built from the same source as the service, so that both fit together. The image that
+    # is published for the desktop app is the same, once it has WHISPER_PINNED.
+    build: ../stt-container
+    image: triple-c-stt:local
+    restart: unless-stopped
+    environment:
+      # base, small or turbo: see "Which model" in README.md.
+      WHISPER_MODEL: ${TCW_WHISPER_MODEL:-small}
+      # Only the models that this version was made with, compared by their SHA-256.
+      WHISPER_PINNED: "1"
+    networks: [voice]
+    # No ports: whoever reaches it can use it.
+    read_only: true
+    # Recordings lie here, in memory, while they are written down.
+    tmpfs: ["/tmp:size=64m"]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    # 3g for turbo.
+    mem_limit: 2g
+    cpus: 4
+    volumes:
+      - stt-models:/root/.cache/huggingface
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:9876/health', timeout=5)"]
+      interval: 30s
+      timeout: 10s
+      # The first start fetches the model.
+      start_period: 15m
+    # Without a limit, logs grow until the disk is full.
+    logging:
+      driver: json-file
+      options: {max-size: "10m", max-file: "5"}
+
+networks:
+  # Not the database's.
+  voice:
+
+volumes:
+  stt-models:

@@ -62,6 +62,7 @@ fn routes() -> Vec<Route> {
         area: None,
         object: false,
         body_limit: NO_BODY,
+        is_streamed: false,
         sign_in_limit: false,
         is_use: true,
         handler: get(|| async { StatusCode::OK }),
@@ -73,6 +74,7 @@ fn routes() -> Vec<Route> {
         area: None,
         object: true,
         body_limit: NO_BODY,
+        is_streamed: false,
         sign_in_limit: false,
         is_use: true,
         handler: get(object),
@@ -296,7 +298,7 @@ async fn add_machine(pool: &PgPool, system: SystemId) {
 
 /// `path` with every parameter replaced by a new id.
 fn any_url(path: &str) -> String {
-    if path == "/api/limits/groups" {
+    if ["/api/limits/groups", "/api/admin/voice/groups"].contains(&path) {
         return format!("{path}?group=any");
     }
     path.split('/')
@@ -500,6 +502,10 @@ fn body_for(method: &Method, path: &str) -> Value {
             "scope": "user", "kind": "ollama", "name": "New", "address": "http://127.0.0.1:1",
             "model": "m",
         }),
+        ("PUT", "/api/me/voice") => json!({ "language": "de" }),
+        ("PUT", "/api/admin/voice/everybody" | "/api/admin/voice/groups") => {
+            json!({ "dictation": true })
+        }
         ("PUT", "/api/me/settings") => json!({ "settings": settings() }),
         ("PUT", "/api/settings") => {
             json!({ "settings": settings(), "max_permission_mode": null })
@@ -523,7 +529,9 @@ fn body_for(method: &Method, path: &str) -> Value {
 }
 
 /// The routes that are not GET and do not spend the limit on changes.
-const NOT_LIMITED: [&str; 4] = [
+const NOT_LIMITED: [&str; 5] = [
+    // Nothing is changed by it, and it has a limit of its own: see `tests/voice.rs`.
+    "POST /api/voice/transcriptions",
     // A page asks for it by itself, for each tab: 60 a minute, see `tests/ports.rs`. It is
     // in the log only once in 10 minutes.
     "POST /api/ports/{name}/enter",
@@ -573,6 +581,20 @@ async fn every_change_is_limited() {
                     // The same again would be no change.
                     if body["max_cores"].is_number() {
                         body["max_cores"] = turn.fetch_add(1, Ordering::SeqCst).into();
+                    }
+                    if route.path.starts_with("/api/admin/voice/") {
+                        body["version"] = json!(null);
+                        sqlx::query(
+                            "INSERT INTO voice_rules VALUES ('any', false) ON CONFLICT (oidc_group)
+                             DO UPDATE SET dictation = false",
+                        )
+                        .execute(&pool)
+                        .await
+                        .unwrap();
+                        sqlx::query("UPDATE voice_rules SET dictation = false")
+                            .execute(&pool)
+                            .await
+                            .unwrap();
                     }
                     if name == "DELETE /api/limits/groups" {
                         sqlx::query(
@@ -635,6 +657,7 @@ async fn methods_on_one_path_keep_their_own_access() {
         area: None,
         object: false,
         body_limit: NO_BODY,
+        is_streamed: false,
         sign_in_limit: false,
         is_use: true,
         handler,
@@ -1144,6 +1167,10 @@ fn assert_security_headers(headers: &HeaderMap, case: &str) {
         ("strict-transport-security", "max-age=31536000"),
         ("cross-origin-opener-policy", "same-origin"),
         ("origin-agent-cluster", "?1"),
+        (
+            "permissions-policy",
+            "camera=(), geolocation=(), microphone=()",
+        ),
     ] {
         let found = headers.get(name).map(|v| v.to_str().unwrap());
         assert_eq!(found, Some(value), "{case}: {name}");
@@ -1334,6 +1361,26 @@ async fn pages_keep_other_sites_at_a_distance() {
 }
 
 #[tokio::test]
+async fn only_the_terminal_page_may_use_the_microphone() {
+    let pool = PgPool::connect_lazy("postgres://127.0.0.1/none").unwrap();
+    let client = Client::anonymous(&router(common::state(pool)));
+    let paths = table().into_iter().filter(|route| {
+        route.method == Method::GET && route.access == Access::Public && route.path != "/healthz"
+    });
+    let mut paths: Vec<_> = paths.map(|route| route.path).collect();
+    paths.extend(["/nowhere", "/terminal/", "/api/me"]);
+    assert!(paths.contains(&"/terminal") && paths.contains(&"/admin"));
+    for path in paths {
+        let microphone = if path == "/terminal" { "(self)" } else { "()" };
+        assert_eq!(
+            client.get(path).await.headers["permissions-policy"],
+            format!("camera=(), geolocation=(), microphone={microphone}"),
+            "{path}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn every_response_carries_the_security_headers() {
     let pool = common::test_db().await;
     let mut routes = routes();
@@ -1344,6 +1391,7 @@ async fn every_response_carries_the_security_headers() {
         area: None,
         object: false,
         body_limit: NO_BODY,
+        is_streamed: false,
         sign_in_limit: false,
         is_use: true,
         handler: get(|| async { axum::response::Redirect::to("/") }),
@@ -1355,6 +1403,7 @@ async fn every_response_carries_the_security_headers() {
         area: None,
         object: false,
         body_limit: NO_BODY,
+        is_streamed: false,
         sign_in_limit: false,
         is_use: true,
         handler: get(|_: CurrentUser| async { StatusCode::OK }),

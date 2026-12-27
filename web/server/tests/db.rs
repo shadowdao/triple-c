@@ -1,3 +1,4 @@
+use sqlx::PgPool;
 use triple_c_web::db;
 
 mod common;
@@ -78,36 +79,61 @@ async fn the_last_migrations_keep_what_there_is_in_either_order() {
     }
 }
 
-/// By its name: a number is given when a branch is merged.
-#[tokio::test]
-async fn the_way_back_from_preferences() {
+/// Goes back from the migration that the README names in a command which begins with
+/// `start`, and says which are left. By names: a number is given when a branch is merged.
+async fn go_back(pool: &PgPool, start: &str, gone: &[&str]) {
     let readme = include_str!("../../README.md");
-    let back = readme
-        .split('`')
-        .find(|code| code.starts_with("DROP TABLE preferences;"))
-        .expect("the README says how to go back");
-    let pool = common::test_db().await;
-    let there = || {
-        sqlx::query_scalar::<_, bool>("SELECT to_regclass('preferences') IS NOT NULL")
-            .fetch_one(&pool)
-    };
-    let user = common::add_user(&pool, "ann", false, &[]).await;
-    sqlx::query("INSERT INTO preferences (user_id, writing_box) VALUES ($1, true)")
-        .bind(user)
-        .execute(&pool)
-        .await
-        .unwrap();
-
-    sqlx::raw_sql(back).execute(&pool).await.unwrap();
-    assert!(!there().await.unwrap());
+    let back = readme.split('`').find(|code| code.starts_with(start));
+    let back = back.expect("the README says how to go back");
+    sqlx::raw_sql(back).execute(pool).await.unwrap();
     let mut before = sqlx::migrate!();
     let others = before.migrations.iter();
-    let others = others.filter(|one| one.description != "preferences");
+    let others = others.filter(|one| !gone.contains(&&*one.description));
     before.migrations = others.cloned().collect::<Vec<_>>().into();
-    // The version before starts, and the next one has it again.
-    before.run(&pool).await.unwrap();
+    // The version before starts.
+    before.run(pool).await.unwrap();
+}
+
+/// The later one goes first, and then what was before that is as it was.
+#[tokio::test]
+async fn the_way_back_from_dictation_and_from_preferences() {
+    let pool = common::test_db().await;
+    let there = async || -> (bool, bool, bool) {
+        sqlx::query_as(
+            "SELECT to_regclass('voice_rules') IS NOT NULL,
+                 EXISTS (SELECT 1 FROM information_schema.columns
+                     WHERE table_schema = current_schema() AND column_name = 'dictation_language'),
+                 to_regclass('preferences') IS NOT NULL",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+    };
+    let user = common::add_user(&pool, "ann", false, &[]).await;
+    sqlx::query(
+        "INSERT INTO preferences (user_id, writing_box, dictation_language)
+         VALUES ($1, true, 'de')",
+    )
+    .bind(user)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(there().await, (true, true, true));
+
+    go_back(&pool, "DROP TABLE voice_rules;", &["dictation"]).await;
+    assert_eq!(there().await, (false, false, true));
+    let is_open: bool = sqlx::query_scalar("SELECT writing_box FROM preferences")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert!(is_open);
+    let gone = ["dictation", "preferences"];
+    go_back(&pool, "DROP TABLE preferences;", &gone).await;
+    assert_eq!(there().await, (false, false, false));
+
+    // The next one has it all again.
     sqlx::migrate!().run(&pool).await.unwrap();
-    assert!(there().await.unwrap());
+    assert_eq!(there().await, (true, true, true));
     common::drop_test_db(pool).await;
 }
 

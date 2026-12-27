@@ -13,6 +13,7 @@ use http_body::Frame;
 use serde_json::json;
 use tokio::task::JoinSet;
 use triple_c_web::auth::Access;
+use triple_c_web::dictation::MOST_BYTES;
 use triple_c_web::routes::{
     router, table, JSON_BODY, NO_BODY, PICTURE_BODY, SECRET_BODY, SET_UP_BODY,
 };
@@ -25,7 +26,7 @@ use common::machine::soon;
 use common::{add_user, send, Client, Reply, COOKIE, ORIGIN};
 
 /// The routes that take a body, each of which says so in the table.
-const WITH_A_BODY: [(Method, &str); 50] = [
+const WITH_A_BODY: [(Method, &str); 55] = [
     (Method::POST, "/api/me/devices"),
     (Method::POST, "/api/me/devices/visit"),
     (Method::PUT, "/api/me/devices/{id}"),
@@ -51,6 +52,11 @@ const WITH_A_BODY: [(Method, &str); 50] = [
     (Method::PUT, "/api/settings"),
     (Method::PUT, "/api/me/settings"),
     (Method::PUT, "/api/me/preferences"),
+    (Method::PUT, "/api/me/voice"),
+    (Method::POST, "/api/voice/transcriptions"),
+    (Method::PUT, "/api/admin/voice/everybody"),
+    (Method::PUT, "/api/admin/voice/groups"),
+    (Method::DELETE, "/api/admin/voice/groups"),
     (Method::PUT, "/api/systems/{id}/settings"),
     (Method::POST, "/api/systems"),
     (Method::PUT, "/api/systems/{id}/secrets"),
@@ -100,6 +106,7 @@ fn only_the_routes_that_take_a_body_have_room_for_one() {
             true if route.path.ends_with("/settings") => SET_UP_BODY,
             true if route.path.ends_with("/message") => SET_UP_BODY,
             true if route.path.ends_with("/pictures") => PICTURE_BODY,
+            true if route.path.ends_with("/transcriptions") => MOST_BYTES as usize,
             // Those with a text.
             true if [
                 (Method::POST, "/api/notes"),

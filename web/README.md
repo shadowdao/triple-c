@@ -150,6 +150,7 @@ Setting both is an error, and an empty value counts as unset.
 | `TCW_EXTENSION_FIREFOX_URL` | empty | The same for Firefox. It may be the signed `.xpi` itself. |
 | `TCW_PUSH_HOSTS` | empty | Up to 4 more names of hosts, separated by commas, that [notifications](#an-app-and-notifications) may be sent to, for browsers with a push service of their own. |
 | `TCW_PORTS_DOMAIN` | empty | The name, such as `triple-c.example.com`, below which programs that listen on ports of systems get [addresses of their own](#web-ports). It needs a DNS name, a certificate, a rule in the proxy and more memory: see [Set up web ports](#set-up-web-ports) first. With it set, each name that a port could have (26 random characters, one level below) is one for ports, and the service answers 404 at all others below it, but for the public URL's, and `/connect` and `/mcp` for systems. |
+| `TCW_DICTATION_URL` | empty | Where the container is that writes down what people say, such as `http://stt:9876`: see [Dictation](#dictation). `http` only for an address of a private network. Without it nobody can dictate. |
 
 At least one of `TCW_ADMIN_GROUP` and `TCW_ADMIN_SUBJECT` must be set. Without
 `TCW_ALLOWED_GROUP` or `TCW_ALLOW_ALL_USERS=true`, only admins can sign in. **An allowed group
@@ -737,7 +738,7 @@ are refused as `forbidden`. At the end, `unset TCW_COOKIE` and sign out on the p
 
 ### The page for admins
 
-Admins have a link **Admin** at the top of the page, which leads to `/admin`. It has eight parts:
+Admins have a link **Admin** at the top of the page, which leads to `/admin`. It has nine parts:
 
 - **Platforms**: how each is set up and used, whether Proxmox answers, what the last check found, and
   what needs a look. Platforms and their sizes are added, changed and deleted here.
@@ -748,6 +749,7 @@ Admins have a link **Admin** at the top of the page, which leads to `/admin`. It
 - **Settings**: how [Claude Code works](#settings-for-claude-code) in everybody's terminals, by default or enforced.
 - **Memory**: how many [notes](#shared-memory) each team has, and all people together, but not what they say.
   All notes of a team can be deleted here, which its own deletion needs.
+- **Voice**: whether the container for [dictation](#dictation) answers, with which model, and who may dictate.
 - **All systems**: whose they are and what they do, with *Stop*, *Delete* and *Forget*.
 - **API tokens**: those of [programs](#api-tokens-for-programs), with who made each, what it may do, its last
   use and how long it works, which is marked when it is less than 14 days. They are made and revoked here.
@@ -1234,16 +1236,18 @@ hostile one can make it hold as much as it allows. What it allows is bounded for
 | Requests to [ports](#web-ports), with those that wait for a stream | 200 | 240 KiB: a connection as above, and 64 for its head | 47 MiB |
 | Streams to programs on ports | 64 | 1408 KiB: 960 for the stream, 448 for its WebSocket, its pipes, both sides of HTTP and the head of the answer | 88 MiB |
 | What is remembered of who may see ports | 200 cookies, and wrong ones | 11 KiB, with the names of 64 other cookies | 4 MiB |
-| Reserve for fragmentation | | a quarter of all the above | 365 MiB |
+| [Dictation](#dictation): recordings on their way to its container, or being written down there | 4 | 1024 KiB: pieces of 64 on their way, what waits for its socket, and the text. The recording is nowhere whole | 4 MiB |
+| Reserve for fragmentation | | a quarter of all the above | 366 MiB |
 | What the kernel holds for the connections of systems, attached terminals, push services, requests to ports and all others | 1044 | 320 KiB: 192 to send, 128 received | 326 MiB |
+| What it holds of recordings for the container of dictation | 4 | 4096 KiB: a whole one, if the container does not read | 16 MiB |
 | Answers to other requests | 128 | 512 KiB, an estimate. A list of secrets can be larger, and is read and sent in parts | 64 MiB |
 | The program itself and its jobs | | an estimate | 64 MiB |
-| **All** | | | **2280 MiB** |
+| **All** | | | **2301 MiB** |
 
 That is below the 2304 MiB to which `compose.example.yml` limits the service. **236 MiB of it are for
-[ports](#web-ports)**: without `TCW_PORTS_DOMAIN` nothing takes them, and `mem_limit: 2g`, which the example
-had before, is still enough. Raise it to `2304m` before you set that variable: the service does not look
-whether you have. It does not compile with
+[ports](#web-ports), and 21 MiB for [dictation](#dictation)**: without `TCW_PORTS_DOMAIN` and `TCW_DICTATION_URL` nothing takes
+them, and `mem_limit: 2g`, which the example had before, is still enough. Raise it to `2304m` before you set one of them: the
+service does not look whether you have. It does not compile with
 bounds that add up to more: they are in `server/src/memory.rs` and `server/src/hub.rs`.
 
 - **Fragmentation** is memory that is free but cannot be used again or given back, because something
@@ -1300,7 +1304,7 @@ takes 50 ms, and 1 MiB where it takes 100.
 
 If the service reaches its limit all the same, it is ended and started again: people are attached
 again by themselves, and nothing in the terminals is lost. If you made your `compose.yml` before that
-limit was in the example, add `mem_limit: 2304m` to `web`, or `2g` without `TCW_PORTS_DOMAIN`.
+limit was in the example, add `mem_limit: 2304m` to `web`, or `2g` without `TCW_PORTS_DOMAIN` and `TCW_DICTATION_URL`.
 
 ### Write to Claude in a box
 
@@ -1337,6 +1341,67 @@ as "a message was not sent to a terminal", without their text.
 the service, and in the database run
 `DROP TABLE preferences; DELETE FROM _sqlx_migrations WHERE description = 'preferences';`. Then it is lost who
 had the box open, and nothing else. That works only while no later migration was applied.
+
+### Dictation
+
+**Dictate**, in the [box under a terminal](#write-to-claude-in-a-box), writes down what you say. Press it and speak, and press **Stop**: the
+text stands in the box, where the cursor is. **It is never sent by itself**: read it, correct it, and press Send. No word is a command.
+
+- **Ctrl+.** in the box begins and stops too, and Ctrl+Shift+. from the terminal. **Esc** throws the recording away.
+- A recording has 2 minutes at most. It is sent when you have stopped. If that fails it stays in the tab, for **Try again**.
+- **Language**: "As spoken" finds out by itself. Naming yours helps with short sentences. It is remembered for you.
+- The browser asks whether the page may use the microphone. It is off as soon as the recording ends. Browsers allow it only
+  on pages with `https`, or on `localhost`.
+- **No sound leaves your installation, and none is kept**: neither the recording nor its text is in the database, a file or a log. The
+  container has each recording in memory while it works. Once the text is in the box, the same is true for it as for all that you write there.
+
+It is made by [faster-whisper](https://github.com/SYSTRAN/faster-whisper), in a container of your own: the one that the desktop app uses
+too. There is no key and no bill.
+
+**Set it up:**
+
+1. Copy `compose.voice.example.yml` to `compose.voice.yml`, and add it in `.env`: `COMPOSE_FILE=compose.yml:compose.voice.yml`, or
+   after the other files that stand there.
+2. In your `compose.yml`, `mem_limit` of `web` has to be `2304m`: see "Memory" under [Terminals](#terminals).
+3. Run `docker compose up -d --build`. **The first start fetches the model** from Hugging Face, half a gigabyte for `small`: a
+   minute or much longer. Later starts take seconds.
+4. **Allow it.** At first nobody can dictate. On `/admin`, under **Voice**, an admin allows it for everybody, or first for one group.
+   What is set for a group counts for its members instead of what is set for everybody. If somebody is in several groups that
+   have a rule, off wins. It is asked for each recording. Changes are in the activity log; dictating is not.
+
+**Which model** is chosen with `TCW_WHISPER_MODEL` in `.env`. Measured with 4 processors of a busy machine, with
+recordings of people who read aloud:
+
+| Model | 12 s of speech | 2 minutes | Memory at most | To fetch |
+|---|---|---|---|---|
+| `base` | 1 to 2 s | 6 to 7 s | 0.5 GB | 0.15 GB |
+| `small` | 2 to 4 s | 23 to 43 s | 1.1 GB | 0.5 GB |
+| `turbo` | 6 s | 64 s | 1.7 GB | 1.6 GB |
+
+- `small` is the default. All know about 99 languages. For other languages than English `turbo` makes fewer errors, and
+  needs `mem_limit: 3g`. `base` is quick, and often wrong.
+- With 2 processors it takes about twice as long. Change `cpus` in the file if you have others.
+- The container works on one recording at a time. Up to 4 people can be there at once and 8 more wait, each for 30 seconds
+  at most. All of it may take 115 seconds: whoever is over that reads that others are dictating, and can try again.
+- `WHISPER_PINNED` in the file takes only the models that this version was made with, and compares their files. If one is another, the container
+  does not start, and its log says which.
+
+**Who reaches the container can use it**: it has no password. In the example that is the service, and the machine that Docker
+runs on; not the database, and no other machine. It can stand elsewhere, with `TCW_DICTATION_URL` in the environment of `web`: then recordings go there
+unencrypted unless it has `https`, and a firewall has to let only the service through. After the first start it needs no way to the
+internet: `internal: true` under `voice` takes that away, and has to go when you choose another model.
+
+**A proxy must not collect the answer.** It begins when the recording has arrived, and has a blank every 15 seconds until the text is there. nginx does as
+the service asks it. For another one, switch buffering of answers off for `/api/voice/transcriptions`, and let it take a request of
+4 MB.
+
+**Switch it off** on `/admin` at once, or for good by taking the file out of `COMPOSE_FILE` and running
+`docker compose up -d --remove-orphans`.
+
+**Going back to a version without dictation** needs the [backup](#backups) from before the update. To keep the rest, stop
+the service, and in the database run
+`DROP TABLE voice_rules; ALTER TABLE preferences DROP COLUMN dictation_language; DELETE FROM _sqlx_migrations WHERE description = 'dictation';`.
+Then it is lost who may dictate and which language each has chosen, and nothing else. That works only while no later migration was applied.
 
 ### How the Claude terminals are doing
 
@@ -2286,7 +2351,7 @@ allow them.
    name any more, and would answer with its own pages there. Nobody is signed in at them.
 2. Empty `TCW_PORTS_DOMAIN` in `.env`, and run `docker compose up -d`. "Ports" is gone from the pages. What was open
    ends with the restart, and links to it lead nowhere.
-3. `mem_limit` can go back to `2g`.
+3. `mem_limit` can go back to `2g`, unless you have [dictation](#dictation).
 
 The service still remembers the addresses. If you set the same name again, they are the same as before; with
 another name they are the same below that one, and the old links stay dead. People remove those they do not want

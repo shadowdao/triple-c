@@ -11,6 +11,7 @@ use ipnet::IpNet;
 use url::Url;
 use zeroize::Zeroizing;
 
+use crate::backends::is_private;
 use crate::hosts::PortsDomain;
 use crate::push::hosts;
 
@@ -38,6 +39,8 @@ pub struct Config {
     pub push_hosts: Vec<String>,
     /// The name below which ports of systems have theirs. `None`: they have none.
     pub ports_domain: Option<PortsDomain>,
+    /// Where the speech container is. `None`: nobody can dictate.
+    pub dictation_url: Option<Url>,
 }
 
 pub struct OidcConfig {
@@ -75,6 +78,10 @@ impl fmt::Debug for Config {
             )
             .field("push_hosts", &self.push_hosts)
             .field("ports_domain", &self.ports_domain)
+            .field(
+                "dictation_url",
+                &self.dictation_url.as_ref().map(Url::as_str),
+            )
             .finish()
     }
 }
@@ -228,6 +235,7 @@ impl Config {
             extension_firefox_url: vars.link("TCW_EXTENSION_FIREFOX_URL")?,
             push_hosts: push_hosts(vars.optional("TCW_PUSH_HOSTS")?)?,
             ports_domain,
+            dictation_url: vars.dictation_url()?,
         })
     }
 }
@@ -284,6 +292,26 @@ impl<F: Fn(&str) -> Option<String>> Vars<F> {
             ));
         }
         Ok((value, url))
+    }
+
+    /// Recordings travel to it, and nothing proves who asks: only an address of a private
+    /// network may be without TLS.
+    fn dictation_url(&self) -> Result<Option<Url>, String> {
+        let Some(value) = self.optional("TCW_DICTATION_URL")? else {
+            return Ok(None);
+        };
+        // Not quoted: it may be a secret put in the wrong variable.
+        Url::parse(&value)
+            .ok()
+            .filter(|url| url.scheme() == "https" || (url.scheme() == "http" && is_private(url)))
+            .filter(|url| url.username().is_empty() && url.password().is_none())
+            .filter(|url| url.path() == "/" && url.query().is_none() && url.fragment().is_none())
+            .map(Some)
+            .ok_or(
+                "TCW_DICTATION_URL must be only https://, a host and perhaps a port, or the same \
+                 with http:// in a private network, such as http://stt:9876"
+                    .into(),
+            )
     }
 
     /// An address that the page leads people to.
@@ -407,6 +435,38 @@ mod tests {
         assert_eq!(*c.master_key, [7u8; 32]);
         assert_eq!(c.extension_chromium_url, None);
         assert_eq!(c.extension_firefox_url, None);
+    }
+
+    #[test]
+    fn dictation_may_be_unencrypted_only_in_a_private_network() {
+        let name = "TCW_DICTATION_URL";
+        assert_eq!(load(&vars()).unwrap().dictation_url, None);
+        for good in [
+            "http://stt:9876/",
+            "http://10.0.0.7:9876/",
+            "http://[fd00::7]/",
+            "https://stt.example.com/",
+        ] {
+            for given in [good, good.strip_suffix('/').unwrap()] {
+                let url = load(&with(name, given)).unwrap().dictation_url;
+                assert_eq!(url.unwrap().as_str(), good);
+            }
+        }
+        for wrong in [
+            "http://stt.example.com:9876",
+            "http://192.0.2.7:9876",
+            "http://s3cret@stt:9876",
+            "http://:s3cret@stt:9876",
+            "http://stt:9876/transcribe",
+            "http://stt:9876/?s3cret",
+            "http://stt:9876/#s3cret",
+            "ftp://stt",
+            "s3cret",
+        ] {
+            let e = error(&with(name, wrong));
+            assert!(e.starts_with(name), "{wrong}: {e}");
+            assert!(!e.contains("s3cret") && !e.contains("192.0.2.7"), "{e}");
+        }
     }
 
     #[test]
