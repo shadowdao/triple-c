@@ -169,7 +169,7 @@ All are merged with the options of the user that are in `env` already; no name i
 
 - `claude` in a shell, or started by a script or an agent, works through the endpoint. If the user has an AWS login of their own in that system, it uses that one. That cannot be prevented from here, and the README says so.
 - `aws`, Terraform and others use the endpoint too if they find nothing else, also before the role of an EC2 instance. They get "access denied" for everything but Bedrock.
-- `AWS_REGION` counts for them as well.
+- `AWS_REGION` counts for them as well, above `~/.aws/config`, also with the person's own key. It cannot be kept for Claude Code alone (*tried* with 2.1.346): with the region only in `--settings`, Claude Code signs right, but its hooks and commands have it all the same; with a `CLAUDE_CODE_SHELL_PREFIX` that takes it away they did not run; and without it `claude` in a shell asks in `us-east-1`. So the page and the README say it.
 
 **Where it does not work:** on a platform with a certificate authority of its own (`connect_ca`), which the system does not know. The shared memory has the same gap. The terminal says so and does not open Claude Code. Giving the command that certificate is a later step (mine).
 

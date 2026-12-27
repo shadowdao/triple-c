@@ -260,7 +260,11 @@ const rightsIn = async (page) => {
   return Object.fromEntries(all.map(([name, text]) => [name, JSON.parse(text)]));
 };
 // Everybody who can use one that is not theirs reads this where they choose it.
-const BEDROCK_CHOSEN = "If you have an AWS login of your own on this system";
+const BEDROCK_CHOSEN = [
+  "claude that is started in a shell uses that login, in your account and at your cost",
+  "if the program that gets access for it is killed",
+  "aws commands with that login go to us-west-2, whatever ~/.aws/config says",
+];
 const backendField = (page) => page.getByRole("combobox", { name: "Backend", exact: true });
 const optionsOf = (select) => select.evaluate((one) => [...one.options].map(({ text }) => text));
 const chosenIn = (select) => select.evaluate((one) => one.selectedOptions[0].text);
@@ -4176,6 +4180,8 @@ const TESTS = {
       `In the logs of AWS a person is only an ID of Triple-C, without a name or an email address. Yours is ${me.replaceAll("-", "")}.`,
       "can go on for up to an hour",
       "in your account and at your cost",
+      "claude that is started in a shell uses such a login",
+      "go to the region of this backend, whatever ~/.aws/config says",
     ]) {
       await sees(page, text);
     }
@@ -4341,7 +4347,7 @@ const TESTS = {
     const theirs = await world.open("#new");
     await backendField(theirs).selectOption("House, for everybody");
     await sees(theirs, `Amazon Bedrock in us-west-2, model ${PROFILE}.`);
-    await sees(theirs, BEDROCK_CHOSEN);
+    for (const text of BEDROCK_CHOSEN) await sees(theirs, text);
     await theirs.close();
 
     way.session = process.env.ADMIN_SESSION;

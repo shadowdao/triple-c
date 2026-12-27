@@ -26,8 +26,10 @@ const IS_GONE =
   "It was removed, or you cannot use it at the moment. Claude Code does not open with it: choose another. If you last signed in more than 7 days ago, signing in again may help.";
 const FOR_AN_HOUR = "Terminals that are open lose access within an hour";
 // Said to whoever chooses one on Bedrock, who may never have seen its form.
-const OWN_LOGIN =
-  "If you have an AWS login of your own on this system, Claude Code does not use it for this, with one exception: if the program that gets access for it is killed, for example because memory is short, Claude Code goes on with your login, in your account and at your cost.";
+const ownLogin = (region) =>
+  `If you have an AWS login of your own on this system: claude that is started in a shell uses that login, in your account and at your cost. So does Claude Code in its own terminal if the program that gets access for it is killed, for example because memory is short. ${otherRegion(region)}`;
+const otherRegion = (region) =>
+  `And aws commands with that login go to ${region}, whatever ~/.aws/config says, unless they name another with --region.`;
 // In a shell or a set-up that went without its backend.
 const ANY_LOGIN = "it uses whatever login is on the system";
 // What the service takes.
@@ -458,7 +460,7 @@ const aboutBedrock = (isShared, me) => [
   ],
   [
     isShared ? "Somebody's own AWS login on a system" : "An AWS login of your own on a system",
-    `Claude Code does not use it in a terminal with this backend, with one exception: if the program that gets access for it is killed, for example because memory is short, Claude Code goes on with that login. What is asked then goes to Bedrock ${isShared ? "in that person's account and at their cost" : "in your account and at your cost"}. And claude that somebody starts in a shell uses such a login whenever there is one. If that must not happen, keep no login there that may use Bedrock.`,
+    `Claude Code does not use it in a terminal with this backend, with one exception: if the program that gets access for it is killed, for example because memory is short, Claude Code goes on with that login. What is asked then goes to Bedrock ${isShared ? "in that person's account and at their cost" : "in your account and at your cost"}. And claude that is started in a shell uses such a login whenever there is one. If that must not happen, keep no login there that may use Bedrock. ${otherRegion("the region of this backend")}`,
   ],
 ];
 
@@ -665,7 +667,7 @@ function addBackendChoice(place) {
     const backend = chosen();
     const isGone = !backend && select.value !== CLAUDE;
     putText(words, backend ? backendInWords(backend) : "");
-    const said = backend?.kind === "bedrock" ? OWN_LOGIN : backend && warningsOf(backend);
+    const said = backend?.kind === "bedrock" ? ownLogin(backend.region) : backend && warningsOf(backend);
     putText(warning, isGone ? IS_GONE : (said ?? ""));
   };
   select.addEventListener("input", describe);

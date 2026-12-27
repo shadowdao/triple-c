@@ -872,6 +872,36 @@ async fn what_is_known_already_needs_no_place() {
     world.finish().await;
 }
 
+/// Who asks again at once would get new ones. If nobody can ask AWS for them, what the terminal
+/// has is better than nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn while_all_places_are_taken_the_last_ones_are_given_again() {
+    let world = World::new().await;
+    let has_some = world.terminal("ann").await;
+    let kept = world.gets(&has_some).await;
+    world.state.sessions.age(TimeDelta::minutes(2));
+    assert_eq!(world.gets(&has_some).await, kept);
+    let mut waiting = Vec::new();
+    for _ in 0..2 {
+        let backend = world.backend().await;
+        for _ in 0..4 {
+            waiting.push(world.on(has_some.owner, has_some.system, backend).await);
+        }
+    }
+    world.aws.hold(true);
+    let all = join_all(waiting.iter().map(|one| world.ask(one)));
+    let beside = async {
+        while world.aws.at_once().0 < 2 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(world.gets(&has_some).await, kept);
+        world.aws.hold(false);
+    };
+    tokio::join!(all, beside);
+    world.finish().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn who_waited_hears_of_a_refusal_too() {
     let world = World::new().await;

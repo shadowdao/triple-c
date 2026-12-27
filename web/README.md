@@ -425,7 +425,11 @@ such as `~/.aws` or variables:
   exclude it keeps no login that may use Bedrock in such a system.
 - **`claude` that is started in a shell, by a script or by an agent uses the person's login** if there is one, and
   the backend otherwise.
-- `aws` and other programs keep using the person's login. In a terminal for Claude Code, `aws bedrock` needs
+- `aws` and other programs keep using the person's login, **but in the region of the backend**: `AWS_REGION` ranks
+  above `~/.aws/config`. So `aws ec2 run-instances` would create something there, and a listing can be empty. Name the
+  region with `--region`, or put `env -u AWS_REGION` in front. The page says so where the backend is chosen. Claude
+  Code hands the variable on to its commands and hooks even if only its own settings have it, and without it
+  `claude` in a shell would ask in `us-east-1`. In a terminal for Claude Code, `aws bedrock` needs
   `env -u AWS_BEARER_TOKEN_BEDROCK` in front.
 - Without access, Claude Code shows `403 The security token included in the request is invalid` and tries ten
   times, in all for more than four minutes. `claude -p` says nothing until then, and at the end proposes to sign
