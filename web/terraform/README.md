@@ -28,7 +28,7 @@ CGO_ENABLED=0 go build -trimpath -ldflags "-X main.version=$VERSION" \
 ## The token
 
 An admin makes it in **Admin > API tokens** with the areas that the configuration needs, each to read and
-change: `teams`, `limits`, `backends`. The data sources need `teams`, `users` or `platforms` to read. With
+change: `teams`, `limits`, `backends`, `backend_rules`. The data sources need `teams`, `users` or `platforms` to read. With
 `secrets` to read, which tells names and never values, a plan can say that a team still has some. What each
 area reaches is in the [service's README](../README.md#api-tokens-for-programs).
 
@@ -211,7 +211,8 @@ role may do, and what it costs whom, is in the
 
 **`triplec_backend_rule`** says [what people may open Claude Code with](../README.md#only-these-backends): `backends` are the
 shared ones that may be used, `[]` for none, and the three others whether people may use backends, keys and a login at Claude
-of their own. It decides what Triple-C gives to terminals. It does not stop somebody from signing in to Claude in a shell: for
+of their own. A key that a team's manager has saved for the team counts as one of their own. A rule for a user takes the place
+of all others, also of stricter ones that are made later. The token needs the area `backend_rules`. It decides what Triple-C gives to terminals. It does not stop somebody from signing in to Claude in a shell: for
 that, limit the network of the systems. It needs a service with migration 28 or later.
 
 | Data source | What it has | Area |

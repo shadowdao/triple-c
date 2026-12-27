@@ -674,6 +674,21 @@ func TestAccAMissingAreaIsNamedBeforeAnythingIsChanged(t *testing.T) {
 	checkWith(t, provided(serviceURL, newToken(90, true, "teams")), resource.TestStep{
 		Config: `data "triplec_users" "all" {}`, ExpectError: pattern(`was not given the area "users"`),
 	})
+	// Whoever may change backends may not limit people with that, and the other way round.
+	group := "area-" + random()
+	rule := fmt.Sprintf(`resource "triplec_backend_rule" "it" {
+		scope = "group"
+		group = %q
+		backends = []
+		own_backends = true
+		own_keys = %%s
+		claude_login = true
+	}`, group)
+	checkWith(t, provided(serviceURL, newToken(90, true, "teams limits backends")), resource.TestStep{
+		Config: fmt.Sprintf(rule, "true"), ExpectError: pattern(`was not given the area "backend_rules" to change`),
+	})
+	checkWith(t, provided(serviceURL, newToken(90, true, "backend_rules")),
+		resource.TestStep{Config: fmt.Sprintf(rule, "true")}, resource.TestStep{Config: fmt.Sprintf(rule, "false")})
 	// With `limits` alone, own limits of users can be managed all the same.
 	user := addUser("eve-"+random(), "{}", false)
 	checkWith(t, provided(serviceURL, newToken(90, true, "limits")), resource.TestStep{

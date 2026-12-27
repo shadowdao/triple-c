@@ -14,12 +14,13 @@ import (
 
 // Areas of what a token may do.
 const (
-	Teams     = "teams"
-	Limits    = "limits"
-	Backends  = "backends"
-	Platforms = "platforms"
-	Users     = "users"
-	Secrets   = "secrets"
+	Teams        = "teams"
+	Limits       = "limits"
+	Backends     = "backends"
+	BackendRules = "backend_rules"
+	Platforms    = "platforms"
+	Users        = "users"
+	Secrets      = "secrets"
 )
 
 // ErrChanged is for a change that was made from an older state than the present one.
@@ -557,7 +558,7 @@ func (c *Client) BackendRule(ctx context.Context, whom BackendRule) (*BackendRul
 		Rules         []BackendRule `json:"rules"`
 		VersionOfNone string        `json:"version_of_none"`
 	}
-	err := c.get(ctx, "/api/backend-rules", Backends, patience, &all)
+	err := c.get(ctx, "/api/backend-rules", BackendRules, patience, &all)
 	if hasStatus(err, http.StatusNotFound) {
 		err = errNoRules
 	}
@@ -584,20 +585,23 @@ func (c *Client) ruleState(ctx context.Context, sent BackendRule) state[BackendR
 func (c *Client) SetBackendRule(ctx context.Context, rule BackendRule) (string, error) {
 	body := rule
 	body.Group, body.User = nil, nil
-	return update(ctx, c, rule.path(), Backends, body, rule.Version, c.ruleState(ctx, rule))
+	return update(ctx, c, rule.path(), BackendRules, body, rule.Version, c.ruleState(ctx, rule))
 }
 
 func (c *Client) RemoveBackendRule(ctx context.Context, rule BackendRule) error {
-	return remove(ctx, c, rule.path(), Backends, rule.Version, c.ruleState(ctx, rule))
+	return remove(ctx, c, rule.path(), BackendRules, rule.Version, c.ruleState(ctx, rule))
 }
 
 // WithoutRemoved is the version of the rule that is there now, if it is `was` but for backends that do not exist
 // any more: a backend that is removed leaves the rules, which gives them another version. If anything else is
-// different, it is the version of `was`.
+// different, or the token may not see which backends there are, it is the version of `was`.
 func (c *Client) WithoutRemoved(ctx context.Context, was BackendRule) (string, error) {
 	now, _, err := c.BackendRule(ctx, was)
 	if err != nil || now == nil || now.Version == was.Version || !now.isBeside(was) {
 		return was.Version, err
+	}
+	if !c.Token.MayRead(Backends) {
+		return was.Version, nil
 	}
 	there, err := c.Backends(ctx)
 	if err != nil {

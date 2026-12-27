@@ -587,8 +587,14 @@ func TestARuleThatOnlyLostRemovedBackendsIsStillTheSame(t *testing.T) {
 			}
 			fmt.Fprintf(w, `{"rules":[%s],"version_of_none":"0"}`, one.rules)
 		})
+		c.Token.Areas = []Grant{{BackendRules, true}, {Backends, false}}
 		if got, err := c.WithoutRemoved(t.Context(), was); got != one.want || err != nil {
 			t.Errorf("%+v: %q %v", one, got, err)
+		}
+		// Who may not see the backends cannot say why one is gone.
+		c.Token.Areas = []Grant{{BackendRules, true}}
+		if got, err := c.WithoutRemoved(t.Context(), was); got != "1" || err != nil {
+			t.Errorf("without the backends, %+v: %q %v", one, got, err)
 		}
 	}
 }

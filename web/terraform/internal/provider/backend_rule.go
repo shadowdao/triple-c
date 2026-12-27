@@ -70,7 +70,8 @@ func (r *backendRuleResource) Schema(_ context.Context, _ resource.SchemaRequest
 				Required: true, PlanModifiers: fixed,
 				Validators: []validator.String{oneOf(forEverybody, forGroup, forUser)},
 				Description: "Whom it is for: everybody, group or user. The rules for everybody and for groups count together: one is " +
-					"enough to allow a backend, and all have to allow the rest. One for a user takes the place of all others.",
+					"enough to allow a backend, and all have to allow the rest. One for a user takes the place of all others, also of " +
+					"stricter ones that are made later.",
 			},
 			"group": schema.StringAttribute{
 				Optional: true, PlanModifiers: fixed, Validators: []validator.String{text(256)},
@@ -90,7 +91,7 @@ func (r *backendRuleResource) Schema(_ context.Context, _ resource.SchemaRequest
 			},
 			"own_backends": allows("Whether people may use backends that they have added themselves."),
 			"own_keys": allows("Whether an Anthropic key, an AWS credential for Bedrock or a variable that leads Claude Code " +
-				"elsewhere reaches their terminals, if they have saved it themselves."),
+				"elsewhere reaches their terminals, if they have saved it themselves, or a team's manager for the team."),
 			"claude_login": allows("Whether Claude Code opens with Claude although no key is shared with them."),
 		},
 	}
@@ -122,7 +123,7 @@ func (r *backendRuleResource) ValidateConfig(
 func (r *backendRuleResource) ModifyPlan(
 	_ context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse,
 ) {
-	r.mayChange(service.Backends, req, &resp.Diagnostics)
+	r.mayChange(service.BackendRules, req, &resp.Diagnostics)
 }
 
 func (r *backendRuleResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
