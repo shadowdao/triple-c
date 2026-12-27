@@ -7799,7 +7799,7 @@ const TESTS = {
     // The one for everybody too.
     await api("PUT", "/api/admin/voice/everybody", { dictation: true });
     await button(page, "Allow it for everybody").click();
-    await sees(page, "This rule was not changed: ");
+    await reads(partOf(page, "For everybody"), "This rule was not changed: ");
     await button(page, "Forbid it for everybody").waitFor();
   },
 
@@ -8217,7 +8217,8 @@ const TESTS = {
     await page.locator(".xterm-helper-textarea").focus();
     await page.evaluate(() => {
       globalThis.wasTaken = null;
-      document.addEventListener("keydown", (event) => (globalThis.wasTaken = isForTerminal(shown.term, event)), { once: true, capture: true });
+      const ask = (event) => event.code === "Period" && (globalThis.wasTaken = isForTerminal(shown.term, event));
+      document.addEventListener("keydown", ask, true);
     });
     await page.keyboard.press("Control+Shift+.");
     check((await page.evaluate(() => wasTaken)) === true, `the terminal does not get its key: ${await typed()}`);
@@ -8245,6 +8246,11 @@ const TESTS = {
     check(!(await isOff(page)), "a key that is held down has ended it");
     await page.keyboard.press("Control+Shift+.");
     await until("it is in the box", async () => (await message(page).inputValue()) === "Spoken.");
+    await page.keyboard.press("Control+.");
+    await boxSays(page, "Recording.");
+    await page.keyboard.press("Escape");
+    await boxSays(page, "The recording was thrown away.");
+    await hasFocus(page, "message");
     // Esc is for the recording first, wherever the focus is in the box, and then for the way back.
     await page.keyboard.press("Control+.");
     await boxSays(page, "Recording.");

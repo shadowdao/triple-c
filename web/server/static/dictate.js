@@ -187,10 +187,8 @@ async function startDictating(place, box) {
     const text = `${Math.floor(seconds / 60)}:${String(Math.floor(seconds % 60)).padStart(2, "0")}`;
     if (time.textContent !== text) time.textContent = text;
   };
-  const hear = (one, data) => {
+  const hear = (one, piece) => {
     const { sampleRate } = one.context;
-    const piece = data.subarray(0, MOST_SECONDS * sampleRate - one.length);
-    if (piece.length === 0) return;
     one.pieces.push(piece);
     one.length += piece.length;
     let peak = 0;
