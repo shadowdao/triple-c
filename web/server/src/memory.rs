@@ -26,7 +26,7 @@ const KIB: usize = 1 << 10;
 const MIB: usize = 1 << 20;
 
 /// `mem_limit` in `compose.example.yml`.
-pub const LIMIT: usize = 2304 * MIB;
+pub const LIMIT: usize = 2560 * MIB;
 /// And before there were addresses for ports. It is still enough for whoever sets neither
 /// `TCW_PORTS_DOMAIN` nor `TCW_DICTATION_URL`.
 const LIMIT_WITHOUT_PORTS: usize = 2048 * MIB;
@@ -131,7 +131,7 @@ const _: () = assert!(
 
 /// How many recordings can be on their way to the speech container, or be written down there.
 /// It works on one at a time; those of others wait before anything of them is read.
-pub const MOST_DICTATIONS: usize = 3;
+pub const MOST_DICTATIONS: usize = 4;
 /// What each takes beside the browser's connection: a piece that waits and one on its way,
 /// 416 KiB that the client collects for its socket, its task, and the answer in both forms.
 pub const DICTATION: usize = MIB;
