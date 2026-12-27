@@ -203,9 +203,10 @@ async fn an_answer_is_given_as_it_is_spoken_and_kept_nowhere() {
 async fn only_the_owner_has_an_answer_read() {
     let world = World::new().await;
     let terminal = Uuid::new_v4();
-    let mut tmux = world.setup.fake.tmux();
-    tmux.answers.insert(terminal.to_string(), MARKER.into());
-    drop(tmux);
+    {
+        let mut tmux = world.setup.fake.tmux();
+        tmux.answers.insert(terminal.to_string(), MARKER.into());
+    }
     let root = add_user(&world.setup.pool, "root", true, &[]).await;
     let bob = add_user(&world.setup.pool, "bob", false, &[]).await;
     let path = world.path(terminal);
