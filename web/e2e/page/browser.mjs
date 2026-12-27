@@ -32,9 +32,10 @@ export const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 // has each request, with the `status` that the service answered.
 // `way.meddle` may return, for a request: "hang" (it never arrives), "lose" (it
 // arrives, and its answer does not), a wait in ms, an answer `{ status, body }`,
-// or a function that changes the service's answer, or holds it back.
+// or a function that changes the service's answer, or holds it back. What `way.pipes` is
+// true for goes through as it comes, and is not noted.
 export async function startProxy(session) {
-  const way = { session, asked: [], meddle: () => undefined };
+  const way = { session, asked: [], meddle: () => undefined, pipes: () => false };
   const attached = new Set();
   const asTheProxy = (given) => {
     const headers = { ...given, host: new URL(ORIGIN).host };
@@ -44,6 +45,17 @@ export async function startProxy(session) {
     return headers;
   };
   const server = http.createServer(async (request, response) => {
+    if (way.pipes(request)) {
+      const options = { ...SERVICE, method: request.method, path: request.url, headers: asTheProxy(request.headers) };
+      const onward = http.request(options, (answer) => {
+        response.writeHead(answer.statusCode, answer.headers);
+        answer.pipe(response);
+      });
+      onward.on("error", () => response.destroy());
+      // Whoever leaves here leaves there too.
+      response.on("close", () => onward.destroy());
+      return request.pipe(onward);
+    }
     const chunks = [];
     for await (const chunk of request) chunks.push(chunk);
     const body = Buffer.concat(chunks);
@@ -168,9 +180,14 @@ export function asked(way) {
 
 // With `opensTabs` the page may open tabs. Otherwise a blocker is in the browser,
 // and terminals are shown in the page itself, where most tests look at them.
-export async function start({ opensTabs = false } = {}) {
+// The microphone is one of the browser's own, a tone that beeps. Without
+// `allowsMicrophone` nobody lets the page use it.
+export async function start({ opensTabs = false, allowsMicrophone = false } = {}) {
   const way = await startProxy(process.env.SESSION);
-  const browser = await chromium.launch({ executablePath: process.env.CHROMIUM || undefined });
+  const args = ["--use-fake-device-for-media-stream", `--use-fake-ui-for-media-stream${allowsMicrophone ? "" : "=deny"}`];
+  // Sounds of a real person, for a try by hand.
+  if (process.env.SOUND) args.push(`--use-file-for-fake-audio-capture=${process.env.SOUND}`);
+  const browser = await chromium.launch({ executablePath: process.env.CHROMIUM || undefined, args });
   const context = await browser.newContext();
   context.setDefaultTimeout(10_000);
   await context.addInitScript(noteWhatIsNew);

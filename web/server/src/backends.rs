@@ -344,29 +344,33 @@ impl Backend {
 
     /// Whether the address looks like one of a private network.
     pub fn is_private(&self) -> bool {
-        let is_private = |ip: Ipv4Addr| {
-            // Of providers and of networks such as Tailscale's: 100.64.0.0/10.
-            let is_shared = ip.octets()[0] == 100 && ip.octets()[1] & 0xc0 == 64;
-            let is_here = ip.is_loopback() || ip.is_unspecified();
-            is_here || is_shared || ip.is_private() || ip.is_link_local()
-        };
-        let url = Url::parse(&self.address).ok();
-        match url.as_ref().and_then(Url::host) {
-            Some(Host::Ipv4(ip)) => is_private(ip),
-            Some(Host::Ipv6(ip)) => match ip.to_ipv4_mapped() {
-                Some(ip) => is_private(ip),
-                None => {
-                    let is_here = ip.is_loopback() || ip.is_unspecified();
-                    is_here || ip.is_unique_local() || ip.is_unicast_link_local()
-                }
-            },
-            Some(Host::Domain(name)) => {
-                let name = name.strip_suffix('.').unwrap_or(name);
-                let endings = [".local", ".lan", ".internal", ".home.arpa", ".localhost"];
-                !name.contains('.') || endings.iter().any(|ending| name.ends_with(ending))
+        Url::parse(&self.address).is_ok_and(|url| is_private(&url))
+    }
+}
+
+/// Whether a URL looks like one of a private network.
+pub(crate) fn is_private(url: &Url) -> bool {
+    let is_private = |ip: Ipv4Addr| {
+        // Of providers and of networks such as Tailscale's: 100.64.0.0/10.
+        let is_shared = ip.octets()[0] == 100 && ip.octets()[1] & 0xc0 == 64;
+        let is_here = ip.is_loopback() || ip.is_unspecified();
+        is_here || is_shared || ip.is_private() || ip.is_link_local()
+    };
+    match url.host() {
+        Some(Host::Ipv4(ip)) => is_private(ip),
+        Some(Host::Ipv6(ip)) => match ip.to_ipv4_mapped() {
+            Some(ip) => is_private(ip),
+            None => {
+                let is_here = ip.is_loopback() || ip.is_unspecified();
+                is_here || ip.is_unique_local() || ip.is_unicast_link_local()
             }
-            None => false,
+        },
+        Some(Host::Domain(name)) => {
+            let name = name.strip_suffix('.').unwrap_or(name);
+            let endings = [".local", ".lan", ".internal", ".home.arpa", ".localhost"];
+            !name.contains('.') || endings.iter().any(|ending| name.ends_with(ending))
         }
+        None => false,
     }
 }
 

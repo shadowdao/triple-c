@@ -156,7 +156,7 @@ fn changes(
     team: Uuid,
     (secret, backend): (Uuid, Uuid),
     (platform, size): (Uuid, Uuid),
-) -> [(Method, String, &'static str); 30] {
+) -> [(Method, String, &'static str); 33] {
     let blocked = |id| format!("/api/users/{id}/blocked");
     let end = |id| format!("/api/users/{id}/end-sessions");
     [
@@ -229,6 +229,21 @@ fn changes(
             "",
         ),
         (Method::PUT, "/api/settings".into(), SETTINGS),
+        (
+            Method::PUT,
+            "/api/admin/voice/everybody".into(),
+            r#"{"dictation": true}"#,
+        ),
+        (
+            Method::PUT,
+            "/api/admin/voice/groups?group=old".into(),
+            r#"{"dictation": true}"#,
+        ),
+        (
+            Method::DELETE,
+            "/api/admin/voice/groups?group=old".into(),
+            "",
+        ),
     ]
 }
 
@@ -312,7 +327,7 @@ async fn changes_need_authority(losses: &[(&str, StatusCode)], with_token: bool)
         let indexes = match (with_token, n) {
             (true, 0) => 0..27,
             (true, _) => 5..6,
-            (false, _) => 0..30,
+            (false, _) => 0..33,
         };
         for index in indexes {
             let pool = common::test_db().await;
@@ -349,6 +364,10 @@ async fn changes_need_authority(losses: &[(&str, StatusCode)], with_token: bool)
             .execute(&pool)
             .await
             .unwrap();
+            sqlx::query("INSERT INTO voice_rules VALUES ('old', false)")
+                .execute(&pool)
+                .await
+                .unwrap();
             let (method, path, body) =
                 changes(admin, user, team, (secret, backend), platform)[index].clone();
             let what = format!("{lose}: {method} {path} {body}");
@@ -393,6 +412,11 @@ async fn changes_need_authority(losses: &[(&str, StatusCode)], with_token: bool)
                 .await
                 .unwrap();
             assert_eq!(rules, [false], "{what}");
+            let dictation: Vec<bool> = sqlx::query_scalar("SELECT dictation FROM voice_rules")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+            assert_eq!(dictation, [false; 2], "{what}");
 
             common::drop_test_db(pool).await;
         }

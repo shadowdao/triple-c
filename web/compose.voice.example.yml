@@ -1,0 +1,61 @@
+# Dictation: people speak, and the text stands in the box under a terminal. See
+# "Dictation" in README.md: copy this file to compose.voice.yml, and name both in .env:
+#
+#   COMPOSE_FILE=compose.yml:compose.voice.yml
+#
+# Nobody can dictate until an admin allows it on the page.
+
+services:
+  web:
+    networks: [default, voice]
+    environment:
+      TCW_DICTATION_URL: http://stt:9876
+
+  stt:
+    # Built from the same source as the service, so that both fit together. The image that
+    # is published for the desktop app is the same, once it has WHISPER_PINNED.
+    build:
+      context: ../stt-container
+      args:
+        # The model is fetched now, into the image. base, small or turbo: see "Which model"
+        # in README.md. After a change: docker compose up -d --build
+        MODEL_INSIDE: ${TCW_WHISPER_MODEL:-small}
+    image: triple-c-stt:local
+    restart: unless-stopped
+    environment:
+      WHISPER_MODEL: ${TCW_WHISPER_MODEL:-small}
+      # Only the models that this version was made with, compared by their SHA-256.
+      WHISPER_PINNED: "1"
+      # It is there already, so nobody is asked for it.
+      HF_HUB_OFFLINE: "1"
+      # In the image too. An older one tells Microsoft that it is used: see README.md.
+      ORT_DISABLE_TELEMETRY: "1"
+      # As many as `cpus`: with more it takes twice as long.
+      OMP_NUM_THREADS: ${TCW_DICTATION_CPUS:-1}
+    networks: [voice]
+    # No ports: whoever reaches it can use it.
+    read_only: true
+    # Recordings lie here, in memory, while they are written down.
+    tmpfs: ["/tmp:size=64m"]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    # 3g for turbo.
+    mem_limit: 2g
+    # A whole number, not more than the machine has: Docker would not start it. While
+    # others want the processors, they come first.
+    cpus: ${TCW_DICTATION_CPUS:-1}
+    cpu_shares: 128
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:9876/health', timeout=5)"]
+      interval: 30s
+      timeout: 10s
+      start_period: 2m
+    # Without a limit, logs grow until the disk is full.
+    logging:
+      driver: json-file
+      options: {max-size: "10m", max-file: "5"}
+
+networks:
+  # Not the database's, and without a way out: nothing that was said can leave.
+  voice:
+    internal: true

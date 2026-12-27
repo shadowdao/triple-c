@@ -18,6 +18,7 @@ use uuid::Uuid;
 
 use crate::aws::{CALL, MOST_CALLS};
 use crate::bedrock::{MOST_OF_SESSIONS, REFUSALS};
+use crate::dictation::{MOST_BYTES, PIECE};
 use crate::hub::{MOST_CONNECTIONS, MOST_STREAMS, MOST_TERMINALS};
 use crate::push::{MOST_SENT, SENT, WAITING};
 use crate::reports::{JUST_OPENED, KEPT, LOOK, MOST_KEPT, MOST_LOOKS};
@@ -35,9 +36,9 @@ const KIB: usize = 1 << 10;
 const MIB: usize = 1 << 20;
 
 /// `mem_limit` in `compose.example.yml`.
-pub const LIMIT: usize = 2304 * MIB;
-/// And before there were addresses for ports. It is still enough for whoever does not
-/// set `TCW_PORTS_DOMAIN`.
+pub const LIMIT: usize = 2560 * MIB;
+/// And before there were addresses for ports. It is still enough for whoever sets neither
+/// `TCW_PORTS_DOMAIN` nor `TCW_DICTATION_URL`.
 const LIMIT_WITHOUT_PORTS: usize = 2048 * MIB;
 
 /// What a stream may take: see `triple_c_mux`.
@@ -143,6 +144,18 @@ const _: () = assert!(
     "ports may leave a system too few streams for its terminals"
 );
 
+/// How many recordings can be on their way to the speech container, or be written down there.
+/// It works on one at a time; those of others wait before anything of them is read.
+pub const MOST_DICTATIONS: usize = 4;
+/// What each takes beside the browser's connection: a piece that waits and one on its way,
+/// 416 KiB that the client collects for its socket, its task, and the answer in both forms.
+pub const DICTATION: usize = MIB;
+const _: () = assert!(DICTATION >= 3 * PIECE + 416 * KIB + 256 * KIB);
+/// What the kernel holds of a recording for a container that does not read: at most all of
+/// it, since the size of this socket's buffers is the kernel's to choose.
+pub const DICTATION_SOCKET: usize = 4 * MIB;
+const _: () = assert!(DICTATION_SOCKET >= MOST_BYTES as usize + 256 * KIB);
+
 /// What reading the answers to commands takes: 2 MiB for each processor, up to
 /// 16 of them.
 const ANSWERS: usize = 32 * MIB;
@@ -184,8 +197,12 @@ const WITHOUT_PORTS: usize = HEAP + fragmentation(HEAP) + SOCKETS + REST;
 /// And what they add.
 const OF_PORTS: usize = PORTS + fragmentation(PORTS) + MOST_PORT_REQUESTS * SOCKET;
 
+/// And what dictation adds.
+const VOICE: usize = MOST_DICTATIONS * DICTATION;
+const OF_VOICE: usize = VOICE + fragmentation(VOICE) + MOST_DICTATIONS * DICTATION_SOCKET;
+
 const _: () = assert!(
-    WITHOUT_PORTS + OF_PORTS <= LIMIT,
+    WITHOUT_PORTS + OF_PORTS + OF_VOICE <= LIMIT,
     "the service may take more memory than it has"
 );
 const _: () = assert!(
@@ -482,8 +499,14 @@ mod tests {
             ("Requests to [ports]", MOST_PORT_REQUESTS, PORT_REQUEST),
             ("Streams to programs", MOST_PORT_STREAMS, PORT_STREAM),
             ("What is remembered", 200, 0),
+            ("[Dictation]", MOST_DICTATIONS, DICTATION),
             ("Reserve", 0, 0),
             ("What the kernel", sockets, SOCKET),
+            (
+                "What it holds of recordings",
+                MOST_DICTATIONS,
+                DICTATION_SOCKET,
+            ),
             ("Answers to other", MOST_PLAIN, ANSWER),
             ("The program itself", 0, 0),
             ("**All**", 0, 0),
@@ -520,12 +543,14 @@ mod tests {
         assert_eq!(of("Credentials of AWS"), in_mib(OF_AWS));
         assert_eq!(of("Notifications that wait"), in_mib(WAITING));
         assert_eq!(of("What is remembered"), in_mib(ADMISSIONS));
-        assert_eq!(of("Reserve"), in_mib(fragmentation(HEAP + PORTS)));
+        assert_eq!(of("Reserve"), in_mib(fragmentation(HEAP + PORTS + VOICE)));
         assert_eq!(of("The program"), in_mib(REST - MOST_PLAIN * ANSWER));
-        assert_eq!(of("**All**"), in_mib(WITHOUT_PORTS + OF_PORTS));
+        assert_eq!(of("**All**"), in_mib(WITHOUT_PORTS + OF_PORTS + OF_VOICE));
 
         let of_ports = format!("**{} MiB of it are for", in_mib(OF_PORTS));
         assert!(readme.contains(&of_ports), "{of_ports}");
+        let of_voice = format!("and {} MiB for", in_mib(OF_VOICE));
+        assert!(readme.contains(&of_voice), "{of_voice}");
         let limit = format!("That is below the {} MiB to which", LIMIT / MIB);
         assert!(readme.contains(&limit), "{limit}");
         let compose = include_str!("../../compose.example.yml");

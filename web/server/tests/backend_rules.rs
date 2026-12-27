@@ -793,7 +793,7 @@ async fn a_token_does_not_learn_who_users_are_and_changes_count() {
         .send(Method::PUT, &path, Some(rule(&[], true)))
         .await;
     assert_eq!(reply.json()["code"], "not_in_area", "{}", reply.text());
-    world.set("everybody", rule(&[], true)).await;
+    world.set("everybody", rule(&[], false)).await;
     let listed = program.get("/api/backends").await.json();
     assert_eq!(listed[0]["is_allowed"], true);
     assert_eq!(listed[0]["can_use"], false);

@@ -112,6 +112,7 @@ function startWriting(mine, kind) {
   });
   actions.append(chooser);
   addedButton(actions, "Add pictures", "", () => chooser.click());
+  const forDictation = added(actions, "div", "", "dictation");
   addedButton(actions, "Close", "", () => {
     show(false);
     keep(false);
@@ -120,7 +121,7 @@ function startWriting(mine, kind) {
   const status = added(actions, "p", "");
   status.role = "status";
   const key = KNOWS_CMD ? "Cmd+Enter" : "Ctrl+Enter";
-  added(place, "p", `Enter: new line. ${key}: send. Esc: back to the terminal.`, "keys");
+  const keys = added(place, "p", `Enter: new line. ${key}: send. Esc: back to the terminal.`, "keys");
   const checks = added(
     place,
     "p",
@@ -154,6 +155,8 @@ function startWriting(mine, kind) {
   const show = (isShown) => {
     place.hidden = !isShown;
     toggle.ariaExpanded = String(isShown);
+    // Nobody would see that the microphone is on.
+    if (!isShown) dictating?.finish();
     fitField();
     if (isShown) askWhetherToCheck();
   };
@@ -260,6 +263,8 @@ function startWriting(mine, kind) {
   };
 
   let isSending = false;
+  // What is to be put in when a message is out: it would go with that otherwise, unseen.
+  let later = [];
   const become = (isBusy) => {
     isSending = isBusy;
     field.readOnly = isBusy;
@@ -303,8 +308,60 @@ function startWriting(mine, kind) {
       status.textContent = error.isUnknown ? NOT_KNOWN : `Not sent: ${error.message}.`;
     } finally {
       become(false);
+      for (const put of later.splice(0)) put();
       fitField();
     }
+  };
+  // Keeps the place of the cursor, or what is marked, however the text around it changes.
+  // What this gives puts a text there, once. An empty one only gives the place up.
+  const holdPlace = () => {
+    let { value, selectionStart: start, selectionEnd: end } = field;
+    const follow = () => {
+      const now = field.value;
+      const most = Math.min(value.length, now.length);
+      let same = 0;
+      while (same < most && value[same] === now[same]) same += 1;
+      let rest = 0;
+      while (rest < most - same && value.at(-1 - rest) === now.at(-1 - rest)) rest += 1;
+      const [until, grown] = [value.length - rest, now.length - value.length];
+      const isInside = same < end && until > start && value !== now;
+      // Something was changed there: it comes before that, and replaces nothing.
+      if (isInside) start = end = same;
+      else if (value !== now && until <= start && same < start) [start, end] = [start + grown, end + grown];
+      value = now;
+    };
+    field.addEventListener("input", follow);
+    const put = (text) => {
+      if (isSending) return void later.push(() => put(text));
+      field.removeEventListener("input", follow);
+      follow();
+      if (text) putIn(text, start, end);
+    };
+    return put;
+  };
+  const putIn = (text, start, end) => {
+    const { value, selectionStart, selectionEnd } = field;
+    const before = start > 0 && !/[\s([{]/.test(value[start - 1]) ? " " : "";
+    const after = /[\p{L}\p{N}]/u.test(value[end] ?? "") ? " " : "";
+    const whole = before + text + after;
+    const wanted = value.slice(0, start) + whole + value.slice(end);
+    const wasThere = selectionStart === start && selectionEnd === end;
+    // The browser can take this back with Ctrl+Z, but it needs the focus. Whoever is
+    // somewhere else, as in the terminal, stays there.
+    if (place.contains(document.activeElement)) {
+      field.focus();
+      field.setSelectionRange(start, end);
+      document.execCommand("insertText", false, whole);
+    }
+    if (field.value !== wanted) {
+      field.value = value;
+      field.setRangeText(whole, start, end, "end");
+    }
+    // After the text, or where somebody writes meanwhile.
+    const moved = (at) => (at >= end ? at + whole.length - (end - start) : Math.min(at, start));
+    const [from, to] = wasThere ? [start + whole.length, start + whole.length] : [moved(selectionStart), moved(selectionEnd)];
+    field.setSelectionRange(from, to);
+    fitField();
   };
   field.addEventListener("keydown", (event) => {
     // An input method takes its keys first.
@@ -327,7 +384,18 @@ function startWriting(mine, kind) {
     focus: () => field.focus(),
     addPictures,
   };
-  drafts.push(() => field.value !== "" || pictures.length > 0);
+  startDictating(forDictation, {
+    holdPlace,
+    focus: () => field.focus(),
+    // Where it speaks of messages too.
+    say: (text) => {
+      status.textContent = text;
+      return status;
+    },
+    fit: fitField,
+    addKey: (text) => (keys.textContent += ` ${text}`),
+  });
+  drafts.push(() => field.value !== "" || pictures.length > 0 || dictating?.hasRecording());
   toggle.hidden = false;
   show(false);
   // Whoever is faster than the answer has chosen.
@@ -337,6 +405,7 @@ function startWriting(mine, kind) {
 }
 
 function stopWriting() {
+  stopDictating();
   writing = null;
   element("write").hidden = true;
   element("writing").hidden = true;

@@ -45,21 +45,27 @@ impl Default for MessageTiming {
     }
 }
 
-/// The text as Claude Code can take it, or `None` if nothing is left. No character in
-/// it presses a key or ends what is pasted.
-pub fn clean(text: &str) -> Option<Zeroizing<String>> {
+/// The text without what is a key or an order to a terminal.
+pub(crate) fn plain(text: &str) -> Zeroizing<String> {
     // At once as large as it can get, since growing it would leave copies.
-    let mut clean = Zeroizing::new(String::with_capacity(text.len() + 1));
+    let mut plain = Zeroizing::new(String::with_capacity(text.len() + 1));
     let mut characters = text.chars().peekable();
     while let Some(character) = characters.next() {
         match character {
             '\r' if characters.peek() == Some(&'\n') => {}
-            '\r' | '\u{2028}' | '\u{2029}' => clean.push('\n'),
-            '\n' | '\t' => clean.push(character),
+            '\r' | '\u{2028}' | '\u{2029}' => plain.push('\n'),
+            '\n' | '\t' => plain.push(character),
             _ if character.is_control() || is_direction(character) => {}
-            _ => clean.push(character),
+            _ => plain.push(character),
         }
     }
+    plain
+}
+
+/// The text as Claude Code can take it, or `None` if nothing is left. No character in
+/// it presses a key or ends what is pasted.
+pub fn clean(text: &str) -> Option<Zeroizing<String>> {
+    let mut clean = plain(text);
     let length = clean.trim_end().len();
     clean.truncate(length);
     if clean.chars().all(is_unseen) {

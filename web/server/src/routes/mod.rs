@@ -16,6 +16,7 @@ use sqlx::{Postgres, Transaction};
 use crate::auth::session::is_secure;
 use crate::auth::{guard, Access, Area, Rule};
 use crate::client_address;
+use crate::dictation::MOST_BYTES;
 use crate::error::ApiError;
 use crate::hosts;
 use crate::serve::Peer;
@@ -50,6 +51,7 @@ mod teams;
 mod terminals;
 mod tokens;
 mod users;
+mod voice;
 
 pub use connect::{report_refused as report_refused_connections, ConnectTiming};
 pub(crate) use limit::AWS_LIMIT;
@@ -113,6 +115,9 @@ pub struct Route {
     /// The most bytes of a request's body that are taken; a longer one is
     /// refused. [`NO_BODY`] unless the handler reads one.
     pub body_limit: usize,
+    /// Whether the handler gets the body as it arrives, and looks itself at how long it
+    /// is and how long it takes. All others get it whole.
+    pub is_streamed: bool,
     /// Whether requests count towards [`SignInLimit`] and are refused when
     /// there are too many: for what anybody can call and costs work in the
     /// database or at the provider.
@@ -131,6 +136,7 @@ pub fn table() -> Vec<Route> {
         area: None,
         object: false,
         body_limit: NO_BODY,
+        is_streamed: false,
         sign_in_limit: false,
         is_use: true,
         handler,
@@ -164,6 +170,24 @@ pub fn table() -> Vec<Route> {
             "/write.js",
             Access::Public,
             get(page::write_script),
+        ),
+        route(
+            Method::GET,
+            "/dictate.js",
+            Access::Public,
+            get(page::dictate_script),
+        ),
+        route(
+            Method::GET,
+            "/capture.js",
+            Access::Public,
+            get(page::capture_script),
+        ),
+        route(
+            Method::GET,
+            "/voice-admin.js",
+            Access::Public,
+            get(page::voice_admin_script),
         ),
         route(
             Method::GET,
@@ -714,6 +738,64 @@ pub fn table() -> Vec<Route> {
                 "/api/me/preferences",
                 Access::SignedIn,
                 put(preferences::change),
+            )
+        },
+        route(
+            Method::GET,
+            "/api/me/voice",
+            Access::SignedIn,
+            get(voice::mine),
+        ),
+        Route {
+            body_limit: JSON_BODY,
+            ..route(
+                Method::PUT,
+                "/api/me/voice",
+                Access::SignedIn,
+                put(voice::choose),
+            )
+        },
+        Route {
+            body_limit: MOST_BYTES as usize,
+            is_streamed: true,
+            ..route(
+                Method::POST,
+                "/api/voice/transcriptions",
+                Access::SignedIn,
+                post(voice::transcribe),
+            )
+        },
+        route(
+            Method::GET,
+            "/api/admin/voice",
+            Access::Admin,
+            get(voice::show),
+        ),
+        Route {
+            body_limit: JSON_BODY,
+            ..route(
+                Method::PUT,
+                "/api/admin/voice/everybody",
+                Access::Admin,
+                put(voice::set_everybody),
+            )
+        },
+        Route {
+            body_limit: JSON_BODY,
+            ..route(
+                Method::PUT,
+                "/api/admin/voice/groups",
+                Access::Admin,
+                put(voice::set_group),
+            )
+        },
+        Route {
+            body_limit: JSON_BODY,
+            ..route(
+                Method::DELETE,
+                "/api/admin/voice/groups",
+                Access::Admin,
+                delete(voice::remove_group),
             )
         },
         Route {
@@ -1318,15 +1400,18 @@ pub fn router_from(state: AppState, routes: Vec<Route>) -> Router {
             true => state.body_timeout.min(mcp::BODY_TIME),
             false => state.body_timeout,
         };
-        let mut handler = handler.layer::<_, Infallible>(middleware::from_fn_with_state(
-            receive::Limits {
-                most: route.body_limit,
-                time,
-                room: state.bodies.clone(),
-                full: state.hub.full(),
-            },
-            receive::body,
-        ));
+        let mut handler = match route.is_streamed {
+            true => handler,
+            false => handler.layer::<_, Infallible>(middleware::from_fn_with_state(
+                receive::Limits {
+                    most: route.body_limit,
+                    time,
+                    room: state.bodies.clone(),
+                    full: state.hub.full(),
+                },
+                receive::body,
+            )),
+        };
         if is_for_agents {
             // Between the two: who has no place yet sends no body.
             handler = handler.layer(middleware::from_fn_with_state(state.clone(), mcp::enter));
@@ -1366,6 +1451,11 @@ async fn security_headers(State(is_https): State<bool>, request: Request, next: 
         page::TERMINAL => TERMINAL_POLICY,
         _ => POLICY,
     };
+    // Dictation is on that page.
+    let permissions = match path {
+        page::TERMINAL => "camera=(), geolocation=(), microphone=(self)",
+        _ => "camera=(), geolocation=(), microphone=()",
+    };
     let is_for_agents = is_for_agents(path);
     let mut response = next.run(request).await;
     let mut set = |name: HeaderName, value| {
@@ -1374,6 +1464,7 @@ async fn security_headers(State(is_https): State<bool>, request: Request, next: 
             .insert(name, HeaderValue::from_static(value));
     };
     set(header::CONTENT_SECURITY_POLICY, policy);
+    set(HeaderName::from_static("permissions-policy"), permissions);
     set(header::X_CONTENT_TYPE_OPTIONS, "nosniff");
     set(header::REFERRER_POLICY, "same-origin");
     // Whoever opened the tab could otherwise lead it elsewhere, or bring another address
