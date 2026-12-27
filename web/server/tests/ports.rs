@@ -1575,9 +1575,11 @@ async fn the_way_back_keeps_the_rest() {
         let end = command.find('`').unwrap();
         sqlx::raw_sql(sqlx::AssertSqlSafe(command[..end].to_owned()))
     };
-    // The later migration first.
-    let newer = sqlx::AssertSqlSafe(common::before_snapshots());
-    sqlx::raw_sql(newer).execute(&world.pool).await.unwrap();
+    // The later migrations first.
+    for newer in [common::before_bedrock(), common::before_snapshots()] {
+        let newer = sqlx::raw_sql(sqlx::AssertSqlSafe(newer));
+        newer.execute(&world.pool).await.unwrap();
+    }
     for start in [
         // Of later ones, which go first.
         "DROP TABLE voice_use, voice_services;",

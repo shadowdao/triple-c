@@ -1194,6 +1194,37 @@ progress::-moz-progress-bar {
   user-select: all;
 }
 
+/* What somebody takes to AWS. */
+.rights {
+  width: 100%;
+  max-height: 20rem;
+  margin: 0;
+  overflow-y: auto;
+  font-size: var(--text-small);
+  white-space: pre-wrap;
+}
+
+.backend ol {
+  max-width: 65ch;
+  margin: 0;
+  padding-left: 1.5em;
+  color: var(--text-secondary);
+  font-size: var(--text-small);
+}
+
+.backend h3 {
+  font-size: var(--text-body);
+}
+
+.backend .hint {
+  overflow-wrap: anywhere;
+}
+
+.backend a:not(.button) {
+  color: var(--accent);
+  font-size: var(--text-small);
+}
+
 /* A choice of backends, with what there is to know about the chosen one. */
 .backend > p {
   max-width: 65ch;

@@ -16,8 +16,10 @@ LOOK = 0.5
 # How long one recording may be worked on, in seconds, for whoever asks with `vad`: the web
 # service, which gives up a little before that. For the desktop it is as it was.
 LONGEST = 120
-# From here on Whisper itself says of a piece that it failed: it repeats a few words, as it does
-# with many voices at once or with noise. That is not what somebody said.
+# From here on Whisper itself says of a piece that it may have failed: it repeats a few words, as
+# it does with many voices at once or with noise. But so does somebody who says a list of similar
+# things, and no limit tells the two apart. So nothing is left out: whoever asks with `vad` is
+# told, and a person decides.
 REPEATS = 2.4
 
 VOCABULARY = "34ce3fe1c5041027b3f8d42912270993f986dbc4bb34cf27f951e34a1e453913"
@@ -116,8 +118,8 @@ async def notice(request: Request, is_gone: threading.Event):
     is_gone.set()
 
 
-def write_down(sound: bytes, how: dict, is_gone: threading.Event, longest: float, repeats: float):
-    """The text. Only one at a time."""
+def write_down(sound: bytes, how: dict, is_gone: threading.Event, longest: float):
+    """The text, and whether some of it may be none. Only one at a time."""
     global look
     end = time.monotonic() + longest
 
@@ -132,11 +134,12 @@ def write_down(sound: bytes, how: dict, is_gone: threading.Event, longest: float
     # Not by way of a file: whoever kills the container would leave it there.
     segments, info = model.transcribe(io.BytesIO(sound), **how)
     texts = []
+    is_doubtful = False
     # The work is done here, segment by segment.
     for segment in segments:
-        if segment.compression_ratio <= repeats:
-            texts.append(segment.text)
-    return {"text": " ".join(texts).strip(), "language": info.language}
+        texts.append(segment.text)
+        is_doubtful = is_doubtful or segment.compression_ratio > REPEATS
+    return {"text": " ".join(texts).strip(), "language": info.language}, is_doubtful
 
 
 @app.post("/transcribe")
@@ -152,12 +155,12 @@ async def transcribe(
     how = {}
     if language:
         how["language"] = language
-    longest = repeats = float("inf")
+    longest = float("inf")
     if vad:
         # At first each piece of which nothing can be made is tried six times. With noise
         # that is most of the work, and gives nothing.
         how |= {"vad_filter": True, "temperature": 0}
-        longest, repeats = LONGEST, REPEATS
+        longest = LONGEST
     is_gone = threading.Event()
     noticing = asyncio.create_task(notice(request, is_gone))
     try:
@@ -165,7 +168,9 @@ async def transcribe(
             if is_gone.is_set() or await request.is_disconnected():
                 raise Left
             sound = await file.read()
-            return await run_in_threadpool(write_down, sound, how, is_gone, longest, repeats)
+            said, is_doubtful = await run_in_threadpool(write_down, sound, how, is_gone, longest)
+            # The desktop knows of no such thing.
+            return {**said, "doubtful": is_doubtful} if vad else said
     except Left:
         # To nobody.
         return Response(status_code=499)

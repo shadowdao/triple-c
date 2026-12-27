@@ -25,6 +25,7 @@ use super::sign_in;
 use crate::auth::CurrentUser;
 use crate::client_address::network;
 use crate::error::ApiError;
+use crate::memory::table;
 use crate::ports::PortId;
 use crate::systems::{CredentialKey, SystemId};
 use crate::terminals::TerminalId;
@@ -262,9 +263,10 @@ pub struct AgentLimit {
     /// How often each was wrong: 10 times a minute.
     wrong: Mutex<Counts<CredentialKey>>,
     /// How often each was asked for, good or not: 300 a minute, as many requests as a
-    /// person has.
+    /// person has at `/mcp`.
     asked: Mutex<Counts<CredentialKey>>,
     good: Mutex<Good>,
+    keys: usize,
 }
 
 /// How many credentials and addresses each part of [`AgentLimit`] remembers: together at
@@ -273,13 +275,21 @@ const MOST_OF_AGENTS: usize = 2_000;
 
 impl Default for AgentLimit {
     fn default() -> AgentLimit {
+        AgentLimit::of(300, MOST_OF_AGENTS)
+    }
+}
+
+impl AgentLimit {
+    /// Each credential can be asked for `most` times a minute, and `keys` are remembered.
+    fn of(most: u32, keys: usize) -> AgentLimit {
         AgentLimit {
             everybody: Rate::new(20, 60, 16),
-            failures: Mutex::new(Counts::of_few(30, TEN_MINUTES)),
-            counted: Mutex::new(Counts::of_few(1, TEN_MINUTES)),
-            wrong: Mutex::new(Counts::of_few(10, MINUTE)),
-            asked: Mutex::new(Counts::of_few(300, MINUTE)),
+            failures: Mutex::new(Counts::of_few(30, TEN_MINUTES, keys)),
+            counted: Mutex::new(Counts::of_few(1, TEN_MINUTES, keys)),
+            wrong: Mutex::new(Counts::of_few(10, MINUTE, keys)),
+            asked: Mutex::new(Counts::of_few(most, MINUTE, keys)),
             good: Mutex::default(),
+            keys,
         }
     }
 }
@@ -322,7 +332,45 @@ impl AgentLimit {
     }
 
     pub(crate) fn is_good(&self, credential: CredentialKey, now: Instant) {
-        remember(&mut locked(&self.good), credential, now, MOST_OF_AGENTS);
+        remember(&mut locked(&self.good), credential, now, self.keys);
+    }
+}
+
+/// The same for each part of [`AwsLimit`].
+const MOST_OF_AWS: usize = 800;
+/// What all of [`AwsLimit`] takes at most.
+pub(crate) const AWS_LIMIT: usize = counts::<Origin>(MOST_OF_AWS)
+    + 3 * counts::<CredentialKey>(MOST_OF_AWS)
+    + table::<CredentialKey, Instant>(MOST_OF_AWS)
+    + counts::<Uuid>(MOST_OF_AWS);
+
+/// What [`Counts`] of so many take.
+const fn counts<K>(keys: usize) -> usize {
+    table::<K, (u32, Instant)>(keys) + keys.next_power_of_two() * size_of::<K>()
+}
+
+/// The limits on asking for credentials of AWS. They are apart from those at `/mcp`, so that
+/// neither stops the other.
+pub struct AwsLimit {
+    /// As at `/mcp`, but each terminal can ask 120 times a minute.
+    pub(crate) terminals: Arc<AgentLimit>,
+    /// How often AWS is asked for each person: 60 times a minute.
+    people: Mutex<Counts<Uuid>>,
+}
+
+impl Default for AwsLimit {
+    fn default() -> AwsLimit {
+        AwsLimit {
+            terminals: Arc::new(AgentLimit::of(120, MOST_OF_AWS)),
+            people: Mutex::new(Counts::of_few(60, MINUTE, MOST_OF_AWS)),
+        }
+    }
+}
+
+impl AwsLimit {
+    /// Counts a request to AWS, or says how long to wait.
+    pub(crate) fn ask(&self, person: Uuid, now: Instant) -> Result<(), Duration> {
+        locked(&self.people).spend(person, now)
     }
 }
 
@@ -574,9 +622,9 @@ impl<K: Copy + Eq + Hash> Counts<K> {
         }
     }
 
-    fn of_few(most: u32, period: Duration) -> Counts<K> {
+    fn of_few(most: u32, period: Duration, most_keys: usize) -> Counts<K> {
         Counts {
-            most_keys: MOST_OF_AGENTS,
+            most_keys,
             ..Counts::new(most, period)
         }
     }

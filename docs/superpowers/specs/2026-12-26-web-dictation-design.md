@@ -111,7 +111,7 @@ All but the first were tried with a changed copy of `server.py`, also with every
 
 ## 7. What the operator has to do
 
-**Changed after the review; `web/compose.voice.example.yml` and the README are right, the listing below is the first design:** the model is put into the image when it is built (`MODEL_INSIDE`), there is no volume, `voice` is `internal: true`, and the container gets one processor (`TCW_DICTATION_CPUS`) with a low share. onnxruntime told Microsoft that it was used: that is off, and a test of the container looks. Requests with `vad` have one try for each piece, a limit of 120 s, and what only repeats itself is left out.
+**Changed after the review; `web/compose.voice.example.yml` and the README are right, the listing below is the first design:** the model is put into the image when it is built (`MODEL_INSIDE`), there is no volume, `voice` is `internal: true`, and the container gets one processor (`TCW_DICTATION_CPUS`) with a low share. onnxruntime told Microsoft that it was used: that is off, and a test of the container looks. Requests with `vad` have one try for each piece, a limit of 120 s, and what repeats itself is marked in the answer (`doubtful`), never left out: the page puts all of it into the box and says that some of it may be noise, and something missing.
 
 Copy `web/compose.voice.example.yml` to `compose.voice.yml` and name it in `COMPOSE_FILE`, as with the one for TLS:
 
@@ -175,6 +175,7 @@ It is asked anew for each recording. Changes are in the activity log; dictating 
 | there is none | "No microphone was found." |
 | another program has it | "The microphone cannot be used. Is another program using it?" |
 | silence, too short, or no words | "Nothing was heard." |
+| Whisper marks a part as repeated | "Written down. Read it before you send it. Some of it may be noise, and something may be missing." |
 | switched off meanwhile | "Dictation was switched off by an admin." |
 | too many wait | "Others are dictating. Try again in a moment. Your recording is still here." |
 | too slow | "It took too long to write this down. Try again, or say less at once. Your recording is still here." |

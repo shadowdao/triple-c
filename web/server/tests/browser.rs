@@ -105,6 +105,12 @@ in_a_browser! {
     what_is_shown_after_saving_is_what_was_saved
     a_change_during_a_check_is_checked_too
     the_form_asks_before_it_opens_a_platform_or_blocks_nothing
+    a_bedrock_backend_of_ones_own_is_added_and_changed
+    a_shared_bedrock_backend_has_a_key_or_a_role
+    somebody_new_to_bedrock_is_told_what_to_do_in_aws
+    the_page_and_the_service_give_the_same_rights
+    a_bedrock_form_is_not_left_without_a_question
+    a_bedrock_secret_leads_to_a_backend
     a_secret_is_typed_where_no_browser_keeps_it
     the_menu_for_admins_fits_a_small_screen
     an_admin_sets_and_enforces_settings
@@ -319,6 +325,7 @@ dictating! {
     dictation_is_switched_on_and_off_for_a_group
     dictation_says_in_one_sentence_how_it_is
     a_recording_is_sent_as_it_was_heard
+    what_may_be_noise_stands_in_the_box_too
     what_was_said_lands_at_the_cursor
     what_was_said_is_not_lost_while_a_message_is_sent
     the_microphone_goes_off_on_every_way_out
@@ -764,7 +771,7 @@ async fn browse_with_voices(name: &'static str) -> ElevenLabs {
     let voices = eleven.clients(SpeakTiming::default());
     let look = Duration::from_millis(20);
     let change = |state: &mut AppState| state.voices = voices;
-    let site = Site::changed(|_| {}, |timing| timing.look = look, &[], change).await;
+    let site = Site::with_state(|_| {}, |timing| timing.look = look, &[], change).await;
     let pieces = ["First", "Second", "Third"].map(|one| format!("{one} {}", "word ".repeat(170)));
     let answer = pieces.map(|one| one.trim().to_owned() + ".").join(" ");
     site.setup.fake.tmux().answers.insert(ANY.into(), answer);

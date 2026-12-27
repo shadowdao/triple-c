@@ -17,7 +17,9 @@ use uuid::Uuid;
 
 use crate::crypto::Sealer;
 use crate::error::ApiError;
+use crate::machines;
 use crate::proxmox::{ApiToken, BridgeName, NodeName, Proxmox, StorageId, Vmid};
+use crate::systems::SystemId;
 use crate::AppState;
 
 mod check;
@@ -196,14 +198,23 @@ pub fn connect_url(state: &AppState, platform: &Platform) -> Url {
     url
 }
 
-/// Where Claude Code on a system finds the shared memory: beside where the connector
-/// calls, since that is known to be in its reach. `None` is for one that somebody else
-/// set up.
+/// Where Claude Code on a system finds the shared memory. `None` is for one that somebody
+/// else set up.
 pub fn memory_url(state: &AppState, platform: Option<&Platform>) -> Url {
+    url_beside(state, platform, "mcp")
+}
+
+/// Where it gets credentials of AWS.
+pub fn aws_credentials_url(state: &AppState, platform: Option<&Platform>) -> Url {
+    url_beside(state, platform, "aws-credentials")
+}
+
+/// Beside where the connector calls, since that is known to be in the reach of a system.
+fn url_beside(state: &AppState, platform: Option<&Platform>, name: &str) -> Url {
     let of_platform = platform.and_then(|platform| platform.connect_url.clone());
     let Some(mut url) = of_platform else {
         let mut url = state.config.public_url.clone();
-        url.set_path("/mcp");
+        url.set_path(name);
         return url;
     };
     let scheme = if url.scheme() == "ws" {
@@ -214,7 +225,7 @@ pub fn memory_url(state: &AppState, platform: Option<&Platform>) -> Url {
     url.set_scheme(scheme)
         .expect("a WebSocket's URL can be a web URL");
     if let Ok(mut path) = url.path_segments_mut() {
-        path.pop().push("mcp");
+        path.pop().push(name);
     }
     url
 }
@@ -226,6 +237,14 @@ pub async fn find(db: impl PgExecutor<'_>, id: Uuid) -> Result<Platform, ApiErro
         .await
         .context("cannot look up a platform")?;
     found.ok_or(ApiError::NotFound)
+}
+
+/// The one that a system's machine is on, if this service made it.
+pub async fn of_system(pool: &PgPool, system: SystemId) -> Result<Option<Platform>, ApiError> {
+    match machines::find(pool, system).await? {
+        Some(machine) => Ok(Some(find(pool, machine.platform).await?)),
+        None => Ok(None),
+    }
 }
 
 /// As [`find`]. The row stays locked until `tx` ends.

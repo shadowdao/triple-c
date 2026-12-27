@@ -61,6 +61,17 @@ case "$me $1" in
 esac
 "##;
 
+/// In place of the shell's own, which a script asks right after it has begun its backup and
+/// before it looks at the VM again. If the VM changes hands by the number of looks, it waits
+/// until the backup has noted whose it was: that may take longer than the next look.
+const KILL: &str = r##"() {
+    while [ -e "$TCW_RUN/../until" ] && ! grep -q "^vzdump" "$TCW_RUN/../calls"; do
+        builtin kill -0 "${@: -1}" 2> /dev/null || break
+        sleep 0.02
+    done
+    builtin kill "$@"
+}"##;
+
 struct Node {
     root: TempDir,
     installation: Uuid,
@@ -119,6 +130,7 @@ impl Node {
             .env("TCW_RUN", root.join("run"))
             .env("TCW_LOGS", root.join("logs"))
             .env("TCW_LONGEST", longest.to_string())
+            .env("BASH_FUNC_kill%%", KILL)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

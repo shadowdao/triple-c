@@ -337,7 +337,7 @@ owner may use then:
 - Claude Code may keep the last characters of an `ANTHROPIC_API_KEY` that the user approved in
   `~/.claude.json`, on the system's disk.
 - **A secret never keeps a terminal from opening**, but for the last case here. (A backend does: see
-  [below](#backends-ollama-and-litellm-instead-of-claude).) What does not go together or does not fit
+  [below](#backends-ollama-litellm-and-amazon-bedrock).) What does not go together or does not fit
   is withheld: all secrets of a terminal can be 256 KiB together, git tokens 96 KiB, and one token
   4 KiB. The user's own come first, then the global ones, then a team's.
   `GET /api/systems/{id}/secrets` says which are withheld, and why. If git cannot be set up, the answer to the new terminal says why. Only if old git tokens
@@ -358,15 +358,16 @@ since, nothing runs, and the answer has status 409. Repositories that are there 
 
 **How many secrets.** 200 of their own for each user, 500 for each team and 500 global ones.
 
-### Backends: Ollama and LiteLLM instead of Claude
+### Backends: Ollama, LiteLLM and Amazon Bedrock
 
-A backend is where Claude Code gets its answers from, if not from Claude. There are three kinds:
+A backend is where Claude Code gets its answers from, if not from Claude with one's own login. There are four kinds:
 
 | `kind` | What it is | Key |
 |---|---|---|
 | `ollama_cloud` | Ollama Cloud, always at `https://ollama.com` | required |
 | `ollama` | An Ollama server | optional |
 | `compatible` | LiteLLM, or another server that speaks the Anthropic API. One that speaks only OpenAI's does not work | optional |
+| `bedrock` | Claude on Amazon Bedrock, paid through an AWS account. More on it below | required for one's own; a shared one can use the AWS role of the service |
 
 Each has the model that Claude Code asks for, and may have a smaller one for its side tasks. A backend is
 one user's own, a team's or for everybody. As with secrets, shared ones are for people who signed in in
@@ -383,10 +384,11 @@ A server sees all prompts and code of those who use it, so only an admin names o
 A system has a backend for its terminals, or Claude, and one terminal can be opened with another. What
 to know:
 
-- **Whoever can use a backend can read its key**: it is in the environment of the terminals. The key goes
+- **Whoever can use a backend can read its key**, except on Bedrock: it is in the environment of the terminals. The key goes
   only there, and only together with the address it was entered for. Whoever changes the address or the
   kind must enter the key again or remove it.
-- A terminal keeps the backend that it was opened with. A change reaches only terminals opened after it.
+- A terminal keeps the backend that it was opened with. A change reaches only terminals opened after it. On
+  Bedrock, open ones lose access within an hour if the region or a model changes, or the backend is removed.
 - With another backend than Claude, a terminal goes without the secrets that sign Claude in, and without
   variables such as `ANTHROPIC_BASE_URL`, whoever they belong to. The full list is
   `RESERVED_BY_BACKEND` in `server/src/injection.rs`. What programs on the system set by themselves,
@@ -407,6 +409,48 @@ to know:
 - With `http://` the key, prompts and code travel unencrypted. The list says so (`is_plain`), and whether
   an address looks like one of a private network (`is_private`), which a system elsewhere cannot reach.
 - Claude Code adds `/v1/messages` to the address itself, so the address must not end in `/v1`.
+
+**Amazon Bedrock** (`bedrock`). The form for a backend says what it costs and whom, what to do in AWS first,
+and writes the rights to copy there for the region, models and role that were entered. A terminal gets no key
+of the backend, but credentials of AWS for an hour, for its models alone, and new ones for as long as it is
+open and its owner may use the backend. What to know if a person has an AWS login of their own in a system,
+such as `~/.aws` or variables:
+
+- In a terminal for Claude Code, Claude Code uses the credentials of the backend, also next to such a login and
+  whatever the settings of the user or a project say. It gets them from a command. If this service refuses them or
+  cannot be reached, the command gives some that AWS does not know, so that nothing is answered.
+- **There is a gap: if that command is killed**, by the kernel because memory is short or by somebody with
+  `kill`, Claude Code takes the login that it finds. What is asked until it runs the command again then goes to
+  Bedrock **with the person's own key, in their account and at their cost**. Triple-C cannot close this without
+  taking that login away from what Claude Code starts, such as hooks and `aws` in its commands. Whoever must
+  exclude it keeps no login that may use Bedrock in such a system.
+- **`claude` that is started in a shell, by a script or by an agent uses the person's login** if there is one, and
+  the backend otherwise.
+- `aws` and other programs keep using the person's login, **but in the region of the backend**: `AWS_REGION` ranks
+  above `~/.aws/config`. So `aws ec2 run-instances` would create something there, and a listing can be empty. Name the
+  region with `--region`, or put `env -u AWS_REGION` in front. The page says so where the backend is chosen. Claude
+  Code hands the variable on to its commands and hooks even if only its own settings have it, and without it
+  `claude` in a shell would ask in `us-east-1`. In a terminal for Claude Code, `aws bedrock` needs
+  `env -u AWS_BEARER_TOKEN_BEDROCK` in front.
+- Without access, Claude Code shows `403 The security token included in the request is invalid` and tries ten
+  times, in all for more than four minutes. `claude -p` says nothing until then, and at the end proposes to sign
+  in to AWS, which does not help: open a new terminal, which says what is wrong.
+- What AWS refuses is remembered for a minute, unless the backend is changed. So after a change in AWS it can
+  take that long until a terminal opens.
+
+What an administrator has to provide for:
+
+- **Ways out.** This service needs `sts.REGION.amazonaws.com` for the region of each backend. Systems need
+  `bedrock-runtime.REGION.amazonaws.com`, `bedrock.REGION.amazonaws.com` and the address of this service. All on
+  port 443.
+- **A certificate that programs trust by themselves** at the address of this service. With one of a private
+  authority a terminal gets no credentials, and says so.
+- **Costs.** Each request is paid by the owner of the AWS account. This service neither counts nor limits them, and a
+  budget in AWS warns without stopping anything. Only administrators can add a backend on Bedrock for a team or for
+  everybody.
+- **The end of access.** Whoever may not use a backend any more, or has not signed in for 7 days if it is a shared
+  one, gets no new credentials. Those that a terminal has work for up to an hour. To end that within minutes, take
+  the rights from the user or role in AWS.
 
 **On the pages.** People manage their own backends, and those of teams that they manage, under
 **Backends** in the menu of their account. Admins find those for everybody and for all teams under
@@ -747,7 +791,7 @@ Admins have a link **Admin** at the top of the page, which leads to `/admin`. It
 - **Platforms**: how each is set up and used, whether Proxmox answers, what the last check found, and
   what needs a look. Platforms and their sizes are added, changed and deleted here.
 - **Limits**: what users may have, for everybody, for the members of a group and for one user.
-- **Backends**: those [for everybody and for teams](#backends-ollama-and-litellm-instead-of-claude).
+- **Backends**: those [for everybody and for teams](#backends-ollama-litellm-and-amazon-bedrock).
 - **Variables**: [variables and secrets](#variables-and-secrets) for everybody and of all teams, and which
   are required. An admin's own are on the page of systems.
 - **Settings**: how [Claude Code works](#settings-for-claude-code) in everybody's terminals, by default or enforced.
@@ -1285,6 +1329,7 @@ hostile one can make it hold as much as it allows. What it allows is bounded for
 | Answers to commands while they are read | one for each processor, for up to 16 | 2 MiB | 32 MiB |
 | What is known of [how the Claude terminals are doing](#how-the-claude-terminals-are-doing) | 5000 terminals, and the names of 500 that were just opened | 1.6 KiB, and half a KiB | 8 MiB |
 | Looks at them, until they are judged | 8 | 256 KiB | 2 MiB |
+| Credentials of AWS that terminals got last, what AWS refused, and who asked how often | 100 terminals, or fewer if AWS makes large ones; 400 backends; and 800 terminals, addresses and people | 4 KiB for credentials, of which the usual ones have 2 | 1 MiB |
 | [Notifications](#an-app-and-notifications) while they are sent | 12 | 512 KiB: TLS, and the headers of the answer. Nothing else is read of it | 6 MiB |
 | Notifications that wait, and the devices of 16 people while they are looked up | 500 for each of 8 push services | about 100 bytes: neither text nor address. 7 KiB for each device | 1 MiB |
 | Answers that are made into what is [read aloud](#reading-aloud) | 2 | 512 KiB: the answer, of up to 60, a few times. It takes milliseconds, and nothing is kept | 1 MiB |
@@ -1295,11 +1340,11 @@ hostile one can make it hold as much as it allows. What it allows is bounded for
 | Answers that voice services read, for up to 10 minutes | 16 | 64 KiB | 1 MiB |
 | Sound of voice services on its way, or a list of their voices | 3 | 1280 KiB: a whole piece, wherever that is, and TLS | 4 MiB |
 | Reserve for fragmentation | | a quarter of all the above | 368 MiB |
-| What the kernel holds for the connections of systems, attached terminals, push services, requests to ports and all others | 1044 | 320 KiB: 192 to send, 128 received | 326 MiB |
+| What the kernel holds for the connections of systems, attached terminals, push services, AWS, requests to ports and all others | 1048 | 320 KiB: 192 to send, 128 received | 328 MiB |
 | What it holds of recordings for the container of dictation | 4 | 4096 KiB: a whole one, if the container does not read | 16 MiB |
-| Answers to other requests | 128 | 512 KiB, an estimate. A list of secrets can be larger, and is read and sent in parts | 64 MiB |
+| Answers to other requests | 128 | 512 KiB, an estimate. A list of secrets can be larger, and is read and sent in parts. For the few that need access to AWS first, asking for it is in this | 64 MiB |
 | The program itself and its jobs | | an estimate | 64 MiB |
-| **All** | | | **2309 MiB** |
+| **All** | | | **2311 MiB** |
 
 That is below the 2560 MiB to which `compose.example.yml` limits the service. **236 MiB of it are for
 [ports](#web-ports), and 27 MiB for [dictation](#dictation) and [voice services](#voices-of-elevenlabs)**: without `TCW_PORTS_DOMAIN`, `TCW_DICTATION_URL`
@@ -1411,7 +1456,7 @@ as "a message was not sent to a terminal", without their text.
 the service, and in the database run
 `DROP TABLE preferences; DELETE FROM _sqlx_migrations WHERE description = 'preferences';`. Then it is lost who
 had the box open, and nothing else. No version without the box knows
-what came after it, as [dictation](#dictation) and [snapshots](#backups): take that back first, in the order under
+what came after it, as [dictation](#dictation), [Bedrock and snapshots](#backups): take that back first, in the order under
 "To go back to an older version" in [Backups](#backups).
 
 ### Dictation
@@ -1458,7 +1503,9 @@ a fast, busy machine, with recordings of people who read aloud; a small server c
 - The container works on one recording at a time. Up to 4 people can be there at once and 8 more wait, each for 30 seconds
   at most: whoever gets no place reads that others are dictating. All of it may take 115 seconds: whoever is over that reads that
   it took too long, and can try again. If that happens to somebody who is alone, take a smaller model or more processors.
-- Noise and many voices at once give little or no text: what only repeats itself is left out, and nothing is tried twice.
+- Noise and many voices at once can give text that nobody said, often a few words again and again. **Nothing is left out**, since a list of similar
+  orders looks the same to the program. The page says when that may have happened. After the same word said many times the program can also stick to it and miss what comes next: the page says the
+  same then. Nothing is sent by itself, so read it, and delete or add what is wrong.
   When somebody leaves, the work for them ends within half a minute of sound, and no work goes on for much longer than 2 minutes.
 - `WHISPER_PINNED` in the file takes only the models that this version was made with, and compares their files. If one is another, the container
   does not start, and its log says which.
@@ -1483,7 +1530,7 @@ the service asks it. For another one, switch buffering of answers off for `/api/
 the service, and in the database run
 `DROP TABLE voice_rules; ALTER TABLE preferences DROP COLUMN dictation_language; DELETE FROM _sqlx_migrations WHERE description = 'dictation';`.
 Then it is lost who may dictate and which language each has chosen, and nothing else. That works only while no later version has changed the
-database. [Snapshots](#backups) and the box stay: the version before dictation has them.
+database. [Bedrock and snapshots](#backups) and the box stay: the version before dictation has them.
 
 ### Reading aloud
 
@@ -2699,12 +2746,36 @@ it does not start on a database that the newer version has changed. What was sav
 lost. The newer version can be started on the restored database at any time, and changes it again.
 
 **If you go back by more than one of the ways in this file**, take the newest first: voice services, reading aloud,
-dictation, snapshots, the box, web ports, shared memory, settings. The numbers of their migrations are not in that order. Each older version starts only
+dictation, Bedrock, snapshots, the box, web ports, shared memory, settings. The numbers of their migrations are not in that order. Each older version starts only
 once all that it does not know is taken back.
 
+**To go back to the version from before Bedrock**, no backup is needed, as long as no later version has changed the
+database, or what it changed is taken back, as for [voice services, reading aloud](#reading-aloud) and [dictation](#dictation). Backends on Amazon Bedrock are lost with their keys, and systems that had one say that it is gone. Stop the
+service (`docker compose stop web`), and save this as `before-bedrock.sql`:
+
+```sql
+BEGIN;
+DELETE FROM terminal_credentials WHERE backend_id IS NOT NULL;
+ALTER TABLE terminal_credentials DROP CONSTRAINT terminal_credentials_one_each;
+ALTER TABLE terminal_credentials DROP COLUMN backend_id;
+ALTER TABLE terminal_credentials ADD CONSTRAINT terminal_credentials_one_each UNIQUE (system_id, terminal);
+DELETE FROM backends WHERE kind = 'bedrock';
+ALTER TABLE backends DROP CONSTRAINT backends_bedrock, DROP COLUMN region, DROP COLUMN role_arn;
+ALTER TABLE backends DROP CONSTRAINT backends_kind_check;
+ALTER TABLE backends ADD CONSTRAINT backends_kind_check CHECK (kind IN ('ollama_cloud', 'ollama', 'compatible'));
+DELETE FROM _sqlx_migrations WHERE version = 22;
+COMMIT;
+```
+
+```sh
+docker compose exec -T db psql -v ON_ERROR_STOP=1 -U tcw -d tcw < before-bedrock.sql
+```
+
+Then get the older source and run `docker compose up -d --build`.
+
 **To go back to the version from before snapshots**, no backup is needed, as long as no later version has
-changed the database, or what it changed is taken back, as [for voice services, reading
-aloud](#reading-aloud) and [dictation](#dictation). First delete all
+changed the database, or what it changed is taken back. If [voice services, reading aloud](#reading-aloud), [dictation](#dictation) or Bedrock is there, do the steps for them
+first, in this order, up to the start of the version from before Bedrock. Then delete all
 snapshots on the page, and wait until that is done: the older version cannot, and does not rebuild systems that have some. Then stop the service (`docker compose stop web`), and
 save this as `before-snapshots.sql`:
 

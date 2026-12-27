@@ -108,11 +108,11 @@ impl Site {
         timing: impl FnOnce(&mut MachineTiming),
         settings: &[(&str, &str)],
     ) -> Site {
-        Site::changed(platform, timing, settings, |_| {}).await
+        Site::with_state(platform, timing, settings, |_| {}).await
     }
 
-    /// As [`Self::with_settings`]. `change` has the last word on the service's state.
-    pub async fn changed(
+    /// As [`Self::with_settings`], and `change` has the last word on the service's state.
+    pub async fn with_state(
         platform: impl FnOnce(&mut Value),
         timing: impl FnOnce(&mut MachineTiming),
         settings: &[(&str, &str)],

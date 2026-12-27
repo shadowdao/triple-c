@@ -3444,6 +3444,7 @@ dependencies = [
  "futures-util",
  "getrandom 0.4.4",
  "hkdf",
+ "hmac 0.13.0",
  "http-body",
  "http-body-util",
  "hyper",

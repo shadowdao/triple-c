@@ -11,6 +11,7 @@ use ipnet::IpNet;
 use url::Url;
 use zeroize::Zeroizing;
 
+use crate::aws::EcsPath;
 use crate::backends::is_private;
 use crate::hosts::PortsDomain;
 use crate::push::hosts;
@@ -41,6 +42,8 @@ pub struct Config {
     pub ports_domain: Option<PortsDomain>,
     /// Where the speech container is. `None`: nobody can dictate.
     pub dictation_url: Option<Url>,
+    /// Where this service finds its role at AWS, on ECS. `None`: it is not there, or has none.
+    pub ecs_path: Option<EcsPath>,
 }
 
 pub struct OidcConfig {
@@ -82,6 +85,7 @@ impl fmt::Debug for Config {
                 "dictation_url",
                 &self.dictation_url.as_ref().map(Url::as_str),
             )
+            .field("ecs_path", &self.ecs_path)
             .finish()
     }
 }
@@ -204,6 +208,12 @@ impl Config {
             .map(|given| PortsDomain::parse(&given, &public_url))
             .transpose()?;
 
+        let ecs_path = "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI";
+        let ecs_path = vars
+            .optional(ecs_path)?
+            .map(|path| EcsPath::parse(&path).ok_or(format!("{ecs_path} is not a path")))
+            .transpose()?;
+
         let admin_group = vars.optional("TCW_ADMIN_GROUP")?;
         let admin_subject = vars.optional("TCW_ADMIN_SUBJECT")?;
         if admin_group.is_none() && admin_subject.is_none() {
@@ -236,6 +246,7 @@ impl Config {
             push_hosts: push_hosts(vars.optional("TCW_PUSH_HOSTS")?)?,
             ports_domain,
             dictation_url: vars.dictation_url()?,
+            ecs_path,
         })
     }
 }
@@ -550,6 +561,18 @@ mod tests {
             c.trusted_proxies,
             ["10.0.0.0/8", "fd00::/8"].map(|n| n.parse::<IpNet>().unwrap())
         );
+    }
+
+    /// ECS sets it by itself, so its name is not ours.
+    #[test]
+    fn the_path_of_a_role_on_ecs_is_only_a_path() {
+        let name = "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI";
+        assert!(load(&vars()).unwrap().ecs_path.is_none());
+        let config = load(&with(name, "/v2/credentials/fake-1234")).unwrap();
+        assert!(config.ecs_path.is_some());
+        assert!(!format!("{config:?}").contains("fake-1234"));
+        let error = error(&with(name, "//192.0.2.1/x"));
+        assert!(error.contains(name) && !error.contains("192"), "{error}");
     }
 
     #[test]
