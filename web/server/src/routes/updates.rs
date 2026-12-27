@@ -21,7 +21,7 @@ use crate::systems::{self, System, SystemId};
 use crate::updates::facts::{Facts, Packages};
 use crate::updates::in_use::Work;
 use crate::updates::window::Turn;
-use crate::updates::{self, due, rules, Known, Why};
+use crate::updates::{self, door, due, rules, Known, Why};
 use crate::AppState;
 
 /// Of a system of the user's own.
@@ -55,6 +55,7 @@ pub(super) async fn of(state: &AppState, of: &System) -> Result<Value, ApiError>
     let rule = rules::of(&state.pool, &[of.owner_id]).await?;
     let stopped = updates::windows_stopped_for(&state.pool, machine.platform, of.owner_id).await?;
     shown["windows_stopped_for"] = json!(stopped);
+    shown["at_start"] = json!(door::is_on(&state.pool).await?);
     for unknown in ["next_window", "window_from", "put_off", "pause"] {
         shown[unknown] = Value::Null;
     }

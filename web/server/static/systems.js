@@ -18,6 +18,7 @@ const STATES = new Map([
   ["creating", "Being created"],
   ["starting", "Starting"],
   ["running", "Running"],
+  ["shut", "Closed for updates"],
   ["unreachable", "Not connected"],
   ["stopping", "Stopping"],
   ["stopped", "Stopped"],
@@ -71,6 +72,11 @@ const AT_SNAPSHOT = new Map([
 const OTHER_STEPS = new Map([
   ["remove", "This did not work. What there is of the machine is being removed"],
   ["set_up", "Starting its set-up"],
+]);
+const WHY_SHUT = new Map([
+  ["start", "It was off, so it is looked at for updates before anybody gets in. If installing has not begun after 5 minutes, you get in without them."],
+  ["update", "Updates are being installed, and you get in once that is finished. Your files are kept."],
+  ["emergency", "An administrator has declared updates urgent. They are installed by themselves, and if that fails it is tried again. You get in once they are there. Your files are kept."],
 ]);
 // After this long a creation is slower than usual.
 const LONG = 5 * 60 * 1000;
@@ -152,14 +158,18 @@ async function lookAtSystem(path) {
 }
 
 function isUnderWay(system) {
-  return UNDER_WAY.has(stateOf(system)) || system.step !== null || isAtSnapshot(system) || isUpdating(system);
+  // An emergency can take hours, and the others some minutes.
+  const isShut = stateOf(system) === "shut" && system.shut !== "emergency";
+  return isShut || UNDER_WAY.has(stateOf(system)) || system.step !== null || isAtSnapshot(system) || isUpdating(system);
 }
 
 const isAtSnapshot = ({ doing }) => AT_SNAPSHOT.has(doing?.kind);
 const isGoingBack = ({ doing }) => doing?.kind === "restore";
 
 // One that was just started and then shut out does not connect.
-function stateOf({ state, step, is_shut_out }) {
+function stateOf({ state, step, is_shut_out, shut }) {
+  // It runs, but nobody gets in. Not known is only for a moment.
+  if (state === "running" && shut && shut !== "unknown") return "shut";
   return state === "starting" && step === null && is_shut_out ? "unreachable" : state;
 }
 
@@ -173,7 +183,7 @@ async function changeAndLook(method, path, body) {
 }
 
 // What an owner can do about the state, or has to know.
-function advice({ state, size, is_shut_out, is_lost, is_between, doing }, isInList) {
+function advice({ state, size, is_shut_out, is_lost, is_between, doing, shut }, isInList) {
   const inSettings = isInList ? " in its settings" : " below";
   const isStill = ["stopped", "unreachable", "failed"].includes(state);
   if (is_lost && isStill) return LOST;
@@ -187,6 +197,8 @@ function advice({ state, size, is_shut_out, is_lost, is_between, doing }, isInLi
   switch (state) {
     case "starting":
       return "It connects by itself, usually in less than a minute.";
+    case "shut":
+      return WHY_SHUT.get(shut) ?? "";
     case "stopping":
       return "It has some time to shut down by itself.";
     case "stopped":
@@ -353,7 +365,7 @@ function addSystem(place, first, heading = null, asked = null) {
     const isBusy = isAtSnapshot(system) || isUpdating(system);
     start.hidden = isBusy || !system.size || system.state !== "stopped" || system.is_shut_out || system.is_lost;
     stop.hidden =
-      isBusy || !system.size || !(["running", "unreachable"].includes(system.state) || (system.state === "starting" && !system.step));
+      isBusy || !system.size || !(["running", "shut", "unreachable"].includes(system.state) || (system.state === "starting" && !system.step));
     finish.hidden = !system.connected || !isRunning;
     if (focused?.hidden) ([start, stop].find((button) => !button.hidden) ?? settings ?? element("title")).focus();
 

@@ -591,6 +591,65 @@ main:has(#terminal:not([hidden])) #old {
   max-width: 75ch;
 }
 
+/* On every page, for whoever has a system with an emergency. */
+#emergency {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: var(--space-2) var(--space-4);
+  margin-bottom: var(--space-6);
+  padding: var(--space-3) var(--space-4);
+  border: 1px solid var(--border-color);
+  border-left: 4px solid var(--error);
+  border-radius: var(--radius-control);
+  background: var(--bg-secondary);
+  font-size: var(--text-small);
+}
+
+#emergency > div {
+  display: grid;
+  flex: 1 1 14rem;
+  gap: var(--space-3);
+  max-width: 75ch;
+  overflow-wrap: anywhere;
+}
+
+#emergency .title {
+  font-weight: 600;
+}
+
+#emergency button {
+  display: none;
+}
+
+/* Over the first lines of the terminal, whose size stays as it is. */
+main:has(#terminal:not([hidden])) #emergency {
+  position: absolute;
+  z-index: 9;
+  top: var(--bar-height);
+  right: 0;
+  left: 0;
+  max-height: 60%;
+  margin: 0;
+  overflow-y: auto;
+  border-width: 0 0 1px 4px;
+  border-radius: 0;
+  background: var(--bg-overlay);
+}
+
+main:has(#terminal:not([hidden])) #emergency[data-is-seen] {
+  display: none;
+}
+
+main:has(#terminal:not([hidden])) #emergency button {
+  display: inline-flex;
+}
+
+/* It says more. */
+main:has(#emergency:not([hidden], [data-is-seen])) #soon {
+  display: none;
+}
+
 /* No script is needed for it, since it says that one is missing. */
 #broken {
   animation: appear 1ms 8s backwards;
@@ -685,6 +744,7 @@ main:has(#terminal:not([hidden])) #old {
     [data-state="starting"],
     [data-state="stopping"],
     [data-state="rebuilding"],
+    [data-state="shut"],
     [data-state="deleting"]
   )::before {
   border-color: var(--accent);
@@ -783,6 +843,7 @@ progress::-moz-progress-bar {
   border-radius: var(--radius-control);
   background: var(--bg-secondary);
   font-size: var(--text-small);
+  overflow-wrap: anywhere;
 }
 
 .attention h2 {
@@ -794,10 +855,6 @@ progress::-moz-progress-bar {
   display: grid;
   gap: var(--space-1);
   padding-left: var(--space-4);
-}
-
-.attention li {
-  overflow-wrap: anywhere;
 }
 
 /* How the Claude terminals are doing. */
@@ -1139,7 +1196,7 @@ progress::-moz-progress-bar {
   color: var(--text-secondary);
 }
 
-.left dd {
+.left :is(dt, dd) {
   font-weight: 600;
 }
 
@@ -1578,7 +1635,7 @@ ul.rows {
   color: var(--text-secondary);
 }
 
-.left dd {
+.left :is(dt, dd) {
   overflow-wrap: anywhere;
 }
 

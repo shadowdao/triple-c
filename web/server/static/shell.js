@@ -252,10 +252,121 @@
   account.addEventListener("click", ({ target }) => {
     if (target.closest("a")) account.open = false;
   });
+
+  // Emergencies: what somebody has to know before their terminals end, on every page.
+  const LOOK_EVERY = 60 * 1000;
+  const TO_DO = new Set(["waits", "updating", "off", "not_connected", "locked"]);
+  let notice = null;
+  let noticeSays = "[]";
+  let nextLook = 0;
+  let isLooking = false;
+
+  function atTime(time) {
+    const at = new Date(time);
+    const isToday = at.toDateString() === new Date().toDateString();
+    return at.toLocaleString([], isToday ? { timeStyle: "short" } : { dateStyle: "medium", timeStyle: "short" });
+  }
+
+  function addLine(place, className, ...parts) {
+    const line = document.createElement("p");
+    line.className = className;
+    line.append(...parts);
+    place.append(line);
+  }
+
+  // The names as links to their settings, where "Update now" is.
+  function linksTo(systems) {
+    return systems.flatMap(({ id, name }, index) => {
+      const link = document.createElement("a");
+      link.href = `/terminal#system=${encodeURIComponent(id)}`;
+      link.textContent = name;
+      return index === 0 ? [link] : [", ", link];
+    });
+  }
+
+  function addEmergency(place, { reason, starts_at, has_begun, systems }) {
+    const part = document.createElement("div");
+    place.append(part);
+    const at = atTime(starts_at);
+    addLine(part, "title", has_begun ? "Urgent updates: some of your systems are closed until they are installed" : `Urgent updates from ${at} on`);
+    addLine(part, "reason", `An administrator writes: ${reason}`);
+    if (!has_begun) {
+      addLine(part, "", `From ${at} on nobody gets into these systems until their updates are installed, and all terminals in them end: `, ...linksTo(systems), ".");
+      addLine(part, "", "Save your work before that. This cannot be put off. If you want it done sooner, use “Update now” in the settings of the system.");
+      return;
+    }
+    const off = systems.filter(({ state }) => state === "off");
+    const others = systems.filter(({ state }) => state !== "off");
+    if (others.length > 0) addLine(part, "", "The updates are installed by themselves, and you get in again once that is done: ", ...linksTo(others), ".");
+    if (off.length > 0) addLine(part, "", "Switched off, and updated once you start them: ", ...linksTo(off), ".");
+  }
+
+  function showEmergencies(all) {
+    const open = all
+      .map((one) => ({ ...one, systems: one.systems.filter(({ state }) => TO_DO.has(state)) }))
+      .filter(({ systems }) => systems.length > 0);
+    // Or it would be read out again each minute, and come back once it was closed.
+    const says = JSON.stringify(open);
+    if (says === noticeSays) return;
+    noticeSays = says;
+    if (!notice) {
+      notice = document.createElement("div");
+      notice.id = "emergency";
+      const text = document.createElement("div");
+      text.role = "status";
+      const close = document.createElement("button");
+      close.type = "button";
+      close.textContent = "Close";
+      // Only above a terminal, whose first lines it covers.
+      close.addEventListener("click", () => {
+        notice.dataset.isSeen = "yes";
+        document.querySelector("#terminal textarea")?.focus();
+      });
+      notice.append(text, close);
+      document.querySelector("main").prepend(notice);
+    }
+    delete notice.dataset.isSeen;
+    const text = notice.firstChild;
+    const focused = text.contains(document.activeElement) ? document.activeElement.href : null;
+    text.replaceChildren();
+    for (const one of open) addEmergency(text, one);
+    notice.hidden = open.length === 0;
+    if (!focused) return;
+    const instead = [...text.querySelectorAll("a")].find(({ href }) => href === focused);
+    (instead ?? document.getElementById("title"))?.focus();
+  }
+
+  // It does not count as use of the session. Nothing is said if it cannot be asked: the
+  // page itself says that the service is away, or that somebody is signed out.
+  async function lookForEmergencies() {
+    clearTimeout(nextLook);
+    if (document.hidden || isLooking) return;
+    isLooking = true;
+    let wait = LOOK_EVERY;
+    try {
+      const response = await fetch("/api/emergencies", { cache: "no-store", signal: AbortSignal.timeout(LOOK_EVERY) });
+      if (response.ok) {
+        const all = await response.json();
+        showEmergencies(all);
+        // What it says is another thing from then on.
+        for (const { starts_at, has_begun } of all) {
+          const left = new Date(starts_at) - Date.now();
+          if (!has_begun && left > 0) wait = Math.min(wait, left + 1000);
+        }
+      }
+    } catch {
+      // The next time.
+    }
+    isLooking = false;
+    nextLook = setTimeout(lookForEmergencies, wait);
+  }
+  document.addEventListener("visibilitychange", lookForEmergencies);
+
   const offer = document.createElement("p");
   offer.className = "extension";
   document.getElementById("me").after(offer);
   offerExtension(offer);
   account.dataset.isReady = "yes";
   showAccount();
+  lookForEmergencies();
 })();

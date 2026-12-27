@@ -280,6 +280,9 @@ function afterClose(mine, code) {
     case 4503:
       attachLater(mine, "The system is not connected.");
       break;
+    case 4423:
+      attachLater(mine, "Updates are installed in this system, and nobody gets in before that is done.");
+      break;
     case 4425:
       attachLater(mine, "The workspace of the system is still starting.");
       break;
