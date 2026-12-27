@@ -145,6 +145,7 @@ in_a_browser! {
     systems_say_what_they_are_given_and_lead_to_the_variables
     variables_fit_a_small_screen_and_are_only_text
     notifications_are_turned_on_tried_changed_and_turned_off
+    the_menu_of_the_account_says_nothing_of_ones_rights
     signing_out_ends_the_notifications_of_a_browser
     a_browser_that_cannot_be_told_is_said_why
     a_browser_that_the_service_does_not_know_gives_up_its_address
@@ -208,6 +209,93 @@ async fn browse_in_groups(name: &'static str) {
         .unwrap();
     browse_on(&site, name).await;
     site.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a browser: run web/e2e/page/run.sh"]
+async fn who_may_use_a_shared_backend_is_said_in_words() {
+    browse_in_groups("who_may_use_a_shared_backend_is_said_in_words").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a browser: run web/e2e/page/run.sh"]
+async fn a_team_is_made_changed_and_removed() {
+    browse_in_groups("a_team_is_made_changed_and_removed").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a browser: run web/e2e/page/run.sh"]
+async fn a_team_with_something_is_not_removed_and_says_what_it_has() {
+    browse_in_groups("a_team_with_something_is_not_removed_and_says_what_it_has").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a browser: run web/e2e/page/run.sh"]
+async fn a_team_that_somebody_else_changed_is_not_overwritten() {
+    browse_in_groups("a_team_that_somebody_else_changed_is_not_overwritten").await;
+}
+
+/// The same with more people: some in one group, some in two, one who is blocked and one who
+/// has not signed in for long.
+async fn browse_among_people(name: &'static str) {
+    browse_among_people_and(name, &[]).await;
+}
+
+/// The same, with an admin who has these groups.
+async fn browse_among_people_and(name: &'static str, of_admin: &[&str]) {
+    let site = Site::with(|_| {}, |timing| timing.look = Duration::from_millis(20)).await;
+    let pool = site.pool();
+    sqlx::query("UPDATE users SET groups = '{qa,developers}' WHERE id = $1")
+        .bind(site.setup.ann)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE users SET groups = $1 WHERE is_admin")
+        .bind(of_admin)
+        .execute(pool)
+        .await
+        .unwrap();
+    let long = "x".repeat(256);
+    for (who, groups) in [
+        ("bob", &["developers"][..]),
+        ("cid", &["left"]),
+        ("dan", &["developers"]),
+        ("eve", &["everyone"]),
+        ("fay", &["everyone", "developers"]),
+        ("gil", &[&long]),
+    ] {
+        common::add_user(pool, who, false, groups).await;
+    }
+    for change in [
+        "UPDATE users SET blocked = true WHERE subject = 'cid'",
+        "UPDATE users SET last_sign_in = now() - interval '8 days' WHERE subject = 'dan'",
+    ] {
+        sqlx::query(change).execute(pool).await.unwrap();
+    }
+    browse_on(&site, name).await;
+    site.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a browser: run web/e2e/page/run.sh"]
+async fn who_can_use_a_backend_are_those_who_really_can() {
+    browse_among_people("who_can_use_a_backend_are_those_who_really_can").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a browser: run web/e2e/page/run.sh"]
+async fn a_team_gets_another_group_only_after_it_was_said_who_gains() {
+    browse_among_people("a_team_gets_another_group_only_after_it_was_said_who_gains").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a browser: run web/e2e/page/run.sh"]
+async fn the_question_about_a_teams_group_is_about_what_it_has_now() {
+    browse_among_people_and(
+        "the_question_about_a_teams_group_is_about_what_it_has_now",
+        &["qa"],
+    )
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

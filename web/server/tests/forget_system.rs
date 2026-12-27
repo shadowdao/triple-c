@@ -244,10 +244,18 @@ async fn a_deletion_changes_nothing_more_once_its_system_is_forgotten() {
         let (left, changes) = (job().await, site.proxmox.changes().len());
         assert_eq!(left["state"], "failed", "{call:?}");
         site.proxmox.recover();
-        tokio::time::sleep(Duration::from_millis(150)).await;
-        let calls = site.proxmox.calls().len();
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        assert_eq!(site.proxmox.calls().len(), calls, "{call:?}: it goes on");
+        // The worker ends the look that it had begun, however long that takes here.
+        soon(async {
+            let (mut calls, mut since) = (0, Instant::now());
+            while since.elapsed() < Duration::from_millis(200) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                let now = site.proxmox.calls().len();
+                if now != calls {
+                    (calls, since) = (now, Instant::now());
+                }
+            }
+        })
+        .await;
         let later = site.proxmox.changes().split_off(changes);
         assert_eq!(later, [""; 0], "{call:?}");
         assert_eq!(job().await, left, "{call:?}");

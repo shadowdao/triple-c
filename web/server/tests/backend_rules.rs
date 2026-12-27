@@ -832,3 +832,73 @@ async fn a_token_does_not_learn_who_users_are_and_changes_count() {
     world.set("everybody", rule(&[], false)).await;
     world.setup.finish().await;
 }
+
+/// Who can use a shared backend, as an admin is told: by the SQL that decides it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_admin_is_told_who_can_really_use_a_backend() {
+    let world = World::new().await;
+    let pool = &world.setup.pool;
+    let of_team = world.backend("team", "b team").await;
+    let of_all = world.backend("global", "a shared").await;
+    let own = world.backend("user", "c own").await;
+    add_user(pool, "blocked", false, &["dev"]).await;
+    add_user(pool, "late", false, &["dev"]).await;
+    let eve = add_user(pool, "eve", false, &["others"]).await;
+    let by_eve = world.setup.client(eve).await;
+    for change in [
+        "UPDATE users SET blocked = true WHERE subject = 'blocked'",
+        "UPDATE users SET last_sign_in = now() - interval '8 days' WHERE subject = 'late'",
+    ] {
+        sqlx::query(change).execute(pool).await.unwrap();
+    }
+    let users = async |backend: Uuid| {
+        let path = format!("/api/admin/backends/{backend}/users");
+        world.root.get(&path).await
+    };
+    let is = async |backend: Uuid, can: &[&str], kept_out: &[&str], late: &[&str]| {
+        let reply = users(backend).await;
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+        let some = |names: &[&str]| {
+            let names: Vec<_> = names.iter().map(|n| format!("{n}@example.com")).collect();
+            json!({ "count": names.len(), "names": names })
+        };
+        let wanted = json!({ "can": some(can), "kept_out": some(kept_out), "late": some(late) });
+        assert_eq!(reply.json(), wanted);
+        // What each of them is told is the same.
+        for (name, client) in [("ann", &world.ann), ("eve", &by_eve)] {
+            let listed = client.get("/api/backends").await.json();
+            let mut each = listed.as_array().unwrap().iter();
+            let can_use = each.any(|one| one["id"] == json!(backend) && one["can_use"] == true);
+            assert_eq!(can_use, can.contains(&name), "{name}");
+        }
+    };
+    let everybody = ["ann", "eve", "lea", "root"];
+    is(of_all, &everybody, &[], &["late"]).await;
+    is(of_team, &["ann"], &[], &["late"]).await;
+    // A rule that names it only for somebody who is not in the team.
+    world.set("everybody", rule(&[of_all], false)).await;
+    let to_eve = format!("user={eve}");
+    world.set(&to_eve, rule(&[of_team], false)).await;
+    is(of_team, &[], &["ann"], &[]).await;
+    is(of_all, &["ann", "lea", "root"], &["eve"], &["late"]).await;
+    world.set("group=dev", rule(&[of_team], false)).await;
+    is(of_team, &["ann"], &[], &["late"]).await;
+
+    // No more names than somebody reads, and how many there are.
+    for n in 10..40 {
+        add_user(pool, &format!("n{n}"), false, &["dev"]).await;
+    }
+    let shown = users(of_team).await.json();
+    assert_eq!(shown["can"]["count"], 31);
+    assert_eq!(shown["can"]["names"].as_array().unwrap().len(), 20);
+
+    // Somebody's own is nobody's business, and all of this is for admins.
+    for id in [own, Uuid::new_v4()] {
+        assert_eq!(users(id).await.status, StatusCode::NOT_FOUND);
+    }
+    let path = format!("/api/admin/backends/{of_all}/users");
+    for client in [&world.ann, &world.lea] {
+        assert_eq!(client.get(&path).await.status, StatusCode::FORBIDDEN);
+    }
+    world.setup.finish().await;
+}

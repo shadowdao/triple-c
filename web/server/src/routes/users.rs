@@ -8,6 +8,7 @@ use anyhow::Context;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::Json;
+use chrono::Utc;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -16,11 +17,13 @@ use super::extract::{ApiJson, Id};
 use crate::activity::{self, Entry, Outcome, Target};
 use crate::auth::{authorize_change_in_area, session, token, Access, Principal};
 use crate::error::ApiError;
+use crate::secrets::SHARED_FOR;
 use crate::users::{self, Account};
 use crate::AppState;
 
 pub async fn list(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
     let users = users::list(&state.pool).await?;
+    let shares_after = Utc::now() - SHARED_FOR;
     let users: Vec<Value> = users
         .into_iter()
         .map(|user| {
@@ -32,6 +35,8 @@ pub async fn list(State(state): State<AppState>) -> Result<Json<Value>, ApiError
                 "groups": user.groups,
                 "blocked": user.blocked,
                 "last_sign_in": user.last_sign_in.to_rfc3339(),
+                // As `may_share!` in `teams` has it.
+                "gets_shared": !user.blocked && user.last_sign_in > shares_after,
             })
         })
         .collect();

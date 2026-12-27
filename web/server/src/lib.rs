@@ -27,6 +27,7 @@ pub mod dictation;
 pub mod error;
 pub mod finishing;
 pub mod git_access;
+pub mod groups;
 pub mod hosts;
 pub mod hub;
 pub mod injection;

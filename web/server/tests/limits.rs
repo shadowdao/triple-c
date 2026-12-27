@@ -931,6 +931,118 @@ async fn a_groups_name_can_hold_any_character() {
     common::drop_test_db(pool).await;
 }
 
+/// What the page for admins offers wherever a group is to be chosen.
+#[tokio::test]
+async fn an_admin_is_told_of_each_group_who_has_it_and_what_is_set() {
+    let pool = common::test_db().await;
+    let router = router(common::state(pool.clone()));
+    let root = add_user(&pool, "root", true, &["staff"]).await;
+    let admin = Client::signed_in(&router, &pool, root).await;
+    let ann = add_user(&pool, "ann", false, &["staff", "Dev"]).await;
+    let ann = Client::signed_in(&router, &pool, ann).await;
+    let groups = async || {
+        let reply = admin.get("/api/admin/groups").await;
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+        reply.json()
+    };
+    let one = |group: &str, people: i64| {
+        json!({ "group": group, "name": null, "people": people, "recent": people, "blocked": 0, "limits": false, "voice": false,
+                "backend_rule": false, "team": null, "manages": [] })
+    };
+    assert_eq!(groups().await, json!([one("Dev", 1), one("staff", 2)]));
+
+    put(
+        &admin,
+        &of_group("Dev"),
+        with(usual(), "name", "Developers"),
+    )
+    .await;
+    let voice = json!({ "dictation": true, "reading": true });
+    put(&admin, "/api/admin/voice/groups?group=staff", voice).await;
+    let rule = |name: &str| {
+        json!({ "name": name, "backends": [], "own_backends": false, "own_keys": false,
+                "claude_login": true })
+    };
+    // Also one that only something set here names. What limits call a group comes first.
+    put(&admin, "/api/backend-rules?group=old", rule("Former ones")).await;
+    put(&admin, "/api/backend-rules?group=Dev", rule("Others")).await;
+    put(
+        &admin,
+        "/api/backend-rules?everybody",
+        with(rule("x"), "name", Value::Null),
+    )
+    .await;
+    for (name, group, managers) in [
+        ("Second", "new", Some("leads")),
+        ("First", "Dev", Some("leads")),
+        ("Third", "third", None),
+    ] {
+        let team = json!({ "name": name, "oidc_group": group, "manager_group": managers });
+        let reply = admin.send(Method::POST, "/api/teams", Some(team)).await;
+        assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.text());
+    }
+    let mut dev = with(one("Dev", 1), "name", "Developers");
+    for (field, value) in [
+        ("limits", json!(true)),
+        ("backend_rule", json!(true)),
+        ("team", json!("First")),
+    ] {
+        dev[field] = value;
+    }
+    let old = with(
+        with(one("old", 0), "name", "Former ones"),
+        "backend_rule",
+        true,
+    );
+    // As people read them: by what each is called.
+    assert_eq!(
+        groups().await,
+        json!([
+            dev,
+            old,
+            with(one("leads", 0), "manages", json!(["First", "Second"])),
+            with(one("new", 0), "team", "Second"),
+            with(one("staff", 2), "voice", true),
+            with(one("third", 0), "team", "Third"),
+        ])
+    );
+
+    // Who is blocked gets nothing, and who has not signed in for a week gets nothing shared.
+    // What saving would refuse is not offered.
+    let unlike = ["Dev", "gone", "", " ", "a\nb", &"x".repeat(257)];
+    let blocked = add_user(&pool, "blocked", false, &unlike).await;
+    let late = add_user(&pool, "late", false, &["Dev"]).await;
+    for (user, change) in [
+        (blocked, "UPDATE users SET blocked = true WHERE id = $1"),
+        (
+            late,
+            "UPDATE users SET last_sign_in = now() - interval '8 days' WHERE id = $1",
+        ),
+    ] {
+        sqlx::query(change).bind(user).execute(&pool).await.unwrap();
+    }
+    let now = groups().await;
+    let names: Vec<&str> = now
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|one| one["group"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        names,
+        ["Dev", "old", "gone", "leads", "new", "staff", "third"]
+    );
+    let numbers =
+        |at: usize| ["people", "recent", "blocked"].map(|field| now[at][field].as_i64().unwrap());
+    assert_eq!(numbers(0), [2, 1, 1]);
+    assert_eq!(numbers(2), [0, 0, 1]);
+
+    // Whoever is no admin learns of no group.
+    let reply = ann.get("/api/admin/groups").await;
+    assert_eq!(reply.status, StatusCode::FORBIDDEN);
+    common::drop_test_db(pool).await;
+}
+
 #[tokio::test]
 async fn limits_of_a_group_are_recorded_and_the_same_again_is_no_change() {
     let pool = common::test_db().await;

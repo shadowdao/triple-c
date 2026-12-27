@@ -5,14 +5,6 @@
 // only, never as HTML. In a function, because the scripts of a page share their
 // names.
 (() => {
-  const FIELDS = [
-    ["Name", "label"],
-    ["Email", "email"],
-    ["Admin", "is_admin"],
-    ["Groups", "groups"],
-    ["ID", "id"],
-  ];
-
   const account = document.getElementById("account");
 
   // The part of the browser extension for this browser, by its name in /api/me.
@@ -80,12 +72,6 @@
     name.after(sign);
   };
 
-  function shown(value) {
-    if (Array.isArray(value)) return value.join(", ") || "none";
-    if (typeof value === "boolean") return value ? "yes" : "no";
-    return value ?? "none";
-  }
-
   async function showAccount() {
     try {
       const response = await fetch("/api/me", { cache: "no-store" });
@@ -93,14 +79,7 @@
       if (response.status === 401) return;
       if (!response.ok) throw new Error(`/api/me answered ${response.status}`);
       const me = await response.json();
-      for (const [title, name] of FIELDS) {
-        const term = document.createElement("dt");
-        term.textContent = title;
-        const description = document.createElement("dd");
-        description.textContent = shown(me[name]);
-        document.getElementById("me").append(term, description);
-      }
-      document.getElementById("who").textContent = shown(me.label);
+      document.getElementById("who").textContent = me.label;
       if (me.is_admin) addAdminLink();
       setProposals(me.proposals);
       tellExtension(me.extension[kindOfBrowser()]);
@@ -371,7 +350,7 @@
 
   const offer = document.createElement("p");
   offer.className = "extension";
-  document.getElementById("me").after(offer);
+  account.querySelector(".menu").prepend(offer);
   offerExtension(offer);
   account.dataset.isReady = "yes";
   showAccount();

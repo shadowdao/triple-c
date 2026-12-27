@@ -288,7 +288,18 @@ What the service does by itself:
   nothing.
 
 **Teams.** An admin gives a team a name, a group of the provider and optionally a manager group.
-Membership follows the groups; nothing is kept in the service.
+Membership follows the groups; nothing is kept in the service. Teams are made, changed and removed under
+**Admin > Teams**. A group belongs to one team at most. **Nothing is deleted together with a team:** as long as it has
+backends, variables or notes, deleted notes included, the service refuses to remove it, and the page says what is left.
+What is set for the group itself, such as limits, stays.
+
+**Before a team gets another group**, for its members or its managers, the page says how many people gain and lose by it,
+and what: backends and variables for new terminals, notes at once. What somebody has read cannot be taken back.
+
+**Choosing a group.** Wherever a group is needed, an admin gets a list: the groups that people had when they last signed
+in, with how many people that were and what is set for each already, and those that only something set here names. The
+provider tells the service no others. Blocked people are not counted. *Another group …* takes one that nobody has had
+yet, and says so, since it may be a slip, also if a known one differs only in capital letters or spaces.
 
 **Environment variables in shared secrets.** A team's manager may set a variable only if its name
 ends in `_TOKEN`, `_KEY`, `_SECRET`, `_PASSWORD`, `_PASSPHRASE`, `_USERNAME` or `_USER`, and is
@@ -462,6 +473,12 @@ What an administrator has to provide for:
 **Admin > Backends**. As soon as somebody can use one, there is a choice between Claude and the backends
 where they create a system, in its settings, and in "New terminal" for Claude Code. The list of terminals
 says which backend each was opened with.
+
+**Who may use a shared one.** *Who may use it* beside each backend on that page says who can use it now, by the same
+query that decides when they do: whom [rules](#only-these-backends) keep from it, and who has not signed in within the
+last 7 days. Blocked people are left out. To keep a backend to some people, make a team for their group and add the
+backend for that team. Nobody else can use it or gets its key. Administrators see it in their list, and so do the team's
+managers if it is on Ollama Cloud. A backend cannot be moved to a team: add it again there, and remove the old one.
 
 **If two people change a backend at once**, the page neither saves over nor removes what it has not shown,
 also if only the key is another one. In the API that is the `version` of a backend, which each change of it
@@ -793,7 +810,7 @@ the same time, and one exported everything again and again.
 The service itself has 6 connections: five that it shares out and one of its own. In an earlier run the seventh was a worker
 of the database itself. 20 agents of one person share the 60 calls a minute of that person. Afterwards all places were free again.
 
-**Before an admin deletes a team** its notes have to be gone. **Admin** > **Memory** shows how many each team has, and deletes them
+**Before an admin removes a team** its notes have to be gone. **Admin** > **Memory** shows how many each team has, and deletes them
 all, without showing them. Ask the team first: its members can export them.
 
 **Going back to a version without shared memory** needs the [backup](#backups) from before the update. To keep the
@@ -849,10 +866,11 @@ are refused as `forbidden`. At the end, `unset TCW_COOKIE` and sign out on the p
 
 ### The page for admins
 
-Admins have a link **Admin** at the top of the page, which leads to `/admin`. It has ten parts:
+Admins have a link **Admin** at the top of the page, which leads to `/admin`. It has eleven parts:
 
 - **Platforms**: how each is set up and used, whether Proxmox answers, what the last check found, and
   what needs a look. Platforms and their sizes are added, changed and deleted here.
+- **Teams**: the groups that share backends, variables and notes, how many people are in each, and who manages it.
 - **Limits**: what users may have, for everybody, for the members of a group and for one user.
 - **Backends**: those [for everybody and for teams](#backends-ollama-litellm-and-amazon-bedrock).
 - **Variables**: [variables and secrets](#variables-and-secrets) for everybody and of all teams, and which
@@ -1107,7 +1125,7 @@ signs in: **who is added to a group has its limits after signing in again**. A g
 each member may have, not what the group shares.
 
 **Admin > Limits** sets them for everybody, gives a group or one user limits of their own, or takes those
-away again. Groups that users have are suggested, and any other can be typed. A group's limits stay while
+away again. A group is chosen from [the list](#who-may-sign-in-and-what-they-may-do), or typed if it is not there. A group's limits stay while
 nobody is in it. The page of a user says where their limits come from, with the group itself
 in brackets where two of the groups have the same name.
 
@@ -1568,6 +1586,10 @@ a fast, busy machine, with recordings of people who read aloud; a small server c
   needs `mem_limit: 3g`. `base` is quick, and often wrong.
 - It uses one processor. `TCW_DICTATION_CPUS=2` in `.env` gives it more: a whole number, and not more than the machine has, or Docker does
   not start it. While others want the processors, such as the terminals, they come first, and dictation takes longer.
+- **On a virtual machine the type of its processor decides the speed.** Without AVX2 dictation takes about three times as long: 9 s of
+  speech with `base` took 4.4 s, and 1.5 s with it, on the same two cores. `grep -c avx2 /proc/cpuinfo` in the machine counts the
+  processors that have it, so 0 is the slow case. On Proxmox, set the type of the VM's processor to `host`, or to `x86-64-v3` where
+  VMs move between servers that are not alike, and then stop and start the VM.
 - The container works on one recording at a time. Up to 4 people can be there at once and 8 more wait, each for 30 seconds
   at most: whoever gets no place reads that others are dictating. All of it may take 115 seconds: whoever is over that reads that
   it took too long, and can try again. If that happens to somebody who is alone, take a smaller model or more processors.
