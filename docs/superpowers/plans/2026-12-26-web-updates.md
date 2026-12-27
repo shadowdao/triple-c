@@ -522,7 +522,7 @@ In this pull request the steps `close` and `open` only count and end terminals; 
 - `not_beside_another_job`, `not_with_an_unfinished_restore`, `not_of_a_blocked_owner`; with snapshots it works.
 - `only_the_owner`: another person gets the same answer as for a system that does not exist.
 
-### 8. [ ] Who works, and windows
+### 8. [x] Who works, and windows
 
 **Files:** `src/updates/{in_use,due}.rs`, `src/terminals.rs` (the listing gets the program in front and the last activity), `src/ports/pass.rs` (when a port was used last), `tests/{update_due,terminals,ports}.rs`.
 
@@ -537,7 +537,9 @@ In this pull request the steps `close` and `open` only count and end terminals; 
 - `three_in_a_row_stop_the_windows`, `an_admin_lets_them_go_on`; "Update now" works meanwhile.
 - `a_window_while_the_service_was_away` is not made up for.
 
-### 9. [ ] The routes of the rules, and the admin's list
+*As built:* the look is a script of its own (`updates/in_use.sh`). A system gets its place in the window when its job is made, not at `close`. A `claude` that somebody started by hand in a shell cannot say how it is doing, so it counts as work. After a run that ended terminals the 7 days begin anew. If `dpkg` failed and there is nothing new, it is not tried again each night, only after 7 days. There is no door yet, so between the second look and the end of the terminals a moment is left in which somebody can begin.
+
+### 9. [x] The routes of the rules, and the admin's list
 
 **Files:** `src/routes/updates.rs`, `src/updates/rules.rs`, `src/activity.rs`, `tests/{update_rules,access,authority}.rs`.
 
@@ -546,7 +548,9 @@ In this pull request the steps `close` and `open` only count and end terminals; 
 - `image_and_template_are_compared_without_asking_anybody`.
 - `an_admin_does_not_interrupt_by_accident`: 409 in use, 202 with `even_if_in_use`, in the activity log.
 
-### 10. [ ] The page, and the README
+*As built:* the routes are in `routes/update_window.rs` and `routes/admin_updates.rs`. The template of a machine was not kept anywhere: `machines.template_vmid` is new, and is null for older ones until their next rebuild. A template that was changed under the same VMID is not noticed. The version of the connector is not known to the service, so the list does not have it.
+
+### 10. [x] The page, and the README
 
 **Files:** `static/updates.js` (new), `static/{admin,systems,settings,app}.js`, `static/{admin,index}.html`, `static/app.css`, `web/e2e/page/tests.mjs`, `tests/browser.rs`, `web/README.md`, `web/proxmox/README.md`.
 
@@ -554,6 +558,8 @@ New code goes into `updates.js`; the others get as little as possible. `web/prox
 
 - The admin's list, sums and windows; the owner's part with "Update now", whose question names the terminals that end; their own window, and the text if it is enforced.
 - `it_says_when_it_was_last_looked_at`, `not_known_is_not_up_to_date`, `each_state_has_words_and_not_only_a_colour`, `by_keyboard_alone`, `on_a_phone`, and "as the system reports it".
+
+*As built:* the scripts are in `static/updates.js`, for both pages. The warning above a terminal is asked for when it is opened and when somebody comes back to it, at most once an hour. The menu for admins has nine parts now and takes three lines at 320 px.
 
 ### 11. [ ] Windows for groups — *the last one of A*
 

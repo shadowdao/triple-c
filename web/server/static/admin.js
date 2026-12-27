@@ -1865,6 +1865,7 @@ function showPart() {
   if (isPartWithVariables(location.hash.slice(1))) return showSharedVariables(location.hash.slice(1));
   if (part === "memory") return showAllNumbers();
   if (part === "all-systems") return showAllSystems();
+  if (part === "updates") return showUpdates();
   if (part === "tokens") return showTokens();
   if (part === "new-token") return showNewToken();
   return showPlatforms();
@@ -1924,6 +1925,6 @@ document.addEventListener("visibilitychange", () => {
 const canRun =
   typeof element === "function" && typeof confirmFirst === "function" && typeof addBackends === "function" &&
   typeof addSharedSettings === "function" && typeof showSharedVariables === "function" &&
-  typeof showAllNumbers === "function";
+  typeof showAllNumbers === "function" && typeof showUpdates === "function";
 if (canRun) showPart();
 if (canRun && element("account").dataset.isReady) element("broken").remove();

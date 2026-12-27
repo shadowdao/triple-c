@@ -408,6 +408,29 @@ async fn an_update_from_the_first_click_to_the_end() {
     site.finish().await;
 }
 
+/// Somebody is in the middle of something, in a terminal whose name says something.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a browser: run web/e2e/page/run.sh"]
+async fn an_admin_updates_a_system_and_not_by_accident() {
+    let name = "an_admin_updates_a_system_and_not_by_accident";
+    let mut site = Site::with(|_| {}, |timing| timing.look = Duration::from_millis(20)).await;
+    site.setup.state.update_timing = quick();
+    let system = site.created("box").await;
+    until(|| site.state().hub.is_connected(system)).await;
+    let terminal = Uuid::new_v4();
+    site.setup.fake.add(terminal);
+    {
+        let mut tmux = site.setup.fake.tmux();
+        let session = tmux.sessions.get_mut(&terminal.to_string()).unwrap();
+        (session.name, session.front) = ("secret-project".into(), "other");
+        tmux.kit.waits(12);
+    }
+    look::once(site.state()).await.unwrap();
+    browse_on(&site, name).await;
+    assert_eq!(site.setup.fake.tmux().kit.installed, 1);
+    site.finish().await;
+}
+
 macro_rules! with_a_system_in_a_browser {
     ($($name:ident)*) => {$(
         #[tokio::test(flavor = "multi_thread")]
@@ -424,6 +447,10 @@ with_a_system_in_a_browser! {
     snapshots_need_no_mouse_and_fit_a_small_screen
     what_is_known_of_updates_is_said_in_words
     updates_need_no_mouse_and_fit_a_small_screen
+    updates_that_were_put_off_are_announced
+    people_choose_when_their_systems_are_updated
+    an_admin_sets_when_all_are_updated
+    what_waits_on_all_systems_is_said_in_words
     an_admin_sees_snapshots_and_deletes_them
 }
 

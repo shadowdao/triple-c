@@ -741,7 +741,7 @@ are refused as `forbidden`. At the end, `unset TCW_COOKIE` and sign out on the p
 
 ### The page for admins
 
-Admins have a link **Admin** at the top of the page, which leads to `/admin`. It has eight parts:
+Admins have a link **Admin** at the top of the page, which leads to `/admin`. It has nine parts:
 
 - **Platforms**: how each is set up and used, whether Proxmox answers, what the last check found, and
   what needs a look. Platforms and their sizes are added, changed and deleted here.
@@ -753,6 +753,8 @@ Admins have a link **Admin** at the top of the page, which leads to `/admin`. It
 - **Memory**: how many [notes](#shared-memory) each team has, and all people together, but not what they say.
   All notes of a team can be deleted here, which its own deletion needs.
 - **All systems**: whose they are and what they do, with *Stop*, *Delete* and *Forget*.
+- **Updates**: what waits on [all systems](#updates-of-systems), which are too old for anything but a rebuild, and when
+  updates are installed.
 - **API tokens**: those of [programs](#api-tokens-for-programs), with who made each, what it may do, its last
   use and how long it works, which is marked when it is less than 14 days. They are made and revoked here.
 
@@ -1709,6 +1711,62 @@ service left it, or the VM is out of its reach. The service changes nothing then
 minute, and goes on by itself once that is put right. If the VM is gone from Proxmox, bring it back
 from a backup with the same number.
 
+## Updates of systems
+
+The service keeps the systems up to date that it made on a platform. One that somebody enrolled by hand is updated by its
+owner. Each running system is asked once a day what waits. **One that is off is not started for it**: the page shows what
+was known last, and when that was.
+
+| What | How it gets there |
+|---|---|
+| Ubuntu in the workspace, and Claude Code | with an update |
+| Ubuntu in the machine under it, also its kernel | with an update. Ubuntu's own daily security updates come besides. A new kernel is used after a restart |
+| Docker and containerd | with an update, last of all, and then the machine restarts |
+| The workspace image and its tools, and the template with the connector | only with a [rebuild](#rebuild-a-system), which nobody gets without asking. The page says who is behind |
+| What somebody installed without `apt`, such as with pip or npm, or in containers of their own | not at all: that is the owner's |
+
+**An update ends all terminals**, and the machine starts anew if something old would run on otherwise. Files are kept.
+It takes about two to three minutes, longer with many updates. All is downloaded before anything ends, and until then it
+can fail without any harm. Once installing has begun, nothing interrupts it, also no stop of the service.
+
+**No snapshot is taken for it.** Whoever wants one presses *Snapshot first*, which is beside *Update now*.
+
+### When they are installed
+
+Every day from 3:00 to 5:00 (UTC) at first. An admin changes that for everybody under **Admin > Updates**, and each user
+for all of their own systems under **Settings**, unless the admin has set that nobody can. What users chose is kept then,
+and counts again later. Nobody can switch updates off.
+
+- **Somebody who works is not interrupted.** These count: Claude Code that works, waits for an answer or does not say how
+  it is doing, also without a terminal; a terminal in which something happened in the last 30 minutes, or with another
+  program in front; and a [web port](#web-ports) that was used in the last 30 minutes. **What runs in the background of a
+  shell, or in a container, is not seen, and ends.**
+- **That goes on for at most 7 days.** After that it is done at the last of the times within these days, whatever runs. The
+  page says when that is, and in the last 24 hours it also stands above the terminals.
+- Two systems of a platform are updated at one time, and none begins in the last 20 minutes. If some had no turn, the page
+  for admins says how many: choose a longer time then.
+- If 3 systems in a row on a platform do not come back, nothing more is installed there by itself. Look what happened, and
+  then press *Let updates go on*. *Update now* works meanwhile.
+
+### What admins see
+
+Numbers, the versions of Ubuntu, the kernel, Docker and Claude Code, and whether somebody works. **Not what else is
+installed, and no names of terminals.** An admin can update a system too. If somebody works in it, that is said first, and
+takes a second yes.
+
+**All of it is as the system reports it.** Whoever has a system is root in it and can make it say anything. So this
+protects people from holes and from forgetting, and is no proof against somebody who does not want it.
+
+"Not known" is not "up to date": the system was never asked, or what it has heard of Ubuntu's packages is too old.
+
+With `tcw`, from [above](#block-a-user):
+
+```sh
+tcw "$TCW_URL/api/admin/updates"
+tcw -X POST "$TCW_URL/api/admin/systems/$TCW_SYSTEM/update" -H 'content-type: application/json' \
+  -d '{"even_if_in_use": false}'
+```
+
 ## Snapshots
 
 A snapshot keeps a system as it is at one moment, both of its disks, and its owner can go back to it: before an update,
@@ -1744,7 +1802,7 @@ many there are and since when, without their names, and can delete them. There a
 | | After going back |
 |---|---|
 | Files, installed packages, containers and volumes of Docker | of then |
-| **Security updates** | of then. The machine under the system installs its own by itself. **Install those of the system again**, with `sudo apt update && sudo apt upgrade` |
+| **Security updates** | of then. They are installed again at the next [time for updates](#updates-of-systems), or at once with *Update now* |
 | Claude's own sign-in | of then. If it has ended meanwhile, Claude asks for it again |
 | Passwords and tokens in files | of then: **what was deleted from a file since is there again** |
 | Chosen secrets, variables, access to git | of now: each new terminal gets them, and they are on no disk |

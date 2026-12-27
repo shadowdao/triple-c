@@ -2386,6 +2386,232 @@ const TESTS = {
     check(count(way, "POST", `/api/systems/${id}/update`) === 0, "it was asked for");
   },
 
+  async updates_that_were_put_off_are_announced({ open, way, api }) {
+    const [{ id }] = await api("GET", "/api/systems");
+    const { id: terminal } = await api("POST", `/api/systems/${id}/terminals`, { kind: "bash", name: "work" });
+    const [since, latest] = [-6 * 24, 20].map((hours) => new Date(Date.now() + hours * 3600_000).toISOString());
+    const is = (put_off, more = {}) => {
+      way.meddle = ({ method, path }) =>
+        method === "GET" && path === `/api/systems/${id}`
+          ? (body) => {
+              const system = JSON.parse(body);
+              return JSON.stringify({ ...system, updates: { ...system.updates, put_off, ...more } });
+            }
+          : undefined;
+    };
+    const because = ["Claude Code works in the terminal \"<b>work</b>\"."];
+    is(null);
+    const page = await open(settingsOf(id));
+    const part = partOf(page, "Updates");
+    await reads(part, "that is done by itself, the next time from");
+    await reads(part, "What runs in the background is not seen, and ends.");
+    is(null, { are_windows_stopped: true });
+    await setHidden(page, false);
+    await reads(part, "Nothing is installed by itself at present");
+    is({ since, latest, is_soon: false, because });
+    await setHidden(page, false);
+    await reads(part, "The updates were put off on");
+    await reads(part, 'Claude Code works in the terminal "<b>work</b>".');
+    await reads(part, "at the latest, even if something runs then");
+    check((await part.locator(".why:not(:empty)").count()) === 0, "it is a warning too early");
+    is({ since, latest, is_soon: true, because });
+    await setHidden(page, false);
+    await until("it is a warning", async () => (await part.locator(".why:not(:empty)").count()) === 1);
+
+    // Above the terminal, where whoever works has it before them.
+    const at = await open(`#terminal=${id}/${terminal}`);
+    const notice = at.locator("#soon");
+    await reads(notice, "This system is updated on");
+    await at.setViewportSize({ width: 320, height: 700 });
+    await fitsIn(at, 320);
+    await button(notice, "Close").focus();
+    await at.keyboard.press("Enter");
+    await until("it is gone", async () => !(await notice.isVisible()));
+    check(await at.evaluate(() => document.getElementById("terminal").contains(document.activeElement)), "the terminal has not the focus");
+    is({ since, latest, is_soon: false, because });
+    const early = await open(`#terminal=${id}/${terminal}`);
+    await isAttached(early);
+    await pause(300);
+    check(!(await early.locator("#soon").isVisible()), "it warns too early");
+    // Somebody comes back to it days later. Not each time that they do.
+    is({ since, latest, is_soon: true, because });
+    const comesBack = async () => {
+      await setHidden(early, true);
+      await setHidden(early, false);
+    };
+    await comesBack();
+    await pause(300);
+    check(!(await early.locator("#soon").isVisible()), "it asks each time");
+    await early.evaluate(() => (shown.warnedAt -= 2 * 3600_000));
+    await comesBack();
+    await reads(early.locator("#soon"), "this terminal ends then");
+  },
+
+  async people_choose_when_their_systems_are_updated({ open, way, api }) {
+    const page = await open("#settings");
+    const part = partOf(page, "When updates are installed");
+    await reads(part, "This is what counts for everybody, unless they choose something else.");
+    await reads(part, "One that has begun is finished.");
+    for (const colorScheme of ["light", "dark"]) {
+      await page.emulateMedia({ colorScheme });
+      await isWithin(page, "the settings");
+      await page.setViewportSize({ width: 320, height: 900 });
+      await fitsIn(page, 320);
+    }
+    // By the keyboard alone.
+    const save = button(part, "Save the time");
+    const days = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
+    for (const day of days) {
+      await field(part, day).focus();
+      await page.keyboard.press("Space");
+    }
+    await save.focus();
+    await isRead(page);
+    await page.keyboard.press("Enter");
+    await pause(300);
+    check(count(way, "PUT", "/api/update-window") === 0, "it was saved without a day");
+    for (const day of ["Saturday", "Sunday"]) {
+      await field(part, day).focus();
+      await page.keyboard.press("Space");
+    }
+    await field(part, "Begins at").fill("22:30");
+    await part.getByRole("combobox", { name: "How long", exact: true }).selectOption({ label: "3 hours" });
+    await part.getByRole("combobox", { name: "In the time zone", exact: true }).selectOption({ label: "Asia/Tokyo" });
+    await save.focus();
+    await isRead(page);
+    await page.keyboard.press("Enter");
+    await reads(part, "You have chosen this.");
+    await reads(part, "Saved.");
+    const own = { days: [6, 7], starts: "22:30", minutes: 180, zone: "Asia/Tokyo" };
+    check(JSON.stringify(inOrder((await api("GET", "/api/update-window")).window)) === JSON.stringify(inOrder(own)), "something else was saved");
+    await page.reload();
+    await reads(part, "You have chosen this.");
+    check((await field(part, "Begins at").inputValue()) === "22:30", "it shows another time");
+    check(!(await field(part, "Monday").isChecked()) && (await field(part, "Sunday").isChecked()), "it shows other days");
+    const back = button(part, "Use what counts for everybody");
+    await back.focus();
+    await isRead(page);
+    await page.keyboard.press("Enter");
+    await reads(part, "This is what counts for everybody");
+    check((await api("GET", "/api/update-window")).from === "everybody", "their own still counts");
+  },
+
+  async an_admin_sets_when_all_are_updated(world) {
+    const { open, way, api } = world;
+    const page = await openAsAdmin(world, "#updates");
+    const part = partOf(page, "When updates are installed");
+    await field(part, "Begins at").fill("01:15");
+    await part.getByText("Nobody can choose another time").click();
+    // Refreshing does not take what is typed.
+    await button(page, "Refresh").click();
+    await settled(page);
+    check((await field(part, "Begins at").inputValue()) === "01:15", "what was typed is gone");
+    await isRead(page);
+    await button(part, "Save the time").click();
+    await reads(part, "Saved.");
+    const [{ window, enforced }] = bodies(way, "PUT", "/api/admin/update-windows/everybody");
+    check(enforced === true && window.starts === "01:15" && window.days.length === 7, JSON.stringify(window));
+    way.session = process.env.SESSION;
+    const settings = await open("#settings");
+    const mine = partOf(settings, "When updates are installed");
+    await reads(mine, "Every day from 01:15, for 2 hours (UTC).");
+    await reads(mine, "An administrator has set this for everybody, and it cannot be changed here.");
+    check((await mine.locator("input, select, button").count()) === 0, "it can be changed");
+    const [{ id }] = await api("GET", "/api/systems");
+    const system = await open(settingsOf(id));
+    await reads(partOf(system, "Updates"), "An administrator has set when that is.");
+  },
+
+  async an_admin_updates_a_system_and_not_by_accident(world) {
+    const { way } = world;
+    const page = await openAsAdmin(world, "#updates");
+    const main = page.locator("main");
+    for (const text of ["12 updates can be installed.", "This is as the systems report it.", "Ubuntu 26.04", "Updates wait 1", "Up to date 0"]) await reads(main, text);
+    const now = button(page, "Update box of ann@example.com now");
+    await now.focus();
+    await isRead(page);
+    await page.keyboard.press("Enter");
+    await reads(dialog(page), "It is looked first whether somebody works in it.");
+    await isWithin(page, "the question", "dialog");
+    await isRead(page);
+    await button(dialog(page), "Update now").click();
+    await reads(dialog(page), "Somebody may be working in box of ann@example.com");
+    check((await dialog(page).count()) === 1, "there are two questions");
+    await isRead(page);
+    await button(dialog(page), "Cancel").click();
+    const sent = () => bodies(way, "POST", way.asked.find(({ path }) => path.endsWith("/update"))?.path).map((one) => one.even_if_in_use);
+    check(String(sent()) === "false", `it was sent: ${sent()}`);
+    await reads(main, "Somebody worked in it when it was last looked at");
+    check(!(await page.content()).includes("secret-project"), "an admin sees what a terminal is called");
+    await now.click();
+    await button(dialog(page), "Update now").click();
+    await isRead(page);
+    await button(dialog(page), "Update all the same").click();
+    await reads(main, "Up to date: there is nothing to install.");
+    check(String(sent()) === "false,false,true", `it was sent: ${sent()}`);
+    check((await dialog(page).count()) === 0, "a question is left");
+  },
+
+  async what_waits_on_all_systems_is_said_in_words(world) {
+    const { way } = world;
+    let more = {};
+    let platform = {};
+    way.meddle = ({ method, path }) =>
+      method === "GET" && path === "/api/admin/updates"
+        ? (body) => {
+            const found = JSON.parse(body);
+            Object.assign(found.systems[0], more);
+            Object.assign(found.platforms[0], platform);
+            return JSON.stringify(found);
+          }
+        : undefined;
+    const at = new Date(Date.now() - 30 * 3600_000).toISOString();
+    more = { is_up_to_date: null, checked_at: null };
+    const page = await openAsAdmin(world, "#updates");
+    const main = page.locator("main");
+    await reads(main, "Whether there are updates is not known yet.");
+    await reads(main, "Last asked Never");
+    const card = page.locator(".system");
+    for (const [one, ...texts] of [
+      [{ is_up_to_date: null, waiting: null, checked_at: at }, "is not known for sure", "30 hours ago"],
+      [{ is_up_to_date: true, waiting: 0 }, "Up to date: there is nothing to install."],
+      [{ is_up_to_date: false, waiting: 2, security: 1 }, "2 updates can be installed. 1 of them closes a security hole."],
+      [{ is_image_old: true, is_template_old: true }, "of an older image", "of another template"],
+      [{ is_template_old: null }, "It is not known which template its machine is of."],
+      [{ put_off_since: at }, "Put off since"],
+      [{ held: 2 }, "2 updates are held back in the system."],
+      [{ failure: { kind: "no_room", text: "There is <b>no</b> room.", at } }, "There is <b>no</b> room."],
+      [{ is_connected: false }, "It is not connected, so nothing can be installed now."],
+      [{ job: { step: "installing", count: 3, since: at } }, "It is being updated now."],
+    ]) {
+      more = { ...more, job: null, is_connected: true, ...one };
+      await button(page, "Refresh").click();
+      for (const text of texts) await reads(card, text);
+      const canUpdate = await button(card, "Update box of ann@example.com now").isVisible();
+      check(canUpdate === (more.is_connected && !more.job), `it can be updated: ${canUpdate}, ${JSON.stringify(one)}`);
+    }
+    platform = { stopped_at: at, no_turn: 4 };
+    await button(page, "Refresh").click();
+    const notice = page.locator(".attention");
+    await reads(notice, "4 systems had no turn lately");
+    await reads(notice, "because 3 systems in a row did not come back");
+    for (const colorScheme of ["light", "dark"]) {
+      await page.emulateMedia({ colorScheme });
+      await isWithin(page, "the updates");
+      await page.setViewportSize({ width: 320, height: 900 });
+      await fitsIn(page, 320);
+    }
+    const go_on = page.getByRole("button", { name: /^Let updates on .* go on$/ });
+    await go_on.focus();
+    await isRead(page);
+    await page.keyboard.press("Enter");
+    platform = {};
+    await isRead(page);
+    await button(dialog(page), "Let them go on").click();
+    await until("it is gone", async () => (await notice.count()) === 0);
+    check(changes(way).filter((one) => one.endsWith("/updates-go-on")).length === 1, String(changes(way)));
+  },
+
   async the_name_of_a_snapshot_is_only_text({ open, api }) {
     const [{ id }] = await api("GET", "/api/systems");
     const label = "<img src=x onerror=document.title='owned'>";
@@ -3228,7 +3454,7 @@ const TESTS = {
       return way.asked.slice(from);
     };
     // Each question counts as use of the session, which has to end some time.
-    for (const part of ["", "#limits", "#limits-group=qa", "#backends", "#new-backend=everybody", "#all-systems"]) {
+    for (const part of ["", "#limits", "#limits-group=qa", "#backends", "#new-backend=everybody", "#all-systems", "#updates"]) {
       const page = await openAsAdmin(world, part, true);
       await isThere(page);
       const asked = await asks(page, 12);
@@ -3248,7 +3474,7 @@ const TESTS = {
     check((await asks(page, 5)).length === 5, "it does not go on for somebody who is there");
 
     // Each of its scripts can be missing.
-    for (const name of ["/shell.js", "/terminal.js", "/manage.js", "/backends.js", "/memory.js", "/admin.js"]) {
+    for (const name of ["/shell.js", "/terminal.js", "/manage.js", "/backends.js", "/memory.js", "/updates.js", "/admin.js"]) {
       way.meddle = ({ path }) => (path === name ? { status: 503 } : undefined);
       const broken = await openAsAdmin(world);
       await broken.waitForLoadState();
@@ -4310,7 +4536,8 @@ const TESTS = {
         check(!isCut && left >= 0 && right <= width, `"${name}" is from ${left} to ${right} of ${width} (${size})`);
       }
       const tops = await links.evaluateAll((all) => new Set(all.map((one) => one.offsetTop)).size);
-      check(size !== "" || tops <= 2, `the menu takes ${tops} lines at ${width}`);
+      // Nine parts are wider than two lines of the smallest screen.
+      check(size !== "" || tops <= (width === 320 ? 3 : 2), `the menu takes ${tops} lines at ${width}`);
     }
   },
 
@@ -4950,7 +5177,7 @@ const TESTS = {
     const zones = await optionsOf(zone);
     check(zones.includes("Asia/Kolkata") && zones.includes("UTC") && zones.includes("Europe/Kyiv"), "a zone is missing");
     check(!zones.includes("Asia/Calcutta") && !zones.includes("Europe/Kiev"), "an old name is offered");
-    const here = page.getByRole("button", { name: /^Use .*, as this browser$/ });
+    const here = partOf(page, "Git and time").getByRole("button", { name: /^Use .*, as this browser$/ });
     const memory = listOf(page, "Shared memory");
     await says(memory, "Nobody has set it. So Claude reads and writes them.");
     await says(memory, "A change counts at once, also in terminals that are open.");
