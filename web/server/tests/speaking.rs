@@ -1081,7 +1081,7 @@ async fn an_admin_tries_a_service() {
     let test = async || world.admin.send(Method::POST, &path, None).await.json();
     assert_eq!(
         test().await,
-        json!({ "voices": 2, "has_more": false, "trouble": null })
+        json!({ "voices": 2, "has_more": false, "trouble": null, "why": null })
     );
     assert_eq!(world.eleven.texts(), ["This voice service works."]);
     world.eleven.does(Act::Refuse(401));

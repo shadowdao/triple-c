@@ -8,7 +8,7 @@ const SERVICES = `${VOICE}/services`;
 // What 1,000 characters cost with Flash of ElevenLabs, in US dollars, and when that was read.
 const [PRICE, PRICE_OF] = [0.04, "December 2026"];
 const FLASH = "eleven_flash_v2_5";
-// The same with the engines of Polly, from https://aws.amazon.com/polly/pricing/, and in GovCloud.
+// The same with the engines of Polly, from aws.amazon.com/polly/pricing, and in GovCloud.
 const ENGINES = new Map([
   ["neural", ["Neural", 0.016, 0.0192]],
   ["generative", ["Generative", 0.03, 0.036]],
