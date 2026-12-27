@@ -23,7 +23,18 @@ const SHARED_KEY =
 const UNENCRYPTED = "The key and all prompts travel unencrypted to this address.";
 const LOOKS_PRIVATE = "This address looks private. Systems reach it only if an admin allows it for the platform.";
 const IS_GONE =
-  "It was removed, or you cannot use it at the moment. Claude Code does not open with it: choose another. If you last signed in more than 7 days ago, signing in again may help.";
+  "It was removed, an administrator does not allow it, or you cannot use it at the moment. Claude Code does not open with it: choose another. If you last signed in more than 7 days ago, signing in again may help.";
+const NOT_ALLOWED = "An administrator does not allow it at the moment, so no terminal opens Claude Code with it.";
+const NO_OWN_BACKENDS =
+  "An administrator does not allow backends of your own at the moment. You keep those you have, and no terminal gets them.";
+const NO_OWN_LOGIN =
+  "An administrator does not allow Claude with a login of your own. Claude Code opens with it only if Triple-C gives it a key.";
+const IS_IN_A_RULE =
+  "A rule of an administrator names this backend. As long as it does, only an administrator can change more than its name.";
+const IS_FIXED = "Only an administrator can change it while a rule names this backend.";
+// Said before it is removed. The page for administrators says which rules.
+const isNamed = ({ is_in_a_rule }) =>
+  is_in_a_rule ? "A rule of an administrator names it. Whoever it is for may have nothing left then to open Claude Code with." : "";
 const FOR_AN_HOUR = "Terminals that are open lose access within an hour";
 // Said to whoever chooses one on Bedrock, who may never have seen its form.
 const ownLogin = (region) =>
@@ -64,10 +75,11 @@ function putText(place, text) {
 // The backends that the user can use or manage, and for whom they may add some.
 // `askFor` asks the service.
 async function loadBackends(askFor = ask) {
-  const found = await Promise.all(["/api/backends", "/api/teams", "/api/me"].map((path) => askFor(path)));
+  const paths = ["/api/backends", "/api/teams", "/api/me", "/api/me/backend-rule"];
+  const found = await Promise.all(paths.map((path) => askFor(path)));
   if (found.includes(null)) return null;
-  const [backends, teams, { id, is_admin }] = found;
-  return { backends, teams: teams.filter(({ can_manage }) => can_manage), isAdmin: is_admin, me: id };
+  const [backends, teams, { id, is_admin }, rule] = found;
+  return { backends, teams: teams.filter(({ can_manage }) => can_manage), isAdmin: is_admin, me: id, rule };
 }
 
 // For whom there can be backends on this page: the one for admins has all that
@@ -107,8 +119,10 @@ function placesOf({ teams, isAdmin }, isForAdmins) {
 
 const isIn = ({ more }, { scope, team_id }) => more.scope === scope && (more.team_id ?? null) === team_id;
 
-// Draws the lists, and returns what shows them as they are later.
-function addBackends(place, isForAdmins, askFor, changeFor) {
+// Draws the lists, and returns what shows them as they are later. `aboutRules` says what a
+// backend and all that was found mean for whoever a rule is for. `addWay` adds to a row who may
+// use the backend.
+function addBackends(place, isForAdmins, askFor, changeFor, aboutRules = isNamed, addWay = () => {}) {
   added(
     place,
     "p",
@@ -118,10 +132,12 @@ function addBackends(place, isForAdmins, askFor, changeFor) {
   return addArea(place, (area, found) => {
     for (const where of placesOf(found, isForAdmins)) {
       const part = addPart(area, where.title, where.about);
+      const isForbidden = where.key === "own" && !found.rule.own_backends;
+      if (isForbidden) added(part, "p", NO_OWN_BACKENDS, "why");
       const backends = found.backends.filter((backend) => isIn(where, backend));
       if (backends.length === 0) added(part, "p", where.none, "none");
       const rows = added(part, "ul", "", "rows");
-      for (const backend of backends) addBackendRow(rows, backend, where, askFor, changeFor);
+      for (const backend of backends) addWay(addBackendRow(rows, backend, where, askFor, changeFor, aboutRules(backend, found), isForAdmins), backend);
       const link = added(part, "a", "Add a backend", "button");
       link.href = `#new-backend=${where.key}`;
       link.ariaLabel = `Add a backend ${where.whom}`;
@@ -135,18 +151,21 @@ function addBackends(place, isForAdmins, askFor, changeFor) {
   });
 }
 
-function addBackendRow(rows, backend, where, askFor, changeFor) {
-  const { id, name, can_use, can_manage } = backend;
+// Gives the places for words and for buttons.
+function addBackendRow(rows, backend, where, askFor, changeFor, ofRules, isForAdmins) {
+  const { id, name, can_use, is_allowed, can_manage } = backend;
   const row = added(rows, "li", "", "row");
   const words = added(row, "div", "");
   added(words, "span", name, "title");
   added(words, "p", `${backendInWords(backend)} ${howItSignsIn(backend)}`, "seen");
   const warnings = warningsOf(backend);
   if (warnings) added(words, "p", warnings, "why");
-  if (!can_use) added(words, "p", "You cannot use it yourself at the moment.", "seen");
+  // The service says so of whoever asks, which for admins says nothing of the others.
+  if (!is_allowed && !isForAdmins) added(words, "p", NOT_ALLOWED, "seen");
+  else if (!can_use) added(words, "p", "You cannot use it yourself at the moment.", "seen");
   if (!can_manage) {
     added(words, "p", "Only an administrator can change it.", "seen");
-    return;
+    return { words, actions: row };
   }
   const actions = added(row, "div", "", "actions");
   const link = added(actions, "a", "Change", "button");
@@ -154,9 +173,10 @@ function addBackendRow(rows, backend, where, askFor, changeFor) {
   link.ariaLabel = `Change ${name}`;
   link.dataset.key = `change:${id}`;
   const remove = addKeyed(actions, "Remove", "", `remove:${id}`, () =>
-    removeBackend(backend, where, askFor, changeFor),
+    removeBackend(backend, where, askFor, changeFor, ofRules),
   );
   remove.ariaLabel = `Remove ${name}`;
+  return { words, actions };
 }
 
 const MEANWHILE = "it was changed meanwhile, in another window, by an earlier try or by somebody else";
@@ -166,7 +186,7 @@ const PERHAPS_THE_KEY = "What is seen of it is the same, so it may be the key";
 // Asks before a backend is removed. `seen` is how it was shown. If it is another
 // one now, the service does not remove it: that is said first, and only then is
 // it removed.
-function removeBackend(seen, { isShared }, askFor, changeFor) {
+function removeBackend(seen, { isShared }, askFor, changeFor, ofRules) {
   const { id, name, kind } = seen;
   const whatIsLeft =
     kind === "bedrock"
@@ -182,6 +202,7 @@ function removeBackend(seen, { isShared }, askFor, changeFor) {
     title: `Remove ${name}?`,
     texts: [
       "Systems that have it do not open Claude Code until somebody chooses another. Nothing takes its place by itself.",
+      ofRules,
       ...whatIsLeft,
     ].filter(Boolean),
     action: "Remove it",
@@ -307,9 +328,12 @@ const HINT_OF_MODEL =
 
 function addBackendFields(part, backend, { isShared, isCloudOnly }, me) {
   let kind = backend?.kind ?? "ollama_cloud";
+  // For a team's manager, who may only change its name then.
+  const isFixed = Boolean(isCloudOnly && backend?.is_in_a_rule);
   const about = part.previousElementSibling;
   const talks = added(about, "p", "", "about");
   const reaches = added(about, "p", "", "about");
+  if (isFixed) added(part, "p", IS_IN_A_RULE, "why");
   if (isCloudOnly) {
     added(part, "p", "On Ollama Cloud. Only an administrator can add other kinds for a team.");
   } else {
@@ -346,6 +370,8 @@ function addBackendFields(part, backend, { isShared, isCloudOnly }, me) {
     "For titles and other small tasks. Without one, the model above does them too.",
     { maxLength: MOST_IN_A_MODEL, required: false },
   );
+  for (const input of [model, small]) input.readOnly = isFixed;
+  if (isFixed) putHint(small, IS_FIXED);
   const ofKey = added(part, "div", "", "fields");
   const key = addBackendInput(ofKey, "Key", "", "", { required: false });
   hideWhatIsIn(key);
@@ -376,9 +402,9 @@ function addBackendFields(part, backend, { isShared, isCloudOnly }, me) {
     const onlyNew = "A change reaches only terminals that are opened after it.";
     reaches.hidden = !backend;
     putText(reaches, isBedrock && isBedrockNow ? `${FOR_AN_HOUR} if the region or a model changes.` : onlyNew);
-    putHint(model, isBedrock ? HINT_OF_BEDROCK_MODEL : HINT_OF_MODEL);
+    putHint(model, isFixed ? IS_FIXED : isBedrock ? HINT_OF_BEDROCK_MODEL : HINT_OF_MODEL);
     for (const one of [help, placeOfRegion, ofBedrock]) one.hidden = !isBedrock;
-    ofKey.hidden = isBedrock;
+    ofKey.hidden = isBedrock || isFixed;
     bedrock?.show(isBedrock);
 
     const isOtherKind = backend && kind !== backend.kind;
@@ -691,13 +717,17 @@ function rightsInAws(partition, account, role, hasOwnRole, statements) {
 
 // Those that the user can use, as they were seen last.
 let usableBackends = [];
+// Whether Claude opens without a key of the service.
+let isLoginAllowed = true;
 
 // Asks for them. This counts as use of the session, so only after something
 // that somebody has done.
 async function readBackends() {
-  const all = await ask("/api/backends");
-  if (all) usableBackends = all.filter(({ can_use }) => can_use);
-  return all && usableBackends;
+  const [all, rule] = await Promise.all([ask("/api/backends"), ask("/api/me/backend-rule")]);
+  if (!all || !rule) return null;
+  usableBackends = all.filter(({ can_use }) => can_use);
+  isLoginAllowed = rule.claude_login;
+  return usableBackends;
 }
 
 // The choice between Claude and `usableBackends`. Whoever has it hides it as long
@@ -711,8 +741,9 @@ function addBackendChoice(place) {
   const chosen = () => usableBackends.find(({ id }) => id === select.value);
   const describe = () => {
     const backend = chosen();
-    const isGone = !backend && select.value !== CLAUDE;
-    putText(words, backend ? backendInWords(backend) : "");
+    const isClaude = select.value === CLAUDE;
+    const isGone = !backend && !isClaude;
+    putText(words, backend ? backendInWords(backend) : isClaude && !isLoginAllowed ? NO_OWN_LOGIN : "");
     const said = backend?.kind === "bedrock" ? ownLogin(backend.region) : backend && warningsOf(backend);
     putText(warning, isGone ? IS_GONE : (said ?? ""));
   };
@@ -730,7 +761,7 @@ function addBackendChoice(place) {
     describe();
   };
   show(null);
-  return { cell, select, show, value, name: () => chosen()?.name ?? null, isOffered: () => select.options.length > 1 };
+  return { cell, select, show, value, name: () => chosen()?.name ?? null, isOffered: () => select.options.length > 1 || !isLoginAllowed };
 }
 
 const CLAUDE = "claude";

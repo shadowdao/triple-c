@@ -186,6 +186,7 @@ async fn fixture_for(
         | "/api/systems/{id}/settings"
         | "/api/admin/systems/{id}"
         | "/api/admin/systems/{id}/stop"
+        | "/api/admin/systems/{id}/update"
         | "/api/admin/systems/{id}/forget" => {
             // A name can be used once.
             let name = Uuid::new_v4().simple().to_string();
@@ -197,12 +198,18 @@ async fn fixture_for(
                     json!({ "repos": [], "script": "make", "version": NO_SET_UP })
                 }
                 "/api/systems/{id}/settings" => json!({ "settings": settings() }),
+                "/api/admin/systems/{id}/update" => json!({ "even_if_in_use": true }),
+                "/api/admin/systems/{id}/stop" => json!({ "even_if_updating": true }),
                 // What deleting and forgetting it ask for, and nobody else looks at.
                 _ => json!({ "name": name }),
             };
             (path.replace("{id}", &system.0.to_string()), body)
         }
-        "/api/systems/{id}/start" | "/api/systems/{id}/stop" | "/api/systems/{id}/rebuild" => {
+        "/api/systems/{id}/start"
+        | "/api/systems/{id}/stop"
+        | "/api/systems/{id}/rebuild"
+        | "/api/systems/{id}/update"
+        | "/api/systems/{id}/updates" => {
             let name = Uuid::new_v4().simple().to_string();
             let system = add_system(pool, owner, &name).await;
             add_machine(pool, system).await;
@@ -288,6 +295,18 @@ async fn fixture_for(
             };
             (path.replace("{id}", &id.to_string()), body)
         }
+        "/api/admin/backends/{id}/users" => {
+            let id = Uuid::new_v4();
+            sqlx::query(
+                "INSERT INTO backends (id, scope, kind, name, address, model)
+                 VALUES ($1, 'global', 'ollama', $1::text, 'http://127.0.0.1:1', 'm')",
+            )
+            .bind(id)
+            .execute(pool)
+            .await
+            .unwrap();
+            (path.replace("{id}", &id.to_string()), json!(null))
+        }
         "/api/backends/{id}" => {
             let id = Uuid::new_v4();
             sqlx::query(
@@ -337,6 +356,9 @@ async fn add_machine(pool: &PgPool, system: SystemId) {
 /// `path` with every parameter replaced by a new id.
 fn any_url(path: &str) -> String {
     if ["/api/limits/groups", "/api/admin/voice/groups"].contains(&path) {
+        return format!("{path}?group=any");
+    }
+    if path == "/api/backend-rules" {
         return format!("{path}?group=any");
     }
     path.split('/')
@@ -501,6 +523,8 @@ async fn every_object_route_hides_other_peoples_objects() {
             ATTACH => reply.status == ADMITTED,
             // Nothing is sent from a test.
             "/api/me/devices/{id}/test" => reply.text().contains("could not be reached"),
+            // It is off, which is said only to whom it belongs.
+            "/api/systems/{id}/update" => reply.text().contains("Start it first"),
             "/api/voice/readings/{reading}/{piece}" => reply.text().contains("gone"),
             // It takes no JSON.
             "/api/systems/{id}/terminals/{terminal}/pictures" => {
@@ -525,10 +549,15 @@ fn settings() -> Value {
 fn body_for(method: &Method, path: &str) -> Value {
     match (method.as_str(), path) {
         ("PUT", "/api/users/{id}/blocked") => json!({ "blocked": true }),
+        ("POST", "/api/admin/systems/{id}/stop") => json!({}),
         ("POST", "/api/me/devices") => json!({
             "subscription": common::push::Device::new("https://updates.push.services.mozilla.com/x")
                 .subscription(),
             "needs_you": true, "ended": true,
+        }),
+        ("PUT", "/api/backend-rules") => json!({
+            "name": Uuid::new_v4().to_string(), "backends": [], "own_backends": true,
+            "own_keys": true, "claude_login": true,
         }),
         ("PUT", "/api/limits/groups") => json!({
             "max_systems": 1, "max_cores": 1, "max_memory_mib": 1, "max_data_gib": 1,
@@ -586,8 +615,17 @@ fn body_for(method: &Method, path: &str) -> Value {
         ("POST", "/api/platforms/{id}/sizes") => {
             json!({ "name": "New", "cores": 1, "memory_mib": 2048, "data_gib": 1 })
         }
+        ("PUT", "/api/update-window") => window(),
+        ("PUT", "/api/admin/update-windows/everybody") => {
+            json!({ "window": window(), "enforced": false })
+        }
+        ("POST", "/api/admin/systems/{id}/update") => json!({ "even_if_in_use": true }),
         _ => json!({}),
     }
+}
+
+fn window() -> Value {
+    json!({ "days": [6, 7], "starts": "03:00", "minutes": 120, "zone": "Europe/Berlin" })
 }
 
 /// The routes that are not GET and do not spend the limit on changes.
@@ -670,6 +708,16 @@ async fn every_change_is_limited() {
                         sqlx::query(
                             "INSERT INTO group_limits VALUES ('any', NULL, 1, 1, 1, 1, NULL)
                              ON CONFLICT DO NOTHING",
+                        )
+                        .execute(&pool)
+                        .await
+                        .unwrap();
+                    }
+                    if name == "DELETE /api/backend-rules" {
+                        sqlx::query(
+                            "INSERT INTO backend_rules
+                                 (oidc_group, own_backends, own_keys, claude_login)
+                             VALUES ('any', true, true, true) ON CONFLICT DO NOTHING",
                         )
                         .execute(&pool)
                         .await
@@ -829,6 +877,7 @@ async fn exactly_these_routes_are_no_use_of_a_session() {
         "GET /api/systems",
         "GET /api/systems/{id}",
         "GET /api/systems/{id}/snapshots",
+        "GET /api/systems/{id}/updates",
         "GET /api/systems/{id}/setup",
         "GET /api/systems/{id}/terminals",
         "GET /api/systems/{id}/terminals/{terminal}/attach",

@@ -13,6 +13,9 @@ pub enum Area {
     Limits,
     /// Shared ones only.
     Backends,
+    /// Which backends everybody, groups and users may use. Not part of `Backends`: whoever
+    /// may change those can take one away that a rule names, but not say who may use what.
+    BackendRules,
     /// Shared ones only. Values can be set and never read.
     Secrets,
     /// And their sizes.

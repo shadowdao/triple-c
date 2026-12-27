@@ -168,7 +168,13 @@ pub type Socket = WebSocketStream<TcpStream>;
 
 /// Opens a connector's WebSocket, or says with what status it was refused.
 pub async fn try_dial(service: SocketAddr, authorization: &str) -> Result<Socket, u16> {
-    let stream = TcpStream::connect(service).await.unwrap();
+    let dialed = reach(service, authorization).await;
+    dialed.map_err(|refused| refused.expect("nobody answers"))
+}
+
+/// The same of a service that may be away: then there is no status.
+pub async fn reach(service: SocketAddr, authorization: &str) -> Result<Socket, Option<u16>> {
+    let stream = TcpStream::connect(service).await.map_err(|_| None)?;
     let mut request = format!("ws://{service}/connect")
         .into_client_request()
         .unwrap();
@@ -178,8 +184,10 @@ pub async fn try_dial(service: SocketAddr, authorization: &str) -> Result<Socket
         .insert(header::AUTHORIZATION, authorization);
     match soon(client_async(request, stream)).await {
         Ok((socket, _)) => Ok(socket),
-        Err(tokio_tungstenite::tungstenite::Error::Http(reply)) => Err(reply.status().as_u16()),
-        Err(error) => panic!("{error}"),
+        Err(tokio_tungstenite::tungstenite::Error::Http(reply)) => {
+            Err(Some(reply.status().as_u16()))
+        }
+        Err(_) => Err(None),
     }
 }
 

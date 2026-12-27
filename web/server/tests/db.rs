@@ -1,6 +1,7 @@
 use serde_json::{json, Value};
 use sqlx::PgPool;
 use triple_c_web::db;
+use triple_c_web::jobs::JobKind;
 
 mod common;
 
@@ -130,6 +131,10 @@ async fn bedrock_can_be_taken_back() {
         VALUES (gen_random_uuid(), 'global', 'bedrock', 'b', 'a', 'm', 'x', 'eu-central-1')";
     run(&pool, new).await.unwrap();
 
+    // That of updates came later, and the older version would not know it.
+    let error = run(&pool, sql).await.unwrap_err().to_string();
+    assert!(error.contains("before-updates.sql"), "{error}");
+    run(&pool, &common::before_updates()).await.unwrap();
     run(&pool, sql).await.unwrap();
 
     assert_eq!(rows().await, before);
@@ -262,6 +267,13 @@ async fn the_way_back_from_snapshots() {
     };
     let before = rows().await;
 
+    // Those came later, and the older version would not know them.
+    for later in [common::before_updates(), common::before_bedrock()] {
+        let error = run(sql).await.unwrap_err().to_string();
+        assert!(error.contains("first before-updates.sql"), "{error}");
+        run(&later).await.unwrap();
+    }
+
     // Not while there is something that the older version could not go on with.
     for (add, take_away) in [
         (
@@ -338,14 +350,158 @@ async fn snapshots_come_after_preferences_and_go_without_them() {
     for _ in 0..2 {
         sqlx::migrate!().run(&pool).await.unwrap();
         assert_eq!(there().await, (true, true));
-        sqlx::raw_sql(sqlx::AssertSqlSafe(common::before_snapshots()))
-            .execute(&pool)
-            .await
-            .unwrap();
+        for newer in [
+            common::before_updates(),
+            common::before_bedrock(),
+            common::before_snapshots(),
+        ] {
+            let newer = sqlx::AssertSqlSafe(newer);
+            sqlx::raw_sql(newer).execute(&pool).await.unwrap();
+        }
         assert_eq!(there().await, (false, true));
         // The version before starts.
         older.run(&pool).await.unwrap();
     }
+    common::drop_test_db(pool).await;
+}
+
+/// Updates have the lower number, and come later where the service runs already.
+#[tokio::test]
+async fn updates_come_after_preferences_and_the_newest_migration_can_be_taken_back() {
+    let pool = common::test_db().await;
+    empty(&pool).await;
+    let mut older = sqlx::migrate!();
+    let others = older.migrations.iter();
+    let others = others.filter(|one| one.description != "updates");
+    older.migrations = others.cloned().collect::<Vec<_>>().into();
+    older.run(&pool).await.unwrap();
+    let run = async |sql: &str| {
+        // On one connection, which may be left in a transaction that has failed.
+        let mut connection = pool.acquire().await.unwrap().detach();
+        let done = sqlx::raw_sql(sqlx::AssertSqlSafe(sql.to_owned()));
+        done.execute(&mut connection).await.map(drop)
+    };
+    common::add_user(&pool, "ann", false, &[]).await;
+    run(
+        "INSERT INTO preferences (user_id, writing_box) SELECT id, true FROM users;
+         INSERT INTO systems (id, owner_id, name) SELECT gen_random_uuid(), id, 'box' FROM users;
+         INSERT INTO platforms (id, name, url, sealed, node, pool, storage, bridge, template_vmid,
+                 vmid_first, vmid_last, network, image, max_running_cores,
+                 max_running_memory_mib, enabled)
+             VALUES (gen_random_uuid(), 'p', 'u', 'x', 'n', 'p', 's', 'b', 1, 2, 3, '{}', 'i', 1, 1,
+                 true);
+         INSERT INTO jobs (id, system_id, system_label, kind, data, actor_label, state, finished_at)
+             SELECT gen_random_uuid(), id, name, kind, '{}', 'a', 'done', now() FROM systems,
+                 unnest(ARRAY['create', 'snapshot', 'restore', 'drop_snapshot']) kind",
+    )
+    .await
+    .unwrap();
+    let rows = async || {
+        let rows =
+            "SELECT concat_ws('|', (SELECT string_agg(j::text, ';' ORDER BY j::text) FROM jobs j),
+            (SELECT string_agg(p::text, ';') FROM preferences p),
+            (SELECT string_agg(concat(id, name, enabled), ';') FROM platforms),
+            (SELECT string_agg(s::text, ';') FROM systems s))";
+        let rows = sqlx::query_scalar::<_, String>(rows);
+        rows.fetch_one(&pool).await.unwrap()
+    };
+    let there = || {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM information_schema.columns
+             WHERE table_schema = current_schema()
+                 AND (table_name IN ('update_windows', 'system_updates')
+                      OR column_name IN ('updates_stopped_at', 'updates_came_back_at')
+                      OR (table_name, column_name) = ('machines', 'template_vmid'))",
+        )
+        .fetch_one(&pool)
+    };
+    let windows = "SELECT count(*) FROM update_windows";
+    let windows = || sqlx::query_scalar::<_, i64>(windows).fetch_one(&pool);
+    let before = rows().await;
+    for _ in 0..2 {
+        sqlx::migrate!().run(&pool).await.unwrap();
+        assert_ne!(there().await.unwrap(), 0);
+        assert_eq!(rows().await, before);
+        // Nothing is installed by itself before an admin wants it.
+        assert_eq!(windows().await.unwrap(), 0);
+        run(
+            "INSERT INTO system_updates (system_id, checked_at) SELECT id, now() FROM systems;
+             INSERT INTO update_windows (id, user_id, days, starts, minutes, zone)
+                 SELECT id, id, 1, '01:00', 60, 'Europe/Berlin' FROM users;
+             INSERT INTO jobs (id, system_id, system_label, kind, data, actor_label)
+                 SELECT id, id, name, 'update', '{}', 'a' FROM systems",
+        )
+        .await
+        .unwrap();
+
+        // Not while the older version would find a job that it does not know.
+        let error = run(&common::before_updates()).await.unwrap_err();
+        assert!(error.to_string().contains("being updated"), "{error}");
+        run("UPDATE jobs SET state = 'done', finished_at = now() WHERE kind = 'update'")
+            .await
+            .unwrap();
+        run(&common::before_updates()).await.unwrap();
+
+        assert_eq!(there().await.unwrap(), 0);
+        assert_eq!(rows().await, before);
+        let new = "UPDATE jobs SET kind = 'update'";
+        assert!(run(new).await.is_err(), "the older version has no such job");
+        // The version before starts.
+        older.run(&pool).await.unwrap();
+    }
+    // Also in one go, on top of everything that is there.
+    sqlx::migrate!().run(&pool).await.unwrap();
+    assert_eq!(windows().await.unwrap(), 0);
+    run(
+        "INSERT INTO update_windows (id, days, starts, minutes, zone)
+             VALUES (gen_random_uuid(), 127, '03:00', 120, 'UTC')",
+    )
+    .await
+    .unwrap();
+    for wrong in [
+        // There is one for everybody, and one for each person.
+        "INSERT INTO update_windows (id, days, starts, minutes, zone)
+             VALUES (gen_random_uuid(), 1, '01:00', 60, 'UTC')",
+        // Only an admin's can be enforced.
+        "INSERT INTO update_windows (id, user_id, enforced, days, starts, minutes, zone)
+             SELECT id, id, true, 1, '01:00', 60, 'UTC' FROM users",
+        "UPDATE update_windows SET days = 0",
+        "UPDATE update_windows SET minutes = 59",
+    ] {
+        assert!(run(wrong).await.is_err(), "{wrong}");
+    }
+    let of_ann = "INSERT INTO update_windows (id, user_id, days, starts, minutes, zone)
+         SELECT id, id, 1, '01:00', 60, 'UTC' FROM users";
+    run(of_ann).await.unwrap();
+    assert!(run(of_ann).await.is_err());
+    run("DELETE FROM jobs; DELETE FROM systems; DELETE FROM users")
+        .await
+        .unwrap();
+    assert_eq!(windows().await.unwrap(), 1);
+    common::drop_test_db(pool).await;
+}
+
+/// Else a job of a new kind could not be saved, or one that nobody knows would be.
+#[tokio::test]
+async fn the_database_knows_exactly_the_kinds_of_jobs_that_there_are() {
+    let pool = common::test_db().await;
+    let rule: String = sqlx::query_scalar(
+        "SELECT pg_get_constraintdef(oid) FROM pg_constraint
+         WHERE conname = 'jobs_kind_check' AND conrelid = 'jobs'::regclass",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let words = rule.split('\'').skip(1).step_by(2);
+    let mut there: Vec<String> = words.map(String::from).collect();
+    there.sort();
+    let mut known = Vec::new();
+    for kind in JobKind::ALL {
+        let word = sqlx::query_scalar::<_, String>("SELECT $1::text").bind(kind);
+        known.push(word.fetch_one(&pool).await.unwrap());
+    }
+    known.sort();
+    assert_eq!(there, known);
     common::drop_test_db(pool).await;
 }
 
@@ -369,29 +525,59 @@ async fn shape(pool: &sqlx::PgPool) -> Vec<String> {
     shape
 }
 
-/// Snapshots, Bedrock and preferences come from branches that were merged one after the other.
-/// A service that runs already had preferences first; a new one begins with all three.
-/// Dictation and reading aloud are later than all of them, and need preferences.
+/// They come from branches that were merged one after the other. A service that runs already
+/// had preferences first; a new one begins with all of them. Dictation, reading aloud and
+/// voice services need preferences, updates need snapshots, and Polly needs voice services.
 #[tokio::test]
 async fn the_newest_migrations_give_the_same_in_each_order() {
-    const NEWEST: [i64; 7] = [21, 22, 24, 25, 26, 27, 29];
+    const NEWEST: [i64; 9] = [21, 22, 23, 24, 25, 26, 27, 28, 29];
     const ORDERS: &[&[&[i64]]] = &[
-        // A service that runs with preferences, and takes the others one by one, or both at once.
-        &[&[24], &[21], &[22]],
-        &[&[24], &[21, 22]],
-        &[&[24], &[21], &[22], &[25], &[26, 27]],
-        &[&[24, 25], &[21, 22]],
-        &[&[24, 25, 26, 27], &[21, 22]],
-        &[&[24, 25, 26, 27], &[29], &[21, 22]],
-        // A new one.
-        &[&[21, 22, 24]],
-        &[&[21, 22, 24, 25, 26, 27, 29]],
-        // And all others.
-        &[&[21], &[22], &[24]],
-        &[&[21], &[24], &[22]],
-        &[&[22], &[21], &[24]],
-        &[&[22], &[24], &[21]],
-        &[&[24], &[22], &[21]],
+        // Most likely that of the service that runs.
+        &[&[24], &[21, 22], &[25], &[23, 26, 27, 28], &[29]],
+        &[&[21, 22, 24, 25], &[23, 26, 27, 28], &[29]],
+        // A service that runs with preferences, and takes the others one by one, or together.
+        &[
+            &[24],
+            &[21],
+            &[22],
+            &[25],
+            &[26],
+            &[27],
+            &[28],
+            &[23],
+            &[29],
+        ],
+        &[&[24], &[21, 22], &[25], &[26, 27], &[28], &[23], &[29]],
+        &[&[24], &[21, 22], &[25], &[26, 27, 28], &[23, 29]],
+        &[&[24], &[21, 22, 25], &[23, 26, 27, 28, 29]],
+        &[&[24], &[21, 22, 23, 25, 26, 27, 28, 29]],
+        &[&[24, 25], &[21, 22, 23], &[26, 27, 28], &[29]],
+        // Polly needs nothing but voice services.
+        &[&[24, 25, 26, 27], &[29], &[21, 22], &[23, 28]],
+        &[&[24, 25, 26, 27, 29], &[21, 22, 23, 28]],
+        // A new one, also of a version without the last ones.
+        &[&[21, 22, 23, 24, 25, 26, 27, 28, 29]],
+        &[&[21, 22, 24], &[23, 25, 26, 27, 28, 29]],
+        &[&[21, 22, 24, 25], &[23], &[26, 27, 28], &[29]],
+        &[&[21, 22, 24, 25, 26, 27, 28], &[23], &[29]],
+        &[&[21, 22, 24, 25, 26, 27, 29], &[28], &[23]],
+        // And others.
+        &[
+            &[21],
+            &[22],
+            &[23],
+            &[24],
+            &[25],
+            &[26],
+            &[27],
+            &[28],
+            &[29],
+        ],
+        &[&[21], &[23], &[24], &[25], &[22], &[28], &[26, 27, 29]],
+        &[&[21], &[24], &[23], &[22], &[25, 26, 27, 28, 29]],
+        &[&[22], &[21], &[24], &[23], &[25, 26, 27, 28, 29]],
+        &[&[22], &[24], &[28], &[25], &[21], &[23], &[26, 27], &[29]],
+        &[&[24], &[22], &[21], &[28], &[23], &[25, 26, 27, 29]],
     ];
     let mut shapes = Vec::new();
     for steps in ORDERS {
@@ -566,6 +752,66 @@ async fn a_voice_service_has_a_key_or_a_role() {
     common::drop_test_db(pool).await;
 }
 
+/// Right after updates, with the words of the README.
+#[tokio::test]
+async fn the_way_back_from_rules_for_backends() {
+    let readme = include_str!("../../README.md");
+    let back = readme
+        .split('`')
+        .find(|code| code.starts_with("DROP TABLE backend_rule_backends"))
+        .expect("the README says how to go back");
+    let pool = common::test_db().await;
+    run(&pool, BEFORE_BEDROCK).await.unwrap();
+    run(
+        &pool,
+        "INSERT INTO backends (id, scope, kind, name, address, model)
+             VALUES (gen_random_uuid(), 'global', 'ollama', 'shared', 'http://a', 'm');
+         INSERT INTO backend_rules (own_backends, own_keys, claude_login)
+             VALUES (false, false, false);
+         INSERT INTO backend_rule_backends
+             SELECT r.id, b.id FROM backend_rules r, backends b WHERE b.scope = 'global';
+         INSERT INTO api_tokens (id, token_hash, name, areas, made_by, created_at, ends_at)
+             SELECT gen_random_uuid(), decode(repeat(n, 32), 'hex'), area,
+                 json_build_array(json_build_object('area', area, 'change', true)), u.id,
+                 now(), now() + interval '1 day'
+             FROM (VALUES ('01', 'backend_rules'), ('02', 'backends')) given(n, area),
+                 (SELECT id FROM users LIMIT 1) u;",
+    )
+    .await
+    .unwrap();
+    // One for everybody, one for each group and one for each user.
+    for (wrong, constraint) in [
+        ("SELECT NULL::uuid, NULL", "backend_rules_one_each"),
+        ("SELECT id, 'dev' FROM users", "backend_rules_check"),
+    ] {
+        let wrong = format!(
+            "INSERT INTO backend_rules (user_id, oidc_group, own_backends, own_keys, claude_login)
+             SELECT w.*, true, true, true FROM ({wrong}) w"
+        );
+        let error = run(&pool, &wrong).await.unwrap_err().to_string();
+        assert!(error.contains(constraint), "{error}");
+    }
+
+    go_back(&pool, POLLY_BACK, &["polly"]).await;
+    run(&pool, &common::before_updates()).await.unwrap();
+    run(&pool, back).await.unwrap();
+    // The version before knows no such area, and could not read a token that has it.
+    let left = sqlx::query_scalar::<_, String>("SELECT name FROM api_tokens");
+    assert_eq!(left.fetch_all(&pool).await.unwrap(), ["backends"]);
+    // The version before starts, and the next one has the tables again.
+    let mut before = sqlx::migrate!();
+    let others = before.migrations.iter();
+    let others =
+        others.filter(|one| !["backend rules", "updates", "polly"].contains(&&*one.description));
+    before.migrations = others.cloned().collect::<Vec<_>>().into();
+    before.run(&pool).await.unwrap();
+    run(&pool, &common::before_bedrock()).await.unwrap();
+    sqlx::migrate!().run(&pool).await.unwrap();
+    let rules = sqlx::query_scalar::<_, i64>("SELECT count(*) FROM backend_rules");
+    assert_eq!(rules.fetch_one(&pool).await.unwrap(), 0);
+    common::drop_test_db(pool).await;
+}
+
 /// Whoever finds none ready has to open one, which takes seconds on a busy machine.
 #[tokio::test]
 async fn all_connections_are_open_before_somebody_needs_them() {
@@ -577,6 +823,15 @@ async fn all_connections_are_open_before_somebody_needs_them() {
     assert_eq!(options.get_idle_timeout(), None);
     assert_eq!(options.get_max_lifetime(), None);
     common::drop_test_db(pool).await;
+}
+
+/// The updater relies on this: a version that was stopped in the middle has either done a
+/// migration, and says so in `_sqlx_migrations`, or has changed nothing.
+#[test]
+fn each_migration_is_done_as_a_whole_or_not_at_all() {
+    for one in sqlx::migrate!().iter() {
+        assert!(!one.no_tx, "{} has no transaction", one.version);
+    }
 }
 
 /// The order in which they came where the service runs already, and the way back from all
@@ -593,14 +848,21 @@ async fn voice_comes_after_snapshots_and_the_newest_goes_first() {
         some.run(&pool).await.unwrap();
     };
     let voice = ["dictation", "reading", "voice services", "polly"];
-    without(&[&voice[..], &["snapshots", "bedrock"]].concat()).await;
+    without(
+        &[
+            &voice[..],
+            &["snapshots", "bedrock", "updates", "backend rules"],
+        ]
+        .concat(),
+    )
+    .await;
     let user = common::add_user(&pool, "ann", false, &[]).await;
     sqlx::query("INSERT INTO preferences (user_id, writing_box) VALUES ($1, true)")
         .bind(user)
         .execute(&pool)
         .await
         .unwrap();
-    without(&[&voice[..], &["bedrock"]].concat()).await;
+    without(&[&voice[..], &["bedrock", "updates", "backend rules"]].concat()).await;
     sqlx::query(
         "INSERT INTO limits (user_id, max_systems, max_cores, max_memory_mib, max_data_gib,
              max_snapshots)
@@ -617,14 +879,22 @@ async fn voice_comes_after_snapshots_and_the_newest_goes_first() {
     };
     let is_open = "SELECT count(*) FROM preferences WHERE writing_box";
     let allowed = "SELECT max_snapshots::bigint FROM limits WHERE user_id IS NOT NULL";
-    without(&voice).await;
+    without(&[&voice[..], &["updates", "backend rules"]].concat()).await;
+    without(&["updates"]).await;
     sqlx::migrate!().run(&pool).await.unwrap();
     assert_eq!((kept(is_open).await, kept(allowed).await), (1, 7));
     assert_eq!(kept("SELECT count(*) FROM voice_rules").await, 1);
 
-    let mut gone = Vec::new();
+    let mut gone = vec!["polly"];
+    go_back(&pool, POLLY_BACK, &gone).await;
+    sqlx::raw_sql(sqlx::AssertSqlSafe(common::before_updates()))
+        .execute(&pool)
+        .await
+        .unwrap();
+    gone.push("updates");
+    without(&gone).await;
     for (name, back) in [
-        ("polly", POLLY_BACK),
+        ("backend rules", "DROP TABLE backend_rule_backends"),
         ("voice services", "DROP TABLE voice_use, voice_services;"),
         ("reading", "ALTER TABLE voice_rules DROP COLUMN reading;"),
         ("dictation", "DROP TABLE voice_rules;"),
@@ -652,5 +922,115 @@ async fn voice_comes_after_snapshots_and_the_newest_goes_first() {
 
     sqlx::migrate!().run(&pool).await.unwrap();
     assert_eq!(kept(is_open).await, 0);
+    common::drop_test_db(pool).await;
+}
+
+/// All ways back of the README, in the order that it gives, from a database that took the
+/// migrations as the service that runs has. The version before each of them starts.
+#[tokio::test]
+async fn the_ways_back_work_in_the_order_that_the_readme_gives() {
+    let readme = include_str!("../../README.md");
+    let (_, order) = readme.split_once("take the newest first: ").unwrap();
+    let (order, _) = order.split_once(". ").unwrap();
+    let order: Vec<_> = order.split(',').map(|name| name.trim()).collect();
+    assert_eq!(order.len(), 11, "{order:?}");
+
+    let pool = common::test_db().await;
+    empty(&pool).await;
+    let up_to = async |wanted: &dyn Fn(i64, &str) -> bool| {
+        let mut some = sqlx::migrate!();
+        let all = some.migrations.iter();
+        let all = all.filter(|one| wanted(one.version, &one.description));
+        some.migrations = all.cloned().collect::<Vec<_>>().into();
+        some.run(&pool).await.unwrap();
+    };
+    up_to(&|version, _| version <= 20 || version == 24).await;
+    run(&pool, BEFORE_BEDROCK).await.unwrap();
+    up_to(&|version, _| version <= 22 || version == 24).await;
+    up_to(&|version, _| version <= 25 && version != 23).await;
+    up_to(&|version, _| version <= 28).await;
+    sqlx::migrate!().run(&pool).await.unwrap();
+    // Something of each, as far as that does not have to be gone before.
+    run(
+        &pool,
+        "INSERT INTO preferences (user_id, writing_box, dictation_language, speak)
+             SELECT id, true, 'de', '{\"voice\": null, \"states\": []}' FROM users;
+         INSERT INTO update_windows (id, days, starts, minutes, zone)
+             VALUES (gen_random_uuid(), 1, '01:00', 60, 'UTC');
+         INSERT INTO backend_rules (own_backends, own_keys, claude_login)
+             VALUES (true, true, true);
+         INSERT INTO voice_services (id, kind, name, region, model, no_logging, sealed, role_arn,
+                 told)
+             VALUES (gen_random_uuid(), 'polly', 'one', 'us-west-2', 'neural', false, NULL, 'x',
+                     gen_random_uuid()),
+                 (gen_random_uuid(), 'elevenlabs', 'two', 'global', 'm', false, 'x', NULL,
+                     gen_random_uuid());",
+    )
+    .await
+    .unwrap();
+
+    let command = |start: &str| {
+        let back = readme.split('`').find(|code| code.starts_with(start));
+        back.expect("the README says how to go back").to_owned()
+    };
+    let mut gone = Vec::new();
+    for name in order {
+        let (migration, back) = match name {
+            "Amazon Polly" => ("polly", command(POLLY_BACK)),
+            "updates of systems" => ("updates", common::before_updates()),
+            "\"only these backends\"" => {
+                ("backend rules", command("DROP TABLE backend_rule_backends"))
+            }
+            "voice services" => ("voice services", command("DROP TABLE voice_use")),
+            "reading aloud" => (
+                "reading",
+                command("ALTER TABLE voice_rules DROP COLUMN reading;"),
+            ),
+            "dictation" => ("dictation", command("DROP TABLE voice_rules;")),
+            "Bedrock" => ("bedrock", common::before_bedrock()),
+            "snapshots" => ("snapshots", common::before_snapshots()),
+            "the box" => ("preferences", command("DROP TABLE preferences;")),
+            "web ports" => ("ports", command("DROP TABLE port_sessions")),
+            "shared memory" => ("notes", command("DROP TABLE note_versions")),
+            other => panic!("no way back from {other:?} is tried"),
+        };
+        let done = run(&pool, &back).await;
+        done.unwrap_or_else(|error| panic!("{name}: {error}"));
+        gone.push(migration);
+        up_to(&|_, description| !gone.contains(&description)).await;
+        let kept = "SELECT (SELECT count(*) FROM backends), (SELECT count(*) FROM systems)";
+        let kept = sqlx::query_as::<_, (i64, i64)>(kept);
+        assert_eq!(kept.fetch_one(&pool).await.unwrap(), (3, 1), "{name}");
+    }
+    let left: i64 = sqlx::query_scalar("SELECT max(version) FROM _sqlx_migrations")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(left, 18);
+
+    // And forth again.
+    sqlx::migrate!().run(&pool).await.unwrap();
+    common::drop_test_db(pool).await;
+}
+
+/// It is the first that can be reached only where nothing came after it.
+#[tokio::test]
+async fn the_way_back_from_settings() {
+    let pool = common::test_db().await;
+    empty(&pool).await;
+    let up_to = async |last: i64| {
+        let mut some = sqlx::migrate!();
+        let all = some.migrations.iter().filter(|one| one.version <= last);
+        some.migrations = all.cloned().collect::<Vec<_>>().into();
+        some.run(&pool).await.unwrap();
+    };
+    up_to(16).await;
+    let readme = include_str!("../../README.md");
+    let back = readme
+        .split('`')
+        .find(|code| code.starts_with("DROP TABLE settings;"));
+    run(&pool, back.unwrap()).await.unwrap();
+    up_to(15).await;
+    sqlx::migrate!().run(&pool).await.unwrap();
     common::drop_test_db(pool).await;
 }

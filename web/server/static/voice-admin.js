@@ -445,15 +445,14 @@ function showVoice() {
     // Not drawn anew, or what is typed would be lost.
     const form = added(ofGroups, "form", "", "fields");
     const pair = addPair(form);
-    const group = addGroupField(pair);
+    const group = addGroupChoice(pair, { whyNot: ({ voice }) => (voice ? "This group has a rule already: change it above." : "") });
     const members = addField(added(pair, "div", ""), "Its members", "select");
     added(members, "option", "may dictate").value = "yes";
     added(members, "option", "may not dictate").value = "no";
     const readers = addField(added(pair, "div", ""), "Reading aloud", "select");
     added(readers, "option", "is allowed").value = "yes";
     added(readers, "option", "is not allowed").value = "no";
-    const suggestions = added(form, "datalist", "");
-    suggestions.id = "known-groups";
+    addWhoseGroups(form);
     const notAdded = addProblem(form);
     const add = added(form, "button", "Add this rule");
     form.addEventListener("submit", async (event) => {
@@ -461,12 +460,12 @@ function showVoice() {
       if (isTooSoon(add)) return;
       const [dictation, reading] = [members, readers].map(({ value }) => value === "yes");
       const body = { dictation, reading, version: current.found.version_of_none };
-      if (!(await changeVoice(add, "Adding", notAdded, "This rule was not added", "PUT", voiceOf(group.value), body))) return;
-      group.value = "";
+      if (!(await changeVoice(add, "Adding", notAdded, "This rule was not added", "PUT", voiceOf(group.value()), body))) return;
+      group.choose("");
       lookAgain();
     });
     // Closing the page would lose it.
-    drafts.push(() => form.isConnected && group.value !== "");
+    drafts.push(() => form.isConnected && group.value() !== "");
 
     const showUse = addUse(place);
 
@@ -476,15 +475,13 @@ function showVoice() {
       showForAll(found.everybody, found.services);
       showGroups(found.groups, found.services);
       showUse(found.use, found.services);
-      const has = new Set(found.groups.map((one) => one.group));
-      suggestions.replaceChildren();
-      for (const known of found.known_groups) if (!has.has(known)) added(suggestions, "option", "").value = known;
+      group.show(found.known);
     };
   };
   // A container that has just been started may answer in a moment.
   const load = async () => {
-    const [found, use] = (await askAll(VOICE, `${VOICE}/use`)) ?? [null];
-    return found && { ...found, use };
+    const [found, use, known] = (await askAll(VOICE, `${VOICE}/use`, KNOWN_GROUPS)) ?? [null];
+    return found && { ...found, use, known };
   };
   return showView("Voice", "#voice", load, draw, ({ is_set_up, answers }) => is_set_up && !answers);
 }

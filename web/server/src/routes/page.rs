@@ -35,7 +35,10 @@ const DICTATE: &str = include_str!("../../static/dictate.js");
 const ALOUD: &str = include_str!("../../static/aloud.js");
 const CAPTURE: &str = include_str!("../../static/capture.js");
 const MANAGE: &str = include_str!("../../static/manage.js");
+const UPDATES: &str = include_str!("../../static/updates.js");
 const BACKENDS: &str = include_str!("../../static/backends.js");
+const BACKEND_RULES: &str = include_str!("../../static/backend-rules.js");
+const TEAMS: &str = include_str!("../../static/teams.js");
 const SETTINGS: &str = include_str!("../../static/settings.js");
 /// With the names that not everybody may set.
 static VARIABLES: LazyLock<String> = LazyLock::new(|| {
@@ -96,6 +99,8 @@ pub fn version() -> &'static str {
             CAPTURE,
             MANAGE,
             BACKENDS,
+            BACKEND_RULES,
+            TEAMS,
             SETTINGS,
             &VARIABLES,
             MEMORY,
@@ -114,6 +119,7 @@ pub fn version() -> &'static str {
             FINISH_PAGE,
             FINISH,
             PORTS,
+            UPDATES,
             PORT_PAGE,
             PORT,
             EXTENSION_PRIVACY,
@@ -220,6 +226,14 @@ pub async fn backends_script(headers: HeaderMap) -> Response {
     file(&headers, SCRIPT, BACKENDS)
 }
 
+pub async fn teams_script(headers: HeaderMap) -> Response {
+    file(&headers, SCRIPT, TEAMS)
+}
+
+pub async fn backend_rules_script(headers: HeaderMap) -> Response {
+    file(&headers, SCRIPT, BACKEND_RULES)
+}
+
 pub async fn settings_script(headers: HeaderMap) -> Response {
     file(&headers, SCRIPT, SETTINGS)
 }
@@ -280,6 +294,11 @@ pub async fn finish(headers: HeaderMap) -> Response {
 
 pub async fn finish_script(headers: HeaderMap) -> Response {
     file(&headers, SCRIPT, FINISH)
+}
+
+/// The updates of a system.
+pub async fn updates_script(headers: HeaderMap) -> Response {
+    file(&headers, SCRIPT, UPDATES)
 }
 
 /// The addresses of a system's ports.

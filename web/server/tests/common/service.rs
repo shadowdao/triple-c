@@ -7,14 +7,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use sqlx::postgres::PgPoolOptions;
-use sqlx::PgPool;
 use tokio::net::TcpSocket;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use triple_c_web::jobs::{self, JobTiming};
-use triple_c_web::machines::{leftover, MachineTiming, MachineWork};
+use triple_c_web::machines::{leftover, MachineWork};
 use triple_c_web::serve::{serve, Limits};
-use triple_c_web::{platforms, reconcile, AppState};
+use triple_c_web::{platforms, reconcile, updates, AppState};
 
 /// Those of `src/main.rs`.
 const HEADER_TIMEOUT: Duration = Duration::from_secs(10);
@@ -55,25 +54,24 @@ pub struct Service {
 }
 
 impl Service {
-    /// `pool` says only where the database is: the service has its own
-    /// connections.
-    pub async fn start(
-        place: &Place,
-        pool: &PgPool,
-        machine_timing: MachineTiming,
-        timing: JobTiming,
-    ) -> Service {
-        let options = (*pool.connect_options()).clone();
+    /// As the one with the state `like` was, with the same database and times. It has its
+    /// own connections, and knows nothing else of that one.
+    pub async fn start(place: &Place, like: &AppState, timing: JobTiming) -> Service {
+        let options = (*like.pool.connect_options()).clone();
         let pool = PgPoolOptions::new().max_connections(5);
         let pool = pool.connect_with(options).await.unwrap();
         let installation = platforms::installation(&pool).await.unwrap();
         let mut state = super::state(pool);
         state.installation = installation;
-        state.machine_timing = machine_timing;
+        state.machine_timing = like.machine_timing;
+        state.update_timing = like.update_timing;
+        state.activity_limit = like.activity_limit.clone();
         let listener = bound(place.address).listen(1024).unwrap();
 
         let stopping = state.stopping.clone();
         let looks = tokio::spawn(reconcile::run(state.clone(), stopping.clone()));
+        let asks = tokio::spawn(updates::look::run(state.clone(), stopping.clone()));
+        let begins = tokio::spawn(updates::due::run(state.clone(), stopping.clone()));
         let work = Arc::new(MachineWork(state.clone()));
         let (pool, wake) = (state.pool.clone(), state.wake_jobs.clone());
         let jobs = tokio::spawn(jobs::work(pool, work, wake, timing, stopping));
@@ -104,7 +102,7 @@ impl Service {
             state,
             stop: Some(stop),
             has_ended: false,
-            tasks: vec![runs, looks],
+            tasks: vec![runs, looks, asks, begins],
         }
     }
 
@@ -115,6 +113,17 @@ impl Service {
             let _ = (&mut self.tasks[0]).await;
             self.has_ended = true;
         }
+        self.state.pool.close().await;
+    }
+
+    /// As SIGKILL does: whatever it was doing is not done, and nobody is told. Only its
+    /// connections are closed with a word, as they do not end with a task.
+    pub async fn kill(mut self) {
+        self.tasks.iter().for_each(JoinHandle::abort);
+        for task in &mut self.tasks {
+            let _ = task.await;
+        }
+        self.state.close_sockets().await;
         self.state.pool.close().await;
     }
 }

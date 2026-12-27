@@ -59,7 +59,7 @@ async fn a_user_creates_a_vm_and_types_in_its_terminal() {
     );
     let list = ann.get("/api/systems").await.json();
     // Only for whoever looks at one.
-    for field in ["setup", "rebuild_warning", "snapshots"] {
+    for field in ["setup", "rebuild_warning", "snapshots", "updates"] {
         assert!(shown.as_object_mut().unwrap().remove(field).is_some());
     }
     assert_eq!(list, json!([shown]));

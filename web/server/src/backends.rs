@@ -6,6 +6,7 @@
 //! row is always read and written in one statement. One for Amazon Bedrock stays in this
 //! service, and is for all regions of its [partition](aws::Partition).
 
+use std::collections::HashSet;
 use std::net::Ipv4Addr;
 
 use anyhow::{Context, Result};
@@ -22,6 +23,8 @@ use crate::crypto::Sealer;
 use crate::error::ApiError;
 use crate::secrets::{self, Scope, SHARED_FOR};
 use crate::teams::TeamView;
+
+pub mod rules;
 
 /// The most backends a user may have of their own.
 pub const MAX_OWN: i64 = 50;
@@ -381,7 +384,11 @@ pub(crate) fn is_private(url: &Url) -> bool {
 pub struct Listed {
     pub backend: Backend,
     pub can_use: bool,
+    /// Whether an admin lets them: see [`rules`]. Without that they cannot use it.
+    pub is_allowed: bool,
     pub can_manage: bool,
+    /// Whether a rule names it, for whoever can manage it: see [`require_free`].
+    pub is_in_a_rule: bool,
 }
 
 /// The backends that `user` can use at `now` or manage, by name. `teams` are
@@ -398,6 +405,8 @@ pub async fn for_user(
         #[sqlx(flatten)]
         backend: Backend,
         can_use: bool,
+        is_allowed: bool,
+        is_named: bool,
     }
     let ids: Vec<Uuid> = teams.iter().map(|view| view.team.id).collect();
     let rows: Vec<Row> = sqlx::query_as(concat!(
@@ -405,7 +414,11 @@ pub async fn for_user(
         columns!(),
         ", ",
         usable!(),
-        " AS can_use
+        " AS can_use, ",
+        rules::allowed!(),
+        " AS is_allowed, ",
+        rules::is_named!(),
+        " AS is_named
          FROM backends b LEFT JOIN users u ON u.id = $1 LEFT JOIN teams t ON t.id = b.team_id
          WHERE b.scope = 'global' OR b.team_id = ANY($3) OR b.user_id = $1
          ORDER BY b.name, b.id"
@@ -425,10 +438,15 @@ pub async fn for_user(
         }
         Scope::User(_) => true,
     };
-    let each = rows.into_iter().map(|row| Listed {
-        can_manage: manages(&row.backend),
-        can_use: row.can_use,
-        backend: row.backend,
+    let each = rows.into_iter().map(|row| {
+        let can_manage = manages(&row.backend);
+        Listed {
+            can_manage,
+            can_use: row.can_use && row.is_allowed,
+            is_allowed: row.is_allowed,
+            is_in_a_rule: can_manage && row.is_named,
+            backend: row.backend,
+        }
     });
     let is_seen = |one: &Listed| one.can_use || one.can_manage || user.sees_all();
     Ok(each.filter(is_seen).collect())
@@ -574,7 +592,8 @@ fn context(id: Uuid, kind: Kind, place: &str) -> String {
 }
 
 /// The backends that a system of this user may use at `now`, or `only` one of
-/// them, as the database says at this moment. That is not what they may manage.
+/// them, as the database says at this moment, also of what admins allow: see [`rules`].
+/// That is not what they may manage.
 pub async fn usable_by(
     db: impl PgExecutor<'_>,
     user: Uuid,
@@ -588,6 +607,8 @@ pub async fn usable_by(
          FROM users u CROSS JOIN backends b LEFT JOIN teams t ON t.id = b.team_id
          WHERE u.id = $1 AND ($3::uuid IS NULL OR b.id = $3) AND ",
         usable!(),
+        " AND ",
+        rules::allowed!(),
         " ORDER BY b.name, b.id"
     ))
     .bind(user)
@@ -596,6 +617,90 @@ pub async fn usable_by(
     .fetch_all(db)
     .await
     .context("cannot list a user's backends")
+}
+
+/// People, as many as there are, and what the first of them are called.
+#[derive(Debug, Default, PartialEq, Eq, Serialize)]
+pub struct People {
+    pub count: usize,
+    pub names: Vec<String>,
+}
+
+impl People {
+    /// More names than these nobody reads.
+    const NAMED: usize = 20;
+
+    fn add(&mut self, name: String) {
+        self.count += 1;
+        if self.names.len() < Self::NAMED {
+            self.names.push(name);
+        }
+    }
+}
+
+/// Who gets a shared backend and who does not, of those for whom it is there. Whoever is
+/// blocked is in none of these.
+#[derive(Debug, Default, PartialEq, Eq, Serialize)]
+pub struct Users {
+    pub can: People,
+    /// Only rules keep it from these: see [`rules`].
+    pub kept_out: People,
+    /// These would have it if they signed in again: the last time is too long ago.
+    pub late: People,
+}
+
+/// Who can use the shared backend `id` at `now`, or `None` if there is none with this ID.
+pub async fn users(pool: &PgPool, id: Uuid, now: DateTime<Utc>) -> Result<Option<Users>> {
+    #[derive(sqlx::FromRow)]
+    struct Row {
+        id: Uuid,
+        name: String,
+        is_allowed: bool,
+    }
+    let is_shared = "SELECT EXISTS (SELECT FROM backends WHERE id = $1 AND scope <> 'user')";
+    let is_shared: bool = sqlx::query_scalar(is_shared)
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .context("cannot look up a backend")?;
+    if !is_shared {
+        return Ok(None);
+    }
+    // With the rules that decide when somebody uses it: those for whom it is there if they
+    // have signed in after a certain time.
+    let signed_in_after = async |after: DateTime<Utc>| -> Result<Vec<Row>> {
+        sqlx::query_as(concat!(
+            "SELECT u.id, ",
+            crate::users::called!("u"),
+            " AS name, ",
+            rules::allowed!(),
+            " AS is_allowed
+             FROM users u CROSS JOIN backends b LEFT JOIN teams t ON t.id = b.team_id
+             WHERE b.id = $1 AND ",
+            usable!(),
+            " ORDER BY name, u.id"
+        ))
+        .bind(id)
+        .bind(after)
+        .fetch_all(pool)
+        .await
+        .context("cannot look up who can use a backend")
+    };
+    let lately: HashSet<Uuid> = signed_in_after(now - SHARED_FOR)
+        .await?
+        .iter()
+        .map(|row| row.id)
+        .collect();
+    let mut users = Users::default();
+    for row in signed_in_after(DateTime::UNIX_EPOCH).await? {
+        match (lately.contains(&row.id), row.is_allowed) {
+            (true, true) => users.can.add(row.name),
+            (true, false) => users.kept_out.add(row.name),
+            (false, true) => users.late.add(row.name),
+            (false, false) => {}
+        }
+    }
+    Ok(Some(users))
 }
 
 /// Whether signing in again would let `user` use this backend: it is for them by
@@ -607,6 +712,29 @@ pub async fn is_only_late(pool: &PgPool, user: Uuid, id: Uuid) -> Result<bool> {
         .await
         .context("cannot look up a user's last sign-in")?;
     Ok(!usable_by(pool, user, last, Some(id)).await?.is_empty())
+}
+
+/// Whether only what admins allow keeps `user` from this backend at `now`.
+pub async fn is_only_disallowed(
+    db: impl PgExecutor<'_>,
+    user: Uuid,
+    now: DateTime<Utc>,
+    id: Uuid,
+) -> Result<bool> {
+    let found: Option<bool> = sqlx::query_scalar(concat!(
+        "SELECT NOT ",
+        rules::allowed!(),
+        " FROM users u CROSS JOIN backends b LEFT JOIN teams t ON t.id = b.team_id
+         WHERE u.id = $1 AND b.id = $3 AND ",
+        usable!()
+    ))
+    .bind(user)
+    .bind(now - SHARED_FOR)
+    .bind(id)
+    .fetch_optional(db)
+    .await
+    .context("cannot look up whether a backend is allowed")?;
+    Ok(found == Some(true))
 }
 
 /// The backend, if `owner` may choose it for a system at `now`. One that is not
@@ -665,6 +793,35 @@ pub async fn find_for_change(
     let backend = find(tx, id, query).await?;
     check_kind(actor, backend.scope(), backend.kind)?;
     Ok(backend)
+}
+
+/// Whether `actor` may change more than the name of the backend that [`find_for_change`]
+/// found. While a rule names it, an admin has said that people may use it as it is: a team's
+/// manager could else lead them anywhere.
+pub async fn require_free(
+    tx: &mut Transaction<'_, Postgres>,
+    actor: &Principal,
+    id: Uuid,
+) -> Result<(), ApiError> {
+    if actor.is_admin() {
+        return Ok(());
+    }
+    // Whoever makes a rule locks the row of each backend first.
+    let is_named: bool = sqlx::query_scalar(concat!(
+        "SELECT ",
+        rules::is_named!(),
+        " FROM backends b WHERE b.id = $1"
+    ))
+    .bind(id)
+    .fetch_one(&mut **tx)
+    .await
+    .context("cannot look up whether a rule names a backend")?;
+    if is_named {
+        return Err(ApiError::Refused(
+            "a rule names this backend: only an admin may change more than its name".into(),
+        ));
+    }
+    Ok(())
 }
 
 async fn find(

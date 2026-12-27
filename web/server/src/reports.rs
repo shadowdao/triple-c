@@ -942,6 +942,24 @@ impl Reports {
         }
     }
 
+    /// How each terminal of Claude of a system is doing. Those that are missing are not
+    /// known, and all are if the system has not answered lately on this connection.
+    pub fn states(
+        &self,
+        system: SystemId,
+        connection: Option<u64>,
+        now: DateTime<Utc>,
+        timing: &ReportTiming,
+    ) -> HashMap<TerminalId, State> {
+        let kept = self.lock();
+        let known = kept.systems.get(&system).filter(|known| {
+            let is_stale = now - known.answered >= delta(timing.stale);
+            connection == Some(known.connection) && known.is_known && !is_stale
+        });
+        let terminals = known.into_iter().flat_map(|known| &known.terminals);
+        terminals.map(|(id, known)| (*id, known.state)).collect()
+    }
+
     /// The reports of `owner`'s systems, which are `names`, with those first that
     /// need somebody. `connection` says which connection a system has.
     pub fn of(

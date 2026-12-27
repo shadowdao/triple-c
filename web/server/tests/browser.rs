@@ -18,6 +18,8 @@ use common::aws::{self, Aws};
 use common::browser::{at_ports, in_browser, programs};
 use common::creation::{Site, NO_IMAGE};
 use common::elevenlabs::{self, ElevenLabs};
+use common::kit::Stage;
+use common::machine::until;
 use common::notes::{add_team, add_team_note, id_of, Agent};
 use common::provider::Provider;
 use common::proxmox::{FIRST, STORAGE};
@@ -26,6 +28,8 @@ use common::restore::{both, bytes, write, DISKS, SINCE, THEN};
 use common::snapshots::{failed, goes_back, taken};
 use common::stt::Stt;
 use common::terminals::ANY;
+use common::updates::{plays, quick};
+use triple_c_web::updates::look;
 
 /// Does what is called `name` in `tests.mjs`, which has to end well.
 async fn browse(name: &'static str) {
@@ -110,6 +114,8 @@ in_a_browser! {
     a_shared_bedrock_backend_has_a_key_or_a_role
     somebody_new_to_bedrock_is_told_what_to_do_in_aws
     the_page_and_the_service_give_the_same_rights
+    only_these_backends_are_allowed
+    who_may_not_use_a_backend_is_told
     a_bedrock_form_is_not_left_without_a_question
     a_bedrock_secret_leads_to_a_backend
     a_secret_is_typed_where_no_browser_keeps_it
@@ -206,6 +212,93 @@ async fn browse_in_groups(name: &'static str) {
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs a browser: run web/e2e/page/run.sh"]
+async fn who_may_use_a_shared_backend_is_said_in_words() {
+    browse_in_groups("who_may_use_a_shared_backend_is_said_in_words").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a browser: run web/e2e/page/run.sh"]
+async fn a_team_is_made_changed_and_removed() {
+    browse_in_groups("a_team_is_made_changed_and_removed").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a browser: run web/e2e/page/run.sh"]
+async fn a_team_with_something_is_not_removed_and_says_what_it_has() {
+    browse_in_groups("a_team_with_something_is_not_removed_and_says_what_it_has").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a browser: run web/e2e/page/run.sh"]
+async fn a_team_that_somebody_else_changed_is_not_overwritten() {
+    browse_in_groups("a_team_that_somebody_else_changed_is_not_overwritten").await;
+}
+
+/// The same with more people: some in one group, some in two, one who is blocked and one who
+/// has not signed in for long.
+async fn browse_among_people(name: &'static str) {
+    browse_among_people_and(name, &[]).await;
+}
+
+/// The same, with an admin who has these groups.
+async fn browse_among_people_and(name: &'static str, of_admin: &[&str]) {
+    let site = Site::with(|_| {}, |timing| timing.look = Duration::from_millis(20)).await;
+    let pool = site.pool();
+    sqlx::query("UPDATE users SET groups = '{qa,developers}' WHERE id = $1")
+        .bind(site.setup.ann)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE users SET groups = $1 WHERE is_admin")
+        .bind(of_admin)
+        .execute(pool)
+        .await
+        .unwrap();
+    let long = "x".repeat(256);
+    for (who, groups) in [
+        ("bob", &["developers"][..]),
+        ("cid", &["left"]),
+        ("dan", &["developers"]),
+        ("eve", &["everyone"]),
+        ("fay", &["everyone", "developers"]),
+        ("gil", &[&long]),
+    ] {
+        common::add_user(pool, who, false, groups).await;
+    }
+    for change in [
+        "UPDATE users SET blocked = true WHERE subject = 'cid'",
+        "UPDATE users SET last_sign_in = now() - interval '8 days' WHERE subject = 'dan'",
+    ] {
+        sqlx::query(change).execute(pool).await.unwrap();
+    }
+    browse_on(&site, name).await;
+    site.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a browser: run web/e2e/page/run.sh"]
+async fn who_can_use_a_backend_are_those_who_really_can() {
+    browse_among_people("who_can_use_a_backend_are_those_who_really_can").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a browser: run web/e2e/page/run.sh"]
+async fn a_team_gets_another_group_only_after_it_was_said_who_gains() {
+    browse_among_people("a_team_gets_another_group_only_after_it_was_said_who_gains").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a browser: run web/e2e/page/run.sh"]
+async fn the_question_about_a_teams_group_is_about_what_it_has_now() {
+    browse_among_people_and(
+        "the_question_about_a_teams_group_is_about_what_it_has_now",
+        &["qa"],
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a browser: run web/e2e/page/run.sh"]
 async fn limits_of_a_group_are_set_changed_and_removed() {
     browse_in_groups("limits_of_a_group_are_set_changed_and_removed").await;
 }
@@ -244,6 +337,12 @@ async fn a_users_page_says_where_the_limits_come_from() {
 #[ignore = "needs a browser: run web/e2e/page/run.sh"]
 async fn a_shared_backend_is_added_changed_and_removed() {
     browse_in_groups("a_shared_backend_is_added_changed_and_removed").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a browser: run web/e2e/page/run.sh"]
+async fn a_teams_manager_reads_that_a_rule_names_a_backend() {
+    browse_in_groups("a_teams_manager_reads_that_a_rule_names_a_backend").await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -484,12 +583,96 @@ async fn an_error_stays_until_the_next_try() {
     site.finish().await;
 }
 
+/// The kit installs until the script has a secret with this name.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a browser: run web/e2e/page/run.sh"]
+async fn an_update_from_the_first_click_to_the_end() {
+    let name = "an_update_from_the_first_click_to_the_end";
+    let mut site = Site::with(|_| {}, |timing| timing.look = Duration::from_millis(20)).await;
+    site.setup.state.update_timing = quick();
+    let system = site.created("box").await;
+    until(|| site.state().hub.is_connected(system)).await;
+    site.setup.fake.add(Uuid::new_v4());
+    site.setup.fake.tmux().kit.waits(12);
+    look::once(site.state()).await.unwrap();
+    plays(&site, &[&[Stage::Installing]]);
+    let (fake, pool) = (site.setup.fake.clone(), site.pool().clone());
+    tokio::spawn(async move {
+        let query = "SELECT EXISTS (SELECT 1 FROM secrets WHERE name = 'Go on')";
+        let has_come = async || sqlx::query_scalar(query).fetch_one(&pool).await;
+        while !matches!(has_come().await, Ok(true)) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let mut tmux = fake.tmux();
+        let (_, _, script) = tmux.kit.run.as_mut().unwrap();
+        script.extend([Stage::Restarting, Stage::Ended("ok", Some(0))]);
+    });
+    browse_on(&site, name).await;
+    assert_eq!(site.setup.fake.tmux().kit.installed, 1);
+    site.finish().await;
+}
+
+/// It installs, and would for a long time.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a browser: run web/e2e/page/run.sh"]
+async fn an_admin_need_not_wait_for_an_update() {
+    let name = "an_admin_need_not_wait_for_an_update";
+    let mut site = Site::with(|_| {}, |timing| timing.look = Duration::from_millis(20)).await;
+    site.setup.state.update_timing = quick();
+    let system = site.created("box").await;
+    until(|| site.state().hub.is_connected(system)).await;
+    site.setup.fake.tmux().kit.waits(12);
+    plays(&site, &[&[Stage::Installing]]);
+    common::updates::asks_to_update(&site, system).await;
+    let worker = site.worker();
+    common::updates::until_waits_for(&site, system, "wait", "the installation").await;
+    worker.stop().await;
+    browse_on(&site, name).await;
+    site.finish().await;
+}
+
+/// Somebody is in the middle of something, in a terminal whose name says something.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a browser: run web/e2e/page/run.sh"]
+async fn an_admin_updates_a_system_and_not_by_accident() {
+    let name = "an_admin_updates_a_system_and_not_by_accident";
+    let mut site = Site::with(|_| {}, |timing| timing.look = Duration::from_millis(20)).await;
+    site.setup.state.update_timing = quick();
+    let system = site.created("box").await;
+    until(|| site.state().hub.is_connected(system)).await;
+    let terminal = Uuid::new_v4();
+    site.setup.fake.add(terminal);
+    {
+        let mut tmux = site.setup.fake.tmux();
+        let session = tmux.sessions.get_mut(&terminal.to_string()).unwrap();
+        (session.name, session.front) = ("secret-project".into(), "other");
+        tmux.kit.waits(12);
+    }
+    look::once(site.state()).await.unwrap();
+    browse_on(&site, name).await;
+    assert_eq!(site.setup.fake.tmux().kit.installed, 1);
+    site.finish().await;
+}
+
+/// Nobody has set a window yet.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a browser: run web/e2e/page/run.sh"]
+async fn an_admin_switches_updates_by_themselves_on_and_off() {
+    let name = "an_admin_switches_updates_by_themselves_on_and_off";
+    let site = browse_with_a_system(name, async |_, _| {}).await;
+    site.finish().await;
+}
+
 macro_rules! with_a_system_in_a_browser {
     ($($name:ident)*) => {$(
         #[tokio::test(flavor = "multi_thread")]
         #[ignore = "needs a browser: run web/e2e/page/run.sh"]
         async fn $name() {
-            let site = browse_with_a_system(stringify!($name), async |_, _| {}).await;
+            let site = browse_with_a_system(stringify!($name), async |site, _| {
+                // An admin has set one.
+                common::updates::window_in(site, chrono::TimeDelta::hours(12)).await;
+            })
+            .await;
             site.finish().await;
         }
     )*};
@@ -498,6 +681,12 @@ macro_rules! with_a_system_in_a_browser {
 with_a_system_in_a_browser! {
     the_name_of_a_snapshot_is_only_text
     snapshots_need_no_mouse_and_fit_a_small_screen
+    what_is_known_of_updates_is_said_in_words
+    updates_need_no_mouse_and_fit_a_small_screen
+    updates_that_were_put_off_are_announced
+    people_choose_when_their_systems_are_updated
+    an_admin_sets_when_all_are_updated
+    what_waits_on_all_systems_is_said_in_words
     an_admin_sees_snapshots_and_deletes_them
 }
 

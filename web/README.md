@@ -111,6 +111,10 @@ steps there instead. With [TLS to the proxy](#tls-with-two-certificates), first 
 `compose.tls.yml` with the new example: new versions of its HAProxy come only that way. Sessions
 survive a restart. When the service is stopped, running requests get 10 seconds to finish.
 
+**The first version with [updates of systems](#updates-of-systems) restarts no system by itself.** It asks each one once a day what is
+waiting, and downloads that. Installing begins only when somebody presses *Update now*, or once an admin has set a time under
+**Admin > Updates**. Tell people before you do: terminals and what runs in the background end then.
+
 **Behind a reverse proxy, check that `TCW_TRUSTED_PROXIES` names it** before you update from a version
 that worked without. All requests through a proxy that is not named count as those of one client, which
 can have 32 connections: with a few people the page then fails now and then, with status 503. The log
@@ -283,7 +287,18 @@ What the service does by itself:
   nothing.
 
 **Teams.** An admin gives a team a name, a group of the provider and optionally a manager group.
-Membership follows the groups; nothing is kept in the service.
+Membership follows the groups; nothing is kept in the service. Teams are made, changed and removed under
+**Admin > Teams**. A group belongs to one team at most. **Nothing is deleted together with a team:** as long as it has
+backends, variables or notes, deleted notes included, the service refuses to remove it, and the page says what is left.
+What is set for the group itself, such as limits, stays.
+
+**Before a team gets another group**, for its members or its managers, the page says how many people gain and lose by it,
+and what: backends and variables for new terminals, notes at once. What somebody has read cannot be taken back.
+
+**Choosing a group.** Wherever a group is needed, an admin gets a list: the groups that people had when they last signed
+in, with how many people that were and what is set for each already, and those that only something set here names. The
+provider tells the service no others. Blocked people are not counted. *Another group …* takes one that nobody has had
+yet, and says so, since it may be a slip, also if a known one differs only in capital letters or spaces.
 
 **Environment variables in shared secrets.** A team's manager may set a variable only if its name
 ends in `_TOKEN`, `_KEY`, `_SECRET`, `_PASSWORD`, `_PASSPHRASE`, `_USERNAME` or `_USER`, and is
@@ -458,6 +473,12 @@ What an administrator has to provide for:
 where they create a system, in its settings, and in "New terminal" for Claude Code. The list of terminals
 says which backend each was opened with.
 
+**Who may use a shared one.** *Who may use it* beside each backend on that page says who can use it now, by the same
+query that decides when they do: whom [rules](#only-these-backends) keep from it, and who has not signed in within the
+last 7 days. Blocked people are left out. To keep a backend to some people, make a team for their group and add the
+backend for that team. Nobody else can use it or gets its key. Administrators see it in their list, and so do the team's
+managers if it is on Ollama Cloud. A backend cannot be moved to a team: add it again there, and remove the old one.
+
 **If two people change a backend at once**, the page neither saves over nor removes what it has not shown,
 also if only the key is another one. In the API that is the `version` of a backend, which each change of it
 raises: `PUT` and `DELETE` with an older one in their body answer 409 and do nothing. Without a `version`
@@ -481,6 +502,63 @@ tcw -X DELETE "$TCW_URL/api/backends/$TCW_BACKEND"
 `PUT /api/backends/{id}` takes all fields of a new one but its scope. A `key` that is left out stays as it
 is, and `null` removes it. To keep a new key out of the shell's history and the list of processes, write
 the body to a file that only you can read and send it with `-d @file`.
+
+#### Only these backends
+
+An admin can say with what Claude Code may be opened, for example only with the company's backend on Amazon
+Bedrock. **This is off as long as there is no rule:** everybody can use what there is for them and what they
+add themselves. Rules are made under **Admin > Backends > Show the rules**, for everybody, for a group of the
+sign-in, or for one user. A rule says four things:
+
+| In a rule | Meaning |
+| --- | --- |
+| Allowed backends | Which of those for everybody and of teams may be used. If none is chosen, none may. A team's is still only for its members |
+| Backends of their own | Whether people may use those that they have added themselves |
+| Keys of their own | Whether an Anthropic key, an AWS credential for Bedrock or a variable that leads Claude Code elsewhere reaches their terminals, if they have saved it themselves, or a team's manager for the team. One that an admin has shared does in any case. So do other secrets, also `AWS_ACCESS_KEY_ID` for other work |
+| Claude with a login of their own | Whether Claude Code opens with "Claude" although no key is shared with them |
+
+**If more than one applies:** the rules for everybody and for a person's groups count together. One of them
+is enough to allow a backend, and all of them have to allow the other three. So whoever is in two teams has
+the backends of both. **A rule for one user takes the place of all others**, for an exception, also of stricter ones that
+are made later. Whom no rule applies to is not limited. Rules are for admins too. The groups are those of a person's last sign-in.
+
+**What a team's manager can still do.** It counts who saved the value of a shared key: if a manager saved one for
+the team before there was a rule, an admin has to enter it again. As long as a rule names a team's backend, whomever
+the rule is for, only an admin can change its address, key and models. The manager can change its name and remove it,
+which gives nobody more, but can leave people with none. A key that an admin saved still counts when that person no longer is one.
+
+The service looks at the rules when a backend is chosen, at each start of a terminal, and each time a
+terminal gets new access to AWS. What people have saved stays, and the pages say that it is not allowed. A system
+whose backend is not allowed any more opens no Claude Code and says why. It does not take another backend by
+itself. Shells still open, without what is not allowed. Terminals that are open keep what they have until
+they are ended; access to Amazon Bedrock ends within the hour.
+
+**What this does not prevent.** It decides what Triple-C gives to terminals. Everybody is root in their own
+system: they can start `claude` in a shell with a login or key of their own, use `/login` inside Claude Code,
+or use another program. Variables that have other uses too still reach their terminals, whoever saved them: `HTTPS_PROXY` and
+`NODE_EXTRA_CA_CERTS` can send Claude Code through another server, and `CLAUDE_CONFIG_DIR` and `ANTHROPIC_CONFIG_DIR` can
+give it another login that is on the system. To stop that too, limit the network:
+
+- Let systems reach only this service, the addresses of the allowed backends (for Amazon Bedrock those under
+  "Ways out" [above](#backends-ollama-litellm-and-amazon-bedrock)) and what the work needs. Leave out
+  `api.anthropic.com`, `claude.ai`, `platform.claude.com`, `ollama.com` and other providers.
+- A firewall that goes by names cannot tell one AWS account from another. If it must be only the company's,
+  use a private endpoint for Bedrock whose policy allows only principals of that account, and leave no
+  way to the public address.
+
+Through the API, a rule is named by `?everybody`, `?group=` or `?user=`. `PUT` replaces it as a whole, so all
+fields are needed, and for a group also `name`, which can be `null`:
+
+```sh
+tcw "$TCW_URL/api/backend-rules"
+tcw -X PUT -H 'Content-Type: application/json' "$TCW_URL/api/backend-rules?everybody" -d \
+    "{\"backends\": [\"$TCW_BACKEND\"], \"own_backends\": false, \"own_keys\": false, \"claude_login\": false}"
+tcw -X DELETE "$TCW_URL/api/backend-rules?everybody"
+```
+
+`version` works as for [limits](#what-each-user-may-have), with `version_of_none` for a rule that is not there
+yet. `GET /api/me/backend-rule` says what is left to the user who asks. With Terraform it is
+`triplec_backend_rule`.
 
 ### Settings for Claude Code
 
@@ -731,7 +809,7 @@ the same time, and one exported everything again and again.
 The service itself has 6 connections: five that it shares out and one of its own. In an earlier run the seventh was a worker
 of the database itself. 20 agents of one person share the 60 calls a minute of that person. Afterwards all places were free again.
 
-**Before an admin deletes a team** its notes have to be gone. **Admin** > **Memory** shows how many each team has, and deletes them
+**Before an admin removes a team** its notes have to be gone. **Admin** > **Memory** shows how many each team has, and deletes them
 all, without showing them. Ask the team first: its members can export them.
 
 **Going back to a version without shared memory** needs the [backup](#backups) from before the update. To keep the
@@ -766,7 +844,8 @@ tcw "$TCW_URL/api/users"
 End the user's sessions, or block them. Blocking also ends their sessions, disconnects their systems
 and shuts down the VMs that this service made for them. Their agents get no more [notes](#shared-memory), at
 once, also on a system that runs on. Their own notes are kept, and nobody can read them in the meantime; what they published
-stays with the team. The VMs' disks are kept. Once the user is
+stays with the team. The VMs' disks are kept. **If updates are being installed in one, they are cut off**, and
+[it may not start again](#if-an-update-does-not-end) without a rebuild. Once the user is
 unblocked, those VMs stay off until the user starts them again; systems that were enrolled by hand
 connect again by themselves:
 
@@ -786,10 +865,11 @@ are refused as `forbidden`. At the end, `unset TCW_COOKIE` and sign out on the p
 
 ### The page for admins
 
-Admins have a link **Admin** at the top of the page, which leads to `/admin`. It has nine parts:
+Admins have a link **Admin** at the top of the page, which leads to `/admin`. It has eleven parts:
 
 - **Platforms**: how each is set up and used, whether Proxmox answers, what the last check found, and
   what needs a look. Platforms and their sizes are added, changed and deleted here.
+- **Teams**: the groups that share backends, variables and notes, how many people are in each, and who manages it.
 - **Limits**: what users may have, for everybody, for the members of a group and for one user.
 - **Backends**: those [for everybody and for teams](#backends-ollama-litellm-and-amazon-bedrock).
 - **Variables**: [variables and secrets](#variables-and-secrets) for everybody and of all teams, and which
@@ -799,6 +879,8 @@ Admins have a link **Admin** at the top of the page, which leads to `/admin`. It
   All notes of a team can be deleted here, which its own deletion needs.
 - **Voice**: whether the container for [dictation](#dictation) answers, with which model, who may dictate, and who may have answers [read aloud](#reading-aloud).
 - **All systems**: whose they are and what they do, with *Stop*, *Delete* and *Forget*.
+- **Updates**: what waits on [all systems](#updates-of-systems), which are too old for anything but a rebuild, and when
+  updates are installed.
 - **API tokens**: those of [programs](#api-tokens-for-programs), with who made each, what it may do, its last
   use and how long it works, which is marked when it is less than 14 days. They are made and revoked here.
 
@@ -819,6 +901,7 @@ session. An admin gives the token areas, each to read only or to change too:
 | `teams` | Teams: name, group and manager group |
 | `limits` | Limits for everybody, groups and users |
 | `backends` | Backends for everybody and of teams |
+| `backend_rules` | [Which backends everybody, groups and users may use](#only-these-backends) |
 | `secrets` | Secrets for everybody and of teams. Values can be set and never read, also visible ones |
 | `platforms` | Platforms and sizes, and so what new and rebuilt systems run |
 | `users` | List users. Block them and end their sessions, but never an admin's, and unblock nobody |
@@ -834,7 +917,9 @@ themselves. What is not in a token's areas is refused with status 403 and
 - `teams` decides which groups a team is for and who manages it, and so who gets the team's secrets
   and backends.
 - With `secrets`, variables can be set that make programs on other people's systems run something. With
-  `backends`, a server can be named that everybody's prompts go to.
+  `backends`, a server can be named that everybody's prompts go to, also in a backend that a rule allows.
+- With `backend_rules`, everybody can be left without any backend, admins too. A token that has only `backends`
+  can neither read nor make rules, but it can remove a backend that a rule names, and then nobody may have any left either. The rules say which users and groups they are for by ID, without email addresses.
 - `platforms` reaches people's own things. Its `image` is what runs in new **and in rebuilt** systems, with
   the owner's files, their own secrets and the shared ones. Its `connect_url` says where systems connect
   to, and they send the token there that lets them in. It also decides what systems can reach.
@@ -1039,7 +1124,7 @@ signs in: **who is added to a group has its limits after signing in again**. A g
 each member may have, not what the group shares.
 
 **Admin > Limits** sets them for everybody, gives a group or one user limits of their own, or takes those
-away again. Groups that users have are suggested, and any other can be typed. A group's limits stay while
+away again. A group is chosen from [the list](#who-may-sign-in-and-what-they-may-do), or typed if it is not there. A group's limits stay while
 nobody is in it. The page of a user says where their limits come from, with the group itself
 in brackets where two of the groups have the same name.
 
@@ -1456,7 +1541,7 @@ as "a message was not sent to a terminal", without their text.
 the service, and in the database run
 `DROP TABLE preferences; DELETE FROM _sqlx_migrations WHERE description = 'preferences';`. Then it is lost who
 had the box open, and nothing else. No version without the box knows
-what came after it, as [dictation](#dictation), [Bedrock and snapshots](#backups): take that back first, in the order under
+what came after it, as [Amazon Polly](#amazon-polly), [updates of systems](#backups), [dictation](#dictation), [Bedrock and snapshots](#backups): take that back first, in the order under
 "To go back to an older version" in [Backups](#backups).
 
 ### Dictation
@@ -1464,7 +1549,7 @@ what came after it, as [dictation](#dictation), [Bedrock and snapshots](#backups
 **Dictate**, in the [box under a terminal](#write-to-claude-in-a-box), writes down what you say. Press it and speak, and press **Stop**: the
 text stands in the box, where the cursor is. **It is never sent by itself**: read it, correct it, and press Send. No word is a command.
 
-- **Ctrl+.** in the box begins and stops too, and Ctrl+Shift+. from the terminal. **Esc** throws the recording away.
+- **Ctrl+Shift+.** begins and stops too, in the box and from the terminal. **Esc** throws the recording away.
 - A recording has 2 minutes at most. It is sent when you have stopped. If that fails it stays in the tab, for **Try again**.
 - **Language**: "As spoken" finds out by itself. Naming yours helps with short sentences. It is remembered for you.
 - The browser asks whether the page may use the microphone. It is off as soon as the recording ends. Browsers allow it only
@@ -1500,6 +1585,10 @@ a fast, busy machine, with recordings of people who read aloud; a small server c
   needs `mem_limit: 3g`. `base` is quick, and often wrong.
 - It uses one processor. `TCW_DICTATION_CPUS=2` in `.env` gives it more: a whole number, and not more than the machine has, or Docker does
   not start it. While others want the processors, such as the terminals, they come first, and dictation takes longer.
+- **On a virtual machine the type of its processor decides the speed.** Without AVX2 dictation takes about three times as long: 9 s of
+  speech with `base` took 4.4 s, and 1.5 s with it, on the same two cores. `grep -c avx2 /proc/cpuinfo` in the machine counts the
+  processors that have it, so 0 is the slow case. On Proxmox, set the type of the VM's processor to `host`, or to `x86-64-v3` where
+  VMs move between servers that are not alike, and then stop and start the VM.
 - The container works on one recording at a time. Up to 4 people can be there at once and 8 more wait, each for 30 seconds
   at most: whoever gets no place reads that others are dictating. All of it may take 115 seconds: whoever is over that reads that
   it took too long, and can try again. If that happens to somebody who is alone, take a smaller model or more processors.
@@ -1530,7 +1619,7 @@ the service asks it. For another one, switch buffering of answers off for `/api/
 the service, and in the database run
 `DROP TABLE voice_rules; ALTER TABLE preferences DROP COLUMN dictation_language; DELETE FROM _sqlx_migrations WHERE description = 'dictation';`.
 Then it is lost who may dictate and which language each has chosen, and nothing else. That works only while no later version has changed the
-database. [Bedrock and snapshots](#backups) and the box stay: the version before dictation has them.
+database: take back what came after it first, in the order under "To go back to an older version" in [Backups](#backups). [Bedrock and snapshots](#backups) and the box stay: the version before dictation has them.
 
 ### Reading aloud
 
@@ -1568,7 +1657,7 @@ The answer comes from the system when somebody asks for it: a hook writes up to 
 **Going back to a version without reading aloud** needs the [backup](#backups) from before the update. To keep the rest, stop
 the service, and in the database run
 `ALTER TABLE voice_rules DROP COLUMN reading; ALTER TABLE preferences DROP COLUMN speak, DROP COLUMN speaks_on; DELETE FROM _sqlx_migrations WHERE description = 'reading';`.
-Then it is lost who may not have answers read and what each has chosen for it. That works only while no later version has changed the database.
+Then it is lost who may not have answers read and what each has chosen for it. That works only while no later version has changed the database: take back what came after it first, in the order under "To go back to an older version" in [Backups](#backups).
 
 #### Voice services
 
@@ -1637,7 +1726,7 @@ Voice services of ElevenLabs stay as they are; those of Polly are lost with thei
 **Going back to a version without voice services** needs the [backup](#backups) from before the update. To keep the rest, stop
 the service, and in the database run
 `DROP TABLE voice_use, voice_services; ALTER TABLE voice_rules DROP COLUMN service_voices, DROP COLUMN services, DROP COLUMN speak_characters; ALTER TABLE preferences DROP COLUMN told; UPDATE preferences SET speak = speak - 'service'; DELETE FROM _sqlx_migrations WHERE description = 'voice services';`.
-Then the keys, the counts and who may use them are lost. That works only while no later version has changed the database.
+Then the keys, the counts and who may use them are lost. That works only while no later version has changed the database: take back what came after it first, in the order under "To go back to an older version" in [Backups](#backups).
 
 ### How the Claude terminals are doing
 
@@ -1951,6 +2040,95 @@ service left it, or the VM is out of its reach. The service changes nothing then
 minute, and goes on by itself once that is put right. If the VM is gone from Proxmox, bring it back
 from a backup with the same number.
 
+## Updates of systems
+
+The service keeps the systems up to date that it made on a platform. One that somebody enrolled by hand is updated by its
+owner. Each running system is asked once a day what waits. **One that is off is not started for it**: the page shows what
+was known last, and when that was.
+
+| What | How it gets there |
+|---|---|
+| Ubuntu in the workspace, and Claude Code | with an update |
+| Ubuntu in the machine under it, also its kernel | with an update. Ubuntu's own daily security updates come besides. A new kernel is used after a restart |
+| Docker and containerd | with an update, last of all, and then the machine restarts |
+| The workspace image and its tools, and the template with the connector | only with a [rebuild](#rebuild-a-system), which nobody gets without asking. The page says who is behind |
+| What somebody installed without `apt`, such as with pip or npm, or in containers of their own | not at all: that is the owner's |
+
+**An update ends all terminals**, and the machine starts anew if something old would run on otherwise. Files are kept.
+It takes about two to three minutes, longer with many updates. All is downloaded before anything ends, and until then it
+can fail without any harm. Once installing has begun, nothing interrupts it, also no stop of the service, except
+[an admin who does not wait](#if-an-update-does-not-end).
+
+With a terminal goes its access to the shared memory and to [Amazon Bedrock](#backends-ollama-litellm-and-amazon-bedrock). Nothing asks AWS for more
+after that, and the terminal that is opened next has its own. What AWS gave to the old one counts for up to an hour there.
+
+**No snapshot is taken for it.** Whoever wants one presses *Snapshot first*, which is beside *Update now*.
+
+### When they are installed
+
+**Nothing is installed by itself before an admin has set a time**, under **Admin > Updates**. The page proposes every day from
+3:00 to 5:00, in the time zone of the browser. **Saving it is the switch, for all systems**: from then on they install updates in
+that time and start anew. *Switch off* there ends it again. *Update now* works in both cases.
+
+After that, each user can choose a time for all of their own systems under **Settings**, unless the admin has set that nobody can.
+What users chose is kept then, and counts again later, also if it was off meanwhile. Only an admin can switch it off.
+
+- **Somebody who works is not interrupted.** These count: Claude Code that works, waits for an answer or does not say how
+  it is doing, also without a terminal; a terminal in which something happened in the last 30 minutes, or with another
+  program in front; and a [web port](#web-ports) that was used in the last 30 minutes. **What runs in the background of a
+  shell, or in a container, is not seen, and ends.**
+- **That goes on for at most 7 days.** After that it is done at the last of the times within these days, whatever runs. The
+  page says when that is, and in the last 24 hours it also stands above the terminals. Whoever was not told of it a day before,
+  for instance because the system was off for a week, has that day first.
+- Two systems of a platform are updated at one time, and none begins in the last 20 minutes. If some had no turn, the page
+  for admins says how many: choose a longer time then. One that was started in these 20 minutes does not count.
+- **What has failed is tried again after 7 days**, or the terminals would end each night for nothing: single packages, which are
+  also tried once something new has come; the workspace; an update that failed as a whole; a restart that did not happen; and
+  a system that did not come back. **Security updates that come in these 7 days wait too**, except after single packages. The page and
+  the list for admins say so, and name the time. *Update now* does not wait. A download that failed is tried again the next time.
+- **If systems do not come back, it stops.** After 3 of one person on a platform nothing more is installed by itself in theirs
+  there, until *Update now* has worked in one of them, also if there was nothing left to install. The page for admins names them. After systems of 3 different people, with none
+  that came back in between, it stops for everybody on the platform. Look what happened, and then press *Let updates go on*.
+  What somebody has asked for themselves never counts, so nobody can stop it for others. If fewer than 3 people have systems
+  there, it stops for each of them after 3.
+
+### If an update does not end
+
+It ends by itself, whatever the system says: after 4 hours, or after 7 if it was switched off and on meanwhile. Only a backup
+or something else at Proxmox that holds the VM can make it longer, by 12 hours at most. A system that gives no sign for 10 minutes, or is
+still installing after 90, is switched off and on once at Proxmox. Then it repairs itself and goes on. If that does not
+help either, it is switched off and stays off: its owner can start it again, or [rebuild](#rebuild-a-system) it. If its VM
+is no longer in Proxmox, the update ends at once, and the system can be deleted.
+
+An admin need not wait. *Stop* and *Delete* under **Admin > All systems** ask first and then go through, and so does
+[blocking its owner](#block-a-user), **which asks nothing**. What is being installed is cut off then. Mostly the system repairs
+itself when it starts. If it does not start, only a rebuild helps, which keeps its files. With `tcw`, a stop says that you
+know:
+
+```sh
+tcw -X POST "$TCW_URL/api/admin/systems/$TCW_SYSTEM/stop" -H 'content-type: application/json' \
+  -d '{"even_if_updating": true}'
+```
+
+### What admins see
+
+Numbers, the versions of Ubuntu, the kernel, Docker and Claude Code, and whether somebody works. **Not what else is
+installed, and no names of terminals.** An admin can update a system too. If somebody works in it, that is said first, and
+takes a second yes.
+
+**All of it is as the system reports it.** Whoever has a system is root in it and can make it say anything. So this
+protects people from holes and from forgetting, and is no proof against somebody who does not want it.
+
+"Not known" is not "up to date": the system was never asked, or what it has heard of Ubuntu's packages is too old.
+
+With `tcw`, from [above](#block-a-user):
+
+```sh
+tcw "$TCW_URL/api/admin/updates"
+tcw -X POST "$TCW_URL/api/admin/systems/$TCW_SYSTEM/update" -H 'content-type: application/json' \
+  -d '{"even_if_in_use": false}'
+```
+
 ## Snapshots
 
 A snapshot keeps a system as it is at one moment, both of its disks, and its owner can go back to it: before an update,
@@ -1986,7 +2164,7 @@ many there are and since when, without their names, and can delete them. There a
 | | After going back |
 |---|---|
 | Files, installed packages, containers and volumes of Docker | of then |
-| **Security updates** | of then. The machine under the system installs its own by itself. **Install those of the system again**, with `sudo apt update && sudo apt upgrade` |
+| **Security updates** | of then. They are installed again at the next [time for updates](#updates-of-systems), or at once with *Update now* |
 | Claude's own sign-in | of then. If it has ended meanwhile, Claude asks for it again |
 | Passwords and tokens in files | of then: **what was deleted from a file since is there again** |
 | Chosen secrets, variables, access to git | of now: each new terminal gets them, and they are on no disk |
@@ -2784,16 +2962,28 @@ line get the older source and run `docker compose up -d --build`. The older imag
 it does not start on a database that the newer version has changed. What was saved since the backup is
 lost. The newer version can be started on the restored database at any time, and changes it again.
 
-**If you go back by more than one of the ways in this file**, take the newest first: Amazon Polly, voice services, reading aloud,
-dictation, Bedrock, snapshots, the box, web ports, shared memory, settings. The numbers of their migrations are not in that order. Each older version starts only
+**If you go back by more than one of the ways in this file**, take the newest first: Amazon Polly, updates of systems, "only these backends", voice services, reading aloud,
+dictation, Bedrock, snapshots, the box, web ports, shared memory. Further back only a backup helps: notifications and what came with them have no way of their own. The numbers of their migrations are not in that order. Each older version starts only
 once all that it does not know is taken back.
 
+**To go back to the version from before "only these backends"**, no backup is needed, as long as no later version has
+changed the database. Stop the service (`docker compose stop web`), and in the database run
+`DROP TABLE backend_rule_backends, backend_rules; DELETE FROM api_tokens WHERE areas @> '[{"area": "backend_rules"}]'; DELETE FROM _sqlx_migrations WHERE description = 'backend rules';`.
+Then get the older source and run `docker compose up -d --build`. All rules are lost, and so are API tokens with the area
+`backend_rules`, which that version does not know. **From then on everybody can use again whatever is there for them**, also
+a login of their own.
+
 **To go back to the version from before Bedrock**, no backup is needed, as long as no later version has changed the
-database, or what it changed is taken back, as for [Amazon Polly](#amazon-polly), [voice services, reading aloud](#reading-aloud) and [dictation](#dictation). Backends on Amazon Bedrock are lost with their keys, and systems that had one say that it is gone. Stop the
+database, or what it changed is taken back: first [Amazon Polly](#amazon-polly), then updates of systems, with the steps below, and then as above for "only these backends" and for [voice services, reading aloud](#reading-aloud) and [dictation](#dictation). Backends on Amazon Bedrock are lost with their keys, and systems that had one say that it is gone. Stop the
 service (`docker compose stop web`), and save this as `before-bedrock.sql`:
 
 ```sql
 BEGIN;
+DO $$ BEGIN
+    IF EXISTS (SELECT FROM _sqlx_migrations WHERE version = 23)
+    THEN RAISE EXCEPTION 'take back that of updates first, with before-updates.sql';
+    END IF;
+END $$;
 DELETE FROM terminal_credentials WHERE backend_id IS NOT NULL;
 ALTER TABLE terminal_credentials DROP CONSTRAINT terminal_credentials_one_each;
 ALTER TABLE terminal_credentials DROP COLUMN backend_id;
@@ -2813,7 +3003,7 @@ docker compose exec -T db psql -v ON_ERROR_STOP=1 -U tcw -d tcw < before-bedrock
 Then get the older source and run `docker compose up -d --build`.
 
 **To go back to the version from before snapshots**, no backup is needed, as long as no later version has
-changed the database, or what it changed is taken back. If [Amazon Polly](#amazon-polly), [voice services, reading aloud](#reading-aloud), [dictation](#dictation) or Bedrock is there, do the steps for them
+changed the database, or what it changed is taken back. If [Amazon Polly](#amazon-polly), updates of systems, "only these backends", [voice services, reading aloud](#reading-aloud), [dictation](#dictation) or Bedrock are there, do the steps for them
 first, in this order, up to the start of the version from before Bedrock. Then delete all
 snapshots on the page, and wait until that is done: the older version cannot, and does not rebuild systems that have some. Then stop the service (`docker compose stop web`), and
 save this as `before-snapshots.sql`:
@@ -2821,6 +3011,9 @@ save this as `before-snapshots.sql`:
 ```sql
 BEGIN;
 DO $$ BEGIN
+    IF EXISTS (SELECT FROM _sqlx_migrations WHERE version IN (22, 23))
+    THEN RAISE EXCEPTION 'first before-updates.sql and then before-bedrock.sql, if they are there';
+    END IF;
     IF EXISTS (SELECT FROM snapshots)
         OR EXISTS (SELECT FROM machines WHERE restore_unfinished)
         OR EXISTS (SELECT FROM jobs WHERE state = 'waiting'
@@ -2847,6 +3040,76 @@ docker compose exec -T db psql -v ON_ERROR_STOP=1 -U tcw -d tcw < before-snapsho
 If a snapshot, a system that did not come back whole, or unfinished work is there, it says so and changes
 nothing. After it, get the older source and run `docker compose up -d --build`. The right `VM.Snapshot` may
 stay. How many snapshots were allowed is forgotten.
+
+**To go back to the version from before updates of systems**, no backup is needed either, as long as no later
+version has changed the database. If [Amazon Polly](#amazon-polly) is there, take that back first. If you want to go back further, do this before the rest. Wait until no system is being
+updated, stop the service, and save this as `before-updates.sql`:
+
+```sql
+BEGIN;
+DO $$ BEGIN
+    IF EXISTS (SELECT FROM jobs WHERE state = 'waiting' AND kind = 'update')
+    THEN RAISE EXCEPTION 'a system is being updated: wait until that is finished';
+    END IF;
+END $$;
+DELETE FROM jobs WHERE kind = 'update';
+ALTER TABLE jobs DROP CONSTRAINT jobs_kind_check;
+ALTER TABLE jobs ADD CONSTRAINT jobs_kind_check
+    CHECK (kind IN ('create', 'start', 'stop', 'rebuild', 'delete', 'setup',
+                    'snapshot', 'restore', 'drop_snapshot'));
+ALTER TABLE platforms DROP COLUMN updates_stopped_at, DROP COLUMN updates_came_back_at;
+ALTER TABLE machines DROP COLUMN template_vmid;
+DROP TABLE system_updates, update_windows;
+DELETE FROM _sqlx_migrations WHERE version = 23;
+COMMIT;
+```
+
+```sh
+docker compose exec -T db psql -v ON_ERROR_STOP=1 -U tcw -d tcw < before-updates.sql
+```
+
+After it, get the older source and run `docker compose up -d --build`. The windows that people have chosen are
+forgotten. What was installed in the systems stays.
+
+### If an update has left the service off
+
+This concerns only servers where [`triple-c-web-updater`](updater/) installs the updates. It tries each
+version on a copy first, and goes back by itself if the new one is not well. Rarely it cannot: the new version
+has changed the database already, **and** the backup that it made right before is damaged. Then it leaves the
+service off and waits for a person, because each way out can lose something. The page cannot say so, since it
+is off. The systems go on running meanwhile.
+
+On the server, as root, this says what happened, and which backups can be read:
+
+```sh
+triple-c-web-updater
+journalctl -u triple-c-web-updater -n 60    # the same, as the timer has said it
+```
+
+Choose one of these:
+
+1. **Try the new version once more**, with the database as it is. Nothing is lost, and nobody gets in before it
+   is well. If it is not, the service is off again and the other ways are still there. Look first at why it was not
+   well: the message has the command that shows its last lines.
+
+   ```sh
+   triple-c-web-updater go-on
+   ```
+
+2. **Go back with an older backup.** All that people have saved in the service since then is lost. Afterwards
+   look at the systems, as after every restore: see below. Take a name from the message:
+
+   ```sh
+   triple-c-web-updater restore 20300101T020000Z-1.2.0.dump
+   ```
+
+3. **Restore the whole server** from a backup of your own. Everything on it since then is lost.
+
+If neither helps, save `/var/backups/triple-c-web`, `/var/lib/triple-c-web-updater` and the database's volume
+before you try anything else.
+
+**If it says "THE SERVICE IS NOT WELL"**, the update has ended, and what runs does not answer as it should.
+The updater does nothing more. `docker compose logs --tail 100 web` in the service's directory says why.
 
 **Never run a second service on a copy of the database**, such as to try out a backup while the first
 one runs. Both would believe that the same VMs are theirs: each starts, stops and deletes them, and both

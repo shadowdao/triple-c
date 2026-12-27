@@ -568,6 +568,29 @@ main:has(#terminal:not([hidden])) #old {
   display: none;
 }
 
+/* Over the first lines of the terminal, whose size stays as it is. */
+#soon:not([hidden]) {
+  position: absolute;
+  z-index: 9;
+  top: var(--bar-height);
+  right: 0;
+  left: 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2) var(--space-4);
+  padding: var(--space-2) var(--space-4);
+  border-bottom: 1px solid var(--border-color);
+  border-left: 4px solid var(--warning);
+  background: var(--bg-overlay);
+  font-size: var(--text-small);
+}
+
+#soon p {
+  flex: 1 1 14rem;
+  max-width: 75ch;
+}
+
 /* No script is needed for it, since it says that one is missing. */
 #broken {
   animation: appear 1ms 8s backwards;
@@ -1024,6 +1047,34 @@ progress::-moz-progress-bar {
   width: 100%;
 }
 
+.days {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2) var(--space-4);
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.days legend {
+  margin-bottom: var(--space-2);
+  padding: 0;
+}
+
+.days label {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-height: 1.5rem;
+}
+
+.days input {
+  width: 1.125rem;
+  height: 1.125rem;
+  margin: 0;
+  accent-color: var(--accent-emphasis);
+}
+
 .choices legend {
   margin-bottom: var(--space-2);
   padding: 0;
@@ -1267,6 +1318,27 @@ progress::-moz-progress-bar {
   width: 100%;
   padding-left: var(--space-3);
   border-left: 3px solid var(--border-control);
+}
+
+/* A list of groups, a field for another one, and what is known of the chosen one. */
+.group-choice,
+.group-choice > div:not([hidden]) {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  width: 100%;
+}
+
+/* A group may be called whatever its provider likes, in 256 characters. */
+.group-choice > .seen,
+.group-choice + .why,
+.confirm p,
+#who-may p {
+  overflow-wrap: anywhere;
+}
+
+.group-choice + .why {
+  font-size: var(--text-small);
 }
 
 .pair > div {
