@@ -26,7 +26,7 @@ const KIB: usize = 1 << 10;
 const MIB: usize = 1 << 20;
 
 /// `mem_limit` in `compose.example.yml`.
-pub const LIMIT: usize = 2304 * MIB;
+pub const LIMIT: usize = 2560 * MIB;
 /// And before there were addresses for ports. It is still enough for whoever sets neither
 /// `TCW_PORTS_DOMAIN` nor `TCW_DICTATION_URL`.
 const LIMIT_WITHOUT_PORTS: usize = 2048 * MIB;

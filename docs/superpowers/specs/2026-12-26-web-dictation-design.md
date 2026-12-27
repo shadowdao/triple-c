@@ -79,7 +79,7 @@ These protect the machine. **There are no minutes for a month and no table of us
 
 **When the answer begins.** A refusal (403, 409, 413, 429, "busy") is known before 3.8 MB have arrived. If the service answered and closed then, the connection could be reset and the browser would only say "network error" (*assumed*; it is tried with Chromium). So a **bounded rest is read and thrown away** before each refusal: at most 3,840,000 bytes and 10 s, for at most 4 at a time. Whoever is beyond that gets the answer without it. Otherwise the answer begins after the last byte of the recording. Proxies often end an answer that is silent for a minute, so it then has a blank every 15 s, and ends with the JSON, which also says if it failed.
 
-**Memory:** 4 streams are about 5 MiB with the reserve. With web ports that fits into the 2304 MiB of the example file. Without them `2g` was enough until now; **with dictation the 2304 MiB are needed.**
+**Memory:** 4 streams are about 5 MiB with the reserve. With web ports that fits into 2304 MiB, but leaves 3 of them. **The limit in the example file is therefore 2560 MiB now.** It is a ceiling, not what the service takes. Without ports and dictation `2g` stays enough.
 
 **Nothing is kept:** no sound and no text in the database, a file or a log, neither when it works nor when it fails. The container writes each recording to `/tmp`, which is memory, and deletes it.
 

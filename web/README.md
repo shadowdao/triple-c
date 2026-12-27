@@ -1244,11 +1244,19 @@ hostile one can make it hold as much as it allows. What it allows is bounded for
 | The program itself and its jobs | | an estimate | 64 MiB |
 | **All** | | | **2301 MiB** |
 
-That is below the 2304 MiB to which `compose.example.yml` limits the service. **236 MiB of it are for
+That is below the 2560 MiB to which `compose.example.yml` limits the service. **236 MiB of it are for
 [ports](#web-ports), and 21 MiB for [dictation](#dictation)**: without `TCW_PORTS_DOMAIN` and `TCW_DICTATION_URL` nothing takes
-them, and `mem_limit: 2g`, which the example had before, is still enough. Raise it to `2304m` before you set one of them: the
+them, and `mem_limit: 2g`, which the example had before, is still enough. Raise it to `2560m` before you set one of them: the
 service does not look whether you have. It does not compile with
 bounds that add up to more: they are in `server/src/memory.rs` and `server/src/hub.rs`.
+
+**The limit is a ceiling, not what the service takes.** That grows with what is open at the same time, and for a few people it is a
+small part of it. So the machine needs not have all of it free, but what it has decides what else can run there:
+
+- **With 4 GB** it carries the service, its database and the container of [dictation](#dictation) with the model `small`, which takes 1.1 GB
+  at most, or `base`. Together their limits are more than the machine has: if the service ever came near its own while people dictate, the
+  kernel would end one of the programs, which can be the database. `turbo` needs a larger machine.
+- **With less than 4 GB** leave dictation off.
 
 - **Fragmentation** is memory that is free but cannot be used again or given back, because something
   small next to it is still in use. A quarter is a reserve, not a bound: in a model of the worst case,
@@ -1304,7 +1312,7 @@ takes 50 ms, and 1 MiB where it takes 100.
 
 If the service reaches its limit all the same, it is ended and started again: people are attached
 again by themselves, and nothing in the terminals is lost. If you made your `compose.yml` before that
-limit was in the example, add `mem_limit: 2304m` to `web`, or `2g` without `TCW_PORTS_DOMAIN` and `TCW_DICTATION_URL`.
+limit was in the example, add `mem_limit: 2560m` to `web`, or `2g` without `TCW_PORTS_DOMAIN` and `TCW_DICTATION_URL`.
 
 ### Write to Claude in a box
 
@@ -1366,7 +1374,8 @@ too. There is no key and no bill.
 
 1. Copy `compose.voice.example.yml` to `compose.voice.yml`, and add it in `.env`: `COMPOSE_FILE=compose.yml:compose.voice.yml`, or
    after the other files that stand there.
-2. In your `compose.yml`, `mem_limit` of `web` has to be `2304m`: see "Memory" under [Terminals](#terminals).
+2. In your `compose.yml`, `mem_limit` of `web` has to be `2560m`: see "Memory" under [Terminals](#terminals), also for what a machine
+   with 4 GB can carry. With less, leave dictation off.
 3. Run `docker compose up -d --build`. **The first start fetches the model** from Hugging Face, half a gigabyte for `small`: a
    minute or much longer. Later starts take seconds.
 4. **Allow it.** At first nobody can dictate. On `/admin`, under **Voice**, an admin allows it for everybody, or first for one group.
@@ -2280,7 +2289,7 @@ In this order: until the last step, nothing changes for anybody.
    for each address has to allow some hundreds in a few seconds, and 18 at the same time for each person. The firewall
    of the network needs nothing new: ports come over the same way as the service.
 
-5. **More memory.** In your `compose.yml`, set `mem_limit: 2304m` for `web`, if it says `2g`. If it has no
+5. **More memory.** In your `compose.yml`, set `mem_limit: 2560m` for `web`, if it says less. If it has no
    `mem_limit`, add it. And if you made that file before there were web ports, add this line to `environment`
    there, or the setting never reaches the service:
 
