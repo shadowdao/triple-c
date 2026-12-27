@@ -1750,6 +1750,8 @@ const TESTS = {
     const list = await open("", true);
     await isIn(list, "Running");
     const settings = await open(settingsOf(id));
+    const quiet = await open("#backends", true);
+    await sees(quiet, "You have none of your own.");
     const form = await open("#new");
     await nameField(form).fill("next");
     await script(form).fill("make");
@@ -1770,6 +1772,16 @@ const TESTS = {
     const notice = form.locator("#sign-in");
     const [other] = await Promise.all([context.waitForEvent("page"), notice.click()]);
     await other.close();
+
+    // Without the notice above, a page finds it out by what it asks.
+    const asked = count(way, "GET", "/api/emergencies");
+    for (let at = 0; at < 5; at += 1) {
+      await quiet.clock.runFor(40_000);
+      await pause(100);
+    }
+    const more = count(way, "GET", "/api/emergencies") - asked;
+    check(more <= 1, `asked ${more} times after the end`);
+    await quiet.close();
 
     // The list finds out by itself. From then on nothing is asked, until
     // somebody comes back.

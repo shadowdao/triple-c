@@ -27,7 +27,7 @@ use common::restore::{both, bytes, write, DISKS, SINCE, THEN};
 use common::snapshots::{failed, goes_back, taken};
 use common::stt::Stt;
 use common::terminals::ANY;
-use common::updates::{plays, quick};
+use common::updates::{plays, quick, Doors};
 use triple_c_web::updates::look;
 
 /// Does what is called `name` in `tests.mjs`, which has to end well.
@@ -508,6 +508,7 @@ async fn an_update_from_the_first_click_to_the_end() {
     site.setup.fake.tmux().kit.waits(12);
     look::once(site.state()).await.unwrap();
     plays(&site, &[&[Stage::Installing]]);
+    let doors = Doors::of(&site);
     let (fake, pool) = (site.setup.fake.clone(), site.pool().clone());
     tokio::spawn(async move {
         let query = "SELECT EXISTS (SELECT 1 FROM secrets WHERE name = 'Go on')";
@@ -520,6 +521,7 @@ async fn an_update_from_the_first_click_to_the_end() {
         script.extend([Stage::Restarting, Stage::Ended("ok", Some(0))]);
     });
     browse_on(&site, name).await;
+    drop(doors);
     assert_eq!(site.setup.fake.tmux().kit.installed, 1);
     site.finish().await;
 }

@@ -710,7 +710,8 @@ const TESTS = {
     way.asked.length = 0;
     await page.evaluate(() => void setTimeout(() => history.back()));
     await sees(page, "It was asked for /wanted");
-    const [first] = way.asked;
+    // Whether there is an emergency is asked on each return.
+    const first = way.asked.find(({ path }) => path !== "/api/emergencies");
     check(first.path.startsWith("/api/ports/"), `it was loaded anew, so this shows nothing: ${first.path}`);
     site.stop();
   },

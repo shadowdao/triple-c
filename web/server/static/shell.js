@@ -341,10 +341,17 @@
   async function lookForEmergencies() {
     clearTimeout(nextLook);
     if (document.hidden || isLooking) return;
-    isLooking = true;
     let wait = LOOK_EVERY;
+    // Nothing is asked while the user is signed out.
+    if (document.getElementById("sign-in")?.hidden === false) {
+      nextLook = setTimeout(lookForEmergencies, wait);
+      return;
+    }
+    isLooking = true;
     try {
       const response = await fetch("/api/emergencies", { cache: "no-store", signal: AbortSignal.timeout(LOOK_EVERY) });
+      // Until somebody comes back to the page.
+      if (response.status === 401) wait = null;
       if (response.ok) {
         const all = await response.json();
         showEmergencies(all);
@@ -358,7 +365,7 @@
       // The next time.
     }
     isLooking = false;
-    nextLook = setTimeout(lookForEmergencies, wait);
+    if (wait !== null) nextLook = setTimeout(lookForEmergencies, wait);
   }
   document.addEventListener("visibilitychange", lookForEmergencies);
 
