@@ -1,0 +1,415 @@
+//! Dictation: recordings that become text, who may do that, and the language of a person.
+
+use std::collections::{BTreeSet, HashMap};
+use std::convert::Infallible;
+use std::future::Future;
+use std::pin::Pin;
+
+use anyhow::Context;
+use axum::body::{Body, HttpBody};
+use axum::extract::{RawQuery, Request, State};
+use axum::http::{header, HeaderName, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+use bytes::Bytes;
+use futures_util::stream;
+use http_body_util::BodyExt;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use tokio::sync::{mpsc, OwnedSemaphorePermit};
+use tokio::time::{sleep, sleep_until, timeout, timeout_at, Instant};
+
+use super::extract::{check_text, parameters, ApiJson, Seen};
+use super::systems::{check_version, version};
+use super::teams::MAX_GROUP;
+use crate::activity::{self, Entry, Outcome, Target};
+use crate::auth::{authorize_change, Access, CurrentUser};
+use crate::dictation::{
+    Dictation, Language, Place, Said, Trouble, LANGUAGES, LEAST_BYTES, MOST_BYTES, PIECE,
+};
+use crate::error::ApiError;
+use crate::voice::{self, Rule};
+use crate::{limits, message, users, AppState};
+
+type Text = Result<Said, Trouble>;
+
+/// What the container does for somebody. Dropped, it is left alone, and then the places
+/// are given back.
+struct Work {
+    text: Pin<Box<dyn Future<Output = Text> + Send>>,
+    _place: Place,
+    _of_person: OwnedSemaphorePermit,
+}
+
+/// Writes down a recording: its body is the bare samples, which are passed on as they
+/// arrive. It is not in the activity log. The answer begins after the last of them, and
+/// takes its time: so a trouble is in it, and not its status.
+pub async fn transcribe(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    request: Request,
+) -> Response {
+    let Some(dictation) = state.dictation.clone() else {
+        return ApiError::NotFound.into_response();
+    };
+    let end = Instant::now() + dictation.timing.whole;
+    let mut body = request.into_body();
+    let length = body.size_hint().exact();
+    let answer = match begin(&state, &dictation, &user, length).await {
+        Ok((length, language, places)) => {
+            pass_on(&dictation, &mut body, length, language, places, end).await
+        }
+        Err(error) => Err(error.into_response()),
+    };
+    match answer {
+        Ok(work) => in_time(dictation, work, end),
+        Err(answer) => {
+            throw_away_rest(&dictation, body, end).await;
+            answer
+        }
+    }
+}
+
+/// Whether this one may be written down, how long it is, and in which language it is.
+async fn begin(
+    state: &AppState,
+    dictation: &Dictation,
+    user: &CurrentUser,
+    length: Option<u64>,
+) -> Result<(u64, Option<Language>, (Place, OwnedSemaphorePermit)), ApiError> {
+    let length = length.ok_or_else(|| ApiError::Invalid("the length is not said".into()))?;
+    if length > MOST_BYTES {
+        return Err(ApiError::TooLarge);
+    }
+    if length < LEAST_BYTES || !length.is_multiple_of(2) {
+        let reason = "the body must be samples with 16 bits, of half a second or more";
+        return Err(ApiError::Invalid(reason.into()));
+    }
+    let may = async || match voice::may_dictate(&state.pool, user.id).await? {
+        true => Ok(()),
+        false => Err(ApiError::Refused(
+            "dictation was switched off by an admin".into(),
+        )),
+    };
+    may().await?;
+    let of_person = dictation.of_person(user.id).ok_or_else(|| {
+        ApiError::Conflict("another recording of yours is being written down".into())
+    })?;
+    state
+        .activity_limit
+        .dictate(user.id, std::time::Instant::now())?;
+    let place = dictation.place().await;
+    let place = place.ok_or(ApiError::Busy(
+        "others are dictating; try again in a moment",
+    ))?;
+    // After waiting, which can take half a minute.
+    may().await?;
+    let language = voice::language(&state.pool, user.id).await?;
+    Ok((length, language, (place, of_person)))
+}
+
+/// Gives the recording to the container. `Err` has the answer, if there will be no text.
+async fn pass_on(
+    dictation: &Dictation,
+    body: &mut Body,
+    length: u64,
+    language: Option<Language>,
+    (place, of_person): (Place, OwnedSemaphorePermit),
+    end: Instant,
+) -> Result<Work, Response> {
+    let (sender, pieces) = mpsc::channel(1);
+    let mut work = Work {
+        text: Box::pin(dictation.ask(length, language, pieces)),
+        _place: place,
+        _of_person: of_person,
+    };
+    tokio::select! {
+        // It does not wait for the end: nothing it says then is of use.
+        text = &mut work.text => {
+            let trouble = text.err().unwrap_or(Trouble::Broken);
+            Err(Json(in_words(dictation, Err(trouble))).into_response())
+        }
+        passed = timeout_at(end, pieces_of(body, length, sender)) => {
+            let passed = passed.unwrap_or(Err(ApiError::Timeout));
+            passed.map(|()| work).map_err(IntoResponse::into_response)
+        }
+    }
+}
+
+/// Sends the body on, in pieces of at most [`PIECE`]. The last one is sent only when it is
+/// known that nothing comes after it.
+async fn pieces_of(
+    body: &mut Body,
+    length: u64,
+    pieces: mpsc::Sender<Bytes>,
+) -> Result<(), ApiError> {
+    let wrong = || ApiError::Invalid("the recording is not as long as was said".into());
+    let mut left = length;
+    while left > 0 {
+        let frame = body.frame().await.ok_or_else(wrong)?;
+        let frame = frame.map_err(|_| ApiError::Invalid("the body cannot be read".into()))?;
+        let mut data = frame.into_data().unwrap_or_default();
+        left = left.checked_sub(data.len() as u64).ok_or_else(wrong)?;
+        if left == 0 && body.frame().await.is_some() {
+            return Err(wrong());
+        }
+        while !data.is_empty() {
+            let piece = data.split_to(data.len().min(PIECE));
+            if pieces.send(piece).await.is_err() {
+                // The container wants no more. It is known in a moment why.
+                std::future::pending::<()>().await;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Reads what is left of a body, and throws it away. A browser reads no answer before it has
+/// sent all, and if the connection is closed before that it knows only of an error in the
+/// network. Bounded in length, in time and in how many wait like this: the others
+/// are answered at once.
+async fn throw_away_rest(dictation: &Dictation, mut body: Body, end: Instant) {
+    let Some(_place) = dictation.rest() else {
+        return;
+    };
+    let rest = async {
+        let mut left = MOST_BYTES;
+        while let Some(Ok(frame)) = body.frame().await {
+            let length = frame.data_ref().map_or(0, Bytes::len) as u64;
+            match left.checked_sub(length) {
+                Some(less) => left = less,
+                None => break,
+            }
+        }
+    };
+    let _ = timeout(dictation.timing.rest, timeout_at(end, rest)).await;
+}
+
+/// The answer, which begins now and says each [`breath`](crate::dictation::DictationTiming)
+/// that it is still there.
+fn in_time(dictation: std::sync::Arc<Dictation>, work: Work, end: Instant) -> Response {
+    let answer = stream::unfold(Some(work), move |work| {
+        let dictation = dictation.clone();
+        async move {
+            let mut work = work?;
+            let text = tokio::select! {
+                text = &mut work.text => text,
+                () = sleep_until(end) => Err(Trouble::TooSlow),
+                () = sleep(dictation.timing.breath) => {
+                    let blank = Ok::<_, Infallible>(Bytes::from_static(b" "));
+                    return Some((blank, Some(work)));
+                }
+            };
+            drop(work);
+            let said = in_words(&dictation, text).to_string();
+            Some((Ok(said.into()), None))
+        }
+    });
+    let headers = [
+        (header::CONTENT_TYPE, "application/json"),
+        // nginx would keep what comes until there is more of it.
+        (HeaderName::from_static("x-accel-buffering"), "no"),
+    ];
+    (headers, Body::from_stream(answer)).into_response()
+}
+
+fn in_words(dictation: &Dictation, text: Text) -> Value {
+    match text {
+        Ok(said) => {
+            let text = message::plain(&said.text);
+            // The container puts one more between its pieces, which begin with one.
+            let words: Vec<&str> = text
+                .trim()
+                .split(' ')
+                .filter(|one| !one.is_empty())
+                .collect();
+            json!({ "text": words.join(" "), "doubtful": said.doubtful })
+        }
+        Err(trouble) => {
+            dictation.note(trouble);
+            let trouble = match trouble {
+                Trouble::TooSlow => "slow",
+                Trouble::NotReached | Trouble::Refused(_) | Trouble::Broken => "gone",
+            };
+            json!({ "trouble": trouble })
+        }
+    }
+}
+
+/// Whether the caller can dictate, and what they have chosen.
+pub async fn mine(
+    State(state): State<AppState>,
+    user: CurrentUser,
+) -> Result<Json<Value>, ApiError> {
+    let may = state.dictation.is_some() && voice::may_dictate(&state.pool, user.id).await?;
+    let language = voice::language(&state.pool, user.id).await?;
+    Ok(Json(json!({
+        "dictation": may,
+        "language": language.map(Language::code),
+        "languages": &LANGUAGES[..],
+    })))
+}
+
+/// It has to be there: `null` is for finding out each time.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Choice {
+    #[serde(deserialize_with = "Option::deserialize")]
+    language: Option<String>,
+}
+
+/// It is not in the activity log: it changes nothing for anybody else.
+pub async fn choose(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    ApiJson(choice): ApiJson<Choice>,
+) -> Result<Json<Value>, ApiError> {
+    let language = choice.language.map(|code| {
+        Language::of(&code).ok_or_else(|| ApiError::Invalid("this language is not known".into()))
+    });
+    let language = language.transpose()?;
+    let context = "cannot save a user's language";
+    let mut tx = state.pool.begin().await.context(context)?;
+    let user = authorize_change(&mut tx, &user, Access::SignedIn, None).await?;
+    state
+        .activity_limit
+        .change(user.id, std::time::Instant::now())?;
+    voice::choose_language(&mut tx, user.id, language).await?;
+    tx.commit().await.context(context)?;
+    Ok(Json(json!({ "language": language.map(Language::code) })))
+}
+
+/// The container as it is now, the rules, and the groups that users have, to choose from.
+pub async fn show(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
+    let health = match &state.dictation {
+        Some(dictation) => dictation.health().await,
+        None => None,
+    };
+    let groups = limits::groups(&state.pool).await?.into_iter();
+    // An admin has named some of them there.
+    let names: HashMap<_, _> = groups
+        .filter_map(|group| Some((group.oidc_group, group.limits.name?)))
+        .collect();
+    let mut everybody = Value::Null;
+    let mut groups = Vec::new();
+    for (group, rule) in voice::list(&state.pool).await? {
+        let mut shown = json!(rule);
+        shown["version"] = version(&Some(&rule)).into();
+        match group {
+            None => everybody = shown,
+            Some(group) => {
+                shown["name"] = json!(names.get(&group));
+                shown["group"] = group.into();
+                groups.push(shown);
+            }
+        }
+    }
+    let users = users::list(&state.pool).await?;
+    let known: BTreeSet<&String> = users.iter().flat_map(|user| &user.groups).collect();
+    Ok(Json(json!({
+        "is_set_up": state.dictation.is_some(),
+        "answers": health.is_some(),
+        "model": health.as_ref().and_then(|health| health.model.as_ref()),
+        "is_old": health.as_ref().is_some_and(|health| health.is_old),
+        "everybody": everybody,
+        "groups": groups,
+        "known_groups": known,
+        "version_of_none": version(&None::<&Rule>),
+    })))
+}
+
+/// A [`Rule`], and which state the change was made from. Without that, whatever is there
+/// is replaced.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Fields {
+    dictation: bool,
+    version: Option<String>,
+}
+
+impl Fields {
+    fn into_rule(self) -> (Rule, Option<String>) {
+        let rule = Rule {
+            dictation: self.dictation,
+        };
+        (rule, self.version)
+    }
+}
+
+/// The group that the query names: see `limits.rs`.
+fn group(query: Option<String>) -> Result<String, ApiError> {
+    let group = parameters(query).remove("group").unwrap_or_default();
+    check_text("group", &group, MAX_GROUP)?;
+    Ok(group)
+}
+
+pub async fn set_everybody(
+    State(state): State<AppState>,
+    admin: CurrentUser,
+    ApiJson(new): ApiJson<Fields>,
+) -> Result<StatusCode, ApiError> {
+    let (rule, seen) = new.into_rule();
+    set(&state, &admin, None, Some(rule), seen).await
+}
+
+pub async fn set_group(
+    State(state): State<AppState>,
+    admin: CurrentUser,
+    RawQuery(query): RawQuery,
+    ApiJson(new): ApiJson<Fields>,
+) -> Result<StatusCode, ApiError> {
+    let (rule, seen) = new.into_rule();
+    set(&state, &admin, Some(group(query)?), Some(rule), seen).await
+}
+
+pub async fn remove_group(
+    State(state): State<AppState>,
+    admin: CurrentUser,
+    RawQuery(query): RawQuery,
+    seen: Option<ApiJson<Seen>>,
+) -> Result<StatusCode, ApiError> {
+    let seen = Seen::version(seen);
+    set(&state, &admin, Some(group(query)?), None, seen).await
+}
+
+/// Sets or removes a rule, and records that. The same as before is no change.
+async fn set(
+    state: &AppState,
+    admin: &CurrentUser,
+    group: Option<String>,
+    new: Option<Rule>,
+    seen: Option<String>,
+) -> Result<StatusCode, ApiError> {
+    let context = "cannot change who may dictate";
+    let mut tx = state.pool.begin().await.context(context)?;
+    let admin = authorize_change(&mut tx, admin, Access::Admin, None).await?;
+    let old = voice::find_for_update(&mut tx, group.as_deref()).await?;
+    if let Some(seen) = seen {
+        check_version(&seen, &version(&old))?;
+    }
+    if old == new {
+        return Ok(StatusCode::NO_CONTENT);
+    }
+    state
+        .activity_limit
+        .change(admin.id, std::time::Instant::now())?;
+    match (&new, &group) {
+        (Some(new), group) => voice::save(&mut tx, group.as_deref(), new).await?,
+        (None, Some(group)) => voice::remove(&mut tx, group).await?,
+        (None, None) => return Err(anyhow::anyhow!("there has to be one for everybody").into()),
+    }
+    let entry = Entry {
+        actor: admin.into(),
+        action: "set_voice",
+        target: Some(Target {
+            kind: if group.is_some() { "group" } else { "voice" },
+            id: None,
+            label: group.unwrap_or_else(|| "everybody".into()),
+        }),
+        result: Outcome::Ok,
+        detail: json!({ "old": old, "new": new }),
+    };
+    activity::record(&mut tx, entry).await?;
+    tx.commit().await.context(context)?;
+    Ok(StatusCode::NO_CONTENT)
+}

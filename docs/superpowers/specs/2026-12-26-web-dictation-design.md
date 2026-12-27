@@ -1,7 +1,7 @@
 # Dictation: speak to Claude
 
 Status: draft, 2026-12-26, for the user to check. The user wants to speak to Claude, as in the desktop app, and decided: "we can skip Amazon Transcribe … We should just use faster whisper". So there is **one engine, in a container of the installation's own**. All other decisions are **(mine)**.
-*Read* means read in official documentation, with a link, on this day. *Measured* means run on this day in containers of our own, with 4 processors and with speech made by a program (`espeak-ng`): that says much about time and memory, and less about how well it hears people. *Assumed* means neither; [section 10](#10-what-was-not-tried) lists that.
+*Read* means read in official documentation, with a link, on this day. *Measured* means run on this day in containers of our own, with 4 processors and with speech made by a program (`espeak-ng`): that says much about time and memory, and less about how well it hears people. *Assumed* means neither; [section 11](#11-what-was-not-tried) lists that.
 
 Needs the writing box (`2026-12-26-web-writing-box-design.md`).
 
@@ -11,7 +11,7 @@ Needs the writing box (`2026-12-26-web-writing-box-design.md`).
 2. The text is made by **faster-whisper**, in the container that the desktop app uses too (`stt-container/`). No sound leaves the installation. There is no key and no bill.
 3. The operator adds that container with one more compose file and chooses the model there. Without it there is no button.
 4. The browser records up to 2 minutes and sends it when the person has stopped. The service passes it on and keeps nothing.
-5. Admins can switch it off for everybody or for a group.
+5. **Nobody can use it until an admin has allowed it**, for everybody or for a group (decided by the user, 2026-12-26).
 
 ## 1. How it is today
 
@@ -63,7 +63,7 @@ All three know [about 99 languages](https://huggingface.co/openai/whisper-large-
 
 **The recording is passed on and not collected.** Today a body is read as a whole, at most 1 MiB for each user. Two minutes are 3.8 MB, and `memory.rs` has less than 1 MiB left of 2 GiB. So this route is the first whose body is a stream, about 64 KiB at a time.
 
-**Work ends when nobody waits for it any more.** *Measured* with the container as it is: four recordings of 110 s, each given up after half a second, were all worked through, and a recording of 3 s after them took 84 s. So one person who starts and leaves would hold up everybody, within all limits. The container therefore looks whether its caller is still there before it begins, and again after each segment of the text (*read*: `transcribe` gives them one by one, each of at most 30 s of sound). The service closes the connection as soon as the browser is gone or the 115 s are over.
+**Work ends when nobody waits for it any more.** *Measured* with the container as it is: four recordings of 110 s, each given up after half a second, were all worked through, and a recording of 3 s after them took 84 s. So one person who starts and leaves would hold up everybody, within all limits. The container therefore looks whether its caller is still there before it begins, and again before each half minute of sound, also where nothing is said and no segment of the text comes. The service closes the connection as soon as the browser is gone or the 115 s are over.
 
 **What several people at once meet, measured:** the container works on one recording at a time, since each takes all processors. Four sentences of 11 s at the same time took 1.7, 3.3, 4.9 and 6.6 s. That is what a queue has to be, and it is short because dictated sentences are.
 
@@ -79,9 +79,9 @@ These protect the machine. **There are no minutes for a month and no table of us
 
 **When the answer begins.** A refusal (403, 409, 413, 429, "busy") is known before 3.8 MB have arrived. If the service answered and closed then, the connection could be reset and the browser would only say "network error" (*assumed*; it is tried with Chromium). So a **bounded rest is read and thrown away** before each refusal: at most 3,840,000 bytes and 10 s, for at most 4 at a time. Whoever is beyond that gets the answer without it. Otherwise the answer begins after the last byte of the recording. Proxies often end an answer that is silent for a minute, so it then has a blank every 15 s, and ends with the JSON, which also says if it failed.
 
-**Memory:** 4 streams are about 5 MiB with the reserve. With web ports that fits into the 2304 MiB of the example file. Without them `2g` was enough until now; **with dictation the 2304 MiB are needed.**
+**Memory:** 4 streams are about 5 MiB with the reserve. With web ports that fits into 2304 MiB, but leaves 3 of them. **The limit in the example file is therefore 2560 MiB now.** It is a ceiling, not what the service takes. Without ports and dictation `2g` stays enough.
 
-**Nothing is kept:** no sound and no text in the database, a file or a log, neither when it works nor when it fails. The container writes each recording to `/tmp`, which is memory, and deletes it.
+**Nothing is kept:** no sound and no text in the database, a file or a log, neither when it works nor when it fails. The container has each recording only in memory (`/tmp` is that too).
 
 ## 5. In the box
 
@@ -99,7 +99,7 @@ The desktop app uses the same image, starts it itself with `WHISPER_MODEL`, and 
 
 | Change | Why | The desktop app |
 |---|---|---|
-| the work ends if its caller is gone: looked at before it begins and after each segment | section 4 | never leaves early; if it is closed, nobody wants its text |
+| the work ends if its caller is gone: looked at before it begins and before each half minute of sound | section 4 | never leaves early; if it is closed, nobody wants its text |
 | the work is done in a thread, one at a time | *measured*: `/health` took 5.6 s while it worked, now 2 ms. Docker would call a busy container unhealthy | still gets one answer after the other |
 | a field `vad`, off if it is not there | silence, section 2 | does not send it |
 | `/health` also says the model | the page for admins | reads only the status, if at all |
@@ -110,6 +110,8 @@ All but the first were tried with a changed copy of `server.py`, also with every
 **What the desktop app does notice, once:** `server.py` and the `Dockerfile` are compiled into it, and their hash names an image that somebody built on their own computer. Whoever did that has to build again after the update of the app. Whoever pulls the image has nothing to do. The release says so.
 
 ## 7. What the operator has to do
+
+**Changed after the review; `web/compose.voice.example.yml` and the README are right, the listing below is the first design:** the model is put into the image when it is built (`MODEL_INSIDE`), there is no volume, `voice` is `internal: true`, and the container gets one processor (`TCW_DICTATION_CPUS`) with a low share. onnxruntime told Microsoft that it was used: that is off, and a test of the container looks. Requests with `vad` have one try for each piece, a limit of 120 s, and what repeats itself is marked in the answer (`doubtful`), never left out: the page puts all of it into the box and says that some of it may be noise, and something missing.
 
 Copy `web/compose.voice.example.yml` to `compose.voice.yml` and name it in `COMPOSE_FILE`, as with the one for TLS:
 
@@ -160,7 +162,7 @@ volumes:
 
 `/admin` gets a part **Voice**: whether the container answers and with which model, and the rules.
 
-- **For everybody: allowed or off.** Allowed at first: that the operator added the container is the decision, and nothing leaves the installation.
+- **For everybody: allowed or off.** Off at first (the user): an admin switches it on.
 - **For a group** another rule, in both directions, so it can be tried with one group. With several groups that have a rule, **off wins** (mine): a rule that forbids must not be passed by another group.
 
 It is asked anew for each recording. Changes are in the activity log; dictating is not. A person chooses only the language. There is nothing else to set.
@@ -173,11 +175,25 @@ It is asked anew for each recording. Changes are in the activity log; dictating 
 | there is none | "No microphone was found." |
 | another program has it | "The microphone cannot be used. Is another program using it?" |
 | silence, too short, or no words | "Nothing was heard." |
+| Whisper marks a part as repeated | "Written down. Read it before you send it. Some of it may be noise, and something may be missing." |
 | switched off meanwhile | "Dictation was switched off by an admin." |
-| too many wait, or too slow | "Others are dictating. Try again in a moment. Your recording is still here." |
+| too many wait | "Others are dictating. Try again in a moment. Your recording is still here." |
+| too slow | "It took too long to write this down. Try again, or say less at once. Your recording is still here." |
 | the container does not answer | "Dictation does not answer. Your recording is still here." |
 
-## 10. What was not tried
+## 10. As built
+
+What is otherwise than above, from the first pull request on:
+
+- **Off at first**: see section 8.
+- "Others are dictating" is a refusal (503) while nobody has a place. After the recording has arrived the JSON says only `slow` or `gone`.
+- The example file builds the container from `stt-container/`, until an image with these changes is published. It sets `WHISPER_PINNED`: only the models of this version, by their revision, with the hash of each file compared.
+- `GET /api/me/voice` also gives the languages. The rules have no number of their version in the table: the API gives a hash of what was seen, as for limits.
+- The button is **Try again** after a failure, with **Discard** beside it, and says **Writing down…** meanwhile. Closing the box ends a recording and uses it. What is typed after the end of the recording stands after the spoken text. What arrives while a message is being sent waits until that is out.
+- A blank is also put after the text, if a letter follows.
+- Silence is where no sample is louder than 0.003 of the largest. The container listens for a voice in the rest.
+
+## 11. What was not tried
 
 | What | The smallest trial | Needs |
 |---|---|---|

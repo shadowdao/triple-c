@@ -153,6 +153,7 @@ Setting both is an error, and an empty value counts as unset.
 | `TCW_EXTENSION_FIREFOX_URL` | empty | The same for Firefox. It may be the signed `.xpi` itself. |
 | `TCW_PUSH_HOSTS` | empty | Up to 4 more names of hosts, separated by commas, that [notifications](#an-app-and-notifications) may be sent to, for browsers with a push service of their own. |
 | `TCW_PORTS_DOMAIN` | empty | The name, such as `triple-c.example.com`, below which programs that listen on ports of systems get [addresses of their own](#web-ports). It needs a DNS name, a certificate, a rule in the proxy and more memory: see [Set up web ports](#set-up-web-ports) first. With it set, each name that a port could have (26 random characters, one level below) is one for ports, and the service answers 404 at all others below it, but for the public URL's, and `/connect` and `/mcp` for systems. |
+| `TCW_DICTATION_URL` | empty | Where the container is that writes down what people say, such as `http://stt:9876`: see [Dictation](#dictation). `http` only for an address of a private network. Without it nobody can dictate. |
 
 At least one of `TCW_ADMIN_GROUP` and `TCW_ADMIN_SUBJECT` must be set. Without
 `TCW_ALLOWED_GROUP` or `TCW_ALLOW_ALL_USERS=true`, only admins can sign in. **An allowed group
@@ -737,7 +738,7 @@ all, without showing them. Ask the team first: its members can export them.
 rest, stop the service, and in the database run
 `DROP TABLE note_versions, notes, terminal_credentials; DELETE FROM _sqlx_migrations WHERE version = 19;`. Then
 all notes are lost, so let people export them first. That works only while no later migration was applied: take
-back those of [Bedrock and snapshots](#backups), 22 and 21, and then that of [web ports](#web-ports), 20, first.
+back all that came after it first, in the order under "To go back to an older version" in [Backups](#backups).
 
 ### Block a user
 
@@ -785,7 +786,7 @@ are refused as `forbidden`. At the end, `unset TCW_COOKIE` and sign out on the p
 
 ### The page for admins
 
-Admins have a link **Admin** at the top of the page, which leads to `/admin`. It has eight parts:
+Admins have a link **Admin** at the top of the page, which leads to `/admin`. It has nine parts:
 
 - **Platforms**: how each is set up and used, whether Proxmox answers, what the last check found, and
   what needs a look. Platforms and their sizes are added, changed and deleted here.
@@ -796,6 +797,7 @@ Admins have a link **Admin** at the top of the page, which leads to `/admin`. It
 - **Settings**: how [Claude Code works](#settings-for-claude-code) in everybody's terminals, by default or enforced.
 - **Memory**: how many [notes](#shared-memory) each team has, and all people together, but not what they say.
   All notes of a team can be deleted here, which its own deletion needs.
+- **Voice**: whether the container for [dictation](#dictation) answers, with which model, and who may dictate.
 - **All systems**: whose they are and what they do, with *Stop*, *Delete* and *Forget*.
 - **API tokens**: those of [programs](#api-tokens-for-programs), with who made each, what it may do, its last
   use and how long it works, which is marked when it is less than 14 days. They are made and revoked here.
@@ -1333,17 +1335,27 @@ hostile one can make it hold as much as it allows. What it allows is bounded for
 | Requests to [ports](#web-ports), with those that wait for a stream | 200 | 240 KiB: a connection as above, and 64 for its head | 47 MiB |
 | Streams to programs on ports | 64 | 1408 KiB: 960 for the stream, 448 for its WebSocket, its pipes, both sides of HTTP and the head of the answer | 88 MiB |
 | What is remembered of who may see ports | 200 cookies, and wrong ones | 11 KiB, with the names of 64 other cookies | 4 MiB |
-| Reserve for fragmentation | | a quarter of all the above | 365 MiB |
+| [Dictation](#dictation): recordings on their way to its container, or being written down there | 4 | 1024 KiB: pieces of 64 on their way, what waits for its socket, and the text. The recording is nowhere whole | 4 MiB |
+| Reserve for fragmentation | | a quarter of all the above | 366 MiB |
 | What the kernel holds for the connections of systems, attached terminals, push services, AWS, requests to ports and all others | 1048 | 320 KiB: 192 to send, 128 received | 328 MiB |
+| What it holds of recordings for the container of dictation | 4 | 4096 KiB: a whole one, if the container does not read | 16 MiB |
 | Answers to other requests | 128 | 512 KiB, an estimate. A list of secrets can be larger, and is read and sent in parts. For the few that need access to AWS first, asking for it is in this | 64 MiB |
 | The program itself and its jobs | | an estimate | 64 MiB |
-| **All** | | | **2283 MiB** |
+| **All** | | | **2304 MiB** |
 
-That is below the 2304 MiB to which `compose.example.yml` limits the service. **236 MiB of it are for
-[ports](#web-ports)**: without `TCW_PORTS_DOMAIN` nothing takes them, and `mem_limit: 2g`, which the example
-had before, is still enough. Raise it to `2304m` before you set that variable: the service does not look
-whether you have. It does not compile with
+That is below the 2560 MiB to which `compose.example.yml` limits the service. **236 MiB of it are for
+[ports](#web-ports), and 21 MiB for [dictation](#dictation)**: without `TCW_PORTS_DOMAIN` and `TCW_DICTATION_URL` nothing takes
+them, and `mem_limit: 2g`, which the example had before, is still enough. Raise it to `2560m` before you set one of them: the
+service does not look whether you have. It does not compile with
 bounds that add up to more: they are in `server/src/memory.rs` and `server/src/hub.rs`.
+
+**The limit is a ceiling, not what the service takes.** That grows with what is open at the same time, and for a few people it is a
+small part of it. So the machine needs not have all of it free, but what it has decides what else can run there:
+
+- **With 4 GB** it carries the service, its database and the container of [dictation](#dictation) with the model `small`, which takes 1.1 GB
+  at most, or `base`. Together their limits are more than the machine has: if the service ever came near its own while people dictate, the
+  kernel would end one of the programs, which can be the database. `turbo` needs a larger machine.
+- **With less than 4 GB** leave dictation off.
 
 - **Fragmentation** is memory that is free but cannot be used again or given back, because something
   small next to it is still in use. A quarter is a reserve, not a bound: in a model of the worst case,
@@ -1399,7 +1411,7 @@ takes 50 ms, and 1 MiB where it takes 100.
 
 If the service reaches its limit all the same, it is ended and started again: people are attached
 again by themselves, and nothing in the terminals is lost. If you made your `compose.yml` before that
-limit was in the example, add `mem_limit: 2304m` to `web`, or `2g` without `TCW_PORTS_DOMAIN`.
+limit was in the example, add `mem_limit: 2560m` to `web`, or `2g` without `TCW_PORTS_DOMAIN` and `TCW_DICTATION_URL`.
 
 ### Write to Claude in a box
 
@@ -1439,8 +1451,81 @@ as "a message was not sent to a terminal", without their text.
 **Going back to a version without the box** needs the [backup](#backups) from before the update. To keep the rest, stop
 the service, and in the database run
 `DROP TABLE preferences; DELETE FROM _sqlx_migrations WHERE description = 'preferences';`. Then it is lost who
-had the box open, and nothing else. That works only while no later migration was applied, and no version without
-the box knows [Bedrock and snapshots](#backups): take back their migrations too, in that order.
+had the box open, and nothing else. No version without the box knows
+[dictation](#dictation), or [Bedrock or snapshots](#backups): take back their migrations first, in this order.
+
+### Dictation
+
+**Dictate**, in the [box under a terminal](#write-to-claude-in-a-box), writes down what you say. Press it and speak, and press **Stop**: the
+text stands in the box, where the cursor is. **It is never sent by itself**: read it, correct it, and press Send. No word is a command.
+
+- **Ctrl+.** in the box begins and stops too, and Ctrl+Shift+. from the terminal. **Esc** throws the recording away.
+- A recording has 2 minutes at most. It is sent when you have stopped. If that fails it stays in the tab, for **Try again**.
+- **Language**: "As spoken" finds out by itself. Naming yours helps with short sentences. It is remembered for you.
+- The browser asks whether the page may use the microphone. It is off as soon as the recording ends. Browsers allow it only
+  on pages with `https`, or on `localhost`.
+- **No sound leaves your installation, and none is kept**: neither the recording nor its text is in the database, a file or a log. The
+  container has each recording in memory while it works. Once the text is in the box, the same is true for it as for all that you write there.
+
+It is made by [faster-whisper](https://github.com/SYSTRAN/faster-whisper), in a container of your own: the one that the desktop app uses
+too. There is no key and no bill.
+
+**Set it up:**
+
+1. Copy `compose.voice.example.yml` to `compose.voice.yml`, and add it in `.env`: `COMPOSE_FILE=compose.yml:compose.voice.yml`, or
+   after the other files that stand there.
+2. In your `compose.yml`, `mem_limit` of `web` has to be `2560m`: see "Memory" under [Terminals](#terminals), also for what a machine
+   with 4 GB can carry. With less, leave dictation off.
+3. Run `docker compose up -d --build`. **This fetches the model** from Hugging Face into the image, half a gigabyte for `small`: a
+   minute or much longer. The container itself fetches nothing, and starts in seconds.
+4. **Allow it.** At first nobody can dictate. On `/admin`, under **Voice**, an admin allows it for everybody, or first for one group.
+   What is set for a group counts for its members instead of what is set for everybody. If somebody is in several groups that
+   have a rule, off wins. It is asked for each recording. Changes are in the activity log; dictating is not.
+
+**Which model** is chosen with `TCW_WHISPER_MODEL` in `.env`. After a change run `docker compose up -d --build` again. Measured on
+a fast, busy machine, with recordings of people who read aloud; a small server can take twice as long or more:
+
+| Model | 12 s of speech, 1 processor | 2 minutes, 1 processor | 2 minutes, 2 processors | Memory at most | To fetch |
+|---|---|---|---|---|---|
+| `base` | 2 s | 15 s | 5 s | 0.5 GB | 0.15 GB |
+| `small` | 5 to 7 s | 29 s | 24 s | 1.1 GB | 0.5 GB |
+| `turbo` | 12 to 13 s | 57 s | 38 s | 1.7 GB | 1.6 GB |
+
+- `small` is the default. All know about 99 languages. For other languages than English `turbo` makes fewer errors, and
+  needs `mem_limit: 3g`. `base` is quick, and often wrong.
+- It uses one processor. `TCW_DICTATION_CPUS=2` in `.env` gives it more: a whole number, and not more than the machine has, or Docker does
+  not start it. While others want the processors, such as the terminals, they come first, and dictation takes longer.
+- The container works on one recording at a time. Up to 4 people can be there at once and 8 more wait, each for 30 seconds
+  at most: whoever gets no place reads that others are dictating. All of it may take 115 seconds: whoever is over that reads that
+  it took too long, and can try again. If that happens to somebody who is alone, take a smaller model or more processors.
+- Noise and many voices at once can give text that nobody said, often a few words again and again. **Nothing is left out**, since a list of similar
+  orders looks the same to the program. The page says when that may have happened. After the same word said many times the program can also stick to it and miss what comes next: the page says the
+  same then. Nothing is sent by itself, so read it, and delete or add what is wrong.
+  When somebody leaves, the work for them ends within half a minute of sound, and no work goes on for much longer than 2 minutes.
+- `WHISPER_PINNED` in the file takes only the models that this version was made with, and compares their files. If one is another, the container
+  does not start, and its log says which.
+
+**Who reaches the container can use it**: it has no password. In the example that is the service, and the machine that Docker
+runs on; not the database, and no other machine. It can stand elsewhere, with `TCW_DICTATION_URL` in the environment of `web`: then recordings go there
+unencrypted unless it has `https`, and a firewall has to let only the service through.
+
+**It has no way to the internet**: `internal: true` under `voice` in the file takes it away. Without that, onnxruntime, the part that looks
+for speech, would tell Microsoft that it is used, though nothing of what was said. This version switches that off in the image too. **Images from
+before it do not**: if you run one elsewhere, set `ORT_DISABLE_TELEMETRY=1` in its environment, or build it again. The desktop app does
+not use that part.
+
+**A proxy must not collect the answer.** It begins when the recording has arrived, and has a blank every 15 seconds until the text is there. nginx does as
+the service asks it. For another one, switch buffering of answers off for `/api/voice/transcriptions`, and let it take a request of
+4 MB.
+
+**Switch it off** on `/admin` at once, or for good by taking the file out of `COMPOSE_FILE` and running
+`docker compose up -d --remove-orphans`.
+
+**Going back to a version without dictation** needs the [backup](#backups) from before the update. To keep the rest, stop
+the service, and in the database run
+`DROP TABLE voice_rules; ALTER TABLE preferences DROP COLUMN dictation_language; DELETE FROM _sqlx_migrations WHERE description = 'dictation';`.
+Then it is lost who may dictate and which language each has chosen, and nothing else. That works only while no later version has changed the
+database. [Bedrock and snapshots](#backups) and the box stay: the version before dictation has them.
 
 ### How the Claude terminals are doing
 
@@ -1693,7 +1778,7 @@ why. `POST` there with `{"port": 3000}` gives one, and
 rest, stop the service, and in the database run
 `DROP TABLE port_sessions, port_codes, ports; DELETE FROM _sqlx_migrations WHERE version = 20;`. Then all
 addresses are lost, and nothing else. That works only while no later migration was applied: take back those of
-[Bedrock and snapshots](#backups) and of the [writing box](#write-to-claude-in-a-box) first.
+[dictation](#dictation), of [Bedrock and snapshots](#backups) and of the [writing box](#write-to-claude-in-a-box) first, in this order.
 
 ## Rebuild a system
 
@@ -2431,7 +2516,7 @@ In this order: until the last step, nothing changes for anybody.
    for each address has to allow some hundreds in a few seconds, and 18 at the same time for each person. The firewall
    of the network needs nothing new: ports come over the same way as the service.
 
-5. **More memory.** In your `compose.yml`, set `mem_limit: 2304m` for `web`, if it says `2g`. If it has no
+5. **More memory.** In your `compose.yml`, set `mem_limit: 2560m` for `web`, if it says less. If it has no
    `mem_limit`, add it. And if you made that file before there were web ports, add this line to `environment`
    there, or the setting never reaches the service:
 
@@ -2506,7 +2591,7 @@ allow them.
    name any more, and would answer with its own pages there. Nobody is signed in at them.
 2. Empty `TCW_PORTS_DOMAIN` in `.env`, and run `docker compose up -d`. "Ports" is gone from the pages. What was open
    ends with the restart, and links to it lead nowhere.
-3. `mem_limit` can go back to `2g`.
+3. `mem_limit` can go back to `2g`, unless you have [dictation](#dictation).
 
 The service still remembers the addresses. If you set the same name again, they are the same as before; with
 another name they are the same below that one, and the old links stay dead. People remove those they do not want
@@ -2587,8 +2672,12 @@ line get the older source and run `docker compose up -d --build`. The older imag
 it does not start on a database that the newer version has changed. What was saved since the backup is
 lost. The newer version can be started on the restored database at any time, and changes it again.
 
+**If you go back by more than one of the ways in this file**, take the newest first: dictation, Bedrock,
+snapshots, the box, web ports, shared memory, settings. The numbers of their migrations are not in that order. Each older version starts only
+once all that it does not know is taken back.
+
 **To go back to the version from before Bedrock**, no backup is needed, as long as no later version has changed the
-database. Backends on Amazon Bedrock are lost with their keys, and systems that had one say that it is gone. Stop the
+database, or what it changed is taken back, as [for dictation](#dictation). Backends on Amazon Bedrock are lost with their keys, and systems that had one say that it is gone. Stop the
 service (`docker compose stop web`), and save this as `before-bedrock.sql`:
 
 ```sql
@@ -2611,10 +2700,10 @@ docker compose exec -T db psql -v ON_ERROR_STOP=1 -U tcw -d tcw < before-bedrock
 
 Then get the older source and run `docker compose up -d --build`.
 
-**To go back to the version from before snapshots**, no backup is needed, as long as no later version than
-the one with Bedrock has changed the database. If Bedrock is there, do the steps above first, up to the
-start of that version. Then delete all snapshots on the page, and wait until that is done: the older version
-cannot, and does not rebuild systems that have some. Then stop the service (`docker compose stop web`), and
+**To go back to the version from before snapshots**, no backup is needed, as long as no later version has
+changed the database, or what it changed is taken back. If [dictation](#dictation) or Bedrock is there, do the steps for them
+first, in this order, up to the start of the version from before Bedrock. Then delete all
+snapshots on the page, and wait until that is done: the older version cannot, and does not rebuild systems that have some. Then stop the service (`docker compose stop web`), and
 save this as `before-snapshots.sql`:
 
 ```sql
@@ -2734,9 +2823,9 @@ The pages are plain files in `server/static/`, with no build step. `app.css` has
 them, as custom properties that share their names with the desktop app's. `shell.js` is for the top of
 every page for signed-in users; a new part of the service gets a link in that page's `<nav>`.
 `/terminal` has some more, which share their names: `terminal.js` attaches to terminals, `systems.js`
-has the list of systems, `agents.js` the overview of agents above it, `device.js` notifications in this browser, `manage.js` has the form for a new one and the settings of one, `memory.js` the notes, and
+has the list of systems, `agents.js` the overview of agents above it, `device.js` notifications in this browser, `manage.js` has the form for a new one and the settings of one, `memory.js` the notes, `write.js` the box under a terminal, `dictate.js` what speaks into it, with `capture.js` beside the page where the sound is, and
 `sign-in.js` finishes sign-ins. `/finish` uses that too; its `finish.js` runs before all else, to take
-the address out of the page's. `/extension/privacy` has the text of `extension/STORES.md`, which a test compares. `/admin` has `admin.js`, and uses the helpers of `terminal.js`,
+the address out of the page's. `/extension/privacy` has the text of `extension/STORES.md`, which a test compares. `/admin` has `admin.js` and `voice-admin.js`, and uses the helpers of `terminal.js`,
 `manage.js` and `memory.js`, so it has every element that `terminal.js` looks for when it starts.
 
 Another page can lie in front of one of these and be gone at the first click of a double click, so that

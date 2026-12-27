@@ -23,6 +23,7 @@ pub mod client_address;
 pub mod config;
 pub mod crypto;
 pub mod db;
+pub mod dictation;
 pub mod error;
 pub mod finishing;
 pub mod git_access;
@@ -53,6 +54,7 @@ pub mod systems;
 pub mod teams;
 pub mod terminals;
 pub mod users;
+pub mod voice;
 
 /// How long a request's body may take to arrive.
 const BODY_TIMEOUT: Duration = Duration::from_secs(30);
@@ -135,6 +137,8 @@ pub struct AppState {
     pub aws_limit: Arc<routes::AwsLimit>,
     /// Tells people of it on their devices.
     pub push: Arc<push::Push>,
+    /// The speech container, if there is one.
+    pub dictation: Option<Arc<dictation::Dictation>>,
     /// Cancelled when the service stops. Every WebSocket must then close with
     /// 1001.
     pub stopping: CancellationToken,
@@ -147,6 +151,9 @@ impl AppState {
     pub fn new(pool: PgPool, config: config::Config) -> Result<AppState> {
         let sealer = Arc::new(crypto::Sealer::new(&config.master_key));
         let push = Arc::new(push::Push::new(config.push_hosts.clone())?);
+        let dictation = config.dictation_url.as_ref();
+        let dictation = dictation.map(|url| dictation::Dictation::new(url, Default::default()));
+        let dictation = dictation.transpose()?.map(Arc::new);
         let sts = Arc::new(aws::Sts::new(config.ecs_path.clone(), None)?);
         Ok(AppState {
             secrets: secrets::DbSecretStore::new(pool.clone(), sealer.clone()),
@@ -188,6 +195,7 @@ impl AppState {
             sessions: Arc::default(),
             aws_limit: Arc::default(),
             push,
+            dictation,
             stopping: CancellationToken::new(),
             sockets: TaskTracker::new(),
         })
