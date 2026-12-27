@@ -3911,7 +3911,7 @@ const TESTS = {
     await isWithin(page, "the form of a backend that a rule names");
     for (const title of ["Model", "Smaller model (optional)"]) {
       check(!(await field(page, title).isEditable()), `${title} can be changed`);
-      await says(field(page, title), why);
+      await says(field(page, title), "Only an administrator can change it while a rule names this backend.");
     }
     check(!(await field(page, "Key").isVisible()), "a key can be entered");
     await field(page, "Name").fill("Ours");

@@ -31,6 +31,7 @@ const NO_OWN_LOGIN =
   "An administrator does not allow Claude with a login of your own. Claude Code opens with it only if Triple-C gives it a key.";
 const IS_IN_A_RULE =
   "A rule of an administrator names this backend. As long as it does, only an administrator can change more than its name.";
+const IS_FIXED = "Only an administrator can change it while a rule names this backend.";
 // Said before it is removed. The page for administrators says which rules.
 const isNamed = ({ is_in_a_rule }) =>
   is_in_a_rule ? "A rule of an administrator names it. Whoever it is for may have nothing left then to open Claude Code with." : "";
@@ -366,7 +367,7 @@ function addBackendFields(part, backend, { isShared, isCloudOnly }, me) {
     { maxLength: MOST_IN_A_MODEL, required: false },
   );
   for (const input of [model, small]) input.readOnly = isFixed;
-  if (isFixed) putHint(small, IS_IN_A_RULE);
+  if (isFixed) putHint(small, IS_FIXED);
   const ofKey = added(part, "div", "", "fields");
   const key = addBackendInput(ofKey, "Key", "", "", { required: false });
   hideWhatIsIn(key);
@@ -397,7 +398,7 @@ function addBackendFields(part, backend, { isShared, isCloudOnly }, me) {
     const onlyNew = "A change reaches only terminals that are opened after it.";
     reaches.hidden = !backend;
     putText(reaches, isBedrock && isBedrockNow ? `${FOR_AN_HOUR} if the region or a model changes.` : onlyNew);
-    putHint(model, isFixed ? IS_IN_A_RULE : isBedrock ? HINT_OF_BEDROCK_MODEL : HINT_OF_MODEL);
+    putHint(model, isFixed ? IS_FIXED : isBedrock ? HINT_OF_BEDROCK_MODEL : HINT_OF_MODEL);
     for (const one of [help, placeOfRegion, ofBedrock]) one.hidden = !isBedrock;
     ofKey.hidden = isBedrock || isFixed;
     bedrock?.show(isBedrock);
