@@ -1245,7 +1245,7 @@ hostile one can make it hold as much as it allows. What it allows is bounded for
 | What it holds of recordings for the container of dictation | 4 | 4096 KiB: a whole one, if the container does not read | 16 MiB |
 | Answers to other requests | 128 | 512 KiB, an estimate. A list of secrets can be larger, and is read and sent in parts | 64 MiB |
 | The program itself and its jobs | | an estimate | 64 MiB |
-| **All** | | | **2308 MiB** |
+| **All** | | | **2309 MiB** |
 
 That is below the 2560 MiB to which `compose.example.yml` limits the service. **236 MiB of it are for
 [ports](#web-ports), and 27 MiB for [dictation](#dictation) and [voice services](#voices-of-elevenlabs)**: without `TCW_PORTS_DOMAIN`, `TCW_DICTATION_URL`
