@@ -35,41 +35,63 @@ is_page() {
     case $1 in [Hh][Tt][Tt][Pp]://?* | [Hh][Tt][Tt][Pp][Ss]://?*) ;; *) return 1 ;; esac
 }
 
-# Hands $1 to the page at the terminal $2 of the tmux server at $3.
+# "https://docs.example@evil.example/" leads to the second. A browser reads a \ as a /, and
+# any number of them as two.
+has_user() {
+    local rest=${1#*:}
+    rest=${rest#"${rest%%[!/\\]*}"}
+    case ${rest%%[/\\?#]*} in *@*) ;; *) return 1 ;; esac
+}
+
+# Whatever is started here ends in bounded time, also if it does not want to.
+soon() { timeout -k 1 2 "$@"; }
+
+# Hands the sequences $1 to the page at the terminal $2 of the tmux server at $3.
 tell() {
+    local is_told
     # In one piece: between two, tmux could draw. Bash writes several, and not every dd can
     # write to a terminal.
-    printf '\033]7777;open;%s;end\a' "$1" | timeout 2 perl -e '
+    printf '%s' "$1" | soon perl -e '
         use Fcntl;
         local $/;
         my $all = <STDIN>;
         sysopen(my $page, $ARGV[0], O_WRONLY | O_NOCTTY) or exit 1;
         exit((syswrite($page, $all) // 0) != length $all);
-    ' "$2" || return
-    # It may have come between two halves of what tmux was drawing.
-    timeout 2 tmux -S "$3" refresh-client -t "$2" < /dev/null
-    return 0
+    ' "$2"
+    is_told=$?
+    # It may have come between two halves of what tmux was drawing. If it was cut off, the page
+    # takes what comes next for the rest of it.
+    soon tmux -S "$3" refresh-client -t "$2" < /dev/null
+    return "$is_told"
 }
 
-# Fails if no page was reached. Only a terminal of the service's has one.
+# Hands over all of them at once. Fails if no page was reached. Only a terminal of the
+# service's has one.
 hand_over() {
-    local socket=${TMUX-} tty encoded reached=1
+    local socket=${TMUX-} tty target encoded all='' reached=1
+    [ "$#" != 0 ] || return
     socket=${socket%,*,*}
     case ${socket##*/} in triple-c-*) ;; *) return 1 ;; esac
-    encoded=$(printf '%s' "$1" | base64 -w 0) || return
+    for target in "$@"; do
+        encoded=$(printf '%s' "$target" | base64 -w 0) || return
+        all+=$'\033]7777;open;'$encoded$';end\a'
+    done
     # All at once, since a page that takes nothing any more costs each its time.
     local each=()
-    while read -r tty; do
+    # A tmux server that hangs has the other end of this too, and keeps it when its client has
+    # ended. So waiting for the end of it needs a bound of its own.
+    while read -r -t 4 tty; do
         [ -c "$tty" ] || continue
-        tell "$encoded" "$tty" "$socket" &
+        tell "$all" "$tty" "$socket" &
         each+=("$!")
-    done < <(timeout 2 tmux -S "$socket" list-clients -F '#{client_tty}')
+    done < <(soon tmux -S "$socket" list-clients -F '#{client_tty}')
     local one
     for one in "${each[@]}"; do
         wait "$one" && reached=0
     done
     return "$reached"
-} 2> /dev/null
+# Nor may it keep what this writes to: whoever started this may read that to its end.
+} > /dev/null 2>&1
 
 targets=()
 for argument in "$@"; do
@@ -92,16 +114,22 @@ if [ "${#targets[@]}" -gt "$MOST_TARGETS" ]; then
     exit 4
 fi
 code=0
+pages=()
 for target in "${targets[@]}"; do
     if ! is_page "$target"; then
         note "only addresses with http:// or https:// can be opened"
         code=4
-    elif hand_over "$target"; then
-        note "the Triple-C page of this terminal offers to open this:"
-        printf '%s\n' "$target" >&2
+    elif has_user "$target"; then
+        note "an address with a user name or a password in it is not offered"
+        code=4
     else
-        note "nobody has this terminal open in Triple-C. Open this yourself:"
-        printf '%s\n' "$target" >&2
+        pages+=("$target")
     fi
+done
+said="nobody has this terminal open in Triple-C. Open this yourself:"
+hand_over "${pages[@]}" && said="the Triple-C page of this terminal offers to open this:"
+for page in "${pages[@]}"; do
+    note "$said"
+    printf '%s\n' "$page" >&2
 done
 exit "$code"

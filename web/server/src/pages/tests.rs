@@ -176,6 +176,11 @@ fn only_pages_are_handed_over() {
         "javascript:alert(1)",
         "/workspace/a.html",
         "https://",
+        "https://ann@example.com/",
+        "https://ann:s3cret@example.com/",
+        "https:///ann@example.com/",
+        "https:\\\\ann@example.com",
+        "HTTPS://@example.com?a",
         "https://example.com/a b",
         "https://example.com/\u{1b}]0;x\u{7}",
         "https://example.com/\nhttps://evil.example",
@@ -202,4 +207,69 @@ fn a_real_browser_wins_where_it_can_be_seen() {
         assert_eq!(said(&done), format!("firefox {page}\n"));
     }
     assert!(said(&machine.open(&[page], &[])).contains("yourself"));
+}
+
+#[test]
+fn an_address_with_a_user_name_is_said_not_to_be_offered() {
+    let machine = Machine::new();
+    let done = machine.open(&["https://ann:s3cret@example.com/"], &[]);
+    let said = said(&done);
+    assert!(said.contains("with a user name or a password"), "{said}");
+    // These have none.
+    for page in [
+        "https://example.com/@ann",
+        "https://example.com?to=ann@example.com",
+        "https://example.com#@ann",
+        "https://example.com\\@ann",
+    ] {
+        assert_eq!(machine.open(&[page], &[]).status.code(), Some(0), "{page}");
+    }
+}
+
+/// A server that is stopped keeps what its client has handed to it, so the end of
+/// the client is not the end of what it writes. And it may not end when told to.
+const HANGS: &str = "trap '' TERM; sleep 40 & echo $! >> \"$0.left\"; sleep 40";
+
+#[test]
+fn a_tmux_that_hangs_holds_nobody_up() {
+    // When it is asked who is there, and when it is to draw again.
+    let cases = [
+        (HANGS.to_string(), "Open this yourself"),
+        (
+            format!("case \"$*\" in *list-clients*) echo /dev/null; exit ;; esac\n{HANGS}"),
+            "offers to open this",
+        ),
+    ];
+    for (script, wanted) in cases {
+        let machine = Machine::new();
+        machine.program("bin/tmux", &format!("#!/bin/sh\n{script}\n"));
+        let began = std::time::Instant::now();
+        let env = [("TMUX", "/tmp/tmux-1000/triple-c-1,12,0")];
+        // Each costs no time of its own. All that it writes is read, to the end.
+        let done = machine.open(&["https://example.com/"; 8], &env);
+        let took = began.elapsed();
+        // They have ended by themselves if this fails.
+        for left in machine.read("bin/tmux.left").lines() {
+            let _ = Command::new("kill").arg(left).status();
+        }
+        assert!(took < std::time::Duration::from_secs(20), "{took:?}");
+        assert_eq!(done.status.code(), Some(0));
+        assert_eq!(said(&done).matches(wanted).count(), 8, "{done:?}");
+    }
+}
+
+#[test]
+fn a_page_that_got_only_a_part_is_drawn_anew() {
+    let machine = Machine::new();
+    let asked = machine.path("asked");
+    let tmux = format!(
+        "#!/bin/sh\necho \"$*\" >> {}\ncase \"$*\" in *list-clients*) echo /dev/full ;; esac\n",
+        asked.display()
+    );
+    machine.program("bin/tmux", &tmux);
+    let env = [("TMUX", "/tmp/tmux-1000/triple-c-1,12,0")];
+    let done = machine.open(&["https://example.com/"], &env);
+    assert!(said(&done).contains("Open this yourself"));
+    let asked = machine.read("asked");
+    assert!(asked.contains("refresh-client -t /dev/full"), "{asked}");
 }
