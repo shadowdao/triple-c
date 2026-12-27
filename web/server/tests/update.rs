@@ -372,6 +372,27 @@ async fn a_restart_that_does_not_come() {
     site.finish().await;
 }
 
+/// Somebody has changed its disks, so it is not started. That is no reason to say that the
+/// update is over: once it is as it was, it goes on.
+#[tokio::test]
+async fn it_does_not_fail_before_it_is_over() {
+    let (site, system) = site().await;
+    plays(&site, &[INSTALLING]);
+    asks_to_update(&site, system).await;
+    let worker = site.worker();
+    until_waits_for(&site, system, "wait", "the installation").await;
+    site.proxmox.set_pending(FIRST, "scsi1", "local:other");
+    passes(&site, system, 91).await;
+    let reason = common::managed::until_it_waits(&site, system, "back").await;
+    assert!(reason.contains("disks are not those"), "{reason}");
+    assert_eq!(switched(&site).1, 0);
+    site.proxmox.unset_pending(FIRST, "scsi1");
+    goes_to(&site, Stage::Ended("ok", Some(0)));
+    assert_eq!(ended(site.pool(), system).await, done());
+    worker.stop().await;
+    site.finish().await;
+}
+
 /// Proxmox is gone for good, and the system must be deletable some day.
 #[tokio::test]
 async fn it_does_not_try_for_ever() {
@@ -443,12 +464,15 @@ async fn a_run_that_never_arrives_is_called_off() {
     let (site, system) = site().await;
     let never = [("run", Trouble::Code(125)); 5];
     site.setup.fake.tmux().kit.trouble.extend(never);
+    // Whoever does not answer has not called it off.
+    let silent = ("cancel", Trouble::Code(125));
+    site.setup.fake.tmux().kit.trouble.push_back(silent);
     let reason = failed(updated(&site, system).await);
     assert_eq!(reason, Failure::NotBegun.sentence());
     {
         let tmux = site.setup.fake.tmux();
         let asked = (tmux.kit.count("run"), tmux.kit.count("cancel"));
-        assert_eq!((asked, tmux.kit.installed), ((5, 1), 0));
+        assert_eq!((asked, tmux.kit.installed), ((5, 2), 0));
         // Each time it was the same one.
         let mut ids: Vec<&String> = Vec::new();
         ids.extend(tmux.kit.asked.iter().filter_map(|call| call.get(1)));
@@ -503,6 +527,9 @@ async fn one_that_downloads_for_ever_is_given_up() {
     asks_to_update(&site, system).await;
     let worker = site.worker();
     until_waits_for(&site, system, "prepare", "the download").await;
+    // Nobody notices it, and Ann goes on working.
+    assert_eq!(page(&site, system).await["job"]["step"], "downloading");
+    assert_eq!(site.shown(system).await["state"], "running");
     passes(&site, system, 20).await;
     let reason = failed(ended(site.pool(), system).await);
     worker.stop().await;
@@ -510,10 +537,27 @@ async fn one_that_downloads_for_ever_is_given_up() {
     site.finish().await;
 }
 
+/// The service was stopped right after it had sent it.
+#[tokio::test]
+async fn a_run_that_has_arrived_is_not_sent_again() {
+    let (site, system) = site().await;
+    plays(&site, &[INSTALLING]);
+    asks_to_update(&site, system).await;
+    let worker = site.worker();
+    until_waits_for(&site, system, "wait", "the installation").await;
+    worker.stop().await;
+    common::cases::go_to(&site, "forward", "run").await;
+    goes_to(&site, Stage::Ended("ok", Some(0)));
+    assert_eq!(to_the_end(&site, system).await, done());
+    assert_eq!(site.setup.fake.tmux().kit.count("run"), 1);
+    site.finish().await;
+}
+
 /// The database was put back to before the job, and the kit goes on.
 #[tokio::test]
 async fn a_run_that_nobody_knows_is_waited_for() {
     let (site, system) = site().await;
+    plays(&site, &[INSTALLING]);
     let id = Uuid::new_v4().to_string();
     let boot = site.setup.fake.tmux().kit.boot.to_string();
     {
@@ -525,7 +569,15 @@ async fn a_run_that_nobody_knows_is_waited_for() {
         let env = [format!("KIT={}", triple_c_web::updates::kit())];
         kit.exec(&run, &env).unwrap();
     }
-    assert_eq!(updated(&site, system).await, done());
+    site.setup.fake.add(Uuid::new_v4());
+    asks_to_update(&site, system).await;
+    let worker = site.worker();
+    until_waits_for(&site, system, "wait", "the installation").await;
+    // It may start the VM anew. That ends them soon enough.
+    assert_eq!(site.setup.fake.tmux().sessions.len(), 1);
+    goes_to(&site, Stage::Ended("ok", Some(0)));
+    assert_eq!(ended(site.pool(), system).await, done());
+    worker.stop().await;
     {
         let tmux = site.setup.fake.tmux();
         assert_eq!((tmux.kit.count("run"), tmux.kit.installed), (1, 1));
@@ -585,12 +637,15 @@ async fn the_job_looks_again() {
             "blocked",
         ),
         ("UPDATE credentials SET state = 'revoked'", "not connected"),
+        ("SELECT 1", "is off"),
     ] {
         let (site, system) = site().await;
         asks_to_update(&site, system).await;
         run(&site, change).await;
-        if text == "not connected" {
-            site.state().hub.disconnect_system(system);
+        match text {
+            "not connected" => site.state().hub.disconnect_system(system),
+            "is off" => site.proxmox.power_off(FIRST),
+            _ => {}
         }
         let reason = failed(to_the_end(&site, system).await);
         assert!(reason.contains(text), "{reason}");

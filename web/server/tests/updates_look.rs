@@ -230,6 +230,40 @@ async fn an_answer_that_cannot_be_read_is_asked_again() {
     site.finish().await;
 }
 
+/// What it says may be of before that, such as a rebuild.
+#[tokio::test]
+async fn what_is_said_beside_a_job_is_not_kept() {
+    let (site, system) = site().await;
+    {
+        let kit = &mut site.setup.fake.tmux().kit;
+        kit.facts["vm"]["lists_at"] = serde_json::Value::Null;
+        kit.prepare_takes = usize::MAX;
+    }
+    let does = async {
+        until(|| site.setup.fake.tmux().kit.count("state") > 0).await;
+        // A job that has come and gone meanwhile.
+        run(
+            &site,
+            "INSERT INTO jobs (id, system_id, system_label, kind, data, actor_label)
+             SELECT gen_random_uuid(), system_id, 'box', 'snapshot', '{}', 'a' FROM machines",
+        )
+        .await;
+        run(
+            &site,
+            "UPDATE jobs SET state = 'done', finished_at = clock_timestamp()
+             WHERE state = 'waiting'",
+        )
+        .await;
+        let kit = &mut site.setup.fake.tmux().kit;
+        kit.waits(7);
+        kit.preparing = 1;
+    };
+    let (looked, ()) = tokio::join!(look::once(site.state()), does);
+    looked.unwrap();
+    assert_eq!(waiting(&known(&site, system).await), Some(1));
+    site.finish().await;
+}
+
 /// Its disks may be of two moments, or it is busy, or it is nobody's to ask.
 #[tokio::test]
 async fn some_systems_are_not_asked() {

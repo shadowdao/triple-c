@@ -263,7 +263,7 @@ impl Kit {
             self.boot = Uuid::new_v4();
             self.started = Instant::now();
         }
-        if matches!(stage, Stage::Ended("ok" | "source", Some(0))) {
+        if matches!(stage, Stage::Ended("ok" | "source" | "no_restart", Some(0))) {
             self.waits(0);
         }
     }
