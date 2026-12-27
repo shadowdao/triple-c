@@ -132,13 +132,11 @@ impl Since {
     }
 }
 
-/// Notes a rollback that has the VM locked, though this job's own is over. Says whether one has.
-fn note_other(job: &mut Running, config: &VmConfig) -> bool {
-    let is_locked = config.lock.as_deref() == Some(ROLLBACK_LOCK);
-    if is_locked {
+/// Notes a rollback that has the VM locked, though this job's own is over.
+fn note_other(job: &mut Running, config: &VmConfig) {
+    if config.lock.as_deref() == Some(ROLLBACK_LOCK) {
         note(job, OTHER_FROM, &Vec::from_iter(&config.generation));
     }
-    is_locked
 }
 
 /// Only for a machine whose disks were all of one moment before.
@@ -315,10 +313,9 @@ impl MachineWork {
         }
         // If another one runs, `check` waits for it.
         if found.since == Since::Other {
-            if note_other(job, proven.config()) {
-                // An error would forget it.
-                job.save().await?;
-            }
+            note_other(job, proven.config());
+            // An error would forget it.
+            job.save().await?;
             let all = match proven.proxmox.snapshots(&proven.owned).await {
                 Ok(all) => all,
                 Err(error) => return Err(refused(job, error.into()).await),
@@ -393,15 +390,13 @@ impl MachineWork {
         let name = snapshot::id(job)?.name();
         let machine = self.machine(job.system).await?;
         let proven = self.look_past_lock(job, &machine, Marks::Tags).await?;
-        if note_other(job, proven.config()) {
-            // An error would forget it.
-            job.save().await?;
-        }
         // A backup may have begun meanwhile. The system is off then already.
         let most = match self.waits_for(&machine, &proven).await? {
             true => self.state().machine_timing.busy,
             false => self.state().machine_timing.lock,
         };
+        note_other(job, proven.config());
+        // Saves that too, if there is a lock.
         self.not_locked_for(job, &machine, &proven, most).await?;
         let config = proven.config();
         // Without its lock it was over, or somebody took that away.

@@ -5,6 +5,7 @@
 
 use std::time::Duration;
 
+use axum::http::Method;
 use triple_c_web::jobs::JobTiming;
 use triple_c_web::machines::MachineTiming;
 use triple_c_web::reconcile;
@@ -250,6 +251,12 @@ async fn a_rollback_that_runs_after_the_first_is_waited_for() {
     site.proxmox.set(FIRST, "lock", "rollback");
     let worker = site.worker();
     until_it_waits(&site, system, "check").await;
+    let ann = site.setup.ann().await;
+    let path = format!("/api/systems/{}/start", system.0);
+    let reply = ann.send(Method::POST, &path, None).await;
+    let said = reply.text();
+    assert!(said.contains("is being taken back"), "{said}");
+    assert!(!said.contains("backup"), "{said}");
     // The last write of a rollback does both.
     site.proxmox.set(FIRST, "vmgenid", LATER);
     site.proxmox.unlock(FIRST);
@@ -287,7 +294,7 @@ async fn another_rollback_that_was_cut_off_is_not_taken_for_done() {
                 |call| call.starts_with("GET") && call.ends_with("/snapshot"),
                 |proxmox, n| {
                     proxmox.unlock(FIRST);
-                    proxmox.fail(n, How::Refuse(500));
+                    proxmox.fail(n, How::LoseAnswer);
                 },
             );
             site.worker()
