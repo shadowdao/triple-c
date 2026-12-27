@@ -168,7 +168,7 @@ pub async fn forget(agent: &AgentClient, terminal: TerminalId) {
 #[cfg(test)]
 mod tests {
     use std::fs::{self, File};
-    use std::os::unix::fs::{symlink, PermissionsExt};
+    use std::os::unix::fs::{chown, symlink, MetadataExt, PermissionsExt};
     use std::path::Path;
     use std::process::Command;
     use std::time::{Duration, SystemTime};
@@ -283,5 +283,25 @@ mod tests {
         symlink(elsewhere.join("other"), folder.join(ID)).unwrap();
         assert_eq!(make_room(&folder), (1, String::new()));
         assert!(elsewhere.join("other/old").exists());
+    }
+
+    /// Another user of the system made it first, and lets everybody write there.
+    #[test]
+    fn a_folder_of_somebody_else_is_not_used() {
+        let folder = tempfile::tempdir().unwrap();
+        // Only root can give one away. Everybody else has one that is root's.
+        let (theirs, is_root) = match chown(folder.path(), Some(65_534), None) {
+            Ok(()) => (folder.path(), true),
+            Err(_) => (Path::new("/tmp"), false),
+        };
+        let mode = fs::Permissions::from_mode(0o1777);
+        if is_root {
+            fs::set_permissions(theirs, mode).unwrap();
+        }
+        let mine = fs::metadata("/proc/self").unwrap().uid();
+        assert_ne!(fs::metadata(theirs).unwrap().uid(), mine);
+        let said = make_room(theirs);
+        let _ = fs::remove_dir(theirs.join(ID));
+        assert_eq!(said, (1, String::new()));
     }
 }

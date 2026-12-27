@@ -55,7 +55,7 @@ pub(crate) fn plain(text: &str) -> Zeroizing<String> {
             '\r' if characters.peek() == Some(&'\n') => {}
             '\r' | '\u{2028}' | '\u{2029}' => plain.push('\n'),
             '\n' | '\t' => plain.push(character),
-            _ if character.is_control() => {}
+            _ if character.is_control() || is_direction(character) => {}
             _ => plain.push(character),
         }
     }
@@ -68,22 +68,50 @@ pub fn clean(text: &str) -> Option<Zeroizing<String>> {
     let mut clean = plain(text);
     let length = clean.trim_end().len();
     clean.truncate(length);
-    if clean.is_empty() {
+    if clean.chars().all(is_unseen) {
         return None;
     }
     // Enter would make a new line after a backslash, and take a suggestion for the
     // beginning of a command, a file or an emoji.
     let last = clean.rsplit(char::is_whitespace).next().unwrap_or_default();
+    let last = last.trim_matches(is_unseen);
     if last.ends_with('\\') || (last.starts_with(['/', '@', ':']) && !is_command(&clean)) {
         clean.push(' ');
     }
     Some(clean)
 }
 
+/// Whether it only says in which direction a text runs. Copied text has such signs. Claude
+/// Code takes them out, asks for a look at the rest, and does not take the Enter: nothing
+/// would be sent. The signs that join others stay, since emoji and some languages need them.
+fn is_direction(character: char) -> bool {
+    matches!(character,
+        '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
+/// Whether nobody sees anything of it: blanks, and what Unicode calls "default ignorable".
+/// Claude Code takes most of them out.
+fn is_unseen(character: char) -> bool {
+    character.is_whitespace()
+        || character.is_control()
+        || matches!(character,
+            '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}'..='\u{1160}' | '\u{17b4}'..='\u{17b5}'
+            | '\u{180b}'..='\u{180f}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}'
+            | '\u{ffa0}' | '\u{fff0}'..='\u{fff8}' | '\u{1bca0}'..='\u{1bca3}'
+            | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e0fff}')
+}
+
 /// Whether Claude Code would do something at once instead of reading it: run a command,
 /// which may be another one than was written, or end. `web/e2e/writing` tries the words.
 pub fn is_command(text: &str) -> bool {
-    let text = text.trim();
+    // Claude Code may take out what nobody sees, and then it is one.
+    let mut seen = Zeroizing::new(String::with_capacity(text.len()));
+    seen.extend(
+        text.chars()
+            .filter(|one| one.is_whitespace() || !is_unseen(*one)),
+    );
+    let text = seen.trim();
     text.starts_with(['/', '!']) || ["exit", "quit", ":q", ":q!", ":wq", ":wq!"].contains(&text)
 }
 

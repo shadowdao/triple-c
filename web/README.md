@@ -1309,17 +1309,21 @@ limit was in the example, add `mem_limit: 2304m` to `web`, or `2g` without `TCW_
 ### Write to Claude in a box
 
 **Write**, above a terminal of Claude, opens a box below it: a normal text field with the browser's spell check. Whether
-it is open is remembered for you, on all your devices. The terminal works as before.
+it is open is remembered for you, on all your devices. While it is closed the terminal has the size and the keys that it had without it.
+Three things are other than before all the same: the button **Write** is above the terminal, on a narrow screen "Attached." is only a green
+dot there, and a picture that is pasted into the terminal or dropped on it opens the box.
 
 - **Enter** makes a new line. **Ctrl+Enter**, or Cmd+Enter, or the button **Send** sends. **Esc** goes back to the terminal,
   and Ctrl+Shift+Down from there to the box.
 - The service puts the text into Claude's prompt, looks whether it stands there, and only then presses Enter. If anything is not as
   expected, it presses nothing, and the text stays in the box. So nothing is sent while Claude asks something
   or shows a menu, or while something is typed in the prompt already. Answer questions in the terminal.
+- A message can have **40,000 bytes**: as many English letters, or about 13,000 Japanese characters. Signs that only say in which direction
+  a text runs, as copied text can have, are left out: Claude Code would not take the message with them.
 - **A command is only put in**: what begins with `/` or `!`, and `exit`, `quit`, `:q`, `:q!`, `:wq` and `:wq!`, which end Claude.
   Claude Code may run another command than you wrote, so look at it and press Enter in the terminal.
 - **Pictures** come with Ctrl+V, by dropping them on the box or the terminal, or with **Add pictures**: up to 6 with a
-  message. Ctrl+V of a picture in the terminal opens the box. If the clipboard has text too, the text is taken. Your browser
+  message. If the clipboard has text too, the text is taken. Your browser
   makes a large one smaller, 2000 pixels at most, and leaves out what else is in the file, such as where a photo was taken.
 - Pictures lie in the system in `/tmp/triple-c-pictures` until their terminal is ended on the page, for 24 hours at most, or until there
   are more than 100. What is too old goes with the next new one. Claude Code keeps copies in its transcripts, for longer.
