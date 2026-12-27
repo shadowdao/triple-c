@@ -53,7 +53,7 @@ const DOES: [&str; 34] = [
     "all", "both", "they", "you", "we", "i", "must", "should", "can", "could", "will", "would",
     "may", "might", "to", "not", "now", "still", "again", "do", "does", "and", "then", "that",
 ];
-/// For a password in other languages. Sentences with one are left out whatever else they say.
+/// For a password in other languages.
 const ELSEWHERE: [&str; 19] = [
     "mot de passe",
     "mots de passe",
@@ -75,18 +75,13 @@ const ELSEWHERE: [&str; 19] = [
     "密碼",
     "口令",
 ];
-/// With one of these a sentence may say which it is.
+/// A sentence that ends with one of these goes on in the next.
 const SAYS: [&str; 34] = [
     "is", "are", "was", "were", "be", "been", "being", "becomes", "now", "to", "as", "with",
     "equals", "reads", "says", "use", "uses", "using", "try", "ist", "sind", "war", "waren",
     "wird", "wurde", "wurden", "lautet", "lauten", "heisst", "auf", "als", "mit", "jetzt", "nun",
 ];
 const SIGNS: &str = ":=/\"<@\u{201c}\u{201d}\u{201e}\u{ab}\u{bb}\u{2018}\u{201a}\u{300c}";
-/// What goes on about the thing before.
-const GOES_ON: [&str; 18] = [
-    "it", "it's", "its", "this", "that", "that's", "these", "those", "they", "here", "es", "er",
-    "sie", "das", "dies", "diese", "dieses", "hier",
-];
 /// What says that it comes next.
 const COMES: [&str; 14] = [
     "below",
@@ -143,15 +138,13 @@ const UNITS: [&str; 24] = [
 ];
 
 pub(super) struct About {
+    /// Whether it names a secret. The secret may be in it, or in the sentence after it.
     pub speaks: bool,
-    /// It may have one in it.
-    pub has_one: bool,
-    /// One may come next.
-    pub announces_one: bool,
+    /// Whether it says that one comes, perhaps later than that.
+    pub announces: bool,
 }
 
-/// `was_about_one` says that the sentence before was about one.
-pub(super) fn about(sentence: &str, was_about_one: bool) -> About {
+pub(super) fn about(sentence: &str) -> About {
     let folded = fold(sentence);
     // Signs within a word hide nothing.
     let is_left = |c: char| !"_-\\[]{}|".contains(c) && c != OPEN && c != CLOSE;
@@ -162,54 +155,30 @@ pub(super) fn about(sentence: &str, was_about_one: bool) -> About {
             .iter()
             .any(|term| texts.iter().any(|t| t.contains(term)))
     };
-    let is_elsewhere = has(&ELSEWHERE);
-    let is_code = is_code(&folded);
-    let speaks = is_elsewhere
+    let speaks = has(&ELSEWHERE)
         || has(&TERMS)
         || names(sentence).any(|n| WORDS.contains(&&*n))
         || is_of_a_pass(sentence)
-        || is_code;
-
+        || is_code(&folded);
     let all: Vec<&str> = folded
         .split(|c: char| !c.is_alphanumeric() && c != '\'')
         .filter(|word| !word.is_empty())
         .collect();
-    let end = folded.trim_end();
-    let says = |words: &[&str]| all.iter().any(|word| words.contains(word));
-    let goes_on = was_about_one && all.first().is_some_and(|word| GOES_ON.contains(word));
-    if !speaks {
-        return About {
-            speaks: false,
-            has_one: goes_on,
-            announces_one: false,
-        };
-    }
-    let body = end.trim_end_matches([':', '.', '?', '!']);
-    let may_have = says(&SAYS)
-        || all.iter().any(|word| word.ends_with("'s"))
-        || body.contains(|c: char| SIGNS.contains(c) || c.is_numeric() || c == OPEN);
     // Nothing but the word itself, with "the" or "your new".
-    let is_about = |word: &&&str| {
+    let is_other = |word: &&str| {
         let about = [&TERMS[..], &ELSEWHERE, &WORDS, &["pass"]];
-        !about
-            .into_iter()
-            .flatten()
-            .any(|term| word.contains(term) || term.contains(**word))
+        let mut about = about.into_iter().flatten();
+        word.chars().count() > 4 && !about.any(|term| word.contains(term) || term.contains(*word))
     };
-    let others = all
-        .iter()
-        .filter(is_about)
-        .filter(|w| w.chars().count() > 4);
-    let is_only_that = !may_have && all.len() <= 6 && others.count() == 0;
-    About {
-        speaks: true,
-        has_one: is_elsewhere || is_code || may_have || is_only_that || goes_on,
-        announces_one: end.ends_with([':', '?', '\u{ff1a}', '\u{ff1f}'])
-            || is_only_that
-            || says(&COMES)
+    let is_only_that = all.len() <= 6 && !all.iter().any(is_other);
+    let end = folded.trim_end();
+    let announces = speaks
+        && (is_only_that
+            || end.ends_with([':', '?', '\u{ff1a}', '\u{ff1f}'])
+            || all.iter().any(|word| COMES.contains(word))
             // Such as "The password is now", and nothing after it.
-            || all.last().is_some_and(|word| SAYS.contains(word)),
-    }
+            || all.last().is_some_and(|word| SAYS.contains(word)));
+    About { speaks, announces }
 }
 
 /// Whether "pass" is in it as a name for a password, and not as what tests do.

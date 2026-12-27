@@ -2,13 +2,15 @@
 //!
 //! Code, tables and addresses say little when they are read, and what may be a secret is not
 //! for everybody in the room, nor for a voice service. **In doubt it is not read**: it can be
-//! seen on the screen, and what was sent cannot be taken back. A password that is an ordinary
-//! word, in a sentence that does not say what it is, cannot be found.
+//! seen on the screen, and what was sent cannot be taken back. So a sentence that names a
+//! password or the like is left out, with the one after it. One that is an ordinary word,
+//! where nothing says what it is, cannot be found.
 
 mod secrets;
 #[cfg(test)]
 mod tests;
 
+use self::secrets::About;
 use crate::backends::is_unseen;
 use crate::reports::excerpt::{clean, is_item, parts, without_links, Part, ITEMS};
 use crate::reports::State;
@@ -54,17 +56,18 @@ enum Block {
 pub fn of(answer: &str) -> Vec<String> {
     let mut spoken = Spoken::default();
     let mut hides = Hides::Nothing;
+    let mut was_of_list = false;
     for block in blocks(answer) {
         let (text, is_of_list) = match block {
             Block::Text(text, is_of_list) => (text, is_of_list),
             // What was to come is that.
             Block::Code => {
-                hides = Hides::Nothing;
+                (hides, was_of_list) = (Hides::Nothing, false);
                 spoken.note(CODE_IS_HERE);
                 continue;
             }
             Block::Table => {
-                hides = Hides::Nothing;
+                (hides, was_of_list) = (Hides::Nothing, false);
                 spoken.note(TABLE_IS_HERE);
                 continue;
             }
@@ -74,37 +77,43 @@ pub fn of(answer: &str) -> Vec<String> {
             }
         };
         hides = match hides {
-            Hides::Next if is_of_list => Hides::List,
+            Hides::Block if is_of_list => Hides::List,
+            Hides::Sentence if is_of_list && !was_of_list => Hides::List,
             Hides::List if !is_of_list => Hides::Nothing,
             other => other,
         };
-        if hides != Hides::Nothing {
-            spoken.note(SECRET_WAS_HERE);
-            if hides == Hides::Next {
-                hides = Hides::Nothing;
-            }
-            continue;
-        }
+        was_of_list = is_of_list;
+        let is_whole_list = hides == Hides::List;
+        // What the last sentence hides of the next block.
+        let mut next = hides;
         let text = marked(&text);
-        let mut was_about_one = false;
         let mut sentences = sentences(&text).into_iter().peekable();
         while let Some(sentence) = sentences.next() {
-            let is_last = sentences.peek().is_none();
-            let about = secrets::about(sentence, was_about_one);
-            was_about_one = about.speaks;
-            match about.has_one {
+            let about = secrets::about(sentence);
+            match about.speaks || hides != Hides::Nothing {
                 true => spoken.note(SECRET_WAS_HERE),
-                false => spoken.say(&words(sentence), is_last),
+                false => spoken.say(&words(sentence), sentences.peek().is_none()),
             }
-            if about.announces_one {
-                // The rest of this block, or what comes next.
-                match is_last {
-                    true => hides = Hides::Next,
-                    false => spoken.note(SECRET_WAS_HERE),
-                }
-                break;
+            // A line, or a sign alone, is not what was to come.
+            if !sentence.contains(char::is_alphanumeric) {
+                continue;
             }
+            next = match about {
+                About {
+                    announces: true, ..
+                } => Hides::Block,
+                About { speaks: true, .. } => Hides::Sentence,
+                _ => Hides::Nothing,
+            };
+            hides = match hides {
+                Hides::Block | Hides::List => hides,
+                Hides::Sentence | Hides::Nothing => next,
+            };
         }
+        hides = match is_whole_list {
+            true => Hides::List,
+            false => next,
+        };
     }
     spoken.pieces()
 }
@@ -113,8 +122,10 @@ pub fn of(answer: &str) -> Vec<String> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Hides {
     Nothing,
-    /// The next block, or the whole list that begins with it.
-    Next,
+    Sentence,
+    /// The rest of this block, or the next one.
+    Block,
+    /// The whole list.
     List,
 }
 

@@ -202,7 +202,8 @@ fn a_sentence_that_may_tell_a_secret_is_left_out_whole() {
         "I changed the password. It is sunflower.",
         "Ich habe das Passwort geändert. Es lautet sunflower.",
     ] {
-        let said = spoken(&format!("One is done. {sentence}\n\nTwo is done."));
+        // What comes next goes with it.
+        let said = spoken(&format!("One is done. {sentence}\n\nNext.\n\nTwo is done."));
         assert!(
             !said.to_lowercase().contains("sunflower"),
             "{sentence}: {said}"
@@ -280,7 +281,6 @@ fn ordinary_sentences_are_read() {
         "I pinned the version.",
         "The keyboard works.",
         "Alle Tests sind grün.",
-        "I renamed the token parser.",
         "The build takes 3.14 minutes, e.g. on a slow machine.",
         "Is that what you want?",
         "The spinning wheel is gone, and the monkey is back.",
@@ -437,6 +437,115 @@ fn a_pass_a_code_and_what_is_said_in_the_next_paragraph_are_not_read() {
         let said = spoken(answer);
         assert!(!said.contains(hidden), "{answer}: {said}");
         assert!(said.contains(SECRET), "{answer}: {said}");
+    }
+}
+
+/// Whatever a sentence that names one looks like, it is left out, and so is the one after it:
+/// that is where the secret is, and nothing tells it from others.
+#[test]
+fn with_what_names_a_secret_goes_the_sentence_after_it() {
+    for answer in [
+        "Username admin, password letmein.",
+        "I set a new password, letmein, for the database.",
+        "I set a new password (letmein) for the database.",
+        "I made a password for you - letmein - and saved it.",
+        "I changed the root password. The new one is letmein.",
+        "I changed the root password for the database! Letmein.",
+        "Here is your token\n\nletmein",
+        "I made you a new token for the server\n\nletmein, and it is good for a day",
+        "I made a new token for the server.\n---\n\nletmein",
+        "I made a new token for the server.\n\n\u{1f389}\n\nletmein",
+        "I changed the credentials of the server\n- admin\n- letmein",
+        "I changed the credentials of the server.\n\n- admin\n\n- one. two. letmein",
+        "- I made a new token for the server\n- letmein",
+        "- I made a new token for the server\n\nletmein",
+        "## Passwords\n\n- admin has letmein",
+        "- Token:\n- of the server\n- letmein",
+        "My password. One more word. And then letmein.",
+        "The password for the server follows. One more word. And then letmein.",
+        "The password for the server is as below. One more word. And then letmein.",
+        "Ich habe das Passwort ge\u{e4}ndert. Neu ist letmein.",
+    ] {
+        let said = spoken(&format!("One is done.\n\n{answer}"));
+        assert!(!said.to_lowercase().contains("letmein"), "{answer}: {said}");
+        assert!(
+            said.starts_with(&format!("One is done. {SECRET}")),
+            "{answer}: {said}"
+        );
+    }
+}
+
+/// So much, and no more: it would leave out most of what there is.
+#[test]
+fn what_comes_after_that_is_read() {
+    for (answer, expected) in [
+        (
+            "I renamed the token parser. It is quick. All is well.",
+            "All is well.",
+        ),
+        (
+            "I renamed the token parser.\n\nIt is quick. All is well.",
+            "All is well.",
+        ),
+        (
+            "- I renamed the token parser\n- It is quick\n- All is well",
+            "All is well.",
+        ),
+        // One of a few words announces the whole paragraph, and one of more does not.
+        (
+            "Password. It is quick. So it is.\n\nAll is well.",
+            "All is well.",
+        ),
+        (
+            "The new one of the five login pages. It is quick. All is well.",
+            "All is well.",
+        ),
+        ("My other login. It is quick. All is well.", "All is well."),
+        (
+            "My new login. It is quick. So it is.\n\nAll is well.",
+            "All is well.",
+        ),
+        // Code is what was to come.
+        (
+            "Here is your token:\n```\nx\n```\nAll is well.",
+            "Here is code. All is well.",
+        ),
+        (
+            "A list with the token:\n- one\n- two\n\nAll is well.",
+            "All is well.",
+        ),
+    ] {
+        assert_eq!(spoken(answer), format!("{SECRET} {expected}"), "{answer}");
+    }
+}
+
+/// Each number of the filter, on both of its sides.
+#[test]
+fn where_the_filter_begins_and_ends() {
+    let is_read = |answer: &str| !spoken(answer).contains("left out");
+    for (hidden, read) in [
+        ("The code is 4829.", "The code is 482."),
+        ("The code is 4829130001.", "The code is 48291300012."),
+        ("Then sk-abcdefgh came.", "Then sk-abcdefg came."),
+        ("Then abcdefg8 came.", "Then abcdef8 came."),
+        ("Then v1.2.345678 came.", "Then v1.2.34567 came."),
+        (
+            "Then 2026-12-26T10:15:00.1234567890Z came.",
+            "Then 2026-12-26T10:15:00.123456789Z came.",
+        ),
+    ] {
+        assert!(!is_read(hidden), "{hidden}");
+        assert!(is_read(read), "{read}");
+    }
+    // Which sentence announces more than the next one: a short one that says little else.
+    for (name, hides_all) in [
+        ("My one and new web login.", true),
+        ("My one and only new web login.", false),
+        ("My main login.", true),
+        ("My other login.", false),
+    ] {
+        let said = spoken(&format!("{name} It is quick. All is well."));
+        assert_eq!(!said.contains("All is well."), hides_all, "{name}: {said}");
     }
 }
 
