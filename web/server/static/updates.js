@@ -22,11 +22,16 @@ function updatesInWords(count) {
   return count === 1 ? "1 update" : `${count} updates`;
 }
 
+// Nothing fails then, so it has to be said why it does not go on.
+const HELD_UP =
+  "It is not up to date, and an update cannot change that: somebody has set in the system that some packages stay as they are, and newer versions of others may have to wait for them.";
+
 // What there is to say about the updates, in one sentence or two.
-function whatWaits({ is_up_to_date, waiting, security, needs_restart, checked_at }) {
+function whatWaits({ is_held_up, is_up_to_date, waiting, security, needs_restart, checked_at }) {
   if (!checked_at) {
     return "Whether there are updates is not known yet. The service asks each system once a day while it is running.";
   }
+  if (is_held_up) return `${HELD_UP} Whoever has set that can undo it with “apt-mark unhold”.`;
   if (is_up_to_date) return "Up to date: there is nothing to install.";
   if (waiting > 0) {
     const all = `${updatesInWords(waiting)} can be installed.`;
@@ -169,7 +174,7 @@ function addUpdates(place, path, parts) {
     const wasReady = !["creating", "deleting"].includes(state) && (state !== "failed" || system.is_between);
     part.parentElement.hidden = !updates || !wasReady;
     if (part.parentElement.hidden) return;
-    const { checked_at, updated_at, failure, terminals_ended, kept_back, held, job } = updates;
+    const { checked_at, updated_at, failure, terminals_ended, kept_back, held, is_held_up, job } = updates;
     setText(doing, job ? updateGoesOn(updates) : "");
     setText(what, job ? "" : whatWaits(updates));
     setText(putOff, job ? "" : whyPutOff(updates));
@@ -188,7 +193,7 @@ function addUpdates(place, path, parts) {
     ];
     setText(when, `${times.filter(Boolean).join(" ")}${ended}`);
     const stays = [
-      kept_back > 0 && `${updatesInWords(kept_back)} ${kept_back === 1 ? "is" : "are"} given out by Ubuntu bit by bit, and ${kept_back === 1 ? "comes" : "come"} later by itself.`,
+      kept_back > 0 && !is_held_up && `${updatesInWords(kept_back)} ${kept_back === 1 ? "is" : "are"} given out by Ubuntu bit by bit, and ${kept_back === 1 ? "comes" : "come"} later by itself.`,
       held > 0 && `${updatesInWords(held)} ${held === 1 ? "is" : "are"} left out because somebody has set that in the system.`,
     ];
     setText(stay, stays.filter(Boolean).join(" "));
@@ -540,6 +545,7 @@ const IN_EMERGENCY = new Map([
   ["locked", "closed, not updated yet"],
   ["not_connected", "not connected"],
   ["updating", "being updated"],
+  ["being_made", "being made or taken back, updated right after that"],
   ["waits", "waiting for the beginning"],
   ["off", "off, updated when they start"],
   ["let_in", "open without the updates"],
@@ -557,10 +563,10 @@ function addOpenEmergency(place, { id, reason, for_all, by, starts_at, has_begun
   const left = systems.filter(({ state }) => state !== "done").sort((one, other) => order.indexOf(one.state) - order.indexOf(other.state));
   if (left.length > 0) {
     const list = added(notice, "ul", "", "emergency");
-    for (const { id: system, name, owner, state, failure } of left) {
+    for (const { id: system, name, owner, state, failure, is_held_up } of left) {
       const which = `${name} of ${owner.label}`;
       const line = added(list, "li", "");
-      added(line, "p", `${which}: ${state === "off" ? "off, updated when it starts" : IN_EMERGENCY.get(state) ?? state}.${failure ? ` Its last update failed: ${failure}` : ""}`);
+      added(line, "p", `${which}: ${state === "off" ? "off, updated when it starts" : IN_EMERGENCY.get(state) ?? state}.${failure ? ` Its last update failed: ${failure}` : ""}${is_held_up ? ` ${HELD_UP} Its owner can undo that once you let people in.` : ""}`);
       if (!has_begun || !["locked", "not_connected", "off"].includes(state)) continue;
       addKeyed(line, "Let people in", "wraps", `in:${id}:${system}`, () =>
         confirmFirst({
@@ -574,7 +580,7 @@ function addOpenEmergency(place, { id, reason, for_all, by, starts_at, has_begun
       ).ariaLabel = `Let people into ${which}`;
     }
   }
-  added(notice, "p", "It ends by itself once all of these systems are done.", "advice");
+  added(notice, "p", "It ends by itself once all of these systems are done, also those that are being made.", "advice");
   addKeyed(notice, "End the emergency", "wraps", `end:${id}`, () =>
     confirmFirst({
       title: "End this emergency?",
@@ -686,6 +692,7 @@ function showUpdates() {
         ["Systems", String(sums.all)],
         ["Up to date", String(sums.up_to_date)],
         ["Updates wait", String(sums.waiting)],
+        ["Kept from updates", String(sums.held_up)],
         ["Need a restart", String(sums.needs_restart)],
         ["Need a rebuild", String(sums.needs_rebuild)],
         ["Not known", String(sums.not_known)],

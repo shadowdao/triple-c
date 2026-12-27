@@ -1560,7 +1560,7 @@ function addAnySystem(place, system) {
   const add = (text, className, key, onClick) => {
     addKeyed(actions, text, className, `${key}:${id}`, onClick).ariaLabel = `${text} ${which}`;
   };
-  if (vmid !== null && ["running", "unreachable", "starting", "updating"].includes(state)) {
+  if (vmid !== null && ["running", "unreachable", "starting", "updating"].includes(state) || (vmid !== null && system.first_updates)) {
     add("Stop", "", "stop", () => stopSystem(system, which));
   }
   if (state !== "deleting") add("Delete", "danger", "delete", () => deleteSystem(system, which));
@@ -1609,11 +1609,13 @@ function deleteSnapshot(system, { id, created_at }, which) {
 // What the service says too, if it began after the page was read.
 const IS_UPDATING = "Updates are being installed in it, and that is cut off then. The system may not start again. Mostly it repairs itself when it starts; if not, only a rebuild helps, which keeps its files. An update ends by itself, nearly always within 4 hours.";
 
+const FIRST_UPDATES = "They are its first ones, since it is new or was just rebuilt. Its set-up, which clones its repositories and runs its script, comes after them and is left out then. Its owner can run that later.";
+
 function stopSystem(system, which) {
-  const isUpdating = system.state === "updating";
+  const isUpdating = system.state === "updating" || system.first_updates;
   confirmFirst({
     title: `Stop ${which}${isUpdating ? " in the middle of an update" : ""}?`,
-    texts: [...(isUpdating ? [IS_UPDATING] : []), "Everything that runs in it ends, also what runs in its terminals.", "Its files are kept. Its owner can start it again, if their limits and those of the platform allow it then."],
+    texts: [...(isUpdating ? [IS_UPDATING] : []), ...(system.first_updates ? [FIRST_UPDATES] : []), "Everything that runs in it ends, also what runs in its terminals.", "Its files are kept. Its owner can start it again, if their limits and those of the platform allow it then."],
     action: "Stop it",
     doing: "Stopping",
     isDanger: isUpdating,
@@ -1622,7 +1624,7 @@ function stopSystem(system, which) {
 }
 
 function deleteSystem(system, which) {
-  const isUpdating = system.state === "updating";
+  const isUpdating = system.state === "updating" || system.first_updates;
   confirmFirst({
     title: `Delete ${which}?`,
     texts: system.size

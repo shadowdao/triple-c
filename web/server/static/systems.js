@@ -164,6 +164,8 @@ function isUnderWay(system) {
 }
 
 const isAtSnapshot = ({ doing }) => AT_SNAPSHOT.has(doing?.kind);
+// Before the set-up of one that is new or was rebuilt. Their steps have names of their own.
+const getsFirstUpdates = ({ doing }) => Boolean(doing?.first_updates);
 const isGoingBack = ({ doing }) => doing?.kind === "restore";
 
 // One that was just started and then shut out does not connect.
@@ -247,6 +249,7 @@ function describeStep(system) {
     const what = system.state === "updating" ? "Installing updates" : "Looking for updates and downloading them";
     return `${what}. ${sinceWhen(doing)}`;
   }
+  if (getsFirstUpdates(system)) return `Installing the first updates, before its set-up. ${sinceWhen(doing.first_updates)}`;
   if (isGoingBack(system) && step === "restart") {
     return "This did not work. If its disks are in order, it is started again.";
   }
@@ -349,7 +352,7 @@ function addSystem(place, first, heading = null, asked = null) {
     setText(step, hasSteps ? describeStep(system) : "");
     const steps = stepsOf(system);
     // Not on the way back.
-    progress.hidden = !isSeen || (system.step !== null && !steps.has(system.step));
+    progress.hidden = !isSeen || getsFirstUpdates(system) || (system.step !== null && !steps.has(system.step));
     progress.max = steps.size;
     progress.value = Math.max(0, numberOf(system.step, steps) - 1);
     const does = isRestoring ? "Going back:" : isRebuilding ? "Rebuilding" : "Creating";

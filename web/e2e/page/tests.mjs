@@ -2652,6 +2652,7 @@ const TESTS = {
       [{ is_up_to_date: false, waiting: 5, security: 0 }, "5 updates can be installed."],
       [{ is_up_to_date: false, waiting: 0, needs_restart: true }, "some programs still run in their old version"],
       [{ is_up_to_date: true, waiting: 0, kept_back: 3, held: 1 }, "Up to date", "3 updates are given out by Ubuntu bit by bit", "1 update is left out"],
+      [{ is_up_to_date: false, is_held_up: true, waiting: 0, kept_back: 3, held: 1 }, "It is not up to date, and an update cannot change that: somebody has set in the system that some packages stay as they are", "Whoever has set that can undo it", "1 update is left out"],
       [{ failure: { kind: "no_room", text: "There is <b>no</b> room.", at } }, "There is <b>no</b> room."],
       // They are gone, though nothing was installed.
       [{ failure: { kind: "not_begun", text: "It did not begin.", at }, terminals_ended: 2 }, "It did not begin.", "2 terminals ended for the last update."],
@@ -3027,6 +3028,49 @@ const TESTS = {
     check(name === "box" && even_if_updating === true, "it does not say that it knows");
   },
 
+  async an_admin_stops_a_system_during_its_first_updates(world) {
+    const { way, api } = world;
+    const [{ id }] = await api("GET", "/api/systems");
+    const path = `/api/admin/systems/${id}`;
+    const page = await openAsAdmin(world, "#all-systems");
+    const which = "box of ann@example.com";
+    await button(page, `Delete ${which}`).click();
+    await reads(dialog(page), "The deletion does not wait for that.");
+    await button(dialog(page), "Cancel").click();
+    await until("the question is gone", async () => (await page.locator("dialog").count()) === 0);
+    await button(page, `Stop ${which}`).click();
+    for (const text of ["in the middle of an update?", "They are its first ones", "is left out then"]) await reads(dialog(page), text);
+    check(count(way, "POST", `${path}/stop`) === 0, "it was sent before anybody said so");
+    await button(dialog(page), "Stop it").click();
+    await isIn(page, "Stopped");
+    check(bodies(way, "POST", `${path}/stop`)[0].even_if_updating === true, "it does not say that it knows");
+  },
+
+  async first_updates_keep_nobody_from_deleting({ open, way, api }) {
+    const [{ id }] = await api("GET", "/api/systems");
+    const page = await open();
+    await reads(page.locator("body"), "Installing the first updates, before its set-up.");
+    check(!(await page.locator("progress").first().isVisible()), "it counts steps that these are not");
+    const hers = await open(settingsOf(id));
+    const remove = button(hers, "Delete this system");
+    await until("it can be deleted", () => remove.isVisible());
+    await remove.focus();
+    await hers.keyboard.press("Enter");
+    await reads(dialog(hers), "It is getting its first updates just now. The deletion does not wait for them");
+    for (const colorScheme of ["light", "dark"]) {
+      await hers.emulateMedia({ colorScheme });
+      await isRead(hers);
+    }
+    await hers.setViewportSize({ width: 320, height: 900 });
+    await fitsIn(hers, 320);
+    check(count(way, "DELETE", `/api/systems/${id}`) === 0, "it was sent before anybody said so");
+    await dialog(hers).getByRole("textbox").fill("box");
+    await button(dialog(hers), "Delete for good").click();
+    await until("it is gone", async () => (await api("GET", "/api/systems")).length === 0);
+    const [{ name, even_if_updating }] = bodies(way, "DELETE", `/api/systems/${id}`);
+    check(name === "box" && even_if_updating === true, "it does not say that it knows");
+  },
+
   async what_waits_on_all_systems_is_said_in_words(world) {
     const { way } = world;
     let more = {};
@@ -3057,7 +3101,8 @@ const TESTS = {
       [{ pause: { until: at, unless_new: false } }, "also no later security updates"],
       [{ pause: { until: at, unless_new: true } }, "it waits for something new"],
       [{ held: 2 }, "2 updates are held back in the system."],
-      [{ failure: { kind: "no_room", text: "There is <b>no</b> room.", at } }, "There is <b>no</b> room."],
+      [{ is_up_to_date: false, is_held_up: true, waiting: 0, held: 2 }, "It is not up to date, and an update cannot change that"],
+      [{ is_held_up: false, failure: { kind: "no_room", text: "There is <b>no</b> room.", at } }, "There is <b>no</b> room."],
       [{ is_connected: false }, "It is not connected, so nothing can be installed now."],
       [{ job: { step: "installing", count: 3, since: at } }, "It is being updated now."],
     ]) {
@@ -3263,8 +3308,9 @@ const TESTS = {
     const [{ id }] = await api("GET", "/api/systems");
     const at = new Date(Date.now() - 3600_000).toISOString();
     const system = (index, state, failure = null) => ({ id: index === 0 ? id : `${index}`, name: `<b>box${index}</b>`, owner: { id: "1", label: "ann@example.com" }, state, failure });
-    const systems = [system(0, "locked", "There is no room."), system(1, "not_connected"), system(2, "off"), system(3, "updating"), system(4, "let_in"), system(5, "done")];
-    const counts = Object.fromEntries(systems.map(({ state }) => [state, 1]));
+    const systems = [system(0, "locked", "There is no room."), system(1, "not_connected"), system(2, "off"), system(3, "updating"), system(4, "let_in"), system(5, "done"), system(6, "being_made")];
+    systems.push({ ...system(7, "locked"), is_held_up: true });
+    const counts = { ...Object.fromEntries(systems.map(({ state }) => [state, 1])), locked: 2 };
     const one = { id: "e", reason: "<i>Now</i>", for_all: true, by: "admin@example.com", created_at: at, starts_at: at, has_begun: true, ended_at: null, systems, counts };
     way.meddle = ({ method, path }) => {
       if (method === "GET" && path === "/api/admin/emergencies") return { status: 200, body: { open: [one], over: [] } };
@@ -3275,13 +3321,15 @@ const TESTS = {
     for (const text of [
       "<i>Now</i>",
       "for all systems. Declared by admin@example.com.",
-      "Systems: 1 closed, not updated yet, 1 not connected, 1 being updated, 1 off, updated when they start, 1 open without the updates, 1 done.",
+      "Systems: 2 closed, not updated yet, 1 not connected, 1 being updated, 1 being made or taken back, updated right after that, 1 off, updated when they start, 1 open without the updates, 1 done.",
       "<b>box0</b> of ann@example.com: closed, not updated yet. Its last update failed: There is no room.",
       "<b>box2</b> of ann@example.com: off, updated when it starts.",
+      "<b>box7</b> of ann@example.com: closed, not updated yet. It is not up to date, and an update cannot change that: somebody has set in the system that some packages stay as they are",
+      "It ends by itself once all of these systems are done, also those that are being made.",
     ]) await reads(card, text);
     check(!(await card.textContent()).includes("box5"), "it names those that are done");
     // Not of one that is being updated, or where people get in already.
-    check((await card.getByRole("button", { name: /^Let people into / }).count()) === 3, "it offers it for others");
+    check((await card.getByRole("button", { name: /^Let people into / }).count()) === 4, "it offers it for others");
     for (const colorScheme of ["light", "dark"]) {
       await page.emulateMedia({ colorScheme });
       await isWithin(page, "the updates");

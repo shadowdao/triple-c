@@ -255,7 +255,7 @@
 
   // Emergencies: what somebody has to know before their terminals end, on every page.
   const LOOK_EVERY = 60 * 1000;
-  const TO_DO = new Set(["waits", "updating", "off", "not_connected", "locked"]);
+  const TO_DO = new Set(["waits", "updating", "being_made", "off", "not_connected", "locked"]);
   let notice = null;
   let noticeSays = "[]";
   let nextLook = 0;

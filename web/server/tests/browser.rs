@@ -546,6 +546,34 @@ async fn an_admin_need_not_wait_for_an_update() {
     site.finish().await;
 }
 
+/// A new system gets its first updates, which would take a long time.
+async fn browse_at_first_updates(name: &'static str) {
+    let mut site = Site::with(|_| {}, |timing| timing.look = Duration::from_millis(20)).await;
+    site.setup.state.update_timing = quick();
+    common::updates::window_in(&site, chrono::TimeDelta::hours(12)).await;
+    common::updates::at_start(&site, true).await;
+    site.setup.fake.tmux().kit.waits(12);
+    plays(&site, &[&[Stage::Installing]]);
+    let system = site.create("box").await;
+    let worker = site.worker();
+    common::updates::until_waits_for(&site, system, "wait", "the installation").await;
+    browse_on(&site, name).await;
+    worker.stop().await;
+    site.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a browser: run web/e2e/page/run.sh"]
+async fn first_updates_keep_nobody_from_deleting() {
+    browse_at_first_updates("first_updates_keep_nobody_from_deleting").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a browser: run web/e2e/page/run.sh"]
+async fn an_admin_stops_a_system_during_its_first_updates() {
+    browse_at_first_updates("an_admin_stops_a_system_during_its_first_updates").await;
+}
+
 /// Somebody is in the middle of something, in a terminal whose name says something.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs a browser: run web/e2e/page/run.sh"]
