@@ -4500,6 +4500,13 @@ const TESTS = {
       const given = rights ? rights.Statement.slice(1) : null;
       check(sorted(given) === sorted(statements), `${what}: ${JSON.stringify(given)}`);
     }
+    // A role is one of the same AWS.
+    await fill(page, { Region: "us-west-2", Model: PROFILE, "Smaller model (optional)": "" });
+    for (const role of ["bedrock", "arn:aws-us-gov:iam::123456789012:role/bedrock", "arn:aws:iam::123456789012:user/bedrock"]) {
+      await field(page, "Role (optional)").fill(role);
+      await sees(page, "Enter the region, the model and the role below first");
+      check((await page.locator(".rights").count()) === 0, `there are rights for ${role}`);
+    }
   },
 
   async a_bedrock_form_is_not_left_without_a_question(world) {

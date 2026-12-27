@@ -543,7 +543,7 @@ function addBedrockFields({ help, placeOfRegion, place }, backend, { isShared, m
     for (const step of todo) added(steps, "li", step);
     notRoot.hidden = hasOwnRole;
     rights.replaceChildren();
-    const needed = hasOwnRole ? "the region, the model and the role" : "the region and the model";
+    const needed = hasOwnRole || role.value.trim() ? "the region, the model and the role" : "the region and the model";
     if (!now) added(rights, "p", `Enter ${needed} below first: the rights to copy are then written here.`, "hint");
     for (const [title, policy] of now ?? []) addRights(rights, title, policy);
   };
