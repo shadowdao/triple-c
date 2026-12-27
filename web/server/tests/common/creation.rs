@@ -108,6 +108,16 @@ impl Site {
         timing: impl FnOnce(&mut MachineTiming),
         settings: &[(&str, &str)],
     ) -> Site {
+        Site::with_state(platform, timing, settings, |_| {}).await
+    }
+
+    /// As [`Self::with_settings`], and `change` has the last word on the service's state.
+    pub async fn with_state(
+        platform: impl FnOnce(&mut Value),
+        timing: impl FnOnce(&mut MachineTiming),
+        settings: &[(&str, &str)],
+        change: impl FnOnce(&mut AppState),
+    ) -> Site {
         let mut quickly = patient();
         timing(&mut quickly);
         let setup = Setup::empty(|state| {
@@ -117,6 +127,7 @@ impl Site {
             let set = super::state_with(state.pool.clone(), settings);
             (state.config, state.provider) = (set.config, set.provider);
             state.dictation = set.dictation;
+            change(state);
         })
         .await;
         // Only what the platform has is in the way, but in the tests of limits.

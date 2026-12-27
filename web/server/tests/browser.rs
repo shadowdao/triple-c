@@ -100,6 +100,12 @@ in_a_browser! {
     what_is_shown_after_saving_is_what_was_saved
     a_change_during_a_check_is_checked_too
     the_form_asks_before_it_opens_a_platform_or_blocks_nothing
+    a_bedrock_backend_of_ones_own_is_added_and_changed
+    a_shared_bedrock_backend_has_a_key_or_a_role
+    somebody_new_to_bedrock_is_told_what_to_do_in_aws
+    the_page_and_the_service_give_the_same_rights
+    a_bedrock_form_is_not_left_without_a_question
+    a_bedrock_secret_leads_to_a_backend
     a_secret_is_typed_where_no_browser_keeps_it
     the_menu_for_admins_fits_a_small_screen
     an_admin_sets_and_enforces_settings

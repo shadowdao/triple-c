@@ -16,11 +16,21 @@ use tokio::time::Instant;
 use triple_c_mux::MAX_MESSAGE;
 use uuid::Uuid;
 
+use crate::aws::{CALL, MOST_CALLS};
+use crate::bedrock::{MOST_OF_SESSIONS, REFUSALS};
 use crate::dictation::{MOST_BYTES, PIECE};
 use crate::hub::{MOST_CONNECTIONS, MOST_STREAMS, MOST_TERMINALS};
 use crate::push::{MOST_SENT, SENT, WAITING};
 use crate::reports::{JUST_OPENED, KEPT, LOOK, MOST_KEPT, MOST_LOOKS};
+use crate::routes::AWS_LIMIT;
 use crate::systems::SystemId;
+
+/// What a `HashMap` with so many entries takes: a power of two, of which it fills seven
+/// eighths, and a byte for each.
+pub(crate) const fn table<K, V>(entries: usize) -> usize {
+    let places = (entries * 8).div_ceil(7).next_power_of_two();
+    places * (size_of::<(K, V)>() + 1) + 16
+}
 
 const KIB: usize = 1 << 10;
 const MIB: usize = 1 << 20;
@@ -71,6 +81,11 @@ const _: () = assert!(PLAIN >= 3 * HTTP_BUFFER + 32 * KIB);
 /// The largest answer to a request, as an estimate. A list of secrets could be
 /// larger and is sent in pieces: see `routes/secrets.rs`.
 const ANSWER: usize = 512 * KIB;
+// Whoever needs credentials of AWS gets an answer of a few KiB, and not before AWS has answered.
+const _: () = assert!(
+    CALL <= ANSWER,
+    "asking AWS may take more than the answer to a request has"
+);
 
 /// How much of request bodies there can be in all, counted by the most that
 /// each may have, from before the first byte is read to the answer.
@@ -151,6 +166,8 @@ const REST: usize = 64 * MIB + MOST_PLAIN * ANSWER;
 /// What is allocated for requests to ports.
 const PORTS: usize =
     MOST_PORT_REQUESTS * PORT_REQUEST + MOST_PORT_STREAMS * PORT_STREAM + ADMISSIONS;
+/// Credentials of AWS, what AWS refused, and who asked for them how often.
+const OF_AWS: usize = MOST_OF_SESSIONS + REFUSALS + AWS_LIMIT;
 /// What is allocated for users and their systems beside that.
 const HEAP: usize = MOST_STREAMS * (STREAM + REQUEST)
     + MOST_CONNECTIONS * (CONNECTION + WEBSOCKET)
@@ -158,6 +175,7 @@ const HEAP: usize = MOST_STREAMS * (STREAM + REQUEST)
     + MOST_LARGE * LARGE
     + (MOST_PLAIN + MORE_FROM_HERE) * PLAIN
     + MOST_KEPT * KEPT
+    + OF_AWS
     + JUST_OPENED
     + MOST_LOOKS * LOOK
     + MOST_SENT * SENT
@@ -171,7 +189,8 @@ const fn fragmentation(heap: usize) -> usize {
 }
 /// What the kernel holds for the network. It counts too.
 const SOCKETS: usize =
-    (MOST_CONNECTIONS + MOST_TERMINALS + MOST_PLAIN + MORE_FROM_HERE + MOST_SENT) * SOCKET;
+    (MOST_CONNECTIONS + MOST_TERMINALS + MOST_PLAIN + MORE_FROM_HERE + MOST_SENT + MOST_CALLS)
+        * SOCKET;
 
 /// All of it without addresses for ports.
 const WITHOUT_PORTS: usize = HEAP + fragmentation(HEAP) + SOCKETS + REST;
@@ -460,6 +479,7 @@ mod tests {
             + MOST_PLAIN
             + MORE_FROM_HERE
             + MOST_SENT
+            + MOST_CALLS
             + MOST_PORT_REQUESTS;
         let bodies = MOST_OF_BODIES + MOST_OF_BODIES_OF_NOBODY;
         // What each row begins with, how many of it there can be, how much each takes if
@@ -473,6 +493,7 @@ mod tests {
             ("Answers to commands", 0, 0),
             ("What is known of", MOST_KEPT, 0),
             ("Looks at them", MOST_LOOKS, LOOK),
+            ("Credentials of AWS", 100, 0),
             ("[Notifications]", MOST_SENT, SENT),
             ("Notifications that wait", 0, 0),
             ("Requests to [ports]", MOST_PORT_REQUESTS, PORT_REQUEST),
@@ -519,6 +540,7 @@ mod tests {
             of("What is known of"),
             in_mib(MOST_KEPT * KEPT + JUST_OPENED)
         );
+        assert_eq!(of("Credentials of AWS"), in_mib(OF_AWS));
         assert_eq!(of("Notifications that wait"), in_mib(WAITING));
         assert_eq!(of("What is remembered"), in_mib(ADMISSIONS));
         assert_eq!(of("Reserve"), in_mib(fragmentation(HEAP + PORTS + VOICE)));

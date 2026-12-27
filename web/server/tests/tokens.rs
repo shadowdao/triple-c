@@ -164,7 +164,7 @@ async fn a_token_gets_to_the_routes_of_its_areas_and_no_other() {
                 let route = format!("{meant} {path}");
                 if !named.contains(&route) {
                     assert_eq!(reply.status, StatusCode::METHOD_NOT_ALLOWED, "{what}");
-                } else if ["/connect", "/mcp"].contains(path) {
+                } else if ["/connect", "/mcp", "/aws-credentials"].contains(path) {
                     // Those have credentials of their own.
                     assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "{what}");
                 } else if may(&areas, &route) {
@@ -802,6 +802,32 @@ async fn a_token_may_do_in_its_area_what_an_admin_may() {
             .unwrap();
     assert_eq!(set_by, vec![("API token terraform".to_owned(), true); 2]);
 
+    setup.finish().await;
+}
+
+/// Also with the role alone, which the service takes on as itself: that is for admins, and a
+/// token with this area is one there.
+#[tokio::test]
+async fn a_token_may_add_and_change_backends_on_bedrock() {
+    let setup = Setup::new().await;
+    let team = setup.team().await;
+    let program = setup.program(&[("backends", true)]).await;
+    for (scope, team) in [("team", Some(team)), ("global", None)] {
+        let mut body = json!({
+            "scope": scope, "team_id": team, "kind": "bedrock", "name": "aws",
+            "region": "eu-central-1", "role_arn": "arn:aws:iam::123456789012:role/fake",
+            "model": "eu.anthropic.fake", "small_model": null,
+        });
+        let made = program.send(Method::POST, "/api/backends", Some(body.clone()));
+        let path = format!("/api/backends/{}", id_of(&made.await));
+        body["region"] = "eu-west-1".into();
+        let reply = program.send(Method::PUT, &path, Some(body)).await;
+        assert_eq!(reply.status, StatusCode::NO_CONTENT, "{}", reply.text());
+        assert_eq!(
+            setup.last_entry().await["detail"]["new"]["region"],
+            "eu-west-1"
+        );
+    }
     setup.finish().await;
 }
 
