@@ -211,6 +211,7 @@ async fn a_refusal_changes_nothing() {
             "refused by the test",
         ] {
             assert!(!error.contains(said), "{case}: {error}");
+            assert!(!error.contains(AGAIN), "{case}: {error}");
         }
         site.finish().await;
     }
@@ -350,6 +351,37 @@ async fn a_lock_that_stays_ends_it() {
     );
     site.proxmox.unlock(FIRST);
     assert_eq!(does(&site, Does::Start, system).await, done());
+    site.finish().await;
+}
+
+/// A backup that has begun before is not waited for that long: the system still runs.
+#[tokio::test]
+async fn a_backup_that_begins_while_it_runs() {
+    let (site, system, id) = a_site().await;
+    site.proxmox.on_first(
+        |call| call.contains("/status/shutdown"),
+        |proxmox, n| {
+            proxmox.set(FIRST, "lock", "backup");
+            proxmox.fail(n, How::Refuse(500));
+        },
+    );
+    asks_to_go_back(&site, system, id).await;
+    let worker = site.worker();
+    soon(async {
+        while is_waiting(&site, system).await {
+            age(site.pool(), system, HOUR).await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+    worker.stop().await;
+    failed(ended(site.pool(), system).await);
+    let row = site.row(system).await;
+    assert_eq!(
+        (row.wanted, row.power, row.restore_unfinished),
+        (Wanted::Running, Some(Power::Running), false)
+    );
+    assert!(site.proxmox.is_running(FIRST));
     site.finish().await;
 }
 
@@ -637,6 +669,29 @@ async fn it_is_looked_at_right_before_the_call() {
     worker.stop().await;
     assert_eq!((times(&site, 0, ROLLBACK), starts(&site)), (0, before));
     site.finish().await;
+
+    // Somebody has deleted it there, or taken another one.
+    type Changes = fn(&FakeProxmox, SnapshotId);
+    let changes: [Changes; 2] = [
+        |proxmox, id| proxmox.remove_snapshot(FIRST, id.name().as_str()),
+        |proxmox, _| proxmox.take_snapshot(FIRST, "newer"),
+    ];
+    for changes in changes {
+        let (site, system, id) = a_site().await;
+        hold(&site).await;
+        asks_to_go_back(&site, system, id).await;
+        let worker = site.worker();
+        until_it_waits(&site, system, "roll_back").await;
+        let calls = times(&site, 0, ROLLBACK);
+        changes(&site.proxmox, id);
+        let_go(&site).await;
+        let error = failed(ended(site.pool(), system).await);
+        worker.stop().await;
+        assert!(error.starts_with(UNCHANGED), "{error}");
+        assert_eq!((calls, times(&site, 0, ROLLBACK)), (0, 0), "{error}");
+        assert!(site.proxmox.is_running(FIRST));
+        site.finish().await;
+    }
 
     // Somebody goes back in Proxmox: that may be cut off too.
     let (site, system, id) = a_site().await;
@@ -969,6 +1024,17 @@ async fn a_machine_that_is_not_as_it_should_be_afterwards() {
         goes_on(&site, system).await;
         assert_between(&site, system, before, case).await;
         assert_eq!(times(&site, 0, ROLLBACK), 1, "{case}");
+        site.finish().await;
+    }
+    // As in the snapshot, but not the disks of this system.
+    for own in ["os_volume", "data_volume"] {
+        let (site, system, id) = a_site().await;
+        stops_after_the_call(&site, system, id).await;
+        let change = format!("UPDATE machines SET {own} = {own} || '0'");
+        run(&site, &change).await;
+        let before = starts(&site);
+        goes_on(&site, system).await;
+        assert_between(&site, system, before, own).await;
         site.finish().await;
     }
 }
