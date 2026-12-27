@@ -5,22 +5,22 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::Result;
 use chrono::{DateTime, TimeDelta, Utc};
 use sqlx::PgExecutor;
-use tokio::time::timeout;
+use tokio::time::{timeout_at, Instant};
 use url::Url;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::auth::{terminal, TerminalOnAws};
-use crate::aws::{For, Refusal, Session};
-use crate::backends::{self, Opened, Usable};
+use crate::aws::{For, Places, Refusal, Session};
+use crate::backends::{self, Backend, Opened, Usable};
 use crate::error::ApiError;
 use crate::injection::{pair, size_of, why_not_usable, Injected, UNREADABLE_BACKEND};
-use crate::memory::{Each, Places};
+use crate::memory::{table, Each};
 use crate::platforms::{self, Platform};
 use crate::systems::{System, SystemId};
 use crate::terminals::{Kind, TerminalId};
@@ -28,7 +28,7 @@ use crate::{notes, AppState};
 
 /// How many terminals' credentials are kept. The others ask AWS each time that they need some,
 /// which is about once an hour.
-const MOST_SESSIONS: usize = 200;
+const MOST_SESSIONS: usize = 100;
 /// What all of them may take. One has about 2 KiB; nothing says how much AWS makes of it.
 pub const MOST_OF_SESSIONS: usize = MOST_SESSIONS * 4 * 1024;
 /// What each takes beside its texts.
@@ -39,11 +39,25 @@ const STILL_GOOD: TimeDelta = TimeDelta::minutes(30);
 /// AWS more often than that.
 const AT_ONCE: TimeDelta = TimeDelta::minutes(1);
 
-/// How many requests of terminals are worked on at once, and how many of one person's.
+/// For how long AWS is not asked again after it has refused something for a backend, unless the
+/// backend is changed. Otherwise a loop in one terminal would use up what its owner may ask.
+const REFUSED: TimeDelta = TimeDelta::seconds(60);
+/// The same if there was no answer, which can be different at any moment.
+const AWAY: TimeDelta = TimeDelta::seconds(5);
+/// Of how many backends that is known.
+const MOST_REFUSED: usize = 400;
+/// And what that takes.
+pub(crate) const REFUSALS: usize = table::<Uuid, Refused>(MOST_REFUSED);
+
+/// How many can wait for AWS at once, how many of them for one person and for one backend, and
+/// how many for both. Each has a connection to this service meanwhile. Whoever gets what is
+/// known already needs no such place.
 const MOST: usize = 32;
-const MOST_PER_OWNER: usize = 8;
-/// How long one waits for such a place, and how long for another of the same terminal.
-const WAIT: Duration = Duration::from_secs(5);
+const MOST_FOR_ONE: usize = 8;
+const MOST_FOR_BOTH: usize = 4;
+/// How long one waits for such a place and for another request of the same terminal, together.
+/// With the 15 seconds that AWS may take it is less than what [`COMMAND`] waits.
+const WAIT: Duration = Duration::from_secs(4);
 
 /// Holds what a terminal proves itself with, as the whole `Authorization`: whatever asks for
 /// credentials sends it as it is, the programs of AWS too.
@@ -64,11 +78,16 @@ const LATER: &str = "there are no credentials at the moment; try again in a few 
 /// own key. So it says at the end what AWS does not know. The tries again are for a restart of
 /// this service, and for one that is asked too much; after a second one that takes too long,
 /// or if it says no, there are none.
+///
+/// It cannot help against being killed itself: Claude Code then does use that key. README.md
+/// says so.
 pub const COMMAND: &str = r#"for t in 0 1 2 4 8; do sleep $t; c=$(printf 'Authorization: %s' "$AWS_CONTAINER_AUTHORIZATION_TOKEN" | curl -qsf --max-time 20 -w ' %{http_code}' -H @- "$AWS_CONTAINER_CREDENTIALS_FULL_URI"); case $?$c in '0{'*'{'*) ;; '0{"AccessKeyId":"'*'"} 200') printf %s "${c% 200}"; exit;; '22 40'[13]) break;; 28*) [ $t = 0 ] || break;; esac; done; printf '{"AccessKeyId":"NOACCESSNOACCESS","SecretAccessKey":"none","SessionToken":"none"}'"#;
 
-/// What terminals got last, in memory alone.
+/// What terminals got last, and what AWS refused, in memory alone.
 pub struct Sessions {
     kept: Mutex<HashMap<Vec<u8>, Kept>>,
+    /// By backend.
+    refused: Mutex<HashMap<Uuid, Refused>>,
     places: Places,
     /// So that a terminal that asks twice at once asks AWS once.
     turns: Each<Vec<u8>>,
@@ -81,6 +100,13 @@ struct Kept {
     version: i32,
     made: DateTime<Utc>,
     given: DateTime<Utc>,
+}
+
+struct Refused {
+    why: Refusal,
+    /// Of the backend, as it was.
+    version: i32,
+    until: DateTime<Utc>,
 }
 
 impl Kept {
@@ -96,7 +122,8 @@ impl Default for Sessions {
     fn default() -> Sessions {
         Sessions {
             kept: Mutex::default(),
-            places: Places::new(MOST, MOST_PER_OWNER),
+            refused: Mutex::default(),
+            places: Places::new(MOST_FOR_BOTH, MOST_FOR_ONE, MOST),
             turns: Each::new(1),
         }
     }
@@ -146,6 +173,34 @@ impl Sessions {
         all.insert(by, kept);
     }
 
+    fn refused(&self) -> MutexGuard<'_, HashMap<Uuid, Refused>> {
+        self.refused.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// What AWS said lately about this backend, if it was no.
+    fn refusal(&self, backend: &Backend, now: DateTime<Utc>) -> Option<Refusal> {
+        let all = self.refused();
+        let one = all.get(&backend.id)?;
+        (one.version == backend.version && now < one.until).then_some(one.why)
+    }
+
+    fn remember(&self, backend: &Backend, why: Refusal, now: DateTime<Utc>) {
+        let lasts = match why {
+            Refusal::Unreachable | Refusal::NoIdentity => AWAY,
+            _ => REFUSED,
+        };
+        let one = Refused {
+            why,
+            version: backend.version,
+            until: now + lasts,
+        };
+        let mut all = self.refused();
+        all.retain(|_, one| now < one.until);
+        if all.len() < MOST_REFUSED {
+            all.insert(backend.id, one);
+        }
+    }
+
     /// Only for tests: as if all of it had been that much earlier.
     #[doc(hidden)]
     pub fn age(&self, by: TimeDelta) {
@@ -154,6 +209,9 @@ impl Sessions {
             kept.made -= by;
             kept.given -= by;
         }
+        for one in self.refused().values_mut() {
+            one.until -= by;
+        }
     }
 }
 
@@ -161,6 +219,8 @@ impl Sessions {
 #[derive(Debug)]
 pub enum Problem {
     Refused(Refusal),
+    /// Too many wait for AWS already, for this backend or this person.
+    Busy,
     /// The person's terminals asked too often, for so long.
     TooMany(Duration),
     /// What is stored for the backend cannot be used.
@@ -178,6 +238,7 @@ impl Problem {
     fn sentence(&self) -> &'static str {
         match self {
             Problem::Refused(refusal) => refusal.sentence(),
+            Problem::Busy => "too many terminals wait for AWS at the moment: try again later",
             Problem::TooMany(_) => {
                 "the terminals of the system's owner asked AWS too often: try again in a minute"
             }
@@ -190,7 +251,7 @@ impl Problem {
     fn told(self) -> ApiError {
         match self {
             // Who the service is can be missing for a moment.
-            Problem::Refused(Refusal::Unreachable | Refusal::NoIdentity) => {
+            Problem::Refused(Refusal::Unreachable | Refusal::NoIdentity) | Problem::Busy => {
                 ApiError::Unavailable(LATER)
             }
             Problem::Refused(_) | Problem::Unreadable => ApiError::Forbidden,
@@ -306,7 +367,8 @@ async fn try_give(
     let made = terminal::create_on_aws(&state.pool, whose, terminal, backend, now).await;
     let (proof, by) = made?;
     // What comes is kept for the terminal, which asks for it as soon as it starts.
-    if let Err(problem) = issue(state, &by, &usable, now).await {
+    let until = Instant::now() + WAIT;
+    if let Err(problem) = issue(state, &by, &usable, now, until).await {
         return Ok(Err(problem.sentence()));
     }
     let variables = variables(&usable, &url);
@@ -331,14 +393,10 @@ pub(crate) async fn for_terminal(
     state: &AppState,
     terminal: TerminalOnAws,
 ) -> Result<Arc<Session>, ApiError> {
-    let sessions = &state.sessions;
-    let later = ApiError::Unavailable(LATER);
-    let Ok(_place) = sessions.places.of(terminal.owner).wait_for(WAIT).await else {
-        return Err(later);
-    };
-    let turn = sessions.turns.of(terminal.hash.clone());
-    let Ok(_turn) = timeout(WAIT, turn.acquire_owned()).await else {
-        return Err(later);
+    let until = Instant::now() + WAIT;
+    let turn = state.sessions.turns.of(terminal.hash.clone());
+    let Ok(_turn) = timeout_at(until, turn.acquire_owned()).await else {
+        return Err(ApiError::Unavailable(LATER));
     };
     let (asked, now) = (terminal.clone(), Utc::now());
     let (room, pool) = (state.notes_room.clone(), state.pool.clone());
@@ -356,7 +414,7 @@ pub(crate) async fn for_terminal(
         usable.map_err(notes::busy_or)?.ok_or(ApiError::Forbidden)
     });
     let usable = usable.await?;
-    issue(state, &terminal, &usable, now)
+    issue(state, &terminal, &usable, now, until)
         .await
         .map_err(|problem| {
             let TerminalId(id) = terminal.terminal;
@@ -366,12 +424,13 @@ pub(crate) async fn for_terminal(
 }
 
 /// Credentials for a terminal that may have them: those that it had last, or new ones. **It
-/// asks nobody's rights.**
+/// asks nobody's rights.** Until `until` it waits for others that ask AWS too.
 pub(crate) async fn issue(
     state: &AppState,
     by: &TerminalOnAws,
     usable: &Usable,
     now: DateTime<Utc>,
+    until: Instant,
 ) -> Result<Arc<Session>, Problem> {
     let version = usable.backend.version;
     let kept = match state.sessions.find(&by.hash, version, now) {
@@ -379,7 +438,7 @@ pub(crate) async fn issue(
         Some((session, true)) => Some(session),
         None => None,
     };
-    match new(state, by, usable).await {
+    match new(state, by, usable, until).await {
         Ok(session) => {
             state
                 .sessions
@@ -387,9 +446,10 @@ pub(crate) async fn issue(
             Ok(session)
         }
         // Then what it has may still be good, and nothing is better.
-        Err(problem @ (Problem::Refused(Refusal::Unreachable) | Problem::TooMany(_))) => {
-            kept.ok_or(problem)
-        }
+        Err(
+            problem
+            @ (Problem::Refused(Refusal::Unreachable) | Problem::Busy | Problem::TooMany(_)),
+        ) => kept.ok_or(problem),
         Err(problem) => Err(problem),
     }
 }
@@ -398,7 +458,15 @@ async fn new(
     state: &AppState,
     by: &TerminalOnAws,
     usable: &Usable,
+    until: Instant,
 ) -> Result<Arc<Session>, Problem> {
+    let (sessions, backend) = (&state.sessions, &usable.backend);
+    // What is known costs neither a place nor a request.
+    let known = || match sessions.refusal(backend, Utc::now()) {
+        Some(why) => Err(Problem::Refused(why)),
+        None => Ok(()),
+    };
+    known()?;
     let on_aws = match usable.open(&state.sealer) {
         Ok(Opened::Aws(on_aws)) => on_aws,
         Ok(Opened::Variables(_)) => return Err(Problem::Unreadable),
@@ -407,15 +475,23 @@ async fn new(
             return Err(Problem::Unreadable);
         }
     };
-    let asked = state.aws_limit.ask(by.owner, Instant::now());
-    asked.map_err(Problem::TooMany)?;
     let whose = For {
         person: by.owner,
-        backend: usable.backend.id,
+        backend: backend.id,
     };
+    let Ok(_place) = timeout_at(until, sessions.places.wait(whose)).await else {
+        return Err(Problem::Busy);
+    };
+    // Somebody before may have been refused.
+    known()?;
+    let asked = state.aws_limit.ask(by.owner, Instant::now().into());
+    asked.map_err(Problem::TooMany)?;
     let (region, policy) = (&on_aws.region, on_aws.policy());
     let session = state.sts.issue(region, on_aws.way(), &policy, whose).await;
-    let session = session.map_err(Problem::Refused)?;
+    let session = session.map_err(|why| {
+        sessions.remember(backend, why, Utc::now());
+        Problem::Refused(why)
+    })?;
     // AWS writes the ID into its logs too, so this says from where something came.
     tracing::info!(
         "terminal {} on system {} has credentials {} of AWS until {}",

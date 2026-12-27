@@ -48,6 +48,7 @@ mod tokens;
 mod users;
 
 pub use connect::{report_refused as report_refused_connections, ConnectTiming};
+pub(crate) use limit::AWS_LIMIT;
 pub use limit::{
     ActivityLimit, AgentLimit, AwsLimit, ConnectLimit, NotesLimit, SignInLimit, TokenLimit,
 };

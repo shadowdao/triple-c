@@ -4,6 +4,7 @@
 use std::time::Duration;
 
 use axum::http::{Method, StatusCode};
+use chrono::TimeDelta;
 use serde_json::{json, Value};
 use tokio::process::Command;
 use tokio::time::timeout;
@@ -414,6 +415,8 @@ async fn a_wrong_key_is_known_before_claude_opens() {
         (no("InvalidClientTokenId"), "AWS does not accept the key"),
         (no("AccessDenied"), "sts:GetFederationToken"),
     ] {
+        // What AWS said last is remembered for a minute.
+        world.setup.state.sessions.age(TimeDelta::minutes(2));
         world.aws.next([answer]);
         let reply = world.open("claude", None).await;
         assert_eq!(reply.status, StatusCode::CONFLICT, "{}", reply.text());
@@ -424,6 +427,7 @@ async fn a_wrong_key_is_known_before_claude_opens() {
     }
 
     // A shell opens, says it, and has nothing of the backend.
+    world.setup.state.sessions.age(TimeDelta::minutes(2));
     world.aws.next([no("InvalidClientTokenId")]);
     let shell = world.open("bash", None).await;
     let problem = shell.json()["backend_problem"].clone();

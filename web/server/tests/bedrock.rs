@@ -92,6 +92,41 @@ impl World {
             .await)
     }
 
+    /// The same in the region where the fake AWS holds whoever asks.
+    async fn silent_backend(&self) -> Uuid {
+        let backend = self.backend().await;
+        let moved = "UPDATE backends SET region = 'us-east-1',
+                     model = 'us.anthropic.claude-fake-v1' WHERE id = $1";
+        self.run(moved, backend).await;
+        backend
+    }
+
+    /// New terminals of a new person, all with this backend.
+    async fn terminals(&self, name: &str, backend: Uuid, count: usize) -> Vec<Terminal> {
+        let owner = self.person(name).await;
+        let system = self.system(owner).await;
+        let mut all = Vec::new();
+        for _ in 0..count {
+            all.push(self.on(owner, system, backend).await);
+        }
+        all
+    }
+
+    /// How many of those that ask at once are told within 8 seconds to come later. AWS takes
+    /// 10 seconds not to answer.
+    async fn sent_away(&self, all: &[Terminal]) -> usize {
+        // One after the other: how many proofs are looked up at once has a limit of its own.
+        let asked = all.iter().enumerate().map(|(n, one)| async move {
+            tokio::time::sleep(Duration::from_millis(60 * n as u64)).await;
+            let began = Instant::now();
+            let status = self.ask(one).await.status;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+            began.elapsed() < Duration::from_secs(8)
+        });
+        let soon = join_all(asked).await;
+        soon.into_iter().filter(|is_soon| *is_soon).count()
+    }
+
     async fn system(&self, owner: Uuid) -> SystemId {
         add_system(&self.pool, owner, &Uuid::new_v4().to_string()).await
     }
@@ -442,6 +477,7 @@ async fn who_asks_again_at_once_gets_new_ones() {
         Answer::Text(503, String::new()),
     ]);
     assert_eq!(world.gets(&terminal).await, second);
+    world.state.sessions.age(TimeDelta::seconds(6));
     let no = |text: &str| Answer::No(403, "InvalidClientTokenId", text.into());
     world.aws.next([no("The key is gone.")]);
     world.refused(&terminal, StatusCode::FORBIDDEN, "no").await;
@@ -477,9 +513,9 @@ async fn large_ones_are_kept_too_but_fewer() {
             ),
         )
     };
-    // 800 KiB have room for 15 of them.
+    // 400 KiB have room for 7 of them.
     let mut terminals = vec![first.clone()];
-    for _ in 0..15 {
+    for _ in 0..7 {
         terminals.push(world.on(first.owner, first.system, first.backend).await);
     }
     for (n, terminal) in terminals.iter().enumerate() {
@@ -622,6 +658,7 @@ async fn aws_does_not_answer() {
     let later = StatusCode::SERVICE_UNAVAILABLE;
     let reply = world.refused(&terminal, later, "503").await;
     assert!(reply.headers.contains_key(header::RETRY_AFTER));
+    world.state.sessions.age(TimeDelta::seconds(6));
     world.gets(&terminal).await;
     world.finish().await;
 }
@@ -667,4 +704,200 @@ async fn it_is_where_the_connector_calls() {
     let url = platforms::aws_credentials_url(&state, None);
     assert_eq!(url.as_str(), format!("{ORIGIN}{PATH}"));
     common::drop_test_db(pool).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_silent_backend_does_not_hold_up_another() {
+    let world = World::new().await;
+    let (silent, good) = (world.silent_backend().await, world.backend().await);
+    let has_some = world.terminal("ann").await;
+    let kept = world.gets(&has_some).await;
+    let mut waiting = Vec::new();
+    for n in 0..5 {
+        let name = format!("person{n}");
+        waiting.extend(world.terminals(&name, silent, 8).await);
+    }
+    // Of somebody else, and of one of those who wait.
+    let of_bob = &world.terminals("bob", good, 1).await[0];
+    let (owner, system) = (waiting[0].owner, waiting[0].system);
+    let beside = world.on(owner, system, good).await;
+    world.aws.hold_in("us-east-1");
+    let all = join_all(waiting.iter().map(|one| world.ask(one)));
+    let others = async {
+        while world.aws.at_once().0 < 2 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let began = Instant::now();
+        assert_eq!(world.gets(&has_some).await, kept);
+        world.gets(of_bob).await;
+        world.gets(&beside).await;
+        assert!(began.elapsed() < Duration::from_secs(3));
+        world.aws.hold(false);
+    };
+    tokio::join!(all, others);
+    world.finish().await;
+}
+
+/// Those that AWS does not answer wait only so many at a time, or they would take all
+/// connections of this service.
+#[tokio::test(flavor = "multi_thread")]
+async fn four_of_one_person_wait_for_one_backend() {
+    let world = World::new().await;
+    world.aws.hold(true);
+    let all = world.terminals("ann", world.backend().await, 6).await;
+    assert_eq!(world.sent_away(&all).await, 2);
+    world.aws.hold(false);
+    world.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn eight_wait_for_one_backend_whoever_they_are() {
+    let world = World::new().await;
+    world.aws.hold(true);
+    let (backend, mut all) = (world.backend().await, Vec::new());
+    for name in ["ann", "bob", "cem"] {
+        all.extend(world.terminals(name, backend, 4).await);
+    }
+    assert_eq!(world.sent_away(&all).await, 4);
+    world.aws.hold(false);
+    world.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn eight_of_one_person_wait_whatever_backends_they_have() {
+    let world = World::new().await;
+    world.aws.hold(true);
+    let mut all = world.terminals("ann", world.backend().await, 4).await;
+    for _ in 0..2 {
+        let backend = world.backend().await;
+        for n in 0..4 {
+            all.push(world.on(all[n].owner, all[n].system, backend).await);
+        }
+    }
+    assert_eq!(world.sent_away(&all).await, 4);
+    world.aws.hold(false);
+    world.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn thirty_two_wait_in_all() {
+    let world = World::new().await;
+    world.aws.hold(true);
+    let mut all = Vec::new();
+    for n in 0..9 {
+        let backend = world.backend().await;
+        all.extend(world.terminals(&format!("person{n}"), backend, 4).await);
+    }
+    assert_eq!(world.sent_away(&all).await, 4);
+    world.aws.hold(false);
+    world.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn another_request_of_the_same_terminal_does_not_wait_for_long() {
+    let world = World::new().await;
+    let one = world.terminal("ann").await;
+    world.aws.hold(true);
+    assert_eq!(world.sent_away(&[one.clone(), one]).await, 1);
+    world.aws.hold(false);
+    world.finish().await;
+}
+
+/// Or a loop in one terminal with a wrong key would use up what its owner may ask for.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refusal_is_remembered_for_a_minute() {
+    let world = World::new().await;
+    let good = world.terminal("ann").await;
+    let wrong = world.backend().await;
+    let one = world.on(good.owner, good.system, wrong).await;
+    let key = "AKIAFAKEFAKE9999:marker/not/known/to/aws".to_owned();
+    world.change(wrong, Some(key), PROFILE).await;
+    let no = StatusCode::FORBIDDEN;
+    for _ in 0..70 {
+        world.refused(&one, no, "wrong key").await;
+    }
+    assert_eq!(world.aws.calls().len(), 1);
+    // For whoever uses it, and for no other backend.
+    let beside = world.on(good.owner, good.system, wrong).await;
+    world.refused(&beside, no, "the same key").await;
+    assert!(world.aws.calls().is_empty());
+    world.gets(&good).await;
+
+    world.aws.calls();
+    world.state.sessions.age(TimeDelta::seconds(50));
+    world.refused(&one, no, "for a minute").await;
+    assert!(world.aws.calls().is_empty());
+    world.state.sessions.age(TimeDelta::seconds(11));
+    world.refused(&one, no, "asked again").await;
+    assert_eq!(world.aws.calls().len(), 1);
+    // A new key counts at once.
+    world
+        .change(wrong, Some(format!("{ID}:{SECRET}")), PROFILE)
+        .await;
+    world.gets(&one).await;
+    world.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn who_waited_hears_of_a_refusal_too() {
+    let world = World::new().await;
+    let wrong = world.backend().await;
+    let key = "AKIAFAKEFAKE9999:marker/not/known/to/aws".to_owned();
+    world.change(wrong, Some(key), PROFILE).await;
+    let all = world.terminals("ann", wrong, 12).await;
+    world.aws.hold(true);
+    let asked = join_all(
+        all.iter()
+            .map(|one| world.refused(one, StatusCode::FORBIDDEN, "wrong key")),
+    );
+    let let_go = async {
+        while world.aws.at_once().0 < 1 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        world.aws.hold(false);
+    };
+    tokio::join!(asked, let_go);
+    assert!(world.aws.calls().len() <= 4);
+    world.finish().await;
+}
+
+/// Only for some seconds, since it may be there again.
+#[tokio::test(flavor = "multi_thread")]
+async fn that_aws_is_away_is_remembered_for_a_moment() {
+    let world = World::new().await;
+    let one = world.terminal("ann").await;
+    let away = || Answer::Text(503, String::new());
+    world.aws.next([away(), away()]);
+    for _ in 0..70 {
+        let later = StatusCode::SERVICE_UNAVAILABLE;
+        world.refused(&one, later, "away").await;
+        // However slow this machine is.
+        world.state.sessions.age(TimeDelta::seconds(-1));
+    }
+    assert_eq!(world.aws.calls().len(), 2);
+    world.state.sessions.age(TimeDelta::seconds(76));
+    world.gets(&one).await;
+    world.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_small_model_can_be_used_too() {
+    let world = World::new().await;
+    let one = world.terminal("ann").await;
+    let small = "UPDATE backends SET small_model = 'eu.anthropic.claude-small-v1' WHERE id = $1";
+    world.run(small, one.backend).await;
+    world.gets(&one).await;
+    let policy = world.aws.calls()[0].policy();
+    for (name, may) in [
+        (PROFILE, true),
+        ("eu.anthropic.claude-small-v1", true),
+        ("eu.anthropic.claude-other-v1", false),
+    ] {
+        let arn = format!("arn:aws:bedrock:eu-central-1:1:inference-profile/{name}");
+        let allowed = allows(&policy, "bedrock:InvokeModel", &arn, None);
+        assert_eq!(allowed, may, "{name}");
+    }
+    world.finish().await;
 }

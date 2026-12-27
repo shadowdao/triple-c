@@ -51,11 +51,11 @@ pub fn session_policy(region: &Region, models: &[Model]) -> String {
         statements.push(allow(invoke.clone(), json!(themselves)));
     }
     if !profiles.is_empty() {
-        // Bedrock also asks for the model, in each region that a profile leads to.
-        let mut models = allow(
-            invoke,
-            json!(format!("arn:{partition}:bedrock:*::foundation-model/*")),
-        );
+        // Bedrock also asks for the model, in each region that a profile leads to. For a global
+        // one the region is empty, and AWS does not say whether `*` is good for that.
+        let models =
+            ["*", ""].map(|at| format!("arn:{partition}:bedrock:{at}::foundation-model/*"));
+        let mut models = allow(invoke, json!(models));
         models["Condition"] = json!({ "ArnLike": { "bedrock:InferenceProfileArn": profiles } });
         statements.push(models);
         let actions = json!([

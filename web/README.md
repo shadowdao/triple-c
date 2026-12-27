@@ -404,6 +404,29 @@ to know:
   an address looks like one of a private network (`is_private`), which a system elsewhere cannot reach.
 - Claude Code adds `/v1/messages` to the address itself, so the address must not end in `/v1`.
 
+**Amazon Bedrock** (`bedrock`, so far only through the API). A terminal gets no key of the backend, but
+credentials of AWS for an hour, for its models alone, and new ones for as long as it is open and its owner may
+use the backend. What to know if a person has an AWS login of their own in a system, such as `~/.aws` or
+variables:
+
+- In a terminal for Claude Code, Claude Code uses the credentials of the backend, also next to such a login and
+  whatever the settings of the user or a project say. It gets them from a command. If this service refuses them or
+  cannot be reached, the command gives some that AWS does not know, so that nothing is answered.
+- **There is a gap: if that command is killed**, by the kernel because memory is short or by somebody with
+  `kill`, Claude Code takes the login that it finds. What is asked until it runs the command again then goes to
+  Bedrock **with the person's own key, in their account and at their cost**. Triple-C cannot close this without
+  taking that login away from what Claude Code starts, such as hooks and `aws` in its commands. Whoever must
+  exclude it keeps no login that may use Bedrock in such a system.
+- **`claude` that is started in a shell, by a script or by an agent uses the person's login** if there is one, and
+  the backend otherwise.
+- `aws` and other programs keep using the person's login. In a terminal for Claude Code, `aws bedrock` needs
+  `env -u AWS_BEARER_TOKEN_BEDROCK` in front.
+- Without access, Claude Code shows `403 The security token included in the request is invalid` and tries ten
+  times, in all for more than four minutes. `claude -p` says nothing until then, and at the end proposes to sign
+  in to AWS, which does not help: open a new terminal, which says what is wrong.
+- What AWS refuses is remembered for a minute, unless the backend is changed. So after a change in AWS it can
+  take that long until a terminal opens.
+
 **On the pages.** People manage their own backends, and those of teams that they manage, under
 **Backends** in the menu of their account. Admins find those for everybody and for all teams under
 **Admin > Backends**. As soon as somebody can use one, there is a choice between Claude and the backends
@@ -1228,7 +1251,7 @@ hostile one can make it hold as much as it allows. What it allows is bounded for
 | Answers to commands while they are read | one for each processor, for up to 16 | 2 MiB | 32 MiB |
 | What is known of [how the Claude terminals are doing](#how-the-claude-terminals-are-doing) | 5000 terminals, and the names of 500 that were just opened | 1.6 KiB, and half a KiB | 8 MiB |
 | Looks at them, until they are judged | 8 | 256 KiB | 2 MiB |
-| Credentials of AWS that terminals got last | 200 terminals, or fewer if AWS makes large ones | 4 KiB. The usual ones have 2 | 1 MiB |
+| Credentials of AWS that terminals got last, what AWS refused, and who asked how often | 100 terminals, or fewer if AWS makes large ones; 400 backends; and 800 terminals, addresses and people | 4 KiB for credentials, of which the usual ones have 2 | 1 MiB |
 | [Notifications](#an-app-and-notifications) while they are sent | 12 | 512 KiB: TLS, and the headers of the answer. Nothing else is read of it | 6 MiB |
 | Notifications that wait, and the devices of 16 people while they are looked up | 500 for each of 8 push services | about 100 bytes: neither text nor address. 7 KiB for each device | 1 MiB |
 | Requests to [ports](#web-ports), with those that wait for a stream | 200 | 240 KiB: a connection as above, and 64 for its head | 47 MiB |

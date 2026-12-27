@@ -139,6 +139,9 @@ fn the_policy_allows_only_what_was_chosen() {
         let mut names = vec![chosen.as_str()];
         names.extend(second);
         let policy = policy("eu-central-1", &names);
+        // Not only by a `*`, which AWS may read in another way than this test.
+        let without_region = "\"arn:aws:bedrock:::foundation-model/*\"";
+        assert!(policy.to_string().contains(without_region), "{policy}");
         for action in INVOKE {
             assert!(allows(&policy, action, &through, None), "{policy}");
             // Of a global profile the region is empty.

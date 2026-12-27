@@ -228,10 +228,10 @@ struct No {
     is_unknown: bool,
 }
 
-/// The places for requests. A region that does not answer holds each for some seconds, so
+/// Places for what waits for AWS. A region that does not answer holds each for some seconds, so
 /// nobody gets all of them: neither one backend nor one person, and of a person's not all for
 /// one backend.
-struct Places {
+pub(crate) struct Places {
     of_both: Each<(Uuid, Uuid)>,
     of_people: Each<Uuid>,
     of_backends: Each<Uuid>,
@@ -239,17 +239,18 @@ struct Places {
 }
 
 impl Places {
-    fn new() -> Places {
+    /// `for_both` is for one person and one backend, `for_one` for either of them.
+    pub(crate) fn new(for_both: usize, for_one: usize, all: usize) -> Places {
         Places {
-            of_both: Each::new(1),
-            of_people: Each::new(MOST_FOR_ONE),
-            of_backends: Each::new(MOST_FOR_ONE),
-            of_all: Arc::new(Semaphore::new(MOST_CALLS)),
+            of_both: Each::new(for_both),
+            of_people: Each::new(for_one),
+            of_backends: Each::new(for_one),
+            of_all: Arc::new(Semaphore::new(all)),
         }
     }
 
     /// What is everybody's comes last, so that nobody holds it who waits for their own.
-    async fn wait(&self, whose: For) -> Vec<OwnedSemaphorePermit> {
+    pub(crate) async fn wait(&self, whose: For) -> Vec<OwnedSemaphorePermit> {
         let mut taken = Vec::with_capacity(4);
         for places in [
             self.of_both.of((whose.person, whose.backend)),
@@ -292,7 +293,7 @@ impl Sts {
         }
         Ok(Sts {
             http: http.build().context("cannot set up requests to AWS")?,
-            places: Places::new(),
+            places: Places::new(1, MOST_FOR_ONE, MOST_CALLS),
             limit,
             own,
         })

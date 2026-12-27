@@ -192,3 +192,25 @@ impl Own {
         read_all(&mut answer, MOST_READ).await.map_err(|_| ())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Another request may have been refused with the one before, when there is a new one.
+    #[tokio::test]
+    async fn only_the_one_that_was_refused_is_forgotten() {
+        let own = Own::new(None, None).unwrap();
+        let session = Session {
+            id: "new".into(),
+            secret: Zeroizing::default(),
+            token: Zeroizing::default(),
+            ends: Utc::now() + TimeDelta::hours(6),
+        };
+        own.kept.lock().await.session = Some(Arc::new(session));
+        own.forget("old").await;
+        assert_eq!(own.get().await.unwrap().id, "new");
+        own.forget("new").await;
+        assert!(own.kept.lock().await.session.is_none());
+    }
+}
