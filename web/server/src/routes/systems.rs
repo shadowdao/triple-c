@@ -55,6 +55,7 @@ pub async fn show(
     let mut shown = shown.pop().ok_or(ApiError::NotFound)?;
     // So that a page that follows one system needs no second question.
     shown["setup"] = set_up;
+    shown["snapshots"] = super::snapshots::of(&state, &user, system.id).await?;
     // Only one with a machine can be rebuilt.
     if !shown["platform"].is_null() {
         shown["rebuild_warning"] = machines::rebuild::WARNING.into();
@@ -105,6 +106,12 @@ async fn describe(
             "backend": system.backend_id.map(backend),
             "created_at": system.created_at.to_rfc3339(),
             "step": step.filter(|step| !step.is_empty()),
+            // The state does not say it of a snapshot that is taken or deleted.
+            "doing": job.map(|job| {
+                json!({ "kind": job.kind, "since": job.created_at.to_rfc3339() })
+            }),
+            // Going back was cut off: it can only do that again, or be deleted.
+            "is_between": machine.is_some_and(|machine| machine.restore_unfinished),
             "error": error(machine, job, finished.get(&system.id)),
             "error_of": error_of(machine, job, finished.get(&system.id)),
         });

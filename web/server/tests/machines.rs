@@ -63,6 +63,7 @@ fn job(kind: JobKind, phase: Phase) -> Job {
             address: None,
             token_of: None,
         },
+        created_at: Utc::now(),
     }
 }
 

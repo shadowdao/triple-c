@@ -29,8 +29,17 @@ pub async fn list(
     Id(id): Id,
 ) -> Result<Json<Value>, ApiError> {
     let system = systems::find(&state.pool, &user, SystemId(id)).await?;
-    let limits = limits::of(&state.pool, user.id).await?;
-    let all = snapshots::list(&state.pool, system.id).await?;
+    Ok(Json(of(&state, &user, system.id).await?))
+}
+
+/// What the owner is told of the snapshots of `system`.
+pub(super) async fn of(
+    state: &AppState,
+    owner: &CurrentUser,
+    system: SystemId,
+) -> Result<Value, ApiError> {
+    let limits = limits::of(&state.pool, owner.id).await?;
+    let all = snapshots::list(&state.pool, system).await?;
     let each = all.iter().enumerate().map(|(at, one)| {
         json!({
             "id": one.id.0,
@@ -46,9 +55,7 @@ pub async fn list(
         })
     });
     let each: Vec<Value> = each.collect();
-    Ok(Json(
-        json!({ "max": limits.max_snapshots, "snapshots": each }),
-    ))
+    Ok(json!({ "max": limits.max_snapshots, "snapshots": each }))
 }
 
 /// Never with Debug: what the owner calls it is for nobody else, and in no log.

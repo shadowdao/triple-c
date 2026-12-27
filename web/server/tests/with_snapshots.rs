@@ -415,3 +415,61 @@ async fn a_blocked_users_system_is_stopped_after_its_snapshot() {
         site.finish().await;
     }
 }
+
+/// So that the page of a system needs no second question, which would count as use of the
+/// session.
+#[tokio::test]
+async fn a_system_says_what_is_done_with_it_and_what_snapshots_it_has() {
+    let site = Site::with(|_| {}, |timing| timing.lock = Duration::from_millis(50)).await;
+    let (site, system, _) = site_of(site).await;
+    let ann = site.setup.ann().await;
+    let shown = async || {
+        let one = ann.get(&format!("/api/systems/{}", system.0)).await.json();
+        let all = ann.get("/api/systems").await.json();
+        for key in ["doing", "is_between"] {
+            assert_eq!(all[0][key], one[key]);
+        }
+        // Of the list only as much as is shown there.
+        assert_eq!(all[0].get("snapshots"), None);
+        assert_eq!(one["snapshots"], ann.get(&path(system)).await.json());
+        one
+    };
+    let still = shown().await;
+    assert_eq!(
+        (&still["doing"], &still["is_between"]),
+        (&Value::Null, &json!(false))
+    );
+    assert_eq!(still["snapshots"]["snapshots"].as_array().unwrap().len(), 1);
+
+    assert_eq!(does(&site, Does::Stop, system).await, done());
+    site.proxmox.hold_next_task();
+    let id = asks_to_take(&site, system).await;
+    let worker = site.worker();
+    until(|| times(&site, 0, "/snapshot description=") == 2).await;
+    let taking = shown().await;
+    assert_eq!(taking["doing"]["kind"], "snapshot");
+    let since: chrono::DateTime<chrono::Utc> =
+        serde_json::from_value(taking["doing"]["since"].clone()).unwrap();
+    let asked_at: chrono::DateTime<chrono::Utc> =
+        sqlx::query_scalar("SELECT created_at FROM jobs WHERE state = 'waiting'")
+            .fetch_one(site.pool())
+            .await
+            .unwrap();
+    assert_eq!(since, asked_at);
+    assert_eq!(taking["snapshots"]["snapshots"][0]["state"], "taking");
+    site.proxmox.let_task_go();
+    assert_eq!(ended(site.pool(), system).await, done());
+    worker.stop().await;
+    assert_eq!(shown().await["doing"], Value::Null);
+
+    let before = times(&site, 0, "/status/start");
+    site.proxmox.cut_next_task_after(1);
+    failed(goes_back(&site, system, id).await);
+    assert_between(&site, system, before, "").await;
+    let between = shown().await;
+    assert_eq!(
+        (&between["state"], &between["is_between"]),
+        (&json!("failed"), &json!(true))
+    );
+    site.finish().await;
+}

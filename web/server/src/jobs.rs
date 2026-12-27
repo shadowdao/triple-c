@@ -117,6 +117,8 @@ pub struct Job {
     /// this step did, if it did: that will be tried again.
     pub error: Option<String>,
     pub actor: Actor,
+    /// When it was asked for, by the database's clock.
+    pub created_at: DateTime<Utc>,
 }
 
 /// What a job can do, step by step.
@@ -417,6 +419,7 @@ struct Row {
     lease: Option<Uuid>,
     for_good: bool,
     state: String,
+    created_at: DateTime<Utc>,
     finished_at: Option<DateTime<Utc>>,
     actor_id: Option<Uuid>,
     actor_label: String,
@@ -449,6 +452,7 @@ impl Row {
                 address: self.address.and_then(|text| text.parse::<IpAddr>().ok()),
                 token_of: None,
             },
+            created_at: self.created_at,
         }
     }
 }
