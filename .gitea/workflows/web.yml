@@ -32,11 +32,12 @@ env:
   NEEDRESTART_SUSPEND: "1"
   NEEDRESTART_MODE: l
   DEBIAN_FRONTEND: noninteractive
-  # There are many test programs, and with all that Rust keeps by default they
-  # take 35 GB, which has filled a runner's disk. Like this it is 8 GB, and a
-  # backtrace still has its lines.
+  # There are many test programs, and what Rust keeps for a debugger has filled a
+  # runner's disk twice: 16 GB with the lines alone. Like this it is 9 GB. A failed
+  # test still says its line, and a backtrace the names of the functions.
   CARGO_INCREMENTAL: "0"
-  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_DEV_STRIP: debuginfo
 
 jobs:
   test:
@@ -120,7 +121,10 @@ jobs:
         working-directory: ./web/server
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"
+          df -h .
           RUST_BACKTRACE=1 cargo test --locked --no-fail-fast
+          du -sh target
+          df -h .
 
       # In a browser. The versions are pinned in web/e2e/page, and the last step
       # removes what was fetched, whatever happened.
