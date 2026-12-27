@@ -358,6 +358,10 @@ async fn a_lock_that_stays_ends_it() {
 #[tokio::test]
 async fn a_backup_that_begins_while_it_runs() {
     let (site, system, id) = a_site().await;
+    let hours = async |step: &str| {
+        until_it_waits(&site, system, step).await;
+        age(site.pool(), system, HOUR).await;
+    };
     site.proxmox.on_first(
         |call| call.contains("/status/shutdown"),
         |proxmox, n| {
@@ -367,21 +371,36 @@ async fn a_backup_that_begins_while_it_runs() {
     );
     asks_to_go_back(&site, system, id).await;
     let worker = site.worker();
-    soon(async {
-        while is_waiting(&site, system).await {
-            age(site.pool(), system, HOUR).await;
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await;
-    worker.stop().await;
+    hours("off").await;
+    hours("restart").await;
     failed(ended(site.pool(), system).await);
+    worker.stop().await;
     let row = site.row(system).await;
     assert_eq!(
         (row.wanted, row.power, row.restore_unfinished),
         (Wanted::Running, Some(Power::Running), false)
     );
     assert!(site.proxmox.is_running(FIRST));
+    site.finish().await;
+}
+
+/// Only a lock is waited for that long, not a Proxmox that is gone.
+#[tokio::test]
+async fn proxmox_is_gone_before_it_starts_again() {
+    let (site, system, id) = a_site().await;
+    site.proxmox.hide_snapshot(FIRST, "autosnap");
+    site.proxmox.on_first(
+        |call| call.contains(START),
+        |proxmox, n| proxmox.fail_from(n, How::Away(Duration::from_millis(1))),
+    );
+    asks_to_go_back(&site, system, id).await;
+    let worker = site.worker();
+    until_it_waits(&site, system, "restart").await;
+    age(site.pool(), system, HOUR).await;
+    let error = failed(ended(site.pool(), system).await);
+    worker.stop().await;
+    assert!(error.starts_with(UNCHANGED), "{error}");
+    assert!(!site.row(system).await.restore_unfinished);
     site.finish().await;
 }
 
