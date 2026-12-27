@@ -28,7 +28,7 @@ is another platform in the service.
 ```bash
 pveum pool add triple-c-web
 
-pveum role add TripleCVMs --privs "Pool.Audit VM.Allocate VM.Audit VM.Clone VM.Config.CPU VM.Config.Cloudinit VM.Config.Disk VM.Config.Memory VM.Config.Network VM.Config.Options VM.PowerMgmt VM.GuestAgent.Audit VM.GuestAgent.FileWrite"
+pveum role add TripleCVMs --privs "Pool.Audit VM.Allocate VM.Audit VM.Clone VM.Config.CPU VM.Config.Cloudinit VM.Config.Disk VM.Config.Memory VM.Config.Network VM.Config.Options VM.PowerMgmt VM.Snapshot VM.GuestAgent.Audit VM.GuestAgent.FileWrite"
 pveum role add TripleCStorage --privs "Datastore.Audit Datastore.AllocateSpace"
 pveum role add TripleCNetwork --privs "SDN.Use"
 
@@ -54,6 +54,9 @@ pveum user token permissions triple-c@pve web
 
 For a VNet the last path is `/sdn/zones/<zone>/<vnet>`. If there is a role already,
 `pveum role modify <role> --append 1 --privs "…"` adds to it, wherever that role is used.
+
+`VM.Snapshot` is only for [snapshots](../README.md#snapshots), and everything else works without it. A role from
+before them gets it with `pveum role modify TripleCVMs --append 1 --privs "VM.Snapshot"`.
 
 The service also needs the certificate of the cluster's own CA, `/etc/pve/pve-root-ca.pem`, unless the
 API has a public one.
