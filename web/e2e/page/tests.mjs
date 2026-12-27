@@ -2114,7 +2114,7 @@ const TESTS = {
     const look = () => setHidden(page, false);
     snapshotsAre(way, id, [snapshot("a", 1), snapshot("b", 2)], 1);
     await look();
-    await reads(part, "It has 2 snapshots, and may have 1. Delete some to take another.");
+    await reads(part, "It has 2 snapshots, and may have 1. Delete 2 to take another.");
     snapshotsAre(way, id, [snapshot("a", 1)], 0);
     await look();
     await reads(part, "An administrator has set that your systems have no snapshots. What is here stays until you delete it.");
@@ -2241,6 +2241,12 @@ const TESTS = {
         check(!(await bar.isVisible()), "it has a bar with nothing to show");
         for (const name of ["Start", "Stop"]) check(!(await button(page, name).isVisible()), `${name} can be pressed`);
       }
+      // It is waited for, so nobody has to try again.
+      const error = "Proxmox is busy with the machine, for example with a backup. Try again later.";
+      snapshotsAre(way, id, [snapshot("a", 60)], 2, { state: "running", step: "prepare", error, doing: { kind, since: old.toISOString() } });
+      await page.reload();
+      await sees(page, "It is tried again, because of this: Proxmox is busy with the machine, for example with a backup.");
+      check(!(await page.getByText("Try again later").isVisible()), "it also says to try again");
     }
   },
 
@@ -7955,10 +7961,15 @@ const TESTS = {
       await message(page).fill("");
     }
     // A picture alone is a message. While its answer is awaited, the next is not lost.
-    way.meddle = ({ path }) => (path.endsWith("/message") ? 300 : undefined);
+    // It is held back until then: a picture that comes after it would take its words away.
+    let answer;
+    const isGiven = new Promise((resolve) => (answer = resolve));
+    way.meddle = ({ path }) => (path.endsWith("/message") ? async (text) => (await isGiven, text) : undefined);
     await page.evaluate(() => document.getElementById("message").focus());
     await page.keyboard.press("Control+Enter");
     await gives(page, "drop", "#message", [{ name: "late.png" }]);
+    await answers(page, "Wait until this message is sent.");
+    answer();
     await answers(page, "Sent.");
     const [{ body }] = messages(way);
     const name = JSON.parse(body).pictures[0];

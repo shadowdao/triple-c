@@ -926,7 +926,7 @@ function whyNoMore({ snapshots }) {
   }
   if (all.length < max) return "";
   if (all.length === max) return `It has ${max} of ${max} snapshots. Delete one to take another.`;
-  return `It has ${all.length} snapshots, and may have ${max}. Delete some to take another.`;
+  return `It has ${all.length} snapshots, and may have ${max}. Delete ${all.length - max + 1} to take another.`;
 }
 
 // `parts.system` is as it was seen last. Returns what shows them as they are.

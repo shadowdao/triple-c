@@ -225,6 +225,20 @@ async fn no_more_than_allowed() {
     taken(&site, system).await;
     assert_eq!(rows(&site, system).await.len(), 2);
     assert_eq!(there(&site).len(), 2);
+
+    // With more than are allowed since, one is not enough.
+    for (most, words) in [
+        (2, "at most 2 snapshots. Delete one first."),
+        (1, "at most 1 snapshot. Delete 2 first."),
+    ] {
+        sqlx::query("UPDATE limits SET max_snapshots = $1")
+            .bind(most)
+            .execute(site.pool())
+            .await
+            .unwrap();
+        let reply = take_as(&ann, system, json!({})).await;
+        assert!(reply.text().contains(words), "{}", reply.text());
+    }
     site.finish().await;
 }
 
