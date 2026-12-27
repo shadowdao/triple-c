@@ -229,6 +229,49 @@ async fn a_team_that_somebody_else_changed_is_not_overwritten() {
     browse_in_groups("a_team_that_somebody_else_changed_is_not_overwritten").await;
 }
 
+/// The same with more people: some in one group, some in two, one who is blocked and one who
+/// has not signed in for long.
+async fn browse_among_people(name: &'static str) {
+    let site = Site::with(|_| {}, |timing| timing.look = Duration::from_millis(20)).await;
+    let pool = site.pool();
+    sqlx::query("UPDATE users SET groups = '{qa,developers}' WHERE id = $1")
+        .bind(site.setup.ann)
+        .execute(pool)
+        .await
+        .unwrap();
+    let long = "x".repeat(256);
+    for (who, groups) in [
+        ("bob", &["developers"][..]),
+        ("cid", &["left"]),
+        ("dan", &["developers"]),
+        ("eve", &["everyone"]),
+        ("fay", &["everyone", "developers"]),
+        ("gil", &[&long]),
+    ] {
+        common::add_user(pool, who, false, groups).await;
+    }
+    for change in [
+        "UPDATE users SET blocked = true WHERE subject = 'cid'",
+        "UPDATE users SET last_sign_in = now() - interval '8 days' WHERE subject = 'dan'",
+    ] {
+        sqlx::query(change).execute(pool).await.unwrap();
+    }
+    browse_on(&site, name).await;
+    site.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a browser: run web/e2e/page/run.sh"]
+async fn who_can_use_a_backend_are_those_who_really_can() {
+    browse_among_people("who_can_use_a_backend_are_those_who_really_can").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a browser: run web/e2e/page/run.sh"]
+async fn a_team_gets_another_group_only_after_it_was_said_who_gains() {
+    browse_among_people("a_team_gets_another_group_only_after_it_was_said_who_gains").await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs a browser: run web/e2e/page/run.sh"]
 async fn limits_of_a_group_are_set_changed_and_removed() {

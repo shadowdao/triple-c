@@ -137,7 +137,7 @@ function addBackends(place, isForAdmins, askFor, changeFor, aboutRules = isNamed
       const backends = found.backends.filter((backend) => isIn(where, backend));
       if (backends.length === 0) added(part, "p", where.none, "none");
       const rows = added(part, "ul", "", "rows");
-      for (const backend of backends) addWay(addBackendRow(rows, backend, where, askFor, changeFor, aboutRules(backend, found), isForAdmins), backend, found);
+      for (const backend of backends) addWay(addBackendRow(rows, backend, where, askFor, changeFor, aboutRules(backend, found), isForAdmins), backend);
       const link = added(part, "a", "Add a backend", "button");
       link.href = `#new-backend=${where.key}`;
       link.ariaLabel = `Add a backend ${where.whom}`;

@@ -1277,7 +1277,11 @@ progress::-moz-progress-bar {
   width: 100%;
 }
 
-.group-choice > .seen {
+/* A group may be called whatever its provider likes, in 256 characters. */
+.group-choice > .seen,
+.group-choice + .why,
+.confirm p,
+#who-may p {
   overflow-wrap: anywhere;
 }
 

@@ -4276,9 +4276,10 @@ const TESTS = {
     await listOf(page, managers).selectOption("Nobody, only administrators");
     // Whom that takes something from is said before it is saved.
     await chooseGroup(page, "qa", members);
-    await sees(page, "Whoever has only the group newcomers is then not in the team any more");
-    await inPictures(page, "team");
+    await sees(page, "1 person gets whatever the team has later: whoever has the group qa and not newcomers.");
     await button(page, "Save team").click();
+    await isRead(page);
+    await button(dialog(page), "Save it").click();
     await isAt(page, "Teams");
     await inPictures(page, "teams");
     await areNow({ name: "<b>Dev</b>", oidc_group: "developers", manager_group: null }, { name: "Newcomers", oidc_group: "qa", manager_group: null });
@@ -4371,21 +4372,54 @@ const TESTS = {
     const page = await openAsAdmin(world, "#backends");
     await isAt(page, "Backends");
     await sees(page, "A backend that only some may use belongs to a team.");
+    const seers = "Nobody else can use it or gets its key. Administrators see it in their list, and so do the team's managers if it is on Ollama Cloud.";
+    await sees(page, seers);
     const add = (name, more = { scope: "global" }) => api("POST", "/api/backends", { ...more, kind: "ollama", name, address: "http://192.0.2.1", model: "m" });
-    const house = await add("House");
+    await add("House");
     const team = await api("POST", "/api/teams", { name: "Dev", oidc_group: "developers" });
-    const theirs = await add("Theirs", { scope: "team", team_id: team.id });
+    await add("Theirs", { scope: "team", team_id: team.id });
     await button(page, "Refresh").click();
     await page.getByRole("link", { name: "Who may use Theirs" }).click();
     await isAt(page, "Who may use Theirs");
     await hasFocus(page, "title");
-    await sees(page, "The members of the team Dev: group developers, 1 person.");
-    await sees(page, "No rule limits it further.");
+    await sees(page, "It is there for the members of the team Dev: group developers, 1 person.");
+    await sees(page, "1 person can use it now: ann@example.com.");
+    await sees(page, "There are no rules.");
+    await sees(page, seers);
     await isWithin(page, "who may use it");
-    await isRead(page);
     await page.getByRole("link", { name: "Change the team Dev" }).click();
     await isAt(page, "Dev");
 
+    // In the list, what only the admin's own rule says is not said of all.
+    await api("PUT", "/api/backend-rules?everybody", { backends: [], own_backends: false, own_keys: false, claude_login: false, name: null });
+    await page.goto(`${way.origin}/admin#backends`);
+    await isAt(page, "Backends");
+    await page.getByText("You cannot use it yourself at the moment.").first().waitFor();
+    check(!(await page.getByText("so no terminal opens Claude Code with it").isVisible()), "it says so of everybody");
+    await isWithin(page, "the list of backends");
+    await inPictures(page, "backends");
+
+    // From there to a rule for a group, chosen as everywhere.
+    await page.getByRole("link", { name: "Who may use House" }).click();
+    await isAt(page, "Who may use House");
+    await sees(page, "A rule says what people may use, not who may use a backend.");
+    await chooseGroup(page, "qa");
+    await button(page, "Open the rule for this group").click();
+    await isAt(page, "Rule for group qa");
+    await page.goto(`${way.origin}/admin#who=nobody`);
+    await sees(page, "There is no such backend.");
+  },
+
+  async who_can_use_a_backend_are_those_who_really_can(world) {
+    const { way, api } = world;
+    const page = await openAsAdmin(world, "#backends");
+    await isAt(page, "Backends");
+    const add = (name, team_id) => api("POST", "/api/backends", { scope: team_id ? "team" : "global", team_id, kind: "ollama", name, address: "http://192.0.2.1", model: "m" });
+    const teamOf = async (name, oidc_group) => (await api("POST", "/api/teams", { name, oidc_group })).id;
+    const house = await add("House");
+    const theirs = await add("Theirs", await teamOf("Dev", "developers"));
+    const left = await add("Left", await teamOf("Left ones", "left"));
+    const eve = (await api("GET", "/api/users")).find(({ label }) => label === "eve@example.com").id;
     const isSaid = async (backend, ...texts) => {
       await page.goto(`${way.origin}/admin#who=${backend.id}`);
       await page.reload();
@@ -4397,51 +4431,147 @@ const TESTS = {
     };
     const rule = (whom, ...backends) =>
       api("PUT", `/api/backend-rules?${whom}`, { backends: backends.map(({ id }) => id), own_backends: false, own_keys: false, claude_login: false, name: null });
-    const everybody = "Everybody who may sign in.";
-    const ofTeam = "The members of the team Dev: group developers, 1 person.";
-    await isSaid(house, everybody, "No rule limits it further.");
-    // Only somebody's own rule, and one for a group.
-    const ann = (await api("GET", "/api/users")).find(({ label }) => label === "ann@example.com").id;
-    await rule("group=qa", theirs);
-    await isSaid(house, everybody, "Not group qa: their rules do not name it.");
-    await isSaid(theirs, ofTeam, "No rule keeps it from them.");
-    await rule("group=developers", house);
-    await isSaid(house, everybody, "Not group qa, unless they are also in group developers: their rules do not name it.");
-    // One for everybody leaves only those that a rule names it for.
+    const at = (...names) => names.map((name) => `${name}@example.com`);
+    const ofTeam = "It is there for the members of the team Dev: group developers, 4 people.";
+    const late = "1 person has not signed in within the last 7 days, and can use it again after signing in: dan@example.com.";
+    const three = `3 people can use it now: ${at("ann", "bob")[0]}, ${at("bob")[0]} and ${at("fay")[0]}.`;
+    await isSaid(theirs, ofTeam, three, late, "There are no rules.");
+    await sees(page, "Shared backends are for people who have signed in within the last 7 days and are not blocked.");
+    // Only somebody who is blocked has the group.
+    await isSaid(left, "It is there for the members of the team Left ones: group left, only blocked people.", "Nobody can use it now.", "There are no rules.");
+    await isSaid(house, "It is there for everybody who may sign in.", "6 people can use it now: ann@example.com, bob@example.com, eve@example.com, fay@example.com, gil@example.com and root@example.com.", late, "There are no rules.");
+    // A rule that names it for somebody who is not in the team.
     await rule("everybody");
-    await isSaid(house, everybody, "Of them only group developers: there is a rule for everybody, and only the rules for these name it.");
-    await api("DELETE", "/api/backend-rules?group=qa");
-    await isSaid(theirs, ofTeam, "Of them nobody at the moment: there is a rule for everybody, and no rule names it.");
-    await rule("everybody", house);
-    await isSaid(house, everybody, "The rule for everybody names it.");
-    await rule(`user=${ann}`);
-    await isSaid(house, everybody, "The rule for everybody names it.", "Not ann@example.com, who has a rule of their own that does not name it.");
-    // Said of whom it takes something from, and not where nobody has it anyway.
-    await rule("everybody");
-    const only = "Of them only group developers: there is a rule for everybody, and only the rules for these name it.";
-    await isSaid(house, everybody, only, "Not ann@example.com, who has a rule of their own that does not name it.");
-    await isSaid(theirs, ofTeam, "Of them nobody at the moment: there is a rule for everybody, and no rule names it.");
-    await rule("everybody", house);
-    // In the list too, in short.
-    await page.goto(`${way.origin}/admin#backends`);
-    await isAt(page, "Backends");
-    await sees(page, "Not ann@example.com, who has a rule of their own that does not name it.");
-    await isWithin(page, "the list of backends");
-
-    check(!(await page.getByText("so no terminal opens Claude Code with it").isVisible()), "it says so of everybody");
-    await sees(page, "You cannot use it yourself at the moment.");
-    await inPictures(page, "backends");
-
-    // From there to a rule for a group, chosen as everywhere.
-    await page.getByRole("link", { name: "Who may use House" }).click();
-    await isAt(page, "Who may use House");
-    await sees(page, "A rule says what people may use, not who may use a backend.");
+    await rule(`user=${eve}`, theirs);
+    await isSaid(theirs, ofTeam, "Nobody can use it now.", "Rules keep it from 3 people: ann@example.com, bob@example.com and fay@example.com.", "Rules that name it: for eve@example.com.");
+    await rule("group=developers", theirs);
+    await isSaid(theirs, ofTeam, three, late, "Rules that name it: for group developers and eve@example.com.");
+    await isSaid(house, "It is there for everybody who may sign in.", "Nobody can use it now.", "Rules keep it from 6 people: ann@example.com, bob@example.com, eve@example.com, fay@example.com, gil@example.com and root@example.com.", "There are rules, and none names it.");
     await inPictures(page, "who");
-    await chooseGroup(page, "qa");
-    await button(page, "Open the rule for this group").click();
-    await isAt(page, "Rule for group qa");
-    await page.goto(`${way.origin}/admin#who=nobody`);
-    await sees(page, "There is no such backend.");
+
+    // The teams page counts in the same way.
+    await page.goto(`${way.origin}/admin#teams`);
+    await isAt(page, "Teams");
+    await sees(page, "Its members: group developers, 4 people. 1 of them has not signed in within the last 7 days, and gets nothing of the team until then.");
+    await sees(page, "Its members: group left, only blocked people.");
+
+    // The longest names there can be.
+    const long = "x".repeat(256);
+    const longTeam = await teamOf("t".repeat(100), long);
+    const wide = await add("n".repeat(100), longTeam);
+    await rule(`group=${long}`, wide);
+    const fits = async (what, where = "#title, #systems") => {
+      for (const width of [320, 360]) {
+        await page.setViewportSize({ width, height: 900 });
+        const out = await page.evaluate((within) => {
+          const isOut = (one) => {
+            const { display } = getComputedStyle(one);
+            const isCut = one.tagName !== "SELECT" && display !== "inline" && one.scrollWidth > one.clientWidth + 1;
+            return one.checkVisibility() && (isCut || one.getBoundingClientRect().right > innerWidth);
+          };
+          const all = [...document.querySelectorAll(within)].flatMap((one) => [one, ...one.querySelectorAll("p, span, h2, a, button, select")]);
+          return all.filter(isOut).map((one) => `${one.tagName} ${one.textContent.slice(0, 30)}`);
+        }, where);
+        check(out.length === 0, `${what} at ${width}: these reach out: ${out}`);
+      }
+    };
+    for (const [part, title] of [
+      [`who=${wide.id}`, `Who may use ${wide.name}`],
+      ["teams", "Teams"],
+      ["backends", "Backends"],
+    ]) {
+      await page.goto(`${way.origin}/admin#${part}`);
+      await isAt(page, title);
+      await fits(part);
+      await isWithin(page, part);
+      if (part.startsWith("who")) await inPictures(page, "who-long");
+    }
+    await page.goto(`${way.origin}/admin#team=${longTeam}`);
+    await isAt(page, "t".repeat(100));
+    await chooseGroup(page, "everyone", "Group of its members");
+    await sees(page, "2 people get 1 backend for new terminals: whoever has the group everyone and not");
+    await fits("the form of a team");
+    await button(page, "Save team").click();
+    await dialog(page).waitFor();
+    await fits("the question", "dialog");
+  },
+
+  async a_team_gets_another_group_only_after_it_was_said_who_gains(world) {
+    const { way, api } = world;
+    const page = await openAsAdmin(world, "#team=new");
+    await isAt(page, "New team");
+    const members = "Group of its members";
+    const managers = "Group of its managers";
+    const DO = "Managers add, change and remove the team's variables, which reach the terminals of its members, and its backends on Ollama Cloud.";
+    // A new one has nothing yet.
+    await field(page, "Name").fill("Dev");
+    await chooseGroup(page, "developers", members);
+    await sees(page, "4 people get whatever the team has later: whoever has the group developers. 1 of them has to sign in again first: the last time was more than 7 days ago.");
+    await chooseGroup(page, "qa", managers);
+    await sees(page, `1 person can then manage the team: whoever has the group qa. ${DO}`);
+    await button(page, "Make the team").click();
+    await isAt(page, "Teams");
+    const [{ id: team_id }] = await api("GET", "/api/teams");
+    await api("POST", "/api/backends", { scope: "team", team_id, kind: "ollama", name: "One", address: "http://192.0.2.1", model: "m" });
+    await api("POST", "/api/secrets", { scope: "team", team_id, name: "A", value: { env: { variable: "SOME_NAME", value: "x" } } });
+    way.session = process.env.SESSION;
+    await api("POST", "/api/notes", { title: "A", text: "One.", project: null, team: team_id });
+    way.session = process.env.ADMIN_SESSION;
+    await page.goto(`${way.origin}/admin#team=${team_id}`);
+    await page.reload();
+    await isAt(page, "Dev");
+    await chooseGroup(page, "everyone", members);
+    const gain =
+      "1 person gets 1 backend and 1 variable for new terminals, and 1 note at once: whoever has the group everyone and not developers. What they have read cannot be taken back. Rules may still keep a backend from them.";
+    const lose = "3 people lose the same: whoever has the group developers and not everyone.";
+    await sees(page, gain);
+    await sees(page, lose);
+    await inPictures(page, "team");
+    const isNow = async (oidc_group, manager_group) => {
+      const [now] = await api("GET", "/api/teams");
+      check(now.oidc_group === oidc_group && now.manager_group === manager_group, JSON.stringify(now));
+    };
+    await button(page, "Save team").click();
+    const asked = dialog(page);
+    await asked.getByText(gain).waitFor();
+    await asked.getByText(lose).waitFor();
+    await inPictures(page, "team-asked");
+    await button(asked, "Cancel").click();
+    await isNow("developers", "qa");
+    // Other managers alone are asked about too.
+    await chooseGroup(page, "developers", members);
+    check(!(await page.getByText("whoever has the group everyone").isVisible()), "it is still said");
+    await chooseGroup(page, "everyone", managers);
+    await button(page, "Save team").click();
+    await asked.getByText(`2 people can then manage the team: whoever has the group everyone and not qa. ${DO}`).waitFor();
+    await asked.getByText("1 person can no longer manage it: whoever has the group qa and not everyone.").waitFor();
+    await isRead(page);
+    await button(asked, "Save it").click();
+    await isAt(page, "Teams");
+    await isNow("developers", "everyone");
+    await page.goto(`${way.origin}/admin#team=${team_id}`);
+    await isAt(page, "Dev");
+    await listOf(page, managers).selectOption("Nobody, only administrators");
+    await button(page, "Save team").click();
+    await asked.getByText("2 people can no longer manage it: whoever has the group everyone.").waitFor();
+    await button(asked, "Cancel").click();
+    // Nobody is asked about a name, nor told of a group that nobody has.
+    await chooseGroup(page, "everyone", managers);
+    await chooseGroup(page, "left", members);
+    await sees(page, "Nobody gets anything by it now. Whoever has the group left and signs in later gets 1 backend and 1 variable for new terminals, and 1 note at once.");
+    // Whoever has not signed in for long gets it after that.
+    await api("PUT", `/api/teams/${team_id}`, { name: "Dev", oidc_group: "qa", manager_group: "everyone" });
+    await page.reload();
+    await isAt(page, "Dev");
+    await chooseGroup(page, "developers", members);
+    await sees(page, "3 people get 1 backend and 1 variable for new terminals, and 1 note at once: whoever has the group developers and not qa. 1 of them has to sign in again first: the last time was more than 7 days ago.");
+    await api("PUT", `/api/teams/${team_id}`, { name: "Dev", oidc_group: "developers", manager_group: "everyone" });
+    await page.reload();
+    await isAt(page, "Dev");
+    await field(page, "Name").fill("Devs");
+    await button(page, "Save team").click();
+    await isAt(page, "Teams");
+    await sees(page, "Devs");
   },
 
   async limits_of_a_group_are_set_changed_and_removed(world) {
@@ -4466,6 +4596,13 @@ const TESTS = {
     await button(page, "Refresh").click();
     await areListed("developers \u2013 1 person", "qa \u2013 1 person");
     check((await groupField(page).inputValue()) === "ghost", "what was chosen is gone");
+    // One that is nearly a known one is pointed out.
+    for (const near of ["Developers", " developers "]) {
+      await groupField(page).fill(near);
+      await sees(page, "developers is known, and differs only in capital letters or spaces.");
+    }
+    await groupField(page).fill("developer");
+    check(!(await page.getByText("differs only in").isVisible()), "it is pointed out for another one");
     await group.selectOption("");
     // Nothing is chosen yet.
     await button(page, "Set limits for this group").click();

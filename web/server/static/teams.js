@@ -25,7 +25,10 @@ function setForGroup({ limits, voice, backend_rule, team, manages }) {
   ].filter(Boolean);
 }
 
-const groupInTheList = (one) => `${groupInWords(one)} – ${[one.people === 0 ? "nobody yet" : inPeople(one.people), ...setForGroup(one)].join(", ")}`;
+const groupInTheList = (one) => {
+  const who = one.people > 0 ? inPeople(one.people) : one.blocked > 0 ? "only blocked people" : "nobody yet";
+  return `${groupInWords(one)} – ${[who, ...setForGroup(one)].join(", ")}`;
+};
 
 // A choice of a group in `place`: a list of those that are known, and a field for another.
 // `whyNot` says of a known one why it cannot be taken here, or nothing. `nobody` is what it
@@ -59,7 +62,10 @@ function addGroupChoice(place, { title = "Group", about = "", nobody = null, why
     (isOther() ? select : input).setCustomValidity("");
     if (!group) return putText(said, "");
     if (refused) return putText(said, refused);
-    const had = known?.people > 0 ? `${inPeople(known.people)} had it at the last sign-in.` : STRANGE_GROUP;
+    // A slip that nobody sees otherwise.
+    const near = known ? [] : groups.filter((one) => one.group.trim().toLowerCase() === group.trim().toLowerCase());
+    if (near.length > 0) return putText(said, `${inARow(near.map((one) => one.group))} is known, and differs only in capital letters or spaces.`);
+    const had = known?.people > 0 ? `${inPeople(known.people)} had it at the last sign-in.` : known?.blocked > 0 ? "Only people who are blocked have it." : STRANGE_GROUP;
     const set = known ? setForGroup(known) : [];
     putText(said, set.length > 0 ? `${had} Set already: ${inARow(set)}.` : had);
   };
@@ -115,27 +121,81 @@ const ABOUT_TEAMS = [
 
 // The teams, each with how much belongs to it.
 async function loadTeams() {
-  const found = await askAll("/api/teams", KNOWN_GROUPS, "/api/backends", "/api/secrets", "/api/notes/numbers");
+  const found = await askAll("/api/teams", KNOWN_GROUPS, "/api/backends", "/api/secrets", "/api/notes/numbers", "/api/users");
   if (!found) return null;
-  const [teams, groups, backends, secrets, numbers] = found;
+  const [teams, groups, backends, secrets, numbers, users] = found;
   const of = (all, id) => all.filter(({ team_id }) => team_id === id).length;
   const has = ({ id }) => {
     const { notes = 0, deleted = 0 } = numbers.teams.find((one) => one.id === id) ?? {};
     return { backends: of(backends, id), variables: of(secrets, id), notes: notes + deleted, deleted };
   };
-  return { groups, teams: teams.map((team) => ({ ...team, has: has(team) })) };
+  // Who is blocked gets nothing.
+  const people = users.filter(({ blocked }) => !blocked);
+  return { groups, people, teams: teams.map((team) => ({ ...team, has: has(team) })) };
 }
 
+const several = (number, word) => number > 0 && `${number} ${word}${number === 1 ? "" : "s"}`;
+
 function whatItHas({ backends, variables, notes, deleted }) {
-  const several = (number, word) => number > 0 && `${number} ${word}${number === 1 ? "" : "s"}`;
   const all = [several(backends, "backend"), several(variables, "variable"), several(notes, "note")].filter(Boolean);
   return { all, inWords: `${inARow(all)}${deleted > 0 ? `, ${deleted} of them deleted but still kept` : ""}` };
 }
 
+const MANAGERS_DO = "Managers add, change and remove the team's variables, which reach the terminals of its members, and its backends on Ollama Cloud.";
+
+// How many people have the group `other` and not the group `one`, who that is in words, and
+// how many of them get nothing shared until they sign in again.
+function onlyIn(other, one, people) {
+  if (other === null) return [0, "", 0];
+  const those = people.filter(({ groups }) => groups.includes(other) && !groups.includes(one));
+  return [those.length, `whoever has the group ${other}${one === null ? "" : ` and not ${one}`}`, those.filter((user) => !user.gets_shared).length];
+}
+
+// What members of the group `next` get instead of those of `group`, which is null for a new
+// team, that has nothing yet.
+function newMembersInWords(group, next, has, people) {
+  const { backends = 0, variables = 0, notes = 0 } = has ?? {};
+  const shared = [several(backends, "backend"), several(variables, "variable")].filter(Boolean);
+  const all = [shared.length > 0 && `${inARow(shared)} for new terminals`, notes > 0 && `${several(notes, "note")} at once`].filter(Boolean);
+  const what = all.length > 0 ? all.join(", and ") : "whatever the team has later";
+  const [gain, whoGains, late] = onlyIn(next, group, people);
+  const [lose, whoLoses] = onlyIn(group, next, people);
+  const more = [
+    late > 0 && `${late} of them ${late === 1 ? "has" : "have"} to sign in again first: the last time was more than 7 days ago.`,
+    all.length > 0 && "What they have read cannot be taken back.",
+    backends > 0 && "Rules may still keep a backend from them.",
+  ].filter(Boolean);
+  return [
+    gain === 0
+      ? `Nobody gets anything by it now. Whoever has the group ${next} and signs in later gets ${what}.`
+      : `${inPeople(gain)} ${gain === 1 ? "gets" : "get"} ${[`${what}: ${whoGains}.`, ...more].join(" ")}`,
+    lose > 0 && `${inPeople(lose)} ${lose === 1 ? "loses" : "lose"} the same: ${whoLoses}.`,
+  ].filter(Boolean);
+}
+
+function newManagersInWords(group, next, people) {
+  const [gain, whoGains] = onlyIn(next, group, people);
+  const [lose, whoLoses] = onlyIn(group, next, people);
+  const later = `Nobody can manage the team by it now. Whoever has the group ${next} and signs in later can.`;
+  return [
+    next !== null && `${gain === 0 ? later : `${inPeople(gain)} can then manage the team: ${whoGains}.`} ${MANAGERS_DO}`,
+    lose > 0 && `${inPeople(lose)} can no longer manage it: ${whoLoses}.`,
+  ].filter(Boolean);
+}
+
 // A group with what it is called and how many people have it.
 function groupWithPeople(group, groups) {
-  const known = groups.find((one) => one.group === group) ?? { group, name: null, people: 0 };
-  return `group ${groupInWords(known)}, ${known.people > 0 ? inPeople(known.people) : "which nobody had when they last signed in"}`;
+  const known = groups.find((one) => one.group === group) ?? { group, name: null, people: 0, blocked: 0 };
+  const none = known.blocked > 0 ? "only blocked people" : "which nobody had when they last signed in";
+  return `group ${groupInWords(known)}, ${known.people > 0 ? inPeople(known.people) : none}`;
+}
+
+// Who has the group and gets nothing shared, as long as they do not sign in.
+function lateInWords(group, groups) {
+  const { people, recent } = groups.find((one) => one.group === group) ?? { people: 0, recent: 0 };
+  const late = people - recent;
+  if (late === 0) return "";
+  return ` ${late} of them ${late === 1 ? "has" : "have"} not signed in within the last 7 days, and ${late === 1 ? "gets" : "get"} nothing of the team until then.`;
 }
 
 function showTeams() {
@@ -160,7 +220,7 @@ function addTeamRow(rows, team, groups) {
   const row = added(rows, "li", "", "row");
   const words = added(row, "div", "");
   added(words, "span", name, "title");
-  added(words, "p", `Its members: ${groupWithPeople(oidc_group, groups)}.`, "seen");
+  added(words, "p", `Its members: ${groupWithPeople(oidc_group, groups)}.${lateInWords(oidc_group, groups)}`, "seen");
   const managers = manager_group === null ? "Only administrators manage it." : `Managed by ${groupWithPeople(manager_group, groups)}, and by administrators.`;
   added(words, "p", managers, "seen");
   const { all, inWords } = whatItHas(has);
@@ -236,13 +296,18 @@ function showTeam(id) {
       const name = addInput(part, "Name", was?.name, "What people see. No two teams have the same.", { maxLength: 100, pattern: ".*\\S.*", title: "Not only spaces" });
       const whyNot = ({ team }) => (team !== null && team !== was?.name ? `It is the group of the team "${team}" already. Each team has a group of its own.` : "");
       const members = addGroupChoice(part, { title: "Group of its members", about: "They can use its backends and variables, and read and write its notes.", whyNot });
-      const loses = added(part, "p", "", "why");
-      loses.role = "status";
+      const addSaid = () => {
+        const said = added(part, "p", "", "why");
+        said.role = "status";
+        return said;
+      };
+      const ofMembers = addSaid();
       const managers = addGroupChoice(part, {
         title: "Group of its managers",
-        about: "They can also change its backends and variables. They need not be members, and get nothing of the team's by managing it.",
+        about: "They need not be members, and can use nothing of the team's by managing it.",
         nobody: "Nobody, only administrators",
       });
+      const ofManagers = addSaid();
       addWhoseGroups(part);
       for (const [choice, group] of [
         [members, was?.oidc_group ?? ""],
@@ -251,10 +316,36 @@ function showTeam(id) {
         choice.show(found.groups);
         choice.choose(group);
       }
+      // What a change of the groups means, for the form and for the question before it.
+      const changes = () => {
+        const [group, manager] = [was?.oidc_group ?? null, was?.manager_group ?? null];
+        return {
+          members: ["", group].includes(members.value()) ? [] : newMembersInWords(group, members.value(), was?.has, found.people),
+          managers: ["", manager].includes(managers.value()) ? [] : newManagersInWords(manager, managers.value(), found.people),
+        };
+      };
       form.addEventListener("input", () => {
-        const isOther = was && ![was.oidc_group, ""].includes(members.value());
-        putText(loses, isOther ? `Whoever has only the group ${was.oidc_group} is then not in the team any more, and gets nothing of it for new terminals.` : "");
+        const now = changes();
+        putText(ofMembers, now.members.join(" "));
+        putText(ofManagers, now.managers.join(" "));
       });
+      const askFirst = (submit) => {
+        const now = changes();
+        const texts = [...now.members, ...now.managers];
+        if (!was || texts.length === 0) return submit();
+        confirmFirst({
+          title: now.members.length > 0 ? `Give ${was.name} another group?` : `Change who manages ${was.name}?`,
+          texts,
+          action: "Save it",
+          doing: "Saving",
+          run: () => {
+            document.querySelector("dialog[open]").close();
+            // It goes on beside the form, which has what was entered.
+            submit();
+            return null;
+          },
+        });
+      };
       const save = async () => {
         const body = { name: name.value, oidc_group: members.value(), manager_group: managers.value() };
         if (!was) return changeAsAdmin("POST", "/api/teams", body);
@@ -274,7 +365,7 @@ function showTeam(id) {
       };
       const title = was ? "Save team" : "Make the team";
       const end = added(form, "div", "", "end");
-      const { button, done, problem } = addSave(form, title, save, "The team was not saved", () => go("#teams", true), (error, problem) => offerSaved(error, problem, onOther));
+      const { button, done, problem } = addSave(form, title, save, "The team was not saved", () => go("#teams", true), (error, problem) => offerSaved(error, problem, onOther), askFirst);
       end.append(problem, done, button);
       watch(form, entered(form));
       return button;

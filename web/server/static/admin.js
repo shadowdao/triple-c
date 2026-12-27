@@ -1482,8 +1482,8 @@ async function loadSharedBackends() {
 
 function showBackends() {
   const load = async () => {
-    const [found, asked] = await Promise.all([loadSharedBackends(), askAll("/api/backend-rules", "/api/users", KNOWN_GROUPS)]);
-    return found && asked && { ...found, rules: asked[0].rules, users: peopleOf(asked[1]), groups: asked[2] };
+    const [found, asked] = await Promise.all([loadSharedBackends(), askAll("/api/backend-rules")]);
+    return found && asked && { ...found, rules: asked[0].rules };
   };
   const draw = (place) => {
     const show = addBackends(place, true, askAdmin, changeAsAdmin, rulesOf, addWayToWhoMay);

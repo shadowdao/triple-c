@@ -288,10 +288,13 @@ Membership follows the groups; nothing is kept in the service. Teams are made, c
 backends, variables or notes, deleted notes included, the service refuses to remove it, and the page says what is left.
 What is set for the group itself, such as limits, stays.
 
+**Before a team gets another group**, for its members or its managers, the page says how many people gain and lose by it,
+and what: backends and variables for new terminals, notes at once. What somebody has read cannot be taken back.
+
 **Choosing a group.** Wherever a group is needed, an admin gets a list: the groups that people had when they last signed
 in, with how many people that were and what is set for each already, and those that only something set here names. The
-provider tells the service no others. *Another group …* takes one that nobody has had yet, and says so, since it may
-be a slip.
+provider tells the service no others. Blocked people are not counted. *Another group …* takes one that nobody has had
+yet, and says so, since it may be a slip, also if a known one differs only in capital letters or spaces.
 
 **Environment variables in shared secrets.** A team's manager may set a variable only if its name
 ends in `_TOKEN`, `_KEY`, `_SECRET`, `_PASSWORD`, `_PASSPHRASE`, `_USERNAME` or `_USER`, and is
@@ -466,10 +469,11 @@ What an administrator has to provide for:
 where they create a system, in its settings, and in "New terminal" for Claude Code. The list of terminals
 says which backend each was opened with.
 
-**Who may use a shared one.** *Who may use it* beside each backend on that page says it in words: everybody or the
-members of a team, and what [rules](#only-these-backends) mean for it. To keep a backend to some people, make a team
-for their group and add the backend for that team. Nobody else sees it or gets its key. A backend cannot be moved to a
-team: add it again there, and remove the old one.
+**Who may use a shared one.** *Who may use it* beside each backend on that page says who can use it now, by the same
+query that decides when they do: whom [rules](#only-these-backends) keep from it, and who has not signed in within the
+last 7 days. Blocked people are left out. To keep a backend to some people, make a team for their group and add the
+backend for that team. Nobody else can use it or gets its key. Administrators see it in their list, and so do the team's
+managers if it is on Ollama Cloud. A backend cannot be moved to a team: add it again there, and remove the old one.
 
 **If two people change a backend at once**, the page neither saves over nor removes what it has not shown,
 also if only the key is another one. In the API that is the `version` of a backend, which each change of it
