@@ -38,6 +38,7 @@ const MANAGE: &str = include_str!("../../static/manage.js");
 const UPDATES: &str = include_str!("../../static/updates.js");
 const BACKENDS: &str = include_str!("../../static/backends.js");
 const BACKEND_RULES: &str = include_str!("../../static/backend-rules.js");
+const TEAMS: &str = include_str!("../../static/teams.js");
 const SETTINGS: &str = include_str!("../../static/settings.js");
 /// With the names that not everybody may set.
 static VARIABLES: LazyLock<String> = LazyLock::new(|| {
@@ -99,6 +100,7 @@ pub fn version() -> &'static str {
             MANAGE,
             BACKENDS,
             BACKEND_RULES,
+            TEAMS,
             SETTINGS,
             &VARIABLES,
             MEMORY,
@@ -222,6 +224,10 @@ pub async fn manage_script(headers: HeaderMap) -> Response {
 /// The lists, forms and choices of backends, for both pages that have them.
 pub async fn backends_script(headers: HeaderMap) -> Response {
     file(&headers, SCRIPT, BACKENDS)
+}
+
+pub async fn teams_script(headers: HeaderMap) -> Response {
+    file(&headers, SCRIPT, TEAMS)
 }
 
 pub async fn backend_rules_script(headers: HeaderMap) -> Response {

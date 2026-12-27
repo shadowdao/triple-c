@@ -19,6 +19,7 @@
 <script src="/memory.js" defer></script>
 <script src="/updates.js" defer></script>
 <script src="/backend-rules.js" defer></script>
+<script src="/teams.js" defer></script>
 <script src="/voice-admin.js" defer></script>
 <script src="/admin.js" defer></script>
 </head>
@@ -32,7 +33,6 @@
 <details id="account" hidden>
 <summary><span id="who"></span></summary>
 <div class="menu">
-<dl id="me"></dl>
 <a class="button" href="/terminal#backends">Backends</a>
 <a class="button" href="/terminal#settings">Settings</a>
 <a class="button" href="/terminal#variables">Variables and secrets</a>
@@ -46,6 +46,7 @@
 <main>
 <nav id="parts" aria-label="Administration" hidden>
 <a href="#platforms">Platforms</a>
+<a href="#teams">Teams</a>
 <a href="#limits">Limits</a>
 <a href="#backends">Backends</a>
 <a href="#variables">Variables</a>
@@ -76,8 +77,6 @@
 </div>
 <noscript><p>This page needs JavaScript.</p></noscript>
 <div id="systems"></div>
-<!-- For admin.js: scripts here set no attributes by name, and only so does a field get its suggestions. -->
-<template id="group"><input list="known-groups"></template>
 <!-- Never seen here: terminal.js, whose helpers this page has, looks for them. -->
 <div hidden>
 <p id="place"></p>

@@ -1193,12 +1193,14 @@ const ABOUT_LIMITS = [
   "A lower limit stops nothing: it refuses the next system or start.",
 ];
 
+const peopleOf = (users) => users.map(({ id, label, email }) => ({ id, label, email }));
+
 const loadLimits = async () => {
-  const found = await askAll("/api/limits", "/api/platforms", "/api/users");
+  const found = await askAll("/api/limits", "/api/platforms", "/api/users", KNOWN_GROUPS);
   if (!found) return null;
-  const [limits, platforms, users] = found;
+  const [limits, platforms, users, groups] = found;
   const sizes = platforms.map(({ name, enabled, sizes }) => ({ name, enabled, sizes }));
-  return { limits, platforms: sizes, users: users.map(({ id, label, email }) => ({ id, label, email })) };
+  return { limits, platforms: sizes, groups, users: peopleOf(users) };
 };
 
 function userInWords({ label, email }) {
@@ -1266,19 +1268,6 @@ const pathOfGroup = (group) => `/api/limits/groups?group=${encodeURIComponent(gr
 // What was entered with a group on the way to its form.
 let named = null;
 
-// A field for a group, which suggests what is in the list "known-groups".
-function addGroupField(place) {
-  const cell = added(place, "div", "");
-  const label = added(cell, "label", "", "field");
-  added(label, "span", "Group", "title");
-  const group = element("group").content.firstElementChild.cloneNode();
-  const hint = "Exactly as the sign-in provider writes it. Those that users have are suggested.";
-  Object.assign(group, { required: true, spellcheck: false, pattern: ".*\\S.*", title: "Not only spaces", ariaDescription: hint });
-  label.append(group);
-  added(cell, "p", hint, "hint");
-  return group;
-}
-
 function addGroupsPart(place) {
   const part = addPart(place, "For groups", [
     "What each member may have, instead of the limits for everybody. Of several groups the highest of each counts.",
@@ -1297,23 +1286,20 @@ function addGroupsPart(place) {
   // Not drawn anew, or what is typed would be lost.
   const form = added(part, "form", "", "fields");
   const pair = addPair(form);
-  const group = addGroupField(pair);
+  const group = addGroupChoice(pair);
   const name = addInput(pair, "Name (optional)", "", NAME_OF_A_GROUP, { required: false, maxLength: 100 });
-  const suggestions = added(form, "datalist", "");
-  suggestions.id = "known-groups";
-  added(form, "button", "Set limits for this group");
+  addWhoseGroups(form);
+  added(form, "button", "Set limits for this group", "wraps");
   form.addEventListener("submit", (event) => {
     event.preventDefault();
     mayLeave(() => {
-      named = { group: group.value, name: name.value };
-      go(`#limits-group=${encodeURIComponent(group.value)}`);
+      named = { group: group.value(), name: name.value };
+      go(`#limits-group=${encodeURIComponent(group.value())}`);
     });
   });
-  return ({ groups, known_groups }) => {
+  return ({ groups }, known) => {
     showRows(groups);
-    const has = new Set(groups.map((one) => one.group));
-    suggestions.replaceChildren();
-    for (const known of known_groups) if (!has.has(known)) added(suggestions, "option", "").value = known;
+    group.show(known);
   };
 }
 
@@ -1375,12 +1361,12 @@ function showLimits() {
       select.dataset.key = "user";
       if (others.some(({ id }) => id === chosen)) select.value = chosen;
       select.addEventListener("change", () => (chosen = select.value));
-      addKeyed(area, "Set limits for this user", "", "set", () => {
+      addKeyed(area, "Set limits for this user", "wraps", "set", () => {
         mayLeave(() => go(`#limits=${encodeURIComponent(select.value)}`));
       });
     });
-    return ({ limits, users }) => {
-      showGroups(limits);
+    return ({ limits, users, groups }) => {
+      showGroups(limits, groups);
       show(limits, users);
     };
   };
@@ -1436,7 +1422,7 @@ function showLimitsOfGroup(id) {
         ABOUT_LIMITS[1],
         `The group: ${group}`,
         find(limits) ? "These are the group's." : "It has none yet: these are the ones for everybody.",
-        !limits.known_groups.includes(group) && "Nobody had this group when they last signed in. Look whether it is written as the provider writes it.",
+        !limits.known_groups.includes(group) && STRANGE_GROUP,
       ].filter(Boolean));
     const formOf = ({ limits }) => {
       const was = find(limits);
@@ -1501,7 +1487,8 @@ function showBackends() {
     return found && asked && { ...found, rules: asked[0].rules };
   };
   const draw = (place) => {
-    const show = addBackends(place, true, askAdmin, changeAsAdmin, rulesOf);
+    const show = addBackends(place, true, askAdmin, changeAsAdmin, rulesOf, addWayToWhoMay);
+    addWayToTeams(place);
     const showRules = addWayToRules(place);
     return (found) => {
       show(found);
@@ -1884,6 +1871,9 @@ function showPart() {
   if (part === "platform" && id) return showPlatform(id);
   if (part === "limits-group" && id) return showLimitsOfGroup(id);
   if (part === "limits") return id ? showLimitsOf(id) : showLimits();
+  if (part === "teams") return showTeams();
+  if (part === "team" && id) return showTeam(id);
+  if (part === "who" && id) return showWhoMay(id);
   if (part === "backends") return showBackends();
   if (part === "backend-rules") return showBackendRules();
   if (part === "backend-rule" && id) return showBackendRule(id);
@@ -1955,6 +1945,6 @@ const canRun =
   typeof element === "function" && typeof confirmFirst === "function" && typeof addBackends === "function" &&
   typeof addSharedSettings === "function" && typeof showSharedVariables === "function" &&
   typeof showAllNumbers === "function" && typeof showUpdates === "function" && typeof showBackendRules === "function" &&
-  typeof showVoice === "function";
+  typeof showVoice === "function" && typeof addGroupChoice === "function";
 if (canRun) showPart();
 if (canRun && element("account").dataset.isReady) element("broken").remove();

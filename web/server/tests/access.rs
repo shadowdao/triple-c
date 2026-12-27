@@ -295,6 +295,18 @@ async fn fixture_for(
             };
             (path.replace("{id}", &id.to_string()), body)
         }
+        "/api/admin/backends/{id}/users" => {
+            let id = Uuid::new_v4();
+            sqlx::query(
+                "INSERT INTO backends (id, scope, kind, name, address, model)
+                 VALUES ($1, 'global', 'ollama', $1::text, 'http://127.0.0.1:1', 'm')",
+            )
+            .bind(id)
+            .execute(pool)
+            .await
+            .unwrap();
+            (path.replace("{id}", &id.to_string()), json!(null))
+        }
         "/api/backends/{id}" => {
             let id = Uuid::new_v4();
             sqlx::query(
