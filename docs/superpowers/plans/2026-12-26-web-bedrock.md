@@ -278,7 +278,7 @@ Texts: "Systems get temporary access that ends after an hour and is only for the
 - As built, also: what it costs and whom, what AWS sees with one's own ID, when access ends, and the gap with an own login, in the form before anything is entered, and the gap where a backend is chosen; steps for the AWS console, and the policies to copy, made from what is entered. They say what `session_policy` in `aws/policy.rs` does: change both.
 - `variables.js`: at a Bedrock secret "It is in the terminal as it is. A backend keeps it here instead", with a link. No other change.
 
-### 7. [ ] Terraform
+### 7. [x] Terraform
 
 **Files:** `web/terraform/internal/provider/backend.go`, `internal/service/things.go`, their tests, the example and `web/terraform/README.md`.
 
@@ -310,9 +310,11 @@ Only after the user has agreed and given what is listed; never by an implementer
 
 Afterwards the user removes the key in AWS.
 
-### 10. [ ] Only these backends
+### 10. [x] Only these backends
 
 May be a pull request of its own; the spec, section 12, decides. Its migration takes the next free number.
+
+**Built differently:** the migration is 0028. Rules are for single users too. They are named by `?everybody`, `?group=` or `?user=` with `PUT` and `DELETE`, without `POST` and IDs, and their `version` is made from their content, as for limits, so the table has no such column. A group's rule has a `name`. `GET /api/me/backend-rule` is new. The migration and `rules.rs` are the reference, not what follows here.
 
 **Files:** a migration, `src/backends/rules.rs` (new), `src/backends.rs` (`usable_by`, `choose`), `src/injection.rs`, `src/bedrock.rs` (`may_use`), `src/routes/backend_rules.rs` (new), `src/routes/{mod,terminals}.rs`, `static/{admin,backends}.js`, `web/terraform` (`triplec_backend_rule`), README, `tests/backend_rules.rs` (new), `tests/{access,tokens,authority}.rs`.
 

@@ -31,6 +31,8 @@ type backendModel struct {
 	Address    types.String `tfsdk:"address"`
 	Model      types.String `tfsdk:"model"`
 	SmallModel types.String `tfsdk:"small_model"`
+	Region     types.String `tfsdk:"region"`
+	RoleARN    types.String `tfsdk:"role_arn"`
 	// Only ever in the configuration.
 	Key        types.String `tfsdk:"key"`
 	KeyVersion types.String `tfsdk:"key_version"`
@@ -47,6 +49,8 @@ func (m backendModel) backend() service.Backend {
 		Address:    m.Address.ValueStringPointer(),
 		Model:      m.Model.ValueString(),
 		SmallModel: m.SmallModel.ValueStringPointer(),
+		Region:     m.Region.ValueStringPointer(),
+		RoleARN:    m.RoleARN.ValueStringPointer(),
 	}
 }
 
@@ -75,29 +79,42 @@ func (r *backendResource) Schema(_ context.Context, _ resource.SchemaRequest, re
 				Description: "The team, if the scope is team.",
 			},
 			"kind": schema.StringAttribute{
-				Required:    true,
-				Validators:  []validator.String{oneOf(service.OllamaCloud, "ollama", "compatible")},
-				Description: "ollama_cloud, ollama, or compatible for LiteLLM and others that speak the Anthropic API.",
+				Required:   true,
+				Validators: []validator.String{oneOf(service.OllamaCloud, "ollama", "compatible", service.Bedrock)},
+				Description: "ollama_cloud, ollama, compatible for LiteLLM and others that speak the Anthropic API, or bedrock " +
+					"for Amazon Bedrock.",
 			},
 			"name": schema.StringAttribute{Required: true, Validators: []validator.String{text(100)}},
 			"address": schema.StringAttribute{
 				Optional: true, Validators: []validator.String{checked(service.CheckAddress)},
-				Description: "Where the server is, as systems reach it. Not for ollama_cloud, needed for the others.",
+				Description: "Where the server is, as systems reach it. Not for ollama_cloud and bedrock, needed for the others.",
 			},
-			"model": schema.StringAttribute{Required: true, Validators: []validator.String{text(200)}},
+			"model": schema.StringAttribute{
+				Required: true, Validators: []validator.String{text(200)},
+				Description: "As the server calls it. For bedrock an inference profile, such as us.anthropic. and so on, or its ARN.",
+			},
 			"small_model": schema.StringAttribute{
 				Optional: true, Validators: []validator.String{text(200)},
 				Description: "The model for side tasks. Without it, model is used for them too.",
 			},
+			"region": schema.StringAttribute{
+				Optional: true, Validators: []validator.String{text(30)},
+				Description: "The region of AWS, such as eu-central-1. Needed for bedrock, and only for it.",
+			},
+			"role_arn": schema.StringAttribute{
+				Optional: true, Validators: []validator.String{text(200)},
+				Description: "Only for bedrock: the role that gives access. The key takes it on, or the service with its own role " +
+					"in AWS if there is no key.",
+			},
 			"key": schema.StringAttribute{
 				Optional: true, WriteOnly: true, Sensitive: true,
-				Description: "Is in no state and no plan. It is sent only when key_version changes. Needs Terraform 1.11 or " +
+				Description: "For bedrock ACCESS_KEY_ID:SECRET_ACCESS_KEY of an IAM user. Is in no state and no plan. It is sent only when key_version changes. Needs Terraform 1.11 or " +
 					"OpenTofu 1.11.",
 			},
 			"key_version": schema.StringAttribute{
 				Optional: true,
 				Description: "Any text, such as 1 or a date. Change it to send the key, and always when kind or address " +
-					"change: a key is only for the server it was entered for. Without key and key_version Terraform leaves a " +
+					"change, or the region between AWS and AWS GovCloud: a key is only for the server it was entered for. Without key and key_version Terraform leaves a " +
 					"key alone that was entered on the page, and removes one that it has set itself.",
 			},
 			"has_key": schema.BoolAttribute{Computed: true},
@@ -117,9 +134,19 @@ func (r *backendResource) ValidateConfig(ctx context.Context, req resource.Valid
 	if !m.Scope.IsUnknown() && !m.TeamID.IsUnknown() && (m.Scope.ValueString() == "team") == m.TeamID.IsNull() {
 		refuse("team_id", "A backend with the scope team needs a team_id, and one with the scope global has none.")
 	}
-	isCloud := m.Kind.ValueString() == service.OllamaCloud
-	if !m.Kind.IsUnknown() && !m.Address.IsUnknown() && isCloud != m.Address.IsNull() {
-		refuse("address", "ollama_cloud is always at the same address, and the other kinds need one.")
+	isBedrock := m.Kind.ValueString() == service.Bedrock
+	if !m.Kind.IsUnknown() && !m.Address.IsUnknown() && service.HasAddress(m.Kind.ValueString()) == m.Address.IsNull() {
+		why := "ollama_cloud is always at the same address, and the other kinds need one."
+		if isBedrock {
+			why = "The address of bedrock follows from its region."
+		}
+		refuse("address", why)
+	}
+	if !m.Kind.IsUnknown() && !m.Region.IsUnknown() && isBedrock == m.Region.IsNull() {
+		refuse("region", "bedrock needs a region, and the other kinds have none.")
+	}
+	if !m.Kind.IsUnknown() && !isBedrock && !m.RoleARN.IsUnknown() && !m.RoleARN.IsNull() {
+		refuse("role_arn", "Only bedrock has a role.")
 	}
 	if !m.Key.IsUnknown() && !m.KeyVersion.IsUnknown() && m.Key.IsNull() != m.KeyVersion.IsNull() {
 		refuse("key_version", "key and key_version go together: Terraform does not see that a key is another one, so the "+
@@ -147,15 +174,21 @@ func (r *backendResource) ModifyPlan(ctx context.Context, req resource.ModifyPla
 	if !hasKey && plan.Kind.ValueString() == service.OllamaCloud {
 		resp.Diagnostics.AddAttributeError(path.Root("key"), "Ollama Cloud needs a key", "Set key and key_version.")
 	}
+	if !hasKey && plan.Kind.ValueString() == service.Bedrock && plan.RoleARN.IsNull() {
+		resp.Diagnostics.AddAttributeError(path.Root("key"), "Amazon Bedrock needs a key or a role",
+			"Set key and key_version, or role_arn, or all three.")
+	}
 	isReplaced := !plan.Scope.Equal(state.Scope) || !plan.TeamID.Equal(state.TeamID)
-	if isReplaced || plan.Kind.IsUnknown() || plan.Address.IsUnknown() || !plan.KeyVersion.Equal(state.KeyVersion) {
+	isUnknown := plan.Kind.IsUnknown() || plan.Address.IsUnknown() || plan.Region.IsUnknown()
+	if isReplaced || isUnknown || !plan.KeyVersion.Equal(state.KeyVersion) {
 		return
 	}
 	isElsewhere := !plan.Kind.Equal(state.Kind) ||
-		service.CleanAddress(plan.Address.ValueString()) != service.CleanAddress(state.Address.ValueString())
+		service.CleanAddress(plan.Address.ValueString()) != service.CleanAddress(state.Address.ValueString()) ||
+		service.Partition(plan.Region.ValueString()) != service.Partition(state.Region.ValueString())
 	if isElsewhere && hasKey {
 		resp.Diagnostics.AddAttributeError(path.Root("key_version"), "The key must be sent again",
-			"The kind or address is another one, and a key goes only to the server it was entered for. Set key to the "+
+			"The kind, the address or the part of AWS is another one, and a key goes only to the server it was entered for. Set key to the "+
 				"key for that server, and change key_version.")
 	}
 }
@@ -225,7 +258,7 @@ func (r *backendResource) Read(ctx context.Context, req resource.ReadRequest, re
 	if !state.KeyVersion.IsNull() && state.Version.ValueString() != now.Version {
 		state.KeyVersion = types.StringValue(changedOutside)
 	}
-	if now.Kind == service.OllamaCloud {
+	if !service.HasAddress(now.Kind) {
 		// Which the service shows, and takes from nobody.
 		now.Address = nil
 	}
@@ -236,6 +269,8 @@ func (r *backendResource) Read(ctx context.Context, req resource.ReadRequest, re
 	state.Address = keep(state.Address, now.Address, service.CleanAddress)
 	state.Model = types.StringValue(now.Model)
 	state.SmallModel = types.StringPointerValue(now.SmallModel)
+	state.Region = types.StringPointerValue(now.Region)
+	state.RoleARN = types.StringPointerValue(now.RoleARN)
 	state.HasKey = types.BoolValue(now.HasKey)
 	state.Version = types.StringValue(now.Version)
 	resp.Diagnostics.Append(resp.State.Set(ctx, state)...)

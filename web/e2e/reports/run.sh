@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Tries src/reports/hook.sh and look.sh, and src/updates/in_use.sh, with the real Claude
-# Code and tmux, in a container of its own without a network. No account is needed: api.py
-# stands in for the API. Run it when one of the scripts changes, or for a new version of
-# Claude Code.
+# Tries hook.sh, look.sh and said.sh of src/reports, and src/updates/in_use.sh, with the real
+# Claude Code and tmux, in a container of its own without a network. No account is needed:
+# api.py stands in for the API. Run it when one of the scripts changes, or for a new version
+# of Claude Code.
 # Usage: run.sh [IMAGE [VERSION]]
 #
 # IMAGE is one of the workspace. With VERSION (or "latest") that Claude Code is
@@ -28,7 +28,7 @@ for network in $(docker inspect -f '{{range $name, $_ := .NetworkSettings.Networ
 done
 docker exec "$name" mkdir /tmp/try
 # Not mounted: Docker may be on another machine than these files.
-tar -c api.py check.py in_use.py -C ../../server/src/reports hook.sh look.sh -C ../updates in_use.sh |
+tar -c api.py check.py in_use.py -C ../../server/src/reports hook.sh look.sh said.sh -C ../updates in_use.sh |
     docker exec -i "$name" tar -x -C /tmp/try
 # What an update looks at before it ends terminals.
 docker exec "$name" bash -lc 'exec timeout 100 python3 -I /tmp/try/in_use.py'

@@ -17,7 +17,7 @@ use common::creation::Site;
 use common::jobs::ended;
 use common::kit::Stage;
 use common::machine::{soon, until};
-use common::managed::{done, is_waiting, until_it_waits};
+use common::managed::{asks, done, is_waiting, until_it_waits, Does};
 use common::proxmox::How;
 use common::snapshots::{entries, failed, run, to_the_end};
 use common::updates::{
@@ -629,8 +629,8 @@ async fn does_not_come_back<F: Future<Output = ()>>(
 async fn are_lost_in_windows(site: &Site, systems: &[SystemId]) {
     for system in systems {
         a_night_passes(site).await;
-        // Only this one has something to do.
-        let set = "UPDATE system_updates SET facts =
+        // Only this one has something to do, and what has failed before was long ago.
+        let set = "UPDATE system_updates SET failed_at = failed_at - interval '8 days', facts =
                        jsonb_set(facts, '{vm,waiting}', to_jsonb((system_id = $1)::int))";
         let set = sqlx::query(set).bind(system);
         set.execute(site.pool()).await.unwrap();
@@ -749,14 +749,17 @@ async fn three_systems_of_one_owner_stop_the_windows_for_theirs() {
     are_lost_in_windows(&site, &systems[..2]).await;
     assert_eq!(stopped_for(&site, first).await, Value::Null);
     let list = site.admin.get("/api/admin/updates").await.json();
-    assert_eq!(list["platforms"][0]["stopped_for"], 0);
+    assert_eq!(list["platforms"][0]["stopped_for"], json!([]));
     are_lost_in_windows(&site, &systems[2..3]).await;
     assert_eq!(stopped_for(&site, first).await, "owner");
     let list = site.admin.get("/api/admin/updates").await.json();
     let platform = &list["platforms"][0];
     assert_eq!(
         (&platform["stopped_for"], &platform["stopped_at"]),
-        (&json!(1), &Value::Null)
+        (
+            &json!([{ "id": site.setup.ann, "label": "ann@example.com" }]),
+            &Value::Null
+        )
     );
     a_night_passes(&site).await;
     let something = "UPDATE system_updates SET facts =
@@ -766,29 +769,134 @@ async fn three_systems_of_one_owner_stop_the_windows_for_theirs() {
     assert_eq!((found.len(), found[0].0), (1, systems[4]));
     run(&site, "DELETE FROM jobs WHERE kind = 'update'").await;
 
-    // Ann sees that it works.
-    site.setup.fake.tmux().kit.run = None;
-    plays(&site, &[]);
-    assert_eq!(updated(&site, systems[3]).await, done());
-    assert_eq!(stopped_for(&site, first).await, Value::Null);
+    // Ann sees that it works, also in one that has repaired itself, where nothing is left to
+    // install.
+    for waiting in [0, 1] {
+        {
+            let mut tmux = site.setup.fake.tmux();
+            tmux.kit.waits(waiting);
+            tmux.kit.run = None;
+        }
+        plays(&site, &[]);
+        let before = site.setup.fake.tmux().kit.installed;
+        assert_eq!(updated(&site, systems[3]).await, done());
+        let installed = site.setup.fake.tmux().kit.installed - before;
+        assert_eq!(installed, waiting as usize);
+        assert_eq!(stopped_for(&site, first).await, Value::Null);
+        // And once more.
+        let again = "UPDATE system_updates u SET lost_at = now() FROM systems s
+                     WHERE s.id = u.system_id AND s.owner_id = $1";
+        let again = sqlx::query(again).bind(site.setup.ann);
+        again.execute(site.pool()).await.unwrap();
+        assert_eq!(stopped_for(&site, first).await, "owner");
+    }
     site.finish().await;
 }
 
-/// Its terminals would end each night, though nothing is wrong with them.
+/// Its terminals would end each night, though nothing is wrong with them, or it would be
+/// switched off.
 #[tokio::test]
-async fn a_workspace_that_fails_again_and_again_ends_no_terminals() {
+async fn what_fails_again_and_again_ends_no_terminals() {
+    for (result, stayed, failure) in [
+        ("workspace", None, Failure::Workspace),
+        ("failed", None, Failure::Failed),
+        ("no_restart", Some(0), Failure::NoRestart),
+        ("", None, Failure::NotBack),
+    ] {
+        let (site, system) = site_with(|timing| timing.busy = MINUTE * 60).await;
+        opens(&site).await;
+        look::once(site.state()).await.unwrap();
+        if failure == Failure::NotBack {
+            are_lost_in_windows(&site, &[system]).await;
+            asks(&site, Does::Start, system).await;
+            assert_eq!(to_the_end(&site, system).await, done());
+            until(|| site.state().hub.is_connected(system)).await;
+        } else {
+            plays(&site, &[&[Stage::Ended(result, stayed)]]);
+            assert_eq!(begun(&site).await.len(), 1);
+            to_the_end(&site, system).await;
+        }
+        // There is something to do, also something new.
+        let more = "UPDATE system_updates SET facts =
+                        jsonb_set(facts, '{vm,waiting}', to_jsonb(9))";
+        run(&site, more).await;
+        assert_eq!(known(&site, system).await.failure, Some(failure));
+        // The page names the time at which it is tried again, and that this is a pause.
+        for _ in 0..3 {
+            a_night_passes(&site).await;
+            assert_eq!(begun(&site).await, [], "{failure:?}");
+        }
+        let failed_at = known(&site, system).await.failed_at.unwrap();
+        for shown in [
+            page(&site, system).await,
+            site.admin.get("/api/admin/updates").await.json()["systems"][0].clone(),
+        ] {
+            assert_eq!(shown["pause"]["unless_new"], false, "{failure:?}");
+            let next = shown["next_window"].as_str().unwrap();
+            let next = next.parse::<DateTime<Utc>>().unwrap() - failed_at;
+            // The window is two hours long and began 25 minutes ago.
+            let week = TimeDelta::days(7);
+            assert!(
+                next > week - TimeDelta::hours(2) && next <= week + TimeDelta::days(1),
+                "{failure:?}: {next}"
+            );
+        }
+        let long_ago = "UPDATE system_updates SET failed_at = now() - interval '8 days'";
+        run(&site, long_ago).await;
+        assert_eq!(page(&site, system).await["pause"], Value::Null);
+        assert_eq!(begun(&site).await.len(), 1, "{failure:?}");
+        site.finish().await;
+    }
+}
+
+/// Nothing was changed and nobody has lost anything, so there is no reason to wait a week.
+#[tokio::test]
+async fn a_download_that_fails_is_tried_the_next_night() {
     let (site, system) = tonight().await;
-    plays(&site, &[&[Stage::Ended("workspace", None)]]);
+    site.setup.fake.tmux().kit.prepare_failed = Some("failed");
     assert_eq!(begun(&site).await.len(), 1);
     failed(to_the_end(&site, system).await);
-    assert_eq!(known(&site, system).await.failure, Some(Failure::Workspace));
-    for _ in 0..3 {
-        a_night_passes(&site).await;
-        assert_eq!(begun(&site).await, []);
-    }
-    let long_ago = "UPDATE system_updates SET failed_at = now() - interval '8 days'";
-    run(&site, long_ago).await;
+    assert_eq!(known(&site, system).await.failure, Some(Failure::NotBegun));
+    a_night_passes(&site).await;
     assert_eq!(begun(&site).await.len(), 1);
+    site.finish().await;
+}
+
+/// Ann's own "Update now" says nothing about the systems of the others.
+#[tokio::test]
+async fn one_that_somebody_updated_themselves_does_not_begin_the_count_anew() {
+    let (site, first) = site_with(|timing| timing.busy = MINUTE * 60).await;
+    let systems = some(&site, first, 4).await;
+    belongs_to(&site, systems[1], "bob").await;
+    belongs_to(&site, systems[2], "carl").await;
+    belongs_to(&site, systems[3], "dora").await;
+    are_lost_in_windows(&site, &systems[1..3]).await;
+    for waiting in [1, 0] {
+        {
+            let mut tmux = site.setup.fake.tmux();
+            tmux.kit.waits(waiting);
+            tmux.kit.run = None;
+        }
+        plays(&site, &[]);
+        assert_eq!(updated(&site, first).await, done());
+    }
+    are_lost_in_windows(&site, &systems[3..]).await;
+    assert_eq!(stopped_for(&site, first).await, "everybody");
+    site.finish().await;
+}
+
+/// Before that the owner reads nothing of it, and may move the window.
+#[tokio::test]
+async fn a_last_turn_is_fixed_only_a_day_before() {
+    let (site, system) = tonight().await;
+    for (days, is_told) in [(5, false), (6, true)] {
+        // It is each night, and the present one is not the last.
+        put_off_for(&site, system, TimeDelta::days(days)).await;
+        run(&site, "DELETE FROM jobs WHERE kind = 'update'").await;
+        begun(&site).await;
+        let known = known(&site, system).await;
+        assert_eq!(known.last_turn_from.is_some(), is_told, "{days}");
+    }
     site.finish().await;
 }
 

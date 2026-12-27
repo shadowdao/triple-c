@@ -344,6 +344,19 @@ func TestRefusalsAreExplained(t *testing.T) {
 	}
 }
 
+func TestTheAreaOfRulesIsNamed(t *testing.T) {
+	c, _ := fake(t, func(w http.ResponseWriter, _ *http.Request) { refuse(w, 403, `{"error":"no","code":"not_in_area"}`) })
+	_, _, reads := c.BackendRule(t.Context(), BackendRule{})
+	_, sets := c.SetBackendRule(t.Context(), BackendRule{})
+	for what, err := range map[string]error{
+		"read": reads, "set": sets, "remove": c.RemoveBackendRule(t.Context(), BackendRule{}),
+	} {
+		if err == nil || !strings.Contains(err.Error(), `area "backend_rules"`) {
+			t.Errorf("%s: %v", what, err)
+		}
+	}
+}
+
 func TestALookAlikeIsNotTaken(t *testing.T) {
 	theirs := Team{ID: "7", Name: "a", OIDCGroup: "g", Version: "1"}
 	sent := Team{Name: "a", OIDCGroup: "g"}
@@ -471,8 +484,9 @@ func TestEachChangeNamesItsVersion(t *testing.T) {
 	_, err3 := c.SetGroupLimits(ctx, "g", GroupLimits{})
 	_, err4 := c.SetUserLimits(ctx, "7", LimitValues{})
 	_, err5 := c.UpdateBackend(ctx, "7", Backend{}, Key{})
-	errs := []error{err1, err2, err3, err4, err5, c.DeleteTeam(ctx, "7", ""), c.RemoveGroupLimits(ctx, "g", ""),
-		c.DeleteBackend(ctx, "7", "")}
+	_, err6 := c.SetBackendRule(ctx, BackendRule{Group: new("g")})
+	errs := []error{err1, err2, err3, err4, err5, err6, c.DeleteTeam(ctx, "7", ""), c.RemoveGroupLimits(ctx, "g", ""),
+		c.DeleteBackend(ctx, "7", ""), c.RemoveBackendRule(ctx, BackendRule{})}
 	for n, err := range errs {
 		if version, isThere := bodies[n]["version"]; err == nil || !isThere || version != "" {
 			t.Error(n, err, bodies[n])
@@ -540,5 +554,67 @@ func TestOnlyAServiceWithoutSnapshotsIsCalledTooOld(t *testing.T) {
 				t.Errorf("%+v, %d: %v", one, n, err)
 			}
 		}
+	}
+}
+
+func TestABackendOnBedrockIsComparedByItsRegionAndRole(t *testing.T) {
+	sent := Backend{Kind: Bedrock, Region: new("us-west-2"), RoleARN: new("arn:aws:iam::123456789012:role/bedrock")}
+	now := sent
+	now.Address = new("https://bedrock-runtime.us-west-2.amazonaws.com")
+	if !now.Is(sent, Key{}) {
+		t.Error("the address that the service shows is a difference")
+	}
+	region, role := now, now
+	region.Region, role.RoleARN = new("eu-central-1"), nil
+	if region.Is(sent, Key{}) || role.Is(sent, Key{}) {
+		t.Error("another region or role is none")
+	}
+	body := sent.body(Key{})
+	if body["region"] == nil || body["role_arn"] == nil {
+		t.Error(body)
+	}
+	sent.RoleARN = nil
+	if role, isThere := sent.body(Key{})["role_arn"]; !isThere || role.(*string) != nil {
+		t.Error("the service has to be told that there is no role")
+	}
+	if _, isThere := (Backend{Kind: "ollama"}).body(Key{})["region"]; isThere {
+		t.Error("a service from before Bedrock would refuse this")
+	}
+}
+
+func TestARuleThatOnlyLostRemovedBackendsIsStillTheSame(t *testing.T) {
+	was := BackendRule{Backends: []string{"A", "b"}, OwnKeys: true, Version: "1"}
+	for _, one := range []struct{ rules, backends, want string }{
+		{`{"backends":["a"],"own_keys":true,"version":"2"}`, `{"id":"a"}`, "2"},
+		// It is still there, so somebody took it out.
+		{`{"backends":["a"],"own_keys":true,"version":"2"}`, `{"id":"a"},{"id":"b"}`, "1"},
+		{`{"backends":["a"],"own_keys":false,"version":"2"}`, `{"id":"a"}`, "1"},
+		{`{"backends":["a","c"],"own_keys":true,"version":"2"}`, `{"id":"a"},{"id":"c"}`, "1"},
+		{`{"backends":["a"],"own_keys":true,"version":"2","group":"g"}`, `{"id":"a"}`, "1"},
+		{"", `{"id":"a"}`, "1"},
+	} {
+		c, _ := fake(t, func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/api/backends" {
+				fmt.Fprintf(w, "[%s]", one.backends)
+				return
+			}
+			fmt.Fprintf(w, `{"rules":[%s],"version_of_none":"0"}`, one.rules)
+		})
+		c.Token.Areas = []Grant{{BackendRules, true}, {Backends, false}}
+		if got, err := c.WithoutRemoved(t.Context(), was); got != one.want || err != nil {
+			t.Errorf("%+v: %q %v", one, got, err)
+		}
+		// Who may not see the backends cannot say why one is gone.
+		c.Token.Areas = []Grant{{BackendRules, true}}
+		if got, err := c.WithoutRemoved(t.Context(), was); got != "1" || err != nil {
+			t.Errorf("without the backends, %+v: %q %v", one, got, err)
+		}
+	}
+}
+
+func TestAServiceWithoutRulesIsCalledTooOld(t *testing.T) {
+	c, _ := fake(t, func(w http.ResponseWriter, _ *http.Request) { refuse(w, 404, `{"error":"not found"}`) })
+	if _, _, err := c.BackendRule(t.Context(), BackendRule{}); err == nil || !strings.Contains(err.Error(), "migration 28") {
+		t.Error(err)
 	}
 }

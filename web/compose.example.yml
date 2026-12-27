@@ -38,8 +38,8 @@ services:
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
     # See "Memory" in README.md. It is a ceiling: the service takes far less. 2g is
-    # enough without TCW_PORTS_DOMAIN and TCW_DICTATION_URL, and a file from before that
-    # has it needs no change until you set one of them.
+    # enough without TCW_PORTS_DOMAIN, TCW_DICTATION_URL and voice services, and a file from
+    # before that has it needs no change until you have one of them.
     mem_limit: 2560m
     # Running requests get 10 seconds to finish.
     stop_grace_period: 15s

@@ -40,11 +40,13 @@ async fn the_page_and_its_script_are_served_with_their_types() {
         ("/terminal.js", "text/javascript; charset=utf-8"),
         ("/write.js", "text/javascript; charset=utf-8"),
         ("/dictate.js", "text/javascript; charset=utf-8"),
+        ("/aloud.js", "text/javascript; charset=utf-8"),
         ("/capture.js", "text/javascript; charset=utf-8"),
         ("/voice-admin.js", "text/javascript; charset=utf-8"),
         ("/manage.js", "text/javascript; charset=utf-8"),
         ("/updates.js", "text/javascript; charset=utf-8"),
         ("/backends.js", "text/javascript; charset=utf-8"),
+        ("/backend-rules.js", "text/javascript; charset=utf-8"),
         ("/settings.js", "text/javascript; charset=utf-8"),
         ("/memory.js", "text/javascript; charset=utf-8"),
         ("/agents.js", "text/javascript; charset=utf-8"),
@@ -170,6 +172,7 @@ async fn the_pages_need_nothing_from_elsewhere() {
         "/terminal.js",
         "/write.js",
         "/dictate.js",
+        "/aloud.js",
         "/capture.js",
         "/voice-admin.js",
         "/manage.js",
@@ -190,6 +193,7 @@ async fn the_pages_need_nothing_from_elsewhere() {
         "/port.js",
         "/extension/privacy",
         "/admin",
+        "/backend-rules.js",
         "/admin.js",
         "/auth/callback",
     ] {
@@ -217,6 +221,7 @@ async fn the_scripts_make_no_html() {
         "/terminal.js",
         "/write.js",
         "/dictate.js",
+        "/aloud.js",
         "/capture.js",
         "/voice-admin.js",
         "/manage.js",
@@ -233,6 +238,7 @@ async fn the_scripts_make_no_html() {
         "/finish.js",
         "/ports.js",
         "/port.js",
+        "/backend-rules.js",
         "/admin.js",
     ] {
         let script = get(path).await;
@@ -432,6 +438,7 @@ async fn only_the_terminal_page_allows_inline_styles_and_none_inline_scripts() {
         "/terminal.js",
         "/write.js",
         "/dictate.js",
+        "/aloud.js",
         "/capture.js",
         "/voice-admin.js",
         "/manage.js",
@@ -452,6 +459,7 @@ async fn only_the_terminal_page_allows_inline_styles_and_none_inline_scripts() {
         "/port.js",
         "/extension/privacy",
         "/admin",
+        "/backend-rules.js",
         "/admin.js",
         "/terminal/",
         "/x",
@@ -489,6 +497,7 @@ async fn the_terminal_page_has_its_scripts_and_nothing_inline() {
         "/terminal.js",
         "/write.js",
         "/dictate.js",
+        "/aloud.js",
         "/manage.js",
         "/updates.js",
         "/sign-in.js",
@@ -625,6 +634,7 @@ async fn the_admin_page_has_its_scripts_and_nothing_inline() {
         "/variables.js",
         "/memory.js",
         "/updates.js",
+        "/backend-rules.js",
         "/voice-admin.js",
         "/admin.js",
     ];
@@ -698,10 +708,19 @@ async fn the_pages_have_words_for_every_setting_and_mode() {
 async fn the_admin_page_has_words_for_every_area_of_a_token() {
     use triple_c_web::auth::Area::*;
     let script = get("/admin.js").await;
-    for area in [Teams, Limits, Backends, Secrets, Platforms, Users, Activity] {
+    for area in [
+        Teams,
+        Limits,
+        Backends,
+        BackendRules,
+        Secrets,
+        Platforms,
+        Users,
+        Activity,
+    ] {
         // Whoever adds one has to say here what it reaches.
         match area {
-            Teams | Limits | Backends | Secrets | Platforms | Users | Activity => {}
+            Teams | Limits | Backends | BackendRules | Secrets | Platforms | Users | Activity => {}
         }
         let name = serde_json::to_value(area).unwrap();
         let entry = format!("\n  [{name}, [");

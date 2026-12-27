@@ -22,7 +22,8 @@ use crate::error::ApiError;
 use crate::jobs::{self, JobKind};
 use crate::machines::{self, update};
 use crate::systems::{self, SystemId};
-use crate::updates::window::{self, Rule};
+use crate::updates::due::{self, Pause};
+use crate::updates::window::Rule;
 use crate::updates::{self, in_use, rules, Known, Why, MOST_LOST_OF_ONE};
 use crate::AppState;
 
@@ -86,7 +87,7 @@ pub async fn list(State(state): State<AppState>) -> Result<Json<Value>, ApiError
     let rules = rules::of(&state.pool, &owners).await?;
     let mut rows: HashMap<SystemId, Row> = rows.into_iter().map(|row| (row.system, row)).collect();
     let mut no_turn: HashMap<Uuid, u32> = HashMap::new();
-    let mut lost: HashMap<Uuid, HashMap<Uuid, i64>> = HashMap::new();
+    let mut lost: HashMap<Uuid, HashMap<Uuid, (String, i64)>> = HashMap::new();
     let mut shown = Vec::new();
     for system in systems {
         let id = system.id;
@@ -98,10 +99,12 @@ pub async fn list(State(state): State<AppState>) -> Result<Json<Value>, ApiError
         }
         if row.is_lost == Some(true) {
             let of = lost.entry(row.platform).or_default();
-            *of.entry(system.owner_id).or_default() += 1;
+            let label = || (system.owner_label(), 0);
+            of.entry(system.owner_id).or_insert_with(label).1 += 1;
         }
+        let pause = row.known.pause(now);
         let next = match rules.get(&system.owner_id) {
-            Some(rule) => next.of(&state, rule, now).await?,
+            Some(rule) => next.of(&state, rule, pause, now).await?,
             None => None,
         };
         let job = jobs.get(&id);
@@ -124,6 +127,8 @@ pub async fn list(State(state): State<AppState>) -> Result<Json<Value>, ApiError
             // Only that somebody works, and not who or on what.
             ("was_in_use", json!(state.at_work.get(id).is_some())),
             ("next_window", json!(time(next))),
+            // Of a window. Without one nothing is installed by itself anyway.
+            ("pause", json!(pause.filter(|_| next.is_some()))),
             ("job", json!(job.map(update::progress))),
         ] {
             one[name] = value;
@@ -131,13 +136,17 @@ pub async fn list(State(state): State<AppState>) -> Result<Json<Value>, ApiError
         shown.push(one);
     }
     let platforms = platforms.into_iter().map(|platform| {
-        let lost = lost.get(&platform.id).into_iter().flat_map(HashMap::values);
+        let lost = lost.get(&platform.id).into_iter().flatten();
+        let lost = lost.filter(|(_, (_, count))| *count >= MOST_LOST_OF_ONE);
+        let whom = lost.map(|(id, (label, _))| json!({ "id": id, "label": label }));
+        let mut whom: Vec<Value> = whom.collect();
+        whom.sort_by_key(|one| one["label"].to_string());
         json!({
             "id": platform.id,
             "name": platform.name,
             "stopped_at": platform.updates_stopped_at.map(|at| at.to_rfc3339()),
-            // How many people have so many lost systems that nothing is installed in theirs.
-            "stopped_for": lost.filter(|count| **count >= MOST_LOST_OF_ONE).count(),
+            // The people who have so many lost systems that nothing is installed in theirs.
+            "stopped_for": whom,
             // The window was too short for so many.
             "no_turn": no_turn.get(&platform.id).unwrap_or(&0),
         })
@@ -168,23 +177,23 @@ fn sums(systems: &[Value]) -> Value {
 
 /// When the next window of each rule begins. Most people have the same.
 #[derive(Default)]
-struct Next(Vec<(Rule, Option<DateTime<Utc>>)>);
+struct Next(Vec<(Rule, Option<Pause>, Option<DateTime<Utc>>)>);
 
 impl Next {
     async fn of(
         &mut self,
         state: &AppState,
         rule: &Rule,
+        pause: Option<Pause>,
         now: DateTime<Utc>,
     ) -> anyhow::Result<Option<DateTime<Utc>>> {
-        if let Some((_, next)) = self.0.iter().find(|(known, _)| known == rule) {
+        let mut known = self.0.iter();
+        if let Some((.., next)) = known.find(|(known, its, _)| known == rule && *its == pause) {
             return Ok(*next);
         }
-        let until = now + TimeDelta::days(9);
-        let turns = window::turns(&state.pool, &rule.windows, now, until).await?;
-        let next = turns.iter().find(|turn| turn.starts_at > now);
+        let next = due::next_turn(&state.pool, rule, pause, now).await?;
         let next = next.map(|turn| turn.starts_at);
-        self.0.push((rule.clone(), next));
+        self.0.push((rule.clone(), pause, next));
         Ok(next)
     }
 }

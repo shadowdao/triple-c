@@ -931,6 +931,8 @@ async fn an_admin_switches_it_on_and_off() {
         ("/everybody", json!({})),
         ("/everybody", json!({ "dictation": null })),
         ("/everybody", json!({ "dictation": true, "other": 1 })),
+        ("/everybody", json!({ "dictation": true, "reading": null })),
+        ("/everybody", json!({ "reading": true })),
         ("/groups?group=", json!({ "dictation": true })),
         ("/groups", json!({ "dictation": true })),
     ] {
@@ -955,7 +957,11 @@ async fn an_admin_switches_it_on_and_off() {
         let detail = json!({ "old": old, "new": new });
         ("set_voice".to_owned(), target.to_owned(), detail)
     };
-    let (on, off) = (json!({ "dictation": true }), json!({ "dictation": false }));
+    let of = |dictation: bool| {
+        json!({ "dictation": dictation, "reading": true, "service_voices": false,
+                "services": null, "speak_characters": 100_000 })
+    };
+    let (on, off) = (of(true), of(false));
     assert_eq!(
         logged,
         [
@@ -975,5 +981,42 @@ async fn one_large_piece_is_passed_on_in_small_ones() {
     let reply = ann.dictates(all.clone()).await;
     assert_eq!(reply.json(), json!({ "text": "Hello.", "doubtful": false }));
     assert!(world.stt.heard()[0].sound == all);
+    world.finish().await;
+}
+
+/// Each part of a rule for itself. A page from before there was reading aloud says nothing
+/// of it, and must not allow what an admin has forbidden.
+#[tokio::test]
+async fn an_admin_switches_reading_aloud_off_and_an_old_page_does_not_undo_it() {
+    let world = World::new().await;
+    let root = add_user(&world.pool, "root", true, &["staff"]).await;
+    let root = Client::signed_in(&world.router(), &world.pool, root).await;
+    let change = async |path: &str, body: Value| {
+        let path = format!("{ADMIN}{path}");
+        let reply = root.send(Method::PUT, &path, Some(body)).await;
+        assert_eq!(reply.status, StatusCode::NO_CONTENT, "{}", reply.text());
+    };
+    let may = async || {
+        let mine = root.get(MINE).await.json();
+        (mine["dictation"] == true, mine["reading"] == true)
+    };
+    assert_eq!(may().await, (true, true));
+    change("/everybody", json!({ "dictation": true, "reading": false })).await;
+    assert_eq!(may().await, (true, false));
+    change("/everybody", json!({ "dictation": false })).await;
+    assert_eq!(may().await, (false, false));
+    let shown = root.get(ADMIN).await.json();
+    assert_eq!(shown["everybody"]["reading"], false);
+    // For a group nothing was set, so it is as at first.
+    change("/groups?group=staff", json!({ "dictation": false })).await;
+    assert_eq!(may().await, (false, true));
+    change(
+        "/groups?group=staff",
+        json!({ "dictation": true, "reading": false }),
+    )
+    .await;
+    assert_eq!(may().await, (true, false));
+    change("/groups?group=staff", json!({ "dictation": true })).await;
+    assert_eq!(may().await, (true, false));
     world.finish().await;
 }

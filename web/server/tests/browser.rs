@@ -4,15 +4,19 @@
 
 use std::time::Duration;
 
+use axum::http::{Method, StatusCode};
 use serde_json::json;
 use triple_c_web::routes::router;
 use triple_c_web::systems::SystemId;
+use triple_c_web::voice::speak::SpeakTiming;
+use triple_c_web::AppState;
 use uuid::Uuid;
 
 mod common;
 
 use common::browser::{at_ports, in_browser, programs};
 use common::creation::{Site, NO_IMAGE};
+use common::elevenlabs::{self, ElevenLabs};
 use common::kit::Stage;
 use common::machine::until;
 use common::notes::{add_team, add_team_note, id_of, Agent};
@@ -22,6 +26,7 @@ use common::rebuild::{in_use, set_image, WORK};
 use common::restore::{both, bytes, write, DISKS, SINCE, THEN};
 use common::snapshots::{failed, goes_back, taken};
 use common::stt::Stt;
+use common::terminals::ANY;
 use common::updates::{plays, quick};
 use triple_c_web::updates::look;
 
@@ -108,6 +113,8 @@ in_a_browser! {
     a_shared_bedrock_backend_has_a_key_or_a_role
     somebody_new_to_bedrock_is_told_what_to_do_in_aws
     the_page_and_the_service_give_the_same_rights
+    only_these_backends_are_allowed
+    who_may_not_use_a_backend_is_told
     a_bedrock_form_is_not_left_without_a_question
     a_bedrock_secret_leads_to_a_backend
     a_secret_is_typed_where_no_browser_keeps_it
@@ -145,6 +152,7 @@ in_a_browser! {
     a_new_terminal_gets_the_tab_that_was_opened_for_it
     without_tabs_a_terminal_is_shown_in_the_page
     a_tab_comes_back_to_its_terminal_after_signing_in
+    an_answer_from_before_the_sign_in_does_not_leave_the_page_signed_out
     a_terminal_of_a_system_that_is_away_gets_its_name_later
     a_system_that_is_starting_is_asked_seldom_and_not_for_ever
     a_passing_failure_does_not_end_the_wait_for_a_start
@@ -167,6 +175,26 @@ in_a_browser! {
     what_is_no_picture_or_one_too_many_is_refused
     a_picture_that_did_not_arrive_is_tried_again_or_removed
     without_dictation_there_is_no_button
+    it_is_off_until_somebody_switches_it_on
+    done_needs_you_and_failed_are_said_once
+    a_voice_that_never_begins_is_given_up
+    news_wait_until_another_tab_has_read
+    one_tab_speaks
+    signing_out_or_leaving_the_page_is_a_stop
+    what_comes_while_a_voice_is_tried_is_said_after_it
+    without_locks_the_tab_in_front_speaks
+    one_device_speaks
+    stop_is_at_once
+    stopped_before_there_are_voices_it_stays_silent
+    after_loading_again_it_asks_for_a_press
+    the_answer_is_read_in_pieces
+    a_tab_that_sleeps_loses_the_lock
+    there_is_no_speed_and_no_voice_for_a_terminal
+    voices_that_are_not_of_the_device_are_not_offered
+    without_voices_the_page_says_so
+    reading_aloud_works_by_keys_and_says_how_it_is
+    the_part_about_reading_aloud_fits
+    switching_it_off_for_everybody_makes_it_silent
 }
 
 /// The same with a user who is in groups.
@@ -225,6 +253,12 @@ async fn a_shared_backend_is_added_changed_and_removed() {
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs a browser: run web/e2e/page/run.sh"]
+async fn a_teams_manager_reads_that_a_rule_names_a_backend() {
+    browse_in_groups("a_teams_manager_reads_that_a_rule_names_a_backend").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a browser: run web/e2e/page/run.sh"]
 async fn an_own_backend_is_added_and_used_for_a_new_terminal() {
     browse_in_groups("an_own_backend_is_added_and_used_for_a_new_terminal").await;
 }
@@ -251,6 +285,12 @@ async fn variables_of_teams_and_for_everybody_are_kept_by_whom_they_are_for() {
 #[ignore = "needs a browser: run web/e2e/page/run.sh"]
 async fn two_admins_do_not_undo_each_other_about_dictation() {
     browse_in_groups("two_admins_do_not_undo_each_other_about_dictation").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a browser: run web/e2e/page/run.sh"]
+async fn two_admins_do_not_undo_each_other_about_reading_aloud() {
+    browse_in_groups("two_admins_do_not_undo_each_other_about_reading_aloud").await;
 }
 
 /// The same where everybody may dictate, and a container answers that is not real.
@@ -813,4 +853,71 @@ at_ports! {
 #[ignore = "needs a browser: run web/e2e/page/run.sh"]
 async fn without_the_setting_nothing_is_said_of_ports() {
     at_ports("without_the_setting_nothing_is_said_of_ports", false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a browser: run web/e2e/page/run.sh"]
+async fn reading_aloud_is_switched_off_and_on_for_a_group() {
+    browse_in_groups("reading_aloud_is_switched_off_and_on_for_a_group").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a browser: run web/e2e/page/run.sh"]
+async fn dictating_makes_it_silent() {
+    browse_dictating("dictating_makes_it_silent").await;
+}
+
+/// The same where Claude has given an answer of three pieces everywhere, and everybody may
+/// use the voices of a service that is not real. `voices` is how it sounds.
+async fn browse_with_voices(name: &'static str) -> ElevenLabs {
+    let eleven = ElevenLabs::start().await;
+    let voices = eleven.clients(SpeakTiming::default());
+    let look = Duration::from_millis(20);
+    let change = |state: &mut AppState| state.voices = voices;
+    let site = Site::with_state(|_| {}, |timing| timing.look = look, &[], change).await;
+    let pieces = ["First", "Second", "Third"].map(|one| format!("{one} {}", "word ".repeat(170)));
+    let answer = pieces.map(|one| one.trim().to_owned() + ".").join(" ");
+    site.setup.fake.tmux().answers.insert(ANY.into(), answer);
+    let service = json!({ "kind": "elevenlabs", "name": "Office", "region": "global",
+        "model": "eleven_flash_v2_5", "no_logging": false, "key": elevenlabs::KEY });
+    let path = "/api/admin/voice/services";
+    let made = site.admin.send(Method::POST, path, Some(service)).await;
+    assert_eq!(made.status, StatusCode::CREATED, "{}", made.text());
+    let rule = json!({ "dictation": false, "service_voices": true });
+    let path = "/api/admin/voice/everybody";
+    site.admin.send(Method::PUT, path, Some(rule)).await;
+    browse_on(&site, name).await;
+    site.finish().await;
+    eleven
+}
+
+macro_rules! with_voices {
+    ($($name:ident: $spoken:expr;)*) => {$(
+        #[tokio::test(flavor = "multi_thread")]
+        #[ignore = "needs a browser: run web/e2e/page/run.sh"]
+        async fn $name() {
+            let eleven = browse_with_voices(stringify!($name)).await;
+            // What was asked for, by its first word. The rest costs somebody something.
+            let texts = eleven.texts();
+            let words = texts.iter().map(|one| one.split(' ').next().unwrap());
+            assert_eq!(words.collect::<Vec<_>>(), $spoken as &[&str]);
+        }
+    )*};
+}
+
+with_voices! {
+    a_voice_service_reads_after_somebody_has_agreed: &["This", "First", "Second", "Third"];
+    who_does_not_agree_hears_the_device: &[];
+    a_voice_service_that_fails_offers_the_device: &["First"];
+    stopping_asks_for_no_more: &["First", "Second"];
+    another_region_is_asked_about_in_the_middle: &["First", "Second", "Third"];
+    a_voice_service_says_announcements: &["This", "This"];
+    a_voice_service_is_added_tried_and_removed: &["This"];
+    voice_services_are_allowed_and_limited: &[];
+    a_voice_that_is_gone_says_so: &[];
+    a_voice_service_that_gives_no_list_is_replaced_by_the_device: &[];
+    a_question_is_not_answered_by_a_press_for_something_else: &[];
+    sound_that_did_not_arrive_is_asked_for_once_more: &["First", "Second", "Third"];
+    // The second is asked for while the first begins.
+    where_sound_may_not_run_the_page_asks_for_a_press: &["First", "Second"];
 }

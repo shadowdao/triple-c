@@ -1,3 +1,4 @@
+use serde_json::{json, Value};
 use sqlx::PgPool;
 use triple_c_web::db;
 use triple_c_web::jobs::JobKind;
@@ -139,7 +140,7 @@ async fn bedrock_can_be_taken_back() {
 
     assert_eq!(rows().await, before);
     let columns = "SELECT count(*) FROM information_schema.columns
-        WHERE table_schema = current_schema() AND (column_name IN ('region', 'role_arn')
+        WHERE table_schema = current_schema() AND (table_name = 'backends' AND column_name IN ('region', 'role_arn')
             OR table_name = 'terminal_credentials' AND column_name = 'backend_id')";
     let left: i64 = sqlx::query_scalar(columns).fetch_one(&pool).await.unwrap();
     assert_eq!(left, 0);
@@ -538,31 +539,57 @@ async fn shape(pool: &sqlx::PgPool) -> Vec<String> {
 }
 
 /// They come from branches that were merged one after the other. A service that runs already
-/// had preferences first; a new one begins with all of them. Updates always came after
-/// snapshots, dictation after preferences, and emergencies after all of them.
+/// had preferences first; a new one begins with all of them. Dictation, reading aloud and
+/// voice services need preferences, updates need snapshots, and emergencies
+/// come after all of them.
 #[tokio::test]
 async fn the_newest_migrations_give_the_same_in_each_order() {
-    const NEWEST: [i64; 6] = [21, 22, 23, 24, 25, 30];
+    const NEWEST: [i64; 9] = [21, 22, 23, 24, 25, 26, 27, 28, 30];
     const ORDERS: &[&[&[i64]]] = &[
         // A service that runs with preferences, and takes the others one by one, or together.
-        &[&[24], &[21], &[22], &[25], &[23], &[30]],
-        &[&[24], &[21], &[22], &[23, 25], &[30]],
-        &[&[24], &[21, 22], &[25], &[23], &[30]],
-        &[&[24], &[21, 22, 23, 25], &[30]],
-        &[&[24, 25], &[21, 22, 23], &[30]],
+        &[
+            &[24],
+            &[21],
+            &[22],
+            &[25],
+            &[26],
+            &[27],
+            &[28],
+            &[23],
+            &[30],
+        ],
+        &[&[24], &[21, 22], &[25], &[26, 27], &[28], &[23], &[30]],
+        &[&[24], &[21, 22], &[25], &[26, 27, 28], &[23], &[30]],
+        &[&[24], &[21, 22, 25], &[23, 26, 27, 28], &[30]],
+        &[&[24], &[21, 22, 23, 25, 26, 27, 28], &[30]],
+        &[&[24, 25], &[21, 22, 23], &[26, 27, 28], &[30]],
+        &[&[24, 25, 26, 27], &[21, 22], &[23, 28], &[30]],
         // A new one, also of a version without the last ones.
-        &[&[21, 22, 23, 24, 25], &[30]],
-        &[&[21, 22, 24], &[23, 25], &[30]],
-        &[&[21, 22, 24, 25], &[23], &[30]],
-        &[&[21, 22, 23, 24, 25, 30]],
-        &[&[24], &[21, 22, 23, 25, 30]],
+        &[&[21, 22, 23, 24, 25, 26, 27, 28], &[30]],
+        &[&[21, 22, 24], &[23, 25, 26, 27, 28], &[30]],
+        &[&[21, 22, 24, 25], &[23], &[26, 27, 28], &[30]],
+        &[&[21, 22, 24, 25, 26, 27, 28], &[23], &[30]],
         // And others.
-        &[&[21], &[22], &[23], &[24], &[25], &[30]],
-        &[&[21], &[23], &[24], &[25], &[22], &[30]],
-        &[&[21], &[24], &[23], &[22], &[25], &[30]],
-        &[&[22], &[21], &[24], &[23], &[25], &[30]],
-        &[&[22], &[24], &[25], &[21], &[23], &[30]],
-        &[&[24], &[22], &[21], &[23], &[25], &[30]],
+        &[
+            &[21],
+            &[22],
+            &[23],
+            &[24],
+            &[25],
+            &[26],
+            &[27],
+            &[28],
+            &[30],
+        ],
+        &[&[21], &[23], &[24], &[25], &[22], &[28], &[26, 27], &[30]],
+        &[&[21], &[24], &[23], &[22], &[25, 26, 27, 28], &[30]],
+        &[&[22], &[21], &[24], &[23], &[25, 26, 27, 28], &[30]],
+        &[&[22], &[24], &[28], &[25], &[21], &[23], &[26, 27], &[30]],
+        &[&[24], &[22], &[21], &[28], &[23], &[25, 26, 27], &[30]],
+        // All at once.
+        &[&[21, 22, 23, 24, 25, 26, 27, 28, 30]],
+        &[&[24], &[21, 22, 23, 25, 26, 27, 28, 30]],
+        &[&[21, 22, 24, 25, 26, 27, 28], &[23, 30]],
     ];
     let mut shapes = Vec::new();
     for steps in ORDERS {
@@ -613,13 +640,20 @@ async fn go_back(pool: &PgPool, start: &str, gone: &[&str]) {
     before.run(pool).await.unwrap();
 }
 
-/// The later one goes first, and then what was before that is as it was.
+/// Each later one goes first, and then what was before that is as it was.
 #[tokio::test]
-async fn the_way_back_from_dictation_and_from_preferences() {
+async fn the_way_back_from_voice_services_to_preferences() {
     let pool = common::test_db().await;
-    let there = async || -> (bool, bool, bool) {
+    let there = async || -> (i64, i64, bool, bool, bool) {
         sqlx::query_as(
-            "SELECT to_regclass('voice_rules') IS NOT NULL,
+            "SELECT (SELECT count(*) FROM information_schema.columns
+                     WHERE table_schema = current_schema()
+                         AND (table_name IN ('voice_services', 'voice_use') OR column_name IN
+                             ('service_voices', 'services', 'speak_characters', 'told'))),
+                 (SELECT count(*) FROM information_schema.columns
+                     WHERE table_schema = current_schema()
+                         AND column_name IN ('reading', 'speak', 'speaks_on')),
+                 to_regclass('voice_rules') IS NOT NULL,
                  EXISTS (SELECT 1 FROM information_schema.columns
                      WHERE table_schema = current_schema() AND column_name = 'dictation_language'),
                  to_regclass('preferences') IS NOT NULL",
@@ -630,29 +664,107 @@ async fn the_way_back_from_dictation_and_from_preferences() {
     };
     let user = common::add_user(&pool, "ann", false, &[]).await;
     sqlx::query(
-        "INSERT INTO preferences (user_id, writing_box, dictation_language)
-         VALUES ($1, true, 'de')",
+        "INSERT INTO preferences (user_id, writing_box, dictation_language, speak)
+         VALUES ($1, true, 'de', $2)",
     )
     .bind(user)
+    .bind(
+        json!({ "voice": null, "states": ["done"], "service": { "service": user, "voice": "x" } }),
+    )
     .execute(&pool)
     .await
     .unwrap();
-    assert_eq!(there().await, (true, true, true));
+    let all = there().await;
+    assert!(all.0 > 10, "{all:?}");
+    assert_eq!(all, (all.0, 3, true, true, true));
 
-    go_back(&pool, "DROP TABLE voice_rules;", &["dictation"]).await;
-    assert_eq!(there().await, (false, false, true));
+    let services = "voice services";
+    go_back(&pool, "DROP TABLE voice_use, voice_services;", &[services]).await;
+    assert_eq!(there().await, (0, 3, true, true, true));
+    // The version before knows of no services, and refuses what it does not know.
+    let speak: Value = sqlx::query_scalar("SELECT speak FROM preferences")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(speak, json!({ "voice": null, "states": ["done"] }));
+    let back = "ALTER TABLE voice_rules DROP COLUMN reading;";
+    go_back(&pool, back, &[services, "reading"]).await;
+    assert_eq!(there().await, (0, 0, true, true, true));
+    let gone = [services, "reading", "dictation"];
+    go_back(&pool, "DROP TABLE voice_rules;", &gone).await;
+    assert_eq!(there().await, (0, 0, false, false, true));
     let is_open: bool = sqlx::query_scalar("SELECT writing_box FROM preferences")
         .fetch_one(&pool)
         .await
         .unwrap();
     assert!(is_open);
-    let gone = ["dictation", "preferences"];
+    let gone = [services, "reading", "dictation", "preferences"];
     go_back(&pool, "DROP TABLE preferences;", &gone).await;
-    assert_eq!(there().await, (false, false, false));
+    assert_eq!(there().await, (0, 0, false, false, false));
 
     // The next one has it all again.
     sqlx::migrate!().run(&pool).await.unwrap();
-    assert_eq!(there().await, (true, true, true));
+    assert_eq!(there().await, all);
+    common::drop_test_db(pool).await;
+}
+
+/// Right after emergencies and updates, with the words of the README.
+#[tokio::test]
+async fn the_way_back_from_rules_for_backends() {
+    let readme = include_str!("../../README.md");
+    let back = readme
+        .split('`')
+        .find(|code| code.starts_with("DROP TABLE backend_rule_backends"))
+        .expect("the README says how to go back");
+    let pool = common::test_db().await;
+    run(&pool, BEFORE_BEDROCK).await.unwrap();
+    run(
+        &pool,
+        "INSERT INTO backends (id, scope, kind, name, address, model)
+             VALUES (gen_random_uuid(), 'global', 'ollama', 'shared', 'http://a', 'm');
+         INSERT INTO backend_rules (own_backends, own_keys, claude_login)
+             VALUES (false, false, false);
+         INSERT INTO backend_rule_backends
+             SELECT r.id, b.id FROM backend_rules r, backends b WHERE b.scope = 'global';
+         INSERT INTO api_tokens (id, token_hash, name, areas, made_by, created_at, ends_at)
+             SELECT gen_random_uuid(), decode(repeat(n, 32), 'hex'), area,
+                 json_build_array(json_build_object('area', area, 'change', true)), u.id,
+                 now(), now() + interval '1 day'
+             FROM (VALUES ('01', 'backend_rules'), ('02', 'backends')) given(n, area),
+                 (SELECT id FROM users LIMIT 1) u;",
+    )
+    .await
+    .unwrap();
+    // One for everybody, one for each group and one for each user.
+    for (wrong, constraint) in [
+        ("SELECT NULL::uuid, NULL", "backend_rules_one_each"),
+        ("SELECT id, 'dev' FROM users", "backend_rules_check"),
+    ] {
+        let wrong = format!(
+            "INSERT INTO backend_rules (user_id, oidc_group, own_backends, own_keys, claude_login)
+             SELECT w.*, true, true, true FROM ({wrong}) w"
+        );
+        let error = run(&pool, &wrong).await.unwrap_err().to_string();
+        assert!(error.contains(constraint), "{error}");
+    }
+
+    run(&pool, &common::before_emergencies()).await.unwrap();
+    run(&pool, &common::before_updates()).await.unwrap();
+    run(&pool, back).await.unwrap();
+    // The version before knows no such area, and could not read a token that has it.
+    let left = sqlx::query_scalar::<_, String>("SELECT name FROM api_tokens");
+    assert_eq!(left.fetch_all(&pool).await.unwrap(), ["backends"]);
+    // The version before starts, and the next one has the tables again.
+    let mut before = sqlx::migrate!();
+    let others = before.migrations.iter();
+    let others = others
+        .filter(|one| !["backend rules", "updates", "emergencies"].contains(&&*one.description));
+    before.migrations = others.cloned().collect::<Vec<_>>().into();
+    before.run(&pool).await.unwrap();
+    run(&pool, &common::before_bedrock()).await.unwrap();
+    sqlx::migrate!().run(&pool).await.unwrap();
+    let rules = sqlx::query_scalar::<_, i64>("SELECT count(*) FROM backend_rules");
+    assert_eq!(rules.fetch_one(&pool).await.unwrap(), 0);
     common::drop_test_db(pool).await;
 }
 
@@ -681,7 +793,7 @@ fn each_migration_is_done_as_a_whole_or_not_at_all() {
 /// The order in which they came where the service runs already, and the way back from all
 /// of them that the README gives.
 #[tokio::test]
-async fn dictation_comes_after_snapshots_and_the_newest_goes_first() {
+async fn voice_comes_after_snapshots_and_the_newest_goes_first() {
     let pool = common::test_db().await;
     empty(&pool).await;
     let without = async |gone: &[&str]| {
@@ -691,13 +803,20 @@ async fn dictation_comes_after_snapshots_and_the_newest_goes_first() {
         some.migrations = others.cloned().collect::<Vec<_>>().into();
         some.run(&pool).await.unwrap();
     };
-    without(&[
-        "snapshots",
-        "bedrock",
-        "dictation",
-        "updates",
-        "emergencies",
-    ])
+    let voice = ["dictation", "reading", "voice services"];
+    without(
+        &[
+            &voice[..],
+            &[
+                "snapshots",
+                "bedrock",
+                "updates",
+                "backend rules",
+                "emergencies",
+            ],
+        ]
+        .concat(),
+    )
     .await;
     let user = common::add_user(&pool, "ann", false, &[]).await;
     sqlx::query("INSERT INTO preferences (user_id, writing_box) VALUES ($1, true)")
@@ -705,7 +824,14 @@ async fn dictation_comes_after_snapshots_and_the_newest_goes_first() {
         .execute(&pool)
         .await
         .unwrap();
-    without(&["bedrock", "dictation", "updates", "emergencies"]).await;
+    without(
+        &[
+            &voice[..],
+            &["bedrock", "updates", "backend rules", "emergencies"],
+        ]
+        .concat(),
+    )
+    .await;
     sqlx::query(
         "INSERT INTO limits (user_id, max_systems, max_cores, max_memory_mib, max_data_gib,
              max_snapshots)
@@ -722,7 +848,7 @@ async fn dictation_comes_after_snapshots_and_the_newest_goes_first() {
     };
     let is_open = "SELECT count(*) FROM preferences WHERE writing_box";
     let allowed = "SELECT max_snapshots::bigint FROM limits WHERE user_id IS NOT NULL";
-    without(&["dictation", "updates", "emergencies"]).await;
+    without(&[&voice[..], &["updates", "backend rules", "emergencies"]].concat()).await;
     without(&["updates", "emergencies"]).await;
     without(&["emergencies"]).await;
     sqlx::migrate!().run(&pool).await.unwrap();
@@ -741,9 +867,15 @@ async fn dictation_comes_after_snapshots_and_the_newest_goes_first() {
         .unwrap();
     gone.push("updates");
     without(&gone).await;
-    assert_eq!((kept(is_open).await, kept(allowed).await), (1, 7));
-    gone.push("dictation");
-    go_back(&pool, "DROP TABLE voice_rules;", &gone).await;
+    for (name, back) in [
+        ("backend rules", "DROP TABLE backend_rule_backends"),
+        ("voice services", "DROP TABLE voice_use, voice_services;"),
+        ("reading", "ALTER TABLE voice_rules DROP COLUMN reading;"),
+        ("dictation", "DROP TABLE voice_rules;"),
+    ] {
+        gone.push(name);
+        go_back(&pool, back, &gone).await;
+    }
     assert_eq!((kept(is_open).await, kept(allowed).await), (1, 7));
     sqlx::raw_sql(sqlx::AssertSqlSafe(common::before_bedrock()))
         .execute(&pool)

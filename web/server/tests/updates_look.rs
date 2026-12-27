@@ -145,7 +145,9 @@ async fn a_system_that_is_off_is_not_started() {
     assert_eq!(site.proxmox.calls().len(), before);
     assert_eq!(verbs(&site), [""; 0]);
     assert_eq!(site.row(system).await.wanted, Wanted::Stopped);
-    assert!(updates::known(site.pool(), system).await.unwrap().is_none());
+    // Only since when it is off.
+    let known = updates::known(site.pool(), system).await.unwrap();
+    assert!(known.is_none_or(|known| known.facts.is_none() && known.checked_at.is_none()));
     site.finish().await;
 }
 
@@ -350,8 +352,11 @@ async fn after_a_rebuild_or_going_back_nothing_is_known() {
         "{}",
         reply.text()
     );
+    let old: Option<DateTime<Utc>> = known(&site, system).await.checked_at;
     assert_eq!(to_the_end(&site, system).await, done());
-    assert_unknown().await;
+    // The new disk was updated in the job, and has said itself what it has.
+    let now = known(&site, system).await;
+    assert!(now.checked_at > old && now.updated_at > old, "{now:?}");
     reconcile::once(site.state()).await;
     site.finish().await;
 }
@@ -440,6 +445,11 @@ esac
         "bin/docker",
         "#!/bin/sh\n: > \"$HOME/calls\"; exec sleep 60\n",
     );
+    // The call can end at any moment, also right after the directory was made.
+    let slow_mktemp = "#!/bin/sh\nown=$(/usr/bin/mktemp \"$@\"); sleep 1; echo \"$own\"\n";
+    write("bin/mktemp", slow_mktemp);
+    let mode = std::fs::Permissions::from_mode(0o755);
+    std::fs::set_permissions(bin.join("mktemp"), mode).unwrap();
     let mut slow = std::process::Command::new("timeout")
         .args(["-k", "30", "60", "sh", "-c", &script, "triple-c-update"])
         .env("HOME", &home)

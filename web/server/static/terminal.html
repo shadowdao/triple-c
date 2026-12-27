@@ -17,6 +17,7 @@
 <script src="/terminal.js" defer></script>
 <script src="/write.js" defer></script>
 <script src="/dictate.js" defer></script>
+<script src="/aloud.js" defer></script>
 <script src="/manage.js" defer></script>
 <script src="/updates.js" defer></script>
 <script src="/backends.js" defer></script>
@@ -44,6 +45,7 @@
 <a class="button" href="/terminal#settings">Settings</a>
 <a class="button" href="/terminal#variables">Variables and secrets</a>
 <a class="button" href="/terminal#memory">Memory</a>
+<a class="button" href="/terminal#aloud">Reading aloud</a>
 <button id="sign-out" type="button">Sign out</button>
 <p id="sign-out-status" role="status"></p>
 </div>
@@ -54,6 +56,7 @@
 <button id="list" type="button" aria-keyshortcuts="Control+Shift+ArrowUp">Refresh</button>
 <h1 id="title" tabindex="-1">Systems</h1>
 <p id="place"></p>
+<button id="aloud" type="button" aria-keyshortcuts="Control+Shift+," hidden><span class="whole"></span><span class="count"></span></button>
 <button id="write" type="button" aria-controls="writing" aria-expanded="false" hidden>Write</button>
 <button id="finish" type="button" aria-label="Finish a sign-in" hidden><span class="whole">Finish a sign-in</span><span class="short">Sign-in</span></button>
 <a id="new" class="button primary" href="#new" hidden>New system</a>
