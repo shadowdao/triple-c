@@ -14,6 +14,7 @@ mod common;
 
 use common::aws::{Aws, Metadata, GIVEN_SECRET, GIVEN_TOKEN, ID, SECRET};
 use common::elevenlabs::silence;
+use common::machine::until;
 use common::polly::ROLE;
 use common::terminals::Setup;
 use common::{add_user, Client, Reply};
@@ -441,6 +442,48 @@ async fn credentials_that_aws_forgot_are_replaced_once() {
     );
     assert_eq!(world.aws.calls().len(), 1);
     assert_eq!(world.used().await, used);
+    world.finish().await;
+}
+
+#[tokio::test]
+async fn credentials_are_replaced_before_they_end() {
+    let world = World::new(SpeakTiming::default()).await;
+    let path = world.has(json!({ "key": key() })).await;
+    // As if there were only so much left of the hour.
+    for (minutes, expected) in [(6, 0), (4, 2)] {
+        world.aws.gives_for(TimeDelta::minutes(minutes));
+        world.is_changed(&path, json!({ "key": key() })).await;
+        world.voices(&path).await;
+        world.aws.calls();
+        for _ in 0..2 {
+            assert_eq!(world.tested(&path).await["trouble"], json!(null));
+        }
+        assert_eq!(world.aws.calls().len(), expected, "{minutes}");
+    }
+    world.finish().await;
+}
+
+#[tokio::test]
+async fn several_at_once_ask_for_credentials_once() {
+    let world = World::new(SpeakTiming::default()).await;
+    let path = world.has(json!({ "key": key() })).await;
+    world.voices(&path).await;
+    world.aws.calls();
+    world.aws.unlearn("ASIAFAKE1");
+    world.aws.hold_in("sts.");
+    let tests = futures_util::future::join_all((0..3).map(|_| world.tested(&path)));
+    let release = async {
+        until(|| world.aws.at_once().0 > 0).await;
+        // Time for the others to ask as well, if they would.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        world.aws.hold(false);
+    };
+    let (tests, ()) = tokio::join!(tests, release);
+    assert!(
+        tests.iter().all(|one| one["trouble"].is_null()),
+        "{tests:?}"
+    );
+    assert_eq!(world.aws.calls().len(), 1);
     world.finish().await;
 }
 

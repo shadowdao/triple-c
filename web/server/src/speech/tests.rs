@@ -577,6 +577,7 @@ fn how_somebody_signs_in_is_left_out_and_with_what_is_read() {
         "People log in with GitHub.",
         "They log in as before, and then the page they had comes back with its terminals.",
         "Log in as admin.",
+        "Log in every morning before you start, as usual with coffee.",
         "It writes a log in as few lines as it can.",
         "I see it as a log, in line with what we have.",
         "Es meldet sich als fertig, und mit dem Rest geht es weiter.",

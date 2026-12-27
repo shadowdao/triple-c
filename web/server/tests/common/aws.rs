@@ -146,6 +146,8 @@ struct Inside {
     identities: usize,
     /// How long an identity is good from when it is asked for.
     lasts: Option<TimeDelta>,
+    /// How long what it gives is good, if not as long as asked for.
+    gives_for: Option<TimeDelta>,
 }
 
 #[derive(Clone)]
@@ -266,6 +268,10 @@ impl Aws {
     /// What it was asked since the last look.
     pub fn metadata_calls(&self) -> Vec<String> {
         std::mem::take(&mut self.lock().metadata_calls)
+    }
+
+    pub fn gives_for(&self, time: TimeDelta) {
+        self.lock().gives_for = Some(time);
     }
 
     pub fn expire(&self, id: &str) {
@@ -490,7 +496,8 @@ impl Aws {
         };
         let given_id = format!("ASIAFAKE{}", inside.given);
         inside.keys.insert(given_id, given);
-        let ends = Utc::now() + TimeDelta::seconds(parameters["DurationSeconds"].parse().unwrap());
+        let asked = TimeDelta::seconds(parameters["DurationSeconds"].parse().unwrap());
+        let ends = Utc::now() + inside.gives_for.unwrap_or(asked);
         let action = &parameters["Action"];
         Answer::Text(
             200,
