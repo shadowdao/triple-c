@@ -464,6 +464,7 @@ fn with_what_names_a_secret_goes_the_sentence_after_it() {
         "My password. One more word. And then letmein.",
         "The password for the server follows. One more word. And then letmein.",
         "The password for the server is as below. One more word. And then letmein.",
+        "The password for the server is now\n\nThis one. One more word. And then letmein.",
         "Ich habe das Passwort ge\u{e4}ndert. Neu ist letmein.",
     ] {
         let said = spoken(&format!("One is done.\n\n{answer}"));
