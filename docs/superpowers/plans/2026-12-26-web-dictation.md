@@ -8,6 +8,8 @@
 
 **Spec:** `docs/superpowers/specs/2026-12-26-web-dictation-design.md`. It decides everything that is not said here.
 
+**As built** differs in some points: section 10 of the spec. The interfaces below are those of the plan; `web/server/src/{dictation,voice}.rs`, `routes/voice.rs` and the migration have the real ones: rules at `/api/admin/voice/everybody` and `/api/admin/voice/groups?group=`, versions as hashes.
+
 ## Global constraints
 
 - **A recording is never collected** in the service, and never in a file, the database or a log. The same for its text. `Debug` shows neither.
@@ -95,7 +97,7 @@ pub async fn may_dictate(db: impl PgExecutor<'_>, user: Uuid) -> Result<bool>;
 
 1 stands alone, **as a pull request of its own**: task 5 needs the digest of the image that is published after it is on `main`. 2, 3 in this order; 4 can begin after 3's routes are fixed; 5 the last.
 
-### 1. [ ] The container
+### 1. [x] The container
 
 **Files:** `stt-container/{server.py,Dockerfile}`, `stt-container/test_server.py` (new), `.gitea/workflows/build-stt.yml` (a step that runs it).
 
@@ -110,7 +112,7 @@ As in the spec's section 6: `transcribe` takes an `asyncio.Lock` and works in `r
 - `a_caller_that_stays_gets_all_of_it`.
 - `vad_is_passed_on`; `the_file_is_gone_afterwards`, also after an error.
 
-### 2. [ ] A body that is passed on, and the queue
+### 2. [x] A body that is passed on, and the queue
 
 **Files:** `migrations/NNNN_dictation.sql`, `src/{dictation,voice,config,backends,memory,lib}.rs`, `src/routes/{mod,receive,voice}.rs`, `tests/{voice,access,bodies,db,memory}.rs`, `tests/common/stt.rs` (new).
 
@@ -139,7 +141,7 @@ axum's body is not `Sync`, and `reqwest::Body::wrap` wants that and a known leng
 - `without_the_address_there_is_no_dictation`: 404, and `GET /api/me/voice` says false.
 - `tests/memory.rs`: 4 at once with the largest. `db.rs`: the way back from this migration.
 
-### 3. [ ] For admins
+### 3. [x] For admins
 
 **Files:** `static/{admin.html,admin.js,voice-admin.js,app.css}`, `src/routes/{voice,page}.rs`, `web/e2e/page/tests.mjs`, `tests/voice.rs`.
 
@@ -148,7 +150,7 @@ The state in one sentence: not set up (with a link to the README), does not answ
 - `an_admin_switches_it_off_for_a_group`; `two_admins`: 409, and what was entered stays; `only_admins`.
 - `each_state_has_its_sentence`.
 
-### 4. [ ] Recording, and the text in the box
+### 4. [x] Recording, and the text in the box
 
 **Files:** `static/dictate.js`, `static/capture.js` (the worklet), `static/{write.js,terminal.html,app.css}`, `src/routes/{mod,page}.rs`, `tests/page.rs`, `web/e2e/page/tests.mjs`.
 
@@ -177,4 +179,4 @@ Chromium runs with `--use-fake-device-for-media-stream --use-fake-ui-for-media-s
 
 The file of the spec's section 7, with the digest of an image that has task 1. README: "Dictation" with models, sizes and times, for how many processors they are and what fewer mean, who can reach the container (the machine itself can), the first start, `internal: true`, updates, memory, a proxy that must not collect answers, the way back from the migration.
 
-By hand, by the controller: `docker compose config`, and a start with the real image: `healthy`, also while it works; not reachable from the database's network or from another machine. The refusals once more behind a proxy. Then the trials of the spec's section 10 with the user. What could not be done is said in the pull request.
+By hand, by the controller: `docker compose config`, and a start with the real image: `healthy`, also while it works; not reachable from the database's network or from another machine. The refusals once more behind a proxy. Then the trials of the spec's section 11 with the user. What could not be done is said in the pull request.

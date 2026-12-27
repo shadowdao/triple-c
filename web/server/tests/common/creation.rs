@@ -113,6 +113,7 @@ impl Site {
             state.report_timing.tick = Duration::from_millis(50);
             let set = super::state_with(state.pool.clone(), settings);
             (state.config, state.provider) = (set.config, set.provider);
+            state.dictation = set.dictation;
         })
         .await;
         // Only what the platform has is in the way, but in the tests of limits.

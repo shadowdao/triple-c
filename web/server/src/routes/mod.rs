@@ -162,6 +162,24 @@ pub fn table() -> Vec<Route> {
         ),
         route(
             Method::GET,
+            "/dictate.js",
+            Access::Public,
+            get(page::dictate_script),
+        ),
+        route(
+            Method::GET,
+            "/capture.js",
+            Access::Public,
+            get(page::capture_script),
+        ),
+        route(
+            Method::GET,
+            "/voice-admin.js",
+            Access::Public,
+            get(page::voice_admin_script),
+        ),
+        route(
+            Method::GET,
             "/manage.js",
             Access::Public,
             get(page::manage_script),

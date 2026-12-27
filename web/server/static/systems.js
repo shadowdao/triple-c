@@ -696,6 +696,8 @@ const canRun =
   typeof addPorts === "function" &&
   typeof addOverview === "function" &&
   typeof addDevice === "function" &&
+  typeof startWriting === "function" &&
+  typeof startDictating === "function" &&
   typeof setTitle === "function";
 // Whatever a tab leads to later must not get at the page that opened it.
 window.opener = null;

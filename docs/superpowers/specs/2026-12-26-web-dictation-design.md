@@ -1,7 +1,7 @@
 # Dictation: speak to Claude
 
 Status: draft, 2026-12-26, for the user to check. The user wants to speak to Claude, as in the desktop app, and decided: "we can skip Amazon Transcribe … We should just use faster whisper". So there is **one engine, in a container of the installation's own**. All other decisions are **(mine)**.
-*Read* means read in official documentation, with a link, on this day. *Measured* means run on this day in containers of our own, with 4 processors and with speech made by a program (`espeak-ng`): that says much about time and memory, and less about how well it hears people. *Assumed* means neither; [section 10](#10-what-was-not-tried) lists that.
+*Read* means read in official documentation, with a link, on this day. *Measured* means run on this day in containers of our own, with 4 processors and with speech made by a program (`espeak-ng`): that says much about time and memory, and less about how well it hears people. *Assumed* means neither; [section 11](#11-what-was-not-tried) lists that.
 
 Needs the writing box (`2026-12-26-web-writing-box-design.md`).
 
@@ -11,7 +11,7 @@ Needs the writing box (`2026-12-26-web-writing-box-design.md`).
 2. The text is made by **faster-whisper**, in the container that the desktop app uses too (`stt-container/`). No sound leaves the installation. There is no key and no bill.
 3. The operator adds that container with one more compose file and chooses the model there. Without it there is no button.
 4. The browser records up to 2 minutes and sends it when the person has stopped. The service passes it on and keeps nothing.
-5. Admins can switch it off for everybody or for a group.
+5. **Nobody can use it until an admin has allowed it**, for everybody or for a group (decided by the user, 2026-12-26).
 
 ## 1. How it is today
 
@@ -160,7 +160,7 @@ volumes:
 
 `/admin` gets a part **Voice**: whether the container answers and with which model, and the rules.
 
-- **For everybody: allowed or off.** Allowed at first: that the operator added the container is the decision, and nothing leaves the installation.
+- **For everybody: allowed or off.** Off at first (the user): an admin switches it on.
 - **For a group** another rule, in both directions, so it can be tried with one group. With several groups that have a rule, **off wins** (mine): a rule that forbids must not be passed by another group.
 
 It is asked anew for each recording. Changes are in the activity log; dictating is not. A person chooses only the language. There is nothing else to set.
@@ -177,7 +177,19 @@ It is asked anew for each recording. Changes are in the activity log; dictating 
 | too many wait, or too slow | "Others are dictating. Try again in a moment. Your recording is still here." |
 | the container does not answer | "Dictation does not answer. Your recording is still here." |
 
-## 10. What was not tried
+## 10. As built
+
+What is otherwise than above, from the first pull request on:
+
+- **Off at first**: see section 8.
+- "Others are dictating" is a refusal (503) while nobody has a place. After the recording has arrived the JSON says only `slow` or `gone`.
+- The example file builds the container from `stt-container/`, until an image with these changes is published. It sets `WHISPER_PINNED`: only the models of this version, by their revision, with the hash of each file compared.
+- `GET /api/me/voice` also gives the languages. The rules have no number of their version in the table: the API gives a hash of what was seen, as for limits.
+- The button is **Try again** after a failure, with **Discard** beside it, and says **Writing down…** meanwhile. Closing the box ends a recording and uses it. What is typed after the end of the recording stands after the spoken text. What arrives while a message is being sent waits until that is out.
+- A blank is also put after the text, if a letter follows.
+- Silence is where no sample is louder than 0.003 of the largest. The container listens for a voice in the rest.
+
+## 11. What was not tried
 
 | What | The smallest trial | Needs |
 |---|---|---|

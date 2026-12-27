@@ -469,6 +469,92 @@ const notesWhatIsTyped = async (page) => {
   });
   return () => page.evaluate(() => globalThis.typed);
 };
+// Dictation
+const TRANSCRIPTIONS = "/api/voice/transcriptions";
+const recordings = (way) => way.asked.filter(({ path }) => path === TRANSCRIPTIONS);
+const inBox = (page, name) => page.locator("#writing").getByRole("button", { name, exact: true });
+const dictateButton = (page) => inBox(page, "Dictate");
+const stopButton = (page) => inBox(page, "Stop");
+// What the box says of a recording is where it speaks of messages.
+const boxSays = answers;
+// Notes each microphone that the page gets, and what it hears. With `isFed` it hears only what
+// `hear` gives it, and with `isHeld` each one comes when it is allowed.
+const withMicrophone = (context, how = {}) =>
+  context.addInitScript(({ isFed, isHeld }) => {
+    const heard = (globalThis.heard = { streams: [], nodes: [], held: [], samples: 0, rate: 0, isAlive: true });
+    // A page that is not there yet has none.
+    if (!globalThis.MediaDevices) return;
+    const get = MediaDevices.prototype.getUserMedia;
+    MediaDevices.prototype.getUserMedia = async function (...what) {
+      const at = isHeld ? heard.held.length : heard.streams.length;
+      const isAllowed = isHeld && new Promise((go) => heard.held.push(go));
+      const stream = await get.apply(this, what);
+      await isAllowed;
+      heard.streams[at] = stream;
+      return stream;
+    };
+    const { stop } = MediaStreamTrack.prototype;
+    MediaStreamTrack.prototype.stop = function () {
+      sessionStorage.setItem("stopped", "yes");
+      return stop.call(this);
+    };
+    const Real = AudioWorkletNode;
+    globalThis.AudioWorkletNode = class extends Real {
+      constructor(context, ...more) {
+        super(context, ...more);
+        heard.nodes.push(this);
+        heard.samples = 0;
+        heard.rate = context.sampleRate;
+        heard.isAlive = true;
+        if (isFed) {
+          const port = { onmessage: null };
+          Object.defineProperty(this, "port", { value: port });
+          // Or it would be one that fell silent.
+          setInterval(() => heard.isAlive && port.onmessage?.({ data: new Float32Array(0) }), 200);
+        } else {
+          this.port.addEventListener("message", ({ data }) => (heard.samples += heard.streams.at(-1).active ? data.length : 0));
+        }
+      }
+    };
+  }, how);
+// So many seconds of a tone, at once.
+const hear = (page, seconds, level = 0.3, tone = 300) =>
+  page.evaluate(
+    ([seconds, level, tone]) => {
+      const { rate, nodes } = heard;
+      const whole = Math.round(seconds * rate);
+      for (let from = 0; from < whole; from += 1024) {
+        const data = Float32Array.from({ length: Math.min(1024, whole - from) }, (_, at) => level * Math.sin((2 * Math.PI * tone * (from + at)) / rate));
+        nodes.at(-1).port.onmessage?.({ data });
+      }
+    },
+    [seconds, level, tone],
+  );
+const isOff = (page) =>
+  page.evaluate(() => heard.streams.flatMap((stream) => stream.getTracks()).every(({ readyState }) => readyState === "ended"));
+const record = async (page, seconds = 1) => {
+  await dictateButton(page).click();
+  await answers(page, "Recording.");
+  await hear(page, seconds);
+  await stopButton(page).click();
+};
+const writes = (way, text) => (way.meddle = ({ path }) => (path === TRANSCRIPTIONS ? { status: 200, body: { text } } : undefined));
+// Holds the answers back. What this gives lets the next one go.
+const holdRecordings = (way) => {
+  const waiting = [];
+  way.meddle = ({ path }) =>
+    path === TRANSCRIPTIONS ? () => new Promise((go) => waiting.push((text) => go(JSON.stringify({ text })))) : undefined;
+  return async (text) => {
+    await until("a recording waits", () => waiting.length > 0);
+    waiting.shift()(text);
+  };
+};
+const peakOf = (bytes) => {
+  let peak = 0;
+  for (let at = 0; at < bytes.length; at += 2) peak = Math.max(peak, Math.abs(bytes.readInt16LE(at)));
+  return peak;
+};
+
 const titleIs = (page, wanted) => until(`the tab is "${wanted}"`, async () => (await page.title()) === wanted);
 
 // Variables and secrets.
@@ -1912,7 +1998,7 @@ const TESTS = {
     check((await nameField(page).inputValue()) === "next", "the page was reloaded by itself");
 
     // Each of them can be missing.
-    for (const name of ["/xterm.js", "/xterm-addon-fit.js", "/shell.js", "/terminal.js", "/manage.js", "/backends.js", "/memory.js", "/sign-in.js", "/systems.js"]) {
+    for (const name of ["/xterm.js", "/xterm-addon-fit.js", "/shell.js", "/terminal.js", "/write.js", "/dictate.js", "/manage.js", "/backends.js", "/memory.js", "/sign-in.js", "/systems.js"]) {
       way.meddle = ({ path }) => (path === name ? { status: 503 } : undefined);
       const broken = await open();
       await broken.waitForLoadState();
@@ -2626,7 +2712,7 @@ const TESTS = {
     check((await asks(page, 5)).length === 5, "it does not go on for somebody who is there");
 
     // Each of its scripts can be missing.
-    for (const name of ["/shell.js", "/terminal.js", "/manage.js", "/backends.js", "/memory.js", "/admin.js"]) {
+    for (const name of ["/shell.js", "/terminal.js", "/manage.js", "/backends.js", "/memory.js", "/voice-admin.js", "/admin.js"]) {
       way.meddle = ({ path }) => (path === name ? { status: 503 } : undefined);
       const broken = await openAsAdmin(world);
       await broken.waitForLoadState();
@@ -7482,6 +7568,610 @@ const TESTS = {
     await other.reload();
     check(!(await isThere()), "somebody is said to have come");
   },
+
+  async dictation_is_switched_on_and_off_for_a_group(world) {
+    const { way, api } = world;
+    way.session = process.env.ADMIN_SESSION;
+    await api("PUT", "/api/admin/voice/everybody", { dictation: false });
+    const page = await openAsAdmin(world, "#voice");
+    await isAt(page, "Voice");
+    const PATH = "/api/admin/voice/groups?group=developers";
+    // Off for everybody, until somebody changes that.
+    const everybody = partOf(page, "For everybody");
+    await reads(everybody, "Nobody may dictate, except where a group may.");
+    await everybody.getByRole("button", { name: "Allow it for everybody" }).click();
+    await reads(everybody, "Everybody may dictate, except where a group may not.");
+    await hasFocus(page, "Forbid it for everybody");
+    await sees(page, "No group has a rule.");
+
+    const groups = partOf(page, "For groups");
+    const suggested = await page.evaluate(() => [...document.querySelector("input[list]").list.options].map(({ value }) => value));
+    check(String(suggested) === "developers,qa", `suggested are ${suggested}`);
+    await button(page, "Add this rule").click();
+    await mustFill(field(page, "Group"));
+    await field(page, "Group").fill("developers");
+    await listOf(page, "Its members").selectOption("may not dictate");
+    await button(page, "Add this rule").click();
+    await reads(groups, "Its members may not dictate.");
+    check((await field(page, "Group").inputValue()) === "", "the field is still filled");
+    const [added] = bodies(way, "PUT", PATH);
+    check(added.dictation === false && added.version, JSON.stringify(added));
+    const mine = async () => {
+      way.session = process.env.SESSION;
+      const { dictation } = await api("GET", "/api/me/voice");
+      way.session = process.env.ADMIN_SESSION;
+      return dictation;
+    };
+    check((await mine()) === false, "a member may still dictate");
+    await button(page, "Let developers dictate").click();
+    await reads(groups, "Its members may dictate.");
+    check((await mine()) === true, "a member may not dictate");
+    await button(page, "Remove the rule of developers").click();
+    await sees(page, "No group has a rule.");
+    check(count(way, "DELETE", PATH) === 1, "it was not removed once");
+    await fitsIn(page, page.viewportSize().width);
+    await api("PUT", PATH, { dictation: true });
+    await page.setViewportSize({ width: 320, height: 568 });
+    await button(page, "Refresh").click();
+    await reads(groups, "Its members may dictate.");
+    await fitsIn(page, 320);
+    if (process.env.SHOTS) {
+      await page.screenshot({ path: `${process.env.SHOTS}/voice-320.png`, fullPage: true });
+      await page.setViewportSize({ width: 1280, height: 720 });
+      await page.emulateMedia({ colorScheme: "dark" });
+      await page.screenshot({ path: `${process.env.SHOTS}/voice-1280.png`, fullPage: true });
+    }
+  },
+
+  async two_admins_do_not_undo_each_other_about_dictation(world) {
+    const { api } = world;
+    const page = await openAsAdmin(world, "#voice");
+    await isAt(page, "Voice");
+    const path = "/api/admin/voice/groups?group=qa";
+    const now = async () => (await api("GET", "/api/admin/voice")).groups.map(({ group, dictation }) => `${group} ${dictation}`).join();
+    // Somebody else has added the same one.
+    await field(page, "Group").fill("qa");
+    await listOf(page, "Its members").selectOption("may dictate");
+    await api("PUT", path, { dictation: false });
+    await button(page, "Add this rule").click();
+    await sees(page, "This rule was not added: ");
+    check((await now()) === "qa false", await now());
+    check((await field(page, "Group").inputValue()) === "qa", "what was entered is gone");
+    // It is shown as it is now, and can be changed from there.
+    await reads(partOf(page, "For groups"), "Its members may not dictate.");
+    // Changed by somebody else, and then removed: neither is undone.
+    await api("PUT", path, { dictation: true });
+    await button(page, "Remove the rule of qa").click();
+    await sees(page, "This rule was not removed: ");
+    check((await now()) === "qa true", await now());
+    await button(page, "Forbid qa to dictate").waitFor();
+    await api("DELETE", path);
+    await button(page, "Forbid qa to dictate").click();
+    await sees(page, "This rule was not changed: ");
+    check((await now()) === "", await now());
+    await sees(page, "No group has a rule.");
+    // The one for everybody too.
+    await api("PUT", "/api/admin/voice/everybody", { dictation: true });
+    await button(page, "Allow it for everybody").click();
+    await sees(page, "This rule was not changed: ");
+    await button(page, "Forbid it for everybody").waitFor();
+  },
+
+  async dictation_says_in_one_sentence_how_it_is(world) {
+    const { way } = world;
+    let state = {};
+    way.meddle = ({ method, path }) =>
+      method === "GET" && path === "/api/admin/voice" ? (text) => JSON.stringify({ ...JSON.parse(text), ...state }) : undefined;
+    const page = await openAsAdmin(world, "#voice");
+    await isAt(page, "Voice");
+    for (const [now, words] of [
+      [{ is_set_up: true, answers: true, model: "small", is_old: false }, "Dictation works. The speech container answers, with the model small."],
+      [{ is_set_up: true, answers: true, model: null, is_old: true }, "The speech container answers, but it is an old one"],
+      [{ is_set_up: true, answers: false, model: null, is_old: false }, "The speech container does not answer."],
+      [{ is_set_up: false, answers: false, model: null, is_old: false }, "Dictation is not set up."],
+    ]) {
+      state = now;
+      await button(page, "Refresh").click();
+      await reads(partOf(page, "Dictation"), words);
+      check((await page.locator("#voice-state").count()) === 1, "there is more than one sentence");
+    }
+  },
+
+  async what_is_said_stands_in_the_box_and_is_not_sent({ way, open, create, api, context }) {
+    const { part } = await withClaude({ create, api });
+    await withMicrophone(context);
+    const page = await openBox(open, part);
+    await dictateButton(page).click();
+    await boxSays(page, "Recording.");
+    check(await page.evaluate(() => heard.streams.at(-1).getTracks().every(({ readyState }) => readyState === "live")), "nothing records");
+    // The browser's own microphone here is a tone that beeps once a second.
+    await until("two seconds were heard", () => page.evaluate(() => heard.samples / heard.rate > 2));
+    await stopButton(page).click();
+    await until("it is off", () => isOff(page));
+    await boxSays(page, "Written down. Read it before you send it.");
+    // What the container said, which is no command.
+    check((await message(page).inputValue()) === "Send. Enter.", await message(page).inputValue());
+    check(messages(way).length === 0, "it was sent");
+    await hasFocus(page, "message");
+    const [{ bytes, status }] = recordings(way);
+    check(status === 200, `it answered ${status}`);
+    const seconds = await page.evaluate(() => heard.samples / heard.rate);
+    check(Math.abs(bytes.length / 32_000 - seconds) < 0.01, `${bytes.length} bytes for ${seconds} s`);
+    check(peakOf(bytes) > 1000, `the tone is not there: ${peakOf(bytes)}`);
+  },
+
+  async a_recording_is_sent_as_it_was_heard({ way, open, create, api, context }) {
+    const { part } = await withClaude({ create, api });
+    await withMicrophone(context, { isFed: true });
+    const page = await openBox(open, part);
+    writes(way, "Hello.");
+    await dictateButton(page).click();
+    await boxSays(page, "Recording.");
+    await hear(page, 3, 0.5, 440);
+    // The time is seen, and not said with each second.
+    await until("the time is there", async () => (await page.locator("#writing .time").textContent()) === "0:03");
+    await stopButton(page).click();
+    await boxSays(page, "Written down.");
+    const [{ bytes }] = recordings(way);
+    check(Math.abs(bytes.length - 96_000) < 100, `${bytes.length} bytes`);
+    const samples = new Int16Array(bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.length));
+    let turns = 0;
+    for (let at = 1; at < samples.length; at += 1) turns += samples[at - 1] < 0 !== samples[at] < 0 ? 1 : 0;
+    check(Math.abs(turns - 2 * 440 * 3) < 10, `${turns} turns: it is not the tone that was heard`);
+    check(Math.abs(peakOf(bytes) - 0.5 * 32767) < 700, `as loud as ${peakOf(bytes)}`);
+  },
+
+  async what_was_said_lands_at_the_cursor({ way, open, create, api, context }) {
+    const { part } = await withClaude({ create, api });
+    await withMicrophone(context, { isFed: true });
+    const page = await openBox(open, part);
+    const field = message(page);
+    const isWritten = (wanted) => until(`"${wanted}" is in the box`, async () => (await field.inputValue()) === wanted);
+    for (const [before, from, to, said, after] of [
+      ["", 0, 0, "Hello.", "Hello."],
+      ["world", 0, 0, "Hello", "Hello world"],
+      ["one two", 3, 3, "and", "one and two"],
+      ["one two", 4, 4, "and", "one and two"],
+      ["one,", 3, 3, "two", "one two,"],
+      ["see (", 5, 5, "this", "see (this"],
+      ["one\n", 4, 4, "two", "one\ntwo"],
+      // What is marked is replaced.
+      ["one bad two", 4, 7, "good", "one good two"],
+    ]) {
+      await field.fill(before);
+      await field.evaluate((one, [from, to]) => one.setSelectionRange(from, to), [from, to]);
+      writes(way, said);
+      await record(page);
+      await isWritten(after);
+      // One step takes it out again.
+      await field.focus();
+      await page.keyboard.press("Control+z");
+      await isWritten(before);
+    }
+    // Where the cursor was at the end of the recording, whatever is typed meanwhile.
+    const answer = holdRecordings(way);
+    await field.fill("begin end");
+    await field.evaluate((one) => one.setSelectionRange(5, 5));
+    await record(page);
+    await boxSays(page, "Writing down");
+    await field.press("Home");
+    await field.pressSequentially("The ");
+    await field.press("End");
+    await field.pressSequentially(" now");
+    await answer("spoken");
+    await isWritten("The begin spoken end now");
+    // Whoever writes on is not taken elsewhere.
+    await field.pressSequentially("!");
+    await isWritten("The begin spoken end now!");
+    // What is typed over what was marked stays.
+    await field.fill("one bad two");
+    await field.evaluate((one) => one.setSelectionRange(4, 7));
+    await record(page);
+    await boxSays(page, "Writing down");
+    await field.pressSequentially("fine");
+    await answer("spoken");
+    await isWritten("one spoken fine two");
+    // Somebody is in the terminal, and stays there.
+    await field.fill("text");
+    await record(page);
+    await boxSays(page, "Writing down");
+    await page.locator(".xterm-helper-textarea").focus();
+    const typed = await notesWhatIsTyped(page);
+    await answer("spoken");
+    await isWritten("text spoken");
+    check(await page.evaluate(() => document.activeElement.matches(".xterm-helper-textarea")), "the focus went away");
+    check((await typed()) === "", `the terminal got ${JSON.stringify(await typed())}`);
+    check(messages(way).length === 0, "it was sent");
+  },
+
+  async what_was_said_is_not_lost_while_a_message_is_sent({ way, open, create, api, context }) {
+    const { part } = await withClaude({ create, api });
+    await withMicrophone(context, { isFed: true });
+    const page = await openBox(open, part);
+    let goOn;
+    const isSent = new Promise((go) => (goOn = go));
+    way.meddle = ({ path }) => {
+      if (path === TRANSCRIPTIONS) return { status: 200, body: { text: "Later." } };
+      return path.endsWith("/message") ? async () => (await isSent, JSON.stringify({ said: "sent" })) : undefined;
+    };
+    await dictateButton(page).click();
+    await boxSays(page, "Recording.");
+    await hear(page, 1);
+    await message(page).fill("First.");
+    await page.keyboard.press("Control+Enter");
+    await page.locator("#writing").getByRole("button", { name: "Sending…" }).waitFor();
+    await stopButton(page).click();
+    await until("it was written down", () => recordings(way).length === 1);
+    await page.evaluate(() => fetch("/api/me").then((answer) => answer.text()));
+    check((await message(page).inputValue()) === "First.", "it is in the message that is on its way");
+    goOn();
+    await until("it is in the box", async () => (await message(page).inputValue()) === "Later.");
+    check(messages(way).length === 1 && JSON.parse(messages(way)[0].body).text === "First.", "another message was sent");
+  },
+
+  async the_microphone_goes_off_on_every_way_out({ way, open, create, api, context }) {
+    const { part } = await withClaude({ create, api });
+    await withMicrophone(context, { isFed: true });
+    const page = await openBox(open, part);
+    writes(way, "Used.");
+    const begin = async () => {
+      await message(page).fill("");
+      await dictateButton(page).click();
+      await boxSays(page, "Recording.");
+      check(!(await isOff(page)), "the microphone is off");
+      await hear(page, 1);
+    };
+    const mute = () => heard.streams.at(-1).getTracks()[0].dispatchEvent(new Event("mute"));
+    const end = () => heard.streams.at(-1).getTracks()[0].dispatchEvent(new Event("ended"));
+    const STOPPED = "The microphone stopped by itself. What was said until then is in the box.";
+    for (const [name, out, isUsed, words] of [
+      ["Stop", () => stopButton(page).click(), true, "Written down."],
+      ["the key", () => page.keyboard.press("Control+."), true, "Written down."],
+      ["Esc", () => page.keyboard.press("Escape"), false, "The recording was thrown away."],
+      ["Close", () => page.locator("#writing").getByRole("button", { name: "Close" }).click(), true, null],
+      ["mute", () => page.evaluate(mute), true, STOPPED],
+      ["its end", () => page.evaluate(end), true, STOPPED],
+      ["no more samples", () => page.evaluate(() => (heard.isAlive = false)), true, STOPPED],
+      ["two minutes", () => hear(page, 125), true, "A recording has two minutes at most. What was said until then is in the box."],
+      ["signing out in another tab", () => page.evaluate(() => window.dispatchEvent(new Event("signedout"))), false, null],
+    ]) {
+      const before = recordings(way).length;
+      await begin();
+      await out();
+      await until(`it is off after ${name}`, () => isOff(page));
+      if (words) await boxSays(page, words);
+      if (isUsed) await until(`it is used after ${name}`, async () => (await message(page).inputValue()) === "Used.");
+      check(recordings(way).length === before + (isUsed ? 1 : 0), `${name}: ${recordings(way).length - before} were sent`);
+      if (name === "two minutes") {
+        const { length } = recordings(way).at(-1).bytes;
+        check(length <= 3_840_000 && length > 3_800_000, `${length} bytes`);
+      }
+      if (!(await message(page).isVisible())) await writeButton(page).click();
+    }
+    // Ten seconds before it stops, it says so.
+    await begin();
+    await hear(page, 110);
+    await boxSays(page, "Recording. It stops in 10 seconds.");
+    // Leaving asks first, and goes on with the recording if one stays.
+    await message(page).fill("");
+    await button(page, "All systems").click();
+    await dialog(page).getByRole("button", { name: "Cancel" }).click();
+    check(!(await isOff(page)), "the question has ended it");
+    await isRead(page);
+    await button(page, "All systems").click();
+    await dialog(page).waitFor();
+    await isRead(page);
+    await button(dialog(page), "Leave").click();
+    await isAt(page, "Systems");
+    await until("it is off", () => isOff(page));
+    // The page itself goes away: what stopped is noted where the next page finds it.
+    await page.goBack();
+    await isAttached(page);
+    if (!(await message(page).isVisible())) await writeButton(page).click();
+    await begin();
+    await page.evaluate(() => sessionStorage.removeItem("stopped"));
+    page.on("dialog", (question) => question.accept());
+    await page.reload();
+    check((await page.evaluate(() => sessionStorage.getItem("stopped"))) === "yes", "it was not switched off");
+    const sent = recordings(way).length;
+    await page.evaluate(() => fetch("/api/me").then((answer) => answer.text()));
+    check(recordings(way).length === sent, "it was sent after all");
+  },
+
+  async what_is_being_written_down_ends_with_the_terminal({ way, open, create, api, context }) {
+    const { part } = await withClaude({ create, api });
+    await withMicrophone(context, { isFed: true });
+    const page = await openBox(open, part);
+    way.meddle = ({ path }) => (path === TRANSCRIPTIONS ? "hang" : undefined);
+    const gone = page.waitForEvent("requestfailed", (request) => request.url().endsWith(TRANSCRIPTIONS));
+    await record(page);
+    await boxSays(page, "Writing down");
+    await button(page, "All systems").click();
+    await dialog(page).waitFor();
+    await isRead(page);
+    await button(dialog(page), "Leave").click();
+    await isAt(page, "Systems");
+    await gone;
+  },
+
+  async a_permission_that_comes_late_records_nothing({ way, open, create, api, context }) {
+    const { part } = await withClaude({ create, api });
+    await withMicrophone(context, { isFed: true, isHeld: true });
+    const page = await openBox(open, part);
+    writes(way, "Used.");
+    const asked_ = (wanted) => until(`the browser asks ${wanted} times`, () => page.evaluate((wanted) => heard.held.length === wanted, wanted));
+    const allow = (at) => page.evaluate((at) => heard.held[at](), at);
+    const isOffAt = (at) =>
+      until(`microphone ${at} is off`, () =>
+        page.evaluate((at) => heard.streams[at]?.getTracks().every(({ readyState }) => readyState === "ended"), at),
+      );
+    // Pressed again before it was allowed.
+    await dictateButton(page).click();
+    await boxSays(page, "Allow the microphone, if the browser asks.");
+    await asked_(1);
+    await stopButton(page).click();
+    await allow(0);
+    await isOffAt(0);
+    await dictateButton(page).waitFor();
+    // Twice more: only the newest one records.
+    await dictateButton(page).click();
+    await asked_(2);
+    await page.keyboard.press("Escape");
+    await dictateButton(page).click();
+    await asked_(3);
+    await allow(2);
+    await boxSays(page, "Recording.");
+    await allow(1);
+    await isOffAt(1);
+    check(await page.evaluate(() => heard.streams[2].getTracks()[0].readyState === "live" && heard.nodes.length === 1), "the wrong one records");
+    await page.keyboard.press("Escape");
+    await isOffAt(2);
+    // Signed out, and gone to the list.
+    await dictateButton(page).click();
+    await asked_(4);
+    await page.evaluate(() => window.dispatchEvent(new Event("signedout")));
+    await allow(3);
+    await isOffAt(3);
+    await dictateButton(page).click();
+    await asked_(5);
+    await button(page, "All systems").click();
+    await isRead(page);
+    if (await dialog(page).isVisible()) await button(dialog(page), "Leave").click();
+    await isAt(page, "Systems");
+    await allow(4);
+    await isOffAt(4);
+    check((await page.evaluate(() => heard.nodes.length)) === 1, "something recorded");
+    check(recordings(way).length === 0, "something was sent");
+  },
+
+  async a_recording_survives_a_failure({ way, open, create, api, context }) {
+    const { part } = await withClaude({ create, api });
+    await withMicrophone(context, { isFed: true });
+    const page = await openBox(open, part);
+    const again = page.locator("#writing").getByRole("button", { name: "Try again" });
+    const HERE = "Your recording is still here.";
+    const OTHERS = `Others are dictating. Try again in a moment. ${HERE}`;
+    const GONE = `Dictation does not answer. ${HERE}`;
+    const refused = (status, error) => ({ status, body: { error } });
+    let answer;
+    way.meddle = ({ path }) => (path === TRANSCRIPTIONS ? answer : undefined);
+    answer = { status: 200, body: { trouble: "gone" } };
+    await message(page).fill("Before.");
+    await record(page, 2);
+    await boxSays(page, GONE);
+    for (const [next, words] of [
+      [{ status: 200, body: { trouble: "slow" } }, OTHERS],
+      [refused(503, "others are dictating; try again in a moment"), OTHERS],
+      [refused(504, "a proxy's"), GONE],
+      [refused(403, "dictation was switched off by an admin"), `Dictation was switched off by an admin. ${HERE}`],
+      [refused(409, "another recording of yours is being written down"), `Another recording of yours is being written down. ${HERE}`],
+      [{ ...refused(429, "too many requests"), headers: { "retry-after": "7" } }, `Not written down: too many requests (in 7 s). ${HERE}`],
+      ["lose", `The service cannot be reached. ${HERE}`],
+      [refused(401, "not signed in"), "This was not done: you are not signed in any more."],
+      [{ status: 200, body: { nothing: "known" } }, GONE],
+    ]) {
+      answer = next;
+      await again.click();
+      await boxSays(page, words);
+      check((await message(page).inputValue()) === "Before.", "something is in the box");
+    }
+    // It counts as something that is not saved.
+    await message(page).fill("");
+    check(await page.evaluate(() => hasDraft()), "it would be lost without a question");
+    // The same recording each time, and then it is gone.
+    writes(way, "At last.");
+    await page.keyboard.press("Control+.");
+    await until("it is in the box", async () => (await message(page).inputValue()) === "At last.");
+    const all = recordings(way);
+    check(all.every(({ bytes }) => bytes.length > 60_000 && bytes.equals(all[0].bytes)), "it is not the same recording");
+    // A browser sends it again by itself where the connection broke.
+    check(all.length >= 11, `it was sent ${all.length} times`);
+    await dictateButton(page).waitFor();
+    // Or it is given up.
+    way.meddle = ({ path }) => (path === TRANSCRIPTIONS ? { status: 200, body: { trouble: "gone" } } : undefined);
+    await message(page).fill("");
+    await record(page);
+    await boxSays(page, GONE);
+    await page.locator("#writing").getByRole("button", { name: "Discard" }).click();
+    await hasFocus(page, "message");
+    await dictateButton(page).waitFor();
+    check(!(await page.evaluate(() => hasDraft())), "it is still there");
+  },
+
+  async a_refusal_has_its_words_while_much_is_sent({ way, open, create, api, context }) {
+    const { part } = await withClaude({ create, api });
+    await withMicrophone(context, { isFed: true });
+    const page = await openBox(open, part);
+    // Straight on to the service, which answers before it has all.
+    way.pipes = ({ url }) => url === TRANSCRIPTIONS;
+    way.session = process.env.ADMIN_SESSION;
+    await api("PUT", "/api/admin/voice/everybody", { dictation: false });
+    way.session = process.env.SESSION;
+    await dictateButton(page).click();
+    await boxSays(page, "Recording.");
+    await hear(page, 119);
+    await stopButton(page).click();
+    await boxSays(page, "Dictation was switched off by an admin. Your recording is still here.");
+  },
+
+  async silence_is_not_sent({ way, open, create, api, context }) {
+    const { part } = await withClaude({ create, api });
+    await withMicrophone(context, { isFed: true });
+    const page = await openBox(open, part);
+    writes(way, "You");
+    for (const [seconds, level] of [[3, 0], [3, 0.0005], [0.4, 0.5], [0, 0]]) {
+      await dictateButton(page).click();
+      await boxSays(page, "Recording.");
+      await hear(page, seconds, level);
+      await stopButton(page).click();
+      await boxSays(page, "Nothing was heard.");
+      check(recordings(way).length === 0, `${seconds} s as loud as ${level} were sent`);
+      check(await isOff(page), "the microphone is on");
+    }
+    // Something that is no speech.
+    writes(way, "");
+    await record(page);
+    await until("it was sent", () => recordings(way).length === 1);
+    await boxSays(page, "Nothing was heard.");
+    check((await message(page).inputValue()) === "", "something is in the box");
+    await dictateButton(page).waitFor();
+  },
+
+  async without_the_microphone_it_says_what_to_do({ open, create, api }) {
+    const { part } = await withClaude({ create, api });
+    const page = await openBox(open, part);
+    const REFUSED = "This browser does not let the page use the microphone. Allow it in the browser's settings for this address.";
+    // Nobody allows it here.
+    await dictateButton(page).click();
+    await boxSays(page, REFUSED);
+    await dictateButton(page).waitFor();
+    for (const [name, words] of [
+      ["NotFoundError", "No microphone was found."],
+      ["NotReadableError", "The microphone cannot be used. Is another program using it?"],
+      ["NotAllowedError", REFUSED],
+    ]) {
+      await page.evaluate((name) => (navigator.mediaDevices.getUserMedia = async () => { throw new DOMException("no", name); }), name);
+      await dictateButton(page).click();
+      await boxSays(page, words);
+    }
+    await page.evaluate(() => Object.defineProperty(navigator, "mediaDevices", { value: undefined }));
+    await dictateButton(page).click();
+    await boxSays(page, "Browsers give the microphone only to pages with https.");
+  },
+
+  async without_dictation_there_is_no_button({ open, create, api }) {
+    const { part } = await withClaude({ create, api });
+    const page = await openBox(open, part);
+    await page.evaluate(() => fetch("/api/me").then((answer) => answer.text()));
+    check(!(await dictateButton(page).isVisible()), "there is a button");
+    check((await page.getByLabel("Language of what you say").count()) === 0, "there is a language");
+    // The keys are the terminal's.
+    const typed = await notesWhatIsTyped(page);
+    await message(page).press("Control+.");
+    await page.locator(".xterm-helper-textarea").focus();
+    await page.evaluate(() => {
+      globalThis.wasTaken = null;
+      document.addEventListener("keydown", (event) => (globalThis.wasTaken = isForTerminal(shown.term, event)), { once: true, capture: true });
+    });
+    await page.keyboard.press("Control+Shift+.");
+    check((await page.evaluate(() => wasTaken)) === true, `the terminal does not get its key: ${await typed()}`);
+  },
+
+  async keys_begin_and_end_a_recording({ way, open, create, api, context }) {
+    const { part } = await withClaude({ create, api });
+    await withMicrophone(context, { isFed: true });
+    const page = await open(part);
+    await isAttached(page);
+    await writeButton(page).waitFor();
+    writes(way, "Spoken.");
+    await until("one can dictate", () => page.evaluate(() => dictating !== null));
+    const typed = await notesWhatIsTyped(page);
+    // From the terminal, with the box closed.
+    await page.locator(".xterm-helper-textarea").focus();
+    await page.keyboard.press("Control+Shift+.");
+    await hasFocus(page, "message");
+    await boxSays(page, "Recording.");
+    await hear(page, 1);
+    // Held down it is one press.
+    await page.evaluate(() =>
+      document.activeElement.dispatchEvent(new KeyboardEvent("keydown", { key: ".", code: "Period", ctrlKey: true, repeat: true, bubbles: true })),
+    );
+    check(!(await isOff(page)), "a key that is held down has ended it");
+    await page.keyboard.press("Control+Shift+.");
+    await until("it is in the box", async () => (await message(page).inputValue()) === "Spoken.");
+    // Esc is for the recording first, wherever the focus is in the box, and then for the way back.
+    await page.keyboard.press("Control+.");
+    await boxSays(page, "Recording.");
+    await stopButton(page).focus();
+    await page.keyboard.press("Escape");
+    await boxSays(page, "The recording was thrown away.");
+    await hasFocus(page, "message");
+    await page.keyboard.press("Escape");
+    check(await page.evaluate(() => document.activeElement.matches(".xterm-helper-textarea")), "Esc does not lead back");
+    check((await typed()) === "", `the terminal got ${JSON.stringify(await typed())}`);
+  },
+
+  async the_language_is_remembered({ way, open, create, api, context }) {
+    const { part } = await withClaude({ create, api });
+    await context.addInitScript(() => Object.defineProperty(navigator, "languages", { value: ["de-AT", "tlh", "en-US"] }));
+    const page = await openBox(open, part);
+    const language = page.getByLabel("Language of what you say");
+    await language.waitFor();
+    const all = await optionsOf(language);
+    check(all.slice(0, 4).join() === "As spoken,German,English,Afrikaans", all.slice(0, 4).join());
+    check(all.length === 101 && new Set(all).size === 101, `${all.length} languages`);
+    await language.selectOption("German");
+    await until("it is kept", async () => (await api("GET", "/api/me/voice")).language === "de");
+    await page.reload();
+    await isAttached(page);
+    if (!(await message(page).isVisible())) await writeButton(page).click();
+    check((await chosenIn(language)) === "German", await chosenIn(language));
+    // One that was not kept is not shown as if it was.
+    way.meddle = ({ method, path }) => (method === "PUT" && path === "/api/me/voice" ? { status: 500, body: { error: "it is broken" } } : undefined);
+    await language.selectOption("As spoken");
+    await boxSays(page, "The language was not saved: it is broken.");
+    check((await chosenIn(language)) === "German", await chosenIn(language));
+  },
+
+  async dictation_has_room_on_a_small_screen({ way, open, create, api, context }) {
+    const { part } = await withClaude({ create, api });
+    await withMicrophone(context, { isFed: true });
+    const page = await openBox(open, part);
+    await dictateButton(page).waitFor();
+    const shoot = async (what, width) => {
+      for (const colorScheme of process.env.SHOTS ? ["light", "dark"] : []) {
+        await page.emulateMedia({ colorScheme });
+        await page.screenshot({ path: `${process.env.SHOTS}/dictate-${what}-${width}-${colorScheme}.png` });
+      }
+    };
+    const isInside = async (what, width) => {
+      const outside = await page.evaluate(() =>
+        [...document.querySelectorAll("#writing :is(button, select, meter, textarea, p)")]
+          .filter((one) => one.checkVisibility())
+          .filter((one) => {
+            const { left, right, bottom } = one.getBoundingClientRect();
+            return left < 0 || right > innerWidth || bottom > innerHeight;
+          })
+          .map((one) => one.textContent),
+      );
+      check(outside.length === 0, `${what} at ${width}: outside is ${outside}`);
+      check((await page.evaluate(() => shown.term.rows)) >= 4, `${what} at ${width}: the terminal has ${await page.evaluate(() => shown.term.rows)} rows`);
+      await shoot(what, width);
+    };
+    way.meddle = ({ path }) => (path === TRANSCRIPTIONS ? { status: 200, body: { trouble: "gone" } } : undefined);
+    for (const [width, height] of [[1280, 720], [390, 664], [320, 568]]) {
+      await page.setViewportSize({ width, height });
+      await isInside("before", width);
+      await dictateButton(page).click();
+      await boxSays(page, "Recording.");
+      await hear(page, 5);
+      await isInside("recording", width);
+      await stopButton(page).click();
+      await boxSays(page, "Dictation does not answer.");
+      await isInside("failed", width);
+      await page.locator("#writing").getByRole("button", { name: "Discard" }).click();
+    }
+  },
 };
 
 const OPEN_TABS = new Set([
@@ -7500,7 +8190,7 @@ setTimeout(() => {
   console.error(`${name} did not end in time`);
   process.exit(1);
 }, MOST).unref();
-const world = await start({ opensTabs: OPEN_TABS.has(name) });
+const world = await start({ opensTabs: OPEN_TABS.has(name), allowsMicrophone: name !== "without_the_microphone_it_says_what_to_do" });
 try {
   await run(world);
   check(world.problems.length === 0, world.problems.join("\n"));

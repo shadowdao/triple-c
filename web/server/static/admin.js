@@ -5,7 +5,8 @@
 // #limits-group=GROUP), the backends for everybody and for teams (#backends,
 // #backend=ID, #new-backend=WHOSE), the systems of everybody (#all-systems), and
 // API tokens (#tokens, #new-token). The settings for Claude Code (#settings) are
-// in settings.js, and variables and secrets (#variables) in variables.js.
+// in settings.js, variables and secrets (#variables) in variables.js, and who may
+// dictate (#voice) in voice-admin.js.
 // The API decides who is an admin. What Proxmox, users and the service say is put
 // into the page as text only. The helpers of terminal.js, manage.js and
 // backends.js are used here too.
@@ -1251,6 +1252,19 @@ const pathOfGroup = (group) => `/api/limits/groups?group=${encodeURIComponent(gr
 // What was entered with a group on the way to its form.
 let named = null;
 
+// A field for a group, which suggests what is in the list "known-groups".
+function addGroupField(place) {
+  const cell = added(place, "div", "");
+  const label = added(cell, "label", "", "field");
+  added(label, "span", "Group", "title");
+  const group = element("group").content.firstElementChild.cloneNode();
+  const hint = "Exactly as the sign-in provider writes it. Those that users have are suggested.";
+  Object.assign(group, { required: true, spellcheck: false, pattern: ".*\\S.*", title: "Not only spaces", ariaDescription: hint });
+  label.append(group);
+  added(cell, "p", hint, "hint");
+  return group;
+}
+
 function addGroupsPart(place) {
   const part = addPart(place, "For groups", [
     "What each member may have, instead of the limits for everybody. Of several groups the highest of each counts.",
@@ -1269,14 +1283,7 @@ function addGroupsPart(place) {
   // Not drawn anew, or what is typed would be lost.
   const form = added(part, "form", "", "fields");
   const pair = addPair(form);
-  const cell = added(pair, "div", "");
-  const label = added(cell, "label", "", "field");
-  added(label, "span", "Group", "title");
-  const group = element("group").content.firstElementChild.cloneNode();
-  const hint = "Exactly as the sign-in provider writes it. Those that users have are suggested.";
-  Object.assign(group, { required: true, spellcheck: false, pattern: ".*\\S.*", title: "Not only spaces", ariaDescription: hint });
-  label.append(group);
-  added(cell, "p", hint, "hint");
+  const group = addGroupField(pair);
   const name = addInput(pair, "Name (optional)", "", NAME_OF_A_GROUP, { required: false, maxLength: 100 });
   const suggestions = added(form, "datalist", "");
   suggestions.id = "known-groups";
@@ -1823,6 +1830,7 @@ function showPart() {
   if (part === "settings") return showSharedSettings();
   if (isPartWithVariables(location.hash.slice(1))) return showSharedVariables(location.hash.slice(1));
   if (part === "memory") return showAllNumbers();
+  if (part === "voice") return showVoice();
   if (part === "all-systems") return showAllSystems();
   if (part === "tokens") return showTokens();
   if (part === "new-token") return showNewToken();
@@ -1883,6 +1891,6 @@ document.addEventListener("visibilitychange", () => {
 const canRun =
   typeof element === "function" && typeof confirmFirst === "function" && typeof addBackends === "function" &&
   typeof addSharedSettings === "function" && typeof showSharedVariables === "function" &&
-  typeof showAllNumbers === "function";
+  typeof showAllNumbers === "function" && typeof showVoice === "function";
 if (canRun) showPart();
 if (canRun && element("account").dataset.isReady) element("broken").remove();
