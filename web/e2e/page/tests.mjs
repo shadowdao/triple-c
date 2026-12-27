@@ -247,6 +247,20 @@ const UNENCRYPTED = "The key and all prompts travel unencrypted to this address.
 const PRIVATE = "This address looks private. Systems reach it only if an admin allows it for the platform.";
 const AGAIN = "Enter the key again, because the address is another one.";
 const OLLAMA = /^Ollama (?!Cloud)/;
+const BEDROCK = /^Amazon Bedrock/;
+// One that nobody has. Both parts of it are secret.
+const AWS_KEY = { "Access key ID": "AKIAFAKEFAKE1234", "Secret access key": "fake+secret/of+nobody" };
+const PROFILE = "us.anthropic.claude-haiku-5-5";
+const isNoAwsKey = async (page) => {
+  for (const part of Object.values(AWS_KEY)) await isNowhere(page, part);
+};
+// The rights that the page writes for a backend, by what they are for.
+const rightsIn = async (page) => {
+  const all = await page.locator(".rights").evaluateAll((all) => all.map((one) => [one.ariaLabel, one.textContent]));
+  return Object.fromEntries(all.map(([name, text]) => [name, JSON.parse(text)]));
+};
+// Everybody who can use one that is not theirs reads this where they choose it.
+const BEDROCK_CHOSEN = "If you have an AWS login of your own on this system";
 const backendField = (page) => page.getByRole("combobox", { name: "Backend", exact: true });
 const optionsOf = (select) => select.evaluate((one) => [...one.options].map(({ text }) => text));
 const chosenIn = (select) => select.evaluate((one) => one.selectedOptions[0].text);
@@ -4130,11 +4144,303 @@ const TESTS = {
     await until("it is gone", async () => (await all()).every(({ name }) => name !== "Cloud"));
   },
 
+  async a_bedrock_backend_of_ones_own_is_added_and_changed(world) {
+    const { way, api } = world;
+    const { id: me } = await api("GET", "/api/me");
+    const all = () => api("GET", "/api/backends");
+    const page = await world.open("#new-backend=own");
+    await isAt(page, "New backend");
+    // Nothing of it is said for the others.
+    for (const text of ["What it costs, and whom", "What to do in AWS first", "Access key ID"]) {
+      check(!(await page.getByText(text).isVisible()), `"${text}" is said of Ollama Cloud`);
+    }
+    await page.getByRole("radio", { name: BEDROCK }).focus();
+    await page.keyboard.press("Space");
+    for (const gone of ["Address", "Key", "Without a key"]) {
+      check(!(await field(page, gone).isVisible()), `there is a field ${gone}`);
+    }
+    check(!(await page.getByRole("radio", { name: /With the AWS role/ }).isVisible()), "one's own needs a key");
+
+    // What it costs and whom, what AWS learns, when it ends, and an own login.
+    for (const text of [
+      "AWS charges for each request",
+      "The bill goes to the AWS account that the key belongs to, or the role if there is one.",
+      "Triple-C neither counts nor limits what is used.",
+      "Systems never get the key.",
+      `In the logs of AWS a person is only an ID of Triple-C, without a name or an email address. Yours is ${me.replaceAll("-", "")}.`,
+      "can go on for up to an hour",
+      "in your account and at your cost",
+    ]) {
+      await sees(page, text);
+    }
+    const prices = page.getByRole("link", { name: "The prices of Bedrock" });
+    check((await prices.getAttribute("rel")) === "noopener", "AWS is given the page");
+
+    // Everything is needed, and the service's words fit the fields.
+    const save = button(page, "Add backend");
+    const enter = async (values) => {
+      for (const [name, value] of Object.entries(values)) {
+        await save.click();
+        await mustFill(field(page, name));
+        await field(page, name).fill(value);
+      }
+    };
+    await enter({ Name: "Work", Region: "Oregon", Model: "haiku", ...AWS_KEY });
+    await save.click();
+    await sees(page, 'The backend was not saved: "Region" must be a region of AWS');
+    await field(page, "Region").fill(" us-west-2 ");
+    await save.click();
+    await sees(page, 'The backend was not saved: "Model" must be as Bedrock calls it');
+    await field(page, "Model").fill(PROFILE);
+    await field(page, "Smaller model (optional)").fill("small");
+    await save.click();
+    await sees(page, 'The backend was not saved: "Smaller model" must be as Bedrock calls it');
+    await field(page, "Smaller model (optional)").fill("");
+    await field(page, "Role (optional)").fill("bedrock");
+    await save.click();
+    await sees(page, 'The backend was not saved: "Role" must be the ARN of a role');
+    await field(page, "Role (optional)").fill("");
+    await field(page, "Access key ID").fill("ASIAFAKEFAKE1234");
+    await save.click();
+    await sees(page, "the access key is a temporary one");
+    await field(page, "Access key ID").fill("AKIA");
+    await save.click();
+    await sees(page, "the access key must be one of an IAM user: its ID begins with AKIA, and both parts have to be whole");
+    await field(page, "Access key ID").fill(AWS_KEY["Access key ID"]);
+    await save.click();
+    await isAt(page, "Backends");
+    await isNoAwsKey(page);
+    const { region, role_arn, key, address, ...sent } = bodies(way, "POST", "/api/backends").at(-1);
+    check(region === "us-west-2" && role_arn === null && address === undefined, JSON.stringify(sent));
+    check(key === Object.values(AWS_KEY).join(":"), "it is another key");
+    await sees(page, `Amazon Bedrock in us-west-2, model ${PROFILE}. With a key.`);
+    const [{ id }] = await all();
+    const path = `/api/backends/${id}`;
+
+    // The key is not shown again, and stays unless another is entered.
+    await page.getByRole("link", { name: "Change Work" }).click();
+    await isAt(page, "Work");
+    const change = button(page, "Save backend");
+    for (const name of Object.keys(AWS_KEY)) check((await field(page, name).inputValue()) === "", `${name} is shown`);
+    await says(field(page, "Secret access key"), "One is saved, which nobody can read here. Leave both empty to keep it.");
+    await sees(page, "Terminals that are open lose access within an hour if the region or a model changes.");
+    await field(page, "Region").fill("eu-central-1");
+    await field(page, "Model").fill("eu.anthropic.claude-haiku-5-5");
+    await change.click();
+    await isAt(page, "Backends");
+    check(!("key" in bodies(way, "PUT", path)[0]), "something was said about the key");
+    check((await all())[0].has_key && (await all())[0].region === "eu-central-1", "it was not changed");
+
+    // A half is no key.
+    await page.getByRole("link", { name: "Change Work" }).click();
+    await field(page, "Access key ID").fill(AWS_KEY["Access key ID"]);
+    await change.click();
+    await mustFill(field(page, "Secret access key"));
+    await field(page, "Access key ID").fill("");
+    // GovCloud is another AWS, where the key is not known.
+    await field(page, "Region").fill("us-gov-west-1");
+    await field(page, "Model").fill("us-gov.anthropic.claude-haiku-5-5");
+    const again = "Enter the key again, because GovCloud and the other regions have separate accounts.";
+    await sees(page, again);
+    await change.click();
+    await mustFill(field(page, "Access key ID"));
+    await field(page, "Region").fill("eu-central-1");
+    await until("the key can stay", async () => !(await page.getByText(again).isVisible()));
+    await field(page, "Region").fill("us-gov-west-1");
+    await fill(page, AWS_KEY);
+    await change.click();
+    await isAt(page, "Backends");
+    check((await all())[0].region === "us-gov-west-1", "it was not moved");
+
+    // Another role that somebody gave it meanwhile is seen, and not overwritten.
+    await page.getByRole("link", { name: "Change Work" }).click();
+    await isAt(page, "Work");
+    const now = { kind: "bedrock", name: "Work", region: "us-gov-west-1", model: "us-gov.anthropic.claude-haiku-5-5", small_model: null };
+    await api("PUT", path, { ...now, role_arn: "arn:aws-us-gov:iam::123456789012:role/other" });
+    await field(page, "Name").fill("Mine");
+    await change.click();
+    await sees(page, "Nothing was saved: it was changed meanwhile");
+    check(!(await page.getByText("it may be the key").isVisible()), "the role is not seen");
+    await button(page, "Load what is saved").click();
+    await until("the role is seen", async () => (await field(page, "Role (optional)").inputValue()).endsWith("role/other"));
+
+    // To another kind it takes no key along, and none of its fields.
+    await page.getByRole("radio", { name: OLLAMA }).check();
+    await fill(page, { Address: "http://192.0.2.1", Model: "m" });
+    await page.getByRole("checkbox", { name: "Without a key" }).check();
+    await change.click();
+    await isAt(page, "Backends");
+    const moved = bodies(way, "PUT", path).at(-1);
+    check(moved.key === null && !("region" in moved) && !("role_arn" in moved), JSON.stringify(moved));
+    await sees(page, "Ollama at http://192.0.2.1, model m. Without a key.");
+  },
+
+  async a_shared_bedrock_backend_has_a_key_or_a_role(world) {
+    const { way, api } = world;
+    const own = way.session;
+    const role = "arn:aws:iam::123456789012:role/bedrock";
+    const page = await openAsAdmin(world, "#new-backend=everybody");
+    await isAt(page, "New backend");
+    const all = () => api("GET", "/api/backends");
+    await page.getByRole("radio", { name: BEDROCK }).check();
+    // It is not so here, unlike for the others.
+    check(!(await page.getByText(SHARED_KEY).isVisible()), "it says that all can read the key");
+    await sees(page, "for everybody who uses this backend");
+    await sees(page, "Claude Code stops for whoever has not signed in here for 7 days.");
+    await fill(page, { Name: "House", Region: "us-west-2", Model: PROFILE });
+    // With the role of the service there is no key, and the other role is needed.
+    await field(page, "Access key ID").fill("AKIA");
+    await page.getByRole("radio", { name: /With the AWS role of this service/ }).check();
+    for (const name of Object.keys(AWS_KEY)) check(!(await field(page, name).isVisible()), `it asks for ${name}`);
+    const save = button(page, "Add backend");
+    await save.click();
+    await mustFill(field(page, "Role"));
+    await field(page, "Role").fill(role);
+    await save.click();
+    await isAt(page, "Backends");
+    check(!("key" in bodies(way, "POST", "/api/backends")[0]), "it sent a key");
+    await sees(page, `Amazon Bedrock in us-west-2, model ${PROFILE}. With the AWS role of this service.`);
+
+    // To a key, with the role and without it, and back.
+    const [{ id }] = await all();
+    const path = `/api/backends/${id}`;
+    const change = button(page, "Save backend");
+    const open = () => page.getByRole("link", { name: "Change House" }).click();
+    await open();
+    check(await page.getByRole("radio", { name: /With the AWS role of this service/ }).isChecked(), "it is not said what it has");
+    await page.getByRole("radio", { name: /With an access key/ }).check();
+    await change.click();
+    await mustFill(field(page, "Access key ID"));
+    await fill(page, AWS_KEY);
+    check((await field(page, "Role (optional)").inputValue()) === role, "the role is gone");
+    await change.click();
+    await isAt(page, "Backends");
+    await sees(page, "With a key.");
+    check((await all())[0].role_arn === role && (await all())[0].has_key, "it has not both");
+    await open();
+    await field(page, "Role (optional)").fill("");
+    await change.click();
+    await isAt(page, "Backends");
+    check((await all())[0].role_arn === null, "the role was not removed");
+    await open();
+    await page.getByRole("radio", { name: /With the AWS role of this service/ }).check();
+    await sees(page, "The key that is saved is removed.");
+    await field(page, "Role").fill(role);
+    await change.click();
+    await isAt(page, "Backends");
+    check(bodies(way, "PUT", path).at(-1).key === null && !(await all())[0].has_key, "the key is there still");
+
+    // Whoever uses it reads what it costs whom, and of an own login.
+    way.session = own;
+    const theirs = await world.open("#new");
+    await backendField(theirs).selectOption("House, for everybody");
+    await sees(theirs, `Amazon Bedrock in us-west-2, model ${PROFILE}.`);
+    await sees(theirs, BEDROCK_CHOSEN);
+    await theirs.close();
+
+    way.session = process.env.ADMIN_SESSION;
+    await button(page, "Remove House").click();
+    const question = dialog(page);
+    await sees(question, "Terminals that are open lose access within an hour.");
+    for (const wrong of ["keep it, and its key", "may have kept its key"]) {
+      check(!(await question.getByText(wrong).isVisible()), `it says "${wrong}"`);
+    }
+    await button(question, "Remove it").click();
+    await until("it is gone", async () => (await all()).length === 0);
+  },
+
+  async somebody_new_to_bedrock_is_told_what_to_do_in_aws(world) {
+    const { way, context } = world;
+    await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+    const page = await openAsAdmin(world, "#new-backend=everybody");
+    await isAt(page, "New backend");
+    await page.getByRole("radio", { name: BEDROCK }).check();
+    const help = page.locator("summary", { hasText: "What to do in AWS first" });
+    await help.focus();
+    await page.keyboard.press("Enter");
+    await sees(page, "Never use a key of the account's root user.");
+    await sees(page, "Enter the region and the model below first");
+    await fill(page, { Region: "us-west-2", Model: `${PROFILE}[1m]`, "Smaller model (optional)": "anthropic.claude-haiku-4-5" });
+
+    // For the user with the key: temporary access, and the two models in this region.
+    const invoke = ["bedrock:InvokeModel", "bedrock:InvokeModelWithResponseStream"];
+    const allow = (Action, Resource, more = {}) => ({ Effect: "Allow", Action, Resource, ...more });
+    const profile = `arn:aws:bedrock:us-west-2:ACCOUNT:inference-profile/${PROFILE}`;
+    const models = [
+      allow("bedrock:ListInferenceProfiles", "*"),
+      allow("bedrock:CountTokens", "arn:aws:bedrock:us-west-2::foundation-model/*"),
+      allow(invoke, ["arn:aws:bedrock:us-west-2::foundation-model/anthropic.claude-haiku-4-5"]),
+      allow(invoke, ["arn:aws:bedrock:*::foundation-model/*", "arn:aws:bedrock:::foundation-model/*"], {
+        Condition: { ArnLike: { "bedrock:InferenceProfileArn": [profile] } },
+      }),
+      allow([...invoke, "bedrock:GetInferenceProfile"], [profile]),
+    ];
+    const isWritten = async (wanted) => {
+      const whole = Object.fromEntries(Object.entries(wanted).map(([name, Statement]) => [name, { Version: "2012-10-17", Statement }]));
+      await until("the rights are written", async () => JSON.stringify(await rightsIn(page)) === JSON.stringify(whole)).catch(async () => {
+        throw new Error(`the rights are ${JSON.stringify(await rightsIn(page), null, 1)}`);
+      });
+    };
+    const temporary = allow("sts:GetFederationToken", "arn:aws:sts::ACCOUNT:federated-user/*");
+    await isWritten({ "Rights of the user": [temporary, ...models] });
+    await button(page, "Copy the rights of the user").click();
+    await sees(page, "Copied.");
+    const copied = await page.evaluate(() => navigator.clipboard.readText());
+    check(JSON.parse(copied).Statement.length === 6, `copied: ${copied}`);
+
+    // With a role, the user can only take it on, and the role has the rights. Its number is known.
+    const role = "arn:aws:iam::123456789012:role/bedrock";
+    await field(page, "Role (optional)").fill(role);
+    const known = JSON.parse(JSON.stringify(models).replaceAll("ACCOUNT", "123456789012"));
+    const takes = allow("sts:AssumeRole", role);
+    const trusts = (AWS) => ({ Effect: "Allow", Principal: { AWS }, Action: "sts:AssumeRole" });
+    await isWritten({
+      "Rights of the user": [takes],
+      "Rights of the role": known,
+      "Who may take on the role": [trusts("arn:aws:iam::123456789012:user/USER")],
+    });
+    await page.getByRole("radio", { name: /With the AWS role of this service/ }).check();
+    await isWritten({
+      "Rights of the role of this service": [takes],
+      "Rights of the role": known,
+      "Who may take on the role": [trusts("arn:aws:iam::123456789012:role/ROLE_OF_THIS_SERVICE")],
+    });
+    // What cannot be a name is not put into them.
+    await field(page, "Model").fill('x"*');
+    await sees(page, "Enter the region, the model and the role below first");
+    check((await page.locator(".rights").count()) === 0, "there are rights for something else");
+    // GovCloud has its own names.
+    await page.getByRole("radio", { name: /With an access key/ }).check();
+    await fill(page, { Region: "us-gov-west-1", Model: "us-gov.anthropic.claude-haiku-5-5", "Smaller model (optional)": "", "Role (optional)": "" });
+    await until("the rights are for GovCloud", async () => JSON.stringify(await rightsIn(page)).includes("arn:aws-us-gov:bedrock:us-gov-west-1:ACCOUNT"));
+    check(!JSON.stringify(await rightsIn(page)).includes("arn:aws:"), "some are for another AWS");
+
+    // On a small screen, in both colours, and also with larger letters.
+    for (const colorScheme of ["light", "dark"]) {
+      await page.emulateMedia({ colorScheme });
+      await isWithin(page, `the form (${colorScheme})`);
+      await isRead(page);
+    }
+    check(changes(way).length === 0, "something was sent");
+  },
+
+  async a_bedrock_secret_leads_to_a_backend(world) {
+    const page = await world.open("#new-variable=own");
+    await page.getByRole("radio", { name: "AWS credential for Claude on Bedrock" }).check();
+    await sees(page, "It is in the terminal as it is, so programs there can read and keep it.");
+    await page.getByRole("link", { name: "backend on Amazon Bedrock" }).click();
+    await button(dialog(page), "Leave").click();
+    await isAt(page, "New backend");
+  },
+
   async a_secret_is_typed_where_no_browser_keeps_it(world) {
     const { way, api } = world;
     const own = await world.open("#new-backend=own");
     await isAt(own, "New backend");
     await isSecret(own, field(own, "Key"));
+    await own.getByRole("radio", { name: BEDROCK }).check();
+    for (const name of Object.keys(AWS_KEY)) await isSecret(own, field(own, name));
+    await own.getByRole("radio", { name: /^Ollama Cloud/ }).check();
     const { id } = await api("POST", "/api/backends", { scope: "user", kind: "ollama_cloud", name: "Mine", model: "m", key: KEY });
     await own.goto(`${way.origin}/terminal#backend=${id}`);
     await own.reload();

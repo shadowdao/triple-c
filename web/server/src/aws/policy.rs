@@ -7,7 +7,8 @@ use super::{Model, Region};
 /// The most characters that AWS takes.
 pub const MOST: usize = 2048;
 
-/// The session policy for these models. The credentials can do what both it and the user or
+/// The session policy for these models. `rightsForBedrock` in static/backends.js writes the same
+/// rights for people to copy to AWS: change both. The credentials can do what both it and the user or
 /// role in AWS allow. It is never longer than [`MOST`] for what [`Model::parse`] lets through,
 /// of which there can be two.
 pub fn session_policy(region: &Region, models: &[Model]) -> String {

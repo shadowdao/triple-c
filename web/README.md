@@ -336,7 +336,7 @@ owner may use then:
 - Claude Code may keep the last characters of an `ANTHROPIC_API_KEY` that the user approved in
   `~/.claude.json`, on the system's disk.
 - **A secret never keeps a terminal from opening**, but for the last case here. (A backend does: see
-  [below](#backends-ollama-and-litellm-instead-of-claude).) What does not go together or does not fit
+  [below](#backends-ollama-litellm-and-amazon-bedrock).) What does not go together or does not fit
   is withheld: all secrets of a terminal can be 256 KiB together, git tokens 96 KiB, and one token
   4 KiB. The user's own come first, then the global ones, then a team's.
   `GET /api/systems/{id}/secrets` says which are withheld, and why. If git cannot be set up, the answer to the new terminal says why. Only if old git tokens
@@ -357,15 +357,16 @@ since, nothing runs, and the answer has status 409. Repositories that are there 
 
 **How many secrets.** 200 of their own for each user, 500 for each team and 500 global ones.
 
-### Backends: Ollama and LiteLLM instead of Claude
+### Backends: Ollama, LiteLLM and Amazon Bedrock
 
-A backend is where Claude Code gets its answers from, if not from Claude. There are three kinds:
+A backend is where Claude Code gets its answers from, if not from Claude with one's own login. There are four kinds:
 
 | `kind` | What it is | Key |
 |---|---|---|
 | `ollama_cloud` | Ollama Cloud, always at `https://ollama.com` | required |
 | `ollama` | An Ollama server | optional |
 | `compatible` | LiteLLM, or another server that speaks the Anthropic API. One that speaks only OpenAI's does not work | optional |
+| `bedrock` | Claude on Amazon Bedrock, paid through an AWS account. More on it below | required for one's own; a shared one can use the AWS role of the service |
 
 Each has the model that Claude Code asks for, and may have a smaller one for its side tasks. A backend is
 one user's own, a team's or for everybody. As with secrets, shared ones are for people who signed in in
@@ -382,10 +383,11 @@ A server sees all prompts and code of those who use it, so only an admin names o
 A system has a backend for its terminals, or Claude, and one terminal can be opened with another. What
 to know:
 
-- **Whoever can use a backend can read its key**: it is in the environment of the terminals. The key goes
+- **Whoever can use a backend can read its key**, except on Bedrock: it is in the environment of the terminals. The key goes
   only there, and only together with the address it was entered for. Whoever changes the address or the
   kind must enter the key again or remove it.
-- A terminal keeps the backend that it was opened with. A change reaches only terminals opened after it.
+- A terminal keeps the backend that it was opened with. A change reaches only terminals opened after it. On
+  Bedrock, open ones lose access within an hour if the region or a model changes, or the backend is removed.
 - With another backend than Claude, a terminal goes without the secrets that sign Claude in, and without
   variables such as `ANTHROPIC_BASE_URL`, whoever they belong to. The full list is
   `RESERVED_BY_BACKEND` in `server/src/injection.rs`. What programs on the system set by themselves,
@@ -407,10 +409,11 @@ to know:
   an address looks like one of a private network (`is_private`), which a system elsewhere cannot reach.
 - Claude Code adds `/v1/messages` to the address itself, so the address must not end in `/v1`.
 
-**Amazon Bedrock** (`bedrock`, so far only through the API). A terminal gets no key of the backend, but
-credentials of AWS for an hour, for its models alone, and new ones for as long as it is open and its owner may
-use the backend. What to know if a person has an AWS login of their own in a system, such as `~/.aws` or
-variables:
+**Amazon Bedrock** (`bedrock`). The form for a backend says what it costs and whom, what to do in AWS first,
+and writes the rights to copy there for the region, models and role that were entered. A terminal gets no key
+of the backend, but credentials of AWS for an hour, for its models alone, and new ones for as long as it is
+open and its owner may use the backend. What to know if a person has an AWS login of their own in a system,
+such as `~/.aws` or variables:
 
 - In a terminal for Claude Code, Claude Code uses the credentials of the backend, also next to such a login and
   whatever the settings of the user or a project say. It gets them from a command. If this service refuses them or
@@ -769,7 +772,7 @@ Admins have a link **Admin** at the top of the page, which leads to `/admin`. It
 - **Platforms**: how each is set up and used, whether Proxmox answers, what the last check found, and
   what needs a look. Platforms and their sizes are added, changed and deleted here.
 - **Limits**: what users may have, for everybody, for the members of a group and for one user.
-- **Backends**: those [for everybody and for teams](#backends-ollama-and-litellm-instead-of-claude).
+- **Backends**: those [for everybody and for teams](#backends-ollama-litellm-and-amazon-bedrock).
 - **Variables**: [variables and secrets](#variables-and-secrets) for everybody and of all teams, and which
   are required. An admin's own are on the page of systems.
 - **Settings**: how [Claude Code works](#settings-for-claude-code) in everybody's terminals, by default or enforced.

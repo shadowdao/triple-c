@@ -186,7 +186,14 @@ async fn the_pages_need_nothing_from_elsewhere() {
         "/auth/callback",
     ] {
         let reply = get(path).await;
-        let text = reply.text();
+        let mut text = reply.text().to_owned();
+        // Where somebody can go by a click. No page asks for them itself.
+        for link in [
+            "https://aws.amazon.com/bedrock/pricing/",
+            "https://docs.aws.amazon.com/bedrock/latest/userguide/inference-profiles-support.html",
+        ] {
+            text = text.replace(&format!("\", \"{link}\"]"), "");
+        }
         for elsewhere in ["http://", "https://", "url(", "@import"] {
             assert!(!text.contains(elsewhere), "{path}: {elsewhere}");
         }

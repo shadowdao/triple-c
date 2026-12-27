@@ -265,7 +265,7 @@ Asked for only by `Way::OwnAndRole`. With the ECS variable only ECS is asked, ot
 - `the_other_backends_are_as_before`: `AWS_REGION` as a secret reaches a terminal with Ollama. `a_bedrock_secret_is_as_before`, with Claude as backend.
 - `one_terminal_with_bedrock_and_one_with_claude`, by the choice for a single terminal.
 
-### 6. [ ] The page
+### 6. [x] The page
 
 **Files:** `static/backends.js`, `static/variables.js` (the sentence at a Bedrock secret), `web/e2e/page/tests.mjs`, `static/app.css` only if needed.
 
@@ -275,6 +275,7 @@ Texts: "Systems get temporary access that ends after an hour and is only for the
 
 - Adding with a key, with a key and a role, with a role; changing without entering the key; another partition asks for it; the errors of task 1 stand at their form.
 - 320 px, keyboard, names for a screen reader, light and dark, as the tests for the other types do.
+- As built, also: what it costs and whom, what AWS sees with one's own ID, when access ends, and the gap with an own login, in the form before anything is entered, and the gap where a backend is chosen; steps for the AWS console, and the policies to copy, made from what is entered. They say what `session_policy` in `aws/policy.rs` does: change both.
 - `variables.js`: at a Bedrock secret "It is in the terminal as it is. A backend keeps it here instead", with a link. No other change.
 
 ### 7. [ ] Terraform
