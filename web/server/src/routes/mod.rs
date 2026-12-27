@@ -894,6 +894,12 @@ pub fn table() -> Vec<Route> {
         ),
         route(
             Method::GET,
+            "/api/admin/backends/{id}/users",
+            Access::Admin,
+            get(backends::users),
+        ),
+        route(
+            Method::GET,
             "/api/admin/groups",
             Access::Admin,
             get(groups::list),

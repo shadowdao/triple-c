@@ -33,6 +33,16 @@ pub async fn list(State(state): State<AppState>, user: Principal) -> Result<Json
     Ok(Json(each.collect()))
 }
 
+/// Who can really use a shared one, for the page. No API token gets this: it says what people
+/// are called.
+pub async fn users(
+    State(state): State<AppState>,
+    Id(id): Id,
+) -> Result<Json<backends::Users>, ApiError> {
+    let users = backends::users(&state.pool, id, Utc::now()).await?;
+    Ok(Json(users.ok_or(ApiError::NotFound)?))
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct New {

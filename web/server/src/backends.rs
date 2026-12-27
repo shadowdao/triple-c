@@ -6,6 +6,7 @@
 //! row is always read and written in one statement. One for Amazon Bedrock stays in this
 //! service, and is for all regions of its [partition](aws::Partition).
 
+use std::collections::HashSet;
 use std::net::Ipv4Addr;
 
 use anyhow::{Context, Result};
@@ -627,6 +628,90 @@ pub async fn usable_by(
     .fetch_all(db)
     .await
     .context("cannot list a user's backends")
+}
+
+/// People, as many as there are, and what the first of them are called.
+#[derive(Debug, Default, PartialEq, Eq, Serialize)]
+pub struct People {
+    pub count: usize,
+    pub names: Vec<String>,
+}
+
+impl People {
+    /// More names than these nobody reads.
+    const NAMED: usize = 20;
+
+    fn add(&mut self, name: String) {
+        self.count += 1;
+        if self.names.len() < Self::NAMED {
+            self.names.push(name);
+        }
+    }
+}
+
+/// Who gets a shared backend and who does not, of those for whom it is there. Whoever is
+/// blocked is in none of these.
+#[derive(Debug, Default, PartialEq, Eq, Serialize)]
+pub struct Users {
+    pub can: People,
+    /// Only rules keep it from these: see [`rules`].
+    pub kept_out: People,
+    /// These would have it if they signed in again: the last time is too long ago.
+    pub late: People,
+}
+
+/// Who can use the shared backend `id` at `now`, or `None` if there is none with this ID.
+pub async fn users(pool: &PgPool, id: Uuid, now: DateTime<Utc>) -> Result<Option<Users>> {
+    #[derive(sqlx::FromRow)]
+    struct Row {
+        id: Uuid,
+        name: String,
+        is_allowed: bool,
+    }
+    let is_shared = "SELECT EXISTS (SELECT FROM backends WHERE id = $1 AND scope <> 'user')";
+    let is_shared: bool = sqlx::query_scalar(is_shared)
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .context("cannot look up a backend")?;
+    if !is_shared {
+        return Ok(None);
+    }
+    // With the rules that decide when somebody uses it: those for whom it is there if they
+    // have signed in after a certain time.
+    let signed_in_after = async |after: DateTime<Utc>| -> Result<Vec<Row>> {
+        sqlx::query_as(concat!(
+            "SELECT u.id, ",
+            crate::users::called!("u"),
+            " AS name, ",
+            rules::allowed!(),
+            " AS is_allowed
+             FROM users u CROSS JOIN backends b LEFT JOIN teams t ON t.id = b.team_id
+             WHERE b.id = $1 AND ",
+            usable!(),
+            " ORDER BY name, u.id"
+        ))
+        .bind(id)
+        .bind(after)
+        .fetch_all(pool)
+        .await
+        .context("cannot look up who can use a backend")
+    };
+    let lately: HashSet<Uuid> = signed_in_after(now - SHARED_FOR)
+        .await?
+        .iter()
+        .map(|row| row.id)
+        .collect();
+    let mut users = Users::default();
+    for row in signed_in_after(DateTime::UNIX_EPOCH).await? {
+        match (lately.contains(&row.id), row.is_allowed) {
+            (true, true) => users.can.add(row.name),
+            (true, false) => users.kept_out.add(row.name),
+            (false, true) => users.late.add(row.name),
+            (false, false) => {}
+        }
+    }
+    Ok(Some(users))
 }
 
 /// Whether signing in again would let `user` use this backend: it is for them by

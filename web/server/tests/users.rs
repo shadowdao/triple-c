@@ -291,6 +291,7 @@ async fn user_list_shows_no_secrets() {
         let expected = [
             "blocked",
             "email",
+            "gets_shared",
             "groups",
             "id",
             "is_admin",
@@ -309,6 +310,21 @@ async fn user_list_shows_no_secrets() {
     assert_eq!(ann["blocked"], false);
     let last: &str = ann["last_sign_in"].as_str().unwrap();
     chrono::DateTime::parse_from_rfc3339(last).unwrap();
+    // What is shared is for those who signed in lately, and for nobody who is blocked.
+    assert_eq!(ann["gets_shared"], true);
+    for change in [
+        "last_sign_in = now() - interval '8 days'",
+        "last_sign_in = now(), blocked = true",
+    ] {
+        let change = sqlx::AssertSqlSafe(format!("UPDATE users SET {change} WHERE id = $1"));
+        sqlx::query(change)
+            .bind(setup.user_id)
+            .execute(&setup.pool)
+            .await
+            .unwrap();
+        let users = setup.admin.get("/api/users").await.json();
+        assert_eq!(users[0]["gets_shared"], false);
+    }
 
     common::drop_test_db(setup.pool).await;
 }

@@ -946,7 +946,7 @@ async fn an_admin_is_told_of_each_group_who_has_it_and_what_is_set() {
         reply.json()
     };
     let one = |group: &str, people: i64| {
-        json!({ "group": group, "name": null, "people": people, "limits": false, "voice": false,
+        json!({ "group": group, "name": null, "people": people, "recent": people, "blocked": 0, "limits": false, "voice": false,
                 "backend_rule": false, "team": null, "manages": [] })
     };
     assert_eq!(groups().await, json!([one("Dev", 1), one("staff", 2)]));
@@ -1006,6 +1006,36 @@ async fn an_admin_is_told_of_each_group_who_has_it_and_what_is_set() {
             with(one("third", 0), "team", "Third"),
         ])
     );
+
+    // Who is blocked gets nothing, and who has not signed in for a week gets nothing shared.
+    // What saving would refuse is not offered.
+    let unlike = ["Dev", "gone", "", " ", "a\nb", &"x".repeat(257)];
+    let blocked = add_user(&pool, "blocked", false, &unlike).await;
+    let late = add_user(&pool, "late", false, &["Dev"]).await;
+    for (user, change) in [
+        (blocked, "UPDATE users SET blocked = true WHERE id = $1"),
+        (
+            late,
+            "UPDATE users SET last_sign_in = now() - interval '8 days' WHERE id = $1",
+        ),
+    ] {
+        sqlx::query(change).bind(user).execute(&pool).await.unwrap();
+    }
+    let now = groups().await;
+    let names: Vec<&str> = now
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|one| one["group"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        names,
+        ["Dev", "old", "gone", "leads", "new", "staff", "third"]
+    );
+    let numbers =
+        |at: usize| ["people", "recent", "blocked"].map(|field| now[at][field].as_i64().unwrap());
+    assert_eq!(numbers(0), [2, 1, 1]);
+    assert_eq!(numbers(2), [0, 0, 1]);
 
     // Whoever is no admin learns of no group.
     let reply = ann.get("/api/admin/groups").await;
