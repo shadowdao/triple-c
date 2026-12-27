@@ -258,7 +258,7 @@ const linesOfTitle = (page) =>
   });
 
 // Settings for Claude Code. `set` gives those that are, and all others are not.
-const SETTINGS = ["permission_mode", "instructions", "tui", "effort", "auto_scroll", "focus_view", "thinking_summaries", "recap", "prompt_caching_1h", "git_name", "git_email", "time_zone", "agent_messages", "notification_names", "shared_memory", "web_ports"];
+const SETTINGS = ["permission_mode", "instructions", "tui", "effort", "auto_scroll", "focus_view", "thinking_summaries", "recap", "prompt_caching_1h", "git_name", "git_email", "time_zone", "agent_messages", "notification_names", "spell_check", "shared_memory", "web_ports"];
 const allSettings = (set) => Object.fromEntries(SETTINGS.map((name) => [name, set[name] ?? null]));
 const ruled = (value, mode = "enforced") => ({ value, mode });
 const setForAll = async ({ way, api }, set, max_permission_mode = null) => {
@@ -394,6 +394,80 @@ const isAttached = async (page) => {
   await until("the connection is there", () => page.evaluate(() => isOpen(shown?.socket)));
   await page.evaluate(() => shown.socket.send(encoder.encode("x")));
   await sees(page, "Attached.");
+};
+// A terminal of Claude on a system of its own, and the box under it.
+const withClaude = async ({ create, api }) => {
+  const id = await create("box");
+  const { id: claude } = await api("POST", `/api/systems/${id}/terminals`, { kind: "claude", name: "talk" });
+  return { id, claude, part: `#terminal=${id}/${claude}` };
+};
+const writeButton = (page) => page.getByRole("button", { name: "Write", exact: true });
+const message = (page) => page.getByLabel("Message to Claude");
+const messages = (way) => way.asked.filter(({ path }) => path.endsWith("/message"));
+const openBox = async (open, part) => {
+  const page = await open(part);
+  await isAttached(page);
+  await writeButton(page).click();
+  await hasFocus(page, "message");
+  return page;
+};
+// What the box says of a message.
+const answers = async (page, words) => {
+  const status = page.locator("#writing .actions [role=status]");
+  await until(`"${words}" is said of a message`, async () => (await status.textContent()).startsWith(words));
+};
+// Where the terminal is, and how many characters it has.
+const placeOf = (page) =>
+  page.evaluate(() => {
+    const { x, y, width, height } = document.getElementById("terminal").getBoundingClientRect();
+    return JSON.stringify([x, y, width, height, shown.term.cols, shown.term.rows]);
+  });
+const uploads = (way) => way.asked.filter(({ path }) => path.endsWith("/pictures"));
+const pictureRows = (page) => page.locator("#writing .pictures li");
+// Pastes or drops pictures that are drawn for it, and says whether the page took them. One
+// with a `place` is a photo that says where it was taken, and that it lies on its side.
+const gives = (page, kind, where, pictures, text = null) =>
+  page.evaluate(
+    async ([kind, where, pictures, text]) => {
+      const data = new DataTransfer();
+      if (text !== null) data.setData("text/plain", text);
+      for (const { name, width = 64, height = 48, isNoise = false, place } of pictures) {
+        const canvas = document.createElement("canvas");
+        [canvas.width, canvas.height] = [width, height];
+        const context = canvas.getContext("2d");
+        context.fillStyle = "#c33";
+        context.fillRect(0, 0, width, height);
+        if (isNoise) {
+          const pixels = new ImageData(width, 200);
+          for (let at = 0; at < pixels.data.length; at += 65536) crypto.getRandomValues(pixels.data.subarray(at, at + 65536));
+          for (let y = 0; y < height; y += 200) context.putImageData(pixels, 0, y);
+        }
+        const type = place ? "image/jpeg" : "image/png";
+        const blob = await new Promise((done) => canvas.toBlob(done, type));
+        let parts = [blob];
+        if (place) {
+          // One entry, the orientation: a quarter to the right.
+          const entry = "II*\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x06\0\0\0\0\0\0\0";
+          const exif = `Exif\0\0${entry}${place}`;
+          const head = String.fromCharCode(0xff, 0xe1, 0, exif.length + 2) + exif;
+          const bytes = Uint8Array.from(head, (one) => one.charCodeAt(0));
+          parts = [blob.slice(0, 2), bytes, blob.slice(2)];
+        }
+        data.items.add(new File(parts, name, { type }));
+      }
+      const how = { bubbles: true, cancelable: true };
+      const event =
+        kind === "paste" ? new ClipboardEvent(kind, { ...how, clipboardData: data }) : new DragEvent(kind, { ...how, dataTransfer: data });
+      return !document.querySelector(where).dispatchEvent(event);
+    },
+    [kind, where, pictures, text],
+  );
+const notesWhatIsTyped = async (page) => {
+  await page.evaluate(() => {
+    globalThis.typed = "";
+    shown.term.onData((text) => (globalThis.typed += text));
+  });
+  return () => page.evaluate(() => globalThis.typed);
 };
 const titleIs = (page, wanted) => until(`the tab is "${wanted}"`, async () => (await page.title()) === wanted);
 
@@ -7039,6 +7113,478 @@ const TESTS = {
     await page.mouse.move(9, 9);
     await page.clock.runFor(15_000);
     await until("it asks again", () => looks() > before);
+  },
+
+  async a_box_to_write_in_is_there_only_for_claude({ way, open, create, api }) {
+    const { claude, id } = await withClaude({ create, api });
+    const { id: shell } = await api("POST", `/api/systems/${id}/terminals`, { kind: "bash", name: "logs" });
+    const page = await open(`#terminal=${id}/${shell}`);
+    await isAttached(page);
+    check(!(await writeButton(page).isVisible()), "a shell has a box");
+    const inShell = await placeOf(page);
+
+    await page.evaluate((part) => (location.hash = part), `#terminal=${id}/${claude}`);
+    await isAt(page, "talk");
+    await isAttached(page);
+    await writeButton(page).waitFor();
+    // Closed at first, and then the terminal is as it was before there was a box.
+    check(!(await message(page).isVisible()), "it is open");
+    check((await writeButton(page).getAttribute("aria-expanded")) === "false", "it is said to be open");
+    check((await placeOf(page)) === inShell, `the terminal went from ${inShell} to ${await placeOf(page)}`);
+    // So are its keys.
+    const typed = await notesWhatIsTyped(page);
+    await page.locator(".xterm-helper-textarea").focus();
+    await page.keyboard.press("Control+Shift+ArrowDown");
+    await page.keyboard.press("Control+Enter");
+    check((await typed()) === "\x1b[1;6B\r", `typed: ${JSON.stringify(await typed())}`);
+    check(messages(way).length === 0, "a message was sent");
+
+    // One that is found out later.
+    const list = `/api/systems/${id}/terminals`;
+    way.meddle = ({ method, path }) =>
+      method === "GET" && path === list ? { status: 503, body: { error: "the system is not connected" } } : undefined;
+    await page.reload();
+    await isAt(page, "Terminal");
+    check(!(await writeButton(page).isVisible()), "nobody knows yet what runs there");
+    way.meddle = () => undefined;
+    await page.reload();
+    await writeButton(page).waitFor();
+    // Gone with its terminal.
+    await button(page, "All systems").click();
+    await isAt(page, "Systems");
+    check(!(await writeButton(page).isVisible()), "the list has a box");
+  },
+
+  async enter_makes_a_line_and_only_ctrl_enter_sends({ way, open, create, api }) {
+    const { part } = await withClaude({ create, api });
+    const page = await openBox(open, part);
+    const field = message(page);
+    await field.pressSequentially("one");
+    await page.keyboard.press("Enter");
+    await page.keyboard.press("Shift+Enter");
+    await page.keyboard.press("Alt+Enter");
+    await page.keyboard.press("Control+Shift+Enter");
+    await field.pressSequentially("two");
+    check(/^one\n+two$/.test(await field.inputValue()), `written: ${JSON.stringify(await field.inputValue())}`);
+    // An input method takes its choice with Enter.
+    await field.dispatchEvent("keydown", { key: "Enter", ctrlKey: true, isComposing: true });
+    await field.dispatchEvent("keydown", { key: "Enter", ctrlKey: true, keyCode: 229 });
+    await page.evaluate(() => fetch("/api/me").then((answer) => answer.text()));
+    check(messages(way).length === 0, "it was sent");
+
+    // Quickly, and with the button: one message all the same.
+    way.meddle = ({ path }) => (path.endsWith("/message") ? 300 : undefined);
+    await field.fill("Scho\u0308n");
+    await page.keyboard.press("Control+Enter");
+    await page.keyboard.press("Control+Enter");
+    await page.locator("#writing").getByRole("button", { name: "Sending…" }).dispatchEvent("click");
+    // What is typed now would be deleted when it is sent.
+    check(!(await field.isEditable()), "one can write while it is being sent");
+    await answers(page, "Sent.");
+    check(messages(way).length === 1, `${messages(way).length} messages`);
+    const [{ method, path, body }] = messages(way);
+    check(method === "POST" && path.includes("/terminals/"), path);
+    // One character, as Claude Code shows it.
+    check(body === JSON.stringify({ text: "Sch\u00f6n", pictures: [], send: true }), body);
+    await hasFocus(page, "message");
+    way.meddle = () => undefined;
+    for (const press of [() => page.keyboard.press("Meta+Enter"), () => button(page, "Send").click()]) {
+      const before = messages(way).length;
+      await field.fill("again");
+      await press();
+      await until("the box is empty", async () => (await field.inputValue()) === "");
+      check(messages(way).length === before + 1, "it was not sent once");
+    }
+    // Only blanks are nothing.
+    await field.fill(" \n");
+    await page.keyboard.press("Control+Enter");
+    await answers(page, "There is nothing to send yet.");
+    check(messages(way).length === 3, "nothing was sent");
+    // So is what nobody sees. It stays where it is.
+    await field.fill("\u200b\u200e\ufeff");
+    await page.keyboard.press("Control+Enter");
+    await answers(page, "There is nothing in it that can be seen.");
+    check(messages(way).length === 3 && (await field.inputValue()) === "\u200b\u200e\ufeff", "it is gone");
+  },
+
+  async the_box_empties_only_when_a_message_was_sent_or_put({ way, open, create, api }) {
+    const { part } = await withClaude({ create, api });
+    const page = await openBox(open, part);
+    const field = message(page);
+    const UNKNOWN = "It is not known whether this was sent. Wait half a minute, then look in the terminal before you send it again.";
+    const said = (word) => ({ status: 200, body: { said: word } });
+    const failed = (status, error) => ({ status, body: { error } });
+    for (const [text, answer, words, isOut] of [
+      ["hello", said("sent"), "Sent.", true],
+      ["hello", said("put"), "It stands in Claude's prompt. Press Enter there to send it.", true],
+      [" /clear", said("put"), "This is a command. It stands in Claude's prompt: check it, and press Enter there.", true],
+      ["!ls", said("put"), "This is a command.", true],
+      ["exit ", said("put"), "This word ends Claude. It stands in Claude's prompt: press Enter there if you mean it, or clear it.", true],
+      ["hello", said("left"), "Not sent. The text may stand in Claude's prompt: look there."],
+      ["hello", said("draft"), "Something is already typed in Claude's prompt."],
+      ["hello", said("asks"), "Claude asks something, or shows a menu. Answer it in the terminal first."],
+      ["hello", said("elsewhere"), "Claude does not run in this terminal any more."],
+      ["hello", said("gone"), "This terminal has ended."],
+      ["hello", said("unknown"), "Claude Code does not say how it is doing."],
+      ["hello", said("something new"), UNKNOWN],
+      ["hello", failed(409, "another message is on its way to this terminal"), "Not sent: another message is on its way to this terminal."],
+      ["hello", failed(503, "the system is not connected"), "Not sent: the system is not connected."],
+      ["hello", failed(504, "nobody knows whether the message was sent"), UNKNOWN],
+      ["hello", { status: 502, body: "a proxy's" }, UNKNOWN],
+      ["hello", "lose", UNKNOWN],
+    ]) {
+      way.meddle = ({ path }) => (path.endsWith("/message") ? answer : undefined);
+      await field.fill(text);
+      await page.keyboard.press("Control+Enter");
+      await answers(page, words);
+      const left = await field.inputValue();
+      check(left === (isOut ? "" : text), `${words}: in the box is "${left}"`);
+      await until("one can write again", () => field.isEditable());
+      await hasFocus(page, "message");
+    }
+    // The session is over: the text stays, and one can sign in elsewhere.
+    way.meddle = ({ path }) => (path.endsWith("/message") ? { status: 401, body: { error: "not signed in" } } : undefined);
+    await page.keyboard.press("Control+Enter");
+    await answers(page, "This was not done: you are not signed in any more.");
+    check((await field.inputValue()) === "hello", "the text is lost");
+  },
+
+  async the_box_is_there_on_the_next_page({ way, open, create, api }) {
+    const { part, id } = await withClaude({ create, api });
+    const page = await openBox(open, part);
+    await until("it is kept", async () => (await api("GET", "/api/me/preferences")).writing_box);
+    await page.reload();
+    await message(page).waitFor();
+    // By itself it takes the focus from nobody.
+    check((await focused(page)) !== "message", "it has the focus");
+    check((await writeButton(page).getAttribute("aria-expanded")) === "true", "it is said to be closed");
+    const { id: next } = await api("POST", `/api/systems/${id}/terminals`, { kind: "claude", name: "next" });
+    await page.evaluate((hash) => (location.hash = hash), `#terminal=${id}/${next}`);
+    await isAt(page, "next");
+    await message(page).waitFor();
+    await button(page.locator("#writing"), "Close").click();
+    await hasFocus(page, "write");
+    await until("that is kept too", async () => !(await api("GET", "/api/me/preferences")).writing_box);
+    await page.reload();
+    await writeButton(page).waitFor();
+    await isAttached(page);
+    check(!(await message(page).isVisible()), "it is open");
+    // What cannot be kept is open all the same.
+    way.meddle = ({ method, path }) => (method === "PUT" && path === "/api/me/preferences" ? { status: 503, body: { error: "busy" } } : undefined);
+    await writeButton(page).click();
+    await hasFocus(page, "message");
+  },
+
+  async who_is_faster_than_the_preferences_has_chosen({ way, open, create, api }) {
+    const { part } = await withClaude({ create, api });
+    await api("PUT", "/api/me/preferences", { writing_box: true });
+    let goOn;
+    const isTime = new Promise((go) => (goOn = go));
+    way.meddle = ({ method, path }) =>
+      method === "GET" && path === "/api/me/preferences" ? async () => (await isTime, JSON.stringify({ writing_box: true })) : undefined;
+    const page = await openBox(open, part);
+    await button(page.locator("#writing"), "Close").click();
+    const arrives = page.waitForResponse((answer) => answer.url().endsWith("/preferences") && answer.request().method() === "GET");
+    goOn();
+    await (await arrives).finished();
+    await page.evaluate(() => fetch("/api/me").then((answer) => answer.text()));
+    check(!(await message(page).isVisible()), "it opened again");
+  },
+
+  async what_is_written_is_not_lost_by_leaving({ open, create, api }) {
+    const { part } = await withClaude({ create, api });
+    const page = await openBox(open, part);
+    await message(page).fill("a long story");
+    await button(page.locator("#writing"), "Close").click();
+    await button(page, "All systems").click();
+    await dialog(page).getByText("Leave without saving?").waitFor();
+    await button(dialog(page), "Cancel").click();
+    await writeButton(page).click();
+    check((await message(page).inputValue()) === "a long story", "it is lost");
+    await message(page).fill("");
+    await button(page, "All systems").click();
+    await isAt(page, "Systems");
+  },
+
+  async keys_lead_from_the_terminal_to_the_box_and_back({ open, create, api }) {
+    const { part } = await withClaude({ create, api });
+    const page = await openBox(open, part);
+    const typed = await notesWhatIsTyped(page);
+    await message(page).fill("text");
+    await page.keyboard.press("Escape");
+    await until("the terminal has the focus", () => page.evaluate(() => document.getElementById("terminal").contains(document.activeElement)));
+    check((await message(page).inputValue()) === "text", "the text is lost");
+    await page.keyboard.press("Control+Shift+ArrowDown");
+    await hasFocus(page, "message");
+    check((await typed()) === "", "the terminal got a key");
+    await page.keyboard.press("Tab");
+    await hasFocus(page, "Send");
+    await page.keyboard.press("Shift+Tab");
+    await hasFocus(page, "message");
+    // Typing here is a use of the session as it is in the terminal.
+    const told = await page.evaluate(() => {
+      shown.lastUsed = -Infinity;
+      return true;
+    });
+    await page.keyboard.press("a");
+    check(told && (await page.evaluate(() => shown.lastUsed > 0)), "nobody is said to be there");
+  },
+
+  async spell_check_follows_the_setting(world) {
+    const { way, open, create, api } = world;
+    const { part } = await withClaude({ create, api });
+    let answers;
+    way.meddle = ({ method, path }) =>
+      method === "GET" && /^\/api\/systems\/[^/]+\/settings$/.test(path) ? (text) => new Promise((go) => (answers = () => go(text))) : undefined;
+    const page = await openBox(open, part);
+    const isChecked = () => message(page).evaluate((one) => one.spellcheck);
+    const note = page.getByText("sends the text to the browser's maker");
+    await until("it asks", () => answers);
+    check(!(await isChecked()) && !(await note.isVisible()), "nobody knows yet whether it may");
+    answers();
+    await until("it is checked", isChecked);
+    check(await note.isVisible(), "nobody is told who may read along");
+    check((await message(page).evaluate((one) => one.getAttribute("lang"))) === "", "it has the language of the page");
+    way.meddle = () => undefined;
+    await setForAll(world, { spell_check: ruled(false) });
+    await page.reload();
+    await message(page).waitFor();
+    await page.waitForLoadState("networkidle");
+    check(!(await isChecked()) && !(await note.isVisible()), "it is checked");
+    // Without an answer it is not checked either.
+    await setForAll(world, {});
+    way.meddle = ({ method, path }) =>
+      method === "GET" && path.endsWith("/settings") ? { status: 503, body: { error: "busy" } } : undefined;
+    await page.reload();
+    await message(page).waitFor();
+    await page.waitForLoadState("networkidle");
+    check(!(await isChecked()), "it is checked");
+  },
+
+  async the_box_leaves_room_for_the_terminal({ open, create, api }) {
+    const { part } = await withClaude({ create, api });
+    const page = await openBox(open, part);
+    const text = "The tests of the parser fail since yesterday.\n\nPlease look why, and say what you would change before you do.";
+    for (const [width, height] of [[1280, 720], [320, 568], [844, 390]]) {
+      await page.setViewportSize({ width, height });
+      const field = message(page);
+      const name = `${width} x ${height}`;
+      await field.fill("");
+      const lines = () => field.evaluate((one) => one.rows);
+      const least = await lines();
+      check(least >= 2 && least <= 3, `${name}: ${least} lines`);
+      await field.fill("line\n".repeat(40));
+      check((await lines()) <= 8 && (height < 600 || (await lines()) === 8), `${name}: ${await lines()} lines`);
+      await field.fill(text);
+      await sees(page, "Your browser checks the spelling.");
+      const seen = await page.evaluate(() => {
+        const [terminal, writing] = ["terminal", "writing"].map((id) => document.getElementById(id).getBoundingClientRect());
+        const { scrollWidth, clientWidth } = document.documentElement;
+        const bar = document.querySelector(".bar");
+        const last = Math.max(...[...bar.querySelectorAll("button:not([hidden])")].map((one) => one.getBoundingClientRect().right));
+        const notice = document.getElementById("notice").getBoundingClientRect();
+        return {
+          rows: shown.term.rows,
+          lines: terminal.height / (shown.term.options.fontSize * 1.25),
+          gap: writing.top - terminal.bottom,
+          below: innerHeight - writing.bottom,
+          buttons: [last, notice.left, scrollWidth, bar.scrollWidth, bar.clientWidth],
+          isWide: scrollWidth > clientWidth || bar.scrollWidth > bar.clientWidth || last > notice.left,
+        };
+      });
+      check(seen.gap === 0 && seen.below >= 0, `${name}: ${JSON.stringify(seen)}`);
+      check(!seen.isWide, `${name}: something is outside: ${JSON.stringify(seen)}`);
+      check(seen.rows >= 5, `${name}: the terminal has ${seen.rows} rows`);
+      // The terminal follows once, and does not go to and fro.
+      const sizes = await page.evaluate(async () => {
+        const sizes = [];
+        const { dispose } = shown.term.onResize(({ rows }) => sizes.push(rows));
+        const settle = () => new Promise((go) => setTimeout(go, 400));
+        document.getElementById("write").click();
+        await settle();
+        const closed = shown.term.rows;
+        document.getElementById("write").click();
+        await settle();
+        dispose();
+        return { sizes, closed };
+      });
+      check(sizes.sizes.length === 2 && sizes.closed > seen.rows, `${name}: ${JSON.stringify(sizes)}`);
+      for (const colorScheme of process.env.SHOTS ? ["light", "dark"] : []) {
+        await page.emulateMedia({ colorScheme });
+        await page.screenshot({ path: `${process.env.SHOTS}/box-${width}-${colorScheme}.png` });
+      }
+    }
+  },
+
+  async a_pasted_picture_gets_into_the_message({ way, open, create, api }) {
+    const { part, id, claude } = await withClaude({ create, api });
+    const page = await open(part);
+    await isAttached(page);
+    await writeButton(page).waitFor();
+    const typed = await notesWhatIsTyped(page);
+    // In the terminal: the box opens with it.
+    await gives(page, "paste", "#terminal textarea", [{ name: "screenshot.png", width: 640, height: 480 }]);
+    await hasFocus(page, "message");
+    const row = pictureRows(page);
+    await until("it is in the system", () => uploads(way)[0]?.status === 201);
+    check((await typed()) === "", "the terminal got something");
+    check(uploads(way)[0].path === `/api/systems/${id}/terminals/${claude}/pictures`, uploads(way)[0].path);
+    check(uploads(way)[0].bytes.subarray(1, 4).toString() === "PNG", "it is no PNG any more");
+    // Into the box, and dropped there and on the terminal.
+    await gives(page, "paste", "#message", [{ name: "two.png" }]);
+    await gives(page, "drop", "#message", [{ name: "three.png" }]);
+    await gives(page, "drop", "#terminal", [{ name: "four.png" }]);
+    await until("all are there", async () => (await row.count()) === 4 && uploads(way).filter(({ status }) => status === 201).length === 4);
+    await page.getByRole("img", { name: "Picture 1, screenshot.png" }).waitFor();
+    // What is removed is not sent. The focus goes to the next one, and then to the field.
+    await button(page, "Remove picture 2, two.png").click();
+    check((await page.evaluate(() => document.activeElement.ariaLabel)) === "Remove picture 2, three.png", "the focus is elsewhere");
+    await button(page, "Remove picture 3, four.png").click();
+    await button(page, "Remove picture 2, three.png").click();
+    check((await page.evaluate(() => document.activeElement.ariaLabel)) === "Remove picture 1, screenshot.png", "the focus is elsewhere");
+    if (process.env.SHOTS) {
+      await message(page).fill("What is wrong in this picture?");
+      for (const [width, height] of [[1280, 720], [320, 568]]) {
+        await page.setViewportSize({ width, height });
+        for (const colorScheme of ["light", "dark"]) {
+          await page.emulateMedia({ colorScheme });
+          await page.screenshot({ path: `${process.env.SHOTS}/picture-${width}-${colorScheme}.png` });
+        }
+      }
+      await message(page).fill("");
+    }
+    // A picture alone is a message. While its answer is awaited, the next is not lost.
+    way.meddle = ({ path }) => (path.endsWith("/message") ? 300 : undefined);
+    await page.evaluate(() => document.getElementById("message").focus());
+    await page.keyboard.press("Control+Enter");
+    await gives(page, "drop", "#message", [{ name: "late.png" }]);
+    await answers(page, "Sent.");
+    const [{ body }] = messages(way);
+    const name = JSON.parse(body).pictures[0];
+    check(/^[0-9a-f-]{36}\.png$/.test(name), body);
+    check(body === JSON.stringify({ text: "", pictures: [name], send: true }), body);
+    check((await row.count()) === 0, "it is still there");
+    check(!(await page.locator("#writing .pictures").isVisible()), "an empty list is seen");
+    way.meddle = () => undefined;
+    // Leaving asks as for a text.
+    await gives(page, "paste", "#message", [{ name: "last.png" }]);
+    await until("it is there", async () => (await row.count()) === 1);
+    await button(page, "All systems").click();
+    await dialog(page).getByText("Leave without saving?").waitFor();
+    await button(dialog(page), "Cancel").click();
+    await button(page, "Remove picture 1, last.png").click();
+    await hasFocus(page, "message");
+  },
+
+  async text_wins_over_a_picture({ way, open, create, api }) {
+    const { part, id } = await withClaude({ create, api });
+    const page = await openBox(open, part);
+    const typed = await notesWhatIsTyped(page);
+    const both = [{ name: "cells.png" }];
+    // The browser puts the text in by itself, if the page leaves the event alone.
+    check(!(await gives(page, "paste", "#message", both, "1\t2")), "the page took it");
+    check(!(await gives(page, "drop", "#message", [], "words")), "the page took it");
+    await gives(page, "paste", "#terminal textarea", both, "cells");
+    await until("the terminal has the text", async () => (await typed()).includes("cells"));
+    check((await pictureRows(page).count()) === 0 && uploads(way).length === 0, "a picture was added");
+    // A shell has no box, and gets what it got before.
+    const { id: shell } = await api("POST", `/api/systems/${id}/terminals`, { kind: "bash", name: "logs" });
+    const other = await open(`#terminal=${id}/${shell}`);
+    await isAttached(other);
+    await gives(other, "paste", "#terminal textarea", both);
+    check(!(await other.locator("#writing").isVisible()), "a shell has a box");
+  },
+
+  async a_large_picture_gets_small_and_a_photo_loses_where_it_was_taken({ way, open, create, api }) {
+    const { part } = await withClaude({ create, api });
+    const page = await openBox(open, part);
+    const looks = (bytes) =>
+      page.evaluate(async (list) => {
+        const bitmap = await createImageBitmap(new Blob([new Uint8Array(list)]), { imageOrientation: "none" });
+        return [bitmap.width, bitmap.height];
+      }, [...bytes]);
+    const arrives = async (count) => {
+      await until(`${count} are there`, () => uploads(way)[count - 1]?.status === 201, 30_000);
+      return uploads(way)[count - 1].bytes;
+    };
+    await gives(page, "paste", "#message", [{ name: "large.png", width: 6000, height: 4000, isNoise: true }]);
+    const large = await arrives(1);
+    check(large.length <= 700 * 1024 && large[0] === 0xff, `${large.length} bytes, beginning with ${large[0]}`);
+    const [width, height] = await looks(large);
+    check(Math.max(width, height) <= 2000 && Math.abs(width / height - 1.5) < 0.01, `${width} x ${height}`);
+    // A small one stays as large as it is, and a PNG.
+    await gives(page, "paste", "#message", [{ name: "small.png", width: 300, height: 200 }]);
+    const small = await arrives(2);
+    check(small[0] === 0x89 && String(await looks(small)) === "300,200", "it is another");
+    // Small in bytes, and larger than Claude looks at.
+    await gives(page, "paste", "#message", [{ name: "wide.png", width: 3000, height: 1500 }]);
+    const wide = await looks(await arrives(3));
+    check(String(wide) === "2000,1000", `it is ${wide}`);
+    // Taken with the camera on its side, which is only in what goes away.
+    await gives(page, "paste", "#message", [{ name: "photo.jpg", width: 300, height: 200, place: "s3cret-place" }]);
+    const photo = await arrives(4);
+    check(!photo.includes("Exif") && !photo.includes("s3cret-place"), "it says where it was taken");
+    check(String(await looks(photo)) === "200,300", `it does not stand upright: ${await looks(photo)}`);
+  },
+
+  async what_is_no_picture_or_one_too_many_is_refused({ way, open, create, api }) {
+    const { part } = await withClaude({ create, api });
+    const page = await openBox(open, part);
+    const chosen = async (...files) => page.locator("#writing input[type=file]").setInputFiles(files);
+    await chosen({ name: "notes.png", mimeType: "image/png", buffer: Buffer.from("no picture") });
+    await answers(page, "This browser cannot read “notes.png”. Save it as PNG or JPEG.");
+    const svg = '<svg xmlns="http://www.w3.org/2000/svg" width="9" height="9"><rect width="9" height="9"/></svg>';
+    await chosen({ name: "plan.svg", mimeType: "image/svg+xml", buffer: Buffer.from(svg) });
+    await answers(page, "This browser cannot read “plan.svg”.");
+    check(uploads(way).length === 0, "it was sent");
+    await gives(page, "drop", "#message", Array.from({ length: 7 }, (_, at) => ({ name: `${at + 1}.png` })));
+    await answers(page, "A message can have at most 6 pictures.");
+    check((await pictureRows(page).count()) === 6, "there are more or fewer");
+    await isWithin(page, "the box", "#writing");
+    await message(page).fill("look");
+    await page.keyboard.press("Control+Enter");
+    await answers(page, "Sent.");
+    check(JSON.parse(messages(way)[0].body).pictures.length === 6, messages(way)[0].body);
+  },
+
+  async a_picture_that_did_not_arrive_is_tried_again_or_removed({ way, open, create, api }) {
+    const { part } = await withClaude({ create, api });
+    const page = await openBox(open, part);
+    const row = pictureRows(page);
+    await message(page).fill("look");
+    for (const [answer, words] of [
+      [{ status: 507, body: { error: "no room" } }, "The system has no room for the picture."],
+      [{ status: 503, body: { error: "not connected" } }, "The system did not take the picture."],
+      ["lose", "The system did not take the picture."],
+    ]) {
+      way.meddle = ({ path }) => (path.endsWith("/pictures") ? answer : undefined);
+      if ((await row.count()) === 0) await gives(page, "paste", "#message", [{ name: "one.png" }]);
+      else await button(page, "Try again: picture 1, one.png").click();
+      await until(words, async () => (await row.locator("[role=status]").textContent()) === words);
+      await page.evaluate(() => document.getElementById("message").focus());
+      await page.keyboard.press("Control+Enter");
+      await answers(page, "Not sent. A picture did not arrive: try again, or remove it.");
+    }
+    check(messages(way).length === 0, "the message was sent without it");
+    // Sending waits for one that is on its way.
+    way.meddle = ({ path }) => (path.endsWith("/pictures") ? 300 : undefined);
+    await button(page, "Try again: picture 1, one.png").click();
+    await page.evaluate(() => document.getElementById("message").focus());
+    await page.keyboard.press("Control+Enter");
+    await answers(page, "Sent.");
+    check(JSON.parse(messages(way)[0].body).pictures.length === 1, "it is not with the message");
+    // One that is gone from the system is put there again.
+    way.meddle = ({ path }) => (path.endsWith("/message") ? { status: 200, body: { said: "no-picture" } } : undefined);
+    await gives(page, "paste", "#message", [{ name: "two.png" }]);
+    await until("it is there", async () => (await row.locator("[role=status]").textContent()) === "" && uploads(way).at(-1).status === 201);
+    const before = uploads(way).length;
+    await page.keyboard.press("Control+Enter");
+    await answers(page, "Not sent. A picture was not in the system any more. It is added again: send once more.");
+    way.meddle = () => undefined;
+    await page.keyboard.press("Control+Enter");
+    await answers(page, "Sent.");
+    const [last, first] = [messages(way).at(-1), messages(way).at(-2)].map(({ body }) => JSON.parse(body).pictures[0]);
+    check(uploads(way).length === before + 1 && last !== first, "it was not put there again");
   },
 
   async the_page_says_what_somebody_has_before_them({ way, open, create, api }) {

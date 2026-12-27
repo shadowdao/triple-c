@@ -450,6 +450,7 @@ for one system. The narrower one wins, but for instructions, which add up from w
 | `time_zone` | a name such as `Europe/Berlin` that the system knows |
 | `agent_messages` | `true`, `false`: whether the [overview](#how-the-claude-terminals-are-doing) shows what Claude said last. Unset, it does. Unlike the others, turning it off applies at once, also to open terminals |
 | `notification_names` | `true`, `false`: whether a [notification](#an-app-and-notifications) names the terminal and the system. Unset, it does. Applies at once |
+| `spell_check` | `true`, `false`: whether the box for [writing to Claude](#write-to-claude-in-a-box) asks the browser to check the spelling. Unset, it does. Applies when the page is loaded |
 | `shared_memory` | `off`, `read`, `write`: what Claude may do with the [notes](#shared-memory) that a person's agents keep for each other. Unset, `write`. Applies at once, but a terminal that was opened while it was `off` has no memory until it is opened anew |
 | `web_ports` | `off`, `allowed`: whether what listens on a port of a system can have [an address](#web-ports). Unset, `allowed`. Applies within 10 seconds, also to addresses that are open. Without `TCW_PORTS_DOMAIN` it changes nothing |
 
@@ -509,12 +510,12 @@ to break them: whoever uses a system can become root there and undo it. Besides:
 - An enforced name for git counts in terminals and for Claude, until somebody sets the variables or uses
   `git -c` in a shell.
 
-**Going back to a version without `web_ports`, `shared_memory`, `notification_names` or `agent_messages`.** That is only the one that brought settings: it cannot
+**Going back to a version without `spell_check`, `web_ports`, `shared_memory`, `notification_names` or `agent_messages`.** That is only the one that brought settings: it cannot
 read any that were saved since the update. With the service stopped, run this in the database; it only takes
 those settings away. Later versions need nothing like it: they ignore settings that they do not know, and
 drop them when that level is saved.
-`UPDATE settings SET chosen = chosen - 'agent_messages' - 'notification_names' - 'shared_memory' - 'web_ports',
-    enforced = enforced - 'agent_messages' - 'notification_names' - 'shared_memory' - 'web_ports';`
+`UPDATE settings SET chosen = chosen - 'agent_messages' - 'notification_names' - 'shared_memory' - 'web_ports' - 'spell_check',
+    enforced = enforced - 'agent_messages' - 'notification_names' - 'shared_memory' - 'web_ports' - 'spell_check';`
 
 **Going back to a version without these settings.** With the [backup](#backups) from before the update, all
 that was saved since is lost, not only settings. To keep the rest, stop the service, and in the database run
@@ -548,7 +549,7 @@ With `tcw` from [below](#block-a-user), in a file `settings.json` for everybody:
     "instructions": {"value": "Write tests first.", "mode": "enforced"},
     "tui": null, "effort": null, "auto_scroll": null, "focus_view": null, "thinking_summaries": null,
     "recap": null, "prompt_caching_1h": null, "git_name": null, "git_email": null, "time_zone": null,
-    "agent_messages": null, "notification_names": null, "shared_memory": null, "web_ports": null}}
+    "agent_messages": null, "notification_names": null, "spell_check": null, "shared_memory": null, "web_ports": null}}
 ```
 
 ```sh
@@ -1300,6 +1301,46 @@ takes 50 ms, and 1 MiB where it takes 100.
 If the service reaches its limit all the same, it is ended and started again: people are attached
 again by themselves, and nothing in the terminals is lost. If you made your `compose.yml` before that
 limit was in the example, add `mem_limit: 2304m` to `web`, or `2g` without `TCW_PORTS_DOMAIN`.
+
+### Write to Claude in a box
+
+**Write**, above a terminal of Claude, opens a box below it: a normal text field with the browser's spell check. Whether
+it is open is remembered for you, on all your devices. While it is closed the terminal has the size and the keys that it had without it.
+Three things are other than before all the same: the button **Write** is above the terminal, on a narrow screen "Attached." is only a green
+dot there, and a picture that is pasted into the terminal or dropped on it opens the box.
+
+- **Enter** makes a new line. **Ctrl+Enter**, or Cmd+Enter, or the button **Send** sends. **Esc** goes back to the terminal,
+  and Ctrl+Shift+Down from there to the box.
+- The service puts the text into Claude's prompt, looks whether it stands there, and only then presses Enter. If anything is not as
+  expected, it presses nothing, and the text stays in the box. So nothing is sent while Claude asks something
+  or shows a menu, or while something is typed in the prompt already. Answer questions in the terminal.
+- A message can have **40,000 bytes**: as many English letters, or about 13,000 Japanese characters. Signs that only say in which direction
+  a text runs, as copied text can have, are left out: Claude Code would not take the message with them.
+- **A command is only put in**: what begins with `/` or `!`, and `exit`, `quit`, `:q`, `:q!`, `:wq` and `:wq!`, which end Claude.
+  Claude Code may run another command than you wrote, so look at it and press Enter in the terminal.
+- **Pictures** come with Ctrl+V, by dropping them on the box or the terminal, or with **Add pictures**: up to 6 with a
+  message. If the clipboard has text too, the text is taken. Your browser
+  makes a large one smaller, 2000 pixels at most, and leaves out what else is in the file, such as where a photo was taken.
+- Pictures lie in the system in `/tmp/triple-c-pictures` until their terminal is ended on the page, for 24 hours at most, or until there
+  are more than 100. What is too old goes with the next new one. Claude Code keeps copies in its transcripts, for longer.
+- What is in the box is saved nowhere. It is lost with its tab, and a phone closes tabs by itself.
+- **Your browser's spell check can send what you write to its maker.** Chrome does that if somebody switched on its
+  [enhanced spell check](https://support.google.com/chrome/answer/12027911); without it, Chrome checks with dictionaries
+  of its own. Other browsers may have something like it. The [setting](#settings-for-claude-code) `spell_check` switches the check in
+  the box off: enforced by an admin for everybody, or by a person for themselves or one system, but not for a group.
+  It cannot hold back an extension in the browser that reads what you write.
+- Claude Code keeps the text of messages on the system, whether they come from the box or not: in `~/.claude/history.jsonl` and in
+  its transcripts in `~/.claude/projects`.
+
+If "It is not known whether this was sent" stands below the box, look in the terminal first. If the box says each time that the text may
+stand in the prompt, or that something is typed there and nothing is, Claude Code has probably got a new look that the
+service does not know: paste the text into the terminal until the service has an update. Such messages are in the service's log
+as "a message was not sent to a terminal", without their text.
+
+**Going back to a version without the box** needs the [backup](#backups) from before the update. To keep the rest, stop
+the service, and in the database run
+`DROP TABLE preferences; DELETE FROM _sqlx_migrations WHERE description = 'preferences';`. Then it is lost who
+had the box open, and nothing else. That works only while no later migration was applied.
 
 ### How the Claude terminals are doing
 
@@ -2393,6 +2434,10 @@ listener of Claude Code. It is run by hand: the top of the file says how.
 `e2e/reports/run.sh` tries with the real Claude Code, in a container and without an account, whether the
 service is told right how it is doing. It is run by hand: when a script in `server/src/reports/` changes, and
 for a new version of Claude Code.
+
+`e2e/writing/run.sh` does the same for the box under a terminal: messages and pictures of many kinds have to arrive as they
+were written, and no question may get what was meant for the prompt. Run it when `server/src/message/say.sh` changes,
+and for each new version of Claude Code. It takes about 5 minutes.
 
 `e2e/memory/service.sh` tries the shared memory with the real Claude Code: a note is written in one system and
 read in another. It is run by hand too, when `server/src/notes/start.rs` changes or what `/mcp` answers, and for a new version

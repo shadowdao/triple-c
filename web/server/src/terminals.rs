@@ -256,6 +256,17 @@ pub(crate) async fn run_in_background(
     done.unwrap_or(Err(AgentError::TimedOut))
 }
 
+/// The same with a time of its own.
+pub(crate) async fn run_within(
+    agent: &AgentClient,
+    command: Vec<String>,
+    env: &[Zeroizing<String>],
+    limit: Duration,
+) -> Result<ExecResult, AgentError> {
+    let done = timeout(limit, agent.exec(&spec(command, env), MAX_SMALL)).await;
+    done.unwrap_or(Err(AgentError::TimedOut))
+}
+
 async fn run_for(
     agent: &AgentClient,
     command: Vec<String>,

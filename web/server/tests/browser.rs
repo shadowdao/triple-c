@@ -130,6 +130,20 @@ in_a_browser! {
     a_tab_asks_for_its_name_again_when_somebody_comes_to_it
     a_wrong_address_is_said_also_after_an_answer_that_said_nothing
     a_tab_with_a_terminal_asks_only_while_somebody_is_there
+    a_box_to_write_in_is_there_only_for_claude
+    enter_makes_a_line_and_only_ctrl_enter_sends
+    the_box_empties_only_when_a_message_was_sent_or_put
+    the_box_is_there_on_the_next_page
+    who_is_faster_than_the_preferences_has_chosen
+    what_is_written_is_not_lost_by_leaving
+    keys_lead_from_the_terminal_to_the_box_and_back
+    spell_check_follows_the_setting
+    the_box_leaves_room_for_the_terminal
+    a_pasted_picture_gets_into_the_message
+    text_wins_over_a_picture
+    a_large_picture_gets_small_and_a_photo_loses_where_it_was_taken
+    what_is_no_picture_or_one_too_many_is_refused
+    a_picture_that_did_not_arrive_is_tried_again_or_removed
 }
 
 /// The same with a user who is in groups.

@@ -78,6 +78,39 @@ async fn the_last_migrations_keep_what_there_is_in_either_order() {
     }
 }
 
+/// By its name: a number is given when a branch is merged.
+#[tokio::test]
+async fn the_way_back_from_preferences() {
+    let readme = include_str!("../../README.md");
+    let back = readme
+        .split('`')
+        .find(|code| code.starts_with("DROP TABLE preferences;"))
+        .expect("the README says how to go back");
+    let pool = common::test_db().await;
+    let there = || {
+        sqlx::query_scalar::<_, bool>("SELECT to_regclass('preferences') IS NOT NULL")
+            .fetch_one(&pool)
+    };
+    let user = common::add_user(&pool, "ann", false, &[]).await;
+    sqlx::query("INSERT INTO preferences (user_id, writing_box) VALUES ($1, true)")
+        .bind(user)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    sqlx::raw_sql(back).execute(&pool).await.unwrap();
+    assert!(!there().await.unwrap());
+    let mut before = sqlx::migrate!();
+    let others = before.migrations.iter();
+    let others = others.filter(|one| one.description != "preferences");
+    before.migrations = others.cloned().collect::<Vec<_>>().into();
+    // The version before starts, and the next one has it again.
+    before.run(&pool).await.unwrap();
+    sqlx::migrate!().run(&pool).await.unwrap();
+    assert!(there().await.unwrap());
+    common::drop_test_db(pool).await;
+}
+
 /// Whoever finds none ready has to open one, which takes seconds on a busy machine.
 #[tokio::test]
 async fn all_connections_are_open_before_somebody_needs_them() {

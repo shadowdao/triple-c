@@ -39,6 +39,10 @@ pub enum ApiError {
     Unknown(&'static str),
     /// The same, because it took too long.
     TooSlow(&'static str),
+    /// The disk of a system has no room for this.
+    DiskFull(&'static str),
+    /// A body of another kind than the route takes.
+    OtherKind(&'static str),
     /// The user has too much going on on their systems, for this reason.
     Busy(&'static str),
     /// The service has no room for more, whoever asks.
@@ -125,6 +129,8 @@ impl IntoResponse for ApiError {
             | ApiError::Busy(message) => (StatusCode::SERVICE_UNAVAILABLE, message.into()),
             ApiError::Unknown(message) => (StatusCode::BAD_GATEWAY, message.into()),
             ApiError::TooSlow(message) => (StatusCode::GATEWAY_TIMEOUT, message.into()),
+            ApiError::DiskFull(message) => (StatusCode::INSUFFICIENT_STORAGE, message.into()),
+            ApiError::OtherKind(message) => (StatusCode::UNSUPPORTED_MEDIA_TYPE, message.into()),
             ApiError::Full => (
                 StatusCode::SERVICE_UNAVAILABLE,
                 "the service is full; try again later".into(),
