@@ -46,6 +46,7 @@ async fn the_page_and_its_script_are_served_with_their_types() {
         ("/manage.js", "text/javascript; charset=utf-8"),
         ("/backends.js", "text/javascript; charset=utf-8"),
         ("/backend-rules.js", "text/javascript; charset=utf-8"),
+        ("/teams.js", "text/javascript; charset=utf-8"),
         ("/settings.js", "text/javascript; charset=utf-8"),
         ("/memory.js", "text/javascript; charset=utf-8"),
         ("/agents.js", "text/javascript; charset=utf-8"),
@@ -192,6 +193,7 @@ async fn the_pages_need_nothing_from_elsewhere() {
         "/extension/privacy",
         "/admin",
         "/backend-rules.js",
+        "/teams.js",
         "/admin.js",
         "/auth/callback",
     ] {
@@ -236,6 +238,7 @@ async fn the_scripts_make_no_html() {
         "/ports.js",
         "/port.js",
         "/backend-rules.js",
+        "/teams.js",
         "/admin.js",
     ] {
         let script = get(path).await;
@@ -435,6 +438,7 @@ async fn only_the_terminal_page_allows_inline_styles_and_none_inline_scripts() {
         "/extension/privacy",
         "/admin",
         "/backend-rules.js",
+        "/teams.js",
         "/admin.js",
         "/terminal/",
         "/x",
@@ -608,6 +612,7 @@ async fn the_admin_page_has_its_scripts_and_nothing_inline() {
         "/variables.js",
         "/memory.js",
         "/backend-rules.js",
+        "/teams.js",
         "/voice-admin.js",
         "/admin.js",
     ];

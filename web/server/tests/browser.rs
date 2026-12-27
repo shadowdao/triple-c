@@ -207,6 +207,30 @@ async fn browse_in_groups(name: &'static str) {
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs a browser: run web/e2e/page/run.sh"]
+async fn who_may_use_a_shared_backend_is_said_in_words() {
+    browse_in_groups("who_may_use_a_shared_backend_is_said_in_words").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a browser: run web/e2e/page/run.sh"]
+async fn a_team_is_made_changed_and_removed() {
+    browse_in_groups("a_team_is_made_changed_and_removed").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a browser: run web/e2e/page/run.sh"]
+async fn a_team_with_something_is_not_removed_and_says_what_it_has() {
+    browse_in_groups("a_team_with_something_is_not_removed_and_says_what_it_has").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a browser: run web/e2e/page/run.sh"]
+async fn a_team_that_somebody_else_changed_is_not_overwritten() {
+    browse_in_groups("a_team_that_somebody_else_changed_is_not_overwritten").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a browser: run web/e2e/page/run.sh"]
 async fn limits_of_a_group_are_set_changed_and_removed() {
     browse_in_groups("limits_of_a_group_are_set_changed_and_removed").await;
 }

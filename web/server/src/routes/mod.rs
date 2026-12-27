@@ -31,6 +31,7 @@ pub(crate) mod connect;
 mod devices;
 mod extract;
 mod finish;
+mod groups;
 mod limit;
 mod limits;
 mod mcp;
@@ -215,6 +216,12 @@ pub fn table() -> Vec<Route> {
             "/backend-rules.js",
             Access::Public,
             get(page::backend_rules_script),
+        ),
+        route(
+            Method::GET,
+            "/teams.js",
+            Access::Public,
+            get(page::teams_script),
         ),
         route(
             Method::GET,
@@ -884,6 +891,12 @@ pub fn table() -> Vec<Route> {
             "/api/admin/voice/services/{id}/test",
             Access::Admin,
             post(voice_services::test),
+        ),
+        route(
+            Method::GET,
+            "/api/admin/groups",
+            Access::Admin,
+            get(groups::list),
         ),
         route(
             Method::GET,

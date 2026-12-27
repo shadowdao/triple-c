@@ -1268,6 +1268,23 @@ progress::-moz-progress-bar {
   border-left: 3px solid var(--border-control);
 }
 
+/* A list of groups, a field for another one, and what is known of the chosen one. */
+.group-choice,
+.group-choice > div:not([hidden]) {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  width: 100%;
+}
+
+.group-choice > .seen {
+  overflow-wrap: anywhere;
+}
+
+.group-choice + .why {
+  font-size: var(--text-small);
+}
+
 .pair > div {
   display: flex;
   flex-direction: column;

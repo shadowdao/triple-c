@@ -41,15 +41,16 @@ function rulesOf({ id }, { rules }) {
 }
 
 async function loadBackendRules() {
-  const [found, asked] = await Promise.all([loadSharedBackends(), askAll("/api/backend-rules", "/api/users")]);
+  const [found, asked] = await Promise.all([loadSharedBackends(), askAll("/api/backend-rules", "/api/users", KNOWN_GROUPS)]);
   if (!found || !asked) return null;
-  const [rules, users] = asked;
+  const [rules, users, groups] = asked;
   const shared = found.backends.filter(({ scope }) => scope !== "user");
   return {
     ...rules,
+    groups,
     shared,
-    teams: found.teams.map(({ id, name }) => ({ id, name })),
-    users: users.map(({ id, label, email }) => ({ id, label, email })),
+    teams: found.teams.map(({ id, name, oidc_group }) => ({ id, name, oidc_group })),
+    users: peopleOf(users),
   };
 }
 
@@ -81,6 +82,99 @@ function addWayToRules(place) {
   return ({ rules }) => {
     putText(words, rules.length === 0 ? "This is off: nobody is limited." : `This is on: there ${rules.length === 1 ? "is 1 rule" : `are ${rules.length} rules`}.`);
   };
+}
+
+// The same for teams, which nobody would look for otherwise who wants to keep a backend to some.
+function addWayToTeams(place) {
+  const part = addPart(place, "For some people only", "A backend that only some may use belongs to a team.");
+  added(part, "p", "Make a team for their group, and add the backend for it. Nobody else sees the backend or gets its key.", "seen");
+  added(part, "a", "Show the teams", "button").href = "#teams";
+}
+
+// Who may use a shared backend, one sentence for each reason, as `allowed!` in the service
+// decides it.
+function whoMayInWords(backend, { rules, teams, groups, users }) {
+  const names = ({ backends }) => backends.includes(backend.id);
+  const inWords = (some) => inARow(some.map((rule) => whomInWords(rule, users)));
+  const everybody = rules.find(({ group, user }) => group === null && user === null);
+  const ofGroups = rules.filter(({ group }) => group !== null);
+  const own = rules.filter(({ user }) => user !== null);
+  const [named, notNamed] = [ofGroups.filter(names), ofGroups.filter((rule) => !names(rule))];
+  const [ownNamed, ownNot] = [own.filter(names), own.filter((rule) => !names(rule))];
+
+  const team = teams.find(({ id }) => id === backend.team_id);
+  const said = [team ? `The members of the team ${team.name}: ${groupWithPeople(team.oidc_group, groups)}.` : "Everybody who may sign in."];
+  if (everybody && names(everybody)) said.push("The rule for everybody names it.");
+  else if (everybody) {
+    const only = [...named, ...ownNamed];
+    said.push(
+      only.length === 0
+        ? "Of them nobody at the moment: there is a rule for everybody, and no rule names it."
+        : `Of them only ${inWords(only)}: there is a rule for everybody, and only the rules for these name it.`,
+    );
+  } else if (notNamed.length > 0) {
+    const but = [named.length > 0 && `are also in ${inWords(named)}`, ownNamed.length > 0 && "have a rule of their own that does"].filter(Boolean).join(" or ");
+    said.push(`Not ${inWords(notNamed)}${but ? `, unless they ${but}` : ""}: their rules do not name it.`);
+  } else if (ownNot.length === 0) said.push(rules.length === 0 ? "No rule limits it further." : "No rule keeps it from them.");
+  // Whom no rule but their own lets have it need not be told of.
+  if (ownNot.length > 0 && !(everybody && !names(everybody) && named.length === 0)) {
+    said.push(`Not ${inWords(ownNot)}, who ${ownNot.length === 1 ? "has a rule" : "have rules"} of their own that ${ownNot.length === 1 ? "does" : "do"} not name it.`);
+  }
+  return said;
+}
+
+// In the row of a backend: what rules mean for it, if there are any, and the way to the rest.
+function addWayToWhoMay({ words, actions }, backend, found) {
+  if (found.rules.length > 0) added(words, "p", `Who may use it: ${whoMayInWords(backend, found).join(" ")}`, "seen");
+  const link = added(actions, "a", "Who may use it", "button");
+  link.href = `#who=${encodeURIComponent(backend.id)}`;
+  link.ariaLabel = `Who may use ${backend.name}`;
+  link.dataset.key = `who:${backend.id}`;
+}
+
+function showWhoMay(id) {
+  const draw = (place, first) => {
+    const backend = first.shared.find((one) => one.id === id);
+    if (!backend) {
+      added(place, "p", "There is no such backend.", "gone");
+      added(place, "a", "Show the backends", "button primary").href = "#backends";
+      return () => {};
+    }
+    entitle(`Who may use ${backend.name}`);
+    const now = addPart(place, "Who may use it", "In Claude Code, from the next terminal on.");
+    const showNow = addArea(now, (area, said) => {
+      area.className = "fields";
+      area.id = "who-may";
+      for (const text of said) added(area, "p", text);
+    });
+    const team = first.teams.find((one) => one.id === backend.team_id);
+    const ofTeam = addPart(place, team ? "Its team" : "For some people only", [
+      team ? "Whoever is in the team's group can use it. Nobody else sees it or gets its key." : "A backend that only some may use belongs to a team. Nobody else sees it or gets its key.",
+      !team && "One for everybody cannot be given to a team. Add it again there, and remove this one.",
+    ].filter(Boolean));
+    const link = added(ofTeam, "a", team ? "Change the team" : "Show the teams", "button");
+    link.href = team ? `#team=${encodeURIComponent(team.id)}` : "#teams";
+    if (team) link.ariaLabel = `Change the team ${team.name}`;
+    const ofRules = addPart(place, "Rules", [
+      "A rule says what people may use, not who may use a backend. So a rule that names this one keeps it from nobody.",
+      "To leave it to some groups, make a rule for everybody that does not name it, and one for each of these groups that does.",
+    ]);
+    const all = added(ofRules, "a", "Open the rule for everybody", "button wraps");
+    all.href = "#backend-rule=everybody";
+    const form = added(ofRules, "form", "", "fields");
+    const group = addGroupChoice(form);
+    addWhoseGroups(form);
+    added(form, "button", "Open the rule for this group", "wraps");
+    form.addEventListener("submit", (event) => {
+      event.preventDefault();
+      go(`#backend-rule=${encodeURIComponent(`group=${encodeURIComponent(group.value())}`)}`);
+    });
+    return (found) => {
+      showNow(whoMayInWords(backend, found));
+      group.show(found.groups);
+    };
+  };
+  return showView("Who may use a backend", "#backends", loadBackendRules, draw);
 }
 
 function addNotPrevented(place) {
@@ -127,19 +221,12 @@ function showBackendRules() {
     ]);
     // Not drawn anew, or what is typed would be lost.
     const form = added(ofGroup, "form", "", "fields");
-    const label = added(form, "label", "", "field");
-    added(label, "span", "Group", "title");
-    const group = element("group").content.firstElementChild.cloneNode();
-    const hint = "Exactly as the sign-in provider writes it. Those that users have are suggested.";
-    Object.assign(group, { required: true, spellcheck: false, pattern: ".*\\S.*", title: "Not only spaces", ariaDescription: hint });
-    label.append(group);
-    added(form, "p", hint, "hint");
-    const suggestions = added(form, "datalist", "");
-    suggestions.id = "known-groups";
+    const group = addGroupChoice(form);
+    addWhoseGroups(form);
     added(form, "button", "Make a rule").ariaLabel = "Make a rule for this group";
     form.addEventListener("submit", (event) => {
       event.preventDefault();
-      goTo(`group=${encodeURIComponent(group.value)}`);
+      goTo(`group=${encodeURIComponent(group.value())}`);
     });
     const ofUser = addPart(place, "For one user", "Instead of all other rules, for an exception.");
     const showUsers = addArea(ofUser, (area, users) => {
@@ -153,13 +240,11 @@ function showBackendRules() {
       make.ariaLabel = "Make a rule for this user";
     });
     addNotPrevented(place);
-    return ({ rules, shared, users, known_groups }) => {
+    return ({ rules, shared, users, groups }) => {
       showRows(rules, shared, users);
       showOfAll(rules.some((rule) => whomOf(rule) === "everybody"));
       showUsers(users.filter(({ id }) => !rules.some(({ user }) => user === id)));
-      suggestions.replaceChildren();
-      const has = new Set(rules.map((rule) => rule.group));
-      for (const known of known_groups) if (!has.has(known)) added(suggestions, "option", "").value = known;
+      group.show(groups);
     };
   };
   return showView("Only these backends", "#backends", loadBackendRules, draw);
@@ -220,7 +305,7 @@ function showBackendRule(id) {
         "As long as a rule names a team's backend, only an administrator can change more than its name.",
         given.user !== null && "It takes the place of all other rules for this user, also of stricter ones that are made later.",
         whom === "everybody" && "It is for administrators too, so also for you.",
-        isStrange && "Nobody had this group when they last signed in. Look whether it is written as the provider writes it.",
+        isStrange && STRANGE_GROUP,
       ].filter(Boolean));
       list.role = "group";
       list.ariaLabel = "Allowed backends";

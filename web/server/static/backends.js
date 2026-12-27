@@ -120,8 +120,9 @@ function placesOf({ teams, isAdmin }, isForAdmins) {
 const isIn = ({ more }, { scope, team_id }) => more.scope === scope && (more.team_id ?? null) === team_id;
 
 // Draws the lists, and returns what shows them as they are later. `aboutRules` says what a
-// backend and all that was found mean for whoever a rule is for.
-function addBackends(place, isForAdmins, askFor, changeFor, aboutRules = isNamed) {
+// backend and all that was found mean for whoever a rule is for. `addWay` adds to a row who may
+// use the backend.
+function addBackends(place, isForAdmins, askFor, changeFor, aboutRules = isNamed, addWay = () => {}) {
   added(
     place,
     "p",
@@ -136,7 +137,7 @@ function addBackends(place, isForAdmins, askFor, changeFor, aboutRules = isNamed
       const backends = found.backends.filter((backend) => isIn(where, backend));
       if (backends.length === 0) added(part, "p", where.none, "none");
       const rows = added(part, "ul", "", "rows");
-      for (const backend of backends) addBackendRow(rows, backend, where, askFor, changeFor, aboutRules(backend, found));
+      for (const backend of backends) addWay(addBackendRow(rows, backend, where, askFor, changeFor, aboutRules(backend, found), isForAdmins), backend, found);
       const link = added(part, "a", "Add a backend", "button");
       link.href = `#new-backend=${where.key}`;
       link.ariaLabel = `Add a backend ${where.whom}`;
@@ -150,7 +151,8 @@ function addBackends(place, isForAdmins, askFor, changeFor, aboutRules = isNamed
   });
 }
 
-function addBackendRow(rows, backend, where, askFor, changeFor, ofRules) {
+// Gives the places for words and for buttons.
+function addBackendRow(rows, backend, where, askFor, changeFor, ofRules, isForAdmins) {
   const { id, name, can_use, is_allowed, can_manage } = backend;
   const row = added(rows, "li", "", "row");
   const words = added(row, "div", "");
@@ -158,11 +160,12 @@ function addBackendRow(rows, backend, where, askFor, changeFor, ofRules) {
   added(words, "p", `${backendInWords(backend)} ${howItSignsIn(backend)}`, "seen");
   const warnings = warningsOf(backend);
   if (warnings) added(words, "p", warnings, "why");
-  if (!is_allowed) added(words, "p", NOT_ALLOWED, "seen");
+  // The service says so of whoever asks, which for admins says nothing of the others.
+  if (!is_allowed && !isForAdmins) added(words, "p", NOT_ALLOWED, "seen");
   else if (!can_use) added(words, "p", "You cannot use it yourself at the moment.", "seen");
   if (!can_manage) {
     added(words, "p", "Only an administrator can change it.", "seen");
-    return;
+    return { words, actions: row };
   }
   const actions = added(row, "div", "", "actions");
   const link = added(actions, "a", "Change", "button");
@@ -173,6 +176,7 @@ function addBackendRow(rows, backend, where, askFor, changeFor, ofRules) {
     removeBackend(backend, where, askFor, changeFor, ofRules),
   );
   remove.ariaLabel = `Remove ${name}`;
+  return { words, actions };
 }
 
 const MEANWHILE = "it was changed meanwhile, in another window, by an earlier try or by somebody else";
