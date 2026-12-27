@@ -926,7 +926,7 @@ impl Gate {
     /// Stops a rollback. A token may stop the tasks that it has begun (`stop_task` in
     /// `API2/Tasks.pm`). It is a call of the gate's own, so nobody can ask for another task
     /// to be stopped.
-    async fn stop(self, at: usize, vmid: u32, task: String, begun: Instant, wait: Duration) {
+    pub async fn stop(self, at: usize, vmid: u32, task: String, begun: Instant, wait: Duration) {
         let node = &self.rules.node;
         if !is_rollback_of(&task, node, vmid, &self.to.token) {
             return eprintln!("not stopped: it is not the task of this rollback");

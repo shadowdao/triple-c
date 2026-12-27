@@ -4,7 +4,7 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::body::Body;
 use axum::http::{Response, StatusCode};
@@ -610,6 +610,13 @@ async fn a_rollback_can_be_cut_off() {
     let task = stops[0].strip_prefix("DELETE ").unwrap().trim();
     refused(&fake, &gate, "DELETE", task, "").await;
     refused(&fake, &gate, "DELETE", &task.replace(':', "%3A"), "").await;
+    // Nor does the gate stop one of another VM, if Proxmox should name that.
+    let task = task.rsplit('/').next().unwrap().replace(":7200:", ":7201:");
+    let before = fake.calls().len();
+    let stop = gate.clone();
+    stop.stop(3, 7200, task, Instant::now(), Duration::ZERO)
+        .await;
+    assert_eq!(fake.calls().len(), before);
 }
 
 /// Only the service's own, never with memory, and `force` only for one that Proxmox
