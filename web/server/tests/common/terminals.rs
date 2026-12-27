@@ -139,6 +139,8 @@ pub struct Tmux {
     pub answers: BTreeMap<String, String>,
     /// Whether the hooks there must not write what Claude says.
     pub is_quiet: bool,
+    /// Whether they may write whole answers.
+    pub keeps_answers: bool,
     /// How asking for that ends, if not well, and what it prints instead.
     pub look: Option<(i64, String)>,
     /// What putting a message into a prompt prints, and how it ends, if it does not work.
@@ -340,8 +342,9 @@ impl Fake {
             }
             ["timeout", "-k", "1", "6", "sh", "-c", script, "triple-c-look", messages, _] => {
                 match messages {
-                    "on" => tmux.is_quiet = false,
-                    "off" => tmux.is_quiet = true,
+                    "aloud" => (tmux.is_quiet, tmux.keeps_answers) = (false, true),
+                    "on" => (tmux.is_quiet, tmux.keeps_answers) = (false, false),
+                    "off" => (tmux.is_quiet, tmux.keeps_answers) = (true, false),
                     "as before" => {}
                     _ => panic!("{messages}"),
                 }

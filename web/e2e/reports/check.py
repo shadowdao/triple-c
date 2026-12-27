@@ -152,6 +152,12 @@ def main():
         expect(f"{number} is ready", number, status="idle", how="there", name=f"name {number}")
     expect("one with its things elsewhere is not found", 10, how="elsewhere")
 
+    # Until a look has said that answers may be read aloud, none is kept. The first hook has
+    # made the folder in which that is noted.
+    say(1, "DO:code")
+    expect("it is done before anybody may hear it", 1, status="idle", event="Stop", message=api.CODE.strip())
+    is_true("so there is no whole answer", answer(1) is None and list(REPORTS.glob("*.said")) == [])
+    look("aloud")
     say(1, "DO:code")
     expect("it is done, and says what", 1, status="idle", event="Stop", message=api.CODE.strip())
     is_true("a hook of the user's own runs too", (HERE / "own").exists())
@@ -219,15 +225,17 @@ def main():
     # Messages are turned off while it is open.
     look("off")
     is_true("no answer is left", list(REPORTS.glob("*.said")) == [])
-    written = "".join(one.read_text() for one in REPORTS.iterdir() if one.name != "off")
+    written = "".join(one.read_text() for one in REPORTS.iterdir() if one.name not in ("off", "aloud"))
     is_true("what was written before is gone", "message" in written and "links checked" not in written)
     is_true("and the reports are only the user's", all(one.stat().st_mode & 0o777 == 0o600 for one in REPORTS.iterdir()))
     say(3, "hello")
     expect("what says nothing any more is still done", 3, status="idle", event="Stop", message="")
     is_true("and nothing is written down", json.loads((REPORTS / terminal(3)).read_text())["message"] == "")
     look("on")
+    is_true("no answer is asked for", not (REPORTS / "aloud").exists())
     say(3, "hello")
     expect("until it may again", 3, status="idle", event="Stop", message="All links checked, 3 fixed.")
+    is_true("but no whole answer is kept", list(REPORTS.glob("*.said")) == [])
 
     # Somebody else has made the folder: nobody writes there, and all else is told.
     others = Path(f"{REPORTS}-of-others")

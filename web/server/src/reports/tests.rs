@@ -1686,6 +1686,8 @@ fn the_answer_is_there_after_the_turn() {
     let folder = Folder::new();
     let d = &folder.0;
     let terminal = TerminalId(Uuid::new_v4());
+    // As a look leaves it where answers may be read aloud.
+    std::fs::write(d.join("aloud"), "").unwrap();
     // On a busy machine it gives up after a second.
     let until = |input: &str, is_so: &dyn Fn(&Value) -> bool| {
         let ran = (0..60).any(|_| is_so(&run_hook(d, terminal, true, input).2));
@@ -1714,7 +1716,52 @@ fn the_answer_is_there_after_the_turn() {
     until("no JSON", &Value::is_null);
     assert_eq!(said(d, terminal), None);
     // Nothing else is left there.
-    assert_eq!(std::fs::read_dir(d).unwrap().count(), 0);
+    assert_eq!(std::fs::read_dir(d).unwrap().count(), 1);
+}
+
+/// As at a system whose owner must not have answers read, or that no look has reached yet.
+#[test]
+fn where_nothing_may_be_read_aloud_no_answer_is_kept() {
+    if !Path::new("/usr/bin/jq").exists() {
+        return;
+    }
+    let folder = Folder::new();
+    let reports = folder.0.join("reports");
+    Folder::only_for_us(&reports);
+    let (terminal, mark) = (id(1), reports.join("aloud"));
+    let left = |input: &str| {
+        let mut each = (0..60).map(|_| run_hook(&reports, terminal, true, input).2);
+        each.find(|left| !left.is_null()).unwrap()
+    };
+    // The overview shows how it begins all the same.
+    assert_eq!(left(&stop("One."))["message"], "One.");
+    assert_eq!(said(&reports, terminal), None);
+    for (messages, is_kept) in [
+        ("as before", false),
+        ("aloud", true),
+        ("as before", true),
+        ("on", false),
+        ("aloud", true),
+        ("off", false),
+    ] {
+        look_in(&folder, "exit 1", messages, "{}\n");
+        assert_eq!(mark.exists(), is_kept, "{messages}");
+        // What was there is gone at once, and not only with the next answer.
+        assert_eq!(
+            said(&reports, terminal).is_some(),
+            is_kept && messages != "aloud"
+        );
+        left(&stop("Two."));
+        assert_eq!(said(&reports, terminal).is_some(), is_kept, "{messages}");
+    }
+    // Something else in the place of the mark.
+    std::fs::remove_file(reports.join("off")).unwrap();
+    let elsewhere = folder.0.join("elsewhere");
+    std::fs::write(&elsewhere, "mine").unwrap();
+    std::os::unix::fs::symlink(&elsewhere, &mark).unwrap();
+    look_in(&folder, "exit 1", "aloud", "{}\n");
+    assert!(std::fs::symlink_metadata(&mark).unwrap().is_file());
+    assert_eq!(std::fs::read_to_string(&elsewhere).unwrap(), "mine");
 }
 
 #[test]
@@ -1744,7 +1791,12 @@ fn off_leaves_no_answer() {
         assert!(!file.exists(), "{input}: {is_opened_after}");
     }
     // And at the next look, though its terminal is there.
-    for (messages, is_there) in [("on", true), ("as before", true), ("off", false)] {
+    for (messages, is_there) in [
+        ("aloud", true),
+        ("as before", true),
+        ("on", false),
+        ("off", false),
+    ] {
         std::fs::write(&file, "SECRET").unwrap();
         let (said, _) = look_in(&folder, "exit 1", messages, "{}\n");
         assert!(!said.unwrap().contains("SECRET"), "{messages}");
@@ -1762,10 +1814,15 @@ fn an_ended_terminal_leaves_no_answer() {
     for n in [1, 3] {
         std::fs::write(of(n), "SECRET").unwrap();
     }
-    look_in(&folder, "exit 1", "on", "{}\n");
+    look_in(&folder, "exit 1", "aloud", "{}\n");
     assert!(of(1).exists() && !of(3).exists());
     // tmux says that the first is gone too.
-    look_in(&folder, "echo no server running on x; exit 1", "on", "{}\n");
+    look_in(
+        &folder,
+        "echo no server running on x; exit 1",
+        "aloud",
+        "{}\n",
+    );
     assert!(!of(1).exists());
 }
 
@@ -1780,6 +1837,7 @@ fn a_link_is_not_followed_and_a_full_memory_does_not_harm_the_report() {
     std::fs::write(&elsewhere, "mine").unwrap();
     let d = folder.0.join("reports");
     Folder::only_for_us(&d);
+    std::fs::write(d.join("aloud"), "").unwrap();
     let file = d.join(format!("{}.said", terminal.0));
     let left = |input: &str, bin: Option<&Path>| {
         let mut each = (0..60).map(|_| run_hook_with(&d, terminal, true, input, bin).2);
@@ -1798,7 +1856,7 @@ fn a_link_is_not_followed_and_a_full_memory_does_not_harm_the_report() {
     let left = left(&stop("Two."), Some(&folder.0.join("bin")));
     assert_eq!(left["message"], "Two.");
     assert_eq!(said(&d, terminal), None);
-    assert_eq!(std::fs::read_dir(&d).unwrap().count(), 1);
+    assert_eq!(std::fs::read_dir(&d).unwrap().count(), 2);
 }
 
 /// What the service runs to get it.
@@ -1824,6 +1882,8 @@ fn the_answer_is_read_only_where_it_belongs() {
     let none = (4, String::new());
     assert_eq!(read(), none);
     std::fs::write(&file, "One.\n").unwrap();
+    assert_eq!(read(), none);
+    std::fs::write(d.join("aloud"), "").unwrap();
     assert_eq!(read(), (0, "One.\n".into()));
     std::fs::write(&file, "x".repeat(70_000)).unwrap();
     assert_eq!(read(), (0, "x".repeat(60_000)));

@@ -35,6 +35,7 @@ use crate::auth::terminal;
 use crate::settings;
 use crate::systems::SystemId;
 use crate::terminals::{self, TerminalId, MAX_NAME, MOST_PER_SYSTEM};
+use crate::voice;
 use crate::AppState;
 use look::{Answer, Event, Hook, Look, Process};
 pub use news::{Batch, Front, Item, Kind, Seen};
@@ -370,8 +371,8 @@ pub fn add_hooks(settings: &mut Map<String, Value>, terminal: TerminalId, with_m
 }
 
 /// What Claude answered last in this terminal: the first [`ANSWER_READ`] characters, or `None`
-/// if there is nothing, or the hooks must not write it. It is asked for when somebody wants
-/// it, and never kept.
+/// if there is nothing, or the hooks must not write it, or did not know yet that they may.
+/// It is asked for when somebody wants it, and never kept.
 pub async fn answer(
     agent: &AgentClient,
     terminal: TerminalId,
@@ -1065,9 +1066,16 @@ async fn look_at(state: AppState, one: Connected) -> (Result<(Look, bool), Agent
         Some(showing.ok()?.contains(&one.system))
     };
     let messages = showing().await;
+    let rule = voice::rule_of(&state.pool, one.owner).await.ok();
+    let kept = match (messages, rule) {
+        (Some(false), _) => Some(look::Kept::Nothing),
+        (Some(true), Some(rule)) if rule.reading => Some(look::Kept::Answer),
+        (Some(true), Some(_)) => Some(look::Kept::Beginning),
+        _ => None,
+    };
     let hung = state.reports.hung(one.system);
     let (began, asked) = (Instant::now(), Utc::now());
-    let look = look::take(&agent, messages, &hung);
+    let look = look::take(&agent, kept, &hung);
     let look = tokio::time::timeout(state.report_timing.look, look).await;
     let took = began.elapsed();
     let look = match look.unwrap_or(Err(AgentError::TimedOut)) {

@@ -16,9 +16,10 @@
 # A terminal that is in none of these lines has ended. So whatever keeps this from
 # finding that out makes it a "Q" or an "L", or the whole script fail.
 #
-# $1 is "off" if the hooks must not write what Claude says, "on" if they may, and
-# anything else changes nothing. "off" also takes out what they have written, and
-# deletes what that cannot be taken out of.
+# $1 is "off" if the hooks must not write what Claude says, "on" if they may write how
+# it begins, "aloud" if they may also write the whole last answer, and anything else
+# changes nothing. "off" also takes out what they have written, and deletes what that
+# cannot be taken out of; "on" deletes the whole answers.
 #
 # $2 are the terminals whose tmux hung before, which are asked after all others,
 # in this order: or two of them would keep the rest from ever being asked.
@@ -30,6 +31,11 @@ exec 2> /dev/null
 export LC_ALL=C.UTF-8
 # Under a name of its own: "set" below takes the arguments.
 messages=$1
+aloud=
+case $messages in
+aloud) messages=on aloud=yes ;;
+on | off) aloud=no ;;
+esac
 hung=$2
 user=$(id -u) && [ -n "$user" ] || exit 1
 sockets=${TMUX_TMPDIR:-/tmp}/tmux-$user
@@ -64,6 +70,17 @@ fi
 case $has_reports$messages in
 yesoff) [ -f ./off ] && [ ! -L ./off ] || { drop ./off; (umask 077 && : > ./off); } ;;
 yeson) rm -f ./off ;;
+esac
+# This one is there if they may, and not if they must not: until a look has said so,
+# nobody writes a whole answer.
+case $has_reports$aloud in
+yesyes) [ -f ./aloud ] && [ ! -L ./aloud ] || { drop ./aloud; (umask 077 && : > ./aloud); } ;;
+yesno)
+    drop ./aloud
+    for file in ./*.said; do
+        drop "$file"
+    done
+    ;;
 esac
 
 # How the process is: "gone", "elsewhere" if its Claude Code keeps its things in
@@ -155,7 +172,9 @@ if [ -n "$has_reports" ]; then
     find . -mindepth 1 -maxdepth 1 -type f -name '.*' -mmin +1 -delete
     for file in ./*; do
         id=${file#./}
-        [ "$id" != off ] || continue
+        case $id in
+        off | aloud) continue ;;
+        esac
         # With the whole of its last answer, which no line here tells.
         id=${id%.said}
         # One with a socket may have been opened since.
@@ -177,9 +196,6 @@ if [ "$has_reports$messages" = yesoff ]; then
     # message where nobody finds it.
     for file in ./*; do
         [ "$file" != ./off ] || continue
-        case $file in
-        *.said) drop "$file" && continue ;;
-        esac
         [ -f "$file" ] && [ ! -L "$file" ] || { drop "$file"; continue; }
         # As the hook writes them.
         grep -qsvx '{"v":1,"event":"[A-Za-z]*","at":[0-9]*,"kind":\(null\|"[a-z_]*"\),"message":\(null\|""\)}' "$file" || continue

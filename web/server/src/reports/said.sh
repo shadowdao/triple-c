@@ -8,8 +8,8 @@ case "$(pwd -P) $(stat -c '%u %a' .)" in
 "$reports $(id -u) "*00) ;;
 *) exit 4 ;;
 esac
-# Messages were turned off, and no hook has run since.
-[ ! -e ./off ] || exit 4
+# Messages were turned off, or reading aloud, and no hook has run since.
+[ ! -e ./off ] && [ -e ./aloud ] || exit 4
 file=./$1.said
 [ -f "$file" ] && [ ! -L "$file" ] || exit 4
 exec head -c 60000 "$file"
