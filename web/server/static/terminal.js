@@ -176,10 +176,10 @@ function attach(mine) {
 }
 
 // tmux drops what a program prints as ESC ] and the like. The characters U+0080 to U+009F
-// it passes on as text, also from a file, and xterm.js takes them for the same sequences: a
-// text could then ask for a page, switch modes or type something: xterm.js answers some. The second
-// byte of each becomes a NUL, which xterm.js leaves out together with the first. So nothing
-// has to wait for the next piece, and the bytes that are confirmed stay those that came.
+// it passes on as text, also from a file, and xterm.js takes them for the same sequences. A
+// text could then ask for a page, switch modes, or have xterm.js answer as if somebody had
+// typed. The second byte of each becomes a NUL, which xterm.js leaves out together with the
+// first. So nothing has to wait for the next piece, and as many bytes are confirmed as came.
 function dropControls(mine, output) {
   output.forEach((byte, at) => {
     if (mine.isHalf && byte >= 0x80 && byte < 0xa0) output[at] = 0;
