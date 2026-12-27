@@ -1568,6 +1568,7 @@ fn hooks_come_beside_those_that_are_there() {
         assert!(command.contains(&id(5).0.to_string()));
         assert!(command.ends_with("exit 0"));
         assert!(!command.contains("TERMINAL") && !command.contains("LENGTH"));
+        assert!(!command.contains("ANSWER"));
     }
     // It must not turn off what others have set, nor turn on what they turned off.
     for name in ["disableAllHooks", "allowManagedHooksOnly"] {
@@ -1665,6 +1666,181 @@ fn a_hook_prints_nothing_and_always_ends_well() {
     // Turned off since the terminal was opened.
     std::fs::write(folder.0.join("off"), "").unwrap();
     assert_eq!(left(true, &long)["message"], "");
+}
+
+/// What a hook has left of the whole answer.
+fn said(d: &Path, terminal: TerminalId) -> Option<String> {
+    std::fs::read_to_string(d.join(format!("{}.said", terminal.0))).ok()
+}
+
+/// What Claude Code tells a hook at the end of a turn with this answer.
+fn stop(answer: &str) -> String {
+    json!({ "hook_event_name": "Stop", "last_assistant_message": answer }).to_string()
+}
+
+#[test]
+fn the_answer_is_there_after_the_turn() {
+    if !Path::new("/usr/bin/jq").exists() {
+        return;
+    }
+    let folder = Folder::new();
+    let d = &folder.0;
+    let terminal = TerminalId(Uuid::new_v4());
+    // On a busy machine it gives up after a second.
+    let until = |input: &str, is_so: &dyn Fn(&Value) -> bool| {
+        let ran = (0..60).any(|_| is_so(&run_hook(d, terminal, true, input).2));
+        assert!(ran, "{input:.60}");
+    };
+    let is = |event: &'static str| move |left: &Value| left["event"] == event;
+    let long = format!("{{\"v\":1}}\n\"é\" \\n\u{1b}\n\n{}", "é".repeat(20_000));
+    until(&stop(&long), &is("Stop"));
+    let expected: String = long.chars().take(15_000).collect();
+    assert_eq!(said(d, terminal), Some(expected + "\n"));
+    let file = std::fs::metadata(d.join(format!("{}.said", terminal.0))).unwrap();
+    let mode = std::os::unix::fs::PermissionsExt::mode(&file.permissions());
+    assert_eq!(mode & 0o777, 0o600);
+
+    // Whoever listens goes on with it while Claude does something else.
+    until(&stop("One."), &is("Stop"));
+    for event in ["UserPromptSubmit", "StopFailure", "Interrupt"] {
+        let input = json!({ "hook_event_name": event, "last_assistant_message": "Two." });
+        until(&input.to_string(), &is(event));
+        assert_eq!(said(d, terminal).as_deref(), Some("One.\n"), "{event}");
+    }
+    // A turn without an answer has none, and not the one before.
+    until(r#"{"hook_event_name":"Stop"}"#, &is("Stop"));
+    assert_eq!(said(d, terminal), None);
+    until(&stop("One."), &is("Stop"));
+    until("no JSON", &Value::is_null);
+    assert_eq!(said(d, terminal), None);
+    // Nothing else is left there.
+    assert_eq!(std::fs::read_dir(d).unwrap().count(), 0);
+}
+
+#[test]
+fn off_leaves_no_answer() {
+    if !Path::new("/usr/bin/jq").exists() {
+        return;
+    }
+    let terminal = id(1);
+    let folder = Folder::new();
+    let reports = folder.0.join("reports");
+    Folder::only_for_us(&reports);
+    let file = reports.join(format!("{}.said", terminal.0));
+    let prompt = r#"{"hook_event_name":"UserPromptSubmit"}"#;
+    // At the next hook, whichever it is: of a terminal that was opened after that, and of
+    // one from before.
+    for (input, is_opened_after) in [
+        (&*stop("SECRET"), true),
+        (prompt, true),
+        (&*stop("SECRET"), false),
+        (prompt, false),
+    ] {
+        std::fs::write(&file, "SECRET").unwrap();
+        if !is_opened_after {
+            std::fs::write(reports.join("off"), "").unwrap();
+        }
+        run_hook(&reports, terminal, !is_opened_after, input);
+        assert!(!file.exists(), "{input}: {is_opened_after}");
+    }
+    // And at the next look, though its terminal is there.
+    for (messages, is_there) in [("on", true), ("as before", true), ("off", false)] {
+        std::fs::write(&file, "SECRET").unwrap();
+        let (said, _) = look_in(&folder, "exit 1", messages, "{}\n");
+        assert!(!said.unwrap().contains("SECRET"), "{messages}");
+        assert_eq!(file.exists(), is_there, "{messages}");
+    }
+}
+
+#[test]
+fn an_ended_terminal_leaves_no_answer() {
+    let folder = Folder::new();
+    let reports = folder.0.join("reports");
+    Folder::only_for_us(&reports);
+    let of = |n| reports.join(format!("{}.said", id(n).0));
+    // The third has no socket any more.
+    for n in [1, 3] {
+        std::fs::write(of(n), "SECRET").unwrap();
+    }
+    look_in(&folder, "exit 1", "on", "{}\n");
+    assert!(of(1).exists() && !of(3).exists());
+    // tmux says that the first is gone too.
+    look_in(&folder, "echo no server running on x; exit 1", "on", "{}\n");
+    assert!(!of(1).exists());
+}
+
+#[test]
+fn a_link_is_not_followed_and_a_full_memory_does_not_harm_the_report() {
+    if !Path::new("/usr/bin/jq").exists() {
+        return;
+    }
+    let folder = Folder::new();
+    let terminal = TerminalId(Uuid::new_v4());
+    let elsewhere = folder.0.join("elsewhere");
+    std::fs::write(&elsewhere, "mine").unwrap();
+    let d = folder.0.join("reports");
+    Folder::only_for_us(&d);
+    let file = d.join(format!("{}.said", terminal.0));
+    let left = |input: &str, bin: Option<&Path>| {
+        let mut each = (0..60).map(|_| run_hook_with(&d, terminal, true, input, bin).2);
+        each.find(|left| !left.is_null()).unwrap()
+    };
+    std::os::unix::fs::symlink(&elsewhere, &file).unwrap();
+    assert_eq!(left(&stop("One."), None)["message"], "One.");
+    assert_eq!(std::fs::read_to_string(&elsewhere).unwrap(), "mine");
+    assert!(!std::fs::symlink_metadata(&file).unwrap().is_symlink());
+    assert_eq!(said(&d, terminal).as_deref(), Some("One.\n"));
+    // `sed` writes both, and has no room for the second.
+    folder.program(
+        "sed",
+        "[ \"$1\" = 1q ] && exec /usr/bin/sed 1q; echo half; exit 4",
+    );
+    let left = left(&stop("Two."), Some(&folder.0.join("bin")));
+    assert_eq!(left["message"], "Two.");
+    assert_eq!(said(&d, terminal), None);
+    assert_eq!(std::fs::read_dir(&d).unwrap().count(), 1);
+}
+
+/// What the service runs to get it.
+#[test]
+fn the_answer_is_read_only_where_it_belongs() {
+    let folder = Folder::new();
+    let d = folder.0.join("reports");
+    Folder::only_for_us(&d);
+    let script = include_str!("said.sh").replace(REPORTS, d.to_str().unwrap());
+    let read = || {
+        let id = id(1).0.to_string();
+        let done = Command::new("sh")
+            .args(["-c", &script, "triple-c-said", &id])
+            .output();
+        let done = done.unwrap();
+        assert_eq!(String::from_utf8_lossy(&done.stderr), "");
+        (
+            done.status.code().unwrap(),
+            String::from_utf8(done.stdout).unwrap(),
+        )
+    };
+    let file = d.join(format!("{}.said", id(1).0));
+    let none = (4, String::new());
+    assert_eq!(read(), none);
+    std::fs::write(&file, "One.\n").unwrap();
+    assert_eq!(read(), (0, "One.\n".into()));
+    std::fs::write(&file, "x".repeat(70_000)).unwrap();
+    assert_eq!(read(), (0, "x".repeat(60_000)));
+    std::fs::write(d.join("off"), "").unwrap();
+    assert_eq!(read(), none);
+    std::fs::remove_file(d.join("off")).unwrap();
+    // Something else in its place, or in that of the folder.
+    let elsewhere = folder.0.join("elsewhere");
+    std::fs::rename(&file, &elsewhere).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, &file).unwrap();
+    assert_eq!(read(), none);
+    std::fs::remove_file(&file).unwrap();
+    std::fs::rename(&elsewhere, &file).unwrap();
+    assert_eq!(read().0, 0);
+    let open = std::os::unix::fs::PermissionsExt::from_mode(0o777);
+    std::fs::set_permissions(&d, open).unwrap();
+    assert_eq!(read(), none);
 }
 
 impl World {

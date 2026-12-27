@@ -28,8 +28,9 @@ use tokio::task::JoinSet;
 use tokio::time::{interval, Instant, MissedTickBehavior};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
-use crate::agent::AgentError;
+use crate::agent::{AgentClient, AgentError, MAX_OUTPUT};
 use crate::auth::terminal;
 use crate::settings;
 use crate::systems::SystemId;
@@ -40,6 +41,11 @@ pub use news::{Batch, Front, Item, Kind};
 
 /// What a hook writes of a message: more than is shown, since some is left out.
 const MESSAGE_READ: usize = 1000;
+/// What it writes of the answer for [`answer`], in characters: each has 4 bytes at most, and
+/// a command says no more than [`crate::agent::MAX_OUTPUT`].
+const ANSWER_READ: usize = 15_000;
+/// The longest that a system may take to say it.
+const ANSWER_TAKES: Duration = Duration::from_secs(8);
 /// The most looks at once.
 pub const MOST_LOOKS: usize = 8;
 /// How many of these can be at systems of owners of whom one was slow lately, or
@@ -342,14 +348,16 @@ fn delta(duration: Duration) -> TimeDelta {
 /// Adds to the settings that `claude` is started with what tells how it is doing.
 /// Hooks that are there already stay, and so do those of the user, of a project
 /// and of an admin, which Claude Code runs besides. If `with_messages` is false,
-/// the hooks do not write what it said.
+/// the hooks do not write what it said, neither its beginning for the overview nor
+/// the whole answer, which is only for [`answer`].
 pub fn add_hooks(settings: &mut Map<String, Value>, terminal: TerminalId, with_messages: bool) {
     let length = if with_messages { MESSAGE_READ } else { 0 };
     // The ID is in the command and in no variable, since programs that Claude
     // starts inherit those, and one of them can be another Claude.
     let command = include_str!("reports/hook.sh")
         .replace("TERMINAL", &terminal.0.to_string())
-        .replace("LENGTH", &length.to_string());
+        .replace("LENGTH", &length.to_string())
+        .replace("ANSWER", &ANSWER_READ.to_string());
     let hooks = settings.entry("hooks").or_insert_with(|| json!({}));
     for event in Event::ALL {
         let hook = json!({ "type": "command", "command": command.trim_end(), "timeout": 2 });
@@ -359,6 +367,26 @@ pub fn add_hooks(settings: &mut Map<String, Value>, terminal: TerminalId, with_m
             None => hooks[event.name()] = json!([hook]),
         }
     }
+}
+
+/// What Claude answered last in this terminal: the first [`ANSWER_READ`] characters, or `None`
+/// if there is nothing, or the hooks must not write it. It is asked for when somebody wants
+/// it, and never kept.
+pub async fn answer(
+    agent: &AgentClient,
+    terminal: TerminalId,
+) -> Result<Option<Zeroizing<String>>, AgentError> {
+    let script = include_str!("reports/said.sh");
+    let command = ["sh", "-c", script, "triple-c-said", &terminal.0.to_string()].map(String::from);
+    let done =
+        terminals::run_in_background(agent, command.into(), MAX_OUTPUT, ANSWER_TAKES).await?;
+    let said = Zeroizing::new(done.stdout);
+    if done.exit_code != 0 || said.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(Zeroizing::new(
+        String::from_utf8_lossy(&said).into_owned(),
+    )))
 }
 
 /// How long after a prompt Claude Code may still say that it is idle, in ms.

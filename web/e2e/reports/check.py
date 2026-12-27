@@ -14,6 +14,7 @@ HERE = Path(__file__).parent
 REPORTS = Path("/dev/shm/triple-c-reports")
 HOOK = (HERE / "hook.sh").read_text()
 LOOK = (HERE / "look.sh").read_text()
+SAID = (HERE / "said.sh").read_text()
 EVENTS = ("UserPromptSubmit", "Stop", "StopFailure", "Interrupt")
 MOST = 30
 failures = 0
@@ -32,7 +33,8 @@ def tmux(number, *command):
 
 
 def settings(number, length=1000):
-    command = HOOK.replace("TERMINAL", terminal(number)).replace("LENGTH", str(length)).rstrip("\n")
+    command = HOOK.replace("TERMINAL", terminal(number)).replace("LENGTH", str(length))
+    command = command.replace("ANSWER", "15000").rstrip("\n")
     hooks = [{"hooks": [{"type": "command", "command": command, "timeout": 2}]}]
     return {"hooks": dict.fromkeys(EVENTS, hooks)}
 
@@ -99,6 +101,12 @@ def look(messages="as before", **more):
     return found, code
 
 
+# The whole of its last answer, or None.
+def answer(number):
+    done = run("sh", "-c", SAID, "triple-c-said", terminal(number))
+    return done.stdout if done.returncode == 0 else None
+
+
 # Waits until all that is so of the terminal.
 def expect(what, number, **wanted):
     global failures
@@ -147,6 +155,8 @@ def main():
     say(1, "DO:code")
     expect("it is done, and says what", 1, status="idle", event="Stop", message=api.CODE.strip())
     is_true("a hook of the user's own runs too", (HERE / "own").exists())
+    is_true("the whole answer is there", (answer(1) or "").strip() == api.CODE.strip())
+    is_true("which only the user reads", (REPORTS / f"{terminal(1)}.said").stat().st_mode & 0o777 == 0o600)
     is_true("only the user reads the report", (REPORTS / terminal(1)).stat().st_mode & 0o777 == 0o600)
     say(2, "DO:error:400")
     expect("it failed, without the server's words", 2, status="idle", event="StopFailure", message=None)
@@ -177,10 +187,12 @@ def main():
     expect("until it is over", 6, status="idle")
     say(7, "DO:long")
     expect("a long message is cut", 7, event="Stop", message="x" * 1000)
+    is_true("and the answer is not", (answer(7) or "").strip() == "x" * 15000)
     say(8, "/model")
     expect("a menu that somebody opened is no question", 8, status="waiting", waits="dialog open")
     say(9, "hello")
     expect("without messages there is none", 9, status="idle", event="Stop", message="")
+    is_true("nor an answer", answer(9) is None and not (REPORTS / f"{terminal(9)}.said").exists())
     say(11, "DO:slow:5")
     expect("without hooks the state is still there", 11, status="busy", event=None)
 
@@ -192,6 +204,7 @@ def main():
     tmux(1, "kill-server")
     is_true("one that ended is gone", terminal(1) not in look()[0])
     is_true("and its report too", not (REPORTS / terminal(1)).exists())
+    is_true("and its answer", not (REPORTS / f"{terminal(1)}.said").exists())
 
     # Whatever keeps tmux from answering, nothing ends by that.
     slow = HERE / "slow"
@@ -205,6 +218,7 @@ def main():
 
     # Messages are turned off while it is open.
     look("off")
+    is_true("no answer is left", list(REPORTS.glob("*.said")) == [])
     written = "".join(one.read_text() for one in REPORTS.iterdir() if one.name != "off")
     is_true("what was written before is gone", "message" in written and "links checked" not in written)
     is_true("and the reports are only the user's", all(one.stat().st_mode & 0o777 == 0o600 for one in REPORTS.iterdir()))

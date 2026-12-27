@@ -156,6 +156,8 @@ if [ -n "$has_reports" ]; then
     for file in ./*; do
         id=${file#./}
         [ "$id" != off ] || continue
+        # With the whole of its last answer, which no line here tells.
+        id=${id%.said}
         # One with a socket may have been opened since.
         case "$gone " in
         *" $id "*) ;;
@@ -175,6 +177,9 @@ if [ "$has_reports$messages" = yesoff ]; then
     # message where nobody finds it.
     for file in ./*; do
         [ "$file" != ./off ] || continue
+        case $file in
+        *.said) drop "$file" && continue ;;
+        esac
         [ -f "$file" ] && [ ! -L "$file" ] || { drop "$file"; continue; }
         # As the hook writes them.
         grep -qsvx '{"v":1,"event":"[A-Za-z]*","at":[0-9]*,"kind":\(null\|"[a-z_]*"\),"message":\(null\|""\)}' "$file" || continue
