@@ -156,7 +156,9 @@ jobs:
           done
 
           # ── Also clean up any legacy non-semver releases (e.g., build-xxx) ──
-          LEGACY_RELEASES=$(echo "$ALL_RELEASES" | jq -r '.[] | select(.tag_name | test("^v[0-9]") | not) | "\(.id) \(.tag_name)"')
+          # Not those of the web service, web-v1.2.3: its servers update themselves
+          # from them (web/release).
+          LEGACY_RELEASES=$(echo "$ALL_RELEASES" | jq -r '.[] | select(.tag_name | test("^(web-)?v[0-9]") | not) | "\(.id) \(.tag_name)"')
           LEGACY_COUNT=$(echo "$LEGACY_RELEASES" | grep -c . || true)
 
           if [ "$LEGACY_COUNT" -gt 0 ]; then

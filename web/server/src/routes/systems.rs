@@ -26,7 +26,7 @@ use crate::injection;
 use crate::jobs::{self, Finished, Job, JobKind};
 use crate::limits;
 use crate::machines::set_up::{self, Last, Repo, SetUp};
-use crate::machines::{self, leftover, Machine, Needs, Power, SystemState, Wanted};
+use crate::machines::{self, leftover, update, Machine, Needs, Power, SystemState, Wanted};
 use crate::platforms;
 use crate::reconcile::request_stop;
 use crate::secrets::{Scope, SecretView};
@@ -56,6 +56,7 @@ pub async fn show(
     // So that a page that follows one system needs no second question.
     shown["setup"] = set_up;
     shown["snapshots"] = super::snapshots::of(&state, &user, system.id).await?;
+    shown["updates"] = super::updates::of(&state, &system).await?;
     // Only one with a machine can be rebuilt.
     if !shown["platform"].is_null() {
         shown["rebuild_warning"] = machines::rebuild::WARNING.into();
@@ -764,7 +765,16 @@ pub async fn stop(
     let mut tx = begin.context("cannot stop a system")?;
     let user = authorize_change(&mut tx, &user, Access::SignedIn, None).await?;
     let system = systems::find(&mut *tx, &user, SystemId(id)).await?;
-    stop_system(&state, tx, user, system).await
+    stop_system(&state, tx, user, system, IfUpdating::Refuse).await
+}
+
+/// What an admin says who knows that updates are being installed. Anything else that is
+/// under way is waited for all the same.
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Interrupts {
+    #[serde(default)]
+    even_if_updating: bool,
 }
 
 /// As [`stop`], for an admin and anybody's system.
@@ -772,12 +782,40 @@ pub async fn stop_any(
     State(state): State<AppState>,
     admin: CurrentUser,
     Id(id): Id,
+    said: Option<ApiJson<Interrupts>>,
 ) -> Result<StatusCode, ApiError> {
     let begin = state.pool.begin().await;
     let mut tx = begin.context("cannot stop a system")?;
     let admin = authorize_change(&mut tx, &admin, Access::Admin, None).await?;
     let system = systems::find_for_admin(&mut tx, &admin, SystemId(id)).await?;
-    stop_system(&state, tx, admin, system).await
+    let said = said.map(|ApiJson(said)| said).unwrap_or_default();
+    stop_system(
+        &state,
+        tx,
+        admin,
+        system,
+        IfUpdating::by_admin(said.even_if_updating),
+    )
+    .await
+}
+
+/// What becomes of a stop or a deletion while updates are being installed.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum IfUpdating {
+    /// Its owner waits: it ends by itself, at the latest after some hours.
+    Refuse,
+    /// An admin is told that they need not wait, and what that may break.
+    Warn,
+    Interrupt,
+}
+
+impl IfUpdating {
+    fn by_admin(knows: bool) -> IfUpdating {
+        match knows {
+            true => IfUpdating::Interrupt,
+            false => IfUpdating::Warn,
+        }
+    }
 }
 
 async fn stop_system(
@@ -785,6 +823,7 @@ async fn stop_system(
     mut tx: Transaction<'static, Postgres>,
     user: CurrentUser,
     system: System,
+    if_updating: IfUpdating,
 ) -> Result<StatusCode, ApiError> {
     state.activity_limit.change(user.id, Instant::now())?;
     systems::lock(&mut tx, system.id).await?;
@@ -792,7 +831,11 @@ async fn stop_system(
     if machine.is_none_or(|machine| machine.vmid.is_none()) {
         return Err(no_machine());
     }
-    request_stop(&mut tx, &system, user.into(), json!({})).await?;
+    if if_updating == IfUpdating::Warn {
+        update::may_break(&mut tx, system.id).await?;
+    }
+    let even_if_updating = if_updating != IfUpdating::Refuse;
+    request_stop(&mut tx, &system, user.into(), json!({}), even_if_updating).await?;
     let wake = state.wake_jobs.clone();
     commit_then(tx, move || wake.notify_one())
         .await
@@ -827,7 +870,16 @@ pub async fn delete(
     let mut tx = begin.context("cannot delete a system")?;
     let user = authorize_change(&mut tx, &user, Access::SignedIn, None).await?;
     let system = systems::find(&mut *tx, &user, SystemId(id)).await?;
-    delete_system(&state, tx, user, system, named).await
+    delete_system(&state, tx, user, system, named, IfUpdating::Refuse).await
+}
+
+/// As [`Named`], and as [`Interrupts`].
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NamedByAdmin {
+    name: String,
+    #[serde(default)]
+    even_if_updating: bool,
 }
 
 /// As [`delete`], for an admin and anybody's system.
@@ -835,13 +887,16 @@ pub async fn delete_any(
     State(state): State<AppState>,
     admin: CurrentUser,
     Id(id): Id,
-    ApiJson(named): ApiJson<Named>,
+    ApiJson(said): ApiJson<NamedByAdmin>,
 ) -> Result<StatusCode, ApiError> {
     let begin = state.pool.begin().await;
     let mut tx = begin.context("cannot delete a system")?;
     let admin = authorize_change(&mut tx, &admin, Access::Admin, None).await?;
     let system = systems::find_for_admin(&mut tx, &admin, SystemId(id)).await?;
-    delete_system(&state, tx, admin, system, named).await
+    let named = Named { name: said.name };
+    check_name(&named, &system)?;
+    let if_updating = IfUpdating::by_admin(said.even_if_updating);
+    delete_system(&state, tx, admin, system, named, if_updating).await
 }
 
 async fn delete_system(
@@ -850,6 +905,7 @@ async fn delete_system(
     user: CurrentUser,
     system: System,
     named: Named,
+    if_updating: IfUpdating,
 ) -> Result<StatusCode, ApiError> {
     check_name(&named, &system)?;
     state.activity_limit.change(user.id, Instant::now())?;
@@ -857,13 +913,25 @@ async fn delete_system(
     let actor = Actor::from(user);
     let kind = JobKind::Delete;
     set_up::go_ahead(&mut tx, system.id).await?;
-    jobs::enqueue(&mut tx, system.id, kind, json!({}), actor.clone()).await?;
+    if if_updating == IfUpdating::Warn {
+        update::may_break(&mut tx, system.id).await?;
+    }
+    let wait = match if_updating {
+        IfUpdating::Refuse => None,
+        _ => update::interrupt(&mut tx, system.id, "the system is deleted").await?,
+    };
+    let job = jobs::enqueue(&mut tx, system.id, kind, json!({}), actor.clone()).await?;
+    let mut detail = json!({ "revoked": revoked });
+    if let Some(wait) = wait {
+        jobs::not_before(&mut tx, job, wait).await?;
+        detail["update_interrupted"] = true.into();
+    }
     let entry = Entry {
         actor,
         action: "delete_system",
         target: Some(system.target()),
         result: Outcome::Ok,
-        detail: json!({ "revoked": revoked }),
+        detail,
     };
     activity::record(&mut tx, entry).await?;
     let (hub, wake) = (state.hub.clone(), state.wake_jobs.clone());

@@ -13,7 +13,7 @@ use triple_c_web::jobs::JobTiming;
 use triple_c_web::machines::{leftover, MachineWork};
 use triple_c_web::{
     activity, db, hosts, jobs, log, notes, platforms, ports, push, reconcile, reports, routes,
-    serve, AppState,
+    serve, updates, AppState,
 };
 
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
@@ -79,6 +79,8 @@ async fn run() -> Result<(), String> {
     tokio::spawn(reconcile::run(state.clone(), state.stopping.clone()));
     tokio::spawn(reports::run(state.clone(), state.stopping.clone()));
     tokio::spawn(push::run(state.clone(), state.stopping.clone()));
+    tokio::spawn(updates::look::run(state.clone(), state.stopping.clone()));
+    tokio::spawn(updates::due::run(state.clone(), state.stopping.clone()));
     let app = triple_c_web::app(state.clone());
     let jobs = tokio::spawn(jobs::work(
         state.pool.clone(),

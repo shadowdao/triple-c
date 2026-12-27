@@ -23,6 +23,7 @@ use crate::serve::Peer;
 use crate::AppState;
 
 mod activity;
+mod admin_updates;
 mod agents;
 mod aws;
 mod backend_rules;
@@ -53,6 +54,8 @@ mod systems;
 mod teams;
 mod terminals;
 mod tokens;
+mod update_window;
+mod updates;
 mod users;
 mod voice;
 mod voice_services;
@@ -204,6 +207,12 @@ pub fn table() -> Vec<Route> {
             "/manage.js",
             Access::Public,
             get(page::manage_script),
+        ),
+        route(
+            Method::GET,
+            "/updates.js",
+            Access::Public,
+            get(page::updates_script),
         ),
         route(
             Method::GET,
@@ -1025,12 +1034,15 @@ pub fn table() -> Vec<Route> {
             Access::Admin,
             get(systems::list_all),
         ),
-        route(
-            Method::POST,
-            "/api/admin/systems/{id}/stop",
-            Access::Admin,
-            post(systems::stop_any),
-        ),
+        Route {
+            body_limit: JSON_BODY,
+            ..route(
+                Method::POST,
+                "/api/admin/systems/{id}/stop",
+                Access::Admin,
+                post(systems::stop_any),
+            )
+        },
         Route {
             body_limit: JSON_BODY,
             ..route(
@@ -1106,6 +1118,82 @@ pub fn table() -> Vec<Route> {
                 delete(snapshots::delete),
             )
         },
+        Route {
+            object: true,
+            is_use: false,
+            ..route(
+                Method::GET,
+                "/api/systems/{id}/updates",
+                Access::SignedIn,
+                get(updates::show),
+            )
+        },
+        Route {
+            object: true,
+            ..route(
+                Method::POST,
+                "/api/systems/{id}/update",
+                Access::SignedIn,
+                post(updates::update),
+            )
+        },
+        route(
+            Method::GET,
+            "/api/update-window",
+            Access::SignedIn,
+            get(update_window::show),
+        ),
+        Route {
+            body_limit: JSON_BODY,
+            ..route(
+                Method::PUT,
+                "/api/update-window",
+                Access::SignedIn,
+                put(update_window::choose),
+            )
+        },
+        route(
+            Method::DELETE,
+            "/api/update-window",
+            Access::SignedIn,
+            delete(update_window::remove),
+        ),
+        route(
+            Method::GET,
+            "/api/admin/updates",
+            Access::Admin,
+            get(admin_updates::list),
+        ),
+        Route {
+            body_limit: JSON_BODY,
+            ..route(
+                Method::POST,
+                "/api/admin/systems/{id}/update",
+                Access::Admin,
+                post(admin_updates::update_any),
+            )
+        },
+        Route {
+            body_limit: JSON_BODY,
+            ..route(
+                Method::PUT,
+                "/api/admin/update-windows/everybody",
+                Access::Admin,
+                put(update_window::choose_for_everybody),
+            )
+        },
+        route(
+            Method::DELETE,
+            "/api/admin/update-windows/everybody",
+            Access::Admin,
+            delete(update_window::switch_off),
+        ),
+        route(
+            Method::POST,
+            "/api/admin/platforms/{id}/updates-go-on",
+            Access::Admin,
+            post(admin_updates::go_on),
+        ),
         route(
             Method::DELETE,
             "/api/admin/systems/{id}/snapshots/{snapshot}",

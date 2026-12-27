@@ -1,0 +1,51 @@
+#!/bin/sh
+# A stand-in for the service. KIND says how it goes wrong.
+set -eu
+
+ask() { psql -X -q -A -t -v ON_ERROR_STOP=1 -d "$1" -c "$2"; }
+
+# Each version adds its table, and changes one that is there.
+bring_up_to_date() {
+  if [ "$(ask "$1" "SELECT count(*) FROM _sqlx_migrations WHERE version = '$VERSION'")" = 0 ]; then
+    ask "$1" "INSERT INTO _sqlx_migrations VALUES ('$VERSION'); ALTER TABLE notes ADD COLUMN \"$VERSION\" text DEFAULT 'new'; DELETE FROM notes WHERE id = 2"
+  fi
+  if [ "$KIND" = slow ]; then
+    sleep 15
+  fi
+  if [ "$KIND" = bad-migration ]; then
+    echo "the migration fails" >&2
+    return 1
+  fi
+}
+
+may_open() { [ -z "${TCW_GO_FILE:-}" ] || [ "$(cat "$TCW_GO_FILE" 2>/dev/null)" = "$VERSION" ]; }
+
+last_words() {
+  if may_open; then
+    ask tcw "INSERT INTO work VALUES ('$VERSION', 'the last words')"
+  fi
+  exit 0
+}
+
+case "${1:-}" in
+  --version) if [ "$KIND" = other ]; then echo 9.9.9; else echo "$VERSION"; fi ;;
+  --check) bring_up_to_date "$2" ;;
+  --health)
+    # One by one: `a && b` does not end a script if it is a that fails.
+    [ -e /tmp/listens ]
+    [ "$KIND" != sick ]
+    if [ "$KIND" = late ] && may_open; then exit 1; fi
+    ;;
+  *)
+    trap last_words TERM
+    bring_up_to_date tcw
+    touch /tmp/listens
+    while true; do
+      if may_open; then
+        ask tcw "INSERT INTO work VALUES ('$VERSION', 'job ' || (SELECT count(*) FROM jobs WHERE state = 'waiting'))"
+      fi
+      sleep 0.2 &
+      wait $! || true
+    done
+    ;;
+esac

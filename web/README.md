@@ -111,6 +111,10 @@ steps there instead. With [TLS to the proxy](#tls-with-two-certificates), first 
 `compose.tls.yml` with the new example: new versions of its HAProxy come only that way. Sessions
 survive a restart. When the service is stopped, running requests get 10 seconds to finish.
 
+**The first version with [updates of systems](#updates-of-systems) restarts no system by itself.** It asks each one once a day what is
+waiting, and downloads that. Installing begins only when somebody presses *Update now*, or once an admin has set a time under
+**Admin > Updates**. Tell people before you do: terminals and what runs in the background end then.
+
 **Behind a reverse proxy, check that `TCW_TRUSTED_PROXIES` names it** before you update from a version
 that worked without. All requests through a proxy that is not named count as those of one client, which
 can have 32 connections: with a few people the page then fails now and then, with status 503. The log
@@ -840,7 +844,8 @@ tcw "$TCW_URL/api/users"
 End the user's sessions, or block them. Blocking also ends their sessions, disconnects their systems
 and shuts down the VMs that this service made for them. Their agents get no more [notes](#shared-memory), at
 once, also on a system that runs on. Their own notes are kept, and nobody can read them in the meantime; what they published
-stays with the team. The VMs' disks are kept. Once the user is
+stays with the team. The VMs' disks are kept. **If updates are being installed in one, they are cut off**, and
+[it may not start again](#if-an-update-does-not-end) without a rebuild. Once the user is
 unblocked, those VMs stay off until the user starts them again; systems that were enrolled by hand
 connect again by themselves:
 
@@ -860,7 +865,7 @@ are refused as `forbidden`. At the end, `unset TCW_COOKIE` and sign out on the p
 
 ### The page for admins
 
-Admins have a link **Admin** at the top of the page, which leads to `/admin`. It has ten parts:
+Admins have a link **Admin** at the top of the page, which leads to `/admin`. It has eleven parts:
 
 - **Platforms**: how each is set up and used, whether Proxmox answers, what the last check found, and
   what needs a look. Platforms and their sizes are added, changed and deleted here.
@@ -874,6 +879,8 @@ Admins have a link **Admin** at the top of the page, which leads to `/admin`. It
   All notes of a team can be deleted here, which its own deletion needs.
 - **Voice**: whether the container for [dictation](#dictation) answers, with which model, who may dictate, and who may have answers [read aloud](#reading-aloud).
 - **All systems**: whose they are and what they do, with *Stop*, *Delete* and *Forget*.
+- **Updates**: what waits on [all systems](#updates-of-systems), which are too old for anything but a rebuild, and when
+  updates are installed.
 - **API tokens**: those of [programs](#api-tokens-for-programs), with who made each, what it may do, its last
   use and how long it works, which is marked when it is less than 14 days. They are made and revoked here.
 
@@ -1534,7 +1541,7 @@ as "a message was not sent to a terminal", without their text.
 the service, and in the database run
 `DROP TABLE preferences; DELETE FROM _sqlx_migrations WHERE description = 'preferences';`. Then it is lost who
 had the box open, and nothing else. No version without the box knows
-what came after it, as [dictation](#dictation), [Bedrock and snapshots](#backups): take that back first, in the order under
+what came after it, as [updates of systems](#backups), [dictation](#dictation), [Bedrock and snapshots](#backups): take that back first, in the order under
 "To go back to an older version" in [Backups](#backups).
 
 ### Dictation
@@ -1612,7 +1619,7 @@ the service asks it. For another one, switch buffering of answers off for `/api/
 the service, and in the database run
 `DROP TABLE voice_rules; ALTER TABLE preferences DROP COLUMN dictation_language; DELETE FROM _sqlx_migrations WHERE description = 'dictation';`.
 Then it is lost who may dictate and which language each has chosen, and nothing else. That works only while no later version has changed the
-database. [Bedrock and snapshots](#backups) and the box stay: the version before dictation has them.
+database: take back [updates of systems](#backups) first. [Bedrock and snapshots](#backups) and the box stay: the version before dictation has them.
 
 ### Reading aloud
 
@@ -1995,6 +2002,95 @@ service left it, or the VM is out of its reach. The service changes nothing then
 minute, and goes on by itself once that is put right. If the VM is gone from Proxmox, bring it back
 from a backup with the same number.
 
+## Updates of systems
+
+The service keeps the systems up to date that it made on a platform. One that somebody enrolled by hand is updated by its
+owner. Each running system is asked once a day what waits. **One that is off is not started for it**: the page shows what
+was known last, and when that was.
+
+| What | How it gets there |
+|---|---|
+| Ubuntu in the workspace, and Claude Code | with an update |
+| Ubuntu in the machine under it, also its kernel | with an update. Ubuntu's own daily security updates come besides. A new kernel is used after a restart |
+| Docker and containerd | with an update, last of all, and then the machine restarts |
+| The workspace image and its tools, and the template with the connector | only with a [rebuild](#rebuild-a-system), which nobody gets without asking. The page says who is behind |
+| What somebody installed without `apt`, such as with pip or npm, or in containers of their own | not at all: that is the owner's |
+
+**An update ends all terminals**, and the machine starts anew if something old would run on otherwise. Files are kept.
+It takes about two to three minutes, longer with many updates. All is downloaded before anything ends, and until then it
+can fail without any harm. Once installing has begun, nothing interrupts it, also no stop of the service, except
+[an admin who does not wait](#if-an-update-does-not-end).
+
+With a terminal goes its access to the shared memory and to [Amazon Bedrock](#backends-ollama-litellm-and-amazon-bedrock). Nothing asks AWS for more
+after that, and the terminal that is opened next has its own. What AWS gave to the old one counts for up to an hour there.
+
+**No snapshot is taken for it.** Whoever wants one presses *Snapshot first*, which is beside *Update now*.
+
+### When they are installed
+
+**Nothing is installed by itself before an admin has set a time**, under **Admin > Updates**. The page proposes every day from
+3:00 to 5:00, in the time zone of the browser. **Saving it is the switch, for all systems**: from then on they install updates in
+that time and start anew. *Switch off* there ends it again. *Update now* works in both cases.
+
+After that, each user can choose a time for all of their own systems under **Settings**, unless the admin has set that nobody can.
+What users chose is kept then, and counts again later, also if it was off meanwhile. Only an admin can switch it off.
+
+- **Somebody who works is not interrupted.** These count: Claude Code that works, waits for an answer or does not say how
+  it is doing, also without a terminal; a terminal in which something happened in the last 30 minutes, or with another
+  program in front; and a [web port](#web-ports) that was used in the last 30 minutes. **What runs in the background of a
+  shell, or in a container, is not seen, and ends.**
+- **That goes on for at most 7 days.** After that it is done at the last of the times within these days, whatever runs. The
+  page says when that is, and in the last 24 hours it also stands above the terminals. Whoever was not told of it a day before,
+  for instance because the system was off for a week, has that day first.
+- Two systems of a platform are updated at one time, and none begins in the last 20 minutes. If some had no turn, the page
+  for admins says how many: choose a longer time then. One that was started in these 20 minutes does not count.
+- **What has failed is tried again after 7 days**, or the terminals would end each night for nothing: single packages, which are
+  also tried once something new has come; the workspace; an update that failed as a whole; a restart that did not happen; and
+  a system that did not come back. **Security updates that come in these 7 days wait too**, except after single packages. The page and
+  the list for admins say so, and name the time. *Update now* does not wait. A download that failed is tried again the next time.
+- **If systems do not come back, it stops.** After 3 of one person on a platform nothing more is installed by itself in theirs
+  there, until *Update now* has worked in one of them, also if there was nothing left to install. The page for admins names them. After systems of 3 different people, with none
+  that came back in between, it stops for everybody on the platform. Look what happened, and then press *Let updates go on*.
+  What somebody has asked for themselves never counts, so nobody can stop it for others. If fewer than 3 people have systems
+  there, it stops for each of them after 3.
+
+### If an update does not end
+
+It ends by itself, whatever the system says: after 4 hours, or after 7 if it was switched off and on meanwhile. Only a backup
+or something else at Proxmox that holds the VM can make it longer, by 12 hours at most. A system that gives no sign for 10 minutes, or is
+still installing after 90, is switched off and on once at Proxmox. Then it repairs itself and goes on. If that does not
+help either, it is switched off and stays off: its owner can start it again, or [rebuild](#rebuild-a-system) it. If its VM
+is no longer in Proxmox, the update ends at once, and the system can be deleted.
+
+An admin need not wait. *Stop* and *Delete* under **Admin > All systems** ask first and then go through, and so does
+[blocking its owner](#block-a-user), **which asks nothing**. What is being installed is cut off then. Mostly the system repairs
+itself when it starts. If it does not start, only a rebuild helps, which keeps its files. With `tcw`, a stop says that you
+know:
+
+```sh
+tcw -X POST "$TCW_URL/api/admin/systems/$TCW_SYSTEM/stop" -H 'content-type: application/json' \
+  -d '{"even_if_updating": true}'
+```
+
+### What admins see
+
+Numbers, the versions of Ubuntu, the kernel, Docker and Claude Code, and whether somebody works. **Not what else is
+installed, and no names of terminals.** An admin can update a system too. If somebody works in it, that is said first, and
+takes a second yes.
+
+**All of it is as the system reports it.** Whoever has a system is root in it and can make it say anything. So this
+protects people from holes and from forgetting, and is no proof against somebody who does not want it.
+
+"Not known" is not "up to date": the system was never asked, or what it has heard of Ubuntu's packages is too old.
+
+With `tcw`, from [above](#block-a-user):
+
+```sh
+tcw "$TCW_URL/api/admin/updates"
+tcw -X POST "$TCW_URL/api/admin/systems/$TCW_SYSTEM/update" -H 'content-type: application/json' \
+  -d '{"even_if_in_use": false}'
+```
+
 ## Snapshots
 
 A snapshot keeps a system as it is at one moment, both of its disks, and its owner can go back to it: before an update,
@@ -2030,7 +2126,7 @@ many there are and since when, without their names, and can delete them. There a
 | | After going back |
 |---|---|
 | Files, installed packages, containers and volumes of Docker | of then |
-| **Security updates** | of then. The machine under the system installs its own by itself. **Install those of the system again**, with `sudo apt update && sudo apt upgrade` |
+| **Security updates** | of then. They are installed again at the next [time for updates](#updates-of-systems), or at once with *Update now* |
 | Claude's own sign-in | of then. If it has ended meanwhile, Claude asks for it again |
 | Passwords and tokens in files | of then: **what was deleted from a file since is there again** |
 | Chosen secrets, variables, access to git | of now: each new terminal gets them, and they are on no disk |
@@ -2828,7 +2924,7 @@ line get the older source and run `docker compose up -d --build`. The older imag
 it does not start on a database that the newer version has changed. What was saved since the backup is
 lost. The newer version can be started on the restored database at any time, and changes it again.
 
-**If you go back by more than one of the ways in this file**, take the newest first: "only these backends", voice services, reading aloud,
+**If you go back by more than one of the ways in this file**, take the newest first: updates of systems, "only these backends", voice services, reading aloud,
 dictation, Bedrock, snapshots, the box, web ports, shared memory, settings. The numbers of their migrations are not in that order. Each older version starts only
 once all that it does not know is taken back.
 
@@ -2840,11 +2936,16 @@ Then get the older source and run `docker compose up -d --build`. All rules are 
 a login of their own.
 
 **To go back to the version from before Bedrock**, no backup is needed, as long as no later version has changed the
-database, or what it changed is taken back, as above for "only these backends" and for [voice services, reading aloud](#reading-aloud) and [dictation](#dictation). Backends on Amazon Bedrock are lost with their keys, and systems that had one say that it is gone. Stop the
+database, or what it changed is taken back: updates of systems, with the steps below, and then as above for "only these backends" and for [voice services, reading aloud](#reading-aloud) and [dictation](#dictation). Backends on Amazon Bedrock are lost with their keys, and systems that had one say that it is gone. Stop the
 service (`docker compose stop web`), and save this as `before-bedrock.sql`:
 
 ```sql
 BEGIN;
+DO $$ BEGIN
+    IF EXISTS (SELECT FROM _sqlx_migrations WHERE version = 23)
+    THEN RAISE EXCEPTION 'take back that of updates first, with before-updates.sql';
+    END IF;
+END $$;
 DELETE FROM terminal_credentials WHERE backend_id IS NOT NULL;
 ALTER TABLE terminal_credentials DROP CONSTRAINT terminal_credentials_one_each;
 ALTER TABLE terminal_credentials DROP COLUMN backend_id;
@@ -2864,7 +2965,7 @@ docker compose exec -T db psql -v ON_ERROR_STOP=1 -U tcw -d tcw < before-bedrock
 Then get the older source and run `docker compose up -d --build`.
 
 **To go back to the version from before snapshots**, no backup is needed, as long as no later version has
-changed the database, or what it changed is taken back. If "only these backends", [voice services, reading aloud](#reading-aloud), [dictation](#dictation) or Bedrock is there, do the steps for them
+changed the database, or what it changed is taken back. If updates of systems, "only these backends", [voice services, reading aloud](#reading-aloud), [dictation](#dictation) or Bedrock are there, do the steps for them
 first, in this order, up to the start of the version from before Bedrock. Then delete all
 snapshots on the page, and wait until that is done: the older version cannot, and does not rebuild systems that have some. Then stop the service (`docker compose stop web`), and
 save this as `before-snapshots.sql`:
@@ -2872,6 +2973,9 @@ save this as `before-snapshots.sql`:
 ```sql
 BEGIN;
 DO $$ BEGIN
+    IF EXISTS (SELECT FROM _sqlx_migrations WHERE version IN (22, 23))
+    THEN RAISE EXCEPTION 'first before-updates.sql and then before-bedrock.sql, if they are there';
+    END IF;
     IF EXISTS (SELECT FROM snapshots)
         OR EXISTS (SELECT FROM machines WHERE restore_unfinished)
         OR EXISTS (SELECT FROM jobs WHERE state = 'waiting'
@@ -2898,6 +3002,76 @@ docker compose exec -T db psql -v ON_ERROR_STOP=1 -U tcw -d tcw < before-snapsho
 If a snapshot, a system that did not come back whole, or unfinished work is there, it says so and changes
 nothing. After it, get the older source and run `docker compose up -d --build`. The right `VM.Snapshot` may
 stay. How many snapshots were allowed is forgotten.
+
+**To go back to the version from before updates of systems**, no backup is needed either, as long as no later
+version has changed the database. If you want to go back further, do this first. Wait until no system is being
+updated, stop the service, and save this as `before-updates.sql`:
+
+```sql
+BEGIN;
+DO $$ BEGIN
+    IF EXISTS (SELECT FROM jobs WHERE state = 'waiting' AND kind = 'update')
+    THEN RAISE EXCEPTION 'a system is being updated: wait until that is finished';
+    END IF;
+END $$;
+DELETE FROM jobs WHERE kind = 'update';
+ALTER TABLE jobs DROP CONSTRAINT jobs_kind_check;
+ALTER TABLE jobs ADD CONSTRAINT jobs_kind_check
+    CHECK (kind IN ('create', 'start', 'stop', 'rebuild', 'delete', 'setup',
+                    'snapshot', 'restore', 'drop_snapshot'));
+ALTER TABLE platforms DROP COLUMN updates_stopped_at, DROP COLUMN updates_came_back_at;
+ALTER TABLE machines DROP COLUMN template_vmid;
+DROP TABLE system_updates, update_windows;
+DELETE FROM _sqlx_migrations WHERE version = 23;
+COMMIT;
+```
+
+```sh
+docker compose exec -T db psql -v ON_ERROR_STOP=1 -U tcw -d tcw < before-updates.sql
+```
+
+After it, get the older source and run `docker compose up -d --build`. The windows that people have chosen are
+forgotten. What was installed in the systems stays.
+
+### If an update has left the service off
+
+This concerns only servers where [`triple-c-web-updater`](updater/) installs the updates. It tries each
+version on a copy first, and goes back by itself if the new one is not well. Rarely it cannot: the new version
+has changed the database already, **and** the backup that it made right before is damaged. Then it leaves the
+service off and waits for a person, because each way out can lose something. The page cannot say so, since it
+is off. The systems go on running meanwhile.
+
+On the server, as root, this says what happened, and which backups can be read:
+
+```sh
+triple-c-web-updater
+journalctl -u triple-c-web-updater -n 60    # the same, as the timer has said it
+```
+
+Choose one of these:
+
+1. **Try the new version once more**, with the database as it is. Nothing is lost, and nobody gets in before it
+   is well. If it is not, the service is off again and the other ways are still there. Look first at why it was not
+   well: the message has the command that shows its last lines.
+
+   ```sh
+   triple-c-web-updater go-on
+   ```
+
+2. **Go back with an older backup.** All that people have saved in the service since then is lost. Afterwards
+   look at the systems, as after every restore: see below. Take a name from the message:
+
+   ```sh
+   triple-c-web-updater restore 20300101T020000Z-1.2.0.dump
+   ```
+
+3. **Restore the whole server** from a backup of your own. Everything on it since then is lost.
+
+If neither helps, save `/var/backups/triple-c-web`, `/var/lib/triple-c-web-updater` and the database's volume
+before you try anything else.
+
+**If it says "THE SERVICE IS NOT WELL"**, the update has ended, and what runs does not answer as it should.
+The updater does nothing more. `docker compose logs --tail 100 web` in the service's directory says why.
 
 **Never run a second service on a copy of the database**, such as to try out a backup while the first
 one runs. Both would believe that the same VMs are theirs: each starts, stops and deletes them, and both

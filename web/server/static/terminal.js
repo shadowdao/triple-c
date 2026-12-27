@@ -136,10 +136,16 @@ function noteFront() {
   noteSeen();
   isInFront = isNow;
   // The service may not have said it for a while.
-  if (isNow && shown?.works && shown.find) sayLater(shown, 1);
+  if (!isNow || !shown?.works) return;
+  if (shown.find) sayLater(shown, 1);
+  else globalThis.warnOfUpdate?.(shown);
 }
 for (const kind of ["focus", "blur"]) window.addEventListener(kind, noteFront);
 document.addEventListener("visibilitychange", noteFront);
+// Somebody can stay in a terminal for days. It is asked at most once an hour.
+setInterval(() => {
+  if (shown?.works && !document.hidden) globalThis.warnOfUpdate?.(shown);
+}, 600_000);
 
 // Each opened terminal has its own: what waits to be drawn, the modes and the
 // answers of one can then not get into another.
@@ -229,6 +235,7 @@ async function sayLater(mine, most = NAME_TRIES) {
     if (found?.kind) {
       mine.system = found.system;
       sayTerminal(found);
+      globalThis.warnOfUpdate?.(mine);
       return startWriting(mine, found.kind);
     }
     await new Promise((resolve) => setTimeout(resolve, FIRST_WAIT * 2 ** tries));
@@ -347,6 +354,7 @@ function leave() {
   left?.socket?.close();
   left?.term.dispose();
   element("again").hidden = true;
+  element("soon").hidden = true;
   element("finish").hidden = true;
   box.hidden = true;
 }
@@ -547,6 +555,7 @@ function openTerminal(terminal, find = null) {
   startWriting(shown, terminal.kind);
   showAgents();
   attach(shown);
+  globalThis.warnOfUpdate?.(shown);
   shown.term.focus();
 }
 
@@ -1009,6 +1018,10 @@ for (const kind of ["keydown", "paste", "compositionend", "pointerdown", "wheel"
   box.addEventListener(kind, noteUse, { capture: true, passive: true });
 }
 element("finish").addEventListener("click", () => askForAddress(shown.system));
+element("soon-seen")?.addEventListener("click", () => {
+  element("soon").hidden = true;
+  shown?.term.focus();
+});
 element("again").addEventListener("click", () => {
   say("Attaching.", "busy");
   attach(shown);

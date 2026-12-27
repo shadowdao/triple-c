@@ -193,6 +193,8 @@ pub struct FakeProxmox {
 
 struct State {
     guests: BTreeMap<u32, Guest>,
+    /// See [`FakeProxmox::is_missing`].
+    missing: Option<Guest>,
     /// The bytes of each volume by its name.
     volumes: BTreeMap<String, Vec<u8>>,
     /// By the volume of the OS disk that they are on, and their path.
@@ -365,6 +367,7 @@ impl FakeProxmox {
             ca: https.ca.clone(),
             state: Arc::new(Mutex::new(State {
                 guests: BTreeMap::new(),
+                missing: None,
                 volumes: BTreeMap::new(),
                 files: BTreeMap::new(),
                 destroyed: Vec::new(),
@@ -545,6 +548,7 @@ impl FakeProxmox {
         state.failures.clear();
         state.refuse.clear();
         state.fail_from = None;
+        state.fail_each = None;
         state.away_until = None;
     }
 
@@ -1051,6 +1055,18 @@ impl FakeProxmox {
         state.guests.remove(&vmid);
     }
 
+    /// Proxmox says that there is no such VM, though it runs, or knows it again.
+    pub fn is_missing(&self, vmid: u32, is_missing: bool) {
+        let mut state = self.lock();
+        match is_missing {
+            true => state.missing = state.guests.remove(&vmid),
+            false => {
+                let guest = state.missing.take().expect("it was not missing");
+                state.guests.insert(vmid, guest);
+            }
+        }
+    }
+
     /// As `poweroff` in the VM does.
     pub fn power_off(&self, vmid: u32) {
         self.lock().stop(vmid);
@@ -1114,7 +1130,12 @@ impl FakeProxmox {
 
     /// A file on the VM's present OS disk.
     pub fn file(&self, vmid: u32, path: &str) -> Option<String> {
-        let os = self.volume(vmid, "scsi0")?;
+        let os = {
+            let state = self.lock();
+            // What runs in it notices nothing of that.
+            let guest = state.guests.get(&vmid).or(state.missing.as_ref())?;
+            volume_in("scsi0", guest.config.get("scsi0")?)?
+        };
         self.lock().files.get(&(os, path.into())).cloned()
     }
 

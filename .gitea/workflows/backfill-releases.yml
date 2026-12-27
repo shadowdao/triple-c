@@ -22,7 +22,8 @@ jobs:
             -H "Authorization: token $GITEA_TOKEN" \
             "$GITEA_API/repos/$GITEA_REPO/releases?limit=50")
 
-          echo "$RELEASES" | jq -c '.[]' | while read release; do
+          # Not those of the web service: there one could become the app's "latest".
+          echo "$RELEASES" | jq -c '.[] | select(.tag_name | startswith("web-v") | not)' | while read release; do
             TAG=$(echo "$release" | jq -r '.tag_name')
             NAME=$(echo "$release" | jq -r '.name')
             BODY=$(echo "$release" | jq -r '.body')

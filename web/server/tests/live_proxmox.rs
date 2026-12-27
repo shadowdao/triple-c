@@ -119,6 +119,29 @@
 //! rollback or a snapshot has left a lock, it cannot remove the VM, and names the lock: run
 //! `qm unlock VMID`, and then what is below.
 //!
+//! # Updates
+//!
+//! `an_update_from_first_to_last` takes the same variables as the first, keeps the same rules,
+//! and needs `VM.Snapshot` too, but nobody at the node. It creates a system and adds an update
+//! of a package of its own in the workspace and in the VM, so that there is always one, which
+//! takes 20 seconds in each and wants a restart. Whatever else waits there is installed too.
+//! Then it waits until the service has found it, takes a snapshot, and presses "Update now":
+//!
+//! - with a terminal open, and "Stop" pressed in the middle, which is refused;
+//! - once more, when there is nothing to do;
+//! - after going back to the snapshot, in a window that opens a few seconds later, while a
+//!   program runs in a terminal: it is put off, and nothing is changed;
+//! - in the next window, in which nobody works, with the service killed right after it has
+//!   asked for the run, and again while the VM starts anew.
+//!
+//! "A short time ago" is ten seconds there, and not half an hour. Each time it checks that all was installed exactly once, that the VM has started anew by
+//! itself, and what the page is told. It makes one VM:
+//!
+//! ```sh
+//! CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="prlimit --data=3221225472 -- timeout 3h" \
+//!     cargo test --locked --test live_proxmox an_update_from_first_to_last -- --ignored --exact --nocapture
+//! ```
+//!
 //! # What it may do, and what it leaves
 //!
 //! Every call goes through [`Gate`], which lets through only what is on its list,
@@ -154,10 +177,13 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use axum::http::{Method, StatusCode};
-use futures_util::FutureExt;
+use base64::{engine::general_purpose::STANDARD, Engine};
+use chrono::TimeDelta;
+use futures_util::{FutureExt, StreamExt};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;
+use tokio::task::JoinHandle;
 use tokio::time::error::Elapsed;
 use tokio::time::sleep;
 use tokio_tungstenite::tungstenite::Message;
@@ -182,6 +208,7 @@ use common::creation::{patient, run_vms, Inside};
 use common::gate::{Behind, Gate, Meddle, Rules, RULES};
 use common::jobs::{age, expire_leases, quick, Worker, HOUR};
 use common::journal::{Entry, Journal, MADE};
+use common::kit::{Kit, Stage};
 use common::page::{self, Page};
 use common::proxmox::{vmid, FakeProxmox, API_TOKEN, BRIDGE, NODE, POOL, STORAGE, TEMPLATE};
 use common::service::{Place, Service};
@@ -500,7 +527,8 @@ impl Live {
     }
 
     /// Types a command in a new terminal, and waits for `answer`.
-    async fn work(&self, ann: &Client, system: SystemId, command: &str, answer: &str) {
+    /// Says what was shown until then.
+    async fn work(&self, ann: &Client, system: SystemId, command: &str, answer: &str) -> String {
         let path = format!("/api/systems/{}/terminals", system.0);
         let body = json!({ "kind": "bash", "name": "live" });
         let made = ann.send(Method::POST, &path, Some(body)).await;
@@ -516,6 +544,7 @@ impl Live {
                 other => panic!("{other:?} after {shown:?}"),
             }
         }
+        shown
     }
 
     async fn until(&self, what: &str, condition: impl AsyncFnMut() -> bool) {
@@ -772,11 +801,7 @@ impl Live {
     /// [`Self::run`]: with all that its program has, and at the same address
     /// each time.
     async fn run_page(mut self, hands: Hands) {
-        let ended = tokio::spawn(async {});
-        let server = std::mem::replace(&mut self.setup.server, ended);
-        drop(self.setup.stop.take());
-        server.await.unwrap();
-        let place = Place::hold(self.setup.address);
+        let place = self.makes_room().await;
         let mut service = None;
         let test = self.first_to_last(&place, &mut service, &hands);
         let test = tokio::time::timeout(hands.longest, test);
@@ -792,9 +817,17 @@ impl Live {
         self.finish(done).await
     }
 
+    /// Ends the service that a test has from the beginning. Another one can be there then.
+    async fn makes_room(&mut self) -> Place {
+        let ended = tokio::spawn(async {});
+        let server = std::mem::replace(&mut self.setup.server, ended);
+        drop(self.setup.stop.take());
+        server.await.unwrap();
+        Place::hold(self.setup.address)
+    }
+
     async fn start_service(&mut self, place: &Place) -> Service {
-        let machine_timing = self.setup.state.machine_timing;
-        let service = Service::start(place, &self.setup.pool, machine_timing, self.timing).await;
+        let service = Service::start(place, &self.setup.state, self.timing).await;
         // Whoever asks from here asks the one that runs.
         self.setup.state = service.state.clone();
         self.setup.router = triple_c_web::app(service.state.clone());
@@ -1150,8 +1183,12 @@ impl Kept<'_> {
     }
 
     async fn take(&self) -> SnapshotId {
+        self.take_as(json!({})).await
+    }
+
+    async fn take_as(&self, new: Value) -> SnapshotId {
         let path = self.path("/snapshots");
-        let reply = self.ann.send(Method::POST, &path, Some(json!({}))).await;
+        let reply = self.ann.send(Method::POST, &path, Some(new)).await;
         assert_eq!(reply.status, StatusCode::ACCEPTED, "{}", reply.text());
         let id = serde_json::from_value(reply.json()["id"].clone()).unwrap();
         let shown = self.over().await;
@@ -1541,6 +1578,434 @@ impl Live {
     }
 }
 
+/// A package with an update, in the workspace and in the VM.
+const ADD_UPDATE: &str = include_str!("common/live_update.sh");
+/// Says which version of it is installed, and how often that was done, such as `2-1`.
+const SAY: &str = "/var/lib/triple-c-live/say";
+/// How often the systems to look at are looked for, so that nobody waits for that.
+const OFTEN: Duration = Duration::from_secs(5);
+
+/// How long after the last output of a terminal somebody still works.
+const LATELY: Duration = Duration::from_secs(10);
+/// How soon a window opens. Longer than [`LATELY`], as the test itself works before.
+const WINDOW: TimeDelta = TimeDelta::seconds(25);
+
+/// As root in the VM, from its workspace.
+fn in_vm(command: &str) -> String {
+    let docker = "sudo docker -H unix:///var/run/docker.sock";
+    format!(
+        "{docker} run --rm -i --privileged --pid=host --userns=host --network=none \
+         --entrypoint nsenter \"$({docker} container inspect -f '{{{{.Image}}}}' workspace)\" \
+         -t 1 -m -u -i -n -p -- {command}"
+    )
+}
+
+fn add_update() -> String {
+    let script = STANDARD.encode(ADD_UPDATE);
+    let in_vm = in_vm("bash -s");
+    format!(
+        "echo {script} | base64 -d > /tmp/live.sh && sudo bash /tmp/live.sh && \
+         {in_vm} < /tmp/live.sh && echo added-$((40+2))"
+    )
+}
+
+/// Asks for [`InsideNow`]: `is-WORKSPACE-VM-BOOT-end42`.
+fn what_is_there() -> String {
+    let in_vm = in_vm(SAY);
+    let boot = "$(cat /proc/sys/kernel/random/boot_id)";
+    format!("echo is-$({SAY})-$({in_vm} < /dev/null)-{boot}-end$((40+2))")
+}
+
+/// What there is of that package in the workspace and in the VM, and which start of the VM
+/// this is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct InsideNow {
+    versions: String,
+    boot: Uuid,
+}
+
+/// Nothing was installed yet.
+const OLD: &str = "1-0-1-0";
+/// It was installed once in each, and not twice.
+const NEW: &str = "2-1-2-1";
+
+/// How far an update is before the fake goes on with it. A real one does not wait.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Seen {
+    Installing,
+    Restarting,
+}
+
+type GoOn = dyn Fn(Seen) + Send + Sync;
+
+/// The window for everybody begins so long from now, and lasts for two hours. There is none
+/// before that.
+async fn opens_in(db: &PgPool, time: TimeDelta) {
+    let query = "INSERT INTO update_windows (id, days, starts, minutes, zone)
+                 VALUES (gen_random_uuid(), 127,
+                         ((clock_timestamp() + $1) AT TIME ZONE 'UTC')::time, 120, 'UTC')
+                 ON CONFLICT ((true)) WHERE user_id IS NULL AND oidc_group IS NULL
+                 DO UPDATE SET starts = excluded.starts";
+    sqlx::query(query).bind(time).execute(db).await.unwrap();
+}
+
+/// The test of updates.
+struct Updated<'a> {
+    live: &'a mut Live,
+    place: &'a Place,
+    /// `None` only while it is killed.
+    service: &'a mut Option<Service>,
+    go_on: &'a GoOn,
+    system: SystemId,
+    vmid: Vmid,
+    window: TimeDelta,
+}
+
+impl Updated<'_> {
+    async fn ann(&self) -> Client {
+        self.live.setup.ann().await
+    }
+
+    fn path(&self, rest: &str) -> String {
+        format!("/api/systems/{}{rest}", self.system.0)
+    }
+
+    async fn asks(&self, path: &str) -> Value {
+        let reply = self.ann().await.get(&self.path(path)).await;
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+        reply.json()
+    }
+
+    async fn inside(&self) -> InsideNow {
+        let ann = self.ann().await;
+        let command = what_is_there();
+        let said = self.live.work(&ann, self.system, &command, "-end42").await;
+        let said = said.split("-end42").next().unwrap();
+        let (_, said) = said.rsplit_once("is-").unwrap();
+        let (versions, boot) = said.split_at_checked(8).unwrap_or_default();
+        InsideNow {
+            versions: versions.trim_end_matches('-').into(),
+            boot: boot.parse().unwrap_or_else(|_| panic!("{said:?}")),
+        }
+    }
+
+    /// Of a system that nobody has asked yet.
+    async fn is_looked_at(&self) {
+        let is_found = async || {
+            let shown = self.asks("/updates").await;
+            shown["is_up_to_date"] == false && shown["is_downloaded"] == true
+        };
+        self.live.until("the updates are found", is_found).await;
+        let shown = self.asks("/updates").await;
+        self.live.says(&format!(
+            "waiting: {}, for security: {}, kept back: {}",
+            shown["waiting"], shown["security"], shown["kept_back"]
+        ));
+        assert!(shown["waiting"].as_u64() >= Some(2), "{shown}");
+        assert_eq!(shown["failure"], Value::Null);
+        assert_eq!(self.asks("").await["state"], "running");
+    }
+
+    async fn kept(&self, snapshot: SnapshotId, node: &OnTheNode, what: impl AsyncFnOnce(Kept<'_>)) {
+        what(Kept {
+            live: self.live,
+            node,
+            ann: self.ann().await,
+            admin: self.ann().await,
+            system: self.system,
+            vmid: self.vmid,
+            snapshot,
+        })
+        .await
+    }
+
+    async fn presses_update(&self) {
+        let (ann, path) = (self.ann().await, self.path("/update"));
+        self.live.ask(&ann, Method::POST, &path, None).await;
+        self.live.says("Ann presses \"Update now\"");
+    }
+
+    /// Until the page says one of `words`, or the system is away if that is enough.
+    async fn until_step(&self, words: &[&str], or_away: bool) {
+        let hub = &self.live.setup.state.hub;
+        let is_there = async || {
+            let shown = self.asks("/updates").await;
+            let step = shown["job"]["step"].as_str();
+            let step = step.unwrap_or_else(|| panic!("it was over before {words:?}: {shown}"));
+            words.contains(&step) || or_away && !hub.is_connected(self.system)
+        };
+        self.live.until(&format!("it is {words:?}"), is_there).await;
+    }
+
+    /// It is over: what the page says then, and what is there. It was installed once, and the
+    /// VM has started anew by itself, not by Proxmox.
+    async fn is_updated(&self, before: &InsideNow, starts: usize, terminals: usize) {
+        let (start, mut last) = (Instant::now(), String::new());
+        let shown = loop {
+            let shown = self.asks("/updates").await;
+            let now = shown["job"].to_string();
+            if now != last {
+                self.live.says(&now);
+                last = now;
+            }
+            if shown["job"].is_null() {
+                break shown;
+            }
+            assert!(start.elapsed() < REBUILD, "it takes too long");
+            sleep(self.live.timing.poll).await;
+        };
+        assert_eq!(shown["failure"], Value::Null);
+        assert_eq!(shown["is_up_to_date"], true, "{shown}");
+        assert_eq!(shown["needs_restart"], false, "{shown}");
+        assert_eq!(shown["terminals_ended"], terminals);
+        assert!(shown["updated_at"].is_string());
+        let system = self.asks("").await;
+        assert_eq!(
+            (&system["state"], &system["error"]),
+            (&json!("running"), &Value::Null)
+        );
+        self.live.is_up(&self.ann().await, self.system).await;
+        let now = self.inside().await;
+        assert_eq!(now.versions, NEW);
+        assert_ne!(now.boot, before.boot, "it did not start anew");
+        assert_eq!(self.live.gate.starts(), starts);
+        self.live.says("it is updated, and has started anew");
+    }
+
+    async fn terminals(&self) -> usize {
+        self.asks("/terminals").await.as_array().unwrap().len()
+    }
+
+    /// How a terminal that is open ends. Whoever reads it is no browser that shows it.
+    async fn opens_terminal(&self) -> JoinHandle<Option<Message>> {
+        let (ann, path) = (self.ann().await, self.path("/terminals"));
+        let body = json!({ "kind": "bash", "name": "open" });
+        let made = ann.send(Method::POST, &path, Some(body)).await;
+        assert_eq!(made.status, StatusCode::CREATED, "{}", made.text());
+        let id = made.json()["id"].as_str().unwrap().to_owned();
+        let path = format!("{path}/{id}/attach?cols=100&rows=30");
+        let mut browser = self.live.setup.open(&ann, &path).await.unwrap();
+        browser.types("sleep 7200\r").await;
+        tokio::spawn(async move {
+            let mut last = None;
+            while let Some(Ok(message)) = browser.socket.next().await {
+                let is_end = matches!(message, Message::Text(_) | Message::Close(_));
+                last = if is_end { Some(message) } else { last };
+            }
+            last
+        })
+    }
+
+    /// A terminal is open, and Ann presses "Stop" in the middle.
+    async fn is_not_interrupted(&self) {
+        let (before, starts) = (self.inside().await, self.live.gate.starts());
+        assert_eq!(before.versions, OLD);
+        let open = self.opens_terminal().await;
+        let terminals = self.terminals().await;
+        self.presses_update().await;
+        self.until_step(&["installing"], false).await;
+        let ann = self.ann().await;
+        assert_eq!(self.asks("").await["state"], "updating");
+        let stopped = ann.send(Method::POST, &self.path("/stop"), None).await;
+        self.live
+            .says(&format!("Ann presses \"Stop\": {}", stopped.text()));
+        assert_eq!(stopped.status, StatusCode::CONFLICT);
+        assert!(stopped.text().contains("this system is being updated"));
+        let ended = tokio::time::timeout(PATIENCE, open).await;
+        let ended = ended.expect("the terminal is still open").unwrap();
+        self.live
+            .says(&format!("the open terminal has ended: {ended:?}"));
+        (self.go_on)(Seen::Installing);
+        self.until_step(&["restarting", "checking"], true).await;
+        (self.go_on)(Seen::Restarting);
+        self.is_updated(&before, starts, terminals).await;
+    }
+
+    /// Nothing is to be done, so no terminal ends and nothing starts anew.
+    async fn has_nothing_to_do(&self) {
+        let before = self.inside().await;
+        let open = self.opens_terminal().await;
+        let terminals = self.terminals().await;
+        self.presses_update().await;
+        let is_over = async || self.asks("/updates").await["job"].is_null();
+        self.live.until("there is nothing to do", is_over).await;
+        let shown = self.asks("/updates").await;
+        assert_eq!(shown["failure"], Value::Null);
+        assert_eq!(shown["is_up_to_date"], true, "{shown}");
+        assert_eq!(self.terminals().await, terminals);
+        assert!(!open.is_finished(), "the open terminal has ended");
+        assert_eq!(self.inside().await, before);
+    }
+
+    /// Kills the service, and starts another one in its place.
+    async fn is_killed(&mut self, when: &str) {
+        self.service.take().unwrap().kill().await;
+        self.live.says(&format!("the service was killed {when}"));
+        // Nobody has it any more, so nobody has to wait for its end.
+        expire_leases(&self.live.setup.pool).await;
+        *self.service = Some(self.live.start_service(self.place).await);
+    }
+
+    /// A window opens while Ann's program runs, and nothing of hers is touched.
+    async fn is_put_off(&self) {
+        let before = self.inside().await;
+        assert_eq!(before.versions, OLD);
+        let open = self.opens_terminal().await;
+        let terminals = self.terminals().await;
+        opens_in(&self.live.setup.pool, self.window).await;
+        let is_put_off = async || {
+            let shown = self.asks("/updates").await;
+            shown["put_off"].is_object() && shown["job"].is_null()
+        };
+        self.live.until("it is put off", is_put_off).await;
+        let shown = self.asks("/updates").await;
+        self.live.says(&shown["put_off"].to_string());
+        assert_eq!(shown["failure"], Value::Null);
+        let because = json!(["A program runs in the terminal \"open\"."]);
+        assert_eq!(shown["put_off"]["because"], because);
+        assert_eq!(self.terminals().await, terminals);
+        assert!(!open.is_finished(), "the open terminal has ended");
+        assert_eq!(self.inside().await, before);
+
+        let ann = self.ann().await;
+        let path = self.path("/terminals");
+        let there = self.asks("/terminals").await;
+        let there = there.as_array().unwrap().iter();
+        for one in there.filter(|one| one["name"] == "open") {
+            let path = format!("{path}/{}", one["id"].as_str().unwrap());
+            let ended = ann.send(Method::DELETE, &path, None).await;
+            assert_eq!(ended.status, StatusCode::NO_CONTENT, "{}", ended.text());
+        }
+    }
+
+    /// A window opens, and nobody works.
+    async fn begins_by_itself(&self) {
+        opens_in(&self.live.setup.pool, self.window).await;
+        let has_begun = async || self.asks("/updates").await["job"].is_object();
+        self.live.until("it begins by itself", has_begun).await;
+    }
+
+    /// The service is killed right after it has asked for the run, and once more while the VM
+    /// starts anew.
+    async fn is_updated_all_the_same(&mut self) {
+        let (before, starts) = (self.inside().await, self.live.gate.starts());
+        assert_eq!(before.versions, OLD);
+        let terminals = self.terminals().await;
+        self.begins_by_itself().await;
+        let start = Instant::now();
+        loop {
+            let sent: Option<bool> = sqlx::query_scalar(
+                "SELECT coalesce((data -> 'sent' ->> 'times')::int > 0, false) FROM jobs
+                 WHERE system_id = $1 AND state = 'waiting'",
+            )
+            .bind(self.system)
+            .fetch_optional(&self.live.setup.pool)
+            .await
+            .unwrap();
+            if sent.expect("it was over before the run was sent") {
+                break;
+            }
+            assert!(start.elapsed() < PATIENCE, "the run is not sent");
+            sleep(Duration::from_millis(10)).await;
+        }
+        self.is_killed("right after the run was sent").await;
+        // The VM may need a while to connect again, and does not wait with the rest.
+        self.until_step(&["installing", "restarting"], false).await;
+        (self.go_on)(Seen::Installing);
+        // While it is away the page still says what was last heard of it.
+        self.until_step(&["restarting"], true).await;
+        self.is_killed("while the VM starts anew").await;
+        (self.go_on)(Seen::Restarting);
+        self.is_updated(&before, starts, terminals).await;
+    }
+
+    /// Everything but its creation and its end.
+    async fn goes_through(&mut self) {
+        self.is_looked_at().await;
+        let node = OnTheNode {
+            by_hand: None,
+            before_a_cut: Box::new(|| {}),
+            waits: Vec::new(),
+        };
+        let mut snapshot = SnapshotId(Uuid::nil());
+        self.kept(snapshot, &node, async |kept| {
+            snapshot = kept.take_as(json!({ "label": "Before an update" })).await;
+        })
+        .await;
+        self.live.says("there is a snapshot");
+        self.is_not_interrupted().await;
+        self.has_nothing_to_do().await;
+
+        self.kept(snapshot, &node, async |kept| {
+            kept.asks_to_go_back(snapshot).await;
+            assert_eq!(kept.over().await["error"], Value::Null);
+            kept.is_running().await;
+            assert_eq!(kept.changed().await, [""; 0]);
+            assert_eq!(kept.lock().await, None);
+        })
+        .await;
+        assert_eq!(self.inside().await.versions, OLD);
+        self.live.says("it is as it was before the update");
+        // What was known of the other disk is forgotten.
+        self.is_looked_at().await;
+        self.is_put_off().await;
+        self.is_updated_all_the_same().await;
+        assert_eq!(self.asks("/updates").await["put_off"], Value::Null);
+    }
+}
+
+impl Live {
+    async fn updates(
+        &mut self,
+        place: &Place,
+        service: &mut Option<Service>,
+        go_on: &GoOn,
+        window: TimeDelta,
+    ) {
+        // None opens before it is meant to, whatever time it is.
+        opens_in(&self.setup.pool, TimeDelta::hours(12)).await;
+        // Nobody looks before there is something to find: the lists are read once a day.
+        let often = self.setup.state.update_timing.every;
+        self.setup.state.update_timing.every = LONGEST;
+        *service = Some(self.start_service(place).await);
+        let ann = self.setup.ann().await;
+        let system = self.create(&ann).await;
+        self.is_up(&ann, system).await;
+        self.work(&ann, system, &add_update(), "added-42").await;
+        self.says("there is an update");
+        service.take().unwrap().kill().await;
+        self.setup.state.update_timing.every = often;
+        *service = Some(self.start_service(place).await);
+        let is_back = async || self.setup.state.hub.is_connected(system);
+        self.until("it is connected", is_back).await;
+
+        let vmid = self.machine(system).await.vmid.unwrap();
+        let mut updated = Updated {
+            live: self,
+            place,
+            service,
+            go_on,
+            system,
+            vmid,
+            window,
+        };
+        updated.goes_through().await;
+        self.delete(&self.setup.ann().await, system).await;
+    }
+
+    async fn run_updates(mut self, window: TimeDelta, go_on: &GoOn) {
+        let place = self.makes_room().await;
+        let mut service = None;
+        let test = self.updates(&place, &mut service, go_on, window);
+        let test = tokio::time::timeout(LONGEST, test);
+        let done = AssertUnwindSafe(test).catch_unwind().await;
+        if let Some(service) = service {
+            service.kill().await;
+        }
+        self.finish(done).await
+    }
+}
+
 /// What is so and what is not.
 type Facts = Vec<(&'static str, bool)>;
 
@@ -1892,6 +2357,17 @@ async fn a_snapshot_from_first_to_last() {
     let facts = live.run_snapshots(node).await;
     let wrong: Vec<_> = facts.iter().filter(|(_, is_so)| !is_so).collect();
     assert!(wrong.is_empty(), "the plan is wrong about: {wrong:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "makes VMs on a real Proxmox: see the top of this file"]
+async fn an_update_from_first_to_last() {
+    let Some((mut live, _proxy)) = with_the_real_one().await else {
+        return;
+    };
+    live.setup.state.update_timing.every = OFTEN;
+    live.setup.state.update_timing.lately = LATELY;
+    live.run_updates(WINDOW, &|_| {}).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2386,6 +2862,105 @@ async fn a_vm_that_stays_locked_is_named() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_test_of_snapshots_works_without_somebody_at_the_node() {
     snapshots_with_the_fake(There::Nobody).await;
+}
+
+/// The shells of the fake for the test of updates, and what goes back with the disk.
+async fn act_as_shells_with_updates(fake: FakeProxmox, terminals: Terminals) {
+    let mut done = HashMap::<Uuid, usize>::new();
+    let mut started = 0;
+    loop {
+        sleep(Duration::from_millis(5)).await;
+        let mut tmux = terminals.tmux();
+        // It is off then, and its disk is as it was before the update.
+        let rollbacks = fake.calls();
+        let rollbacks = rollbacks.iter().filter(|call| call.contains("/rollback"));
+        let rollbacks = rollbacks.count();
+        if rollbacks > started {
+            started = rollbacks;
+            (tmux.kit.run, tmux.kit.installed) = (None, 0);
+            has_an_update(&mut tmux.kit);
+        }
+        let boot = tmux.kit.boot;
+        let versions = match tmux.kit.installed {
+            0 => OLD.to_owned(),
+            // One that is installed twice says so.
+            count => format!("2-{count}-2-{count}"),
+        };
+        let mut answers = Vec::new();
+        for (id, session) in &mut tmux.sessions {
+            let id: Uuid = id.parse().unwrap();
+            let typed = String::from_utf8(session.typed.clone()).unwrap();
+            let done = done.entry(id).or_default();
+            while let Some(end) = typed[*done..].find('\r') {
+                let command = &typed[*done..*done + end];
+                *done += end + 1;
+                let answer = match command {
+                    "sleep 7200" => {
+                        session.front = "other";
+                        continue;
+                    }
+                    command if command == add_update() => "added-42".into(),
+                    command if command == what_is_there() => {
+                        format!("is-{versions}-{boot}-end42")
+                    }
+                    command => format!("not known: {command}"),
+                };
+                answers.push((id, answer));
+            }
+        }
+        drop(tmux);
+        for (id, answer) in answers {
+            terminals.show(id, format!("\r\n{answer}\r\n$ "));
+        }
+    }
+}
+
+/// One in the VM and one in the workspace, which the kit has downloaded already.
+fn has_an_update(kit: &mut Kit) {
+    kit.waits(1);
+    kit.facts["workspace"]["waiting"] = 1.into();
+    kit.prepared_at = Some(chrono::Utc::now().timestamp());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_test_of_updates_works_with_the_fake() {
+    let (fake, gate, platform, from) = behind_a_gate().await;
+    fake.grant(&format!("/pool/{POOL}"), "VM.Snapshot");
+    let setup = Setup::empty(|state| {
+        state.machine_timing = patient();
+        state.update_timing = common::updates::quick();
+        // It does in seconds what otherwise takes minutes.
+        state.activity_limit = Arc::new(ActivityLimit::with_changes(1000));
+    })
+    .await;
+    run_vms(&fake, &setup);
+    let terminals = setup.fake.clone();
+    {
+        let mut tmux = terminals.tmux();
+        has_an_update(&mut tmux.kit);
+        tmux.kit.scripts = [vec![Stage::Installing], vec![Stage::Installing]].into();
+    }
+    let shells = tokio::spawn(act_as_shells_with_updates(fake.clone(), terminals.clone()));
+    let live = Live::new(setup, gate.clone(), platform, quick()).await;
+    let kits = terminals.clone();
+    live.run_updates(TimeDelta::seconds(3), &move |seen| {
+        let mut tmux = kits.tmux();
+        let (_, _, script) = tmux.kit.run.as_mut().expect("there is no run");
+        script.push_back(match seen {
+            Seen::Installing => Stage::Restarting,
+            Seen::Restarting => Stage::Ended("ok", Some(0)),
+        });
+    })
+    .await;
+    // One that has failed says so itself.
+    assert!(!shells.is_finished());
+    shells.abort();
+    assert_eq!(terminals.tmux().kit.runs.len(), 2);
+    assert_eq!(gate.rollbacks().len(), 1);
+    assert_eq!(vmids(&gate), [FIRST]);
+    assert_eq!(noted(&from), [Value::Null; 0]);
+    assert_eq!(gate.refused(), [""; 0]);
+    assert_eq!(fake.guests(), [TEMPLATE]);
 }
 
 /// What the shells of the fake are like. It has no VM's programs: it knows the

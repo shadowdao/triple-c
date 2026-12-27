@@ -30,6 +30,7 @@ pub mod gate;
 pub mod https;
 pub mod jobs;
 pub mod journal;
+pub mod kit;
 pub mod log;
 pub mod machine;
 pub mod managed;
@@ -47,6 +48,7 @@ pub mod sign_in;
 pub mod snapshots;
 pub mod stt;
 pub mod terminals;
+pub mod updates;
 
 const URL_VARIABLE: &str = "TCW_TEST_DATABASE_URL";
 
@@ -119,6 +121,11 @@ pub fn before_snapshots() -> String {
 /// The one that takes back migration 22.
 pub fn before_bedrock() -> String {
     from_the_readme("before-bedrock")
+}
+
+/// The one that takes back migration 23.
+pub fn before_updates() -> String {
+    from_the_readme("before-updates")
 }
 
 fn from_the_readme(name: &str) -> String {
