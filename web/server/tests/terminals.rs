@@ -79,10 +79,12 @@ async fn typing_reaches_the_terminal_and_output_returns() {
 
     {
         let tmux = setup.fake.tmux();
-        // But for the file with the settings.
-        let is_of_settings = |command: &[String]| command.last().unwrap() == "triple-c-settings";
+        // But for the file with the settings, and the stand-in for a browser.
+        let is_of_root = |command: &[String]| {
+            ["triple-c-settings", "triple-c-pages"].contains(&&**command.last().unwrap())
+        };
         let mut commands = tmux.commands.iter();
-        assert!(commands.all(|(user, command)| user == "claude" || is_of_settings(command)));
+        assert!(commands.all(|(user, command)| user == "claude" || is_of_root(command)));
         let [spec] = &tmux.attached[..] else { panic!() };
         assert_eq!(
             (&spec["user"], &spec["tty"]),

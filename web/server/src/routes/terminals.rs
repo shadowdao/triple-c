@@ -59,6 +59,7 @@ use crate::injection::Choice;
 use crate::jobs::{self, JobKind};
 use crate::machines;
 use crate::notes;
+use crate::pages;
 use crate::pictures;
 use crate::serve::Place;
 use crate::settings::Mode;
@@ -216,6 +217,8 @@ pub async fn create(
             let mut given = given.await?;
             let git_problem = git_access::sync(&agent, &given.git).await?;
             let settings_problem = given.settings.put(&agent, &mut given.env).await?;
+            // Before it starts, for what asks for a page at once.
+            pages::put(&agent).await;
             let more = async {
                 bedrock::give(&state, &system, terminal, kind, &mut given).await?;
                 match kind {

@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use triple_c_web::agent::{AgentClient, AgentError, ExecSpec};
+use triple_c_web::agent::{AgentClient, AgentError, Attached, ExecSpec};
 use triple_c_web::finishing::{self, Address, Problem};
 use triple_c_web::git_access::{self, GitLogin};
 use triple_c_web::injection::Injected;
@@ -20,8 +20,8 @@ use zeroize::Zeroizing;
 
 mod common;
 
-use common::connect;
 use common::machine::{soon, AGENT_TOKEN};
+use common::{connect, pages};
 
 const MARKER: &str = "marker5c0e";
 
@@ -685,4 +685,98 @@ async fn a_sign_in_is_finished_wherever_its_program_listens() {
     }
     // Nothing stays behind of the way to ::1.
     says(&client, "while pgrep socat; do sleep 0.1; done").await;
+}
+
+/// As the service attaches a page.
+async fn page(client: &AgentClient, id: TerminalId) -> Attached {
+    let attach = format!(
+        "exec tmux -L triple-c-{} -f /etc/triple-c/tmux.conf attach-session",
+        id.0
+    );
+    let mut spec = command(&attach);
+    spec.env = vec!["TERM=xterm-256color".into()];
+    soon(client.attach(&spec, 100, 30)).await.unwrap()
+}
+
+/// With the real tmux: it drops the sequence from a terminal's own output, and
+/// what an agent runs has no terminal to write to.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a container of its own, see the top of the file"]
+async fn a_program_asks_each_attached_page_once() {
+    assert_disposable();
+    const QUIET: Duration = Duration::from_secs(3);
+    let (client, _live) = connect(AGENT_TOKEN).await;
+    let put = "cat > /tmp/open.sh && chmod 755 /tmp/open.sh";
+    let text = include_str!("../../server/src/pages/open.sh");
+    let mut spec = command(&format!("printf %s \"$TEXT\" | {{ {put}; }}"));
+    spec.env = vec![format!("TEXT={text}")];
+    assert_eq!(soon(client.exec(&spec, 1024)).await.unwrap().exit_code, 0);
+    let id = TerminalId(Uuid::new_v4());
+    soon(terminals::create(
+        &client,
+        id,
+        Kind::Bash,
+        "work",
+        &given(&[]),
+    ))
+    .await
+    .unwrap();
+
+    // Nobody looks: then it is printed.
+    let asks = |path: &str| {
+        format!("setsid -w bash -c \"/tmp/open.sh https://example.com/{path}; echo ended-\\$?\"")
+    };
+    types(&client, id, &asks("nobody")).await;
+    let screen = shows(&client, id, "ended-0").await;
+    assert!(screen.contains("Open this yourself"), "{screen}");
+
+    let long = "a".repeat(6000);
+    let (mut one, mut other) = (page(&client, id).await, page(&client, id).await);
+    pages(&mut one, 1, QUIET).await;
+    pages(&mut other, 1, QUIET).await;
+    let script = asks(&format!("'$(printf a%.0s {{1..6000}})'"));
+    types(&client, id, &script.replace('\'', "")).await;
+    let wanted = [format!("https://example.com/{long}")];
+    // Once each, however long somebody waits.
+    let both = tokio::join!(pages(&mut one, 2, QUIET), pages(&mut other, 2, QUIET));
+    for (which, (asked, _)) in [("one", both.0), ("other", both.1)] {
+        let lengths: Vec<_> = asked.iter().map(String::len).collect();
+        let screen = shows(&client, id, "").await;
+        assert!(asked == wanted, "{which}: {lengths:?} {screen}");
+    }
+
+    // What a terminal only prints asks for nothing, wrapped for tmux or not.
+    let fake = "printf \"\\033]7777;open;aHR0cDovL2EuYi8=;end\\a\\033Ptmux;\\033\\033]7777;open;\
+                aHR0cDovL2EuYi8=;end\\a\\033\\\\\"";
+    types(&client, id, fake).await;
+    assert_eq!(pages(&mut one, 1, QUIET).await.0, [""; 0]);
+
+    // A page that comes later is told nothing of it.
+    let mut late = page(&client, id).await;
+    let (none, drawn) = pages(&mut late, 1, QUIET).await;
+    assert_eq!(none, [""; 0]);
+    assert!(!drawn.is_empty());
+
+    // One that takes nothing any more holds nobody up for long, while the others hear it.
+    let noise = "(while :; do echo $RANDOM$RANDOM$RANDOM$RANDOM; done) & sleep 3";
+    types(&client, id, noise).await;
+    let reads = tokio::spawn(async move { pages(&mut one, 1, QUIET).await.0 });
+    let began = std::time::Instant::now();
+    let socket = format!(
+        "$(tmux -L triple-c-{} display-message -p '#{{socket_path}}')",
+        id.0
+    );
+    let hand =
+        format!("sleep 2; TMUX={socket},1,0 timeout 15 /tmp/open.sh https://example.com/now 2>&1");
+    let said = says_slowly(&client, &hand).await;
+    assert!(said.contains("offers to open this"), "{said}");
+    assert!(
+        began.elapsed() < Duration::from_secs(12),
+        "{:?}",
+        began.elapsed()
+    );
+    let heard = tokio::time::timeout(Duration::from_secs(20), reads);
+    assert_eq!(heard.await.unwrap().unwrap(), ["https://example.com/now"]);
+    drop((other, late));
+    assert!(soon(terminals::end(&client, id)).await.unwrap());
 }

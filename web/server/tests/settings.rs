@@ -732,6 +732,7 @@ async fn a_set_up_terminal_follows_the_rules_too() {
         {
             let tmux = site.setup.fake.tmux();
             assert_eq!(tmux.sessions.len(), usize::from(is_open));
+            assert_eq!(tmux.browser.is_some(), is_open);
             for session in tmux.sessions.values() {
                 assert_eq!(session.env.contains(&"TZ=UTC".into()), is_enforced);
                 assert_eq!(session.inner.len(), 3);
@@ -739,6 +740,33 @@ async fn a_set_up_terminal_follows_the_rules_too() {
         }
         site.finish().await;
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_terminal_has_a_stand_in_for_a_browser() {
+    let world = World::new().await;
+    let put = || {
+        let mut tmux = world.setup.fake.tmux();
+        let commands = std::mem::take(&mut tmux.commands);
+        let at = |word: &str| {
+            commands
+                .iter()
+                .position(|(_, command)| command.iter().any(|one| one == word))
+        };
+        // First, for a program that asks for a page at once.
+        assert!(at("triple-c-pages").unwrap() < at("new-session").unwrap());
+        tmux.browser.take()
+    };
+    for kind in ["claude", "bash"] {
+        world.opened(json!({ "kind": kind })).await;
+        let text = put().unwrap();
+        assert!(text.starts_with("#!/bin/bash\n# triple-c-open:"), "{text}");
+    }
+    // A terminal opens without it all the same, and says nothing of it.
+    world.setup.fake.tmux().browser_exit = Some(3);
+    world.opened(json!({})).await;
+    assert_eq!(put(), None);
+    world.setup.finish().await;
 }
 
 /// Whatever else is enforced: that is in place.
