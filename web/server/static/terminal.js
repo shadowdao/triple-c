@@ -164,6 +164,7 @@ function newTerminal(path) {
   term.onData((text) => sendTyped(mine, encoder.encode(text)));
   term.onBinary((text) => sendTyped(mine, Uint8Array.from(text, (c) => c.charCodeAt(0))));
   term.onResize(() => sendSize(mine));
+  listenForPages(mine);
   return mine;
 }
 
@@ -348,6 +349,7 @@ function attachLater(mine, why) {
 function leave() {
   noteSeen();
   stopWriting();
+  dropPages();
   const left = shown;
   shown = null;
   clearTimeout(left?.timer);

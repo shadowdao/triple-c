@@ -70,6 +70,12 @@ macro_rules! in_a_browser {
 
 in_a_browser! {
     a_neighbour_cannot_ask_with_the_session
+    a_page_is_offered_and_opened_by_a_press
+    only_pages_are_offered_and_said_as_they_are
+    an_address_of_the_system_itself_leads_to_its_ports
+    a_flood_of_pages_is_a_few_offers
+    a_press_that_comes_too_soon_opens_no_page
+    each_page_that_is_attached_offers_it_once
     a_system_from_its_creation_to_its_end
     a_deletion_needs_the_name_and_is_sent_once
     a_session_that_ends_takes_nothing_that_was_typed
@@ -441,6 +447,12 @@ dictating! {
     keys_begin_and_end_a_recording
     the_language_is_remembered
     dictation_has_room_on_a_small_screen
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a browser: run web/e2e/page/run.sh"]
+async fn a_sign_in_that_ends_on_the_system_is_finished_from_its_offer() {
+    browse_with_programs("a_sign_in_that_ends_on_the_system_is_finished_from_its_offer").await;
 }
 
 /// The same with programs on the systems that wait for a sign-in to be finished.

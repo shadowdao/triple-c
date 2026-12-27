@@ -54,6 +54,7 @@ const SYSTEMS: &str = include_str!("../../static/systems.js");
 const SIGN_IN: &str = include_str!("../../static/sign-in.js");
 const FINISH_PAGE: &str = include_str!("../../static/finish.html");
 const FINISH: &str = include_str!("../../static/finish.js");
+const OPEN_PAGE: &str = include_str!("../../static/open-page.js");
 const PORTS: &str = include_str!("../../static/ports.js");
 const PORT_PAGE: &str = include_str!("../../static/port.html");
 const PORT: &str = include_str!("../../static/port.js");
@@ -299,6 +300,11 @@ pub async fn finish_script(headers: HeaderMap) -> Response {
 /// The updates of a system.
 pub async fn updates_script(headers: HeaderMap) -> Response {
     file(&headers, SCRIPT, UPDATES)
+}
+
+/// What a program on a system wants to open.
+pub async fn open_page_script(headers: HeaderMap) -> Response {
+    file(&headers, SCRIPT, OPEN_PAGE)
 }
 
 /// The addresses of a system's ports.
