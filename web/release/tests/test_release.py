@@ -476,6 +476,33 @@ class Test(unittest.TestCase):
         self.assertEqual(self.forge.releases[0]["target_commitish"], self.forge.commit)
         self.statement(key)
 
+    def test_a_key_that_containers_can_read_is_not_used(self):
+        self.checkout()
+        self.env["HOME"] = str(self.dir)
+        (self.dir / ".ssh").mkdir()
+        key = self.key(".ssh/key")
+        done = self.release(key)
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("~/.ssh", done.stderr)
+        self.assertEqual((self.forge.releases, self.forge.changes), ([], []))
+
+    def test_what_the_forge_changes_at_the_end_is_not_published(self):
+        """After each file was seen there once."""
+        self.checkout()
+
+        def change(method, path):
+            # The last one was added, so the first one is not looked at any more but at the end.
+            if path.endswith("/release.json.sig"):
+                for name in self.forge.files:
+                    if "/newest-" in name:
+                        self.forge.files[name] = b"another"
+
+        self.forge.trouble = change
+        done = self.release(self.key())
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("The forge has changed newest-", done.stderr)
+        self.assertTrue(self.forge.releases[0]["draft"])
+
     def test_what_the_forge_changes_is_not_published(self):
         self.checkout()
 

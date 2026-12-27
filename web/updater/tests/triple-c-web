@@ -6,8 +6,8 @@ ask() { psql -X -q -A -t -v ON_ERROR_STOP=1 -d "$1" -c "$2"; }
 
 # Each version adds its table, and changes one that is there.
 bring_up_to_date() {
-  if [ "$(ask "$1" "SELECT count(*) FROM versions WHERE version = '$VERSION'")" = 0 ]; then
-    ask "$1" "INSERT INTO versions VALUES ('$VERSION'); ALTER TABLE notes ADD COLUMN \"$VERSION\" text DEFAULT 'new'; DELETE FROM notes WHERE id = 2"
+  if [ "$(ask "$1" "SELECT count(*) FROM _sqlx_migrations WHERE version = '$VERSION'")" = 0 ]; then
+    ask "$1" "INSERT INTO _sqlx_migrations VALUES ('$VERSION'); ALTER TABLE notes ADD COLUMN \"$VERSION\" text DEFAULT 'new'; DELETE FROM notes WHERE id = 2"
   fi
   if [ "$KIND" = slow ]; then
     sleep 15

@@ -16,7 +16,8 @@ pub fn kit() -> &'static str {
 }
 
 /// Only for how the kit is written: comments on lines of their own, and docstrings that
-/// begin a line.
+/// begin a line. Another text of several lines with a line that begins with `#` would be
+/// damaged; the test would notice.
 fn without_comments(program: &str) -> String {
     const QUOTES: &str = "\"\"\"";
     let indent = |line: &str| line.len() - line.trim_start().len();

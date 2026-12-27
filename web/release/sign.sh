@@ -21,6 +21,15 @@ if [ $# -lt 3 ] || [[ "$1" != release && "$1" != renew ]] || [ ! -f "$3" ] || [ 
   sed -n '2,6p' "$0" >&2
   exit 2
 fi
+case "$(realpath "$3")" in
+  "$(realpath -m "$HOME/.ssh")"/*)
+    # In the file of a hardware key there is no key.
+    if [[ "$(cat "$3.pub")" != sk-* ]]; then
+      echo "Not with a key in ~/.ssh: Triple-C gives that directory to its containers. See the README." >&2
+      exit 1
+    fi
+    ;;
+esac
 VERB=$1
 VERSION=$2
 KEY=$3

@@ -12,6 +12,7 @@ import sys
 import tempfile
 import time
 import unittest
+import unittest.mock
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -287,6 +288,61 @@ class Test(unittest.TestCase):
                 self.run_it()
                 self.assertEqual(self.said["newest_known"], known)
 
+    def test_the_newest_statement_counts_wherever_it_is(self):
+        self.updater.change(current={"version": "1.1.0", "image": OLD})
+        self.forge.add("web-v1.1.0", newest=kit.statement(self.key, "1.1.0"))
+        # Somebody has put the one of last month at a high version, also with a new name.
+        self.forge.add("web-v9.0.0", newest=kit.statement(self.key, "1.0.0", -30))
+        self.forge.add("web-v9.1.0", newest=kit.statement(self.key, "1.5.0", -30), named=kit.day(1))
+        for number in range(1, 8):
+            self.forge.add(f"web-v0.{number}.0", newest=kit.statement(self.key, f"0.{number}.0", -40 - number, 1))
+        # Signed by a clock that was wrong, and with a name that hides it.
+        self.forge.add("web-v9.2.0", newest=kit.statement(self.key, "1.1.0", 5, 95), named=kit.day())
+        self.run_it()
+        self.assertEqual((self.said["newest_known"], self.said["newest_until"]), ("ok", kit.day(90)))
+
+    def test_slow_files_do_not_stop_the_others(self):
+        self.updater.FILE_SECONDS, self.updater.LOOK_ALL_SECONDS = 0.5, 3
+        self.forge.release(self.key, "1.1.0", critical=True)
+        self.forge.release(self.key, "1.2.0")
+        good = kit.manifest("9.0.0")
+        for number in range(9):
+            self.forge.add(f"web-v9.0.{number}", good, b"x")
+        self.forge.slow = [f"/web-v9.0.{number}/release.json" for number in range(9)]
+        began = time.monotonic()
+        # The one that the maintainer has named is asked for first.
+        self.assertEqual(self.run_it(), ["1.2.0"])
+        self.assertLess(time.monotonic() - began, 30)
+        self.assertEqual(set(self.said["left_out"].values()), {"no_answer"})
+        # When the time is over, the rest is not even asked for.
+        self.assertLess(len({path for path in self.forge.asked if "/web-v9" in path}), 9)
+
+    def test_a_critical_one_that_is_known_is_asked_for_before_the_others(self):
+        self.row = self.switches(**self.open(False))
+        self.forge.release(self.key, "1.1.0", critical=True)
+        for version in ("1.2.0", "1.3.0", "1.4.0"):
+            self.forge.release(self.key, version)
+        self.run_it()
+        self.forge.asked.clear()
+        self.forget()
+        self.run_it()
+        asked = [path.split("/")[1] for path in self.forge.asked if path.endswith("release.json")]
+        self.assertEqual(asked, ["web-v1.4.0", "web-v1.1.0", "web-v1.3.0", "web-v1.2.0"])
+        self.assertEqual(self.said["newest"], "1.4.0")
+        # That is only the order of asking.
+        self.updater.change(failed=["1.4.0"])
+        self.row = self.switches()
+        self.assertEqual(self.run_it(), ["1.3.0"])
+
+    def test_only_links_to_the_forge_are_followed(self):
+        other = kit.Forge()
+        self.addCleanup(other.server_close)
+        self.addCleanup(other.shutdown)
+        other.release(self.key, "1.1.0")
+        self.forge.releases = other.releases
+        self.assertEqual(self.run_it(), [])
+        self.assertEqual((other.asked, self.said["left_out"]), ([], {"1.1.0": "elsewhere"}))
+
     def test_a_statement_never_goes_backwards(self):
         self.updater.change(current={"version": "1.1.0", "image": OLD})
         self.forge.add("web-v1.1.0", newest=kit.statement(self.key, "1.1.0"))
@@ -365,7 +421,7 @@ class Test(unittest.TestCase):
 
     def test_a_file_of_the_server_is_no_release(self):
         with self.assertRaises(self.updater.NoAnswer):
-            self.updater.get(f"file://{self.directory}/updater.conf")
+            self.updater.get(f"file://{self.directory}/updater.conf", 1000, 5)
 
     # When
 
@@ -661,7 +717,10 @@ class FullDisk(unittest.TestCase):
         self.service = updater.Service(self.config)
         self.service.size = lambda: 1000
         self.service.room = lambda: 10**9
-        self.service.rows = lambda database="": "0" * 32
+        # The new version has changed the database, but for the tests that say otherwise.
+        self.changed = True
+        self.service.rows = lambda database="": ("2" if self.is_new and self.changed and not database else "0") * 32
+        self.is_new = False
         self.service.gets_well = lambda version, seconds=None: self.wells.pop(0) if self.wells else "well"
         self.wells, self.commands, self.fills_at, self.away = [], [], None, False
         self.states = []
@@ -699,6 +758,8 @@ class FullDisk(unittest.TestCase):
         if "inspect" in text or " ps " in text:
             found = "0123456789ab\n" if " ps " in text else f"{self.states.pop(0) if self.states else 'running'} 0 x False\n"
             return 0, found, ""
+        if " up " in text and self.updater.load().get("step") == "starting":
+            self.is_new = True
         if " up " in text and self.fills_at == "up":
             self.full -= self.room()
             self.fills_at = None
@@ -714,7 +775,7 @@ class FullDisk(unittest.TestCase):
                 return 0, "1\n" if self.away else "0\n", ""
             if said == self.updater.SWAP:
                 self.commands.append("swap")
-                self.away = True
+                self.away, self.is_new = True, False
         return 0, "", ""
 
     def run_it(self):
@@ -815,7 +876,8 @@ class FullDisk(unittest.TestCase):
         """The database of the new version stays: it is all that there is."""
         for change in (lambda data: data[:-1], lambda data: b"y" + data[1:]):
             with self.subTest():
-                self.updater.change(step=None, failed=[], stops={}, tries={}, again=[])
+                self.updater.change(step=None, off=None, failed=[], stops={}, tries={}, again=[])
+                self.is_new = False
                 self.commands.clear()
                 self.wells = ["bad"]
 
@@ -830,9 +892,105 @@ class FullDisk(unittest.TestCase):
                 self.assertNotIn("swap", self.commands)
                 self.assertEqual(self.updater.load()["step"], "going_back")
 
+    def test_a_database_that_was_not_changed_is_not_replaced(self):
+        """Then nothing depends on the backup, and it may be damaged."""
+        self.changed, self.wells = False, ["bad", "well"]
+        self.service.stop = lambda: [path.write_bytes(b"") for path in (self.directory / "backups").glob("*.dump")]
+        state = self.run_it()
+        self.assertEqual((state["step"], state["result"], state["current"]), (None, "went_back", self.old))
+        self.assertEqual(self.commands, ["pg_dump", "up", "up"])
+        self.assertTrue(self.runs("1.0.0"))
+
+    def stuck(self):
+        """An update whose way back has ended at a damaged backup."""
+        backups = self.directory / "backups"
+        self.older = backups / "20200101T000000Z-0.9.0.dump"
+        self.older.write_bytes(b"older")
+        said = {**self.updater.fingerprint(self.older), "rows": "0" * 32}
+        Path(f"{self.older}.check").write_text(json.dumps(said))
+        self.wells = ["bad"]
+        self.service.stop = lambda: self.updater.load()["step"] == "going_back" and max(backups.glob("*.dump")).write_bytes(b"x")
+        with self.assertRaises(self.updater.Stopped) as found:
+            self.run_it()
+        self.commands.clear()
+        return str(found.exception)
+
+    def decide(self, *given):
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.updater.decide(self.service, self.config, *given)
+        return self.updater.load()
+
+    def test_who_has_to_help_is_told_what_is_wrong_and_what_to_type(self):
+        text = self.stuck()
+        for words in (
+            "THE SERVICE IS OFF", "is damaged", "The timer does not change that", "triple-c-web-updater go-on",
+            "triple-c-web-updater restore 20200101T000000Z-0.9.0.dump", "is lost", "web/README.md",
+        ):  # fmt: skip
+            self.assertIn(words, text)
+        # What is damaged is not offered.
+        self.assertEqual(text.count(".dump\n"), 1)
+        state = self.updater.load()
+        self.assertEqual((state["step"], state["result"], state["off"]), ("going_back", "off", "backup_damaged"))
+        # The timer says it again, and does nothing.
+        self.service.stop = self.service.rows = lambda *_: self.fail("it has done something")
+        with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(self.updater.Stopped) as found:
+            self.updater.go_on(self.service, self.config)
+        self.assertEqual((str(found.exception), self.commands), (text, []))
+
+    def test_a_person_lets_the_new_version_go_on(self):
+        self.stuck()
+        # It is still not well, so nobody gets in, and the other ways are still there.
+        self.wells = ["slow"]
+        with self.assertRaises(self.updater.Stopped):
+            self.decide("go-on")
+        self.assertEqual(self.updater.load()["off"], "new_not_well")
+        self.assertFalse(self.runs("1.1.0"))
+        state = self.decide("go-on")
+        self.assertEqual((state["step"], state["result"], state["off"], state["current"]["version"]), (None, "updated", None, "1.1.0"))
+        self.assertTrue(self.runs("1.1.0"))
+
+    def test_a_person_takes_an_older_backup(self):
+        self.stuck()
+        before = self.updater.load()
+        # A good one that is not ours, one that is not there, the damaged one, and none.
+        for suffix in ("", ".check"):
+            (self.directory / f"20200101T000000Z-1.dump{suffix}").write_bytes(Path(f"{self.older}{suffix}").read_bytes())
+        for name in ("../20200101T000000Z-1.dump", "20200101T000000Z-0.8.0.dump", os.path.basename(before["backup"]), ""):
+            with self.assertRaisesRegex(self.updater.Stopped, "Nothing was done"):
+                self.decide("restore", name)
+        self.assertEqual((self.commands, self.updater.load()), ([], before))
+        # As many rows as in the older one do not mean that they are the same.
+        self.changed = False
+        state = self.decide("restore", self.older.name)
+        self.assertEqual((state["step"], state["result"], state["off"], state["current"]), (None, "went_back", None, self.old))
+        self.assertEqual(self.commands, ["swap", "up"])
+        # And without need nothing is replaced.
+        for given in (("go-on",), ("restore", self.older.name)):
+            with self.assertRaises(self.updater.Stopped):
+                self.decide(*given)
+        self.assertEqual(self.commands, ["swap", "up"])
+
+    def test_the_other_database_is_kept_until_the_old_version_is_well(self):
+        dropped = []
+        self.service.drop = lambda name: dropped.append((name, self.updater.load().get("step"), len(self.commands)))
+        self.wells = ["bad", "slow"]
+        self.assertEqual(self.run_it()["result"], "went_back_not_well")
+        away = [one for one in dropped if one[0] == self.updater.AWAY]
+        # Only the one that could be there from another time, before anything else.
+        self.assertEqual(away, [(self.updater.AWAY, "trying", 0)])
+        self.assertEqual(dropped[0], away[0])
+
+    def test_all_disks_that_are_written_to_are_asked(self):
+        asked = []
+        statvfs = os.statvfs
+        self.enterContext(unittest.mock.patch.object(self.updater.os, "statvfs", lambda path: (asked.append(str(path)), statvfs(path))[1]))
+        self.has_room(self.service, self.config)
+        for path in (self.directory / "backups", self.directory, self.updater.STATE):
+            self.assertIn(str(path), asked)
+
     def test_what_was_put_back_has_all_rows(self):
         self.wells = ["bad"]
-        self.service.rows = lambda database="": "1" * 32 if database else "0" * 32
+        self.service.rows = lambda database="": ("1" if database else "2" if self.is_new else "0") * 32
         with self.assertRaises(self.updater.Stopped):
             self.run_it()
         self.assertNotIn("swap", self.commands)

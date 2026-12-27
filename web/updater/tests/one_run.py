@@ -63,6 +63,14 @@ def tells(command, *more, source=None, **others):
             happens("swap")
     if any(part in text for part in CHANGES):
         happens(text[-60:])
+    if said["damage"] and " stop " in text and updater.load().get("step") == "going_back":
+        # The last backup is damaged, and one of before is not.
+        said["damage"] = False
+        path = Path(updater.load()["backup"])
+        older = path.with_name("20200101T000000Z-1.0.0.dump")
+        older.write_bytes(path.read_bytes())
+        Path(f"{older}.check").write_bytes(Path(f"{path}.check").read_bytes())
+        path.write_bytes(path.read_bytes()[:-1])
     if said["fill"] and " up " in text and updater.load().get("step") == "starting":
         # Something else takes all that is left on the database's disk.
         said["fill"] = False

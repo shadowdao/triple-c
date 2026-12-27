@@ -44,7 +44,7 @@ volumes:
   go:
 """
 TABLES = """
-CREATE TABLE versions (version text);
+CREATE TABLE _sqlx_migrations (version text);
 CREATE TABLE notes (id int, text text);
 INSERT INTO notes VALUES (1, 'one'), (2, 'two');
 CREATE TABLE work (version text, what text);
@@ -53,7 +53,7 @@ INSERT INTO jobs VALUES ('start', 'waiting', 'x');
 CREATE TABLE service_update (id int PRIMARY KEY, enabled bool, critical_at_once bool, restart_host bool,
     days int, starts time, minutes int, zone text, asked_at timestamptz, status jsonb);
 INSERT INTO service_update VALUES (1, false, false, false, 127, '02:00', 60, 'Europe/Berlin', now(), NULL);
-INSERT INTO versions VALUES ('1.0.0');
+INSERT INTO _sqlx_migrations VALUES ('1.0.0');
 """
 SHIM = """#!/bin/bash
 # There is no registry. And in {directory} it says how Docker's answers go wrong.
@@ -109,11 +109,11 @@ class Test(unittest.TestCase):
         self.sql(TABLES)
         self.compose("up", "-d", "web")
         kit.config(self.directory, self.forge, self.key)
-        kit.load(self.directory)
+        self.updater = kit.load(self.directory)
         (self.directory / "state/state.json").write_text(json.dumps({"current": {"version": version, "image": self.old}}))
         self.settings = {"TRIAL_NAME": f"{self.name}-trial", "SPARE": 0, **more}
         self.forge.releases.clear()
-        self.fill = self.short = False
+        self.fill = self.short = self.damage = False
         self.wait_for_work("1.0.0")
 
     def stop(self):
@@ -134,7 +134,7 @@ class Test(unittest.TestCase):
         (self.directory / "new").write_text(self.new)
 
     def command(self, *arguments, cut=None):
-        said = {"set": self.settings, "cut": cut, "db": self.db, "fill": self.fill, "short": self.short}
+        said = {"set": self.settings, "cut": cut, "db": self.db, "fill": self.fill, "short": self.short, "damage": self.damage}
         (self.directory / "run.json").write_text(json.dumps(said))
         return [sys.executable, "-I", "-B", HERE / "one_run.py", self.directory, *arguments]
 
@@ -180,7 +180,7 @@ class Test(unittest.TestCase):
         self.wait_for_work(version)
         self.assertEqual(self.sql("SELECT text FROM notes WHERE id = 1"), "one")
         self.assertEqual(self.sql("SELECT count(*) FROM notes WHERE id = 2"), "0" if version != "1.0.0" else "1")
-        self.assertEqual(self.sql("SELECT string_agg(version, ' ' ORDER BY version) FROM versions"), "1.0.0" if version == "1.0.0" else f"1.0.0 {version}")
+        self.assertEqual(self.sql("SELECT string_agg(version, ' ' ORDER BY version) FROM _sqlx_migrations"), "1.0.0" if version == "1.0.0" else f"1.0.0 {version}")
         self.nothing_is_left()
 
     def nothing_is_left(self):
@@ -341,6 +341,35 @@ class Test(unittest.TestCase):
         self.assertEqual(self.run_it()["result"], "went_back")
         self.is_whole("1.0.0")
 
+    def test_the_rows_tell_which_migrations_were_done(self):
+        self.compose("stop", "web")
+        rows = self.updater.ROWS
+        before = self.sql(rows)
+        self.assertEqual(self.sql(rows), before)
+        self.sql("UPDATE _sqlx_migrations SET version = '1.0.1'")
+        self.assertNotEqual(self.sql(rows), before)
+        self.sql("UPDATE _sqlx_migrations SET version = '1.0.0'")
+        self.assertEqual(self.sql(rows), before)
+        self.sql("DELETE FROM notes WHERE id = 2")
+        self.assertNotEqual(self.sql(rows), before)
+
+    def test_with_a_damaged_backup_a_person_decides(self):
+        self.settings["WELL_SECONDS"] = 10
+        self.offer("1.1.2")
+        self.damage = True
+        for _ in range(2):
+            self.run_it(code=1)
+            self.damage = False
+            self.assertIn("THE SERVICE IS OFF", self.out)
+            self.assertEqual(self.container()[1], "exited")
+        self.assertEqual(json.loads(self.sql("SELECT status FROM service_update"))["result"], "off")
+        # What it says can be typed.
+        [name] = re.findall(r"^ +triple-c-web-updater restore (\S+)$", self.out, re.M)
+        state = self.run_it("restore", name)
+        self.assertEqual((state["result"], state["step"], state["off"]), ("went_back", None, None))
+        self.run_it()
+        self.is_whole("1.0.0")
+
     def test_a_slow_migration_is_waited_for(self):
         """The trial has shown how long it takes, which is longer than a start usually may."""
         self.settings["WELL_SECONDS"] = 5
@@ -420,6 +449,8 @@ class Test(unittest.TestCase):
         (self.directory / "trouble").write_text("no-new")
         state = self.run_it()
         self.assertEqual((state["result"], state["failed"], state["again"], state["stops"]), ("went_back", [], [], {"1.1.0": 1}))
+        # It has changed nothing, so nothing was put back.
+        self.assertNotIn("swap", self.events())
         self.is_whole("1.0.0")
 
     # Cut off

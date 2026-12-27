@@ -2330,6 +2330,46 @@ line get the older source and run `docker compose up -d --build`. The older imag
 it does not start on a database that the newer version has changed. What was saved since the backup is
 lost. The newer version can be started on the restored database at any time, and changes it again.
 
+### If an update has left the service off
+
+This concerns only servers where [`triple-c-web-updater`](updater/) installs the updates. It tries each
+version on a copy first, and goes back by itself if the new one is not well. Rarely it cannot: the new version
+has changed the database already, **and** the backup that it made right before is damaged. Then it leaves the
+service off and waits for a person, because each way out can lose something. The page cannot say so, since it
+is off. The systems go on running meanwhile.
+
+On the server, as root, this says what happened, and which backups can be read:
+
+```sh
+triple-c-web-updater
+journalctl -u triple-c-web-updater -n 60    # the same, as the timer has said it
+```
+
+Choose one of these:
+
+1. **Try the new version once more**, with the database as it is. Nothing is lost, and nobody gets in before it
+   is well. If it is not, the service is off again and the other ways are still there. Look first at why it was not
+   well: the message has the command that shows its last lines.
+
+   ```sh
+   triple-c-web-updater go-on
+   ```
+
+2. **Go back with an older backup.** All that people have saved in the service since then is lost. Afterwards
+   look at the systems, as after every restore: see below. Take a name from the message:
+
+   ```sh
+   triple-c-web-updater restore 20300101T020000Z-1.2.0.dump
+   ```
+
+3. **Restore the whole server** from a backup of your own. Everything on it since then is lost.
+
+If neither helps, save `/var/backups/triple-c-web`, `/var/lib/triple-c-web-updater` and the database's volume
+before you try anything else.
+
+**If it says "THE SERVICE IS NOT WELL"**, the update has ended, and what runs does not answer as it should.
+The updater does nothing more. `docker compose logs --tail 100 web` in the service's directory says why.
+
 **Never run a second service on a copy of the database**, such as to try out a backup while the first
 one runs. Both would believe that the same VMs are theirs: each starts, stops and deletes them, and both
 give the same VMIDs and addresses to new ones. To look into a backup, restore it into a database without

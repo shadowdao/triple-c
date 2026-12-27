@@ -1,14 +1,17 @@
 """What both test files need: the updater as a module, a forge, and releases with real
 signatures. The keys are made anew each time."""
 
+import contextlib
 import datetime
 import http.server
 import importlib.machinery
 import importlib.util
 import json
+import re
 import subprocess
 import tempfile
 import threading
+import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -89,11 +92,14 @@ class Forge(http.server.ThreadingHTTPServer):
         self.base = f"http://127.0.0.1:{self.server_address[1]}"
         self.address = f"{self.base}/api/v1/repos/x/y"
         self.releases, self.files, self.asked = [], {}, []
-        self.trouble, self.gone = None, ()
+        self.trouble, self.gone, self.slow = None, (), ()
         threading.Thread(target=self.serve_forever, daemon=True).start()
 
-    def add(self, tag, content=None, signature=None, newest=None):
-        files = {"release.json": content, "release.json.sig": signature, f"newest-{day()}.txt": newest}
+    def add(self, tag, content=None, signature=None, newest=None, named=None):
+        if newest and not named:
+            said = re.search(rb'"signed":"([0-9-]+)"', newest)
+            named = said.group(1).decode() if said else day()
+        files = {"release.json": content, "release.json.sig": signature, f"newest-{named}.txt": newest}
         assets = []
         for name, text in files.items():
             if text is not None:
@@ -121,6 +127,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
             count = len(forge.releases) + (forge.trouble == "more")
         else:
             body = forge.files.get(path, b"")
+        if path in forge.slow:
+            # Never long without a byte, and never at an end.
+            with contextlib.suppress(OSError):
+                self.wfile.write(b"HTTP/1.0 200 OK\r\nX: ")
+                for _ in range(200):
+                    self.wfile.write(b"x")
+                    time.sleep(0.05)
+            return
         self.send_response(502 if forge.trouble == "bad" or path in forge.gone else 200)
         self.send_header("Content-Length", str(len(body)))
         if count is not None and forge.trouble != "uncounted":

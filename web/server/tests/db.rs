@@ -90,3 +90,12 @@ async fn all_connections_are_open_before_somebody_needs_them() {
     assert_eq!(options.get_max_lifetime(), None);
     common::drop_test_db(pool).await;
 }
+
+/// The updater relies on this: a version that was stopped in the middle has either done a
+/// migration, and says so in `_sqlx_migrations`, or has changed nothing.
+#[test]
+fn each_migration_is_done_as_a_whole_or_not_at_all() {
+    for one in sqlx::migrate!().iter() {
+        assert!(!one.no_tx, "{} has no transaction", one.version);
+    }
+}
