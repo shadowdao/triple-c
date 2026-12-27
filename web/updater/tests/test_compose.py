@@ -2,6 +2,7 @@
 service. Needs Docker. UPDATER_TEST_NAME is the beginning of all names there."""
 
 import contextlib
+import faulthandler
 import json
 import os
 import random
@@ -20,6 +21,7 @@ import kit
 
 PREFIX = os.environ["UPDATER_TEST_NAME"]
 PART, PARTS = 0, 1
+LIMIT = 25 * 60
 kit.NAME = f"{PREFIX}-web"
 # Which version goes wrong, and how.
 KINDS = {"1.0.0": "good", "1.1.0": "good", "1.1.1": "bad-migration", "1.1.2": "sick", "1.1.3": "late", "1.1.4": "slow", "1.1.5": "other"}
@@ -522,6 +524,8 @@ def main():
         names = [name for name in unittest.defaultTestLoader.getTestCaseNames(Test) if not name.startswith("test_cut_off")]
         mine = [f"Test.{name}" for name in names[PART::PARTS]]
         sys.argv += [*mine, "Test.test_cut_off_at_every_step", "Test.test_cut_off_while_it_goes_back"]
+    # Most often it takes five to eleven minutes. If Docker does not answer, this says where that was.
+    faulthandler.dump_traceback_later(LIMIT, exit=True)
     unittest.main(verbosity=2)
 
 
