@@ -138,6 +138,7 @@ pub enum Key {
     TimeZone,
     AgentMessages,
     NotificationNames,
+    SpellCheck,
     SharedMemory,
     WebPorts,
 }
@@ -162,6 +163,8 @@ pub struct Values {
     pub agent_messages: Option<bool>,
     /// Whether a notification says which terminal and system it is about.
     pub notification_names: Option<bool>,
+    /// Whether the writing box asks the browser to check the spelling.
+    pub spell_check: Option<bool>,
     /// Asked at each use too, so a change applies to terminals that are open.
     pub shared_memory: Option<SharedMemory>,
     /// The same, for addresses that are open.
@@ -355,6 +358,7 @@ fn key_name(key: Key) -> &'static str {
         Key::TimeZone => "time_zone",
         Key::AgentMessages => "agent_messages",
         Key::NotificationNames => "notification_names",
+        Key::SpellCheck => "spell_check",
         Key::SharedMemory => "shared_memory",
         Key::WebPorts => "web_ports",
     }
@@ -404,6 +408,7 @@ pub struct Effective {
     pub time_zone: Applied<Option<String>>,
     pub agent_messages: Applied<Option<bool>>,
     pub notification_names: Applied<Option<bool>>,
+    pub spell_check: Applied<Option<bool>>,
     pub shared_memory: Applied<Option<SharedMemory>>,
     pub web_ports: Applied<Option<WebPorts>>,
 }
@@ -492,6 +497,7 @@ pub fn decide(
         notification_names: pick(&levels, is_enforced(Key::NotificationNames), |v| {
             &v.notification_names
         }),
+        spell_check: pick(&levels, is_enforced(Key::SpellCheck), |v| &v.spell_check),
         shared_memory: pick(&levels, is_enforced(Key::SharedMemory), |v| {
             &v.shared_memory
         }),

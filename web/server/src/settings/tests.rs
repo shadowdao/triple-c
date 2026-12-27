@@ -48,6 +48,7 @@ fn full(is_first: bool) -> Values {
         time_zone: of("Europe/Berlin", "Asia/Tokyo"),
         agent_messages: Some(is_first),
         notification_names: Some(is_first),
+        spell_check: Some(is_first),
         shared_memory: Some(if is_first {
             SharedMemory::Off
         } else {
@@ -61,7 +62,7 @@ fn full(is_first: bool) -> Values {
     }
 }
 
-const ALL: [Key; 16] = [
+const ALL: [Key; 17] = [
     Key::PermissionMode,
     Key::Instructions,
     Key::Tui,
@@ -76,6 +77,7 @@ const ALL: [Key; 16] = [
     Key::TimeZone,
     Key::AgentMessages,
     Key::NotificationNames,
+    Key::SpellCheck,
     Key::SharedMemory,
     Key::WebPorts,
 ];

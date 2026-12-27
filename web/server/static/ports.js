@@ -1,7 +1,8 @@
 "use strict";
 
 // The ports of a system: what listens there, and which of them have an address of their
-// own. It is looked up when somebody opens this part or asks for it, and never by itself.
+// own. It is looked up when somebody opens this part or asks for it, and by itself only while
+// the system is still starting.
 // As in the other scripts, all that comes from the service is put into the page as text only.
 
 // The system has 15 s to say what listens. Its open addresses come in the same answer.
@@ -9,7 +10,7 @@ const LONGEST_LISTING = 25 * 1000;
 
 const ABOUT_PORTS = [
   "A program that listens on a port of this system, such as a dev server, can be opened in your browser. Give its port an address first.",
-  "Only you can open it, while you are signed in here. Pages at the address stop working when you close it here, sign out, or have not used Triple-C itself for 12 hours. After you sign in again, the address is still there, unless you have closed it.",
+  "Only you can open it, while you are signed in here. Pages at the address stop working when you remove it here, sign out, or have not used Triple-C itself for 12 hours. After you sign in again, the address is still there, unless you have removed it.",
 ];
 // What makes a program in a container listen where the system does.
 const FOR_DOCKER = [
@@ -61,41 +62,68 @@ function addPorts(place, { id, name }) {
 
   let drawnAt = 0;
   let looks = 0;
+  let drawn = "";
   // Draws what there is now. Whatever was said before goes, unless it `isAfter` a change.
-  const look = async (isAfter = false) => {
-    looks += 1;
-    const number = looks;
+  const look = (isAfter = false) => {
+    patience.stop();
     if (!isAfter) problem.textContent = done.textContent = "";
     setText(state, "Looking what listens.");
+    return askNow();
+  };
+  const askNow = async () => {
+    looks += 1;
+    const number = looks;
     let found = null;
-    let failed = "";
+    let failure = null;
     try {
       found = await ask(path, { signal: AbortSignal.timeout(LONGEST_LISTING) });
     } catch (error) {
-      failed = `The ports cannot be listed: ${error.message}.`;
+      failure = error;
     }
     if (listing !== mine || number !== looks) return;
-    setText(state, "");
-    if (found) draw(found);
-    else if (failed) problem.textContent = `${problem.textContent} ${failed}`.trim();
+    const hasWaited = patience.isWaiting();
+    // Nobody is signed in, or a change is on its way, whose button must stay.
+    const isInTheWay = inside.querySelector("[aria-disabled]") || !(found || failure);
+    if (hasWaited && isInTheWay) return patience.wait();
+    // The addresses come also if the system does not say what listens.
+    if (found && !found.ports) failure = { ...found, status: 503 };
+    const isWaiting = failure !== null && patience.goesOn(failure);
+    if (!isWaiting) patience.stop();
+    if (!found) {
+      if (isWaiting) return;
+      if (failure) problem.textContent = `${problem.textContent} The ports cannot be listed: ${failure.message}.`.trim();
+      return setText(state, "");
+    }
+    const { ports, open, web } = found;
+    const now = JSON.stringify([ports, open, web, isWaiting]);
+    // What somebody may be about to press stays as it is.
+    if (hasWaited && now === drawn) return;
+    drawn = now;
+    noteMoves(() => draw(found, isWaiting, hasWaited));
   };
+  const patience = addPatience(askNow, () => listing === mine && part.open && part.checkVisibility());
 
-  const draw = ({ ports, open, web, problem: isAway }) => {
+  const draw = ({ ports, open, web, problem: isAway }, isWaiting, hasWaited) => {
     const addresses = new Map(open.map((one) => [one.port, one]));
     const all = [...new Set([...(ports ?? []), ...addresses.keys()])].sort((one, other) => one - other);
     setText(why, web.allowed ? "" : `${sentence(web.reason)} Addresses from before are kept, and open nothing meanwhile.`);
     form.hidden = !web.allowed;
-    if (!ports) {
-      const rest = all.length > 0 ? " These have an address:" : " No port has an address.";
-      setText(state, `What listens on this system is not known now: ${isAway}.${rest}`);
-    } else if (all.length === 0) {
-      setText(state, "Nothing listens on this system now, and no port has an address.");
+    const rest = all.length > 0 ? "These have an address:" : "No port has an address.";
+    if (isWaiting) {
+      setText(state, `What listens on this system is not known yet: its workspace is still starting. ${rest}`);
+    } else if (!ports && hasWaited) {
+      problem.textContent = `What listens on this system cannot be found out: ${isAway}.`;
+      setText(state, rest);
+    } else if (!ports) {
+      setText(state, `What listens on this system is not known now: ${isAway}. ${rest}`);
+    } else {
+      setText(state, all.length === 0 ? "Nothing listens on this system now, and no port has an address." : "");
     }
-    const hadFocus = list.contains(document.activeElement);
+    const had = list.contains(document.activeElement) && document.activeElement.ariaLabel;
     list.replaceChildren();
     for (const port of all) addPort(port, addresses.get(port), !ports || ports.includes(port), web.allowed);
     drawnAt = performance.now();
-    if (hadFocus) again.focus();
+    if (had) ([...list.querySelectorAll("a, button")].find((one) => one.ariaLabel === had) ?? again).focus();
   };
 
   const addPort = (port, open, isListening, isAllowed) => {
@@ -127,7 +155,7 @@ function addPorts(place, { id, name }) {
       link.ariaLabel = `Open, port ${port}`;
       addAction("Copy address", () => copy(address, said));
     }
-    addAction("Close", (button) => close(button, port));
+    addAction("Remove address", (button) => remove(button, port));
   };
 
   // To what somebody goes on with, unless they are somewhere else by now.
@@ -164,14 +192,14 @@ function addPorts(place, { id, name }) {
     return true;
   };
 
-  const close = async (button, port) => {
+  const remove = async (button, port) => {
     if (isTooSoon(button, drawnAt)) return;
     done.textContent = "";
     const isDone = await once(
       button,
-      "Closing",
+      "Removing address",
       problem,
-      `Port ${port} was not closed`,
+      `The address of port ${port} was not removed`,
       async () => {
         const answer = await change("DELETE", `${path}/${port}`).catch((error) => {
           // In another tab, just now.
@@ -184,7 +212,7 @@ function addPorts(place, { id, name }) {
       showWhy,
     );
     if (!isDone || listing !== mine) return;
-    done.textContent = `Port ${port} is closed.`;
+    done.textContent = `Port ${port} has no address any more.`;
     goTo(port);
   };
 

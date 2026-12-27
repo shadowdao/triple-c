@@ -21,6 +21,7 @@ use std::convert::Infallible;
 use std::fmt;
 use std::future::{pending, Future};
 use std::pin::pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
@@ -37,6 +38,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::io::{split, AsyncReadExt, AsyncWriteExt, DuplexStream};
 use tokio::sync::Semaphore;
+use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::{self, Message};
@@ -55,6 +57,9 @@ const MOST_COMMANDS: usize = 4;
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long everything else may take, and a terminal to start.
 const TIMEOUT: Duration = Duration::from_secs(15);
+/// How long after a system has connected its workspace may still be starting. The
+/// connector is there first.
+const STARTS_WITHIN: Duration = Duration::from_secs(120);
 /// The largest head of an answer, and the largest body of a small one.
 const MAX_SMALL: usize = 16 * 1024;
 /// The port on which the agent listens on a system. See
@@ -87,6 +92,10 @@ impl AgentToken {
 pub enum AgentError {
     /// The connection to the system has ended.
     NotConnected,
+    /// Nothing has answered on this connection yet, which is new: time will tell.
+    Starting,
+    /// The same, for longer than a start takes.
+    Absent,
     /// As many streams are open as there can be on the connection or for its
     /// user.
     Busy,
@@ -112,6 +121,13 @@ impl AgentError {
     fn message(self) -> &'static str {
         match self {
             AgentError::NotConnected => "the system is not connected",
+            AgentError::Starting => {
+                "the workspace of the system is still starting; try again in a moment"
+            }
+            AgentError::Absent => {
+                "the workspace of the system does not answer yet; try again in a few minutes, and \
+                 restart the system only if that does not help"
+            }
             AgentError::Busy => "too much is going on on your systems; try again later",
             AgentError::Full => "the service is full; try again later",
             AgentError::TimedOut => "the system did not answer in time",
@@ -131,8 +147,8 @@ impl AgentError {
     /// Whether the agent could not be asked, or went away meanwhile: something
     /// that time may change.
     pub fn is_out_of_reach(self) -> bool {
-        use AgentError::{Busy, Full, NotConnected};
-        matches!(self, NotConnected | Busy | Full)
+        use AgentError::{Busy, Full, NotConnected, Starting};
+        matches!(self, NotConnected | Starting | Busy | Full)
     }
 }
 
@@ -149,6 +165,8 @@ impl From<AgentError> for ApiError {
         match error {
             AgentError::Busy => ApiError::Busy(error.message()),
             AgentError::Full => ApiError::Full,
+            AgentError::Starting => ApiError::Starting(error.message()),
+            AgentError::Absent => ApiError::Absent(error.message()),
             _ => ApiError::Unavailable(error.message()),
         }
     }
@@ -227,6 +245,9 @@ pub struct AgentClient {
     streams: Streams,
     token: Weak<AgentToken>,
     commands: Arc<Semaphore>,
+    connected: Instant,
+    /// Whether anything has answered since.
+    has_answered: Arc<AtomicBool>,
 }
 
 impl AgentClient {
@@ -237,11 +258,13 @@ impl AgentClient {
             streams,
             token: Arc::downgrade(token),
             commands: Arc::new(Semaphore::new(MOST_COMMANDS)),
+            connected: Instant::now(),
+            has_answered: Arc::default(),
         }
     }
 
     pub async fn health(&self) -> Result<Health, AgentError> {
-        let request = self.call(Method::GET, "/v1/health", String::new(), MAX_SMALL, false);
+        let request = self.call(Method::GET, "/v1/health", Bytes::new(), MAX_SMALL, false);
         let answer = within(TIMEOUT, request).await?.ok_or(AgentError::Broken)?;
         let health: Health = serde_json::from_slice(&answer).map_err(|_| AgentError::Broken)?;
         let is_plain = health.version.bytes().all(|byte| byte.is_ascii_graphic());
@@ -280,7 +303,7 @@ impl AgentClient {
         let most = 8 * limit + MAX_SMALL;
         let run = async {
             let _turn = self.commands.acquire().await;
-            let answer = self.call(Method::POST, "/v1/exec", body, most, is_background);
+            let answer = self.call(Method::POST, "/v1/exec", body.into(), most, is_background);
             let answer = answer.await;
             let answer = match answer {
                 Err(AgentError::Refused(413)) | Ok(None) => return Err(AgentError::TooMuchOutput),
@@ -396,6 +419,15 @@ impl AgentClient {
             .max_frame_size(Some(MAX_PIECE));
         let stream = self.stream(room).await?;
         let opened = client_async_with_config(request, stream, Some(config)).await;
+        // Without an agent the stream just ends.
+        let is_silence = |error: &tungstenite::Error| {
+            use tungstenite::error::ProtocolError::HandshakeIncomplete;
+            use tungstenite::Error::{Io, Protocol};
+            matches!(error, Io(_) | Protocol(HandshakeIncomplete))
+        };
+        if !opened.as_ref().is_err_and(is_silence) {
+            self.answered();
+        }
         let (socket, _) = opened.map_err(|error| match error {
             tungstenite::Error::Http(answer) => AgentError::Refused(answer.status().as_u16()),
             _ => self.broken(),
@@ -426,9 +458,32 @@ impl AgentClient {
         let size = json!({ "cols": cols, "rows": rows }).to_string();
         within(
             TIMEOUT,
-            self.call(Method::POST, &path, size, MAX_SMALL, false),
+            self.call(Method::POST, &path, size.into(), MAX_SMALL, false),
         )
         .await?;
+        Ok(())
+    }
+
+    /// Writes a file into a folder that is there, in place of one with this name. It is
+    /// written as root, and then belongs to `owner`, a user's ID and a group's.
+    pub async fn put_file(
+        &self,
+        folder: &str,
+        name: &str,
+        mode: u32,
+        (user, group): (u32, u32),
+        bytes: Bytes,
+    ) -> Result<(), AgentError> {
+        let query = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("dir", folder)
+            .append_pair("name", name)
+            .append_pair("mode", &format!("{mode:o}"))
+            .append_pair("uid", &user.to_string())
+            .append_pair("gid", &group.to_string())
+            .finish();
+        let path = format!("/v1/files?{query}");
+        let request = self.call(Method::PUT, &path, bytes, MAX_SMALL, false);
+        within(COMMAND_TIMEOUT, request).await?;
         Ok(())
     }
 
@@ -447,11 +502,21 @@ impl AgentClient {
         })
     }
 
-    /// Why an answer broke off.
+    /// Something listens in the agent's place, whatever it says.
+    fn answered(&self) {
+        self.has_answered.store(true, Ordering::Relaxed);
+    }
+
+    /// Why an answer broke off, or did not even begin.
     fn broken(&self) -> AgentError {
-        match self.token.strong_count() {
-            0 => AgentError::NotConnected,
-            _ => AgentError::Broken,
+        if self.token.strong_count() == 0 {
+            AgentError::NotConnected
+        } else if self.has_answered.load(Ordering::Relaxed) {
+            AgentError::Broken
+        } else if self.connected.elapsed() < STARTS_WITHIN {
+            AgentError::Starting
+        } else {
+            AgentError::Absent
         }
     }
 
@@ -461,21 +526,25 @@ impl AgentClient {
         &self,
         method: Method,
         path: &str,
-        body: String,
+        body: Bytes,
         most: usize,
         is_background: bool,
     ) -> Result<Option<Vec<u8>>, AgentError> {
+        let kind = match method {
+            Method::PUT => "application/octet-stream",
+            _ => "application/json",
+        };
         let mut request = Request::builder()
             .method(method)
             .uri(path)
             .header(HOST, "localhost")
-            .header(CONTENT_TYPE, "application/json")
+            .header(CONTENT_TYPE, kind)
             .header(AUTHORIZATION, self.token()?);
         if is_background {
             request = request.header(BACKGROUND, "1");
         }
         let request = request
-            .body(Full::new(Bytes::from(body)))
+            .body(Full::new(body))
             .map_err(|_| AgentError::Broken)?;
         let stream = TokioIo::new(self.stream(self.streams.take()?).await?);
         let (mut sender, connection) = http1::Builder::new()
@@ -485,6 +554,13 @@ impl AgentClient {
             .map_err(|_| self.broken())?;
         let exchange = async {
             let answer = sender.send_request(request).await;
+            // Without an agent the stream just ends.
+            if answer
+                .as_ref()
+                .map_or_else(|error| error.is_parse(), |_| true)
+            {
+                self.answered();
+            }
             let answer = answer.map_err(|_| self.broken())?;
             if !answer.status().is_success() {
                 return Err(AgentError::Refused(answer.status().as_u16()));
@@ -771,6 +847,8 @@ mod tests {
         use AgentError::*;
         for (error, is) in [
             (NotConnected, true),
+            (Starting, true),
+            (Absent, false),
             (Busy, true),
             (Full, true),
             (TimedOut, false),
@@ -782,6 +860,19 @@ mod tests {
             (Broken, false),
         ] {
             assert_eq!(error.is_out_of_reach(), is, "{error:?}");
+        }
+    }
+
+    /// By which the page knows whether to wait.
+    #[test]
+    fn a_start_and_its_end_have_codes() {
+        for (error, code) in [
+            (AgentError::Starting, Some("starting")),
+            (AgentError::Absent, Some("absent")),
+            (AgentError::NotConnected, None),
+            (AgentError::Broken, None),
+        ] {
+            assert_eq!(ApiError::from(error).code(), code, "{error:?}");
         }
     }
 }

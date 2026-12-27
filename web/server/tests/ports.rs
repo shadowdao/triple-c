@@ -103,7 +103,7 @@ async fn a_system_has_20_ports_at_most() {
     let refused = all
         .iter()
         .find(|reply| reply.status == StatusCode::CONFLICT);
-    assert!(refused.unwrap().text().contains("close one first"));
+    assert!(refused.unwrap().text().contains("remove one of them first"));
     // What is there already is still found, and one that goes makes room.
     let open = (3000..3025).find(|port| all[usize::from(port - 3000)].status.is_success());
     let open = open.unwrap();
@@ -1415,6 +1415,7 @@ async fn the_open_ports_are_listed_also_while_the_system_is_away() {
     let shown = shown.json();
     assert_eq!(shown["ports"], Value::Null);
     assert_eq!(shown["problem"], "the system is not connected");
+    assert_eq!(shown.get("code"), None);
     assert_eq!(shown["open"][0]["port"], 3000);
     assert_eq!(shown["open"][0]["name"], name);
     assert_eq!(shown["web"]["allowed"], true);
@@ -1424,7 +1425,12 @@ async fn the_open_ports_are_listed_also_while_the_system_is_away() {
     let _connection = world.connects_to(common::machine::wire(agent));
     let shown = world.client.get(&world.path()).await.json();
     assert_eq!(shown["ports"], Value::Null);
-    assert_eq!(shown["problem"], "the system did not answer as expected");
+    assert_eq!(
+        shown["problem"],
+        "the workspace of the system is still starting; try again in a moment"
+    );
+    // By which the page knows that it can wait for it.
+    assert_eq!(shown["code"], "starting");
     assert_eq!(shown["open"][0]["port"], 3000);
 
     world.close(3000).await;
@@ -1551,7 +1557,7 @@ async fn codes_that_nobody_used_are_removed() {
     world.finish().await;
 }
 
-/// Both commands are those of the README, on a database in which all of it was used.
+/// The commands are those of the README, on a database in which all of it was used.
 #[tokio::test]
 async fn the_way_back_keeps_the_rest() {
     let world = World::new().await;
@@ -1573,6 +1579,8 @@ async fn the_way_back_keeps_the_rest() {
     let newer = sqlx::AssertSqlSafe(common::before_snapshots());
     sqlx::raw_sql(newer).execute(&world.pool).await.unwrap();
     for start in [
+        // Of a later one, which goes first.
+        "DROP TABLE preferences;",
         "UPDATE settings SET chosen = chosen",
         "DROP TABLE port_sessions",
     ] {

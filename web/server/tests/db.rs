@@ -17,6 +17,21 @@ async fn a_refused_password_is_not_quoted() {
     assert!(!error.contains(PASSWORD), "{error}");
 }
 
+/// Nothing is there, not even migrations.
+async fn empty(pool: &sqlx::PgPool) {
+    let schema: String = sqlx::query_scalar("SELECT current_schema()::text")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    for again in ["DROP SCHEMA {} CASCADE", "CREATE SCHEMA {}"] {
+        let again = again.replace("{}", &schema);
+        sqlx::query(sqlx::AssertSqlSafe(again))
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+}
+
 /// An installation from before the last two, with what it has, and an empty one: see
 /// `test_db`, which all other tests use. The two came from different branches, so either
 /// can have been there first.
@@ -24,17 +39,7 @@ async fn a_refused_password_is_not_quoted() {
 async fn the_last_migrations_keep_what_there_is_in_either_order() {
     for order in [&[16, 17, 18][..], &[16, 18], &[17], &[16]] {
         let pool = common::test_db().await;
-        let schema: String = sqlx::query_scalar("SELECT current_schema()::text")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-        for again in ["DROP SCHEMA {} CASCADE", "CREATE SCHEMA {}"] {
-            let again = again.replace("{}", &schema);
-            sqlx::query(sqlx::AssertSqlSafe(again))
-                .execute(&pool)
-                .await
-                .unwrap();
-        }
+        empty(&pool).await;
         let up_to = |some: &[i64]| {
             let mut migrator = sqlx::migrate!();
             let wanted = |version| version <= 16 || some.contains(&version);
@@ -80,10 +85,11 @@ async fn the_last_migrations_keep_what_there_is_in_either_order() {
 
 /// The SQL of the README: back to the version before, and forward again.
 #[tokio::test]
-async fn the_newest_migration_can_be_taken_back() {
+async fn the_way_back_from_snapshots() {
     let sql = &common::before_snapshots();
-    let newest = sqlx::migrate!().iter().map(|one| one.version).max();
-    assert!(sql.contains(&format!("version = {};", newest.unwrap())));
+    let all = sqlx::migrate!();
+    let own = all.iter().find(|one| one.description == "snapshots");
+    assert!(sql.contains(&format!("version = {};", own.unwrap().version)));
 
     let pool = common::test_db().await;
     let run = async |sql: &str| {
@@ -171,6 +177,79 @@ async fn the_newest_migration_can_be_taken_back() {
         UNION ALL SELECT max_snapshots FROM group_limits) every";
     let numbers: Vec<i32> = sqlx::query_scalar(numbers).fetch_one(&pool).await.unwrap();
     assert_eq!(numbers, [2, 2, 2]);
+    common::drop_test_db(pool).await;
+}
+
+/// Preferences have the higher number and came first where the service runs already.
+#[tokio::test]
+async fn snapshots_come_after_preferences_and_go_without_them() {
+    let pool = common::test_db().await;
+    empty(&pool).await;
+    let mut older = sqlx::migrate!();
+    let others = older.migrations.iter();
+    let others = others.filter(|one| one.description != "snapshots");
+    older.migrations = others.cloned().collect::<Vec<_>>().into();
+    older.run(&pool).await.unwrap();
+    let user = common::add_user(&pool, "ann", false, &[]).await;
+    sqlx::query("INSERT INTO preferences (user_id, writing_box) VALUES ($1, true)")
+        .bind(user)
+        .execute(&pool)
+        .await
+        .unwrap();
+    // Whether there are snapshots, and what was chosen.
+    let there = async || {
+        sqlx::query_as::<_, (bool, bool)>(
+            "SELECT to_regclass('snapshots') IS NOT NULL, (SELECT writing_box FROM preferences)",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+    };
+    assert_eq!(there().await, (false, true));
+    for _ in 0..2 {
+        sqlx::migrate!().run(&pool).await.unwrap();
+        assert_eq!(there().await, (true, true));
+        sqlx::raw_sql(sqlx::AssertSqlSafe(common::before_snapshots()))
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(there().await, (false, true));
+        // The version before starts.
+        older.run(&pool).await.unwrap();
+    }
+    common::drop_test_db(pool).await;
+}
+
+/// By its name: a number is given when a branch is merged.
+#[tokio::test]
+async fn the_way_back_from_preferences() {
+    let readme = include_str!("../../README.md");
+    let back = readme
+        .split('`')
+        .find(|code| code.starts_with("DROP TABLE preferences;"))
+        .expect("the README says how to go back");
+    let pool = common::test_db().await;
+    let there = || {
+        sqlx::query_scalar::<_, bool>("SELECT to_regclass('preferences') IS NOT NULL")
+            .fetch_one(&pool)
+    };
+    let user = common::add_user(&pool, "ann", false, &[]).await;
+    sqlx::query("INSERT INTO preferences (user_id, writing_box) VALUES ($1, true)")
+        .bind(user)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    sqlx::raw_sql(back).execute(&pool).await.unwrap();
+    assert!(!there().await.unwrap());
+    let mut before = sqlx::migrate!();
+    let others = before.migrations.iter();
+    let others = others.filter(|one| one.description != "preferences");
+    before.migrations = others.cloned().collect::<Vec<_>>().into();
+    // The version before starts, and the next one has it again.
+    before.run(&pool).await.unwrap();
+    sqlx::migrate!().run(&pool).await.unwrap();
+    assert!(there().await.unwrap());
     common::drop_test_db(pool).await;
 }
 

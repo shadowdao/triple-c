@@ -209,6 +209,9 @@ impl From<AgentError> for Problem {
     fn from(error: AgentError) -> Problem {
         match error {
             AgentError::NotConnected => Problem::later("the system is not connected"),
+            AgentError::Starting => Problem::later(
+                "the workspace of the system is still starting; try again in a moment",
+            ),
             AgentError::Busy | AgentError::Full => {
                 Problem::later("too much is going on on the system; try again later")
             }

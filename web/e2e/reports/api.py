@@ -6,6 +6,9 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PORT = 9999
+# What Claude got, for each answer: the kind of each part of the last message, and its
+# text, or how many bytes a picture has.
+got = []
 CODE = "# Done\n\n```sh\nrm -rf x\n```\nAll **good**.\n"
 
 
@@ -14,6 +17,14 @@ def texts(message):
     if isinstance(content, str):
         return content
     return " ".join(block.get("text", "") for block in content if block["type"] == "text")
+
+
+def parts(messages):
+    content = [message for message in messages if message["role"] == "user"][-1]["content"]
+    if isinstance(content, str):
+        return [("text", content)]
+    pictures = {"image": lambda one: len(one["source"].get("data", "")) * 3 // 4}
+    return [(one["type"], pictures.get(one["type"], lambda one: one.get("text"))(one)) for one in content]
 
 
 def tool(name, **given):
@@ -36,6 +47,12 @@ def blocks_for(what, argument, tools):
         name = "Agent" if "Agent" in tools else "Task"
         prompt = "DO:bash:touch_/tmp/try/of-agent"
         return tool(name, description="d", prompt=prompt, subagent_type="general-purpose", run_in_background=True)
+    if what == "ask":
+        options = [{"label": name, "description": name} for name in ("Red", "Blue")]
+        question = {"question": "Which colour?", "header": "Colour", "multiSelect": False, "options": options}
+        return tool("AskUserQuestion", questions=[question])
+    if what == "plan":
+        return tool("ExitPlanMode", plan="1. Do it.")
     return [{"type": "text", "text": "All links checked, 3 fixed."}]
 
 
@@ -69,6 +86,8 @@ class Handler(BaseHTTPRequestHandler):
         tools = [one["name"] for one in asked.get("tools", [])]
         wanted = re.findall(r"DO:(\w+)(?::([^\s<]*))?", said) if tools and not has_result else []
         what, argument = wanted[-1] if wanted else ("", "")
+        if tools:
+            got.append(parts(messages))
         if what == "error":
             error = {"type": "invalid_request_error", "message": "SERVERWORDS"}
             return self.answer(int(argument), {"type": "error", "error": error})

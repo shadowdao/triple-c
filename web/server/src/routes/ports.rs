@@ -50,9 +50,15 @@ pub async fn list(
     let Ok(domain) = domain(&state) else {
         return Ok(Json(json!({ "ports": listening? })));
     };
+    let code = listening.as_ref().err().and_then(ApiError::code);
     let (listening, problem) = match listening {
         Ok(ports) => (Some(ports), None),
-        Err(ApiError::Unavailable(why) | ApiError::Busy(why)) => (None, Some(why)),
+        Err(
+            ApiError::Unavailable(why)
+            | ApiError::Starting(why)
+            | ApiError::Absent(why)
+            | ApiError::Busy(why),
+        ) => (None, Some(why)),
         Err(ApiError::Full) => (None, Some("the service is full; try again later")),
         Err(error) => return Err(error),
     };
@@ -67,6 +73,9 @@ pub async fn list(
     });
     if let Some(why) = problem {
         answer["problem"] = why.into();
+    }
+    if let Some(code) = code {
+        answer["code"] = code.into();
     }
     Ok(Json(answer))
 }

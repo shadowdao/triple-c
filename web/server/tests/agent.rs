@@ -2,15 +2,16 @@
 //! limits pass at once: the clock is stopped, and moves when nothing else does.
 
 use std::convert::Infallible;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::Body;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::RawQuery;
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::IntoResponse;
-use axum::routing::{any, get};
+use axum::routing::{any, get, put};
 use axum::{Json, Router};
 use bytes::Bytes;
 use serde_json::{json, Value};
@@ -187,8 +188,7 @@ async fn an_answer_that_makes_no_sense_is_an_error() {
             .into(),
     );
     for bytes in [
-        &b""[..],
-        b"garbage\r\n\r\n",
+        &b"garbage\r\n\r\n"[..],
         b"\0\xff\xfe",
         b"HTTP/1.1 200 OK\r\nContent-Length: 50\r\n\r\n{",
         b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}",
@@ -225,6 +225,47 @@ async fn an_answer_that_makes_no_sense_is_an_error() {
         let (client, _live) = client(answering(Json(health)));
         assert_eq!(client.health().await.unwrap_err(), AgentError::Broken);
     }
+}
+
+/// The connector is there before the agent listens. Until then each stream just ends.
+#[tokio::test(start_paused = true)]
+async fn an_agent_that_never_answered_is_starting_for_two_minutes() {
+    let is_there = Arc::new(AtomicBool::new(false));
+    let (well, listens) = (stand_in("one"), is_there.clone());
+    let late: Agent = Arc::new(move |stream| {
+        if listens.load(Ordering::Relaxed) {
+            well(stream);
+        }
+    });
+    let all = async |client: &AgentClient| {
+        [
+            client.health().await.err(),
+            client.exec(&spec(), 1000).await.err(),
+            client.attach(&spec(), 80, 24).await.err(),
+            client.dial(3000, Loopback::V4).await.err(),
+        ]
+    };
+    let (new, _live) = client(late.clone());
+    assert_eq!(all(&new).await, [Some(AgentError::Starting); 4]);
+    tokio::time::sleep(Duration::from_secs(115)).await;
+    assert_eq!(all(&new).await, [Some(AgentError::Starting); 4]);
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(all(&new).await, [Some(AgentError::Absent); 4]);
+
+    // One that has answered is no longer starting, whatever it was asked and answered.
+    is_there.store(true, Ordering::Relaxed);
+    for by_socket in [false, true] {
+        let (new, _live) = client(late.clone());
+        match by_socket {
+            false => drop(new.health().await.unwrap()),
+            true => drop(new.dial(3000, Loopback::V4).await.unwrap()),
+        }
+        is_there.store(false, Ordering::Relaxed);
+        assert_eq!(all(&new).await, [Some(AgentError::Broken); 4]);
+        is_there.store(true, Ordering::Relaxed);
+    }
+    let (refused, _live) = client(answering(StatusCode::BAD_GATEWAY));
+    assert_eq!(all(&refused).await, [Some(AgentError::Refused(502)); 4]);
 }
 
 #[tokio::test(start_paused = true)]
@@ -469,4 +510,29 @@ async fn a_way_to_ipv6_lasts() {
         let expected = json!(["timeout", "-k", "5", seconds, "socat", "-", to]);
         assert_eq!(commands.recv().await.unwrap(), expected);
     }
+}
+
+#[tokio::test]
+async fn a_file_goes_as_it_is() {
+    let (asked, mut comes) = tokio::sync::mpsc::unbounded_channel();
+    let take = put(move |RawQuery(query): RawQuery, body: Bytes| async move {
+        asked.send((query.unwrap(), body)).unwrap();
+        Json(json!({ "path": "/a" }))
+    });
+    let take = take.layer(axum::extract::DefaultBodyLimit::disable());
+    let (client, _live) = client(serving(Router::new().route("/v1/files", take)));
+    // Longer than a stream takes at once, and with each byte that there is.
+    let bytes: Bytes = (0..700 * 1024).map(|at| at as u8).collect();
+    let owner = (1000, 1001);
+    let done = client.put_file("/tmp/a b&c", "ü.png", 0o600, owner, bytes.clone());
+    done.await.unwrap();
+    let (query, body) = comes.recv().await.unwrap();
+    let expected = "dir=%2Ftmp%2Fa+b%26c&name=%C3%BC.png&mode=600&uid=1000&gid=1001";
+    assert_eq!(query, expected);
+    assert!(body == bytes);
+
+    // One from before there were files.
+    let (client, _live) = self::client(serving(Router::new()));
+    let done = client.put_file("/tmp", "a.png", 0o600, owner, bytes).await;
+    assert_eq!(done.unwrap_err(), AgentError::Refused(404));
 }

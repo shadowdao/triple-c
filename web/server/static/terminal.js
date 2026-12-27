@@ -22,6 +22,12 @@ const FIRST_WAIT = 1000;
 const LONGEST_WAIT = 30 * 1000;
 // A connection that lasted this long begins again with the first wait.
 const SETTLED = 10 * 1000;
+// Waits before a system whose workspace is still starting is asked again: doubling between
+// these, and spread by a quarter.
+const FIRST_PAUSE = 2 * 1000;
+const LONGEST_PAUSE = 15 * 1000;
+// For how long, all in all: as long as the service calls it a start.
+const LONGEST_START = 120 * 1000;
 // How often it is asked what a terminal is called that is attached already.
 const NAME_TRIES = 5;
 // How often in a row attaching may fail before the page guesses why.
@@ -222,7 +228,8 @@ async function sayLater(mine, most = NAME_TRIES) {
     if (shown !== mine) return;
     if (found?.kind) {
       mine.system = found.system;
-      return sayTerminal(found);
+      sayTerminal(found);
+      return startWriting(mine, found.kind);
     }
     await new Promise((resolve) => setTimeout(resolve, FIRST_WAIT * 2 ** tries));
     if (shown !== mine || !isOpen(mine.socket)) break;
@@ -265,6 +272,9 @@ function afterClose(mine, code) {
       break;
     case 4503:
       attachLater(mine, "The system is not connected.");
+      break;
+    case 4425:
+      attachLater(mine, "The workspace of the system is still starting.");
       break;
     case 4429:
       attachLater(mine, "Too much is going on on your systems.");
@@ -329,6 +339,7 @@ function attachLater(mine, why) {
 
 function leave() {
   noteSeen();
+  stopWriting();
   const left = shown;
   shown = null;
   clearTimeout(left?.timer);
@@ -525,6 +536,7 @@ function openTerminal(terminal, find = null) {
   shown = newTerminal(`/api/systems/${encodeURIComponent(system.id)}/terminals/${encodeURIComponent(id)}`);
   shown.system = system;
   shown.find = find;
+  startWriting(shown, terminal.kind);
   showAgents();
   attach(shown);
   shown.term.focus();
@@ -606,13 +618,67 @@ function kindName(kind) {
   return KINDS.get(kind) ?? (kind === SET_UP_KIND ? "Set-up" : kind);
 }
 
+// Whether something is only not known because the system has just been started. The service
+// says so for two minutes at most, and only until something answers there.
+const isStarting = ({ code }) => code === "starting";
+// What may be over in a moment. The service says "absent" of a workspace that has had its
+// time to start.
+const isPassing = ({ code, status, isUnknown }) => code !== "absent" && (isUnknown || status === 429 || status >= 500);
+
+// Has `askAgain` ask a system again that is still starting, as long as it `isWanted`. While
+// nobody sees the page, or is signed in, nothing is asked, and no time passes.
+function addPatience(askAgain, isWanted) {
+  let tries = 0;
+  let waited = 0;
+  let askedAt = null;
+  let timer = 0;
+  const stop = () => {
+    tries = waited = 0;
+    askedAt = null;
+    clearTimeout(timer);
+    document.removeEventListener("visibilitychange", goOn);
+  };
+  const wait = () => {
+    const pause = Math.min(LONGEST_PAUSE, FIRST_PAUSE * 2 ** tries) * (0.75 + Math.random() / 2);
+    tries += 1;
+    waited += pause;
+    clearTimeout(timer);
+    timer = setTimeout(goOn, pause);
+  };
+  const goOn = () => {
+    document.removeEventListener("visibilitychange", goOn);
+    if (!isWanted()) return stop();
+    if (document.hidden) return document.addEventListener("visibilitychange", goOn);
+    if (isSignedOut()) return (timer = setTimeout(goOn, LONGEST_PAUSE));
+    askedAt = performance.now();
+    askAgain();
+  };
+  // Whether it goes on after this failure: only a start begins it, and nothing that passes
+  // ends it before its time.
+  const goesOn = (failure) => {
+    if (askedAt !== null) waited += performance.now() - askedAt;
+    askedAt = null;
+    const isWorthIt = isStarting(failure) || (tries > 0 && isPassing(failure));
+    if (isWorthIt && waited < LONGEST_START) wait();
+    else stop();
+    return tries > 0;
+  };
+  return { wait, stop, goesOn, isWaiting: () => tries > 0 };
+}
+
 // The terminals of a system that is connected, and the form for a new one.
 // `latest` gives the system as it was seen last, and `first` is what they were asked for
 // with already. Returns what lists them again.
 function addTerminals(place, system, latest, first = null) {
   const path = `/api/systems/${encodeURIComponent(system.id)}/terminals`;
   const list = added(place, "div", "", "rows");
+  const problem = addProblem(list);
+  const again = addedButton(list, "Try again", "", () =>
+    once(again, "Trying again", problem, "The terminals cannot be listed", load),
+  );
+  again.hidden = true;
   const note = added(list, "p", "Loading terminals.", "none");
+  note.role = "status";
   const isPressed = addPresses(list);
   const mine = listing;
   let hasForm = false;
@@ -667,14 +733,23 @@ function addTerminals(place, system, latest, first = null) {
       if (last.nextElementSibling !== row) last.after(row);
       last = row;
     }
-    note.className = "none";
     setText(note, terminals.length === 0 ? "No terminals." : "");
     note.hidden = terminals.length > 0;
     // One that is moved loses it.
     if (list.contains(had) && had !== document.activeElement) had.focus({ preventScroll: true });
   };
+  // What is wrong, if anything is, with a way to try it again.
+  const sayWrong = (text) => {
+    setText(problem, text);
+    const hadFocus = again === document.activeElement;
+    again.hidden = text === "";
+    if (!hadFocus || !again.hidden) return;
+    // The button for a new one is not there while its form is.
+    const others = [list.querySelector("a"), ...place.querySelectorAll(":scope > button, .new-terminal [name=name]"), element("title")];
+    others.find((one) => one?.checkVisibility()).focus();
+  };
   let asked = 0;
-  const load = async () => {
+  const look = async () => {
     if (listing !== mine) return;
     asked += 1;
     const turn = asked;
@@ -682,18 +757,29 @@ function addTerminals(place, system, latest, first = null) {
       const answer = first ?? ask(path);
       first = null;
       const terminals = await answer;
-      if (!terminals || listing !== mine || turn !== asked) return;
+      if (listing !== mine || turn !== asked) return;
+      if (!terminals) return patience.isWaiting() && patience.wait();
+      patience.stop();
       noteMoves(() => show(terminals));
       if (!hasForm) addCreation(place, path, system, load, latest);
       hasForm = true;
+      noteMoves(() => sayWrong(""));
     } catch (error) {
       if (listing !== mine || turn !== asked) return;
+      const old = rows.size > 0 ? " What you see may be old." : "";
+      const isWaiting = patience.goesOn(error);
       noteMoves(() => {
-        note.hidden = false;
-        note.className = "problem";
-        setText(note, `The terminals cannot be listed: ${error.message}.${rows.size > 0 ? " What you see may be old." : ""}`);
+        const waits = `The workspace of this system is still starting. Its terminals are shown here as soon as it answers.${old}`;
+        note.hidden = !isWaiting;
+        setText(note, isWaiting ? waits : "");
+        sayWrong(isWaiting ? "" : `The terminals cannot be listed: ${error.message}.${old}`);
       });
     }
+  };
+  const patience = addPatience(look, () => listing === mine && list.checkVisibility());
+  const load = () => {
+    patience.stop();
+    return look();
   };
   listsOf.set(system.id, load);
   load();
@@ -881,11 +967,16 @@ function addCreation(place, path, system, load, latest) {
 
 // Ctrl+C copies what is selected, and otherwise goes to the terminal. Ctrl+V
 // pastes. The browser does both, if xterm.js leaves the key alone.
-// Ctrl+Shift+Up leaves the terminal, which takes every other key, Tab too.
+// Ctrl+Shift+Up leaves the terminal, which takes every other key, Tab too. Only while
+// there is a box below it, Ctrl+Shift+Down goes there.
 function isForTerminal(term, event) {
   if (event.key === "ArrowUp" && event.ctrlKey && event.shiftKey && !event.altKey && !event.metaKey) {
     if (event.type === "keydown") element("list").focus();
     return false;
+  }
+  if (event.key === "ArrowDown" && event.ctrlKey && event.shiftKey && !event.altKey && !event.metaKey) {
+    if (event.type === "keydown") return !goToWriting();
+    return element("writing").hidden;
   }
   const isControl = event.ctrlKey && !event.altKey && !event.metaKey && !event.shiftKey;
   if (event.type !== "keydown" || !isControl) return true;

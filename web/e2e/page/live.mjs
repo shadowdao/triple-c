@@ -127,15 +127,8 @@ const isAttached = (page) => until("it is attached", async () => (await textOf(p
 // Opens a new terminal from the list.
 async function terminal(page, kind, title) {
   await goToList(page);
-  const isThere = () => button(page, "New terminal").isVisible();
-  // The workspace may need a moment after its machine is back.
-  await until("there can be terminals", async () => {
-    if (await isThere()) return true;
-    await pause(1000);
-    if (await isThere()) return true;
-    if (await page.getByText("The terminals cannot be listed").isVisible()) await page.locator("#list").click();
-    return false;
-  });
+  // The workspace may need a moment after its machine is back. The page waits for it.
+  await until("there can be terminals", () => button(page, "New terminal").isVisible());
   await button(page, "New terminal").click();
   await page.getByLabel(kind, { exact: true }).check();
   await page.locator(".new-terminal").getByLabel("Name", { exact: true }).fill(title);
