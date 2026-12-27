@@ -526,12 +526,25 @@ async fn an_admin_updates_a_system_and_not_by_accident() {
     site.finish().await;
 }
 
+/// Nobody has set a window yet.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a browser: run web/e2e/page/run.sh"]
+async fn an_admin_switches_updates_by_themselves_on_and_off() {
+    let name = "an_admin_switches_updates_by_themselves_on_and_off";
+    let site = browse_with_a_system(name, async |_, _| {}).await;
+    site.finish().await;
+}
+
 macro_rules! with_a_system_in_a_browser {
     ($($name:ident)*) => {$(
         #[tokio::test(flavor = "multi_thread")]
         #[ignore = "needs a browser: run web/e2e/page/run.sh"]
         async fn $name() {
-            let site = browse_with_a_system(stringify!($name), async |_, _| {}).await;
+            let site = browse_with_a_system(stringify!($name), async |site, _| {
+                // An admin has set one.
+                common::updates::window_in(site, chrono::TimeDelta::hours(12)).await;
+            })
+            .await;
             site.finish().await;
         }
     )*};

@@ -175,9 +175,11 @@ pub enum Why {
 /// In the data of a job that has changed nothing because somebody works.
 pub(crate) const PUT_OFF: &str = "put_off";
 
-/// How many systems of a platform may stay away after an update, one after the other, before
-/// no window is used there any more.
-const MOST_LOST: i32 = 3;
+/// So many people whose systems did not come back stop the windows of a platform, unless one
+/// came back in between. Several, or one who breaks their own would decide for all.
+const MOST_LOST: i64 = 3;
+/// And so many systems of one person stop them for theirs, also where nobody else is.
+pub(crate) const MOST_LOST_OF_ONE: i64 = 3;
 
 /// How long things are waited for. The defaults are for everything but tests.
 #[derive(Debug, Clone, Copy)]
@@ -216,13 +218,25 @@ pub struct Known {
     pub failed_at: Option<DateTime<Utc>>,
     pub terminals_ended: Option<i32>,
     pub put_off_since: Option<DateTime<Utc>>,
+    pub last_turn_from: Option<DateTime<Utc>>,
+    pub last_turn_until: Option<DateTime<Utc>>,
+}
+
+/// For whom no window is used at present, because systems did not come back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StoppedFor {
+    /// All on the platform, until an admin lets them go on.
+    Everybody,
+    /// One owner, until an update has worked in one of their systems.
+    Owner,
 }
 
 /// `None` if nobody has asked it yet.
 pub async fn known(db: impl PgExecutor<'_>, system: SystemId) -> Result<Option<Known>> {
     sqlx::query_as(
         "SELECT facts, checked_at, updated_at, failure, failed_at, terminals_ended,
-                put_off_since
+                put_off_since, last_turn_from, last_turn_until
          FROM system_updates WHERE system_id = $1",
     )
     .bind(system)
@@ -249,6 +263,8 @@ pub(crate) async fn save(
              checked_at = excluded.checked_at,
              updated_at = coalesce(excluded.updated_at, u.updated_at),
              put_off_since = CASE WHEN $3 THEN NULL ELSE u.put_off_since END,
+             last_turn_from = CASE WHEN $3 THEN NULL ELSE u.last_turn_from END,
+             last_turn_until = CASE WHEN $3 THEN NULL ELSE u.last_turn_until END,
              failure = CASE WHEN $3 OR u.failure = $4 THEN NULL ELSE u.failure END,
              failed_at = CASE WHEN $3 OR u.failure = $4 THEN NULL ELSE u.failed_at END",
     )
@@ -301,7 +317,7 @@ pub(crate) async fn save_end(
              failure = excluded.failure,
              failed_at = excluded.failed_at,
              updated_at = coalesce(excluded.updated_at, u.updated_at),
-             put_off_since = NULL,
+             put_off_since = NULL, last_turn_from = NULL, last_turn_until = NULL,
              terminals_ended = excluded.terminals_ended",
     )
     .bind(system)
@@ -320,28 +336,82 @@ pub async fn now(db: impl PgExecutor<'_>) -> Result<DateTime<Utc>> {
     now.await.context("cannot look at the clock")
 }
 
-/// Since when no window is used on this platform, if so.
-pub async fn windows_stopped_at(
+/// Whether windows are used for the systems of this owner on this platform.
+pub async fn windows_stopped_for(
     db: impl PgExecutor<'_>,
     platform: Uuid,
-) -> Result<Option<DateTime<Utc>>> {
-    sqlx::query_scalar("SELECT updates_stopped_at FROM platforms WHERE id = $1")
-        .bind(platform)
-        .fetch_one(db)
-        .await
-        .context("cannot look up whether windows are used on a platform")
-}
-
-/// Windows are used on this platform again. Says what it is called, if there is one.
-pub(crate) async fn let_go_on(db: impl PgExecutor<'_>, platform: Uuid) -> Result<Option<String>> {
-    sqlx::query_scalar(
-        "UPDATE platforms SET updates_stopped_at = NULL, updates_lost = 0 WHERE id = $1
-         RETURNING name",
+    owner: Uuid,
+) -> Result<Option<StoppedFor>> {
+    let (all, one): (bool, bool) = sqlx::query_as(
+        "SELECT updates_stopped_at IS NOT NULL,
+                (SELECT count(*) FROM system_updates u JOIN systems s ON s.id = u.system_id
+                     JOIN machines m ON m.system_id = s.id
+                 WHERE m.platform_id = p.id AND s.owner_id = $2 AND u.lost_at IS NOT NULL) >= $3
+         FROM platforms p WHERE id = $1",
     )
     .bind(platform)
-    .fetch_optional(db)
+    .bind(owner)
+    .bind(MOST_LOST_OF_ONE)
+    .fetch_one(db)
     .await
-    .context("cannot let the updates of a platform go on")
+    .context("cannot look up whether windows are used on a platform")?;
+    Ok(match (all, one) {
+        (true, _) => Some(StoppedFor::Everybody),
+        (false, true) => Some(StoppedFor::Owner),
+        (false, false) => None,
+    })
+}
+
+/// Windows are used on this platform again, for everybody. Says what it is called, if there
+/// is one.
+pub(crate) async fn let_go_on(
+    tx: &mut Transaction<'_, Postgres>,
+    platform: Uuid,
+) -> Result<Option<String>> {
+    let context = "cannot let the updates of a platform go on";
+    let name = sqlx::query_scalar(
+        "UPDATE platforms SET updates_stopped_at = NULL WHERE id = $1 RETURNING name",
+    )
+    .bind(platform)
+    .fetch_optional(&mut **tx)
+    .await
+    .context(context)?;
+    sqlx::query(
+        "UPDATE system_updates SET lost_at = NULL
+         WHERE system_id IN (SELECT system_id FROM machines WHERE platform_id = $1)
+             AND lost_at IS NOT NULL",
+    )
+    .bind(platform)
+    .execute(&mut **tx)
+    .await
+    .context(context)?;
+    Ok(name)
+}
+
+/// Whoever was told of a last turn is told anew: it was of a window that is another now.
+pub(crate) async fn forget_last_turns(db: impl PgExecutor<'_>) -> Result<()> {
+    sqlx::query(
+        "UPDATE system_updates SET last_turn_from = NULL, last_turn_until = NULL
+         WHERE last_turn_from IS NOT NULL",
+    )
+    .execute(db)
+    .await
+    .context("cannot forget the last turns")?;
+    Ok(())
+}
+
+/// Nothing is put off where nothing is installed by itself. The seven days begin anew if
+/// that changes.
+pub(crate) async fn forget_put_off(db: impl PgExecutor<'_>) -> Result<()> {
+    sqlx::query(
+        "UPDATE system_updates
+         SET put_off_since = NULL, last_turn_from = NULL, last_turn_until = NULL
+         WHERE put_off_since IS NOT NULL",
+    )
+    .execute(db)
+    .await
+    .context("cannot forget what was put off")?;
+    Ok(())
 }
 
 /// Somebody works, so its turn is over. Since when that is so stays, whatever happens.
@@ -373,38 +443,82 @@ pub(crate) async fn had_no_turn(
     Ok(())
 }
 
-/// The system did not come back. Says since when no window is used on its platform, if so.
+/// The system did not come back from an update of a window. Says for whom no window is used
+/// any more, if so.
 pub(crate) async fn is_lost(
-    db: impl PgExecutor<'_>,
+    tx: &mut Transaction<'_, Postgres>,
     system: SystemId,
-) -> Result<Option<DateTime<Utc>>> {
-    let stopped: Option<Option<DateTime<Utc>>> = sqlx::query_scalar(
-        "UPDATE platforms SET updates_lost = updates_lost + 1,
-             updates_stopped_at = CASE WHEN updates_lost + 1 < $2 THEN updates_stopped_at
-                 ELSE coalesce(updates_stopped_at, clock_timestamp()) END
-         WHERE id = (SELECT platform_id FROM machines WHERE system_id = $1)
-         RETURNING updates_stopped_at",
+) -> Result<Option<StoppedFor>> {
+    let context = "cannot count the systems that did not come back";
+    // Also the lock: of two at the same moment, the second counts the first.
+    let of: Option<(Uuid, Uuid)> = sqlx::query_as(
+        "SELECT p.id, s.owner_id FROM platforms p JOIN machines m ON m.platform_id = p.id
+             JOIN systems s ON s.id = m.system_id
+         WHERE s.id = $1 FOR UPDATE OF p",
     )
     .bind(system)
-    .bind(MOST_LOST)
-    .fetch_optional(db)
+    .fetch_optional(&mut **tx)
     .await
-    .context("cannot count the systems that did not come back")?;
-    Ok(stopped.flatten())
+    .context(context)?;
+    let Some((platform, owner)) = of else {
+        return Ok(None);
+    };
+    sqlx::query(
+        "INSERT INTO system_updates (system_id, lost_at) VALUES ($1, clock_timestamp())
+         ON CONFLICT (system_id) DO UPDATE SET lost_at = excluded.lost_at",
+    )
+    .bind(system)
+    .execute(&mut **tx)
+    .await
+    .context(context)?;
+    sqlx::query(
+        "UPDATE platforms p SET updates_stopped_at = clock_timestamp()
+         WHERE id = $1 AND updates_stopped_at IS NULL AND $2 <= (
+             SELECT count(DISTINCT s.owner_id) FROM system_updates u
+                 JOIN systems s ON s.id = u.system_id JOIN machines m ON m.system_id = s.id
+             WHERE m.platform_id = p.id
+                 AND u.lost_at > coalesce(p.updates_came_back_at, '-infinity'))",
+    )
+    .bind(platform)
+    .bind(MOST_LOST)
+    .execute(&mut **tx)
+    .await
+    .context(context)?;
+    windows_stopped_for(&mut **tx, platform, owner).await
 }
 
-/// One came back, so the next that does not is the first again. What an admin has to let go
-/// on stays stopped.
-pub(crate) async fn came_back(db: impl PgExecutor<'_>, system: SystemId) -> Result<()> {
+/// An update has worked in this system, so those of its owner are not lost any more. If it
+/// was `of_window`, the next one on the platform that does not come back is the first again.
+/// What an admin has to let go on stays stopped.
+pub(crate) async fn came_back(
+    tx: &mut Transaction<'_, Postgres>,
+    system: SystemId,
+    of_window: bool,
+) -> Result<()> {
+    let context = "cannot save that a system came back";
+    // First the platform, as in `is_lost`.
+    if of_window {
+        sqlx::query(
+            "UPDATE platforms SET updates_came_back_at = clock_timestamp()
+             WHERE id = (SELECT platform_id FROM machines WHERE system_id = $1)",
+        )
+        .bind(system)
+        .execute(&mut **tx)
+        .await
+        .context(context)?;
+    }
     sqlx::query(
-        "UPDATE platforms SET updates_lost = 0
-         WHERE id = (SELECT platform_id FROM machines WHERE system_id = $1)
-             AND updates_lost > 0",
+        "UPDATE system_updates SET lost_at = NULL
+         WHERE lost_at IS NOT NULL AND system_id IN (
+             SELECT s.id FROM systems s JOIN machines m ON m.system_id = s.id
+                 JOIN systems own ON own.owner_id = s.owner_id
+                 JOIN machines its ON its.system_id = own.id AND its.platform_id = m.platform_id
+             WHERE own.id = $1)",
     )
     .bind(system)
-    .execute(db)
+    .execute(&mut **tx)
     .await
-    .context("cannot save that a system came back")?;
+    .context(context)?;
     Ok(())
 }
 

@@ -59,8 +59,12 @@ function whyNoUpdate(system) {
 }
 
 // When it is done by itself, for one that is not being updated.
-function whenByItself({ next_window, are_windows_stopped, put_off }, { state }) {
-  if (are_windows_stopped) {
+function whenByItself({ next_window, window_from, windows_stopped_for, put_off }, { state }) {
+  if (!window_from) return "Nothing is installed by itself: no administrator has set a time for that. “Update now” installs what there is.";
+  if (windows_stopped_for === "owner") {
+    return "Nothing is installed by itself in your systems on this platform at present, because 3 of them did not come back after an update. Press “Update now” in one of them. Once that has worked, it goes on by itself.";
+  }
+  if (windows_stopped_for) {
     return "Nothing is installed by itself at present: some systems did not come back after an update, and an administrator has to look at that first.";
   }
   if (put_off || !next_window) return "";
@@ -69,8 +73,8 @@ function whenByItself({ next_window, are_windows_stopped, put_off }, { state }) 
 }
 
 // Whoever is asked later has to know why, and until when.
-function whyPutOff({ put_off, are_windows_stopped }) {
-  if (!put_off || are_windows_stopped) return "";
+function whyPutOff({ put_off, windows_stopped_for }) {
+  if (!put_off || windows_stopped_for) return "";
   const { since, latest, because } = put_off;
   const why = because.length > 0 ? ` When it was last looked at: ${because.join(" ")}` : "";
   return `The updates were put off on ${moment(since)}, since somebody worked in the system then. They are installed on ${moment(latest)} at the latest, even if something runs then, and all terminals end.${why}`;
@@ -105,7 +109,7 @@ function addUpdates(place, path, parts) {
   const part = addPart(place, "Updates", [
     "New versions of the software in your system, for example to close security holes.",
     "Your files stay as they are.",
-    "They are installed by themselves while nobody works. Seen are Claude Code, programs in the foreground of a terminal, and ports in use. What runs in the background is not seen, and ends.",
+    "An update ends all terminals. One that is installed by itself waits until nobody works. The service notices Claude Code, a program in front in a terminal, and ports in use. It does not notice what runs in the background, and that ends.",
   ]);
   const doing = added(part, "p", "", "done");
   doing.role = "status";
@@ -211,7 +215,7 @@ function askToUpdate(path, { name }, terminals) {
 
 const WARN_EVERY = 3600 * 1000;
 
-// At first, and when somebody comes back to the page, at most once an hour. `mine` is the
+// At first, when somebody comes back to the page, and while they stay, at most once an hour. `mine` is the
 // terminal that is shown.
 async function warnOfUpdate(mine) {
   // What is asked for its name says this too, and then this is called again.
@@ -222,8 +226,8 @@ async function warnOfUpdate(mine) {
   mine.system = { ...mine.system, updates: undefined };
   const found = first ? { updates: first } : await ask(`/api/systems/${encodeURIComponent(mine.system.id)}`).catch(() => null);
   if (shown !== mine || !found?.updates) return;
-  const { put_off, are_windows_stopped, job } = found.updates;
-  const isSoon = put_off?.is_soon && !are_windows_stopped && !job;
+  const { put_off, windows_stopped_for, job } = found.updates;
+  const isSoon = put_off?.is_soon && !windows_stopped_for && !job;
   element("soon").hidden = !isSoon;
   setText(
     element("soon-text"),
@@ -288,7 +292,7 @@ async function addMyWindow(place, mine) {
   const path = "/api/update-window";
   const area = added(place, "div", "");
   const fields = addPart(area, "When updates are installed", [
-    "Your systems install updates by themselves at this time, if nobody works in them. All terminals end then, and the system starts anew if it has to.",
+    "Systems can install updates by themselves at a time of their own, if nobody works in them. All terminals end then, and the system starts anew if it has to.",
     ABOUT_WINDOW,
   ]);
   const load = async () => {
@@ -298,6 +302,10 @@ async function addMyWindow(place, mine) {
     draw(found);
   };
   const draw = ({ window, from, next }) => {
+    if (!window) {
+      added(fields, "p", "No time is set, so nothing is installed by itself. An administrator can switch that on, and then you can choose a time of your own here. “Update now”, on the page of each system, works without it.", "seen");
+      return;
+    }
     const said = next ? ` The next time is ${moment(next)} by the clock of this browser.` : "";
     if (from === "enforced") {
       const fixed = added(fields, "div", "", "fixed");
@@ -343,20 +351,24 @@ async function addMyWindow(place, mine) {
 
 const NOTHING_NAMED = "This is as the systems report it. Whoever has a system can make it say something else. What is installed besides is not shown here, and of terminals only whether somebody works.";
 
-function addPlatformOfUpdates(place, { id, name, stopped_at, no_turn }) {
-  if (!stopped_at && no_turn === 0) return;
+function addPlatformOfUpdates(place, { id, name, stopped_at, stopped_for, no_turn }) {
+  if (!stopped_at && !stopped_for && no_turn === 0) return;
   const notice = added(place, "section", "", "attention");
   added(notice, "h3", name);
   if (no_turn > 0) {
     added(notice, "p", `${count(no_turn, "system")} had no turn lately: the time for updates is too short for so many. Choose a longer one, or more days.`);
   }
-  if (!stopped_at) return;
-  added(notice, "p", `Since ${moment(stopped_at)} nothing is installed by itself here, because 3 systems in a row did not come back after an update.`);
+  if (!stopped_at && !stopped_for) return;
+  if (stopped_at) {
+    added(notice, "p", `Since ${moment(stopped_at)} nothing is installed by itself here, because systems of 3 people did not come back after an update, and none did in between.`);
+  } else {
+    added(notice, "p", `Nothing is installed by itself in the systems of ${stopped_for === 1 ? "1 person" : `${stopped_for} people`} here, because 3 of their systems did not come back after an update. It goes on once an update has worked in one of them.`);
+  }
   added(notice, "p", "Look what happened to them first. “Update now” works meanwhile.", "advice");
   addKeyed(notice, "Let updates go on", "wraps", `go-on:${id}`, () =>
     confirmFirst({
       title: `Let updates on ${name} go on?`,
-      texts: ["From the next time on they are installed by themselves again. If 3 systems in a row do not come back, it stops again."],
+      texts: ["From the next time on they are installed by themselves again. If systems do not come back, it stops again: for one person after 3 of theirs, and for everybody after those of 3 people."],
       action: "Let them go on",
       doing: "Saving",
       run: () => changeAsAdmin("POST", `/api/admin/platforms/${encodeURIComponent(id)}/updates-go-on`),
@@ -429,34 +441,64 @@ function updateAny({ id }, which) {
   });
 }
 
+// Nobody has set one yet: at night, by the clock of whoever looks.
+function proposedWindow() {
+  const own = newZone(Intl.DateTimeFormat().resolvedOptions().timeZone);
+  return { days: [1, 2, 3, 4, 5, 6, 7], starts: "03:00", minutes: 120, zone: allZones().includes(own) ? own : "UTC" };
+}
+
 function addWindowOfAll(place, first, mine) {
   const fields = addPart(place, "When updates are installed", [
     "This counts for everybody who has not chosen something else.",
     ABOUT_WINDOW,
     "At one time two systems of a platform are updated, so give it some hours if there are many.",
   ]);
+  const state = added(fields, "p", "", "title");
+  const about = added(fields, "p", "", "seen");
   const form = added(fields, "form", "", "fields");
   let seen = null;
   let value = null;
   let saved = null;
   const area = added(form, "div", "", "fields");
+  const say = ({ window }) => {
+    state.textContent = window ? "Updates are installed by themselves." : "No time is set, so nothing is installed by itself.";
+    about.textContent = window ? "" : "Below is a proposal, by the time zone of this browser. It counts once you save it. From then on all systems install updates in this time while nobody works in them: their terminals end, and with them what runs in the background, and they start anew. “Update now” works without it.";
+    save.textContent = window ? "Save the time" : "Switch on";
+    // One that is hidden would lose the focus.
+    if (!window && document.activeElement === off) save.focus();
+    off.hidden = !window;
+  };
   const draw = ({ window, enforced }) => {
     seen = JSON.stringify([window, enforced]);
     area.replaceChildren();
-    const chosen = addWindowFields(area, window);
+    const chosen = addWindowFields(area, window ?? proposedWindow());
     const box = addChoice(area, "checkbox", "Nobody can choose another time", "What people have chosen does not count then. It counts again once this is off.");
     box.checked = enforced;
     value = () => ({ window: chosen(), enforced: box.checked });
   };
-  draw(first);
   let isTyped = false;
-  saved = watch(form, () => value(), (is) => (isTyped = is));
-  const { done } = addSave(form, "Save the time", () => changeAsAdmin("PUT", "/api/admin/update-windows/everybody", value()), "This was not saved", async () => {
+  const { button: save, done } = addSave(form, "Save the time", () => changeAsAdmin("PUT", "/api/admin/update-windows/everybody", value()), "This was not saved", async () => {
     saved();
     const isRead = await lookAgain();
     if (listing === mine) done.textContent = isRead ? "Saved." : "Saved, but the list below may be old.";
   });
+  const off = addedButton(form, "Switch off", "", () =>
+    confirmFirst({
+      title: "Install nothing by itself any more?",
+      texts: [
+        "From then on updates are installed only when somebody presses “Update now”. What is being installed is finished.",
+        "The times that people have chosen for themselves are kept, and count again once you set one here.",
+      ],
+      action: "Switch off",
+      doing: "Saving",
+      run: () => changeAsAdmin("DELETE", "/api/admin/update-windows/everybody"),
+    }),
+  );
+  say(first);
+  draw(first);
+  saved = watch(form, () => value(), (is) => (isTyped = is));
   return (found) => {
+    say(found);
     if (isTyped || JSON.stringify([found.window, found.enforced]) === seen) return;
     draw(found);
     saved();

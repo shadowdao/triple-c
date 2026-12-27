@@ -128,6 +128,16 @@ pub struct Turn {
     pub ends_at: DateTime<Utc>,
 }
 
+impl Turn {
+    /// As it is saved.
+    pub fn of(from: Option<DateTime<Utc>>, until: Option<DateTime<Utc>>) -> Option<Turn> {
+        Some(Turn {
+            starts_at: from?,
+            ends_at: until?,
+        })
+    }
+}
+
 /// The turns that are not over at `from` and begin before `until`, the first one first.
 ///
 /// There is one for each day, and it belongs to the day on which it begins. A time that
@@ -183,30 +193,38 @@ pub async fn turns(
 /// next turn, whenever that is: only the admin can move it. Otherwise it is the end of the
 /// seven days itself, and then the same hour of each day, since people can move their
 /// window. It is an hour that they had chosen: they were put off in it.
+///
+/// It never begins before `not_before`.
 pub async fn last_turn(
     db: &PgPool,
     rule: &Rule,
     put_off_since: DateTime<Utc>,
     now: DateTime<Utc>,
+    not_before: Option<DateTime<Utc>>,
 ) -> Result<Turn> {
+    let is_late_enough = |turn: &Turn| not_before.is_none_or(|at| turn.starts_at >= at);
     let latest = put_off_since + PUT_OFF;
     // Each window has a turn in a week, and one may be over soon.
     let until = latest.max(now) + TimeDelta::days(9);
     let mut turns = turns(db, &rule.windows, now, until).await?;
-    turns.retain(|turn| turn.starts_at > put_off_since);
+    turns.retain(|turn| turn.starts_at > put_off_since && is_late_enough(turn));
     if let Some(turn) = turns.iter().rfind(|turn| turn.starts_at <= latest) {
         return Ok(*turn);
     }
     if rule.from == From::Enforced {
         return turns.first().copied().context("a window without a turn");
     }
-    let over_since = now - (latest + LAST_TURN);
-    let days_over = if over_since < TimeDelta::zero() {
-        0
-    } else {
-        over_since.num_days() + 1
+    // The first of these hours that is not over, and not too early.
+    let days_until = |over: TimeDelta| match over < TimeDelta::zero() {
+        true => 0,
+        false => over.num_days() + 1,
     };
-    let starts_at = latest + TimeDelta::days(days_over);
+    let days = days_until(now - (latest + LAST_TURN));
+    let mut starts_at = latest + TimeDelta::days(days);
+    if let Some(at) = not_before.filter(|at| *at > starts_at) {
+        let days = days_until(at - starts_at - TimeDelta::microseconds(1));
+        starts_at += TimeDelta::days(days);
+    }
     Ok(Turn {
         starts_at,
         ends_at: starts_at + LAST_TURN,

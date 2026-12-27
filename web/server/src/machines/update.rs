@@ -43,7 +43,7 @@ use crate::terminals;
 use crate::updates::facts::{Outcome, Run, Said, Step};
 use crate::updates::in_use::{self, Work};
 use crate::updates::send::{self, NotAsked, Verb};
-use crate::updates::{self, due, Failure, Why, PUT_OFF};
+use crate::updates::{self, due, rules, Failure, StoppedFor, Why, PUT_OFF};
 
 const LOOK: &str = "look";
 const PREPARE: &str = "prepare";
@@ -480,6 +480,11 @@ impl MachineWork {
             starts_at, ends_at, ..
         } = why
         {
+            // An admin has switched them off meanwhile.
+            let everybody = rules::everybody(&state.pool).await;
+            if everybody.map_err(internal)?.is_none() {
+                return Ok(Some(self.end()));
+            }
             let is_late = due::is_too_late(&state.pool, ends_at).await;
             if is_late.map_err(internal)? {
                 let saved = updates::had_no_turn(&state.pool, job.system, starts_at).await;
@@ -805,13 +810,20 @@ impl MachineWork {
         let begin = self.state().pool.begin().await;
         let begin = begin.context("cannot count a system that did not come back");
         let mut tx = begin.map_err(internal)?;
-        let stopped = updates::is_lost(&mut *tx, job.system).await;
-        if stopped.map_err(internal)?.is_some() {
-            tracing::error!(
-                "too many systems did not come back after an update, so no window is used on \
-                 the platform of system {} until an admin lets them go on",
-                job.system.0
-            );
+        // Whoever asks for updates themselves decides for nobody else.
+        if matches!(why(job), Why::Window { .. }) {
+            let stopped = updates::is_lost(&mut tx, job.system).await;
+            if let Some(whom) = stopped.map_err(internal)? {
+                tracing::error!(
+                    "too many systems did not come back after an update, so no window is used \
+                     on the platform of system {} for its {}",
+                    job.system.0,
+                    match whom {
+                        StoppedFor::Everybody => "systems, until an admin lets them go on",
+                        StoppedFor::Owner => "owner, until an update of theirs has worked",
+                    }
+                );
+            }
         }
         let next = go(job, OPEN)?;
         Ok(Next {
@@ -864,8 +876,13 @@ impl MachineWork {
             Some(Failure::NotBack | Failure::NotBegun | Failure::NoAnswer | Failure::Gone)
         );
         if has_run {
-            let saved = updates::came_back(&self.state().pool, job.system).await;
+            let context = "cannot save that a system came back";
+            let tx = self.state().pool.begin().await.context(context);
+            let mut tx = tx.map_err(internal)?;
+            let of_window = matches!(why(job), Why::Window { .. });
+            let saved = updates::came_back(&mut tx, job.system, of_window).await;
             saved.map_err(internal)?;
+            tx.commit().await.context(context).map_err(internal)?;
         }
         match failure.filter(|failure| !is_only_a_hint(*failure)) {
             Some(failure) => Err(StepError::Fail(failure.with_number(noted(job, STAYED)))),

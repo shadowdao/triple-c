@@ -20,7 +20,8 @@ use crate::machines::{self, update};
 use crate::systems::{self, System, SystemId};
 use crate::updates::facts::{Facts, Packages};
 use crate::updates::in_use::Work;
-use crate::updates::{self, rules, window, Known, Why};
+use crate::updates::window::Turn;
+use crate::updates::{self, due, rules, window, Known, Why};
 use crate::AppState;
 
 /// Of a system of the user's own.
@@ -46,28 +47,36 @@ pub(super) async fn of(state: &AppState, of: &System) -> Result<Value, ApiError>
     let known = updates::known(&state.pool, system).await?;
     let mut shown = described(known.as_ref(), Utc::now());
     shown["job"] = job.as_ref().map(update::progress).into();
+    let told = known.as_ref();
+    let told = told.and_then(|known| Turn::of(known.last_turn_from, known.last_turn_until));
     let put_off_since = known.and_then(|known| known.put_off_since);
     let rule = rules::of(&state.pool, &[of.owner_id]).await?;
-    let rule = rule.get(&of.owner_id).context("nobody's window")?;
+    let stopped = updates::windows_stopped_for(&state.pool, machine.platform, of.owner_id).await?;
+    shown["windows_stopped_for"] = json!(stopped);
+    for unknown in ["next_window", "window_from", "put_off"] {
+        shown[unknown] = Value::Null;
+    }
+    // Nothing is installed by itself, so nothing is put off either.
+    let Some(rule) = rule.get(&of.owner_id) else {
+        return Ok(shown);
+    };
     let now = updates::now(&state.pool).await?;
     // Each window has a turn in a week, and the present one may be over soon.
     let turns = window::turns(&state.pool, &rule.windows, now, now + TimeDelta::days(9)).await?;
     let next = turns.iter().find(|turn| turn.starts_at > now);
     shown["next_window"] = json!(next.map(|turn| turn.starts_at.to_rfc3339()));
     shown["window_from"] = json!(rule.from);
-    let stopped = updates::windows_stopped_at(&state.pool, machine.platform).await?;
-    shown["are_windows_stopped"] = stopped.is_some().into();
     shown["put_off"] = match put_off_since {
         None => Value::Null,
         Some(since) => {
-            let last = window::last_turn(&state.pool, rule, since, now).await?;
+            let last = due::last_turn(&state.pool, rule, since, told, now).await?;
             let work = state.at_work.get(system);
             let work = work.iter().flat_map(|(_, work)| work);
             json!({
                 "since": since.to_rfc3339(),
                 // Then it is installed whatever runs.
                 "latest": last.starts_at.to_rfc3339(),
-                "is_soon": last.starts_at - now <= TimeDelta::hours(24),
+                "is_soon": last.starts_at - now <= due::SOON,
                 "because": work.map(Work::sentence).collect::<Vec<_>>(),
             })
         }

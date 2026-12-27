@@ -18,6 +18,9 @@ use crate::updates::window::{self, Days, Window, Zone};
 use crate::updates::{self, rules};
 use crate::AppState;
 
+const NOT_SET: &str =
+    "no admin has set when updates are installed, so nothing is installed by itself; \
+                       until then nobody can choose a time of their own";
 const ENFORCED: &str = "an admin has set when updates are installed, and it cannot be changed here";
 
 /// As the page has it. Days are numbers from 1, which is Monday, and the time is by the
@@ -61,13 +64,16 @@ pub(super) fn shown(window: &Window) -> Value {
     })
 }
 
-/// What counts for the caller's own systems, and when that is next.
+/// What counts for the caller's own systems, and when that is next. All of it is null if
+/// nothing is installed by itself.
 pub async fn show(
     State(state): State<AppState>,
     user: CurrentUser,
 ) -> Result<Json<Value>, ApiError> {
     let rule = rules::of(&state.pool, &[user.id]).await?;
-    let rule = rule.get(&user.id).context("nobody's window")?;
+    let Some(rule) = rule.get(&user.id) else {
+        return Ok(Json(json!({ "window": null, "from": null, "next": null })));
+    };
     let now = updates::now(&state.pool).await?;
     let turns = window::turns(&state.pool, &rule.windows, now, now + TimeDelta::days(9)).await?;
     let next = turns.iter().find(|turn| turn.starts_at > now);
@@ -105,8 +111,10 @@ async fn change(
     let mut tx = state.pool.begin().await.context(context)?;
     let user = authorize_change(&mut tx, user, Access::SignedIn, None).await?;
     state.activity_limit.change(user.id, Instant::now())?;
-    if rules::everybody(&mut *tx).await?.enforced {
-        return Err(ApiError::Conflict(ENFORCED.into()));
+    match rules::everybody(&mut *tx).await? {
+        None if window.is_some() => return Err(ApiError::Conflict(NOT_SET.into())),
+        Some(all) if all.enforced => return Err(ApiError::Conflict(ENFORCED.into())),
+        _ => {}
     }
     let is_new = match &window {
         Some(window) => {
@@ -137,17 +145,45 @@ pub struct ForAll {
     enforced: bool,
 }
 
+/// From then on updates are installed by themselves.
 pub async fn choose_for_everybody(
     State(state): State<AppState>,
     admin: CurrentUser,
     ApiJson(new): ApiJson<ForAll>,
 ) -> Result<StatusCode, ApiError> {
     let window = new.window.window(&state).await?;
+    change_for_everybody(&state, &admin, Some((window, new.enforced))).await
+}
+
+/// From then on nothing is installed by itself, for nobody.
+pub async fn switch_off(
+    State(state): State<AppState>,
+    admin: CurrentUser,
+) -> Result<StatusCode, ApiError> {
+    change_for_everybody(&state, &admin, None).await
+}
+
+async fn change_for_everybody(
+    state: &AppState,
+    admin: &CurrentUser,
+    new: Option<(Window, bool)>,
+) -> Result<StatusCode, ApiError> {
     let context = "cannot change when updates are installed";
     let mut tx = state.pool.begin().await.context(context)?;
-    let admin = authorize_change(&mut tx, &admin, Access::Admin, None).await?;
+    let admin = authorize_change(&mut tx, admin, Access::Admin, None).await?;
     state.activity_limit.change(admin.id, Instant::now())?;
-    rules::save_everybody(&mut *tx, &window, new.enforced).await?;
+    match &new {
+        Some((window, enforced)) => {
+            rules::save_everybody(&mut *tx, window, *enforced).await?;
+            updates::forget_last_turns(&mut *tx).await?;
+        }
+        None => {
+            if !rules::drop_everybody(&mut *tx).await? {
+                return Ok(StatusCode::NO_CONTENT);
+            }
+            updates::forget_put_off(&mut *tx).await?;
+        }
+    }
     let entry = Entry {
         actor: admin.into(),
         action: "set_update_window",
@@ -157,7 +193,10 @@ pub async fn choose_for_everybody(
             label: "everybody".into(),
         }),
         result: Outcome::Ok,
-        detail: json!({ "window": shown(&window), "enforced": new.enforced }),
+        detail: json!({
+            "window": new.as_ref().map(|(window, _)| shown(window)),
+            "enforced": new.as_ref().is_some_and(|(_, enforced)| *enforced),
+        }),
     };
     activity::record(&mut tx, entry).await?;
     tx.commit().await.context(context)?;

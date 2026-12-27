@@ -1,11 +1,14 @@
 //! Updates in their windows: who has a turn, who works, and who is put off.
 
+use std::future::Future;
+
+use axum::http::{Method, StatusCode};
 use chrono::{DateTime, TimeDelta, Utc};
 use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
 use triple_c_web::reports;
 use triple_c_web::systems::SystemId;
-use triple_c_web::updates::{due, look, Failure};
+use triple_c_web::updates::{self, due, look, Failure};
 use uuid::Uuid;
 
 mod common;
@@ -54,6 +57,14 @@ async fn has_its_turn(site: &Site, system: SystemId) {
 async fn put_off_for(site: &Site, system: SystemId, time: TimeDelta) {
     let query = "UPDATE system_updates SET put_off_since = now() - $2 WHERE system_id = $1";
     let query = sqlx::query(query).bind(system).bind(time);
+    query.execute(site.pool()).await.unwrap();
+}
+
+/// Its owner was told a day ago that the turn which is open now is the last.
+async fn was_told(site: &Site, system: SystemId) {
+    let query = "UPDATE system_updates SET last_turn_from = now() - interval '30 minutes',
+                     last_turn_until = now() + interval '90 minutes' WHERE system_id = $1";
+    let query = sqlx::query(query).bind(system);
     query.execute(site.pool()).await.unwrap();
 }
 
@@ -301,6 +312,7 @@ async fn after_seven_days_it_happens_anyway() {
     front(&site, terminal, "other");
     // Tomorrow's window would be too late.
     put_off_for(&site, system, TimeDelta::hours(7 * 24 - 4)).await;
+    was_told(&site, system).await;
     let found = begun(&site).await;
     assert_eq!(found[0].1["last"], true);
     assert_eq!(to_the_end(&site, system).await, done());
@@ -315,7 +327,8 @@ async fn after_seven_days_it_happens_anyway() {
 async fn ann_is_warned_a_day_before() {
     let (site, system) = site().await;
     look::once(site.state()).await.unwrap();
-    // The window begins in 12 hours, and once each day.
+    // The window begins in less than a day, and once each day.
+    window_in(&site, TimeDelta::minutes(23 * 60 + 30)).await;
     for (days, is_soon) in [(2, false), (5, false), (6, true)] {
         put_off_for(&site, system, TimeDelta::days(days)).await;
         let shown = page(&site, system).await;
@@ -335,6 +348,7 @@ async fn moving_the_window_moves_no_deadline() {
     // 7 days were over 30 minutes ago.
     let time = TimeDelta::days(7) + TimeDelta::minutes(30);
     put_off_for(&site, system, time).await;
+    was_told(&site, system).await;
     let own = "INSERT INTO update_windows (id, user_id, days, starts, minutes, zone)
                SELECT gen_random_uuid(), owner_id, 127,
                    ((now() + interval '20 hours') AT TIME ZONE 'UTC')::time, 60, 'UTC'
@@ -359,6 +373,7 @@ async fn moving_the_window_moves_no_deadline() {
 async fn a_last_turn_that_fails() {
     let (site, system) = tonight().await;
     put_off_for(&site, system, TimeDelta::hours(7 * 24 - 4)).await;
+    was_told(&site, system).await;
     site.setup.fake.tmux().kit.prepare_failed = Some("no_network");
     assert_eq!(begun(&site).await.len(), 1);
     failed(to_the_end(&site, system).await);
@@ -366,6 +381,7 @@ async fn a_last_turn_that_fails() {
     assert_eq!(begun(&site).await, []);
 
     a_night_passes(&site).await;
+    was_told(&site, system).await;
     site.setup.fake.tmux().kit.prepare_failed = None;
     plays(&site, &[&[Stage::Ended("dpkg", Some(1))]]);
     assert_eq!(begun(&site).await.len(), 1);
@@ -392,7 +408,16 @@ async fn what_cannot_be_installed_is_not_tried_each_night() {
                    jsonb_set(facts, '{vm,waiting}', to_jsonb(2))";
     run(&site, set).await;
     assert_eq!(begun(&site).await.len(), 1);
-    run(&site, "DELETE FROM jobs WHERE kind = 'update'").await;
+    // Or something that is installed waits for a restart.
+    for old_runs in [true, false] {
+        run(&site, "DELETE FROM jobs WHERE kind = 'update'").await;
+        let set = format!(
+            "UPDATE system_updates SET facts =
+                 jsonb_set(facts, '{{vm,waiting}}', to_jsonb(1)) || '{{\"old_runs\": {old_runs}}}'"
+        );
+        run(&site, &set).await;
+        assert_eq!(begun(&site).await.len(), usize::from(old_runs));
+    }
     // Or it was long ago.
     let set = "UPDATE system_updates SET facts = jsonb_set(facts, '{vm,waiting}', to_jsonb(1)),
                    failed_at = now() - interval '8 days'";
@@ -404,6 +429,7 @@ async fn what_cannot_be_installed_is_not_tried_each_night() {
 #[tokio::test]
 async fn none_begins_at_the_end() {
     let (site, system) = tonight().await;
+    was_started(&site, TimeDelta::hours(5)).await;
     // 15 minutes are left.
     window_in(&site, TimeDelta::minutes(-105)).await;
     assert_eq!(begun(&site).await, []);
@@ -432,6 +458,31 @@ async fn none_begins_at_the_end() {
     site.finish().await;
 }
 
+/// The service has started all systems so long ago.
+async fn was_started(site: &Site, time: TimeDelta) {
+    let query = "UPDATE jobs SET finished_at = now() - $1 WHERE kind <> 'update'";
+    let query = sqlx::query(query).bind(time);
+    query.execute(site.pool()).await.unwrap();
+}
+
+/// The window is long enough: it was off.
+#[tokio::test]
+async fn one_that_is_started_at_the_end_has_missed_no_turn() {
+    let (site, _) = tonight().await;
+    let missed = async |started: i64| {
+        was_started(&site, TimeDelta::minutes(started)).await;
+        assert_eq!(begun(&site).await, []);
+        let query = "SELECT no_turn_at IS NOT NULL FROM system_updates";
+        let missed = sqlx::query_scalar::<_, bool>(query).fetch_one(site.pool());
+        missed.await.unwrap()
+    };
+    // 15 minutes are left. The last ones began 5 minutes ago.
+    window_in(&site, TimeDelta::minutes(-105)).await;
+    assert!(!missed(3).await);
+    assert!(missed(7).await);
+    site.finish().await;
+}
+
 #[tokio::test]
 async fn a_window_while_the_service_was_away() {
     let (site, _) = tonight().await;
@@ -456,6 +507,7 @@ async fn the_last_ones_go_first_and_two_at_a_time() {
     let last = TimeDelta::hours(7 * 24 - 4);
     for system in &systems[..3] {
         put_off_for(&site, *system, last).await;
+        was_told(&site, *system).await;
     }
     for system in &systems[3..5] {
         let query = "UPDATE system_updates SET no_turn_at = now() - interval '1 day'
@@ -497,6 +549,7 @@ async fn the_last_ones_go_first_and_two_at_a_time() {
     run(&site, "DELETE FROM jobs WHERE kind = 'update'").await;
     for system in &systems[..9] {
         put_off_for(&site, *system, last).await;
+        was_told(&site, *system).await;
     }
     assert_eq!(now().await.len(), 7);
     site.finish().await;
@@ -537,57 +590,320 @@ async fn some_systems_have_no_turn() {
     site.finish().await;
 }
 
+/// What stops the windows, as the page says it.
+async fn stopped_for(site: &Site, system: SystemId) -> Value {
+    page(site, system).await["windows_stopped_for"].clone()
+}
+
+/// It is updated, and does not come back. `begins` asks for that.
+async fn does_not_come_back<F: Future<Output = ()>>(
+    site: &Site,
+    system: SystemId,
+    begins: impl FnOnce() -> F,
+) {
+    {
+        let mut tmux = site.setup.fake.tmux();
+        tmux.kit.waits(1);
+        tmux.kit.run = None;
+    }
+    plays(site, &[&[Stage::Installing]]);
+    begins().await;
+    let worker = site.worker();
+    until_waits_for(site, system, "wait", "the installation").await;
+    site.proxmox.fail_each("/qemu/", How::Refuse(500));
+    passes(site, system, 91).await;
+    until_it_waits(site, system, "back").await;
+    passes(site, system, 61).await;
+    assert_eq!(
+        failed(ended(site.pool(), system).await),
+        Failure::NotBack.sentence()
+    );
+    worker.stop().await;
+    site.proxmox.recover();
+}
+
+/// The same for some systems, each in a window of its own.
+async fn are_lost_in_windows(site: &Site, systems: &[SystemId]) {
+    for system in systems {
+        a_night_passes(site).await;
+        // Only this one has something to do.
+        let set = "UPDATE system_updates SET facts =
+                       jsonb_set(facts, '{vm,waiting}', to_jsonb((system_id = $1)::int))";
+        let set = sqlx::query(set).bind(system);
+        set.execute(site.pool()).await.unwrap();
+        does_not_come_back(site, *system, async || {
+            let found = begun(site).await;
+            assert_eq!(found.len(), 1);
+            assert_eq!(found[0].0, *system);
+        })
+        .await;
+    }
+}
+
+/// Ann's systems, and some of these are somebody else's from now on.
+async fn some(site: &Site, first: SystemId, count: usize) -> Vec<SystemId> {
+    let room = "UPDATE platforms SET max_running_cores = 99, max_running_memory_mib = 999999";
+    run(site, room).await;
+    let mut systems = vec![first];
+    for number in 1..count {
+        systems.push(site.created(&format!("box{number}")).await);
+    }
+    until(|| site.state().hub.connected().len() == count).await;
+    site.setup.fake.tmux().kit.waits(1);
+    opens(site).await;
+    systems
+}
+
+async fn belongs_to(site: &Site, system: SystemId, name: &'static str) -> Uuid {
+    let user = common::add_user(site.pool(), name, false, &[]).await;
+    let query = "UPDATE systems SET owner_id = $2, name = 'box' WHERE id = $1";
+    let query = sqlx::query(query).bind(system).bind(user);
+    query.execute(site.pool()).await.unwrap();
+    user
+}
+
+/// Ann presses "Update now" in a system that is broken, or lies, again and again.
+#[tokio::test]
+async fn nobody_stops_the_windows_by_what_they_ask_for() {
+    let (site, system) = site_with(|timing| timing.busy = MINUTE * 60).await;
+    opens(&site).await;
+    for _ in 0..4 {
+        does_not_come_back(&site, system, || asks_to_update(&site, system)).await;
+        assert_eq!(stopped_for(&site, system).await, Value::Null);
+    }
+    site.finish().await;
+}
+
 /// Something is wrong with the updates or the platform, and nobody looks at night.
 #[tokio::test]
-async fn three_in_a_row_stop_the_windows() {
-    let busy = MINUTE * 60;
-    let (site, system) = site_with(|timing| timing.busy = busy).await;
-    opens(&site).await;
-    let row = || async {
-        let query = "SELECT updates_lost, updates_stopped_at IS NOT NULL FROM platforms";
-        let row: (i32, bool) = sqlx::query_as(query).fetch_one(site.pool()).await.unwrap();
-        row
-    };
-    // One that comes back in between: those before do not count.
-    run(&site, "UPDATE platforms SET updates_lost = 2").await;
-    has_its_turn(&site, system).await;
-    assert_eq!(row().await, (0, false));
-
-    for (before, after) in [(1, (2, false)), (2, (3, true))] {
-        let set = format!("UPDATE platforms SET updates_lost = {before}");
-        run(&site, &set).await;
-        a_night_passes(&site).await;
-        {
-            let mut tmux = site.setup.fake.tmux();
-            tmux.kit.waits(1);
-            tmux.kit.run = None;
-        }
-        run(&site, "UPDATE system_updates SET checked_at = NULL").await;
-        window_in(&site, TimeDelta::hours(12)).await;
-        opens(&site).await;
-        plays(&site, &[&[Stage::Installing]]);
-        assert_eq!(begun(&site).await.len(), 1);
-        let worker = site.worker();
-        until_waits_for(&site, system, "wait", "the installation").await;
-        site.proxmox.fail_each("/qemu/", How::Refuse(500));
-        passes(&site, system, 91).await;
-        until_it_waits(&site, system, "back").await;
-        passes(&site, system, 61).await;
-        assert_eq!(
-            failed(ended(site.pool(), system).await),
-            Failure::NotBack.sentence()
-        );
-        worker.stop().await;
-        site.proxmox.recover();
-        assert_eq!(row().await, after);
-    }
+async fn systems_of_three_people_stop_the_windows_of_a_platform() {
+    let (site, first) = site_with(|timing| timing.busy = MINUTE * 60).await;
+    let systems = some(&site, first, 4).await;
+    let bob = belongs_to(&site, systems[2], "bob").await;
+    belongs_to(&site, systems[3], "carl").await;
+    // Two of Ann's count as one, and also the same one again.
+    are_lost_in_windows(&site, &[systems[0], systems[1], systems[1], systems[2]]).await;
+    assert_eq!(stopped_for(&site, first).await, Value::Null);
+    are_lost_in_windows(&site, &systems[3..]).await;
+    assert_eq!(stopped_for(&site, first).await, "everybody");
     a_night_passes(&site).await;
+    let something = "UPDATE system_updates SET facts =
+                         jsonb_set(facts, '{vm,waiting}', to_jsonb(1))";
+    run(&site, something).await;
     assert_eq!(begun(&site).await, []);
-    assert_eq!(page(&site, system).await["are_windows_stopped"], true);
+
     // Ann still can, and that lets nobody else go on.
     site.setup.fake.tmux().kit.run = None;
     plays(&site, &[]);
+    assert_eq!(updated(&site, first).await, done());
+    assert_eq!(stopped_for(&site, first).await, "everybody");
+    let path = format!("/api/admin/platforms/{}/updates-go-on", site.platform);
+    site.admin.send(Method::POST, &path, None).await;
+    assert_eq!(stopped_for(&site, first).await, Value::Null);
+    let bobs = updates::windows_stopped_for(site.pool(), site.platform, bob);
+    assert_eq!(bobs.await.unwrap(), None);
+    a_night_passes(&site).await;
+    run(&site, something).await;
+    assert_eq!(begun(&site).await.len(), 2);
+    site.finish().await;
+}
+
+/// One that comes back in between: those before do not count.
+#[tokio::test]
+async fn one_that_comes_back_begins_the_count_anew() {
+    let (site, first) = site_with(|timing| timing.busy = MINUTE * 60).await;
+    let systems = some(&site, first, 4).await;
+    belongs_to(&site, systems[1], "bob").await;
+    belongs_to(&site, systems[2], "carl").await;
+    belongs_to(&site, systems[3], "dora").await;
+    are_lost_in_windows(&site, &systems[1..3]).await;
+    a_night_passes(&site).await;
+    let set = "UPDATE system_updates SET facts =
+                   jsonb_set(facts, '{vm,waiting}', to_jsonb((system_id = $1)::int))";
+    let set = sqlx::query(set).bind(first);
+    set.execute(site.pool()).await.unwrap();
+    {
+        let mut tmux = site.setup.fake.tmux();
+        tmux.kit.waits(1);
+        tmux.kit.run = None;
+    }
+    plays(&site, &[]);
+    has_its_turn(&site, first).await;
+    are_lost_in_windows(&site, &systems[3..]).await;
+    assert_eq!(stopped_for(&site, first).await, Value::Null);
+    site.finish().await;
+}
+
+/// Where Ann is alone, too. Bob's go on.
+#[tokio::test]
+async fn three_systems_of_one_owner_stop_the_windows_for_theirs() {
+    let (site, first) = site_with(|timing| timing.busy = MINUTE * 60).await;
+    let systems = some(&site, first, 5).await;
+    belongs_to(&site, systems[4], "bob").await;
+    are_lost_in_windows(&site, &systems[..2]).await;
+    assert_eq!(stopped_for(&site, first).await, Value::Null);
+    are_lost_in_windows(&site, &systems[2..3]).await;
+    assert_eq!(stopped_for(&site, first).await, "owner");
+    let list = site.admin.get("/api/admin/updates").await.json();
+    let platform = &list["platforms"][0];
+    assert_eq!(
+        (&platform["stopped_for"], &platform["stopped_at"]),
+        (&json!(1), &Value::Null)
+    );
+    a_night_passes(&site).await;
+    let something = "UPDATE system_updates SET facts =
+                         jsonb_set(facts, '{vm,waiting}', to_jsonb(1))";
+    run(&site, something).await;
+    let found = begun(&site).await;
+    assert_eq!((found.len(), found[0].0), (1, systems[4]));
+    run(&site, "DELETE FROM jobs WHERE kind = 'update'").await;
+
+    // Ann sees that it works.
+    site.setup.fake.tmux().kit.run = None;
+    plays(&site, &[]);
+    assert_eq!(updated(&site, systems[3]).await, done());
+    assert_eq!(stopped_for(&site, first).await, Value::Null);
+    site.finish().await;
+}
+
+/// Its terminals would end each night, though nothing is wrong with them.
+#[tokio::test]
+async fn a_workspace_that_fails_again_and_again_ends_no_terminals() {
+    let (site, system) = tonight().await;
+    plays(&site, &[&[Stage::Ended("workspace", None)]]);
+    assert_eq!(begun(&site).await.len(), 1);
+    failed(to_the_end(&site, system).await);
+    assert_eq!(known(&site, system).await.failure, Some(Failure::Workspace));
+    for _ in 0..3 {
+        a_night_passes(&site).await;
+        assert_eq!(begun(&site).await, []);
+    }
+    let long_ago = "UPDATE system_updates SET failed_at = now() - interval '8 days'";
+    run(&site, long_ago).await;
+    assert_eq!(begun(&site).await.len(), 1);
+    site.finish().await;
+}
+
+/// It was put off, and then off for nine days. Now Ann has started it, and works.
+#[tokio::test]
+async fn whoever_comes_back_is_told_a_day_before() {
+    let (site, system) = tonight().await;
+    let terminal = Uuid::new_v4();
+    site.setup.fake.add(terminal);
+    front(&site, terminal, "other");
+    put_off_for(&site, system, TimeDelta::days(9)).await;
+    let latest = async || {
+        let shown = page(&site, system).await["put_off"].clone();
+        let latest = shown["latest"].as_str().unwrap().parse::<DateTime<Utc>>();
+        (latest.unwrap() - Utc::now(), shown["is_soon"] == true)
+    };
+    let (time, is_soon) = latest().await;
+    assert!(is_soon && time > TimeDelta::hours(23), "{time}");
+    // It has its turn, and that is not the last.
+    let found = begun(&site).await;
+    assert_eq!((found.len(), &found[0].1["last"]), (1, &json!(false)));
+    assert_eq!(to_the_end(&site, system).await, done());
+    assert!(is_there(&site, terminal));
+
+    // A day later it is the one that she was told of, whatever she does with her window.
+    let shift = "UPDATE system_updates SET put_off_since = put_off_since - interval '1 day',
+                     last_turn_from = last_turn_from - interval '1 day',
+                     last_turn_until = last_turn_until - interval '1 day'";
+    let told = "SELECT last_turn_from FROM system_updates";
+    let told: Option<DateTime<Utc>> = sqlx::query_scalar(told)
+        .fetch_one(site.pool())
+        .await
+        .unwrap();
+    assert!((told.unwrap() - Utc::now() - time).abs() < TimeDelta::minutes(1));
+    run(&site, shift).await;
+    a_night_passes(&site).await;
+    let (time, _) = latest().await;
+    assert!(time < TimeDelta::zero(), "{time}");
+    let found = begun(&site).await;
+    assert_eq!((found.len(), &found[0].1["last"]), (1, &json!(true)));
+    site.finish().await;
+}
+
+/// It was put off in the turn of today, and the last one, at another hour, is open too.
+#[tokio::test]
+async fn the_last_turn_comes_before_the_usual_one() {
+    let (site, system) = tonight().await;
+    put_off_for(&site, system, TimeDelta::days(7)).await;
+    let tried = "INSERT INTO jobs (id, system_id, system_label, kind, state, data, actor_label,
+                     created_at, finished_at)
+                 SELECT gen_random_uuid(), id, name, 'update', 'done', '{}', 'a',
+                     now() - interval '20 minutes', now() - interval '19 minutes' FROM systems";
+    run(&site, tried).await;
+    let last = "UPDATE system_updates SET last_turn_from = now() - interval '10 minutes',
+                    last_turn_until = now() + interval '110 minutes'";
+    run(&site, last).await;
+    let found = begun(&site).await;
+    assert_eq!((found.len(), &found[0].1["last"]), (1, &json!(true)));
+    site.finish().await;
+}
+
+/// It is Bob's by the time that it is Ann's turn.
+#[tokio::test]
+async fn one_that_has_another_owner_by_now_waits_for_theirs() {
+    let (site, system) = tonight().await;
+    let bob = common::add_user(site.pool(), "bob", false, &[]).await;
+    // It has read whose the systems are, and waits to read the windows.
+    let mut held = site.pool().begin().await.unwrap();
+    sqlx::query("LOCK TABLE update_windows IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *held)
+        .await
+        .unwrap();
+    let state = site.state().clone();
+    let looks = tokio::spawn(async move { due::once(&state).await });
+    soon(async {
+        let waits = "SELECT EXISTS (SELECT FROM pg_locks l JOIN pg_class c ON c.oid = l.relation
+                         WHERE c.relname = 'update_windows' AND NOT l.granted
+                             AND l.database = (SELECT oid FROM pg_database
+                                               WHERE datname = current_database()))";
+        while !sqlx::query_scalar::<_, bool>(waits)
+            .fetch_one(site.pool())
+            .await
+            .unwrap()
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    sqlx::query("UPDATE systems SET owner_id = $1 WHERE id = $2")
+        .bind(bob)
+        .bind(system)
+        .execute(site.pool())
+        .await
+        .unwrap();
+    held.commit().await.unwrap();
+    soon(looks).await.unwrap().unwrap();
+    assert!(!is_waiting(&site, system).await);
+    // The next look knows it.
+    assert_eq!(begun(&site).await.len(), 1);
+    site.finish().await;
+}
+
+/// An admin has switched it off, also while a system looks for its updates.
+#[tokio::test]
+async fn without_a_window_nothing_is_installed_by_itself() {
+    let (site, system) = tonight().await;
+    assert_eq!(begun(&site).await.len(), 1);
+    let path = "/api/admin/update-windows/everybody";
+    let reply = site.admin.send(Method::DELETE, path, None).await;
+    assert_eq!(reply.status, StatusCode::NO_CONTENT, "{}", reply.text());
+    assert_eq!(to_the_end(&site, system).await, done());
+    assert_eq!(runs(&site), 0);
+    a_night_passes(&site).await;
+    assert_eq!(begun(&site).await, []);
+    // One that somebody has chosen for themselves does not switch it on.
+    let own = "INSERT INTO update_windows (id, user_id, days, starts, minutes, zone)
+               SELECT gen_random_uuid(), owner_id, 127,
+                   ((now() - interval '30 minutes') AT TIME ZONE 'UTC')::time, 120, 'UTC'
+               FROM systems";
+    run(&site, own).await;
+    assert_eq!(begun(&site).await, []);
+    look::once(site.state()).await.unwrap();
     assert_eq!(updated(&site, system).await, done());
-    assert_eq!(row().await, (0, true));
+    assert_eq!(runs(&site), 1);
     site.finish().await;
 }

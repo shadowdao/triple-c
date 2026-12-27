@@ -1,4 +1,6 @@
 -- When updates are installed. Of a user, of a group, or of everybody if both are null.
+-- Without one of everybody none counts: nothing is installed by itself before an admin has
+-- saved that one.
 CREATE TABLE update_windows (
     id         uuid PRIMARY KEY,
     user_id    uuid UNIQUE REFERENCES users ON DELETE CASCADE,
@@ -16,8 +18,6 @@ CREATE TABLE update_windows (
 );
 CREATE UNIQUE INDEX update_windows_everybody ON update_windows ((true))
     WHERE user_id IS NULL AND oidc_group IS NULL;
-INSERT INTO update_windows (id, days, starts, minutes, zone)
-    VALUES (gen_random_uuid(), 127, '03:00', 120, 'UTC');
 
 -- What is known of a system's updates. No row: nobody has asked yet.
 CREATE TABLE system_updates (
@@ -30,6 +30,11 @@ CREATE TABLE system_updates (
     -- Look at it before anybody gets in: it was off since, or its disk is another one.
     off_since     timestamptz,
     put_off_since timestamptz,
+    -- The turn that is used whatever runs, once its owner is told of it.
+    last_turn_from  timestamptz,
+    last_turn_until timestamptz,
+    -- It did not come back from an update that was installed by itself.
+    lost_at       timestamptz,
     -- The start of the last window in which it was due and had no turn.
     no_turn_at    timestamptz,
     -- One of the words of `updates::Failure`.
@@ -42,8 +47,8 @@ CREATE TABLE system_updates (
 
 -- Since when no window is used on this platform, because systems did not come back.
 ALTER TABLE platforms ADD COLUMN updates_stopped_at timestamptz,
-    -- How many did not in a row.
-    ADD COLUMN updates_lost integer NOT NULL DEFAULT 0;
+    -- When one that was updated by itself came back last.
+    ADD COLUMN updates_came_back_at timestamptz;
 
 -- Which template its OS disk is a copy of. Null for those from before.
 ALTER TABLE machines ADD COLUMN template_vmid integer;

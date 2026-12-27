@@ -600,6 +600,14 @@ async fn starting_stopping_and_deleting_need_authority_when_they_are_done() {
     let site = Site::new().await;
     let system = site.created("box").await;
     let row = site.row(system).await;
+    // One can be changed and switched off only if there is one.
+    sqlx::query(
+        "INSERT INTO update_windows (id, days, starts, minutes, zone)
+         VALUES (gen_random_uuid(), 127, '03:00', 120, 'UTC')",
+    )
+    .execute(site.pool())
+    .await
+    .unwrap();
     for (method, path, is_admin) in [
         (Method::POST, "systems/{id}/start", false),
         (Method::POST, "systems/{id}/stop", false),
@@ -616,6 +624,7 @@ async fn starting_stopping_and_deleting_need_authority_when_they_are_done() {
         (Method::PUT, "update-window", false),
         (Method::DELETE, "update-window", false),
         (Method::PUT, "admin/update-windows/everybody", true),
+        (Method::DELETE, "admin/update-windows/everybody", true),
         (Method::POST, "admin/platforms/{id}/updates-go-on", true),
     ] {
         let mut losses = vec![
@@ -652,8 +661,8 @@ async fn starting_stopping_and_deleting_need_authority_when_they_are_done() {
                 .unwrap();
             let window =
                 json!({ "days": [1], "starts": "04:00", "minutes": 60, "zone": "Asia/Tokyo" });
-            let has_name =
-                method == Method::DELETE && path != "update-window" || path.ends_with("/forget");
+            let has_name = method == Method::DELETE && !path.contains("update-window")
+                || path.ends_with("/forget");
             let body = match has_name && !path.contains("snapshots") || path.ends_with("/restore") {
                 true => json!({ "name": "box" }).to_string(),
                 false if path.ends_with("/snapshots") => "{}".into(),

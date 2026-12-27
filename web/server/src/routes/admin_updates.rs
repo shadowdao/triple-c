@@ -23,7 +23,7 @@ use crate::jobs::{self, JobKind};
 use crate::machines::{self, update};
 use crate::systems::{self, SystemId};
 use crate::updates::window::{self, Rule};
-use crate::updates::{self, in_use, rules, Known, Why};
+use crate::updates::{self, in_use, rules, Known, Why, MOST_LOST_OF_ONE};
 use crate::AppState;
 
 /// For how long it is told that a system had no turn: a window is often each night.
@@ -40,6 +40,8 @@ struct Row {
     /// `None` if it is from before this was noted.
     is_template_old: Option<bool>,
     no_turn_at: Option<DateTime<Utc>>,
+    /// `None` if nothing is known of it.
+    is_lost: Option<bool>,
     #[sqlx(flatten)]
     known: Known,
 }
@@ -63,7 +65,7 @@ pub async fn list(State(state): State<AppState>) -> Result<Json<Value>, ApiError
         "SELECT m.system_id AS system, m.platform_id AS platform, m.image <> p.image AS is_image_old,
                 m.template_vmid <> p.template_vmid AS is_template_old, u.no_turn_at,
                 u.facts, u.checked_at, u.updated_at, u.failure, u.failed_at, u.terminals_ended,
-                u.put_off_since
+                u.put_off_since, u.last_turn_from, u.last_turn_until, u.lost_at IS NOT NULL AS is_lost
          FROM machines m JOIN platforms p ON p.id = m.platform_id
              LEFT JOIN system_updates u ON u.system_id = m.system_id",
     )
@@ -75,6 +77,7 @@ pub async fn list(State(state): State<AppState>) -> Result<Json<Value>, ApiError
             .fetch_all(&state.pool)
             .await
             .context(context)?;
+    // `None` if nothing is installed by itself.
     let everybody = rules::everybody(&state.pool).await?;
     let now = updates::now(&state.pool).await?;
 
@@ -83,6 +86,7 @@ pub async fn list(State(state): State<AppState>) -> Result<Json<Value>, ApiError
     let rules = rules::of(&state.pool, &owners).await?;
     let mut rows: HashMap<SystemId, Row> = rows.into_iter().map(|row| (row.system, row)).collect();
     let mut no_turn: HashMap<Uuid, u32> = HashMap::new();
+    let mut lost: HashMap<Uuid, HashMap<Uuid, i64>> = HashMap::new();
     let mut shown = Vec::new();
     for system in systems {
         let id = system.id;
@@ -92,7 +96,14 @@ pub async fn list(State(state): State<AppState>) -> Result<Json<Value>, ApiError
         if row.no_turn_at.is_some_and(|at| now - at < NO_TURN) {
             *no_turn.entry(row.platform).or_default() += 1;
         }
-        let rule = rules.get(&system.owner_id).context("nobody's window")?;
+        if row.is_lost == Some(true) {
+            let of = lost.entry(row.platform).or_default();
+            *of.entry(system.owner_id).or_default() += 1;
+        }
+        let next = match rules.get(&system.owner_id) {
+            Some(rule) => next.of(&state, rule, now).await?,
+            None => None,
+        };
         let job = jobs.get(&id);
         let job = job.filter(|job| job.kind == JobKind::Update);
         let time = |at: Option<DateTime<Utc>>| at.map(|at| at.to_rfc3339());
@@ -111,10 +122,7 @@ pub async fn list(State(state): State<AppState>) -> Result<Json<Value>, ApiError
             ("put_off_since", json!(time(row.known.put_off_since))),
             // Only that somebody works, and not who or on what.
             ("was_in_use", json!(state.at_work.get(id).is_some())),
-            (
-                "next_window",
-                json!(time(next.of(&state, rule, now).await?)),
-            ),
+            ("next_window", json!(time(next))),
             ("job", json!(job.map(update::progress))),
         ] {
             one[name] = value;
@@ -122,18 +130,21 @@ pub async fn list(State(state): State<AppState>) -> Result<Json<Value>, ApiError
         shown.push(one);
     }
     let platforms = platforms.into_iter().map(|platform| {
+        let lost = lost.get(&platform.id).into_iter().flat_map(HashMap::values);
         json!({
             "id": platform.id,
             "name": platform.name,
             "stopped_at": platform.updates_stopped_at.map(|at| at.to_rfc3339()),
+            // How many people have so many lost systems that nothing is installed in theirs.
+            "stopped_for": lost.filter(|count| **count >= MOST_LOST_OF_ONE).count(),
             // The window was too short for so many.
             "no_turn": no_turn.get(&platform.id).unwrap_or(&0),
         })
     });
     let platforms: Vec<Value> = platforms.collect();
     Ok(Json(json!({
-        "window": update_window::shown(&everybody.window),
-        "enforced": everybody.enforced,
+        "window": everybody.as_ref().map(|all| update_window::shown(&all.window)),
+        "enforced": everybody.is_some_and(|all| all.enforced),
         "platforms": platforms,
         "sums": sums(&shown),
         "systems": shown,
@@ -235,7 +246,7 @@ pub async fn go_on(
     let mut tx = state.pool.begin().await.context(context)?;
     let admin = authorize_change(&mut tx, &admin, Access::Admin, None).await?;
     state.activity_limit.change(admin.id, Instant::now())?;
-    let name = updates::let_go_on(&mut *tx, id).await?;
+    let name = updates::let_go_on(&mut tx, id).await?;
     let name = name.ok_or(ApiError::NotFound)?;
     let entry = Entry {
         actor: admin.into(),

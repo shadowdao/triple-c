@@ -1638,10 +1638,14 @@ enum Seen {
 
 type GoOn = dyn Fn(Seen) + Send + Sync;
 
-/// The window for everybody begins so long from now, and lasts for two hours.
+/// The window for everybody begins so long from now, and lasts for two hours. There is none
+/// before that.
 async fn opens_in(db: &PgPool, time: TimeDelta) {
-    let query = "UPDATE update_windows
-                 SET starts = ((clock_timestamp() + $1) AT TIME ZONE 'UTC')::time";
+    let query = "INSERT INTO update_windows (id, days, starts, minutes, zone)
+                 VALUES (gen_random_uuid(), 127,
+                         ((clock_timestamp() + $1) AT TIME ZONE 'UTC')::time, 120, 'UTC')
+                 ON CONFLICT ((true)) WHERE user_id IS NULL AND oidc_group IS NULL
+                 DO UPDATE SET starts = excluded.starts";
     sqlx::query(query).bind(time).execute(db).await.unwrap();
 }
 

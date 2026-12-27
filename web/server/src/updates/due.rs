@@ -26,6 +26,13 @@ const END: TimeDelta = TimeDelta::minutes(20);
 const AT_ONCE: i64 = 2;
 /// And how many if it is the last turn of the next one.
 const LAST_AT_ONCE: i64 = AT_ONCE + 5;
+/// Its owner is told of its last turn when it is so near.
+pub const SOON: TimeDelta = TimeDelta::hours(24);
+/// And no last turn is nearer that nobody was told of. A little less, since it is looked at
+/// only every minute, or a turn that is each night would be missed each time.
+const TOLD: TimeDelta = TimeDelta::hours(23);
+/// Whoever was told of one that has passed is told anew only after this.
+const TOLD_FOR: TimeDelta = TimeDelta::days(3);
 /// What could not be installed is tried again only then, unless there is something new.
 const SAME_AGAIN: TimeDelta = TimeDelta::days(7);
 
@@ -59,9 +66,13 @@ struct Row {
     failure: Option<Failure>,
     failed_at: Option<DateTime<Utc>>,
     put_off_since: Option<DateTime<Utc>>,
+    last_turn_from: Option<DateTime<Utc>>,
+    last_turn_until: Option<DateTime<Utc>>,
     no_turn_at: Option<DateTime<Utc>>,
     /// When its last update was asked for, whoever did.
     tried_at: Option<DateTime<Utc>>,
+    /// When the service has last started it, or made it anew.
+    started_at: Option<DateTime<Utc>>,
     now: DateTime<Utc>,
 }
 
@@ -81,6 +92,8 @@ impl Row {
             && facts.stayed.map(u64::from) >= waiting
             && waiting.is_some();
         let is_new = |at: DateTime<Utc>| self.now - at < SAME_AGAIN;
+        // Of the workspace nobody can say what is new in it.
+        let is_the_same = is_the_same || self.failure == Some(Failure::Workspace);
         !(is_the_same && self.failed_at.is_some_and(is_new))
     }
 }
@@ -118,7 +131,9 @@ pub async fn once(state: &AppState) -> Result<()> {
     for due in found {
         let Due { row, turn, is_last } = due;
         if row.now > turn.ends_at - END {
-            if row.no_turn_at != Some(turn.starts_at) {
+            // One that was off until now would not have had it in a longer window either.
+            let was_there = row.started_at.is_none_or(|at| at <= turn.ends_at - END);
+            if was_there && row.no_turn_at != Some(turn.starts_at) {
                 had_no_turn(&state.pool, row.system, turn.starts_at).await?;
             }
             continue;
@@ -149,9 +164,13 @@ async fn candidates(state: &AppState) -> Result<Vec<Row>> {
     }
     let rows: Vec<Row> = sqlx::query_as(
         "SELECT s.id AS system, s.owner_id AS owner, m.platform_id AS platform, u.facts,
-                u.failure, u.failed_at, u.put_off_since, u.no_turn_at,
+                u.failure, u.failed_at, u.put_off_since, u.last_turn_from, u.last_turn_until,
+                u.no_turn_at,
                 (SELECT max(created_at) FROM jobs j
                  WHERE j.system_id = s.id AND j.kind = 'update') AS tried_at,
+                (SELECT max(finished_at) FROM jobs j
+                 WHERE j.system_id = s.id AND j.kind IN ('create', 'start', 'rebuild', 'restore'))
+                    AS started_at,
                 clock_timestamp() AS now
          FROM systems s JOIN machines m ON m.system_id = s.id JOIN users o ON o.id = s.owner_id
              JOIN platforms p ON p.id = m.platform_id
@@ -159,13 +178,52 @@ async fn candidates(state: &AppState) -> Result<Vec<Row>> {
          WHERE s.id = ANY($1) AND m.data_ready AND m.failure IS NULL
              AND NOT m.restore_unfinished AND NOT o.blocked AND p.updates_stopped_at IS NULL
              AND NOT EXISTS (SELECT FROM jobs j WHERE j.system_id = s.id AND j.state = 'waiting')
+             AND $2 > (SELECT count(*) FROM system_updates l
+                           JOIN systems o ON o.id = l.system_id
+                           JOIN machines n ON n.system_id = o.id
+                       WHERE o.owner_id = s.owner_id AND n.platform_id = m.platform_id
+                           AND l.lost_at IS NOT NULL)
          ORDER BY random()",
     )
     .bind(connected)
+    .bind(super::MOST_LOST_OF_ONE)
     .fetch_all(&state.pool)
     .await
     .context("cannot look for systems to update")?;
     Ok(rows.into_iter().filter(Row::has_something_to_do).collect())
+}
+
+/// The last turn of a system that was put off `since`. One that its owner was `told` of stays
+/// that one, whatever they do with their window. Without that they have a day, as after the
+/// system was off for long: it would end their terminals right after they have come back.
+pub async fn last_turn(
+    db: &PgPool,
+    rule: &Rule,
+    since: DateTime<Utc>,
+    told: Option<Turn>,
+    now: DateTime<Utc>,
+) -> Result<Turn> {
+    if let Some(turn) = told.filter(|turn| turn.ends_at > now) {
+        return Ok(turn);
+    }
+    let was_told = told.is_some_and(|turn| now - turn.ends_at < TOLD_FOR);
+    let not_before = (!was_told).then(|| now + TOLD);
+    window::last_turn(db, rule, since, now, not_before).await
+}
+
+/// From now on the owner is told of it.
+async fn tells(db: &PgPool, system: SystemId, turn: Turn) -> Result<()> {
+    sqlx::query(
+        "UPDATE system_updates SET last_turn_from = $2, last_turn_until = $3
+         WHERE system_id = $1 AND put_off_since IS NOT NULL",
+    )
+    .bind(system)
+    .bind(turn.starts_at)
+    .bind(turn.ends_at)
+    .execute(db)
+    .await
+    .context("cannot save the last turn of a system")?;
+    Ok(())
 }
 
 /// The turn of this system that is open now, unless it was tried in it. `open` has those of
@@ -178,7 +236,14 @@ async fn turn(
 ) -> Result<Option<Due>> {
     let now = row.now;
     let last = match row.put_off_since {
-        Some(since) => Some(window::last_turn(db, rule, since, now).await?),
+        Some(since) => {
+            let told = Turn::of(row.last_turn_from, row.last_turn_until);
+            let last = last_turn(db, rule, since, told, now).await?;
+            if told != Some(last) && last.starts_at - now <= SOON {
+                tells(db, row.system, last).await?;
+            }
+            Some(last)
+        }
         None => None,
     };
     let last = last.filter(|turn| turn.starts_at <= now);
@@ -187,8 +252,7 @@ async fn turn(
         None => {
             let soon = now + TimeDelta::microseconds(1);
             let turns = window::turns(db, &rule.windows, now, soon).await?;
-            // With several windows, the one with the most time left.
-            let turn = turns.into_iter().max_by_key(|turn| turn.ends_at);
+            let turn = turns.into_iter().next();
             open.insert(row.owner, turn);
             turn
         }

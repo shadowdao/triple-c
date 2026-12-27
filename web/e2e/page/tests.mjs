@@ -2557,10 +2557,16 @@ const TESTS = {
     const page = await open(settingsOf(id));
     const part = partOf(page, "Updates");
     await reads(part, "that is done by itself, the next time from");
-    await reads(part, "What runs in the background is not seen, and ends.");
-    is(null, { are_windows_stopped: true });
-    await setHidden(page, false);
-    await reads(part, "Nothing is installed by itself at present");
+    await reads(part, "It does not notice what runs in the background, and that ends.");
+    for (const [more, text] of [
+      [{ windows_stopped_for: "everybody" }, "Nothing is installed by itself at present"],
+      [{ windows_stopped_for: "owner" }, "Once that has worked, it goes on by itself."],
+      [{ window_from: null, next_window: null }, "no administrator has set a time for that"],
+    ]) {
+      is(null, more);
+      await setHidden(page, false);
+      await reads(part, text);
+    }
     is({ since, latest, is_soon: false, because });
     await setHidden(page, false);
     await reads(part, "The updates were put off on");
@@ -2598,6 +2604,18 @@ const TESTS = {
     await early.evaluate(() => (shown.warnedAt -= 2 * 3600_000));
     await comesBack();
     await reads(early.locator("#soon"), "this terminal ends then");
+    // Somebody else just stays in it. Here ten minutes are short.
+    is({ since, latest, is_soon: false, because });
+    const stays = await open(`#terminal=${id}/${terminal}`);
+    await stays.addInitScript(() => {
+      const later = window.setInterval;
+      window.setInterval = (what, time, ...more) => later(what, time === 600_000 ? 50 : time, ...more);
+    });
+    await stays.reload();
+    await isAttached(stays);
+    is({ since, latest, is_soon: true, because });
+    await stays.evaluate(() => (shown.warnedAt -= 2 * 3600_000));
+    await reads(stays.locator("#soon"), "this terminal ends then");
   },
 
   async people_choose_when_their_systems_are_updated({ open, way, api }) {
@@ -2647,6 +2665,54 @@ const TESTS = {
     await page.keyboard.press("Enter");
     await reads(part, "This is what counts for everybody");
     check((await api("GET", "/api/update-window")).from === "everybody", "their own still counts");
+  },
+
+  // Nothing restarts by itself because a new version runs.
+  async an_admin_switches_updates_by_themselves_on_and_off(world) {
+    const { open, way } = world;
+    const path = "/api/admin/update-windows/everybody";
+    const page = await openAsAdmin(world, "#updates");
+    const part = partOf(page, "When updates are installed");
+    await reads(part, "No time is set, so nothing is installed by itself.");
+    await reads(part, "Below is a proposal, by the time zone of this browser.");
+    const off = button(part, "Switch off");
+    check(!(await off.isVisible()), "there is something to switch off");
+    const zone = await page.evaluate(() => newZone(Intl.DateTimeFormat().resolvedOptions().timeZone));
+    check((await part.getByRole("combobox", { name: "In the time zone", exact: true }).locator("option:checked").textContent()) === zone, "it proposes another time zone");
+    for (const colorScheme of ["light", "dark"]) {
+      await page.emulateMedia({ colorScheme });
+      await isWithin(page, "the updates");
+      await page.setViewportSize({ width: 320, height: 900 });
+      await fitsIn(page, 320);
+    }
+    const admin = way.session;
+    way.session = process.env.SESSION;
+    const settings = await open("#settings");
+    const mine = partOf(settings, "When updates are installed");
+    await reads(mine, "No time is set, so nothing is installed by itself.");
+    check((await mine.locator("input, select, button").count()) === 0, "it can be chosen");
+    way.session = admin;
+
+    const save = button(part, "Switch on");
+    await save.focus();
+    await isRead(page);
+    await page.keyboard.press("Enter");
+    await reads(part, "Updates are installed by themselves.");
+    const [{ window, enforced }] = bodies(way, "PUT", path);
+    check(!enforced && window.starts === "03:00" && window.zone === zone && window.days.length === 7, JSON.stringify(window));
+    check(await button(part, "Save the time").isVisible(), "the button says something else");
+
+    await off.focus();
+    await isRead(page);
+    await page.keyboard.press("Enter");
+    await reads(dialog(page), "From then on updates are installed only when somebody presses");
+    await isWithin(page, "the question", "dialog");
+    await isRead(page);
+    await button(dialog(page), "Switch off").click();
+    await reads(part, "No time is set, so nothing is installed by itself.");
+    check(count(way, "DELETE", path) === 1, "it was not switched off");
+    check(!(await off.isVisible()), "it can be switched off twice");
+    await until("the focus is on the button beside it", () => save.evaluate((one) => one === document.activeElement));
   },
 
   async an_admin_sets_when_all_are_updated(world) {
@@ -2778,11 +2844,14 @@ const TESTS = {
       const canUpdate = await button(card, "Update box of ann@example.com now").isVisible();
       check(canUpdate === (more.is_connected && !more.job), `it can be updated: ${canUpdate}, ${JSON.stringify(one)}`);
     }
+    platform = { stopped_for: 1 };
+    await button(page, "Refresh").click();
+    await reads(page.locator(".attention"), "in the systems of 1 person here, because 3 of their systems did not come back");
     platform = { stopped_at: at, no_turn: 4 };
     await button(page, "Refresh").click();
     const notice = page.locator(".attention");
     await reads(notice, "4 systems had no turn lately");
-    await reads(notice, "because 3 systems in a row did not come back");
+    await reads(notice, "because systems of 3 people did not come back");
     for (const colorScheme of ["light", "dark"]) {
       await page.emulateMedia({ colorScheme });
       await isWithin(page, "the updates");

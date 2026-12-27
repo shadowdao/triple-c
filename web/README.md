@@ -111,6 +111,10 @@ steps there instead. With [TLS to the proxy](#tls-with-two-certificates), first 
 `compose.tls.yml` with the new example: new versions of its HAProxy come only that way. Sessions
 survive a restart. When the service is stopped, running requests get 10 seconds to finish.
 
+**The first version with [updates of systems](#updates-of-systems) restarts no system by itself.** It asks each one once a day what is
+waiting, and downloads that. Installing begins only when somebody presses *Update now*, or once an admin has set a time under
+**Admin > Updates**. Tell people before you do: terminals and what runs in the background end then.
+
 **Behind a reverse proxy, check that `TCW_TRUSTED_PROXIES` names it** before you update from a version
 that worked without. All requests through a proxy that is not named count as those of one client, which
 can have 32 connections: with a few people the page then fails now and then, with status 503. The log
@@ -1869,20 +1873,29 @@ after that, and the terminal that is opened next has its own. What AWS gave to t
 
 ### When they are installed
 
-Every day from 3:00 to 5:00 (UTC) at first. An admin changes that for everybody under **Admin > Updates**, and each user
-for all of their own systems under **Settings**, unless the admin has set that nobody can. What users chose is kept then,
-and counts again later. Nobody can switch updates off.
+**Nothing is installed by itself before an admin has set a time**, under **Admin > Updates**. The page proposes every day from
+3:00 to 5:00, in the time zone of the browser. **Saving it is the switch, for all systems**: from then on they install updates in
+that time and start anew. *Switch off* there ends it again. *Update now* works in both cases.
+
+After that, each user can choose a time for all of their own systems under **Settings**, unless the admin has set that nobody can.
+What users chose is kept then, and counts again later, also if it was off meanwhile. Only an admin can switch it off.
 
 - **Somebody who works is not interrupted.** These count: Claude Code that works, waits for an answer or does not say how
   it is doing, also without a terminal; a terminal in which something happened in the last 30 minutes, or with another
   program in front; and a [web port](#web-ports) that was used in the last 30 minutes. **What runs in the background of a
   shell, or in a container, is not seen, and ends.**
 - **That goes on for at most 7 days.** After that it is done at the last of the times within these days, whatever runs. The
-  page says when that is, and in the last 24 hours it also stands above the terminals.
+  page says when that is, and in the last 24 hours it also stands above the terminals. Whoever was not told of it a day before,
+  for instance because the system was off for a week, has that day first.
 - Two systems of a platform are updated at one time, and none begins in the last 20 minutes. If some had no turn, the page
-  for admins says how many: choose a longer time then.
-- If 3 systems in a row on a platform do not come back, nothing more is installed there by itself. Look what happened, and
-  then press *Let updates go on*. *Update now* works meanwhile.
+  for admins says how many: choose a longer time then. One that was started in these 20 minutes does not count.
+- What cannot be installed is tried again after 7 days, or once something new has come. If only the workspace could not be
+  updated, always after 7 days. Otherwise the terminals would end each night for nothing.
+- **If systems do not come back, it stops.** After 3 of one person on a platform nothing more is installed by itself in theirs
+  there, until an update has worked in one of them: they press *Update now*. After systems of 3 different people, with none
+  that came back in between, it stops for everybody on the platform. Look what happened, and then press *Let updates go on*.
+  What somebody has asked for themselves never counts, so nobody can stop it for others. If fewer than 3 people have systems
+  there, it stops for each of them after 3.
 
 ### If an update does not end
 
@@ -2842,7 +2855,7 @@ ALTER TABLE jobs DROP CONSTRAINT jobs_kind_check;
 ALTER TABLE jobs ADD CONSTRAINT jobs_kind_check
     CHECK (kind IN ('create', 'start', 'stop', 'rebuild', 'delete', 'setup',
                     'snapshot', 'restore', 'drop_snapshot'));
-ALTER TABLE platforms DROP COLUMN updates_stopped_at, DROP COLUMN updates_lost;
+ALTER TABLE platforms DROP COLUMN updates_stopped_at, DROP COLUMN updates_came_back_at;
 ALTER TABLE machines DROP COLUMN template_vmid;
 DROP TABLE system_updates, update_windows;
 DELETE FROM _sqlx_migrations WHERE version = 23;

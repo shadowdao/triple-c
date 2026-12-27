@@ -226,15 +226,15 @@ The way back for the system disk is the rebuild, which keeps files. The page off
 
 ## 5. Windows
 
-A window has days of the week, a start time, a length from 1 to 12 hours, and a time zone. **(agreed)** The default is every day, 3:00 to 5:00, UTC, until an admin changes it.
+A window has days of the week, a start time, a length from 1 to 12 hours, and a time zone. **Changed on 27 December 2026: there is none until an admin has saved one**, so nothing restarts by itself because a new version runs. The page for admins proposes every day, 3:00 to 5:00, in the time zone of the browser. Saving that switches updates by themselves on, for everybody, and an admin can switch them off again. "Update now" works without.
 
 | Set by | For | |
 |---|---|---|
-| Admin | everybody | always there; may be *enforced* |
+| Admin | everybody | the switch: without it none counts, also no person's own; may be *enforced* |
 | Admin | a group | may be *enforced*. Built last |
 | Person | all of their systems | counts only if nothing that is enforced applies to them |
 
-Which one applies: an enforced one of the person's groups, else an enforced one for everybody, else the person's own, else one of their groups, else everybody's. **If several groups apply, all of their windows do**: the first that comes is used. "Update when a system starts" is a switch beside the window with the same rules, on by default; with several groups it is on if one has it on. **Nobody can switch updates off**, only choose when.
+Which one applies: an enforced one of the person's groups, else an enforced one for everybody, else the person's own, else one of their groups, else everybody's. **If several groups apply, all of their windows do**: the first that comes is used. "Update when a system starts" is a switch beside the window with the same rules, on by default; with several groups it is on if one has it on. **Only admins can switch them off**, others choose when.
 
 For each person and not for each system **(mine)**: people think "at night", not "this one at 3 and that one at 4".
 
@@ -255,7 +255,7 @@ An open browser tab alone is no work. Other programs in the background are not s
 
 If somebody works, nothing at all is installed, only downloaded: also an update without a restart exchanges programs that are in use. The system is put off to its next window, and the time of the first putting-off is saved. The last window that begins within 7 days of that time is used **whatever runs**. With one window a week, that is the second. **Moving the window does not move this**: if none of the person's windows begins in what is left of the 7 days, the end of the 7 days is itself the turn, for 2 hours, and after that the same hour of each day. That is an hour that they had chosen, since they were put off in it. **In days that an admin has enforced it is the next turn instead**: only the admin can move that, and other days are not used. Terminals are ended only when everything is downloaded. If the mirror does not answer in the last window, nobody loses anything, and the next turn after the 7 days is the last.
 
-From the first putting-off the owner sees: "Updates are waiting. They are installed on Tuesday at 3:00 at the latest, even if something runs then." In the last 24 hours it is a warning, also on the terminal's page.
+From the first putting-off the owner sees: "Updates are waiting. They are installed on Tuesday at 3:00 at the latest, even if something runs then." In the last 24 hours it is a warning, also on the terminal's page. **Nobody is interrupted by a last turn that they were not told of a day before**: a system that was off for days, or a service that was, gets the first turn after that day.
 
 ### Many at once
 
@@ -443,7 +443,7 @@ More security points:
 3. **The kit is root in the VM and nowhere else.** The container that starts it has no network and is gone after a second.
 4. **The door is no wall inside the VM.** A tunnel that somebody built out of it themselves stays.
 5. **Emergencies interrupt everybody.** Only admins, never API tokens, with the deadline's limits, and in the activity log.
-6. **A bad update from Ubuntu** can break all systems in one night. Two together per platform make that slower, and the page shows failures. After 3 systems in a row on a platform that did not come back, the service stops windows there and says so to admins; "Go on" continues.
+6. **A bad update from Ubuntu** can break all systems in one night. Two together per platform make that slower, and the page shows failures. Counted is what did not come back from a window, and never what somebody has asked for. If that happens to systems of 3 different people with none coming back in between, windows stop on the platform and admins read it; "Go on" continues. **3 systems of one person stop the windows for that person's systems there**, until an update has worked in one of them: that also stops a bad update where only one person has systems, and nobody can stop those of others.
 
 ## Known limits
 

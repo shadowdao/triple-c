@@ -461,6 +461,13 @@ fn a_full_service_is_no_failure_but_an_old_answer_is_not_told_as_new() {
     }
     assert_eq!(world.only(10).state, State::Working);
     assert_eq!(world.only(179).state, State::Working);
+    // Nor does it say who works, when an update asks.
+    let states = |at| {
+        let reports = &world.reports;
+        reports.states(system(1), Some(1), after(at), &world.timing)
+    };
+    assert_eq!(states(179).len(), 1);
+    assert!(states(180).is_empty());
     let stale = world.only(180);
     assert_eq!(
         (stale.state, stale.reason),

@@ -409,24 +409,20 @@ async fn updates_come_after_preferences_and_the_newest_migration_can_be_taken_ba
             "SELECT count(*) FROM information_schema.columns
              WHERE table_schema = current_schema()
                  AND (table_name IN ('update_windows', 'system_updates')
-                      OR column_name IN ('updates_stopped_at', 'updates_lost')
+                      OR column_name IN ('updates_stopped_at', 'updates_came_back_at')
                       OR (table_name, column_name) = ('machines', 'template_vmid'))",
         )
         .fetch_one(&pool)
     };
+    let windows = "SELECT count(*) FROM update_windows";
+    let windows = || sqlx::query_scalar::<_, i64>(windows).fetch_one(&pool);
     let before = rows().await;
     for _ in 0..2 {
         sqlx::migrate!().run(&pool).await.unwrap();
         assert_ne!(there().await.unwrap(), 0);
         assert_eq!(rows().await, before);
-        let everybody: (i32, String, i32, String, bool, bool) = sqlx::query_as(
-            "SELECT days, starts::text, minutes, zone, enforced, at_start FROM update_windows",
-        )
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-        let usual = (127, "03:00:00".into(), 120, "UTC".into(), false, true);
-        assert_eq!(everybody, usual);
+        // Nothing is installed by itself before an admin wants it.
+        assert_eq!(windows().await.unwrap(), 0);
         run(
             "INSERT INTO system_updates (system_id, checked_at) SELECT id, now() FROM systems;
              INSERT INTO update_windows (id, user_id, days, starts, minutes, zone)
@@ -454,9 +450,13 @@ async fn updates_come_after_preferences_and_the_newest_migration_can_be_taken_ba
     }
     // Also in one go, on top of everything that is there.
     sqlx::migrate!().run(&pool).await.unwrap();
-    let windows = "SELECT count(*) FROM update_windows";
-    let windows = || sqlx::query_scalar::<_, i64>(windows).fetch_one(&pool);
-    assert_eq!(windows().await.unwrap(), 1);
+    assert_eq!(windows().await.unwrap(), 0);
+    run(
+        "INSERT INTO update_windows (id, days, starts, minutes, zone)
+             VALUES (gen_random_uuid(), 127, '03:00', 120, 'UTC')",
+    )
+    .await
+    .unwrap();
     for wrong in [
         // There is one for everybody, and one for each person.
         "INSERT INTO update_windows (id, days, starts, minutes, zone)

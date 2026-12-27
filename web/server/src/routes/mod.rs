@@ -1031,6 +1031,12 @@ pub fn table() -> Vec<Route> {
             )
         },
         route(
+            Method::DELETE,
+            "/api/admin/update-windows/everybody",
+            Access::Admin,
+            delete(update_window::switch_off),
+        ),
+        route(
             Method::POST,
             "/api/admin/platforms/{id}/updates-go-on",
             Access::Admin,

@@ -36,7 +36,8 @@ impl Saved {
     }
 }
 
-/// What counts for each of these people.
+/// What counts for each of these people. For nobody anything if there is no window for
+/// everybody: that is the switch.
 pub async fn of(db: &PgPool, people: &[Uuid]) -> Result<HashMap<Uuid, Rule>> {
     let saved: Vec<Saved> = sqlx::query_as(
         "SELECT user_id, enforced, at_start, days, starts, minutes, zone FROM update_windows
@@ -54,13 +55,15 @@ pub async fn of(db: &PgPool, people: &[Uuid]) -> Result<HashMap<Uuid, Rule>> {
             None => everybody = Some(one.row()?),
         }
     }
-    let everybody = everybody.context("there is no window for everybody")?;
+    let Some(everybody) = everybody else {
+        return Ok(HashMap::new());
+    };
     let rule = |user: &Uuid| (*user, window::which(&everybody, own.get(user)));
     Ok(people.iter().map(rule).collect())
 }
 
-/// What is set for everybody.
-pub async fn everybody(db: impl PgExecutor<'_>) -> Result<Row> {
+/// What is set for everybody. `None` if nothing is installed by itself.
+pub async fn everybody(db: impl PgExecutor<'_>) -> Result<Option<Row>> {
     let saved: Option<Saved> = sqlx::query_as(
         "SELECT user_id, enforced, at_start, days, starts, minutes, zone FROM update_windows
          WHERE oidc_group IS NULL AND user_id IS NULL",
@@ -68,7 +71,7 @@ pub async fn everybody(db: impl PgExecutor<'_>) -> Result<Row> {
     .fetch_optional(db)
     .await
     .context("cannot look up when updates are installed")?;
-    saved.context("there is no window for everybody")?.row()
+    saved.map(Saved::row).transpose()
 }
 
 /// Sets when this person's systems are updated. The caller has locked them.
@@ -101,17 +104,21 @@ pub async fn drop_own(db: impl PgExecutor<'_>, user: Uuid) -> Result<bool> {
     Ok(done.rows_affected() > 0)
 }
 
-/// Those that people chose stay, and count again once this is not enforced any more.
+/// From now on updates are installed by themselves. Those that people chose stay, and count
+/// again once this is not enforced any more.
 pub async fn save_everybody(
     db: impl PgExecutor<'_>,
     window: &Window,
     enforced: bool,
 ) -> Result<()> {
     sqlx::query(
-        "UPDATE update_windows
-         SET days = $1, starts = $2, minutes = $3, zone = $4, enforced = $5
-         WHERE user_id IS NULL AND oidc_group IS NULL",
+        "INSERT INTO update_windows (id, days, starts, minutes, zone, enforced)
+         VALUES ($1, $2, $3, $4, $5, $6)
+         ON CONFLICT ((true)) WHERE user_id IS NULL AND oidc_group IS NULL
+         DO UPDATE SET days = excluded.days, starts = excluded.starts,
+             minutes = excluded.minutes, zone = excluded.zone, enforced = excluded.enforced",
     )
+    .bind(Uuid::new_v4())
     .bind(window.days.bits())
     .bind(window.starts)
     .bind(i32::from(window.minutes))
@@ -121,4 +128,15 @@ pub async fn save_everybody(
     .await
     .context("cannot save when updates are installed")?;
     Ok(())
+}
+
+/// From now on nothing is installed by itself. What people chose stays, and counts again if
+/// there is one for everybody again. Says whether there was one.
+pub async fn drop_everybody(db: impl PgExecutor<'_>) -> Result<bool> {
+    let done =
+        sqlx::query("DELETE FROM update_windows WHERE user_id IS NULL AND oidc_group IS NULL")
+            .execute(db)
+            .await
+            .context("cannot take the window for everybody away")?;
+    Ok(done.rows_affected() > 0)
 }

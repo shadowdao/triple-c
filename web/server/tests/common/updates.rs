@@ -47,9 +47,13 @@ pub async fn site_with(timing: impl FnOnce(&mut MachineTiming)) -> (Site, System
     (site, system)
 }
 
-/// The window for everybody begins so long from now.
+/// The window for everybody begins so long from now, and there is none before that.
 pub async fn window_in(site: &Site, time: TimeDelta) {
-    sqlx::query("UPDATE update_windows SET starts = ((now() + $1) AT TIME ZONE 'UTC')::time")
+    let query = "INSERT INTO update_windows (id, days, starts, minutes, zone)
+                 VALUES (gen_random_uuid(), 127, ((now() + $1) AT TIME ZONE 'UTC')::time, 120, 'UTC')
+                 ON CONFLICT ((true)) WHERE user_id IS NULL AND oidc_group IS NULL
+                 DO UPDATE SET starts = excluded.starts";
+    sqlx::query(query)
         .bind(time)
         .execute(site.pool())
         .await

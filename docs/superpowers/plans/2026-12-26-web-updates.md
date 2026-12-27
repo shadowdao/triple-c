@@ -121,8 +121,7 @@ CREATE TABLE update_windows (
 );
 CREATE UNIQUE INDEX update_windows_everybody ON update_windows ((true))
     WHERE user_id IS NULL AND oidc_group IS NULL;
-INSERT INTO update_windows (id, days, starts, minutes, zone)
-    VALUES (gen_random_uuid(), 127, '03:00', 120, 'UTC');
+-- No row: nothing is installed by itself before an admin has saved one.
 
 CREATE TABLE system_updates (
     system_id     uuid PRIMARY KEY REFERENCES systems ON DELETE CASCADE,
@@ -169,7 +168,7 @@ CREATE TABLE emergency_systems (
     PRIMARY KEY (emergency_id, system_id)
 );
 
--- 0025_service_update.sql
+-- 0026_service_update.sql
 -- What admins wish. The updater on the host reads this row and trusts nothing in it.
 CREATE TABLE service_update (
     id               integer PRIMARY KEY CHECK (id = 1),
@@ -207,7 +206,7 @@ DELETE FROM _sqlx_migrations WHERE version = 23;
 -- 0024
 DROP TABLE emergency_systems, emergencies;
 DELETE FROM _sqlx_migrations WHERE version = 24;
--- 0025
+-- 0026
 DROP TABLE service_update;
 DELETE FROM _sqlx_migrations WHERE version = 25;
 ```
@@ -633,7 +632,7 @@ A system is registered with its door **closed**, and it is opened by what the da
 
 ### 16. [ ] The service's half
 
-**Files:** `migrations/0025_service_update.sql`, `src/{main,serve,held}.rs` (`--check`, `--version`, held), `src/routes/{mod,service_update}.rs`, `static/updates.js`, `web/{README.md,compose.release.example.yml}`, `tests/{service_update,held}.rs` (new).
+**Files:** `migrations/0026_service_update.sql`, `src/{main,serve,held}.rs` (`--check`, `--version`, held), `src/routes/{mod,service_update}.rs`, `static/updates.js`, `web/{README.md,compose.release.example.yml}`, `tests/{service_update,held}.rs` (new).
 
 `triple-c-web --check NAME` takes the database of that name in the place of the one in its address (the updater says `tcw_trial`), brings it up to date, opens one sealed value with the master key, and ends with 0 or a sentence. `--version` prints the version. `/healthz` stays as it is.
 

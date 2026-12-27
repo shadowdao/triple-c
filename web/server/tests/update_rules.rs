@@ -58,14 +58,106 @@ async fn updates_any(site: &Site, system: SystemId, even_if_in_use: bool) -> Rep
     site.admin.send(Method::POST, &path, Some(body)).await
 }
 
+fn usual() -> Value {
+    json!({ "days": [1, 2, 3, 4, 5, 6, 7], "starts": "03:00", "minutes": 120, "zone": "UTC" })
+}
+
+/// An admin has switched it on.
+async fn is_set(site: &Site) {
+    let body = json!({ "window": usual(), "enforced": false });
+    let reply = sets(&site.admin, ALL, body).await;
+    assert_eq!(reply.status, StatusCode::NO_CONTENT, "{}", reply.text());
+}
+
+/// Nothing restarts by itself because a new version runs.
+#[tokio::test]
+async fn no_window_is_in_force_before_an_admin_has_saved_one() {
+    let (site, system) = site().await;
+    run(&site, "DELETE FROM update_windows").await;
+    look::once(site.state()).await.unwrap();
+    let ann = site.setup.ann().await;
+    let nothing = json!({ "window": null, "from": null, "next": null });
+    assert_eq!(shown(&ann).await, nothing);
+    let hers = page(&site, system).await;
+    assert_eq!(
+        (&hers["next_window"], &hers["window_from"], &hers["waiting"]),
+        (&Value::Null, &Value::Null, &json!(1))
+    );
+    let (all, one) = list(&site).await;
+    assert_eq!(
+        (&all["window"], &all["enforced"], &one["next_window"]),
+        (&Value::Null, &json!(false), &Value::Null)
+    );
+    // Nor does somebody else switch it on.
+    let reply = sets(&ann, OWN, weekend()).await;
+    assert_eq!(reply.status, StatusCode::CONFLICT);
+    assert!(
+        reply.text().contains("no admin has set"),
+        "{}",
+        reply.text()
+    );
+    assert_eq!(shown(&ann).await, nothing);
+
+    is_set(&site).await;
+    assert_eq!(shown(&ann).await["window"], usual());
+    assert_eq!(page(&site, system).await["window_from"], "everybody");
+    assert_eq!(
+        sets(&ann, OWN, weekend()).await.status,
+        StatusCode::NO_CONTENT
+    );
+
+    // And it can be switched off again. What Ann chose waits.
+    let put_off = "UPDATE system_updates SET put_off_since = now(), last_turn_from = now(),
+                       last_turn_until = now() + interval '1 hour'";
+    run(&site, put_off).await;
+    for _ in 0..2 {
+        let reply = site.admin.send(Method::DELETE, ALL, None).await;
+        assert_eq!(reply.status, StatusCode::NO_CONTENT, "{}", reply.text());
+        assert_eq!(shown(&ann).await, nothing);
+    }
+    let now = known(&site, system).await;
+    assert_eq!((now.put_off_since, now.last_turn_from), (None, None));
+    let removed = ann.send(Method::DELETE, OWN, None).await;
+    assert_eq!(removed.status, StatusCode::NO_CONTENT);
+    assert_eq!(
+        sets(&ann, OWN, weekend()).await.status,
+        StatusCode::CONFLICT
+    );
+    is_set(&site).await;
+    assert_eq!(shown(&ann).await["from"], "everybody");
+    let log = entries(&site, "set_update_window").await;
+    let details: Vec<_> = log.iter().map(|(_, detail)| &detail["window"]).collect();
+    // The second time nothing was switched off.
+    let (usual, weekend) = (usual(), weekend());
+    assert_eq!(
+        details,
+        [&usual, &weekend, &Value::Null, &Value::Null, &usual]
+    );
+    site.finish().await;
+}
+
+/// They were told of a turn that is another now.
+#[tokio::test]
+async fn whoever_was_told_of_a_last_turn_is_told_anew_if_an_admin_moves_it() {
+    let (site, system) = site().await;
+    look::once(site.state()).await.unwrap();
+    let told = "UPDATE system_updates SET put_off_since = now() - interval '6 days',
+                    last_turn_from = now(), last_turn_until = now() + interval '1 hour'";
+    run(&site, told).await;
+    is_set(&site).await;
+    let now = known(&site, system).await;
+    assert!(now.put_off_since.is_some());
+    assert_eq!((now.last_turn_from, now.last_turn_until), (None, None));
+    site.finish().await;
+}
+
 #[tokio::test]
 async fn people_choose_their_own_window() {
     let site = Site::new().await;
     let ann = site.setup.ann().await;
+    is_set(&site).await;
     let before = shown(&ann).await;
-    let usual = json!({
-        "days": [1, 2, 3, 4, 5, 6, 7], "starts": "03:00", "minutes": 120, "zone": "UTC",
-    });
+    let usual = usual();
     assert_eq!(
         (&before["window"], &before["from"]),
         (&usual, &json!("everybody"))
@@ -88,7 +180,7 @@ async fn people_choose_their_own_window() {
     ann.send(Method::DELETE, OWN, None).await;
     let log = entries(&site, "set_update_window").await;
     let details: Vec<_> = log.iter().map(|(_, detail)| &detail["window"]).collect();
-    assert_eq!(details, [&weekend(), &Value::Null]);
+    assert_eq!(details, [&usual, &weekend(), &Value::Null]);
     site.finish().await;
 }
 
@@ -96,6 +188,7 @@ async fn people_choose_their_own_window() {
 async fn an_enforced_window_cannot_be_changed_and_wins() {
     let site = Site::new().await;
     let ann = site.setup.ann().await;
+    is_set(&site).await;
     sets(&ann, OWN, weekend()).await;
     enforces(&site, true).await;
     let now = shown(&ann).await;
@@ -126,6 +219,7 @@ async fn an_enforced_window_cannot_be_changed_and_wins() {
 async fn a_window_that_makes_no_sense_is_refused() {
     let site = Site::new().await;
     let ann = site.setup.ann().await;
+    is_set(&site).await;
     for (name, value, why) in [
         ("days", json!([]), "days"),
         ("days", json!([0]), "days"),
@@ -264,6 +358,8 @@ async fn an_admin_does_not_interrupt_by_accident() {
     assert_eq!(reply.status, StatusCode::ACCEPTED, "{}", reply.text());
     assert_eq!(to_the_end(&site, system).await, done());
     assert_eq!(site.setup.fake.tmux().sessions.len(), 0);
+    // Whoever worked has nothing to do with it any more.
+    assert_eq!(list(&site).await.1["was_in_use"], false);
     let log = entries(&site, "update_system").await;
     let details: Vec<_> = log.iter().map(|(_, detail)| detail).collect();
     assert_eq!(
@@ -279,10 +375,15 @@ async fn an_admin_does_not_interrupt_by_accident() {
 #[tokio::test]
 async fn an_admin_lets_them_go_on() {
     let (site, system) = site().await;
-    let stop = "UPDATE platforms SET updates_stopped_at = now(), updates_lost = 3";
+    look::once(site.state()).await.unwrap();
+    let stop = "UPDATE platforms SET updates_stopped_at = now()";
+    run(&site, "UPDATE system_updates SET lost_at = now()").await;
     run(&site, stop).await;
     assert!(list(&site).await.0["platforms"][0]["stopped_at"].is_string());
-    assert_eq!(page(&site, system).await["are_windows_stopped"], true);
+    assert_eq!(
+        page(&site, system).await["windows_stopped_for"],
+        "everybody"
+    );
     let path = |id: Uuid| format!("/api/admin/platforms/{id}/updates-go-on");
     let reply = site
         .admin
@@ -293,7 +394,7 @@ async fn an_admin_lets_them_go_on() {
         list(&site).await.0["platforms"][0]["stopped_at"],
         Value::Null
     );
-    let lost: i32 = sqlx::query_scalar("SELECT updates_lost FROM platforms")
+    let lost: i64 = sqlx::query_scalar("SELECT count(lost_at) FROM system_updates")
         .fetch_one(site.pool())
         .await
         .unwrap();

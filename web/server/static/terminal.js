@@ -142,6 +142,10 @@ function noteFront() {
 }
 for (const kind of ["focus", "blur"]) window.addEventListener(kind, noteFront);
 document.addEventListener("visibilitychange", noteFront);
+// Somebody can stay in a terminal for days. It is asked at most once an hour.
+setInterval(() => {
+  if (shown?.works && !document.hidden) globalThis.warnOfUpdate?.(shown);
+}, 600_000);
 
 // Each opened terminal has its own: what waits to be drawn, the modes and the
 // answers of one can then not get into another.

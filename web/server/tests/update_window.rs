@@ -274,7 +274,7 @@ async fn last_of(
         at_start: true,
         from,
     };
-    let last = last_turn(db, &rule, at(since), now).await.unwrap();
+    let last = last_turn(db, &rule, at(since), now, None).await.unwrap();
     assert!(last.ends_at > now);
     let format = "%m-%d %H:%M";
     (
@@ -311,6 +311,86 @@ async fn the_last_turn_is_within_seven_days() {
             last(&db, since, &nightly, "2027-03-01T04:59:00Z").await.0,
             begins
         );
+    }
+    common::drop_test_db(db).await;
+}
+
+/// Nobody was told of an earlier one.
+#[tokio::test]
+async fn the_last_turn_is_not_before_a_time() {
+    let db = common::test_db().await;
+    let nightly = window(&db, DAILY, "03:00", 120, "UTC").await;
+    let weekly = window(&db, MONDAY << 3, "14:00", 120, "UTC").await;
+    let since = "2027-03-01T03:10:00Z";
+    for (window, from, now, not_before, begins) in [
+        // It changes nothing for one that is later.
+        (
+            &nightly,
+            From::Own,
+            "2027-03-02T12:00:00Z",
+            "2027-03-03T11:00:00Z",
+            "03-08 03:00",
+        ),
+        (
+            &nightly,
+            From::Own,
+            "2027-03-07T12:00:00Z",
+            "2027-03-08T03:00:00Z",
+            "03-08 03:00",
+        ),
+        // No turn of these seven days is left: the hour in which it was put off.
+        (
+            &nightly,
+            From::Own,
+            "2027-03-07T12:00:00Z",
+            "2027-03-08T03:00:01Z",
+            "03-08 03:10",
+        ),
+        (
+            &nightly,
+            From::Own,
+            "2027-03-07T12:00:00Z",
+            "2027-03-08T03:11:00Z",
+            "03-09 03:10",
+        ),
+        (
+            &nightly,
+            From::Own,
+            "2027-03-10T03:30:00Z",
+            "2027-03-11T02:30:00Z",
+            "03-11 03:10",
+        ),
+        (
+            &nightly,
+            From::Own,
+            "2027-03-10T05:30:00Z",
+            "2027-03-11T04:30:00Z",
+            "03-12 03:10",
+        ),
+        (
+            &nightly,
+            From::Own,
+            "2027-03-10T03:00:00Z",
+            "2027-03-11T03:10:00Z",
+            "03-11 03:10",
+        ),
+        // Or what an admin has set.
+        (
+            &weekly,
+            From::Enforced,
+            "2027-03-11T14:30:00Z",
+            "2027-03-12T13:30:00Z",
+            "03-18 14:00",
+        ),
+    ] {
+        let rule = Rule {
+            windows: vec![window.clone()],
+            at_start: true,
+            from,
+        };
+        let last = last_turn(&db, &rule, at(since), at(now), Some(at(not_before)));
+        let last = last.await.unwrap().starts_at;
+        assert_eq!(last.format("%m-%d %H:%M").to_string(), begins, "{now}");
     }
     common::drop_test_db(db).await;
 }
