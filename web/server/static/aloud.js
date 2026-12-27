@@ -39,7 +39,9 @@ const SAID_STATES = new Map([
 const SWITCHED_OFF = "Reading aloud was switched off by an admin.";
 // A browser on a Linux desktop asks Speech Dispatcher, which often comes without a voice or not at all.
 const IS_LINUX = /Linux|X11/.test(navigator.userAgent) && !/Android|CrOS/.test(navigator.userAgent);
-const NO_VOICES = `This browser has no voices of its own.${IS_LINUX ? " On Linux, install speech-dispatcher and espeak-ng, then start the browser again." : ""}`;
+// Chromium asks it only with this option: kEnableSpeechDispatcher in its content_switches.cc.
+const START_AGAIN = `then start the browser again${/Chrome\//.test(navigator.userAgent) ? " with the option --enable-speech-dispatcher" : ""}`;
+const NO_VOICES = `This browser has no voices of its own.${IS_LINUX ? ` On Linux, install speech-dispatcher and espeak-ng, ${START_AGAIN}.` : ""}`;
 const ELSEWHERE = "Reads aloud on another device now.";
 const PRESS_FIRST = "Click or press a key, so that this page may speak.";
 const NOT_WHILE_RECORDING = "Nothing is read aloud while you dictate.";

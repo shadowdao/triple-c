@@ -1637,7 +1637,7 @@ top, **Reading aloud**, where the voice is chosen too, and which of the three yo
 
 **At first everything is spoken by the voices of the device**: the service sends the text to your browser and to nobody else, and there is no key and no bill. Better voices are
 [those of ElevenLabs and Amazon Polly](#voice-services). Voices of which the browser says that they are not of the device, since they
-send the text to its maker, are not offered. Some Linux desktops have no voices; `speech-dispatcher` with a voice brings them.
+send the text to its maker, are not offered. Some Linux desktops have no voices: `speech-dispatcher` with a voice such as `espeak-ng` brings them, and Chromium has to be started with `--enable-speech-dispatcher` besides.
 
 **A voice of the device may still use a server.** Browsers do not always say so: Chrome on Android lists languages, and the speech engine of the phone chooses the voice, which can be one that a
 server of its maker speaks. The service cannot find that out. You can: look which engine speaks in the settings of the device (on Android under *Text-to-speech output*) and what its own settings say about the network, or

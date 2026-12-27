@@ -11388,7 +11388,7 @@ const TESTS = {
     newsIs(way);
     answerIs(way, "One.");
     const none = "This browser has no voices of its own.";
-    const onLinux = `${none} On Linux, install speech-dispatcher and espeak-ng, then start the browser again.`;
+    const onLinux = `${none} On Linux, install speech-dispatcher and espeak-ng, then start the browser again`;
     const says = async (userAgent, text) => {
       const page = await context.newPage();
       await page.addInitScript((agent) => Object.defineProperty(navigator, "userAgent", { get: () => agent }), userAgent);
@@ -11396,13 +11396,14 @@ const TESTS = {
       await partOf(page, "Voice").getByText(text, { exact: true }).waitFor();
       await page.close();
     };
-    await says("Mozilla/5.0 (X11; Linux x86_64; rv:150.0) Gecko/20100101 Firefox/150.0", onLinux);
+    await says("Mozilla/5.0 (X11; Linux x86_64; rv:150.0) Gecko/20100101 Firefox/150.0", `${onLinux}.`);
     await says("Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:150.0) Gecko/20100101 Firefox/150.0", none);
     await says("Mozilla/5.0 (Android 16; Mobile; rv:150.0) Gecko/150.0 Firefox/150.0", none);
     const terminal = await open(part);
     await isAttached(terminal);
     await button(terminal, "Read the last answer").click();
-    await saidAloud(terminal, onLinux);
+    // This one is a Chromium.
+    await saidAloud(terminal, `${onLinux} with the option --enable-speech-dispatcher.`);
     check((await spokenBy(terminal)).length === 0, "a voice of others was used");
   },
 
