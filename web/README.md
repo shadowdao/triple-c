@@ -1574,6 +1574,10 @@ a fast, busy machine, with recordings of people who read aloud; a small server c
   needs `mem_limit: 3g`. `base` is quick, and often wrong.
 - It uses one processor. `TCW_DICTATION_CPUS=2` in `.env` gives it more: a whole number, and not more than the machine has, or Docker does
   not start it. While others want the processors, such as the terminals, they come first, and dictation takes longer.
+- **On a virtual machine the type of its processor decides the speed.** Without AVX2 dictation takes about three times as long: 9 s of
+  speech with `base` took 4.4 s, and 1.5 s with it, on the same two cores. `grep -c avx2 /proc/cpuinfo` in the machine counts the
+  processors that have it, so 0 is the slow case. On Proxmox, set the type of the VM's processor to `host`, or to `x86-64-v3` where
+  VMs move between servers that are not alike, and then stop and start the VM.
 - The container works on one recording at a time. Up to 4 people can be there at once and 8 more wait, each for 30 seconds
   at most: whoever gets no place reads that others are dictating. All of it may take 115 seconds: whoever is over that reads that
   it took too long, and can try again. If that happens to somebody who is alone, take a smaller model or more processors.
