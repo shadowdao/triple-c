@@ -693,7 +693,10 @@ window.addEventListener("hashchange", ({ oldURL, newURL }) => {
   });
 });
 window.addEventListener("beforeunload", (event) => {
-  if (hasDraft()) event.preventDefault();
+  if (!hasDraft()) return;
+  // Nobody would hear that it was not saved, so the browser asks all the same.
+  sendDrafts();
+  event.preventDefault();
 });
 // The provider brings one back to the page without the part of the address that
 // says what was shown. Only this tab keeps it, and only until then.

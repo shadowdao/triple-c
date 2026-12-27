@@ -816,7 +816,7 @@ async function showSaving(done, problem, undo) {
     if (await saveSpeak()) return void (done.textContent = "Saved.");
     askToSignIn(problem);
   } catch (error) {
-    problem.textContent = `This was not saved: ${error.message}.`;
+    problem.textContent = whyNotSaved(error.message);
   }
   undo();
 }

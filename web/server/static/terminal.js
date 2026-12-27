@@ -80,7 +80,7 @@ let shown = null;
 // to an older one is dropped.
 let listing = null;
 // What tells whether something would be lost by leaving: one for each form that
-// is shown.
+// is shown. One whose form is saved by itself has a `send`, which does that now.
 let drafts = [];
 
 // `tone` is how it looks: "ok", "busy", "wait" (it goes on by itself) or "stop"
@@ -373,8 +373,8 @@ function signedOut(before = arrivals) {
 
 // Says it where somebody has just done something, which may be in a dialog or
 // far from the notice. In a new tab, or what they have typed would be lost.
-function askToSignIn(place) {
-  place.textContent = "This was not done: you are not signed in any more. What you have entered stays here. ";
+function askToSignIn(place, what = "This was not done: you are not signed in any more. What you have entered stays here.") {
+  place.textContent = `${what} `;
   const link = added(place, "a", "Sign in in a new tab");
   link.href = element("sign-in").href;
   link.target = "_blank";
@@ -606,7 +606,7 @@ async function ask(path, options = {}) {
     const isOwn = typeof answer?.error === "string";
     const message = isOwn ? answer.error : `the service answered ${response.status}`;
     const { code } = answer ?? {};
-    throw Object.assign(failure(message + when, response.status, isUnknown, isOwn), { code });
+    throw Object.assign(failure(message + when, response.status, isUnknown, isOwn), { code, wait });
   }
   return answer;
 }

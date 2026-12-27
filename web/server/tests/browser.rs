@@ -122,6 +122,15 @@ in_a_browser! {
     an_admin_sets_and_enforces_settings
     own_settings_say_where_each_value_comes_from
     a_systems_page_does_not_move_when_its_settings_come
+    a_setting_is_saved_when_it_is_changed
+    a_choice_that_is_not_saved_goes_back_and_text_stays
+    saves_of_settings_go_one_after_the_other
+    a_setting_that_was_changed_elsewhere_is_not_overwritten
+    settings_are_saved_before_somebody_leaves
+    keys_in_a_list_save_only_the_last_one
+    settings_follow_what_an_admin_decides_meanwhile
+    settings_that_save_themselves_fit_a_small_screen
+    two_changes_of_which_one_is_refused_are_told_apart
     a_permission_mode_is_chosen_for_one_terminal
     an_api_token_is_made_shown_once_and_revoked
     an_api_token_is_made_once_whatever_becomes_of_the_answer

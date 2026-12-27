@@ -354,7 +354,7 @@ const goesOnWhileSaving = async ({ way, api }, page, path) => {
   const save = button(page, "Save settings");
   const saved = async () => {
     const { instructions } = (await api("GET", path)).settings;
-    return instructions?.value ?? instructions;
+    return instructions?.value;
   };
   // The change arrives, and `more` is typed before its answer does.
   const saveAndType = async (more, meanwhile = () => {}) => {
@@ -394,14 +394,67 @@ const goesOnWhileSaving = async ({ way, api }, page, path) => {
   await text.fill("Three.");
   await saveAndType(" Four.", async () => {
     const { settings, version: _, ...rest } = bodies(way, "PUT", path).at(-1);
-    const git_name = path === "/api/settings" ? ruled("Other", "default") : "Other";
-    await api("PUT", path, { ...rest, settings: { ...settings, git_name } });
+    await api("PUT", path, { ...rest, settings: { ...settings, git_name: ruled("Other", "default") } });
   });
   await save.click();
   await sees(page, "Nothing was saved: this was changed meanwhile");
   await button(page, "Load what is saved").click();
   await until("theirs is seen", async () => (await field(page, "Git name").inputValue()) === "Other");
 };
+// Settings that are saved when they are changed: what is said at the field of `name`, and
+// what the service has.
+const MINE = "/api/me/settings";
+const ALL_MINE = "What you change here is saved by itself.";
+const howOf = (page, name) => page.locator(`[data-setting="${name}"] .how`);
+const saidAt = (page, name) => howOf(page, name).locator("[role=status]").textContent();
+const saysAt = async (page, name, text) => {
+  let said;
+  const isSo = async () => (said = await saidAt(page, name)).includes(text);
+  await until(`"${text}" is said at ${name}`, isSo).catch((error) => {
+    throw new Error(`${error.message}, but "${said}"`);
+  });
+};
+const isSaved = (page, name) => saysAt(page, name, "Saved.");
+const mineNow = async (api, path = MINE) => (await api("GET", path)).settings;
+// Holds back the answers to changes of `path` until `go`, for each one.
+const heldChanges = (way, path) => {
+  const waiting = [];
+  way.meddle = (asked) =>
+    asked.method === "PUT" && asked.path === path ? (text) => new Promise((go) => waiting.push(() => go(text))) : undefined;
+  return { waiting, go: () => waiting.shift()() };
+};
+const refusing = (way, answer, method = "PUT") => {
+  way.meddle = (asked) => (asked.method === method && asked.path.endsWith("/settings") ? answer : undefined);
+};
+// All that a screen reader is told at the field of `name` from now on.
+const listenAt = (page, name) =>
+  page.evaluate((name) => {
+    const place = document.querySelector(`[data-setting="${name}"] .how [role=status]`);
+    globalThis.told = [];
+    new MutationObserver(() => place.textContent && globalThis.told.push(place.textContent)).observe(place, { childList: true, characterData: true, subtree: true });
+  }, name);
+// The pauses after a choice and in typing end only when they are told to, however slow
+// the machine is.
+const holdPauses = (page) =>
+  page.evaluate(() => {
+    const [set, clear] = [window.setTimeout, window.clearTimeout];
+    globalThis.pauses = new Map();
+    let last = 0;
+    window.setTimeout = (run, time, ...more) => {
+      if (![400, 1500].includes(time)) return set(run, time, ...more);
+      last -= 1;
+      globalThis.pauses.set(last, run);
+      return last;
+    };
+    window.clearTimeout = (id) => globalThis.pauses.delete(id) || clear(id);
+  });
+const endPauses = (page) =>
+  page.evaluate(() => {
+    const all = [...globalThis.pauses.values()];
+    globalThis.pauses.clear();
+    for (const run of all) run();
+  });
+const told = (page) => page.evaluate(() => globalThis.told.join("|"));
 // Only if somebody wants to look: with SHOTS, a directory.
 const inPictures = async (page, what) => {
   if (!process.env.SHOTS) return;
@@ -932,8 +985,7 @@ const TESTS = {
     await page.getByText("Overview of your terminals").waitFor();
     await says(messages, "can name a customer or a password");
     await messages.selectOption("Off");
-    await button(page, "Save settings").click();
-    await sees(page, "Saved.");
+    await isSaved(page, "agent_messages");
     await page.locator("#list").click();
     await agentRow(page, "docs").waitFor();
     await lookNow(page);
@@ -1873,7 +1925,7 @@ const TESTS = {
     between(await minute(backends), 0, 0, "the backends after a look");
     await backends.close();
     const settings = await open("#settings", true);
-    await button(settings, "Save settings").waitFor();
+    await sees(settings, ALL_MINE);
     between(await minute(settings), 0, 0, "the settings");
     await settings.close();
 
@@ -6788,12 +6840,8 @@ const TESTS = {
     await mode.selectOption("Accept edits");
     await says(mode, "Set here, for all your systems.");
     await field(page, "Instructions").fill("Mine.");
-    // It is not lost without a question.
-    await page.getByRole("link", { name: "Systems" }).evaluate((one) => (one.href = "/terminal#new"));
-    await page.evaluate(() => (location.hash = "#new"));
-    await button(dialog(page), "Cancel").click();
-    await button(page, "Save settings").click();
-    await sees(page, "Saved.");
+    await mode.focus();
+    for (const name of ["shared_memory", "time_zone", "permission_mode", "instructions"]) await isSaved(page, name);
     const mine = (await api("GET", "/api/me/settings")).settings;
     const wanted = allSettings({ effort: "low", permission_mode: "acceptEdits", instructions: "Mine.", time_zone: wantedZone, shared_memory: "read" });
     check(JSON.stringify(inOrder(mine)) === JSON.stringify(inOrder(wanted)), JSON.stringify(mine));
@@ -6803,10 +6851,11 @@ const TESTS = {
     // An admin allows less meanwhile.
     await setForAll(world, set, "plan");
     await mode.selectOption("Manual");
-    await button(page, "Save settings").click();
-    await sees(page, "Nothing was saved: an admin does not allow the permission mode Manual; the most is Plan");
-    await button(page, "Load what is saved").click();
+    await saysAt(page, "permission_mode", "This was not saved: an admin does not allow the permission mode Manual; the most is Plan.");
+    check((await chosenIn(mode)) === "Accept edits", `it shows ${await chosenIn(mode)}`);
     await says(mode, "So this has no effect: Plan applies.");
+    await mode.evaluate((one) => one.blur());
+    await until("no more is offered", async () => (await optionsOf(mode)).join() === "Not set here,Plan,Accept edits");
     await setForAll(world, set);
 
     // The system: its own counts more, and shows what it would be without.
@@ -6821,11 +6870,13 @@ const TESTS = {
     await page.getByText("Git and time", { exact: true }).click();
     await says(field(page, "Git name"), "House, set for everybody.");
     await field(page, "Git name").fill("<b>Ann</b>");
-    await button(page, "Save settings").click();
-    await sees(page, 'The settings were not saved: "Git name" must be');
+    await field(page, "Git email").focus();
+    await saysAt(page, "git_name", 'This is not saved: "Git name" must be');
     await field(page, "Git name").fill("Ann");
-    await button(page, "Save settings").click();
-    await sees(page, "Saved. A change applies to terminals that are opened after it.");
+    await field(page, "Git email").focus();
+    await isSaved(page, "git_name");
+    await isSaved(page, "permission_mode");
+    await sees(page, "A change applies to terminals that are opened after it.");
     check(await field(page, "Git name").isVisible(), "what was open is closed");
     const systems = (await api("GET", `/api/systems/${id}/settings`)).settings;
     check(systems.git_name === "Ann" && systems.permission_mode === "bypassPermissions" && systems.time_zone === null, JSON.stringify(systems));
@@ -6847,7 +6898,7 @@ const TESTS = {
           }
         : undefined;
     await page.goto(`${way.origin}/terminal${settingsOf(id)}`);
-    await button(page, "Save settings").waitFor();
+    await sees(page, ALL_MINE);
     const runs = () => count(way, "POST", `${setUp}/run`);
     const before = runs();
     await button(page, "Run set-up again").click();
@@ -6884,9 +6935,10 @@ const TESTS = {
       check((await page.locator("#systems button").count()) === 0, `there is something to click before ${late} is there`);
       answers.go();
       await run().waitFor();
-      for (const name of ["New terminal", "Save settings", "Save secrets", "Save backend"]) {
+      for (const name of ["New terminal", "Save secrets", "Save backend"]) {
         check(await button(page, name).isVisible(), `"${name}" comes later`);
       }
+      check(await page.getByText(ALL_MINE).isVisible(), "the settings come later");
       check(count(way, "GET", late) === before + 1, `${late} is asked for again, and what it shows comes later`);
     }
     // A system that does not list its terminals keeps nobody from the rest.
@@ -6899,7 +6951,11 @@ const TESTS = {
     // Saving them moves it by no more than a line that says so.
     const placeOf = () => run().evaluate((one) => one.getBoundingClientRect().top - document.getElementById("systems").getBoundingClientRect().top);
     const before = await placeOf();
-    await goesOnWhileSaving(world, page, `${path}/settings`);
+    for (const text of ["One.", "One. Two."]) {
+      await field(page, "Instructions").fill(text);
+      await until(`"${text}" is saved`, async () => (await mineNow(api, `${path}/settings`)).instructions === text);
+      await isSaved(page, "instructions");
+    }
     check(Math.abs((await placeOf()) - before) < 60, `it went from ${before} to ${await placeOf()}`);
 
     // Without them there is all the rest.
@@ -6916,6 +6972,457 @@ const TESTS = {
       await sees(page, words);
       await run().waitFor();
     }
+  },
+
+  async a_setting_is_saved_when_it_is_changed({ way, api, open, create }) {
+    const id = await create("box");
+    const ofSystem = `/api/systems/${id}/settings`;
+    for (const [part, path] of [["#settings", MINE], [settingsOf(id), ofSystem]]) {
+      const page = await open(part);
+      await sees(page, ALL_MINE);
+      await sees(page, "A change applies to terminals that are opened after it.");
+      check((await button(page, "Save settings").count()) === 0, "there is still a button");
+      for (const one of await page.locator("details.more:has([data-setting]) summary").all()) await one.click();
+      const saves = () => bodies(way, "PUT", path);
+
+      // A choice, by the keyboard. The focus stays, and nothing is asked twice.
+      const mode = listOf(page, "Permission mode");
+      await listenAt(page, "permission_mode");
+      await mode.focus();
+      await page.keyboard.press("P");
+      await isSaved(page, "permission_mode");
+      check((await mineNow(api, path)).permission_mode === "plan", JSON.stringify(await mineNow(api, path)));
+      check(saves().length === 1, `it was saved ${saves().length} times`);
+      check((await told(page)) === "Saved.", `it is told ${await told(page)}`);
+      check(await mode.evaluate((one) => one === document.activeElement), "the focus is gone");
+      await mode.selectOption("Bypass");
+      await sees(page, "on a system that holds git tokens and keys and reaches the internet");
+      await until("it is saved too", async () => (await mineNow(api, path)).permission_mode === "bypassPermissions");
+
+      // Text after a pause, without leaving it: the caret stays, and it is the same field.
+      const text = field(page, "Instructions");
+      await until("the last is through", () => page.evaluate(() => !hasDraft()));
+      await text.evaluate((one) => (one.isTheSame = true));
+      await listenAt(page, "instructions");
+      const before = saves().length;
+      await holdPauses(page);
+      await text.focus();
+      await page.keyboard.type("Be brief", { delay: 200 });
+      check(saves().length === before, "it is saved while somebody types");
+      for (let at = 0; at < 5; at += 1) await page.keyboard.press("ArrowLeft");
+      await endPauses(page);
+      await isSaved(page, "instructions");
+      await until("it is saved", async () => (await mineNow(api, path)).instructions === "Be brief");
+      await until("the last is through", () => page.evaluate(() => !hasDraft()));
+      check(saves().length === before + 1, `it was saved ${saves().length - before} times`);
+      check((await told(page)) === "Saved.", `it is told ${await told(page)}`);
+      const now = await text.evaluate((one) => [one.isTheSame, one === document.activeElement, one.selectionStart]);
+      check(String(now) === "true,true,3", `the field is ${now}`);
+      // And at once when it is left.
+      await page.keyboard.type("very ");
+      await page.keyboard.press("Tab");
+      await until("it is saved", async () => (await mineNow(api, path)).instructions === "Be very brief");
+
+      // What is not whole is not sent, and does not keep the rest from being saved.
+      const [name, email] = [field(page, "Git name"), field(page, "Git email")];
+      await email.fill("ann@");
+      await name.focus();
+      await saysAt(page, "git_email", "This is not saved: an email address has something before and after its @.");
+      await says(email, "This is not saved");
+      check((await email.getAttribute("aria-invalid")) === "true", "it is not marked");
+      await name.fill("Ann");
+      await email.focus();
+      await isSaved(page, "git_name");
+      check((await email.inputValue()) === "ann@", "what was typed is gone");
+      check(saves().every(({ settings }) => settings.git_email !== "ann@"), "it was sent");
+      await email.fill("ann@example.com");
+      await page.keyboard.press("Enter");
+      await until("both are saved", async () => {
+        const { git_name, git_email } = await mineNow(api, path);
+        return git_name === "Ann" && git_email === "ann@example.com";
+      });
+      check((await email.getAttribute("aria-invalid")) !== "true", "it is still marked");
+      // The service refuses what the page lets through. That is not sent again.
+      await text.fill("a\u200bb");
+      await email.focus();
+      await saysAt(page, "instructions", 'This was not saved: instructions have an invisible or control character in line 1');
+      const sent = saves().length;
+      await setHidden(page, true);
+      await pause(300);
+      await setHidden(page, false);
+      check(saves().length === sent, "what was refused was sent again");
+      await email.fill("");
+      await name.focus();
+      await isSaved(page, "git_email");
+      check(saves().length === sent + 1 && saves().at(-1).settings.instructions === "Be very brief", "it was sent again");
+      check((await text.inputValue()) === "a\u200bb", "what was typed is gone");
+      check(saves().every(({ version }) => typeof version === "string"), "no version");
+      await text.fill("Be very brief");
+      await page.evaluate(() => document.activeElement.blur());
+      await until("nothing is left", () => page.evaluate(() => !hasDraft()));
+      await until("nothing is said", async () => (await saidAt(page, "instructions")) === "");
+      await page.close();
+    }
+  },
+
+  async a_choice_that_is_not_saved_goes_back_and_text_stays({ way, api, open }) {
+    const page = await open("#settings");
+    const [effort, text] = [listOf(page, "Effort"), field(page, "Instructions")];
+    refusing(way, { status: 503, body: { error: "it is busy" } });
+    await effort.selectOption("High");
+    await saysAt(page, "effort", "This was not saved: it is busy. What is saved is shown again.");
+    check((await chosenIn(effort)) === "Not set here", `it shows ${await chosenIn(effort)}`);
+    await says(effort, "Nobody has set it.");
+    check(!(await page.evaluate(() => hasDraft())), "something seems to be unsaved");
+    await text.fill("Mine.");
+    await effort.focus();
+    await saysAt(page, "instructions", "This was not saved: it is busy.");
+    check((await text.inputValue()) === "Mine.", "what was typed is gone");
+    check(await effort.evaluate((one) => one === document.activeElement), "the focus went away");
+    await isWithin(page, "what was not saved");
+    await inPictures(page, "settings-not-saved");
+    // By the keyboard: the button is behind the field, and leads back to it.
+    way.meddle = () => undefined;
+    const tries = count(way, "PUT", MINE);
+    await text.focus();
+    await page.keyboard.press("Tab");
+    await hasFocus(page, "Try again");
+    check(count(way, "PUT", MINE) === tries, "it was sent again by leaving it");
+    await isRead(page);
+    await page.keyboard.press("Enter");
+    await isSaved(page, "instructions");
+    check(await text.evaluate((one) => one === document.activeElement), "the focus is lost");
+    check((await mineNow(api)).instructions === "Mine.", "it is not saved");
+
+    // The change arrives, and its answer does not: the page looks.
+    refusing(way, "lose");
+    await effort.selectOption("Low");
+    await isSaved(page, "effort");
+    check((await chosenIn(effort)) === "Low", "it went back");
+    // Nothing answers at all.
+    way.meddle = ({ path }) => (path === MINE ? "lose" : undefined);
+    await effort.selectOption("Medium");
+    await saysAt(page, "effort", "It is not known whether this was saved: the service cannot be reached.");
+    way.meddle = () => undefined;
+    await button(howOf(page, "effort"), "Look again").click();
+    await until("it shows what is saved", async () => (await chosenIn(effort)) === "Medium");
+    await until("it is no news", async () => !(await saidAt(page, "effort")).includes("not known"));
+
+    // The session is over.
+    const mine = way.session;
+    way.session = "";
+    await effort.selectOption("High");
+    await saysAt(page, "effort", "This was not saved: you are not signed in any more.");
+    check((await chosenIn(effort)) === "Medium", "it shows what is not saved");
+    await text.fill("Mine too.");
+    await effort.focus();
+    await saysAt(page, "instructions", "What you have entered stays here.");
+    way.session = mine;
+    await button(howOf(page, "instructions"), "Try again").click();
+    await isSaved(page, "instructions");
+    check((await mineNow(api)).instructions === "Mine too.", "it is not saved");
+  },
+
+  async saves_of_settings_go_one_after_the_other({ way, api, open }) {
+    const page = await open("#settings");
+    const changesOf = heldChanges(way, MINE);
+    const isWaiting = async () => {
+      await endPauses(page);
+      await until("one is on its way", () => changesOf.waiting.length === 1);
+    };
+    await listOf(page, "Effort").waitFor();
+    await holdPauses(page);
+    await listenAt(page, "effort");
+    await listOf(page, "Effort").selectOption("Low");
+    await isWaiting();
+    check(await howOf(page, "effort").getByText("Saving…").isVisible(), "it does not say so");
+    // All this meanwhile, also the same once more.
+    await listOf(page, "Recap").selectOption("On");
+    await listOf(page, "Effort").selectOption("High");
+    const text = field(page, "Instructions");
+    await text.fill("Mine.");
+    await text.evaluate((one) => one.blur());
+    await endPauses(page);
+    await pause(500);
+    check(count(way, "PUT", MINE) === 1, "two are on their way");
+    changesOf.go();
+    await isWaiting();
+    check((await saidAt(page, "effort")) === "", "it is said to be saved, and is not");
+    changesOf.go();
+    for (const name of ["effort", "recap", "instructions"]) await isSaved(page, name);
+    check((await told(page)) === "Saved.", `it is told ${await told(page)}`);
+    const [first, second, ...more] = bodies(way, "PUT", MINE);
+    check(more.length === 0, `there were ${more.length} more`);
+    check(first.settings.effort === "low" && first.settings.recap === null, JSON.stringify(first));
+    const wanted = allSettings({ effort: "high", recap: true, instructions: "Mine." });
+    check(JSON.stringify(inOrder(second.settings)) === JSON.stringify(inOrder(wanted)), JSON.stringify(second));
+    check(first.version !== second.version, "the version is the same");
+    // Back to what was saved, while something else is on its way.
+    await listOf(page, "Effort").selectOption("Low");
+    await isWaiting();
+    await listOf(page, "Effort").selectOption("High");
+    check(await page.evaluate(() => hasDraft()), "nothing seems to be left to do");
+    changesOf.go();
+    await isWaiting();
+    changesOf.go();
+    await isSaved(page, "effort");
+    check((await mineNow(api)).effort === "high", "the last one does not count");
+  },
+
+  async a_setting_that_was_changed_elsewhere_is_not_overwritten({ way, api, open }) {
+    const page = await open("#settings");
+    const other = await open("#settings");
+    const [effort, text, git] = [listOf(page, "Effort"), field(page, "Instructions"), field(page, "Git name")];
+    await effort.waitFor();
+    await listOf(other, "Recap").selectOption("On");
+    await isSaved(other, "recap");
+    // Another field: both stay, and the other one is seen here.
+    await effort.selectOption("High");
+    await isSaved(page, "effort");
+    let now = await mineNow(api);
+    check(now.effort === "high" && now.recap === true, JSON.stringify(now));
+    await until("the other is seen", async () => (await chosenIn(listOf(page, "Recap"))) === "On");
+    await saysAt(page, "recap", "This was changed meanwhile, in another window or on another device.");
+
+    // The same one: what is there now is shown, and one chooses.
+    const theirs = async (set) => api("PUT", MINE, { settings: { ...(await mineNow(api)), ...set } });
+    await theirs({ effort: "low", instructions: "Theirs.\n<b>Now</b>" });
+    await effort.selectOption("Medium");
+    await text.fill("Ours.");
+    await git.focus();
+    await saysAt(page, "effort", "This was changed meanwhile, in another window or on another device. Saved there: Low.");
+    await saysAt(page, "instructions", "This was changed meanwhile");
+    check((await chosenIn(effort)) === "Medium" && (await text.inputValue()) === "Ours.", "what was entered is gone");
+    check((await howOf(page, "instructions").locator(".said").textContent()) === "Theirs.\n<b>Now</b>", "what is there is not shown");
+    now = await mineNow(api);
+    check(now.effort === "low" && now.instructions.startsWith("Theirs."), "it was overwritten");
+    await isWithin(page, "the choice between two");
+    await inPictures(page, "settings-two");
+    // Something else can be saved all the same.
+    await git.fill("Ann");
+    await effort.focus();
+    await isSaved(page, "git_name");
+    now = await mineNow(api);
+    check(now.git_name === "Ann" && now.effort === "low", JSON.stringify(now));
+    // And nobody leaves without a question.
+    await page.evaluate(() => (location.hash = "#new"));
+    await button(dialog(page), "Cancel").click();
+    await button(howOf(page, "effort"), "Use what is saved").click();
+    await until("theirs is shown", async () => (await chosenIn(effort)) === "Low");
+    check(await effort.evaluate((one) => one === document.activeElement), "the focus is lost");
+    await button(howOf(page, "instructions"), "Save mine instead").click();
+    await isSaved(page, "instructions");
+    now = await mineNow(api);
+    check(now.effort === "low" && now.instructions === "Ours.", JSON.stringify(now));
+    check(!(await page.evaluate(() => hasDraft())), "something is left");
+  },
+
+  async settings_are_saved_before_somebody_leaves({ way, api, open }) {
+    const page = await open("#settings");
+    const text = field(page, "Instructions");
+    const isInstead = (wanted, most) => until(`"${wanted}" is saved`, async () => (await mineNow(api)).instructions === wanted, most);
+    const asked = [];
+    page.on("dialog", (question) => {
+      asked.push(question.type());
+      question.dismiss();
+    });
+    // Another part, before the pause is over. It is saved by then.
+    await text.waitFor();
+    await holdPauses(page);
+    await text.fill("One.");
+    await page.evaluate(() => (location.hash = "#aloud"));
+    await isAt(page, "Reading aloud");
+    await isInstead("One.", 1);
+    check(page.url().endsWith("#aloud"), "the address is of what is not shown");
+    await page.evaluate(() => (location.hash = "#settings"));
+    await text.fill("Two.");
+    await page.locator("#list").evaluate((one) => one.click());
+    await isAt(page, "Systems");
+    await isInstead("Two.", 1);
+    // The tab goes to the background, as when somebody changes to another app.
+    await page.evaluate(() => (location.hash = "#settings"));
+    await text.fill("Three.");
+    await setHidden(page, true);
+    await isInstead("Three.");
+    await setHidden(page, false);
+
+    // What cannot be saved is not lost without the question of before.
+    refusing(way, { status: 503, body: { error: "it is busy" } });
+    await text.fill("Four.");
+    await page.evaluate(() => (location.hash = "#aloud"));
+    await sees(page, "Leave without saving?");
+    check(page.url().endsWith("#settings"), "the address is of what is not shown");
+    await button(dialog(page), "Cancel").click();
+    check((await text.inputValue()) === "Four.", "what was typed is gone");
+    // Nor if the service takes its time.
+    way.meddle = (one) => (one.method === "PUT" ? "hang" : undefined);
+    await text.fill("Five.");
+    await page.evaluate(() => (location.hash = "#aloud"));
+    await sees(page, "Leave without saving?");
+    await button(dialog(page), "Leave").click();
+    await isAt(page, "Reading aloud");
+    way.meddle = () => undefined;
+
+    // The tab is closed or loaded again: it is sent, and the browser asks.
+    await page.evaluate(() => (location.hash = "#settings"));
+    await until("what is saved is shown", async () => (await text.inputValue()) === "Three.");
+    await text.fill("Six.");
+    check(asked.length === 0, "the browser asked");
+    page.reload().catch(() => {});
+    await until("the browser asks", () => asked.length === 1);
+    await isInstead("Six.");
+
+    // Signing out, while there is a session to save with.
+    await until("nothing is left", () => page.evaluate(() => !hasDraft()));
+    way.meddle = ({ path }) => (path === "/api/sign-out" ? { status: 200 } : undefined);
+    await page.locator("#who").click();
+    await isRead(page);
+    await page.evaluate(() => {
+      const field = document.querySelector("[data-setting=instructions] textarea");
+      field.value = "Seven.";
+      field.dispatchEvent(new Event("input", { bubbles: true }));
+      document.getElementById("sign-out").click();
+    });
+    await until("it is signed out", () => count(way, "POST", "/api/sign-out") === 1);
+    await isInstead("Seven.", 1);
+    check(asked.length === 1, "the browser asked once more");
+  },
+
+  async keys_in_a_list_save_only_the_last_one(world) {
+    const { way, api, open } = world;
+    const page = await open("#settings");
+    const mode = listOf(page, "Permission mode");
+    await mode.focus();
+    await holdPauses(page);
+    for (let at = 0; at < 6; at += 1) await page.keyboard.press("ArrowDown", { delay: 30 });
+    await endPauses(page);
+    await isSaved(page, "permission_mode");
+    check((await mineNow(api)).permission_mode === "bypassPermissions", "the last one does not count");
+    check(count(way, "PUT", MINE) === 1, `it was saved ${count(way, "PUT", MINE)} times`);
+    await page.close();
+
+    // Whoever changes something all the time does not get to the limit of 30 in a minute.
+    // The page's time goes on when it is told to.
+    const still = await openStill(world, "/terminal#settings");
+    const effort = listOf(still, "Effort");
+    await effort.waitFor();
+    way.meddle = (asked) => (asked.method === "PUT" ? { status: 204 } : undefined);
+    const before = count(way, "PUT", MINE);
+    const saves = () => count(way, "PUT", MINE) - before;
+    for (let at = 0; at < 60; at += 1) {
+      await effort.selectOption(["Low", "High", "Medium"][at % 3]);
+      await still.clock.runFor(1000);
+      await still.evaluate(() => fetch("/api/me").then((answer) => answer.text()));
+    }
+    check(saves() > 5 && saves() <= 25, `there were ${saves()} in a minute`);
+    await still.close();
+
+    // Other changes count too. Then it waits, and is saved by itself.
+    const late = await openStill(world, "/terminal#settings");
+    await listOf(late, "Recap").waitFor();
+    let isFull = true;
+    way.meddle = (asked) =>
+      asked.method === "PUT" && isFull
+        ? { status: 429, headers: { "retry-after": "20" }, body: { error: "too many attempts; try again later" } }
+        : undefined;
+    await listOf(late, "Recap").selectOption("On");
+    await late.clock.runFor(2000);
+    await saysAt(late, "recap", "There were many changes in a short time. This is saved in 20 seconds.");
+    check((await chosenIn(listOf(late, "Recap"))) === "On", "it went back");
+    isFull = false;
+    const tries = count(way, "PUT", MINE);
+    await late.clock.runFor(15_000);
+    check(count(way, "PUT", MINE) === tries, "it was tried too soon");
+    await late.clock.runFor(10_000);
+    await isSaved(late, "recap");
+    check((await mineNow(api)).recap === true, "it is not saved");
+  },
+
+  async settings_follow_what_an_admin_decides_meanwhile(world) {
+    const { api, open } = world;
+    const page = await open("#settings");
+    const effort = listOf(page, "Effort");
+    await effort.focus();
+    await setForAll(world, { effort: ruled("high"), instructions: ruled("Of the house.") });
+    await effort.selectOption("Low");
+    await saysAt(page, "effort", 'This was not saved: "Effort" is set by an admin, and nobody can change it.');
+    check(await effort.evaluate((one) => one === document.activeElement), "the field went away under somebody");
+    // Something is being typed, and stays. Once nobody is in the field it is shown as it is.
+    const text = field(page, "Instructions");
+    await text.fill("Mine.");
+    await until("it cannot be chosen", async () => (await effort.count()) === 0);
+    check((await page.locator(".fixed", { hasText: "Effort" }).innerText()).includes("High"), "it is not shown");
+    await isSaved(page, "instructions");
+    check((await text.inputValue()) === "Mine.", "what was typed is gone");
+    check(await text.evaluate((one) => one === document.activeElement), "the focus is gone");
+    check((await mineNow(api)).instructions === "Mine.", "it is not saved");
+    await listOf(page, "Recap").focus();
+    await sees(page, "Of the house.");
+    check((await text.inputValue()) === "Mine.", "what is saved is gone");
+  },
+
+  async settings_that_save_themselves_fit_a_small_screen({ way, open, create }) {
+    const id = await create("box");
+    for (const part of ["#settings", settingsOf(id)]) {
+      const page = await open(part);
+      await sees(page, ALL_MINE);
+      for (const one of await page.locator("details.more:has([data-setting]) summary").all()) await one.click();
+      way.meddle = () => undefined;
+      await listOf(page, "Permission mode").selectOption("Bypass");
+      await isSaved(page, "permission_mode");
+      await field(page, "Git email").fill("ann@");
+      await listOf(page, "Effort").focus();
+      await saysAt(page, "git_email", "This is not saved");
+      refusing(way, { status: 503, body: { error: `it is busy with ${"m".repeat(200)}` } });
+      await field(page, "Instructions").fill("Mine.");
+      await listOf(page, "Effort").focus();
+      await saysAt(page, "instructions", "This was not saved");
+      for (const colorScheme of ["light", "dark"]) {
+        await page.emulateMedia({ colorScheme });
+        await isWithin(page, "the settings");
+        await page.setViewportSize({ width: 320, height: 900 });
+        await fitsIn(page, 320);
+      }
+      await inPictures(page, part === "#settings" ? "settings-of-account" : "settings-of-system");
+      await page.close();
+    }
+  },
+
+  async two_changes_of_which_one_is_refused_are_told_apart({ way, api, open }) {
+    const page = await open("#settings");
+    const text = field(page, "Instructions");
+    const changesOf = heldChanges(way, MINE);
+    await listOf(page, "Recap").selectOption("On");
+    await until("one is on its way", () => changesOf.waiting.length === 1);
+    await holdPauses(page);
+    await listOf(page, "Effort").selectOption("High");
+    await text.fill("a\u200bb");
+    await text.evaluate((one) => one.blur());
+    await endPauses(page);
+    const { go } = changesOf;
+    way.meddle = () => undefined;
+    go();
+    await saysAt(page, "instructions", "This was not saved: instructions have an invisible or control character");
+    await isSaved(page, "effort");
+    check((await text.inputValue()) === "a\u200bb", "what was typed is gone");
+    let now = await mineNow(api);
+    check(now.effort === "high" && now.recap === true && now.instructions === null, JSON.stringify(now));
+
+    // What comes from elsewhere into a field does not move the caret in it.
+    const name = field(page, "Git name");
+    await name.fill("Ann");
+    await name.press("Enter");
+    await isSaved(page, "git_name");
+    await name.press("Home");
+    now = await mineNow(api);
+    await api("PUT", MINE, { settings: { ...now, git_name: "Anna" } });
+    await listOf(page, "Screen").evaluate((one) => {
+      one.value = 1;
+      one.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await endPauses(page);
+    await until("the other is seen", async () => (await name.inputValue()) === "Anna");
+    check((await name.evaluate((one) => one.selectionStart)) === 0, "the caret has moved");
   },
 
   async a_permission_mode_is_chosen_for_one_terminal(world) {
@@ -8660,7 +9167,7 @@ const TESTS = {
     way.meddle = ({ path }) => (path === "/api/me/devices" ? { status: 503, body: { error: "it is busy" } } : undefined);
     await page.reload();
     await sees(page, "Notifications cannot be shown: it is busy.");
-    await button(page, "Save settings").waitFor();
+    await sees(page, ALL_MINE);
   },
 
   async a_browser_that_the_service_does_not_know_gives_up_its_address({ way, context, open, api }) {
@@ -8805,10 +9312,10 @@ const TESTS = {
     await asleep.close();
     await waitFor(20_000);
 
-    // Where there is one window for all, it goes there. What is typed is not lost
-    // without a question.
+    // Where there is one window for all, it goes there. What is typed and cannot be
+    // saved is not lost without a question.
     await page.setViewportSize({ width: 390, height: 844 });
-    await field(page, "Instructions").fill("One.");
+    await field(page, "Git email").fill("ann@");
     await comes(place, { focused: ["#settings"] });
     await sees(page, "Leave without saving?");
     await isRead(page);
