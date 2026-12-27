@@ -1816,9 +1816,9 @@ names the terminal, the system and the host, and shows the whole address if you 
 of your browser, "Dismiss" takes the offer away. By the keyboard, Ctrl+Shift+Up and then Tab lead to it.
 
 - **Nothing opens by itself.** Any program there, and Claude too, can ask for any page, and your browser may be
-  signed in there. Look at the host before you press.
-- Only `http` and `https` are offered, without a user name or password in the address, and up to 8192 characters. A
-  host in other letters is shown as `xn--…`.
+  signed in there. Look at the host before you press. What a terminal only prints, a log for example, asks for nothing.
+- Only `http` and `https` are offered, without a user name or password in the address, and up to 8192 characters. The
+  program is told if an address is not offered for one of these. A host in other letters is shown as `xn--…`.
 - An address of the system itself, such as `http://localhost:3000`, cannot be opened from your browser. The offer
   leads to its [ports](#web-ports) instead, if there are web ports.
 - Each page that has the terminal open at that moment offers it, once. It is not offered again after a reload or by a

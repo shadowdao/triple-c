@@ -751,11 +751,21 @@ async fn a_program_asks_each_attached_page_once() {
     types(&client, id, fake).await;
     assert_eq!(pages(&mut one, 1, QUIET).await.0, [""; 0]);
 
-    // A page that comes later is told nothing of it.
+    // With a character for ESC ] that is different: tmux passes it on as text, at once and
+    // to a page that comes later. So the page must not take it for a sequence, and does not:
+    // see `what_a_terminal_only_prints_is_no_sequence` in `page/tests.mjs`.
+    let printed = "\u{9d}7777;open;aHR0cDovL2EuYi8=;end";
+    let fake = "clear; printf \"\\302\\2357777;open;aHR0cDovL2EuYi8=;end\\033[1mx\\033[m\"";
+    types(&client, id, fake).await;
+    let (none, drawn) = pages(&mut one, 1, QUIET).await;
+    assert_eq!(none, [""; 0]);
+    assert!(String::from_utf8_lossy(&drawn).contains(printed));
+
+    // A page that comes later is told nothing of the one that was asked for.
     let mut late = page(&client, id).await;
     let (none, drawn) = pages(&mut late, 1, QUIET).await;
     assert_eq!(none, [""; 0]);
-    assert!(!drawn.is_empty());
+    assert!(String::from_utf8_lossy(&drawn).contains(printed));
 
     // One that takes nothing any more holds nobody up for long, while the others hear it.
     // Its terminal always has room for a short address.

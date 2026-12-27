@@ -70,10 +70,11 @@ function readPage(data) {
   };
 }
 
-// For each terminal that is opened here, whose sequences then never get to another's.
+// For each terminal that is opened here. What it still has to draw when it is left asks for
+// nothing any more: it is disposed of by then, and these with it.
 function listenForPages(mine) {
   mine.term.parser.registerOscHandler(PAGE_SEQUENCE, (data) => {
-    if (shown === mine) hearOfPage(readPage(data));
+    hearOfPage(readPage(data));
     return true;
   });
 }

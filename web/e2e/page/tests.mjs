@@ -840,6 +840,7 @@ const areOffered = async (page, ...hosts) => {
   await comeUp(page, ...hosts);
   await until("a press counts", () => page.evaluate(() => performance.now() - offersChanged >= 500));
 };
+const encodedPage = (address) => Buffer.from(address).toString("base64");
 const hasTerminalFocus = (page) => page.evaluate(() => document.getElementById("terminal").contains(document.activeElement));
 // A terminal called `name` on a new system called `box`.
 const inTerminal = async ({ open, api, create }, name = "work") => {
@@ -3034,6 +3035,130 @@ const TESTS = {
     check((await offersOf(again).count()) === 0, "they came up again");
   },
 
+  // tmux takes ESC ] and the like out of what a program prints. The characters U+0080 to
+  // U+009F it passes on as text, at once and to a page that comes later, and xterm.js would
+  // take them for the same sequences.
+  async what_a_terminal_only_prints_is_no_sequence(world) {
+    const { page } = await inTerminal(world);
+    const bad = encodedPage("https://bad.example/");
+    const isOn = () => page.evaluate(() => ({ ...shown.term.modes, screen: shown.term.buffer.active.type }));
+    const modes = JSON.stringify(await isOn());
+    const text = () => page.evaluate(() => {
+      const { active } = shown.term.buffer;
+      return Array.from({ length: active.length }, (_, line) => active.getLine(line).translateToString(true)).join("\n");
+    });
+    const typed = await page.evaluate(() => {
+      globalThis.answers = [];
+      shown.term.onData((text) => answers.push(text));
+      // What waits is drawn as it is.
+      return shown.term.buffer.active.length > 0;
+    });
+    check(typed, "there is no terminal");
+    // As tmux 3.6 gave it to a page that was there, and to one that came later.
+    const now = `hello \b \u009d7777;open;${bad};end\x1b[1mx\x1b(B\x1b[m bye\r\n`;
+    const later = `\x1b[?25l\x1b[Hhello \u009d7777;open;${bad};end\x1b[1mx\x1b(B\x1b[m bye\x1b[K\r\n\x1b[K\r\n\x1b[?25h`;
+    await showsAll(page, now);
+    await showsAll(page, later);
+    // With each end that such a sequence can have.
+    for (const end of ["\x07", "\u009c", "\x1b\\"]) await showsAll(page, `\u009d7777;open;${bad};end${end}\r\n`);
+    // The others: colours, modes, questions that xterm.js answers as if somebody had typed it,
+    // links, and what hides all that follows.
+    await showsAll(page, "a\u009b31mb\u009b?2004hc\u009b?1000hd\u009b?1049he\u009b2Jf\u009b5ng\u009bch\r\n");
+    await showsAll(page, "i\u0090$qm\u009cj\u009d10;?\u009ck\u009d8;;https://bad.example/\u009cl\u0098m\u009en\u009fo\u0084p\u0085q\u008dr\u0088s\r\n");
+    await asksFor(page, "https://good.example/");
+    await areOffered(page, "good.example");
+    check(!(await page.locator("#pages").innerText()).includes("bad.example"), "a text raised an offer");
+    const shownText = await text();
+    for (const line of [`hello 7777;open;${bad};endx bye`, "a31mb?2004hc?1000hd?1049he2Jf5ngch", "i$qmj10;?k8;;https://bad.example/lmnopqrs"]) check(shownText.includes(line), `it is not shown as text: ${line}\n${shownText}`);
+    check(JSON.stringify(await isOn()) === modes, `it changed modes: ${JSON.stringify(await isOn())}`);
+    check((await page.evaluate(() => String(answers))) === "", "it was answered");
+
+    // Whatever comes in pieces, down to single bytes, is the same.
+    await page.evaluate(() => {
+      const { onmessage } = shown.socket;
+      shown.socket.onmessage = ({ data }) => {
+        if (typeof data === "string") return onmessage({ data });
+        for (const byte of new Uint8Array(data)) onmessage({ data: Uint8Array.of(byte).buffer });
+      };
+    });
+    await button(offersOf(page), "Dismiss").click();
+    await areOffered(page);
+    await showsAll(page, `t\u009d7777;open;${bad};end\x07u\u009b31mv\r\n`);
+    // Their bytes have such ones in them, and none of them is one.
+    const others = "\u00a0\u00c0é ñ Â\u00a9 ÂÂ \u041f\u0440\u0438\u0432\u0435\u0442 ┌─┐│└┘█ € 日本 😀 e\u0301";
+    await showsAll(page, `${others}|\x1b[32mgreen\x1b[m\r\n`);
+    await asksFor(page, "https://next.example/");
+    await areOffered(page, "next.example");
+    const pieces = await text();
+    for (const line of [`t7777;open;${bad};endu31mv`, `${others}|green`]) check(pieces.includes(line), `in pieces it is something else: ${line}\n${pieces}`);
+    // All of it was confirmed, so the service goes on sending.
+    check(await page.evaluate(() => shown.works), "the terminal is not attached");
+  },
+
+  async an_offer_with_the_focus_stays_and_gives_it_back(world) {
+    const { page } = await inTerminal(world);
+    const flood = (letter) => Array.from({ length: 20 }, (_, number) => `https://${letter}${number}.example/`);
+    const dismiss = (at) => button(offersOf(page).nth(at), "Dismiss");
+    await page.mouse.move(0, 0);
+    await asksFor(page, "https://a.example/", "https://b.example/");
+    await areOffered(page, "a.example", "b.example");
+    await dismiss(0).focus();
+    await asksFor(page, ...flood("n"));
+    await areOffered(page, "a.example", "n18.example", "n19.example");
+    check(await dismiss(0).evaluate((one) => one === document.activeElement), "it lost the focus");
+    // Somebody is at two, and only one can stay: the keyboard is then the terminal's.
+    await dismiss(1).hover();
+    await page.evaluate(() => (nextOffers = -Infinity));
+    await asksFor(page, ...flood("m"));
+    await areOffered(page, "n18.example", "m18.example", "m19.example");
+    check(await hasTerminalFocus(page), "the focus is nowhere");
+  },
+
+  async an_offer_belongs_to_its_terminal(world) {
+    const { api } = world;
+    const { id, page } = await inTerminal(world);
+    const { id: second } = await api("POST", `/api/systems/${id}/terminals`, { kind: "bash", name: "second" });
+    await asksFor(page, "https://a.example/");
+    await comeUp(page, "a.example");
+    await asksFor(page, "https://b.example/");
+    await until("it waits", () => page.evaluate(() => comingOffers.length === 1));
+    // And one is not even drawn when they go to the other.
+    await page.evaluate(([late, hash]) => {
+      shown.term.write(`\x1b]7777;open;${late};end\x07`);
+      go(hash);
+    }, [encodedPage("https://late.example/"), `#terminal=${id}/${second}`]);
+    await isAt(page, "second");
+    await isAttached(page);
+    await asksFor(page, "https://c.example/");
+    await areOffered(page, "c.example");
+    await reads(offersOf(page), "A program in “second”");
+  },
+
+  async no_more_is_read_or_kept_of_offers_than_needed(world) {
+    const { page } = await inTerminal(world);
+    await page.evaluate(() => {
+      const { atob } = window;
+      globalThis.longest = 0;
+      window.atob = (text) => {
+        longest = Math.max(longest, text.length);
+        return atob(text);
+      };
+    });
+    await asksFor(page, `https://long.example/${"a".repeat(60_000)}`, "https://a.example/", "https://b.example/", "https://c.example/");
+    await areOffered(page, "a.example", "b.example", "c.example");
+    const longest = await page.evaluate(() => longest);
+    check(longest > 0 && longest < 1000, `${longest} characters were read`);
+    for (const next of ["b.example,c.example", "c.example", ""]) {
+      await button(offersOf(page).first(), "Dismiss").click();
+      await areOffered(page, ...next.split(",").filter(Boolean));
+    }
+    await asksFor(page, "https://d.example/");
+    await areOffered(page, "d.example");
+    await button(offersOf(page), "Dismiss").click();
+    await areOffered(page);
+    check((await page.evaluate(() => answeredOffers.length)) <= 3, "it keeps them all");
+  },
+
   async a_press_that_comes_too_soon_opens_no_page(world) {
     const { context } = world;
     const { page } = await inTerminal(world);
@@ -3058,6 +3183,34 @@ const TESTS = {
     await sees(page, "That click came too soon");
     await areOffered(page, "b.example");
     check(context.pages().length === 1, "it was opened");
+  },
+
+  async a_press_that_comes_too_soon_answers_no_offer(world) {
+    const { page } = await inTerminal(world);
+    await isRead(page);
+    const pressAtOnce = (name) => page.evaluate((name) => new MutationObserver((_, all) => {
+      const one = [...document.querySelectorAll("#pages button")].find((one) => one.textContent === name);
+      if (one) all.disconnect(), one.click();
+    }).observe(document.getElementById("pages"), { childList: true, subtree: true }), name);
+    await pressAtOnce("Dismiss");
+    await asksFor(page, CLAUDE);
+    await comeUp(page, "claude.example");
+    await sees(page, "That click came too soon");
+    await areOffered(page, "claude.example");
+    // Another button takes the place of "Open", and gets the second click of a double one.
+    const offer = offersOf(page);
+    await isRead(page);
+    await pressAtOnce("Finish a sign-in");
+    await button(offer, "Open").focus();
+    await page.keyboard.press("Enter");
+    const finish = button(offer, "Finish a sign-in");
+    await finish.waitFor();
+    await sees(page, "That click came too soon");
+    check((await dialog(page).count()) === 0 || !(await dialog(page).isVisible()), "a sign-in was begun");
+    check(await finish.evaluate((one) => one === document.activeElement), "the keyboard has lost its place");
+    await areOffered(page, "claude.example");
+    await page.keyboard.press("Enter");
+    await dialog(page).getByRole("heading", { name: "Finish a sign-in on box" }).waitFor();
   },
 
   async each_page_that_is_attached_offers_it_once(world) {

@@ -75,6 +75,11 @@ in_a_browser! {
     an_address_of_the_system_itself_leads_to_its_ports
     a_flood_of_pages_is_a_few_offers
     a_press_that_comes_too_soon_opens_no_page
+    a_press_that_comes_too_soon_answers_no_offer
+    what_a_terminal_only_prints_is_no_sequence
+    an_offer_with_the_focus_stays_and_gives_it_back
+    an_offer_belongs_to_its_terminal
+    no_more_is_read_or_kept_of_offers_than_needed
     each_page_that_is_attached_offers_it_once
     a_system_from_its_creation_to_its_end
     a_deletion_needs_the_name_and_is_sent_once
