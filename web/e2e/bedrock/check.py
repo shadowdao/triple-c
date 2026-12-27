@@ -4,7 +4,9 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
+import threading
 import time
 import urllib.request
 from pathlib import Path
@@ -236,9 +238,36 @@ def bedrock():
             judge(f"in tmux, {what}", in_tmux, more=more, answers=answers, **has)
 
 
+# The gap that README.md describes: if the command is killed each time, the person's key
+# signs. If this fails, look whether a new Claude Code has closed it.
+def killed():
+    over = threading.Event()
+
+    def kill():
+        while not over.wait(0.01):
+            for one in Path("/proc").glob("[0-9]*"):
+                try:
+                    words = (one / "cmdline").read_text().split("\0")
+                    if Path(words[0]).name in ("sh", "bash") and any("NOACCESSNOACCESS" in word for word in words[1:3]):
+                        os.kill(int(one.name), signal.SIGKILL)
+                except OSError:
+                    pass
+
+    person()
+    control("200")
+    killer = threading.Thread(target=kill)
+    killer.start()
+    _, took, asked = once(START, {}, 20)
+    over.set()
+    killer.join()
+    signers = {one["who"] for one in asked if one["has_text"]}
+    is_true(f"the known gap, if the command is killed: {signers} ({took:.0f} s)", signers == {"AKIAFAKEDEFAULT"}, counts(asked))
+
+
 if __name__ == "__main__":
     print(subprocess.run(["claude", "--version"], capture_output=True, text=True).stdout.strip(), flush=True)
     others()
     bedrock()
+    killed()
     print("all as expected" if not failures else f"{failures} FAILED")
     raise SystemExit(bool(failures))

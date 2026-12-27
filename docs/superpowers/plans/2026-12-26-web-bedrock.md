@@ -140,7 +140,7 @@ pub(crate) async fn issue(state: &AppState, by: &TerminalOnAws, backend: &Usable
 /// Whoever asks is `auth::TerminalOnAws { terminal, system, owner, backend, hash }`.
 /// What Claude Code runs for credentials.
 pub const COMMAND: &str;
-/// `AppState.sessions`: at most 200 and 800 KiB, the oldest make room.
+/// `AppState.sessions`: at most 100 and 400 KiB, the oldest make room.
 pub struct Sessions { … }
 /// Right before a terminal starts, as `notes::give`: asks once, keeps what it got for
 /// the first request of the terminal, and adds the terminal's credential.
@@ -232,7 +232,7 @@ Asked for only by `Way::OwnAndRole`. With the ECS variable only ECS is asked, ot
 
 ### 4. [x] Credentials for a terminal
 
-**Files:** `src/auth/{mod,terminal}.rs`, `src/bedrock.rs` (new: `may_use`, `issue`, `Sessions`), `src/memory.rs` (200 times 4 KiB for the kept ones; see the design, section 8, for what is left), `src/routes/{mod,limit}.rs`, `src/routes/aws.rs` (new), `src/platforms.rs` (`memory_url` becomes a use of one function for both paths), `src/lib.rs`, `tests/bedrock.rs` (new), `tests/{access,mcp,notes_start}.rs`.
+**Files:** `src/auth/{mod,terminal}.rs`, `src/bedrock.rs` (new: `may_use`, `issue`, `Sessions`), `src/memory.rs` (100 times 4 KiB for the kept ones; see the design, section 8, for what is left), `src/routes/{mod,limit}.rs`, `src/routes/aws.rs` (new), `src/platforms.rs` (`memory_url` becomes a use of one function for both paths), `src/lib.rs`, `tests/bedrock.rs` (new), `tests/{access,mcp,notes_start}.rs`.
 
 `terminal::create` takes the backend, and the prefix follows from it. The one query of `find` stays; for the memory it adds `backend_id IS NULL`, for this route `IS NOT NULL`. All `withdraw…` and `prune` stay as they are and cover both. The new route has an `AgentLimit` of its own, does not go through `mcp::enter`, and counts among `is_for_machines`. 120 requests a minute for one terminal, 60 requests to STS a minute for one person. The log line: terminal, system, `AccessKeyId`, end.
 
@@ -242,7 +242,7 @@ Asked for only by `Way::OwnAndRole`. With the ECS variable only ECS is asked, ot
 - `a_new_key_counts_for_a_terminal_that_is_open`, at once, although the old credentials are kept; a changed model is in the next policy.
 - `the_last_credentials_are_given_again`: 100 requests in a row lead to one at STS; with 29 minutes left there are new ones. **In each case of `it_ends_at_once` with kept credentials too**: none are given.
 - `who_asks_again_at_once_gets_new_ones`: a second request within a minute when the kept ones are older than a minute; not when they are younger.
-- `kept_credentials_are_for_one_terminal`: another terminal of the same person and backend gets its own. The 201st takes the place of the oldest. (The last is `the_oldest_make_room` in `src/bedrock.rs`: 400 new terminals at once are more than the limit on unknown proofs lets in.)
+- `kept_credentials_are_for_one_terminal`: another terminal of the same person and backend gets its own. The 101st takes the place of the oldest. (The last is `the_oldest_make_room` in `src/bedrock.rs`: 400 new terminals at once are more than the limit on unknown proofs lets in.)
 - `who_asks_too_often_waits`: one terminal after 120 requests, while another of the same person goes on; one person after 60 at STS over two systems, while another person goes on.
 - `a_terminal_with_memory_and_bedrock_has_both`: opened with the usual settings, both routes answer it; ended, neither does.
 - `no_connection_to_the_database_is_held_meanwhile`: 4 requests wait at a slow STS, and 8 for a place, and `/api/me` answers.
