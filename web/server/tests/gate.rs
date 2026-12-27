@@ -20,7 +20,7 @@ use uuid::Uuid;
 
 mod common;
 
-use common::gate::{Behind, Gate, Rules, MOST_VMS};
+use common::gate::{Behind, Gate, Meddle, Rules, MOST_VMS};
 use common::https::Https;
 use common::journal::{Journal, MADE};
 use common::machine::until;
@@ -505,6 +505,87 @@ async fn a_vm_of_ours_gets_only_what_it_may() {
     refused(&fake, &gate, "POST", &start, "").await;
     fake.set(7200, "scsi1", "local-zfs:vm-7200-disk-1,size=1G");
     assert_eq!(call(&gate, "POST", &start, "").await, 200);
+}
+
+/// What the storage can do is asked of a VM for tests only, and only that.
+#[tokio::test]
+async fn whether_there_can_be_snapshots_may_be_asked() {
+    let (fake, gate, _directory) = before_a_fake().await;
+    clones(&fake, &gate, 7200).await;
+    let of = |vmid: u32, query: &str| format!("/nodes/node1/qemu/{vmid}/feature{query}");
+    let asks = of(7200, "?feature=snapshot");
+    assert_eq!(call(&gate, "GET", &asks, "").await, 200);
+    for path in [
+        of(7200, ""),
+        of(7200, "?feature=clone"),
+        of(7200, "?feature=snapshot&snapname=nightly"),
+        of(9000, "?feature=snapshot"),
+        of(7110, "?feature=snapshot"),
+    ] {
+        refused(&fake, &gate, "GET", &path, "").await;
+    }
+}
+
+/// The task of a rollback is stopped by the gate itself, if the test wants that, once the VM
+/// is locked. Nobody can ask for it, of whatever task.
+#[tokio::test]
+async fn a_rollback_can_be_cut_off() {
+    let (fake, gate, _directory) = before_a_fake().await;
+    clones(&fake, &gate, 7200).await;
+    let ours = "tcw00000000000000000000000000000abc";
+    let snapshots = "/nodes/node1/qemu/7200/snapshot";
+    let taken = format!("snapname={ours}&vmstate=0&description=Taken+by+Triple-C.");
+    assert_eq!(call(&gate, "POST", snapshots, &taken).await, 200);
+    until(|| fake.is_idle()).await;
+    fake.set(7200, "vmgenid", "11111111-2222-4333-8444-555555555555");
+    let generation = || fake.config(7200)["vmgenid"].clone();
+    let before = generation();
+    let back = format!("{snapshots}/{ours}/rollback");
+    let has_ended = |count: usize| {
+        let all = gate.rollbacks();
+        all.len() == count && all.iter().all(|one| one.ended.is_some())
+    };
+
+    // One that nobody meddles with, whose lock may be gone before the gate looks.
+    assert_eq!(call(&gate, "POST", &back, "").await, 200);
+    until(|| has_ended(1)).await;
+    let first = gate.rollbacks()[0].clone();
+    assert_eq!((first.stopped, &*first.ended.unwrap().1), (None, "OK"));
+    let changed = generation();
+    assert_ne!(changed, before);
+
+    gate.meddle(Meddle::Stop);
+    fake.next_task_waits_to_be_stopped();
+    assert_eq!(call(&gate, "POST", &back, "").await, 200);
+    until(|| has_ended(2)).await;
+    let second = gate.rollbacks()[1].clone();
+    assert!(second.locked.unwrap() <= second.stopped.unwrap());
+    assert_eq!(second.ended.unwrap().1, "received interrupt");
+    assert_eq!(fake.config(7200)["lock"], "rollback");
+    assert_eq!(generation(), changed);
+    fake.unlock(7200);
+
+    // Only the next one. The answer to the third is lost, and Proxmox does it all the same.
+    gate.meddle(Meddle::LoseAnswer);
+    assert_eq!(call(&gate, "POST", &back, "").await, 0);
+    until(|| has_ended(3)).await;
+    assert_eq!(gate.rollbacks()[2].stopped, None);
+    assert_eq!(call(&gate, "POST", &back, "").await, 200);
+    until(|| has_ended(4)).await;
+    assert_eq!(gate.rollbacks()[3].stopped, None);
+    assert_eq!(gate.starts(), 0);
+
+    let calls = fake.calls();
+    let stops = calls
+        .iter()
+        .filter(|call| call.starts_with("DELETE /nodes/node1/tasks/"));
+    let stops: Vec<_> = stops.collect();
+    assert_eq!(stops.len(), 1);
+    assert!(stops[0].contains(":qmrollback:7200:"), "{stops:?}");
+    // The service has no such call, also not for its own.
+    let task = stops[0].strip_prefix("DELETE ").unwrap().trim();
+    refused(&fake, &gate, "DELETE", task, "").await;
+    refused(&fake, &gate, "DELETE", &task.replace(':', "%3A"), "").await;
 }
 
 /// Only the service's own, never with memory, and `force` only for one that Proxmox

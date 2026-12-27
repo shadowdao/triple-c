@@ -75,6 +75,37 @@
 //! If it is killed, the browser ends by itself, its files stay in the directory
 //! for temporary files, and the rest is as below.
 //!
+//! # Snapshots
+//!
+//! `a_snapshot_from_first_to_last` takes the same variables and keeps the same rules. It
+//! creates a system, takes a snapshot of it and goes back to it: as it is meant to be,
+//! with Proxmox's answer lost, with the service killed right after the call, and cut off in
+//! the middle. It checks what is on both disks each time, that Proxmox was asked just once,
+//! and that `vmgenid` changes when it should, and says how long a rollback took to lock the
+//! VM and to end. It also has going back refused, and deletes the system with its snapshot.
+//! The API token needs `VM.Snapshot` on the pool:
+//!
+//! ```sh
+//! mkdir /tmp/live-by-hand && export TCW_LIVE_BY_HAND=/tmp/live-by-hand
+//! CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="prlimit --data=3221225472 -- timeout 3h" \
+//!     cargo test --locked --test live_proxmox a_snapshot_from_first_to_last -- --ignored --exact --nocapture
+//! ```
+//!
+//! **Some of it needs somebody who is root on the node**, as no API token can do it: `qm
+//! unlock` after a rollback that was cut off, backups, and a snapshot that is not in Proxmox's
+//! list. For each of these the test writes `NAME.sh` in the empty directory
+//! `TCW_LIVE_BY_HAND`, and shows it. It names only the VM of this test. Run it on the node
+//! within half an hour, and then make a file `NAME.done` beside it, or `NAME.skip` to leave it
+//! out (not one that unlocks: then the test fails, and leaves the VM). Without that variable all this is
+//! left out, also the rollback that is cut off, since the VM would stay locked.
+//!
+//! That one is cut off by stopping its task, which the gate does and the service cannot ask for.
+//! A quick storage may be quicker than that; the test tries it five times, and otherwise says
+//! that it did not work.
+//!
+//! If a run fails while the VM is locked, the clean-up cannot remove it: run `qm unlock VMID`,
+//! and then what is below.
+//!
 //! # What it may do, and what it leaves
 //!
 //! Every call goes through [`Gate`], which lets through only what is on its list,
@@ -112,6 +143,7 @@ use axum::http::{Method, StatusCode};
 use futures_util::FutureExt;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use sqlx::PgPool;
 use tokio::time::error::Elapsed;
 use tokio::time::sleep;
 use tokio_tungstenite::tungstenite::Message;
@@ -119,9 +151,12 @@ use triple_c_web::jobs::{JobTiming, Phase};
 use triple_c_web::machines::{self, leftover, MachineTiming, MachineWork};
 use triple_c_web::platforms::{self, Platform, REQUIRED_ON_POOL};
 use triple_c_web::proxmox::{
-    self, ApiToken, Change, Expected, Marks, NodeName, NotOurs, Number, Power, Proxmox, PveError,
-    TaskState, Upid, Vmid, VolumeId,
+    self, ApiToken, Change, Expected, Force, Marks, NodeName, NotOurs, Number, Owned, Power,
+    Proxmox, PveError, TaskState, Upid, Vmid, VolumeId,
 };
+use triple_c_web::reconcile;
+use triple_c_web::routes::ActivityLimit;
+use triple_c_web::snapshots::SnapshotId;
 use triple_c_web::systems::SystemId;
 use url::Url;
 use uuid::Uuid;
@@ -129,8 +164,8 @@ use uuid::Uuid;
 mod common;
 
 use common::creation::{patient, run_vms, Inside};
-use common::gate::{Behind, Gate, Rules, RULES};
-use common::jobs::{age, quick, Worker};
+use common::gate::{Behind, Gate, Meddle, Rules, RULES};
+use common::jobs::{age, expire_leases, quick, Worker, HOUR};
 use common::journal::{Entry, Journal, MADE};
 use common::page::{self, Page};
 use common::proxmox::{vmid, FakeProxmox, API_TOKEN, BRIDGE, NODE, POOL, STORAGE, TEMPLATE};
@@ -461,10 +496,14 @@ impl Live {
         }
     }
 
-    async fn until(&self, what: &str, mut condition: impl AsyncFnMut() -> bool) {
+    async fn until(&self, what: &str, condition: impl AsyncFnMut() -> bool) {
+        self.until_in(PATIENCE, what, condition).await;
+    }
+
+    async fn until_in(&self, time: Duration, what: &str, mut condition: impl AsyncFnMut() -> bool) {
         let start = Instant::now();
         while !condition().await {
-            assert!(start.elapsed() < PATIENCE, "too long until {what}");
+            assert!(start.elapsed() < time, "too long until {what}");
             sleep(self.timing.poll).await;
         }
         self.says(what);
@@ -937,11 +976,530 @@ impl Hands {
 }
 
 /// Removes the VMs that the gate knows of, through the gate.
+/// Who can do on the node what no API token can.
+struct OnTheNode {
+    /// Where they are told, and say that it is done. `None` if there is nobody.
+    by_hand: Option<PathBuf>,
+    /// Called before a rollback is to be cut off.
+    before_a_cut: Box<dyn Fn() + Send + Sync>,
+}
+
+/// How long somebody may take for that.
+const BY_HAND: Duration = Duration::from_secs(30 * 60);
+/// From the call to the lock: the service relies on it (`MachineTiming::untouched`).
+const LOCKED_IN: Duration = Duration::from_secs(30);
+
+/// Files on both disks: in the workspace and the home, which are on the data disk, and in
+/// `/etc`, which is on the other. The large ones give Proxmox something to do, right before
+/// the VM is switched off.
+fn write_moment(moment: &str) -> String {
+    format!(
+        "for f in /workspace/live ~/live /etc/live; do echo {moment} | sudo tee $f; done; \
+         for d in /workspace /var/tmp; do \
+         sudo dd if=/dev/urandom of=$d/bulk-{moment} bs=1M count=300; done; \
+         sync; echo wrote-$((40+2))"
+    )
+}
+
+/// What the files say, and how many large ones there are.
+const MOMENT: &str = "echo is-$(cat /workspace/live ~/live /etc/live | tr -d '\\n')\
+                      -$(ls /workspace | grep -c bulk-)-$(ls /var/tmp | grep -c bulk-)-";
+
+/// What [`MOMENT`] says if everything is of `moment`, the first one.
+fn is_of(moment: &str) -> String {
+    format!("is-{moment}{moment}{moment}-1-1-")
+}
+
+/// What a new terminal is told.
+const TOLD: &str = "echo told-$TCW_LIVE-";
+
+/// A system with a snapshot, and its owner.
+struct Kept<'a> {
+    live: &'a Live,
+    node: &'a OnTheNode,
+    ann: Client,
+    admin: Client,
+    system: SystemId,
+    vmid: Vmid,
+    /// Of the moment `then`.
+    snapshot: SnapshotId,
+}
+
+impl Kept<'_> {
+    fn path(&self, rest: &str) -> String {
+        format!("/api/systems/{}{rest}", self.system.0)
+    }
+
+    async fn shown(&self) -> Value {
+        self.live_answer(&self.path("")).await
+    }
+
+    async fn live_answer(&self, path: &str) -> Value {
+        let reply = self.ann.get(path).await;
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+        reply.json()
+    }
+
+    async fn types(&self, command: &str, answer: &str) {
+        self.live
+            .work(&self.ann, self.system, command, answer)
+            .await;
+    }
+
+    /// What Proxmox changes whenever it goes back.
+    async fn generation(&self) -> String {
+        let config = self.live.gate.config(self.vmid.get()).await.unwrap();
+        config["vmgenid"].as_str().unwrap_or_default().to_owned()
+    }
+
+    async fn lock(&self) -> Option<String> {
+        let config = self.live.gate.config(self.vmid.get()).await.ok()?;
+        config["lock"].as_str().map(str::to_owned)
+    }
+
+    async fn owned(&self) -> Owned {
+        let expected = self.live.expected(self.system, self.vmid);
+        let owned = self.live.proxmox.prove(&expected, Marks::Tags).await;
+        owned.unwrap()
+    }
+
+    /// The settings that are not as the snapshot has them.
+    async fn changed(&self) -> Vec<String> {
+        let (proxmox, owned) = (&self.live.proxmox, self.owned().await);
+        let then = proxmox.settings_of(&owned, &self.snapshot.name()).await;
+        let now = proxmox.settings(&owned).await.unwrap();
+        then.unwrap().differences(&now).into_iter().collect()
+    }
+
+    /// Until nothing is done with the system any more, and then what is shown of it.
+    async fn over(&self) -> Value {
+        let (start, mut last) = (Instant::now(), String::new());
+        loop {
+            let shown = self.shown().await;
+            let now = format!("{} {}", shown["state"], shown["step"]);
+            if now != last {
+                self.live.says(&now);
+                last = now;
+            }
+            if shown["doing"].is_null() {
+                return shown;
+            }
+            assert!(start.elapsed() < REBUILD, "it takes too long");
+            sleep(self.live.timing.poll).await;
+        }
+    }
+
+    async fn is_running(&self) {
+        let is_running = async || {
+            let shown = self.shown().await;
+            assert_ne!(shown["state"], "failed", "{}", shown["error"]);
+            shown["state"] == "running" && shown["connected"] == true
+        };
+        self.live.until("it runs", is_running).await;
+        self.live.is_up(&self.ann, self.system).await;
+    }
+
+    async fn take(&self) -> SnapshotId {
+        let path = self.path("/snapshots");
+        let reply = self.ann.send(Method::POST, &path, Some(json!({}))).await;
+        assert_eq!(reply.status, StatusCode::ACCEPTED, "{}", reply.text());
+        let id = serde_json::from_value(reply.json()["id"].clone()).unwrap();
+        let shown = self.over().await;
+        assert_eq!(shown["error"], Value::Null);
+        let listed = self.live_answer(&path).await;
+        let newest = &listed["snapshots"][0];
+        assert_eq!(
+            (&newest["id"], &newest["state"]),
+            (&json!(id), &json!("ready"))
+        );
+        SnapshotId(id)
+    }
+
+    async fn asks_to_go_back(&self, to: SnapshotId) {
+        let path = self.path(&format!("/snapshots/{}/restore", to.0));
+        let name = Some(json!({ "name": "live" }));
+        self.live.ask(&self.ann, Method::POST, &path, name).await;
+    }
+
+    /// Goes back with files that were written since, `before` what is done while it does.
+    /// Everything is as it was then, and Proxmox was asked and the VM started once.
+    async fn goes_back(&self, how: &str, meanwhile: impl AsyncFnOnce()) {
+        let gate = &self.live.gate;
+        self.types(&write_moment(how), "wrote-42").await;
+        let (asked, started) = (gate.rollbacks().len(), gate.starts());
+        let before = self.generation().await;
+        self.asks_to_go_back(self.snapshot).await;
+        meanwhile().await;
+        let shown = self.over().await;
+        assert_eq!(shown["error"], Value::Null, "{how}");
+        self.is_running().await;
+        let took = self.last_rollback().await;
+        self.live.says(&format!("{how}: {took:?}"));
+        assert_eq!(gate.rollbacks().len(), asked + 1, "{how}");
+        assert_eq!(gate.starts(), started + 1, "{how}");
+        assert_ne!(self.generation().await, before, "{how}");
+        self.is_of_then().await;
+        self.live.says(&format!("{how}: everything went back"));
+    }
+
+    async fn is_of_then(&self) {
+        self.types(MOMENT, &is_of("then")).await;
+        assert_eq!(self.changed().await, [""; 0]);
+        assert_eq!(self.lock().await, None);
+    }
+
+    /// The gate may see the end of it later than the service.
+    async fn last_rollback(&self) -> common::gate::Rollback {
+        let last = || self.live.gate.rollbacks().pop().unwrap();
+        let has_ended = async || last().ended.is_some();
+        self.live.until("Proxmox is done with it", has_ended).await;
+        last()
+    }
+
+    /// Going back is refused, and nothing changes.
+    async fn is_refused(&self, to: SnapshotId, why: &str) {
+        let before = self.generation().await;
+        self.asks_to_go_back(to).await;
+        let shown = self.over().await;
+        let error = shown["error"].as_str().unwrap_or_default().to_owned();
+        self.live.says(&format!("refused: {error}"));
+        assert!(error.contains(why), "{error}");
+        assert_eq!(shown["is_between"], false);
+        self.is_running().await;
+        assert_eq!(self.generation().await, before);
+        assert_eq!(self.lock().await, None);
+    }
+
+    /// Whether somebody has done it. `command` is only about this test's VM.
+    async fn by_hand(&self, name: &str, command: &str) -> bool {
+        let Some(to) = &self.node.by_hand else {
+            self.live
+                .says(&format!("left out, as nobody is there for it: {name}"));
+            return false;
+        };
+        let file = |end: &str| to.join(format!("{name}.{end}"));
+        println!(
+            "BY HAND, on the node, and then `touch {}`:",
+            file("done").display()
+        );
+        println!("{command}");
+        // Whole at once: somebody may be a program.
+        std::fs::write(file("new"), format!("{command}\n")).unwrap();
+        std::fs::rename(file("new"), file("sh")).unwrap();
+        let is_over = async || file("done").exists() || file("skip").exists();
+        self.live.until_in(BY_HAND, name, is_over).await;
+        file("done").exists()
+    }
+
+    async fn unlock(&self, name: &str) {
+        let command = format!("qm unlock {}", self.vmid);
+        assert!(self.by_hand(name, &command).await, "it stays locked");
+        assert_eq!(self.lock().await, None, "it is not unlocked");
+    }
+
+    /// The words of each refusal that can be brought about.
+    async fn refusals(&self) {
+        // Of somebody else, also if it is called as ours are.
+        let theirs = SnapshotId(Uuid::new_v4());
+        let (owned, name) = (self.owned().await, theirs.name());
+        let taken = self.live.proxmox.take_snapshot(&owned, &name);
+        let task = taken.await.unwrap();
+        assert_eq!(self.live.end(&task).await, TaskState::Ok);
+        let newer = "somebody has taken a newer snapshot";
+        self.is_refused(self.snapshot, newer).await;
+        self.drops(theirs).await;
+
+        let second = self.take().await;
+        self.drops(second).await;
+        self.is_refused(second, "that snapshot is no longer in Proxmox")
+            .await;
+        // Nobody has to delete it any more.
+        let listed = self.live_answer(&self.path("/snapshots")).await;
+        let listed = listed["snapshots"].as_array().unwrap().iter();
+        let listed: Vec<_> = listed.map(|one| one["id"].clone()).collect();
+        assert_eq!(listed, [json!(self.snapshot.0)]);
+
+        // The storage has it, and Proxmox does not know it.
+        let volume = format!("vm-{}-disk", self.vmid);
+        let find = format!("zfs list -H -o name | grep -E '/{volume}-[0-9]+$'");
+        let command = format!("{find} | while read v; do zfs snapshot \"$v@by-hand\"; done");
+        if self.by_hand("hidden-snapshot", &command).await {
+            let hidden = "Proxmox has a newer snapshot of the machine's disks";
+            self.is_refused(self.snapshot, hidden).await;
+            let command = command.replace("zfs snapshot", "zfs destroy");
+            let is_gone = self.by_hand("no-hidden-snapshot", &command).await;
+            assert!(is_gone, "it stays in the way");
+        }
+    }
+
+    /// Behind the service's back.
+    async fn drops(&self, one: SnapshotId) {
+        let owned = self.owned().await;
+        let name = one.name();
+        let dropped = self.live.proxmox.drop_snapshot(&owned, &name, Force::No);
+        let task = dropped.await.unwrap();
+        assert_eq!(self.live.end(&task).await, TaskState::Ok);
+    }
+
+    /// Its owner starts it.
+    async fn starts(&self) {
+        let path = self.path("/start");
+        self.live.ask(&self.ann, Method::POST, &path, None).await;
+        assert_eq!(self.over().await["error"], Value::Null);
+        self.is_running().await;
+    }
+
+    /// One of a system that is stopped, and one that begins when it is switched off.
+    async fn backups(&self) {
+        let vmid = self.vmid;
+        let backup = format!("vzdump {vmid} --mode stop --bwlimit 102400 --dumpdir /var/tmp");
+        let (state, gate) = (&self.live.setup.state, &self.live.gate);
+        self.live
+            .ask(&self.ann, Method::POST, &self.path("/stop"), None)
+            .await;
+        assert_eq!(self.over().await["state"], "stopped");
+        let command = format!(
+            "nohup {backup} > /var/tmp/live-{vmid}.log 2>&1 &\n\
+             until qm config {vmid} | grep -q '^lock: backup'; do sleep 0.2; done\n\
+             # rm /var/tmp/vzdump-qemu-{vmid}-* once the test has ended"
+        );
+        if self.by_hand("backup-of-one-that-is-off", &command).await {
+            let started = gate.starts();
+            let node = &self.live.platform.node;
+            assert_eq!(
+                self.lock().await.as_deref(),
+                Some("backup"),
+                "it was too quick"
+            );
+            // As the service does all the time.
+            for _ in 0..2 {
+                reconcile::once(state).await;
+                assert_eq!(
+                    self.live.proxmox.power(node, vmid).await,
+                    Ok(Power::Stopped)
+                );
+                assert_eq!(self.shown().await["state"], "stopped");
+            }
+            self.asks_to_go_back(self.snapshot).await;
+            let shown = self.over().await;
+            assert_eq!(
+                (&shown["state"], &shown["error"]),
+                (&json!("stopped"), &Value::Null)
+            );
+            assert_eq!(gate.starts(), started);
+            self.live
+                .says("it went back after the backup, and stayed off");
+        }
+        self.starts().await;
+        self.is_of_then().await;
+
+        let command = format!(
+            "nohup sh -c 'until qm status {vmid} | grep -q stopped; do sleep 0.1; done; {backup}' \
+             > /var/tmp/live-{vmid}.log 2>&1 &"
+        );
+        if self.by_hand("backup-once-it-is-off", &command).await {
+            self.types(&write_moment("backup"), "wrote-42").await;
+            let asked = gate.rollbacks().len();
+            self.asks_to_go_back(self.snapshot).await;
+            let shown = self.over().await;
+            let error = shown["error"].as_str().unwrap_or_default();
+            self.live
+                .says(&format!("with a backup in between: {error:?}"));
+            self.is_running().await;
+            // It depends on which was first.
+            if error.is_empty() {
+                assert_eq!(gate.rollbacks().len(), asked + 1);
+                self.is_of_then().await;
+            } else {
+                let busy = "Nothing was changed: Proxmox has been busy with the machine since";
+                assert!(error.contains(busy), "{error}");
+                let kept = is_of("backup").replace("-1-1-", "-2-2-");
+                self.types(MOMENT, &kept).await;
+            }
+        }
+    }
+
+    /// Whether a rollback was cut off in the middle. The VM is locked then.
+    async fn is_cut_off(&self) -> bool {
+        for _ in 0..5 {
+            self.types(&write_moment("cut"), "wrote-42").await;
+            let before = self.generation().await;
+            (self.node.before_a_cut)();
+            self.live.gate.meddle(Meddle::Stop);
+            self.asks_to_go_back(self.snapshot).await;
+            let shown = self.over().await;
+            let last = self.last_rollback().await;
+            self.live.says(&format!("to be cut off: {last:?}"));
+            if shown["is_between"] == false {
+                self.is_running().await;
+                continue;
+            }
+            assert_eq!(self.lock().await.as_deref(), Some("rollback"));
+            assert_eq!(shown["state"], "failed");
+            let error = shown["error"].as_str().unwrap();
+            self.live.says(&format!("cut off: {error}"));
+            assert!(error.starts_with("Going back was cut off"), "{error}");
+            assert_eq!(self.generation().await, before);
+            let node = &self.live.platform.node;
+            assert_eq!(
+                self.live.proxmox.power(node, self.vmid).await,
+                Ok(Power::Stopped)
+            );
+            let start = self
+                .ann
+                .send(Method::POST, &self.path("/start"), None)
+                .await;
+            assert_eq!(start.status, StatusCode::CONFLICT, "{}", start.text());
+            let all = self.admin.get("/api/admin/systems").await.json();
+            let mut all = all.as_array().unwrap().iter();
+            let ours = all.find(|one| one["id"] == json!(self.system.0)).unwrap();
+            assert_eq!(ours["lock"]["name"], "rollback", "{ours}");
+            return true;
+        }
+        false
+    }
+}
+
+impl Live {
+    async fn snapshots(&self, node: &OnTheNode, worker: &mut Option<Worker>) -> Facts {
+        let mut facts = Facts::new();
+        let ann = self.setup.ann().await;
+        let told = |value: &str| json!({ "env": { "variable": "TCW_LIVE", "value": value } });
+        let secret = json!({
+            "scope": "user", "name": "live", "on_all_systems": true, "value": told("then"),
+        });
+        let secret = add(&ann, "/api/secrets", secret).await;
+        let system = self.create(&ann).await;
+        let boss = add_user(&self.setup.pool, "boss", true, &[]).await;
+        let mut kept = Kept {
+            live: self,
+            node,
+            admin: self.setup.client(boss).await,
+            vmid: self.machine(system).await.vmid.unwrap(),
+            // Until there is one.
+            snapshot: SnapshotId(Uuid::nil()),
+            ann,
+            system,
+        };
+        kept.is_running().await;
+        kept.types(TOLD, "told-then-").await;
+        kept.types(&write_moment("then"), "wrote-42").await;
+        kept.snapshot = kept.take().await;
+        let kept = kept;
+        let changed = kept.changed().await;
+        self.says(&format!("changed by the snapshot: {changed:?}"));
+        facts.push(("a snapshot changes no setting", changed.is_empty()));
+        let has_generation = !["", "0"].contains(&&*kept.generation().await);
+        facts.push(("the VM has a vmgenid", has_generation));
+
+        let secret = format!("/api/secrets/{secret}");
+        let now = Some(json!({ "name": "live", "value": told("now") }));
+        let reply = kept.ann.send(Method::PUT, &secret, now).await;
+        assert!(reply.status.is_success(), "{}", reply.text());
+        kept.goes_back("now", async || {}).await;
+        kept.types(TOLD, "told-now-").await;
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        let now = now.unwrap().as_secs();
+        let clock =
+            format!("[ $(($(date +%s)-{now})) -ge -5 ] && [ $(($(date +%s)-{now})) -lt 60 ]");
+        kept.types(&format!("{clock} && echo time-$((40+2))"), "time-42")
+            .await;
+        self.says("the time and the secrets are those of now");
+
+        self.gate.meddle(Meddle::LoseAnswer);
+        kept.goes_back("answer", async || {}).await;
+        let asked = self.gate.rollbacks().len();
+        self.gate.meddle(Meddle::LoseAnswer);
+        let is_asked = async || self.gate.rollbacks().len() > asked;
+        kept.goes_back("killed", async || {
+            self.until("Proxmox was asked", is_asked).await;
+            worker.take().unwrap().kill().await;
+            self.says("the service was killed");
+            // Nobody waits for the lease of a fake.
+            if self.timing.lease >= HOUR {
+                expire_leases(&self.setup.pool).await;
+            }
+            *worker = Some(self.start_worker());
+        })
+        .await;
+
+        kept.refusals().await;
+        kept.backups().await;
+        if node.by_hand.is_some() {
+            let is_cut_off = kept.is_cut_off().await;
+            facts.push(("a token can stop its rollback in time", is_cut_off));
+            if is_cut_off {
+                kept.unlock("unlock-to-go-back").await;
+                kept.asks_to_go_back(kept.snapshot).await;
+                let shown = kept.over().await;
+                assert_eq!(shown["error"], Value::Null);
+                // It was off by then, so it is started only when its owner wants that.
+                assert_eq!(shown["state"], "stopped");
+                kept.starts().await;
+                kept.is_of_then().await;
+                self.says("everything went back after it was cut off");
+            }
+            if is_cut_off && kept.is_cut_off().await {
+                let unlock = kept.unlock("unlock-to-delete");
+                tokio::join!(self.delete(&kept.ann, system), unlock);
+            } else {
+                self.delete(&kept.ann, system).await;
+            }
+        } else {
+            self.says("left out, as nobody is there for it: a rollback that is cut off");
+            self.delete(&kept.ann, system).await;
+        }
+        let vmid = kept.vmid;
+        let nothing = format!("! (zfs list -H -t all -o name; lvs --noheadings) | grep vm-{vmid}-");
+        kept.by_hand("look-whether-nothing-is-left", &nothing).await;
+
+        let all = self.gate.rollbacks();
+        for one in &all {
+            println!("a rollback: {one:?}");
+        }
+        // One whose lock nobody saw had it before the end.
+        let ended = |one: &common::gate::Rollback| one.ended.as_ref().map(|(at, _)| *at);
+        let locked = all.iter().filter_map(|one| one.locked.or(ended(one)));
+        let is_quick = locked.max().is_some_and(|longest| longest < LOCKED_IN);
+        facts.push(("a rollback has locked the VM within 30 s", is_quick));
+        let refused = |one: &common::gate::Rollback| {
+            let ended = one.ended.as_ref();
+            one.stopped.is_none() && ended.is_some_and(|(_, how)| how.contains("busy"))
+        };
+        facts.push(("the storage is never busy", !all.iter().any(refused)));
+        facts
+    }
+
+    fn start_worker(&self) -> Worker {
+        let work = Arc::new(MachineWork(self.setup.state.clone()));
+        Worker::start(&self.setup.pool, work, self.timing)
+    }
+
+    async fn run_snapshots(self, node: OnTheNode) -> Facts {
+        let mut worker = Some(self.start_worker());
+        let test = tokio::time::timeout(LONGEST, self.snapshots(&node, &mut worker));
+        let done = AssertUnwindSafe(test).catch_unwind().await;
+        if let Some(worker) = worker {
+            worker.kill().await;
+        }
+        let facts = self.finish(done).await;
+        for (fact, is_so) in &facts {
+            println!("{}: {fact}", if *is_so { "yes" } else { "NO" });
+        }
+        facts
+    }
+}
+
+/// What is so and what is not.
+type Facts = Vec<(&'static str, bool)>;
+
 struct Cleaner {
     gate: Gate,
     proxmox: Proxmox,
     poll: Duration,
 }
+
+const LEFT_LOCKED: &str = "it is locked: run `qm unlock` on the node, and clean up again";
 
 impl Cleaner {
     /// For what a killed run left, without a service.
@@ -968,11 +1526,14 @@ impl Cleaner {
             pool: rules.pool.clone(),
         };
         let (node, marks) = (&expected.node, Marks::TagsOrDescription);
-        let start = Instant::now();
+        let (start, mut is_locked, mut looks) = (Instant::now(), false, 0);
         loop {
             sleep(self.poll).await;
             if start.elapsed() > PATIENCE {
-                return Err("it takes too long".into());
+                return Err(match is_locked {
+                    true => LEFT_LOCKED.into(),
+                    false => "it takes too long".into(),
+                });
             }
             let running = self.proxmox.running_tasks(node, expected.vmid).await;
             let cloning = self.proxmox.running_tasks(node, vmid(rules.template_vmid));
@@ -986,7 +1547,15 @@ impl Cleaner {
                 Err(error) => return Err(error.to_string()),
             };
             let config = owned.config();
-            if config.lock.is_some() {
+            is_locked = config.lock.is_some();
+            if is_locked {
+                // No task runs, and only a snapshot leaves these. No token can unlock it.
+                let is_left =
+                    |lock: &String| ["snapshot", "snapshot-delete", "rollback"].contains(&&**lock);
+                looks += u32::from(config.lock.as_ref().is_some_and(is_left));
+                if looks >= 10 {
+                    return Err(LEFT_LOCKED.into());
+                }
                 continue;
             }
             let volumes = config.volumes();
@@ -1213,7 +1782,8 @@ async fn a_vm_from_nothing() {
 async fn a_system_from_first_to_last() {
     // Before anything is made.
     let shots = std::env::var_os("TCW_LIVE_SCREENSHOTS").map(PathBuf::from);
-    let shots = shots.map(|shots| empty(&shots).unwrap_or_else(|why| panic!("refused: {why}")));
+    let shots = shots.map(|shots| empty("TCW_LIVE_SCREENSHOTS", &shots));
+    let shots = shots.map(|shots| shots.unwrap_or_else(|why| panic!("refused: {why}")));
     page::check().unwrap_or_else(|why| panic!("refused: {why}"));
     let Some((live, _proxy)) = with_the_real_one().await else {
         return;
@@ -1229,13 +1799,32 @@ async fn a_system_from_first_to_last() {
 }
 
 /// The directory for the pictures, in which there must be none of another run.
-fn empty(directory: &Path) -> Result<PathBuf, &'static str> {
+fn empty(name: &str, directory: &Path) -> Result<PathBuf, String> {
     let directory = directory.canonicalize();
-    let directory = directory.map_err(|_| "TCW_LIVE_SCREENSHOTS is no directory")?;
+    let directory = directory.map_err(|_| format!("{name} is no directory"))?;
     match std::fs::read_dir(&directory).map(|mut files| files.next().is_none()) {
         Ok(true) => Ok(directory),
-        _ => Err("TCW_LIVE_SCREENSHOTS is no empty directory"),
+        _ => Err(format!("{name} is no empty directory")),
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "makes VMs on a real Proxmox: see the top of this file"]
+async fn a_snapshot_from_first_to_last() {
+    // Before anything is made.
+    let by_hand = std::env::var_os("TCW_LIVE_BY_HAND").map(PathBuf::from);
+    let by_hand = by_hand.map(|by_hand| empty("TCW_LIVE_BY_HAND", &by_hand));
+    let by_hand = by_hand.map(|by_hand| by_hand.unwrap_or_else(|why| panic!("refused: {why}")));
+    let Some((live, _proxy)) = with_the_real_one().await else {
+        return;
+    };
+    let node = OnTheNode {
+        by_hand,
+        before_a_cut: Box::new(|| {}),
+    };
+    let facts = live.run_snapshots(node).await;
+    let wrong: Vec<_> = facts.iter().filter(|(_, is_so)| !is_so).collect();
+    assert!(wrong.is_empty(), "the plan is wrong about: {wrong:?}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1444,6 +2033,188 @@ async fn a_live_test_that_fails_leaves_nothing() {
     assert_eq!(vmids(&gate), [FIRST, LAST]);
     assert_eq!(noted(&from), [Value::Null; 0]);
     assert_eq!(fake.guests(), [TEMPLATE]);
+}
+
+/// The shells of the fake for the test of snapshots: what they write is on the VM's disks, so
+/// that it goes back with them.
+async fn act_as_shells_with_disks(fake: FakeProxmox, terminals: Terminals) {
+    const MOMENTS: [&str; 6] = ["then", "now", "answer", "killed", "backup", "cut"];
+    let mut done = HashMap::<Uuid, usize>::new();
+    let read = |slot: &str| -> Vec<String> {
+        let volume = fake.volume(FIRST, slot);
+        let bytes = volume.and_then(|volume| fake.read(&volume));
+        let text = String::from_utf8(bytes.unwrap_or_default()).unwrap();
+        // What the disk had before is no moment.
+        let all = text.split_whitespace().filter(|one| MOMENTS.contains(one));
+        all.map(str::to_owned).collect()
+    };
+    loop {
+        sleep(Duration::from_millis(5)).await;
+        let sessions: Vec<_> = {
+            let tmux = terminals.tmux();
+            let each = tmux.sessions.iter().map(|(id, session)| {
+                let id: Uuid = id.parse().unwrap();
+                let told = session
+                    .env
+                    .iter()
+                    .find_map(|one| one.strip_prefix("TCW_LIVE="));
+                let typed = String::from_utf8(session.typed.clone()).unwrap();
+                (id, told.unwrap_or_default().to_owned(), typed)
+            });
+            each.collect()
+        };
+        for (id, told, typed) in sessions {
+            let done = done.entry(id).or_default();
+            while let Some(end) = typed[*done..].find('\r') {
+                let command = typed[*done..*done + end].to_owned();
+                *done += end + 1;
+                let written = MOMENTS.iter().find(|m| command == write_moment(m));
+                let answer = if let Some(moment) = written {
+                    for slot in ["scsi0", "scsi1"] {
+                        let mut all = read(slot);
+                        all.retain(|one| one != moment);
+                        all.push((*moment).into());
+                        let volume = fake.volume(FIRST, slot).unwrap();
+                        fake.write(&volume, all.join(" ").as_bytes());
+                    }
+                    "wrote-42".into()
+                } else if command == MOMENT {
+                    let (os, data) = (read("scsi0"), read("scsi1"));
+                    let last = |all: &[String]| all.last().cloned().unwrap_or_default();
+                    let (of_os, of_data) = (last(&os), last(&data));
+                    format!("is-{of_data}{of_data}{of_os}-{}-{}-", data.len(), os.len())
+                } else if command == TOLD {
+                    format!("told-{told}-")
+                } else if command.ends_with("echo time-$((40+2))") {
+                    "time-42".into()
+                } else {
+                    format!("not known: {command}")
+                };
+                terminals.show(id, format!("\r\n{answer}\r\n$ "));
+            }
+        }
+    }
+}
+
+async fn asked_to_go_back(pool: &PgPool) -> i64 {
+    let jobs = sqlx::query_scalar("SELECT count(*) FROM jobs WHERE kind = 'restore'");
+    jobs.fetch_one(pool).await.unwrap()
+}
+
+/// Does on the fake what the test wants done by hand, and says what that was.
+async fn act_as_root(fake: FakeProxmox, pool: PgPool, to: PathBuf, seen: Arc<Mutex<Vec<String>>>) {
+    loop {
+        sleep(Duration::from_millis(5)).await;
+        let files = std::fs::read_dir(&to)
+            .unwrap()
+            .map(|file| file.unwrap().path());
+        for file in files.filter(|file| file.extension().is_some_and(|end| end == "sh")) {
+            let name = file.file_stem().unwrap().to_str().unwrap().to_owned();
+            if seen.lock().unwrap().contains(&name) {
+                continue;
+            }
+            let command = std::fs::read_to_string(&file).unwrap();
+            assert!(command.contains(&FIRST.to_string()), "{command}");
+            match &*name {
+                "hidden-snapshot" => fake.hide_snapshot(FIRST, "by-hand"),
+                "no-hidden-snapshot" => fake.remove_hidden_snapshot(FIRST, "by-hand"),
+                "backup-of-one-that-is-off" => {
+                    let end = fake.back_up(FIRST);
+                    // Until somebody wants to go back.
+                    let before = asked_to_go_back(&pool).await;
+                    let pool = pool.clone();
+                    tokio::spawn(async move {
+                        while asked_to_go_back(&pool).await == before {
+                            sleep(Duration::from_millis(5)).await;
+                        }
+                        sleep(Duration::from_millis(300)).await;
+                        end();
+                    });
+                }
+                "backup-once-it-is-off" => fake.on_first(
+                    |call| call.contains("/rollback"),
+                    |fake, _| {
+                        let end = fake.back_up(FIRST);
+                        tokio::spawn(async move {
+                            sleep(Duration::from_millis(500)).await;
+                            end();
+                        });
+                    },
+                ),
+                "unlock-to-go-back" | "unlock-to-delete" => fake.unlock(FIRST),
+                "look-whether-nothing-is-left" => {
+                    assert_eq!(fake.volume(FIRST, "scsi0"), None);
+                }
+                _ => panic!("nobody knows how to do {name}"),
+            }
+            seen.lock().unwrap().push(name);
+            std::fs::write(file.with_extension("done"), "").unwrap();
+        }
+    }
+}
+
+/// Whether the test of snapshots did all with the fake, with somebody at the node or without.
+async fn snapshots_with_the_fake(has_somebody: bool) {
+    let (fake, gate, platform, from) = behind_a_gate().await;
+    fake.grant(&format!("/pool/{POOL}"), "VM.Snapshot");
+    let setup = Setup::empty(|state| {
+        state.machine_timing = patient();
+        // It does in seconds what otherwise takes minutes.
+        state.activity_limit = Arc::new(ActivityLimit::with_changes(1000));
+    })
+    .await;
+    run_vms(&fake, &setup);
+    let directory = tempfile::tempdir().unwrap();
+    let to = directory.path().to_owned();
+    let seen = Arc::<Mutex<Vec<String>>>::default();
+    let shells = act_as_shells_with_disks(fake.clone(), setup.fake.clone());
+    let root = act_as_root(fake.clone(), setup.pool.clone(), to.clone(), seen.clone());
+    let helpers = [tokio::spawn(shells), tokio::spawn(root)];
+    let of_node = fake.clone();
+    let node = OnTheNode {
+        by_hand: has_somebody.then_some(to),
+        before_a_cut: Box::new(move || of_node.next_task_waits_to_be_stopped()),
+    };
+    let live = Live::new(setup, gate.clone(), platform, quick()).await;
+    let facts = live.run_snapshots(node).await;
+    for helper in &helpers {
+        // One that has failed says so itself.
+        assert!(!helper.is_finished());
+        helper.abort();
+    }
+    let wrong: Vec<_> = facts.iter().filter(|(_, is_so)| !is_so).collect();
+    assert!(wrong.is_empty(), "{wrong:?}");
+    let by_hand = [
+        "hidden-snapshot",
+        "no-hidden-snapshot",
+        "backup-of-one-that-is-off",
+        "backup-once-it-is-off",
+        "unlock-to-go-back",
+        "unlock-to-delete",
+        "look-whether-nothing-is-left",
+    ];
+    let by_hand = by_hand.map(str::to_owned).to_vec();
+    match has_somebody {
+        true => assert_eq!((facts.len(), &*seen.lock().unwrap()), (5, &by_hand)),
+        false => assert_eq!((facts.len(), seen.lock().unwrap().len()), (4, 0)),
+    }
+    let rollbacks = gate.rollbacks();
+    let stopped = rollbacks.iter().filter(|one| one.stopped.is_some()).count();
+    assert_eq!(stopped, if has_somebody { 2 } else { 0 });
+    assert_eq!(vmids(&gate), [FIRST]);
+    assert_eq!(noted(&from), [Value::Null; 0]);
+    assert_eq!(gate.refused(), [""; 0]);
+    assert_eq!(fake.guests(), [TEMPLATE]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_test_of_snapshots_works_with_the_fake() {
+    snapshots_with_the_fake(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_test_of_snapshots_works_without_somebody_at_the_node() {
+    snapshots_with_the_fake(false).await;
 }
 
 /// What the shells of the fake are like. It has no VM's programs: it knows the

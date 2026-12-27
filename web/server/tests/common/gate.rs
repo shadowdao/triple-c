@@ -12,7 +12,7 @@ use std::io;
 use std::net::Ipv4Addr;
 use std::ops::RangeInclusive;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::body::{to_bytes, Body};
 use axum::http::{header, HeaderMap, HeaderValue, Method, Request, Response, StatusCode};
@@ -347,6 +347,9 @@ impl Rules {
                         if vmid(guest) != Some(self.template_vmid) && is_snapshot(name) =>
                     {
                         fine(call.only(&[]))
+                    }
+                    ["feature"] if vmid(guest) != Some(self.template_vmid) => {
+                        fine(call.only(&[Rule::must("feature", &is("snapshot"))]))
                     }
                     ["status", "current"] | ["firewall", "options" | "rules" | "ipset"] => {
                         fine(call.only(&[]))
@@ -756,8 +759,30 @@ struct AskedFor {
     is_deleted: bool,
 }
 
+/// What the gate does with a rollback, besides letting it through.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Meddle {
+    /// The service gets no answer.
+    LoseAnswer,
+    /// Its task is stopped as soon as the VM is locked for it.
+    Stop,
+}
+
+/// A rollback that was let through, as the gate has seen it: how long after the call.
+#[derive(Debug, Clone, Default)]
+pub struct Rollback {
+    /// `None` also if the lock was gone before anybody looked.
+    pub locked: Option<Duration>,
+    pub stopped: Option<Duration>,
+    pub ended: Option<(Duration, String)>,
+}
+
 struct Made {
     may_clone: bool,
+    meddle: Option<Meddle>,
+    rollbacks: Vec<Rollback>,
+    /// How many starts were let through.
+    starts: usize,
     /// The VMs of this run, or of the one that it cleans up after.
     vms: BTreeMap<u32, Entry>,
     /// Those that were seen to be gone. Somebody else may have the VMID.
@@ -836,6 +861,9 @@ impl Gate {
             unclear_for: Duration::from_secs(60),
             made: Arc::new(Mutex::new(Made {
                 may_clone,
+                meddle: None,
+                rollbacks: Vec::new(),
+                starts: 0,
                 vms,
                 gone: BTreeSet::new(),
                 data: BTreeMap::new(),
@@ -866,6 +894,61 @@ impl Gate {
     /// The VMs that this run has made, or perhaps has, also those that are gone.
     pub fn made(&self) -> Vec<Entry> {
         self.made.lock().unwrap().vms.values().cloned().collect()
+    }
+
+    /// For the next rollback.
+    pub fn meddle(&self, how: Meddle) {
+        self.made.lock().unwrap().meddle = Some(how);
+    }
+
+    /// All that were let through, in order.
+    pub fn rollbacks(&self) -> Vec<Rollback> {
+        self.made.lock().unwrap().rollbacks.clone()
+    }
+
+    pub fn starts(&self) -> usize {
+        self.made.lock().unwrap().starts
+    }
+
+    /// Looks at a rollback until it ends, and stops it if that is wanted. A token may stop
+    /// the tasks that it has begun (`stop_task` in `API2/Tasks.pm`). It is a call of the
+    /// gate's own, so nobody can ask for another task to be stopped.
+    async fn follow(self, at: usize, vmid: u32, task: String, begun: Instant, stops: bool) {
+        let note = |what: &dyn Fn(&mut Rollback)| {
+            what(&mut self.made.lock().unwrap().rollbacks[at]);
+        };
+        let path = format!("nodes/{}/tasks/{task}", self.rules.node);
+        let (mut is_locked, start) = (false, Instant::now());
+        while start.elapsed() < Duration::from_secs(60 * 60) {
+            if !is_locked {
+                let config = self.config(vmid).await.unwrap_or_default();
+                is_locked = config["lock"] == "rollback";
+                if is_locked {
+                    note(&|one| one.locked = Some(begun.elapsed()));
+                }
+                if is_locked && stops {
+                    let url = self.to.url.join(&format!("/api2/json/{path}")).unwrap();
+                    let stop = self.http.delete(url);
+                    let stop = stop.header(header::AUTHORIZATION, self.token()).send();
+                    match stop.await {
+                        Ok(answer) if answer.status().is_success() => {
+                            note(&|one| one.stopped = Some(begun.elapsed()))
+                        }
+                        Ok(answer) => eprintln!("stopping a task: {}", answer.status()),
+                        Err(_) => eprintln!("stopping a task: no answer"),
+                    }
+                }
+            }
+            if let Ok((_, bytes)) = self.ask(&format!("{path}/status")).await {
+                let answer: Value = serde_json::from_slice(&bytes).unwrap_or_default();
+                if answer["data"]["status"] == "stopped" {
+                    let how = answer["data"]["exitstatus"].as_str().unwrap_or_default();
+                    note(&|one| one.ended = Some((begun.elapsed(), how.to_owned())));
+                    return;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 
     pub fn refused(&self) -> Vec<String> {
@@ -942,6 +1025,14 @@ impl Gate {
         };
         let token = self.token();
         request.headers_mut().insert(header::AUTHORIZATION, token);
+        let begun = Instant::now();
+        let changed = match &effect {
+            Effect::Change(vm, is_start) => {
+                self.made.lock().unwrap().starts += usize::from(*is_start);
+                Some(vm.vmid)
+            }
+            _ => None,
+        };
         let answer = self.http.execute(request).await;
         let answer = answer.map_err(io::Error::other)?;
         let status = answer.status();
@@ -957,6 +1048,24 @@ impl Gate {
         if let Effect::Made(vm) = effect {
             let saved = self.settle(vm, status, &shown);
             saved.map_err(io::Error::other)?;
+        }
+        if let Some(vmid) = changed.filter(|_| said.ends_with("/rollback")) {
+            let answer: Value = serde_json::from_slice(&bytes).unwrap_or_default();
+            let task = answer["data"]
+                .as_str()
+                .filter(|task| Upid::new(*task).is_ok());
+            if let Some(task) = task {
+                let (at, meddle) = {
+                    let mut made = self.made.lock().unwrap();
+                    made.rollbacks.push(Rollback::default());
+                    (made.rollbacks.len() - 1, made.meddle.take())
+                };
+                let stops = meddle == Some(Meddle::Stop);
+                tokio::spawn(self.clone().follow(at, vmid, task.into(), begun, stops));
+                if meddle == Some(Meddle::LoseAnswer) {
+                    return Err(io::Error::other("the answer is lost"));
+                }
+            }
         }
         let secret = self.to.token.rsplit('=').next().unwrap();
         if shown.contains(secret) {
