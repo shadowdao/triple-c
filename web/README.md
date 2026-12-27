@@ -1776,6 +1776,9 @@ It takes about two to three minutes, longer with many updates. All is downloaded
 can fail without any harm. Once installing has begun, nothing interrupts it, also no stop of the service, except
 [an admin who does not wait](#if-an-update-does-not-end).
 
+With a terminal goes its access to the shared memory and to [Amazon Bedrock](#backends-ollama-litellm-and-amazon-bedrock). Nothing asks AWS for more
+after that, and the terminal that is opened next has its own. What AWS gave to the old one counts for up to an hour there.
+
 **No snapshot is taken for it.** Whoever wants one presses *Snapshot first*, which is beside *Update now*.
 
 ### When they are installed

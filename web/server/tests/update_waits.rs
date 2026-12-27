@@ -243,29 +243,51 @@ async fn a_second_run_that_does_not_begin_leaves_it_cut_off() {
 #[tokio::test]
 async fn all_terminals_that_ended_are_counted() {
     let (site, system) = site().await;
-    let (first, second) = (Uuid::new_v4(), Uuid::new_v4());
-    site.setup.fake.add(first);
-    site.setup.fake.add(second);
+    site.setup.fake.add(Uuid::new_v4());
+    site.setup.fake.add(Uuid::new_v4());
+    // They end, and the service does not hear it.
+    site.setup.fake.tmux().lost = Some("kill-server");
+    assert_eq!(updated(&site, system).await, done());
+    assert_eq!(known(&site, system).await.terminals_ended, Some(2));
+    site.finish().await;
+}
+
+/// With it a terminal asks for access to AWS, for an hour each time, and for the shared
+/// memory. One that goes on in the end would have neither for the rest of its days.
+#[tokio::test]
+async fn a_terminal_has_its_credential_for_as_long_as_it_is_there() {
+    let (site, system) = site().await;
+    let terminal = Uuid::new_v4();
+    site.setup.fake.add(terminal);
     sqlx::query(
         "INSERT INTO terminal_credentials (hash, system_id, terminal, owner_id, made_at)
          SELECT decode(repeat('00', 32), 'hex'), id, $2, owner_id, now() FROM systems
          WHERE id = $1",
     )
     .bind(system)
-    .bind(second)
+    .bind(terminal)
     .execute(site.pool())
     .await
     .unwrap();
-    // They end, and the service does not hear it.
-    site.setup.fake.tmux().lost = Some("kill-server");
+    let left = async || -> i64 {
+        let left = sqlx::query_scalar("SELECT count(*) FROM terminal_credentials");
+        left.fetch_one(site.pool()).await.unwrap()
+    };
+    site.setup.fake.tmux().stuck = Some("kill-server");
+    asks_to_update(&site, system).await;
+    let worker = site.worker();
+    until_waits_for(&site, system, "close", "the terminals").await;
+    passes(&site, system, 3).await;
+    let reason = failed(ended(site.pool(), system).await);
+    worker.stop().await;
+    assert_eq!(reason, Failure::NoAnswer.sentence());
+    assert_eq!(site.setup.fake.tmux().sessions.len(), 1);
+    assert_eq!(left().await, 1);
+
+    site.setup.fake.tmux().stuck = None;
     assert_eq!(updated(&site, system).await, done());
-    // What was in them works for nobody any more.
-    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM terminal_credentials")
-        .fetch_one(site.pool())
-        .await
-        .unwrap();
-    assert_eq!(left, 0);
-    assert_eq!(known(&site, system).await.terminals_ended, Some(2));
+    assert_eq!(site.setup.fake.tmux().sessions.len(), 0);
+    assert_eq!(left().await, 0);
     site.finish().await;
 }
 

@@ -533,9 +533,13 @@ impl MachineWork {
         let mut is_done = true;
         for terminal in there {
             job.act_now().await?;
-            auth::terminal::ended(&self.state().pool, job.system, terminal.id).await;
             match terminals::end(&agent, terminal.id).await {
-                Ok(_) => self.state().reports.closed(job.system, terminal.id),
+                Ok(_) => {
+                    // Not before: one that does not end goes on, and asks for access to AWS
+                    // with it every hour. If the answer is lost, the next look withdraws it.
+                    auth::terminal::ended(&self.state().pool, job.system, terminal.id).await;
+                    self.state().reports.closed(job.system, terminal.id);
+                }
                 Err(_) => is_done = false,
             }
             job.answered();

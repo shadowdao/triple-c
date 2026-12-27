@@ -117,6 +117,8 @@ pub struct Tmux {
     pub broken: Option<&'static str>,
     /// Commands with this word are run, but their answer makes no sense.
     pub lost: Option<&'static str>,
+    /// Commands with this word are not run, and get no answer that makes sense.
+    pub stuck: Option<&'static str>,
     /// Whether `/workspace` cannot be written.
     pub read_only: bool,
     /// The user ID that commands run with, if it is not the usual one.
@@ -582,9 +584,14 @@ async fn exec(
     if headers.get("x-triple-c-background").is_some() {
         fake.tmux().looks.1 += 1;
     }
-    let (output, code) = fake.run(&command, &env);
     let lost = fake.tmux().lost;
-    let is_lost = lost.is_some_and(|lost| command.iter().any(|word| word == lost));
+    let stuck = fake.tmux().stuck;
+    let has = |one: Option<&str>| one.is_some_and(|one| command.iter().any(|word| word == one));
+    let is_lost = has(lost) || has(stuck);
+    let (output, code) = match has(stuck) {
+        true => (String::new(), 0),
+        false => fake.run(&command, &env),
+    };
     fake.tmux().commands.push((user, command));
     fake.tmux().environments.push(env);
     let held = fake.tmux().held.take();
