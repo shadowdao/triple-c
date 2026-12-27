@@ -23,10 +23,12 @@ clean() {
 trap clean EXIT
 docker build -q --memory 2g -t "$NAME" updates/tests >/dev/null
 
-# All at the same time: they mostly wait.
+# All at the same time: they mostly wait. The workspace gets its /dev/null from Docker: in
+# a container on some runners nobody may make a device.
 apt_part() {
   tar -c updates/tests server/src/updates |
-    docker run --rm -i --init --name "$NAME-$1" --network none --memory 1g --pids-limit 500 "$NAME" \
+    docker run --rm -i --init --name "$NAME-$1" --network none --memory 1g --pids-limit 500 \
+      --device /dev/null:/ws/dev/null "$NAME" \
       sh -c 'mkdir /t && tar -x -C /t && exec python3 -I /t/updates/tests/test_apt.py --part "$@"' sh "$1" "$PARTS"
 }
 declare -A RUNS

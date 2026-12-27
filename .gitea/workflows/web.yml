@@ -330,6 +330,19 @@ jobs:
           sudo env NEEDRESTART_SUSPEND=1 NEEDRESTART_MODE=l DEBIAN_FRONTEND=noninteractive apt-get install -y \
             --no-upgrade python3 shellcheck systemd openssh-client tzdata
 
+      # Not every runner has it. The hash is that of Compose's own checksums.txt.
+      - name: Install Compose where there is none
+        run: |
+          if ! docker compose version; then
+            FILE=$(mktemp)
+            curl -fsSL --retry 3 -o "$FILE" \
+              https://github.com/docker/compose/releases/download/v5.8.1/docker-compose-linux-x86_64
+            echo "cf2713394ca63900da5d00e0be12045634cea93a504e1ab2f2ae24eed7f2d359  $FILE" | sha256sum -c -
+            sudo install -D -m 0755 "$FILE" /usr/local/lib/docker/cli-plugins/docker-compose
+            rm "$FILE"
+            docker compose version
+          fi
+
       - name: Test
         run: web/updater/tests/run.sh
 

@@ -166,10 +166,6 @@ class Test(unittest.TestCase):
         put("docker.io", "1")
         index()
         index("/ws")
-        os.makedirs("/ws/dev", exist_ok=True)
-        if not os.path.exists("/ws/dev/null"):
-            os.mknod("/ws/dev/null", 0o20666, os.makedev(1, 3))
-            os.chmod("/ws/dev/null", 0o666)
 
     def clean(self):
         subprocess.run(["pkill", "-9", "-f", "triple-c-update _"])  # this container's own
