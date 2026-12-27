@@ -1,6 +1,6 @@
 # Terraform provider for the Triple-C web service
 
-Manages teams, limits and shared backends of the [web service](../README.md) with Terraform or OpenTofu. It
+Manages teams, limits, shared backends and the rules for them of the [web service](../README.md) with Terraform or OpenTofu. It
 uses the service's public API with an API token, and nothing else.
 
 Who may sign in, and who is an admin, stays with the settings of the service. Groups stay with the sign-in
@@ -67,6 +67,11 @@ variable "litellm_key" {
   ephemeral = true # in no plan
 }
 
+variable "bedrock_key" {
+  type      = string # ACCESS_KEY_ID:SECRET_ACCESS_KEY
+  ephemeral = true
+}
+
 data "triplec_platforms" "all" {}
 
 locals {
@@ -115,6 +120,26 @@ resource "triplec_backend" "litellm" {
   small_model = "small"
   key         = var.litellm_key
   key_version = "1" # another one sends the key again
+}
+
+resource "triplec_backend" "bedrock" {
+  scope       = "global"
+  kind        = "bedrock"
+  name        = "Bedrock"
+  region      = "us-west-2"
+  model       = "us.anthropic.claude-opus-4-8"
+  role_arn    = "arn:aws:iam::123456789012:role/bedrock" # the key takes it on
+  key         = var.bedrock_key
+  key_version = "1"
+}
+
+# Nobody opens Claude Code with anything else. Without a rule nobody is limited.
+resource "triplec_backend_rule" "everybody" {
+  scope        = "everybody"
+  backends     = [triplec_backend.bedrock.id, triplec_backend.litellm.id]
+  own_backends = false
+  own_keys     = false
+  claude_login = false
 }
 ```
 
@@ -167,7 +192,8 @@ locals {
 | `triplec_default_limits` | the limits | `default` |
 | `triplec_group_limits` | `group`, the limits; optional `name` | the group |
 | `triplec_user_limits` | `user_id`, the limits | the user's ID |
-| `triplec_backend` | `scope` (`team` or `global`), `kind` (`ollama_cloud`, `ollama` or `compatible`), `name`, `model`; `team_id` for a team; `address` for all kinds but `ollama_cloud`; optional `small_model`, `key` with `key_version` | ID |
+| `triplec_backend` | `scope` (`team` or `global`), `kind` (`ollama_cloud`, `ollama`, `compatible` or `bedrock`), `name`, `model`; `team_id` for a team; `address` for `ollama` and `compatible`; `region` for `bedrock`; optional `small_model`, `key` with `key_version`, and for `bedrock` `role_arn` | ID |
+| `triplec_backend_rule` | `scope` (`everybody`, `group` or `user`), `backends`, `own_backends`, `own_keys`, `claude_login`; `group` or `user_id` as the scope says; optional `name` for a group | `everybody`, `group=` with the group, or `user=` with the ID |
 
 The limits are `max_systems`, `max_cores`, `max_memory_mib` and `max_data_gib`, which all have to be there, and `sizes`.
 **Without `sizes`, or with `null`, all sizes can be chosen; with `[]` none.** 0 is a limit like any other: nothing.
@@ -178,6 +204,15 @@ of the configuration. New limits of a group or user begin with
 [the number that held before](../README.md#what-each-user-may-have). It needs a service with migration 21 or later, the
 first with snapshots; without `max_snapshots`, the provider works with an older one too. There is no resource for a
 snapshot: `terraform destroy` would take away somebody's way back.
+
+**`bedrock`** needs a key, as `ACCESS_KEY_ID:SECRET_ACCESS_KEY` of an IAM user, a `role_arn`, or both. What that user and that
+role may do, and what it costs whom, is in the
+[service's README](../README.md#backends-ollama-litellm-and-amazon-bedrock). It needs a service with migration 22 or later.
+
+**`triplec_backend_rule`** says [what people may open Claude Code with](../README.md#only-these-backends): `backends` are the
+shared ones that may be used, `[]` for none, and the three others whether people may use backends, keys and a login at Claude
+of their own. It decides what Triple-C gives to terminals. It does not stop somebody from signing in to Claude in a shell: for
+that, limit the network of the systems. It needs a service with migration 28 or later.
 
 | Data source | What it has | Area |
 |---|---|---|
@@ -194,8 +229,8 @@ snapshot: `terraform destroy` would take away somebody's way back.
 - **The limits for everybody** are always there, so the first apply replaces them. The plan warns and says what they are. If
   somebody changes them between that plan and its apply, they are replaced all the same, and only the apply's warning has
   the values that are lost. To have such a change refused, import them first (`default`). Destroying leaves them as they are.
-- **A key** is sent when `key_version` changes, and only then. With another `kind` or `address` it has to be sent again, so
-  change `key_version` too. The service never tells what a key is: after any change of the backend on the page, the
+- **A key** is sent when `key_version` changes, and only then. With another `kind` or `address`, or if the
+  `region` goes from AWS to AWS GovCloud or back, it has to be sent again, so change `key_version` too. The service never tells what a key is: after any change of the backend on the page, the
   provider plans to send the key again. After an import it does so once.
 - Without `key` and `key_version`, a key that somebody entered on the page stays, and `has_key` says that there is one.
 - **Another `scope` or `team_id` replaces a backend.** The new one has another ID, so systems that had chosen the old one

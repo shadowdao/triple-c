@@ -243,19 +243,19 @@ type LimitValues struct {
 
 func (l LimitValues) Is(sent LimitValues) bool {
 	return l.MaxSystems == sent.MaxSystems && l.MaxCores == sent.MaxCores && l.MaxMemoryMiB == sent.MaxMemoryMiB &&
-		l.MaxDataGiB == sent.MaxDataGiB && SameSizes(l.Sizes, sent.Sizes) &&
+		l.MaxDataGiB == sent.MaxDataGiB && SameIDs(l.Sizes, sent.Sizes) &&
 		(sent.MaxSnapshots == nil || l.MaxSnapshots != nil && *l.MaxSnapshots == *sent.MaxSnapshots)
 }
 
-// SameSizes compares IDs as the service does: without order, and each once.
-func SameSizes(a, b []string) bool {
-	return (a == nil) == (b == nil) && slices.Equal(cleanSizes(a), cleanSizes(b))
+// SameIDs compares IDs as the service does: without order, and each once.
+func SameIDs(a, b []string) bool {
+	return (a == nil) == (b == nil) && slices.Equal(cleanIDs(a), cleanIDs(b))
 }
 
-func cleanSizes(sizes []string) []string {
-	clean := make([]string, 0, len(sizes))
-	for _, size := range sizes {
-		clean = append(clean, strings.ToLower(size))
+func cleanIDs(ids []string) []string {
+	clean := make([]string, 0, len(ids))
+	for _, id := range ids {
+		clean = append(clean, strings.ToLower(id))
 	}
 	slices.Sort(clean)
 	return slices.Compact(clean)
@@ -395,12 +395,30 @@ type Backend struct {
 	Address    *string `json:"address"`
 	Model      string  `json:"model"`
 	SmallModel *string `json:"small_model"`
-	HasKey     bool    `json:"has_key"`
-	Version    string  `json:"version"`
+	// Both only for Bedrock.
+	Region  *string `json:"region"`
+	RoleARN *string `json:"role_arn"`
+	HasKey  bool    `json:"has_key"`
+	Version string  `json:"version"`
 }
 
-// OllamaCloud is the kind that is always at the same address.
-const OllamaCloud = "ollama_cloud"
+const (
+	// OllamaCloud is the kind that is always at the same address.
+	OllamaCloud = "ollama_cloud"
+	// Bedrock is the kind whose address follows from its region.
+	Bedrock = "bedrock"
+)
+
+// HasAddress says whether a backend of this kind is given one. The service shows one for the others too.
+func HasAddress(kind string) bool { return kind != OllamaCloud && kind != Bedrock }
+
+// Partition is the separate part of AWS that a region is in. A key of one is for all regions of it, and for no other.
+func Partition(region string) string {
+	if strings.HasPrefix(region, "us-gov-") {
+		return "aws-us-gov"
+	}
+	return "aws"
+}
 
 // Key is what a change does to a backend's key. The zero value leaves it as it is.
 type Key struct {
@@ -421,8 +439,8 @@ func (b Backend) Is(sent Backend, key Key) bool {
 		clean := CleanAddress(*address)
 		address = &clean
 	}
-	isThere := b.Kind == OllamaCloud || same(b.Address, address)
-	return isThere && b.isAt(sent) && b.Kind == sent.Kind && b.Model == sent.Model &&
+	isThere := !HasAddress(b.Kind) || same(b.Address, address)
+	return isThere && same(b.Region, sent.Region) && same(b.RoleARN, sent.RoleARN) && b.isAt(sent) && b.Kind == sent.Kind && b.Model == sent.Model &&
 		same(b.SmallModel, sent.SmallModel) && (!key.IsSent || b.HasKey == key.IsSet())
 }
 
@@ -436,6 +454,10 @@ func (b Backend) body(key Key) map[string]any {
 	body := map[string]any{
 		"scope": b.Scope, "team_id": b.TeamID, "kind": b.Kind, "name": b.Name, "address": b.Address,
 		"model": b.Model, "small_model": b.SmallModel,
+	}
+	if b.Kind == Bedrock {
+		// Not for the others: a service from before Bedrock knows neither.
+		body["region"], body["role_arn"] = b.Region, b.RoleARN
 	}
 	if key.IsSent {
 		body["key"] = nil
@@ -485,6 +507,109 @@ func (c *Client) UpdateBackend(ctx context.Context, id string, backend Backend, 
 func (c *Client) DeleteBackend(ctx context.Context, id, version string) error {
 	path := "/api/backends/" + url.PathEscape(id)
 	return remove(ctx, c, path, Backends, version, c.backendState(ctx, id, Backend{}, Key{}))
+}
+
+// BackendRule is what somebody may open Claude Code with.
+type BackendRule struct {
+	// Both nil for the rule for everybody.
+	Group *string `json:"group,omitempty"`
+	User  *string `json:"user,omitempty"`
+	// What admins call the group.
+	Name *string `json:"name"`
+	// IDs of shared ones.
+	Backends    []string `json:"backends"`
+	OwnBackends bool     `json:"own_backends"`
+	OwnKeys     bool     `json:"own_keys"`
+	ClaudeLogin bool     `json:"claude_login"`
+	Version     string   `json:"version"`
+}
+
+func (r BackendRule) Is(sent BackendRule) bool {
+	return SameIDs(r.Backends, sent.Backends) && r.isBeside(sent)
+}
+
+// isBeside compares all but the backends.
+func (r BackendRule) isBeside(sent BackendRule) bool {
+	return same(r.Name, CleanLabel(sent.Name)) && r.OwnBackends == sent.OwnBackends && r.OwnKeys == sent.OwnKeys &&
+		r.ClaudeLogin == sent.ClaudeLogin
+}
+
+func (r BackendRule) isFor(whom BackendRule) bool {
+	isUser := r.User == nil && whom.User == nil || r.User != nil && whom.User != nil && strings.EqualFold(*r.User, *whom.User)
+	return same(r.Group, whom.Group) && isUser
+}
+
+func (r BackendRule) path() string {
+	switch {
+	case r.Group != nil:
+		return "/api/backend-rules?group=" + url.QueryEscape(*r.Group)
+	case r.User != nil:
+		return "/api/backend-rules?user=" + url.QueryEscape(*r.User)
+	}
+	return "/api/backend-rules?everybody"
+}
+
+var errNoRules = errors.New("Rules for backends need a service with migration 28 or later. This one is older: update it.")
+
+// BackendRule is the rule for whom `whom` is, or nil, and the version that is to be named where there is none.
+func (c *Client) BackendRule(ctx context.Context, whom BackendRule) (*BackendRule, string, error) {
+	var all struct {
+		Rules         []BackendRule `json:"rules"`
+		VersionOfNone string        `json:"version_of_none"`
+	}
+	err := c.get(ctx, "/api/backend-rules", Backends, patience, &all)
+	if hasStatus(err, http.StatusNotFound) {
+		err = errNoRules
+	}
+	return first(all.Rules, func(r BackendRule) bool { return r.isFor(whom) }), all.VersionOfNone, err
+}
+
+func (c *Client) ruleState(ctx context.Context, sent BackendRule) state[BackendRule] {
+	s := state[BackendRule]{
+		find: func() (*BackendRule, error) {
+			now, _, err := c.BackendRule(ctx, sent)
+			return now, err
+		},
+		version: func(r BackendRule) string { return r.Version },
+		is:      func(r BackendRule) bool { return r.Is(sent) },
+		isPlain: true,
+	}
+	if sent.User != nil {
+		s.notFound = errNoUser
+	}
+	return s
+}
+
+// SetBackendRule replaces the rule with the version that `rule` names, and answers the new one.
+func (c *Client) SetBackendRule(ctx context.Context, rule BackendRule) (string, error) {
+	body := rule
+	body.Group, body.User = nil, nil
+	return update(ctx, c, rule.path(), Backends, body, rule.Version, c.ruleState(ctx, rule))
+}
+
+func (c *Client) RemoveBackendRule(ctx context.Context, rule BackendRule) error {
+	return remove(ctx, c, rule.path(), Backends, rule.Version, c.ruleState(ctx, rule))
+}
+
+// WithoutRemoved is the version of the rule that is there now, if it is `was` but for backends that do not exist
+// any more: a backend that is removed leaves the rules, which gives them another version. If anything else is
+// different, it is the version of `was`.
+func (c *Client) WithoutRemoved(ctx context.Context, was BackendRule) (string, error) {
+	now, _, err := c.BackendRule(ctx, was)
+	if err != nil || now == nil || now.Version == was.Version || !now.isBeside(was) {
+		return was.Version, err
+	}
+	there, err := c.Backends(ctx)
+	if err != nil {
+		return was.Version, err
+	}
+	left := slices.DeleteFunc(slices.Clone(was.Backends), func(id string) bool {
+		return first(there, func(b Backend) bool { return strings.EqualFold(b.ID, id) }) == nil
+	})
+	if SameIDs(now.Backends, left) {
+		return now.Version, nil
+	}
+	return was.Version, nil
 }
 
 // SecretsOfTeam says how many a team has.

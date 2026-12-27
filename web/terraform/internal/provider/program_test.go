@@ -598,7 +598,8 @@ func TestAccTheExampleWorks(t *testing.T) {
 	example := strings.Replace(string(blocks[0][1]), "https://triple-c.example.com", serviceURL, 1)
 	groups := "locals {\n  developers = \"example-developers\"\n  leads      = \"example-leads\"\n}\n"
 	f := newFolder(t, example+groups, token)
-	f.env = append(f.env, "TF_VAR_litellm_key=not-a-real-key")
+	f.env = append(f.env, "TF_VAR_litellm_key=not-a-real-key",
+		"TF_VAR_bedrock_key=AKIAFAKEFAKE1234:madeup/secret+for+tests")
 	f.mustRun("fmt", "-check")
 	f.mustRun("apply", "-no-color", "-auto-approve")
 	f.isDone()

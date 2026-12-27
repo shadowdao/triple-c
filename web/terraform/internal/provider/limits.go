@@ -88,7 +88,7 @@ func (m limitsModel) values() service.LimitValues {
 		MaxCores:     m.MaxCores.ValueInt32(),
 		MaxMemoryMiB: m.MaxMemoryMiB.ValueInt32(),
 		MaxDataGiB:   m.MaxDataGiB.ValueInt32(),
-		Sizes:        sizesOf(m.Sizes),
+		Sizes:        idsOf(m.Sizes),
 		Version:      m.Version.ValueString(),
 	}
 	if !m.MaxSnapshots.IsUnknown() {
@@ -287,7 +287,7 @@ func (r *limitsResource) Read(ctx context.Context, req resource.ReadRequest, res
 	state.MaxSystems, state.MaxCores = types.Int32Value(now.MaxSystems), types.Int32Value(now.MaxCores)
 	state.MaxMemoryMiB, state.MaxDataGiB = types.Int32Value(now.MaxMemoryMiB), types.Int32Value(now.MaxDataGiB)
 	state.MaxSnapshots = types.Int32PointerValue(now.MaxSnapshots)
-	if !service.SameSizes(sizesOf(state.Sizes), now.Sizes) {
+	if !service.SameIDs(idsOf(state.Sizes), now.Sizes) {
 		state.Sizes = setOf(now.Sizes)
 	}
 	state.Version = types.StringValue(now.Version)

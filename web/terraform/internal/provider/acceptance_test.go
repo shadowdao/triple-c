@@ -404,6 +404,175 @@ func TestAccBackend(t *testing.T) {
 	)
 }
 
+func TestAccABackendOnBedrock(t *testing.T) {
+	const it = "triplec_backend.bedrock"
+	p := newPage(t)
+	// The secret is made up, and nothing here speaks to AWS.
+	const keyed = "key = \"AKIAFAKEFAKE1234:madeup/secret+for+tests\"\n  key_version = %q"
+	const role = "role_arn = \"arn:aws:iam::123456789012:role/bedrock\""
+	on := func(region, model, rest string) string {
+		return fmt.Sprintf("resource \"triplec_backend\" \"bedrock\" {\n  scope = \"global\"\n  kind = \"bedrock\"\n"+
+			"  name = \"On AWS\"\n  region = %q\n  model = %q\n  %s\n}\n", region, model, rest)
+	}
+	const west, central, gov = "us-west-2", "eu-central-1", "us-gov-west-1"
+	const opus, inEurope, inGov = "us.anthropic.claude-opus-4-8", "eu.anthropic.claude-opus-4-8", "us-gov.anthropic.claude-opus-4-8"
+	withKey := func(version string) string { return fmt.Sprintf(keyed, version) }
+	is := func(region string, role any) resource.TestCheckFunc {
+		return func(*terraform.State) error {
+			if b := p.named("/api/backends", "On AWS"); b["region"] != region || b["role_arn"] != role {
+				return fmt.Errorf("the service has %v", b)
+			}
+			return nil
+		}
+	}
+	const arn = "arn:aws:iam::123456789012:role/bedrock"
+	imported := resource.TestStep{ResourceName: it, ImportState: true, ImportStateVerify: true,
+		ImportStateVerifyIgnore: []string{"key_version"}}
+	updated := before(plancheck.ExpectResourceAction(it, plancheck.ResourceActionUpdate))
+	check(t,
+		resource.TestStep{Config: backend("bedrock", withKey("1")), ExpectError: pattern("bedrock needs a region")},
+		resource.TestStep{Config: backend("ollama", "address = \"http://a\"\n region = \"us-west-2\""),
+			ExpectError: pattern("the other kinds have none")},
+		resource.TestStep{Config: backend("ollama", "address = \"http://a\"\n "+role), ExpectError: pattern("Only bedrock has a role")},
+		resource.TestStep{Config: on(west, opus, "address = \"http://a\"\n "+role), ExpectError: pattern("follows from its region")},
+		resource.TestStep{Config: on(west, opus, ""), ExpectError: pattern("Amazon Bedrock needs a key or a role")},
+		// What only the service checks.
+		resource.TestStep{Config: on(gov, inGov, role), ExpectError: pattern("role_arn must be the ARN of a role")},
+		// A role alone has no key, neither in the plan nor afterwards.
+		resource.TestStep{
+			Config: on(west, opus, role), ConfigStateChecks: []statecheck.StateCheck{
+				has(it, "has_key", knownvalue.Bool(false)), has(it, "address", knownvalue.Null()),
+			}, Check: is(west, arn),
+		},
+		resource.TestStep{Config: on(west, opus, role), ConfigPlanChecks: before(plancheck.ExpectEmptyPlan())},
+		imported,
+		resource.TestStep{Config: on(west, opus, role+"\n "+withKey("1")), ConfigStateChecks: []statecheck.StateCheck{
+			has(it, "has_key", knownvalue.Bool(true)),
+		}, Check: is(west, arn)},
+		resource.TestStep{Config: on(west, opus, withKey("1")), ConfigPlanChecks: updated, Check: is(west, nil)},
+		resource.TestStep{Config: on(west, opus, withKey("1")), ConfigPlanChecks: before(plancheck.ExpectEmptyPlan())},
+		imported,
+		// A key is for all regions of AWS, and not for GovCloud.
+		resource.TestStep{Config: on(central, inEurope, withKey("1")), ConfigPlanChecks: updated, Check: is(central, nil)},
+		resource.TestStep{Config: on(gov, inGov, withKey("1")), ExpectError: pattern("change key_version")},
+		resource.TestStep{Config: on(gov, inGov, withKey("2")), ConfigPlanChecks: updated, Check: is(gov, nil)},
+		resource.TestStep{
+			PreConfig: func() {
+				p.do("DELETE", "/api/backends/"+p.named("/api/backends", "On AWS")["id"].(string), nil)
+			},
+			Config:           on(gov, inGov, withKey("2")),
+			ConfigPlanChecks: before(plancheck.ExpectResourceAction(it, plancheck.ResourceActionCreate)),
+		},
+	)
+	if left := p.named("/api/backends", "On AWS"); left != nil {
+		t.Error("it is still there", left)
+	}
+}
+
+func TestAccARuleForBackends(t *testing.T) {
+	acceptanceToken(t)
+	p := newPage(t)
+	user := addUser("ann-"+random(), "{}", false)
+	group := "a/b?c=d&e+f #%25 ü " + random()
+	escaped := strings.NewReplacer("%", "%25", "&", "%26", "+", "%2B", "#", "%23", " ", "+", "ü", "%C3%BC").Replace(group)
+	const it = "triplec_backend_rule.it"
+	of := func(whom, backends, more string) string {
+		return fmt.Sprintf(`
+			resource "triplec_backend" "house" {
+			  scope   = "global"
+			  kind    = "ollama"
+			  name    = "Of the rule"
+			  address = "http://ollama.example.com"
+			  model   = "m"
+			}
+			resource "triplec_backend_rule" "it" {
+			  %s
+			  backends     = [%s]
+			  own_backends = false
+			  own_keys     = %s
+			  claude_login = false
+			}
+			`, whom, backends, more)
+	}
+	const house = "triplec_backend.house.id"
+	updated := before(plancheck.ExpectResourceAction(it, plancheck.ResourceActionUpdate))
+	refused := func(whom, why string) resource.TestStep {
+		return resource.TestStep{Config: of(whom, "", "false"), ExpectError: pattern(why)}
+	}
+	for scope, one := range map[string]struct{ whom, path, id string }{
+		"everybody": {`scope = "everybody"`, "/api/backend-rules?everybody", "everybody"},
+		"group": {
+			fmt.Sprintf("scope = \"group\"\n group = %q\n name = \"  Developers \"", group), "/api/backend-rules?group=" + escaped,
+			"group=" + group,
+		},
+		"user": {
+			fmt.Sprintf("scope = \"user\"\n user_id = %q", strings.ToUpper(user)), "/api/backend-rules?user=" + user, "user=" + user,
+		},
+	} {
+		t.Run(scope, func(t *testing.T) {
+			theirs := fields{"backends": []string{}, "own_backends": true, "own_keys": true, "claude_login": true}
+			if scope == "group" {
+				theirs["name"] = nil
+			}
+			change := func() { p.do("PUT", one.path, theirs) }
+			// These are written in another way here than the service does.
+			imported := resource.TestStep{
+				ResourceName: it, ImportState: true, ImportStateId: one.id, ImportStateVerify: true,
+				ImportStateVerifyIdentifierAttribute: "version", ImportStateVerifyIgnore: []string{"name", "user_id"},
+			}
+			last := of(one.whom, house, "true")
+			check(t,
+				refused(`scope = "group"`, "needs a group"),
+				refused(`scope = "user"`, "needs a user_id"),
+				refused("scope = \"everybody\"\n group = \"g\"", "the others have none"),
+				refused("scope = \"everybody\"\n name = \"N\"", "Only a rule for a group has a name"),
+				resource.TestStep{Config: of(one.whom, `"00000000-0000-0000-0000-000000000000"`, "false"),
+					ExpectError: pattern("backends has one that does not exist")},
+				resource.TestStep{Config: of(one.whom, "", "false"), ConfigStateChecks: []statecheck.StateCheck{
+					has(it, "backends", knownvalue.SetSizeExact(0)),
+				}},
+				imported,
+				// Neither how an ID is written nor how often makes a difference.
+				resource.TestStep{Config: of(one.whom, "upper("+house+"), "+house, "true"), ConfigPlanChecks: updated},
+				resource.TestStep{Config: last},
+				resource.TestStep{Config: last, ConfigPlanChecks: before(plancheck.ExpectEmptyPlan())},
+				imported,
+				// The backend is replaced: the old one has left the rule before the new one gets into it.
+				resource.TestStep{Config: strings.Replace(last, `scope   = "global"`,
+					"scope = \"team\"\n team_id = triplec_team.it.id", 1) + team(`"Of the rule"`, `"of-the-rule"`, ""),
+					ConfigPlanChecks: updated},
+				resource.TestStep{Config: last},
+				resource.TestStep{PreConfig: change, Config: last, ConfigPlanChecks: updated},
+				resource.TestStep{
+					Config: of(one.whom, "", "true"), ConfigPlanChecks: before(meanwhile(change)),
+					ExpectError: pattern("It was changed or deleted on the page or by somebody else since Terraform looked"),
+				},
+				resource.TestStep{Config: last},
+				resource.TestStep{
+					PreConfig: func() { p.do("DELETE", one.path, nil) }, Config: last,
+					ConfigPlanChecks: before(plancheck.ExpectResourceAction(it, plancheck.ResourceActionCreate)),
+				},
+				resource.TestStep{Config: "locals {}"},
+				// One that is there and unknown to Terraform is not replaced, also if it comes late.
+				resource.TestStep{
+					Config: last, ConfigPlanChecks: before(meanwhile(change)), ExpectError: pattern("It is there already"),
+				},
+			)
+			p.do("DELETE", one.path, nil)
+		})
+	}
+	if left := p.do("GET", "/api/backend-rules", nil)["rules"].([]any); len(left) != 0 {
+		t.Error("there are still rules", left)
+	}
+	// A group that turns out to be none must not become everybody.
+	unknown := "resource \"terraform_data\" \"n\" {}\n" + of("scope = \"group\"\n group = terraform_data.n.id == \"\" ? \"g\" : null", "", "false")
+	check(t, resource.TestStep{Config: unknown, ExpectError: pattern("A rule with the scope group needs a group")})
+	check(t, resource.TestStep{
+		Config:      of(`scope = "user"`+"\n user_id = \"00000000-0000-0000-0000-000000000000\"", "", "false"),
+		ExpectError: pattern("There is no user with this ID"),
+	})
+}
+
 func TestAccABackendOfATeam(t *testing.T) {
 	configuration := func(scope string) string {
 		return team(`"Backed"`, `"backed"`, "") + fmt.Sprintf(`
