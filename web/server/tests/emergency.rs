@@ -226,7 +226,7 @@ async fn one_that_is_off_is_done_when_it_starts() {
     assert_eq!(does(&site, Does::Stop, system).await, done());
     declares(&site, None).await;
     begins(&site).await;
-    let _doors = Doors::of(&site);
+    let doors = Doors::of(&site);
     let all = admins(&site).await;
     assert_eq!(all["open"][0]["counts"], json!({ "off": 1 }));
     // Nobody starts it.
@@ -234,8 +234,11 @@ async fn one_that_is_off_is_done_when_it_starts() {
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(!site.proxmox.is_running(FIRST));
     worker.stop().await;
+    // Or its update may begin while it is still started.
+    drop(doors);
     assert_eq!(does(&site, Does::Start, system).await, done());
     until_shut(&site, system, EMERGENCY).await;
+    let _doors = Doors::of(&site);
     let worker = site.worker();
     until_shut(&site, system, None).await;
     worker.stop().await;
@@ -408,26 +411,41 @@ async fn only_those_that_were_named_are_concerned() {
     site.finish().await;
 }
 
+/// Whether the system asked for new lists, and did not take what was downloaded before.
+fn has_asked_anew(site: &Site) -> bool {
+    let kit = &site.setup.fake.tmux().kit;
+    let mut asked = kit.asked.iter();
+    asked.any(|call| call.len() == 3 && call[0] == "prepare")
+}
+
 /// "Update now" during the notice, and nobody has to wait later.
 #[tokio::test]
 async fn whoever_updates_in_time_is_done() {
     let (site, system) = site().await;
     declares(&site, None).await;
     assert_eq!(updated(&site, system).await, done());
-    // It did not take what was downloaded before.
-    let has_asked = |site: &Site| {
-        let kit = &site.setup.fake.tmux().kit;
-        kit.asked
-            .iter()
-            .any(|call| call.len() == 3 && call[0] == "prepare")
-    };
-    assert!(has_asked(&site));
+    assert!(has_asked_anew(&site));
     assert_eq!(anns(&site).await[0]["systems"][0]["state"], "done");
     begins(&site).await;
     door::once(site.state()).await.unwrap();
     assert_eq!(site.state().hub.shut(system), None);
     assert_eq!(tries(&site, system).await, 0);
     assert_eq!(anns(&site).await, json!([]));
+    site.finish().await;
+}
+
+/// Its new disk comes from the old template.
+#[tokio::test]
+async fn one_that_was_done_and_is_rebuilt_is_to_do_again() {
+    let (site, system) = site().await;
+    declares(&site, None).await;
+    assert_eq!(updated(&site, system).await, done());
+    let state = async || anns(&site).await[0]["systems"][0]["state"].clone();
+    assert_eq!(state().await, "done");
+    let reply = common::rebuild::ask(&site, system).await;
+    assert_eq!(reply.status, StatusCode::ACCEPTED, "{}", reply.text());
+    assert_eq!(common::snapshots::to_the_end(&site, system).await, done());
+    assert_eq!(state().await, "waits");
     site.finish().await;
 }
 
@@ -449,6 +467,7 @@ async fn all_is_downloaded_during_the_notice() {
     look::once(site.state()).await.unwrap();
     let after = known(&site, system).await.facts.unwrap().prepared_at;
     assert!(after > before, "{before:?} {after:?}");
+    assert!(has_asked_anew(&site));
     assert_eq!(site.state().hub.shut(system), None);
     assert_eq!(site.setup.fake.tmux().kit.installed, 0);
     assert_eq!(look::due(site.state()).await.unwrap().len(), 0);

@@ -883,14 +883,25 @@ async fn a_pause_outlives_other_failures_and_ends_with_an_update_that_works() {
         (now.failure, now.paused_by, now.paused_at),
         (Some(Failure::NoNetwork), Some(Failure::Failed), paused_at)
     );
-    a_night_passes(&site).await;
-    assert_eq!(begun(&site).await, []);
-
-    {
+    // Then it is cut off, and the repair too, for which all terminals ended.
+    let again = |site: &Site| {
         let mut tmux = site.setup.fake.tmux();
         tmux.kit.prepare_failed = None;
         tmux.kit.run = None;
-    }
+    };
+    again(&site);
+    let cut_off: &[Stage] = &[Stage::Installing, Stage::Ended("cut_off", None)];
+    plays(&site, &[cut_off, cut_off]);
+    failed(updated(&site, system).await);
+    let now = known(&site, system).await;
+    assert_eq!(
+        (now.failure, now.paused_by, now.paused_at),
+        (Some(Failure::CutOff), Some(Failure::Failed), paused_at)
+    );
+    a_night_passes(&site).await;
+    assert_eq!(begun(&site).await, []);
+
+    again(&site);
     plays(&site, &[]);
     assert_eq!(updated(&site, system).await, done());
     let now = known(&site, system).await;
@@ -898,6 +909,23 @@ async fn a_pause_outlives_other_failures_and_ends_with_an_update_that_works() {
         (now.failure, now.paused_by, now.paused_at),
         (None, None, None)
     );
+    site.finish().await;
+}
+
+/// Somebody has installed it by hand, perhaps.
+#[tokio::test]
+async fn a_look_that_finds_nothing_left_ends_a_pause() {
+    let (site, system) = tonight().await;
+    plays(&site, &[&[Stage::Ended("failed", None)]]);
+    assert_eq!(begun(&site).await.len(), 1);
+    failed(to_the_end(&site, system).await);
+    assert!(known(&site, system).await.paused_at.is_some());
+    site.setup.fake.tmux().kit.waits(0);
+    let long_ago = "UPDATE system_updates SET checked_at = now() - interval '2 days'";
+    run(&site, long_ago).await;
+    look::once(site.state()).await.unwrap();
+    let now = known(&site, system).await;
+    assert_eq!((now.paused_by, now.paused_at), (None, None));
     site.finish().await;
 }
 
