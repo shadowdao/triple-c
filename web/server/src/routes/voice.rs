@@ -305,9 +305,7 @@ async fn check_voice(state: &AppState, user: Uuid, chosen: &ServiceVoice) -> Res
     let open = counts::usable(&state.pool, &rule, chosen.service).await?;
     let open = open.ok_or_else(wrong)?;
     let voices = &state.voices;
-    let is_there = voices
-        .has(&open, &state.sealer, user, &chosen.voice)
-        .await?;
+    let is_there = voices.has(&open, &state.sealer, &chosen.voice).await?;
     is_there
         .map_err(in_trouble)?
         .then_some(())

@@ -1764,6 +1764,25 @@ fn where_nothing_may_be_read_aloud_no_answer_is_kept() {
     assert_eq!(std::fs::read_to_string(&elsewhere).unwrap(), "mine");
 }
 
+/// While the database is away nobody loses an answer, and none is kept that was not.
+#[test]
+fn what_is_not_known_changes_nothing() {
+    for (messages, reading, expected) in [
+        (Some(true), Some(true), Some(look::Kept::Answer)),
+        (Some(true), Some(false), Some(look::Kept::Beginning)),
+        (Some(false), Some(true), Some(look::Kept::Nothing)),
+        (Some(false), None, Some(look::Kept::Nothing)),
+        (Some(true), None, None),
+        (None, Some(true), None),
+        (None, None, None),
+    ] {
+        assert!(
+            kept(messages, reading) == expected,
+            "{messages:?} {reading:?}"
+        );
+    }
+}
+
 #[test]
 fn off_leaves_no_answer() {
     if !Path::new("/usr/bin/jq").exists() {

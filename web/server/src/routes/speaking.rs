@@ -88,7 +88,7 @@ pub async fn sound(
         Ok(sound) => sound,
         Err(trouble) => {
             state.voices.note(begun.open.service.kind, trouble);
-            if trouble.is_refusal() {
+            if trouble.made_nothing() {
                 begun.give_back().await?;
             }
             return Err(in_trouble(trouble));
@@ -142,7 +142,7 @@ pub async fn voices(
     let open = counts::usable(&state.pool, &rule, id).await?;
     let open = open.ok_or(ApiError::NotFound)?;
     state.activity_limit.speak(user.id, Instant::now())?;
-    let list = state.voices.voices(&open, &state.sealer, user.id).await?;
+    let list = state.voices.voices(&open, &state.sealer).await?;
     Ok(Json(json!(*list.map_err(in_trouble)?)))
 }
 
@@ -190,7 +190,7 @@ pub async fn try_out(
         return Ok(not_told(&open.service.telling()));
     }
     let voices = &state.voices;
-    let has = voices.has(&open, &state.sealer, user.id, &wanted.voice);
+    let has = voices.has(&open, &state.sealer, &wanted.voice);
     if !has.await?.map_err(in_trouble)? {
         return Err(ApiError::Invalid("there is no such voice".into()));
     }

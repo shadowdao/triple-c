@@ -2,6 +2,7 @@
 //! (`/docs/api-reference/text-to-speech/stream` and `/docs/api-reference/voices/search`). It
 //! takes only what those pages have, and says so when it is asked what it was sent.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -43,6 +44,8 @@ pub struct Spoken {
 pub enum Act {
     Speak,
     Refuse(u16),
+    /// Closes the connection once it has been asked.
+    HangUp,
     /// Says that it is something else than sound.
     Html,
     /// Sends the caller to its other host.
@@ -71,6 +74,10 @@ pub struct ElevenLabs {
     /// Whether it goes on after the first piece of sound, and whether it answers at all.
     pub goes_on: watch::Sender<bool>,
     pub answers: watch::Sender<bool>,
+    /// Whether connections are dropped before anything can be sent.
+    pub is_away: Arc<AtomicBool>,
+    /// What it answers instead of its list.
+    pub refuses_list: Arc<Mutex<Option<u16>>>,
     address: std::net::SocketAddr,
     ca: String,
 }
@@ -119,19 +126,23 @@ impl ElevenLabs {
             "total_count": 3,
         })));
         let (goes_on, answers) = (watch::Sender::new(true), watch::Sender::new(true));
+        let is_away = Arc::new(AtomicBool::new(false));
+        let refuses_list = Arc::new(Mutex::new(None));
         let all = (inside.clone(), act.clone(), voices.clone());
+        let no_list = refuses_list.clone();
         let holds = (goes_on.subscribe(), answers.subscribe());
         https.serve(
             {
-                let inside = inside.clone();
+                let (inside, is_away) = (inside.clone(), is_away.clone());
                 move || {
                     inside.lock().unwrap().connections += 1;
-                    false
+                    is_away.load(Ordering::SeqCst)
                 }
             },
             move |request| {
                 let (inside, act, voices) = all.clone();
                 let (goes_on, mut answers) = holds.clone();
+                let no_list = no_list.clone();
                 async move {
                     let (head, body) = request.into_parts();
                     let text = |name: &str| {
@@ -149,6 +160,9 @@ impl ElevenLabs {
                     if !HOSTS.contains(&host.as_str()) {
                         return wrong(format!("host {host}"));
                     }
+                    if path == "/v2/voices" {
+                        inside.lock().unwrap().lists += 1;
+                    }
                     answers.wait_for(|does| *does).await.unwrap();
                     if text("xi-api-key") != KEY {
                         let said = r#"{"detail":{"status":"invalid_api_key"}}"#;
@@ -158,7 +172,9 @@ impl ElevenLabs {
                         if query != "page_size=100&include_total_count=false" {
                             return wrong(query);
                         }
-                        inside.lock().unwrap().lists += 1;
+                        if let Some(status) = *no_list.lock().unwrap() {
+                            return Ok(answer(status, "application/json", Body::from("{}")));
+                        }
                         let list = voices.lock().unwrap().to_string();
                         return Ok(answer(200, "application/json", Body::from(list)));
                     }
@@ -190,6 +206,9 @@ impl ElevenLabs {
                         model: of("model_id"),
                     });
                     let act = *act.lock().unwrap();
+                    if act == Act::HangUp {
+                        return Err(std::io::Error::other("it hangs up"));
+                    }
                     Ok(match act {
                         // It quotes what it was sent.
                         Act::Refuse(status) => answer(status, "application/json", Body::from(body)),
@@ -210,6 +229,8 @@ impl ElevenLabs {
             voices,
             goes_on,
             answers,
+            is_away,
+            refuses_list,
             address,
             ca,
         }

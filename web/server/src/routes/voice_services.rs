@@ -93,7 +93,23 @@ pub async fn create(
     )
     .await?;
     tx.commit().await.context(context)?;
+    learn(&state, service.id).await;
     Ok((StatusCode::CREATED, Json(shown(&service))))
+}
+
+/// Asks a service that is new, or another one now, for its voices, so that nobody who has
+/// something read waits for them.
+async fn learn(state: &AppState, id: Uuid) {
+    state.voices.forget(id);
+    let open = services::open(&state.pool, id).await;
+    let asked = open.and_then(|open| match open {
+        Some(open) => state.voices.learn(open, &state.sealer),
+        None => Ok(()),
+    });
+    // The change is saved. It is asked again by whoever needs it.
+    if let Err(error) = asked {
+        tracing::warn!("cannot ask a voice service for its voices: {error:#}");
+    }
 }
 
 pub async fn update(
@@ -118,6 +134,7 @@ pub async fn update(
     let detail = json!({ "old": old.fields(), "new": fields, "key_changed": new.key.is_some() });
     activity::record(&mut tx, entry(admin, "update_voice_service", &old, detail)).await?;
     tx.commit().await.context(context)?;
+    learn(&state, id).await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -139,6 +156,7 @@ pub async fn delete(
     let detail = json!(old.fields());
     activity::record(&mut tx, entry(admin, "delete_voice_service", &old, detail)).await?;
     tx.commit().await.context(context)?;
+    state.voices.forget(id);
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -181,7 +199,7 @@ pub async fn test(
     let open = services::open(&state.pool, id).await?;
     let open = open.ok_or(ApiError::NotFound)?;
     let kind = open.service.kind;
-    let list = state.voices.voices(&open, &state.sealer, admin.id).await?;
+    let list = state.voices.voices(&open, &state.sealer).await?;
     let list = match list {
         Ok(list) => list,
         Err(trouble) => return Ok(Json(json!({ "voices": null, "trouble": trouble.as_str() }))),

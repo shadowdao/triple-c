@@ -25,6 +25,7 @@ use crate::readings::What;
 use crate::reports::{self, Seen};
 use crate::systems::{self, SystemId};
 use crate::voice::services::Telling;
+use crate::voice::speak::Trouble;
 use crate::voice::{self, counts, ServiceVoice};
 use crate::{settings, speech, AppState};
 
@@ -51,37 +52,40 @@ pub(super) async fn may_read(state: &AppState, user: Uuid) -> Result<(), ApiErro
 
 /// Whose voice reads something to a person.
 enum Mouth {
-    /// The device's. With whether the one that they have chosen is not to be had.
-    Device(bool),
+    /// The device's.
+    Device,
+    /// The device's too, since the one that they have chosen is not there any more.
+    Gone,
+    /// And since a voice service, which has this name, does not even give its list.
+    Trouble(Trouble, String),
     Service(ServiceVoice, String),
     /// They have to be told first where their text goes.
     Untold(Telling),
 }
 
-/// Nobody is asked anything for this, and nothing is counted yet.
+/// The person is asked nothing for this, and nothing is counted yet. It takes two seconds at
+/// most: the device can read, and somebody waits for that.
 async fn mouth(state: &AppState, user: Uuid, on_device: bool) -> Result<Mouth, ApiError> {
     let chosen = voice::speak(&state.pool, user).await?.service;
     let Some(chosen) = chosen.filter(|_| !on_device) else {
-        return Ok(Mouth::Device(false));
+        return Ok(Mouth::Device);
     };
     let rule = voice::rule_of(&state.pool, user).await?;
     let open = counts::usable(&state.pool, &rule, chosen.service).await?;
     let Some(open) = open else {
-        return Ok(Mouth::Device(true));
+        return Ok(Mouth::Gone);
     };
     let told = counts::confirmed(&state.pool, user).await?;
     if !told.contains(&open.service.told) {
         return Ok(Mouth::Untold(open.service.telling()));
     }
-    // It was in the list when it was chosen, and may have gone with an account. If the list
-    // cannot be had, the service will say itself what is wrong.
+    // It was in the list when it was chosen, and may have gone with an account.
     let voices = &state.voices;
-    let has = voices
-        .has(&open, &state.sealer, user, &chosen.voice)
-        .await?;
+    let has = voices.has_soon(&open, &state.sealer, &chosen.voice).await?;
     Ok(match has {
-        Ok(false) => Mouth::Device(true),
-        _ => Mouth::Service(chosen, open.service.name),
+        Ok(true) => Mouth::Service(chosen, open.service.name),
+        Ok(false) => Mouth::Gone,
+        Err(trouble) => Mouth::Trouble(trouble, open.service.name),
     })
 }
 
@@ -107,6 +111,12 @@ pub(super) fn of_service(
         })),
         None => reading(pieces, None),
     }
+}
+
+/// What the device reads because `service` does not, and why.
+fn in_its_place(texts: &[String], trouble: Trouble, service: &str) -> Json<Value> {
+    let instead = trouble.as_str();
+    Json(json!({ "texts": texts, "why": null, "instead": instead, "service": service }))
 }
 
 /// How a page wants to have something read.
@@ -160,7 +170,8 @@ pub async fn answer(
             let what = What::Answer(Some(system));
             of_service(&state, user.id, what, voice, &name, &texts)
         }
-        Mouth::Device(true) => Json(json!({ "texts": texts, "why": null, "instead": "gone" })),
+        Mouth::Gone => Json(json!({ "texts": texts, "why": null, "instead": "gone" })),
+        Mouth::Trouble(trouble, name) => in_its_place(&texts, trouble, &name),
         _ => reading(&texts, None),
     })
 }
@@ -244,6 +255,7 @@ pub async fn announce(
         Mouth::Service(voice, name) => {
             of_service(&state, user.id, What::News, voice, &name, &texts)
         }
+        Mouth::Trouble(trouble, name) => in_its_place(&texts, trouble, &name),
         _ => reading(&texts, None),
     })
 }

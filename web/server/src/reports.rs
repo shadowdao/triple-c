@@ -1055,6 +1055,17 @@ pub async fn run(state: AppState, stopping: CancellationToken) {
     }
 }
 
+/// What a system is to keep, by whether messages are shown and may be read aloud. `None`,
+/// which is as before, if one of them is not known: the database is away.
+fn kept(messages: Option<bool>, reading: Option<bool>) -> Option<look::Kept> {
+    match (messages, reading) {
+        (Some(false), _) => Some(look::Kept::Nothing),
+        (Some(true), Some(true)) => Some(look::Kept::Answer),
+        (Some(true), Some(false)) => Some(look::Kept::Beginning),
+        _ => None,
+    }
+}
+
 /// What it brought, and how long the system took for that: not the database, which
 /// would make all of them slow at once.
 async fn look_at(state: AppState, one: Connected) -> (Result<(Look, bool), AgentError>, Duration) {
@@ -1067,12 +1078,7 @@ async fn look_at(state: AppState, one: Connected) -> (Result<(Look, bool), Agent
     };
     let messages = showing().await;
     let rule = voice::rule_of(&state.pool, one.owner).await.ok();
-    let kept = match (messages, rule) {
-        (Some(false), _) => Some(look::Kept::Nothing),
-        (Some(true), Some(rule)) if rule.reading => Some(look::Kept::Answer),
-        (Some(true), Some(_)) => Some(look::Kept::Beginning),
-        _ => None,
-    };
+    let kept = kept(messages, rule.map(|rule| rule.reading));
     let hung = state.reports.hung(one.system);
     let (began, asked) = (Instant::now(), Utc::now());
     let look = look::take(&agent, kept, &hung);

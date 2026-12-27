@@ -1555,8 +1555,8 @@ server of its maker speaks. The service cannot find that out. You can: look whic
 take away its network and press **Try it**. A voice that is silent then needs a server. One that speaks may still use one when there is a network.
 
 **What is left out of an answer:** blocks of code and tables, which are only named; of an address all but the host; and **what may be a secret**. That is a word
-that looks like a key, and a whole sentence that speaks of a password, a token or the like and may have it in it, in English, German and some other languages. In doubt
-it is not read, so some harmless sentences are missing: they are on the screen. **No filter finds everything**: a password that is an ordinary word, in a sentence that does not say what it is, is read. The page
+that looks like a key, and **every sentence that names a password, a token, a login or the like, with the one after it**, in English, German and some other languages. In doubt
+it is not read, so harmless sentences are missing too, more of them where you work on such things. The voice says that something was left out, and it is on the screen. **No filter finds everything**: a password that is an ordinary word, in a sentence that does not say what it is, is read. The page
 says so before somebody uses a voice service.
 
 The answer comes from the system when somebody asks for it: a hook writes up to 15,000 characters of it into the system's memory, beside
@@ -1586,8 +1586,9 @@ Then people choose a voice under **Reading aloud**.
   ElevenLabs may keep it. **It keeps nothing** is an agreement that it has with some customers only (*zero retention*): with others it refuses then.
 - **The regions** EU, India and Singapore are for its Enterprise customers. A key of one is not good in another.
 - **Whoever may use a voice service may use all voices of its account**, also cloned ones, but no others: only what is in its list, which has the first 100 and is asked for once an hour.
+  If there is no list within two seconds, a voice of the device reads, and the service is asked again after a minute.
 - **The limit** is 100,000 characters a month for each person at first, about 1,000 characters for a minute of speech. With the price of Flash of December 2026, $0.04 for 1,000 characters,
-  that is $4; look at [the prices](https://elevenlabs.io/pricing/api) of your plan. A month is one of UTC. Each piece of up to 900 characters is counted before it is asked for. It is given back only if ElevenLabs says clearly that it refuses. If somebody stops it, it breaks off, or no answer comes, it counts: it may have been made, and be paid for.
+  that is $4; look at [the prices](https://elevenlabs.io/pricing/api) of your plan. A month is one of UTC. Each piece of up to 900 characters is counted before it is asked for. It is given back only if ElevenLabs cannot be reached, or says clearly that it refuses. If somebody stops it, it breaks off, or no answer comes, it counts: it may have been made, and be paid for.
   When they are used up, the device goes on. Admins see how much each person has used this month, and never what. Earlier months are not kept.
 - **Whoever is root in a system can have words of their own spoken**, by writing them where the answer is. The limit is for that too: with `0` there is none.
 - If somebody is in several groups that have a rule, the strictest counts, of each part for itself: voices off wins, the services that all of them have, and the smallest number.

@@ -813,6 +813,7 @@ with_voices! {
     a_voice_service_is_added_tried_and_removed: &["This"];
     voice_services_are_allowed_and_limited: &[];
     a_voice_that_is_gone_says_so: &[];
+    a_voice_service_that_gives_no_list_is_replaced_by_the_device: &[];
     a_question_is_not_answered_by_a_press_for_something_else: &[];
     sound_that_did_not_arrive_is_asked_for_once_more: &["First", "Second", "Third"];
     // The second is asked for while the first begins.

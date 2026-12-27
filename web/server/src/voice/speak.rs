@@ -13,7 +13,7 @@ use bytes::Bytes;
 use futures_util::stream::{self, Stream};
 use reqwest::{header, redirect, Certificate, StatusCode};
 use serde::{Deserialize, Serialize};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio::time::{timeout_at, Instant};
 use url::Url;
 use uuid::Uuid;
@@ -23,8 +23,6 @@ use super::services::{Kind, Open};
 use crate::crypto::Sealer;
 use crate::memory::{Minutely, NoPlace, Places, Taken, MOST_SOUND, MOST_SPEAKING};
 
-/// How long a list of voices is good.
-const LIST: Duration = Duration::from_secs(60 * 60);
 /// The most of an answer that is read, where it is no sound.
 const MOST_ANSWER: usize = MOST_SOUND;
 /// How many voices are asked for: the most that ElevenLabs gives at once.
@@ -44,6 +42,12 @@ pub struct SpeakTiming {
     pub first: Duration,
     /// How long a piece of sound may take in all, also to a browser that reads slowly.
     pub whole: Duration,
+    /// How long a list of voices is good. An older one is used until there is a new one.
+    pub list: Duration,
+    /// How long a reading waits for a list, if none is known.
+    pub wait: Duration,
+    /// How long nobody waits again after a service gave none.
+    pub pause: Duration,
 }
 
 impl Default for SpeakTiming {
@@ -52,6 +56,9 @@ impl Default for SpeakTiming {
             queue: Duration::from_secs(10),
             first: Duration::from_secs(15),
             whole: Duration::from_secs(60),
+            list: Duration::from_secs(60 * 60),
+            wait: Duration::from_secs(2),
+            pause: Duration::from_secs(60),
         }
     }
 }
@@ -65,7 +72,10 @@ pub struct Elsewhere {
 /// Why there is no sound, or no list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Trouble {
+    /// There was no connection, so it was asked nothing.
     NotReached,
+    /// The connection broke before it answered.
+    CutOff,
     /// The key is not good, or may not do this.
     KeyRefused,
     /// The account may not use this voice or model.
@@ -79,20 +89,21 @@ pub enum Trouble {
 }
 
 impl Trouble {
-    /// Whether it said clearly that it does not do it. Of all else nobody knows whether it
-    /// was made, and is paid for.
-    pub fn is_refusal(self) -> bool {
+    /// Whether it was asked nothing, or said clearly that it does not do it. Of all else
+    /// nobody knows whether it was made, and is paid for.
+    pub fn made_nothing(self) -> bool {
         match self {
+            Trouble::NotReached => true,
             Trouble::KeyRefused | Trouble::NotAllowed | Trouble::Busy => true,
             Trouble::Refused(status) => (400..500).contains(&status),
-            Trouble::NotReached | Trouble::TooSlow | Trouble::Broken => false,
+            Trouble::CutOff | Trouble::TooSlow | Trouble::Broken => false,
         }
     }
 
     /// By which a page chooses its words.
     pub fn as_str(self) -> &'static str {
         match self {
-            Trouble::NotReached => "not_reached",
+            Trouble::NotReached | Trouble::CutOff => "not_reached",
             Trouble::KeyRefused => "key_refused",
             Trouble::NotAllowed => "not_allowed",
             Trouble::Busy => "busy",
@@ -118,8 +129,20 @@ pub struct List {
     pub has_more: bool,
 }
 
-/// The version of a service, when it was asked, and what it said.
-type Known = (i32, Instant, Arc<List>);
+impl List {
+    fn has(&self, voice: &str) -> bool {
+        self.voices.iter().any(|one| one.id == voice)
+    }
+}
+
+/// What is known of the voices of one version of a service.
+#[derive(Default)]
+struct Known {
+    list: Option<(Instant, Arc<List>)>,
+    /// Why there was none, the last time.
+    failed: Option<(Instant, Trouble)>,
+    is_asked: bool,
+}
 
 /// The way to all voice services.
 pub struct Clients {
@@ -127,7 +150,9 @@ pub struct Clients {
     pub(crate) timing: SpeakTiming,
     places: Places,
     /// By service and its version.
-    lists: Mutex<HashMap<Uuid, Known>>,
+    lists: Mutex<HashMap<(Uuid, i32), Known>>,
+    /// Told whenever a service was asked for its list.
+    news: watch::Sender<()>,
     troubles: Minutely,
 }
 
@@ -159,11 +184,12 @@ impl Clients {
             timing,
             places: Places::new(MOST_SPEAKING, 1),
             lists: Mutex::default(),
+            news: watch::Sender::default(),
             troubles: Minutely::default(),
         })
     }
 
-    /// Leave for `user` to have one piece spoken, or to ask for a list, until it is dropped.
+    /// Leave for `user` to have one piece spoken, until it is dropped.
     pub(crate) async fn place(&self, user: Uuid) -> Result<Taken, NoPlace> {
         let end = Instant::now() + self.timing.queue;
         self.places.of(user).wait_until(end).await
@@ -257,7 +283,10 @@ impl Clients {
         let answer = timeout_at(end, request.header("xi-api-key", key).send()).await;
         let answer = answer.map_err(|_| Trouble::TooSlow)?;
         // Its error has the address in it, and with that the voice.
-        let answer = answer.map_err(|_| Trouble::NotReached)?;
+        let answer = answer.map_err(|error| match error.is_connect() {
+            true => Trouble::NotReached,
+            false => Trouble::CutOff,
+        })?;
         match answer.status() {
             StatusCode::OK => Ok(answer),
             StatusCode::UNAUTHORIZED => Err(Trouble::KeyRefused),
@@ -267,50 +296,136 @@ impl Clients {
         }
     }
 
+    fn known<T>(&self, open: &Open, does: impl FnOnce(&mut Known) -> T) -> T {
+        let mut lists = self.lists.lock().unwrap_or_else(PoisonError::into_inner);
+        let of = (open.service.id, open.service.version);
+        does(lists.entry(of).or_default())
+    }
+
+    /// What was known of a service that was changed or deleted.
+    pub(crate) fn forget(&self, service: Uuid) {
+        let mut lists = self.lists.lock().unwrap_or_else(PoisonError::into_inner);
+        lists.retain(|(id, _), _| *id != service);
+    }
+
+    /// Asks a service for its voices, unless that is under way, and waits for nothing.
+    pub(crate) fn learn(self: &Arc<Self>, open: Open, sealer: &Sealer) -> Result<()> {
+        let key = open.key(sealer)?;
+        if self.known(&open, |known| std::mem::replace(&mut known.is_asked, true)) {
+            return Ok(());
+        }
+        let clients = self.clone();
+        tokio::spawn(async move {
+            // For itself: whoever waits for it can have something read meanwhile.
+            let found = match clients.place(open.service.id).await {
+                Ok(_place) => clients.list(&open, &key).await,
+                Err(_) => Err(Trouble::Busy),
+            };
+            if let Err(trouble) = found {
+                clients.note(open.service.kind, trouble);
+            }
+            let now = Instant::now();
+            clients.known(&open, |known| {
+                known.is_asked = false;
+                match found {
+                    Ok(list) => (known.list, known.failed) = (Some((now, Arc::new(list))), None),
+                    Err(trouble) => known.failed = Some((now, trouble)),
+                }
+            });
+            clients.news.send_replace(());
+        });
+        Ok(())
+    }
+
     /// The voices that the account of a service has. They are asked for once in an hour, and
     /// again after the service was changed.
     pub(crate) async fn voices(
-        &self,
+        self: &Arc<Self>,
         open: &Open,
         sealer: &Sealer,
-        user: Uuid,
     ) -> Result<Result<Arc<List>, Trouble>> {
-        let (id, version) = (open.service.id, open.service.version);
-        let known = || {
-            let mut lists = self.lists.lock().unwrap_or_else(PoisonError::into_inner);
-            lists.retain(|_, (_, at, _)| at.elapsed() < LIST);
-            let found = lists.get(&id).filter(|(of, ..)| *of == version);
-            found.map(|(_, _, list)| list.clone())
+        let began = Instant::now();
+        // It gives up by itself before that.
+        let end = began + self.timing.queue + self.timing.first + Duration::from_secs(1);
+        let fresh = |known: &Known| {
+            let list = known.list.as_ref();
+            let list = list.filter(|(at, _)| *at >= began || at.elapsed() < self.timing.list);
+            let failed = known.failed.filter(|(at, _)| *at >= began);
+            list.map(|(_, list)| Ok(list.clone()))
+                .or(failed.map(|(_, trouble)| Err(trouble)))
         };
-        if let Some(list) = known() {
-            return Ok(Ok(list));
-        }
-        let Ok(_place) = self.place(user).await else {
-            return Ok(Err(Trouble::Busy));
+        self.wait_for(open, sealer, end, fresh).await
+    }
+
+    /// The same for a reading, which must not wait long: an old list is good enough, and a
+    /// service that gave none is not asked again at once.
+    async fn voices_soon(
+        self: &Arc<Self>,
+        open: &Open,
+        sealer: &Sealer,
+    ) -> Result<Result<Arc<List>, Trouble>> {
+        let timing = self.timing;
+        let end = Instant::now() + timing.wait;
+        let recent = |known: &Known| known.failed.filter(|(at, _)| at.elapsed() < timing.pause);
+        let any = |known: &Known| match &known.list {
+            Some((_, list)) => Some(Ok(list.clone())),
+            None => recent(known).map(|(_, trouble)| Err(trouble)),
         };
-        let key = open.key(sealer)?;
-        let list = match self.list(open, &key).await {
-            Ok(list) => Arc::new(list),
-            Err(trouble) => {
-                self.note(open.service.kind, trouble);
-                return Ok(Err(trouble));
+        let found = self.wait_for(open, sealer, end, any).await?;
+        let is_old = self.known(open, |known| {
+            if found == Err(Trouble::TooSlow) && known.list.is_none() && recent(known).is_none() {
+                known.failed = Some((Instant::now(), Trouble::TooSlow));
             }
-        };
-        let mut lists = self.lists.lock().unwrap_or_else(PoisonError::into_inner);
-        lists.insert(id, (version, Instant::now(), list.clone()));
-        Ok(Ok(list))
+            let is_old = |(at, _): &(Instant, _)| at.elapsed() >= timing.list;
+            known.list.as_ref().is_some_and(is_old) && recent(known).is_none()
+        });
+        if is_old {
+            self.learn(open.clone(), sealer)?;
+        }
+        Ok(found)
+    }
+
+    /// Has a service asked, until `look` finds something or it is `end`.
+    async fn wait_for(
+        self: &Arc<Self>,
+        open: &Open,
+        sealer: &Sealer,
+        end: Instant,
+        look: impl Fn(&Known) -> Option<Result<Arc<List>, Trouble>>,
+    ) -> Result<Result<Arc<List>, Trouble>> {
+        // First, or what comes between looking and waiting would be missed.
+        let mut news = self.news.subscribe();
+        loop {
+            if let Some(found) = self.known(open, |known| look(known)) {
+                return Ok(found);
+            }
+            self.learn(open.clone(), sealer)?;
+            if !matches!(timeout_at(end, news.changed()).await, Ok(Ok(()))) {
+                return Ok(Err(Trouble::TooSlow));
+            }
+        }
     }
 
     /// Whether a service has this voice: people may use those that it lists, and no others.
     pub(crate) async fn has(
-        &self,
+        self: &Arc<Self>,
         open: &Open,
         sealer: &Sealer,
-        user: Uuid,
         voice: &str,
     ) -> Result<Result<bool, Trouble>> {
-        let list = self.voices(open, sealer, user).await?;
-        Ok(list.map(|list| list.voices.iter().any(|one| one.id == voice)))
+        let list = self.voices(open, sealer).await?;
+        Ok(list.map(|list| list.has(voice)))
+    }
+
+    /// The same for a reading: see [`Clients::voices_soon`].
+    pub(crate) async fn has_soon(
+        self: &Arc<Self>,
+        open: &Open,
+        sealer: &Sealer,
+        voice: &str,
+    ) -> Result<Result<bool, Trouble>> {
+        let list = self.voices_soon(open, sealer).await?;
+        Ok(list.map(|list| list.has(voice)))
     }
 
     async fn list(&self, open: &Open, key: &str) -> Result<List, Trouble> {

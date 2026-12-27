@@ -446,7 +446,10 @@ async function readFound(mine, get, begins) {
     tellAloud(WHY_NOTHING.get(found.why) ?? WHY_NOTHING.get("none"));
     return null;
   }
-  if (found.instead) tellAloud("The voice that you have chosen is not there any more. A voice of this device reads.");
+  if (found.instead) {
+    const why = found.instead === "gone" ? "The voice that you have chosen is not there any more." : whyNoSound({ code: found.instead }, found.service);
+    tellAloud(`${why} A voice of this device reads.`);
+  }
   for (;;) {
     const what = found;
     const how = await speakNow(mine, (voice) => sayFound(what, voice, mine, begins), true);
@@ -679,6 +682,12 @@ function hearOfAgents(found) {
   sayNews();
 }
 
+// Why the device says announcements.
+function tellOnce(why) {
+  if (!toldInstead.has(why)) tellAloud(`${why} A voice of this device says this.`);
+  toldInstead.add(why);
+}
+
 // Says what waits, unless something is being said: then it comes after that. The service
 // makes the sentences, and leaves out what is over by then or before somebody's eyes.
 async function sayNews() {
@@ -699,15 +708,14 @@ async function sayNews() {
         return "stopped";
       }
       if (answer.id || answer.texts.length > 0) become("news");
+      if (answer.instead) tellOnce(whyNoSound({ code: answer.instead }, answer.service));
       const how = await sayFound(answer, voice, mine);
       if (!how.trouble) return how;
       if (how.trouble.status === 403) throw how.trouble;
       // Nobody is asked anything by an announcement. The device says it.
       const rest = await askForTexts(answer, how.at);
       if (mine !== turn || !rest) return "stopped";
-      const why = whyNoSound(how.trouble, answer.service);
-      if (!toldInstead.has(why)) tellAloud(`${why} A voice of this device says this.`);
-      toldInstead.add(why);
+      tellOnce(whyNoSound(how.trouble, answer.service));
       return sayAll(rest.texts, voice, mine);
     });
   } catch (error) {

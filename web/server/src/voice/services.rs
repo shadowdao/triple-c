@@ -131,7 +131,7 @@ pub struct Telling {
 }
 
 /// One with its key, to ask it for something. It has no `Debug`.
-#[derive(sqlx::FromRow)]
+#[derive(Clone, sqlx::FromRow)]
 pub struct Open {
     #[sqlx(flatten)]
     pub service: Service,

@@ -1,8 +1,13 @@
 //! What a voice service reads, and its key, are nowhere but on their way. In a test binary
 //! of its own with one test: the log belongs to the whole process.
 
+use std::time::Duration;
+
+use axum::body::Body;
 use axum::http::{Method, StatusCode};
+use http_body_util::BodyExt;
 use serde_json::{json, Value};
+use tower::ServiceExt;
 use tracing::Level;
 use triple_c_web::readings::What;
 use triple_c_web::voice::speak::SpeakTiming;
@@ -12,6 +17,7 @@ mod common;
 
 use common::elevenlabs::{Act, ElevenLabs, ANNA, KEY};
 use common::log::Log;
+use common::machine::until;
 use common::{add_user, Client};
 
 const WORD: &str = "Zaunkoenig";
@@ -27,7 +33,11 @@ async fn what_is_read_is_nowhere() {
     let pool = common::test_db().await;
     let eleven = ElevenLabs::start().await;
     let mut state = common::state(pool.clone());
-    state.voices = eleven.clients(SpeakTiming::default());
+    let timing = SpeakTiming {
+        whole: Duration::from_secs(3),
+        ..SpeakTiming::default()
+    };
+    state.voices = eleven.clients(timing);
     let router = triple_c_web::routes::router(state.clone());
     let ann = add_user(&pool, "ann", true, &[]).await;
     let page = Client::signed_in(&router, &pool, ann).await;
@@ -49,6 +59,18 @@ async fn what_is_read_is_nowhere() {
         service: service["id"].as_str().unwrap().parse().unwrap(),
         voice: ANNA.into(),
     };
+    // The first trouble is a listener who takes nothing. Its time is over then.
+    eleven.does(Act::Endless);
+    let kept = &state.kept_readings;
+    let text = format!("The bird is a {WORD}.");
+    let id = kept.add(ann, What::Answer(None), voice.clone(), &[text]);
+    let path = format!("/api/voice/readings/{}/0", id.unwrap());
+    let request = page.request(Method::POST, &path).body(Body::empty());
+    let sound = router.clone().oneshot(request.unwrap()).await.unwrap();
+    assert_eq!(sound.status(), StatusCode::OK);
+    until(|| eleven.left() == 1).await;
+    assert!(sound.into_body().collect().await.is_err());
+
     for (act, expected) in [
         (Act::Speak, StatusCode::OK),
         // All of these quote what they were sent.
@@ -67,12 +89,13 @@ async fn what_is_read_is_nowhere() {
         let said = String::from_utf8_lossy(&reply.body).into_owned();
         assert!(!said.contains(WORD) && !said.contains(KEY));
     }
-    assert_eq!(eleven.spoken().len(), 5);
+    assert_eq!(eleven.spoken().len(), 6);
 
     let log = log.take();
     assert!(log.contains("TRACE"));
     let said = log.matches("did not do its part").count();
     assert_eq!(said, 1, "once in a minute is enough: {log}");
+    assert!(log.contains("did not do its part: TooSlow"), "{log}");
     let bytes = format!("{:?}", &WORD.as_bytes()[..5]);
     for secret in [WORD, KEY, bytes.trim_matches(['[', ']'])] {
         assert!(!log.contains(secret), "{secret} in {log}");

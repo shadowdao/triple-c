@@ -347,6 +347,18 @@ async fn a_voice_service_says_announcements_once_somebody_has_agreed() {
     let sound = world.ann.send(Method::POST, &path, None).await;
     assert_eq!(sound.status, StatusCode::OK);
     assert_eq!(eleven.texts(), ["tests 0, on box: done."]);
+    // Nor does an announcement get lost if the voice service gives nothing.
+    *eleven.refuses_list.lock().unwrap() = Some(500);
+    let id = made["id"].as_str().unwrap();
+    let renamed = json!({ "kind": "elevenlabs", "name": "Broken", "region": "global",
+                          "model": "any", "no_logging": false });
+    let path = format!("/api/admin/voice/services/{id}");
+    let renamed = root.send(Method::PUT, &path, Some(renamed)).await;
+    assert_eq!(renamed.status, StatusCode::NO_CONTENT);
+    let mut instead = texts.clone();
+    instead["instead"] = "refused".into();
+    instead["service"] = "Broken".into();
+    assert_eq!(world.announces(world.desk, &of).await.json(), instead);
     // Also here the device can do it instead.
     let body = json!({ "device": world.desk, "on_device": true, "of": [
         { "system": of[0]["system"], "terminal": of[0]["terminal"], "change": of[0]["change"] },

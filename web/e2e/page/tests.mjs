@@ -10432,6 +10432,11 @@ const TESTS = {
     await isSpoken(page, "This is how it sounds when something is read aloud.");
     await saidAloud(page, "“Office” is busy. A voice of this device says this.");
     check((await question(page).count()) === 0, "it asks somebody who may not be there");
+    // Or when it was not to be had from the first.
+    way.announce = { status: 200, body: { texts: ["talk: done."], why: null, instead: "slow", service: "Office" } };
+    await becomes(way, page, agent("talk", "done", { change: 4 }));
+    await isSpoken(page, "This is how it sounds when something is read aloud.", "talk: done.");
+    await saidAloud(page, "“Office” does not answer. A voice of this device says this.");
   },
 
   async a_voice_that_is_gone_says_so(world) {
@@ -10445,6 +10450,18 @@ const TESTS = {
     const about = await open("#aloud");
     await reads(partOf(about, "Voice"), "The voice that you have chosen is not there now.");
     check((await optionsOf(listOf(about, "Voice"))).length === 3, "there are other voices");
+  },
+
+  async a_voice_service_that_gives_no_list_is_replaced_by_the_device(world) {
+    const { way } = world;
+    const { page } = await atAnAnswer(world, { isHeld: true });
+    await usesOffice(world);
+    const instead = { texts: ["In its place."], why: null, instead: "slow", service: "Office" };
+    way.meddle = ({ method, path }) => (method === "POST" && path.endsWith("/reading") ? { status: 200, body: instead } : undefined);
+    await button(page, "Read the last answer").click();
+    await isSpoken(page, "In its place.");
+    await saidAloud(page, "“Office” does not answer. A voice of this device reads.");
+    check((await question(page).count()) === 0, "it asks as well");
   },
 
   async a_voice_service_is_added_tried_and_removed(world) {

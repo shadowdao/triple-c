@@ -1,7 +1,8 @@
 //! Reading aloud with voices of a voice service, which is not a real one: what it is given
 //! and what not, who may have it, and how much.
 
-use std::time::Duration;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
 
 use axum::body::Body;
 use axum::http::{Method, StatusCode};
@@ -565,11 +566,22 @@ async fn a_refusal_is_given_back_and_a_cut_is_not() {
         assert_eq!(world.eleven.spoken().len(), before + 1, "{act:?}");
         assert_eq!(world.used().await, 0, "{act:?}");
     }
+    // Nor could it be asked at all.
+    world.eleven.does(Act::Speak);
+    let id = world.reading(1).await;
+    let before = world.eleven.spoken().len();
+    world.eleven.is_away.store(true, Ordering::SeqCst);
+    let reply = world.piece(&id, 0).await;
+    assert_eq!(trouble(&reply), (502, "not_reached".into()));
+    assert_eq!(world.eleven.spoken().len(), before);
+    assert_eq!(world.used().await, 0);
+    world.eleven.is_away.store(false, Ordering::SeqCst);
     // It may have been made, and be paid for.
     let mut counted = 0;
     for (act, expected) in [
         (Act::Refuse(500), "refused"),
         (Act::Html, "broken"),
+        (Act::HangUp, "not_reached"),
         // It is not followed: that would take the key elsewhere.
         (Act::Redirect, "refused"),
     ] {
@@ -788,7 +800,157 @@ async fn the_list_of_voices_is_asked_for_once() {
         .send(Method::PUT, &change, Some(office("Office", "global")))
         .await;
     assert_eq!(world.ann.get(&path).await.json(), expected);
+    // With the wrong key too.
+    assert_eq!(world.eleven.lists(), 3);
+    world.finish().await;
+}
+
+impl World {
+    /// The same service with another name, whose list is asked for anew.
+    async fn renamed(&self, name: &str) {
+        let path = format!("{SERVICES}/{}", self.service);
+        let changed = Some(without_key(office(name, "global")));
+        let changed = self.admin.send(Method::PUT, &path, changed).await;
+        assert_eq!(changed.status, StatusCode::NO_CONTENT, "{}", changed.text());
+    }
+
+    /// Whose voice reads: that of the service, or the device's and why.
+    async fn reader(&self) -> String {
+        let read = self.reads(json!({})).await;
+        match read["id"].is_string() {
+            true => "service".into(),
+            false => {
+                assert_eq!(read["texts"], json!([format!("{MARKER}.")]), "{read}");
+                let part = |name: &str| read[name].as_str().unwrap_or_default().to_owned();
+                format!("{} {}", part("service"), part("instead"))
+            }
+        }
+    }
+
+    async fn is_read_by(&self, wanted: &str) {
+        let end = Instant::now() + Duration::from_secs(20);
+        loop {
+            let reader = self.reader().await;
+            if reader == wanted {
+                return;
+            }
+            assert!(Instant::now() < end, "{reader}, and not {wanted}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+}
+
+/// Nobody who has something read waits for that.
+#[tokio::test]
+async fn the_list_is_asked_for_when_a_service_is_set_up() {
+    let world = World::new().await;
+    until(|| world.eleven.lists() == 1).await;
+    let more = Some(office("Another", "global"));
+    world.admin.send(Method::POST, SERVICES, more).await;
+    until(|| world.eleven.lists() == 2).await;
+    world.renamed("The first").await;
+    until(|| world.eleven.lists() == 3).await;
+    world.finish().await;
+}
+
+#[tokio::test]
+async fn a_service_that_is_silent_costs_a_reading_a_moment_and_only_once() {
+    let timing = SpeakTiming {
+        first: Duration::from_secs(40),
+        wait: Duration::from_secs(5),
+        ..SpeakTiming::default()
+    };
+    // What is waited for a list by default is much less than a page waits.
+    assert_eq!(SpeakTiming::default().wait, Duration::from_secs(2));
+    let world = World::timed(timing).await;
+    world.confirms().await;
+    world.answers(MARKER);
+    world.eleven.answers.send_replace(false);
+    world.renamed("Silent").await;
+    let began = Instant::now();
+    assert_eq!(world.reader().await, "Silent slow");
+    let took = began.elapsed();
+    assert!((5..20).contains(&took.as_secs()), "{took:?}");
+    // It is known now, also for the next.
+    let began = Instant::now();
+    for _ in 0..3 {
+        assert_eq!(world.reader().await, "Silent slow");
+    }
+    let took = began.elapsed();
+    assert!(took.as_secs() < 4, "{took:?}");
     assert_eq!(world.eleven.lists(), 2);
+    // As soon as it answers, it reads.
+    world.eleven.answers.send_replace(true);
+    world.is_read_by("service").await;
+    assert_eq!(world.eleven.spoken(), []);
+    world.finish().await;
+}
+
+#[tokio::test]
+async fn a_service_that_gave_no_list_is_left_alone_for_a_while() {
+    for (pause, is_asked_again) in [(Duration::from_secs(600), false), (Duration::ZERO, true)] {
+        let timing = SpeakTiming {
+            pause,
+            wait: Duration::from_secs(10),
+            ..SpeakTiming::default()
+        };
+        let world = World::timed(timing).await;
+        world.confirms().await;
+        world.answers(MARKER);
+        *world.eleven.refuses_list.lock().unwrap() = Some(403);
+        world.renamed("Strict").await;
+        until(|| world.eleven.lists() == 2).await;
+        if is_asked_again {
+            // Its answer is not remembered, so each asks.
+            for _ in 0..3 {
+                world.reader().await;
+            }
+            until(|| world.eleven.lists() > 3).await;
+            *world.eleven.refuses_list.lock().unwrap() = None;
+            world.is_read_by("service").await;
+        } else {
+            // No voice was named: it is the key that may not do this.
+            for _ in 0..3 {
+                assert_eq!(world.reader().await, "Strict key_refused");
+            }
+            assert_eq!(world.eleven.lists(), 2);
+            // Whoever looks at the voices asks all the same, and that is good for all.
+            *world.eleven.refuses_list.lock().unwrap() = None;
+            let path = format!("/api/voice/services/{}/voices", world.service);
+            assert_eq!(world.ann.get(&path).await.status, StatusCode::OK);
+            assert_eq!(world.reader().await, "service");
+        }
+        world.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn an_old_list_is_good_enough_until_there_is_a_new_one() {
+    let timing = SpeakTiming {
+        list: Duration::ZERO,
+        ..SpeakTiming::default()
+    };
+    assert_eq!(SpeakTiming::default().list, Duration::from_secs(3600));
+    let world = World::timed(timing).await;
+    world.confirms().await;
+    world.answers(MARKER);
+    let path = format!("/api/voice/services/{}/voices", world.service);
+    let before = world.eleven.lists();
+    for _ in 0..2 {
+        assert_eq!(world.ann.get(&path).await.status, StatusCode::OK);
+    }
+    assert_eq!(world.eleven.lists(), before + 2);
+    // A reading asks for another one, and does not wait for it.
+    world.eleven.voices.lock().unwrap()["voices"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|one| one["voice_id"] != ANNA);
+    world.eleven.answers.send_replace(false);
+    assert_eq!(world.reader().await, "service");
+    assert_eq!(world.reader().await, "service");
+    until(|| world.eleven.lists() == before + 3).await;
+    world.eleven.answers.send_replace(true);
+    world.is_read_by(" gone").await;
     world.finish().await;
 }
 
