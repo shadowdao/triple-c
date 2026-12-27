@@ -23,8 +23,7 @@ on:
       - "container/entrypoint-lib.sh"
       - "container/triple-c-tmux.conf"
       - ".gitea/workflows/web.yml"
-      # web/release tests what these three do with our releases.
-      - ".gitea/workflows/web-release.yml"
+      # web/release tests what these two do with our releases.
       - ".gitea/workflows/cleanup-releases.yml"
       - ".gitea/workflows/backfill-releases.yml"
   workflow_dispatch:
@@ -47,7 +46,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Install system dependencies
         run: |
@@ -251,7 +250,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Install system dependencies
         run: |
@@ -295,7 +294,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       # Nothing that is there already is touched: some runners are the machine.
       - name: Install what the tests need
@@ -319,7 +318,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Install what the tests need
         run: |
@@ -334,7 +333,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       # The runners are shared: the names are unique to this run,
       # and the last step removes the image and the builder. The build cache is

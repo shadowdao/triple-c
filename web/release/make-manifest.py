@@ -1,41 +1,43 @@
 #!/usr/bin/python3 -I
-"""Makes `release.json`, which says what belongs to a release of the web service. The
-maintainer signs it, and the updater on each server installs only what it says.
+"""Makes what the maintainer signs. The updater on each server installs only what it says.
 
-  make-manifest.py --version 1.2.3 --image NAME@sha256:… --postgres NAME@sha256:…
-      --from 1.0.0 --notes https://… [--critical] [--by-hand]
+  make-manifest.py --version 1.2.3 --commit … --image NAME@sha256:… --from 1.0.0
+      --notes https://… [--critical] [--by-hand]
   make-manifest.py --read FILE VERSION      shows one, if it is one for this version
+  make-manifest.py --newest VERSION         says that this is the newest one, for 90 days
 
 --from is the oldest version that can be updated to it. With --by-hand somebody has to do
-something first, so it is only announced. The highest migration is found here.
+something first, so it is only announced, and so is each later one until that is done.
 """
 
 import argparse
+import datetime
 import json
 import re
 import sys
 from pathlib import Path
 
-MIGRATIONS = Path(__file__).resolve().parent.parent / "server/migrations"
 # A release that an older updater does not understand gets a higher one.
 UPDATER = 1
 VERSION = r"(0|[1-9][0-9]{0,5})(\.(0|[1-9][0-9]{0,5})){2}"
 # No tag: it could name something else tomorrow.
 IMAGE = r"[a-z0-9][a-z0-9.-]*(:[0-9]{1,5})?(/[a-z0-9][a-z0-9._-]*)*@sha256:[0-9a-f]{64}"
-NOTES = r"https://[A-Za-z0-9._:/~-]{1,200}"
+COMMIT = r"[0-9a-f]{40}"
+# How long nobody has to renew it. Each release does.
+DAYS = 90
+NOTES = r"(https://|http://127\.0\.0\.1:)[A-Za-z0-9._:/~-]{1,200}"
 FIELDS = {
     "format": lambda value: value == 1,
     "version": lambda value: fits(VERSION, value),
+    "commit": lambda value: fits(COMMIT, value),
     "image": lambda value: fits(IMAGE, value),
-    "postgres": lambda value: fits(IMAGE, value),
-    "migration": lambda value: 1 <= value <= 9999,
     "from": lambda value: fits(VERSION, value),
     "updater": lambda value: 1 <= value <= 9999,
     "critical": lambda value: True,
     "by_hand": lambda value: True,
     "notes": lambda value: fits(NOTES, value),
 }
-TYPES = {"format": int, "migration": int, "updater": int, "critical": bool, "by_hand": bool}
+TYPES = {"format": int, "updater": int, "critical": bool, "by_hand": bool}
 
 
 def fits(pattern, value):
@@ -76,17 +78,26 @@ def read(path, version):
         print(f"  {name:10} {value}")
 
 
+def newest(version):
+    if not fits(VERSION, version):
+        sys.exit("A version is three numbers, like 1.2.3.")
+    today = datetime.datetime.now(datetime.timezone.utc).date()
+    until = today + datetime.timedelta(days=DAYS)
+    print(text_of({"format": 1, "newest": version, "signed": str(today), "until": str(until)}), end="")
+
+
 def main():
+    if sys.argv[1:2] == ["--newest"] and len(sys.argv) == 3:
+        return newest(sys.argv[2])
     if sys.argv[1:2] == ["--read"] and len(sys.argv) == 4:
         return read(*sys.argv[2:])
     options = argparse.ArgumentParser(allow_abbrev=False)
-    for name in ("version", "image", "postgres", "from", "notes"):
+    for name in ("version", "commit", "image", "from", "notes"):
         options.add_argument("--" + name, required=True)
     options.add_argument("--critical", action="store_true")
     options.add_argument("--by-hand", action="store_true")
     given = vars(options.parse_args())
-    highest = max(int(path.name.split("_")[0]) for path in MIGRATIONS.glob("*.sql"))
-    given |= {"format": 1, "updater": UPDATER, "migration": highest}
+    given |= {"format": 1, "updater": UPDATER}
     print(text_of(checked({name: given[name] for name in FIELDS})), end="")
 
 

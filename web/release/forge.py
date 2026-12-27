@@ -1,10 +1,9 @@
 #!/usr/bin/python3 -I
 """Asks the forge about releases of the web service, and makes them.
 
-  forge.py check VERSION COMMIT         whether there may be one
-  forge.py draft VERSION COMMIT FILE    makes a draft with FILE as release.json
-  forge.py fetch VERSION FILE           gets release.json out of the draft
-  forge.py publish VERSION FILE         adds FILE.sig, then publishes the draft
+  forge.py check VERSION COMMIT           whether there may be one
+  forge.py publish VERSION COMMIT DIR     makes it, with the files in DIR
+  forge.py renew VERSION FILE             exchanges what says that it is the newest one
 
 TCW_FORGE is the address of the repository's API, https://…/api/v1/repos/OWNER/NAME, and
 TCW_FORGE_TOKEN a token that may write releases.
@@ -31,7 +30,6 @@ PAUSE = float(os.environ.get("TCW_FORGE_PAUSE", "5"))
 TRIES = 4
 PAGE = 50
 MOST = 1 << 20
-FILE = "release.json"
 
 
 class NoAnswer(Exception):
@@ -118,15 +116,21 @@ def of(version):
     return found[0] if found else None
 
 
+def not_after(version, is_there=False):
+    """Ends it if there is a release that is higher, or this one if it is not to be there."""
+    for one in all_of("/releases"):
+        tag = re.fullmatch(r"web-v([0-9]+\.[0-9]+\.[0-9]+)", one["tag_name"])
+        if not tag or one["draft"]:
+            continue
+        if number(tag.group(1)) > number(version) or (tag.group(1) == version and not is_there):
+            sys.exit(f"There is a release {tag.group()} already, and {version} is not higher.")
+
+
 def check(version, commit):
     said = re.search(r'^version = "(.*)"$', (ROOT / "web/server/Cargo.toml").read_text(), re.M).group(1)
     if said != version:
         sys.exit(f"web/server/Cargo.toml says {said}, not {version}.")
-    for one in all_of("/releases"):
-        tag = re.fullmatch(r"web-v([0-9]+\.[0-9]+\.[0-9]+)", one["tag_name"])
-        if tag and number(tag.group(1)) >= number(version):
-            kind = "a draft" if one["draft"] else "a release"
-            sys.exit(f"There is {kind} {tag.group()} already, and {version} is not higher.")
+    not_after(version)
     # It runs for pull requests, so on `main` somebody starts it by hand before a release.
     jobs = re.findall(r"^  (\w+):\n    runs-on", (ROOT / ".gitea/workflows/web.yml").read_text(), re.M)
     last = {}
@@ -170,61 +174,58 @@ def get(asset):
     return send("GET", address)[0]
 
 
-def draft(version, commit, file):
-    content = Path(file).read_bytes()
-    if of(version):
-        sys.exit(f"There is a web-v{version} already. Nothing was changed.")
+def publish(version, commit, directory):
+    files = {path.name: path.read_bytes() for path in sorted(Path(directory).iterdir())}
     new = {
         "tag_name": f"web-v{version}", "target_commitish": commit, "name": f"Triple-C Web {version}",
         "body": "", "draft": True, "prerelease": False,
     }  # fmt: skip
+    # There may be a draft of a try that was cut off. It gets what is right now.
+    release = of(version)
     for _ in range(TRIES):
+        if release:
+            break
         try:
             tell("POST", "/releases", new)
         except NoAnswer:
             time.sleep(PAUSE)
         # Also if the answer was lost: it may be there.
-        if release := of(version):
-            break
-    else:
+        release = of(version)
+    if not release:
         raise NoAnswer("the forge makes no draft")
-    with_file(release, FILE, content)
-    print(f"There is a draft web-v{version}. It is published by web/release/sign.sh.")
-
-
-def our_draft(version):
-    release = of(version)
-    if release is None:
-        sys.exit(f"There is no draft web-v{version}.")
     if not release["draft"]:
         sys.exit(f"web-v{version} is published already.")
-    return release
-
-
-def content_of(release):
-    files = [one for one in release["assets"] if one["name"] == FILE]
-    if len(files) != 1:
-        sys.exit(f"The draft has no {FILE}. Remove the draft and start again.")
-    return again(lambda: get(files[0]))
-
-
-def fetch(version, file):
-    Path(file).write_bytes(content_of(our_draft(version)))
-
-
-def publish(version, file):
-    release = our_draft(version)
-    with_file(release, FILE + ".sig", Path(file + ".sig").read_bytes())
-    if content_of(our_draft(version)) != Path(file).read_bytes():
-        sys.exit(f"{FILE} was changed after it was signed. Nothing was published.")
-    done, _ = again(lambda: tell("PATCH", f"/releases/{release['id']}", {"draft": False}))
+    for name, content in files.items():
+        with_file(release, name, content)
+    where = f"/releases/{release['id']}"
+    there = again(lambda: tell("GET", where))[0]["assets"]
+    for one in there:
+        if one["name"] not in files:
+            again(lambda one=one: send("DELETE", f"{FORGE}{where}/assets/{one['id']}"))
+        elif again(lambda one=one: get(one)) != files[one["name"]]:
+            sys.exit(f"The forge has changed {one['name']}. Nothing was published.")
+    done, _ = again(lambda: tell("PATCH", where, new | {"draft": False}))
     if done.get("draft") is not False:
         sys.exit("The forge did not publish it.")
     print(f"web-v{version} is published.")
 
 
+def renew(version, file):
+    release = of(version)
+    if release is None or release["draft"]:
+        sys.exit(f"There is no release web-v{version}.")
+    not_after(version, is_there=True)
+    path = Path(file)
+    # The new one first, so there is one at any time.
+    with_file(release, path.name, path.read_bytes())
+    for one in release["assets"]:
+        if one["name"].startswith("newest-") and one["name"] != path.name:
+            again(lambda one=one: send("DELETE", f"{FORGE}/releases/{release['id']}/assets/{one['id']}"))
+    print(f"web-v{version} is the newest one, for 90 days from now on.")
+
+
 def main():
-    verbs = {"check": (check, 2), "draft": (draft, 3), "fetch": (fetch, 2), "publish": (publish, 2)}
+    verbs = {"check": (check, 2), "publish": (publish, 3), "renew": (renew, 2)}
     verb, arguments = sys.argv[1:2], sys.argv[2:]
     if not verb or verb[0] not in verbs or len(arguments) != verbs[verb[0]][1]:
         sys.exit(__doc__)
