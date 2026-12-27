@@ -63,7 +63,7 @@ All three know [about 99 languages](https://huggingface.co/openai/whisper-large-
 
 **The recording is passed on and not collected.** Today a body is read as a whole, at most 1 MiB for each user. Two minutes are 3.8 MB, and `memory.rs` has less than 1 MiB left of 2 GiB. So this route is the first whose body is a stream, about 64 KiB at a time.
 
-**Work ends when nobody waits for it any more.** *Measured* with the container as it is: four recordings of 110 s, each given up after half a second, were all worked through, and a recording of 3 s after them took 84 s. So one person who starts and leaves would hold up everybody, within all limits. The container therefore looks whether its caller is still there before it begins, and again after each segment of the text (*read*: `transcribe` gives them one by one, each of at most 30 s of sound). The service closes the connection as soon as the browser is gone or the 115 s are over.
+**Work ends when nobody waits for it any more.** *Measured* with the container as it is: four recordings of 110 s, each given up after half a second, were all worked through, and a recording of 3 s after them took 84 s. So one person who starts and leaves would hold up everybody, within all limits. The container therefore looks whether its caller is still there before it begins, and again before each half minute of sound, also where nothing is said and no segment of the text comes. The service closes the connection as soon as the browser is gone or the 115 s are over.
 
 **What several people at once meet, measured:** the container works on one recording at a time, since each takes all processors. Four sentences of 11 s at the same time took 1.7, 3.3, 4.9 and 6.6 s. That is what a queue has to be, and it is short because dictated sentences are.
 
@@ -81,7 +81,7 @@ These protect the machine. **There are no minutes for a month and no table of us
 
 **Memory:** 4 streams are about 5 MiB with the reserve. With web ports that fits into 2304 MiB, but leaves 3 of them. **The limit in the example file is therefore 2560 MiB now.** It is a ceiling, not what the service takes. Without ports and dictation `2g` stays enough.
 
-**Nothing is kept:** no sound and no text in the database, a file or a log, neither when it works nor when it fails. The container writes each recording to `/tmp`, which is memory, and deletes it.
+**Nothing is kept:** no sound and no text in the database, a file or a log, neither when it works nor when it fails. The container has each recording only in memory (`/tmp` is that too).
 
 ## 5. In the box
 
@@ -99,7 +99,7 @@ The desktop app uses the same image, starts it itself with `WHISPER_MODEL`, and 
 
 | Change | Why | The desktop app |
 |---|---|---|
-| the work ends if its caller is gone: looked at before it begins and after each segment | section 4 | never leaves early; if it is closed, nobody wants its text |
+| the work ends if its caller is gone: looked at before it begins and before each half minute of sound | section 4 | never leaves early; if it is closed, nobody wants its text |
 | the work is done in a thread, one at a time | *measured*: `/health` took 5.6 s while it worked, now 2 ms. Docker would call a busy container unhealthy | still gets one answer after the other |
 | a field `vad`, off if it is not there | silence, section 2 | does not send it |
 | `/health` also says the model | the page for admins | reads only the status, if at all |
@@ -110,6 +110,8 @@ All but the first were tried with a changed copy of `server.py`, also with every
 **What the desktop app does notice, once:** `server.py` and the `Dockerfile` are compiled into it, and their hash names an image that somebody built on their own computer. Whoever did that has to build again after the update of the app. Whoever pulls the image has nothing to do. The release says so.
 
 ## 7. What the operator has to do
+
+**Changed after the review; `web/compose.voice.example.yml` and the README are right, the listing below is the first design:** the model is put into the image when it is built (`MODEL_INSIDE`), there is no volume, `voice` is `internal: true`, and the container gets one processor (`TCW_DICTATION_CPUS`) with a low share. onnxruntime told Microsoft that it was used: that is off, and a test of the container looks. Requests with `vad` have one try for each piece, a limit of 120 s, and what only repeats itself is left out.
 
 Copy `web/compose.voice.example.yml` to `compose.voice.yml` and name it in `COMPOSE_FILE`, as with the one for TLS:
 
@@ -174,7 +176,8 @@ It is asked anew for each recording. Changes are in the activity log; dictating 
 | another program has it | "The microphone cannot be used. Is another program using it?" |
 | silence, too short, or no words | "Nothing was heard." |
 | switched off meanwhile | "Dictation was switched off by an admin." |
-| too many wait, or too slow | "Others are dictating. Try again in a moment. Your recording is still here." |
+| too many wait | "Others are dictating. Try again in a moment. Your recording is still here." |
+| too slow | "It took too long to write this down. Try again, or say less at once. Your recording is still here." |
 | the container does not answer | "Dictation does not answer. Your recording is still here." |
 
 ## 10. As built

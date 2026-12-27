@@ -1431,33 +1431,41 @@ too. There is no key and no bill.
    after the other files that stand there.
 2. In your `compose.yml`, `mem_limit` of `web` has to be `2560m`: see "Memory" under [Terminals](#terminals), also for what a machine
    with 4 GB can carry. With less, leave dictation off.
-3. Run `docker compose up -d --build`. **The first start fetches the model** from Hugging Face, half a gigabyte for `small`: a
-   minute or much longer. Later starts take seconds.
+3. Run `docker compose up -d --build`. **This fetches the model** from Hugging Face into the image, half a gigabyte for `small`: a
+   minute or much longer. The container itself fetches nothing, and starts in seconds.
 4. **Allow it.** At first nobody can dictate. On `/admin`, under **Voice**, an admin allows it for everybody, or first for one group.
    What is set for a group counts for its members instead of what is set for everybody. If somebody is in several groups that
    have a rule, off wins. It is asked for each recording. Changes are in the activity log; dictating is not.
 
-**Which model** is chosen with `TCW_WHISPER_MODEL` in `.env`. Measured with 4 processors of a busy machine, with
-recordings of people who read aloud:
+**Which model** is chosen with `TCW_WHISPER_MODEL` in `.env`. After a change run `docker compose up -d --build` again. Measured on
+a fast, busy machine, with recordings of people who read aloud; a small server can take twice as long or more:
 
-| Model | 12 s of speech | 2 minutes | Memory at most | To fetch |
-|---|---|---|---|---|
-| `base` | 1 to 2 s | 6 to 7 s | 0.5 GB | 0.15 GB |
-| `small` | 2 to 4 s | 23 to 43 s | 1.1 GB | 0.5 GB |
-| `turbo` | 6 s | 64 s | 1.7 GB | 1.6 GB |
+| Model | 12 s of speech, 1 processor | 2 minutes, 1 processor | 2 minutes, 2 processors | Memory at most | To fetch |
+|---|---|---|---|---|---|
+| `base` | 2 s | 15 s | 5 s | 0.5 GB | 0.15 GB |
+| `small` | 5 to 7 s | 29 s | 24 s | 1.1 GB | 0.5 GB |
+| `turbo` | 12 to 13 s | 57 s | 38 s | 1.7 GB | 1.6 GB |
 
 - `small` is the default. All know about 99 languages. For other languages than English `turbo` makes fewer errors, and
   needs `mem_limit: 3g`. `base` is quick, and often wrong.
-- With 2 processors it takes about twice as long. Change `cpus` in the file if you have others.
+- It uses one processor. `TCW_DICTATION_CPUS=2` in `.env` gives it more: a whole number, and not more than the machine has, or Docker does
+  not start it. While others want the processors, such as the terminals, they come first, and dictation takes longer.
 - The container works on one recording at a time. Up to 4 people can be there at once and 8 more wait, each for 30 seconds
-  at most. All of it may take 115 seconds: whoever is over that reads that others are dictating, and can try again.
+  at most: whoever gets no place reads that others are dictating. All of it may take 115 seconds: whoever is over that reads that
+  it took too long, and can try again. If that happens to somebody who is alone, take a smaller model or more processors.
+- Noise and many voices at once give little or no text: what only repeats itself is left out, and nothing is tried twice.
+  When somebody leaves, the work for them ends within half a minute of sound, and no work goes on for much longer than 2 minutes.
 - `WHISPER_PINNED` in the file takes only the models that this version was made with, and compares their files. If one is another, the container
   does not start, and its log says which.
 
 **Who reaches the container can use it**: it has no password. In the example that is the service, and the machine that Docker
 runs on; not the database, and no other machine. It can stand elsewhere, with `TCW_DICTATION_URL` in the environment of `web`: then recordings go there
-unencrypted unless it has `https`, and a firewall has to let only the service through. After the first start it needs no way to the
-internet: `internal: true` under `voice` takes that away, and has to go when you choose another model.
+unencrypted unless it has `https`, and a firewall has to let only the service through.
+
+**It has no way to the internet**: `internal: true` under `voice` in the file takes it away. Without that, onnxruntime, the part that looks
+for speech, would tell Microsoft that it is used, though nothing of what was said. This version switches that off in the image too. **Images from
+before it do not**: if you run one elsewhere, set `ORT_DISABLE_TELEMETRY=1` in its environment, or build it again. The desktop app does
+not use that part.
 
 **A proxy must not collect the answer.** It begins when the recording has arrived, and has a blank every 15 seconds until the text is there. nginx does as
 the service asks it. For another one, switch buffering of answers off for `/api/voice/transcriptions`, and let it take a request of
