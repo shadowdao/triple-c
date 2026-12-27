@@ -32,14 +32,17 @@ mod limit;
 mod limits;
 mod mcp;
 mod me;
+mod message;
 mod notes;
 mod page;
 mod platforms;
 mod ports;
+mod preferences;
 mod receive;
 mod secrets;
 mod settings;
 mod sign_in;
+mod snapshots;
 mod systems;
 mod teams;
 mod terminals;
@@ -68,6 +71,9 @@ pub const SECRET_BODY: usize = (6 * 64 + 16) * 1024;
 /// JSON makes six times that of it, and up to 20 repositories. Also of one that
 /// reads settings, with instructions of the same length, or a note, which has half of it.
 pub const SET_UP_BODY: usize = (6 * 32 + 64) * 1024;
+
+/// The body limit of the route that takes a picture as it is.
+pub const PICTURE_BODY: usize = crate::pictures::MOST;
 
 /// Where systems dial in.
 const CONNECT: &str = "/connect";
@@ -142,6 +148,12 @@ pub fn table() -> Vec<Route> {
             "/terminal.js",
             Access::Public,
             get(page::terminal_script),
+        ),
+        route(
+            Method::GET,
+            "/write.js",
+            Access::Public,
+            get(page::write_script),
         ),
         route(
             Method::GET,
@@ -673,6 +685,21 @@ pub fn table() -> Vec<Route> {
                 put(settings::set_mine),
             )
         },
+        route(
+            Method::GET,
+            "/api/me/preferences",
+            Access::SignedIn,
+            get(preferences::show),
+        ),
+        Route {
+            body_limit: JSON_BODY,
+            ..route(
+                Method::PUT,
+                "/api/me/preferences",
+                Access::SignedIn,
+                put(preferences::change),
+            )
+        },
         Route {
             object: true,
             ..route(
@@ -802,6 +829,51 @@ pub fn table() -> Vec<Route> {
             is_use: false,
             ..route(
                 Method::GET,
+                "/api/systems/{id}/snapshots",
+                Access::SignedIn,
+                get(snapshots::list),
+            )
+        },
+        Route {
+            object: true,
+            body_limit: JSON_BODY,
+            ..route(
+                Method::POST,
+                "/api/systems/{id}/snapshots",
+                Access::SignedIn,
+                post(snapshots::take),
+            )
+        },
+        Route {
+            object: true,
+            body_limit: JSON_BODY,
+            ..route(
+                Method::POST,
+                "/api/systems/{id}/snapshots/{snapshot}/restore",
+                Access::SignedIn,
+                post(snapshots::restore),
+            )
+        },
+        Route {
+            object: true,
+            ..route(
+                Method::DELETE,
+                "/api/systems/{id}/snapshots/{snapshot}",
+                Access::SignedIn,
+                delete(snapshots::delete),
+            )
+        },
+        route(
+            Method::DELETE,
+            "/api/admin/systems/{id}/snapshots/{snapshot}",
+            Access::Admin,
+            delete(snapshots::delete_any),
+        ),
+        Route {
+            object: true,
+            is_use: false,
+            ..route(
+                Method::GET,
                 "/api/systems/{id}/setup",
                 Access::SignedIn,
                 get(systems::set_up),
@@ -883,6 +955,26 @@ pub fn table() -> Vec<Route> {
                 "/api/systems/{id}/terminals/{terminal}",
                 Access::SignedIn,
                 delete(terminals::end),
+            )
+        },
+        Route {
+            object: true,
+            body_limit: SET_UP_BODY,
+            ..route(
+                Method::POST,
+                "/api/systems/{id}/terminals/{terminal}/message",
+                Access::SignedIn,
+                post(message::say),
+            )
+        },
+        Route {
+            object: true,
+            body_limit: PICTURE_BODY,
+            ..route(
+                Method::POST,
+                "/api/systems/{id}/terminals/{terminal}/pictures",
+                Access::SignedIn,
+                post(message::add_picture),
             )
         },
         Route {

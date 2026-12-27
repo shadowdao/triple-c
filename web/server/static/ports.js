@@ -74,37 +74,42 @@ function addPorts(place, { id, name }) {
     looks += 1;
     const number = looks;
     let found = null;
-    let failed = "";
+    let failure = null;
     try {
       found = await ask(path, { signal: AbortSignal.timeout(LONGEST_LISTING) });
     } catch (error) {
-      failed = `The ports cannot be listed: ${error.message}.`;
+      failure = error;
     }
     if (listing !== mine || number !== looks) return;
     const hasWaited = patience.isWaiting();
     // Nobody is signed in, or a change is on its way, whose button must stay.
-    const isInTheWay = inside.querySelector("[aria-disabled]") || !(found || failed);
+    const isInTheWay = inside.querySelector("[aria-disabled]") || !(found || failure);
     if (hasWaited && isInTheWay) return patience.wait();
-    if (found && isStarting(found)) patience.wait();
-    else patience.stop();
-    if (failed) problem.textContent = `${problem.textContent} ${failed}`.trim();
-    if (!found) return setText(state, "");
-    const now = JSON.stringify(found);
+    // The addresses come also if the system does not say what listens.
+    if (found && !found.ports) failure = { ...found, status: 503 };
+    const isWaiting = failure !== null && patience.goesOn(failure);
+    if (!isWaiting) patience.stop();
+    if (!found) {
+      if (isWaiting) return;
+      if (failure) problem.textContent = `${problem.textContent} The ports cannot be listed: ${failure.message}.`.trim();
+      return setText(state, "");
+    }
+    const { ports, open, web } = found;
+    const now = JSON.stringify([ports, open, web, isWaiting]);
     // What somebody may be about to press stays as it is.
     if (hasWaited && now === drawn) return;
     drawn = now;
-    noteMoves(() => draw(found, hasWaited));
+    noteMoves(() => draw(found, isWaiting, hasWaited));
   };
   const patience = addPatience(askNow, () => listing === mine && part.open && part.checkVisibility());
 
-  const draw = (found, hasWaited) => {
-    const { ports, open, web, problem: isAway } = found;
+  const draw = ({ ports, open, web, problem: isAway }, isWaiting, hasWaited) => {
     const addresses = new Map(open.map((one) => [one.port, one]));
     const all = [...new Set([...(ports ?? []), ...addresses.keys()])].sort((one, other) => one - other);
     setText(why, web.allowed ? "" : `${sentence(web.reason)} Addresses from before are kept, and open nothing meanwhile.`);
     form.hidden = !web.allowed;
     const rest = all.length > 0 ? "These have an address:" : "No port has an address.";
-    if (isStarting(found)) {
+    if (isWaiting) {
       setText(state, `What listens on this system is not known yet: its workspace is still starting. ${rest}`);
     } else if (!ports && hasWaited) {
       problem.textContent = `What listens on this system cannot be found out: ${isAway}.`;

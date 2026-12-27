@@ -230,7 +230,7 @@ const SETTINGS: &str = r#"{"max_permission_mode": "plan", "settings": {"permissi
     "instructions": null, "tui": null, "effort": null, "auto_scroll": null, "focus_view": null,
     "thinking_summaries": null, "recap": null, "prompt_caching_1h": null, "git_name": null,
     "git_email": null, "time_zone": null, "agent_messages": null,
-    "notification_names": null, "shared_memory": null, "web_ports": null}}"#;
+    "notification_names": null, "spell_check": null, "shared_memory": null, "web_ports": null}}"#;
 const LIMITS: &str = r#"{"max_systems": 9, "max_cores": 9, "max_memory_mib": 9,
     "max_data_gib": 9, "sizes": null}"#;
 const GROUP_LIMITS: &str = r#"{"max_systems": 9, "max_cores": 9, "max_memory_mib": 9,
@@ -583,6 +583,10 @@ async fn starting_stopping_and_deleting_need_authority_when_they_are_done() {
         (Method::POST, "admin/systems/{id}/stop", true),
         (Method::DELETE, "admin/systems/{id}", true),
         (Method::POST, "admin/systems/{id}/forget", true),
+        (Method::POST, "systems/{id}/snapshots", false),
+        (Method::DELETE, "systems/{id}/snapshots/{id}", false),
+        (Method::POST, "systems/{id}/snapshots/{id}/restore", false),
+        (Method::DELETE, "admin/systems/{id}/snapshots/{id}", true),
     ] {
         let mut losses = vec![
             ("UPDATE users SET blocked = true", StatusCode::UNAUTHORIZED),
@@ -616,8 +620,10 @@ async fn starting_stopping_and_deleting_need_authority_when_they_are_done() {
                 .execute(site.pool())
                 .await
                 .unwrap();
-            let body = match method == Method::DELETE || path.ends_with("/forget") {
+            let has_name = method == Method::DELETE || path.ends_with("/forget");
+            let body = match has_name && !path.contains("snapshots") || path.ends_with("/restore") {
                 true => json!({ "name": "box" }).to_string(),
+                false if path.ends_with("/snapshots") => "{}".into(),
                 false => String::new(),
             };
             let reply = pending.finish(body).await;
@@ -845,6 +851,63 @@ async fn a_change_to_a_terminal_needs_authority_when_it_is_made() {
             assert_eq!(reply.status, status, "{what}: {}", reply.text());
             assert_eq!(setup.fake.tmux().sessions.len(), 1, "{what}");
             assert_eq!(setup.activity().await.len(), 1, "{what}");
+            setup.finish().await;
+        }
+    }
+}
+
+/// What is said to Claude is done with all that Claude may do.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_and_a_picture_need_authority_when_they_are_passed_on() {
+    for (lose, status) in [
+        ("UPDATE users SET blocked = true", StatusCode::UNAUTHORIZED),
+        ("DELETE FROM sessions", StatusCode::UNAUTHORIZED),
+        (
+            "UPDATE systems SET owner_id = (SELECT id FROM users WHERE subject = 'bob')",
+            StatusCode::NOT_FOUND,
+        ),
+    ] {
+        for (what, body) in [
+            ("message", &br#"{"text": "hello", "send": true}"#[..]),
+            ("pictures", b"\x89PNG\r\n\x1a\nfake"),
+        ] {
+            let setup = Setup::new().await;
+            add_user(&setup.pool, "bob", false, &[]).await;
+            let terminal = Uuid::new_v4();
+            setup.fake.add(terminal);
+            let key = terminal.to_string();
+            setup.fake.tmux().sessions.get_mut(&key).unwrap().kind = "claude".into();
+            let path = format!("{}/{terminal}/{what}", setup.path());
+            let client = setup.ann().await;
+
+            // Held up at the machine, which is asked for the terminal first.
+            let (asked, go_on) = setup.fake.hold();
+            let router = setup.router.clone();
+            let reply = tokio::spawn(async move {
+                let pending = Pending::start(&router, &client, Method::POST, path).await;
+                pending.finish(body).await
+            });
+            asked.await.unwrap();
+            let before = setup.fake.tmux().commands.len();
+            sqlx::query(sqlx::AssertSqlSafe(lose.to_owned()))
+                .execute(&setup.pool)
+                .await
+                .unwrap();
+            go_on.send(()).unwrap();
+            let reply = reply.await.unwrap();
+
+            assert_eq!(reply.status, status, "{lose}: {what}: {}", reply.text());
+            // At most the question itself, and nothing after it.
+            let commands = setup.fake.tmux().commands.split_off(before);
+            let is_change = |command: &[String]| {
+                let command = command.join(" ");
+                command.contains("paste-buffer") || command.contains("triple-c-pictures")
+            };
+            assert!(
+                !commands.iter().any(|(_, one)| is_change(one)),
+                "{lose}: {what}"
+            );
+            assert!(setup.fake.tmux().files.is_empty(), "{lose}: {what}");
             setup.finish().await;
         }
     }

@@ -52,6 +52,8 @@ const REMOVE: &str = "remove";
 const ASKED: &str = "clone_asked";
 /// The tasks that may be that clone's.
 const CLONES: &str = "clone_tasks";
+/// Whether Proxmox gave an error of its own as the answer, and may be at it all the same.
+const NOT_LISTED: &str = "clone_not_listed";
 /// The VMIDs that were given up, since something else has them.
 const GIVEN_UP: &str = "given_up";
 /// Whether a data disk was asked for.
@@ -228,7 +230,8 @@ impl MachineWork {
             Ok(owned) => Ok(Clone::Ours(Box::new(Proven { proxmox, owned }))),
             Err(NotOurs::Gone) => Ok(Clone::None),
             Err(NotOurs::Hidden)
-                if is_under_way && waited(job, "clone") < self.state().machine_timing.clone =>
+                if (is_under_way || asked && noted(job, NOT_LISTED) == Some(true))
+                    && waited(job, "clone") < self.state().machine_timing.clone =>
             {
                 Ok(Clone::Coming)
             }
@@ -261,8 +264,8 @@ impl MachineWork {
             match proxmox.task(node, &task).await {
                 Ok(TaskState::Running) => running.push(task),
                 Ok(TaskState::Ok) => {}
-                Ok(TaskState::Failed { transient: true }) => was_in_the_way = true,
-                Ok(TaskState::Failed { transient: false }) => has_failed = true,
+                Ok(TaskState::Failed { why }) if why.is_transient() => was_in_the_way = true,
+                Ok(TaskState::Failed { .. }) => has_failed = true,
                 Err(error) => return Err(refused(job, error.into()).await),
             }
         }
@@ -286,6 +289,7 @@ impl MachineWork {
     ) -> Result<(), StepError> {
         note(job, ASKED, &vmid.as_i32());
         forget(job, CLONES);
+        forget(job, NOT_LISTED);
         forget(job, "waits for clone");
         let (id, installation) = (job.system.0.simple().to_string(), self.state().installation);
         let name = format!("tc-{}", &id[..8]);
@@ -297,9 +301,26 @@ impl MachineWork {
             &description,
             &platform.pool,
         );
-        let task = self.call(job, call).await?;
-        note(job, CLONES, &[&task]);
-        Ok(())
+        // The call is not made before this.
+        let mut end = None;
+        let call = async {
+            let answer = call.await;
+            end = answer.as_ref().err().copied();
+            answer
+        };
+        match self.call(job, call).await {
+            Ok(task) => {
+                note(job, CLONES, &[&task]);
+                Ok(())
+            }
+            Err(error) => {
+                if matches!(end, Some(NotOurs::Pve(PveError::Refused(500..=599)))) {
+                    note(job, NOT_LISTED, &true);
+                    job.save().await?;
+                }
+                Err(error)
+            }
+        }
     }
 
     /// Lets go of a VMID that something else has, and takes another.
@@ -324,7 +345,7 @@ impl MachineWork {
         let mut given_up: Vec<i32> = noted(job, GIVEN_UP).unwrap_or_default();
         given_up.push(vmid.as_i32());
         note(job, GIVEN_UP, &given_up);
-        for key in [ASKED, CLONES, "missing_clone", "refusals"] {
+        for key in [ASKED, CLONES, NOT_LISTED, "missing_clone", "refusals"] {
             forget(job, key);
         }
         if given_up.len() >= MOST_VMIDS {

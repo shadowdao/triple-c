@@ -36,7 +36,9 @@ type limitsResource struct {
 type limitsModel struct {
 	Of, Name, Version                              types.String
 	MaxSystems, MaxCores, MaxMemoryMiB, MaxDataGiB types.Int32
-	Sizes                                          types.Set
+	// Unknown in a plan that changes something, if the configuration does not say it.
+	MaxSnapshots types.Int32
+	Sizes        types.Set
 }
 
 // owner is the attribute that says whose limits they are. The default has none.
@@ -47,7 +49,7 @@ func (r *limitsResource) owner() string {
 func (r *limitsResource) fields(m *limitsModel) map[string]any {
 	fields := map[string]any{
 		"max_systems": &m.MaxSystems, "max_cores": &m.MaxCores, "max_memory_mib": &m.MaxMemoryMiB,
-		"max_data_gib": &m.MaxDataGiB, "sizes": &m.Sizes, "version": &m.Version,
+		"max_data_gib": &m.MaxDataGiB, "max_snapshots": &m.MaxSnapshots, "sizes": &m.Sizes, "version": &m.Version,
 	}
 	if r.kind != ofDefault {
 		fields[r.owner()] = &m.Of
@@ -81,7 +83,7 @@ func (r *limitsResource) store(ctx context.Context, state writable, m limitsMode
 }
 
 func (m limitsModel) values() service.LimitValues {
-	return service.LimitValues{
+	values := service.LimitValues{
 		MaxSystems:   m.MaxSystems.ValueInt32(),
 		MaxCores:     m.MaxCores.ValueInt32(),
 		MaxMemoryMiB: m.MaxMemoryMiB.ValueInt32(),
@@ -89,6 +91,10 @@ func (m limitsModel) values() service.LimitValues {
 		Sizes:        sizesOf(m.Sizes),
 		Version:      m.Version.ValueString(),
 	}
+	if !m.MaxSnapshots.IsUnknown() {
+		values.MaxSnapshots = m.MaxSnapshots.ValueInt32Pointer()
+	}
+	return values
 }
 
 // find is nil if there are none.
@@ -106,6 +112,23 @@ func (r *limitsResource) find(ctx context.Context, of string) (*service.GroupLim
 		all, err := r.Limits(ctx)
 		return &service.GroupLimits{LimitValues: all.Default}, err
 	}
+}
+
+// save sets the limits in `m`, which were made from this version, and notes there what only the service knows.
+func (r *limitsResource) save(ctx context.Context, m *limitsModel, version string) error {
+	version, err := r.set(ctx, *m, version)
+	if err != nil {
+		return err
+	}
+	m.Version = types.StringValue(version)
+	if m.MaxSnapshots.IsUnknown() {
+		m.MaxSnapshots = types.Int32Null()
+		// The limits are saved, so an error now must not look as if they were not. The next plan has the number.
+		if now, err := r.find(ctx, m.Of.ValueString()); err == nil && now != nil {
+			m.MaxSnapshots = types.Int32PointerValue(now.MaxSnapshots)
+		}
+	}
+	return nil
 }
 
 // set replaces the limits with this version by those in `m`, and answers the new version.
@@ -143,6 +166,10 @@ func (r *limitsResource) Schema(_ context.Context, _ resource.SchemaRequest, res
 		"max_cores":      most(math.MaxInt32, "Of running systems together."),
 		"max_memory_mib": most(math.MaxInt32, "Of running systems together."),
 		"max_data_gib":   most(math.MaxInt32, "Of the data disks of all systems, also stopped ones."),
+		"max_snapshots": schema.Int32Attribute{
+			Optional: true, Computed: true, Validators: []validator.Int32{from{0, 10}},
+			Description: "Of each system, for itself. Without it the number stays as it is, and what is set on the page is left alone.",
+		},
 		"sizes": schema.SetAttribute{
 			ElementType: types.StringType,
 			Optional:    true,
@@ -197,13 +224,16 @@ func (r *limitsResource) ModifyPlan(ctx context.Context, req resource.ModifyPlan
 	}
 	plan := r.load(ctx, req.Plan, &resp.Diagnostics)
 	if now := all.Default; !now.Is(plan.values()) {
-		sizes := "all"
+		sizes, snapshots := "all", ""
 		if now.Sizes != nil {
 			sizes = fmt.Sprint(now.Sizes)
 		}
+		if plan.values().MaxSnapshots != nil && now.MaxSnapshots != nil {
+			snapshots = fmt.Sprintf(" max_snapshots %d,", *now.MaxSnapshots)
+		}
 		resp.Diagnostics.AddWarning("The present limits for everybody are replaced",
-			fmt.Sprintf("They are: max_systems %d, max_cores %d, max_memory_mib %d, max_data_gib %d, sizes %s.",
-				now.MaxSystems, now.MaxCores, now.MaxMemoryMiB, now.MaxDataGiB, sizes))
+			fmt.Sprintf("They are: max_systems %d, max_cores %d, max_memory_mib %d, max_data_gib %d,%s sizes %s.",
+				now.MaxSystems, now.MaxCores, now.MaxMemoryMiB, now.MaxDataGiB, snapshots, sizes))
 	}
 }
 
@@ -212,33 +242,31 @@ func (r *limitsResource) Create(ctx context.Context, req resource.CreateRequest,
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	version, err := r.first(ctx, plan)
-	if err != nil {
+	if err := r.first(ctx, &plan); err != nil {
 		resp.Diagnostics.AddError("The limits were not set", err.Error())
 		return
 	}
-	plan.Version = types.StringValue(version)
 	r.store(ctx, &resp.State, plan, &resp.Diagnostics)
 }
 
 // first sets limits that Terraform did not know. It replaces none that are not in the state, but for the
 // default, which is always there.
-func (r *limitsResource) first(ctx context.Context, plan limitsModel) (string, error) {
+func (r *limitsResource) first(ctx context.Context, plan *limitsModel) error {
 	all, err := r.Limits(ctx)
 	if err != nil {
-		return "", err
+		return err
 	}
 	if r.kind == ofDefault {
-		return r.set(ctx, plan, all.Default.Version)
+		return r.save(ctx, plan, all.Default.Version)
 	}
 	now, err := r.find(ctx, plan.Of.ValueString())
 	if err != nil {
-		return "", err
+		return err
 	}
 	if now != nil {
-		return "", service.ErrExists
+		return service.ErrExists
 	}
-	return r.set(ctx, plan, all.VersionOfNone)
+	return r.save(ctx, plan, all.VersionOfNone)
 }
 
 func (r *limitsResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
@@ -258,6 +286,7 @@ func (r *limitsResource) Read(ctx context.Context, req resource.ReadRequest, res
 	state.Name = keep(state.Name, now.Name, service.CleanName)
 	state.MaxSystems, state.MaxCores = types.Int32Value(now.MaxSystems), types.Int32Value(now.MaxCores)
 	state.MaxMemoryMiB, state.MaxDataGiB = types.Int32Value(now.MaxMemoryMiB), types.Int32Value(now.MaxDataGiB)
+	state.MaxSnapshots = types.Int32PointerValue(now.MaxSnapshots)
 	if !service.SameSizes(sizesOf(state.Sizes), now.Sizes) {
 		state.Sizes = setOf(now.Sizes)
 	}
@@ -270,12 +299,10 @@ func (r *limitsResource) Update(ctx context.Context, req resource.UpdateRequest,
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	version, err := r.set(ctx, plan, state.Version.ValueString())
-	if err != nil {
+	if err := r.save(ctx, &plan, state.Version.ValueString()); err != nil {
 		resp.Diagnostics.AddError("The limits were not changed", err.Error())
 		return
 	}
-	plan.Version = types.StringValue(version)
 	r.store(ctx, &resp.State, plan, &resp.Diagnostics)
 }
 

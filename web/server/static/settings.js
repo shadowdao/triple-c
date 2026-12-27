@@ -85,6 +85,16 @@ const SETTINGS = new Map([
     },
   ],
   [
+    "spell_check",
+    {
+      title: "Spell check in the writing box",
+      about:
+        "The browser checks what is written there. If its enhanced spell check is on, as people can choose in Chrome, the text goes to the browser's maker. Turning this off keeps the box from asking for any check. It counts when the page of a terminal is loaded.",
+      nobody: "So the browser checks it.",
+      values: ON_OFF,
+    },
+  ],
+  [
     "shared_memory",
     {
       title: "Shared memory",
@@ -228,6 +238,7 @@ const GROUPS = [
   ["Git and time", ["git_name", "git_email", "time_zone"]],
   ["Overview of your terminals", ["agent_messages"]],
   ["Notifications", ["notification_names"]],
+  ["Writing box", ["spell_check"]],
   ["Shared memory", ["shared_memory"]],
   ["Web ports", ["web_ports"]],
 ];

@@ -125,7 +125,8 @@ impl AgentError {
                 "the workspace of the system is still starting; try again in a moment"
             }
             AgentError::Absent => {
-                "the workspace of the system does not answer; if that stays so, restart the system"
+                "the workspace of the system does not answer yet; try again in a few minutes, and \
+                 restart the system only if that does not help"
             }
             AgentError::Busy => "too much is going on on your systems; try again later",
             AgentError::Full => "the service is full; try again later",
@@ -165,6 +166,7 @@ impl From<AgentError> for ApiError {
             AgentError::Busy => ApiError::Busy(error.message()),
             AgentError::Full => ApiError::Full,
             AgentError::Starting => ApiError::Starting(error.message()),
+            AgentError::Absent => ApiError::Absent(error.message()),
             _ => ApiError::Unavailable(error.message()),
         }
     }
@@ -262,7 +264,7 @@ impl AgentClient {
     }
 
     pub async fn health(&self) -> Result<Health, AgentError> {
-        let request = self.call(Method::GET, "/v1/health", String::new(), MAX_SMALL, false);
+        let request = self.call(Method::GET, "/v1/health", Bytes::new(), MAX_SMALL, false);
         let answer = within(TIMEOUT, request).await?.ok_or(AgentError::Broken)?;
         let health: Health = serde_json::from_slice(&answer).map_err(|_| AgentError::Broken)?;
         let is_plain = health.version.bytes().all(|byte| byte.is_ascii_graphic());
@@ -301,7 +303,7 @@ impl AgentClient {
         let most = 8 * limit + MAX_SMALL;
         let run = async {
             let _turn = self.commands.acquire().await;
-            let answer = self.call(Method::POST, "/v1/exec", body, most, is_background);
+            let answer = self.call(Method::POST, "/v1/exec", body.into(), most, is_background);
             let answer = answer.await;
             let answer = match answer {
                 Err(AgentError::Refused(413)) | Ok(None) => return Err(AgentError::TooMuchOutput),
@@ -456,9 +458,32 @@ impl AgentClient {
         let size = json!({ "cols": cols, "rows": rows }).to_string();
         within(
             TIMEOUT,
-            self.call(Method::POST, &path, size, MAX_SMALL, false),
+            self.call(Method::POST, &path, size.into(), MAX_SMALL, false),
         )
         .await?;
+        Ok(())
+    }
+
+    /// Writes a file into a folder that is there, in place of one with this name. It is
+    /// written as root, and then belongs to `owner`, a user's ID and a group's.
+    pub async fn put_file(
+        &self,
+        folder: &str,
+        name: &str,
+        mode: u32,
+        (user, group): (u32, u32),
+        bytes: Bytes,
+    ) -> Result<(), AgentError> {
+        let query = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("dir", folder)
+            .append_pair("name", name)
+            .append_pair("mode", &format!("{mode:o}"))
+            .append_pair("uid", &user.to_string())
+            .append_pair("gid", &group.to_string())
+            .finish();
+        let path = format!("/v1/files?{query}");
+        let request = self.call(Method::PUT, &path, bytes, MAX_SMALL, false);
+        within(COMMAND_TIMEOUT, request).await?;
         Ok(())
     }
 
@@ -501,21 +526,25 @@ impl AgentClient {
         &self,
         method: Method,
         path: &str,
-        body: String,
+        body: Bytes,
         most: usize,
         is_background: bool,
     ) -> Result<Option<Vec<u8>>, AgentError> {
+        let kind = match method {
+            Method::PUT => "application/octet-stream",
+            _ => "application/json",
+        };
         let mut request = Request::builder()
             .method(method)
             .uri(path)
             .header(HOST, "localhost")
-            .header(CONTENT_TYPE, "application/json")
+            .header(CONTENT_TYPE, kind)
             .header(AUTHORIZATION, self.token()?);
         if is_background {
             request = request.header(BACKGROUND, "1");
         }
         let request = request
-            .body(Full::new(Bytes::from(body)))
+            .body(Full::new(body))
             .map_err(|_| AgentError::Broken)?;
         let stream = TokioIo::new(self.stream(self.streams.take()?).await?);
         let (mut sender, connection) = http1::Builder::new()
@@ -831,6 +860,19 @@ mod tests {
             (Broken, false),
         ] {
             assert_eq!(error.is_out_of_reach(), is, "{error:?}");
+        }
+    }
+
+    /// By which the page knows whether to wait.
+    #[test]
+    fn a_start_and_its_end_have_codes() {
+        for (error, code) in [
+            (AgentError::Starting, Some("starting")),
+            (AgentError::Absent, Some("absent")),
+            (AgentError::NotConnected, None),
+            (AgentError::Broken, None),
+        ] {
+            assert_eq!(ApiError::from(error).code(), code, "{error:?}");
         }
     }
 }

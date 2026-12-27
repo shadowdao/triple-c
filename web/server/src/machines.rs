@@ -30,7 +30,9 @@ mod delete;
 pub mod leftover;
 pub(crate) mod power;
 pub mod rebuild;
+pub(crate) mod restore;
 pub mod set_up;
+mod snapshot;
 pub mod work;
 
 pub(crate) use delete::may_be_forgotten;
@@ -87,6 +89,12 @@ pub struct Machine {
     pub power_since: Option<DateTime<Utc>>,
     /// Why it cannot be used at all.
     pub failure: Option<String>,
+    /// Going back to a snapshot was begun and has not ended well, so its disks may be of
+    /// two moments.
+    pub restore_unfinished: bool,
+    /// The `name` of a lock that a snapshot has left at Proxmox, and when that was seen
+    /// first (`at`). For an admin.
+    pub seen_lock: Option<Value>,
 }
 
 impl<'r> FromRow<'r, PgRow> for Machine {
@@ -124,6 +132,8 @@ impl<'r> FromRow<'r, PgRow> for Machine {
             power: row.try_get("power")?,
             power_since: row.try_get("power_since")?,
             failure: row.try_get("failure")?,
+            restore_unfinished: row.try_get("restore_unfinished")?,
+            seen_lock: row.try_get("seen_lock")?,
         })
     }
 }
@@ -389,6 +399,8 @@ pub enum SystemState {
     Stopping,
     Stopped,
     Rebuilding,
+    /// It goes back to a snapshot.
+    Restoring,
     Deleting,
     /// It cannot be used.
     Failed,
@@ -404,10 +416,16 @@ impl SystemState {
             SystemState::Stopping => "stopping",
             SystemState::Stopped => "stopped",
             SystemState::Rebuilding => "rebuilding",
+            SystemState::Restoring => "restoring",
             SystemState::Deleting => "deleting",
             SystemState::Failed => "failed",
         }
     }
+}
+
+/// Whether the system can be used while this is done with it, as if there were no job.
+fn is_in_nobodys_way(job: &Job) -> bool {
+    set_up::is_for(job) || matches!(job.kind, JobKind::Snapshot | JobKind::DropSnapshot)
 }
 
 /// What a system with this machine does. `job` is its unfinished one.
@@ -417,23 +435,25 @@ pub fn state(
     connected: bool,
     now: DateTime<Utc>,
 ) -> SystemState {
-    // It can be used while it is being set up.
-    let job = job.filter(|job| !set_up::is_for(job));
+    let job = job.filter(|job| !is_in_nobodys_way(job));
     if let Some(job) = job {
         return match job.kind {
             JobKind::Create => SystemState::Creating,
             JobKind::Start => SystemState::Starting,
             JobKind::Stop => SystemState::Stopping,
             JobKind::Rebuild => SystemState::Rebuilding,
+            JobKind::Restore if restore::is_starting(job) => SystemState::Starting,
+            JobKind::Restore => SystemState::Restoring,
             JobKind::Delete => SystemState::Deleting,
-            JobKind::SetUp => SystemState::Running,
+            // Not asked for these.
+            JobKind::SetUp | JobKind::Snapshot | JobKind::DropSnapshot => SystemState::Running,
         };
     }
     let is_new = machine
         .power_since
         .is_some_and(|since| now - since < CONNECTS_WITHIN);
     match machine.power {
-        _ if machine.failure.is_some() => SystemState::Failed,
+        _ if machine.failure.is_some() || machine.restore_unfinished => SystemState::Failed,
         Some(Power::Missing) => SystemState::Failed,
         Some(Power::Stopped) => SystemState::Stopped,
         _ if connected => SystemState::Running,
@@ -479,6 +499,16 @@ pub struct MachineTiming {
     /// How long a job keeps its place among those that run while it waits for a
     /// task at Proxmox. Then it lets others go first, and looks again later.
     pub task_most: Duration,
+    /// How long a job for a snapshot waits while Proxmox has the VM locked, such as for a
+    /// backup. Then it ends without having done anything.
+    pub lock: Duration,
+    /// How long a system that was switched off to go back, and did not, waits for that lock
+    /// to be started again. A backup may take hours, and while there is a lock its owner
+    /// could neither start nor delete it anyway.
+    pub busy: Duration,
+    /// How long after the call to go back a VM without a lock proves that no disk was
+    /// touched. Later somebody may have taken the lock away.
+    pub untouched: Duration,
 }
 
 impl Default for MachineTiming {
@@ -501,6 +531,9 @@ impl Default for MachineTiming {
             unproven: minutes(10),
             away: minutes(10),
             task_most: minutes(1),
+            lock: minutes(10),
+            busy: minutes(12 * 60),
+            untouched: Duration::from_secs(30),
         }
     }
 }

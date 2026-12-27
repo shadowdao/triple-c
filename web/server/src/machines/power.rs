@@ -78,7 +78,7 @@ impl MachineWork {
 
     /// Nothing has changed at Proxmox but perhaps the power, which the next
     /// look at the platform finds out.
-    fn end(&self) -> Next {
+    pub(super) fn end(&self) -> Next {
         let wake = self.state().wake_reconcile.clone();
         Next {
             after: Some(Box::new(move || wake.notify_one())),
@@ -163,7 +163,7 @@ impl MachineWork {
         })
     }
 
-    async fn saved(
+    pub(super) async fn saved(
         &self,
         system: SystemId,
         power: Power,
@@ -208,10 +208,33 @@ pub(crate) async fn save(
     .await
     .context("cannot save whether a machine runs")?;
     if power == Power::Stopped {
-        // No terminal outlives that.
-        terminal::withdraw_all(&mut **tx, system).await?;
-        // Nor does anybody who was let in at one of its ports.
-        ports::end_all(tx, system).await?;
+        end_use(tx, system).await?;
     }
     Ok(())
+}
+
+/// The machine was turned off, and is to run again. What is wanted stays, and so its room
+/// is not given to others. The caller has locked the system.
+pub(super) async fn pause(
+    tx: &mut Transaction<'_, Postgres>,
+    system: SystemId,
+) -> anyhow::Result<()> {
+    sqlx::query(
+        "UPDATE machines SET power = 'stopped',
+             power_since = CASE WHEN power IS DISTINCT FROM 'stopped' THEN now()
+                                ELSE power_since END
+         WHERE system_id = $1",
+    )
+    .bind(system)
+    .execute(&mut **tx)
+    .await
+    .context("cannot save that a machine is off for a while")?;
+    end_use(tx, system).await
+}
+
+async fn end_use(tx: &mut Transaction<'_, Postgres>, system: SystemId) -> anyhow::Result<()> {
+    // No terminal outlives that.
+    terminal::withdraw_all(&mut **tx, system).await?;
+    // Nor does anybody who was let in at one of its ports.
+    ports::end_all(tx, system).await
 }

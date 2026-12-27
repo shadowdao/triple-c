@@ -13,7 +13,7 @@ storage `local-zfs`, bridge `vmbr0`, template `9000`.
 - **A pool for these VMs and nothing else.** The service's token can delete every VM in it. **Above all
   the service's own VM must not be in it.** The template belongs there.
 - **Storage that hands out zeroed volumes** and can make linked clones: ZFS, LVM-thin, Ceph RBD, or a
-  directory with qcow2. Not plain LVM, which cannot hold templates and shows in a new volume what was
+  directory with qcow2, but without *Snapshots as Volume-Chain*. Not plain LVM, which cannot hold templates and shows in a new volume what was
   there before.
 - **A bridge or VNet** from which VMs reach the service and the internet. While the template is built it
   also needs DHCP.
@@ -28,7 +28,7 @@ is another platform in the service.
 ```bash
 pveum pool add triple-c-web
 
-pveum role add TripleCVMs --privs "Pool.Audit VM.Allocate VM.Audit VM.Clone VM.Config.CPU VM.Config.Cloudinit VM.Config.Disk VM.Config.Memory VM.Config.Network VM.Config.Options VM.PowerMgmt VM.GuestAgent.Audit VM.GuestAgent.FileWrite"
+pveum role add TripleCVMs --privs "Pool.Audit VM.Allocate VM.Audit VM.Clone VM.Config.CPU VM.Config.Cloudinit VM.Config.Disk VM.Config.Memory VM.Config.Network VM.Config.Options VM.PowerMgmt VM.Snapshot VM.GuestAgent.Audit VM.GuestAgent.FileWrite"
 pveum role add TripleCStorage --privs "Datastore.Audit Datastore.AllocateSpace"
 pveum role add TripleCNetwork --privs "SDN.Use"
 
@@ -54,6 +54,9 @@ pveum user token permissions triple-c@pve web
 
 For a VNet the last path is `/sdn/zones/<zone>/<vnet>`. If there is a role already,
 `pveum role modify <role> --append 1 --privs "…"` adds to it, wherever that role is used.
+
+`VM.Snapshot` is only for [snapshots](../README.md#snapshots), and everything else works without it. A role from
+before them gets it with `pveum role modify TripleCVMs --append 1 --privs "VM.Snapshot"`.
 
 The service also needs the certificate of the cluster's own CA, `/etc/pve/pve-root-ca.pem`, unless the
 API has a public one.

@@ -258,7 +258,7 @@ const linesOfTitle = (page) =>
   });
 
 // Settings for Claude Code. `set` gives those that are, and all others are not.
-const SETTINGS = ["permission_mode", "instructions", "tui", "effort", "auto_scroll", "focus_view", "thinking_summaries", "recap", "prompt_caching_1h", "git_name", "git_email", "time_zone", "agent_messages", "notification_names", "shared_memory", "web_ports"];
+const SETTINGS = ["permission_mode", "instructions", "tui", "effort", "auto_scroll", "focus_view", "thinking_summaries", "recap", "prompt_caching_1h", "git_name", "git_email", "time_zone", "agent_messages", "notification_names", "spell_check", "shared_memory", "web_ports"];
 const allSettings = (set) => Object.fromEntries(SETTINGS.map((name) => [name, set[name] ?? null]));
 const ruled = (value, mode = "enforced") => ({ value, mode });
 const setForAll = async ({ way, api }, set, max_permission_mode = null) => {
@@ -395,6 +395,80 @@ const isAttached = async (page) => {
   await page.evaluate(() => shown.socket.send(encoder.encode("x")));
   await sees(page, "Attached.");
 };
+// A terminal of Claude on a system of its own, and the box under it.
+const withClaude = async ({ create, api }) => {
+  const id = await create("box");
+  const { id: claude } = await api("POST", `/api/systems/${id}/terminals`, { kind: "claude", name: "talk" });
+  return { id, claude, part: `#terminal=${id}/${claude}` };
+};
+const writeButton = (page) => page.getByRole("button", { name: "Write", exact: true });
+const message = (page) => page.getByLabel("Message to Claude");
+const messages = (way) => way.asked.filter(({ path }) => path.endsWith("/message"));
+const openBox = async (open, part) => {
+  const page = await open(part);
+  await isAttached(page);
+  await writeButton(page).click();
+  await hasFocus(page, "message");
+  return page;
+};
+// What the box says of a message.
+const answers = async (page, words) => {
+  const status = page.locator("#writing .actions [role=status]");
+  await until(`"${words}" is said of a message`, async () => (await status.textContent()).startsWith(words));
+};
+// Where the terminal is, and how many characters it has.
+const placeOf = (page) =>
+  page.evaluate(() => {
+    const { x, y, width, height } = document.getElementById("terminal").getBoundingClientRect();
+    return JSON.stringify([x, y, width, height, shown.term.cols, shown.term.rows]);
+  });
+const uploads = (way) => way.asked.filter(({ path }) => path.endsWith("/pictures"));
+const pictureRows = (page) => page.locator("#writing .pictures li");
+// Pastes or drops pictures that are drawn for it, and says whether the page took them. One
+// with a `place` is a photo that says where it was taken, and that it lies on its side.
+const gives = (page, kind, where, pictures, text = null) =>
+  page.evaluate(
+    async ([kind, where, pictures, text]) => {
+      const data = new DataTransfer();
+      if (text !== null) data.setData("text/plain", text);
+      for (const { name, width = 64, height = 48, isNoise = false, place } of pictures) {
+        const canvas = document.createElement("canvas");
+        [canvas.width, canvas.height] = [width, height];
+        const context = canvas.getContext("2d");
+        context.fillStyle = "#c33";
+        context.fillRect(0, 0, width, height);
+        if (isNoise) {
+          const pixels = new ImageData(width, 200);
+          for (let at = 0; at < pixels.data.length; at += 65536) crypto.getRandomValues(pixels.data.subarray(at, at + 65536));
+          for (let y = 0; y < height; y += 200) context.putImageData(pixels, 0, y);
+        }
+        const type = place ? "image/jpeg" : "image/png";
+        const blob = await new Promise((done) => canvas.toBlob(done, type));
+        let parts = [blob];
+        if (place) {
+          // One entry, the orientation: a quarter to the right.
+          const entry = "II*\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x06\0\0\0\0\0\0\0";
+          const exif = `Exif\0\0${entry}${place}`;
+          const head = String.fromCharCode(0xff, 0xe1, 0, exif.length + 2) + exif;
+          const bytes = Uint8Array.from(head, (one) => one.charCodeAt(0));
+          parts = [blob.slice(0, 2), bytes, blob.slice(2)];
+        }
+        data.items.add(new File(parts, name, { type }));
+      }
+      const how = { bubbles: true, cancelable: true };
+      const event =
+        kind === "paste" ? new ClipboardEvent(kind, { ...how, clipboardData: data }) : new DragEvent(kind, { ...how, dataTransfer: data });
+      return !document.querySelector(where).dispatchEvent(event);
+    },
+    [kind, where, pictures, text],
+  );
+const notesWhatIsTyped = async (page) => {
+  await page.evaluate(() => {
+    globalThis.typed = "";
+    shown.term.onData((text) => (globalThis.typed += text));
+  });
+  return () => page.evaluate(() => globalThis.typed);
+};
 const titleIs = (page, wanted) => until(`the tab is "${wanted}"`, async () => (await page.title()) === wanted);
 
 // Variables and secrets.
@@ -422,6 +496,27 @@ const openNote = async (page, title) => {
   await linkTo(page, title).click();
   await isAt(page, title);
 };
+
+// Snapshots.
+const snapshot = (label, minutes, state = "ready") => ({
+  id: crypto.randomUUID(),
+  label,
+  state,
+  created_at: new Date(Date.now() - minutes * 60_000 - 1000).toISOString(),
+});
+// From now on the service says that the system has these, the newest first.
+const snapshotsAre = (way, id, all, max = 2, more = {}) => {
+  const snapshots = all.map((one, at) => ({ ...one, is_newest: at === 0 }));
+  way.meddle = ({ method, path }) =>
+    method === "GET" && path === `/api/systems/${id}`
+      ? (body) => JSON.stringify({ ...JSON.parse(body), snapshots: { max, snapshots }, ...more })
+      : undefined;
+};
+const undefinedBut = (isIt, answer) => (asked) => (isIt(asked) ? answer : undefined);
+const hasFocusOnList = (page) =>
+  until("the focus is on the list of snapshots", () =>
+    page.evaluate(() => document.activeElement.ariaLabel === "Snapshots of this system"),
+  );
 
 // Stands in for the push service of the browser's maker, which no test may ask.
 // What a browser has is kept as the browser would, for all tabs.
@@ -1918,6 +2013,440 @@ const TESTS = {
     await isIn(page, "Running");
   },
 
+  async a_snapshot_from_the_first_click_to_going_back({ open, way, api }) {
+    const [{ id }] = await api("GET", "/api/systems");
+    const page = await open(settingsOf(id));
+    const part = partOf(page, "Snapshots");
+    await reads(part, "There are none.");
+    await field(part, "Name (optional)").fill("before the move");
+    await button(part, "Take a snapshot").click();
+    // It can be used meanwhile, and says what is done.
+    await until("it says so", async () => /^Taking a snapshot\. It began less than a minute ago/.test(await page.locator(".step").first().textContent()));
+    check((await state(page)) === "Running", "it does not run meanwhile");
+    await reads(part, "before the move");
+    await reads(part, "It is being taken.");
+    for (const name of ["Stop", "Rebuild", "Delete this system"]) {
+      check(!(await button(page, name).isVisible()), `${name} can be pressed meanwhile`);
+    }
+    await reads(part, "less than an hour ago");
+    check((await field(part, "Name (optional)").inputValue()) === "", "the name is still there");
+    // Proxmox has waited for this: see browser.rs.
+    await api("POST", "/api/secrets", { scope: "user", name: "Go on", value: { env: { variable: "GO_ON", value: "x" } } });
+    const [{ body }] = way.asked.filter(({ method, path }) => method === "POST" && path.endsWith("/snapshots"));
+    check(body === JSON.stringify({ label: "before the move" }), body);
+
+    // What is lost and what comes back, before anything is.
+    const back = "Go back to “before the move”";
+    await button(part, back).click();
+    const question = dialog(page);
+    for (const text of [
+      "It was taken on",
+      "less than an hour ago",
+      "is lost for good, also your files in /workspace",
+      "The snapshot stays",
+      "all its terminals end",
+      "Updates that were installed since then are gone",
+      "Passwords and tokens that you have deleted from files since then are there again.",
+    ]) {
+      await reads(question, text);
+    }
+    const restore = (one) => one.method === "POST" && one.path.endsWith("/restore");
+    await question.getByRole("textbox").fill("bo");
+    await button(question, "Go back").click();
+    await sees(page, "That is not its name.");
+    check(!way.asked.some(restore), "it was sent without the name");
+    await question.getByRole("textbox").fill("box");
+    await button(question, "Go back").click();
+    await isIn(page, "Going back");
+    await until("its step is there", async () => /^(Step [1-5] of 5: |Waiting for its turn)/.test(await page.locator(".step").first().textContent()));
+    check(!(await button(part, back).isVisible()), "it can go back twice at once");
+    await until("it runs", async () => (await state(page)) === "Running", 25_000);
+    await button(part, back).waitFor();
+    check(way.asked.filter(restore).length === 1, "it was sent twice");
+    const { error } = await api("GET", `/api/systems/${id}`);
+    check(error === null, error);
+  },
+
+  async the_page_says_what_a_snapshot_is_not({ open, create }) {
+    const page = await open(settingsOf(await create("box")));
+    const said =
+      "A snapshot is a bookmark on the same disk, not a copy. It helps if something in the system goes wrong. If the disk or the server breaks, or the system is deleted, the snapshot is lost with it. Push or copy elsewhere what you cannot lose.";
+    await sees(page, said);
+    // Beside the button, and above what a rebuild does.
+    const titles = await page.locator(".part h2").allTextContents();
+    check(titles.indexOf("Snapshots") + 1 === titles.indexOf("Rebuild"), String(titles));
+  },
+
+  async only_the_newest_can_be_gone_back_to({ open, way, create }) {
+    const id = await create("box");
+    snapshotsAre(way, id, [snapshot("new", 60), snapshot("old", 26 * 60), snapshot("older", 72 * 60)]);
+    const page = await open(settingsOf(id));
+    const part = partOf(page, "Snapshots");
+    await button(part, "Go back to “new”").waitFor();
+    check((await part.getByRole("button", { name: /^Go back/ }).count()) === 1, "another one can be gone back to");
+    const rows = part.locator(".row");
+    check((await rows.count()) === 3, "not all are there");
+    await reads(rows.nth(0), "1 hour ago");
+    check(!(await rows.nth(0).innerText()).includes("newer"), "the newest has newer ones");
+    for (const [at, age] of [
+      [1, "26 hours ago"],
+      [2, "3 days ago"],
+    ]) {
+      await reads(rows.nth(at), age);
+      await reads(rows.nth(at), "Delete the newer ones first to go back to this one.");
+      await rows.nth(at).getByRole("button", { name: /^Delete “old/ }).waitFor();
+    }
+  },
+
+  async at_the_limit_the_page_says_so({ open, way, create, api }) {
+    const id = await create("box");
+    const path = `/api/systems/${id}`;
+    snapshotsAre(way, id, [snapshot("a", 1), snapshot("b", 2)]);
+    const page = await open(settingsOf(id));
+    const part = partOf(page, "Snapshots");
+    const take = button(part, "Take a snapshot");
+    await reads(part, "It has 2 of 2 snapshots. Delete one to take another.");
+    await take.click({ force: true });
+    await field(part, "Name (optional)").press("Enter");
+    await pause(300);
+    check(count(way, "POST", `${path}/snapshots`) === 0, "one more was asked for");
+    // Also if it was changed to fewer than there are.
+    const look = () => setHidden(page, false);
+    snapshotsAre(way, id, [snapshot("a", 1), snapshot("b", 2)], 1);
+    await look();
+    await reads(part, "It has 2 snapshots, and may have 1. Delete 2 to take another.");
+    snapshotsAre(way, id, [snapshot("a", 1)], 0);
+    await look();
+    await reads(part, "An administrator has set that your systems have no snapshots. What is here stays until you delete it.");
+    await button(part, "Go back to “a”").waitFor();
+    await button(part, "Delete “a”").waitFor();
+    snapshotsAre(way, id, [], 0);
+    await look();
+    await until("it is not shown", async () => !(await part.isVisible()));
+    // One that was enrolled by hand has nothing to take one of.
+    snapshotsAre(way, id, [], 2, { size: null });
+    await look();
+    await sees(page, "The machine was not made by the service").catch(() => {});
+    check(!(await part.isVisible()), "one that was enrolled by hand has snapshots");
+    snapshotsAre(way, id, [], 2);
+    await look();
+    await until("it can be taken", async () => (await take.isVisible()) && (await take.getAttribute("aria-disabled")) !== "true");
+    // The service has the last word, and it is said here.
+    way.meddle = undefinedBut(({ method, path: asked }) => method === "POST" && asked === `${path}/snapshots`, {
+      status: 409,
+      body: { error: "The service is still tidying up after the rebuild. Try again in a few minutes." },
+    });
+    await field(part, "Name (optional)").fill("again");
+    await take.click();
+    await reads(part, "No snapshot was taken: The service is still tidying up after the rebuild. Try again in a few minutes.");
+    check(!(await part.innerText()).includes("minutes.."), "it ends twice");
+    check((await field(part, "Name (optional)").inputValue()) === "again", "what was typed is lost");
+    check((await api("GET", path)).snapshots.snapshots.length === 0, "it was taken");
+  },
+
+  async a_broken_one_can_only_be_deleted({ open, way, create }) {
+    const id = await create("box");
+    snapshotsAre(way, id, [snapshot("cut", 1, "broken"), snapshot("good", 2)]);
+    const page = await open(settingsOf(id));
+    const part = partOf(page, "Snapshots");
+    await reads(part.locator(".row").first(), "This one is not complete, and can only be deleted.");
+    await button(part, "Delete “cut”").waitFor();
+    check((await part.getByRole("button", { name: /^Go back/ }).count()) === 0, "it can be gone back to");
+    await reads(part.locator(".row").nth(1), "Delete the newer ones first to go back to this one.");
+  },
+
+  // Its machine is unlocked already.
+  async after_a_cut_it_can_go_back_again({ open, way, api }) {
+    const [{ id }] = await api("GET", "/api/systems");
+    const list = await open();
+    await isIn(list, "Cannot be used");
+    await sees(list, "Going back was cut off, so the system is not started: its disks may be of two different moments.");
+    await sees(list, "What you can do is in its settings.");
+    check(!(await list.getByText("never became ready").isVisible()), "nothing of the user's is said to be on it");
+    await list.close();
+
+    const page = await open(settingsOf(id));
+    const part = partOf(page, "Snapshots");
+    const back = part.getByRole("button", { name: /^Go back to the snapshot of / });
+    await back.waitFor();
+    await button(page, "Delete this system").waitFor();
+    for (const name of ["Start", "Stop", "Rebuild", "Take a snapshot"]) {
+      check(!(await button(page, name).isVisible()), `${name} can be pressed`);
+    }
+    check((await part.getByRole("button", { name: /^Delete/ }).count()) === 0, "the one that is needed can be deleted");
+    await isRead(page);
+    await back.click();
+    await dialog(page).getByRole("textbox").fill("box");
+    await button(dialog(page), "Go back").click();
+    await isIn(page, "Going back");
+    await until("it is as before", async () => ["Stopped", "Running"].includes(await state(page)), 25_000);
+    await button(part, "Take a snapshot").waitFor();
+    check(!(await page.getByText("was cut off").first().isVisible()), "it is still said to be cut off");
+    const { is_between } = await api("GET", `/api/systems/${id}`);
+    check(!is_between, "it is between two moments");
+    check(changes(way).length === 1, String(changes(way)));
+  },
+
+  async loading_anew_in_the_middle_shows_the_step({ open, way, create }) {
+    const id = await create("box");
+    const since = new Date(Date.now() - 12.5 * 60_000).toISOString();
+    const goes = (step, more = {}) =>
+      snapshotsAre(way, id, [snapshot("a", 60)], 2, { state: "restoring", step, doing: { kind: "restore", since }, ...more });
+    goes("off");
+    const page = await open(settingsOf(id));
+    const step = page.locator(".step").first();
+    const bar = page.getByRole("progressbar");
+    const stepIs = (wanted) => until(`the step is "${wanted}"`, async () => (await step.textContent()) === wanted);
+    for (const [at, name, words] of [
+      [2, "off", "Switching it off"],
+      [1, "prepare", "Checking the snapshot"],
+      [3, "roll_back", "Going back"],
+      [4, "check", "Checking the machine"],
+    ]) {
+      goes(name);
+      await page.reload();
+      await stepIs(`Step ${at} of 5: ${words}.`);
+      await isIn(page, "Going back");
+      check((await bar.evaluate((one) => [one.value, one.max].join())) === `${at - 1},5`, `${name} is shown as another`);
+      // Since when, if it hangs.
+      await sees(page, "It began 12 min ago, and goes on if you close this page.");
+    }
+    goes("start", { state: "starting" });
+    await setHidden(page, false);
+    await stepIs("Step 5 of 5: Starting it.");
+    await isIn(page, "Starting");
+    // It did not work, and is not a rebuild.
+    goes("restart", { error: "Nothing was changed: Proxmox refused; the reason is in the service's log." });
+    await setHidden(page, false);
+    await stepIs("This did not work. If its disks are in order, it is started again.");
+    await sees(page, "Nothing was changed: Proxmox refused; the reason is in the service's log.");
+    check(!(await page.getByText("rebuild did not work").isVisible()), "it speaks of a rebuild");
+    check(!(await bar.isVisible()), "it seems to go forward");
+    // Nobody has begun it yet.
+    goes(null);
+    await page.reload();
+    await stepIs("Waiting for its turn.");
+    check(!(await button(page, "Delete this system").isVisible()), "it can be deleted meanwhile");
+
+    const old = new Date(Date.now() - 3 * 3600_000);
+    for (const [kind, words] of [
+      ["snapshot", "Taking a snapshot"],
+      ["drop_snapshot", "Deleting a snapshot"],
+    ]) {
+      // Whatever else it does.
+      for (const now of ["running", "stopped"]) {
+        snapshotsAre(way, id, [snapshot("a", 60)], 2, { state: now, step: "prepare", doing: { kind, since: old.toISOString() } });
+        await page.reload();
+        await until(words, async () => (await step.textContent()).startsWith(`${words}. It began on `));
+        check(!(await bar.isVisible()), "it has a bar with nothing to show");
+        for (const name of ["Start", "Stop"]) check(!(await button(page, name).isVisible()), `${name} can be pressed`);
+      }
+      // It is waited for, so nobody has to try again.
+      const error = "Proxmox is busy with the machine, for example with a backup. Try again later.";
+      snapshotsAre(way, id, [snapshot("a", 60)], 2, { state: "running", step: "prepare", error, doing: { kind, since: old.toISOString() } });
+      await page.reload();
+      await sees(page, "It is tried again, because of this: Proxmox is busy with the machine, for example with a backup.");
+      check(!(await page.getByText("Try again later").isVisible()), "it also says to try again");
+    }
+  },
+
+  async an_error_stays_until_the_next_try({ open, api }) {
+    const [{ id }] = await api("GET", "/api/systems");
+    const page = await open(settingsOf(id));
+    const part = partOf(page, "Snapshots");
+    const said = "There is too little room left on the platform's storage to take a snapshot. Ask an administrator.";
+    await button(part, "Take a snapshot").click();
+    // Above, and where somebody has clicked.
+    await reads(part, said);
+    await sees(page, said);
+    check(!(await page.getByText("The last thing done").isVisible()), "it says twice that it failed");
+    await page.reload();
+    await reads(part, said);
+    await isIn(page, "Running");
+    await api("PUT", `/api/systems/${id}/setup`, { repos: [], script: null, version: (await api("GET", `/api/systems/${id}/setup`)).version });
+    await button(page, "Stop").click();
+    await button(dialog(page), "Stop it").click();
+    await isIn(page, "Stopped");
+    await until("it is not said any more", async () => !(await page.getByText(said).first().isVisible()));
+  },
+
+  async the_name_of_a_snapshot_is_only_text({ open, api }) {
+    const [{ id }] = await api("GET", "/api/systems");
+    const label = "<img src=x onerror=document.title='owned'>";
+    const page = await open(settingsOf(id));
+    const part = partOf(page, "Snapshots");
+    await field(part, "Name (optional)").fill(label);
+    check((await field(part, "Name (optional)").getAttribute("maxlength")) === "60", "it takes more than the service");
+    await button(part, "Take a snapshot").click();
+    for (const what of ["Go back to", "Delete"]) {
+      await button(part, `${what} “${label}”`).click();
+      await reads(dialog(page), `${what} “${label}”?`);
+      await button(dialog(page), "Cancel").click();
+    }
+    check((await page.locator("img[src=x]").count()) === 0, "it became a part of the page");
+    check((await page.title()) !== "owned", "it was run");
+  },
+
+  async snapshots_need_no_mouse_and_fit_a_small_screen({ open, api }) {
+    const [{ id }] = await api("GET", "/api/systems");
+    const page = await open(settingsOf(id));
+    const part = partOf(page, "Snapshots");
+    await field(part, "Name (optional)").focus();
+    await page.keyboard.type("a".repeat(60));
+    await isRead(page);
+    await page.keyboard.press("Enter");
+    const back = part.getByRole("button", { name: /^Go back/ });
+    await back.waitFor();
+    // What a screen reader would say of all this.
+    await page.evaluate(() => {
+      globalThis.heard = [];
+      const note = (records) => {
+        for (const { target } of records) {
+          const place = (target.closest ? target : target.parentElement)?.closest("[role=status], [aria-live=polite]");
+          if (place?.textContent) globalThis.heard.push(place.textContent);
+        }
+      };
+      new MutationObserver(note).observe(document.body, { subtree: true, childList: true, characterData: true });
+    });
+    for (const colorScheme of ["light", "dark"]) {
+      await page.emulateMedia({ colorScheme });
+      await isWithin(page, "the settings");
+      await page.setViewportSize({ width: 320, height: 900 });
+      await fitsIn(page, 320);
+    }
+    await back.focus();
+    await isRead(page);
+    await page.keyboard.press("Enter");
+    await dialog(page).waitFor();
+    await isWithin(page, "the question", "dialog");
+    await page.keyboard.type("box");
+    await isRead(page);
+    await page.keyboard.press("Enter");
+    await isIn(page, "Going back");
+    await dialog(page).waitFor({ state: "detached" });
+    // The button is gone, and the list is where somebody was.
+    await hasFocusOnList(page);
+    await until("it runs", async () => (await state(page)) === "Running", 25_000);
+    const heard = await page.evaluate(() => globalThis.heard.filter((text) => /^(Going back|Starting|Running)$/.test(text)));
+    check(String(heard) === "Going back,Starting,Running" || String(heard) === "Going back,Running", String(heard));
+
+    await part.getByRole("button", { name: /^Delete/ }).focus();
+    await isRead(page);
+    await page.keyboard.press("Enter");
+    // Cancel has the focus.
+    await hasFocus(page, "Cancel");
+    await page.keyboard.press("Tab");
+    await page.keyboard.press("Shift+Tab");
+    await page.keyboard.press("Shift+Tab");
+    await hasFocus(page, "Delete");
+    await isRead(page);
+    await page.keyboard.press("Enter");
+    await dialog(page).waitFor({ state: "detached" });
+    await hasFocusOnList(page);
+    await reads(part, "There are none.");
+    await hasFocusOnList(page);
+    const deleting = await page.evaluate(() => globalThis.heard.filter((text) => text === "Deleting a snapshot."));
+    check(deleting.length <= 1, `it is said ${deleting.length} times`);
+  },
+
+  async a_system_with_snapshots_says_what_becomes_of_them({ open, way, create }) {
+    const id = await create("box");
+    const page = await open(settingsOf(id));
+    const rebuild = partOf(page, "Rebuild");
+    const remove = async (text) => {
+      await button(page, "Delete this system").click();
+      if (text) await reads(dialog(page), text);
+      check((await dialog(page).innerText()).includes("destroyed too") === Boolean(text), "it says something else of them");
+      await button(dialog(page), "Cancel").click();
+    };
+    check(await button(rebuild, "Rebuild").isEnabled(), "it cannot be rebuilt");
+    await remove(null);
+    for (const [many, first, lost] of [
+      [1, "It has 1 snapshot, which belongs to the system disk that a rebuild replaces. Delete it first.", "Its snapshot is destroyed too."],
+      [2, "It has 2 snapshots, which belong to the system disk that a rebuild replaces. Delete them first.", "Its 2 snapshots are destroyed too."],
+    ]) {
+      snapshotsAre(way, id, [snapshot("a", 1), snapshot("b", 2)].slice(0, many));
+      await setHidden(page, false);
+      await reads(rebuild, first);
+      check(await button(rebuild, "Rebuild").isDisabled(), "it can be rebuilt");
+      await remove(lost);
+    }
+    way.meddle = () => undefined;
+    await setHidden(page, false);
+    await until("it can be rebuilt again", () => button(rebuild, "Rebuild").isEnabled());
+    check(!(await rebuild.innerText()).includes("snapshot"), "it still speaks of them");
+  },
+
+  async an_admin_sees_snapshots_and_deletes_them(world) {
+    const { way, api } = world;
+    const [{ id }] = await api("GET", "/api/systems");
+    await api("POST", `/api/systems/${id}/snapshots`, { label: "only for Ann" });
+    await until("it is there", async () => (await api("GET", `/api/systems/${id}`)).snapshots.snapshots[0].state === "ready");
+    const page = await openAsAdmin(world, "#all-systems");
+    await isIn(page, "Running");
+    const remove = page.getByRole("button", { name: /^Delete the snapshot of .* of box of ann@example.com$/ });
+    await remove.waitFor();
+    await sees(page, "less than an hour ago");
+    check((await page.getByRole("button", { name: /^(Go back|Take)/ }).count()) === 0, "an admin can do more than delete");
+    check(!(await page.content()).includes("only for Ann"), "an admin sees what it is called");
+    check(!(await page.content()).includes("qm unlock"), "it speaks of a lock that there is not");
+    for (const width of [320, 1280]) {
+      await page.setViewportSize({ width, height: 900 });
+      await fitsIn(page, width);
+    }
+    await button(page, "Delete box of ann@example.com").click();
+    await reads(dialog(page), "Its snapshot is destroyed too.");
+    await button(dialog(page), "Cancel").click();
+    await isRead(page);
+    await remove.click();
+    await reads(dialog(page), "Its owner cannot go back to it any more.");
+    check(!changes(way).some((one) => one.startsWith("DELETE")), "it was deleted without a question");
+    await button(dialog(page), "Delete").click();
+    await until("it is gone", async () => (await api("GET", "/api/admin/systems"))[0].snapshots.length === 0);
+    await button(page, "Refresh").click();
+    await until("it is not shown", async () => (await remove.count()) === 0);
+  },
+
+  async an_admin_is_told_of_a_lock_that_was_left(world) {
+    const { open, way, create } = world;
+    await create("box");
+    const lockIs = (lock) => {
+      way.meddle = ({ method, path }) =>
+        method === "GET" && path === "/api/admin/systems"
+          ? (body) => JSON.stringify(JSON.parse(body).map((one) => ({ ...one, lock })))
+          : undefined;
+    };
+    const page = await openAsAdmin(world, "#all-systems");
+    await isIn(page, "Running");
+    const notice = page.locator(".attention");
+    check((await notice.count()) === 0, "there is something to look at");
+    for (const name of ["rollback", "snapshot", "snapshot-delete"]) {
+      lockIs({ name, at: "2026-01-02T03:04:05Z" });
+      await button(page, "Refresh").click();
+      await reads(notice, `Proxmox still has VM 8200 locked (${name}). It was seen on`);
+      const text = (await notice.innerText()).replaceAll(/\s+/g, " ");
+      check(text.includes("2026"), "it does not say when it was seen");
+      const [look, unlock] = ["First look in Proxmox", "qm unlock 8200"].map((one) => text.indexOf(one));
+      check(look > 0 && look < unlock, text);
+      check(text.includes("This can be right: the service cannot see tasks that others have begun."), text);
+      check(text.includes("Only if none does, unlock it"), text);
+    }
+    // Something else is at work, and nothing was left.
+    lockIs({ name: "backup", at: "2026-01-02T03:04:05Z" });
+    await button(page, "Refresh").click();
+    await reads(notice, "Proxmox is busy with VM 8200 (backup)");
+    check(!(await page.content()).includes("qm unlock"), "it says how to unlock it");
+    lockIs(null);
+    await button(page, "Refresh").click();
+    await until("nothing is left of it", async () => (await notice.count()) === 0);
+
+    // The same above the systems of an admin.
+    lockIs({ name: "rollback", at: "2026-01-02T03:04:05Z" });
+    const list = await open();
+    await reads(list.locator(".attention"), "box (ann@example.com): Proxmox still has VM 8200 locked (rollback).");
+    await reads(list.locator(".attention"), "qm unlock 8200");
+  },
+
   async an_admin_is_told_what_needs_a_look({ open, way, create }) {
     const id = await create("box");
     const since = "2026-01-02T03:04:05Z";
@@ -2377,6 +2906,57 @@ const TESTS = {
     await button(dialog(page), "Remove them").click();
     await sees(page, "Nobody has limits of their own.");
     check((await api("GET", "/api/limits")).users.length === 0, "they are still there");
+  },
+
+  async the_number_of_snapshots_is_set_without_a_mouse_on_a_small_screen(world) {
+    const { way, api } = world;
+    const page = await openAsAdmin(world, "#limits");
+    await isAt(page, "Limits");
+    const number = field(page, "Snapshots for each system");
+    check((await number.inputValue()) === "2", "it does not begin with 2");
+    const hint = "0 switches them off. Each can grow to the size of the system's disks: with 2, a system may take three times its space.";
+    for (const colorScheme of ["light", "dark"]) {
+      await page.emulateMedia({ colorScheme });
+      for (const width of [320, 1280]) {
+        await page.setViewportSize({ width, height: 900 });
+        await sees(page, hint);
+        await fitsIn(page, width);
+      }
+    }
+    await page.setViewportSize({ width: 320, height: 900 });
+    // By the keyboard alone, from the field before it.
+    const enter = async (value) => {
+      await field(page, "Disks in GB").focus();
+      await page.keyboard.press("Tab");
+      check(await number.evaluate((one) => one === document.activeElement), "it is not the next field");
+      await page.keyboard.press("ControlOrMeta+a");
+      await page.keyboard.type(value);
+      // Whatever is pressed right after something has moved counts for nothing.
+      await pause(600);
+      await page.keyboard.press("Enter");
+    };
+    for (const bad of ["11", "-1"]) {
+      await enter(bad);
+      await mustFill(number);
+    }
+    check(count(way, "PUT", "/api/limits") === 0, "a number that cannot be was sent");
+    const before = (await api("GET", "/api/limits")).default;
+    await enter("0");
+    await sees(page, "Saved.");
+    const { version, ...after } = (await api("GET", "/api/limits")).default;
+    check(JSON.stringify(inOrder([after])) === JSON.stringify(inOrder([{ ...noVersion(before), max_snapshots: 0 }])), JSON.stringify(after));
+
+    // The same for one user, and in the list.
+    const ann = (await api("GET", "/api/users")).find(({ label }) => label === "ann@example.com").id;
+    for (const [so_many, words] of [
+      [0, "no snapshots, all sizes."],
+      [1, "1 snapshot for each system, all sizes."],
+    ]) {
+      await api("PUT", `/api/users/${ann}/limits`, { ...noVersion(before), max_snapshots: so_many });
+      await button(page, "Refresh").click();
+      await sees(page, words);
+      await fitsIn(page, 320);
+    }
   },
 
   async an_admin_stops_deletes_and_forgets_systems(world) {
@@ -3073,7 +3653,7 @@ const TESTS = {
     await sees(page, "It has none yet: these are the ones for everybody.");
     check((await field(page, "Name (optional)").inputValue()) === "Developers", "the name has to be typed again");
     check((await field(page, "Disks in GB").inputValue()) === "100", "it does not begin with those for everybody");
-    await fill(page, { Systems: 5, "Processor cores": 16, "Memory in MiB": 32768, "Disks in GB": 400 });
+    await fill(page, { Systems: 5, "Processor cores": 16, "Memory in MiB": 32768, "Disks in GB": 400, "Snapshots for each system": 5 });
     await page.getByRole("radio", { name: "Only these" }).check();
     await page.getByRole("checkbox", { name: "Small" }).check();
     const path = "/api/limits/groups?group=developers";
@@ -3088,6 +3668,7 @@ const TESTS = {
       max_cores: 16,
       max_memory_mib: 32768,
       max_data_gib: 400,
+      max_snapshots: 5,
       sizes: [home.sizes[0].id],
     };
     const isNow = async (...all) => {
@@ -3095,7 +3676,7 @@ const TESTS = {
       check(JSON.stringify(inOrder(groups.map(noVersion))) === JSON.stringify(inOrder(all)), JSON.stringify(groups));
     };
     await isNow(wanted);
-    await sees(page, "5 systems, 16 processor cores, 32 GB memory, 400 GB disks, 1 size. Group developers.");
+    await sees(page, "5 systems, 16 processor cores, 32 GB memory, 400 GB disks, 5 snapshots for each system, 1 size. Group developers.");
     await names("qa");
 
     await page.getByRole("link", { name: "Change the limits of Developers (developers)" }).click();
@@ -6768,7 +7349,7 @@ const TESTS = {
     const id = await create("box");
     const path = `/api/systems/${id}/terminals`;
     const STARTING = { status: 503, body: { error: "it is still starting", code: "starting" } };
-    const ABSENT = { status: 503, body: { error: "its workspace does not answer" } };
+    const ABSENT = { status: 503, body: { error: "its workspace does not answer", code: "absent" } };
     let instead = STARTING;
     let isOut = false;
     way.meddle = ({ method, path: asked }) => {
@@ -6780,22 +7361,24 @@ const TESTS = {
     const waits = "The workspace of this system is still starting.";
     const problem = page.getByRole("alert").getByText("The terminals cannot be listed: its workspace does not answer.");
     await sees(page, waits);
-    // For two minutes, second by second.
+    // For most of two minutes, second by second.
     const at = [];
-    for (let second = 0; second < 120; second += 1) {
+    for (let second = 0; second < 100; second += 1) {
       const before = looks();
       await page.clock.runFor(1000);
       // Whatever it has asked for has been answered, and so has this.
       await page.evaluate(() => fetch("/api/me").then((answer) => answer.text()));
       if (looks() > before) at.push(second);
     }
-    check(at.length >= 8 && at.length <= 14, `it asked at ${at}`);
+    check(at.length >= 7 && at.length <= 13, `it asked at ${at}`);
     const pauses = at.slice(1).map((one, index) => one - at[index]);
     check(pauses[0] < pauses[2] && Math.max(...pauses) <= 20, `it waited ${pauses}`);
     check((await page.locator(".problem").evaluateAll((all) => all.map((one) => one.textContent).join(""))) === "", "it is alarmed");
     check((await button(page, "Try again").count()) === 0, "there is something to try again");
 
     // Whoever signs in again in another window need not load it again.
+    await page.reload();
+    await sees(page, waits);
     isOut = true;
     await until("it is signed out", async () => {
       await page.clock.runFor(5000);
@@ -6824,6 +7407,8 @@ const TESTS = {
     }
 
     // Nobody is there, and then somebody is.
+    await page.reload();
+    await sees(page, waits);
     await setHidden(page, true);
     await page.clock.runFor(30_000);
     const before = looks();
@@ -6851,6 +7436,125 @@ const TESTS = {
     await page.reload();
     await sees(page, "The terminals cannot be listed: the system did not answer as expected.");
     check((await page.getByText(waits).count()) === 0, "it says that it is starting");
+  },
+
+  async a_passing_failure_does_not_end_the_wait_for_a_start({ way, open, create }) {
+    const id = await create("box");
+    const path = `/api/systems/${id}/terminals`;
+    const failing = (status, error, code) => ({ status, body: { error, code } });
+    const STARTING = failing(503, "it is still starting", "starting");
+    const AWAY = failing(503, "the system is not connected");
+    let instead = STARTING;
+    let isAway = false;
+    way.meddle = ({ method, path: asked }) => {
+      if (method !== "GET") return undefined;
+      if (isAway && asked === "/api/systems") {
+        return (text) => JSON.stringify(JSON.parse(text).map((one) => ({ ...one, state: "unreachable", connected: false })));
+      }
+      return asked === path ? instead : undefined;
+    };
+    const looks = () => count(way, "GET", path);
+    const waits = "The workspace of this system is still starting.";
+    const problem = (page) => page.getByRole("alert").getByText("The terminals cannot be listed:");
+    const page = await open("", true);
+    await sees(page, waits);
+    // Until it has asked, and has taken in what it was told.
+    const askedAgain = async () => {
+      const before = looks();
+      await until("it asks again", async () => {
+        await page.clock.runFor(1000);
+        return looks() > before;
+      });
+      await page.evaluate(() => fetch("/api/me").then((answer) => answer.text()));
+    };
+    for (const passing of [AWAY, failing(503, "the service is full"), failing(429, "too many"), { status: 502 }, "lose"]) {
+      instead = passing;
+      await askedAgain();
+      check((await problem(page).count()) === 0 && (await page.getByText(waits).isVisible()), `it is alarmed by ${JSON.stringify(passing)}`);
+    }
+    instead = undefined;
+    await askedAgain();
+    await sees(page, "No terminals.");
+    await button(page, "New terminal").waitFor();
+
+    // Not for ever: it ends when a start does, with what is wrong then.
+    for (const last of [AWAY, STARTING]) {
+      instead = STARTING;
+      await page.reload();
+      await sees(page, waits);
+      instead = last;
+      let seconds = 0;
+      await until("it gives up", async () => {
+        await page.clock.runFor(5000);
+        await page.evaluate(() => fetch("/api/me").then((answer) => answer.text()));
+        seconds += 5;
+        return (await problem(page).count()) > 0;
+      }, 20_000);
+      check(seconds >= 100 && seconds <= 160, `it gave up after ${seconds} s`);
+      await sees(page, `The terminals cannot be listed: ${last.body.error}.`);
+      const after = looks();
+      await page.clock.runFor(60_000);
+      check(looks() === after, "it goes on asking");
+    }
+
+    // Answers that do not come take from the same time: the page waits 15 s for each.
+    instead = STARTING;
+    await page.reload();
+    await sees(page, waits);
+    let slow = 0;
+    await page.route(`**${path}`, async (route) => {
+      slow += 1;
+      await page.clock.runFor(25_000);
+      return route.fulfill({ status: AWAY.status, json: AWAY.body });
+    });
+    await until("it gives up", async () => {
+      await page.clock.runFor(1000);
+      return (await problem(page).count()) > 0;
+    }, 20_000);
+    check(slow >= 4 && slow <= 7, `it asked ${slow} times`);
+    await page.unroute(`**${path}`);
+
+    // What time does not change is said at once.
+    for (const last of [failing(403, "forbidden"), failing(503, "its workspace does not answer", "absent")]) {
+      instead = STARTING;
+      await page.reload();
+      await sees(page, waits);
+      instead = last;
+      await askedAgain();
+      await sees(page, `The terminals cannot be listed: ${last.body.error}.`);
+    }
+
+    // A list that is not there any more asks for nothing.
+    instead = STARTING;
+    await page.reload();
+    await sees(page, waits);
+    isAway = true;
+    await page.evaluate(() => lookAgain());
+    await isIn(page, "Not connected");
+    const gone = looks();
+    await page.clock.runFor(60_000);
+    check(looks() === gone, "it asks for a system that is away");
+  },
+
+  async trying_again_leaves_the_focus_where_something_is({ way, open, create }) {
+    const id = await create("box");
+    const path = `/api/systems/${id}/terminals`;
+    let instead;
+    way.meddle = ({ method, path: asked }) => (method === "GET" && asked === path ? instead : undefined);
+    const page = await open();
+    await button(page, "New terminal").click();
+    await nameField(page).fill("typed");
+    for (const next of [{ status: 503, body: { error: "it is still starting", code: "starting" } }, undefined]) {
+      instead = { status: 503, body: { error: "it is busy" } };
+      await page.evaluate((id) => listsOf.get(id)(), id);
+      await button(page, "Try again").waitFor();
+      instead = next;
+      await button(page, "Try again").focus();
+      await page.keyboard.press("Enter");
+      await until("it is tried", async () => (await page.getByRole("button", { name: /^Try/ }).count()) === 0);
+      check(await nameField(page).evaluate((one) => one === document.activeElement), `the focus is on ${await focused(page)}`);
+      check((await nameField(page).inputValue()) === "typed", "what was typed is gone");
+    }
   },
 
   async a_tab_asks_for_its_name_again_when_somebody_comes_to_it({ way, open, create, api }) {
@@ -6916,6 +7620,483 @@ const TESTS = {
     await page.mouse.move(9, 9);
     await page.clock.runFor(15_000);
     await until("it asks again", () => looks() > before);
+  },
+
+  async a_box_to_write_in_is_there_only_for_claude({ way, open, create, api }) {
+    const { claude, id } = await withClaude({ create, api });
+    const { id: shell } = await api("POST", `/api/systems/${id}/terminals`, { kind: "bash", name: "logs" });
+    const page = await open(`#terminal=${id}/${shell}`);
+    await isAttached(page);
+    check(!(await writeButton(page).isVisible()), "a shell has a box");
+    const inShell = await placeOf(page);
+
+    await page.evaluate((part) => (location.hash = part), `#terminal=${id}/${claude}`);
+    await isAt(page, "talk");
+    await isAttached(page);
+    await writeButton(page).waitFor();
+    // Closed at first, and then the terminal is as it was before there was a box.
+    check(!(await message(page).isVisible()), "it is open");
+    check((await writeButton(page).getAttribute("aria-expanded")) === "false", "it is said to be open");
+    check((await placeOf(page)) === inShell, `the terminal went from ${inShell} to ${await placeOf(page)}`);
+    // So are its keys.
+    const typed = await notesWhatIsTyped(page);
+    await page.locator(".xterm-helper-textarea").focus();
+    await page.keyboard.press("Control+Shift+ArrowDown");
+    await page.keyboard.press("Control+Enter");
+    check((await typed()) === "\x1b[1;6B\r", `typed: ${JSON.stringify(await typed())}`);
+    check(messages(way).length === 0, "a message was sent");
+
+    // One that is found out later.
+    const list = `/api/systems/${id}/terminals`;
+    way.meddle = ({ method, path }) =>
+      method === "GET" && path === list ? { status: 503, body: { error: "the system is not connected" } } : undefined;
+    await page.reload();
+    await isAt(page, "Terminal");
+    check(!(await writeButton(page).isVisible()), "nobody knows yet what runs there");
+    way.meddle = () => undefined;
+    await page.reload();
+    await writeButton(page).waitFor();
+    // Gone with its terminal.
+    await button(page, "All systems").click();
+    await isAt(page, "Systems");
+    check(!(await writeButton(page).isVisible()), "the list has a box");
+  },
+
+  async enter_makes_a_line_and_only_ctrl_enter_sends({ way, open, create, api }) {
+    const { part } = await withClaude({ create, api });
+    const page = await openBox(open, part);
+    const field = message(page);
+    await field.pressSequentially("one");
+    await page.keyboard.press("Enter");
+    await page.keyboard.press("Shift+Enter");
+    await page.keyboard.press("Alt+Enter");
+    await page.keyboard.press("Control+Shift+Enter");
+    await field.pressSequentially("two");
+    check(/^one\n+two$/.test(await field.inputValue()), `written: ${JSON.stringify(await field.inputValue())}`);
+    // An input method takes its choice with Enter.
+    await field.dispatchEvent("keydown", { key: "Enter", ctrlKey: true, isComposing: true });
+    await field.dispatchEvent("keydown", { key: "Enter", ctrlKey: true, keyCode: 229 });
+    await page.evaluate(() => fetch("/api/me").then((answer) => answer.text()));
+    check(messages(way).length === 0, "it was sent");
+
+    // Quickly, and with the button: one message all the same.
+    way.meddle = ({ path }) => (path.endsWith("/message") ? 300 : undefined);
+    await field.fill("Scho\u0308n");
+    await page.keyboard.press("Control+Enter");
+    await page.keyboard.press("Control+Enter");
+    await page.locator("#writing").getByRole("button", { name: "Sending…" }).dispatchEvent("click");
+    // What is typed now would be deleted when it is sent.
+    check(!(await field.isEditable()), "one can write while it is being sent");
+    await answers(page, "Sent.");
+    check(messages(way).length === 1, `${messages(way).length} messages`);
+    const [{ method, path, body }] = messages(way);
+    check(method === "POST" && path.includes("/terminals/"), path);
+    // One character, as Claude Code shows it.
+    check(body === JSON.stringify({ text: "Sch\u00f6n", pictures: [], send: true }), body);
+    await hasFocus(page, "message");
+    way.meddle = () => undefined;
+    for (const press of [() => page.keyboard.press("Meta+Enter"), () => button(page, "Send").click()]) {
+      const before = messages(way).length;
+      await field.fill("again");
+      await press();
+      await until("the box is empty", async () => (await field.inputValue()) === "");
+      check(messages(way).length === before + 1, "it was not sent once");
+    }
+    // Only blanks are nothing.
+    await field.fill(" \n");
+    await page.keyboard.press("Control+Enter");
+    await answers(page, "There is nothing to send yet.");
+    check(messages(way).length === 3, "nothing was sent");
+    // So is what nobody sees. It stays where it is.
+    await field.fill("\u200b\u200e\ufeff");
+    await page.keyboard.press("Control+Enter");
+    await answers(page, "There is nothing in it that can be seen.");
+    check(messages(way).length === 3 && (await field.inputValue()) === "\u200b\u200e\ufeff", "it is gone");
+  },
+
+  async the_box_empties_only_when_a_message_was_sent_or_put({ way, open, create, api }) {
+    const { part } = await withClaude({ create, api });
+    const page = await openBox(open, part);
+    const field = message(page);
+    const UNKNOWN = "It is not known whether this was sent. Wait half a minute, then look in the terminal before you send it again.";
+    const said = (word) => ({ status: 200, body: { said: word } });
+    const failed = (status, error) => ({ status, body: { error } });
+    for (const [text, answer, words, isOut] of [
+      ["hello", said("sent"), "Sent.", true],
+      ["hello", said("put"), "It stands in Claude's prompt. Press Enter there to send it.", true],
+      [" /clear", said("put"), "This is a command. It stands in Claude's prompt: check it, and press Enter there.", true],
+      ["!ls", said("put"), "This is a command.", true],
+      ["exit ", said("put"), "This word ends Claude. It stands in Claude's prompt: press Enter there if you mean it, or clear it.", true],
+      ["hello", said("left"), "Not sent. The text may stand in Claude's prompt: look there."],
+      ["hello", said("draft"), "Something is already typed in Claude's prompt."],
+      ["hello", said("asks"), "Claude asks something, or shows a menu. Answer it in the terminal first."],
+      ["hello", said("elsewhere"), "Claude does not run in this terminal any more."],
+      ["hello", said("gone"), "This terminal has ended."],
+      ["hello", said("unknown"), "Claude Code does not say how it is doing."],
+      ["hello", said("something new"), UNKNOWN],
+      ["hello", failed(409, "another message is on its way to this terminal"), "Not sent: another message is on its way to this terminal."],
+      ["hello", failed(503, "the system is not connected"), "Not sent: the system is not connected."],
+      ["hello", failed(504, "nobody knows whether the message was sent"), UNKNOWN],
+      ["hello", { status: 502, body: "a proxy's" }, UNKNOWN],
+      ["hello", "lose", UNKNOWN],
+    ]) {
+      way.meddle = ({ path }) => (path.endsWith("/message") ? answer : undefined);
+      await field.fill(text);
+      await page.keyboard.press("Control+Enter");
+      await answers(page, words);
+      const left = await field.inputValue();
+      check(left === (isOut ? "" : text), `${words}: in the box is "${left}"`);
+      await until("one can write again", () => field.isEditable());
+      await hasFocus(page, "message");
+    }
+    // The session is over: the text stays, and one can sign in elsewhere.
+    way.meddle = ({ path }) => (path.endsWith("/message") ? { status: 401, body: { error: "not signed in" } } : undefined);
+    await page.keyboard.press("Control+Enter");
+    await answers(page, "This was not done: you are not signed in any more.");
+    check((await field.inputValue()) === "hello", "the text is lost");
+  },
+
+  async the_box_is_there_on_the_next_page({ way, open, create, api }) {
+    const { part, id } = await withClaude({ create, api });
+    const page = await openBox(open, part);
+    await until("it is kept", async () => (await api("GET", "/api/me/preferences")).writing_box);
+    await page.reload();
+    await message(page).waitFor();
+    // By itself it takes the focus from nobody.
+    check((await focused(page)) !== "message", "it has the focus");
+    check((await writeButton(page).getAttribute("aria-expanded")) === "true", "it is said to be closed");
+    const { id: next } = await api("POST", `/api/systems/${id}/terminals`, { kind: "claude", name: "next" });
+    await page.evaluate((hash) => (location.hash = hash), `#terminal=${id}/${next}`);
+    await isAt(page, "next");
+    await message(page).waitFor();
+    await button(page.locator("#writing"), "Close").click();
+    await hasFocus(page, "write");
+    await until("that is kept too", async () => !(await api("GET", "/api/me/preferences")).writing_box);
+    await page.reload();
+    await writeButton(page).waitFor();
+    await isAttached(page);
+    check(!(await message(page).isVisible()), "it is open");
+    // What cannot be kept is open all the same.
+    way.meddle = ({ method, path }) => (method === "PUT" && path === "/api/me/preferences" ? { status: 503, body: { error: "busy" } } : undefined);
+    await writeButton(page).click();
+    await hasFocus(page, "message");
+  },
+
+  async who_is_faster_than_the_preferences_has_chosen({ way, open, create, api }) {
+    const { part } = await withClaude({ create, api });
+    await api("PUT", "/api/me/preferences", { writing_box: true });
+    let goOn;
+    const isTime = new Promise((go) => (goOn = go));
+    way.meddle = ({ method, path }) =>
+      method === "GET" && path === "/api/me/preferences" ? async () => (await isTime, JSON.stringify({ writing_box: true })) : undefined;
+    const page = await openBox(open, part);
+    await button(page.locator("#writing"), "Close").click();
+    const arrives = page.waitForResponse((answer) => answer.url().endsWith("/preferences") && answer.request().method() === "GET");
+    goOn();
+    await (await arrives).finished();
+    await page.evaluate(() => fetch("/api/me").then((answer) => answer.text()));
+    check(!(await message(page).isVisible()), "it opened again");
+  },
+
+  async what_is_written_is_not_lost_by_leaving({ open, create, api }) {
+    const { part } = await withClaude({ create, api });
+    const page = await openBox(open, part);
+    await message(page).fill("a long story");
+    await button(page.locator("#writing"), "Close").click();
+    await button(page, "All systems").click();
+    await dialog(page).getByText("Leave without saving?").waitFor();
+    await button(dialog(page), "Cancel").click();
+    await writeButton(page).click();
+    check((await message(page).inputValue()) === "a long story", "it is lost");
+    await message(page).fill("");
+    await button(page, "All systems").click();
+    await isAt(page, "Systems");
+  },
+
+  async keys_lead_from_the_terminal_to_the_box_and_back({ open, create, api }) {
+    const { part } = await withClaude({ create, api });
+    const page = await openBox(open, part);
+    const typed = await notesWhatIsTyped(page);
+    await message(page).fill("text");
+    await page.keyboard.press("Escape");
+    await until("the terminal has the focus", () => page.evaluate(() => document.getElementById("terminal").contains(document.activeElement)));
+    check((await message(page).inputValue()) === "text", "the text is lost");
+    await page.keyboard.press("Control+Shift+ArrowDown");
+    await hasFocus(page, "message");
+    check((await typed()) === "", "the terminal got a key");
+    await page.keyboard.press("Tab");
+    await hasFocus(page, "Send");
+    await page.keyboard.press("Shift+Tab");
+    await hasFocus(page, "message");
+    // Typing here is a use of the session as it is in the terminal.
+    const told = await page.evaluate(() => {
+      shown.lastUsed = -Infinity;
+      return true;
+    });
+    await page.keyboard.press("a");
+    check(told && (await page.evaluate(() => shown.lastUsed > 0)), "nobody is said to be there");
+  },
+
+  async spell_check_follows_the_setting(world) {
+    const { way, open, create, api } = world;
+    const { part } = await withClaude({ create, api });
+    let answers;
+    way.meddle = ({ method, path }) =>
+      method === "GET" && /^\/api\/systems\/[^/]+\/settings$/.test(path) ? (text) => new Promise((go) => (answers = () => go(text))) : undefined;
+    const page = await openBox(open, part);
+    const isChecked = () => message(page).evaluate((one) => one.spellcheck);
+    const note = page.getByText("sends the text to the browser's maker");
+    await until("it asks", () => answers);
+    check(!(await isChecked()) && !(await note.isVisible()), "nobody knows yet whether it may");
+    answers();
+    await until("it is checked", isChecked);
+    check(await note.isVisible(), "nobody is told who may read along");
+    check((await message(page).evaluate((one) => one.getAttribute("lang"))) === "", "it has the language of the page");
+    way.meddle = () => undefined;
+    await setForAll(world, { spell_check: ruled(false) });
+    await page.reload();
+    await message(page).waitFor();
+    await page.waitForLoadState("networkidle");
+    check(!(await isChecked()) && !(await note.isVisible()), "it is checked");
+    // Without an answer it is not checked either.
+    await setForAll(world, {});
+    way.meddle = ({ method, path }) =>
+      method === "GET" && path.endsWith("/settings") ? { status: 503, body: { error: "busy" } } : undefined;
+    await page.reload();
+    await message(page).waitFor();
+    await page.waitForLoadState("networkidle");
+    check(!(await isChecked()), "it is checked");
+  },
+
+  async the_box_leaves_room_for_the_terminal({ open, create, api }) {
+    const { part } = await withClaude({ create, api });
+    const page = await openBox(open, part);
+    const text = "The tests of the parser fail since yesterday.\n\nPlease look why, and say what you would change before you do.";
+    for (const [width, height] of [[1280, 720], [320, 568], [844, 390]]) {
+      await page.setViewportSize({ width, height });
+      const field = message(page);
+      const name = `${width} x ${height}`;
+      await field.fill("");
+      const lines = () => field.evaluate((one) => one.rows);
+      const least = await lines();
+      check(least >= 2 && least <= 3, `${name}: ${least} lines`);
+      await field.fill("line\n".repeat(40));
+      check((await lines()) <= 8 && (height < 600 || (await lines()) === 8), `${name}: ${await lines()} lines`);
+      await field.fill(text);
+      await sees(page, "Your browser checks the spelling.");
+      const seen = await page.evaluate(() => {
+        const [terminal, writing] = ["terminal", "writing"].map((id) => document.getElementById(id).getBoundingClientRect());
+        const { scrollWidth, clientWidth } = document.documentElement;
+        const bar = document.querySelector(".bar");
+        const last = Math.max(...[...bar.querySelectorAll("button:not([hidden])")].map((one) => one.getBoundingClientRect().right));
+        const notice = document.getElementById("notice").getBoundingClientRect();
+        return {
+          rows: shown.term.rows,
+          lines: terminal.height / (shown.term.options.fontSize * 1.25),
+          gap: writing.top - terminal.bottom,
+          below: innerHeight - writing.bottom,
+          buttons: [last, notice.left, scrollWidth, bar.scrollWidth, bar.clientWidth],
+          isWide: scrollWidth > clientWidth || bar.scrollWidth > bar.clientWidth || last > notice.left,
+        };
+      });
+      check(seen.gap === 0 && seen.below >= 0, `${name}: ${JSON.stringify(seen)}`);
+      check(!seen.isWide, `${name}: something is outside: ${JSON.stringify(seen)}`);
+      check(seen.rows >= 5, `${name}: the terminal has ${seen.rows} rows`);
+      // The terminal follows once, and does not go to and fro.
+      const sizes = await page.evaluate(async () => {
+        const sizes = [];
+        const { dispose } = shown.term.onResize(({ rows }) => sizes.push(rows));
+        const settle = () => new Promise((go) => setTimeout(go, 400));
+        document.getElementById("write").click();
+        await settle();
+        const closed = shown.term.rows;
+        document.getElementById("write").click();
+        await settle();
+        dispose();
+        return { sizes, closed };
+      });
+      check(sizes.sizes.length === 2 && sizes.closed > seen.rows, `${name}: ${JSON.stringify(sizes)}`);
+      for (const colorScheme of process.env.SHOTS ? ["light", "dark"] : []) {
+        await page.emulateMedia({ colorScheme });
+        await page.screenshot({ path: `${process.env.SHOTS}/box-${width}-${colorScheme}.png` });
+      }
+    }
+  },
+
+  async a_pasted_picture_gets_into_the_message({ way, open, create, api }) {
+    const { part, id, claude } = await withClaude({ create, api });
+    const page = await open(part);
+    await isAttached(page);
+    await writeButton(page).waitFor();
+    const typed = await notesWhatIsTyped(page);
+    // In the terminal: the box opens with it.
+    await gives(page, "paste", "#terminal textarea", [{ name: "screenshot.png", width: 640, height: 480 }]);
+    await hasFocus(page, "message");
+    const row = pictureRows(page);
+    await until("it is in the system", () => uploads(way)[0]?.status === 201);
+    check((await typed()) === "", "the terminal got something");
+    check(uploads(way)[0].path === `/api/systems/${id}/terminals/${claude}/pictures`, uploads(way)[0].path);
+    check(uploads(way)[0].bytes.subarray(1, 4).toString() === "PNG", "it is no PNG any more");
+    // Into the box, and dropped there and on the terminal.
+    await gives(page, "paste", "#message", [{ name: "two.png" }]);
+    await gives(page, "drop", "#message", [{ name: "three.png" }]);
+    await gives(page, "drop", "#terminal", [{ name: "four.png" }]);
+    await until("all are there", async () => (await row.count()) === 4 && uploads(way).filter(({ status }) => status === 201).length === 4);
+    await page.getByRole("img", { name: "Picture 1, screenshot.png" }).waitFor();
+    // What is removed is not sent. The focus goes to the next one, and then to the field.
+    await button(page, "Remove picture 2, two.png").click();
+    check((await page.evaluate(() => document.activeElement.ariaLabel)) === "Remove picture 2, three.png", "the focus is elsewhere");
+    await button(page, "Remove picture 3, four.png").click();
+    await button(page, "Remove picture 2, three.png").click();
+    check((await page.evaluate(() => document.activeElement.ariaLabel)) === "Remove picture 1, screenshot.png", "the focus is elsewhere");
+    if (process.env.SHOTS) {
+      await message(page).fill("What is wrong in this picture?");
+      for (const [width, height] of [[1280, 720], [320, 568]]) {
+        await page.setViewportSize({ width, height });
+        for (const colorScheme of ["light", "dark"]) {
+          await page.emulateMedia({ colorScheme });
+          await page.screenshot({ path: `${process.env.SHOTS}/picture-${width}-${colorScheme}.png` });
+        }
+      }
+      await message(page).fill("");
+    }
+    // A picture alone is a message. While its answer is awaited, the next is not lost.
+    // It is held back until then: a picture that comes after it would take its words away.
+    let answer;
+    const isGiven = new Promise((resolve) => (answer = resolve));
+    way.meddle = ({ path }) => (path.endsWith("/message") ? async (text) => (await isGiven, text) : undefined);
+    await page.evaluate(() => document.getElementById("message").focus());
+    await page.keyboard.press("Control+Enter");
+    await gives(page, "drop", "#message", [{ name: "late.png" }]);
+    await answers(page, "Wait until this message is sent.");
+    answer();
+    await answers(page, "Sent.");
+    const [{ body }] = messages(way);
+    const name = JSON.parse(body).pictures[0];
+    check(/^[0-9a-f-]{36}\.png$/.test(name), body);
+    check(body === JSON.stringify({ text: "", pictures: [name], send: true }), body);
+    check((await row.count()) === 0, "it is still there");
+    check(!(await page.locator("#writing .pictures").isVisible()), "an empty list is seen");
+    way.meddle = () => undefined;
+    // Leaving asks as for a text.
+    await gives(page, "paste", "#message", [{ name: "last.png" }]);
+    await until("it is there", async () => (await row.count()) === 1);
+    await button(page, "All systems").click();
+    await dialog(page).getByText("Leave without saving?").waitFor();
+    await button(dialog(page), "Cancel").click();
+    await button(page, "Remove picture 1, last.png").click();
+    await hasFocus(page, "message");
+  },
+
+  async text_wins_over_a_picture({ way, open, create, api }) {
+    const { part, id } = await withClaude({ create, api });
+    const page = await openBox(open, part);
+    const typed = await notesWhatIsTyped(page);
+    const both = [{ name: "cells.png" }];
+    // The browser puts the text in by itself, if the page leaves the event alone.
+    check(!(await gives(page, "paste", "#message", both, "1\t2")), "the page took it");
+    check(!(await gives(page, "drop", "#message", [], "words")), "the page took it");
+    await gives(page, "paste", "#terminal textarea", both, "cells");
+    await until("the terminal has the text", async () => (await typed()).includes("cells"));
+    check((await pictureRows(page).count()) === 0 && uploads(way).length === 0, "a picture was added");
+    // A shell has no box, and gets what it got before.
+    const { id: shell } = await api("POST", `/api/systems/${id}/terminals`, { kind: "bash", name: "logs" });
+    const other = await open(`#terminal=${id}/${shell}`);
+    await isAttached(other);
+    await gives(other, "paste", "#terminal textarea", both);
+    check(!(await other.locator("#writing").isVisible()), "a shell has a box");
+  },
+
+  async a_large_picture_gets_small_and_a_photo_loses_where_it_was_taken({ way, open, create, api }) {
+    const { part } = await withClaude({ create, api });
+    const page = await openBox(open, part);
+    const looks = (bytes) =>
+      page.evaluate(async (list) => {
+        const bitmap = await createImageBitmap(new Blob([new Uint8Array(list)]), { imageOrientation: "none" });
+        return [bitmap.width, bitmap.height];
+      }, [...bytes]);
+    const arrives = async (count) => {
+      await until(`${count} are there`, () => uploads(way)[count - 1]?.status === 201, 30_000);
+      return uploads(way)[count - 1].bytes;
+    };
+    await gives(page, "paste", "#message", [{ name: "large.png", width: 6000, height: 4000, isNoise: true }]);
+    const large = await arrives(1);
+    check(large.length <= 700 * 1024 && large[0] === 0xff, `${large.length} bytes, beginning with ${large[0]}`);
+    const [width, height] = await looks(large);
+    check(Math.max(width, height) <= 2000 && Math.abs(width / height - 1.5) < 0.01, `${width} x ${height}`);
+    // A small one stays as large as it is, and a PNG.
+    await gives(page, "paste", "#message", [{ name: "small.png", width: 300, height: 200 }]);
+    const small = await arrives(2);
+    check(small[0] === 0x89 && String(await looks(small)) === "300,200", "it is another");
+    // Small in bytes, and larger than Claude looks at.
+    await gives(page, "paste", "#message", [{ name: "wide.png", width: 3000, height: 1500 }]);
+    const wide = await looks(await arrives(3));
+    check(String(wide) === "2000,1000", `it is ${wide}`);
+    // Taken with the camera on its side, which is only in what goes away.
+    await gives(page, "paste", "#message", [{ name: "photo.jpg", width: 300, height: 200, place: "s3cret-place" }]);
+    const photo = await arrives(4);
+    check(!photo.includes("Exif") && !photo.includes("s3cret-place"), "it says where it was taken");
+    check(String(await looks(photo)) === "200,300", `it does not stand upright: ${await looks(photo)}`);
+  },
+
+  async what_is_no_picture_or_one_too_many_is_refused({ way, open, create, api }) {
+    const { part } = await withClaude({ create, api });
+    const page = await openBox(open, part);
+    const chosen = async (...files) => page.locator("#writing input[type=file]").setInputFiles(files);
+    await chosen({ name: "notes.png", mimeType: "image/png", buffer: Buffer.from("no picture") });
+    await answers(page, "This browser cannot read “notes.png”. Save it as PNG or JPEG.");
+    const svg = '<svg xmlns="http://www.w3.org/2000/svg" width="9" height="9"><rect width="9" height="9"/></svg>';
+    await chosen({ name: "plan.svg", mimeType: "image/svg+xml", buffer: Buffer.from(svg) });
+    await answers(page, "This browser cannot read “plan.svg”.");
+    check(uploads(way).length === 0, "it was sent");
+    await gives(page, "drop", "#message", Array.from({ length: 7 }, (_, at) => ({ name: `${at + 1}.png` })));
+    await answers(page, "A message can have at most 6 pictures.");
+    check((await pictureRows(page).count()) === 6, "there are more or fewer");
+    await isWithin(page, "the box", "#writing");
+    await message(page).fill("look");
+    await page.keyboard.press("Control+Enter");
+    await answers(page, "Sent.");
+    check(JSON.parse(messages(way)[0].body).pictures.length === 6, messages(way)[0].body);
+  },
+
+  async a_picture_that_did_not_arrive_is_tried_again_or_removed({ way, open, create, api }) {
+    const { part } = await withClaude({ create, api });
+    const page = await openBox(open, part);
+    const row = pictureRows(page);
+    await message(page).fill("look");
+    for (const [answer, words] of [
+      [{ status: 507, body: { error: "no room" } }, "The system has no room for the picture."],
+      [{ status: 503, body: { error: "not connected" } }, "The system did not take the picture."],
+      ["lose", "The system did not take the picture."],
+    ]) {
+      way.meddle = ({ path }) => (path.endsWith("/pictures") ? answer : undefined);
+      if ((await row.count()) === 0) await gives(page, "paste", "#message", [{ name: "one.png" }]);
+      else await button(page, "Try again: picture 1, one.png").click();
+      await until(words, async () => (await row.locator("[role=status]").textContent()) === words);
+      await page.evaluate(() => document.getElementById("message").focus());
+      await page.keyboard.press("Control+Enter");
+      await answers(page, "Not sent. A picture did not arrive: try again, or remove it.");
+    }
+    check(messages(way).length === 0, "the message was sent without it");
+    // Sending waits for one that is on its way.
+    way.meddle = ({ path }) => (path.endsWith("/pictures") ? 300 : undefined);
+    await button(page, "Try again: picture 1, one.png").click();
+    await page.evaluate(() => document.getElementById("message").focus());
+    await page.keyboard.press("Control+Enter");
+    await answers(page, "Sent.");
+    check(JSON.parse(messages(way)[0].body).pictures.length === 1, "it is not with the message");
+    // One that is gone from the system is put there again.
+    way.meddle = ({ path }) => (path.endsWith("/message") ? { status: 200, body: { said: "no-picture" } } : undefined);
+    await gives(page, "paste", "#message", [{ name: "two.png" }]);
+    await until("it is there", async () => (await row.locator("[role=status]").textContent()) === "" && uploads(way).at(-1).status === 201);
+    const before = uploads(way).length;
+    await page.keyboard.press("Control+Enter");
+    await answers(page, "Not sent. A picture was not in the system any more. It is added again: send once more.");
+    way.meddle = () => undefined;
+    await page.keyboard.press("Control+Enter");
+    await answers(page, "Sent.");
+    const [last, first] = [messages(way).at(-1), messages(way).at(-2)].map(({ body }) => JSON.parse(body).pictures[0]);
+    check(uploads(way).length === before + 1 && last !== first, "it was not put there again");
   },
 
   async the_page_says_what_somebody_has_before_them({ way, open, create, api }) {

@@ -19,6 +19,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -276,7 +277,11 @@ type middle struct {
 	instead atomic.Pointer[func(http.ResponseWriter, *http.Request) bool]
 	// Is done once, after the next PUT and before its answer.
 	afterPut atomic.Pointer[func()]
+	// Whether the service is one from before snapshots, which does not say how many there may be, and refuses it.
+	isBeforeSnapshots atomic.Bool
 }
+
+var snapshotsShown = regexp.MustCompile(`"max_snapshots":\d+,`)
 
 func newMiddle() *middle {
 	target, err := url.Parse(serviceURL)
@@ -295,6 +300,13 @@ func newMiddle() *middle {
 				(*after)()
 			}
 		}
+		if m.isBeforeSnapshots.Load() {
+			content, err := io.ReadAll(response.Body)
+			if err != nil {
+				return err
+			}
+			replaceBody(&response.Body, &response.ContentLength, response.Header, snapshotsShown.ReplaceAll(content, nil))
+		}
 		return nil
 	}
 	go func() {
@@ -309,10 +321,22 @@ func newMiddle() *middle {
 				}
 				time.Sleep(time.Duration(m.slow.Load()))
 			}
+			if m.isBeforeSnapshots.Load() {
+				content, err := io.ReadAll(r.Body)
+				must(err)
+				r.Header.Set("Accept-Encoding", "identity")
+				// Any name that the service does not know.
+				replaceBody(&r.Body, &r.ContentLength, r.Header, bytes.Replace(content, []byte("max_snapshots"), []byte("max_unknown"), 1))
+			}
 			proxy.ServeHTTP(w, r)
 		}))
 	}()
 	return m
+}
+
+func replaceBody(body *io.ReadCloser, length *int64, header http.Header, content []byte) {
+	*body, *length = io.NopCloser(bytes.NewReader(content)), int64(len(content))
+	header.Set("Content-Length", fmt.Sprint(len(content)))
 }
 
 func (m *middle) lose(before, answers int32) {

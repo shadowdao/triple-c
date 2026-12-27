@@ -34,6 +34,7 @@ use crate::error::ApiError;
 use crate::jobs::{self, Job, JobKind, Next, Phase, Running, StepError, To};
 use crate::platforms;
 use crate::proxmox::{self, Change, Marks, NotOurs, VmConfig, Vmid, VolumeId};
+use crate::snapshots;
 use crate::systems::{self, CredentialId, System};
 
 const PREPARE: &str = "prepare";
@@ -92,6 +93,18 @@ pub const WARNING: &str = "A rebuild keeps what is in /home/claude and /workspac
                            /workspace/…: Docker takes that name for a folder of the machine and \
                            not for your workspace. Copy what you need to /workspace first.";
 
+/// Their data would be on the disk that a rebuild replaces.
+fn has_snapshots(count: i64) -> String {
+    let (many, they, them) = match count {
+        1 => ("snapshot", "it belongs", "it"),
+        _ => ("snapshots", "they belong", "them"),
+    };
+    format!(
+        "This system has {count} {many}. A rebuild gives it a new system disk, and {they} to the \
+         old one. Delete {them} first."
+    )
+}
+
 /// What came of [`ask`].
 pub struct Asked {
     pub platform: String,
@@ -123,6 +136,14 @@ pub async fn ask(
         return Err(conflict(
             "this system was never ready to be used, so there is nothing to rebuild",
         ));
+    }
+    if machine.restore_unfinished {
+        return Err(snapshots::not_whole(tx, system.id).await?);
+    }
+    // Seen again in the job, which finds those of others too: see [`HAS_SNAPSHOT`].
+    match snapshots::count(&mut **tx, system.id).await? {
+        0 => {}
+        count => return Err(conflict(&has_snapshots(count))),
     }
     let was_stopped = machine.wanted == Wanted::Stopped;
     if was_stopped {
@@ -623,7 +644,7 @@ async fn set_wanted(
 
 /// Fails unless the VM has just the disks that the database names, and no change
 /// of any is pending.
-fn is_as_saved(machine: &Machine, config: &VmConfig) -> Result<(), StepError> {
+pub(super) fn is_as_saved(machine: &Machine, config: &VmConfig) -> Result<(), StepError> {
     let os = machine.os_volume.as_ref();
     let is_so = has_its_data(machine, config)
         && os.is_some()
@@ -692,7 +713,7 @@ fn with_copy(machine: &Machine, job: &Job) -> Machine {
 }
 
 /// `machine`, as if all that is unused in `config` were known.
-fn with_all_unused(machine: &Machine, config: &VmConfig) -> Machine {
+pub(super) fn with_all_unused(machine: &Machine, config: &VmConfig) -> Machine {
     let mut machine = machine.clone();
     machine.leftovers.extend(config.unused.values().cloned());
     machine

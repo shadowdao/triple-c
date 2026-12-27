@@ -12,7 +12,7 @@ use std::io;
 use std::net::Ipv4Addr;
 use std::ops::RangeInclusive;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::body::{to_bytes, Body};
 use axum::http::{header, HeaderMap, HeaderValue, Method, Request, Response, StatusCode};
@@ -271,6 +271,8 @@ impl Rules {
                 "net0" => self.is_given_card(&value),
                 "nameserver" => value == self.gateway.to_string(),
                 "onboot" => value == "0",
+                // The snapshot that it comes from.
+                "parent" => is_snapshot(&value),
                 "serial0" => value == "socket",
                 "scsi0" | "scsi1" => self.is_volume_of(volume, vmid),
                 "ide2" => {
@@ -338,8 +340,17 @@ impl Rules {
             {
                 match rest {
                     ["config"] => fine(call.only(&[Rule::may("current", &is("1"))])),
-                    // Only the list of them, and only of a VM for tests.
+                    // Only of a VM for tests: the list of them, and what one of the
+                    // service's has kept.
                     ["snapshot"] if vmid(guest) != Some(self.template_vmid) => fine(call.only(&[])),
+                    ["snapshot", name, "config"]
+                        if vmid(guest) != Some(self.template_vmid) && is_snapshot(name) =>
+                    {
+                        fine(call.only(&[]))
+                    }
+                    ["feature"] if vmid(guest) != Some(self.template_vmid) => {
+                        fine(call.only(&[Rule::must("feature", &is("snapshot"))]))
+                    }
                     ["status", "current"] | ["firewall", "options" | "rules" | "ipset"] => {
                         fine(call.only(&[]))
                     }
@@ -427,6 +438,17 @@ impl Rules {
                 Rule::must("content", &|_| true),
                 Rule::must("encode", &is("1")),
             ])),
+            // Never with memory, and never started by Proxmox itself.
+            ("POST", ["snapshot"]) => fine(call.only(&[
+                Rule::must("snapname", &is_snapshot),
+                Rule::must("vmstate", &is("0")),
+                Rule::must("description", &|text| is_plain(text, " .-")),
+            ])),
+            ("POST", ["snapshot", name, "rollback"]) if is_snapshot(name) => fine(call.only(&[])),
+            // What `force` needs besides is asked of Proxmox: see `look_first`.
+            ("DELETE", ["snapshot", name]) if is_snapshot(name) => {
+                fine(call.only(&[Rule::may("force", &is("1"))]))
+            }
             // Proxmox refuses it with a body, so these are in the URL.
             ("DELETE", []) => fine(call.only(&[
                 Rule::must("purge", &is("1")),
@@ -532,6 +554,13 @@ fn is_number_to(text: &str, most: u32) -> bool {
 
 fn is_hex(text: &str) -> bool {
     !text.is_empty() && text.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+/// What the service calls a snapshot, and nobody else.
+fn is_snapshot(name: &str) -> bool {
+    let id = name.strip_prefix("tcw").unwrap_or_default();
+    let is_digit = |c: char| c.is_ascii_digit() || ('a'..='f').contains(&c);
+    id.len() == 32 && id.chars().all(is_digit)
 }
 
 /// Letters, digits and `others`, without two dots in a row.
@@ -718,8 +747,55 @@ enum Effect {
     Change(Entry, bool),
 }
 
+/// A VM's snapshot.
+type Snap = (u32, String);
+
+/// How a snapshot was asked for.
+#[derive(Default)]
+struct AskedFor {
+    takings: u32,
+    /// The task of the last one.
+    task: Option<String>,
+    is_deleted: bool,
+}
+
+/// What the gate does with a rollback, besides letting it through.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Meddle {
+    /// The service gets no answer.
+    LoseAnswer,
+    /// Its task is stopped so long after Proxmox has named it, without another look: from
+    /// the lock to the end are only one to three tenths of a second.
+    Stop(Duration),
+}
+
+/// Whether this is the task of a rollback of this VM, which this token has begun: Proxmox
+/// says all of that in its name.
+pub fn is_rollback_of(task: &str, node: &str, vmid: u32, token: &str) -> bool {
+    let user = token.split('=').next().unwrap_or_default();
+    let parts: Vec<_> = task.split(':').collect();
+    let vmid = vmid.to_string();
+    let is_so =
+        |of: &[&str]| of[..2] == ["UPID", node] && of[5..] == ["qmrollback", &vmid, user, ""];
+    !user.is_empty() && parts.len() == 9 && is_so(&parts)
+}
+
+/// A rollback that was let through, as the gate has seen it: how long after the call.
+#[derive(Debug, Clone, Default)]
+pub struct Rollback {
+    /// `None` also if the lock was gone before anybody looked.
+    pub locked: Option<Duration>,
+    /// When Proxmox had answered that. It may have been too late.
+    pub stopped: Option<Duration>,
+    pub ended: Option<(Duration, String)>,
+}
+
 struct Made {
     may_clone: bool,
+    meddle: Option<Meddle>,
+    rollbacks: Vec<Rollback>,
+    /// How many starts were let through.
+    starts: usize,
     /// The VMs of this run, or of the one that it cleans up after.
     vms: BTreeMap<u32, Entry>,
     /// Those that were seen to be gone. Somebody else may have the VMID.
@@ -727,6 +803,11 @@ struct Made {
     /// The data disk that each VM was first seen with. It never gets another, and
     /// that one is destroyed only with its VM.
     data: BTreeMap<u32, String>,
+    /// The snapshots of which Proxmox said that they were never complete, each with its
+    /// VM.
+    never_complete: BTreeSet<Snap>,
+    /// What this gate has let through for a snapshot.
+    asked: BTreeMap<Snap, AskedFor>,
     journal: Journal,
     /// What was not let through, and why.
     refused: Vec<String>,
@@ -793,9 +874,14 @@ impl Gate {
             unclear_for: Duration::from_secs(60),
             made: Arc::new(Mutex::new(Made {
                 may_clone,
+                meddle: None,
+                rollbacks: Vec::new(),
+                starts: 0,
                 vms,
                 gone: BTreeSet::new(),
                 data: BTreeMap::new(),
+                never_complete: BTreeSet::new(),
+                asked: BTreeMap::new(),
                 journal,
                 refused: Vec::new(),
             })),
@@ -821,6 +907,68 @@ impl Gate {
     /// The VMs that this run has made, or perhaps has, also those that are gone.
     pub fn made(&self) -> Vec<Entry> {
         self.made.lock().unwrap().vms.values().cloned().collect()
+    }
+
+    /// For the next rollback.
+    pub fn meddle(&self, how: Meddle) {
+        self.made.lock().unwrap().meddle = Some(how);
+    }
+
+    /// All that were let through, in order.
+    pub fn rollbacks(&self) -> Vec<Rollback> {
+        self.made.lock().unwrap().rollbacks.clone()
+    }
+
+    pub fn starts(&self) -> usize {
+        self.made.lock().unwrap().starts
+    }
+
+    /// Stops a rollback. A token may stop the tasks that it has begun (`stop_task` in
+    /// `API2/Tasks.pm`). It is a call of the gate's own, so nobody can ask for another task
+    /// to be stopped.
+    pub async fn stop(self, at: usize, vmid: u32, task: String, begun: Instant, wait: Duration) {
+        let node = &self.rules.node;
+        if !is_rollback_of(&task, node, vmid, &self.to.token) {
+            return eprintln!("not stopped: it is not the task of this rollback");
+        }
+        let url = format!("/api2/json/nodes/{node}/tasks/{task}");
+        let stop = self.http.delete(self.to.url.join(&url).unwrap());
+        let stop = stop.header(header::AUTHORIZATION, self.token());
+        tokio::time::sleep(wait).await;
+        match stop.send().await {
+            Ok(answer) if answer.status().is_success() => {
+                self.made.lock().unwrap().rollbacks[at].stopped = Some(begun.elapsed());
+            }
+            Ok(answer) => eprintln!("stopping a task: {}", answer.status()),
+            Err(_) => eprintln!("stopping a task: no answer"),
+        }
+    }
+
+    /// Looks at a rollback until it ends.
+    async fn follow(self, at: usize, vmid: u32, task: String, begun: Instant) {
+        let note = |what: &dyn Fn(&mut Rollback)| {
+            what(&mut self.made.lock().unwrap().rollbacks[at]);
+        };
+        let path = format!("nodes/{}/tasks/{task}", self.rules.node);
+        let (mut is_locked, start) = (false, Instant::now());
+        while start.elapsed() < Duration::from_secs(60 * 60) {
+            if !is_locked {
+                let config = self.config(vmid).await.unwrap_or_default();
+                is_locked = config["lock"] == "rollback";
+                if is_locked {
+                    note(&|one| one.locked = Some(begun.elapsed()));
+                }
+            }
+            if let Ok((_, bytes)) = self.ask(&format!("{path}/status")).await {
+                let answer: Value = serde_json::from_slice(&bytes).unwrap_or_default();
+                if answer["data"]["status"] == "stopped" {
+                    let how = answer["data"]["exitstatus"].as_str().unwrap_or_default();
+                    note(&|one| one.ended = Some((begun.elapsed(), how.to_owned())));
+                    return;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 
     pub fn refused(&self) -> Vec<String> {
@@ -891,12 +1039,20 @@ impl Gate {
         let body = to_bytes(Body::new(body), 1 << 20).await;
         let body = body.map_err(io::Error::other)?;
         let said = format!("{} {}", head.method, head.uri.path());
-        let (effect, mut request) = match self.admit(&head, &body).await {
+        let (effect, taken, mut request) = match self.admit(&head, &body).await {
             Ok(admitted) => admitted,
             Err(why) => return Ok(self.refuse(&said, &why)),
         };
         let token = self.token();
         request.headers_mut().insert(header::AUTHORIZATION, token);
+        let begun = Instant::now();
+        let changed = match &effect {
+            Effect::Change(vm, is_start) => {
+                self.made.lock().unwrap().starts += usize::from(*is_start);
+                Some(vm.vmid)
+            }
+            _ => None,
+        };
         let answer = self.http.execute(request).await;
         let answer = answer.map_err(io::Error::other)?;
         let status = answer.status();
@@ -904,9 +1060,34 @@ impl Gate {
         let bytes = answer.bytes().await.map_err(io::Error::other)?;
         let shown = [reason.as_ref().map_or(&b""[..], |r| r.as_bytes()), &bytes].concat();
         let shown = String::from_utf8_lossy(&shown);
+        if let Some(key) = taken {
+            let answer: Value = serde_json::from_slice(&bytes).unwrap_or_default();
+            let task = answer["data"].as_str().map(str::to_owned);
+            self.made.lock().unwrap().asked.entry(key).or_default().task = task;
+        }
         if let Effect::Made(vm) = effect {
             let saved = self.settle(vm, status, &shown);
             saved.map_err(io::Error::other)?;
+        }
+        if let Some(vmid) = changed.filter(|_| said.ends_with("/rollback")) {
+            let answer: Value = serde_json::from_slice(&bytes).unwrap_or_default();
+            let task = answer["data"]
+                .as_str()
+                .filter(|task| Upid::new(*task).is_ok());
+            if let Some(task) = task {
+                let (at, meddle) = {
+                    let mut made = self.made.lock().unwrap();
+                    made.rollbacks.push(Rollback::default());
+                    (made.rollbacks.len() - 1, made.meddle.take())
+                };
+                if let Some(Meddle::Stop(wait)) = meddle {
+                    tokio::spawn(self.clone().stop(at, vmid, task.into(), begun, wait));
+                }
+                tokio::spawn(self.clone().follow(at, vmid, task.into(), begun));
+                if meddle == Some(Meddle::LoseAnswer) {
+                    return Err(io::Error::other("the answer is lost"));
+                }
+            }
         }
         let secret = self.to.token.rsplit('=').next().unwrap();
         if shown.contains(secret) {
@@ -925,7 +1106,7 @@ impl Gate {
         &self,
         head: &axum::http::request::Parts,
         body: &[u8],
-    ) -> Result<(Effect, reqwest::Request), String> {
+    ) -> Result<(Effect, Option<Snap>, reqwest::Request), String> {
         let sent = head.uri.path_and_query().ok_or("an odd path")?;
         let url = Url::parse(&format!("https://gate{sent}")).map_err(|_| "an odd URL")?;
         // It resolves dots, also encoded ones, and turns `\` around.
@@ -959,10 +1140,32 @@ impl Gate {
             }
             effect
         };
+        let mut taken = None;
         if let Effect::Change(vm, is_start) = &effect {
             self.look_first(vm, *is_start, &asked).await?;
+            taken = self.note_snapshot(vm.vmid, &asked);
         }
-        Ok((effect, request))
+        Ok((effect, taken, request))
+    }
+
+    /// Before the call, as its answer may be lost. Gives the snapshot that is to be taken.
+    fn note_snapshot(&self, vmid: u32, call: &Asked) -> Option<Snap> {
+        let path: Vec<&str> = call.path.iter().map(String::as_str).collect();
+        let all = &mut self.made.lock().unwrap().asked;
+        match (call.method.as_str(), &path[..]) {
+            ("POST", [_, _, _, _, "snapshot"]) => {
+                let key = (vmid, call.parameters["snapname"].clone());
+                let one = all.entry(key.clone()).or_default();
+                (one.takings, one.task) = (one.takings + 1, None);
+                Some(key)
+            }
+            ("DELETE", [_, _, _, _, "snapshot", name]) => {
+                let one = all.entry((vmid, (*name).to_owned())).or_default();
+                one.is_deleted = true;
+                None
+            }
+            _ => None,
+        }
     }
 
     /// What has to be seen of a VM before it is changed.
@@ -990,11 +1193,77 @@ impl Gate {
                 return Err("what is in that slot was not made for this VM".into());
             }
         }
-        match is_start {
+        if is_start {
             // On, it takes whatever it has.
-            true => self.rules.may_start(&config, vm.vmid),
-            false => Ok(()),
+            self.rules.may_start(&config, vm.vmid)?;
         }
+        let path: Vec<&str> = call.path.iter().map(String::as_str).collect();
+        match path[..] {
+            [_, _, _, _, "snapshot", name] if call.parameters.contains_key("force") => {
+                // Proxmox lists `prepare` also while it is still being taken, and that
+                // needs the lock. So this is looked for before the list is read.
+                if config.get("lock").is_some() {
+                    return Err("the VM is locked, and the snapshot may become complete".into());
+                }
+                self.was_never_complete(vm.vmid, name).await
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// With `force` Proxmox forgets a snapshot also if a disk still has it. That is
+    /// right only for one of which Proxmox says now that it was never complete, or said
+    /// so here before, and that is being deleted since. Or that was asked for just once,
+    /// with a task that has failed, and that nobody has asked to delete: Proxmox was cut
+    /// off while it tidied up. The VM has no lock.
+    async fn was_never_complete(&self, vmid: u32, name: &str) -> Result<(), String> {
+        // Before the list is read.
+        let has_failed = self.has_failed_to_take(vmid, name).await?;
+        let path = format!("nodes/{}/qemu/{vmid}/snapshot", self.rules.node);
+        let (status, bytes) = self.ask(&path).await.map_err(|e| e.to_string())?;
+        let answer: Value = serde_json::from_slice(&bytes).unwrap_or_default();
+        let mut listed = answer["data"].as_array().into_iter().flatten();
+        let listed = listed.find(|one| one["name"] == name);
+        let state = listed.and_then(|one| one["snapstate"].as_str());
+        let key = (vmid, name.to_owned());
+        let seen = &mut self.made.lock().unwrap().never_complete;
+        let is_so = match state {
+            Some("prepare") => {
+                seen.insert(key);
+                true
+            }
+            Some("delete") => {
+                if has_failed {
+                    seen.insert(key.clone());
+                }
+                seen.contains(&key)
+            }
+            _ => false,
+        };
+        match status.is_success() && is_so {
+            true => Ok(()),
+            false => Err("nothing says that this snapshot was never complete".into()),
+        }
+    }
+
+    async fn has_failed_to_take(&self, vmid: u32, name: &str) -> Result<bool, String> {
+        let task = {
+            let made = self.made.lock().unwrap();
+            let asked = made.asked.get(&(vmid, name.to_owned()));
+            let asked = asked.filter(|one| one.takings == 1 && !one.is_deleted);
+            asked.and_then(|one| one.task.clone())
+        };
+        let Some(task) = task else {
+            return Ok(false);
+        };
+        let path = format!("nodes/{}/tasks/{task}/status", self.rules.node);
+        let (status, bytes) = self.ask(&path).await.map_err(|e| e.to_string())?;
+        let answer: Value = serde_json::from_slice(&bytes).unwrap_or_default();
+        let ended = &answer["data"];
+        let is_bad = ended["exitstatus"]
+            .as_str()
+            .is_some_and(|how| how != "OK" && !how.starts_with("WARNINGS"));
+        Ok(status.is_success() && ended["status"] == "stopped" && is_bad)
     }
 
     /// What the answer to a clone says of the VM. It counts as made unless
