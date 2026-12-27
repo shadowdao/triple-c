@@ -481,13 +481,14 @@ const boxSays = answers;
 // `hear` gives it, and with `isHeld` each one comes when it is allowed.
 const withMicrophone = (context, how = {}) =>
   context.addInitScript(({ isFed, isHeld }) => {
-    const heard = (globalThis.heard = { streams: [], nodes: [], held: [], samples: 0, rate: 0, isAlive: true });
+    const heard = (globalThis.heard = { streams: [], nodes: [], held: [], contexts: [], asked: 0, samples: 0, rate: 0, isAlive: true });
     // A page that is not there yet has none.
     if (!globalThis.MediaDevices) return;
     const get = MediaDevices.prototype.getUserMedia;
     MediaDevices.prototype.getUserMedia = async function (...what) {
       const at = isHeld ? heard.held.length : heard.streams.length;
       const isAllowed = isHeld && new Promise((go) => heard.held.push(go));
+      heard.asked += 1;
       const stream = await get.apply(this, what);
       await isAllowed;
       heard.streams[at] = stream;
@@ -497,6 +498,13 @@ const withMicrophone = (context, how = {}) =>
     MediaStreamTrack.prototype.stop = function () {
       sessionStorage.setItem("stopped", "yes");
       return stop.call(this);
+    };
+    const { AudioContext: RealContext } = globalThis;
+    globalThis.AudioContext = class extends RealContext {
+      constructor(...more) {
+        super(...more);
+        heard.contexts.push(this);
+      }
     };
     const Real = AudioWorkletNode;
     globalThis.AudioWorkletNode = class extends Real {
@@ -8602,6 +8610,101 @@ const TESTS = {
     check(recordings(way).length === 0, "something was sent");
   },
 
+  async no_microphone_is_on_before_the_page_can_use_it({ way, open, create, api, context }) {
+    const { part } = await withClaude({ create, api });
+    await withMicrophone(context, { isFed: true });
+    const page = await openBox(open, part);
+    writes(way, "Used.");
+    const asks = () => page.evaluate(() => heard.asked);
+    // What is to run beside the page does not come.
+    const waiting = [];
+    const meddle = way.meddle;
+    way.meddle = (one) => (one.path === "/capture.js" ? () => new Promise((go) => waiting.push(go)) : meddle(one));
+    await dictateButton(page).click();
+    await until("it is asked for", () => waiting.length === 1);
+    await pause(500);
+    check((await asks()) === 0, "the browser was asked for the microphone");
+    // Given up meanwhile: nothing begins when it arrives.
+    await page.keyboard.press("Escape");
+    await dictateButton(page).waitFor();
+    waiting.shift()("registerProcessor('capture', class extends AudioWorkletProcessor {});");
+    await pause(500);
+    check((await asks()) === 0, "it asks for the microphone after it was given up");
+    // It is not waited for without an end.
+    await dictateButton(page).click();
+    await until("it is asked for again", () => waiting.length === 1);
+    await until("it says so", async () => (await page.locator("#writing").innerText()).includes("What it takes to record did not arrive. Try again."), 20_000);
+    await dictateButton(page).waitFor();
+    check((await asks()) === 0, "it asks for the microphone after all");
+    way.meddle = meddle;
+    await record(page);
+    await until("it works again", async () => (await message(page).inputValue()) === "Used.");
+    // One that was given up disturbs nothing, whether what it waited for comes or not.
+    const wasAsked = await asks();
+    await page.evaluate(() => {
+      const real = AudioWorklet.prototype.addModule;
+      heard.waits = [];
+      AudioWorklet.prototype.addModule = function (...all) {
+        if (heard.waits.length === 2) return real.apply(this, all);
+        return new Promise((comes, fails) => heard.waits.push({ comes, fails }));
+      };
+    });
+    for (const count of [1, 2]) {
+      await dictateButton(page).click();
+      await until("it waits", () => page.evaluate((count) => heard.waits.length === count, count));
+      await page.keyboard.press("Escape");
+      await dictateButton(page).waitFor();
+    }
+    await page.evaluate(() => heard.waits[0].comes());
+    await pause(300);
+    check((await asks()) === wasAsked, "it asks for the microphone though it was given up");
+    await dictateButton(page).click();
+    await answers(page, "Recording.");
+    await page.evaluate(() => heard.waits[1].fails(new Error("late")));
+    await pause(300);
+    check(!(await isOff(page)), "it has ended the next recording");
+    await hear(page, 1);
+    await stopButton(page).click();
+    await until("it was written down", async () => (await message(page).inputValue()).split("Used.").length === 3);
+    // There is a microphone, and the browser does not let anything listen to it.
+    await page.evaluate(() => (AudioContext.prototype.resume = () => new Promise(() => {})));
+    await dictateButton(page).click();
+    await until("it is given up", async () => (await page.locator("#writing").innerText()).includes("This browser cannot record."), 20_000);
+    await until("the microphone is off", () => isOff(page));
+    // Browsers have only so many of these.
+    await until("all are closed", () => page.evaluate(() => heard.contexts.length === 7 && heard.contexts.every(({ state }) => state === "closed")));
+  },
+
+  async an_answer_for_a_recording_that_was_given_up_is_not_used({ way, open, create, api, context }) {
+    const { part } = await withClaude({ create, api });
+    await withMicrophone(context, { isFed: true });
+    const page = await openBox(open, part);
+    // The page has the answer, and is about to read it: too late to be called off.
+    await page.evaluate(() => {
+      globalThis.goOn = null;
+      const hold = (name) => {
+        const real = Response.prototype[name];
+        Response.prototype[name] = async function () {
+          const all = await real.call(this);
+          if (this.url.endsWith("/api/voice/transcriptions")) await new Promise((go) => (globalThis.goOn = go));
+          return all;
+        };
+      };
+      hold("json");
+      hold("text");
+    });
+    writes(way, "Too late.");
+    await message(page).fill("Mine.");
+    await record(page);
+    await until("the answer is there", () => page.evaluate(() => goOn !== null));
+    await page.locator("#writing").getByRole("button", { name: "Discard" }).click();
+    await page.evaluate(() => goOn());
+    await pause(300);
+    check((await message(page).inputValue()) === "Mine.", await message(page).inputValue());
+    await dictateButton(page).waitFor();
+    check(!(await page.locator("#writing").innerText()).includes("Written down."), "it says that it was written down");
+  },
+
   async a_recording_survives_a_failure({ way, open, create, api, context }) {
     const { part } = await withClaude({ create, api });
     await withMicrophone(context, { isFed: true });
@@ -8609,6 +8712,8 @@ const TESTS = {
     const again = page.locator("#writing").getByRole("button", { name: "Try again" });
     const HERE = "Your recording is still here.";
     const OTHERS = `Others are dictating. Try again in a moment. ${HERE}`;
+    // Nobody else has to be there for that.
+    const SLOW = `It took too long to write this down. Try again, or say less at once. ${HERE}`;
     const GONE = `Dictation does not answer. ${HERE}`;
     const refused = (status, error) => ({ status, body: { error } });
     let answer;
@@ -8618,7 +8723,7 @@ const TESTS = {
     await record(page, 2);
     await boxSays(page, GONE);
     for (const [next, words] of [
-      [{ status: 200, body: { trouble: "slow" } }, OTHERS],
+      [{ status: 200, body: { trouble: "slow" } }, SLOW],
       [refused(503, "others are dictating; try again in a moment"), OTHERS],
       [refused(504, "a proxy's"), GONE],
       [refused(403, "dictation was switched off by an admin"), `Dictation was switched off by an admin. ${HERE}`],

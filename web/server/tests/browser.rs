@@ -293,6 +293,8 @@ dictating! {
     the_microphone_goes_off_on_every_way_out
     what_is_being_written_down_ends_with_the_terminal
     a_permission_that_comes_late_records_nothing
+    no_microphone_is_on_before_the_page_can_use_it
+    an_answer_for_a_recording_that_was_given_up_is_not_used
     a_recording_survives_a_failure
     a_refusal_has_its_words_while_much_is_sent
     silence_is_not_sent
