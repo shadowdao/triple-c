@@ -2891,9 +2891,18 @@ const TESTS = {
       await page.keyboard.press("Tab");
     }
     await isRead(page);
+    await page.evaluate(() => {
+      const open = window.open;
+      window.open = (...given) => {
+        globalThis.openedWith = given.slice(1).join(" ");
+        return open(...given);
+      };
+    });
     const opened = context.waitForEvent("page");
     await page.keyboard.press("Enter");
     const there = await opened;
+    // The headers of the page see to this too. This holds without them.
+    check((await page.evaluate(() => openedWith)) === "_blank noopener,noreferrer", "it is opened in another way");
     await there.waitForURL("https://docs.example/**");
     check((await there.evaluate(() => window.opener)) === null, "it can reach this page");
     check(seen[0].headers().referer === undefined, "it is told where it was opened");
@@ -2920,7 +2929,7 @@ const TESTS = {
     const { page } = await inTerminal(world);
     const encoded = (text) => Buffer.from(text).toString("base64");
     const good = encoded("https://bad.example/");
-    const raw = [`open;${good}`, `open;${good};en`, `open;${good.slice(0, 8)};end`, `open;%%%;end`, `shut;${good};end`, `open;${good};end;`, "open;;end", "", `open;${Buffer.from([0xff, 0xfe, 0x68]).toString("base64")};end`];
+    const raw = [`open;${good}`, `open;${good};en`, `open;${good.slice(0, 8)};end`, `open;%%%;end`, `shut;${good};end`, `open;${good};end;`, "open;;end", "", `open;${Buffer.concat([Buffer.from("https://bad.example/"), Buffer.from([0xff])]).toString("base64")};end`];
     await showsAll(page, raw.map((one) => `\x1b]7777;${one}\x07`).join(""));
     await asksFor(
       page,
@@ -2933,6 +2942,7 @@ const TESTS = {
       "https://",
       "https://user@bad.example/",
       "https://docs.example:s3cret@bad.example/",
+      "https://:s3cret@bad.example/",
       " https://bad.example/",
       "https://bad.example/a b",
       "https://bad.example/\n",
@@ -2941,6 +2951,8 @@ const TESTS = {
       "https://bad.example/\u202emoc",
       "https://bad.example/\u0085",
       `https://bad.example/${"a".repeat(8192)}`,
+      // As it would be opened, it is shorter.
+      `https://bad.example/${"./".repeat(5000)}`,
       // As it would be opened, it is longer.
       `https://bad.example/${"ä".repeat(2000)}`,
     );
@@ -3005,16 +3017,16 @@ const TESTS = {
     await areOffered(page, "a.example", "n198.example", "n199.example").catch(async () => {
       throw new Error(`offered: ${await hostsOf(page)}`);
     });
-    await asksFor(page, ...flood.map((one) => `${one}again`));
+    await asksFor(page, ...flood.map((one) => one.replace("//n", "//m")));
     await pause(1500);
     check((await hostsOf(page)).includes("n199.example"), "they change faster than one can read");
-    check((await page.evaluate(() => comingOffers.length + answeredOffers.length)) <= 6, "it grows");
-    check((await page.evaluate(() => document.querySelectorAll("#pages *").length)) < 60, "the page grows");
+    check((await page.evaluate(() => comingOffers.length)) === 3, "it grows");
+    await until("the last ones have their turn", async () => String(await hostsOf(page)) === "a.example,m198.example,m199.example", 15_000);
     // Those that wait go with the terminal, and are not of the next one.
     await page.evaluate((hash) => (location.hash = hash), "#settings");
     await isAt(page, "Settings");
     await pause(300);
-    check(!(await page.locator("#pages").isVisible()) && (await offersOf(page).count()) === 0, "they are still offered");
+    check(!(await page.locator("#pages").isVisible()) && (await page.locator("#pages *").count()) === 0, "they are still offered");
     check((await page.evaluate(() => comingOffers.length + offers.length + offersTimer)) === 0, "some wait");
     const again = await open(at);
     await isAttached(again);
@@ -3067,6 +3079,16 @@ const TESTS = {
     await areOffered(page, "a.example");
     await areOffered(other);
     await areOffered(late);
+
+    // One that waits for its turn goes with the terminal.
+    await asksFor(late, "https://b.example/");
+    await comeUp(late, "b.example");
+    await asksFor(late, "https://c.example/");
+    await until("it waits", () => late.evaluate(() => comingOffers.length === 1));
+    await late.evaluate(() => (location.hash = "#settings"));
+    await isAt(late, "Settings");
+    await pause(1500);
+    check((await late.locator("#pages *").count()) === 0, "it came up elsewhere");
   },
 
   async a_sign_in_that_ends_on_the_system_is_finished_from_its_offer(world) {

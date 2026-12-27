@@ -105,13 +105,14 @@ fn what_somebody_has_put_there_stays() {
     assert_eq!(machine.put(OPEN), Some(0));
     assert_eq!(machine.read("bin/triple-c-open"), own);
 
-    // Nor is a link followed, wherever it leads.
+    // Nor is a link touched, wherever it leads.
     let machine = Machine::new();
     machine.program("theirs", OPEN);
     symlink(machine.path("theirs"), machine.path("bin/triple-c-open")).unwrap();
     machine.program("bin/xdg-open", own);
     assert_eq!(machine.put("#!/bin/sh\n# triple-c-open: other"), Some(0));
     assert_eq!(machine.read("theirs"), OPEN);
+    assert!(machine.path("bin/triple-c-open").is_symlink());
     assert_eq!(machine.read("bin/xdg-open"), own);
 }
 
@@ -143,8 +144,12 @@ fn what_cannot_be_written_is_said() {
 #[test]
 fn without_a_terminal_of_ours_the_address_is_printed() {
     let machine = Machine::new();
-    // It would be asked for the clients.
-    machine.program("bin/tmux", "#!/bin/sh\necho asked >&2\n");
+    // It is asked for the clients, but only one of ours.
+    let tmux = format!(
+        "#!/bin/sh\necho \"$2\" >> {}\n",
+        machine.path("asked").display()
+    );
+    machine.program("bin/tmux", &tmux);
     let page = "https://example.com/a?b=c&d='$(id)'";
     for env in [
         &[][..],
@@ -159,6 +164,7 @@ fn without_a_terminal_of_ours_the_address_is_printed() {
         assert!(said.contains("Open this yourself"), "{said}");
         assert!(said.ends_with(&format!("\n{page}\n")), "{said}");
     }
+    assert_eq!(machine.read("asked"), "/tmp/tmux-1000/triple-c-1\n");
 }
 
 #[test]

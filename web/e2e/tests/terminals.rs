@@ -758,6 +758,17 @@ async fn a_program_asks_each_attached_page_once() {
     assert!(!drawn.is_empty());
 
     // One that takes nothing any more holds nobody up for long, while the others hear it.
+    // Its terminal always has room for a short address.
+    drop((other, late));
+    let stuck = format!(
+        "python3 -c 'import os, pty, time
+if pty.fork()[0] == 0:
+    os.environ[\"TERM\"] = \"xterm-256color\"
+    os.execvp(\"tmux\", [\"tmux\", \"-L\", \"triple-c-{}\", \"attach-session\"])
+time.sleep(60)' > /dev/null 2>&1 &",
+        id.0
+    );
+    says(&client, &stuck).await;
     let noise = "(while :; do echo $RANDOM$RANDOM$RANDOM$RANDOM; done) & sleep 3";
     types(&client, id, noise).await;
     let reads = tokio::spawn(async move { pages(&mut one, 1, QUIET).await.0 });
@@ -767,7 +778,7 @@ async fn a_program_asks_each_attached_page_once() {
         id.0
     );
     let hand =
-        format!("sleep 2; TMUX={socket},1,0 timeout 15 /tmp/open.sh https://example.com/now 2>&1");
+        format!("sleep 2; TMUX={socket},1,0 timeout 15 /tmp/open.sh https://example.com/$(printf a%.0s {{1..6000}}) 2>&1");
     let said = says_slowly(&client, &hand).await;
     assert!(said.contains("offers to open this"), "{said}");
     assert!(
@@ -776,7 +787,6 @@ async fn a_program_asks_each_attached_page_once() {
         began.elapsed()
     );
     let heard = tokio::time::timeout(Duration::from_secs(20), reads);
-    assert_eq!(heard.await.unwrap().unwrap(), ["https://example.com/now"]);
-    drop((other, late));
+    assert!(heard.await.unwrap().unwrap() == wanted);
     assert!(soon(terminals::end(&client, id)).await.unwrap());
 }

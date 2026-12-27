@@ -19,6 +19,8 @@ const ANSWERED_FOR = 10 * 1000;
 // Those that are shown: `href` and `place`.
 let offers = [];
 let comingOffers = [];
+// Whether some of those that waited were dropped for later ones.
+let hadTooMany = false;
 let answeredOffers = [];
 let offersTimer = 0;
 // A press counts for what was there half a second before.
@@ -83,7 +85,10 @@ function hearOfPage(page) {
   const isSame = ({ href }) => href === page.href;
   if ([...offers, ...comingOffers, ...answeredOffers].some(isSame)) return;
   comingOffers.push(page);
-  if (comingOffers.length > MOST_OFFERS) comingOffers.shift();
+  if (comingOffers.length > MOST_OFFERS) {
+    comingOffers.shift();
+    hadTooMany = true;
+  }
   if (offersTimer) return;
   offersTimer = setTimeout(showOffers, Math.max(0, nextOffers - now));
 }
@@ -95,7 +100,8 @@ function showOffers() {
   const [mine, coming] = [shown, comingOffers.slice(offers.some(isWanted) ? 1 - MOST_OFFERS : 0)];
   comingOffers = [];
   const most = MOST_OFFERS - coming.length;
-  const isFlood = offers.length > most;
+  const isFlood = hadTooMany || offers.length > most;
+  hadTooMany = false;
   while (offers.length > most) dropOffer(offers.find((offer) => !isWanted(offer)) ?? offers[0]);
   for (const page of coming) offers.push({ href: page.href, place: addOffer(mine, page) });
   offersChanged = performance.now();
@@ -194,6 +200,7 @@ function dropPages() {
   offersTimer = 0;
   comingOffers = [];
   answeredOffers = [];
+  hadTooMany = false;
   nextOffers = -Infinity;
   for (const { place } of offers) place.remove();
   offers = [];
