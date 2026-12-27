@@ -298,13 +298,16 @@ jobs:
         run: |
           sudo env NEEDRESTART_SUSPEND=1 NEEDRESTART_MODE=l DEBIAN_FRONTEND=noninteractive apt-get update
           sudo env NEEDRESTART_SUSPEND=1 NEEDRESTART_MODE=l DEBIAN_FRONTEND=noninteractive apt-get install -y \
-            --no-upgrade python3 shellcheck systemd e2fsprogs util-linux diffutils gpg
+            --no-upgrade python3 shellcheck systemd e2fsprogs util-linux diffutils gpg jq openssh-client
 
       - name: Test
         run: web/proxmox/tests/run.sh
 
       - name: Test what updates a VM
         run: web/updates/tests/run.sh
+
+      - name: Test how a release is made
+        run: web/release/tests/run.sh
 
   image:
     runs-on: ubuntu-latest

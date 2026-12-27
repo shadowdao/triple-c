@@ -1,0 +1,145 @@
+name: Release the Web Service
+
+# Makes a draft of a release of the web service (web/release/README.md). It is
+# started by hand on `main`. Without `publish`, or on another branch, it only
+# checks and builds. It never publishes a release: the maintainer signs the
+# draft on their own machine, and only that makes a release of it.
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version, like 1.2.3. The same as in web/server/Cargo.toml"
+        required: true
+      from:
+        description: "The oldest version that can be updated to it"
+        required: true
+      critical:
+        description: "It closes a hole that cannot wait"
+        required: true
+        default: "false"
+        type: choice
+        options:
+          - "false"
+          - "true"
+      by_hand:
+        description: "Somebody has to do something first. It is only announced"
+        required: true
+        default: "false"
+        type: choice
+        options:
+          - "false"
+          - "true"
+      publish:
+        description: "Push the image and make the draft. Otherwise it only builds"
+        required: true
+        default: "false"
+        type: choice
+        options:
+          - "false"
+          - "true"
+
+env:
+  VERSION: ${{ gitea.event.inputs.version }}
+  FROM: ${{ gitea.event.inputs.from }}
+  CRITICAL: ${{ gitea.event.inputs.critical }}
+  BY_HAND: ${{ gitea.event.inputs.by_hand }}
+  PUBLISH: ${{ gitea.event.inputs.publish }}
+  REF: ${{ gitea.ref }}
+  COMMIT: ${{ gitea.sha }}
+  TCW_FORGE: ${{ gitea.server_url }}/api/v1/repos/${{ gitea.repository }}
+  PAGE: ${{ gitea.server_url }}/${{ gitea.repository }}/releases/tag
+  NAME: repo.anhonesthost.net/${{ gitea.repository }}/triple-c-web
+  # What web.yml tests with, and compose.example.yml starts.
+  POSTGRES: postgres:18-alpine
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Refuse to publish from another branch
+        run: |
+          if [ "$PUBLISH" = true ] && [ "$REF" != refs/heads/main ]; then
+            echo "A release is made from main only, not from $REF." >&2
+            exit 1
+          fi
+
+      # Without `publish` this only says what is missing.
+      - name: Check whether there may be one
+        env:
+          TCW_FORGE_TOKEN: ${{ secrets.REGISTRY_TOKEN }}
+        run: |
+          python3 -I web/release/forge.py check "$VERSION" "$COMMIT" || [ "$PUBLISH" != true ]
+
+      # The builder is this run's own, and the last step removes it.
+      - name: Build the image
+        working-directory: ./web
+        run: |
+          RUN="$(od -An -N8 -tx4 /dev/urandom | tr -d ' ')"
+          echo "BUILDER=tcw-release-$RUN" >> "$GITHUB_ENV"
+          echo "IMAGE=tcw-release:$RUN" >> "$GITHUB_ENV"
+          DIR=$(mktemp -d "${RUNNER_TEMP:-/tmp}/tcw-release-XXXXXX")
+          echo "DIR=$DIR" >> "$GITHUB_ENV"
+          docker buildx create --name "tcw-release-$RUN" --driver docker-container
+          docker buildx build --builder "tcw-release-$RUN" --load -t "tcw-release:$RUN" .
+          OUTPUT=$(docker run --rm "tcw-release:$RUN" 2>&1 || true)
+          grep -q TCW_PUBLIC_URL <<< "$OUTPUT"
+
+      # In a dry run with the image's local digest, to see that the rest is good.
+      - name: Make a manifest that is not used
+        run: |
+          DIGEST=$(docker buildx imagetools inspect "$POSTGRES" --format '{{.Manifest.Digest}}')
+          echo "POSTGRES_DIGEST=${POSTGRES%%:*}@$DIGEST" >> "$GITHUB_ENV"
+          OPTIONS=()
+          if [ "$CRITICAL" = true ]; then OPTIONS+=(--critical); fi
+          if [ "$BY_HAND" = true ]; then OPTIONS+=(--by-hand); fi
+          echo "OPTIONS=${OPTIONS[*]}" >> "$GITHUB_ENV"
+          python3 -I web/release/make-manifest.py --version "$VERSION" --from "$FROM" \
+            --image "$NAME@$(docker image inspect -f '{{.Id}}' "$IMAGE")" \
+            --postgres "${POSTGRES%%:*}@$DIGEST" --notes "$PAGE/web-v$VERSION" "${OPTIONS[@]}"
+
+      - name: Login to the registry
+        if: gitea.ref == 'refs/heads/main' && gitea.event.inputs.publish == 'true'
+        uses: docker/login-action@v3
+        with:
+          registry: repo.anhonesthost.net
+          username: ${{ gitea.actor }}
+          password: ${{ secrets.REGISTRY_TOKEN }}
+
+      # The same build, out of the builder's cache. The digest is what the
+      # registry says of it, and the version is only a name for people.
+      - name: Push the image
+        if: gitea.ref == 'refs/heads/main' && gitea.event.inputs.publish == 'true'
+        working-directory: ./web
+        run: |
+          for LEFT in 3 2 1 0; do
+            if docker buildx build --builder "$BUILDER" --push -t "$NAME:$VERSION" \
+              --metadata-file "$DIR/pushed.json" .; then break; fi
+            [ "$LEFT" -gt 0 ]
+            sleep 10
+          done
+          DIGEST=$(python3 -Ic 'import json, sys; print(json.load(open(sys.argv[1]))["containerimage.digest"])' "$DIR/pushed.json")
+          docker buildx imagetools inspect "$NAME@$DIGEST" >/dev/null
+          echo "IMAGE_DIGEST=$NAME@$DIGEST" >> "$GITHUB_ENV"
+
+      - name: Make the draft
+        if: gitea.ref == 'refs/heads/main' && gitea.event.inputs.publish == 'true'
+        env:
+          TCW_FORGE_TOKEN: ${{ secrets.REGISTRY_TOKEN }}
+        run: |
+          read -ra OPTIONS <<< "$OPTIONS"
+          python3 -I web/release/make-manifest.py --version "$VERSION" --from "$FROM" \
+            --image "$IMAGE_DIGEST" --postgres "$POSTGRES_DIGEST" \
+            --notes "$PAGE/web-v$VERSION" "${OPTIONS[@]}" > "$DIR/release.json"
+          python3 -I web/release/forge.py draft "$VERSION" "$COMMIT" "$DIR/release.json"
+          echo "The image to compare before signing: $IMAGE_DIGEST"
+
+      - name: Remove the image and the builder
+        if: always()
+        run: |
+          if [ -n "$BUILDER" ]; then docker buildx rm "$BUILDER" || true; fi
+          if [ -n "$IMAGE" ]; then docker rmi -f "$IMAGE" || true; fi
+          if [ -n "$DIR" ]; then rm -rf "$DIR"; fi

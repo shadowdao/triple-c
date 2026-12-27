@@ -411,11 +411,11 @@ First time, 26 December 2026: all YES but `cut-workspace` and `self`, both fault
 - `nothing_but_versions_and_numbers_gets_through`: line breaks, HTML, control characters, right-to-left marks, a version of 65 characters, negative and huge numbers, more than 8 KiB, two lines, deep nesting. All `Unreadable`, whose text holds nothing of it.
 - `an_unknown_word_is_unreadable`, `a_field_more_is_ignored`, `a_missing_part_is_not_known`.
 
-### 4. [ ] Releases — *now, dry runs only*
+### 4. [x] Releases — *now, dry runs only*
 
-**Files:** `.gitea/workflows/{web-release,cleanup-releases,backfill-releases}.yml`, `web/release/{make-manifest.py,sign.sh,README.md,tests/…}` (new).
+**Files:** `.gitea/workflows/{web-release,cleanup-releases,backfill-releases}.yml`, `web/release/{make-manifest.py,forge.py,sign.sh,README.md,tests/…}` (new).
 
-The workflow is started by hand with a version. It checks: on `main`, `web.yml` was green for this commit, higher than all releases before, same version in `Cargo.toml`. It builds the image, writes `release.json`, and makes a **draft**. The maintainer runs `sign.sh` on their own machine, with the key that they name to it. It shows what it signs, attaches the signature and publishes. On another branch, and until the input `publish` is set, it only builds.
+The workflow is started by hand with a version. It checks: on `main`, `web.yml` was green for this commit (it runs for pull requests, so somebody starts it by hand on `main` first), higher than all releases before, same version in `Cargo.toml`. It builds the image, writes `release.json`, and makes a **draft**. The maintainer runs `sign.sh` on their own machine, with the key that they name to it. It shows what it signs, attaches the signature and publishes. Until the input `publish` is set it only checks and builds; with it, another branch is refused. `forge.py` is all that talks to the forge, and never takes a missing, half or uncounted answer for "there is none".
 
 ```json
 {"format": 1, "version": "1.2.3", "image": "<registry>/triple-c-web@sha256:…", "postgres": "postgres@sha256:…",
@@ -427,6 +427,8 @@ The workflow is started by hand with a version. It checks: on `main`, `web.yml` 
 - `the_tag_is_not_one_of_the_app`: `web-v…` does not match the patterns in `build.yml`, `build-stt.yml` and `cleanup-releases.yml`. **`cleanup-releases.yml` today deletes every release whose tag does not begin with `v` and a digit, with its tag, as "legacy". It would delete all of ours. This task makes it leave out `web-v*`, before there is a first release. `backfill-releases.yml` copies every release to GitHub, where ours could become "latest": it leaves them out as well.** `neither_touches_ours`: both filters, taken out of the workflows, over a list with releases of the app, old ones and `web-v1.2.3`.
 
 - `no_answer_publishes_nothing`: the registry or the forge answers with an error, half a page or not at all: it asks again a few times and then stops, with the draft as it was. "Not found" counts only if it was said.
+
+**Not tried, since it needs the real forge and registry:** the names of the commit's statuses, `X-Total-Count`, the push and its digest. A run without `publish` on `main` shows the first two.
 
 **Not in this task:** the first real release and the key. That release comes after task 16 and the user's answer.
 
