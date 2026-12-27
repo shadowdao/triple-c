@@ -1524,7 +1524,7 @@ what came after it, as [dictation](#dictation), [Bedrock and snapshots](#backups
 **Dictate**, in the [box under a terminal](#write-to-claude-in-a-box), writes down what you say. Press it and speak, and press **Stop**: the
 text stands in the box, where the cursor is. **It is never sent by itself**: read it, correct it, and press Send. No word is a command.
 
-- **Ctrl+.** in the box begins and stops too, and Ctrl+Shift+. from the terminal. **Esc** throws the recording away.
+- **Ctrl+Shift+.** begins and stops too, in the box and from the terminal. **Esc** throws the recording away.
 - A recording has 2 minutes at most. It is sent when you have stopped. If that fails it stays in the tab, for **Try again**.
 - **Language**: "As spoken" finds out by itself. Naming yours helps with short sentences. It is remembered for you.
 - The browser asks whether the page may use the microphone. It is off as soon as the recording ends. Browsers allow it only

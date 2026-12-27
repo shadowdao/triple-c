@@ -86,7 +86,7 @@ These protect the machine. **There are no minutes for a month and no table of us
 ## 5. In the box
 
 - **Dictate** toggles. While it records: "Stop", the time, and a level bar, so that one sees whether something is heard. A `role="status"` says "Recording" and "Writing down…", not the seconds.
-- The key is **Ctrl+.** in the field, and Ctrl+Shift+. from the terminal, which opens the box and begins. Esc while recording throws it away, and does not go to the terminal.
+- The key is **Ctrl+Shift+.** in the field and from the terminal, where it opens the box and begins. It was Ctrl+. in the field until December 2026, but on Linux Firefox 150 opens the emoji chooser of GTK with that in every text field, before the page is asked. Esc while recording throws it away, and does not go to the terminal.
 - The text goes where the cursor was when the person **stopped**, or takes the place of what was marked then. A blank is put before it if one is missing. Ctrl+Z takes it out where the browser can (`document.execCommand("insertText")`, else `setRangeText`).
 - The field can be written in meanwhile. The text belongs to the box in which recording began. Leaving that terminal asks first, since a recording counts as a draft.
 - **It never presses Send, and no word that is spoken is a command.** "Send" and "Enter" are written down as words.
@@ -200,5 +200,5 @@ What is otherwise than above, from the first pull request on:
 | How well `small` and `turbo` hear the people who will use it, with names of functions | the same ten sentences with both | a microphone. The desktop app has `small` in its settings today |
 | Recording in Firefox and Safari, on iOS and Android; there also with the app in the background | 10 s on each | the devices |
 | Whether a refusal arrives while the browser still sends, direct and behind a proxy | 3.8 MB and a 403 | Chromium: in the tests; the proxy: by hand |
-| `Ctrl+.` where a desktop uses it for emoji | press it | the machines |
+| `Ctrl+Shift+.` on desktops with an input method | press it | the machines |
 | A graphics card | – | left out |

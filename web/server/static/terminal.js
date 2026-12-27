@@ -987,8 +987,7 @@ function isForTerminal(term, event) {
     if (event.type === "keydown") return !goToWriting();
     return element("writing").hidden;
   }
-  // As Ctrl+. in the box, for whoever can dictate.
-  if (event.ctrlKey && event.shiftKey && !event.altKey && !event.metaKey && isPoint(event) && dictating) {
+  if (dictating && isDictationKey(event)) {
     if (event.type === "keydown" && !event.repeat) {
       event.preventDefault();
       dictateFromTerminal();

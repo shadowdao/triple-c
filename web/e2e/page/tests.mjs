@@ -9462,7 +9462,7 @@ const TESTS = {
     const STOPPED = "The microphone stopped by itself. What was said until then is in the box.";
     for (const [name, out, isUsed, words] of [
       ["Stop", () => stopButton(page).click(), true, "Written down."],
-      ["the key", () => page.keyboard.press("Control+."), true, "Written down."],
+      ["the key", () => page.keyboard.press("Control+Shift+."), true, "Written down."],
       ["Esc", () => page.keyboard.press("Escape"), false, "The recording was thrown away."],
       ["Close", () => page.locator("#writing").getByRole("button", { name: "Close" }).click(), true, null],
       ["mute", () => page.evaluate(mute), true, STOPPED],
@@ -9713,7 +9713,7 @@ const TESTS = {
     check(await page.evaluate(() => hasDraft()), "it would be lost without a question");
     // The same recording each time, and then it is gone.
     writes(way, "At last.");
-    await page.keyboard.press("Control+.");
+    await page.keyboard.press("Control+Shift+.");
     await until("it is in the box", async () => (await message(page).inputValue()) === "At last.");
     const all = recordings(way);
     check(all.every(({ bytes }) => bytes.length > 60_000 && bytes.equals(all[0].bytes)), "it is not the same recording");
@@ -9802,7 +9802,7 @@ const TESTS = {
     check((await page.getByLabel("Language of what you say").count()) === 0, "there is a language");
     // The keys are the terminal's.
     const typed = await notesWhatIsTyped(page);
-    await message(page).press("Control+.");
+    await message(page).press("Control+Shift+.");
     await page.locator(".xterm-helper-textarea").focus();
     await page.evaluate(() => {
       globalThis.wasTaken = null;
@@ -9830,18 +9830,24 @@ const TESTS = {
     await hear(page, 1);
     // Held down it is one press.
     await page.evaluate(() =>
-      document.activeElement.dispatchEvent(new KeyboardEvent("keydown", { key: ".", code: "Period", ctrlKey: true, repeat: true, bubbles: true })),
+      document.activeElement.dispatchEvent(new KeyboardEvent("keydown", { key: ".", code: "Period", ctrlKey: true, shiftKey: true, repeat: true, bubbles: true })),
     );
     check(!(await isOff(page)), "a key that is held down has ended it");
     await page.keyboard.press("Control+Shift+.");
     await until("it is in the box", async () => (await message(page).inputValue()) === "Spoken.");
+    // Ctrl+. is for emoji: of GTK, which Firefox asks before the page, and of IBus.
+    check((await dictateButton(page).getAttribute("aria-keyshortcuts")) === "Control+Shift+.", "another key is announced");
+    await page.evaluate(() => window.addEventListener("keydown", (event) => (globalThis.last = [event.key, event.defaultPrevented])));
     await page.keyboard.press("Control+.");
+    check(String(await page.evaluate(() => last)) === ".,false", "Ctrl+. is still taken");
+    check(await dictateButton(page).isVisible(), "Ctrl+. still begins");
+    await page.keyboard.press("Control+Shift+.");
     await boxSays(page, "Recording.");
     await page.keyboard.press("Escape");
     await boxSays(page, "The recording was thrown away.");
     await hasFocus(page, "message");
     // Esc is for the recording first, wherever the focus is in the box, and then for the way back.
-    await page.keyboard.press("Control+.");
+    await page.keyboard.press("Control+Shift+.");
     await boxSays(page, "Recording.");
     await stopButton(page).focus();
     await page.keyboard.press("Escape");
