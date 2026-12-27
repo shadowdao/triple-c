@@ -217,7 +217,9 @@ function describeError({ state, step, error, error_of, doing }) {
   if (GOING_BACK.has(step)) return `The rebuild did not work: ${sentence(error)}`;
   if (error_of === "rebuild") return `It was not rebuilt, and still has the machine from before: ${sentence(error)}`;
   if (state === "failed") return sentence(error);
-  if (step !== null && step !== "remove") return `It is tried again, because of this: ${sentence(error)}`;
+  // The reason may ask to try again, for when nobody else does.
+  const why = sentence(error).replace(/ Try again later\.$/, "");
+  if (step !== null && step !== "remove") return `It is tried again, because of this: ${why}`;
   return `The last thing done with it failed: ${sentence(error)}`;
 }
 

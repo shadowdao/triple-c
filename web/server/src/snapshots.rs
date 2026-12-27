@@ -227,8 +227,12 @@ pub async fn ask_take(
     let there = count(&mut **tx, system.id).await?;
     if there >= i64::from(most) {
         let plural = if most == 1 { "" } else { "s" };
+        let too_many = match there - i64::from(most) + 1 {
+            1 => "one".into(),
+            count => count.to_string(),
+        };
         return Err(conflict(format!(
-            "This system may have at most {most} snapshot{plural}. Delete one first."
+            "This system may have at most {most} snapshot{plural}. Delete {too_many} first."
         )));
     }
     // It would keep the disk that is to be destroyed.
