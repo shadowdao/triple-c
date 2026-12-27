@@ -18,6 +18,8 @@ use uuid::Uuid;
 use super::work::{internal, note, noted, MachineWork, Tried};
 use crate::activity::{self, Entry, Outcome};
 use crate::agent::AgentError;
+use crate::auth;
+use crate::bedrock;
 use crate::error::ApiError;
 use crate::git_access;
 use crate::injection::{self, Choice};
@@ -419,14 +421,18 @@ impl MachineWork {
         let problem = git_access::sync(&agent, &given.git).await;
         let problem = problem.map_err(NotYet::asked)?.map(String::from);
         note(job, GIT_PROBLEM, &problem);
-        let backend = given.backend_problem.map(String::from);
-        note(job, BACKEND_PROBLEM, &backend);
         let settings = given.settings.put(&agent, &mut given.env).await;
         let settings = settings.map_err(NotYet::asked)?.map(String::from);
         note(job, SETTINGS_PROBLEM, &settings);
         // Before its script runs, which must not run twice.
         let still = given.settings.check_still(&state.pool).await;
         still.map_err(NotYet::unsent)?;
+        // An earlier try may have left one. It is not there, so nobody needs it.
+        auth::terminal::ended(&state.pool, system.id, terminal).await;
+        let more = bedrock::give(state, system, terminal, Kind::Setup, &mut given).await;
+        more.map_err(NotYet::unsent)?;
+        let backend = given.backend_problem.map(String::from);
+        note(job, BACKEND_PROBLEM, &backend);
         job.act_now().await.map_err(lost)?;
         let created = terminals::create(&agent, terminal, Kind::Setup, NAME, &given).await;
         created.map_err(NotYet::asked)?;

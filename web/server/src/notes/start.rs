@@ -6,7 +6,6 @@ use crate::agent::AgentClient;
 use crate::auth::terminal;
 use crate::error::ApiError;
 use crate::injection::{pair, Injected};
-use crate::machines;
 use crate::platforms;
 use crate::settings::SharedMemory;
 use crate::systems::System;
@@ -37,10 +36,7 @@ pub(crate) async fn give(
     if given.settings.shared_memory == SharedMemory::Off {
         return Ok(None);
     }
-    let platform = match machines::find(&state.pool, system.id).await? {
-        Some(machine) => Some(platforms::find(&state.pool, machine.platform).await?),
-        None => None,
-    };
+    let platform = platforms::of_system(&state.pool, system.id).await?;
     if platform
         .as_ref()
         .is_some_and(|one| one.connect_ca.is_some())

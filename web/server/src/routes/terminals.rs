@@ -52,6 +52,7 @@ use super::limit::Attaching;
 use crate::activity::{self, Actor, Entry, Outcome};
 use crate::agent::{AgentClient, AgentError, Attached, Output, TerminalOutput, MAX_PIECE};
 use crate::auth::{self, authorize_change, session, Access, CurrentUser};
+use crate::bedrock;
 use crate::error::ApiError;
 use crate::hub::TerminalRoom;
 use crate::injection::Choice;
@@ -212,12 +213,27 @@ pub async fn create(
                 now,
             );
             let mut given = given.await?;
-            let backend_problem = given.backend_problem;
             let git_problem = git_access::sync(&agent, &given.git).await?;
             let settings_problem = given.settings.put(&agent, &mut given.env).await?;
-            let mut memory_problem = None;
+            let more = async {
+                bedrock::give(&state, &system, terminal, kind, &mut given).await?;
+                match kind {
+                    Kind::Claude => {
+                        notes::give(&state, &agent, &system, terminal, &mut given).await
+                    }
+                    Kind::Bash | Kind::Setup => Ok(None),
+                }
+            };
+            let memory_problem = match more.await {
+                Ok(problem) => problem,
+                Err(error) => {
+                    // There may be a credential already.
+                    auth::terminal::ended(&state.pool, system.id, terminal).await;
+                    return Err(error);
+                }
+            };
+            let backend_problem = given.backend_problem;
             if kind == Kind::Claude {
-                memory_problem = notes::give(&state, &agent, &system, terminal, &mut given).await?;
                 let now = Utc::now();
                 state.reports.opens(system.id, terminal, &name, now);
             }

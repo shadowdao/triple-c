@@ -1649,9 +1649,9 @@ async fn a_bedrock_backend_is_saved_and_shown() {
     world.setup.finish().await;
 }
 
-/// Until a terminal can ask for credentials, it is told so, and gets nothing else.
+/// Nothing takes its place. What becomes of one that works is in `tests/bedrock_start.rs`.
 #[tokio::test(flavor = "multi_thread")]
-async fn no_terminal_uses_bedrock_yet() {
+async fn no_claude_opens_while_aws_cannot_be_reached() {
     let world = World::new().await;
     let secret = json!({ "anthropic_api_key": { "key": "x" } });
     world.secret(&world.ann, "user", "sign-in", secret).await;
@@ -1659,13 +1659,11 @@ async fn no_terminal_uses_bedrock_yet() {
     world.chooses(backend).await;
     let reply = world.open("claude", None).await;
     assert_eq!(reply.status, StatusCode::CONFLICT, "{}", reply.text());
-    assert!(
-        reply.text().contains("Bedrock is not ready yet"),
-        "{}",
-        reply.text()
-    );
+    let why = "AWS cannot be reached at the moment: try again later";
+    assert_eq!(error(&reply), why);
     let shell = world.open("bash", None).await;
     assert_eq!(world.given_to(&shell), Vec::<String>::new());
+    assert_eq!(shell.json()["backend_problem"], why);
     world.setup.finish().await;
 }
 

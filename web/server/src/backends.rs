@@ -547,28 +547,31 @@ impl Usable {
 
     /// As the desktop app sets them in `app/src-tauri/src/docker/workspace_env.rs`.
     fn variables(&self, sealer: &Sealer) -> Result<Vec<(&'static str, Zeroizing<String>)>> {
-        let Backend {
-            kind,
-            address,
-            model,
-            small_model,
-            ..
-        } = &self.backend;
+        let Backend { kind, address, .. } = &self.backend;
         let key = self.key(sealer)?;
         let key = key.unwrap_or_else(|| Zeroizing::new(kind.placeholder().into()));
-        let plain = |text: &String| Zeroizing::new(text.clone());
-        Ok(vec![
-            ("ANTHROPIC_BASE_URL", plain(address)),
+        let mut variables = vec![
+            ("ANTHROPIC_BASE_URL", Zeroizing::new(address.clone())),
             ("ANTHROPIC_AUTH_TOKEN", key),
+        ];
+        variables.extend(self.backend.models());
+        Ok(variables)
+    }
+}
+
+impl Backend {
+    /// What makes Claude Code ask for the models of the backend, whichever it wants.
+    pub(crate) fn models(&self) -> [(&'static str, Zeroizing<String>); 5] {
+        let plain = |text: &String| Zeroizing::new(text.clone());
+        let model = &self.model;
+        let small = self.small_model.as_ref().unwrap_or(model);
+        [
             ("ANTHROPIC_MODEL", plain(model)),
             ("ANTHROPIC_DEFAULT_OPUS_MODEL", plain(model)),
             ("ANTHROPIC_DEFAULT_SONNET_MODEL", plain(model)),
-            (
-                "ANTHROPIC_DEFAULT_HAIKU_MODEL",
-                plain(small_model.as_ref().unwrap_or(model)),
-            ),
+            ("ANTHROPIC_DEFAULT_HAIKU_MODEL", plain(small)),
             ("ANTHROPIC_DEFAULT_FABLE_MODEL", plain(model)),
-        ])
+        ]
     }
 }
 

@@ -47,6 +47,8 @@ impl Opens {
     }
 }
 
+/// How long one is.
+pub(crate) const LENGTH: usize = 5 + 43;
 /// How long one counts at most.
 const LASTS: TimeDelta = TimeDelta::days(30);
 /// How long a terminal may take to be there after its credential was made: more than
@@ -347,6 +349,26 @@ pub async fn create(
         0 => Err(ApiError::NotFound),
         _ => Ok(credential),
     }
+}
+
+/// [`create`] for credentials of AWS, with whom it lets in: whoever opens the terminal asks
+/// for the first ones itself.
+pub(crate) async fn create_on_aws(
+    db: impl PgExecutor<'_>,
+    (owner, system): (Uuid, SystemId),
+    terminal: TerminalId,
+    backend: Uuid,
+    now: DateTime<Utc>,
+) -> Result<(TerminalCredential, TerminalOnAws), ApiError> {
+    let credential = create(db, owner, system, terminal, Some(backend), now).await?;
+    let on_aws = TerminalOnAws {
+        terminal,
+        system,
+        owner,
+        backend,
+        hash: hash(credential.expose()),
+    };
+    Ok((credential, on_aws))
 }
 
 /// Once this is committed, nothing more is done with the terminal's credential.

@@ -11,18 +11,24 @@ use anyhow::Result;
 use chrono::{DateTime, TimeDelta, Utc};
 use sqlx::PgExecutor;
 use tokio::time::timeout;
+use url::Url;
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
-use crate::auth::TerminalOnAws;
+use crate::auth::{terminal, TerminalOnAws};
 use crate::aws::{For, Refusal, Session};
 use crate::backends::{self, Opened, Usable};
 use crate::error::ApiError;
+use crate::injection::{pair, size_of, why_not_usable, Injected, UNREADABLE_BACKEND};
 use crate::memory::{Each, Places};
-use crate::terminals::TerminalId;
+use crate::platforms::{self, Platform};
+use crate::systems::{System, SystemId};
+use crate::terminals::{Kind, TerminalId};
 use crate::{notes, AppState};
 
-/// How many terminals' credentials are kept.
-const MOST_SESSIONS: usize = 400;
+/// How many terminals' credentials are kept. The others ask AWS each time that they need some,
+/// which is about once an hour.
+const MOST_SESSIONS: usize = 200;
 /// What all of them may take. One has about 2 KiB; nothing says how much AWS makes of it.
 pub const MOST_OF_SESSIONS: usize = MOST_SESSIONS * 4 * 1024;
 /// What each takes beside its texts.
@@ -38,6 +44,14 @@ const MOST: usize = 32;
 const MOST_PER_OWNER: usize = 8;
 /// How long one waits for such a place, and how long for another of the same terminal.
 const WAIT: Duration = Duration::from_secs(5);
+
+/// Holds what a terminal proves itself with, as the whole `Authorization`: whatever asks for
+/// credentials sends it as it is, the programs of AWS too.
+const PROOF: &str = "AWS_CONTAINER_AUTHORIZATION_TOKEN";
+const BEARER: &str = "Bearer ";
+const OWN_AUTHORITY: &str = "the system reaches this service with a certificate of a private \
+                             authority, which nothing there knows, so it gets no credentials of \
+                             AWS: choose another backend";
 
 const LATER: &str = "there are no credentials at the moment; try again in a few seconds";
 
@@ -155,15 +169,22 @@ pub enum Problem {
 
 impl fmt::Display for Problem {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Problem::Refused(refusal) => f.write_str(refusal.sentence()),
-            Problem::TooMany(_) => f.write_str("its owner's terminals asked too often"),
-            Problem::Unreadable => f.write_str("what is stored for the backend cannot be used"),
-        }
+        f.write_str(self.sentence())
     }
 }
 
 impl Problem {
+    /// For the log, and for whoever opens a terminal.
+    fn sentence(&self) -> &'static str {
+        match self {
+            Problem::Refused(refusal) => refusal.sentence(),
+            Problem::TooMany(_) => {
+                "the terminals of the system's owner asked AWS too often: try again in a minute"
+            }
+            Problem::Unreadable => UNREADABLE_BACKEND,
+        }
+    }
+
     /// What the terminal is told: no more than whether to try again. The rest is in the log,
     /// and whoever opens a new terminal reads it.
     fn told(self) -> ApiError {
@@ -191,6 +212,118 @@ pub async fn may_use(
         .await?
         .pop();
     Ok(found.filter(|usable| usable.backend.kind == backends::Kind::Bedrock))
+}
+
+/// Where the terminals of a system get credentials, or why they cannot.
+pub(crate) async fn place(
+    state: &AppState,
+    system: SystemId,
+) -> Result<Result<Url, &'static str>, ApiError> {
+    let platform = platforms::of_system(&state.pool, system).await?;
+    let has_own_authority = |platform: &Platform| platform.connect_ca.is_some();
+    if platform.as_ref().is_some_and(has_own_authority) {
+        return Ok(Err(OWN_AUTHORITY));
+    }
+    Ok(Ok(platforms::aws_credentials_url(state, platform.as_ref())))
+}
+
+/// What a terminal gets in its environment, but for its proof.
+fn variables(usable: &Usable, url: &Url) -> Vec<(&'static str, Zeroizing<String>)> {
+    let region = usable.backend.region.as_deref().unwrap_or_default();
+    let plain = |text: &str| Zeroizing::new(text.to_owned());
+    let mut variables = vec![
+        ("CLAUDE_CODE_USE_BEDROCK", plain("1")),
+        ("AWS_REGION", plain(region)),
+    ];
+    variables.extend(usable.backend.models());
+    variables.push(("AWS_CONTAINER_CREDENTIALS_FULL_URI", plain(url.as_str())));
+    variables
+}
+
+/// Where Bedrock is, for Claude Code alone. Without them it asks for the list of profiles
+/// wherever `~/.aws/config` says.
+fn endpoints(usable: &Usable) -> [(&'static str, String); 2] {
+    let region = usable.backend.region.as_deref().unwrap_or_default();
+    let control = format!("https://bedrock.{region}.amazonaws.com");
+    [
+        ("AWS_ENDPOINT_URL_BEDROCK", control),
+        (
+            "AWS_ENDPOINT_URL_BEDROCK_RUNTIME",
+            usable.backend.address.clone(),
+        ),
+    ]
+}
+
+/// How much of the room for all values it takes.
+pub(crate) fn size(usable: &Usable, url: &Url) -> usize {
+    size_of(&variables(usable, url)) + PROOF.len() + 1 + BEARER.len() + terminal::LENGTH
+}
+
+/// Gives `given` what is needed for the backend that it names, if that is on Bedrock, right
+/// before `terminal` starts. All is looked up again, and AWS is asked: so whoever opens it
+/// reads what is wrong, and not Claude Code an hour later.
+///
+/// A refusal is an error if it is to run Claude, for which nothing takes the backend's place,
+/// and otherwise [`Injected::backend_problem`]. After an error, or if the terminal does not
+/// start, its credential has to be withdrawn.
+pub(crate) async fn give(
+    state: &AppState,
+    system: &System,
+    terminal: TerminalId,
+    kind: Kind,
+    given: &mut Injected,
+) -> Result<(), ApiError> {
+    let Some(backend) = given.bedrock else {
+        return Ok(());
+    };
+    let Err(reason) = try_give(state, system, terminal, backend, given).await? else {
+        return Ok(());
+    };
+    terminal::ended(&state.pool, system.id, terminal).await;
+    if kind == Kind::Claude {
+        return Err(ApiError::BackendUnavailable(reason));
+    }
+    given.backend_problem = Some(reason);
+    Ok(())
+}
+
+async fn try_give(
+    state: &AppState,
+    system: &System,
+    terminal: TerminalId,
+    backend: Uuid,
+    given: &mut Injected,
+) -> Result<Result<(), &'static str>, ApiError> {
+    let (owner, now) = (system.owner_id, Utc::now());
+    let Some(usable) = may_use(&state.pool, owner, backend, now).await? else {
+        return Ok(Err(why_not_usable(state, owner, backend).await?));
+    };
+    let url = match place(state, system.id).await? {
+        Ok(url) => url,
+        Err(reason) => return Ok(Err(reason)),
+    };
+    let whose = (owner, system.id);
+    let made = terminal::create_on_aws(&state.pool, whose, terminal, backend, now).await;
+    let (proof, by) = made?;
+    // What comes is kept for the terminal, which asks for it as soon as it starts.
+    if let Err(problem) = issue(state, &by, &usable, now).await {
+        return Ok(Err(problem.sentence()));
+    }
+    let variables = variables(&usable, &url);
+    let pairs = variables.iter().map(|(name, value)| pair(name, value));
+    given.env.extend(pairs);
+    given.env.push(pair(
+        PROOF,
+        &Zeroizing::new([BEARER, proof.expose()].concat()),
+    ));
+    let in_settings = variables.iter();
+    let mut in_settings: Vec<_> = in_settings
+        .map(|(name, value)| (*name, value.to_string()))
+        .collect();
+    in_settings.extend(endpoints(&usable));
+    given.settings.start.aws = Some(in_settings);
+    given.backend = Some(usable.backend.name);
+    Ok(Ok(()))
 }
 
 /// What a terminal that was let in gets. AWS is asked with no connection to the database.
@@ -296,8 +429,6 @@ async fn new(
 
 #[cfg(test)]
 mod tests {
-    use zeroize::Zeroizing;
-
     use super::*;
 
     fn session(id: usize, length: usize, ends: DateTime<Utc>) -> Arc<Session> {

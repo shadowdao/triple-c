@@ -22,6 +22,7 @@ use zeroize::Zeroizing;
 
 use crate::agent::AgentError;
 use crate::backends;
+use crate::bedrock;
 use crate::error::ApiError;
 use crate::git_access::{self, GitLogin};
 use crate::memory::{NoPlace, Taken};
@@ -49,6 +50,9 @@ pub struct Injected {
     pub backend: Option<String>,
     /// Why the one that was chosen is not given.
     pub backend_problem: Option<&'static str>,
+    /// The backend, if it is on Amazon Bedrock. Nothing of it is in `env` yet: see
+    /// [`crate::bedrock::give`].
+    pub bedrock: Option<Uuid>,
     /// How Claude Code is to work, but for what is in `env` already.
     pub settings: Prepared,
     /// Until this is dropped.
@@ -116,6 +120,11 @@ enum Backend {
         name: String,
         variables: Vec<(&'static str, Zeroizing<String>)>,
     },
+    /// One on Amazon Bedrock, and how much room its variables take.
+    OnAws {
+        id: Uuid,
+        size: usize,
+    },
     /// It cannot be used, for this reason. Nothing takes its place.
     Gone(&'static str),
 }
@@ -146,6 +155,23 @@ pub const RESERVED_BY_BACKEND: [&str; 20] = [
     "CLAUDE_CODE_USE_VERTEX",
 ];
 
+/// And what none may set beside a backend on Amazon Bedrock, for the same reasons. What signs
+/// in to AWS for other work is not among them: Claude Code does not use it in its terminal.
+pub const RESERVED_BY_BEDROCK: [&str; 12] = [
+    "AWS_REGION",
+    "AWS_BEARER_TOKEN_BEDROCK",
+    "AWS_CONTAINER_AUTHORIZATION_TOKEN",
+    "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE",
+    "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+    "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
+    "ANTHROPIC_BEDROCK_BASE_URL",
+    "ANTHROPIC_BEDROCK_MANTLE_BASE_URL",
+    "ANTHROPIC_BEDROCK_REGION_PREFIX",
+    "ANTHROPIC_SMALL_FAST_MODEL",
+    "ANTHROPIC_SMALL_FAST_MODEL_AWS_REGION",
+    "CLAUDE_CODE_SKIP_BEDROCK_AUTH",
+];
+
 /// The same whether there never was one, it was removed, or it is not for this
 /// user: that is not for them to know. Only who would have it after signing in
 /// again is told that.
@@ -153,10 +179,8 @@ const NO_BACKEND: &str = "the backend that was chosen was removed, or you cannot
                           moment; choose another";
 const LATE_FOR_BACKEND: &str = "you signed in too long ago to use the backend that was chosen: \
                                 sign in again, or choose another";
-const UNREADABLE_BACKEND: &str =
+pub(crate) const UNREADABLE_BACKEND: &str =
     "the key of the backend cannot be read: save it again, or choose another backend";
-/// Until a terminal can ask for its credentials.
-const BEDROCK_LATER: &str = "Bedrock is not ready yet: choose another backend";
 const NOT_CLAUDE: &str = "another backend than Claude is chosen";
 const OF_SETTING: &str = "a setting of Claude Code, git or the time zone says the same or the \
                           opposite of its variable";
@@ -446,7 +470,7 @@ pub async fn listed(
     now: DateTime<Utc>,
 ) -> Result<Vec<Listed>, ApiError> {
     let (_, chosen) = owned(state, owner, system).await?;
-    let backend = find_backend(state, owner, chosen, now).await?;
+    let backend = find_backend(state, owner, system, chosen, now).await?;
     let levels = settings::find(&state.pool, Some(owner), Some(system)).await?;
     let beside = Beside {
         backend: &backend,
@@ -478,6 +502,7 @@ async fn owned(
 async fn find_backend(
     state: &AppState,
     owner: Uuid,
+    system: SystemId,
     chosen: Option<Uuid>,
     now: DateTime<Utc>,
 ) -> Result<Backend, ApiError> {
@@ -487,18 +512,20 @@ async fn find_backend(
     // In one look, so that key and address belong together.
     let found = backends::usable_by(&state.pool, owner, now, Some(id)).await?;
     let Some(usable) = found.into_iter().next() else {
-        let is_late = backends::is_only_late(&state.pool, owner, id).await?;
-        return Ok(Backend::Gone(match is_late {
-            true => LATE_FOR_BACKEND,
-            false => NO_BACKEND,
-        }));
+        return Ok(Backend::Gone(why_not_usable(state, owner, id).await?));
     };
     match usable.open(&state.sealer) {
         Ok(backends::Opened::Variables(variables)) => Ok(Backend::Other {
             name: usable.backend.name,
             variables,
         }),
-        Ok(backends::Opened::Aws(_)) => Ok(Backend::Gone(BEDROCK_LATER)),
+        Ok(backends::Opened::Aws(_)) => Ok(match bedrock::place(state, system).await? {
+            Ok(url) => Backend::OnAws {
+                id,
+                size: bedrock::size(&usable, &url),
+            },
+            Err(reason) => Backend::Gone(reason),
+        }),
         Err(error) => {
             tracing::warn!("a terminal goes without its backend: {error:#}");
             Ok(Backend::Gone(UNREADABLE_BACKEND))
@@ -506,22 +533,38 @@ async fn find_backend(
     }
 }
 
+/// Why `owner` may not use this backend, which was not found among those that they may.
+pub(crate) async fn why_not_usable(
+    state: &AppState,
+    owner: Uuid,
+    id: Uuid,
+) -> Result<&'static str> {
+    let is_late = backends::is_only_late(&state.pool, owner, id).await?;
+    Ok(match is_late {
+        true => LATE_FOR_BACKEND,
+        false => NO_BACKEND,
+    })
+}
+
 impl Backend {
     /// How much of the room for all values it takes.
     fn size(&self) -> usize {
-        let Backend::Other { variables, .. } = self else {
-            return 0;
-        };
-        let each = variables.iter();
-        each.map(|(name, value)| name.len() + 1 + json_size(value))
-            .sum()
+        match self {
+            Backend::Claude | Backend::Gone(_) => 0,
+            Backend::Other { variables, .. } => size_of(variables),
+            Backend::OnAws { size, .. } => *size,
+        }
     }
 
     /// Whether a terminal goes without the secret that sets these variables, in
     /// capitals, because of this backend. What signs Claude in sets some of them.
     /// Also if the backend is gone: then Claude must not take its place.
     fn keeps_out(&self, names: &[String]) -> bool {
-        let is_reserved = |name: &String| RESERVED_BY_BACKEND.contains(&&**name);
+        let is_on_aws = matches!(self, Backend::OnAws { .. });
+        let is_reserved = |name: &String| {
+            RESERVED_BY_BACKEND.contains(&&**name)
+                || is_on_aws && RESERVED_BY_BEDROCK.contains(&&**name)
+        };
         !matches!(self, Backend::Claude) && names.iter().any(is_reserved)
     }
 }
@@ -533,7 +576,8 @@ impl Backend {
 ///
 /// A backend that cannot be used does, if it is to run Claude: anything else
 /// would send the user's code where they did not choose. Others start without,
-/// and with [`Injected::backend_problem`].
+/// and with [`Injected::backend_problem`]. One on Amazon Bedrock is only named here:
+/// [`crate::bedrock::give`] does the rest right before the start.
 ///
 /// It fails with a reason if an admin does not allow `mode`, the permission mode
 /// for this terminal alone.
@@ -555,7 +599,7 @@ pub async fn for_terminal(
         Choice::Claude => None,
         Choice::Is(id) => Some(id),
     };
-    let backend = find_backend(state, owner, chosen, now).await?;
+    let backend = find_backend(state, owner, system, chosen, now).await?;
     if let (Backend::Gone(reason), Kind::Claude) = (&backend, kind) {
         return Err(ApiError::BackendUnavailable(reason));
     }
@@ -578,6 +622,7 @@ pub async fn for_terminal(
             injected.env.extend(pairs);
             injected.backend = Some(name);
         }
+        Backend::OnAws { id, .. } => injected.bedrock = Some(id),
         Backend::Gone(reason) => injected.backend_problem = Some(reason),
     }
     Ok(injected)
@@ -638,6 +683,13 @@ pub(crate) fn pair(name: &str, value: &str) -> Zeroizing<String> {
     pair.push('=');
     pair.push_str(value);
     pair
+}
+
+/// How much of the room for all values these variables take.
+pub(crate) fn size_of(variables: &[(&str, Zeroizing<String>)]) -> usize {
+    let each = variables.iter();
+    each.map(|(name, value)| name.len() + 1 + json_size(value))
+        .sum()
 }
 
 /// How many bytes JSON makes of a text.

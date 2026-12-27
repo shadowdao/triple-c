@@ -17,7 +17,9 @@ use uuid::Uuid;
 
 use crate::crypto::Sealer;
 use crate::error::ApiError;
+use crate::machines;
 use crate::proxmox::{ApiToken, BridgeName, NodeName, Proxmox, StorageId, Vmid};
+use crate::systems::SystemId;
 use crate::AppState;
 
 mod check;
@@ -235,6 +237,14 @@ pub async fn find(db: impl PgExecutor<'_>, id: Uuid) -> Result<Platform, ApiErro
         .await
         .context("cannot look up a platform")?;
     found.ok_or(ApiError::NotFound)
+}
+
+/// The one that a system's machine is on, if this service made it.
+pub async fn of_system(pool: &PgPool, system: SystemId) -> Result<Option<Platform>, ApiError> {
+    match machines::find(pool, system).await? {
+        Some(machine) => Ok(Some(find(pool, machine.platform).await?)),
+        None => Ok(None),
+    }
 }
 
 /// As [`find`]. The row stays locked until `tx` ends.

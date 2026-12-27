@@ -142,6 +142,8 @@ pub fn state_with(pool: PgPool, settings: &[(&str, &str)]) -> AppState {
     let mut state = AppState::new(pool, config).expect("cannot set up the service");
     // No test sends anything to the push service of a browser's maker.
     state.push = push::to_nobody();
+    // Nor to AWS.
+    state.sts = aws::to_nobody().into();
     state
 }
 

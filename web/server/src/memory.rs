@@ -466,7 +466,7 @@ mod tests {
             ("Answers to commands", 0, 0),
             ("What is known of", MOST_KEPT, 0),
             ("Looks at them", MOST_LOOKS, LOOK),
-            ("Credentials of AWS", 400, MOST_OF_SESSIONS / 400),
+            ("Credentials of AWS", 200, MOST_OF_SESSIONS / 200),
             ("[Notifications]", MOST_SENT, SENT),
             ("Notifications that wait", 0, 0),
             ("Requests to [ports]", MOST_PORT_REQUESTS, PORT_REQUEST),

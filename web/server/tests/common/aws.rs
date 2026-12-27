@@ -42,6 +42,20 @@ pub fn region(name: &str) -> Region {
     Region::parse(name).unwrap()
 }
 
+/// Reaches nobody, whatever is asked: nothing listens there.
+pub fn to_nobody() -> Sts {
+    let nowhere = ([127, 0, 0, 1], 9).into();
+    let elsewhere = Elsewhere {
+        address: nowhere,
+        metadata: nowhere,
+        ca: String::new(),
+        limit: Duration::from_secs(5),
+        metadata_limit: Duration::from_secs(2),
+        remembers: Duration::from_secs(60),
+    };
+    Sts::new(None, Some(elsewhere)).unwrap()
+}
+
 /// What it was asked for.
 #[derive(Debug, Clone)]
 pub struct Call {

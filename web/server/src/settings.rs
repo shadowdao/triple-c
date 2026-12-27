@@ -25,8 +25,9 @@ use zeroize::Zeroizing;
 
 use crate::agent::{AgentClient, AgentError};
 use crate::backends::is_unseen;
+use crate::bedrock;
 use crate::error::ApiError;
-use crate::injection::json_size;
+use crate::injection::{json_size, RESERVED_BY_BACKEND, RESERVED_BY_BEDROCK};
 use crate::notes;
 use crate::systems::SystemId;
 use crate::terminals;
@@ -659,6 +660,7 @@ impl Effective {
             mode: self.permission_mode.value,
             settings,
             memory: None,
+            aws: None,
         }
     }
 
@@ -783,6 +785,37 @@ pub struct Start {
     pub settings: Map<String, Value>,
     /// Where the shared memory is, if the terminal has its credential.
     pub memory: Option<Url>,
+    /// What `env` of the settings says about a backend on Amazon Bedrock, but for what is
+    /// secret.
+    pub aws: Option<Vec<(&'static str, String)>>,
+}
+
+/// An empty one of these is there for the AWS CLI, which then finds no credentials. The last
+/// is the secret itself. Claude Code looks at none of them, since it has a command.
+const NOT_IN_SETTINGS: [&str; 3] = [
+    "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
+    "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE",
+    "AWS_CONTAINER_AUTHORIZATION_TOKEN",
+];
+
+/// Makes `settings` say where Claude Code gets credentials of AWS and what it talks to.
+/// **These rank above the files of a user and of a project**, so nothing in one of those
+/// leads the credentials or the code to another place: what is not set is there as nothing.
+fn add_aws(settings: &mut Map<String, Value>, variables: &[(&'static str, String)]) {
+    settings.insert("awsCredentialExport".into(), bedrock::COMMAND.into());
+    // Before it runs one, Claude Code asks AWS who the person is, with a key of theirs.
+    settings.insert("awsAuthRefresh".into(), "".into());
+    let env = settings.entry("env").or_insert_with(|| json!({}));
+    let Some(env) = env.as_object_mut() else {
+        return;
+    };
+    let empty = RESERVED_BY_BACKEND.iter().chain(&RESERVED_BY_BEDROCK);
+    // A secret may set the last, for other programs.
+    let empty = empty.chain(&["AWS_ENDPOINT_URL"]);
+    let empty = empty.filter(|name| !NOT_IN_SETTINGS.contains(name));
+    env.extend(empty.map(|name| (name.to_string(), "".into())));
+    let set = variables.iter();
+    env.extend(set.map(|(name, value)| (name.to_string(), value.as_str().into())));
 }
 
 /// What Claude Code calls the shared memory.
@@ -807,6 +840,9 @@ impl Start {
             let allowed = ["search_notes", "read_note"];
             let allowed = allowed.map(|tool| format!("mcp__{MEMORY}__{tool}"));
             settings.insert("permissions".into(), json!({ "allow": allowed }));
+        }
+        if let Some(variables) = &self.aws {
+            add_aws(&mut settings, variables);
         }
         if !settings.is_empty() {
             let settings = Value::from(settings).to_string();

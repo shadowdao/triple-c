@@ -477,9 +477,9 @@ async fn large_ones_are_kept_too_but_fewer() {
             ),
         )
     };
-    // 1600 KiB have room for 31 of them.
+    // 800 KiB have room for 15 of them.
     let mut terminals = vec![first.clone()];
-    for _ in 0..31 {
+    for _ in 0..15 {
         terminals.push(world.on(first.owner, first.system, first.backend).await);
     }
     for (n, terminal) in terminals.iter().enumerate() {
