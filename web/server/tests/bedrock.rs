@@ -839,6 +839,36 @@ async fn a_refusal_is_remembered_for_a_minute() {
     world.finish().await;
 }
 
+/// Nor does it need a place: its owner's are all taken by those who wait for others.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refusal_that_is_known_does_not_wait() {
+    let world = World::new().await;
+    let one = world.terminal("ann").await;
+    let key = "AKIAFAKEFAKE9999:marker/not/known/to/aws".to_owned();
+    world.change(one.backend, Some(key), PROFILE).await;
+    let no = StatusCode::FORBIDDEN;
+    world.refused(&one, no, "wrong key").await;
+    let mut waiting = Vec::new();
+    for _ in 0..2 {
+        let backend = world.backend().await;
+        for _ in 0..4 {
+            waiting.push(world.on(one.owner, one.system, backend).await);
+        }
+    }
+    world.aws.hold(true);
+    let all = join_all(waiting.iter().map(|one| world.ask(one)));
+    let beside = async {
+        while world.aws.at_once().0 < 2 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        world.refused(&one, no, "all places are taken").await;
+        world.aws.hold(false);
+    };
+    tokio::join!(all, beside);
+    world.finish().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn who_waited_hears_of_a_refusal_too() {
     let world = World::new().await;

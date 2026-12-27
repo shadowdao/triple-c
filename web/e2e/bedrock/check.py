@@ -140,8 +140,11 @@ def in_tmux(start, more, limit=60):
     while time.monotonic() - began < limit:
         shown = screen()
         if not typed and re.search(r"^\s*[❯>]", shown, re.M):
-            subprocess.run([*tmux, "send-keys", "-l", "SAY-THIS"])
-            time.sleep(1)
+            # On a slow machine the first keys can be lost.
+            if "SAY-THIS" not in shown:
+                subprocess.run([*tmux, "send-keys", "-l", "SAY-THIS"])
+                time.sleep(1)
+                continue
             subprocess.run([*tmux, "send-keys", "Enter"])
             typed = True
         if "ANSWERED" in shown:
