@@ -430,7 +430,9 @@ impl MachineWork {
                 go(job, COUNT)
             }
             Some(outcome) => {
-                let failure = Failure::of(outcome).unwrap_or(Failure::Failed);
+                // Its terminals go on, so it can be tried again the next night.
+                let failure = Failure::of(outcome).filter(|one| *one != Failure::Failed);
+                let failure = failure.unwrap_or(Failure::NotBegun);
                 self.not_begun(job, failure).await
             }
         }
@@ -458,6 +460,9 @@ impl MachineWork {
                 let saved = updates::save_failure(pool, job.system, Failure::Source).await;
                 saved.map_err(internal)?;
             }
+            // Whoever has repaired it is told to press "Update now". That nothing was
+            // installed says nothing about the others on the platform.
+            self.came_back(job, false).await?;
             return Ok(self.end());
         }
         // Here nobody notices that it looks.
@@ -859,6 +864,15 @@ impl MachineWork {
         go(job, OPEN)
     }
 
+    async fn came_back(&self, job: &Running, of_window: bool) -> Result<(), StepError> {
+        let context = "cannot save that a system came back";
+        let tx = self.state().pool.begin().await.context(context);
+        let mut tx = tx.map_err(internal)?;
+        let saved = updates::came_back(&mut tx, job.system, of_window).await;
+        saved.map_err(internal)?;
+        tx.commit().await.context(context).map_err(internal)
+    }
+
     async fn say_what_came(&self, job: &mut Running) -> Tried {
         let failure: Option<Failure> = noted(job, FAILURE);
         let ended = noted::<i32>(job, TERMINALS).unwrap_or(0);
@@ -876,13 +890,8 @@ impl MachineWork {
             Some(Failure::NotBack | Failure::NotBegun | Failure::NoAnswer | Failure::Gone)
         );
         if has_run {
-            let context = "cannot save that a system came back";
-            let tx = self.state().pool.begin().await.context(context);
-            let mut tx = tx.map_err(internal)?;
             let of_window = matches!(why(job), Why::Window { .. });
-            let saved = updates::came_back(&mut tx, job.system, of_window).await;
-            saved.map_err(internal)?;
-            tx.commit().await.context(context).map_err(internal)?;
+            self.came_back(job, of_window).await?;
         }
         match failure.filter(|failure| !is_only_a_hint(*failure)) {
             Some(failure) => Err(StepError::Fail(failure.with_number(noted(job, STAYED)))),

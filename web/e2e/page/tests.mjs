@@ -2561,6 +2561,8 @@ const TESTS = {
     for (const [more, text] of [
       [{ windows_stopped_for: "everybody" }, "Nothing is installed by itself at present"],
       [{ windows_stopped_for: "owner" }, "Once that has worked, it goes on by itself."],
+      [{ pause: { until: latest, unless_new: false } }, "Security updates that come before that wait until then too."],
+      [{ pause: { until: latest, unless_new: true } }, "or earlier if there is something new to install."],
       [{ window_from: null, next_window: null }, "no administrator has set a time for that"],
     ]) {
       is(null, more);
@@ -2835,6 +2837,8 @@ const TESTS = {
       [{ is_image_old: true, is_template_old: true }, "of an older image", "of another template"],
       [{ is_template_old: null }, "It is not known which template its machine is of."],
       [{ put_off_since: at }, "Put off since"],
+      [{ pause: { until: at, unless_new: false } }, "also no later security updates"],
+      [{ pause: { until: at, unless_new: true } }, "it waits for something new"],
       [{ held: 2 }, "2 updates are held back in the system."],
       [{ failure: { kind: "no_room", text: "There is <b>no</b> room.", at } }, "There is <b>no</b> room."],
       [{ is_connected: false }, "It is not connected, so nothing can be installed now."],
@@ -2846,9 +2850,9 @@ const TESTS = {
       const canUpdate = await button(card, "Update box of ann@example.com now").isVisible();
       check(canUpdate === (more.is_connected && !more.job), `it can be updated: ${canUpdate}, ${JSON.stringify(one)}`);
     }
-    platform = { stopped_for: 1 };
+    platform = { stopped_for: [{ id: "1", label: "<b>ann</b>@example.com" }, { id: "2", label: "bob@example.com" }] };
     await button(page, "Refresh").click();
-    await reads(page.locator(".attention"), "in the systems of 1 person here, because 3 of their systems did not come back");
+    await reads(page.locator(".attention"), "in the systems of <b>ann</b>@example.com, bob@example.com, because 3 systems of the same person did not come back");
     platform = { stopped_at: at, no_turn: 4 };
     await button(page, "Refresh").click();
     const notice = page.locator(".attention");

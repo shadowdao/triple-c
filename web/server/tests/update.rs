@@ -123,7 +123,8 @@ async fn a_failed_download_ends_no_terminal() {
         ("no_network", Failure::NoNetwork),
         ("no_room", Failure::NoRoom),
         ("locked", Failure::Locked),
-        ("failed", Failure::Failed),
+        // Nothing was changed, and that is what counts.
+        ("failed", Failure::NotBegun),
     ] {
         let (site, system) = site().await;
         site.setup.fake.add(Uuid::new_v4());

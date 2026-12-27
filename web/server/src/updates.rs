@@ -222,6 +222,13 @@ pub struct Known {
     pub last_turn_until: Option<DateTime<Utc>>,
 }
 
+impl Known {
+    /// For how long nothing is installed by itself after what has failed last.
+    pub fn pause(&self, now: DateTime<Utc>) -> Option<due::Pause> {
+        due::Pause::after(self.facts.as_deref(), self.failure, self.failed_at, now)
+    }
+}
+
 /// For whom no window is used at present, because systems did not come back.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -487,7 +494,7 @@ pub(crate) async fn is_lost(
     windows_stopped_for(&mut **tx, platform, owner).await
 }
 
-/// An update has worked in this system, so those of its owner are not lost any more. If it
+/// An update has worked in this system, or it needs none, so those of its owner are not lost any more. If it
 /// was `of_window`, the next one on the platform that does not come back is the first again.
 /// What an admin has to let go on stays stopped.
 pub(crate) async fn came_back(

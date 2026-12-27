@@ -241,8 +241,9 @@ pub struct Owned {
 }
 
 impl Owned {
-    pub fn owner_label(self) -> String {
-        users::label(self.email, self.display_name, self.subject)
+    pub fn owner_label(&self) -> String {
+        let (email, name) = (self.email.clone(), self.display_name.clone());
+        users::label(email, name, self.subject.clone())
     }
 }
 

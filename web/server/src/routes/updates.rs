@@ -7,7 +7,7 @@ use anyhow::Context;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::Json;
-use chrono::{DateTime, TimeDelta, Utc};
+use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
 
 use super::commit_then;
@@ -21,7 +21,7 @@ use crate::systems::{self, System, SystemId};
 use crate::updates::facts::{Facts, Packages};
 use crate::updates::in_use::Work;
 use crate::updates::window::Turn;
-use crate::updates::{self, due, rules, window, Known, Why};
+use crate::updates::{self, due, rules, Known, Why};
 use crate::AppState;
 
 /// Of a system of the user's own.
@@ -49,21 +49,21 @@ pub(super) async fn of(state: &AppState, of: &System) -> Result<Value, ApiError>
     shown["job"] = job.as_ref().map(update::progress).into();
     let told = known.as_ref();
     let told = told.and_then(|known| Turn::of(known.last_turn_from, known.last_turn_until));
+    let now = updates::now(&state.pool).await?;
+    let pause = known.as_ref().and_then(|known| known.pause(now));
     let put_off_since = known.and_then(|known| known.put_off_since);
     let rule = rules::of(&state.pool, &[of.owner_id]).await?;
     let stopped = updates::windows_stopped_for(&state.pool, machine.platform, of.owner_id).await?;
     shown["windows_stopped_for"] = json!(stopped);
-    for unknown in ["next_window", "window_from", "put_off"] {
+    for unknown in ["next_window", "window_from", "put_off", "pause"] {
         shown[unknown] = Value::Null;
     }
     // Nothing is installed by itself, so nothing is put off either.
     let Some(rule) = rule.get(&of.owner_id) else {
         return Ok(shown);
     };
-    let now = updates::now(&state.pool).await?;
-    // Each window has a turn in a week, and the present one may be over soon.
-    let turns = window::turns(&state.pool, &rule.windows, now, now + TimeDelta::days(9)).await?;
-    let next = turns.iter().find(|turn| turn.starts_at > now);
+    let next = due::next_turn(&state.pool, rule, pause, now).await?;
+    shown["pause"] = json!(pause);
     shown["next_window"] = json!(next.map(|turn| turn.starts_at.to_rfc3339()));
     shown["window_from"] = json!(rule.from);
     shown["put_off"] = match put_off_since {

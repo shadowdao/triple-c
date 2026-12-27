@@ -6,6 +6,7 @@ use std::collections::{HashMap, HashSet};
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, TimeDelta, Utc};
+use serde::Serialize;
 use sqlx::types::Json;
 use sqlx::PgPool;
 use tokio::time::sleep;
@@ -85,17 +86,61 @@ impl Row {
         if self.failure == Some(Failure::NoDocker) || facts.is_up_to_date(self.now) == Some(true) {
             return false;
         }
-        // Or its terminals would end each night for the same that cannot be installed.
-        let waiting = facts.sum(|place| place.waiting);
-        let is_the_same = self.failure == Some(Failure::Dpkg)
-            && facts.old_runs == Some(false)
-            && facts.stayed.map(u64::from) >= waiting
-            && waiting.is_some();
-        let is_new = |at: DateTime<Utc>| self.now - at < SAME_AGAIN;
-        // Of the workspace nobody can say what is new in it.
-        let is_the_same = is_the_same || self.failure == Some(Failure::Workspace);
-        !(is_the_same && self.failed_at.is_some_and(is_new))
+        let facts = Some(&**facts);
+        let pause = Pause::after(facts, self.failure, self.failed_at, self.now);
+        pause.is_none()
     }
+}
+
+/// A system whose last update failed is left alone for some days: its terminals would end
+/// each night, or it would be switched off, for the same that did not work the night before.
+/// Only what happens by itself in a window asks for this.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct Pause {
+    pub until: DateTime<Utc>,
+    /// Something new to install ends it earlier.
+    pub unless_new: bool,
+}
+
+impl Pause {
+    /// `None` if there is none, or it is over.
+    pub fn after(
+        facts: Option<&Facts>,
+        failure: Option<Failure>,
+        failed_at: Option<DateTime<Utc>>,
+        now: DateTime<Utc>,
+    ) -> Option<Pause> {
+        let unless_new = match failure? {
+            // What stayed old is known here, so it can be compared with what waits.
+            Failure::Dpkg => {
+                let facts = facts?;
+                let waiting = facts.sum(|place| place.waiting)?;
+                let is_the_same =
+                    facts.old_runs == Some(false) && facts.stayed.map(u64::from) >= Some(waiting);
+                is_the_same.then_some(true)?
+            }
+            // Here nobody can say whether something new would make a difference.
+            Failure::Workspace | Failure::Failed | Failure::NoRestart | Failure::NotBack => false,
+            _ => return None,
+        };
+        let until = failed_at? + SAME_AGAIN;
+        (until > now).then_some(Pause { until, unless_new })
+    }
+}
+
+/// When the next turn of these windows begins in which something can be installed.
+pub async fn next_turn(
+    db: &PgPool,
+    rule: &Rule,
+    pause: Option<Pause>,
+    now: DateTime<Utc>,
+) -> Result<Option<Turn>> {
+    // The one that is open when the pause ends can be used, unless it is almost over.
+    let from = pause.map_or(now, |pause| pause.until + END);
+    // Each window has a turn in a week, and the present one may be over soon.
+    let turns = window::turns(db, &rule.windows, from, from + TimeDelta::days(9)).await?;
+    let is_next = |turn: &Turn| pause.is_some() || turn.starts_at > now;
+    Ok(turns.into_iter().find(is_next))
 }
 
 struct Due {

@@ -58,8 +58,16 @@ function whyNoUpdate(system) {
   return connected ? "" : "Possible once the system is connected.";
 }
 
+// After an update that has failed.
+function whyPaused({ unless_new }, next_window) {
+  const until = `The next time that something is installed by itself is ${moment(next_window)}`;
+  const why = "The last update did not work, and to try the same again each time would end the terminals for nothing.";
+  if (unless_new) return `${why} ${until}, or earlier if there is something new to install.`;
+  return `${why} ${until}. Security updates that come before that wait until then too. “Update now” does not wait.`;
+}
+
 // When it is done by itself, for one that is not being updated.
-function whenByItself({ next_window, window_from, windows_stopped_for, put_off }, { state }) {
+function whenByItself({ next_window, window_from, windows_stopped_for, put_off, pause }, { state }) {
   if (!window_from) return "Nothing is installed by itself: no administrator has set a time for that. “Update now” installs what there is.";
   if (windows_stopped_for === "owner") {
     return "Nothing is installed by itself in your systems on this platform at present, because 3 of them did not come back after an update. Press “Update now” in one of them. Once that has worked, it goes on by itself.";
@@ -67,6 +75,7 @@ function whenByItself({ next_window, window_from, windows_stopped_for, put_off }
   if (windows_stopped_for) {
     return "Nothing is installed by itself at present: some systems did not come back after an update, and an administrator has to look at that first.";
   }
+  if (pause && next_window) return whyPaused(pause, next_window);
   if (put_off || !next_window) return "";
   const isOff = state === "stopped" ? " That needs the system to be on." : "";
   return `If there is something to install, that is done by itself, the next time from ${moment(next_window)} on, once nobody works in the system.${isOff}`;
@@ -352,17 +361,18 @@ async function addMyWindow(place, mine) {
 const NOTHING_NAMED = "This is as the systems report it. Whoever has a system can make it say something else. What is installed besides is not shown here, and of terminals only whether somebody works.";
 
 function addPlatformOfUpdates(place, { id, name, stopped_at, stopped_for, no_turn }) {
-  if (!stopped_at && !stopped_for && no_turn === 0) return;
+  if (!stopped_at && stopped_for.length === 0 && no_turn === 0) return;
   const notice = added(place, "section", "", "attention");
   added(notice, "h3", name);
   if (no_turn > 0) {
     added(notice, "p", `${count(no_turn, "system")} had no turn lately: the time for updates is too short for so many. Choose a longer one, or more days.`);
   }
-  if (!stopped_at && !stopped_for) return;
+  if (!stopped_at && stopped_for.length === 0) return;
   if (stopped_at) {
     added(notice, "p", `Since ${moment(stopped_at)} nothing is installed by itself here, because systems of 3 people did not come back after an update, and none did in between.`);
   } else {
-    added(notice, "p", `Nothing is installed by itself in the systems of ${stopped_for === 1 ? "1 person" : `${stopped_for} people`} here, because 3 of their systems did not come back after an update. It goes on once an update has worked in one of them.`);
+    const whom = stopped_for.map(({ label }) => label).join(", ");
+    added(notice, "p", `Nothing is installed by itself here in the systems of ${whom}, because 3 systems of the same person did not come back after an update. It goes on for each of them once “Update now” has worked in one of theirs.`);
   }
   added(notice, "p", "Look what happened to them first. “Update now” works meanwhile.", "advice");
   addKeyed(notice, "Let updates go on", "wraps", `go-on:${id}`, () =>
@@ -377,7 +387,7 @@ function addPlatformOfUpdates(place, { id, name, stopped_at, stopped_for, no_tur
 }
 
 function addSystemOfUpdates(place, one, platforms) {
-  const { id, name, owner, platform, job, failure, facts, checked_at, updated_at, next_window, put_off_since, was_in_use, is_connected } = one;
+  const { id, name, owner, platform, job, failure, facts, checked_at, updated_at, next_window, pause, put_off_since, was_in_use, is_connected } = one;
   const which = `${name} of ${owner.label}`;
   const section = added(place, "section", "", "system");
   const about = added(section, "div", "", "about");
@@ -392,6 +402,9 @@ function addSystemOfUpdates(place, one, platforms) {
   if (failure && !job) added(side, "p", `${failure.text} (${moment(failure.at)})`, "problem");
   const notes = [
     !is_connected && !job && "It is not connected, so nothing can be installed now.",
+    pause && !job && (pause.unless_new
+      ? "After the last update failed, it waits for something new, or for the next time below."
+      : "After the last update failed, nothing is installed by itself before the next time below, also no later security updates. “Update now” does not wait."),
     put_off_since && `Put off since ${moment(put_off_since)}, because of work in it.`,
     was_in_use && "Somebody worked in it when it was last looked at, or it was not clear.",
     one.is_image_old && "Its workspace is of an older image than the platform's. Only a rebuild brings the new one.",

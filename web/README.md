@@ -1889,10 +1889,12 @@ What users chose is kept then, and counts again later, also if it was off meanwh
   for instance because the system was off for a week, has that day first.
 - Two systems of a platform are updated at one time, and none begins in the last 20 minutes. If some had no turn, the page
   for admins says how many: choose a longer time then. One that was started in these 20 minutes does not count.
-- What cannot be installed is tried again after 7 days, or once something new has come. If only the workspace could not be
-  updated, always after 7 days. Otherwise the terminals would end each night for nothing.
+- **What has failed is tried again after 7 days**, or the terminals would end each night for nothing: single packages, which are
+  also tried once something new has come; the workspace; an update that failed as a whole; a restart that did not happen; and
+  a system that did not come back. **Security updates that come in these 7 days wait too**, except after single packages. The page and
+  the list for admins say so, and name the time. *Update now* does not wait. A download that failed is tried again the next time.
 - **If systems do not come back, it stops.** After 3 of one person on a platform nothing more is installed by itself in theirs
-  there, until an update has worked in one of them: they press *Update now*. After systems of 3 different people, with none
+  there, until *Update now* has worked in one of them, also if there was nothing left to install. The page for admins names them. After systems of 3 different people, with none
   that came back in between, it stops for everybody on the platform. Look what happened, and then press *Let updates go on*.
   What somebody has asked for themselves never counts, so nobody can stop it for others. If fewer than 3 people have systems
   there, it stops for each of them after 3.
