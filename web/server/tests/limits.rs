@@ -21,7 +21,7 @@ use common::{add_user, process_id, wait_for_blocked, Client, Reply};
 /// What the migration makes the default.
 fn usual() -> Value {
     json!({ "max_systems": 3, "max_cores": 8, "max_memory_mib": 16384, "max_data_gib": 200,
-            "sizes": null })
+            "max_snapshots": 2, "sizes": null })
 }
 
 fn with(mut fields: Value, field: &str, value: impl Into<Value>) -> Value {
@@ -259,7 +259,7 @@ async fn limits_that_make_no_sense_are_refused() {
     assert_eq!(count(&pool, "activity").await, 0);
     // Nothing at all is a limit, too.
     let none = json!({ "max_systems": 0, "max_cores": 0, "max_memory_mib": 0,
-                       "max_data_gib": 0, "sizes": [] });
+                       "max_data_gib": 0, "max_snapshots": 0, "sizes": [] });
     put(&admin, &of(root), none.clone()).await;
     assert_eq!(mine(&admin).await["limits"], none);
     common::drop_test_db(pool).await;
@@ -376,7 +376,7 @@ async fn a_lower_limit_stops_nothing() {
     let ann = site.setup.ann().await;
     let system = site.created("box").await;
     let none = json!({ "max_systems": 0, "max_cores": 0, "max_memory_mib": 0,
-                       "max_data_gib": 0, "sizes": [] });
+                       "max_data_gib": 0, "max_snapshots": 0, "sizes": [] });
     put(&admin, &of(site.setup.ann), none).await;
     site.assert_whole(system, common::proxmox::FIRST, "").await;
     assert_eq!(site.shown(system).await["state"], "running");
@@ -391,7 +391,7 @@ async fn a_lower_limit_stops_nothing() {
     // Whoever has a system may start it, as long as it fits: neither its size,
     // nor the number of systems, nor its disk is new.
     let only_runs = json!({ "max_systems": 0, "max_cores": 2, "max_memory_mib": 4096,
-                            "max_data_gib": 0, "sizes": [] });
+                            "max_data_gib": 0, "max_snapshots": 0, "sizes": [] });
     put(&admin, &of(site.setup.ann), only_runs).await;
     starts().await.unwrap();
     assert_eq!(mine(&ann).await["use"]["systems"], 1);
@@ -550,7 +550,7 @@ async fn of_several_groups_the_highest_of_each_counts() {
     let large = site.add_size("Large", 4, 8192).await;
     let limits = |systems: i32, cores: i32, memory: i32, data: i32, sizes: Value| {
         json!({ "max_systems": systems, "max_cores": cores, "max_memory_mib": memory,
-                "max_data_gib": data, "sizes": sizes })
+                "max_data_gib": data, "max_snapshots": 2, "sizes": sizes })
     };
     let set = async |group: &str, name: Value, limits: Value| {
         put(&admin, &of_group(group), with(limits, "name", name)).await;
@@ -589,6 +589,162 @@ async fn of_several_groups_the_highest_of_each_counts() {
     is_in(pool, site.setup.ann, &["a", "b"]).await;
     assert_eq!(mine(&ann).await["limits"]["sizes"], json!([site.size]));
     site.finish().await;
+}
+
+/// Which counts, and which numbers there are.
+#[tokio::test]
+async fn limits_have_a_number_of_snapshots() {
+    let pool = common::test_db().await;
+    let router = router(common::state(pool.clone()));
+    let root = add_user(&pool, "root", true, &[]).await;
+    let ann = add_user(&pool, "ann", false, &["one", "five"]).await;
+    let admin = Client::signed_in(&router, &pool, root).await;
+    let ann_there = Client::signed_in(&router, &pool, ann).await;
+    let has = async || mine(&ann_there).await["limits"]["max_snapshots"].clone();
+    // What the migration has made of the limits from before.
+    assert_eq!(limits::DEFAULT_SNAPSHOTS, 2);
+    assert_eq!(has().await, limits::DEFAULT_SNAPSHOTS);
+    let with_so_many = |number: i32| with(usual(), "max_snapshots", number);
+    put(&admin, "/api/limits", with_so_many(3)).await;
+    assert_eq!(has().await, 3);
+    for (group, number) in [("five", 5), ("one", 1)] {
+        put(&admin, &of_group(group), unnamed(with_so_many(number))).await;
+    }
+    assert_eq!(has().await, 5);
+    for number in [0, limits::MOST_SNAPSHOTS] {
+        put(&admin, &of(ann), with_so_many(number)).await;
+        assert_eq!(has().await, number);
+    }
+
+    let entries = count(&pool, "activity").await;
+    for bad in [json!(-1), json!(11), Value::Null, json!("1"), json!(1.5)] {
+        let bad = with(usual(), "max_snapshots", bad);
+        for (path, fields) in [
+            ("/api/limits".to_owned(), bad.clone()),
+            (of(ann), bad.clone()),
+            (of_group("one"), unnamed(bad.clone())),
+        ] {
+            let reply = admin.send(Method::PUT, &path, Some(fields)).await;
+            assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{path}: {bad}");
+        }
+    }
+    assert_eq!(count(&pool, "activity").await, entries);
+    assert_eq!(has().await, limits::MOST_SNAPSHOTS);
+    common::drop_test_db(pool).await;
+}
+
+/// As a program from before snapshots sets them.
+#[tokio::test]
+async fn limits_without_the_new_number_keep_it() {
+    let pool = common::test_db().await;
+    let router = router(common::state(pool.clone()));
+    let root = add_user(&pool, "root", true, &[]).await;
+    let ann = add_user(&pool, "ann", false, &["five"]).await;
+    let admin = Client::signed_in(&router, &pool, root).await;
+    let old = |cores: i32| {
+        let mut fields = with(usual(), "max_cores", cores);
+        fields.as_object_mut().unwrap().remove("max_snapshots");
+        fields
+    };
+    let five = with(usual(), "max_snapshots", 5);
+    let (of_ann, of_five) = (of(ann), of_group("five"));
+    let numbers = async || {
+        let shown = all(&admin).await;
+        let number = |of: &Value| of["max_snapshots"].as_i64();
+        let first = |of: &str| number(&shown[of][0]);
+        (number(&shown["default"]), first("groups"), first("users"))
+    };
+
+    put(&admin, &of_five, unnamed(five.clone())).await;
+    // Without a row it is what applies: that of the group, and not the default.
+    put(&admin, &of_ann, old(1)).await;
+    assert_eq!(numbers().await, (Some(2), Some(5), Some(5)));
+    // And for a group that of the default.
+    put(&admin, "/api/limits", with(usual(), "max_snapshots", 4)).await;
+    let reply = admin.send(Method::DELETE, &of_five, None).await;
+    assert_eq!(reply.status, StatusCode::NO_CONTENT);
+    put(&admin, &of_five, unnamed(old(1))).await;
+    assert_eq!(numbers().await, (Some(4), Some(4), Some(5)));
+
+    // With a row it is its own.
+    put(&admin, "/api/limits", with(usual(), "max_snapshots", 1)).await;
+    put(&admin, &of_five, unnamed(with(usual(), "max_snapshots", 0))).await;
+    for (path, fields) in [
+        ("/api/limits", old(3)),
+        (&of_five, unnamed(old(3))),
+        (&of_ann, old(3)),
+    ] {
+        put(&admin, path, fields).await;
+    }
+    assert_eq!(numbers().await, (Some(1), Some(0), Some(5)));
+    let shown = all(&admin).await;
+    for cores in [&shown["default"], &shown["groups"][0], &shown["users"][0]] {
+        assert_eq!(cores["max_cores"], 3, "{shown}");
+    }
+    // The same once more is no change.
+    let entries = count(&pool, "activity").await;
+    put(&admin, &of_ann, old(3)).await;
+    assert_eq!(count(&pool, "activity").await, entries);
+    common::drop_test_db(pool).await;
+}
+
+/// Whoever has seen another number has seen another state.
+#[tokio::test]
+async fn a_changed_number_of_snapshots_is_a_change() {
+    let pool = common::test_db().await;
+    let router = router(common::state(pool.clone()));
+    let root = add_user(&pool, "root", true, &[]).await;
+    let admin = Client::signed_in(&router, &pool, root).await;
+    let seen = admin.get("/api/limits").await.json()["default"]["version"].clone();
+    put(&admin, "/api/limits", with(usual(), "max_snapshots", 7)).await;
+    let late = with(usual(), "version", seen);
+    let reply = admin.send(Method::PUT, "/api/limits", Some(late)).await;
+    assert_eq!(reply.status, StatusCode::CONFLICT, "{}", reply.text());
+    assert_eq!(all(&admin).await["default"]["max_snapshots"], 7);
+    common::drop_test_db(pool).await;
+}
+
+/// Both have seen the same state, and would replace it at the same moment.
+#[tokio::test]
+async fn of_two_changes_at_once_to_everybodys_limits_one_gets_through() {
+    let pool = common::test_db().await;
+    let router = router(common::state(pool.clone()));
+    let mut admins = Vec::new();
+    // Of one admin, each request waits for the one before anyway.
+    for name in ["root", "other"] {
+        let admin = add_user(&pool, name, true, &[]).await;
+        admins.push(Client::signed_in(&router, &pool, admin).await);
+    }
+    let seen = admins[0].get("/api/limits").await.json()["default"]["version"].clone();
+    let mut meanwhile = pool.begin().await.unwrap();
+    let holder = process_id(&mut meanwhile).await;
+    sqlx::query("SELECT 1 FROM limits WHERE user_id IS NULL FOR UPDATE")
+        .execute(&mut *meanwhile)
+        .await
+        .unwrap();
+    let mut both = Vec::new();
+    for (admin, systems) in admins.into_iter().zip([4, 5]) {
+        let limits = with(usual(), "max_systems", systems);
+        let limits = with(limits, "version", seen.clone());
+        both.push(tokio::spawn(async move {
+            let reply = admin.send(Method::PUT, "/api/limits", Some(limits)).await;
+            (reply.status, systems)
+        }));
+    }
+    wait_for_blocked(&pool, holder, 2).await;
+    meanwhile.commit().await.unwrap();
+    let mut ended = Vec::new();
+    for one in both {
+        ended.push(one.await.unwrap());
+    }
+    ended.sort();
+    let statuses = ended.iter().map(|(status, _)| *status);
+    let expected = [StatusCode::NO_CONTENT, StatusCode::CONFLICT];
+    assert_eq!(statuses.collect::<Vec<_>>(), expected);
+    let kept = limits::of_everybody(&pool).await.unwrap();
+    assert_eq!(kept.max_systems, ended[0].1);
+    assert_eq!(count(&pool, "activity").await, 1);
+    common::drop_test_db(pool).await;
 }
 
 /// Nobody stops two groups from having one name, or that of another group.

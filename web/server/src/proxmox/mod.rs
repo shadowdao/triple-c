@@ -12,13 +12,14 @@ mod proof;
 mod types;
 
 pub use change::{Allowed, Change, Firewall, IpConfig};
-pub use client::{Bridge, Number, Proxmox, MAX_FILE};
+pub use client::{Bridge, Force, Number, Proxmox, MAX_FILE};
 pub use proof::{
     description, installation_tag, is_mark, tags, Expected, Marks, Owned, PROOF_VALID,
 };
 pub use types::{
-    ApiToken, BridgeName, Digest, Disk, Listed, Mac, Malformed, Net0, NodeName, Permissions, Power,
-    StorageId, StorageState, TagRules, TaskState, Upid, Version, VmConfig, Vmid, VolumeId,
+    ApiToken, BridgeName, Digest, Disk, Listed, ListedSnapshot, Mac, Malformed, Net0, NodeName,
+    Permissions, Power, Settings, SnapshotName, Snapshots, StorageId, StorageState, TagRules,
+    TaskState, Unfinished, Upid, Version, VmConfig, Vmid, VolumeId, Why,
 };
 
 /// Why a call gave no result. What Proxmox said is only in the server's log.
@@ -51,6 +52,25 @@ impl PveError {
             PveError::Refused(status) => (595..=599).contains(&status),
             _ => false,
         }
+    }
+
+    /// Whether Proxmox has refused a call that begins a task before there was one. A 5xx
+    /// does not say that: `fork_worker` in `RESTEnvironment.pm` lets the task go, and fails
+    /// if the list of tasks cannot be written after that. Then the task runs, and the list
+    /// does not show it. Only 501 is said of a call that is not even looked at.
+    pub fn is_refusal(self) -> bool {
+        match self {
+            PveError::Unauthorized | PveError::Denied => true,
+            PveError::Refused(status) => (400..500).contains(&status) || status == 501,
+            _ => false,
+        }
+    }
+
+    /// Whether a call that begins no task has no effect later than now. A proxy between
+    /// this service and Proxmox may have said 502 to 504, and the call have come through.
+    pub fn ends_a_call(self) -> bool {
+        let is_a_proxys = matches!(self, PveError::Refused(502..=504));
+        !self.is_transient() && self != PveError::Broken && !is_a_proxys
     }
 }
 

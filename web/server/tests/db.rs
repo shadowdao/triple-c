@@ -17,6 +17,21 @@ async fn a_refused_password_is_not_quoted() {
     assert!(!error.contains(PASSWORD), "{error}");
 }
 
+/// Nothing is there, not even migrations.
+async fn empty(pool: &sqlx::PgPool) {
+    let schema: String = sqlx::query_scalar("SELECT current_schema()::text")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    for again in ["DROP SCHEMA {} CASCADE", "CREATE SCHEMA {}"] {
+        let again = again.replace("{}", &schema);
+        sqlx::query(sqlx::AssertSqlSafe(again))
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+}
+
 /// An installation from before the last two, with what it has, and an empty one: see
 /// `test_db`, which all other tests use. The two came from different branches, so either
 /// can have been there first.
@@ -24,17 +39,7 @@ async fn a_refused_password_is_not_quoted() {
 async fn the_last_migrations_keep_what_there_is_in_either_order() {
     for order in [&[16, 17, 18][..], &[16, 18], &[17], &[16]] {
         let pool = common::test_db().await;
-        let schema: String = sqlx::query_scalar("SELECT current_schema()::text")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-        for again in ["DROP SCHEMA {} CASCADE", "CREATE SCHEMA {}"] {
-            let again = again.replace("{}", &schema);
-            sqlx::query(sqlx::AssertSqlSafe(again))
-                .execute(&pool)
-                .await
-                .unwrap();
-        }
+        empty(&pool).await;
         let up_to = |some: &[i64]| {
             let mut migrator = sqlx::migrate!();
             let wanted = |version| version <= 16 || some.contains(&version);
@@ -76,6 +81,143 @@ async fn the_last_migrations_keep_what_there_is_in_either_order() {
         assert_eq!(counts, (12, 0, 1, 0), "{order:?}");
         common::drop_test_db(pool).await;
     }
+}
+
+/// The SQL of the README: back to the version before, and forward again.
+#[tokio::test]
+async fn the_way_back_from_snapshots() {
+    let sql = &common::before_snapshots();
+    let all = sqlx::migrate!();
+    let own = all.iter().find(|one| one.description == "snapshots");
+    assert!(sql.contains(&format!("version = {};", own.unwrap().version)));
+
+    let pool = common::test_db().await;
+    let run = async |sql: &str| {
+        // On one connection, which may be left in a transaction that has failed.
+        let mut connection = pool.acquire().await.unwrap().detach();
+        let done = sqlx::raw_sql(sqlx::AssertSqlSafe(sql.to_owned()));
+        done.execute(&mut connection).await.map(drop)
+    };
+    run(
+        "INSERT INTO users (id, issuer, subject) VALUES (gen_random_uuid(), 'i', 's');
+         INSERT INTO systems (id, owner_id, name) SELECT gen_random_uuid(), id, 'box' FROM users;
+         INSERT INTO limits (user_id, max_systems, max_cores, max_memory_mib, max_data_gib, sizes)
+             SELECT id, 1, 2, 3, 4, ARRAY[id] FROM users;
+         INSERT INTO group_limits VALUES ('g', 'G', 5, 6, 7, 8, NULL);
+         INSERT INTO platforms (id, name, url, sealed, node, pool, storage, bridge, template_vmid,
+                 vmid_first, vmid_last, network, image, max_running_cores,
+                 max_running_memory_mib, enabled)
+             VALUES (gen_random_uuid(), 'p', 'u', 'x', 'n', 'p', 's', 'b', 1, 2, 3, '{}', 'i', 1, 1,
+                 true);
+         INSERT INTO machines (system_id, platform_id, cores, memory_mib, data_gib, image, wanted)
+             SELECT s.id, p.id, 1, 1, 1, 'i', 'stopped' FROM systems s, platforms p;
+         INSERT INTO jobs (id, system_id, system_label, kind, data, actor_label, state,
+                 finished_at)
+             SELECT gen_random_uuid(), id, name, kind, '{}', 'a', state,
+                 CASE state WHEN 'done' THEN now() END FROM systems,
+                 unnest(ARRAY['create', 'setup']) kind, unnest(ARRAY['waiting', 'done']) state
+             WHERE kind = 'create' OR state = 'done';",
+    )
+    .await
+    .unwrap();
+    let rows = async || {
+        let rows = "SELECT concat_ws('|',
+            (SELECT string_agg(l::text, ';' ORDER BY l::text) FROM (SELECT user_id, max_systems,
+                 max_cores, max_memory_mib, max_data_gib, sizes FROM limits) l),
+            (SELECT string_agg(g::text, ';') FROM (SELECT oidc_group, name, max_systems, max_cores,
+                 max_memory_mib, max_data_gib, sizes FROM group_limits) g),
+            (SELECT string_agg(j::text, ';' ORDER BY j::text) FROM jobs j),
+            (SELECT string_agg(concat(system_id, platform_id, wanted), ';') FROM machines))";
+        let rows = sqlx::query_scalar::<_, String>(rows);
+        rows.fetch_one(&pool).await.unwrap()
+    };
+    let before = rows().await;
+
+    // Not while there is something that the older version could not go on with.
+    for (add, take_away) in [
+        (
+            "INSERT INTO snapshots (id, system_id) SELECT id, id FROM systems",
+            "DELETE FROM snapshots",
+        ),
+        (
+            "UPDATE machines SET restore_unfinished = true",
+            "UPDATE machines SET restore_unfinished = false",
+        ),
+        (
+            "INSERT INTO jobs (id, system_id, system_label, kind, data, actor_label)
+             SELECT id, gen_random_uuid(), name, 'restore', '{}', 'a' FROM systems",
+            "UPDATE jobs SET state = 'done', finished_at = now() WHERE kind = 'restore'",
+        ),
+    ] {
+        run(add).await.unwrap();
+        let error = run(sql).await.unwrap_err().to_string();
+        assert!(error.contains("there are still snapshots"), "{error}");
+        let there = "SELECT (SELECT count(*) FROM snapshots) + (SELECT count(*) FROM jobs
+            WHERE kind = 'restore') + (SELECT count(*) FROM machines WHERE restore_unfinished)";
+        let there: i64 = sqlx::query_scalar(there).fetch_one(&pool).await.unwrap();
+        assert_eq!(there, 1);
+        run(take_away).await.unwrap();
+    }
+
+    run(sql).await.unwrap();
+
+    assert_eq!(rows().await, before);
+    let columns = "SELECT count(*) FROM information_schema.columns
+         WHERE table_schema = current_schema() AND (table_name = 'snapshots'
+             OR column_name IN ('max_snapshots', 'restore_unfinished', 'seen_lock'))";
+    let left = || sqlx::query_scalar::<_, i64>(columns).fetch_one(&pool);
+    assert_eq!(left().await.unwrap(), 0);
+    let new = "UPDATE jobs SET kind = 'snapshot'";
+    assert!(run(new).await.is_err(), "the older version has no such job");
+
+    sqlx::migrate!().run(&pool).await.unwrap();
+    assert_eq!(rows().await, before);
+    assert_ne!(left().await.unwrap(), 0);
+    let numbers = "SELECT array_agg(max_snapshots) FROM (SELECT max_snapshots FROM limits
+        UNION ALL SELECT max_snapshots FROM group_limits) every";
+    let numbers: Vec<i32> = sqlx::query_scalar(numbers).fetch_one(&pool).await.unwrap();
+    assert_eq!(numbers, [2, 2, 2]);
+    common::drop_test_db(pool).await;
+}
+
+/// Preferences have the higher number and came first where the service runs already.
+#[tokio::test]
+async fn snapshots_come_after_preferences_and_go_without_them() {
+    let pool = common::test_db().await;
+    empty(&pool).await;
+    let mut older = sqlx::migrate!();
+    let others = older.migrations.iter();
+    let others = others.filter(|one| one.description != "snapshots");
+    older.migrations = others.cloned().collect::<Vec<_>>().into();
+    older.run(&pool).await.unwrap();
+    let user = common::add_user(&pool, "ann", false, &[]).await;
+    sqlx::query("INSERT INTO preferences (user_id, writing_box) VALUES ($1, true)")
+        .bind(user)
+        .execute(&pool)
+        .await
+        .unwrap();
+    // Whether there are snapshots, and what was chosen.
+    let there = async || {
+        sqlx::query_as::<_, (bool, bool)>(
+            "SELECT to_regclass('snapshots') IS NOT NULL, (SELECT writing_box FROM preferences)",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+    };
+    assert_eq!(there().await, (false, true));
+    for _ in 0..2 {
+        sqlx::migrate!().run(&pool).await.unwrap();
+        assert_eq!(there().await, (true, true));
+        sqlx::raw_sql(sqlx::AssertSqlSafe(common::before_snapshots()))
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(there().await, (false, true));
+        // The version before starts.
+        older.run(&pool).await.unwrap();
+    }
+    common::drop_test_db(pool).await;
 }
 
 /// By its name: a number is given when a branch is merged.

@@ -1266,7 +1266,7 @@ async fn limits_say_who_users_are_only_to_a_token_that_may_know() {
     let of = |n: i32| {
         json!({
             "max_systems": n, "max_cores": n, "max_memory_mib": n, "max_data_gib": n,
-            "sizes": null,
+            "max_snapshots": 2, "sizes": null,
         })
     };
     let path = "/api/limits/groups?group=secret-project";
@@ -1296,6 +1296,57 @@ async fn limits_say_who_users_are_only_to_a_token_that_may_know() {
     let seen = limiter.get(&path).await.json();
     assert_ne!(seen["version"], version);
     assert_eq!(seen, json!({ "limits": of(5), "version": seen["version"] }));
+
+    // Nor by a number that is left out, as older programs do: what is saved then
+    // can be read back.
+    let mut of_group = of(7);
+    of_group["name"] = Value::Null;
+    of_group["max_snapshots"] = json!(9);
+    let group = "/api/limits/groups?group=secret-project";
+    let reply = limiter.send(Method::PUT, group, Some(of_group)).await;
+    assert_eq!(reply.status, StatusCode::NO_CONTENT);
+    let mut everybody = of(3);
+    everybody["max_snapshots"] = json!(4);
+    let reply = limiter
+        .send(Method::PUT, "/api/limits", Some(everybody))
+        .await;
+    assert_eq!(reply.status, StatusCode::NO_CONTENT);
+    let logger = setup
+        .program(&[("limits", true), ("activity", false)])
+        .await;
+    let mut old = of(6);
+    old.as_object_mut().unwrap().remove("max_snapshots");
+    // All that `client` is told when it sets them for `user`, who has none.
+    let told = async |client: &Client, user: Uuid| {
+        let path = format!("/api/users/{user}/limits");
+        let reply = client.send(Method::DELETE, &path, None).await;
+        assert_eq!(reply.status, StatusCode::NO_CONTENT);
+        let before = limiter.get(&path).await.json();
+        let reply = client.send(Method::PUT, &path, Some(old.clone())).await;
+        let after = limiter.get(&path).await.json();
+        let entry = logger.get("/api/activity").await.json()[0].clone();
+        assert_eq!(entry["action"], "set_limits");
+        let entry = (entry["result"].clone(), entry["detail"].clone());
+        (reply.status, reply.text().to_owned(), before, after, entry)
+    };
+    // So that both have some to remove.
+    let of_bob = format!("/api/users/{bob}/limits");
+    let reply = limiter.send(Method::PUT, &of_bob, Some(of(5))).await;
+    assert_eq!(reply.status, StatusCode::NO_CONTENT);
+    for client in [&limiter, &logger] {
+        let of_ann = told(client, ann).await;
+        assert_eq!(of_ann, told(client, bob).await);
+        assert_eq!(of_ann.0, StatusCode::NO_CONTENT);
+        assert_eq!(of_ann.3["limits"]["max_snapshots"], 4);
+    }
+    // Whoever may read users knows it anyway, and keeps what holds for them.
+    let both = setup.program(&[("limits", true), ("users", false)]).await;
+    for client in [&setup.admin, &both] {
+        for (user, number) in [(ann, 9), (bob, 4)] {
+            let after = told(client, user).await.3;
+            assert_eq!(after["limits"]["max_snapshots"], number);
+        }
+    }
     setup.finish().await;
 }
 

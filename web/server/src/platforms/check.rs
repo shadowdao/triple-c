@@ -43,6 +43,8 @@ pub const REQUIRED_ON_POOL: [&str; 13] = [
     "VM.GuestAgent.Audit",
     "VM.GuestAgent.FileWrite",
 ];
+/// Also there, but only for snapshots: platforms from before them go on without it.
+pub const FOR_SNAPSHOTS: &str = "VM.Snapshot";
 const AGENT: &str = "VM.GuestAgent.";
 const ANY_AGENT: &str = "VM.GuestAgent.Unrestricted";
 /// On `/storage/<storage>`.
@@ -142,8 +144,9 @@ async fn privileges(
     platform: &Platform,
     template: Option<&VmConfig>,
 ) {
+    let pool = format!("/pool/{}", platform.pool);
     let mut paths: Vec<(String, &[&str])> = vec![
-        (format!("/pool/{}", platform.pool), &REQUIRED_ON_POOL),
+        (pool.clone(), &REQUIRED_ON_POOL),
         (
             format!("/storage/{}", platform.storage),
             &REQUIRED_ON_STORAGE,
@@ -221,6 +224,14 @@ async fn privileges(
         for missing in required.iter().filter(|name| !is_granted(name)) {
             findings.error(format!("the token lacks the privilege {missing} on {path}"));
             is_complete = false;
+        }
+        if path == pool && !granted.contains(FOR_SNAPSHOTS) {
+            findings.warning(format!(
+                "the token lacks the privilege {FOR_SNAPSHOTS} on {path}, so nobody can take \
+                 snapshots; everything else works. With the role from this service's instructions, \
+                 this on a server of Proxmox grants it: pveum role modify TripleCVMs --append 1 \
+                 --privs \"{FOR_SNAPSHOTS}\""
+            ));
         }
     }
     if is_complete {
