@@ -10,7 +10,7 @@
 //! What a system says is its own to choose. It speaks only for terminals of that
 //! system, its size is limited, and only what the owner is shown depends on it.
 
-mod excerpt;
+pub(crate) mod excerpt;
 mod look;
 mod news;
 #[cfg(test)]
