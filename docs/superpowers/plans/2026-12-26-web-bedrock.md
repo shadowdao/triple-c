@@ -140,12 +140,12 @@ pub(crate) async fn issue(state: &AppState, by: &TerminalOnAws, backend: &Usable
 /// Whoever asks is `auth::TerminalOnAws { terminal, system, owner, backend, hash }`.
 /// What Claude Code runs for credentials.
 pub const COMMAND: &str;
-/// `AppState.sessions`: at most 400 and 1600 KiB, the oldest make room.
+/// `AppState.sessions`: at most 200 and 800 KiB, the oldest make room.
 pub struct Sessions { … }
 /// Right before a terminal starts, as `notes::give`: asks once, keeps what it got for
 /// the first request of the terminal, and adds the terminal's credential.
 pub(crate) async fn give(state: &AppState, system: &System, terminal: TerminalId, kind: Kind, given: &mut Injected)
-    -> Result<Option<&'static str>, ApiError>;
+    -> Result<(), ApiError>;                         // a shell's refusal is in `given.backend_problem`
 
 // backends.rs
 pub enum Kind { OllamaCloud, Ollama, Compatible, Bedrock }
@@ -153,16 +153,14 @@ pub enum Kind { OllamaCloud, Ollama, Compatible, Bedrock }
 // `address` of a Bedrock backend is made of the region. The key is sealed for `backend:{id}:bedrock:{partition}`.
 
 // injection.rs
-// Injected gets `pub bedrock: Option<Uuid>`.
+// Injected gets `pub bedrock: Option<Uuid>`, and nothing else of the backend: `give` adds the rest.
 pub const RESERVED_BY_BEDROCK: [&str; 12];          // in addition to RESERVED_BY_BACKEND: the spec, section 6
 
 // settings.rs
-// Start gets `pub aws: Option<Vec<(String, String)>>`: the variables that are not secret, and those that
-// have to be empty. arguments() then puts `awsCredentialExport` into the one `--settings`, and them into its `env`,
-// beside the options of the user that are there.
-/// Must be empty beside Bedrock, in addition to the names that are withheld and not set.
-const EMPTY_BESIDE_BEDROCK: [&str; 3] =
-    ["AWS_ENDPOINT_URL", "AWS_ENDPOINT_URL_BEDROCK", "AWS_ENDPOINT_URL_BEDROCK_RUNTIME"];
+// Start gets `pub aws: Option<Vec<(&'static str, String)>>`: the variables that are not secret, and where
+// Bedrock is. arguments() then puts `awsCredentialExport` and an empty `awsAuthRefresh` into the one `--settings`,
+// and them into its `env`, with an empty text for each name that is withheld and not set, and for
+// `AWS_ENDPOINT_URL`, beside the options of the user that are there.
 ```
 
 | Route | Access | Body, answer |
@@ -234,7 +232,7 @@ Asked for only by `Way::OwnAndRole`. With the ECS variable only ECS is asked, ot
 
 ### 4. [x] Credentials for a terminal
 
-**Files:** `src/auth/{mod,terminal}.rs`, `src/bedrock.rs` (new: `may_use`, `issue`, `Sessions`), `src/memory.rs` (400 times 4 KiB for the kept ones; without ports there are 2.4 MiB left), `src/routes/{mod,limit}.rs`, `src/routes/aws.rs` (new), `src/platforms.rs` (`memory_url` becomes a use of one function for both paths), `src/lib.rs`, `tests/bedrock.rs` (new), `tests/{access,mcp,notes_start}.rs`.
+**Files:** `src/auth/{mod,terminal}.rs`, `src/bedrock.rs` (new: `may_use`, `issue`, `Sessions`), `src/memory.rs` (200 times 4 KiB for the kept ones; see the design, section 8, for what is left), `src/routes/{mod,limit}.rs`, `src/routes/aws.rs` (new), `src/platforms.rs` (`memory_url` becomes a use of one function for both paths), `src/lib.rs`, `tests/bedrock.rs` (new), `tests/{access,mcp,notes_start}.rs`.
 
 `terminal::create` takes the backend, and the prefix follows from it. The one query of `find` stays; for the memory it adds `backend_id IS NULL`, for this route `IS NOT NULL`. All `withdraw…` and `prune` stay as they are and cover both. The new route has an `AgentLimit` of its own, does not go through `mcp::enter`, and counts among `is_for_machines`. 120 requests a minute for one terminal, 60 requests to STS a minute for one person. The log line: terminal, system, `AccessKeyId`, end.
 
@@ -244,24 +242,24 @@ Asked for only by `Way::OwnAndRole`. With the ECS variable only ECS is asked, ot
 - `a_new_key_counts_for_a_terminal_that_is_open`, at once, although the old credentials are kept; a changed model is in the next policy.
 - `the_last_credentials_are_given_again`: 100 requests in a row lead to one at STS; with 29 minutes left there are new ones. **In each case of `it_ends_at_once` with kept credentials too**: none are given.
 - `who_asks_again_at_once_gets_new_ones`: a second request within a minute when the kept ones are older than a minute; not when they are younger.
-- `kept_credentials_are_for_one_terminal`: another terminal of the same person and backend gets its own. The 401st takes the place of the oldest. (The last is `the_oldest_make_room` in `src/bedrock.rs`: 400 new terminals at once are more than the limit on unknown proofs lets in.)
+- `kept_credentials_are_for_one_terminal`: another terminal of the same person and backend gets its own. The 201st takes the place of the oldest. (The last is `the_oldest_make_room` in `src/bedrock.rs`: 400 new terminals at once are more than the limit on unknown proofs lets in.)
 - `who_asks_too_often_waits`: one terminal after 120 requests, while another of the same person goes on; one person after 60 at STS over two systems, while another person goes on.
 - `a_terminal_with_memory_and_bedrock_has_both`: opened with the usual settings, both routes answer it; ended, neither does.
 - `no_connection_to_the_database_is_held_meanwhile`: 4 requests wait at a slow STS, and 8 for a place, and `/api/me` answers.
 - `aws_does_not_answer`: 503 with `Retry-After`; `wrong_key_at_aws`: 403; neither body says more than the other refusals here.
 
-### 5. [ ] The terminal
+### 5. [x] The terminal
 
-**Files:** `src/injection.rs`, `src/bedrock.rs` (`give`), `src/backends.rs` (`variables`), `src/settings.rs`, `src/routes/terminals.rs`, `tests/{injection,terminals,injection_log,bedrock}.rs`.
+**Files:** `src/injection.rs`, `src/bedrock.rs` (`give`), `src/backends.rs` (`models`), `src/settings.rs`, `src/routes/terminals.rs`, `src/machines/set_up.rs`, `tests/bedrock_start.rs` (new), `tests/{backends,injection_log}.rs`, `web/e2e/bedrock` (new).
 
-`give` runs right before `terminals::create`, for shells too. It calls `may_use` and `issue` once, and what comes is kept for the terminal. A refusal: `BackendUnavailable` for Claude, `backend_problem` for a shell, which then gets none of the backend's variables. A platform with `connect_ca` is such a refusal. The credential is withdrawn if the terminal does not start, by the code that is there. The two variables count in the size of all values.
+`give` runs right before `terminals::create`, for shells and the set-up terminal too, and before that of the shared memory. All that a terminal has of the backend is looked up there again, so it is what the credentials are for. It calls `may_use` and `issue` once, and what comes is kept for the terminal. A refusal: `BackendUnavailable` for Claude, `backend_problem` for a shell, which then gets none of the backend's variables. A platform with `connect_ca` is such a refusal. The credential is withdrawn if the terminal does not start, by the code that is there. The two variables count in the size of all values.
 
 - `what_a_terminal_with_bedrock_has`: exactly the variables of the spec, section 3, and for Claude the command in the one `--settings`, together with the memory's permissions. A shell has no arguments.
 - `nothing_secret_is_in_the_arguments`.
-- `no_settings_file_leads_elsewhere`: `env` of `--settings` has each value that is set and an empty text for each other name of `RESERVED_BY_BACKEND`, `RESERVED_BY_BEDROCK` and `EMPTY_BESIDE_BEDROCK`, but not the proof; a user's option that is a variable is still there; none of the names is one that `Effective::file` writes into the enforced file. `AWS_CONTAINER_CREDENTIALS_RELATIVE_URI` and `AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE` are not there, not even empty, or the AWS CLI finds nothing.
+- `no_settings_file_leads_elsewhere`: `env` of `--settings` has each value that is set and an empty text for each other name of `RESERVED_BY_BACKEND` and `RESERVED_BY_BEDROCK` and for `AWS_ENDPOINT_URL`, but not the proof; `awsAuthRefresh` is empty and the two addresses of Bedrock are the region's; a user's option that is a variable is still there; none of the names is one that `Effective::file` writes into the enforced file. `AWS_CONTAINER_CREDENTIALS_RELATIVE_URI` and `AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE` are not there, not even empty, or the AWS CLI finds nothing.
 - `the_command_prints_what_the_service_answers`: the real text in the real `sh` against the running service, with a `HOME` whose `.curlrc` names another host. `jq` reads the result.
 - `tests/aws_command.rs` has the command by itself since task 4 (`it_always_prints_one_whole_answer`). Here: that `awsCredentialExport` is `bedrock::COMMAND`, and its words in the environment are what the command reads.
-- `the_users_own_login_never_signs` (ignored, run by hand in the image with the real Claude Code and a fake Bedrock without a network; part of `web/e2e`): a `[default]` in `~/.aws/credentials`, and for each case of the test before the key ID in the `Authorization` of the next request. The same with settings of a user and a project that name another server, bearer key, model and command: nothing arrives there.
+- `web/e2e/bedrock/run.sh` (by hand, in the image with the real Claude Code and stand-ins for Bedrock and this service, without a network): next to 15 ways to have a login for AWS, the key ID in the `Authorization` of each request, and where it went. The same if the service refuses, in tmux, and without such a backend. It starts Claude Code with `start.json`, which `what_a_terminal_with_bedrock_has` compares with what the service makes.
 - `a_wrong_key_is_known_before_claude_opens`: 409 with the sentence, no terminal and no credential left; the shell opens and says it.
 - `secrets_beside_bedrock`: the 12 names are withheld with a reason; `AWS_ACCESS_KEY_ID` and `AWS_PROFILE` are not; the Bedrock secret and an API key are.
 - `the_other_backends_are_as_before`: `AWS_REGION` as a secret reaches a terminal with Ollama. `a_bedrock_secret_is_as_before`, with Claude as backend.
