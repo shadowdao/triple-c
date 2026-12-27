@@ -2,6 +2,8 @@
 // done for each start, with a service of its own: see
 // ../../server/tests/browser.rs.
 
+import { readFileSync } from "node:fs";
+
 import { button, check, dialog, elsewhere, focused, isRead, pause, sees, setHidden, start, state, until } from "./browser.mjs";
 
 const MOST = 60_000;
@@ -4218,7 +4220,8 @@ const TESTS = {
     await field(page, "Access key ID").fill("AKIA");
     await save.click();
     await sees(page, "the access key must be one of an IAM user: its ID begins with AKIA, and both parts have to be whole");
-    await field(page, "Access key ID").fill(AWS_KEY["Access key ID"]);
+    // As it is copied, with what was beside it.
+    for (const [name, value] of Object.entries(AWS_KEY)) await field(page, name).fill(` ${value} `);
     await save.click();
     await isAt(page, "Backends");
     await isNoAwsKey(page);
@@ -4302,6 +4305,14 @@ const TESTS = {
     await fill(page, { Name: "House", Region: "us-west-2", Model: PROFILE });
     // With the role of the service there is no key, and the other role is needed.
     await field(page, "Access key ID").fill("AKIA");
+    const isEmptyAfter = async (other, back) => {
+      await fill(page, AWS_KEY);
+      await page.getByRole("radio", { name: other }).check();
+      await page.getByRole("radio", { name: back }).check();
+      for (const name of Object.keys(AWS_KEY)) check((await field(page, name).inputValue()) === "", `${name} is still there`);
+    };
+    await isEmptyAfter(OLLAMA, BEDROCK);
+    await isEmptyAfter(/With the AWS role of this service/, /With an access key/);
     await page.getByRole("radio", { name: /With the AWS role of this service/ }).check();
     for (const name of Object.keys(AWS_KEY)) check(!(await field(page, name).isVisible()), `it asks for ${name}`);
     const save = button(page, "Add backend");
@@ -4372,6 +4383,23 @@ const TESTS = {
     await page.keyboard.press("Enter");
     await sees(page, "Never use a key of the account's root user.");
     await sees(page, "Enter the region and the model below first");
+    // In the order in which AWS lets one do it.
+    const steps = page.locator(".steps");
+    const isTold = async (...wanted) => {
+      const all = await steps.getByRole("listitem").allTextContents();
+      check(all.length === wanted.length, `the steps are ${all.join(" | ")}`);
+      wanted.forEach((words, n) => {
+        for (const one of words) check(all[n].includes(one), `step ${n + 1} does not say "${one}": ${all[n]}`);
+      });
+    };
+    const inline = "Permissions, Add permissions, Create inline policy, JSON";
+    const first = [["12 digits", "at the top right"], ["model catalog"]];
+    await isTold(
+      ...first,
+      ["Create user", "Finish that first"],
+      [inline, '"Rights of the user"', "everywhere"],
+      ["Create access key", "Application running outside AWS"],
+    );
     await fill(page, { Region: "us-west-2", Model: `${PROFILE}[1m]`, "Smaller model (optional)": "anthropic.claude-haiku-4-5" });
 
     // For the user with the key: temporary access, and the two models in this region.
@@ -4411,7 +4439,23 @@ const TESTS = {
       "Rights of the role": known,
       "Who may take on the role": [trusts("arn:aws:iam::123456789012:user/USER")],
     });
+    await isTold(
+      ...first,
+      ["Create user", "Finish that first"],
+      [inline, '"Rights of the user"'],
+      ["Create role", "Custom trust policy", '"Who may take on the role"', "instead of USER", "ends the ARN"],
+      [inline, '"Rights of the role"'],
+      ["Create access key", "Application running outside AWS"],
+    );
     await page.getByRole("radio", { name: /With the AWS role of this service/ }).check();
+    // No user, and no key.
+    await isTold(
+      ...first,
+      ["Custom trust policy", '"Who may take on the role"', "instead of ROLE_OF_THIS_SERVICE", "task role", "ends the ARN"],
+      [inline, '"Rights of the role"'],
+      [inline, '"Rights of the role of this service"'],
+    );
+    check(!(await page.getByText("Never use a key of the account's root user.").isVisible()), "there is no key");
     await isWritten({
       "Rights of the role of this service": [takes],
       "Rights of the role": known,
@@ -4434,6 +4478,47 @@ const TESTS = {
       await isRead(page);
     }
     check(changes(way).length === 0, "something was sent");
+  },
+
+  // The service gives them to terminals, and refuses the same: see the_rights_are_those_that_the_page_writes
+  // in server/tests/aws.rs. Whoever copied fewer would have a backend that does not work.
+  async the_page_and_the_service_give_the_same_rights(world) {
+    const cases = JSON.parse(readFileSync(new URL("../../server/tests/bedrock-rights.json", import.meta.url)));
+    check(cases.length > 20, "there are cases missing");
+    const page = await world.open("#new-backend=own");
+    await isAt(page, "New backend");
+    await page.getByRole("radio", { name: BEDROCK }).check();
+    await page.locator("summary", { hasText: "What to do in AWS first" }).click();
+    // Whatever the order of the names in it.
+    const sorted = (value) =>
+      JSON.stringify(value, (_, one) => (one?.constructor === Object ? Object.fromEntries(Object.entries(one).sort()) : one));
+    for (const { what, region, models, statements } of cases) {
+      const [Model, small = ""] = models;
+      await fill(page, { Region: region, Model, "Smaller model (optional)": small });
+      const { "Rights of the user": rights } = await rightsIn(page);
+      // The first is what only the service itself needs.
+      const given = rights ? rights.Statement.slice(1) : null;
+      check(sorted(given) === sorted(statements), `${what}: ${JSON.stringify(given)}`);
+    }
+  },
+
+  async a_bedrock_form_is_not_left_without_a_question(world) {
+    const { api } = world;
+    const saved = { scope: "user", kind: "bedrock", name: "Work", region: "us-west-2", model: PROFILE, role_arn: null };
+    await api("POST", "/api/backends", { ...saved, key: Object.values(AWS_KEY).join(":") });
+    const page = await world.open("#backends");
+    await page.getByRole("link", { name: "Change Work" }).click();
+    await isAt(page, "Work");
+    for (const name of ["Region", "Role (optional)", ...Object.keys(AWS_KEY)]) {
+      const was = await field(page, name).inputValue();
+      await field(page, name).fill("x");
+      await page.getByRole("link", { name: "Cancel" }).click();
+      await sees(page, "Leave without saving?");
+      await button(dialog(page), "Cancel").click();
+      await field(page, name).fill(was);
+    }
+    await page.getByRole("link", { name: "Cancel" }).click();
+    await isAt(page, "Backends");
   },
 
   async a_bedrock_secret_leads_to_a_backend(world) {

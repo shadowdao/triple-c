@@ -464,12 +464,30 @@ const aboutBedrock = (isShared, me) => [
   ],
 ];
 
-const FIRST_STEPS = [
-  "Sign in to AWS as an administrator of the account that is to pay, and choose a region at the top.",
-  "Open Amazon Bedrock and its model catalog, choose the model, and ask it something there once. That turns it on for the account. For some models AWS first asks what you want to do.",
-  "Open IAM, and create a user without access to the console. Under Permissions, add the rights below as an inline policy, with the 12 digits of your account instead of ACCOUNT.",
-  "At that user, open Security credentials and create an access key. AWS shows its secret part only then. Enter both parts here, and keep them nowhere else.",
-];
+const INLINE = "Permissions, Add permissions, Create inline policy, JSON";
+
+// What somebody does in AWS, in the order in which its console lets them.
+function stepsInAws(hasRole, hasOwnRole) {
+  const makesRole = (name, whose) =>
+    `Under Roles choose Create role, then Custom trust policy. Replace what is there by "Who may take on the role" from below, with ${whose} instead of ${name}. Choose nothing on the page for permissions. Give the role the name that ends the ARN which you have entered under "Role".`;
+  const ofRole = `Open the new role and choose ${INLINE}. Replace what is there by "Rights of the role".`;
+  return [
+    "Sign in to AWS as an administrator of the account that is to pay, and choose a region at the top. The 12 digits of the account are in the menu at the top right, under your name.",
+    "Open Amazon Bedrock and its model catalog, choose the model, and ask it something there once. That turns it on for the account. For some models AWS first asks what you want to do.",
+    ...(hasOwnRole
+      ? [
+          `Choose a name for a new role, and enter its ARN under "Role" now: arn:aws:iam::, the 12 digits, :role/ and the name. Open IAM. ${makesRole("ROLE_OF_THIS_SERVICE", "the name of the role that this service has already, which is that of the EC2 instance or the task role in ECS")}`,
+          ofRole,
+          `Under Roles open the one that this service has already, and choose ${INLINE}. Replace what is there by "Rights of the role of this service".`,
+        ]
+      : [
+          "Open IAM, and under Users choose Create user, without access to the console. Finish that first: these rights can only be added afterwards.",
+          `Open the new user and choose ${INLINE}. Replace what is there by "Rights of the user" from below${hasRole ? "" : ", with the 12 digits of the account everywhere instead of ACCOUNT"}.`,
+          ...(hasRole ? [makesRole("USER", "the name of the user"), ofRole] : []),
+          "At the user, open Security credentials and choose Create access key. AWS asks what it is for: Application running outside AWS. It shows the secret part only then. Enter both parts here, and keep them nowhere else.",
+        ]),
+  ];
+}
 
 // Its fields. `backend` is one on Bedrock, or null, and `models` gives what is entered as
 // model and smaller model.
@@ -484,9 +502,8 @@ function addBedrockFields({ help, placeOfRegion, place }, backend, { isShared, m
   const more = added(help, "details", "", "more");
   added(more, "summary", "What to do in AWS first");
   const inside = added(more, "div", "", "fields");
-  const steps = added(inside, "ol", "");
-  for (const step of FIRST_STEPS) added(steps, "li", step);
-  added(inside, "p", "Never use a key of the account's root user.", "why");
+  const steps = added(inside, "ol", "", "steps");
+  const notRoot = added(inside, "p", "Never use a key of the account's root user.", "why");
   const rights = added(inside, "div", "", "fields");
 
   const region = addBackendInput(placeOfRegion, "Region", backend?.region, "Where Bedrock is asked, such as us-west-2 or eu-central-1. It must offer the model.");
@@ -519,8 +536,12 @@ function addBedrockFields({ help, placeOfRegion, place }, backend, { isShared, m
   let written = "";
   const showRights = () => {
     const now = rightsForBedrock(region.value.trim(), models(), role.value.trim(), hasOwnRole);
-    if (JSON.stringify(now) === written) return;
-    written = JSON.stringify(now);
+    const todo = stepsInAws(role.value.trim() !== "", hasOwnRole);
+    if (JSON.stringify([todo, now]) === written) return;
+    written = JSON.stringify([todo, now]);
+    steps.replaceChildren();
+    for (const step of todo) added(steps, "li", step);
+    notRoot.hidden = hasOwnRole;
     rights.replaceChildren();
     const needed = hasOwnRole ? "the region, the model and the role" : "the region and the model";
     if (!now) added(rights, "p", `Enter ${needed} below first: the rights to copy are then written here.`, "hint");
@@ -597,17 +618,33 @@ function addRights(place, title, policy) {
 
 const allows = (Action, Resource, more = {}) => ({ Effect: "Allow", Action, Resource, ...more });
 
+// As the service reads them: see `Region`, `Model` and `RoleArn` in aws.rs.
+const REGION_OF_AWS = /^(us-gov|(?!cn-)[a-z]{2})-(?!gov-)[a-z]{1,20}-\d{1,2}$/;
+const MODEL_ITSELF = /^anthropic\.[\w.:-]+$/;
+const PROFILE_OF_MODELS = /^(?!anthropic\.)[A-Za-z\d-]+\.anthropic\.[\w.:-]+$/;
+const ROLE_IN_AWS = /^arn:([a-z-]+):iam::(\d{12}):role(\/[\w+=,.@-]+)+$/;
+const MOST_IN_A_BEDROCK_MODEL = 150;
+
+function isBedrockModel(name, partition, region) {
+  const begin = `arn:${partition}:bedrock:${region}:`;
+  if (!name.startsWith(begin)) return MODEL_ITSELF.test(name) || PROFILE_OF_MODELS.test(name);
+  const [, kind, id] = /^\d{12}:((?:application-)?inference-profile)\/(.+)$/.exec(name.slice(begin.length)) ?? [];
+  return kind === "inference-profile" ? PROFILE_OF_MODELS.test(id) : /^[A-Za-z\d]+$/.test(id ?? "");
+}
+
 // The rights that have to be there in AWS, with what each is for: those that the service gives
 // to terminals (`session_policy` in aws/policy.rs), for one account, and what the service itself
-// needs to ask for them. Null as long as what is entered cannot be a name, which would be put
-// into them.
+// needs to ask for them. tests/bedrock-rights.json has cases for both. Null as long as what is
+// entered is nothing that the service takes: it would be put into them.
 function rightsForBedrock(region, models, role, hasOwnRole) {
-  const names = models.filter(Boolean).map((model) => model.replace(/\[1m\]$/, ""));
-  const isName = (name) => /^(arn:|([a-z-]+\.)?anthropic\.)[\w.:/-]+$/.test(name);
-  if (!/^[a-z]+(-[a-z]+)+-\d+$/.test(region) || !models[0] || !names.every(isName)) return null;
+  const given = models.filter(Boolean);
+  const names = given.map((model) => model.replace(/\[1m\]$/, ""));
   const partition = isGovCloud(region) ? "aws-us-gov" : "aws";
-  const [, account = "ACCOUNT"] = /^arn:[\w-]+:iam::(\d{12}):role\/[\w+=,.@/-]+$/.exec(role) ?? [];
-  if (role && account === "ACCOUNT") return null;
+  const isModel = (name) => isBedrockModel(name, partition, region);
+  if (!REGION_OF_AWS.test(region) || !models[0] || !names.every(isModel)) return null;
+  if (given.some((model) => model.length > MOST_IN_A_BEDROCK_MODEL)) return null;
+  const [, ofRole, account = "ACCOUNT"] = ROLE_IN_AWS.exec(role) ?? [];
+  if (role && ofRole !== partition) return null;
   const at = `arn:${partition}:bedrock:${region}`;
   const isItself = (name) => name.startsWith("anthropic.");
   const themselves = [...new Set(names.filter(isItself))].map((name) => `${at}::foundation-model/${name}`);

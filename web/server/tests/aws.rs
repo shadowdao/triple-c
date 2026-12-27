@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use chrono::{TimeDelta, Utc};
 use triple_c_web::aws::{
-    session_policy, AccessKey, EcsPath, For, Model, Partition, Refusal, RoleArn, Sts, Way,
+    session_policy, AccessKey, EcsPath, For, Model, Partition, Refusal, Region, RoleArn, Sts, Way,
     MAX_MODEL, MOST_CALLS, MOST_POLICY,
 };
 
@@ -209,6 +209,30 @@ fn the_policy_allows_only_what_was_chosen() {
     assert!(!allows(&policy, INVOKE[0], &model("us-gov-east-1"), None));
     assert!(!policy.to_string().contains("[1m]"));
     assert!(!policy.to_string().contains("Condition"));
+}
+
+/// The page writes the rights that somebody copies to AWS, for the same cases: see
+/// `the_page_and_the_service_give_the_same_rights` in e2e/page/tests.mjs. Nobody would have what
+/// is added in one place only.
+#[test]
+fn the_rights_are_those_that_the_page_writes() {
+    let cases: serde_json::Value =
+        serde_json::from_str(include_str!("bedrock-rights.json")).unwrap();
+    for case in cases.as_array().unwrap() {
+        let names: Vec<_> = case["models"].as_array().unwrap().iter().collect();
+        let given = Region::parse(case["region"].as_str().unwrap()).and_then(|at| {
+            let each = names.iter().map(|name| name.as_str().unwrap());
+            let models: Option<Vec<_>> = each.map(|name| Model::parse(name, &at)).collect();
+            Some(session_policy(&at, &models?))
+        });
+        // The service does not know whose account it is, and the person writes it.
+        let wanted = case["statements"].to_string().replace("ACCOUNT", "*");
+        let wanted: serde_json::Value = serde_json::from_str(&wanted).unwrap();
+        let given = given.map_or(serde_json::Value::Null, |policy| {
+            serde_json::from_str::<serde_json::Value>(&policy).unwrap()["Statement"].take()
+        });
+        assert_eq!(given, wanted, "{}", case["what"]);
+    }
 }
 
 #[test]
