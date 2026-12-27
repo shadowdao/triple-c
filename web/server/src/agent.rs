@@ -125,7 +125,8 @@ impl AgentError {
                 "the workspace of the system is still starting; try again in a moment"
             }
             AgentError::Absent => {
-                "the workspace of the system does not answer; if that stays so, restart the system"
+                "the workspace of the system does not answer yet; try again in a few minutes, and \
+                 restart the system only if that does not help"
             }
             AgentError::Busy => "too much is going on on your systems; try again later",
             AgentError::Full => "the service is full; try again later",
@@ -165,6 +166,7 @@ impl From<AgentError> for ApiError {
             AgentError::Busy => ApiError::Busy(error.message()),
             AgentError::Full => ApiError::Full,
             AgentError::Starting => ApiError::Starting(error.message()),
+            AgentError::Absent => ApiError::Absent(error.message()),
             _ => ApiError::Unavailable(error.message()),
         }
     }
@@ -858,6 +860,19 @@ mod tests {
             (Broken, false),
         ] {
             assert_eq!(error.is_out_of_reach(), is, "{error:?}");
+        }
+    }
+
+    /// By which the page knows whether to wait.
+    #[test]
+    fn a_start_and_its_end_have_codes() {
+        for (error, code) in [
+            (AgentError::Starting, Some("starting")),
+            (AgentError::Absent, Some("absent")),
+            (AgentError::NotConnected, None),
+            (AgentError::Broken, None),
+        ] {
+            assert_eq!(ApiError::from(error).code(), code, "{error:?}");
         }
     }
 }
