@@ -356,14 +356,14 @@ After it, the page says what happened: "Updated today at 3:12 and restarted. 2 t
 
 None exists yet, so this has to come first. **(mine; nothing is published before the user agrees)**
 
-- A release is made by hand, as for the app: a workflow that is started on `main` with a version. The tag is `web-v1.2.3`. **Not `v1.2.3`**: `build.yml` and `build-stt.yml` take the newest tag of that form for the app's own release. And `cleanup-releases.yml` deletes releases with any other tag today, and `backfill-releases.yml` copies all of them to GitHub, where ours could become the app's "latest". Both have to learn to leave ours alone first.
+- A release is made by hand, by a script on the maintainer's own machine. The tag is `web-v1.2.3`. **Not `v1.2.3`**: `build.yml` and `build-stt.yml` take the newest tag of that form for the app's own release. And `cleanup-releases.yml` deletes releases with any other tag today, and `backfill-releases.yml` copies all of them to GitHub, where ours could become the app's "latest". Both have to learn to leave ours alone first.
 - The image goes to the registry of this repository, as `triple-c-web:1.2.3`. There is no `latest`.
-- `release.json` says what belongs together: version, the digest of the image, the digest of the PostgreSQL image it was tested with, the highest migration, the oldest version from which one can update, the oldest updater that understands it, whether it is critical, and whether somebody has to do something by hand first.
+- `release.json` says what belongs together: version, commit, the digest of the image, the oldest version from which one can update, the oldest updater that understands it, whether it is critical, and whether somebody has to do something by hand first.
 - **Its signature decides, not the registry.** The maintainer signs `release.json` with `ssh-keygen -Y sign`, namespace `triple-c-web-release`, and attaches it. The updater checks that with `ssh-keygen -Y verify` ([manual](https://man.openbsd.org/ssh-keygen.1#Y)) against a public key that is in its configuration since it was installed, and then pulls the image **by its digest**, which always names the same content ([Docker](https://docs.docker.com/reference/cli/docker/image/pull/#pull-an-image-by-digest-immutable-identifier)).
 
 [cosign](https://docs.sigstore.dev/cosign/verifying/verify/) signs images with the same result. It would be one more program to install and to keep up to date on each server. `ssh-keygen` is on every one of them. The signed file can also say more than an image can, and so it is one signature for all.
 
-**The key is on the maintainer's own machine, not in the CI**, unless the user decides otherwise. Whoever can push a workflow to this repository can use its secrets. The whole worth of the signature is that this is not enough. For the updater it makes no difference: the public key is a line in its configuration. **There may be two**, so a key can be exchanged: first the new one is added, then the old one goes.
+**The key is on the maintainer's own machine, not in the CI**, unless the user decides otherwise. Whoever can push a workflow to this repository can use its secrets. The whole worth of the signature is that this is not enough. For the same reason **the image is built there too**: whoever signs a digest that a workflow names has to believe the workflow. What one still has to trust is in [the README of releases](../../../web/release/README.md). For the updater it makes no difference: the public key is a line in its configuration. **There may be two**, so a key can be exchanged: first the new one is added, then the old one goes.
 
 ### The updater
 
@@ -371,7 +371,9 @@ A Python file and a timer of systemd on the server's host, as root, every 10 min
 
 - **What it installs** is only in its own configuration and in the signed file: address of the releases, public key, name of the image.
 - **Whether and when** it reads from one row in the service's database: on or off, window, "now". It reads each with a fixed query and accepts only what fits a fixed pattern.
-- It writes back to the same row: its own version, when it last looked **with success**, what there is, what came of it, and since when the host needs a restart. If it has not looked with success for a day, the page says "not known" and not "up to date": so it shows if somebody holds releases back.
+- It writes back to the same row: its own version, when it last looked **with success**, what there is, what came of it, and since when the host needs a restart. If it has not looked with success for a day, the page says "not known" and not "up to date": so it shows if nobody answers.
+- **Whether a release is held back** it knows from a second signed line: which one is the newest, and until when that counts (90 days). Each release brings a new one. If it is missing, has run out, goes backwards or names a release that is not there, the page says so. That stops no update; only `first` then asks for `--old`.
+- **One bad release does not stop the others.** What cannot be read or is not signed is left out and named on the page.
 
 So **somebody who has taken over the service can make a genuine, newer release be installed at a time of their choice, stop updates, or let the host restart once a day when it needs it anyway.** Nothing else: no other image, no older version, no command, no file. `updates = no` and `restart_host = no` in the updater's file on the host stand above the row.
 
@@ -382,12 +384,12 @@ What the updater gets from the database's container it treats as untrusted. Back
 ### One update
 
 1. Is there a newer release, signed, and can it be reached from this version? A release that needs somebody's hand is only announced, and so is everything if the service runs an image of the operator's own, as with a [private certificate authority](../../../web/README.md#private-certificate-authority).
-2. Pull by digest. A left-over `tcw_trial` is removed. **Is there room?** On PostgreSQL's disk: twice what `pg_database_size` says, and 2 GB, because the copy lies beside the running database, and a full disk would stop that one too. On the disk for backups: two of them.
+2. Pull by digest. A left-over `tcw_trial` is removed. **Is there room?** On each disk: twice the database, twice a backup, and 2 GiB, because the copy lies beside the running database, and a full disk would stop that one too. It is asked again right before the stop, and a reserve is taken that the way back can use.
 3. **Try it on a copy**: a backup is restored into a second database, `tcw_trial`, and the new version runs there with `--check`: it brings the database up to date, checks the master key, and ends. It opens no port, runs no job and calls no Proxmox. So the README's rule about a second service on a copy is not broken. The old version goes on meanwhile. Most bad updates end here, and nobody has noticed.
-4. Stop the service. **Only now the real backup**, so it has everything. Read it once (`pg_restore --list`).
-5. Start the new version. **It starts held** (below). It is well if `/healthz` is good three times within 3 minutes and `--version` in its container says the new version.
-6. Well: the updater opens it. Not well: stop it, put the backup in place of the whole database, start the old version, and check that. The bad version is not tried again. If Docker gave no answer about it for 2 minutes, it goes the same way back, but the version may be tried again, 3 times in all.
-7. Keep the last 5 backups, readable for root only.
+4. Stop the service. **Only now the real backup**, so it has everything. It is read to its end once, and its size, hash and numbers of rows are written beside it. Before the stop the window is looked at again: if too little of it is left, it waits for the next one, and the trial counts until then.
+5. Start the new version. **It starts held** (below). It is well if `/healthz` is good three times within 3 minutes, or three times what the trial has needed if that is more, and `--version` in its container says the new version.
+6. Well: the updater opens it. Not well: stop it, restore the backup into a new database, compare that, let the two change names, start the old version, and drop the other database once that is well. A version that fell over is not tried again. One that was only slow gets one more try with more time, and an admin's "Update now" tries in any case. If Docker gave no answer about it for 2 minutes, it goes the same way back, but the version may be tried again, 3 times in all.
+7. Keep the last 3 backups, and the one from before the version that runs, readable for root only. That holds after failed updates too.
 
 **Held** means: it has brought the database up to date and answers `/healthz`, and does nothing else. People get a page that says "being updated". No connector is let in, nobody signs in, no token is used, no job runs, and nothing calls a platform. What opens it is a file that only the host writes, mounted read-only, with the version that may open. After a normal restart the file is still right, so the service opens at once. If the host fails in between, the service stays held until the updater goes on.
 
@@ -455,7 +457,7 @@ More security points:
 
 ## 14. What was not tried
 
-**On a real VM on 26 December 2026** (task 1b of the plan; 2 cores, 4 GB): the way in, preparing, calling off, an update with a new Docker (59 s with the restart), one with nothing to do (11 s), a newer kernel, power cuts during containerd, docker.io and a kernel, the second without a network, and a kernel that does not start. All as described. A power cut in the workspace and a program that always looks old showed two faults. They were mended and tried again on a new VM the same day, together with packages that refuse and a refused restart (forced after 353 s): all as described. Not tried there yet: somebody else's installation when the restart is due, and a kit that is killed alone. While systemd executes itself anew, `docker run` fails with 125 for a moment.
+**On a real VM on 26 December 2026** (task 1b of the plan; 2 cores, 4 GB): the way in, preparing, calling off, an update with a new Docker (59 s with the restart), one with nothing to do (11 s), a newer kernel, power cuts during containerd, docker.io and a kernel, the second without a network, and a kernel that does not start. All as described. A power cut in the workspace and a program that always looks old showed two faults. They were mended and tried again on a new VM the same day, together with packages that refuse and a refused restart (forced after 353 s): all as described. Then all 19 steps of the trial once more on another VM, with somebody else's installation when the restart is due and a kit that is killed alone: all as described. While systemd executes itself anew, `docker run` fails with 125 for a moment.
 
 What was to be shown there:
 

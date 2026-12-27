@@ -58,7 +58,7 @@ One agent can do 1, another 2 and then 3, another 4 and then 5.
 
 ### The kit
 
-`web/server/src/updates/triple-c-update`, at most 48 KiB, Python 3 with its standard library only. Verbs:
+`web/server/src/updates/triple-c-update`, Python 3 with its standard library only. `updates::kit()` gives it as it is sent, without comments and docstrings, at most 48 KiB. A test compares both as Python understands them. Verbs:
 
 | | |
 |---|---|
@@ -259,7 +259,7 @@ The types for time are chrono's, which the crate has already, without `chrono-tz
 | Step | What it does | If it does not work |
 |---|---|---|
 | `look` | Connected? Allowed (constraints above)? `Window`: is the turn still open for 20 minutes? | not connected: end, nothing changed |
-| `prepare` | `prepare`, unless that is less than 2 hours old. Nothing waits and nothing old runs: done | `interrupted`: go on, only `run` can repair that. Otherwise saves the failure, end. **No terminal was ended, no door closed** (except at start) |
+| `prepare` | `prepare`, unless that is less than 2 hours old. Nothing waits and nothing old runs: done | `interrupted`: go on, only `run` can repair that. `workspace`, for example because it is stopped: go on too, `run` updates the VM all the same and says `workspace`, which is not ok. Otherwise saves the failure, end. **No terminal was ended, no door closed** (except at start) |
 | `close` | `Window`: waits for one of its places. Who works? B: `bar`, so nothing new is opened. Looks once more who works, unless `last`, `Asked`, `Start` or `Emergency`. **Only then** counts and ends terminals; B: `close` | in use: save `put_off_since`, open, end. No terminal was ended |
 | `run` | `run <id> <boot> <clock + 300>`, with `boot` and `clock` from the last `state`; at `Start` what is left of the 5 minutes. The kit's ID is the job's, so a second call starts nothing new | |
 | `wait` | Asks every 5 s. No answer is no failure: it may be restarting. Over if `step` is `ended` or `cancelled` and, if it restarted, `boot` is another one than before. Not begun when the time is over: `cancel`, and what that answers counts; no answer after a `run` was sent is like "begun". With `cut_off`: **once more from `run`**, with an ID of its own that is saved first; only `ok` or `source` of that one counts as updated | the VM does not answer for 10 minutes, answers and is not connected for 40, is connected and the kit does not answer for 10, or installs for 90: `back` |
@@ -389,7 +389,7 @@ On a VM made for this from today's template, with nothing of anybody's in it. `p
 
 `python3 FILE only NAME...` tries single steps.
 
-First time, 26 December 2026: all YES but `cut-workspace` and `self`, both faults of the kit. The second time, the same day, on a new VM with the mended kit: `update`, `again`, `cut-workspace`, `self`, `refuses` and `refused-restart` YES. After the last changes all 19 steps are run once more.
+First time, 26 December 2026: all YES but `cut-workspace` and `self`, both faults of the kit. The second time, the same day, on a new VM with the mended kit: `update`, `again`, `cut-workspace`, `self`, `refuses` and `refused-restart` YES. After the last changes, on another new VM: all 19 steps YES.
 
 **`way` to `again` decide about everything: if one of them fails, 6–15 stop and the design is looked at again.** If a cut fails, the kit goes back to its builder. If `kernel` or `broken-kernel` fails, the part about kernels is taken out, and the spec says "rebuild". Times go into the spec; addresses and names go nowhere.
 
@@ -413,22 +413,24 @@ First time, 26 December 2026: all YES but `cut-workspace` and `self`, both fault
 
 ### 4. [x] Releases — *now, dry runs only*
 
-**Files:** `.gitea/workflows/{web-release,cleanup-releases,backfill-releases}.yml`, `web/release/{make-manifest.py,forge.py,sign.sh,README.md,tests/…}` (new).
+**Files:** `.gitea/workflows/{web,cleanup-releases,backfill-releases}.yml`, `web/Dockerfile`, `web/release/{make-manifest.py,forge.py,sign.sh,README.md,tests/…}` (new).
 
-The workflow is started by hand with a version. It checks: on `main`, `web.yml` was green for this commit (it runs for pull requests, so somebody starts it by hand on `main` first), higher than all releases before, same version in `Cargo.toml`. It builds the image, writes `release.json`, and makes a **draft**. The maintainer runs `sign.sh` on their own machine, with the key that they name to it. It shows what it signs, attaches the signature and publishes. Until the input `publish` is set it only checks and builds; with it, another branch is refused. `forge.py` is all that talks to the forge, and never takes a missing, half or uncounted answer for "there is none".
+**No workflow makes a release.** The maintainer runs `sign.sh release` on their own machine. It wants a clean tree, shows the commit, builds the image from it with base images and a BuildKit that are named by digest, pushes it, and signs the digest of what it has pushed. `web.yml` only tests; its Actions are named by commit. `forge.py` is all that talks to the forge, and never takes a missing, half or uncounted answer for "there is none".
 
 ```json
-{"format": 1, "version": "1.2.3", "image": "<registry>/triple-c-web@sha256:…", "postgres": "postgres@sha256:…",
- "migration": 25, "from": "1.0.0", "updater": 1, "critical": false, "by_hand": false, "notes": "https://…"}
+{"format": 1, "version": "1.2.3", "commit": "…", "image": "<registry>/triple-c-web@sha256:…",
+ "from": "1.0.0", "updater": 1, "critical": false, "by_hand": false, "notes": "https://…"}
 ```
 
+Beside it lies `newest-2026-12-26.txt`: one line, `{"format": 1, "newest": "1.2.3", "signed": "2026-12-26", "until": "2027-03-26"}`, and its signature, namespace `triple-c-web-newest`. `sign.sh renew` makes a new one without a release.
+
 - `a_manifest_without_a_digest_is_not_made`, `a_lower_version_is_refused`, `the_signature_holds_for_this_namespace_only`, `a_changed_byte_is_noticed`.
-- `it_publishes_nothing_off_main`: each step that publishes has the condition, checked by reading the workflow.
+- Nothing is built from a tree with changes, from another commit than the tag's, or without the version typed. What the forge or the registry answers never gets into what is signed.
 - `the_tag_is_not_one_of_the_app`: `web-v…` does not match the patterns in `build.yml`, `build-stt.yml` and `cleanup-releases.yml`. **`cleanup-releases.yml` today deletes every release whose tag does not begin with `v` and a digit, with its tag, as "legacy". It would delete all of ours. This task makes it leave out `web-v*`, before there is a first release. `backfill-releases.yml` copies every release to GitHub, where ours could become "latest": it leaves them out as well.** `neither_touches_ours`: both filters, taken out of the workflows, over a list with releases of the app, old ones and `web-v1.2.3`.
 
-- `no_answer_publishes_nothing`: the registry or the forge answers with an error, half a page or not at all: it asks again a few times and then stops, with the draft as it was. "Not found" counts only if it was said.
+- `no_answer_publishes_nothing`: the forge answers with an error, half a page or not at all: it asks again a few times and then stops, with a draft at most. "Not found" counts only if it was said.
 
-**Not tried, since it needs the real forge and registry:** the names of the commit's statuses, `X-Total-Count`, the push and its digest. A run without `publish` on `main` shows the first two.
+**Tried once by hand:** `sign.sh release` with a real build, pushed to a registry in a container, against the tests' forge. **Not tried:** the real forge and its registry.
 
 **Not in this task:** the first real release and the key. That release comes after task 16 and the user's answer.
 
@@ -446,12 +448,17 @@ Its state is on disk before each step (`trying`, `stopping`, `starting`, `opened
 
 - `triple-c-web-updater first`, once by hand, puts the newest release in the place of an image that was built there. The timer never does that. If it goes back, the operator's image is theirs again.
 - `compose_files` in the configuration: with `-f`, Compose does not read `COMPOSE_FILE` from `.env`, which the README uses. After the first update the operator adds `compose.release.yml` to `COMPOSE_FILE`, or their own `docker compose up` starts the image of before.
-- If the new version does not even start, or Docker gives no answer about it for 2 minutes, it goes back at once instead of waiting for the next run, since nobody can use the service. Then the version may be tried again, 3 times in all. So may one that was cut off.
+- If the new version does not even start, or Docker gives no answer about it for 2 minutes, it goes back at once instead of waiting for the next run, since nobody can use the service. Then the version may be tried again, 3 times in all, trials and stops counted apart. So may one that was cut off.
 - A release that is one version behind the newest one is taken if the newest one cannot be. A critical one counts for each release after it.
+- **A slow version is not a bad one.** The trial gets 30 minutes. The start gets three times what the trial has measured, and at least 3 minutes. That is the same measure, but not the full 30 minutes, since nobody can get in meanwhile. A version that was too slow, or whose trial has failed, gets one more try with four times as long. One that ran and fell over does not. "Update now" and `first` forget all of that.
+- **A full disk.** Before the trial, and again right before the stop, each disk must have room for two more databases, two backups and 2 GiB. Then the updater takes a reserve on both disks, and gives it up as the first thing on the way back. What is already right on the disk is not written again.
+- **A backup counts** if `pg_dump` ended with 0, `pg_restore -f /dev/null` has read all of it, and its size, hash and the number of rows of each table lie beside it. On the way back it goes into `tcw_back`. Only if that has all rows do the two change names, in one transaction. The other one, `tcw_away`, goes when the old version is well.
+- **The window is looked at again right before the stop**, with the time that the trial has taken. If it is too late, the result is `waits`, and the trial counts for 7 days. If no window is long enough, it stops in the first 15 minutes of one.
+- **What is installed was looked at in the same run**, with the keys of now. A changed key makes it look at once, and forgets what the old one had signed.
 - The image from two updates ago is removed.
 - Each run removes what a trial has left, also if no step tells of one: Docker may finish a container only after the updater was killed. What somebody has started with `docker compose run` does not count as the service.
 
-**Not tried:** the mount of `go`, since the tests' Docker cannot mount a directory of the machine that they run on (they use a volume, and look at the file's rights), pulling by digest from a registry, and the units of systemd. Task 17 does.
+**Not tried:** the mount of `go`, since the tests' Docker cannot mount a directory of the machine that they run on (they use a volume, and look at the file's rights), pulling by digest from a registry, the units of systemd, and a full disk below Docker itself. Task 17 does.
 
 - `only_a_signed_release_is_taken`: no signature, another key, another namespace, a changed file, an image that is not the signed digest. `either_of_two_keys_is_good`, `without_a_key_it_only_says_so`.
 - `an_older_or_equal_version_is_never_installed`, `a_release_that_is_too_far_is_only_announced`, and the same for `by_hand`, for one that needs a later `updater`, and for an image of the operator's.
@@ -459,12 +466,12 @@ Its state is on disk before each step (`trying`, `stopping`, `starting`, `opened
 - `the_trial_touches_nothing`: a failing migration: the old version ran without a gap, `tcw_trial` is gone. `the_trial_does_not_fill_the_disk` (M6): a database that fits once but not twice: no trial, the running one still writes. `a_left_over_trial_is_removed`.
 - `the_backup_is_made_after_the_stop`: a row written in the last moment is in it.
 - `nothing_happens_before_go` (H4): a job was waiting: the new version did nothing for people or jobs before `go`.
-- `one_that_is_not_well_goes_back`: old digest, and the whole database equal to the one of before (two dumps compared). The version is not tried again.
+- `one_that_is_not_well_goes_back`: old digest, and the whole database equal to the one of before (two dumps compared). 
 - **`opened` is on the disk before `go` is written** (N8). After a cut between the two, `go` is written again. When going back, `go` names the old version before that one is started. `cut_between_opened_and_go`: the new version runs, open, and no backup was put back.
 - `once_open_it_never_goes_back`: not well one minute after `go`: it says so, and changes nothing.
 - `no_answer_is_no_answer`: Docker, Compose or the database do not answer for a moment, or say something that cannot be read, at each step: it asks again for 2 minutes, and only then goes the way of a failure. It never takes that for "not well" or for "nothing is installing".
 - `cut_off_at_every_step`: killed after each, then run again: the old or the new version runs, open, with all rows. **This is question 7.**
-- `five_backups_are_kept`, `only_root_reads_them`, `two_at_once`: the second one ends at once.
+- The last three backups are kept, and the one from before the version that runs; `only_root_reads_them`, `two_at_once`: the second one ends at once.
 - `a_window_is_kept`; `critical_goes_at_once_only_if_allowed`.
 - `it_says_when_it_last_looked_with_success` (M7): without a network the old time stays.
 - **The host:** `it_is_restarted_only_if_all_agree`: switch, file, `/run/reboot-required`, window. `not_while_apt_runs` (N9): somebody holds dpkg's lock: it looks again later. `not_in_the_middle_of_an_update`, `not_while_a_system_installs`, `once_a_day`: a made-up `systemctl` notes the calls, and one host asks again after each start. Whether a system installs is a fixed query on `jobs`, which finds nothing as long as A is not there. `after_the_start_it_looks_whether_the_service_is_well`.
@@ -501,7 +508,7 @@ In this pull request the steps `close` and `open` only count and end terminals; 
 - `the_service_stops_at_every_step`: starts again, and the kit has run once.
 - `one_that_was_cut_off_runs_once_more` (N4): `cut_off`, then `ok`; the door opens only after the second. `a_cancel_without_an_answer_opens_nothing` (N1).
 - `no_answer_is_asked_again`, for `check`, `prepare`, `run`, `state` and `cancel` each: 125, half a line, a connection that ends after the command was sent. The kit has run once, and the door stays as it was. `an_answer_that_was_lost_begins_nothing_twice`.
-- `what_is_interrupted_is_repaired_by_the_run`: `prepare` says `interrupted`, and the job goes on. `one_without_a_restart_is_not_switched_off`: `no_restart`.
+- `what_is_interrupted_is_repaired_by_the_run`: `prepare` says `interrupted`, and the job goes on. `a_stopped_workspace_does_not_keep_the_vm_old`: `prepare` says `workspace`, `run` is sent, the VM is new, and the page names the workspace. `one_without_a_restart_is_not_switched_off`: `no_restart`.
 - `the_doors_time_wins`: at a start, a kit that never answers `check`, one that never answers `prepare`, one that prepares for ever: open after 5 minutes each.
 - `one_that_stayed_old_is_not_updated`: `ok` with `stayed` 2, `ok` and `workspace` with `stayed` null, and `dpkg`: `updated_at` stays, the page names the number. `a_restart_that_does_not_come`: `restarting` with the same boot id for 30 minutes: `back`.
 - `it_does_not_fail_while_something_installs` (N7): after `back` the kit answers `installing` for an hour: the job is not over.
@@ -625,6 +632,7 @@ A system is registered with its door **closed**, and it is opened by what the da
 - `check_opens_no_port_and_runs_no_job`, `check_notices_the_wrong_key`.
 - `the_status_is_shown_as_text`: whatever is in it, with known words only.
 - `not_known_is_not_up_to_date`: no updater, or no successful look for a day.
+- `newest_known` in the status, each with its sentence: `ok`, `missing` (nobody has signed which one is the newest), `held_back` (a newer one is signed than the forge shows), `went_back` (the forge shows an older statement than before), `run_out` with the day from `newest_until`. Only with `ok` does the page say "up to date". `left_out`: versions that do not count, each with `no_answer`, `not_signed`, `bad_signature` or `not_understood`.
 - The page: self-update, critical ones at once, **"Restart the server when it needs it"** with what else that stops, the window, "needs a restart, since …".
 - The updater's tests use this migration and a real image from here on. Until then their own table is what the row must look like (`web/updater/tests/test_compose.py`), and `tell_all` in the updater is what it writes into `status`.
 - The README: installing the updater, changing a key, updating the updater, the way from a self-built image to releases, restoring, what is lost, and that a backup on the same host does not help if the host is lost.

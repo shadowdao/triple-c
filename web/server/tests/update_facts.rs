@@ -1,7 +1,9 @@
 //! Reading what the kit says. The examples are written by its own tests, in
 //! `web/updates/tests/test_kit.py`.
 
+use std::io::Write;
 use std::path::Path;
+use std::process::{Command, Stdio};
 
 use chrono::DateTime;
 use serde_json::{json, Value};
@@ -339,4 +341,41 @@ fn deep_nesting_does_no_harm() {
 fn a_field_that_comes_twice_is_unreadable() {
     let text = String::from_utf8(line(&example("state-new"))).unwrap();
     assert_unreadable(text.replacen('{', "{\"clock\":1,", 1).as_bytes());
+}
+
+/// Both as Python understands them, the first one after its docstrings were taken out.
+const SAME: &str = r#"
+import ast, json, sys
+kept, sent = (ast.parse(text) for text in json.load(sys.stdin))
+for node in ast.walk(kept):
+    if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef)) and ast.get_docstring(node) is not None:
+        node.body = node.body[1:] or [ast.Pass()]
+sys.exit(ast.dump(kept) != ast.dump(sent))
+"#;
+
+#[test]
+fn the_kit_is_sent_without_its_comments_and_is_the_same_program() {
+    let kept = include_str!("../src/updates/triple-c-update");
+    let sent = triple_c_web::updates::kit();
+    let mut python = Command::new("python3")
+        .args(["-I", "-c", SAME])
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let both = serde_json::to_vec(&[kept, sent]).unwrap();
+    python.stdin.take().unwrap().write_all(&both).unwrap();
+    assert!(python.wait().unwrap().success());
+
+    assert!(sent.starts_with("#!/usr/bin/python3 -I\n"));
+    // One word of each.
+    for (word, is_sent) in [
+        ("def everybody(", true),
+        ("\n    \"\"\"", false),
+        ("\n#", false),
+    ] {
+        assert!(kept.contains(word), "{word}");
+        assert_eq!(sent[1..].contains(word), is_sent, "{word}");
+    }
+    // It goes in a variable of the environment.
+    assert!(sent.len() <= 48 * 1024, "{}", sent.len());
 }

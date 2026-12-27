@@ -7,7 +7,6 @@ cd "$(dirname "$0")/../.."
 
 export PYTHONDONTWRITEBYTECODE=1
 shellcheck updates/tests/*.sh
-[ "$(wc -c <server/src/updates/triple-c-update)" -le 49152 ]
 
 NAME=${KIT_TEST_NAME:-triple-c-kit-test-$$}
 PARTS=5

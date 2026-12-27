@@ -40,7 +40,8 @@ It needs Docker with buildx, `docker login` at the registry, and some minutes.
    ```
 
    `--from` is the oldest version that can be updated to this one. `--critical` and
-   `--by-hand` are there too. It shows the commit, and builds once the version was typed.
+   `--by-hand` are there too. After a release with `--by-hand`, `--from` is never lower
+   than that one, or a server could go past it. It shows the commit, and builds once the version was typed.
 
 If it ends without a result, nothing was published, and the same command can be run again.
 
