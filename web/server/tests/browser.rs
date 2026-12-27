@@ -72,6 +72,7 @@ in_a_browser! {
     a_neighbour_cannot_ask_with_the_session
     a_system_from_its_creation_to_its_end
     a_deletion_needs_the_name_and_is_sent_once
+    a_session_that_ends_ends_the_questions_about_emergencies
     a_session_that_ends_takes_nothing_that_was_typed
     the_page_asks_no_more_than_it_has_to
     two_tabs_do_not_overwrite_each_other
