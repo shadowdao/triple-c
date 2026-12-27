@@ -184,9 +184,9 @@ It ends in two ways only:
 
 - A rollback whose good end was seen, in this job or a later one.
 - Proof that nothing was touched. The mark was set by this job, it made one call only, and one of these holds:
-  - Proxmox refused the call itself.
+  - Proxmox refused the call itself, with a 4xx or 501. Any other 5xx is no refusal: Proxmox lets the task go and may fail after that, and then the task runs without being in the list.
   - The task ended with "VM is locked (…)" as its whole text. Proxmox says that only before it locks anything itself.
-  - The task ended badly, whatever it says, and the VM's settings, read after that and **within 30 seconds of the call**, show no lock. Proxmox writes the lock `rollback` before it touches the first disk, and leaves it after every error from then on. So without it nothing had begun, unless somebody took it away in these seconds. This rule also decides for "not the newest" and "not there": the same words come before the first disk and between two.
+  - The task ended badly, whatever it says, and the VM's settings, read after that and **within 30 seconds of the call**, show no lock. Proxmox writes the lock `rollback` before it touches the first disk, and leaves it after every error from then on. So without it nothing had begun, unless somebody took it away in these seconds, or everything went back: the last write takes it away too, and an error may follow. **Therefore the VM must also have the same `vmgenid` as before the call.** Proxmox makes a new one with that last write. If it is new, and the VM comes from this snapshot, everything went back, whatever the task said. A VM without `vmgenid` has only the first two proofs. This rule also decides for "not the newest" and "not there": the same words come before the first disk and between two.
 
 After the 30 seconds a missing lock proves nothing: somebody may have removed it. The price is that a refusal which the service sees only later, because it was away, leaves the system between though nothing had happened. A text about a lock *file* or a storage's lock is never a proof by itself, since both also come after the first disk. The README forbids scripts on the server that remove locks by themselves.
 
@@ -269,10 +269,11 @@ Three new kinds of job. Taking and deleting leave the system's state as it is, "
 | Going back was cut off, or that cannot be ruled out | ends; the system is between | see section 6 |
 | A task takes long, for hours if it has to | asks for its end by its name, and makes no second call | the step goes on |
 | **The service restarts** | the same: the task's name is saved | the step goes on |
-| The answer to a call is lost, and with it the task's name | waits until no task of its own runs for the VM, then looks at the list; going back is asked for again | the step goes on |
+| The answer to a call is lost, and with it the task's name | waits until no task of its own runs for the VM, then looks at the list; going back is asked for again, if there is still no newer snapshot. After three calls without a known end it gives up | the step goes on |
 | Taking was cut off | keeps the row as *broken* | "This one is not complete", with Delete only |
 | Deleting was cut off, or failed halfway | keeps the row as *broken* | "It could not be deleted. An administrator has to look at the machine; then delete it again." |
 | Something else has the VM locked, such as a backup | waits up to 10 minutes, then ends without having done anything | "Proxmox is busy with the machine, for example with a backup. Try again later." |
+| The same, once the system was switched off for going back, or went back | waits up to 12 hours, and starts the system then | what is busy and since when; the admin sees the lock |
 | Proxmox is away | waits; meanwhile an admin can have the system forgotten, as one that is being deleted | the step goes on |
 | An admin deleted it in Proxmox | removes the row at the next job | "That snapshot is no longer in Proxmox" |
 

@@ -14,7 +14,7 @@ mod common;
 
 use common::creation::{Site, AWAY};
 use common::jobs::{ended, expire_leases};
-use common::machine::until;
+use common::machine::{soon, until};
 use common::managed::{
     asks, assert_deleted, does, done, is_there, is_waiting, until_it_waits, Does,
 };
@@ -289,7 +289,17 @@ async fn the_hint_about_the_lock_stays() {
                 (&shown["lock"], &shown["state"]),
                 (&seen, &json!("deleting"))
             );
+            // Not any more once it goes on.
+            site.proxmox.hold_next_task();
             site.proxmox.unlock(FIRST);
+            soon(async {
+                while !admins(&site).await["lock"].is_null() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await;
+            until(|| !site.proxmox.is_idle()).await;
+            site.proxmox.let_task_go();
             assert_eq!(ended(site.pool(), system).await, done());
             worker.stop().await;
             assert_deleted(&site, system, "").await;

@@ -300,7 +300,8 @@ impl MachineWork {
         if before.calls > 0 {
             found.since = Since::of(&before.generation, &proven.config().generation);
         }
-        if found.since == Since::Other && lock.as_deref() != Some(ROLLBACK_LOCK) {
+        // If another one runs, `check` waits for it.
+        if found.since == Since::Other {
             let all = match proven.proxmox.snapshots(&proven.owned).await {
                 Ok(all) => all,
                 Err(error) => return Err(refused(job, error.into()).await),

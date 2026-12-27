@@ -2212,6 +2212,33 @@ async fn the_test_of_snapshots_works_with_the_fake() {
     snapshots_with_the_fake(true).await;
 }
 
+/// Nobody unlocks the VM, and no token can. That is said at once, and the VM stays noted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_vm_that_stays_locked_is_named() {
+    let (fake, gate, platform, from) = behind_a_gate().await;
+    fake.grant(&format!("/pool/{POOL}"), "VM.Snapshot");
+    let setup = Setup::empty(|state| state.machine_timing = patient()).await;
+    run_vms(&fake, &setup);
+    let live = Live::new(setup, gate.clone(), platform, quick()).await;
+    let ann = live.setup.ann().await;
+    let worker = live.start_worker();
+    live.create(&ann).await;
+    worker.kill().await;
+    fake.set(FIRST, "lock", "rollback");
+    let failed = AssertUnwindSafe(live.finish(Ok(Ok(()))))
+        .catch_unwind()
+        .await;
+    let said = failed.unwrap_err().downcast::<String>().unwrap();
+    assert!(said.contains(LEFT_LOCKED), "{said}");
+    assert_eq!(noted(&from).len(), 1);
+    assert_eq!(fake.guests(), [FIRST, TEMPLATE]);
+
+    fake.unlock(FIRST);
+    let cleaner = Cleaner::new(gate, Duration::from_millis(1));
+    assert_eq!(cleaner.clean_up().await, [""; 0]);
+    assert_eq!(noted(&from).len(), 0);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_test_of_snapshots_works_without_somebody_at_the_node() {
     snapshots_with_the_fake(false).await;

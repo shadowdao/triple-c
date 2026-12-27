@@ -17,11 +17,11 @@ use common::cases::{kind, FORWARD};
 use common::creation::Site;
 use common::jobs::{ended, quick};
 use common::machine::until;
-use common::managed::{assert_deleted, does, done, Does};
+use common::managed::{assert_deleted, does, done, until_it_waits, Does};
 use common::proxmox::{How, Snaps, FIRST};
 use common::restore::{
-    assert_as_before, assert_between, assert_went_back, both, bytes, site_of, times, write, SINCE,
-    THEN,
+    assert_as_before, assert_between, assert_went_back, both, bytes, site_of, stops_after_the_call,
+    times, write, SINCE, THEN,
 };
 use common::snapshots::{
     asks_to_drop, asks_to_go_back, asks_to_take, failed, goes_back, name, states, taken, there,
@@ -212,21 +212,46 @@ async fn an_error_after_everything_went_back() {
 /// Somebody else went back meanwhile, and not to this snapshot.
 #[tokio::test]
 async fn another_generation_is_not_always_ours() {
+    // Also if the task says that it has changed nothing: whoever did it may have been cut off.
+    for says in [None, Some("VM is locked (backup)")] {
+        let (site, system, id) = a_site().await;
+        let starts = times(&site, 0, START);
+        if let Some(says) = says {
+            site.proxmox.fail_next_task(0, says);
+        }
+        site.proxmox.on_first(
+            |call| call.contains(ROLLBACK),
+            move |proxmox, n| {
+                proxmox.meanwhile(n, |proxmox| {
+                    proxmox.set(FIRST, "vmgenid", "00000000-0000-4000-8000-000000008299");
+                    proxmox.set(FIRST, "parent", "another");
+                });
+                if says.is_none() {
+                    proxmox.fail(n, How::Refuse(500));
+                }
+            },
+        );
+        failed(goes_back(&site, system, id).await);
+        assert_between(&site, system, starts, "").await;
+        assert_eq!(times(&site, 0, ROLLBACK), 1);
+        site.finish().await;
+    }
+}
+
+/// Another rollback to the same one runs, such as an administrator's. It is waited for.
+#[tokio::test]
+async fn a_rollback_that_runs_after_the_first_is_waited_for() {
     let (site, system, id) = a_site().await;
-    let starts = times(&site, 0, START);
-    site.proxmox.on_first(
-        |call| call.contains(ROLLBACK),
-        |proxmox, n| {
-            proxmox.meanwhile(n, |proxmox| {
-                proxmox.set(FIRST, "vmgenid", "00000000-0000-4000-8000-000000008299");
-                proxmox.set(FIRST, "parent", "another");
-            });
-            proxmox.fail(n, How::Refuse(500));
-        },
-    );
-    failed(goes_back(&site, system, id).await);
-    assert_between(&site, system, starts, "").await;
+    site.proxmox
+        .fail_next_rollback_after_all("cannot write: Input/output error");
+    stops_after_the_call(&site, system, id).await;
+    site.proxmox.set(FIRST, "lock", "rollback");
+    let worker = site.worker();
+    until_it_waits(&site, system, "check").await;
+    site.proxmox.unlock(FIRST);
+    assert_went_back(&site, system, id, true, "").await;
     assert_eq!(times(&site, 0, ROLLBACK), 1);
+    worker.stop().await;
     site.finish().await;
 }
 
