@@ -37,7 +37,7 @@ use crate::systems::SystemId;
 use crate::terminals::{self, TerminalId, MAX_NAME, MOST_PER_SYSTEM};
 use crate::AppState;
 use look::{Answer, Event, Hook, Look, Process};
-pub use news::{Batch, Front, Item, Kind};
+pub use news::{Batch, Front, Item, Kind, Seen};
 
 /// What a hook writes of a message: more than is shown, since some is left out.
 const MESSAGE_READ: usize = 1000;

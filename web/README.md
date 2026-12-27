@@ -749,7 +749,7 @@ Admins have a link **Admin** at the top of the page, which leads to `/admin`. It
 - **Settings**: how [Claude Code works](#settings-for-claude-code) in everybody's terminals, by default or enforced.
 - **Memory**: how many [notes](#shared-memory) each team has, and all people together, but not what they say.
   All notes of a team can be deleted here, which its own deletion needs.
-- **Voice**: whether the container for [dictation](#dictation) answers, with which model, and who may dictate.
+- **Voice**: whether the container for [dictation](#dictation) answers, with which model, who may dictate, and who may have answers [read aloud](#reading-aloud).
 - **All systems**: whose they are and what they do, with *Stop*, *Delete* and *Forget*.
 - **API tokens**: those of [programs](#api-tokens-for-programs), with who made each, what it may do, its last
   use and how long it works, which is marked when it is less than 14 days. They are made and revoked here.
@@ -1233,6 +1233,7 @@ hostile one can make it hold as much as it allows. What it allows is bounded for
 | Looks at them, until they are judged | 8 | 256 KiB | 2 MiB |
 | [Notifications](#an-app-and-notifications) while they are sent | 12 | 512 KiB: TLS, and the headers of the answer. Nothing else is read of it | 6 MiB |
 | Notifications that wait, and the devices of 16 people while they are looked up | 500 for each of 8 push services | about 100 bytes: neither text nor address. 7 KiB for each device | 1 MiB |
+| Answers that are made into what is [read aloud](#reading-aloud) | 2 | 512 KiB: the answer, of up to 60, a few times. It takes milliseconds, and nothing is kept | 1 MiB |
 | Requests to [ports](#web-ports), with those that wait for a stream | 200 | 240 KiB: a connection as above, and 64 for its head | 47 MiB |
 | Streams to programs on ports | 64 | 1408 KiB: 960 for the stream, 448 for its WebSocket, its pipes, both sides of HTTP and the head of the answer | 88 MiB |
 | What is remembered of who may see ports | 200 cookies, and wrong ones | 11 KiB, with the names of 64 other cookies | 4 MiB |
@@ -1242,7 +1243,7 @@ hostile one can make it hold as much as it allows. What it allows is bounded for
 | What it holds of recordings for the container of dictation | 4 | 4096 KiB: a whole one, if the container does not read | 16 MiB |
 | Answers to other requests | 128 | 512 KiB, an estimate. A list of secrets can be larger, and is read and sent in parts | 64 MiB |
 | The program itself and its jobs | | an estimate | 64 MiB |
-| **All** | | | **2301 MiB** |
+| **All** | | | **2303 MiB** |
 
 That is below the 2304 MiB to which `compose.example.yml` limits the service. **236 MiB of it are for
 [ports](#web-ports), and 21 MiB for [dictation](#dictation)**: without `TCW_PORTS_DOMAIN` and `TCW_DICTATION_URL` nothing takes
@@ -1407,6 +1408,38 @@ the service, and in the database run
 `DROP TABLE voice_rules; ALTER TABLE preferences DROP COLUMN dictation_language; DELETE FROM _sqlx_migrations WHERE description = 'dictation';`.
 Then it is lost who may dictate and which language each has chosen, and nothing else. That works only while no later migration was applied.
 
+### Reading aloud
+
+**Read the last answer**, at a terminal of Claude, reads what Claude said last. While it does, the button is **Stop**. Ctrl+Shift+,
+does both.
+
+**Announcements** say by themselves which terminal is done, needs you or has failed: "Tests, on dev box: done." Switch them on under your name at the
+top, **Reading aloud**, where the voice is chosen too, and which of the three you want to hear.
+
+- **An announcement never says what Claude said**, only the names of the terminal and the system: others may be in the room.
+- One device of yours says them at a time, the one where it was switched on last. Triple-C has to be open there, in any tab. Nothing is said of what somebody has
+  before them on any device, of what is more than two minutes old, or while you dictate. More than three at once are one sentence.
+- A device that sleeps says nothing: for that there are [notifications](#an-app-and-notifications). In a tab that nobody sees, browsers can make it a minute late.
+- After the page was loaded again it may speak only once somebody has clicked or pressed a key on it. It says so.
+
+**Everything is spoken by the voices of the device itself**: no text leaves your installation, and there is no key and no bill. Voices of a browser that
+send the text to its maker are not offered. Some Linux desktops have no voices; `speech-dispatcher` with a voice brings them.
+
+**What is left out of an answer:** blocks of code and tables, which are only named; of an address all but the host; and **what may be a secret**. That is a word
+that looks like a key, and a whole sentence that speaks of a password, a token or the like and may have it in it, in English, German and some other languages. In doubt
+it is not read, so some harmless sentences are missing: they are on the screen. **A password that is an ordinary word, in a sentence that does not say what it is, is read.**
+
+The answer comes from the system when somebody asks for it: a hook writes up to 15,000 characters of it into the system's memory, beside
+[what the overview shows](#how-the-claude-terminals-are-doing), readable only by your account there. It is gone with the next answer or the terminal. The service keeps none of it, and nothing is logged. If
+**Messages in the overview** is off, there is no answer to read. Terminals that were opened before this version have none either.
+
+**Admins** can forbid it under **Voice** on `/admin`, for everybody or for a group: it is allowed at first. If somebody is in several groups that have a rule, off wins.
+
+**Going back to a version without reading aloud** needs the [backup](#backups) from before the update. To keep the rest, stop
+the service, and in the database run
+`ALTER TABLE voice_rules DROP COLUMN reading; ALTER TABLE preferences DROP COLUMN speak, DROP COLUMN speaks_on; DELETE FROM _sqlx_migrations WHERE description = 'reading';`.
+Then it is lost who may not have answers read and what each has chosen for it. That works only while no later migration was applied.
+
 ### How the Claude terminals are doing
 
 Above your systems, `/terminal` has one line for each of your Claude terminals, those first that need
@@ -1430,7 +1463,7 @@ up to every 2 minutes if one does not answer or takes long. At most 8 are asked 
 user do not keep those of others waiting. That runs `claude agents --json` there for less than a tenth
 of a second, does not count as activity, and does not keep a system up. Hooks in the settings that the
 service gives each `claude` add why a turn failed and how Claude's last message begins. They write one small
-file into the system's memory, and your own hooks run as before.
+file into the system's memory, and one with the last answer for [reading it aloud](#reading-aloud). Your own hooks run as before.
 
 **What Claude said is only for you.** Admins do not see it, and no API token gets it. It is at most 200
 characters without blocks of code, tables and links, and only in the memory of the service and of the system: not in
@@ -2515,7 +2548,7 @@ The pages are plain files in `server/static/`, with no build step. `app.css` has
 them, as custom properties that share their names with the desktop app's. `shell.js` is for the top of
 every page for signed-in users; a new part of the service gets a link in that page's `<nav>`.
 `/terminal` has some more, which share their names: `terminal.js` attaches to terminals, `systems.js`
-has the list of systems, `agents.js` the overview of agents above it, `device.js` notifications in this browser, `manage.js` has the form for a new one and the settings of one, `memory.js` the notes, `write.js` the box under a terminal, `dictate.js` what speaks into it, with `capture.js` beside the page where the sound is, and
+has the list of systems, `agents.js` the overview of agents above it, `device.js` notifications in this browser, `manage.js` has the form for a new one and the settings of one, `memory.js` the notes, `write.js` the box under a terminal, `dictate.js` what speaks into it, `aloud.js` what is read aloud, with `capture.js` beside the page where the sound is, and
 `sign-in.js` finishes sign-ins. `/finish` uses that too; its `finish.js` runs before all else, to take
 the address out of the page's. `/extension/privacy` has the text of `extension/STORES.md`, which a test compares. `/admin` has `admin.js` and `voice-admin.js`, and uses the helpers of `terminal.js`,
 `manage.js` and `memory.js`, so it has every element that `terminal.js` looks for when it starts.

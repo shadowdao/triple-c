@@ -100,6 +100,7 @@ async fn fixture_for(
         | "/api/systems/{id}/sign-in"
         | "/api/systems/{id}/terminals/{terminal}/message"
         | "/api/systems/{id}/terminals/{terminal}/pictures"
+        | "/api/systems/{id}/terminals/{terminal}/reading"
         | ATTACH => {
             let name = Uuid::new_v4().to_string();
             let system = add_system(pool, owner, &name).await;
@@ -503,6 +504,8 @@ fn body_for(method: &Method, path: &str) -> Value {
             "model": "m",
         }),
         ("PUT", "/api/me/voice") => json!({ "language": "de" }),
+        ("PUT", "/api/me/voice/speaker") => json!({ "device": Uuid::new_v4(), "speaks": true }),
+        ("POST", "/api/voice/announcements") => json!({ "device": Uuid::new_v4(), "of": [] }),
         ("PUT", "/api/admin/voice/everybody" | "/api/admin/voice/groups") => {
             json!({ "dictation": true })
         }
@@ -529,9 +532,12 @@ fn body_for(method: &Method, path: &str) -> Value {
 }
 
 /// The routes that are not GET and do not spend the limit on changes.
-const NOT_LIMITED: [&str; 5] = [
+const NOT_LIMITED: [&str; 7] = [
     // Nothing is changed by it, and it has a limit of its own: see `tests/voice.rs`.
     "POST /api/voice/transcriptions",
+    // The same: see `tests/reading.rs`. The page that speaks asks for them by itself.
+    "POST /api/voice/announcements",
+    "POST /api/systems/{id}/terminals/{terminal}/reading",
     // A page asks for it by itself, for each tab: 60 a minute, see `tests/ports.rs`. It is
     // in the log only once in 10 minutes.
     "POST /api/ports/{name}/enter",

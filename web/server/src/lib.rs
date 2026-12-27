@@ -131,6 +131,8 @@ pub struct AppState {
     pub push: Arc<push::Push>,
     /// The speech container, if there is one.
     pub dictation: Option<Arc<dictation::Dictation>>,
+    /// The room for answers that are made into what is read aloud.
+    pub readings: Arc<memory::Readings>,
     /// Cancelled when the service stops. Every WebSocket must then close with
     /// 1001.
     pub stopping: CancellationToken,
@@ -184,6 +186,7 @@ impl AppState {
             reports: Arc::default(),
             push,
             dictation,
+            readings: Arc::default(),
             stopping: CancellationToken::new(),
             sockets: TaskTracker::new(),
         })

@@ -1,4 +1,5 @@
-//! Dictation: recordings that become text, who may do that, and the language of a person.
+//! Dictation: recordings that become text. And who may do that and have answers read aloud,
+//! and what a person has chosen for both.
 
 use std::collections::{BTreeSet, HashMap};
 use std::convert::Infallible;
@@ -18,9 +19,10 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::sync::{mpsc, OwnedSemaphorePermit};
 use tokio::time::{sleep, sleep_until, timeout, timeout_at, Instant};
+use uuid::Uuid;
 use zeroize::Zeroizing;
 
-use super::extract::{check_text, parameters, ApiJson, Seen};
+use super::extract::{check_text, parameters, present, ApiJson, Seen};
 use super::systems::{check_version, version};
 use super::teams::MAX_GROUP;
 use crate::activity::{self, Entry, Outcome, Target};
@@ -29,7 +31,7 @@ use crate::dictation::{
     Dictation, Language, Place, Trouble, LANGUAGES, LEAST_BYTES, MOST_BYTES, PIECE,
 };
 use crate::error::ApiError;
-use crate::voice::{self, Rule};
+use crate::voice::{self, Announced, Rule, Speak};
 use crate::{limits, message, users, AppState};
 
 type Text = Result<Zeroizing<String>, Trouble>;
@@ -237,27 +239,46 @@ fn in_words(dictation: &Dictation, text: Text) -> Value {
     }
 }
 
-/// Whether the caller can dictate, and what they have chosen.
+/// Whether the caller can dictate and have things read aloud, and what they have chosen. The
+/// query can have the ID of a device, to know whether that is the one that speaks.
 pub async fn mine(
     State(state): State<AppState>,
     user: CurrentUser,
+    RawQuery(query): RawQuery,
 ) -> Result<Json<Value>, ApiError> {
-    let may = state.dictation.is_some() && voice::may_dictate(&state.pool, user.id).await?;
+    let device = parameters(query).remove("device");
+    let device = device.and_then(|device| Uuid::parse_str(&device).ok());
+    let rule = voice::rule_of(&state.pool, user.id).await?;
     let language = voice::language(&state.pool, user.id).await?;
+    let speaks = match voice::speaker(&state.pool, user.id).await? {
+        None => "nowhere",
+        speaker if speaker == device => "here",
+        Some(_) => "elsewhere",
+    };
     Ok(Json(json!({
-        "dictation": may,
+        "dictation": state.dictation.is_some() && rule.dictation,
         "language": language.map(Language::code),
         "languages": &LANGUAGES[..],
+        "reading": rule.reading,
+        "speak": voice::speak(&state.pool, user.id).await?,
+        "speaks": speaks,
     })))
 }
 
-/// It has to be there: `null` is for finding out each time.
+/// One of them at least. What is left out stays. As a language `null` is for finding out
+/// each time.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Choice {
-    #[serde(deserialize_with = "Option::deserialize")]
-    language: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    language: Option<Option<String>>,
+    #[serde(default, deserialize_with = "present")]
+    speak: Option<Speak>,
 }
+
+/// The longest name of a voice, and of its language: longer than any there is.
+const MAX_VOICE: usize = 200;
+const MAX_VOICE_LANGUAGE: usize = 35;
 
 /// It is not in the activity log: it changes nothing for anybody else.
 pub async fn choose(
@@ -265,19 +286,43 @@ pub async fn choose(
     user: CurrentUser,
     ApiJson(choice): ApiJson<Choice>,
 ) -> Result<Json<Value>, ApiError> {
-    let language = choice.language.map(|code| {
+    if choice.language.is_none() && choice.speak.is_none() {
+        return Err(ApiError::Invalid("there is nothing to change".into()));
+    }
+    let known = |code: String| {
         Language::of(&code).ok_or_else(|| ApiError::Invalid("this language is not known".into()))
-    });
+    };
+    let language = choice.language.map(|code| code.map(known).transpose());
     let language = language.transpose()?;
-    let context = "cannot save a user's language";
+    if let Some(voice) = choice.speak.as_ref().and_then(|speak| speak.voice.as_ref()) {
+        check_text("name", &voice.name, MAX_VOICE)?;
+        check_text("language", &voice.language, MAX_VOICE_LANGUAGE)?;
+    }
+    if choice
+        .speak
+        .as_ref()
+        .is_some_and(|speak| speak.states.len() > Announced::ALL.len())
+    {
+        return Err(ApiError::Invalid("each state can be there once".into()));
+    }
+    let context = "cannot save what a user has chosen for voice";
     let mut tx = state.pool.begin().await.context(context)?;
     let user = authorize_change(&mut tx, &user, Access::SignedIn, None).await?;
     state
         .activity_limit
         .change(user.id, std::time::Instant::now())?;
-    voice::choose_language(&mut tx, user.id, language).await?;
+    if let Some(language) = language {
+        voice::choose_language(&mut tx, user.id, language).await?;
+    }
+    if let Some(speak) = &choice.speak {
+        voice::choose_speak(&mut tx, user.id, speak).await?;
+    }
+    let language = voice::language(&mut *tx, user.id).await?;
+    let speak = voice::speak(&mut *tx, user.id).await?;
     tx.commit().await.context(context)?;
-    Ok(Json(json!({ "language": language.map(Language::code) })))
+    Ok(Json(
+        json!({ "language": language.map(Language::code), "speak": speak }),
+    ))
 }
 
 /// The container as it is now, the rules, and the groups that users have, to choose from.
@@ -325,16 +370,11 @@ pub async fn show(State(state): State<AppState>) -> Result<Json<Value>, ApiError
 #[serde(deny_unknown_fields)]
 pub struct Fields {
     dictation: bool,
+    /// If it is left out, it stays, and is allowed where nothing was set: a page from
+    /// before there was reading aloud does not know of it.
+    #[serde(default, deserialize_with = "present")]
+    reading: Option<bool>,
     version: Option<String>,
-}
-
-impl Fields {
-    fn into_rule(self) -> (Rule, Option<String>) {
-        let rule = Rule {
-            dictation: self.dictation,
-        };
-        (rule, self.version)
-    }
 }
 
 /// The group that the query names: see `limits.rs`.
@@ -349,8 +389,8 @@ pub async fn set_everybody(
     admin: CurrentUser,
     ApiJson(new): ApiJson<Fields>,
 ) -> Result<StatusCode, ApiError> {
-    let (rule, seen) = new.into_rule();
-    set(&state, &admin, None, Some(rule), seen).await
+    let seen = new.version.clone();
+    set(&state, &admin, None, Some(new), seen).await
 }
 
 pub async fn set_group(
@@ -359,8 +399,8 @@ pub async fn set_group(
     RawQuery(query): RawQuery,
     ApiJson(new): ApiJson<Fields>,
 ) -> Result<StatusCode, ApiError> {
-    let (rule, seen) = new.into_rule();
-    set(&state, &admin, Some(group(query)?), Some(rule), seen).await
+    let seen = new.version.clone();
+    set(&state, &admin, Some(group(query)?), Some(new), seen).await
 }
 
 pub async fn remove_group(
@@ -378,16 +418,22 @@ async fn set(
     state: &AppState,
     admin: &CurrentUser,
     group: Option<String>,
-    new: Option<Rule>,
+    new: Option<Fields>,
     seen: Option<String>,
 ) -> Result<StatusCode, ApiError> {
-    let context = "cannot change who may dictate";
+    let context = "cannot change a rule for voice";
     let mut tx = state.pool.begin().await.context(context)?;
     let admin = authorize_change(&mut tx, admin, Access::Admin, None).await?;
     let old = voice::find_for_update(&mut tx, group.as_deref()).await?;
     if let Some(seen) = seen {
         check_version(&seen, &version(&old))?;
     }
+    let new = new.map(|new| Rule {
+        dictation: new.dictation,
+        reading: new
+            .reading
+            .unwrap_or(old.as_ref().is_none_or(|old| old.reading)),
+    });
     if old == new {
         return Ok(StatusCode::NO_CONTENT);
     }

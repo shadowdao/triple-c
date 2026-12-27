@@ -94,13 +94,16 @@ async fn go_back(pool: &PgPool, start: &str, gone: &[&str]) {
     before.run(pool).await.unwrap();
 }
 
-/// The later one goes first, and then what was before that is as it was.
+/// Each later one goes first, and then what was before that is as it was.
 #[tokio::test]
-async fn the_way_back_from_dictation_and_from_preferences() {
+async fn the_way_back_from_reading_dictation_and_preferences() {
     let pool = common::test_db().await;
-    let there = async || -> (bool, bool, bool) {
+    let there = async || -> (i64, bool, bool, bool) {
         sqlx::query_as(
-            "SELECT to_regclass('voice_rules') IS NOT NULL,
+            "SELECT (SELECT count(*) FROM information_schema.columns
+                     WHERE table_schema = current_schema()
+                         AND column_name IN ('reading', 'speak', 'speaks_on')),
+                 to_regclass('voice_rules') IS NOT NULL,
                  EXISTS (SELECT 1 FROM information_schema.columns
                      WHERE table_schema = current_schema() AND column_name = 'dictation_language'),
                  to_regclass('preferences') IS NOT NULL",
@@ -118,22 +121,26 @@ async fn the_way_back_from_dictation_and_from_preferences() {
     .execute(&pool)
     .await
     .unwrap();
-    assert_eq!(there().await, (true, true, true));
+    assert_eq!(there().await, (3, true, true, true));
 
-    go_back(&pool, "DROP TABLE voice_rules;", &["dictation"]).await;
-    assert_eq!(there().await, (false, false, true));
+    let back = "ALTER TABLE voice_rules DROP COLUMN reading;";
+    go_back(&pool, back, &["reading"]).await;
+    assert_eq!(there().await, (0, true, true, true));
+    let gone = ["reading", "dictation"];
+    go_back(&pool, "DROP TABLE voice_rules;", &gone).await;
+    assert_eq!(there().await, (0, false, false, true));
     let is_open: bool = sqlx::query_scalar("SELECT writing_box FROM preferences")
         .fetch_one(&pool)
         .await
         .unwrap();
     assert!(is_open);
-    let gone = ["dictation", "preferences"];
+    let gone = ["reading", "dictation", "preferences"];
     go_back(&pool, "DROP TABLE preferences;", &gone).await;
-    assert_eq!(there().await, (false, false, false));
+    assert_eq!(there().await, (0, false, false, false));
 
     // The next one has it all again.
     sqlx::migrate!().run(&pool).await.unwrap();
-    assert_eq!(there().await, (true, true, true));
+    assert_eq!(there().await, (3, true, true, true));
     common::drop_test_db(pool).await;
 }
 

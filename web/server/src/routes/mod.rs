@@ -39,6 +39,7 @@ mod page;
 mod platforms;
 mod ports;
 mod preferences;
+mod reading;
 mod receive;
 mod secrets;
 mod settings;
@@ -165,6 +166,12 @@ pub fn table() -> Vec<Route> {
             "/dictate.js",
             Access::Public,
             get(page::dictate_script),
+        ),
+        route(
+            Method::GET,
+            "/aloud.js",
+            Access::Public,
+            get(page::aloud_script),
         ),
         route(
             Method::GET,
@@ -736,6 +743,35 @@ pub fn table() -> Vec<Route> {
                 "/api/me/voice",
                 Access::SignedIn,
                 put(voice::choose),
+            )
+        },
+        Route {
+            body_limit: JSON_BODY,
+            ..route(
+                Method::PUT,
+                "/api/me/voice/speaker",
+                Access::SignedIn,
+                put(reading::set_speaker),
+            )
+        },
+        // The page that speaks asks this by itself.
+        Route {
+            is_use: false,
+            body_limit: JSON_BODY,
+            ..route(
+                Method::POST,
+                "/api/voice/announcements",
+                Access::SignedIn,
+                post(reading::announce),
+            )
+        },
+        Route {
+            object: true,
+            ..route(
+                Method::POST,
+                "/api/systems/{id}/terminals/{terminal}/reading",
+                Access::SignedIn,
+                post(reading::answer),
             )
         },
         Route {

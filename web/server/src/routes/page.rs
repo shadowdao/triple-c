@@ -32,6 +32,7 @@ const PAGE: &str = include_str!("../../static/terminal.html");
 const TERMINALS: &str = include_str!("../../static/terminal.js");
 const WRITE: &str = include_str!("../../static/write.js");
 const DICTATE: &str = include_str!("../../static/dictate.js");
+const ALOUD: &str = include_str!("../../static/aloud.js");
 const CAPTURE: &str = include_str!("../../static/capture.js");
 const MANAGE: &str = include_str!("../../static/manage.js");
 const BACKENDS: &str = include_str!("../../static/backends.js");
@@ -199,7 +200,12 @@ pub async fn capture_script(headers: HeaderMap) -> Response {
     file(&headers, SCRIPT, CAPTURE)
 }
 
-/// The part of the page for admins that is about dictation.
+/// Reading answers aloud, and saying which terminal is done.
+pub async fn aloud_script(headers: HeaderMap) -> Response {
+    file(&headers, SCRIPT, ALOUD)
+}
+
+/// The part of the page for admins that is about dictation and reading aloud.
 pub async fn voice_admin_script(headers: HeaderMap) -> Response {
     file(&headers, SCRIPT, VOICE_ADMIN)
 }

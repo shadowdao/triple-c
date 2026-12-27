@@ -162,6 +162,7 @@ const HEAP: usize = MOST_STREAMS * (STREAM + REQUEST)
     + MOST_LOOKS * LOOK
     + MOST_SENT * SENT
     + WAITING
+    + MOST_READINGS * READING
     + ANSWERS;
 /// What the allocator cannot give back or use again, because something small is
 /// still in use between what is free. No bound follows from anything: this is a
@@ -394,6 +395,25 @@ impl Large {
     }
 }
 
+/// How many answers are made into sentences at once: that takes milliseconds.
+pub const MOST_READINGS: usize = 2;
+/// What each takes: the answer, of up to 60,000 bytes, a few times, and the pieces of it.
+pub const READING: usize = 512 * KIB;
+/// The room for them: one at a time for each user.
+pub struct Readings(Places);
+
+impl Default for Readings {
+    fn default() -> Readings {
+        Readings(Places::new(MOST_READINGS, 1))
+    }
+}
+
+impl Readings {
+    pub(crate) fn of(&self, user: Uuid) -> UserPlaces {
+        self.0.of(user)
+    }
+}
+
 /// How many sign-ins can be finished at once on a system. They are requests like
 /// others: this keeps one that hangs from being tried again and again.
 const MOST_FINISHING: usize = 2;
@@ -475,6 +495,7 @@ mod tests {
             ("Looks at them", MOST_LOOKS, LOOK),
             ("[Notifications]", MOST_SENT, SENT),
             ("Notifications that wait", 0, 0),
+            ("Answers that are", MOST_READINGS, READING),
             ("Requests to [ports]", MOST_PORT_REQUESTS, PORT_REQUEST),
             ("Streams to programs", MOST_PORT_STREAMS, PORT_STREAM),
             ("What is remembered", 200, 0),
