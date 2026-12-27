@@ -27,7 +27,7 @@ use common::machine::soon;
 use common::{add_user, send, Client, Reply, COOKIE, ORIGIN};
 
 /// The routes that take a body, each of which says so in the table.
-const WITH_A_BODY: [(Method, &str); 52] = [
+const WITH_A_BODY: [(Method, &str); 54] = [
     (Method::POST, "/api/me/devices"),
     (Method::POST, "/api/me/devices/visit"),
     (Method::PUT, "/api/me/devices/{id}"),
@@ -42,6 +42,8 @@ const WITH_A_BODY: [(Method, &str); 52] = [
     (Method::POST, "/api/backends"),
     (Method::PUT, "/api/backends/{id}"),
     (Method::DELETE, "/api/backends/{id}"),
+    (Method::PUT, "/api/backend-rules"),
+    (Method::DELETE, "/api/backend-rules"),
     (Method::POST, "/api/notes"),
     (Method::PUT, "/api/notes/{id}"),
     (Method::DELETE, "/api/notes/{id}"),

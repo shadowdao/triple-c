@@ -1576,6 +1576,8 @@ async fn the_way_back_keeps_the_rest() {
         sqlx::raw_sql(sqlx::AssertSqlSafe(command[..end].to_owned()))
     };
     // The later migrations first.
+    let rules = command("DROP TABLE backend_rule_backends");
+    rules.execute(&world.pool).await.unwrap();
     for newer in [common::before_bedrock(), common::before_snapshots()] {
         let newer = sqlx::raw_sql(sqlx::AssertSqlSafe(newer));
         newer.execute(&world.pool).await.unwrap();
