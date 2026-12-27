@@ -35,11 +35,12 @@ env:
   NEEDRESTART_SUSPEND: "1"
   NEEDRESTART_MODE: l
   DEBIAN_FRONTEND: noninteractive
-  # There are many test programs, and with all that Rust keeps by default they
-  # take 35 GB, which has filled a runner's disk. Like this it is 8 GB, and a
-  # backtrace still has its lines.
+  # There are many test programs, and what Rust keeps for a debugger has filled a
+  # runner's disk twice: 16 GB with the lines alone. Like this it is 9 GB. A failed
+  # test still says its line, and a backtrace the names of the functions.
   CARGO_INCREMENTAL: "0"
-  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_DEV_STRIP: debuginfo
 
 jobs:
   test:
@@ -123,7 +124,10 @@ jobs:
         working-directory: ./web/server
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"
+          df -h .
           RUST_BACKTRACE=1 cargo test --locked --no-fail-fast
+          du -sh target
+          df -h .
 
       # In a browser. The versions are pinned in web/e2e/page, and the last step
       # removes what was fetched, whatever happened.
@@ -325,6 +329,19 @@ jobs:
           sudo env NEEDRESTART_SUSPEND=1 NEEDRESTART_MODE=l DEBIAN_FRONTEND=noninteractive apt-get update
           sudo env NEEDRESTART_SUSPEND=1 NEEDRESTART_MODE=l DEBIAN_FRONTEND=noninteractive apt-get install -y \
             --no-upgrade python3 shellcheck systemd openssh-client tzdata
+
+      # Not every runner has it. The hash is that of Compose's own checksums.txt.
+      - name: Install Compose where there is none
+        run: |
+          if ! docker compose version; then
+            FILE=$(mktemp)
+            curl -fsSL --retry 3 -o "$FILE" \
+              https://github.com/docker/compose/releases/download/v5.8.1/docker-compose-linux-x86_64
+            echo "cf2713394ca63900da5d00e0be12045634cea93a504e1ab2f2ae24eed7f2d359  $FILE" | sha256sum -c -
+            sudo install -D -m 0755 "$FILE" /usr/local/lib/docker/cli-plugins/docker-compose
+            rm "$FILE"
+            docker compose version
+          fi
 
       - name: Test
         run: web/updater/tests/run.sh
