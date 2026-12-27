@@ -352,3 +352,21 @@ impl Language {
         self.0
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use http_body_util::BodyExt;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn a_recording_that_breaks_off_is_no_shorter_one() {
+        for (length, is_whole) in [(4, true), (6, false), (2, false)] {
+            let (sender, pieces) = mpsc::channel(1);
+            let (_, form) = Form::new(length, None, pieces);
+            sender.send(Bytes::from_static(b"1234")).await.unwrap();
+            drop(sender);
+            assert_eq!(form.collect().await.is_ok(), is_whole, "{length}");
+        }
+    }
+}
