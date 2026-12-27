@@ -40,6 +40,14 @@ function sentence(text) {
   return /[.!?]$/.test(whole) ? whole : `${whole}.`;
 }
 
+// Of something that lasts for days.
+function ageOf(time) {
+  const hours = Math.floor((Date.now() - new Date(time)) / 3600_000);
+  if (hours < 1) return "less than an hour ago";
+  if (hours < 48) return `${hours} ${hours === 1 ? "hour" : "hours"} ago`;
+  return `${Math.floor(hours / 24)} days ago`;
+}
+
 function moment(time) {
   return new Date(time).toLocaleString([], { dateStyle: "medium", timeStyle: "short" });
 }
@@ -58,7 +66,8 @@ async function once(button, doing, problem, failed, run, onError = null) {
     if (answer === null) askToSignIn(problem);
     return answer !== null;
   } catch (error) {
-    problem.textContent = `${failed}: ${error.message}.`;
+    // Some of the service's are whole sentences.
+    problem.textContent = `${failed}: ${error.message}${/[.!?]$/.test(error.message) ? "" : "."}`;
     if (error.isUnknown) {
       problem.textContent = `It is not known whether this was done: ${error.message}. Look at what is shown now before you try again.`;
       lookAgain();
@@ -144,9 +153,11 @@ function confirmFirst({ title, texts, action, doing, isDanger = false, name = nu
 }
 
 // A place that is drawn anew when what it shows has changed, and only then. What
-// had the focus gets it back: by its `data-key`, since it is another one then.
-function addArea(parent, draw) {
+// had the focus gets it back: by its `data-key`, since it is another one then. If that is
+// gone, the title gets it, or the place itself if it `takesFocus`.
+function addArea(parent, draw, takesFocus = false) {
   const place = added(parent, "div", "");
+  if (takesFocus) place.tabIndex = -1;
   let last = null;
   return (...data) => {
     const now = JSON.stringify(data);
@@ -158,7 +169,8 @@ function addArea(parent, draw) {
     if (!focused) return;
     const keyed = [...place.querySelectorAll("[data-key]")];
     const { key } = focused.dataset;
-    (keyed.find((one) => key && one.dataset.key === key) ?? element("title")).focus();
+    const instead = takesFocus ? place : element("title");
+    (keyed.find((one) => key && one.dataset.key === key) ?? instead).focus();
   };
 }
 
@@ -654,6 +666,7 @@ function addSettings(place, system, [settings, chosen, backends], terminals, pat
   const secrets = addChosenSecrets(place, path, mine, chosen);
   const setUp = addSetUpSettings(place, path, mine);
   const parts = { system };
+  const showSnapshots = addSnapshots(place, path, parts);
   const showWays = addWays(place, path, parts, mine);
   let terminal;
   const show = (now) => {
@@ -663,6 +676,7 @@ function addSettings(place, system, [settings, chosen, backends], terminals, pat
     const latest = now.setup.last?.terminal ?? null;
     if (terminal !== undefined && latest !== terminal) card.listAgain();
     terminal = latest;
+    showSnapshots();
     showWays();
     setUp.show(now);
   };
@@ -882,12 +896,178 @@ function addSetUpSettings(place, path, mine) {
 }
 
 // Why nothing else can be begun with a system now, or nothing.
-function whyNotNow({ state, step }) {
+function whyNotNow({ state, step, doing }) {
   if (state === "creating") return "Possible once it is created.";
   if (state === "deleting") return "It is being deleted.";
   // One that is starting without a step only has to connect.
-  const isOther = (step !== null && step !== "set_up") || ["stopping", "rebuilding"].includes(state);
+  const isWaiting = ["stopping", "rebuilding", "restoring"].includes(state) || OF_SNAPSHOTS.has(doing?.kind);
+  const isOther = isWaiting || (step !== null && step !== "set_up");
   return isOther ? "Possible once what is being done with it has ended." : "";
+}
+
+// Snapshots
+
+const OF_SNAPSHOTS = new Set(["snapshot", "restore", "drop_snapshot"]);
+// What the service takes.
+const LONGEST_LABEL = 60;
+const NO_BACKUP =
+  "A snapshot is a bookmark on the same disk, not a copy. It helps if something in the system goes wrong. If the disk or the server breaks, or the system is deleted, the snapshot is lost with it. Push or copy elsewhere what you cannot lose.";
+// The locks that a snapshot leaves if it is cut off.
+const LEFT_LOCKS = new Set(["rollback", "snapshot", "snapshot-delete"]);
+
+const snapshotsOf = ({ snapshots }) => snapshots?.snapshots ?? [];
+const nameOfSnapshot = ({ label, created_at }) => (label === null ? `the snapshot of ${moment(created_at)}` : `“${label}”`);
+
+// Why no other can be taken, besides what is being done with the system.
+function whyNoMore({ snapshots }) {
+  const { max, snapshots: all } = snapshots;
+  if (max === 0) {
+    return "An administrator has set that your systems have no snapshots. What is here stays until you delete it.";
+  }
+  if (all.length < max) return "";
+  if (all.length === max) return `It has ${max} of ${max} snapshots. Delete one to take another.`;
+  return `It has ${all.length} snapshots, and may have ${max}. Delete some to take another.`;
+}
+
+// `parts.system` is as it was seen last. Returns what shows them as they are.
+function addSnapshots(place, path, parts) {
+  const part = addPart(place, "Snapshots", "Go back to how the system was, with all its files, for example after a change that broke it.");
+  added(part, "p", NO_BACKUP);
+  const form = added(part, "form", "", "fields");
+  const label = addField(form, "Name (optional)", "input", "Only you see it.");
+  label.maxLength = LONGEST_LABEL;
+  label.autocomplete = "off";
+  const compareWith = watch(form, () => label.value);
+  const why = added(form, "p", "", "why");
+  const take = added(form, "button", "Take a snapshot");
+  const problem = addProblem(form);
+  let isAsking = false;
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    if (isTooSoon(take)) return;
+    isAsking = true;
+    const send = () => changeAndLook("POST", `${path}/snapshots`, { label: label.value });
+    const isDone = await once(take, "Asking", problem, "No snapshot was taken", send);
+    isAsking = false;
+    if (isDone) {
+      label.value = "";
+      compareWith();
+    }
+    // It may not be used again yet.
+    show();
+  });
+  // The state of the system stays the same, so this is said here.
+  const doing = added(part, "p", "", "done");
+  doing.role = "status";
+  const failed = added(part, "p", "", "problem");
+
+  const row = (rows, one, age, canChange, isBetween) => {
+    const about = added(rows, "li", "", "row");
+    const words = added(about, "div", "");
+    added(words, "span", one.label ?? "No name", "title");
+    words.append(" ");
+    added(words, "span", `${moment(one.created_at)}, ${age}.`, "seen");
+    const isReady = one.state === "ready";
+    const remark = {
+      taking: "It is being taken.",
+      ready: one.is_newest ? "" : "Delete the newer ones first to go back to this one.",
+      broken: "This one is not complete, and can only be deleted.",
+    }[one.state];
+    if (remark) added(words, "p", remark, "why");
+    const actions = added(about, "div", "", "actions");
+    const add = (text, name, className, key, onClick) => {
+      addKeyed(actions, text, className, `${key}:${one.id}`, onClick).ariaLabel = `${name} ${nameOfSnapshot(one)}`;
+    };
+    if (canChange && isReady && one.is_newest) add("Go back", "Go back to", "", "restore", () => askToGoBack(path, parts, one));
+    // It may be the one that is needed.
+    if (canChange && !isBetween && one.state !== "taking") add("Delete", "Delete", "", "drop", () => askToDrop(path, one));
+  };
+  const showList = addArea(
+    part,
+    (list, all, ages, ...may) => {
+      list.className = "rows";
+      list.role = "group";
+      list.ariaLabel = "Snapshots of this system";
+      if (all.length === 0) added(list, "p", "There are none.", "none");
+      const rows = added(list, "ul", "", "rows");
+      all.forEach((one, at) => row(rows, one, ages[at], ...may));
+    },
+    true,
+  );
+
+  const show = () => {
+    const { system } = parts;
+    const { size, state, is_lost, is_between, snapshots, error, error_of } = system;
+    const all = snapshotsOf(system);
+    // One that somebody enrolled by hand has no machine that is the service's, and one that
+    // was never ready nothing worth keeping.
+    const wasReady = state !== "creating" && (state !== "failed" || is_lost || is_between);
+    const isThere = Boolean(size && snapshots) && wasReady && state !== "deleting";
+    part.parentElement.hidden = !isThere || (snapshots.max === 0 && all.length === 0);
+    if (part.parentElement.hidden) return;
+    const notNow = whyNotNow(system);
+    const whyNot = notNow || whyNoMore(system);
+    form.hidden = is_between;
+    setText(why, whyNot);
+    // One that is disabled would lose the focus.
+    if (!isAsking) take.ariaDisabled = whyNot ? "true" : null;
+    const said = { snapshot: "Taking a snapshot.", drop_snapshot: "Deleting a snapshot." };
+    setText(doing, said[system.doing?.kind] ?? "");
+    setText(failed, error && OF_SNAPSHOTS.has(error_of) ? sentence(error) : "");
+    showList(all, all.map((one) => ageOf(one.created_at)), notNow === "", Boolean(is_between));
+  };
+  return show;
+}
+
+function askToGoBack(path, parts, one) {
+  const { id, created_at } = one;
+  const { name } = parts.system;
+  confirmFirst({
+    title: `Go back to ${nameOfSnapshot(one)}?`,
+    texts: [
+      `It was taken on ${moment(created_at)}, ${ageOf(created_at)}.`,
+      "Everything that was done in the system since then is lost for good, also your files in /workspace. What you want to keep has to be pushed or copied elsewhere first.",
+      "The snapshot stays, and you can go back to it again.",
+      "The system is switched off meanwhile: all its terminals end, with what runs in them.",
+      "Updates that were installed since then are gone, also those for security: install them again. Passwords and tokens that you have deleted from files since then are there again.",
+    ],
+    action: "Go back",
+    doing: "Asking",
+    isDanger: true,
+    name,
+    run: (name) => change("POST", `${path}/snapshots/${encodeURIComponent(id)}/restore`, { name }),
+  });
+}
+
+function askToDrop(path, one) {
+  confirmFirst({
+    title: `Delete ${nameOfSnapshot(one)}?`,
+    texts: ["The system stays as it is, and you cannot go back to that moment any more."],
+    action: "Delete",
+    doing: "Deleting",
+    isDanger: true,
+    run: () => change("DELETE", `${path}/snapshots/${encodeURIComponent(one.id)}`),
+  });
+}
+
+// Before a system is deleted.
+function snapshotsAreLost(number) {
+  if (number === 0) return "";
+  return number === 1 ? "Its snapshot is destroyed too." : `Its ${number} snapshots are destroyed too.`;
+}
+
+// What an administrator has to know of a lock that Proxmox has on a VM, if there is one:
+// what it is, and what to do.
+function aboutLock(lock, vmid) {
+  if (!lock || vmid === null) return [];
+  const seen = `It was seen on ${moment(lock.at)}.`;
+  if (!LEFT_LOCKS.has(lock.name)) return [[`Proxmox is busy with VM ${vmid} (${lock.name}). ${seen}`, "Wait until it is done."]];
+  return [
+    [
+      `Proxmox still has VM ${vmid} locked (${lock.name}). ${seen} This can be right: the service cannot see tasks that others have begun.`,
+      `First look in Proxmox, at the VM under Task History and at the server's task list, whether a backup, a replication or another task of this VM still runs, and wait for it. Only if none does, unlock it on the server with qm unlock ${vmid}. Then the owner can try again.`,
+    ],
+  ];
 }
 
 // What changes a system for good: a rebuild, shutting it out, deleting it.
@@ -899,7 +1079,8 @@ function addWays(place, path, parts, mine) {
     "Gives it a new machine with the same files, for example if something in it is broken, or it was disconnected.",
     "Before it begins you are told what is kept and what is lost.",
   ]);
-  addedButton(rebuild, "Rebuild", "", () =>
+  const first = added(rebuild, "p", "", "why");
+  const renew = addedButton(rebuild, "Rebuild", "", () =>
     confirmFirst({
       title: `Rebuild ${parts.system.name}?`,
       texts: [
@@ -959,6 +1140,7 @@ function addWays(place, path, parts, mine) {
         isOurs
           ? "All its data is destroyed for good, also your files in /workspace. Nobody can bring it back. What you want to keep has to be pushed or copied elsewhere first."
           : "It is removed from this service, and its terminals close. Its machine is not touched: it goes on running, and keeps its files.",
+        snapshotsAreLost(snapshotsOf(parts.system).length),
       ].filter(Boolean),
       action: isOurs ? "Delete for good" : "Delete",
       doing: "Deleting",
@@ -972,12 +1154,16 @@ function addWays(place, path, parts, mine) {
     }),
   );
   return () => {
-    const { rebuild_warning, state, is_shut_out, is_lost } = parts.system;
+    const { rebuild_warning, state, is_shut_out, is_lost, is_between } = parts.system;
     const why = whyNotNow(parts.system);
     const focused = document.activeElement;
     // Of one that was never ready there is nothing to rebuild.
     const wasReady = state !== "failed" || is_lost;
-    rebuild.parentElement.hidden = !rebuild_warning || !wasReady || why !== "";
+    rebuild.parentElement.hidden = !rebuild_warning || !wasReady || is_between || why !== "";
+    const { length } = snapshotsOf(parts.system);
+    const [many, them] = length === 1 ? ["1 snapshot, which belongs", "it"] : [`${length} snapshots, which belong`, "them"];
+    setText(first, length > 0 ? `It has ${many} to the system disk that a rebuild replaces. Delete ${them} first.` : "");
+    renew.disabled = length > 0;
     // A new machine is let in at the end, and one that is deleted never again.
     const isPassing = ["creating", "rebuilding", "deleting"].includes(state);
     setText(back, is_shut_out && !isPassing && wasReady ? `It is shut out. ${wayBack(parts.system)}` : "");

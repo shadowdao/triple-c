@@ -24,10 +24,11 @@ const STATES = new Map([
   ["stopping", "Stopping"],
   ["stopped", "Stopped"],
   ["rebuilding", "Being rebuilt"],
+  ["restoring", "Going back"],
   ["deleting", "Being deleted"],
   ["failed", "Cannot be used"],
 ]);
-const UNDER_WAY = new Set(["creating", "starting", "stopping", "rebuilding", "deleting"]);
+const UNDER_WAY = new Set(["creating", "starting", "stopping", "rebuilding", "restoring", "deleting"]);
 
 // What the API says of a platform besides its settings. All else is sent back
 // when it is changed, also what this page does not know: the service refuses
@@ -1512,8 +1513,8 @@ function showSharedSettings() {
 // What the service says of one that it has forgotten, until the page is left.
 let forgotten = [];
 
-function noticesOf({ leftovers, unknown_disks }) {
-  const found = [];
+function noticesOf({ leftovers, unknown_disks, lock, vmid }) {
+  const found = aboutLock(lock, vmid);
   for (const { volume, since, error } of leftovers) {
     const why = error ? ` The last try failed: ${sentence(error)}` : "";
     found.push([`Since ${moment(since)} the disk ${volume} is left of a rebuild.${why}`, "The service destroys it by itself, and the system can be used meanwhile."]);
@@ -1529,7 +1530,7 @@ function noticesOf({ leftovers, unknown_disks }) {
 }
 
 function addAnySystem(place, system) {
-  const { id, name, owner, state, size, platform, vmid, address, error } = system;
+  const { id, name, owner, state, size, platform, vmid, address, error, snapshots } = system;
   const section = added(place, "section", "", "system");
   const about = added(section, "div", "", "about");
   added(about, "h2", name);
@@ -1556,10 +1557,35 @@ function addAnySystem(place, system) {
     ["Address", address ?? (size ? "From DHCP" : "Not known")],
   ]);
   if (error) added(side, "p", sentence(error), "problem");
+  if (snapshots.length > 0) added(side, "h3", `It has ${count(snapshots.length, "snapshot")}`);
+  const rows = added(side, "ul", "", "rows");
+  for (const one of snapshots) {
+    const row = added(rows, "li", "", "row");
+    const words = added(row, "div", "");
+    added(words, "span", moment(one.created_at), "title");
+    words.append(" ");
+    added(words, "span", `Taken ${ageOf(one.created_at)}.`, "seen");
+    const remove = addKeyed(row, "Delete", "", `snapshot:${one.id}`, () => deleteSnapshot(system, one, which));
+    remove.ariaLabel = `Delete the snapshot of ${moment(one.created_at)} of ${which}`;
+  }
   addAttention(side, "This needs a look", noticesOf(system));
 }
 
 const adminPathOf = ({ id }) => `/api/admin/systems/${encodeURIComponent(id)}`;
+
+function deleteSnapshot(system, { id, created_at }, which) {
+  confirmFirst({
+    title: `Delete a snapshot of ${which}?`,
+    texts: [
+      `It was taken on ${moment(created_at)}, ${ageOf(created_at)}. Its owner cannot go back to it any more.`,
+      "The system stays as it is, and the room that the snapshot takes on the storage is free again.",
+    ],
+    action: "Delete",
+    doing: "Deleting",
+    isDanger: true,
+    run: () => changeAsAdmin("DELETE", `${adminPathOf(system)}/snapshots/${encodeURIComponent(id)}`),
+  });
+}
 
 function stopSystem(system, which) {
   confirmFirst({
@@ -1577,6 +1603,7 @@ function deleteSystem(system, which) {
     texts: system.size
       ? [
           "Its VM is destroyed with both disks, at once and for good, also the owner's files. Nobody can bring them back, unless Proxmox has a backup.",
+          snapshotsAreLost(system.snapshots.length),
           system.state === "failed" && "If its VM is only missing, bring it back from a backup with the same VMID instead.",
         ].filter(Boolean)
       : ["It is removed from this service. The service did not make its machine: that goes on running, and keeps its files."],
@@ -1621,13 +1648,14 @@ function showAllSystems() {
   forgotten = [];
   const draw = (place) => {
     const showForgotten = addArea(place, (area, found) => addAttention(area, "Forgotten: a VM may be left", found));
+    // With the ages, which change while nothing else does.
     const show = addArea(place, (area, systems) => {
       if (systems.length === 0) added(area, "p", "Nobody has a system.", "gone");
       for (const system of systems) addAnySystem(area, system);
     });
     return ([systems]) => {
       showForgotten(forgotten);
-      show(systems);
+      show(systems, systems.map(({ snapshots }) => snapshots.map(({ created_at }) => ageOf(created_at))));
     };
   };
   const isBusy = ([systems]) => systems.some(({ state }) => UNDER_WAY.has(state));

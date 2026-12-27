@@ -423,6 +423,27 @@ const openNote = async (page, title) => {
   await isAt(page, title);
 };
 
+// Snapshots.
+const snapshot = (label, minutes, state = "ready") => ({
+  id: crypto.randomUUID(),
+  label,
+  state,
+  created_at: new Date(Date.now() - minutes * 60_000 - 1000).toISOString(),
+});
+// From now on the service says that the system has these, the newest first.
+const snapshotsAre = (way, id, all, max = 2, more = {}) => {
+  const snapshots = all.map((one, at) => ({ ...one, is_newest: at === 0 }));
+  way.meddle = ({ method, path }) =>
+    method === "GET" && path === `/api/systems/${id}`
+      ? (body) => JSON.stringify({ ...JSON.parse(body), snapshots: { max, snapshots }, ...more })
+      : undefined;
+};
+const undefinedBut = (isIt, answer) => (asked) => (isIt(asked) ? answer : undefined);
+const hasFocusOnList = (page) =>
+  until("the focus is on the list of snapshots", () =>
+    page.evaluate(() => document.activeElement.ariaLabel === "Snapshots of this system"),
+  );
+
 // Stands in for the push service of the browser's maker, which no test may ask.
 // What a browser has is kept as the browser would, for all tabs.
 const withPushService = async (context, permission = "granted") => {
@@ -1916,6 +1937,434 @@ const TESTS = {
     await button(dialog(page), "Rebuild").click();
     await sees(page, "still has the machine from before: Nothing was changed: the machine has a snapshot");
     await isIn(page, "Running");
+  },
+
+  async a_snapshot_from_the_first_click_to_going_back({ open, way, api }) {
+    const [{ id }] = await api("GET", "/api/systems");
+    const page = await open(settingsOf(id));
+    const part = partOf(page, "Snapshots");
+    await reads(part, "There are none.");
+    await field(part, "Name (optional)").fill("before the move");
+    await button(part, "Take a snapshot").click();
+    // It can be used meanwhile, and says what is done.
+    await until("it says so", async () => /^Taking a snapshot\. It began less than a minute ago/.test(await page.locator(".step").first().textContent()));
+    check((await state(page)) === "Running", "it does not run meanwhile");
+    await reads(part, "before the move");
+    await reads(part, "It is being taken.");
+    for (const name of ["Stop", "Rebuild", "Delete this system"]) {
+      check(!(await button(page, name).isVisible()), `${name} can be pressed meanwhile`);
+    }
+    await reads(part, "less than an hour ago");
+    check((await field(part, "Name (optional)").inputValue()) === "", "the name is still there");
+    // Proxmox has waited for this: see browser.rs.
+    await api("POST", "/api/secrets", { scope: "user", name: "Go on", value: { env: { variable: "GO_ON", value: "x" } } });
+    const [{ body }] = way.asked.filter(({ method, path }) => method === "POST" && path.endsWith("/snapshots"));
+    check(body === JSON.stringify({ label: "before the move" }), body);
+
+    // What is lost and what comes back, before anything is.
+    const back = "Go back to “before the move”";
+    await button(part, back).click();
+    const question = dialog(page);
+    for (const text of [
+      "It was taken on",
+      "less than an hour ago",
+      "is lost for good, also your files in /workspace",
+      "The snapshot stays",
+      "all its terminals end",
+      "Updates that were installed since then are gone",
+      "Passwords and tokens that you have deleted from files since then are there again.",
+    ]) {
+      await reads(question, text);
+    }
+    const restore = (one) => one.method === "POST" && one.path.endsWith("/restore");
+    await question.getByRole("textbox").fill("bo");
+    await button(question, "Go back").click();
+    await sees(page, "That is not its name.");
+    check(!way.asked.some(restore), "it was sent without the name");
+    await question.getByRole("textbox").fill("box");
+    await button(question, "Go back").click();
+    await isIn(page, "Going back");
+    await until("its step is there", async () => /^(Step [1-5] of 5: |Waiting for its turn)/.test(await page.locator(".step").first().textContent()));
+    check(!(await button(part, back).isVisible()), "it can go back twice at once");
+    await until("it runs", async () => (await state(page)) === "Running", 25_000);
+    await button(part, back).waitFor();
+    check(way.asked.filter(restore).length === 1, "it was sent twice");
+    const { error } = await api("GET", `/api/systems/${id}`);
+    check(error === null, error);
+  },
+
+  async the_page_says_what_a_snapshot_is_not({ open, create }) {
+    const page = await open(settingsOf(await create("box")));
+    const said =
+      "A snapshot is a bookmark on the same disk, not a copy. It helps if something in the system goes wrong. If the disk or the server breaks, or the system is deleted, the snapshot is lost with it. Push or copy elsewhere what you cannot lose.";
+    await sees(page, said);
+    // Beside the button, and above what a rebuild does.
+    const titles = await page.locator(".part h2").allTextContents();
+    check(titles.indexOf("Snapshots") + 1 === titles.indexOf("Rebuild"), String(titles));
+  },
+
+  async only_the_newest_can_be_gone_back_to({ open, way, create }) {
+    const id = await create("box");
+    snapshotsAre(way, id, [snapshot("new", 60), snapshot("old", 26 * 60), snapshot("older", 72 * 60)]);
+    const page = await open(settingsOf(id));
+    const part = partOf(page, "Snapshots");
+    await button(part, "Go back to “new”").waitFor();
+    check((await part.getByRole("button", { name: /^Go back/ }).count()) === 1, "another one can be gone back to");
+    const rows = part.locator(".row");
+    check((await rows.count()) === 3, "not all are there");
+    await reads(rows.nth(0), "1 hour ago");
+    check(!(await rows.nth(0).innerText()).includes("newer"), "the newest has newer ones");
+    for (const [at, age] of [
+      [1, "26 hours ago"],
+      [2, "3 days ago"],
+    ]) {
+      await reads(rows.nth(at), age);
+      await reads(rows.nth(at), "Delete the newer ones first to go back to this one.");
+      await rows.nth(at).getByRole("button", { name: /^Delete “old/ }).waitFor();
+    }
+  },
+
+  async at_the_limit_the_page_says_so({ open, way, create, api }) {
+    const id = await create("box");
+    const path = `/api/systems/${id}`;
+    snapshotsAre(way, id, [snapshot("a", 1), snapshot("b", 2)]);
+    const page = await open(settingsOf(id));
+    const part = partOf(page, "Snapshots");
+    const take = button(part, "Take a snapshot");
+    await reads(part, "It has 2 of 2 snapshots. Delete one to take another.");
+    await take.click({ force: true });
+    await field(part, "Name (optional)").press("Enter");
+    await pause(300);
+    check(count(way, "POST", `${path}/snapshots`) === 0, "one more was asked for");
+    // Also if it was changed to fewer than there are.
+    const look = () => setHidden(page, false);
+    snapshotsAre(way, id, [snapshot("a", 1), snapshot("b", 2)], 1);
+    await look();
+    await reads(part, "It has 2 snapshots, and may have 1. Delete some to take another.");
+    snapshotsAre(way, id, [snapshot("a", 1)], 0);
+    await look();
+    await reads(part, "An administrator has set that your systems have no snapshots. What is here stays until you delete it.");
+    await button(part, "Go back to “a”").waitFor();
+    await button(part, "Delete “a”").waitFor();
+    snapshotsAre(way, id, [], 0);
+    await look();
+    await until("it is not shown", async () => !(await part.isVisible()));
+    // One that was enrolled by hand has nothing to take one of.
+    snapshotsAre(way, id, [], 2, { size: null });
+    await look();
+    await sees(page, "The machine was not made by the service").catch(() => {});
+    check(!(await part.isVisible()), "one that was enrolled by hand has snapshots");
+    snapshotsAre(way, id, [], 2);
+    await look();
+    await until("it can be taken", async () => (await take.isVisible()) && (await take.getAttribute("aria-disabled")) !== "true");
+    // The service has the last word, and it is said here.
+    way.meddle = undefinedBut(({ method, path: asked }) => method === "POST" && asked === `${path}/snapshots`, {
+      status: 409,
+      body: { error: "The service is still tidying up after the rebuild. Try again in a few minutes." },
+    });
+    await field(part, "Name (optional)").fill("again");
+    await take.click();
+    await reads(part, "No snapshot was taken: The service is still tidying up after the rebuild. Try again in a few minutes.");
+    check(!(await part.innerText()).includes("minutes.."), "it ends twice");
+    check((await field(part, "Name (optional)").inputValue()) === "again", "what was typed is lost");
+    check((await api("GET", path)).snapshots.snapshots.length === 0, "it was taken");
+  },
+
+  async a_broken_one_can_only_be_deleted({ open, way, create }) {
+    const id = await create("box");
+    snapshotsAre(way, id, [snapshot("cut", 1, "broken"), snapshot("good", 2)]);
+    const page = await open(settingsOf(id));
+    const part = partOf(page, "Snapshots");
+    await reads(part.locator(".row").first(), "This one is not complete, and can only be deleted.");
+    await button(part, "Delete “cut”").waitFor();
+    check((await part.getByRole("button", { name: /^Go back/ }).count()) === 0, "it can be gone back to");
+    await reads(part.locator(".row").nth(1), "Delete the newer ones first to go back to this one.");
+  },
+
+  // Its machine is unlocked already.
+  async after_a_cut_it_can_go_back_again({ open, way, api }) {
+    const [{ id }] = await api("GET", "/api/systems");
+    const list = await open();
+    await isIn(list, "Cannot be used");
+    await sees(list, "Going back was cut off, so the system is not started: its disks may be of two different moments.");
+    await sees(list, "What you can do is in its settings.");
+    check(!(await list.getByText("never became ready").isVisible()), "nothing of the user's is said to be on it");
+    await list.close();
+
+    const page = await open(settingsOf(id));
+    const part = partOf(page, "Snapshots");
+    const back = part.getByRole("button", { name: /^Go back to the snapshot of / });
+    await back.waitFor();
+    await button(page, "Delete this system").waitFor();
+    for (const name of ["Start", "Stop", "Rebuild", "Take a snapshot"]) {
+      check(!(await button(page, name).isVisible()), `${name} can be pressed`);
+    }
+    check((await part.getByRole("button", { name: /^Delete/ }).count()) === 0, "the one that is needed can be deleted");
+    await isRead(page);
+    await back.click();
+    await dialog(page).getByRole("textbox").fill("box");
+    await button(dialog(page), "Go back").click();
+    await isIn(page, "Going back");
+    await until("it is as before", async () => ["Stopped", "Running"].includes(await state(page)), 25_000);
+    await button(part, "Take a snapshot").waitFor();
+    check(!(await page.getByText("was cut off").first().isVisible()), "it is still said to be cut off");
+    const { is_between } = await api("GET", `/api/systems/${id}`);
+    check(!is_between, "it is between two moments");
+    check(changes(way).length === 1, String(changes(way)));
+  },
+
+  async loading_anew_in_the_middle_shows_the_step({ open, way, create }) {
+    const id = await create("box");
+    const since = new Date(Date.now() - 12.5 * 60_000).toISOString();
+    const goes = (step, more = {}) =>
+      snapshotsAre(way, id, [snapshot("a", 60)], 2, { state: "restoring", step, doing: { kind: "restore", since }, ...more });
+    goes("off");
+    const page = await open(settingsOf(id));
+    const step = page.locator(".step").first();
+    const bar = page.getByRole("progressbar");
+    const stepIs = (wanted) => until(`the step is "${wanted}"`, async () => (await step.textContent()) === wanted);
+    for (const [at, name, words] of [
+      [2, "off", "Switching it off"],
+      [1, "prepare", "Checking the snapshot"],
+      [3, "roll_back", "Going back"],
+      [4, "check", "Checking the machine"],
+    ]) {
+      goes(name);
+      await page.reload();
+      await stepIs(`Step ${at} of 5: ${words}.`);
+      await isIn(page, "Going back");
+      check((await bar.evaluate((one) => [one.value, one.max].join())) === `${at - 1},5`, `${name} is shown as another`);
+      // Since when, if it hangs.
+      await sees(page, "It began 12 min ago, and goes on if you close this page.");
+    }
+    goes("start", { state: "starting" });
+    await setHidden(page, false);
+    await stepIs("Step 5 of 5: Starting it.");
+    await isIn(page, "Starting");
+    // It did not work, and is not a rebuild.
+    goes("restart", { error: "Nothing was changed: Proxmox refused; the reason is in the service's log." });
+    await setHidden(page, false);
+    await stepIs("This did not work. If its disks are in order, it is started again.");
+    await sees(page, "Nothing was changed: Proxmox refused; the reason is in the service's log.");
+    check(!(await page.getByText("rebuild did not work").isVisible()), "it speaks of a rebuild");
+    check(!(await bar.isVisible()), "it seems to go forward");
+    // Nobody has begun it yet.
+    goes(null);
+    await page.reload();
+    await stepIs("Waiting for its turn.");
+    check(!(await button(page, "Delete this system").isVisible()), "it can be deleted meanwhile");
+
+    const old = new Date(Date.now() - 3 * 3600_000);
+    for (const [kind, words] of [
+      ["snapshot", "Taking a snapshot"],
+      ["drop_snapshot", "Deleting a snapshot"],
+    ]) {
+      // Whatever else it does.
+      for (const now of ["running", "stopped"]) {
+        snapshotsAre(way, id, [snapshot("a", 60)], 2, { state: now, step: "prepare", doing: { kind, since: old.toISOString() } });
+        await page.reload();
+        await until(words, async () => (await step.textContent()).startsWith(`${words}. It began on `));
+        check(!(await bar.isVisible()), "it has a bar with nothing to show");
+        for (const name of ["Start", "Stop"]) check(!(await button(page, name).isVisible()), `${name} can be pressed`);
+      }
+    }
+  },
+
+  async an_error_stays_until_the_next_try({ open, api }) {
+    const [{ id }] = await api("GET", "/api/systems");
+    const page = await open(settingsOf(id));
+    const part = partOf(page, "Snapshots");
+    const said = "There is too little room left on the platform's storage to take a snapshot. Ask an administrator.";
+    await button(part, "Take a snapshot").click();
+    // Above, and where somebody has clicked.
+    await reads(part, said);
+    await sees(page, said);
+    check(!(await page.getByText("The last thing done").isVisible()), "it says twice that it failed");
+    await page.reload();
+    await reads(part, said);
+    await isIn(page, "Running");
+    await api("PUT", `/api/systems/${id}/setup`, { repos: [], script: null, version: (await api("GET", `/api/systems/${id}/setup`)).version });
+    await button(page, "Stop").click();
+    await button(dialog(page), "Stop it").click();
+    await isIn(page, "Stopped");
+    await until("it is not said any more", async () => !(await page.getByText(said).first().isVisible()));
+  },
+
+  async the_name_of_a_snapshot_is_only_text({ open, api }) {
+    const [{ id }] = await api("GET", "/api/systems");
+    const label = "<img src=x onerror=document.title='owned'>";
+    const page = await open(settingsOf(id));
+    const part = partOf(page, "Snapshots");
+    await field(part, "Name (optional)").fill(label);
+    check((await field(part, "Name (optional)").getAttribute("maxlength")) === "60", "it takes more than the service");
+    await button(part, "Take a snapshot").click();
+    for (const what of ["Go back to", "Delete"]) {
+      await button(part, `${what} “${label}”`).click();
+      await reads(dialog(page), `${what} “${label}”?`);
+      await button(dialog(page), "Cancel").click();
+    }
+    check((await page.locator("img[src=x]").count()) === 0, "it became a part of the page");
+    check((await page.title()) !== "owned", "it was run");
+  },
+
+  async snapshots_need_no_mouse_and_fit_a_small_screen({ open, api }) {
+    const [{ id }] = await api("GET", "/api/systems");
+    const page = await open(settingsOf(id));
+    const part = partOf(page, "Snapshots");
+    await field(part, "Name (optional)").focus();
+    await page.keyboard.type("a".repeat(60));
+    await isRead(page);
+    await page.keyboard.press("Enter");
+    const back = part.getByRole("button", { name: /^Go back/ });
+    await back.waitFor();
+    // What a screen reader would say of all this.
+    await page.evaluate(() => {
+      globalThis.heard = [];
+      const note = (records) => {
+        for (const { target } of records) {
+          const place = (target.closest ? target : target.parentElement)?.closest("[role=status], [aria-live=polite]");
+          if (place?.textContent) globalThis.heard.push(place.textContent);
+        }
+      };
+      new MutationObserver(note).observe(document.body, { subtree: true, childList: true, characterData: true });
+    });
+    for (const colorScheme of ["light", "dark"]) {
+      await page.emulateMedia({ colorScheme });
+      await isWithin(page, "the settings");
+      await page.setViewportSize({ width: 320, height: 900 });
+      await fitsIn(page, 320);
+    }
+    await back.focus();
+    await isRead(page);
+    await page.keyboard.press("Enter");
+    await dialog(page).waitFor();
+    await isWithin(page, "the question", "dialog");
+    await page.keyboard.type("box");
+    await isRead(page);
+    await page.keyboard.press("Enter");
+    await isIn(page, "Going back");
+    await dialog(page).waitFor({ state: "detached" });
+    // The button is gone, and the list is where somebody was.
+    await hasFocusOnList(page);
+    await until("it runs", async () => (await state(page)) === "Running", 25_000);
+    const heard = await page.evaluate(() => globalThis.heard.filter((text) => /^(Going back|Starting|Running)$/.test(text)));
+    check(String(heard) === "Going back,Starting,Running" || String(heard) === "Going back,Running", String(heard));
+
+    await part.getByRole("button", { name: /^Delete/ }).focus();
+    await isRead(page);
+    await page.keyboard.press("Enter");
+    // Cancel has the focus.
+    await hasFocus(page, "Cancel");
+    await page.keyboard.press("Tab");
+    await page.keyboard.press("Shift+Tab");
+    await page.keyboard.press("Shift+Tab");
+    await hasFocus(page, "Delete");
+    await isRead(page);
+    await page.keyboard.press("Enter");
+    await dialog(page).waitFor({ state: "detached" });
+    await hasFocusOnList(page);
+    await reads(part, "There are none.");
+    await hasFocusOnList(page);
+    const deleting = await page.evaluate(() => globalThis.heard.filter((text) => text === "Deleting a snapshot."));
+    check(deleting.length <= 1, `it is said ${deleting.length} times`);
+  },
+
+  async a_system_with_snapshots_says_what_becomes_of_them({ open, way, create }) {
+    const id = await create("box");
+    const page = await open(settingsOf(id));
+    const rebuild = partOf(page, "Rebuild");
+    const remove = async (text) => {
+      await button(page, "Delete this system").click();
+      if (text) await reads(dialog(page), text);
+      check((await dialog(page).innerText()).includes("destroyed too") === Boolean(text), "it says something else of them");
+      await button(dialog(page), "Cancel").click();
+    };
+    check(await button(rebuild, "Rebuild").isEnabled(), "it cannot be rebuilt");
+    await remove(null);
+    for (const [many, first, lost] of [
+      [1, "It has 1 snapshot, which belongs to the system disk that a rebuild replaces. Delete it first.", "Its snapshot is destroyed too."],
+      [2, "It has 2 snapshots, which belong to the system disk that a rebuild replaces. Delete them first.", "Its 2 snapshots are destroyed too."],
+    ]) {
+      snapshotsAre(way, id, [snapshot("a", 1), snapshot("b", 2)].slice(0, many));
+      await setHidden(page, false);
+      await reads(rebuild, first);
+      check(await button(rebuild, "Rebuild").isDisabled(), "it can be rebuilt");
+      await remove(lost);
+    }
+    way.meddle = () => undefined;
+    await setHidden(page, false);
+    await until("it can be rebuilt again", () => button(rebuild, "Rebuild").isEnabled());
+    check(!(await rebuild.innerText()).includes("snapshot"), "it still speaks of them");
+  },
+
+  async an_admin_sees_snapshots_and_deletes_them(world) {
+    const { way, api } = world;
+    const [{ id }] = await api("GET", "/api/systems");
+    await api("POST", `/api/systems/${id}/snapshots`, { label: "only for Ann" });
+    await until("it is there", async () => (await api("GET", `/api/systems/${id}`)).snapshots.snapshots[0].state === "ready");
+    const page = await openAsAdmin(world, "#all-systems");
+    await isIn(page, "Running");
+    const remove = page.getByRole("button", { name: /^Delete the snapshot of .* of box of ann@example.com$/ });
+    await remove.waitFor();
+    await sees(page, "less than an hour ago");
+    check((await page.getByRole("button", { name: /^(Go back|Take)/ }).count()) === 0, "an admin can do more than delete");
+    check(!(await page.content()).includes("only for Ann"), "an admin sees what it is called");
+    check(!(await page.content()).includes("qm unlock"), "it speaks of a lock that there is not");
+    for (const width of [320, 1280]) {
+      await page.setViewportSize({ width, height: 900 });
+      await fitsIn(page, width);
+    }
+    await button(page, "Delete box of ann@example.com").click();
+    await reads(dialog(page), "Its snapshot is destroyed too.");
+    await button(dialog(page), "Cancel").click();
+    await isRead(page);
+    await remove.click();
+    await reads(dialog(page), "Its owner cannot go back to it any more.");
+    check(!changes(way).some((one) => one.startsWith("DELETE")), "it was deleted without a question");
+    await button(dialog(page), "Delete").click();
+    await until("it is gone", async () => (await api("GET", "/api/admin/systems"))[0].snapshots.length === 0);
+    await button(page, "Refresh").click();
+    await until("it is not shown", async () => (await remove.count()) === 0);
+  },
+
+  async an_admin_is_told_of_a_lock_that_was_left(world) {
+    const { open, way, create } = world;
+    await create("box");
+    const lockIs = (lock) => {
+      way.meddle = ({ method, path }) =>
+        method === "GET" && path === "/api/admin/systems"
+          ? (body) => JSON.stringify(JSON.parse(body).map((one) => ({ ...one, lock })))
+          : undefined;
+    };
+    const page = await openAsAdmin(world, "#all-systems");
+    await isIn(page, "Running");
+    const notice = page.locator(".attention");
+    check((await notice.count()) === 0, "there is something to look at");
+    for (const name of ["rollback", "snapshot", "snapshot-delete"]) {
+      lockIs({ name, at: "2026-01-02T03:04:05Z" });
+      await button(page, "Refresh").click();
+      await reads(notice, `Proxmox still has VM 8200 locked (${name}). It was seen on`);
+      const text = (await notice.innerText()).replaceAll(/\s+/g, " ");
+      check(text.includes("2026"), "it does not say when it was seen");
+      const [look, unlock] = ["First look in Proxmox", "qm unlock 8200"].map((one) => text.indexOf(one));
+      check(look > 0 && look < unlock, text);
+      check(text.includes("This can be right: the service cannot see tasks that others have begun."), text);
+      check(text.includes("Only if none does, unlock it"), text);
+    }
+    // Something else is at work, and nothing was left.
+    lockIs({ name: "backup", at: "2026-01-02T03:04:05Z" });
+    await button(page, "Refresh").click();
+    await reads(notice, "Proxmox is busy with VM 8200 (backup)");
+    check(!(await page.content()).includes("qm unlock"), "it says how to unlock it");
+    lockIs(null);
+    await button(page, "Refresh").click();
+    await until("nothing is left of it", async () => (await notice.count()) === 0);
+
+    // The same above the systems of an admin.
+    lockIs({ name: "rollback", at: "2026-01-02T03:04:05Z" });
+    const list = await open();
+    await reads(list.locator(".attention"), "box (ann@example.com): Proxmox still has VM 8200 locked (rollback).");
+    await reads(list.locator(".attention"), "qm unlock 8200");
   },
 
   async an_admin_is_told_what_needs_a_look({ open, way, create }) {
