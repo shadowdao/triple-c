@@ -391,7 +391,8 @@ class Test(unittest.TestCase):
         self.assertFalse((self.directory / "compose.release.yml").exists())
         self.is_whole("1.0.0")
         self.offer("1.1.0")
-        self.assertEqual(self.run_it("first")["result"], "updated")
+        # The forge has shown a higher one before, and a person says that this is right.
+        self.assertEqual(self.run_it("first", "--old")["result"], "updated")
         self.is_whole("1.1.0")
 
     # No answer
