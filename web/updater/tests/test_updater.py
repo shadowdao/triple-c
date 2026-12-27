@@ -24,9 +24,9 @@ OLD = kit.NAME + "@sha256:" + "0" * 64
 ALWAYS = {"days": 127, "starts": "00:00:00", "minutes": 720, "zone": "UTC"}
 
 
-class Test(unittest.TestCase):
+class Test(kit.Case):
     def setUp(self):
-        self.enterContext(contextlib.chdir("/"))
+        self.enterContext(kit.chdir("/"))
         self.directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.updater = kit.load(self.directory)
         self.forge = kit.Forge()
@@ -696,7 +696,7 @@ class Test(unittest.TestCase):
         self.assertEqual(module.tell(["sleep", "60"], 0.1)[0], None)
 
     def test_the_files_for_systemd_are_good(self):
-        self.enterContext(contextlib.chdir(self.directory))
+        self.enterContext(kit.chdir(self.directory))
         for name in ("service", "timer"):
             text = (kit.HERE.parent / f"triple-c-web-updater.{name}").read_text()
             Path(f"triple-c-web-updater.{name}").write_text(text.replace("/usr/local/sbin/triple-c-web-updater", "/bin/true"))
@@ -711,7 +711,7 @@ class Test(unittest.TestCase):
         self.assertEqual(len(self.updater.read_config()["key"]), 1)
 
 
-class FullDisk(unittest.TestCase):
+class FullDisk(kit.Case):
     """The real steps, with commands that do nothing but write what they would write, on a disk
     that is counted here: `room` is what is left of it."""
 

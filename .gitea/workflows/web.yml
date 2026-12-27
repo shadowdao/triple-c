@@ -42,97 +42,57 @@ env:
   CARGO_PROFILE_DEV_DEBUG: "0"
   CARGO_PROFILE_DEV_STRIP: debuginfo
 
+# One after the other the tests of the service take an hour and a half on a slow runner, and
+# most of that is waiting. So several runners share them.
 jobs:
-  test:
+  server:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Install what the tests need
+        run: web/ci/rust.sh
+
+      - name: Start PostgreSQL
+        run: web/ci/postgres.sh "tcw-ci-pg-${{ gitea.run_id }}-server${{ matrix.part }}"
+
+      - name: Test
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          df -h .
+          web/ci/server-tests.sh "${{ matrix.part }}" 3
+          du -sh web/server/target
+          df -h .
+
+      - name: Remove PostgreSQL
+        if: always()
+        run: |
+          if [ -n "$PG_NAME" ]; then
+            docker rm -f -v "$PG_NAME"
+          fi
+
+  # What people see, in browsers.
+  page:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
-      - name: Install system dependencies
-        run: |
-          sudo env NEEDRESTART_SUSPEND=1 NEEDRESTART_MODE=l DEBIAN_FRONTEND=noninteractive apt-get update
-          sudo env NEEDRESTART_SUSPEND=1 NEEDRESTART_MODE=l DEBIAN_FRONTEND=noninteractive apt-get install -y \
-            build-essential pkg-config curl jq python3
+      - name: Install what the tests need
+        run: web/ci/rust.sh
 
-      - name: Install Rust stable
-        run: |
-          if command -v rustup >/dev/null 2>&1; then
-            rustup update stable
-            rustup default stable
-          else
-            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable
-          fi
-          export PATH="$HOME/.cargo/bin:$PATH"
-          rustup component add rustfmt clippy
-          rustc --version
-          cargo --version
-
-      - name: Check the shared crate
-        working-directory: ./web/mux
-        run: |
-          export PATH="$HOME/.cargo/bin:$PATH"
-          cargo fmt --check
-          cargo clippy --locked --all-targets -- -D warnings
-          cargo test --locked
-
-      # The runners are shared: the name is unique to this run, no port is
-      # published, and the last step removes the container and its volume
-      # whatever happened. Some runners run a job in a container and others on
-      # the machine itself. In a container only its own network is reachable,
-      # so the database joins that; on the machine, Docker's default one is.
-      # Nothing of it is kept, so it never waits for the disk. On a runner with a
-      # busy one that took longer than the 30 s the service waits for a database.
       - name: Start PostgreSQL
-        run: |
-          PG_NAME="tcw-ci-pg-${{ gitea.run_id }}-$(od -An -N4 -tx4 /dev/urandom | tr -d ' ')"
-          echo "PG_NAME=$PG_NAME" >> "$GITHUB_ENV"
-          NETWORK=$(docker inspect --type container "$(hostname)" --format \
-            '{{range $name, $_ := .NetworkSettings.Networks}}{{println $name}}{{end}}' \
-            2>/dev/null | head -n1 || true)
-          docker run -d --name "$PG_NAME" --network "${NETWORK:-bridge}" \
-            -e POSTGRES_USER=tcw -e POSTGRES_PASSWORD=tcw -e POSTGRES_DB=tcw \
-            postgres:18-alpine -c max_connections=300 \
-            -c fsync=off -c full_page_writes=off -c synchronous_commit=off
-          # Over TCP: the temporary server that runs while the database is
-          # being initialised listens on the Unix socket only.
-          for _ in $(seq 60); do
-            docker exec "$PG_NAME" pg_isready -q -h 127.0.0.1 -U tcw && break
-            sleep 1
-          done
-          docker exec "$PG_NAME" pg_isready -h 127.0.0.1 -U tcw
-          ADDRESS=$(docker inspect "$PG_NAME" --format \
-            '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}')
-          test -n "$ADDRESS"
-          echo "TCW_TEST_DATABASE_URL=postgres://tcw:tcw@$ADDRESS:5432/tcw" >> "$GITHUB_ENV"
-
-      - name: Format
-        working-directory: ./web/server
-        run: |
-          export PATH="$HOME/.cargo/bin:$PATH"
-          cargo fmt --check
-
-      - name: Lint
-        working-directory: ./web/server
-        run: |
-          export PATH="$HOME/.cargo/bin:$PATH"
-          cargo clippy --locked --all-targets -- -D warnings
-
-      # All of it, so that one run names everything that fails, and where a test
-      # that hangs was waiting.
-      - name: Test
-        working-directory: ./web/server
-        run: |
-          export PATH="$HOME/.cargo/bin:$PATH"
-          df -h .
-          RUST_BACKTRACE=1 cargo test --locked --no-fail-fast
-          du -sh target
-          df -h .
+        run: web/ci/postgres.sh "tcw-ci-pg-${{ gitea.run_id }}-page"
 
       # In a browser. The versions are pinned in web/e2e/page, and the last step
       # removes what was fetched, whatever happened.
       - name: Test the page
-        timeout-minutes: 12
+        timeout-minutes: 40
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"
           PAGE_DIR=$(mktemp -d "${RUNNER_TEMP:-/tmp}/tcw-ci-page-XXXXXX")
@@ -145,7 +105,7 @@ jobs:
       # pinned in the script and in web/e2e/page, and the last step removes what
       # was fetched, whatever happened.
       - name: Test the browser extension
-        timeout-minutes: 12
+        timeout-minutes: 40
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"
           EXTENSION_DIR=$(mktemp -d "${RUNNER_TEMP:-/tmp}/tcw-ci-extension-XXXXXX")
@@ -153,6 +113,60 @@ jobs:
           df -h . "$EXTENSION_DIR" /usr
           web/extension/tests/run.sh "$EXTENSION_DIR"
           rm -rf "$EXTENSION_DIR"
+
+      - name: Remove the browser
+        if: always()
+        run: |
+          if [ -n "$PAGE_DIR" ]; then
+            rm -rf "$PAGE_DIR" web/e2e/page/node_modules
+          fi
+
+      - name: Remove the browsers of the extension
+        if: always()
+        run: |
+          if [ -n "$EXTENSION_DIR" ]; then
+            rm -rf "$EXTENSION_DIR" web/e2e/page/node_modules
+          fi
+
+      - name: Remove PostgreSQL
+        if: always()
+        run: |
+          if [ -n "$PG_NAME" ]; then
+            docker rm -f -v "$PG_NAME"
+          fi
+
+  # Format and lint, and the crates beside the service.
+  crates:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Install what the tests need
+        run: web/ci/rust.sh
+
+      - name: Check the shared crate
+        working-directory: ./web/mux
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo fmt --check
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked
+
+      - name: Start PostgreSQL
+        run: web/ci/postgres.sh "tcw-ci-pg-${{ gitea.run_id }}-crates"
+
+      - name: Format
+        working-directory: ./web/server
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo fmt --check
+
+      - name: Lint
+        working-directory: ./web/server
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo clippy --locked --all-targets -- -D warnings
 
       # Nothing after this uses it: the other crates build their own.
       - name: Make room
@@ -225,20 +239,6 @@ jobs:
           if [ -n "$E2E_NAME" ]; then
             docker rm -f "$E2E_NAME" || true
             docker rmi -f "$E2E_NAME" || true
-          fi
-
-      - name: Remove the browser
-        if: always()
-        run: |
-          if [ -n "$PAGE_DIR" ]; then
-            rm -rf "$PAGE_DIR" web/e2e/page/node_modules
-          fi
-
-      - name: Remove the browsers of the extension
-        if: always()
-        run: |
-          if [ -n "$EXTENSION_DIR" ]; then
-            rm -rf "$EXTENSION_DIR" web/e2e/page/node_modules
           fi
 
       - name: Remove PostgreSQL
