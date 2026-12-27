@@ -23,6 +23,11 @@ const WHY_NO_VOICES = new Map([
   ["not_reached", "It cannot be reached."],
   ["refused", "It refuses that. Its model may not be there."],
 ]);
+// Which right a good key has not.
+const WHY_KEY_LACKS = new Map([
+  ["voices", "Its key is good, but may not read voices. At ElevenLabs, set the right “Voices” of the key to “Read”."],
+  ["speech", "Its key is good, but may not speak. At ElevenLabs, give the key the right to “Text to Speech”."],
+]);
 const WHY_NOT_AT_AWS = new Map([
   ["key", "AWS does not accept the key: it was removed or turned off, or is mistyped, or the account has not turned on this region."],
   ["role", "AWS does not let it take on the role: the role has to trust the user of the key, or else the role of this service, which has to be allowed sts:AssumeRole for it."],
@@ -35,7 +40,7 @@ const WHY_NOT_AT_AWS = new Map([
 const whyNoVoices = ({ trouble, why }) =>
   trouble === "no_access"
     ? (WHY_NOT_AT_AWS.get(why) ?? "AWS refuses access. The log of this service says why.")
-    : (WHY_NO_VOICES.get(trouble) ?? "Its answer cannot be used.");
+    : (WHY_KEY_LACKS.get(why) ?? WHY_NO_VOICES.get(trouble) ?? "Its answer cannot be used.");
 
 const inDollars = (dollars) => `$${dollars.toFixed(2)}`;
 // What 1,000 characters cost. One that is gone is taken for the dearest.

@@ -1664,7 +1664,7 @@ Then it is lost who may not have answers read and what each has chosen for it. T
 [ElevenLabs](https://elevenlabs.io/) and [Amazon Polly](https://aws.amazon.com/polly/) turn text into sound for money, and **get the text for that**. Nobody uses them until an admin has done both of these on `/admin`, under **Voice**:
 
 1. **Add a voice service**: a name that people see, and for ElevenLabs a [key](https://elevenlabs.io/docs/api-reference/authentication). Make one that has only the right to
-   *Text to Speech* and to read *Voices*, and give it a quota there: that is a second wall. It is kept encrypted with `TCW_MASTER_KEY` and never shown again. What Polly needs is [below](#amazon-polly). **Test** has it say a short sentence.
+   *Text to Speech* and to read *Voices*, and give it a quota there: that is a second wall. It is kept encrypted with `TCW_MASTER_KEY` and never shown again. What Polly needs is [below](#amazon-polly). **Test** has it say a short sentence, and says which of the two rights is missing.
    In your `compose.yml`, `mem_limit` of `web` has to be `2560m`: see "Memory" under [Terminals](#terminals).
 2. **Allow voices of voice services**, for everybody or first for one group, and say how many characters each person may have spoken in a month.
 

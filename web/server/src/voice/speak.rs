@@ -83,6 +83,8 @@ pub enum Trouble {
     CutOff,
     /// The key is not good, or may not do this.
     KeyRefused,
+    /// The key is good, but was not given this right.
+    KeyLacks(Right),
     /// AWS gave no temporary credentials to ask with.
     NoAccess(Refusal),
     /// It gave some, but whoever they are made with may not do this.
@@ -109,7 +111,8 @@ impl Trouble {
     pub fn made_nothing(self) -> bool {
         match self {
             Trouble::NotReached => true,
-            Trouble::KeyRefused | Trouble::NotAllowed | Trouble::Busy => true,
+            Trouble::KeyRefused | Trouble::KeyLacks(_) => true,
+            Trouble::NotAllowed | Trouble::Busy => true,
             Trouble::NoAccess(_) | Trouble::NoRights => true,
             Trouble::Refused(status) => (400..500).contains(&status),
             Trouble::CutOff | Trouble::TooSlow | Trouble::Broken => false,
@@ -120,7 +123,7 @@ impl Trouble {
     pub fn as_str(self) -> &'static str {
         match self {
             Trouble::NotReached | Trouble::CutOff => "not_reached",
-            Trouble::KeyRefused => "key_refused",
+            Trouble::KeyRefused | Trouble::KeyLacks(_) => "key_refused",
             Trouble::NoAccess(_) | Trouble::NoRights => "no_access",
             Trouble::NotAllowed => "not_allowed",
             Trouble::Busy => "busy",
@@ -130,14 +133,23 @@ impl Trouble {
         }
     }
 
-    /// What an admin can do something about, if it has to do with AWS.
+    /// What an admin can do something about, at AWS or with the rights of a key.
     pub fn why(self) -> Option<&'static str> {
         match self {
             Trouble::NoAccess(refusal) => Some(refusal.as_str()),
             Trouble::NoRights => Some("rights"),
+            Trouble::KeyLacks(Right::Voices) => Some("voices"),
+            Trouble::KeyLacks(Right::Speech) => Some("speech"),
             _ => None,
         }
     }
+}
+
+/// What a key of ElevenLabs has to be allowed. It gives new ones few rights.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Right {
+    Voices,
+    Speech,
 }
 
 /// One of a service's voices.
@@ -343,25 +355,31 @@ impl Clients {
             .header(header::CONTENT_TYPE, "application/json")
             .header(header::ACCEPT, SOUND)
             .body(body);
-        self.ask(request, key, end).await
+        self.ask(request, key, Right::Speech, end).await
     }
 
     async fn ask(
         &self,
         request: reqwest::RequestBuilder,
         key: &str,
+        needs: Right,
         end: Instant,
     ) -> Result<reqwest::Response, Trouble> {
         let mut key = header::HeaderValue::from_str(key).map_err(|_| Trouble::KeyRefused)?;
         key.set_sensitive(true);
         let answer = self.send(request.header("xi-api-key", key), end).await?;
-        match answer.status() {
-            StatusCode::OK => Ok(answer),
-            StatusCode::UNAUTHORIZED => Err(Trouble::KeyRefused),
-            StatusCode::FORBIDDEN => Err(Trouble::NotAllowed),
-            StatusCode::PAYMENT_REQUIRED | StatusCode::TOO_MANY_REQUESTS => Err(Trouble::Busy),
-            other => Err(Trouble::Refused(other.as_u16())),
-        }
+        let refused = match answer.status() {
+            StatusCode::OK => return Ok(answer),
+            StatusCode::UNAUTHORIZED => Trouble::KeyRefused,
+            StatusCode::FORBIDDEN => Trouble::NotAllowed,
+            StatusCode::PAYMENT_REQUIRED | StatusCode::TOO_MANY_REQUESTS => Trouble::Busy,
+            other => Trouble::Refused(other.as_u16()),
+        };
+        let is_about_rights = matches!(refused, Trouble::KeyRefused | Trouble::NotAllowed);
+        Err(match is_about_rights && lacks_a_right(answer, end).await {
+            true => Trouble::KeyLacks(needs),
+            false => refused,
+        })
     }
 
     async fn send(
@@ -543,7 +561,8 @@ impl Clients {
         let mut url = address(open, "v2/voices")?;
         let query = format!("page_size={MOST_VOICES}&include_total_count=false");
         url.set_query(Some(&query));
-        let answer = self.ask(self.client.get(url), key, end).await;
+        let answer = self.ask(self.client.get(url), key, Right::Voices, end);
+        let answer = answer.await;
         // No voice was named here.
         let answer = answer.map_err(|trouble| match trouble {
             Trouble::NotAllowed => Trouble::KeyRefused,
@@ -592,6 +611,28 @@ async fn read<T: DeserializeOwned>(answer: reqwest::Response, end: Instant) -> R
         whole.extend_from_slice(&piece?);
     }
     serde_json::from_slice(&whole).map_err(|_| Trouble::Broken)
+}
+
+/// Whether that is why ElevenLabs refuses. What else it says is not kept: it can quote what
+/// it was sent.
+async fn lacks_a_right(answer: reqwest::Response, end: Instant) -> bool {
+    #[derive(Deserialize)]
+    struct Refusal {
+        detail: Detail,
+    }
+    #[derive(Deserialize)]
+    struct Detail {
+        status: Option<String>,
+        code: Option<String>,
+    }
+    let Ok(Refusal { detail }) = read(answer, end).await else {
+        return false;
+    };
+    // The first is what it says in fact, the other what its documentation has.
+    [detail.status, detail.code]
+        .iter()
+        .flatten()
+        .any(|one| ["missing_permissions", "insufficient_permissions"].contains(&one.as_str()))
 }
 
 /// Of a host that is one of ours, and nothing that somebody typed.

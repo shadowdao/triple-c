@@ -1093,6 +1093,39 @@ async fn an_admin_tries_a_service() {
     world.finish().await;
 }
 
+/// ElevenLabs makes keys with few rights, and each has to be given by hand.
+#[tokio::test]
+async fn an_admin_hears_which_right_the_key_has_not() {
+    let world = World::new().await;
+    let path = format!("{SERVICES}/{}/test", world.service);
+    let missing = r#"{"detail":{"status":"missing_permissions","message":"The API key you used is missing the permission"}}"#;
+    let newer = r#"{"detail":{"type":"authorization_error","code":"insufficient_permissions"}}"#;
+    let long = format!("{{\"detail\":\"{}\"}}", "x".repeat(3 << 20));
+    let long: &'static str = long.leak();
+    for (n, (right, status, said, why)) in [
+        ("voices_read", 401, missing, json!("voices")),
+        ("text_to_speech", 401, missing, json!("speech")),
+        ("voices_read", 403, newer, json!("voices")),
+        ("text_to_speech", 403, newer, json!("speech")),
+        // It says no more than that.
+        ("voices_read", 401, "<html>", json!(null)),
+        ("voices_read", 401, r#"{"detail":"no"}"#, json!(null)),
+        ("voices_read", 401, long, json!(null)),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        *world.eleven.lacks.lock().unwrap() = Some((right, status, said));
+        // Its voices are asked for again only once it was changed.
+        world.renamed(&format!("Office {n}")).await;
+        let tried = world.admin.send(Method::POST, &path, None).await.json();
+        let said = said.get(..60).unwrap_or(said);
+        assert_eq!(tried["trouble"], "key_refused", "{right} {status} {said}");
+        assert_eq!(tried["why"], why, "{right} {status} {said}");
+    }
+    world.finish().await;
+}
+
 /// Without the lock on the person's row each of two would see what was there before.
 #[tokio::test(flavor = "multi_thread")]
 async fn two_at_once_do_not_pass_the_limit() {

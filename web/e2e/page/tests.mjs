@@ -11785,6 +11785,12 @@ const TESTS = {
     check(sent.key === "not-a-real-key-either" && sent.region === "eu" && sent.no_logging, JSON.stringify(sent));
     await button(page, "Test Home").click();
     await reads(part, "“Home” does not work. It refuses the key, or the key has not the rights for this.");
+    for (const [why, text] of [["voices", "may not read voices. At ElevenLabs, set the right “Voices” of the key to “Read”."], ["speech", "may not speak. At ElevenLabs, give the key the right to “Text to Speech”."]]) {
+      way.meddle = ({ path }) => (path.endsWith("/test") ? { status: 200, body: { voices: null, trouble: "key_refused", why } } : undefined);
+      await button(page, "Test Home").click();
+      await reads(part, `“Home” does not work. Its key is good, but ${text}`);
+    }
+    way.meddle = () => undefined;
     await button(page, "Test Office").click();
     await reads(part, "“Office” works. It has 2 voices.");
     // Another region needs the key again, and a new name does not.
