@@ -156,7 +156,7 @@ fn changes(
     team: Uuid,
     (secret, backend): (Uuid, Uuid),
     (platform, size): (Uuid, Uuid),
-) -> [(Method, String, &'static str); 31] {
+) -> [(Method, String, &'static str); 33] {
     let blocked = |id| format!("/api/users/{id}/blocked");
     let end = |id| format!("/api/users/{id}/end-sessions");
     [
@@ -211,6 +211,12 @@ fn changes(
             GROUP_LIMITS,
         ),
         (Method::DELETE, "/api/limits/groups?group=old".into(), ""),
+        (
+            Method::PUT,
+            "/api/backend-rules?group=old".into(),
+            BACKEND_RULE,
+        ),
+        (Method::DELETE, "/api/backend-rules?group=old".into(), ""),
         // The rest is for no token.
         (
             Method::POST,
@@ -241,6 +247,8 @@ fn changes(
     ]
 }
 
+const BACKEND_RULE: &str = r#"{"name": "New", "backends": [], "own_backends": true,
+    "own_keys": true, "claude_login": true}"#;
 const SETTINGS: &str = r#"{"max_permission_mode": "plan", "settings": {"permission_mode": null,
     "instructions": null, "tui": null, "effort": null, "auto_scroll": null, "focus_view": null,
     "thinking_summaries": null, "recap": null, "prompt_caching_1h": null, "git_name": null,
@@ -317,9 +325,9 @@ async fn changes_need_authority(losses: &[(&str, StatusCode)], with_token: bool)
     for (n, &(lose, status)) in losses.iter().enumerate() {
         // Every change asks the same function: that each does shows with one loss.
         let indexes = match (with_token, n) {
-            (true, 0) => 0..25,
+            (true, 0) => 0..27,
             (true, _) => 5..6,
-            (false, _) => 0..31,
+            (false, _) => 0..33,
         };
         for index in indexes {
             let pool = common::test_db().await;
@@ -349,6 +357,13 @@ async fn changes_need_authority(losses: &[(&str, StatusCode)], with_token: bool)
                 .execute(&pool)
                 .await
                 .unwrap();
+            sqlx::query(
+                "INSERT INTO backend_rules (oidc_group, own_backends, own_keys, claude_login)
+                 VALUES ('old', false, false, false)",
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
             sqlx::query("INSERT INTO voice_rules VALUES ('old', false)")
                 .execute(&pool)
                 .await
@@ -392,6 +407,11 @@ async fn changes_need_authority(losses: &[(&str, StatusCode)], with_token: bool)
                 .await
                 .unwrap();
             assert_eq!(of_groups, [1], "{what}");
+            let rules: Vec<bool> = sqlx::query_scalar("SELECT own_keys FROM backend_rules")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+            assert_eq!(rules, [false], "{what}");
             let dictation: Vec<bool> = sqlx::query_scalar("SELECT dictation FROM voice_rules")
                 .fetch_all(&pool)
                 .await
@@ -600,6 +620,14 @@ async fn starting_stopping_and_deleting_need_authority_when_they_are_done() {
     let site = Site::new().await;
     let system = site.created("box").await;
     let row = site.row(system).await;
+    // One can be changed and switched off only if there is one.
+    sqlx::query(
+        "INSERT INTO update_windows (id, days, starts, minutes, zone)
+         VALUES (gen_random_uuid(), 127, '03:00', 120, 'UTC')",
+    )
+    .execute(site.pool())
+    .await
+    .unwrap();
     for (method, path, is_admin) in [
         (Method::POST, "systems/{id}/start", false),
         (Method::POST, "systems/{id}/stop", false),
@@ -611,6 +639,13 @@ async fn starting_stopping_and_deleting_need_authority_when_they_are_done() {
         (Method::DELETE, "systems/{id}/snapshots/{id}", false),
         (Method::POST, "systems/{id}/snapshots/{id}/restore", false),
         (Method::DELETE, "admin/systems/{id}/snapshots/{id}", true),
+        (Method::POST, "systems/{id}/update", false),
+        (Method::POST, "admin/systems/{id}/update", true),
+        (Method::PUT, "update-window", false),
+        (Method::DELETE, "update-window", false),
+        (Method::PUT, "admin/update-windows/everybody", true),
+        (Method::DELETE, "admin/update-windows/everybody", true),
+        (Method::POST, "admin/platforms/{id}/updates-go-on", true),
     ] {
         let mut losses = vec![
             ("UPDATE users SET blocked = true", StatusCode::UNAUTHORIZED),
@@ -644,10 +679,20 @@ async fn starting_stopping_and_deleting_need_authority_when_they_are_done() {
                 .execute(site.pool())
                 .await
                 .unwrap();
-            let has_name = method == Method::DELETE || path.ends_with("/forget");
+            let window =
+                json!({ "days": [1], "starts": "04:00", "minutes": 60, "zone": "Asia/Tokyo" });
+            let has_name = method == Method::DELETE && !path.contains("update-window")
+                || path.ends_with("/forget");
             let body = match has_name && !path.contains("snapshots") || path.ends_with("/restore") {
                 true => json!({ "name": "box" }).to_string(),
                 false if path.ends_with("/snapshots") => "{}".into(),
+                false if path == "admin/systems/{id}/update" => {
+                    json!({ "even_if_in_use": true }).to_string()
+                }
+                false if method == Method::PUT => match is_admin {
+                    true => json!({ "window": window, "enforced": true }).to_string(),
+                    false => window.to_string(),
+                },
                 false => String::new(),
             };
             let reply = pending.finish(body).await;
@@ -658,6 +703,12 @@ async fn starting_stopping_and_deleting_need_authority_when_they_are_done() {
         }
     }
     assert_eq!(site.row(system).await.wanted, row.wanted);
+    let windows: Vec<(String, bool)> =
+        sqlx::query_as("SELECT starts::text, enforced FROM update_windows")
+            .fetch_all(site.pool())
+            .await
+            .unwrap();
+    assert_eq!(windows, [("03:00:00".to_owned(), false)]);
     site.finish().await;
 }
 

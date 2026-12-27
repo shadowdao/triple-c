@@ -23,8 +23,10 @@ use crate::serve::Peer;
 use crate::AppState;
 
 mod activity;
+mod admin_updates;
 mod agents;
 mod aws;
+mod backend_rules;
 mod backends;
 pub(crate) mod connect;
 mod devices;
@@ -40,17 +42,22 @@ mod page;
 mod platforms;
 mod ports;
 mod preferences;
+mod reading;
 mod receive;
 mod secrets;
 mod settings;
 mod sign_in;
 mod snapshots;
+mod speaking;
 mod systems;
 mod teams;
 mod terminals;
 mod tokens;
+mod update_window;
+mod updates;
 mod users;
 mod voice;
+mod voice_services;
 
 pub use connect::{report_refused as report_refused_connections, ConnectTiming};
 pub(crate) use limit::AWS_LIMIT;
@@ -178,6 +185,12 @@ pub fn table() -> Vec<Route> {
         ),
         route(
             Method::GET,
+            "/aloud.js",
+            Access::Public,
+            get(page::aloud_script),
+        ),
+        route(
+            Method::GET,
             "/capture.js",
             Access::Public,
             get(page::capture_script),
@@ -196,9 +209,21 @@ pub fn table() -> Vec<Route> {
         ),
         route(
             Method::GET,
+            "/updates.js",
+            Access::Public,
+            get(page::updates_script),
+        ),
+        route(
+            Method::GET,
             "/backends.js",
             Access::Public,
             get(page::backends_script),
+        ),
+        route(
+            Method::GET,
+            "/backend-rules.js",
+            Access::Public,
+            get(page::backend_rules_script),
         ),
         route(
             Method::GET,
@@ -749,6 +774,36 @@ pub fn table() -> Vec<Route> {
             )
         },
         Route {
+            body_limit: JSON_BODY,
+            ..route(
+                Method::PUT,
+                "/api/me/voice/speaker",
+                Access::SignedIn,
+                put(reading::set_speaker),
+            )
+        },
+        // The page that speaks asks this by itself.
+        Route {
+            is_use: false,
+            body_limit: JSON_BODY,
+            ..route(
+                Method::POST,
+                "/api/voice/announcements",
+                Access::SignedIn,
+                post(reading::announce),
+            )
+        },
+        Route {
+            object: true,
+            body_limit: JSON_BODY,
+            ..route(
+                Method::POST,
+                "/api/systems/{id}/terminals/{terminal}/reading",
+                Access::SignedIn,
+                post(reading::answer),
+            )
+        },
+        Route {
             body_limit: MOST_BYTES as usize,
             is_streamed: true,
             ..route(
@@ -758,6 +813,93 @@ pub fn table() -> Vec<Route> {
                 post(voice::transcribe),
             )
         },
+        Route {
+            body_limit: JSON_BODY,
+            ..route(
+                Method::PUT,
+                "/api/me/voice/told",
+                Access::SignedIn,
+                put(speaking::confirm),
+            )
+        },
+        route(
+            Method::GET,
+            "/api/voice/services/{id}/voices",
+            Access::SignedIn,
+            get(speaking::voices),
+        ),
+        Route {
+            body_limit: JSON_BODY,
+            ..route(
+                Method::POST,
+                "/api/voice/try",
+                Access::SignedIn,
+                post(speaking::try_out),
+            )
+        },
+        Route {
+            object: true,
+            ..route(
+                Method::POST,
+                "/api/voice/readings/{reading}/{piece}",
+                Access::SignedIn,
+                post(speaking::sound),
+            )
+        },
+        Route {
+            object: true,
+            ..route(
+                Method::POST,
+                "/api/voice/readings/{reading}/{piece}/texts",
+                Access::SignedIn,
+                post(speaking::texts),
+            )
+        },
+        route(
+            Method::GET,
+            "/api/admin/voice/services",
+            Access::Admin,
+            get(voice_services::list),
+        ),
+        Route {
+            body_limit: JSON_BODY,
+            ..route(
+                Method::POST,
+                "/api/admin/voice/services",
+                Access::Admin,
+                post(voice_services::create),
+            )
+        },
+        Route {
+            body_limit: JSON_BODY,
+            ..route(
+                Method::PUT,
+                "/api/admin/voice/services/{id}",
+                Access::Admin,
+                put(voice_services::update),
+            )
+        },
+        Route {
+            body_limit: JSON_BODY,
+            ..route(
+                Method::DELETE,
+                "/api/admin/voice/services/{id}",
+                Access::Admin,
+                delete(voice_services::delete),
+            )
+        },
+        route(
+            Method::POST,
+            "/api/admin/voice/services/{id}/test",
+            Access::Admin,
+            post(voice_services::test),
+        ),
+        route(
+            Method::GET,
+            "/api/admin/voice/use",
+            Access::Admin,
+            get(voice_services::used),
+        ),
         route(
             Method::GET,
             "/api/admin/voice",
@@ -873,12 +1015,15 @@ pub fn table() -> Vec<Route> {
             Access::Admin,
             get(systems::list_all),
         ),
-        route(
-            Method::POST,
-            "/api/admin/systems/{id}/stop",
-            Access::Admin,
-            post(systems::stop_any),
-        ),
+        Route {
+            body_limit: JSON_BODY,
+            ..route(
+                Method::POST,
+                "/api/admin/systems/{id}/stop",
+                Access::Admin,
+                post(systems::stop_any),
+            )
+        },
         Route {
             body_limit: JSON_BODY,
             ..route(
@@ -954,6 +1099,82 @@ pub fn table() -> Vec<Route> {
                 delete(snapshots::delete),
             )
         },
+        Route {
+            object: true,
+            is_use: false,
+            ..route(
+                Method::GET,
+                "/api/systems/{id}/updates",
+                Access::SignedIn,
+                get(updates::show),
+            )
+        },
+        Route {
+            object: true,
+            ..route(
+                Method::POST,
+                "/api/systems/{id}/update",
+                Access::SignedIn,
+                post(updates::update),
+            )
+        },
+        route(
+            Method::GET,
+            "/api/update-window",
+            Access::SignedIn,
+            get(update_window::show),
+        ),
+        Route {
+            body_limit: JSON_BODY,
+            ..route(
+                Method::PUT,
+                "/api/update-window",
+                Access::SignedIn,
+                put(update_window::choose),
+            )
+        },
+        route(
+            Method::DELETE,
+            "/api/update-window",
+            Access::SignedIn,
+            delete(update_window::remove),
+        ),
+        route(
+            Method::GET,
+            "/api/admin/updates",
+            Access::Admin,
+            get(admin_updates::list),
+        ),
+        Route {
+            body_limit: JSON_BODY,
+            ..route(
+                Method::POST,
+                "/api/admin/systems/{id}/update",
+                Access::Admin,
+                post(admin_updates::update_any),
+            )
+        },
+        Route {
+            body_limit: JSON_BODY,
+            ..route(
+                Method::PUT,
+                "/api/admin/update-windows/everybody",
+                Access::Admin,
+                put(update_window::choose_for_everybody),
+            )
+        },
+        route(
+            Method::DELETE,
+            "/api/admin/update-windows/everybody",
+            Access::Admin,
+            delete(update_window::switch_off),
+        ),
+        route(
+            Method::POST,
+            "/api/admin/platforms/{id}/updates-go-on",
+            Access::Admin,
+            post(admin_updates::go_on),
+        ),
         route(
             Method::DELETE,
             "/api/admin/systems/{id}/snapshots/{snapshot}",
@@ -1204,6 +1425,41 @@ pub fn table() -> Vec<Route> {
                 "/api/sizes/{id}",
                 Access::Admin,
                 delete(platforms::delete_size),
+            )
+        },
+        route(
+            Method::GET,
+            "/api/me/backend-rule",
+            Access::SignedIn,
+            get(backend_rules::mine),
+        ),
+        Route {
+            area: Some(Area::BackendRules),
+            ..route(
+                Method::GET,
+                "/api/backend-rules",
+                Access::Admin,
+                get(backend_rules::list),
+            )
+        },
+        Route {
+            area: Some(Area::BackendRules),
+            body_limit: JSON_BODY,
+            ..route(
+                Method::PUT,
+                "/api/backend-rules",
+                Access::Admin,
+                put(backend_rules::set),
+            )
+        },
+        Route {
+            area: Some(Area::BackendRules),
+            body_limit: JSON_BODY,
+            ..route(
+                Method::DELETE,
+                "/api/backend-rules",
+                Access::Admin,
+                delete(backend_rules::remove),
             )
         },
         route(

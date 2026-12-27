@@ -37,6 +37,7 @@ use uuid::Uuid;
 use crate::activity::{self, Actor, Entry, Outcome, Target};
 use crate::error::ApiError;
 use crate::systems::SystemId;
+use crate::updates;
 
 /// What a user is told when the reason is in the log only.
 const INTERNAL: &str = "internal error";
@@ -68,9 +69,24 @@ pub enum JobKind {
     Restore,
     #[sqlx(rename = "drop_snapshot")]
     DropSnapshot,
+    /// Installs updates in the VM and in the workspace.
+    Update,
 }
 
 impl JobKind {
+    pub const ALL: [JobKind; 10] = [
+        JobKind::Create,
+        JobKind::Start,
+        JobKind::Stop,
+        JobKind::Rebuild,
+        JobKind::Delete,
+        JobKind::SetUp,
+        JobKind::Snapshot,
+        JobKind::Restore,
+        JobKind::DropSnapshot,
+        JobKind::Update,
+    ];
+
     /// What the activity entry at the end is called.
     fn finished(self) -> &'static str {
         match self {
@@ -83,6 +99,7 @@ impl JobKind {
             JobKind::Snapshot => "snapshot_finished",
             JobKind::Restore => "restore_finished",
             JobKind::DropSnapshot => "drop_snapshot_finished",
+            JobKind::Update => "update_finished",
         }
     }
 
@@ -273,7 +290,8 @@ pub async fn enqueue(
 }
 
 /// Why nothing else can be done with this system now. What is done with a snapshot may wait
-/// for hours for a backup, so that is named, and since when.
+/// for hours for a backup, and an update is not interrupted, so these are named, and since
+/// when.
 pub(crate) async fn in_the_way(
     tx: &mut Transaction<'_, Postgres>,
     system: SystemId,
@@ -283,6 +301,7 @@ pub(crate) async fn in_the_way(
         JobKind::Snapshot => Some("a snapshot of this system is being taken"),
         JobKind::Restore => Some("this system is being taken back to a snapshot"),
         JobKind::DropSnapshot => Some("a snapshot of this system is being deleted"),
+        JobKind::Update => Some("this system is being updated"),
         _ => None,
     });
     Ok(match (what, job) {
@@ -331,10 +350,53 @@ pub(crate) async fn end_early(
     .await
     .context("cannot end a job")?;
     if let Some(label) = label {
-        let mut entry = finished(job, &label, None);
+        let mut entry = finished(job, &job.data, &label, None);
         entry.detail = json!({ "ended_early": reason });
         activity::record(tx, entry).await?;
     }
+    Ok(())
+}
+
+/// The same for the update that this system has, whatever step it is at, if it has one. Says
+/// whether somebody was running it at that moment.
+pub(crate) async fn end_update(
+    tx: &mut Transaction<'_, Postgres>,
+    system: SystemId,
+    reason: &str,
+) -> Result<Option<(Job, bool)>> {
+    let context = "cannot end an update";
+    // From here on whoever runs it has to wait, and then finds that it is not theirs.
+    let row: Option<Row> = sqlx::query_as(
+        "SELECT *, 0::float8 AS step_age FROM jobs
+         WHERE system_id = $1 AND kind = 'update' AND state = 'waiting' FOR UPDATE",
+    )
+    .bind(system)
+    .fetch_optional(&mut **tx)
+    .await
+    .context(context)?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let is_held = row.lease.is_some();
+    let job = row.job();
+    end_early(tx, &job, reason).await?;
+    Ok(Some((job, is_held)))
+}
+
+/// Lets nobody begin this job before that.
+pub(crate) async fn not_before(
+    tx: &mut Transaction<'_, Postgres>,
+    job: JobId,
+    wait: Duration,
+) -> Result<()> {
+    sqlx::query(
+        "UPDATE jobs SET not_before = clock_timestamp() + make_interval(secs => $2) WHERE id = $1",
+    )
+    .bind(job)
+    .bind(wait.as_secs_f64())
+    .execute(&mut **tx)
+    .await
+    .context("cannot let a job wait")?;
     Ok(())
 }
 
@@ -1230,7 +1292,9 @@ impl Worker {
         };
         if place.then == Then::End {
             let error = row.error.as_deref();
-            activity::record(&mut tx, finished(job, &job.system_label, error)).await?;
+            // The data that the last step has left, which `job` does not have yet.
+            let entry = finished(job, &row.data, &job.system_label, error);
+            activity::record(&mut tx, entry).await?;
         }
         tx.commit().await.context("cannot save a job")?;
         Ok(self.saved(row, asked))
@@ -1262,14 +1326,18 @@ fn too_long(step: &str, last: Option<&str>) -> String {
 }
 
 /// The activity entry at the end of a job.
-fn finished(job: &Job, label: &str, error: Option<&str>) -> Entry {
+fn finished(job: &Job, data: &Value, label: &str, error: Option<&str>) -> Entry {
     let (result, mut detail) = match job.phase {
         Phase::Forward => (Outcome::Ok, json!({})),
         Phase::Back => (Outcome::Failed, json!({ "error": error })),
     };
     if job.kind.is_for_snapshot() {
         // Which one. What its owner calls it is not in the job.
-        detail["snapshot"] = job.data["snapshot"].clone();
+        detail["snapshot"] = data["snapshot"].clone();
+    }
+    if data[updates::PUT_OFF] == true {
+        // Not who works there, nor on what.
+        detail["put_off"] = true.into();
     }
     Entry {
         actor: job.actor.clone(),

@@ -28,7 +28,7 @@ use common::machine::soon;
 use common::{add_user, send, Client, Reply, COOKIE, ORIGIN};
 
 /// The routes that take a body, each of which says so in the table.
-const WITH_A_BODY: [(Method, &str); 57] = [
+const WITH_A_BODY: [(Method, &str); 71] = [
     (Method::POST, "/api/me/devices"),
     (Method::POST, "/api/me/devices/visit"),
     (Method::PUT, "/api/me/devices/{id}"),
@@ -43,6 +43,8 @@ const WITH_A_BODY: [(Method, &str); 57] = [
     (Method::POST, "/api/backends"),
     (Method::PUT, "/api/backends/{id}"),
     (Method::DELETE, "/api/backends/{id}"),
+    (Method::PUT, "/api/backend-rules"),
+    (Method::DELETE, "/api/backend-rules"),
     (Method::POST, "/api/notes"),
     (Method::PUT, "/api/notes/{id}"),
     (Method::DELETE, "/api/notes/{id}"),
@@ -55,6 +57,17 @@ const WITH_A_BODY: [(Method, &str); 57] = [
     (Method::PUT, "/api/me/settings"),
     (Method::PUT, "/api/me/preferences"),
     (Method::PUT, "/api/me/voice"),
+    (Method::PUT, "/api/me/voice/speaker"),
+    (Method::PUT, "/api/me/voice/told"),
+    (Method::POST, "/api/voice/announcements"),
+    (Method::POST, "/api/voice/try"),
+    (
+        Method::POST,
+        "/api/systems/{id}/terminals/{terminal}/reading",
+    ),
+    (Method::POST, "/api/admin/voice/services"),
+    (Method::PUT, "/api/admin/voice/services/{id}"),
+    (Method::DELETE, "/api/admin/voice/services/{id}"),
     (Method::POST, "/api/voice/transcriptions"),
     (Method::PUT, "/api/admin/voice/everybody"),
     (Method::PUT, "/api/admin/voice/groups"),
@@ -67,6 +80,7 @@ const WITH_A_BODY: [(Method, &str); 57] = [
     (Method::POST, "/api/systems/{id}/setup/run"),
     (Method::DELETE, "/api/systems/{id}"),
     (Method::DELETE, "/api/admin/systems/{id}"),
+    (Method::POST, "/api/admin/systems/{id}/stop"),
     (Method::POST, "/api/admin/systems/{id}/forget"),
     (Method::POST, "/api/systems/{id}/terminals"),
     (Method::POST, "/api/systems/{id}/sign-in"),
@@ -88,6 +102,9 @@ const WITH_A_BODY: [(Method, &str); 57] = [
     (Method::DELETE, "/api/users/{id}/limits"),
     (Method::POST, "/api/systems/{id}/ports"),
     (Method::POST, "/api/systems/{id}/snapshots"),
+    (Method::PUT, "/api/update-window"),
+    (Method::PUT, "/api/admin/update-windows/everybody"),
+    (Method::POST, "/api/admin/systems/{id}/update"),
     (
         Method::POST,
         "/api/systems/{id}/snapshots/{snapshot}/restore",

@@ -456,6 +456,7 @@ async function addMySettings(place, mine) {
   await addDevice(place, mine);
   if (listing !== mine) return null;
   const area = added(place, "div", "");
+  addMyWindow(place, mine);
   const read = () => ask(path);
   const show = (found) => addOwnSettings(area, path, found, "all your systems", { mine, changeFor: change, read, show });
   const found = await read();

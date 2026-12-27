@@ -34,6 +34,7 @@ use triple_c_web::AppState;
 use uuid::Uuid;
 
 use super::enrol::{add_system, enrol, with_credential};
+use super::kit::Kit;
 use super::machine::{serving, soon, Agent, Machine, Socket};
 use super::{add_user, Client, COOKIE, ORIGIN};
 
@@ -58,6 +59,10 @@ pub struct Session {
     pub typed: Vec<u8>,
     /// How many are attached.
     pub clients: usize,
+    /// What is in front in it: "shell", "claude" or "other".
+    pub front: &'static str,
+    /// When it showed something last, in seconds.
+    pub showed_at: i64,
     shown: broadcast::Sender<Shown>,
 }
 
@@ -80,6 +85,9 @@ enum Shown {
     /// The terminal ended, or somebody detached all its clients.
     Exit,
 }
+
+/// In [`Tmux::answers`]: any terminal.
+pub const ANY: &str = "any";
 
 #[derive(Default)]
 pub struct Tmux {
@@ -112,6 +120,8 @@ pub struct Tmux {
     pub broken: Option<&'static str>,
     /// Commands with this word are run, but their answer makes no sense.
     pub lost: Option<&'static str>,
+    /// Commands with this word are not run, and get no answer that makes sense.
+    pub stuck: Option<&'static str>,
     /// Whether `/workspace` cannot be written.
     pub read_only: bool,
     /// The user ID that commands run with, if it is not the usual one.
@@ -133,10 +143,19 @@ pub struct Tmux {
     /// nothing: `status`, `waitingFor`, and as `hook` what is in its file, with
     /// how many seconds ago as `ago`.
     pub agents: BTreeMap<String, Value>,
+    /// What the hooks have left of the last answer of a terminal.
+    /// That of [`ANY`] is for all that have none.
+    pub answers: BTreeMap<String, String>,
     /// Whether the hooks there must not write what Claude says.
     pub is_quiet: bool,
+    /// Whether they may write whole answers.
+    pub keeps_answers: bool,
     /// How asking for that ends, if not well, and what it prints instead.
     pub look: Option<(i64, String)>,
+    /// How asking who works ends, and what it prints instead of the truth.
+    pub at_work: Option<(i64, String)>,
+    /// How often that was asked.
+    pub asked_who_works: usize,
     /// What putting a message into a prompt prints, and how it ends, if it does not work.
     pub message: Option<(String, i64)>,
     /// The files that were put there: what was asked for in the address, and what is in it.
@@ -148,11 +167,15 @@ pub struct Tmux {
     /// How often that was asked, and how often as something that is no use of the
     /// system.
     pub looks: (usize, usize),
+    /// What the kit for updates does there.
+    pub kit: Kit,
     /// Nothing listens in the agent's place as long as there is this file: the workspace is
     /// still starting.
     pub absent: Option<PathBuf>,
     /// The answer to the next command says that it is there, and waits.
     held: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
+    /// The same for the next one that asks for an answer of Claude's.
+    held_answer: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
 }
 
 /// A program that waits for a browser, and what it says to one.
@@ -218,6 +241,8 @@ impl Fake {
             env: Vec::new(),
             typed: Vec::new(),
             clients: 0,
+            front: "shell",
+            showed_at: chrono::Utc::now().timestamp() - 3600,
             shown: broadcast::channel(ROOM).0,
         };
         self.tmux().sessions.insert(terminal.to_string(), session);
@@ -279,6 +304,15 @@ impl Fake {
         (was_asked, go_on)
     }
 
+    /// The same for the next command that asks for an answer of Claude's, whatever looks
+    /// there are meanwhile.
+    pub fn hold_answer(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (asked, was_asked) = oneshot::channel();
+        let (go_on, may_go_on) = oneshot::channel();
+        self.tmux().held_answer = Some((asked, may_go_on));
+        (was_asked, go_on)
+    }
+
     /// Adds a terminal of Claude that was there before, of which this is said.
     pub fn add_agent(&self, terminal: Uuid, name: &str, says: Value) {
         let says = at_its_time(says);
@@ -286,6 +320,7 @@ impl Fake {
         let mut tmux = self.tmux();
         let session = tmux.sessions.get_mut(&terminal.to_string()).unwrap();
         (session.kind, session.name) = ("claude".into(), name.into());
+        session.front = "claude";
         tmux.agents.insert(terminal.to_string(), says);
     }
 
@@ -325,8 +360,9 @@ impl Fake {
             }
             ["timeout", "-k", "1", "6", "sh", "-c", script, "triple-c-look", messages, _] => {
                 match messages {
-                    "on" => tmux.is_quiet = false,
-                    "off" => tmux.is_quiet = true,
+                    "aloud" => (tmux.is_quiet, tmux.keeps_answers) = (false, true),
+                    "on" => (tmux.is_quiet, tmux.keeps_answers) = (false, false),
+                    "off" => (tmux.is_quiet, tmux.keeps_answers) = (true, false),
                     "as before" => {}
                     _ => panic!("{messages}"),
                 }
@@ -336,6 +372,20 @@ impl Fake {
                     Some((code, text)) => (text.clone(), *code),
                     None => (look(&tmux), 0),
                 };
+            }
+            ["timeout", "-k", "2", "25", "sh", "-c", script] => {
+                assert!(script.contains("#{window_activity}"), "{script}");
+                tmux.asked_who_works += 1;
+                return match &tmux.at_work {
+                    Some((code, text)) => (text.clone(), *code),
+                    None => (who_works(&tmux), 0),
+                };
+            }
+            // It obeys nobody, as somebody's own system can do.
+            ["sh", "-c", script, "triple-c-said", id] => {
+                assert!(script.contains("./$1.said"), "{script}");
+                let said = tmux.answers.get(id).or(tmux.answers.get(ANY)).cloned();
+                return said.map_or((String::new(), 4), |said| (said, 0));
             }
             ["timeout", "-k", "2", "25", "sh", "-c", script, "say", id, how] => {
                 assert!(script.contains("send-keys"), "{script}");
@@ -439,6 +489,8 @@ impl Fake {
                     env: env.to_vec(),
                     typed: Vec::new(),
                     clients: 0,
+                    front: if *kind == "claude" { "claude" } else { "shell" },
+                    showed_at: chrono::Utc::now().timestamp(),
                     shown: broadcast::channel(ROOM).0,
                 };
                 assert!(tmux.sessions.insert(key, session).is_none());
@@ -469,6 +521,17 @@ fn at_its_time(mut says: Value) -> Value {
         hook.insert("at".into(), json!(at));
     }
     says
+}
+
+/// What `src/updates/in_use.sh` prints of these terminals.
+fn who_works(tmux: &Tmux) -> String {
+    let now = chrono::Utc::now().timestamp();
+    let line = |(key, session): (&String, &Session)| {
+        let (kind, front, name) = (&session.kind, session.front, &session.name);
+        format!("T\t{key}\t{kind}\t{}\t{front}\t{name}\n", session.showed_at)
+    };
+    let lines: String = tmux.sessions.iter().map(line).collect();
+    format!("N\t{now}\n{lines}")
 }
 
 /// What `src/reports/look.sh` prints of these terminals.
@@ -525,6 +588,17 @@ async fn exec(
     let command: Vec<String> = serde_json::from_value(spec["cmd"].clone()).unwrap();
     let user = spec["user"].as_str().unwrap().to_owned();
     let env: Vec<String> = serde_json::from_value(spec["env"].clone()).unwrap();
+    if command.iter().any(|word| word == "triple-c-update") {
+        assert!(headers.get("x-triple-c-background").is_some());
+        assert_eq!(user, "root");
+        let answer = fake.tmux().kit.exec(&command, &env);
+        let Some((output, code)) = answer else {
+            return Err(StatusCode::INTERNAL_SERVER_ERROR);
+        };
+        let output = STANDARD.encode(output);
+        let answer = json!({ "chunks": [{ "s": "out", "d": output }], "exit_code": code });
+        return Ok(Json(answer));
+    }
     // Only what the user of the system is not to change is done as root.
     let is_of_root = command
         .last()
@@ -536,12 +610,21 @@ async fn exec(
     if headers.get("x-triple-c-background").is_some() {
         fake.tmux().looks.1 += 1;
     }
-    let (output, code) = fake.run(&command, &env);
     let lost = fake.tmux().lost;
-    let is_lost = lost.is_some_and(|lost| command.iter().any(|word| word == lost));
+    let stuck = fake.tmux().stuck;
+    let has = |one: Option<&str>| one.is_some_and(|one| command.iter().any(|word| word == one));
+    let is_lost = has(lost) || has(stuck);
+    let (output, code) = match has(stuck) {
+        true => (String::new(), 0),
+        false => fake.run(&command, &env),
+    };
+    let is_for_answer = command.iter().any(|word| word == "triple-c-said");
     fake.tmux().commands.push((user, command));
     fake.tmux().environments.push(env);
-    let held = fake.tmux().held.take();
+    let held = match is_for_answer {
+        true => fake.tmux().held_answer.take(),
+        false => fake.tmux().held.take(),
+    };
     if let Some((asked, may_go_on)) = held {
         let _ = asked.send(());
         let _ = may_go_on.await;
@@ -784,6 +867,7 @@ async fn terminal(
                 let mut tmux = fake.tmux();
                 let Some(session) = tmux.sessions.get_mut(key) else { return };
                 session.typed.extend_from_slice(&bytes);
+                session.showed_at = chrono::Utc::now().timestamp();
                 let _ = session.shown.send(Shown::Output(bytes));
             }
         }

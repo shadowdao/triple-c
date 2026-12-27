@@ -294,6 +294,18 @@ function addChoice(place, type, title, about, why = "") {
   return input;
 }
 
+// Voice services
+
+const KINDS_OF_VOICES = new Map([["elevenlabs", "ElevenLabs"]]);
+const REGIONS_OF_VOICES = new Map([
+  ["global", ""],
+  ["eu", "in the EU"],
+  ["in", "in India"],
+  ["sg", "in Singapore"],
+]);
+const inNumbers = (number) => number.toLocaleString("en");
+const whereIs = ({ kind, region }) => [KINDS_OF_VOICES.get(kind) ?? kind, REGIONS_OF_VOICES.get(region)].filter(Boolean).join(" ");
+
 // Secrets
 
 function describeSecret({ kind, scope, meta, variable }) {
@@ -666,6 +678,7 @@ function addSettings(place, system, [settings, chosen, backends], terminals, pat
   const secrets = addChosenSecrets(place, path, mine, chosen);
   const setUp = addSetUpSettings(place, path, mine);
   const parts = { system };
+  const showUpdates = addUpdates(place, path, parts);
   const showSnapshots = addSnapshots(place, path, parts);
   const showWays = addWays(place, path, parts, mine);
   let terminal;
@@ -676,6 +689,7 @@ function addSettings(place, system, [settings, chosen, backends], terminals, pat
     const latest = now.setup.last?.terminal ?? null;
     if (terminal !== undefined && latest !== terminal) card.listAgain();
     terminal = latest;
+    showUpdates();
     showSnapshots();
     showWays();
     setUp.show(now);
@@ -900,7 +914,7 @@ function whyNotNow({ state, step, doing }) {
   if (state === "creating") return "Possible once it is created.";
   if (state === "deleting") return "It is being deleted.";
   // One that is starting without a step only has to connect.
-  const isWaiting = ["stopping", "rebuilding", "restoring"].includes(state) || OF_SNAPSHOTS.has(doing?.kind);
+  const isWaiting = ["stopping", "rebuilding", "restoring"].includes(state) || OF_SNAPSHOTS.has(doing?.kind) || doing?.kind === "update";
   const isOther = isWaiting || (step !== null && step !== "set_up");
   return isOther ? "Possible once what is being done with it has ended." : "";
 }

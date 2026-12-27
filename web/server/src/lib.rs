@@ -43,6 +43,7 @@ pub mod ports;
 pub mod preferences;
 pub mod proxmox;
 pub mod push;
+pub mod readings;
 pub mod reconcile;
 pub mod reports;
 pub mod routes;
@@ -50,9 +51,11 @@ pub mod secrets;
 pub mod serve;
 pub mod settings;
 pub mod snapshots;
+pub mod speech;
 pub mod systems;
 pub mod teams;
 pub mod terminals;
+pub mod updates;
 pub mod users;
 pub mod voice;
 
@@ -89,6 +92,8 @@ pub struct AppState {
     pub notes_room: Arc<notes::Room>,
     /// Who was let in at ports of systems.
     pub ports: Arc<ports::Admissions>,
+    /// When they were used last.
+    pub ports_used: Arc<ports::used::Used>,
     /// Where their programs listen.
     pub programs: Arc<ports::programs::Programs>,
     /// Connections refused since [`routes::report_refused_connections`] last
@@ -116,6 +121,12 @@ pub struct AppState {
     pub machine_timing: machines::MachineTiming,
     /// The defaults, except in tests.
     pub report_timing: reports::ReportTiming,
+    /// The defaults, except in tests.
+    pub update_timing: updates::UpdateTiming,
+    /// When systems were asked about their updates in vain.
+    pub looks: Arc<updates::look::Looks>,
+    /// Who worked when a system was to be updated.
+    pub at_work: Arc<updates::in_use::AtWork>,
     /// Told with `notify_one` once a transaction that added a job is committed.
     pub wake_jobs: Arc<Notify>,
     /// Told with `notify_one` when the platforms should be looked at now and not
@@ -139,6 +150,12 @@ pub struct AppState {
     pub push: Arc<push::Push>,
     /// The speech container, if there is one.
     pub dictation: Option<Arc<dictation::Dictation>>,
+    /// The room for answers that are made into what is read aloud.
+    pub readings: Arc<memory::Readings>,
+    /// What voice services are reading to people.
+    pub kept_readings: Arc<readings::Readings>,
+    /// The way to them.
+    pub voices: Arc<voice::speak::Clients>,
     /// Cancelled when the service stops. Every WebSocket must then close with
     /// 1001.
     pub stopping: CancellationToken,
@@ -154,6 +171,7 @@ impl AppState {
         let dictation = config.dictation_url.as_ref();
         let dictation = dictation.map(|url| dictation::Dictation::new(url, Default::default()));
         let dictation = dictation.transpose()?.map(Arc::new);
+        let voices = voice::speak::Clients::new(Default::default(), None)?;
         let sts = Arc::new(aws::Sts::new(config.ecs_path.clone(), None)?);
         Ok(AppState {
             secrets: secrets::DbSecretStore::new(pool.clone(), sealer.clone()),
@@ -171,6 +189,7 @@ impl AppState {
             notes_limit: Arc::default(),
             notes_room: Arc::default(),
             ports: Arc::default(),
+            ports_used: Arc::default(),
             programs: Arc::default(),
             refused_connections: Arc::default(),
             body_timeout: BODY_TIMEOUT,
@@ -185,6 +204,9 @@ impl AppState {
             message_timing: message::MessageTiming::default(),
             machine_timing: machines::MachineTiming::default(),
             report_timing: reports::ReportTiming::default(),
+            update_timing: updates::UpdateTiming::default(),
+            looks: Arc::default(),
+            at_work: Arc::default(),
             wake_jobs: Arc::default(),
             wake_reconcile: Arc::default(),
             wake_stops: Arc::default(),
@@ -196,6 +218,9 @@ impl AppState {
             aws_limit: Arc::default(),
             push,
             dictation,
+            readings: Arc::default(),
+            kept_readings: Arc::default(),
+            voices: Arc::new(voices),
             stopping: CancellationToken::new(),
             sockets: TaskTracker::new(),
         })

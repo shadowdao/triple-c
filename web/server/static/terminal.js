@@ -136,10 +136,16 @@ function noteFront() {
   noteSeen();
   isInFront = isNow;
   // The service may not have said it for a while.
-  if (isNow && shown?.works && shown.find) sayLater(shown, 1);
+  if (!isNow || !shown?.works) return;
+  if (shown.find) sayLater(shown, 1);
+  else globalThis.warnOfUpdate?.(shown);
 }
 for (const kind of ["focus", "blur"]) window.addEventListener(kind, noteFront);
 document.addEventListener("visibilitychange", noteFront);
+// Somebody can stay in a terminal for days. It is asked at most once an hour.
+setInterval(() => {
+  if (shown?.works && !document.hidden) globalThis.warnOfUpdate?.(shown);
+}, 600_000);
 
 // Each opened terminal has its own: what waits to be drawn, the modes and the
 // answers of one can then not get into another.
@@ -229,6 +235,7 @@ async function sayLater(mine, most = NAME_TRIES) {
     if (found?.kind) {
       mine.system = found.system;
       sayTerminal(found);
+      globalThis.warnOfUpdate?.(mine);
       return startWriting(mine, found.kind);
     }
     await new Promise((resolve) => setTimeout(resolve, FIRST_WAIT * 2 ** tries));
@@ -292,11 +299,12 @@ async function checkSession(mine) {
   let text = "The connection is lost.";
   // First, since the answer may take long.
   say(text, "wait");
+  const before = arrivals;
   try {
     const signal = AbortSignal.timeout(LONGEST_CHECK);
     const response = await fetch("/api/me", { cache: "no-store", signal });
     if (shown !== mine) return;
-    if (response.status === 401) return signedOut();
+    if (response.status === 401) return signedOut(before);
     if (response.ok) mine.failures += 1;
     // Nobody has said yet that there is such a terminal, and a page is not told why it
     // cannot attach.
@@ -346,13 +354,21 @@ function leave() {
   left?.socket?.close();
   left?.term.dispose();
   element("again").hidden = true;
+  element("soon").hidden = true;
   element("finish").hidden = true;
   box.hidden = true;
 }
 
-function signedOut() {
+// How often somebody came to this window.
+let arrivals = 0;
+window.addEventListener("focus", () => (arrivals += 1));
+
+// `before` is what `arrivals` was when this was asked. Whoever came since may have signed in
+// in another window meanwhile, and does not come again: what looks then has to look now.
+function signedOut(before = arrivals) {
   say("You are not signed in.", "stop");
   element("sign-in").hidden = false;
+  if (arrivals !== before) window.dispatchEvent(new Event("cameback"));
 }
 
 // Says it where somebody has just done something, which may be in a dialog or
@@ -539,6 +555,7 @@ function openTerminal(terminal, find = null) {
   startWriting(shown, terminal.kind);
   showAgents();
   attach(shown);
+  globalThis.warnOfUpdate?.(shown);
   shown.term.focus();
 }
 
@@ -556,12 +573,13 @@ function checkVersion(response) {
 
 async function ask(path, options = {}) {
   const signal = AbortSignal.timeout(options.method ? LONGEST_CHANGE : LONGEST_LOOK);
+  const before = arrivals;
   const response = await fetch(path, { cache: "no-store", signal, ...options }).catch(() => {
     throw failure("the service cannot be reached", 0, true);
   });
   checkVersion(response);
   if (response.status === 401) {
-    signedOut();
+    signedOut(before);
     return null;
   }
   // Signed in again, in another tab.
@@ -978,8 +996,7 @@ function isForTerminal(term, event) {
     if (event.type === "keydown") return !goToWriting();
     return element("writing").hidden;
   }
-  // As Ctrl+. in the box, for whoever can dictate.
-  if (event.ctrlKey && event.shiftKey && !event.altKey && !event.metaKey && isPoint(event) && dictating) {
+  if (dictating && isDictationKey(event)) {
     if (event.type === "keydown" && !event.repeat) {
       event.preventDefault();
       dictateFromTerminal();
@@ -1001,6 +1018,10 @@ for (const kind of ["keydown", "paste", "compositionend", "pointerdown", "wheel"
   box.addEventListener(kind, noteUse, { capture: true, passive: true });
 }
 element("finish").addEventListener("click", () => askForAddress(shown.system));
+element("soon-seen")?.addEventListener("click", () => {
+  element("soon").hidden = true;
+  shown?.term.focus();
+});
 element("again").addEventListener("click", () => {
   say("Attaching.", "busy");
   attach(shown);

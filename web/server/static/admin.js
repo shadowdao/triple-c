@@ -26,10 +26,11 @@ const STATES = new Map([
   ["stopped", "Stopped"],
   ["rebuilding", "Being rebuilt"],
   ["restoring", "Going back"],
+  ["updating", "Being updated"],
   ["deleting", "Being deleted"],
   ["failed", "Cannot be used"],
 ]);
-const UNDER_WAY = new Set(["creating", "starting", "stopping", "rebuilding", "restoring", "deleting"]);
+const UNDER_WAY = new Set(["creating", "starting", "stopping", "rebuilding", "restoring", "updating", "deleting"]);
 
 // What the API says of a platform besides its settings. All else is sent back
 // when it is changed, also what this page does not know: the service refuses
@@ -1495,8 +1496,19 @@ async function loadSharedBackends() {
 }
 
 function showBackends() {
-  const draw = (place) => addBackends(place, true, askAdmin, changeAsAdmin);
-  return showView("Backends", "#backends", loadSharedBackends, draw);
+  const load = async () => {
+    const [found, asked] = await Promise.all([loadSharedBackends(), askAll("/api/backend-rules")]);
+    return found && asked && { ...found, rules: asked[0].rules };
+  };
+  const draw = (place) => {
+    const show = addBackends(place, true, askAdmin, changeAsAdmin, rulesOf);
+    const showRules = addWayToRules(place);
+    return (found) => {
+      show(found);
+      showRules(found);
+    };
+  };
+  return showView("Backends", "#backends", load, draw);
 }
 
 function showBackend(which) {
@@ -1548,7 +1560,7 @@ function addAnySystem(place, system) {
   const add = (text, className, key, onClick) => {
     addKeyed(actions, text, className, `${key}:${id}`, onClick).ariaLabel = `${text} ${which}`;
   };
-  if (vmid !== null && ["running", "unreachable", "starting"].includes(state)) {
+  if (vmid !== null && ["running", "unreachable", "starting", "updating"].includes(state)) {
     add("Stop", "", "stop", () => stopSystem(system, which));
   }
   if (state !== "deleting") add("Delete", "danger", "delete", () => deleteSystem(system, which));
@@ -1594,21 +1606,28 @@ function deleteSnapshot(system, { id, created_at }, which) {
   });
 }
 
+// What the service says too, if it began after the page was read.
+const IS_UPDATING = "Updates are being installed in it, and that is cut off then. The system may not start again. Mostly it repairs itself when it starts; if not, only a rebuild helps, which keeps its files. An update ends by itself, nearly always within 4 hours.";
+
 function stopSystem(system, which) {
+  const isUpdating = system.state === "updating";
   confirmFirst({
-    title: `Stop ${which}?`,
-    texts: ["Everything that runs in it ends, also what runs in its terminals.", "Its files are kept. Its owner can start it again, if their limits and those of the platform allow it then."],
+    title: `Stop ${which}${isUpdating ? " in the middle of an update" : ""}?`,
+    texts: [...(isUpdating ? [IS_UPDATING] : []), "Everything that runs in it ends, also what runs in its terminals.", "Its files are kept. Its owner can start it again, if their limits and those of the platform allow it then."],
     action: "Stop it",
     doing: "Stopping",
-    run: () => changeAsAdmin("POST", `${adminPathOf(system)}/stop`),
+    isDanger: isUpdating,
+    run: () => changeAsAdmin("POST", `${adminPathOf(system)}/stop`, isUpdating ? { even_if_updating: true } : undefined),
   });
 }
 
 function deleteSystem(system, which) {
+  const isUpdating = system.state === "updating";
   confirmFirst({
     title: `Delete ${which}?`,
     texts: system.size
       ? [
+          isUpdating && "Updates are being installed in it. The deletion does not wait for that.",
           "Its VM is destroyed with both disks, at once and for good, also the owner's files. Nobody can bring them back, unless Proxmox has a backup.",
           snapshotsAreLost(system.snapshots.length),
           system.state === "failed" && "If its VM is only missing, bring it back from a backup with the same VMID instead.",
@@ -1618,7 +1637,7 @@ function deleteSystem(system, which) {
     doing: "Deleting",
     isDanger: true,
     name: system.name,
-    run: (name) => changeAsAdmin("DELETE", adminPathOf(system), { name }),
+    run: (name) => changeAsAdmin("DELETE", adminPathOf(system), isUpdating ? { name, even_if_updating: true } : { name }),
   });
 }
 
@@ -1676,6 +1695,7 @@ const AREAS = new Map([
   ["teams", ["Teams", "Which group each team is for and who manages it, and so who gets its secrets and backends."]],
   ["limits", ["Limits", "How much everybody, each group and each user may have."]],
   ["backends", ["Backends", "The backends for everybody and for teams, and so where other people's prompts go."]],
+  ["backend_rules", ["Rules for backends", "Which backends everybody, groups and users may use, so also to leave them none, administrators too."]],
   ["secrets", ["Secrets", "The secrets for everybody and for teams: their values cannot be read, but new ones can make programs on other people's systems run something."]],
   ["platforms", ["Platforms", "What runs on new and rebuilt systems and where they connect to, and so also their owners' files and own secrets."]],
   ["users", ["Users", "Everybody's email address and groups, and with change also to block and sign out whoever is no administrator, but to unblock nobody."]],
@@ -1865,6 +1885,8 @@ function showPart() {
   if (part === "limits-group" && id) return showLimitsOfGroup(id);
   if (part === "limits") return id ? showLimitsOf(id) : showLimits();
   if (part === "backends") return showBackends();
+  if (part === "backend-rules") return showBackendRules();
+  if (part === "backend-rule" && id) return showBackendRule(id);
   if (part === "backend" && id) return showBackend({ id });
   if (part === "new-backend" && id) return showBackend({ key: id });
   if (part === "settings") return showSharedSettings();
@@ -1872,6 +1894,7 @@ function showPart() {
   if (part === "memory") return showAllNumbers();
   if (part === "voice") return showVoice();
   if (part === "all-systems") return showAllSystems();
+  if (part === "updates") return showUpdates();
   if (part === "tokens") return showTokens();
   if (part === "new-token") return showNewToken();
   return showPlatforms();
@@ -1931,6 +1954,7 @@ document.addEventListener("visibilitychange", () => {
 const canRun =
   typeof element === "function" && typeof confirmFirst === "function" && typeof addBackends === "function" &&
   typeof addSharedSettings === "function" && typeof showSharedVariables === "function" &&
-  typeof showAllNumbers === "function" && typeof showVoice === "function";
+  typeof showAllNumbers === "function" && typeof showUpdates === "function" && typeof showBackendRules === "function" &&
+  typeof showVoice === "function";
 if (canRun) showPart();
 if (canRun && element("account").dataset.isReady) element("broken").remove();

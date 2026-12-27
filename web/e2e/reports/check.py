@@ -14,6 +14,8 @@ HERE = Path(__file__).parent
 REPORTS = Path("/dev/shm/triple-c-reports")
 HOOK = (HERE / "hook.sh").read_text()
 LOOK = (HERE / "look.sh").read_text()
+IN_USE = (HERE / "in_use.sh").read_text()
+SAID = (HERE / "said.sh").read_text()
 EVENTS = ("UserPromptSubmit", "Stop", "StopFailure", "Interrupt")
 MOST = 30
 failures = 0
@@ -32,7 +34,8 @@ def tmux(number, *command):
 
 
 def settings(number, length=1000):
-    command = HOOK.replace("TERMINAL", terminal(number)).replace("LENGTH", str(length)).rstrip("\n")
+    command = HOOK.replace("TERMINAL", terminal(number)).replace("LENGTH", str(length))
+    command = command.replace("ANSWER", "15000").rstrip("\n")
     hooks = [{"hooks": [{"type": "command", "command": command, "timeout": 2}]}]
     return {"hooks": dict.fromkeys(EVENTS, hooks)}
 
@@ -99,6 +102,12 @@ def look(messages="as before", **more):
     return found, code
 
 
+# The whole of its last answer, or None.
+def answer(number):
+    done = run("sh", "-c", SAID, "triple-c-said", terminal(number))
+    return done.stdout if done.returncode == 0 else None
+
+
 # Waits until all that is so of the terminal.
 def expect(what, number, **wanted):
     global failures
@@ -144,9 +153,17 @@ def main():
         expect(f"{number} is ready", number, status="idle", how="there", name=f"name {number}")
     expect("one with its things elsewhere is not found", 10, how="elsewhere")
 
+    # Until a look has said that answers may be read aloud, none is kept. The first hook has
+    # made the folder in which that is noted.
+    say(1, "DO:code")
+    expect("it is done before anybody may hear it", 1, status="idle", event="Stop", message=api.CODE.strip())
+    is_true("so there is no whole answer", answer(1) is None and list(REPORTS.glob("*.said")) == [])
+    look("aloud")
     say(1, "DO:code")
     expect("it is done, and says what", 1, status="idle", event="Stop", message=api.CODE.strip())
     is_true("a hook of the user's own runs too", (HERE / "own").exists())
+    is_true("the whole answer is there", (answer(1) or "").strip() == api.CODE.strip())
+    is_true("which only the user reads", (REPORTS / f"{terminal(1)}.said").stat().st_mode & 0o777 == 0o600)
     is_true("only the user reads the report", (REPORTS / terminal(1)).stat().st_mode & 0o777 == 0o600)
     say(2, "DO:error:400")
     expect("it failed, without the server's words", 2, status="idle", event="StopFailure", message=None)
@@ -177,10 +194,12 @@ def main():
     expect("until it is over", 6, status="idle")
     say(7, "DO:long")
     expect("a long message is cut", 7, event="Stop", message="x" * 1000)
+    is_true("and the answer is not", (answer(7) or "").strip() == "x" * 15000)
     say(8, "/model")
     expect("a menu that somebody opened is no question", 8, status="waiting", waits="dialog open")
     say(9, "hello")
     expect("without messages there is none", 9, status="idle", event="Stop", message="")
+    is_true("nor an answer", answer(9) is None and not (REPORTS / f"{terminal(9)}.said").exists())
     say(11, "DO:slow:5")
     expect("without hooks the state is still there", 11, status="busy", event=None)
 
@@ -192,6 +211,7 @@ def main():
     tmux(1, "kill-server")
     is_true("one that ended is gone", terminal(1) not in look()[0])
     is_true("and its report too", not (REPORTS / terminal(1)).exists())
+    is_true("and its answer", not (REPORTS / f"{terminal(1)}.said").exists())
 
     # Whatever keeps tmux from answering, nothing ends by that.
     slow = HERE / "slow"
@@ -203,17 +223,24 @@ def main():
     is_true("with a slow tmux all are still there", all(found[terminal(n)]["how"] == "stuck" for n in range(2, 13)))
     is_true("and their reports", all((REPORTS / terminal(n)).exists() for n in (2, 3, 7, 9)))
 
+    # What an update takes for Claude Code, whatever that calls itself.
+    panes = [line.split("\t") for line in run("sh", "-c", IN_USE).stdout.splitlines() if line.startswith("T")]
+    is_true(f"Claude Code is in front {panes}", panes and all(pane[4] == "claude" for pane in panes))
+
     # Messages are turned off while it is open.
     look("off")
-    written = "".join(one.read_text() for one in REPORTS.iterdir() if one.name != "off")
+    is_true("no answer is left", list(REPORTS.glob("*.said")) == [])
+    written = "".join(one.read_text() for one in REPORTS.iterdir() if one.name not in ("off", "aloud"))
     is_true("what was written before is gone", "message" in written and "links checked" not in written)
     is_true("and the reports are only the user's", all(one.stat().st_mode & 0o777 == 0o600 for one in REPORTS.iterdir()))
     say(3, "hello")
     expect("what says nothing any more is still done", 3, status="idle", event="Stop", message="")
     is_true("and nothing is written down", json.loads((REPORTS / terminal(3)).read_text())["message"] == "")
     look("on")
+    is_true("no answer is asked for", not (REPORTS / "aloud").exists())
     say(3, "hello")
     expect("until it may again", 3, status="idle", event="Stop", message="All links checked, 3 fixed.")
+    is_true("but no whole answer is kept", list(REPORTS.glob("*.said")) == [])
 
     # Somebody else has made the folder: nobody writes there, and all else is told.
     others = Path(f"{REPORTS}-of-others")

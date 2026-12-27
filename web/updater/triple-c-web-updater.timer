@@ -1,0 +1,10 @@
+[Unit]
+Description=Look for updates of the web service of Triple-C
+
+[Timer]
+# After a start it soon finishes what was cut off.
+OnBootSec=1min
+OnUnitInactiveSec=10min
+
+[Install]
+WantedBy=timers.target

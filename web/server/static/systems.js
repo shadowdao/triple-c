@@ -23,10 +23,11 @@ const STATES = new Map([
   ["stopped", "Stopped"],
   ["rebuilding", "Being rebuilt"],
   ["restoring", "Going back"],
+  ["updating", "Being updated"],
   ["deleting", "Being deleted"],
   ["failed", "Cannot be used"],
 ]);
-const UNDER_WAY = new Set(["creating", "starting", "stopping", "rebuilding", "restoring", "deleting"]);
+const UNDER_WAY = new Set(["creating", "starting", "stopping", "rebuilding", "restoring", "updating", "deleting"]);
 
 // The steps of a creation, in their order.
 const CREATION = new Map([
@@ -151,7 +152,7 @@ async function lookAtSystem(path) {
 }
 
 function isUnderWay(system) {
-  return UNDER_WAY.has(stateOf(system)) || system.step !== null || isAtSnapshot(system);
+  return UNDER_WAY.has(stateOf(system)) || system.step !== null || isAtSnapshot(system) || isUpdating(system);
 }
 
 const isAtSnapshot = ({ doing }) => AT_SNAPSHOT.has(doing?.kind);
@@ -194,6 +195,8 @@ function advice({ state, size, is_shut_out, is_lost, is_between, doing }, isInLi
       return "It cannot be used until this is done, which usually takes some minutes. Its files are kept. It goes on if you close this page.";
     case "restoring":
       return `It cannot be used until this is done. ${sinceWhen(doing)}`;
+    case "updating":
+      return "It cannot be used until this is done. Its files are kept.";
     case "deleting":
       return "Its machine and its data are being destroyed. It leaves the list when that is done.";
     case "failed":
@@ -212,7 +215,7 @@ function advice({ state, size, is_shut_out, is_lost, is_between, doing }, isInLi
 function describeError({ state, step, error, error_of, doing }) {
   if (!error) return "";
   // These say themselves what was done, and what was not.
-  const isOfSnapshot = AT_SNAPSHOT.has(error_of) || error_of === "restore";
+  const isOfSnapshot = AT_SNAPSHOT.has(error_of) || error_of === "restore" || error_of === "update";
   if (isOfSnapshot || (isGoingBack({ doing }) && step === "restart")) return sentence(error);
   if (GOING_BACK.has(step)) return `The rebuild did not work: ${sentence(error)}`;
   if (error_of === "rebuild") return `It was not rebuilt, and still has the machine from before: ${sentence(error)}`;
@@ -227,6 +230,11 @@ function describeStep(system) {
   const { step, doing } = system;
   if (isAtSnapshot(system)) return `${AT_SNAPSHOT.get(doing.kind)}. ${sinceWhen(doing)}`;
   if (step === null) return "Waiting for its turn.";
+  if (isUpdating(system)) {
+    // More is said where the updates are.
+    const what = system.state === "updating" ? "Installing updates" : "Looking for updates and downloading them";
+    return `${what}. ${sinceWhen(doing)}`;
+  }
   if (isGoingBack(system) && step === "restart") {
     return "This did not work. If its disks are in order, it is started again.";
   }
@@ -325,7 +333,7 @@ function addSystem(place, first, heading = null, asked = null) {
     const isRebuilding = system.state === "rebuilding";
     const isRestoring = isGoingBack(system);
     const isSeen = isCreating || isRebuilding || isRestoring;
-    const hasSteps = isSeen || isAtSnapshot(system) || (isRunning && system.step === "set_up");
+    const hasSteps = isSeen || isAtSnapshot(system) || isUpdating(system) || (isRunning && system.step === "set_up");
     setText(step, hasSteps ? describeStep(system) : "");
     const steps = stepsOf(system);
     // Not on the way back.
@@ -342,7 +350,7 @@ function addSystem(place, first, heading = null, asked = null) {
     // Before it is hidden, which takes the focus from it at once.
     const focused = [start, stop, finish].find((button) => button === document.activeElement);
     // Refused until that is done.
-    const isBusy = isAtSnapshot(system);
+    const isBusy = isAtSnapshot(system) || isUpdating(system);
     start.hidden = isBusy || !system.size || system.state !== "stopped" || system.is_shut_out || system.is_lost;
     stop.hidden =
       isBusy || !system.size || !(["running", "unreachable"].includes(system.state) || (system.state === "starting" && !system.step));
@@ -656,6 +664,7 @@ function showPart() {
   if (part === "settings") return showMySettings();
   if (isPartWithVariables(part)) return showMyVariables(part);
   if (isPartWithNotes(part)) return showMyNotes(part);
+  if (part === "aloud") return showAloud();
   if (part.startsWith("terminal=")) return showTerminal(part);
   if (part === "new") return showCreation();
   if (part.startsWith("system=")) return showSettings(part.slice("system=".length));
@@ -720,9 +729,11 @@ for (const kind of ["pagehide", "signedout"]) {
 }
 
 // Signed in again in another window, and this one was seen all the time.
-window.addEventListener("focus", () => {
-  if (isSignedOut()) isAtTerminal() ? comeBack() : lookAgain();
-});
+for (const kind of ["focus", "cameback"]) {
+  window.addEventListener(kind, () => {
+    if (isSignedOut()) isAtTerminal() ? comeBack() : lookAgain();
+  });
+}
 
 // Whether each of the other scripts is there: terminal.js is, or nothing of this
 // one would have run up to here. If one is missing, the sentence in the page
@@ -732,6 +743,7 @@ const canRun =
   typeof FitAddon === "object" &&
   typeof addSettings === "function" &&
   typeof addSnapshots === "function" &&
+  typeof addUpdates === "function" &&
   typeof addBackendChoice === "function" &&
   typeof addModeChoice === "function" &&
   typeof showMyVariables === "function" &&
@@ -742,6 +754,7 @@ const canRun =
   typeof addDevice === "function" &&
   typeof startWriting === "function" &&
   typeof startDictating === "function" &&
+  typeof showAloud === "function" &&
   typeof setTitle === "function";
 // Whatever a tab leads to later must not get at the page that opened it.
 window.opener = null;
@@ -750,5 +763,6 @@ if (canRun) {
   showPart();
   // For the title, on the other parts too.
   if (!agentLook) needsAgents() ? askForAgents() : planAgents();
+  listen();
 }
 if (canRun && element("account").dataset.isReady) element("broken").remove();

@@ -95,10 +95,17 @@ have to be changed.
 
 Nobody can sign in to these VMs: there is no password, and SSH is off.
 
-**Security updates.** Running VMs install Ubuntu's by themselves, but not those of Docker and containerd,
-since restarting Docker ends all terminals. New versions of these, of the connector and of the kernel
-come with a rebuild. So from time to time build a new template, under another VMID, and enter that in the
-service. The old one can be deleted once no VM is a clone of it; Proxmox refuses before that.
+**Updates.** In VMs that are there, they come in three ways:
+
+- **Ubuntu's own**, by themselves each day: security updates, also new kernels. A new kernel is used only after a restart,
+  and Ubuntu does not restart the VM. Docker and containerd are left out, since restarting Docker ends all terminals.
+- **With the service's [updates](../README.md#updates-of-systems)**, at a time that is set there: all that Ubuntu has, and
+  last of all Docker and containerd. Then the VM restarts, which also puts a new kernel into use.
+- **With a rebuild**: the connector and the rest of the template.
+
+So from time to time build a new template, under another VMID, and enter that in the service. Its page for admins then
+says which systems still have the old one: it goes by the VMID, so a template that was changed under the same VMID is not
+noticed. The old one can be deleted once no VM is a clone of it; Proxmox refuses before that.
 
 ## Keeping systems apart
 

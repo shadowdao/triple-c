@@ -42,6 +42,7 @@ mod admissions;
 pub mod pass;
 pub mod programs;
 pub mod rules;
+pub mod used;
 
 pub use admissions::{Admissions, Admitted, NotAdmitted};
 

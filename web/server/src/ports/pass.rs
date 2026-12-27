@@ -31,6 +31,7 @@ use tokio::time::{sleep_until, timeout, Instant};
 
 use super::programs::Way;
 use super::rules::{self, Asker, KIND};
+use super::used::Last;
 use super::{ask, redeem, Admitted, Code, NotAdmitted, PortToken};
 use crate::agent::{AgentClient, AgentError, ChannelEnd};
 use crate::auth::session::is_secure;
@@ -621,6 +622,7 @@ type Work = Pin<Box<dyn Future<Output = ChannelEnd> + Send>>;
 async fn reach(state: &AppState, to: &Admitted, request: ToProgram) -> Result<Reached, Problem> {
     let agent = state.hub.agent(to.system);
     let agent = agent.map_err(|_| Problem::from(AgentError::NotConnected))?;
+    let used = state.ports_used.by(to.system);
     let mut failed: Option<Way> = None;
     let mut room: Option<PortRoom> = None;
     for _ in 0..TRIES {
@@ -636,7 +638,7 @@ async fn reach(state: &AppState, to: &Admitted, request: ToProgram) -> Result<Re
                 room.insert(found.await?).clone()
             }
         };
-        match call(&agent, to.number, way, &request, stream_room).await? {
+        match call(&agent, to.number, way, &request, stream_room, used.clone()).await? {
             Some(reached) => return Ok(reached),
             None => failed = Some(way),
         }
@@ -660,6 +662,7 @@ async fn call(
     way: Way,
     request: &ToProgram,
     room: PortRoom,
+    used: Last,
 ) -> Result<Option<Reached>, Problem> {
     let channel = agent
         .dial_in(room.clone(), port, way.at, LONGEST_WAY)
@@ -684,7 +687,7 @@ async fn call(
         let (end, _) = tokio::join!(joined, connection.with_upgrades());
         end
     });
-    let clock = Clock::new();
+    let clock = Clock::new(used);
     let mut asked = request.request(&clock);
     let (early, too_many) = (AtomicUsize::new(0), Arc::new(Notify::new()));
     let says = too_many.clone();
@@ -742,27 +745,30 @@ fn is_the_websocket(headers: &HeaderMap) -> bool {
     matches!((to.next(), to.next()), (Some(to), None) if is_one(to))
 }
 
-/// When something passed last, in either direction.
+/// When something passed last, in either direction: here, and at any port of the system.
 #[derive(Clone)]
-struct Clock(Arc<Mutex<Instant>>);
+struct Clock {
+    here: Last,
+    system: Last,
+}
 
 impl Clock {
-    fn new() -> Clock {
-        Clock(Arc::new(Mutex::new(Instant::now())))
-    }
-
-    fn last(&self) -> MutexGuard<'_, Instant> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    fn new(system: Last) -> Clock {
+        Clock {
+            here: Last::now(),
+            system,
+        }
     }
 
     fn begin_anew(&self) {
-        *self.last() = Instant::now();
+        self.here.is_now();
+        self.system.is_now();
     }
 
     /// Returns once nothing has passed for so long.
     async fn quiet_for(&self, time: Duration) {
         loop {
-            let until = *self.last() + time;
+            let until = self.here.get() + time;
             if Instant::now() >= until {
                 return;
             }

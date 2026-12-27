@@ -143,11 +143,20 @@ impl Look {
     }
 }
 
-/// `messages` says whether the hooks there may write what Claude says. `None`
-/// leaves it as it is. `hung` are the terminals to ask last, in this order.
+/// What the hooks on a system may write of what Claude says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Kept {
+    Nothing,
+    /// How it begins, for the overview.
+    Beginning,
+    /// The whole last answer too, to have it read aloud.
+    Answer,
+}
+
+/// `None` as `kept` leaves it as it is. `hung` are the terminals to ask last, in this order.
 pub(super) async fn take(
     agent: &AgentClient,
-    messages: Option<bool>,
+    kept: Option<Kept>,
     hung: &[TerminalId],
 ) -> Result<Look, AgentError> {
     let hung: Vec<String> = hung.iter().map(|id| id.0.to_string()).collect();
@@ -160,9 +169,10 @@ pub(super) async fn take(
         "-c",
         SCRIPT,
         "triple-c-look",
-        match messages {
-            Some(true) => "on",
-            Some(false) => "off",
+        match kept {
+            Some(Kept::Nothing) => "off",
+            Some(Kept::Beginning) => "on",
+            Some(Kept::Answer) => "aloud",
             None => "as before",
         },
         &hung.join(" "),

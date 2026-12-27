@@ -87,7 +87,7 @@ func (ids) ValidateSet(_ context.Context, req validator.SetRequest, resp *valida
 	for _, element := range req.ConfigValue.Elements() {
 		value, _ := element.(types.String)
 		if !value.IsUnknown() && isID(value.ValueString()) != nil {
-			resp.Diagnostics.AddAttributeError(req.Path, "This value will not do", "It must hold only IDs of sizes.")
+			resp.Diagnostics.AddAttributeError(req.Path, "This value will not do", "It must hold only IDs.")
 			return
 		}
 	}
@@ -101,26 +101,26 @@ func keep(state types.String, now *string, clean func(string) string) types.Stri
 	return types.StringPointerValue(now)
 }
 
-func sizesOf(set types.Set) []string {
+func idsOf(set types.Set) []string {
 	if set.IsNull() {
 		return nil
 	}
-	sizes := make([]string, 0, len(set.Elements()))
+	ids := make([]string, 0, len(set.Elements()))
 	for _, element := range set.Elements() {
 		if value, ok := element.(types.String); ok {
-			sizes = append(sizes, value.ValueString())
+			ids = append(ids, value.ValueString())
 		}
 	}
-	return sizes
+	return ids
 }
 
-func setOf(sizes []string) types.Set {
-	if sizes == nil {
+func setOf(ids []string) types.Set {
+	if ids == nil {
 		return types.SetNull(types.StringType)
 	}
-	elements := make([]attr.Value, len(sizes))
-	for n, size := range sizes {
-		elements[n] = types.StringValue(size)
+	elements := make([]attr.Value, len(ids))
+	for n, id := range ids {
+		elements[n] = types.StringValue(id)
 	}
 	return types.SetValueMust(types.StringType, elements)
 }

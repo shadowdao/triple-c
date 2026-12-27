@@ -568,6 +568,29 @@ main:has(#terminal:not([hidden])) #old {
   display: none;
 }
 
+/* Over the first lines of the terminal, whose size stays as it is. */
+#soon:not([hidden]) {
+  position: absolute;
+  z-index: 9;
+  top: var(--bar-height);
+  right: 0;
+  left: 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2) var(--space-4);
+  padding: var(--space-2) var(--space-4);
+  border-bottom: 1px solid var(--border-color);
+  border-left: 4px solid var(--warning);
+  background: var(--bg-overlay);
+  font-size: var(--text-small);
+}
+
+#soon p {
+  flex: 1 1 14rem;
+  max-width: 75ch;
+}
+
 /* No script is needed for it, since it says that one is missing. */
 #broken {
   animation: appear 1ms 8s backwards;
@@ -1022,6 +1045,34 @@ progress::-moz-progress-bar {
 
 .choices {
   width: 100%;
+}
+
+.days {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2) var(--space-4);
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.days legend {
+  margin-bottom: var(--space-2);
+  padding: 0;
+}
+
+.days label {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-height: 1.5rem;
+}
+
+.days input {
+  width: 1.125rem;
+  height: 1.125rem;
+  margin: 0;
+  accent-color: var(--accent-emphasis);
 }
 
 .choices legend {
@@ -2196,6 +2247,77 @@ main:has(#terminal:not([hidden])) #write:not([hidden]) + #finish {
 
   main:has(#terminal:not([hidden])) #write:not([hidden]) + #finish {
     margin-right: 0;
+  }
+}
+
+/* Reading aloud: the button at a terminal of Claude, and what is said of it over the page. */
+
+main:has(#terminal:not([hidden])) #aloud {
+  flex: none;
+  order: 3;
+  min-height: 2rem;
+  margin-left: auto;
+}
+
+main:has(#terminal:not([hidden])) #aloud:not([hidden]) ~ :is(#write, #finish) {
+  margin-left: 0;
+}
+
+#aloud .count:not(:empty) {
+  margin-left: var(--space-2);
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.aloud-says:not(.unheard) {
+  position: fixed;
+  z-index: 30;
+  right: var(--space-4);
+  bottom: var(--space-4);
+  left: var(--space-4);
+  width: fit-content;
+  max-width: 30rem;
+  margin: 0 auto;
+  padding: var(--space-3) var(--space-4);
+  border: 1px solid var(--border-control);
+  border-radius: var(--radius-panel);
+  background: var(--bg-overlay);
+  box-shadow: var(--shadow-overlay);
+  color: var(--text-primary);
+  pointer-events: none;
+}
+
+@media (max-width: 40rem) {
+  /* There is only room for a sign: a triangle, and a square while it speaks. */
+  #aloud .whole {
+    display: none;
+  }
+
+  #aloud::before {
+    width: 0.75rem;
+    height: 0.75rem;
+    background: currentcolor;
+    clip-path: polygon(10% 0, 100% 50%, 10% 100%);
+    content: "";
+  }
+
+  #aloud[data-speaks="true"]::before {
+    clip-path: none;
+  }
+}
+
+@media (max-width: 26rem) {
+  /* Five things in one line. */
+  main:has(#aloud:not([hidden])) .bar {
+    gap: var(--space-2);
+  }
+
+  main:has(#aloud:not([hidden])) .bar button {
+    padding: 0 var(--space-2);
+  }
+
+  main:has(#aloud:not([hidden])) #aloud .count {
+    display: none;
   }
 }
 

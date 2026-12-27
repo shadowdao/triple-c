@@ -411,6 +411,28 @@ async fn it_ends_at_once() {
     world.finish().await;
 }
 
+/// Only these backends: also for a terminal that is open, whose last credentials are kept.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rule_ends_it_too() {
+    let world = World::new().await;
+    let terminal = world.terminal("ann").await;
+    world.gets(&terminal).await;
+    let set = async |backends: Value| {
+        let body = json!({ "backends": backends, "own_backends": false, "own_keys": false,
+            "claude_login": false });
+        let path = "/api/backend-rules?everybody";
+        let reply = world.root.send(Method::PUT, path, Some(body)).await;
+        assert_eq!(reply.status, StatusCode::NO_CONTENT, "{}", reply.text());
+    };
+    set(json!([])).await;
+    assert_eq!(world.aws.calls().len(), 1);
+    assert_eq!(world.ask(&terminal).await.status, StatusCode::FORBIDDEN);
+    assert_eq!(world.aws.calls().len(), 0);
+    set(json!([terminal.backend])).await;
+    world.gets(&terminal).await;
+    world.finish().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_new_key_counts_for_a_terminal_that_is_open() {
     let world = World::new().await;

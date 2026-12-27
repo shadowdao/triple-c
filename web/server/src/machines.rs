@@ -33,6 +33,7 @@ pub mod rebuild;
 pub(crate) mod restore;
 pub mod set_up;
 mod snapshot;
+pub(crate) mod update;
 pub mod work;
 
 pub(crate) use delete::may_be_forgotten;
@@ -368,8 +369,9 @@ pub async fn add(
     };
     sqlx::query(
         "INSERT INTO machines
-             (system_id, platform_id, cores, memory_mib, data_gib, image, address, wanted)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, 'running')",
+             (system_id, platform_id, cores, memory_mib, data_gib, image, address, wanted,
+              template_vmid)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, 'running', $8)",
     )
     .bind(system)
     .bind(platform.id)
@@ -378,6 +380,7 @@ pub async fn add(
     .bind(size.data_gib)
     .bind(&platform.image)
     .bind(address)
+    .bind(platform.template_vmid.as_i32())
     .execute(&mut **tx)
     .await
     .context("cannot add a machine")?;
@@ -401,6 +404,8 @@ pub enum SystemState {
     Rebuilding,
     /// It goes back to a snapshot.
     Restoring,
+    /// Its terminals have ended, and updates are being installed.
+    Updating,
     Deleting,
     /// It cannot be used.
     Failed,
@@ -417,6 +422,7 @@ impl SystemState {
             SystemState::Stopped => "stopped",
             SystemState::Rebuilding => "rebuilding",
             SystemState::Restoring => "restoring",
+            SystemState::Updating => "updating",
             SystemState::Deleting => "deleting",
             SystemState::Failed => "failed",
         }
@@ -425,7 +431,9 @@ impl SystemState {
 
 /// Whether the system can be used while this is done with it, as if there were no job.
 fn is_in_nobodys_way(job: &Job) -> bool {
-    set_up::is_for(job) || matches!(job.kind, JobKind::Snapshot | JobKind::DropSnapshot)
+    set_up::is_for(job)
+        || matches!(job.kind, JobKind::Snapshot | JobKind::DropSnapshot)
+        || job.kind == JobKind::Update && !update::is_in_the_way(job)
 }
 
 /// What a system with this machine does. `job` is its unfinished one.
@@ -444,6 +452,7 @@ pub fn state(
             JobKind::Rebuild => SystemState::Rebuilding,
             JobKind::Restore if restore::is_starting(job) => SystemState::Starting,
             JobKind::Restore => SystemState::Restoring,
+            JobKind::Update => SystemState::Updating,
             JobKind::Delete => SystemState::Deleting,
             // Not asked for these.
             JobKind::SetUp | JobKind::Snapshot | JobKind::DropSnapshot => SystemState::Running,

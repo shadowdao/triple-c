@@ -17,7 +17,7 @@ use uuid::Uuid;
 
 use super::enrol::{new_credential, with_credential, with_token};
 use super::jobs::{ended, quick, Worker};
-use super::machine::{serving, try_dial, Agent, Machine};
+use super::machine::{reach, serving, Agent, Machine};
 use super::proxmox::{FakeProxmox, Started, FIRST, STORAGE, TEMPLATE};
 use super::terminals::Setup;
 use super::{add_user, Client, Reply};
@@ -69,6 +69,8 @@ pub fn with_addresses(platform: &mut Value) {
 /// What the VMs have, and what is wrong with them.
 #[derive(Default)]
 pub struct Inside {
+    /// It has no network: its connection ends, and none is made.
+    pub is_cut_off: bool,
     /// Every `enrol.json` that a VM has read.
     pub files: Vec<Value>,
     /// So many files are deleted without a word, as if they were bad.
@@ -323,7 +325,11 @@ impl Site {
 pub fn run_vms(proxmox: &FakeProxmox, setup: &Setup) -> Arc<Mutex<Inside>> {
     let inside = Arc::<Mutex<Inside>>::default();
     let (address, agent, of_vms) = (setup.address, setup.fake.agent(), inside.clone());
-    proxmox.on_start(move |started| run_vm(started, address, agent.clone(), of_vms.clone()));
+    let fake = setup.fake.clone();
+    proxmox.on_start(move |started| {
+        fake.tmux().kit.starts_anew();
+        run_vm(started, address, agent.clone(), of_vms.clone())
+    });
     inside
 }
 
@@ -344,7 +350,11 @@ async fn run_vm(started: Started, address: SocketAddr, well: Agent, inside: Arc<
         let mut credential = known;
         let mut machine: Option<Machine> = None;
         loop {
-            if let Some(mine) = &credential {
+            let is_cut_off = inside.lock().unwrap().is_cut_off;
+            if is_cut_off {
+                drop(machine.take());
+            }
+            if let Some(mine) = credential.as_ref().filter(|_| !is_cut_off) {
                 if !machine.as_ref().is_some_and(Machine::is_connected) {
                     match connect(address, &with_credential(mine), &agent).await {
                         Ok(new) => machine = new,
@@ -411,14 +421,16 @@ fn in_workspace(started: &Started, well: &Agent) -> Agent {
 /// What it proves itself with is not good.
 struct Refused;
 
-/// `None` if the service let it in, but gave the connection up at once.
+/// `None` if the service let it in, but gave the connection up at once, or is away.
 async fn connect(
     address: SocketAddr,
     authorization: &str,
     agent: &Agent,
 ) -> Result<Option<Machine>, Refused> {
-    let socket = try_dial(address, authorization)
-        .await
-        .map_err(|_| Refused)?;
+    let socket = match reach(address, authorization).await {
+        Ok(socket) => socket,
+        Err(Some(_)) => return Err(Refused),
+        Err(None) => return Ok(None),
+    };
     Ok(Machine::try_on(socket, agent.clone()).await)
 }

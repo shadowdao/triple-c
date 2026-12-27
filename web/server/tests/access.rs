@@ -17,9 +17,11 @@ use triple_c_web::auth::{session, Access, CurrentUser};
 use triple_c_web::error::ApiError;
 use triple_c_web::hosts::PortName;
 use triple_c_web::hub::Registration;
+use triple_c_web::readings::What;
 use triple_c_web::routes::{router, router_from, table, Route, NO_BODY};
 use triple_c_web::settings::Values;
 use triple_c_web::systems::{Caller, CredentialId, State as Standing, SystemId};
+use triple_c_web::voice::ServiceVoice;
 use triple_c_web::AppState;
 use uuid::Uuid;
 
@@ -100,6 +102,7 @@ async fn fixture_for(
         | "/api/systems/{id}/sign-in"
         | "/api/systems/{id}/terminals/{terminal}/message"
         | "/api/systems/{id}/terminals/{terminal}/pictures"
+        | "/api/systems/{id}/terminals/{terminal}/reading"
         | ATTACH => {
             let name = Uuid::new_v4().to_string();
             let system = add_system(pool, owner, &name).await;
@@ -139,9 +142,21 @@ async fn fixture_for(
                 "/api/systems/{id}/terminals/{terminal}/message" => {
                     json!({ "text": "hello", "send": true })
                 }
+                "/api/systems/{id}/terminals/{terminal}/reading" => json!({ "on_device": true }),
                 _ => json!({ "kind": "bash", "name": "work" }),
             };
             return (url, body, live.ok());
+        }
+        "/api/voice/readings/{reading}/{piece}" | "/api/voice/readings/{reading}/{piece}/texts" => {
+            // Of a voice service that is not there, so nothing is asked for.
+            let voice = ServiceVoice {
+                service: Uuid::new_v4(),
+                voice: "any".into(),
+            };
+            let kept = &state.kept_readings;
+            let id = kept.add(owner, What::News, voice, &["One.".into()]);
+            let url = path.replace("{reading}", &id.unwrap().to_string());
+            (url.replace("{piece}", "0"), json!({}))
         }
         "/api/systems/{id}/ports/{port}" | "/api/ports/{name}/enter" => {
             let system = add_system(pool, owner, &Uuid::new_v4().to_string()).await;
@@ -171,6 +186,7 @@ async fn fixture_for(
         | "/api/systems/{id}/settings"
         | "/api/admin/systems/{id}"
         | "/api/admin/systems/{id}/stop"
+        | "/api/admin/systems/{id}/update"
         | "/api/admin/systems/{id}/forget" => {
             // A name can be used once.
             let name = Uuid::new_v4().simple().to_string();
@@ -182,12 +198,18 @@ async fn fixture_for(
                     json!({ "repos": [], "script": "make", "version": NO_SET_UP })
                 }
                 "/api/systems/{id}/settings" => json!({ "settings": settings() }),
+                "/api/admin/systems/{id}/update" => json!({ "even_if_in_use": true }),
+                "/api/admin/systems/{id}/stop" => json!({ "even_if_updating": true }),
                 // What deleting and forgetting it ask for, and nobody else looks at.
                 _ => json!({ "name": name }),
             };
             (path.replace("{id}", &system.0.to_string()), body)
         }
-        "/api/systems/{id}/start" | "/api/systems/{id}/stop" | "/api/systems/{id}/rebuild" => {
+        "/api/systems/{id}/start"
+        | "/api/systems/{id}/stop"
+        | "/api/systems/{id}/rebuild"
+        | "/api/systems/{id}/update"
+        | "/api/systems/{id}/updates" => {
             let name = Uuid::new_v4().simple().to_string();
             let system = add_system(pool, owner, &name).await;
             add_machine(pool, system).await;
@@ -324,6 +346,9 @@ fn any_url(path: &str) -> String {
     if ["/api/limits/groups", "/api/admin/voice/groups"].contains(&path) {
         return format!("{path}?group=any");
     }
+    if path == "/api/backend-rules" {
+        return format!("{path}?group=any");
+    }
     path.split('/')
         .map(|part| match part.starts_with('{') {
             true => Uuid::new_v4().to_string(),
@@ -445,7 +470,11 @@ async fn every_route_enforces_its_access() {
             false => assert!(!served(reply.status), "{name}: {}", reply.status),
         }
         assert!(
-            route.object || route.access == Access::Admin || !route.path.contains('{'),
+            route.object
+                || route.access == Access::Admin
+                || !route.path.contains('{')
+                // It is an admin's, for whoever has it by a rule: see `tests/speaking.rs`.
+                || route.path == "/api/voice/services/{id}/voices",
             "{name} names something: mark it `object`, so that its ownership check is tested"
         );
     }
@@ -482,6 +511,9 @@ async fn every_object_route_hides_other_peoples_objects() {
             ATTACH => reply.status == ADMITTED,
             // Nothing is sent from a test.
             "/api/me/devices/{id}/test" => reply.text().contains("could not be reached"),
+            // It is off, which is said only to whom it belongs.
+            "/api/systems/{id}/update" => reply.text().contains("Start it first"),
+            "/api/voice/readings/{reading}/{piece}" => reply.text().contains("gone"),
             // It takes no JSON.
             "/api/systems/{id}/terminals/{terminal}/pictures" => {
                 reply.status == StatusCode::UNSUPPORTED_MEDIA_TYPE
@@ -505,10 +537,15 @@ fn settings() -> Value {
 fn body_for(method: &Method, path: &str) -> Value {
     match (method.as_str(), path) {
         ("PUT", "/api/users/{id}/blocked") => json!({ "blocked": true }),
+        ("POST", "/api/admin/systems/{id}/stop") => json!({}),
         ("POST", "/api/me/devices") => json!({
             "subscription": common::push::Device::new("https://updates.push.services.mozilla.com/x")
                 .subscription(),
             "needs_you": true, "ended": true,
+        }),
+        ("PUT", "/api/backend-rules") => json!({
+            "name": Uuid::new_v4().to_string(), "backends": [], "own_backends": true,
+            "own_keys": true, "claude_login": true,
         }),
         ("PUT", "/api/limits/groups") => json!({
             "max_systems": 1, "max_cores": 1, "max_memory_mib": 1, "max_data_gib": 1,
@@ -535,6 +572,16 @@ fn body_for(method: &Method, path: &str) -> Value {
             "model": "m",
         }),
         ("PUT", "/api/me/voice") => json!({ "language": "de" }),
+        ("PUT", "/api/me/voice/speaker") => json!({ "device": Uuid::new_v4(), "speaks": true }),
+        ("POST", "/api/voice/announcements") => json!({ "device": Uuid::new_v4(), "of": [] }),
+        ("PUT", "/api/me/voice/told") => {
+            json!({ "service": Uuid::new_v4(), "told": Uuid::new_v4() })
+        }
+        ("POST", "/api/voice/try") => json!({ "service": Uuid::new_v4(), "voice": "any" }),
+        ("POST" | "PUT", "/api/admin/voice/services" | "/api/admin/voice/services/{id}") => json!({
+            "kind": "elevenlabs", "name": "New", "region": "global", "model": "any",
+            "no_logging": false, "key": "not-a-real-key",
+        }),
         ("PUT", "/api/admin/voice/everybody" | "/api/admin/voice/groups") => {
             json!({ "dictation": true })
         }
@@ -556,14 +603,31 @@ fn body_for(method: &Method, path: &str) -> Value {
         ("POST", "/api/platforms/{id}/sizes") => {
             json!({ "name": "New", "cores": 1, "memory_mib": 2048, "data_gib": 1 })
         }
+        ("PUT", "/api/update-window") => window(),
+        ("PUT", "/api/admin/update-windows/everybody") => {
+            json!({ "window": window(), "enforced": false })
+        }
+        ("POST", "/api/admin/systems/{id}/update") => json!({ "even_if_in_use": true }),
         _ => json!({}),
     }
 }
 
+fn window() -> Value {
+    json!({ "days": [6, 7], "starts": "03:00", "minutes": 120, "zone": "Europe/Berlin" })
+}
+
 /// The routes that are not GET and do not spend the limit on changes.
-const NOT_LIMITED: [&str; 5] = [
+const NOT_LIMITED: [&str; 11] = [
     // Nothing is changed by it, and it has a limit of its own: see `tests/voice.rs`.
     "POST /api/voice/transcriptions",
+    // The same: see `tests/reading.rs`. The page that speaks asks for them by itself.
+    "POST /api/voice/announcements",
+    "POST /api/systems/{id}/terminals/{terminal}/reading",
+    // And these: see `tests/speaking.rs`. What costs something has a limit for each month.
+    "POST /api/voice/try",
+    "POST /api/voice/readings/{reading}/{piece}",
+    "POST /api/voice/readings/{reading}/{piece}/texts",
+    "POST /api/admin/voice/services/{id}/test",
     // A page asks for it by itself, for each tab: 60 a minute, see `tests/ports.rs`. It is
     // in the log only once in 10 minutes.
     "POST /api/ports/{name}/enter",
@@ -632,6 +696,16 @@ async fn every_change_is_limited() {
                         sqlx::query(
                             "INSERT INTO group_limits VALUES ('any', NULL, 1, 1, 1, 1, NULL)
                              ON CONFLICT DO NOTHING",
+                        )
+                        .execute(&pool)
+                        .await
+                        .unwrap();
+                    }
+                    if name == "DELETE /api/backend-rules" {
+                        sqlx::query(
+                            "INSERT INTO backend_rules
+                                 (oidc_group, own_backends, own_keys, claude_login)
+                             VALUES ('any', true, true, true) ON CONFLICT DO NOTHING",
                         )
                         .execute(&pool)
                         .await
@@ -787,9 +861,11 @@ async fn exactly_these_routes_are_no_use_of_a_session() {
         "GET /api/me",
         "GET /api/agents",
         "POST /api/me/devices/visit",
+        "POST /api/voice/announcements",
         "GET /api/systems",
         "GET /api/systems/{id}",
         "GET /api/systems/{id}/snapshots",
+        "GET /api/systems/{id}/updates",
         "GET /api/systems/{id}/setup",
         "GET /api/systems/{id}/terminals",
         "GET /api/systems/{id}/terminals/{terminal}/attach",

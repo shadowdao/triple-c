@@ -29,9 +29,11 @@ use triple_c_mux::{drive_connector, drive_service, Timing};
 use triple_c_web::hosts::PortName;
 use triple_c_web::hub::Registration;
 use triple_c_web::ports::rules::{self, Asker, Refused};
+use triple_c_web::ports::used::Use;
 use triple_c_web::ports::HeldBack;
 use triple_c_web::routes::table;
 use triple_c_web::serve::Peer;
+use triple_c_web::updates::in_use::{self, Work};
 use url::Url;
 use uuid::Uuid;
 
@@ -941,6 +943,43 @@ fn repeats(ended: Arc<AtomicUsize>) -> axum::routing::MethodRouter {
             ended.fetch_add(1, SeqCst);
         })
     })
+}
+
+/// An update must not end what somebody looks at.
+#[tokio::test]
+async fn it_is_known_when_a_port_was_used_last() {
+    let router = Router::new()
+        .route("/", get(async || "hello"))
+        .route("/ws", repeats(Arc::default()));
+    let site = Site::with(router).await;
+    let system = site.world.system;
+    let lately = |seconds| {
+        let used = &site.world.state.ports_used;
+        used.within(system, Duration::from_secs(seconds))
+    };
+    // The service has not been there for so long.
+    assert_eq!(lately(60), Use::Unknown);
+    let work = in_use::look(&site.world.state, system).await.unwrap();
+    assert_eq!(work, [Work::MaybePort]);
+    site.passes(Duration::from_secs(60)).await;
+    assert_eq!(lately(60), Use::No);
+    assert_eq!(site.gets("/").await.status, StatusCode::OK);
+    assert_eq!(lately(60), Use::Yes);
+    let work = in_use::look(&site.world.state, system).await.unwrap();
+    assert_eq!(work, [Work::Port]);
+
+    // One that is open counts when something passes, and not while it is silent.
+    let served = site.world.serves(|_| ()).await;
+    let mut socket = websocket(&served, &site.browser, &site.name, "/ws")
+        .await
+        .unwrap();
+    assert!(soon(socket.next()).await.unwrap().unwrap().is_ping());
+    site.passes(Duration::from_secs(60)).await;
+    assert_eq!(lately(60), Use::No);
+    socket.send(Message::text("still there")).await.unwrap();
+    while soon(socket.next()).await.unwrap().unwrap() != Message::text("still there") {}
+    assert_eq!(lately(60), Use::Yes);
+    site.finish().await;
 }
 
 #[tokio::test]

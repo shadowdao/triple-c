@@ -103,7 +103,7 @@ async function startDictating(place, box) {
   if (ofBox !== boxes || !chosen?.dictation) return;
 
   const button = addedButton(place, "Dictate", "", () => press());
-  button.ariaKeyShortcuts = "Control+.";
+  button.ariaKeyShortcuts = "Control+Shift+.";
   const discard = addedButton(place, "Discard", "", () => giveUp());
   const time = added(place, "span", "", "time");
   const level = added(place, "meter", "");
@@ -145,6 +145,7 @@ async function startDictating(place, box) {
     if (!was) return null;
     clearInterval(was.timer);
     was.over.abort();
+    was.endQuiet();
     if (was.node) was.node.port.onmessage = null;
     for (const track of was.stream?.getTracks() ?? []) track.stop();
     was.context.close().catch(() => {});
@@ -157,7 +158,7 @@ async function startDictating(place, box) {
     const over = new AbortController();
     // Made while the press counts: later a phone would not let it run.
     const context = new AudioContext();
-    const one = { context, over, stream: null, node: null, timer: 0, pieces: [], length: 0, loudest: 0, isNear: false };
+    const one = { context, over, endQuiet: keepQuiet(), stream: null, node: null, timer: 0, pieces: [], length: 0, loudest: 0, isNear: false };
     running = one;
     become("asking");
     // What was said of the last one is over.
@@ -347,7 +348,7 @@ async function startDictating(place, box) {
       if (state !== "idle") become("idle");
     },
   };
-  box.addKey("Ctrl+.: dictate, and stop.");
+  box.addKey("Ctrl+Shift+.: dictate, and stop.");
   become("idle");
   place.hidden = false;
   box.fit();
@@ -359,7 +360,10 @@ function stopDictating() {
   dictating = null;
 }
 
-const isPoint = ({ key, code }) => key === "." || code === "Period";
+// Ctrl+Shift+. from the terminal and in the box. Not Ctrl+., which is for emoji in text fields:
+// on Linux, Firefox asks GTK about it before the page, and some versions of IBus take it.
+const isDictationKey = ({ key, code, ctrlKey, shiftKey, altKey, metaKey }) =>
+  ctrlKey && shiftKey && !altKey && !metaKey && (key === "." || code === "Period");
 
 // From the terminal. Says whether there is something to dictate into.
 function dictateFromTerminal() {
@@ -375,12 +379,11 @@ element("writing").addEventListener(
   "keydown",
   (event) => {
     if (!dictating || event.isComposing || event.keyCode === 229) return;
-    const { key, ctrlKey, altKey, metaKey, repeat } = event;
-    if (isPoint(event) && ctrlKey && !altKey && !metaKey) {
+    if (isDictationKey(event)) {
       event.preventDefault();
-      if (!repeat) dictating.press();
+      if (!event.repeat) dictating.press();
     }
-    if (key === "Escape" && dictating.escape()) {
+    if (event.key === "Escape" && dictating.escape()) {
       event.preventDefault();
       event.stopPropagation();
     }
