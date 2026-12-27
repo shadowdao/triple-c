@@ -81,6 +81,14 @@ pub enum Outcome {
     /// It was cut off, and the VM has repaired itself. Nobody has looked at the workspace.
     CutOff,
     Failed,
+    /// `dpkg` was cut off before. Nothing can be downloaded until a run that has begun
+    /// finishes that, since it runs scripts of packages.
+    Interrupted,
+    /// The VM was updated. Docker did not say what is with the workspace, or it does not run.
+    Workspace,
+    /// All was installed, but the VM did not restart: something held it up, or somebody
+    /// installed packages all the time. It is never forced to while one is being installed.
+    NoRestart,
 }
 
 /// Whether a package is there in the version that is needed, in the VM and in the
@@ -103,7 +111,8 @@ pub struct Run {
     pub count: Option<u32>,
     pub repairs: u32,
     /// How many packages it should have installed and did not. Unless this is 0, the
-    /// system is not up to date, whatever `result` is. Not known before it has ended.
+    /// system is not up to date, whatever `result` is. Not known before it has ended, nor
+    /// if nobody could ask the workspace.
     pub stayed: Option<u32>,
     /// Always there if it has ended.
     pub result: Option<Outcome>,

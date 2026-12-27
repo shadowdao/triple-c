@@ -67,7 +67,7 @@ One agent can do 1, another 2 and then 3, another 4 and then 5.
 | `prepare [--need …]` | starts a unit and returns; over when `preparing` is false. With `--need` the lists are fetched if they are older than an hour, otherwise than 20 |
 | `run ID BOOT SECONDS` | begins before `clock` is SECONDS in the start with the id BOOT, or never |
 | `cancel ID` | `run.step` is then `cancelled` or `installing`, or it had ended already. An unknown ID is remembered |
-| `_prepare`, `_run ID`, `_repair`, `_kernel` | only its own units call them |
+| `_prepare`, `_run ID`, `_restart`, `_repair`, `_mend`, `_kernel` | only its own units call them |
 
 It gets there with `send.py`, which `python3 -I -c` runs with the kit in the variable `KIT`.
 
@@ -87,11 +87,13 @@ Exactly one line of JSON on stdout:
 ```
 
 - `step`: `waiting`, `installing`, `restarting`, `cancelled`, `ended`.
-- `result` and `prepare_failed`: `ok`, `no_network`, `no_room`, `locked`, `source`, `dpkg`, `cut_off`, `failed`. With `source` the rest was updated.
-- `stayed`: how many of the planned packages are not there in the planned version. **A system is updated only if `result` is `ok` or `source` and `stayed` is 0.**
+- `result` and `prepare_failed`: `ok`, `no_network`, `no_room`, `locked`, `source`, `dpkg`, `cut_off`, `failed`, `interrupted`, `workspace`, `no_restart`. With `source` the rest was updated. `interrupted`: a cut has left `dpkg` in the middle; only a `run` finishes that. `workspace`: the VM was updated, and Docker did not say what is with the workspace, or it does not run. `no_restart`: all is installed, and the VM did not restart within 20 minutes.
+- `stayed`: how many of the planned packages are not there in the planned version. `null` if nobody could ask the workspace. **For a window, a start and "Update now" a system is updated only if `result` is `ok` or `source` and `stayed` is the number 0. For an emergency for all updates only with `ok`**, since nobody knows what a source has that does not answer.
 - `old_runs`: something old runs, and a restart would help. `still_old`: it was restarted for that, and it looks old again.
 - `works`: a process `claude` without a controlling terminal runs in the workspace.
 - `needs[].is`: `met`, `absent`, `held`, `not_offered`, `old`. The worse one of VM and workspace.
+- `lists_at`: when **all** package sources answered the last time; `null` as soon as one did not. The kit then asks them again each time.
+- `kept_back` counts what is newer and would not be installed, those on hold (`held`) among them. A run says `ok` all the same.
 - `waiting` counts what `apt-get -s upgrade --with-new-pkgs` would install.
 - A part that cannot be read is `null` and never a guess.
 - Its files, root only, each written to a new name and renamed: `/usr/local/lib/triple-c/triple-c-update`; `/var/lib/triple-c-update/{state.json,lock,archives/}`; `triple-c-update-repair.service`, enabled only while a run is not finished; `triple-c-update-kernel.service`, enabled only while a new kernel is being tried; `/etc/default/grub.d/90-triple-c.cfg`.
@@ -222,9 +224,10 @@ pub fn which(everybody: &Row, own: Option<&Row>) -> Rule;   // task 11 adds grou
 /// Those that are not over at `from` and begin before `until`.
 pub async fn turns(db, windows: &[Window], from: DateTime<Utc>, until: DateTime<Utc>) -> Result<Vec<Turn>>;
 /// The last turn that begins within seven days of the first putting-off.
-/// Never the turn in which it is put off. If none of theirs is left in that time: the end of
-/// the seven days itself, for 2 hours, then the same hour of each day. Nobody can move it.
-pub fn last_turn(put_off_since: DateTime<Utc>, turns: &[Turn], now: DateTime<Utc>) -> Turn;
+/// Never the turn in which it is put off. If none is left in that time: the next turn, if an
+/// admin has enforced the days; otherwise the end of the seven days itself, for 2 hours, then
+/// the same hour of each day. Nobody but the admin can move it.
+pub async fn last_turn(db, rule: &Rule, put_off_since: DateTime<Utc>, now: DateTime<Utc>) -> Result<Turn>;
 
 // updates/facts.rs
 pub fn read(said: &[u8]) -> Result<Said, Unreadable>;   // Unreadable says nothing of what was in it
@@ -256,7 +259,7 @@ The types for time are chrono's, which the crate has already, without `chrono-tz
 | Step | What it does | If it does not work |
 |---|---|---|
 | `look` | Connected? Allowed (constraints above)? `Window`: is the turn still open for 20 minutes? | not connected: end, nothing changed |
-| `prepare` | `prepare`, unless that is less than 2 hours old. Nothing waits and nothing old runs: done | saves the failure, end. **No terminal was ended, no door closed** (except at start) |
+| `prepare` | `prepare`, unless that is less than 2 hours old. Nothing waits and nothing old runs: done | `interrupted`: go on, only `run` can repair that. Otherwise saves the failure, end. **No terminal was ended, no door closed** (except at start) |
 | `close` | `Window`: waits for one of its places. Who works? B: `bar`, so nothing new is opened. Looks once more who works, unless `last`, `Asked`, `Start` or `Emergency`. **Only then** counts and ends terminals; B: `close` | in use: save `put_off_since`, open, end. No terminal was ended |
 | `run` | `run <id> <boot> <clock + 300>`, with `boot` and `clock` from the last `state`; at `Start` what is left of the 5 minutes. The kit's ID is the job's, so a second call starts nothing new | |
 | `wait` | Asks every 5 s. No answer is no failure: it may be restarting. Over if `step` is `ended` or `cancelled` and, if it restarted, `boot` is another one than before. Not begun when the time is over: `cancel`, and what that answers counts; no answer after a `run` was sent is like "begun". With `cut_off`: **once more from `run`**, with an ID of its own that is saved first; only `ok` or `source` of that one counts as updated | the VM does not answer for 10 minutes, answers and is not connected for 40, is connected and the kit does not answer for 10, or installs for 90: `back` |
@@ -273,9 +276,11 @@ The types for time are chrono's, which the crate has already, without `chrono-tz
 | `run` | its own time is over, with the same ID, boot id and moment: a second one starts nothing new | `cancel` |
 | `cancel` | it answers, or `state` says `cancelled` or `ended`: after its time a run that has not begun never begins | 10 minutes: `back`, with the door closed |
 
+**At `Start` the door's 5 minutes win over all of these.** They count from the connection, for `look` and `prepare` together, and `run` gets what is left. If `run` was not sent by then, the door opens with the warning, and the job ends; a `prepare` that is still at work goes on and is joined by the next one. Only an emergency whose deadline is over keeps the door closed.
+
 If `state` answers and does not know the ID of a `run` that was sent, `run` did not arrive: it is sent again.
 
-**`restarting`** has a limit too: the kit gives up after 20 minutes and says `ended`. If the VM answers with the same boot id after 30: `back`.
+**`restarting`** has a limit too: the kit gives up after 20 minutes and says `ended`. If the VM answers with the same boot id after 30: `back`. **`ended` with `no_restart` is not `back`**: somebody may be installing packages, and switching the VM off would cut that. The system is shown as "needs a restart", and the next run restarts it, also if there is nothing to install.
 
 `Asked` begins at once: the person has confirmed that their terminals end. All steps go forward only; an update has no way back. Whether a VM answers is a new `MachineWork::answers`: at Proxmox the ping of the guest agent, which the client has already.
 
@@ -356,6 +361,8 @@ The rest:
 - `a_need_is_met_only_if_both_have_it`: each of the five words, with real `dpkg --compare-versions`. `docker_ce_is_told`.
 - `held_and_kept_back_are_not_waiting`: also a package that Ubuntu gives out in phases.
 - `a_claude_without_a_terminal_works`, and one with a terminal does not.
+- What is not known is not `ok`: `no_workspace_is_only_what_docker_says`, `a_workspace_whose_plan_cannot_be_read_is_not_ok`, `lists_are_fresh_only_if_each_source_has_answered`.
+- `it_does_not_restart_while_somebody_installs`, in the VM or in a container, each lock of `dpkg` and `apt`; `it_is_not_over_while_our_command_in_the_workspace_goes_on`; `preparing_runs_no_script_of_a_package`.
 - `a_missing_workspace_is_null`; `its_answer_is_small`: 5000 waiting packages, less than 2 KiB; `a_state_of_a_later_kit_is_not_an_error`; `docker_host_changes_nothing`.
 
 ### 1b. [ ] On a real VM — *the controller, after 1*
@@ -376,11 +383,13 @@ On a VM made for this from today's template, with nothing of anybody's in it. `p
 | `self` | a program that always looks old: one restart, then `still_old`, then none |
 | `refuses` | a package in the VM and one in the workspace whose script refuses: `dpkg`, 2 stayed old, the others are new; afterwards `ok` |
 | `refused-restart` | systemd refuses the restart: the kit uses force after 5 minutes |
+| `others-vm`, `others-workspace` | somebody else's `dpkg` runs when the restart is due, or force is: the kit waits until it has ended |
+| `killed`, `killed-stopped` | the kit alone is killed while the workspace installs: `cut_off` only when that has ended, also if the VM is restarted meanwhile; then `ok` |
 | `broken-kernel` | the newest one with an initrd of zeros: the old one comes back by switching off and on; the kit names the other and does not try it again |
 
 `python3 FILE only NAME...` tries single steps.
 
-First time, 26 December 2026: all YES but `cut-workspace` and `self`, both faults of the kit. These two and the two new steps have to be tried again.
+First time, 26 December 2026: all YES but `cut-workspace` and `self`, both faults of the kit. The second time, the same day, on a new VM with the mended kit: `update`, `again`, `cut-workspace`, `self`, `refuses` and `refused-restart` YES. After the last changes all 19 steps are run once more.
 
 **`way` to `again` decide about everything: if one of them fails, 6–15 stop and the design is looked at again.** If a cut fails, the kit goes back to its builder. If `kernel` or `broken-kernel` fails, the part about kernels is taken out, and the spec says "rebuild". Times go into the spec; addresses and names go nowhere.
 
@@ -392,7 +401,7 @@ First time, 26 December 2026: all YES but `cut-workspace` and `self`, both fault
 - `a_window_across_midnight_belongs_to_the_day_it_begins`.
 - `an_unknown_zone_is_refused`; `utc_and_half_hours_work`.
 - `an_enforced_one_wins`: everybody's and one's own, enforced and not. Groups come with task 11.
-- `the_last_turn_is_within_seven_days`: nightly, weekly, and one a day later than allowed. `with_no_turn_left_the_next_one_is_the_last`: put off, then off for 10 days.
+- `the_last_turn_is_within_seven_days`: nightly, weekly, and one a day later than allowed. `with_no_turn_left_the_next_one_is_the_last`: put off, then off for 10 days. `enforced_days_are_never_left`.
 
 ### 3. [x] Facts — *now, after 1 and 2*
 
@@ -479,7 +488,9 @@ In this pull request the steps `close` and `open` only count and end terminals; 
 - `the_service_stops_at_every_step`: starts again, and the kit has run once.
 - `one_that_was_cut_off_runs_once_more` (N4): `cut_off`, then `ok`; the door opens only after the second. `a_cancel_without_an_answer_opens_nothing` (N1).
 - `no_answer_is_asked_again`, for `check`, `prepare`, `run`, `state` and `cancel` each: 125, half a line, a connection that ends after the command was sent. The kit has run once, and the door stays as it was. `an_answer_that_was_lost_begins_nothing_twice`.
-- `one_that_stayed_old_is_not_updated`: `ok` with `stayed` 2, and `dpkg`: `updated_at` stays, the page names the number. `a_restart_that_does_not_come`: `restarting` with the same boot id for 30 minutes: `back`.
+- `what_is_interrupted_is_repaired_by_the_run`: `prepare` says `interrupted`, and the job goes on. `one_without_a_restart_is_not_switched_off`: `no_restart`.
+- `the_doors_time_wins`: at a start, a kit that never answers `check`, one that never answers `prepare`, one that prepares for ever: open after 5 minutes each.
+- `one_that_stayed_old_is_not_updated`: `ok` with `stayed` 2, `ok` and `workspace` with `stayed` null, and `dpkg`: `updated_at` stays, the page names the number. `a_restart_that_does_not_come`: `restarting` with the same boot id for 30 minutes: `back`.
 - `it_does_not_fail_while_something_installs` (N7): after `back` the kit answers `installing` for an hour: the job is not over.
 - `not_beside_another_job`, `not_with_an_unfinished_restore`, `not_of_a_blocked_owner`; with snapshots it works.
 - `only_the_owner`: another person gets the same answer as for a system that does not exist.
@@ -561,6 +572,7 @@ A system is registered with its door **closed**, and it is opened by what the da
 
 **Files:** `migrations/0024_emergencies.sql`, `src/updates/emergency.rs`, `src/machines/{rebuild,snapshot}.rs`, `src/routes/{mod,updates}.rs`, `src/activity.rs`, `tests/emergency.rs` (new).
 
+- `for_all_updates_it_looks_at_what_was_kept_back`: done only if a run ended with `ok` and `stayed` 0 since, **and** a `check` after it has a workspace. It looks at `held` and `kept_back` of both. Something on hold **and** something kept back: not done, since the owner may hold back the very fix; the list says how many, admins are told at once, and it is not tried again each hour for that alone. Kept back with nothing on hold: done, with the number on the list, since Ubuntu gives it out in phases or it needs a removal, and nobody could do anything while locked out. `source` is not done.
 - `done_needs_an_answer_for_each`: exactly one `met` or `absent` for each name that was asked for. One that is missing, there twice, or another name: not done.
 - `no_program_of_the_owner_keeps_it_locked` (H5): `still_old` with all packages right is done; one restart, not one each hour.
 - `admins_are_told_at_once` (M4): no room, held, not offered, did not come back: one notification each, not one each hour. `let_through_the_owner_makes_room`: gets in, removes images, updates, done.

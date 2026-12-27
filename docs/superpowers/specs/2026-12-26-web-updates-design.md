@@ -152,7 +152,7 @@ Everything that takes long is a unit, because a command of the service may take 
 ### Preparing
 
 1. **Room.** 2 GB free on the system disk, and 300 MB on `/boot` if that is a disk of its own, otherwise `no_room`. Old kernels are removed after each update that went well: those that `apt` itself would remove, which are never the running one or the newest. Nothing else is ever removed.
-2. **Lists**, then **packages, into a directory of the kit's own** (`Dir::Cache::archives`), so nobody else empties it. This takes at most 10 minutes. Without internet: `no_network`. If a cut has left `dpkg` interrupted, `apt` downloads nothing, so that is finished first (`dpkg --configure -a`).
+2. **Lists**, then **packages, into a directory of the kit's own** (`Dir::Cache::archives`), so nobody else empties it. This takes at most 10 minutes. Without internet: `no_network`. The lists count as fresh for 20 hours **only if every source has answered**. Otherwise they are fetched again each time, and the result is never `ok`, since nobody knows what the missing one has. If a cut has left `dpkg` interrupted, `apt` downloads nothing. Finishing that runs scripts of packages, so preparing does not do it while people work: it says `interrupted`. A run begins, which nobody can call off any more, finishes it, and downloads then, for at most 10 minutes.
 3. **It ends at once if the VM shuts down or the run is called off.** Only what installs is given time.
 
 Until here nobody has noticed anything. If it fails, no terminal was ended for nothing.
@@ -166,9 +166,11 @@ Until here nobody has noticed anything. If it fails, no terminal was ended for n
 3. The workspace's packages (`docker exec`, input closed), then `claude update` as `claude`, then the VM's packages, and **Docker and containerd last**. After that new containers may not start until the restart.
 4. `dpkg --audit` has to be empty, in both. What it names is installed again from the downloaded files. And **each package that was planned has to be there**, in the planned version or a newer one. Only then is the result `ok`; otherwise the kit says how many stayed old. A package may refuse in its own script: then `apt` says so, and `dpkg` finds nothing wrong.
 5. The result is saved on the VM's disk, and the repair is switched off.
-6. If something old still runs, or a newer kernel lies unused, the kit restarts the VM, once. If systemd refuses, it asks again for 5 minutes, then with `--force`; after 20 minutes it gives up and says that something old runs.
+6. If something old still runs, or a newer kernel lies unused, the kit restarts the VM, once. **Never while somebody installs packages**, in the VM or in any container of it: as long as a process has one of the lock files of `dpkg` or `apt` open, the kit waits. systemd would not wait for the workspace, and `--force` would go over the inhibitor that `apt` holds. If systemd refuses for another reason, the kit asks again for 5 minutes, then with `--force`. After 20 minutes it gives up and says so (`no_restart`).
 
 `apt` and `dpkg` are never asked questions (`noninteractive`, `--force-confdef`, `--force-confold`): a configuration file that somebody changed is kept. needrestart is suspended for the run.
+
+**If Docker does not say what is with the workspace**, or it is stopped, the kit asks for 20 seconds and then updates the VM alone. The result is `workspace`, never `ok`. Only if Docker says that there is no such container is there nothing to do there.
 
 **Packages on hold** (`apt-mark hold`) are respected and counted. That is how an owner keeps a version that they need. It is on the page.
 
@@ -185,7 +187,7 @@ If the power fails while Docker is exchanged, there may be no Docker afterwards,
 - **In rounds**, at most 5, until nothing is left to do: `dpkg` refuses a package whose dependency comes later in the same command (tried). It takes only files of this run that are newer than what is installed, or whose package is broken. So nothing ever goes back to an older version.
 - Then **one restart** if something old still runs, like after a run. Otherwise it starts Docker and the workspace, if they do not run.
 - **Its result is `cut_off`, never `ok`**: it has not looked at the workspace. The job then runs the kit once more, which mends the workspace, and only that run says `ok`.
-- If only the kit was killed and not the VM, the next question starts the repair.
+- If only the kit was killed and not the VM, the next question starts the repair. What the kit had begun in the workspace goes on without it. So the run is over only when that has ended, which `timeout` brings about after at most 30 minutes. If the VM is switched off meanwhile, systemd ends this repair first, and Docker after it, so `dpkg` has up to 15 minutes. If the power fails, the next run repairs the workspace.
 - The workspace does not wait for it, so an unfinished run never holds up a VM that is well.
 
 `dpkg --configure -a` alone is not enough: a package that was cut off at the wrong moment is reported as repaired with exit code 0, by this and by `apt-get --fix-broken install`, and is not there. Installing the downloaded file again does repair it (both tried, without network and without sources).
@@ -251,7 +253,7 @@ An open browser tab alone is no work. Other programs in the background are not s
 
 ### Put off, for at most 7 days **(agreed)**
 
-If somebody works, nothing at all is installed, only downloaded: also an update without a restart exchanges programs that are in use. The system is put off to its next window, and the time of the first putting-off is saved. The last window that begins within 7 days of that time is used **whatever runs**. With one window a week, that is the second. **Moving the window does not move this**: if none of the person's windows begins in what is left of the 7 days, the end of the 7 days is itself the turn, for 2 hours, and after that the same hour of each day. That is an hour that they had chosen, since they were put off in it. Terminals are ended only when everything is downloaded. If the mirror does not answer in the last window, nobody loses anything, and the next turn after the 7 days is the last.
+If somebody works, nothing at all is installed, only downloaded: also an update without a restart exchanges programs that are in use. The system is put off to its next window, and the time of the first putting-off is saved. The last window that begins within 7 days of that time is used **whatever runs**. With one window a week, that is the second. **Moving the window does not move this**: if none of the person's windows begins in what is left of the 7 days, the end of the 7 days is itself the turn, for 2 hours, and after that the same hour of each day. That is an hour that they had chosen, since they were put off in it. **In days that an admin has enforced it is the next turn instead**: only the admin can move that, and other days are not used. Terminals are ended only when everything is downloaded. If the mirror does not answer in the last window, nobody loses anything, and the next turn after the 7 days is the last.
 
 From the first putting-off the owner sees: "Updates are waiting. They are installed on Tuesday at 3:00 at the latest, even if something runs then." In the last 24 hours it is a warning, also on the terminal's page.
 
@@ -304,7 +306,7 @@ An admin makes one at **Updates > Emergency**:
 
 **At the deadline** the door is closed for every system that is not done, and the update runs, whoever works. The packages were downloaded before, so that a slow mirror does not cost time then.
 
-**Done** is a system if every package that was named is there in its lowest version or newer, or is not installed, in the VM **and** in the workspace, and the VM was restarted if that was needed. Something that still looks old after that restart is shown and does not keep a system locked. For "all updates": if a run has ended well since the emergency was made. After a rebuild, or after going back to a snapshot, it is not done any more and is looked at again.
+**Done** is a system if every package that was named is there in its lowest version or newer, or is not installed, in the VM **and** in the workspace, and the VM was restarted if that was needed. Something that still looks old after that restart is shown and does not keep a system locked. For "all updates": if a run has ended with `ok` since the emergency was made, so every package source has answered, and no newer package is kept back while something is on hold. What Ubuntu itself keeps back, because it gives it out in phases, does not lock anybody out; the list says how many there are. After a rebuild, or after going back to a snapshot, it is not done any more and is looked at again.
 
 **If it fails, the system stays locked.** It is tried again after 10 minutes, and later each hour. The admin's list says who is locked and why, with **Let through** for one system. That is in the activity log, with the admin's name, and ends with this emergency. A package on hold and one that Ubuntu does not have yet also mean "not done"; the list says which it is.
 
@@ -453,7 +455,7 @@ More security points:
 
 ## 14. What was not tried
 
-**On a real VM on 26 December 2026** (task 1b of the plan; 2 cores, 4 GB): the way in, preparing, calling off, an update with a new Docker (59 s with the restart), one with nothing to do (11 s), a newer kernel, power cuts during containerd, docker.io and a kernel, the second without a network, and a kernel that does not start. All as described. A power cut in the workspace and a program that always looks old showed two faults, which are mended and have to be tried again, together with packages that refuse and a refused restart. While systemd executes itself anew, `docker run` fails with 125 for a moment.
+**On a real VM on 26 December 2026** (task 1b of the plan; 2 cores, 4 GB): the way in, preparing, calling off, an update with a new Docker (59 s with the restart), one with nothing to do (11 s), a newer kernel, power cuts during containerd, docker.io and a kernel, the second without a network, and a kernel that does not start. All as described. A power cut in the workspace and a program that always looks old showed two faults. They were mended and tried again on a new VM the same day, together with packages that refuse and a refused restart (forced after 353 s): all as described. Not tried there yet: somebody else's installation when the restart is due, and a kit that is killed alone. While systemd executes itself anew, `docker run` fails with 125 for a moment.
 
 What was to be shown there:
 

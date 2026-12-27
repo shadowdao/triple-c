@@ -32,7 +32,9 @@ import os, sys
 args = sys.argv[3:]
 if os.path.exists("/etc/no-docker"):
     sys.exit("Cannot connect to the Docker daemon")
-if args[0] == "container":
+if args[0] == "container" and os.path.exists("/etc/no-workspace"):
+    sys.exit("Error response from daemon: No such container: workspace")
+elif args[0] == "container":
     print("true {CID}")
 elif args[0] == "exec":
     args = args[1:]
@@ -144,6 +146,9 @@ class Test(unittest.TestCase):
             'BOOT_ID = PROC + "/sys/kernel/random/boot_id"': f'BOOT_ID = "{BOOT}"',
             "PAUSE = 1.0": "PAUSE = 0.1",
             "FREE_MIB = 2048": "FREE_MIB = 10",
+            "START_SECONDS = 20": "START_SECONDS = 5",
+            # Seen from here, the workspace is a directory.
+            'r"/var/(lib/dpkg/lock': 'r"(?:/ws)?/var/(lib/dpkg/lock',
         }.items():
             assert old in text, old
             text = text.replace(old, new)
@@ -176,7 +181,7 @@ class Test(unittest.TestCase):
             for path in ("repo", "var/lib/triple-c-update", "var/lib/apt/lists"):
                 shutil.rmtree(Path(root, path), ignore_errors=True)
             os.makedirs(Path(root, "var/lib/apt/lists/partial"))
-        for path in ("/etc/no-docker", "/etc/no-units", "/etc/after-cut", "/run/reboot-required", "/tmp/systemctl", str(REPAIR)):
+        for path in ("/etc/no-docker", "/etc/no-workspace", "/etc/no-units", "/etc/go-on", "/ws/etc/go-on", "/etc/after-cut", "/run/reboot-required", "/tmp/systemctl", str(REPAIR)):
             if os.path.lexists(path):
                 os.remove(path)
 
@@ -278,7 +283,8 @@ class Test(unittest.TestCase):
         self.assertEqual(self.update(), "ok")
         self.assertEqual(content("aa"), "1")
         said = self.kit("check", "--need", "aa=2")
-        self.assertEqual((said["vm"]["held"], said["vm"]["waiting"]), (1, 0))
+        # `ok`, and the service has to look at these two if all updates are needed.
+        self.assertEqual((said["vm"]["held"], said["vm"]["kept_back"], said["vm"]["waiting"]), (1, 1, 0))
         self.assertEqual(said["needs"], [{"name": "aa", "is": "held"}])
 
     def test_nobody_is_asked_and_a_changed_configuration_is_kept(self):
@@ -306,11 +312,20 @@ class Test(unittest.TestCase):
         put("aa", "2", "/ws")
         self.assertEqual(self.kit("check", "--need", "aa=2", "--need", "aa")["needs"][1]["is"], "met")
 
-    def test_without_docker_the_vm_is_updated(self):
+    def test_without_docker_the_vm_is_updated_and_the_rest_is_not_known(self):
         Path("/etc/no-docker").touch()
         self.assertIsNone(self.kit("check")["workspace"])
+        self.assertEqual(self.update(), "workspace")
+        self.assertIsNone(self.kit("state")["run"]["stayed"])
+        self.assertEqual((version("aa"), version("aa", "/ws")), ("2", "1"))
+        os.remove("/etc/no-docker")
         self.assertEqual(self.update(), "ok")
-        self.assertEqual(version("aa"), "2")
+        self.assertEqual(version("aa", "/ws"), "2")
+
+    def test_a_vm_that_has_no_workspace(self):
+        Path("/etc/no-workspace").touch()
+        self.assertEqual(self.update(), "ok")
+        self.assertEqual((version("aa"), self.kit("state")["run"]["stayed"]), ("2", 0))
 
     # Locks, and calling off
 
@@ -335,8 +350,9 @@ class Test(unittest.TestCase):
                 Path(KIT).write_text(Path(KIT).read_text().replace("WORKSPACE_LOCK_SECONDS = 120", "WORKSPACE_LOCK_SECONDS = 5"))
                 lock = Lock("/ws/var/" + path, 600)
                 try:
-                    self.run_kit(seconds=30)
-                    run = self.until("ended", "restarting", "cancelled")
+                    # Half of it is waited for the workspace. The rest is for the VM.
+                    self.run_kit(seconds=60)
+                    run = self.until("ended", "restarting", "cancelled", seconds=2 * LONG)
                 finally:
                     lock.free()
                 self.assertEqual((run["result"], version("aa"), version("aa", "/ws")), ("locked", "2", "1"))
@@ -545,11 +561,82 @@ class Test(unittest.TestCase):
             with self.subTest(root):
                 self.clean()
                 self.setUp()
+                make("half", "1", root, scripts={"postinst": "touch /etc/go-on; sleep 3\n"})
+                sh("dpkg", "--unpack", "/repo/half_1_all.deb", root=root)
                 self.interrupt(root)
-                self.assertIsNone(self.prepared())
-                self.interrupt(root)
+                self.assertEqual(self.prepared(), "interrupted")
+                # No script of a package ran while people work.
+                self.assertFalse(Path(root, "etc/go-on").exists())
+                identity = self.run_kit()
+                self.wait_for(Path(root, "etc/go-on"))
+                self.assertEqual(self.kit("cancel", identity)["run"]["step"], "installing")
+                self.assertEqual(self.until("ended", "restarting")["result"], "ok")
+                self.assertEqual((version("aa", root), version("half", root)), ("2", "1"))
+
+    def wait_for(self, path):
+        end = time.monotonic() + LONG
+        while not path.exists():
+            self.assertLess(time.monotonic(), end, self.log())
+            time.sleep(0.05)
+
+    def test_it_is_not_cut_off_while_the_workspace_still_installs(self):
+        for is_switched_off in (False, True):
+            with self.subTest(is_switched_off=is_switched_off):
+                self.clean()
+                self.setUp()
+                make("aa", "2", "/ws", scripts={"preinst": "touch /etc/go-on; test -e /etc/after-cut || sleep 8\n"})
+                index("/ws")
+                Path("/ws/etc/after-cut").unlink(missing_ok=True)
+                self.run_kit()
+                self.wait_for(Path("/ws/etc/go-on"))
+                # Only the kit.
+                subprocess.run(["pkill", "-9", "-f", "triple-c-update _"])
+                self.assertEqual(self.kit("state")["run"]["step"], "installing")
+                time.sleep(3)
+                self.assertEqual(self.kit("state")["run"]["step"], "installing")
+                self.assertEqual(version("aa", "/ws").split()[-1], "1")
+                if is_switched_off:
+                    self.cut()
+                    Path("/ws/etc/after-cut").touch()
+                    self.start()
+                run = self.until("ended", "restarting")
+                self.assertEqual(run["result"], "cut_off")
+                if not is_switched_off:
+                    self.assertEqual(version("aa", "/ws"), "2")
+                # The service asks once more.
                 self.assertEqual(self.update(), "ok")
-                self.assertEqual(version("aa", root), "2")
+                for root in ("/", "/ws"):
+                    self.assertEqual((version("aa", root), content("aa", root)), ("2", "2"))
+                    self.assertEqual(sh("dpkg", "--audit", root=root).stdout, "")
+
+    def test_it_does_not_restart_while_apt_installs_for_somebody(self):
+        for root in ("/", "/ws"):
+            with self.subTest(root):
+                self.clean()
+                self.setUp()
+                make("theirs", "1", root, scripts={"postinst": "touch /etc/go-on; sleep 8\n"})
+                index(root)
+                sh("apt-get", "update", root=root)
+                # It comes when ours has installed everything, and before the restart.
+                Path("/run/reboot-required").touch()
+                scripts = {"postinst": f"(while [ ! -e /etc/now ]; do sleep 0.05; done; sleep 0.1; exec {'' if root == '/' else 'chroot /ws '}apt-get -y install theirs) >/dev/null 2>&1 </dev/null &\n"}
+                make("docker.io", "2", scripts=scripts)
+                index()
+                Path("/etc/now").unlink(missing_ok=True)
+                Path("/tmp/systemctl").unlink(missing_ok=True)
+                text = Path(KIT).read_text()
+                before = "    restarts = may_restart and"
+                self.assertIn(before, text)
+                Path(KIT).write_text(text.replace(before, f"    open('/etc/now', 'w').close(); time.sleep(3)\n{before}"))
+                self.run_kit()
+                self.assertEqual(self.until("restarting")["result"], "ok")
+                self.wait_for(Path(root, "etc/go-on"))
+                self.assertNotEqual(version("theirs", root), "1")
+                end = time.monotonic() + LONG
+                while "reboot" not in (Path("/tmp/systemctl").read_text() if Path("/tmp/systemctl").exists() else ""):
+                    self.assertLess(time.monotonic(), end)
+                    time.sleep(0.05)
+                self.assertEqual(version("theirs", root), "1")
 
     def test_what_apt_refuses_is_not_the_network(self):
         make("needy", "1", fields="Depends: nobody-has-it\n")
@@ -599,6 +686,9 @@ class Test(unittest.TestCase):
         self.addCleanup(os.remove, "/etc/apt/sources.list.d/bad.list")
         self.assertEqual(self.update(), "source")
         self.assertEqual(version("aa"), "2")
+        # What that one has is in no plan, so it never becomes `ok` by asking again.
+        self.assertEqual(self.update(), "source")
+        self.assertIsNone(self.kit("check")["vm"]["lists_at"])
 
     def test_security_is_counted(self):
         release = Path("/repo/Release")

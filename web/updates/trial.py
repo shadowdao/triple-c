@@ -150,12 +150,15 @@ def restart():
 
 NEWER = r"""
 import glob, hashlib, os, re, subprocess, sys
-number, refuses, names = sys.argv[1], sys.argv[2] == "refuses", sys.argv[3:]
+number, script, names = sys.argv[1], sys.argv[2], sys.argv[3:]
 here = "/var/tmp/triple-c-trial"
 for part in ("base", "repo"):
     os.makedirs(f"{here}/{part}", exist_ok=True)
 run = lambda *command, **more: subprocess.run(command, check=True, capture_output=True, text=True, **more).stdout
 os.chmod(here, 0o755)
+if not all(glob.glob(f"{here}/base/{name}_*.deb") for name in names):
+    # A fresh system has no lists yet.
+    run("apt-get", "-o", "DPkg::Lock::Timeout=600", "update")
 for name in names:
     if not glob.glob(f"{here}/base/{name}_*.deb"):
         run("apt-get", "-o", "APT::Sandbox::User=root", "download", name, cwd=here + "/base")
@@ -164,8 +167,8 @@ for name in names:
     control = open(made + "/DEBIAN/control").read()
     control = re.sub(r"(?m)^(Version: .*)$", rf"\1+trial{number}", control)
     open(made + "/DEBIAN/control", "w").write(control)
-    if refuses:
-        open(made + "/DEBIAN/preinst", "w").write("#!/bin/sh\nexit 1\n")
+    if script:
+        open(made + "/DEBIAN/preinst", "w").write("#!/bin/sh\n" + script + "\n")
         os.chmod(made + "/DEBIAN/preinst", 0o755)
     run("rm", "-f", *glob.glob(f"{here}/repo/{name}_*"))
     run("dpkg-deb", "-Zgzip", "-z1", "-b", made, f"{here}/repo/{name}_{number}.deb")
@@ -180,14 +183,15 @@ run("apt-get", "-o", "DPkg::Lock::Timeout=600", "update")
 """
 
 
-def newer(notes, *names, in_workspace=False, refuses=False):
+def newer(notes, *names, in_workspace=False, script=""):
+    """`script` runs before each of them is unpacked."""
     notes["newer"] = notes.get("newer", 0) + 1
     print(f"    packing again as newer: {' '.join(names)}")
     if in_workspace:
-        workspace('exec /usr/bin/python3 -I -c "$@"', NEWER, str(notes["newer"]), "refuses" if refuses else "", *names)
+        workspace('exec /usr/bin/python3 -I -c "$@"', NEWER, str(notes["newer"]), script, *names)
     else:
         idle()
-        vm_python(NEWER, str(notes["newer"]), "refuses" if refuses else "", *names)
+        vm_python(NEWER, str(notes["newer"]), script, *names)
     return f"+trial{notes['newer']}"
 
 
@@ -584,8 +588,8 @@ def small_one(ask):
 
 def refuses(notes):
     notes["vm"], notes["ws"] = small_one(vm), "git"
-    newer(notes, notes["vm"], refuses=True)
-    newer(notes, notes["ws"], refuses=True, in_workspace=True)
+    newer(notes, notes["vm"], script="exit 1")
+    newer(notes, notes["ws"], script="exit 1", in_workspace=True)
     notes["other"] = newer(notes, "containerd")
     print("    The VM restarts soon. Connect again, then: next")
     advance(notes)
@@ -636,6 +640,121 @@ def came_all_the_same(notes):
     expect("--force reboot" in vm("cat /var/log/triple-c-update.log"), "it needed force")
 
 
+# Somebody else's installation, which runs when the restart is due
+
+SOMEBODY = r"""
+import json, os, re, subprocess, sys, time
+where, path = sys.argv[1:]
+if where == "vm":
+    # Just before the kit uses force.
+    state = "/var/lib/triple-c-update/state.json"
+    while not os.path.exists(state) or json.load(open(state))["run"]["step"] != "restarting":
+        time.sleep(0.1)
+    time.sleep(280)
+    enter = []
+else:
+    # Later Docker may not start anything, and earlier it could be over too soon.
+    log = open("/var/log/dpkg.log")
+    log.seek(0, 2)
+    seen = ""
+    while not re.search(r" upgrade containerd", seen):
+        seen += log.read()
+        time.sleep(0.01)
+    enter = ["docker", "-H", "unix:///var/run/docker.sock", "exec", "-d", "-e", "PATH=/usr/sbin:/usr/bin:/sbin:/bin", "workspace"]
+subprocess.run([*enter, "dpkg", "--force-confdef", "--force-confold", "-i", path], stdin=subprocess.DEVNULL)
+"""
+HERE = "/var/tmp/triple-c-trial"
+SLOW = f"date +%s >{HERE}/began; sync; sleep 60; date +%s >{HERE}/went-on; sync"
+
+
+def somebody_installs(in_workspace):
+    """The kit has to wait. In the workspace systemd would not. In the VM apt's inhibitor would
+    hold only until the kit uses force, so there the restart is refused for 5 minutes."""
+    ask = workspace if in_workspace else vm
+
+    def do(notes):
+        idle()
+        ask("mkdir -p $1; rm -f $1/began $1/went-on", HERE)
+        notes["theirs"] = "git" if in_workspace else small_one(vm)
+        path = f"{HERE}/{notes['theirs']}.deb"
+        notes["their_version"] = newer(notes, notes["theirs"], in_workspace=in_workspace, script=SLOW)
+        # Not offered: the kit must not install it.
+        ask('cd $1; mv repo/$2_*.deb "$3"; sed -i "/^Package: $2$/,/^$/d" repo/Packages; '
+            "apt-get -q -o DPkg::Lock::Timeout=600 update >/dev/null", HERE, notes["theirs"], path)  # fmt: skip
+        notes["new"] = newer(notes, "containerd")
+        if not in_workspace:
+            vm("systemctl mask --runtime reboot.target")
+        background("triple-c-trial-somebody", SOMEBODY, "workspace" if in_workspace else "vm", path)
+        print(f"    When the restart is due, somebody installs a package for a minute. The VM restarts\n"
+              f"    in about {2 if in_workspace else 7} minutes. Connect again, then: next")  # fmt: skip
+        advance(notes)
+        begin(notes)
+        wait(notes)
+
+    def look(notes):
+        expect_run(notes, "ok")
+        expect(boot() != notes["boot"], "the VM has restarted")
+        expect(ask("ls $1", HERE).split().count("began") == 1, "the other installation had begun")
+        times = ask("cat $1/began; cat $1/went-on || true", HERE).split()
+        expect(len(times) == 2, "it went on to its end before the restart", times)
+        expect_new(ask, notes["their_version"], notes["theirs"])
+        expect_new(vm, notes["new"], "containerd")
+        if not in_workspace:
+            expect("--force reboot" in vm("cat /var/log/triple-c-update.log"), "then the kit used force")
+
+    return [do, look]
+
+
+# The kit alone is killed while the workspace's packages are installed
+
+KILL = """
+import os, signal, subprocess, sys, time
+while not os.path.exists(sys.argv[1]):
+    time.sleep(0.02)
+subprocess.run(["systemctl", "kill", "--kill-whom=main", "--signal=KILL", "triple-c-update-run.service"], check=True)
+open("/run/triple-c-trial-killed", "w").close()
+"""
+
+
+def killed_alone(is_switched_off):
+    def do(notes):
+        idle()
+        process = workspace("docker -H $1 inspect -f '{{.State.Pid}}' workspace", SOCKET).strip()
+        workspace("mkdir -p $1; rm -f $1/began $1/went-on", HERE)
+        vm("rm -f /run/triple-c-trial-killed")
+        notes["new"] = newer(notes, "git", in_workspace=True, script=SLOW)
+        background("triple-c-trial-kill", KILL, f"/proc/{process}/root{HERE}/began")
+        begin(notes)
+        vm("for i in $(seq 1200); do [ -e /run/triple-c-trial-killed ] && exit 0; sleep 0.1; done; exit 1")
+        # The question that starts the repair.
+        kit("state")
+        time.sleep(10)
+        now = kit("state")["run"]
+        expect(not os.path.exists(f"{HERE}/went-on"), "the kit was killed, and dpkg still works in the workspace")
+        expect(now["step"] == "installing", "so it is not over", now)
+        print("    The VM may restart. Connect again, then: next")
+        advance(notes)
+        if is_switched_off:
+            restart()
+        wait(notes)
+
+    def look(notes):
+        now = expect_run(notes, "cut_off")
+        # At a shutdown systemd waits for the kit, and only then ends Docker.
+        expect(os.path.exists(f"{HERE}/went-on"), "it was over only when dpkg had ended", now)
+        print("    once more, as the service will. The VM may restart. Connect again, then: next")
+        advance(notes)
+        begin(notes)
+        wait(notes)
+
+    def mended(notes):
+        now = expect_run(notes, "ok")
+        expect(now["stayed"] == 0, "nothing stayed old")
+        expect_new(workspace, notes["new"], "git")
+
+    return [do, look, mended]
+
+
 def replaces_itself(notes):
     vm_python(WRITE, "/etc/systemd/system/triple-c-trial-self.service", SELF_UNIT)
     vm("systemctl daemon-reload; systemctl enable --now triple-c-trial-self.service; sleep 4; pgrep -f /usr/bin/triple-c-trial-self >/dev/null")
@@ -673,6 +792,10 @@ STEPS = [
     ("self", "A program that always looks old", [replaces_itself, only_once]),
     ("refuses", "Packages that refuse to be installed", [refuses, says_so, goes_well_then]),
     ("refused-restart", "A restart that systemd refuses", [refused_restart, came_all_the_same]),
+    ("others-vm", "Somebody installs a package in the VM when the restart is due", somebody_installs(False)),
+    ("others-workspace", "The same in the workspace", somebody_installs(True)),
+    ("killed", "The kit alone is killed while the workspace installs", killed_alone(False)),
+    ("killed-stopped", "The same, and then the VM is restarted", killed_alone(True)),
     ("broken-kernel", "A kernel that does not start", [broken_kernel, break_it, old_is_back]),
 ]  # fmt: skip
 

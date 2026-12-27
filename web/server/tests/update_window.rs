@@ -2,7 +2,7 @@
 
 use chrono::{DateTime, NaiveTime, TimeDelta, Utc};
 use sqlx::PgPool;
-use triple_c_web::updates::window::{last_turn, turns, which, Days, From, Row, Window, Zone};
+use triple_c_web::updates::window::{last_turn, turns, which, Days, From, Row, Rule, Window, Zone};
 
 mod common;
 
@@ -258,12 +258,23 @@ async fn an_enforced_one_wins() {
 
 /// The last turn, for somebody who has this window `now`.
 async fn last(db: &PgPool, since: &str, window: &Window, now: &str) -> (String, String) {
+    last_of(db, since, window, now, From::Own).await
+}
+
+async fn last_of(
+    db: &PgPool,
+    since: &str,
+    window: &Window,
+    now: &str,
+    from: From,
+) -> (String, String) {
     let now = at(now);
-    let windows = std::slice::from_ref(window);
-    let turns = turns(db, windows, now, now + TimeDelta::days(21))
-        .await
-        .unwrap();
-    let last = last_turn(at(since), &turns, now);
+    let rule = Rule {
+        windows: vec![window.clone()],
+        at_start: true,
+        from,
+    };
+    let last = last_turn(db, &rule, at(since), now).await.unwrap();
     assert!(last.ends_at > now);
     let format = "%m-%d %H:%M";
     (
@@ -326,13 +337,6 @@ async fn moving_the_window_moves_no_deadline() {
         last(&db, since, &moved, "2027-03-08T05:10:00Z").await.0,
         "03-09 03:10"
     );
-    // Turns that were calculated a while ago, and are over.
-    let nightly = window(&db, DAILY, "03:00", 120, "UTC").await;
-    let old = turns(&db, &[nightly], at(since), at("2027-03-08T12:00:00Z"))
-        .await
-        .unwrap();
-    let after = last_turn(at(since), &old, at("2027-03-08T05:00:00Z"));
-    assert_eq!(after.starts_at, at("2027-03-08T03:10:00Z"));
     // To an earlier time it can be moved.
     let friday = window(&db, MONDAY << 4, "14:00", 120, "UTC").await;
     assert_eq!(
@@ -368,5 +372,31 @@ async fn after_the_seven_days_it_is_the_next_time_at_that_hour() {
             "{now}"
         );
     }
+    common::drop_test_db(db).await;
+}
+
+#[tokio::test]
+async fn enforced_days_are_never_left() {
+    let db = common::test_db().await;
+    let saturday = window(&db, SATURDAY, "14:00", 120, "UTC").await;
+    // Put off on Saturday, 6 March. In the last turn, a week later, the mirror was away.
+    let since = "2027-03-06T14:10:00Z";
+    for (now, begins) in [
+        ("2027-03-06T14:10:00Z", "03-13 14:00"),
+        ("2027-03-13T15:59:00Z", "03-13 14:00"),
+        ("2027-03-13T16:00:00Z", "03-20 14:00"),
+        ("2027-03-20T15:59:00Z", "03-20 14:00"),
+        ("2027-05-01T16:00:00Z", "05-08 14:00"),
+    ] {
+        let turn = last_of(&db, since, &saturday, now, From::Enforced).await;
+        assert_eq!(turn.0, begins, "{now}");
+    }
+    // The clock goes back, so the next one begins an hour after the 7 days.
+    let berlin = window(&db, MONDAY, "03:00", 120, "Europe/Berlin").await;
+    let since = "2027-10-25T01:01:00Z";
+    assert_eq!(
+        last_of(&db, since, &berlin, since, From::Enforced).await.0,
+        "11-01 02:00"
+    );
     common::drop_test_db(db).await;
 }

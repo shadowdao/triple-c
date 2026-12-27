@@ -60,7 +60,7 @@ fn what_the_kit_says_is_read() {
         assert!(!said.preparing);
         count += 1;
     }
-    assert_eq!(count, 16);
+    assert_eq!(count, 19);
 
     let said = read_example("check");
     assert_eq!(said.prepared_at, DateTime::from_timestamp(1_798_249_000, 0));
@@ -123,13 +123,32 @@ fn each_step_and_result_is_read() {
         ("state-ended-dpkg", Step::Ended, Some(Outcome::Dpkg)),
         ("state-ended-cut_off", Step::Ended, Some(Outcome::CutOff)),
         ("state-ended-failed", Step::Ended, Some(Outcome::Failed)),
+        (
+            "state-ended-interrupted",
+            Step::Ended,
+            Some(Outcome::Interrupted),
+        ),
+        (
+            "state-ended-workspace",
+            Step::Ended,
+            Some(Outcome::Workspace),
+        ),
+        (
+            "state-ended-no_restart",
+            Step::Ended,
+            Some(Outcome::NoRestart),
+        ),
     ] {
         let run = read_example(name).run.expect(name);
         assert_eq!(run.id, Uuid::from_u128(2));
         assert_eq!((run.step, run.result), (step, result), "{name}");
         assert_eq!(run.count, Some(12));
-        let stayed = if result == Some(Outcome::Dpkg) { 3 } else { 0 };
-        assert_eq!(run.stayed, Some(stayed));
+        let stayed = match result {
+            Some(Outcome::Dpkg) => Some(3),
+            Some(Outcome::Workspace) => None,
+            _ => Some(0),
+        };
+        assert_eq!(run.stayed, stayed);
         assert_eq!(run.repairs, u32::from(result == Some(Outcome::CutOff)));
     }
     let failed = read_example("state-prepare-failed");

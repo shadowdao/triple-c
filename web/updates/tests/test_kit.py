@@ -67,6 +67,7 @@ class Test(unittest.TestCase):
                 setattr(kit, name, self.root + value)
         kit.DPKG_LOCKS = tuple(self.root + path for path in kit.DPKG_LOCKS)
         kit.PAUSE = 0.01
+        kit.START_SECONDS = 0.2
         self.path(kit.LOG).parent.mkdir(parents=True)
         self.path(kit.DPKG_LOCKS[0]).parent.mkdir(parents=True)
         self.path(kit.BOOT_ID).parent.mkdir(parents=True)
@@ -79,9 +80,10 @@ class Test(unittest.TestCase):
         kit.os = types.SimpleNamespace(**vars(os))
         kit.os.uname = lambda: types.SimpleNamespace(release=self.running)
         self.kernels(OLD)
-        self.calls = []
+        self.calls, self.given = [], {}
         self.answers = {}
         self.has_docker = True
+        self.has_workspace = True
         self.changed = 0
         self.waiting = "Inst aa [1] (2 Ubuntu:26.04/x-security [all])\n1 upgraded, 0 newly installed, 0 to remove and 0 not upgraded.\n"
         self.real_tell = kit.tell
@@ -97,11 +99,14 @@ class Test(unittest.TestCase):
         """Answers like the program would. What a test sets comes first."""
         said = " ".join(command)
         self.calls.append(said)
+        self.given[said] = seconds
         for part, answer in self.answers.items():
             if part in said:
                 return answer(said) if callable(answer) else answer
         if command[0] == "docker" and not self.has_docker:
             return 1, "Cannot connect"
+        if "container inspect" in said and not self.has_workspace:
+            return 1, "\nError response from daemon: No such container: workspace\n"
         if "container inspect" in said:
             return 0, f"true {WORKSPACE}\n"
         if "apt-get" in said and " -s " in said:
@@ -129,7 +134,7 @@ class Test(unittest.TestCase):
         for name in names:
             Path(self.kit.BOOT, "vmlinuz-" + name).touch()
 
-    def process(self, number, group="0::/system.slice/x.service", name="x", tty=0, parent=1, exe="/usr/bin/x", maps="", arguments=()):
+    def process(self, number, group="0::/system.slice/x.service", name="x", tty=0, parent=1, exe="/usr/bin/x", maps="", arguments=(), opened=()):
         where = Path(self.kit.PROC, str(number))
         where.mkdir()
         (where / "cgroup").write_text(group + "\n")
@@ -137,6 +142,12 @@ class Test(unittest.TestCase):
         (where / "maps").write_text(maps)
         (where / "cmdline").write_text("\0".join([name, *arguments, ""]))
         (where / "exe").symlink_to(exe)
+        (where / "fd").mkdir()
+        for fd, path in enumerate(opened):
+            (where / "fd" / str(fd)).symlink_to(path)
+
+    def gone(self, number):
+        shutil.rmtree(Path(self.kit.PROC, str(number)))
 
     def obey(self, verb, *arguments):
         out = StringIO()
@@ -342,6 +353,40 @@ class Test(unittest.TestCase):
         self.kit.save(self.kit.RUN, "{}")
         self.assertEqual(done, [("fsync", "file"), ("rename", "file"), ("fsync", "directory")])
 
+    def run_once(self):
+        identity = str(uuid.uuid4())
+        self.ask(identity)
+        self.kit.run(identity)
+        run = self.obey("state")["run"]
+        self.assertEqual(run["step"], "ended")
+        return run["result"], run["stayed"]
+
+    def test_no_workspace_is_only_what_docker_says(self):
+        self.has_workspace = False
+        self.assertEqual(self.run_once(), ("ok", 0))
+        self.has_workspace = True
+        for answer in (
+            (1, "Cannot connect to the Docker daemon"), (124, ""), (125, ""), (0, ""), (1, ""),
+            (0, f"false {WORKSPACE}\n"), (0, "true x\n"),
+        ):  # fmt: skip
+            with self.subTest(answer):
+                self.answers["container inspect"] = answer
+                self.calls.clear()
+                self.assertEqual(self.run_once(), ("workspace", None))
+                self.assertGreater(len(self.called("container inspect")), 2)
+                self.kit.prepare_now(False)
+                self.assertEqual(self.obey("state")["prepare_failed"], "workspace")
+
+    def test_a_workspace_that_does_not_answer_at_once_is_updated(self):
+        answers = iter([(1, "Cannot connect"), (124, ""), (0, f"false {WORKSPACE}\n")])
+        self.answers["container inspect"] = lambda _: next(answers, (0, f"true {WORKSPACE}\n"))
+        self.assertEqual(self.run_once(), ("ok", 0))
+        self.assertTrue(self.called(f"{WORKSPACE} timeout -k 10 1800 apt-get"))
+
+    def test_a_workspace_whose_plan_cannot_be_read_is_not_ok(self):
+        self.answers = {f"{WORKSPACE} timeout -k 10 60 apt-get": (100, "E: something")}
+        self.assertEqual(self.run_once(), ("dpkg", None))
+
     # What it says
 
     def test_what_a_check_says(self):
@@ -417,6 +462,103 @@ class Test(unittest.TestCase):
         # For what is needed they may be an hour old.
         self.kit.prepare_now(True)
         self.assertEqual(len(self.called(" update")), 4)
+
+    def test_lists_are_fresh_only_if_each_source_has_answered(self):
+        for name, wanted in (("source", (100, "Hit:1 x\nErr:2 y\n")), ("no_network", (100, "Err:1 x\n"))):
+            for where in ("vm", "workspace"):
+                with self.subTest(f"{name} {where}"):
+                    self.path(self.kit.RUN).unlink(missing_ok=True)
+                    self.answers = {}
+                    # They were good two hours ago. That is new enough, but not after a failure.
+                    self.kit.prepare_now(False)
+                    state = self.kit.load(self.kit.RUN)
+                    state["lists"] = {key: at - 2 * 3600 for key, at in state["lists"].items()}
+                    self.path(self.kit.RUN).write_text(json.dumps(state))
+                    self.assertEqual(self.run_once(), ("ok", 0))
+                    is_vm = where == "vm"
+                    self.answers[" update"] = lambda said, is_vm=is_vm, wanted=wanted: wanted if ("exec" in said) != is_vm else (0, "")
+                    self.kit.prepare_now(True)
+                    self.assertEqual(self.obey("state")["prepare_failed"], name)
+                    self.assertIsNone(self.obey("check")[where]["lists_at"])
+                    for _ in range(2):
+                        self.assertEqual(self.run_once()[0], name)
+                    self.answers = {}
+                    self.assertEqual(self.run_once(), ("ok", 0))
+                    self.assertIsNotNone(self.obey("check")[where]["lists_at"])
+
+    def test_preparing_runs_no_script_of_a_package(self):
+        self.answers["--download-only"] = (100, "E: dpkg was interrupted, you must manually run 'dpkg --configure -a'")
+        self.kit.prepare_now(False)
+        said = self.obey("state")
+        self.assertEqual((said["prepare_failed"], said["prepared_at"]), ("interrupted", None))
+        self.assertEqual(self.called("--configure"), [])
+
+    def test_what_a_cut_has_left_is_finished_only_by_a_run_that_has_begun(self):
+        for where in ("vm", "workspace"):
+            with self.subTest(where):
+                self.calls.clear()
+                is_cut, steps = [True], []
+
+                def download(said, where=where, is_cut=is_cut):
+                    if is_cut and ("exec" in said) == (where == "workspace"):
+                        return 100, "E: dpkg was interrupted, you must manually run 'dpkg --configure -a'"
+                    return 0, ""
+
+                def configure(said, where=where, is_cut=is_cut, steps=steps):
+                    self.kit.cancel(self.kit.load(self.kit.RUN)["run"]["id"])
+                    steps.append(self.kit.load(self.kit.RUN)["run"]["step"])
+                    self.assertEqual(os.listdir(self.kit.WANTS), [self.kit.REPAIR_UNIT])
+                    if ("exec" in said) == (where == "workspace"):
+                        is_cut.clear()
+                    return 0, ""
+
+                self.answers = {"--download-only": download, "--configure": configure}
+                self.assertEqual(self.run_once(), ("ok", 0))
+                self.assertEqual(set(steps), {"installing"})
+                self.assertEqual(self.kit.load(self.kit.RUN)["run"]["count"], 2)
+
+    def test_after_a_repair_it_has_time_and_waits_for_others(self):
+        answers = iter([(100, "E: dpkg was interrupted")])
+        self.answers["--download-only"] = lambda _: next(answers, (0, ""))
+
+        def configure(_):
+            time.sleep(1.5)
+            self.kit.is_free = lambda path: False
+            return 0, ""
+
+        self.answers["--configure"] = configure
+        self.ask(seconds=1)
+        self.kit.run(FIRST)
+        self.assertEqual(self.obey("state")["run"]["result"], "ok")
+        (download,) = {call for call in self.called("--download-only") if "exec" not in call}
+        self.assertGreater(self.given[download], 500)
+
+    def test_what_a_cut_has_left_is_not_finished_after_the_time(self):
+        self.answers["--download-only"] = lambda _: (time.sleep(1.5), (100, "E: dpkg was interrupted"))[1]
+        self.ask(seconds=1)
+        self.kit.run(FIRST)
+        self.assertEqual(self.step(), "cancelled")
+        self.assertEqual(self.called("--configure"), [])
+
+    def test_without_a_network_after_a_repair_it_says_so(self):
+        answers = iter([(100, "E: dpkg was interrupted")])
+        self.answers["--download-only"] = lambda _: next(answers, (100, "Err:1 x\n"))
+        self.assertEqual(self.run_once(), ("no_network", 0))
+
+    def test_preparing_waits_for_a_question(self):
+        """`state` takes the same lock for a moment."""
+        self.kit.START_SECONDS = 20
+        with self.kit.locked(self.kit.WORK):
+            thread = threading.Thread(target=self.kit.prepare_now, args=(False,))
+            thread.start()
+            time.sleep(0.3)
+        thread.join(20)
+        self.assertIsNotNone(self.obey("state")["prepared_at"])
+
+    def test_preparing_that_never_got_its_turn_says_so(self):
+        with self.kit.locked(self.kit.WORK):
+            self.kit.prepare_now(False)
+        self.assertEqual(self.obey("state")["prepare_failed"], "locked")
 
     def test_no_room(self):
         for full, mount in (("/", False), ("/boot", True)):
@@ -512,12 +654,76 @@ class Test(unittest.TestCase):
             self.assertEqual(len(self.called("_restart")), before)
         run = self.obey("check")
         self.assertTrue(run["old_runs"])
-        self.assertEqual((run["run"]["step"], run["run"]["result"]), ("ended", "ok"))
+        self.assertEqual((run["run"]["step"], run["run"]["result"]), ("ended", "no_restart"))
         # One that comes late restarts nothing any more.
         self.calls.clear()
         self.kit.restart_again()
         self.assertEqual(self.called("reboot"), [])
         self.assertEqual(self.ask(SECOND)["id"], SECOND)
+
+    def test_it_does_not_restart_while_somebody_installs(self):
+        """In the VM or in any container, and never by force."""
+        self.kit.RESTART_SECONDS = 0
+        paths = ("/var/lib/dpkg/lock-frontend", "/var/lib/dpkg/lock", "/var/lib/apt/lists/lock", "/var/cache/apt/archives/lock")
+        for path in paths:
+            for group in ("0::/system.slice/x.service", f"0::/system.slice/docker-{WORKSPACE}.scope"):
+                with self.subTest(f"{path} {group}"):
+                    self.start(OLD)
+                    self.kernels(NEW)
+                    self.path(self.kit.KERNEL).unlink(missing_ok=True)
+                    self.calls.clear()
+                    self.process(10, group, opened=("/dev/null", path))
+                    identity = str(uuid.uuid4())
+                    self.ask(identity)
+                    thread = threading.Thread(target=self.kit.run, args=(identity,))
+                    thread.start()
+                    end = time.monotonic() + 20
+                    while self.kit.load(self.kit.RUN)["run"]["step"] != "restarting" and time.monotonic() < end:
+                        time.sleep(0.01)
+                    time.sleep(0.3)
+                    self.assertEqual(self.called("reboot")[1:], [])  # `grub-reboot`
+                    self.assertTrue(thread.is_alive())
+                    self.gone(10)
+                    thread.join(20)
+                    self.assertEqual(self.called("systemctl")[-1], "systemctl --force reboot")
+
+    def test_if_somebody_installs_for_ever_it_says_so_and_uses_no_force(self):
+        self.kernels(NEW)
+        self.kit.RESTART_SECONDS = 0
+        self.kit.RESTART_LIMIT_SECONDS = 0.5
+        self.process(10, opened=("/var/lib/dpkg/lock",))
+        self.ask()
+        self.kit.run(FIRST)
+        run = self.obey("state")["run"]
+        self.assertEqual((run["step"], run["result"], run["stayed"]), ("ended", "no_restart", 0))
+        self.assertEqual(self.called("systemctl"), [])
+
+    def test_before_force_it_asks_also_if_it_had_to_wait(self):
+        self.kernels(NEW)
+        self.kit.RESTART_SECONDS = 0.2
+        self.process(10, opened=("/var/lib/dpkg/lock",))
+        looks, real = [], self.kit.somebody_installs
+
+        def look():
+            looks.append(time.monotonic())
+            if looks[-1] - looks[0] > 0.5 and Path(self.kit.PROC, "10").exists():
+                self.gone(10)
+            return real()
+
+        self.kit.somebody_installs = look
+        self.ask()
+        self.kit.run(FIRST)
+        self.assertGreater(len(looks), 1)
+        self.assertEqual(self.called("systemctl"), ["systemctl reboot"])
+
+    def test_after_a_start_nothing_is_restarted_for_the_run_before(self):
+        self.kernels(NEW)
+        self.ask()
+        self.kit.run(FIRST)
+        self.start()
+        self.calls.clear()
+        self.kit.restart_again()
+        self.assertEqual(self.called("reboot"), [])
 
     def test_the_next_question_asks_for_the_restart(self):
         self.kernels(NEW)
@@ -661,10 +867,46 @@ class Test(unittest.TestCase):
         self.ask()
         self.kit.begin(FIRST, 1, {})
         self.assertEqual(self.step(), "installing")
-        self.assertEqual(len(self.called("start triple-c-update-repair.service")), 1)
+        self.assertEqual(len(self.called("/triple-c-update _mend")), 1)
         with self.kit.locked(self.kit.WORK):
             self.step()
-        self.assertEqual(len(self.called("start triple-c-update-repair.service")), 1)
+        self.assertEqual(len(self.called("/triple-c-update _mend")), 1)
+
+    def test_it_is_not_over_while_our_command_in_the_workspace_goes_on(self):
+        self.ask()
+        self.kit.begin(FIRST, 1, {})
+        group = f"0::/system.slice/docker-{WORKSPACE}.scope"
+        self.process(10, group, name="timeout", arguments=["-k", "10", "1800", "apt-get", "upgrade"])
+        # Not ours, or nothing that installs.
+        self.process(11, group, name="timeout", arguments=["-k", "10", "60", "x"])
+        thread = threading.Thread(target=self.kit.repair)
+        thread.start()
+        time.sleep(0.5)
+        # Also at a shutdown: systemd waits for us before it ends Docker.
+        self.kit.stop()
+        time.sleep(0.5)
+        self.assertEqual(self.step(), "installing")
+        self.assertTrue(thread.is_alive())
+        self.gone(10)
+        thread.join(20)
+        run = self.obey("state")["run"]
+        self.assertEqual((run["step"], run["result"]), ("ended", "cut_off"))
+
+    def test_if_our_command_never_ends_it_is_not_good(self):
+        self.ask()
+        self.kit.begin(FIRST, 1, {})
+        self.kit.WORKSPACE_SECONDS = -60
+        self.process(10, name="timeout", arguments=["-k", "10", "-60", "apt-get"])
+        self.kit.repair()
+        self.assertEqual(self.kit.load(self.kit.RUN)["run"]["step"], "installing")
+
+    def test_what_goes_on_after_a_kill_ends_before_docker(self):
+        """At a shutdown systemd stops first what is `After` something else."""
+        self.ask()
+        self.kit.begin(FIRST, 1, {})
+        self.step()
+        self.assertIn("--property=After=docker.service", self.called("_mend")[0])
+        self.assertIn("--property=TimeoutStopSec=15min", self.called("_mend")[0])
 
     def test_its_units_are_good(self):
         for unit in self.kit.UNIT_VERBS:
@@ -832,11 +1074,12 @@ class Test(unittest.TestCase):
         for step in ("waiting", "installing", "cancelled"):
             run(f"state-{step}", step=step)
         run("state-restarting", step="restarting", result="ok")
-        results = ("ok", "no_network", "no_room", "locked", "source", "dpkg", "cut_off", "failed")
+        results = ("ok", "no_network", "no_room", "locked", "source", "dpkg", "cut_off", "failed", "interrupted", "workspace", "no_restart")
+        unknown = ("workspace",)
         for result in results:
-            run(f"state-ended-{result}", step="ended", result=result, repairs=int(result == "cut_off"), stayed=3 * (result == "dpkg"))
+            run(f"state-ended-{result}", step="ended", result=result, repairs=int(result == "cut_off"), stayed=None if result in unknown else 3 * (result == "dpkg"))
         # Every word that the program can say is among them.
-        words = set(re.findall(r'(?:Failed\(|return )"([a-z_]+)"', KIT.read_text()))
+        words = set(re.findall(r'(?:Failed\(|return |"\), )"([a-z_]+)"', KIT.read_text()))
         self.assertLessEqual(words, {*results, "met", "absent", "held", "not_offered", "old"})
         self.kit.free_mib = lambda path: 0
         self.kit.prepare_now(False)

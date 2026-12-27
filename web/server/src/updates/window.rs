@@ -149,20 +149,28 @@ pub async fn turns(
 }
 
 /// The turn that is used whatever runs: the last that begins within seven days after it was
-/// put off for the first time, and never the one in which it is put off. `turns` are the
-/// person's, from `now` on.
+/// put off for the first time, and never the one in which it is put off.
 ///
-/// People can move their window, so if they have none in that time, it is the end of the
-/// seven days itself, and then the same hour of each day. It is an hour that they had
-/// chosen: they were put off in it.
-pub fn last_turn(put_off_since: DateTime<Utc>, turns: &[Turn], now: DateTime<Utc>) -> Turn {
+/// There may be none left in that time. In days that an admin has enforced it is then the
+/// next turn, whenever that is: only the admin can move it. Otherwise it is the end of the
+/// seven days itself, and then the same hour of each day, since people can move their
+/// window. It is an hour that they had chosen: they were put off in it.
+pub async fn last_turn(
+    db: &PgPool,
+    rule: &Rule,
+    put_off_since: DateTime<Utc>,
+    now: DateTime<Utc>,
+) -> Result<Turn> {
     let latest = put_off_since + PUT_OFF;
-    let of_theirs = turns
-        .iter()
-        .filter(|turn| turn.starts_at > put_off_since && turn.starts_at <= latest)
-        .rfind(|turn| turn.ends_at > now);
-    if let Some(turn) = of_theirs {
-        return *turn;
+    // Each window has a turn in a week, and one may be over soon.
+    let until = latest.max(now) + TimeDelta::days(9);
+    let mut turns = turns(db, &rule.windows, now, until).await?;
+    turns.retain(|turn| turn.starts_at > put_off_since);
+    if let Some(turn) = turns.iter().rfind(|turn| turn.starts_at <= latest) {
+        return Ok(*turn);
+    }
+    if rule.from == From::Enforced {
+        return turns.first().copied().context("a window without a turn");
     }
     let over_since = now - (latest + LAST_TURN);
     let days_over = if over_since < TimeDelta::zero() {
@@ -171,8 +179,8 @@ pub fn last_turn(put_off_since: DateTime<Utc>, turns: &[Turn], now: DateTime<Utc
         over_since.num_days() + 1
     };
     let starts_at = latest + TimeDelta::days(days_over);
-    Turn {
+    Ok(Turn {
         starts_at,
         ends_at: starts_at + LAST_TURN,
-    }
+    })
 }

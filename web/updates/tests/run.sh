@@ -10,7 +10,7 @@ shellcheck updates/tests/*.sh
 [ "$(wc -c <server/src/updates/triple-c-update)" -le 49152 ]
 
 NAME=${KIT_TEST_NAME:-triple-c-kit-test-$$}
-PARTS=4
+PARTS=5
 LOGS=$(mktemp -d)
 # Called by the trap.
 # shellcheck disable=SC2317,SC2329
