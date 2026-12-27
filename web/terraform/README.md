@@ -101,6 +101,7 @@ resource "triplec_group_limits" "developers" {
   max_cores      = 16
   max_memory_mib = 32768
   max_data_gib   = 400
+  max_snapshots  = 3 # of each system; without it the number stays
   # Without sizes: all of them.
 }
 
@@ -170,6 +171,13 @@ locals {
 
 The limits are `max_systems`, `max_cores`, `max_memory_mib` and `max_data_gib`, which all have to be there, and `sizes`.
 **Without `sizes`, or with `null`, all sizes can be chosen; with `[]` none.** 0 is a limit like any other: nothing.
+
+`max_snapshots`, from 0 to 10, is optional: how many [snapshots](../README.md#snapshots) each system may have. **Without it the
+number stays as it is**, also if somebody changes it on the page, and it does not go back to a default if it is taken out
+of the configuration. New limits of a group or user begin with
+[the number that held before](../README.md#what-each-user-may-have). It needs a service with migration 21 or later, the
+first with snapshots; without `max_snapshots`, the provider works with an older one too. There is no resource for a
+snapshot: `terraform destroy` would take away somebody's way back.
 
 | Data source | What it has | Area |
 |---|---|---|
