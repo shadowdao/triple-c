@@ -129,10 +129,12 @@
 //!
 //! - with a terminal open, and "Stop" pressed in the middle, which is refused;
 //! - once more, when there is nothing to do;
-//! - after going back to the snapshot, with the service killed right after it has asked for
-//!   the run, and again while the VM starts anew.
+//! - after going back to the snapshot, in a window that opens a few seconds later, while a
+//!   program runs in a terminal: it is put off, and nothing is changed;
+//! - in the next window, in which nobody works, with the service killed right after it has
+//!   asked for the run, and again while the VM starts anew.
 //!
-//! Each time it checks that all was installed exactly once, that the VM has started anew by
+//! "A short time ago" is ten seconds there, and not half an hour. Each time it checks that all was installed exactly once, that the VM has started anew by
 //! itself, and what the page is told. It makes one VM:
 //!
 //! ```sh
@@ -176,6 +178,7 @@ use std::time::{Duration, Instant};
 
 use axum::http::{Method, StatusCode};
 use base64::{engine::general_purpose::STANDARD, Engine};
+use chrono::TimeDelta;
 use futures_util::{FutureExt, StreamExt};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -1582,6 +1585,11 @@ const SAY: &str = "/var/lib/triple-c-live/say";
 /// How often the systems to look at are looked for, so that nobody waits for that.
 const OFTEN: Duration = Duration::from_secs(5);
 
+/// How long after the last output of a terminal somebody still works.
+const LATELY: Duration = Duration::from_secs(10);
+/// How soon a window opens. Longer than [`LATELY`], as the test itself works before.
+const WINDOW: TimeDelta = TimeDelta::seconds(25);
+
 /// As root in the VM, from its workspace.
 fn in_vm(command: &str) -> String {
     let docker = "sudo docker -H unix:///var/run/docker.sock";
@@ -1630,6 +1638,13 @@ enum Seen {
 
 type GoOn = dyn Fn(Seen) + Send + Sync;
 
+/// The window for everybody begins so long from now, and lasts for two hours.
+async fn opens_in(db: &PgPool, time: TimeDelta) {
+    let query = "UPDATE update_windows
+                 SET starts = ((clock_timestamp() + $1) AT TIME ZONE 'UTC')::time";
+    sqlx::query(query).bind(time).execute(db).await.unwrap();
+}
+
 /// The test of updates.
 struct Updated<'a> {
     live: &'a mut Live,
@@ -1639,6 +1654,7 @@ struct Updated<'a> {
     go_on: &'a GoOn,
     system: SystemId,
     vmid: Vmid,
+    window: TimeDelta,
 }
 
 impl Updated<'_> {
@@ -1826,13 +1842,52 @@ impl Updated<'_> {
         *self.service = Some(self.live.start_service(self.place).await);
     }
 
+    /// A window opens while Ann's program runs, and nothing of hers is touched.
+    async fn is_put_off(&self) {
+        let before = self.inside().await;
+        assert_eq!(before.versions, OLD);
+        let open = self.opens_terminal().await;
+        let terminals = self.terminals().await;
+        opens_in(&self.live.setup.pool, self.window).await;
+        let is_put_off = async || {
+            let shown = self.asks("/updates").await;
+            shown["put_off"].is_object() && shown["job"].is_null()
+        };
+        self.live.until("it is put off", is_put_off).await;
+        let shown = self.asks("/updates").await;
+        self.live.says(&shown["put_off"].to_string());
+        assert_eq!(shown["failure"], Value::Null);
+        let because = json!(["A program runs in the terminal \"open\"."]);
+        assert_eq!(shown["put_off"]["because"], because);
+        assert_eq!(self.terminals().await, terminals);
+        assert!(!open.is_finished(), "the open terminal has ended");
+        assert_eq!(self.inside().await, before);
+
+        let ann = self.ann().await;
+        let path = self.path("/terminals");
+        let there = self.asks("/terminals").await;
+        let there = there.as_array().unwrap().iter();
+        for one in there.filter(|one| one["name"] == "open") {
+            let path = format!("{path}/{}", one["id"].as_str().unwrap());
+            let ended = ann.send(Method::DELETE, &path, None).await;
+            assert_eq!(ended.status, StatusCode::NO_CONTENT, "{}", ended.text());
+        }
+    }
+
+    /// A window opens, and nobody works.
+    async fn begins_by_itself(&self) {
+        opens_in(&self.live.setup.pool, self.window).await;
+        let has_begun = async || self.asks("/updates").await["job"].is_object();
+        self.live.until("it begins by itself", has_begun).await;
+    }
+
     /// The service is killed right after it has asked for the run, and once more while the VM
     /// starts anew.
     async fn is_updated_all_the_same(&mut self) {
         let (before, starts) = (self.inside().await, self.live.gate.starts());
         assert_eq!(before.versions, OLD);
         let terminals = self.terminals().await;
-        self.presses_update().await;
+        self.begins_by_itself().await;
         let start = Instant::now();
         loop {
             let sent: Option<bool> = sqlx::query_scalar(
@@ -1889,12 +1944,22 @@ impl Updated<'_> {
         self.live.says("it is as it was before the update");
         // What was known of the other disk is forgotten.
         self.is_looked_at().await;
+        self.is_put_off().await;
         self.is_updated_all_the_same().await;
+        assert_eq!(self.asks("/updates").await["put_off"], Value::Null);
     }
 }
 
 impl Live {
-    async fn updates(&mut self, place: &Place, service: &mut Option<Service>, go_on: &GoOn) {
+    async fn updates(
+        &mut self,
+        place: &Place,
+        service: &mut Option<Service>,
+        go_on: &GoOn,
+        window: TimeDelta,
+    ) {
+        // None opens before it is meant to, whatever time it is.
+        opens_in(&self.setup.pool, TimeDelta::hours(12)).await;
         // Nobody looks before there is something to find: the lists are read once a day.
         let often = self.setup.state.update_timing.every;
         self.setup.state.update_timing.every = LONGEST;
@@ -1918,15 +1983,16 @@ impl Live {
             go_on,
             system,
             vmid,
+            window,
         };
         updated.goes_through().await;
         self.delete(&self.setup.ann().await, system).await;
     }
 
-    async fn run_updates(mut self, go_on: &GoOn) {
+    async fn run_updates(mut self, window: TimeDelta, go_on: &GoOn) {
         let place = self.makes_room().await;
         let mut service = None;
-        let test = self.updates(&place, &mut service, go_on);
+        let test = self.updates(&place, &mut service, go_on, window);
         let test = tokio::time::timeout(LONGEST, test);
         let done = AssertUnwindSafe(test).catch_unwind().await;
         if let Some(service) = service {
@@ -2296,7 +2362,8 @@ async fn an_update_from_first_to_last() {
         return;
     };
     live.setup.state.update_timing.every = OFTEN;
-    live.run_updates(&|_| {}).await;
+    live.setup.state.update_timing.lately = LATELY;
+    live.run_updates(WINDOW, &|_| {}).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2816,7 +2883,7 @@ async fn act_as_shells_with_updates(fake: FakeProxmox, terminals: Terminals) {
             count => format!("2-{count}-2-{count}"),
         };
         let mut answers = Vec::new();
-        for (id, session) in &tmux.sessions {
+        for (id, session) in &mut tmux.sessions {
             let id: Uuid = id.parse().unwrap();
             let typed = String::from_utf8(session.typed.clone()).unwrap();
             let done = done.entry(id).or_default();
@@ -2824,7 +2891,10 @@ async fn act_as_shells_with_updates(fake: FakeProxmox, terminals: Terminals) {
                 let command = &typed[*done..*done + end];
                 *done += end + 1;
                 let answer = match command {
-                    "sleep 7200" => continue,
+                    "sleep 7200" => {
+                        session.front = "other";
+                        continue;
+                    }
                     command if command == add_update() => "added-42".into(),
                     command if command == what_is_there() => {
                         format!("is-{versions}-{boot}-end42")
@@ -2869,7 +2939,7 @@ async fn the_test_of_updates_works_with_the_fake() {
     let shells = tokio::spawn(act_as_shells_with_updates(fake.clone(), terminals.clone()));
     let live = Live::new(setup, gate.clone(), platform, quick()).await;
     let kits = terminals.clone();
-    live.run_updates(&move |seen| {
+    live.run_updates(TimeDelta::seconds(3), &move |seen| {
         let mut tmux = kits.tmux();
         let (_, _, script) = tmux.kit.run.as_mut().expect("there is no run");
         script.push_back(match seen {

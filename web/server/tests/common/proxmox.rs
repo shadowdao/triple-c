@@ -545,6 +545,7 @@ impl FakeProxmox {
         state.failures.clear();
         state.refuse.clear();
         state.fail_from = None;
+        state.fail_each = None;
         state.away_until = None;
     }
 

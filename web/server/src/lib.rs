@@ -86,6 +86,8 @@ pub struct AppState {
     pub notes_room: Arc<notes::Room>,
     /// Who was let in at ports of systems.
     pub ports: Arc<ports::Admissions>,
+    /// When they were used last.
+    pub ports_used: Arc<ports::used::Used>,
     /// Where their programs listen.
     pub programs: Arc<ports::programs::Programs>,
     /// Connections refused since [`routes::report_refused_connections`] last
@@ -117,6 +119,8 @@ pub struct AppState {
     pub update_timing: updates::UpdateTiming,
     /// When systems were asked about their updates in vain.
     pub looks: Arc<updates::look::Looks>,
+    /// Who worked when a system was to be updated.
+    pub at_work: Arc<updates::in_use::AtWork>,
     /// Told with `notify_one` once a transaction that added a job is committed.
     pub wake_jobs: Arc<Notify>,
     /// Told with `notify_one` when the platforms should be looked at now and not
@@ -160,6 +164,7 @@ impl AppState {
             notes_limit: Arc::default(),
             notes_room: Arc::default(),
             ports: Arc::default(),
+            ports_used: Arc::default(),
             programs: Arc::default(),
             refused_connections: Arc::default(),
             body_timeout: BODY_TIMEOUT,
@@ -176,6 +181,7 @@ impl AppState {
             report_timing: reports::ReportTiming::default(),
             update_timing: updates::UpdateTiming::default(),
             looks: Arc::default(),
+            at_work: Arc::default(),
             wake_jobs: Arc::default(),
             wake_reconcile: Arc::default(),
             wake_stops: Arc::default(),

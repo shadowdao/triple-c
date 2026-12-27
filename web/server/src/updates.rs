@@ -7,9 +7,11 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sqlx::types::Json;
 use sqlx::{PgExecutor, Postgres, Transaction};
+use uuid::Uuid;
 
 use crate::activity::Actor;
 use crate::error::ApiError;
@@ -19,7 +21,9 @@ use crate::snapshots;
 use crate::systems::{self, System, SystemId};
 use facts::{Facts, Outcome, Said};
 
+pub mod due;
 pub mod facts;
+pub mod in_use;
 pub mod look;
 pub mod rules;
 pub mod send;
@@ -135,6 +139,30 @@ impl Failure {
     }
 }
 
+/// Why a system is updated now, which says who may be interrupted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "of", rename_all = "snake_case")]
+pub enum Why {
+    /// Its owner wants it now, and was told what ends.
+    Asked,
+    Admin {
+        even_if_in_use: bool,
+    },
+    /// It is its turn. If it is the `last` one, it is used whatever runs.
+    Window {
+        last: bool,
+        starts_at: DateTime<Utc>,
+        ends_at: DateTime<Utc>,
+    },
+}
+
+/// In the data of a job that has changed nothing because somebody works.
+pub(crate) const PUT_OFF: &str = "put_off";
+
+/// How many systems of a platform may stay away after an update, one after the other, before
+/// no window is used there any more.
+const MOST_LOST: i32 = 3;
+
 /// How long things are waited for. The defaults are for everything but tests.
 #[derive(Debug, Clone, Copy)]
 pub struct UpdateTiming {
@@ -146,6 +174,8 @@ pub struct UpdateTiming {
     pub answer: Duration,
     /// How long downloading may take. The kit itself ends it after 10 minutes.
     pub prepare: Duration,
+    /// How long after something happened in a terminal or at a port somebody still works.
+    pub lately: Duration,
 }
 
 impl Default for UpdateTiming {
@@ -155,6 +185,7 @@ impl Default for UpdateTiming {
             again: Duration::from_secs(5),
             answer: Duration::from_secs(2 * 60),
             prepare: Duration::from_secs(15 * 60),
+            lately: Duration::from_secs(30 * 60),
         }
     }
 }
@@ -168,12 +199,14 @@ pub struct Known {
     pub failure: Option<Failure>,
     pub failed_at: Option<DateTime<Utc>>,
     pub terminals_ended: Option<i32>,
+    pub put_off_since: Option<DateTime<Utc>>,
 }
 
 /// `None` if nobody has asked it yet.
 pub async fn known(db: impl PgExecutor<'_>, system: SystemId) -> Result<Option<Known>> {
     sqlx::query_as(
-        "SELECT facts, checked_at, updated_at, failure, failed_at, terminals_ended
+        "SELECT facts, checked_at, updated_at, failure, failed_at, terminals_ended,
+                put_off_since
          FROM system_updates WHERE system_id = $1",
     )
     .bind(system)
@@ -233,8 +266,9 @@ pub(crate) async fn save_failure(
     Ok(())
 }
 
-/// Saves what came of an update that had begun, or was to. One that `counts` may still have
-/// a failure, which is a hint then.
+/// Saves what came of an update for which the terminals ended. One that `counts` may still
+/// have a failure, which is a hint then. Whoever has lost their work for one that did not
+/// count does not lose it again the next night: they can put it off anew.
 pub(crate) async fn save_end(
     db: impl PgExecutor<'_>,
     system: SystemId,
@@ -251,7 +285,7 @@ pub(crate) async fn save_end(
              failure = excluded.failure,
              failed_at = excluded.failed_at,
              updated_at = coalesce(excluded.updated_at, u.updated_at),
-             put_off_since = CASE WHEN $3 THEN NULL ELSE u.put_off_since END,
+             put_off_since = NULL,
              terminals_ended = excluded.terminals_ended",
     )
     .bind(system)
@@ -264,11 +298,94 @@ pub(crate) async fn save_end(
     Ok(())
 }
 
-/// Adds the job that updates this system now, for its owner, who knows that all terminals
-/// end. What only Proxmox or the system knows, the job asks first.
+/// By the database's clock, as all turns are.
+pub async fn now(db: impl PgExecutor<'_>) -> Result<DateTime<Utc>> {
+    let now = sqlx::query_scalar("SELECT clock_timestamp()").fetch_one(db);
+    now.await.context("cannot look at the clock")
+}
+
+/// Since when no window is used on this platform, if so.
+pub async fn windows_stopped_at(
+    db: impl PgExecutor<'_>,
+    platform: Uuid,
+) -> Result<Option<DateTime<Utc>>> {
+    sqlx::query_scalar("SELECT updates_stopped_at FROM platforms WHERE id = $1")
+        .bind(platform)
+        .fetch_one(db)
+        .await
+        .context("cannot look up whether windows are used on a platform")
+}
+
+/// Somebody works, so its turn is over. Since when that is so stays, whatever happens.
+pub(crate) async fn put_off(db: impl PgExecutor<'_>, system: SystemId) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO system_updates (system_id, put_off_since) VALUES ($1, clock_timestamp())
+         ON CONFLICT (system_id) DO UPDATE SET
+             put_off_since = coalesce(system_updates.put_off_since, excluded.put_off_since)",
+    )
+    .bind(system)
+    .execute(db)
+    .await
+    .context("cannot put an update off")?;
+    Ok(())
+}
+
+/// It was due in the turn that began then, and there was no place or no time for it.
+pub(crate) async fn had_no_turn(
+    db: impl PgExecutor<'_>,
+    system: SystemId,
+    starts_at: DateTime<Utc>,
+) -> Result<()> {
+    sqlx::query("UPDATE system_updates SET no_turn_at = $2 WHERE system_id = $1")
+        .bind(system)
+        .bind(starts_at)
+        .execute(db)
+        .await
+        .context("cannot save that a system had no turn")?;
+    Ok(())
+}
+
+/// The system did not come back. Says since when no window is used on its platform, if so.
+pub(crate) async fn is_lost(
+    db: impl PgExecutor<'_>,
+    system: SystemId,
+) -> Result<Option<DateTime<Utc>>> {
+    let stopped: Option<Option<DateTime<Utc>>> = sqlx::query_scalar(
+        "UPDATE platforms SET updates_lost = updates_lost + 1,
+             updates_stopped_at = CASE WHEN updates_lost + 1 < $2 THEN updates_stopped_at
+                 ELSE coalesce(updates_stopped_at, clock_timestamp()) END
+         WHERE id = (SELECT platform_id FROM machines WHERE system_id = $1)
+         RETURNING updates_stopped_at",
+    )
+    .bind(system)
+    .bind(MOST_LOST)
+    .fetch_optional(db)
+    .await
+    .context("cannot count the systems that did not come back")?;
+    Ok(stopped.flatten())
+}
+
+/// One came back, so the next that does not is the first again. What an admin has to let go
+/// on stays stopped.
+pub(crate) async fn came_back(db: impl PgExecutor<'_>, system: SystemId) -> Result<()> {
+    sqlx::query(
+        "UPDATE platforms SET updates_lost = 0
+         WHERE id = (SELECT platform_id FROM machines WHERE system_id = $1)
+             AND updates_lost > 0",
+    )
+    .bind(system)
+    .execute(db)
+    .await
+    .context("cannot save that a system came back")?;
+    Ok(())
+}
+
+/// Adds the job that updates this system now. All terminals end; `why` says whether that
+/// depends on who works. What only Proxmox or the system knows, the job asks first.
 pub async fn ask_update(
     tx: &mut Transaction<'_, Postgres>,
     system: &System,
+    why: Why,
     actor: Actor,
 ) -> Result<JobId, ApiError> {
     let conflict = |text: &str| Err(ApiError::Conflict(text.into()));
@@ -293,7 +410,7 @@ pub async fn ask_update(
     if job.is_some_and(|job| set_up::is_for(&job)) {
         return conflict("Its set-up has not begun yet. Try again in a few minutes.");
     }
-    jobs::enqueue(tx, system.id, JobKind::Update, json!({}), actor).await
+    jobs::enqueue(tx, system.id, JobKind::Update, json!({ "why": why }), actor).await
 }
 
 /// The system has another disk than before, so nothing that was known holds. Only since

@@ -41,7 +41,9 @@ CREATE TABLE system_updates (
 );
 
 -- Since when no window is used on this platform, because systems did not come back.
-ALTER TABLE platforms ADD COLUMN updates_stopped_at timestamptz;
+ALTER TABLE platforms ADD COLUMN updates_stopped_at timestamptz,
+    -- How many did not in a row.
+    ADD COLUMN updates_lost integer NOT NULL DEFAULT 0;
 
 ALTER TABLE jobs DROP CONSTRAINT jobs_kind_check;
 ALTER TABLE jobs ADD CONSTRAINT jobs_kind_check

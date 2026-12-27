@@ -7,7 +7,7 @@ use anyhow::Context;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::Json;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use serde_json::{json, Value};
 
 use super::commit_then;
@@ -17,9 +17,10 @@ use crate::auth::{authorize_change, Access, CurrentUser};
 use crate::error::ApiError;
 use crate::jobs::{self, JobKind};
 use crate::machines::{self, update};
-use crate::systems::{self, SystemId};
+use crate::systems::{self, System, SystemId};
 use crate::updates::facts::{Facts, Packages};
-use crate::updates::{self, Known};
+use crate::updates::in_use::Work;
+use crate::updates::{self, rules, window, Known, Why};
 use crate::AppState;
 
 /// Of a system of the user's own.
@@ -29,21 +30,48 @@ pub async fn show(
     Id(id): Id,
 ) -> Result<Json<Value>, ApiError> {
     let system = systems::find(&state.pool, &user, SystemId(id)).await?;
-    Ok(Json(of(&state, system.id).await?))
+    Ok(Json(of(&state, &system).await?))
 }
 
 /// What the owner is told of the updates of `system`. Nothing for one that somebody
 /// connected by hand, which is theirs to update.
-pub(super) async fn of(state: &AppState, system: SystemId) -> Result<Value, ApiError> {
-    if machines::find(&state.pool, system).await?.is_none() {
+pub(super) async fn of(state: &AppState, of: &System) -> Result<Value, ApiError> {
+    let system = of.id;
+    let Some(machine) = machines::find(&state.pool, system).await? else {
         return Ok(Value::Null);
-    }
+    };
     // The job first: one that ends in between has then left its result.
     let job = jobs::unfinished(&state.pool, system).await?;
     let job = job.filter(|job| job.kind == JobKind::Update);
     let known = updates::known(&state.pool, system).await?;
     let mut shown = described(known.as_ref(), Utc::now());
     shown["job"] = job.as_ref().map(update::progress).into();
+    let put_off_since = known.and_then(|known| known.put_off_since);
+    let rule = rules::of(&state.pool, &[of.owner_id]).await?;
+    let rule = rule.get(&of.owner_id).context("nobody's window")?;
+    let now = updates::now(&state.pool).await?;
+    // Each window has a turn in a week, and the present one may be over soon.
+    let turns = window::turns(&state.pool, &rule.windows, now, now + TimeDelta::days(9)).await?;
+    let next = turns.iter().find(|turn| turn.starts_at > now);
+    shown["next_window"] = json!(next.map(|turn| turn.starts_at.to_rfc3339()));
+    shown["window_from"] = json!(rule.from);
+    let stopped = updates::windows_stopped_at(&state.pool, machine.platform).await?;
+    shown["are_windows_stopped"] = stopped.is_some().into();
+    shown["put_off"] = match put_off_since {
+        None => Value::Null,
+        Some(since) => {
+            let last = window::last_turn(&state.pool, rule, since, now).await?;
+            let work = state.at_work.get(system);
+            let work = work.iter().flat_map(|(_, work)| work);
+            json!({
+                "since": since.to_rfc3339(),
+                // Then it is installed whatever runs.
+                "latest": last.starts_at.to_rfc3339(),
+                "is_soon": last.starts_at - now <= TimeDelta::hours(24),
+                "because": work.map(Work::sentence).collect::<Vec<_>>(),
+            })
+        }
+    };
     Ok(shown)
 }
 
@@ -120,7 +148,7 @@ pub async fn update(
     let system = systems::find(&mut *tx, &user, SystemId(id)).await?;
     state.activity_limit.change(user.id, Instant::now())?;
     let actor = Actor::from(user);
-    let job = updates::ask_update(&mut tx, &system, actor.clone()).await?;
+    let job = updates::ask_update(&mut tx, &system, Why::Asked, actor.clone()).await?;
     let entry = Entry {
         actor,
         action: "update_system",

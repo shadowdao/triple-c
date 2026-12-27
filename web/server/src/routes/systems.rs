@@ -56,7 +56,7 @@ pub async fn show(
     // So that a page that follows one system needs no second question.
     shown["setup"] = set_up;
     shown["snapshots"] = super::snapshots::of(&state, &user, system.id).await?;
-    shown["updates"] = super::updates::of(&state, system.id).await?;
+    shown["updates"] = super::updates::of(&state, &system).await?;
     // Only one with a machine can be rebuilt.
     if !shown["platform"].is_null() {
         shown["rebuild_warning"] = machines::rebuild::WARNING.into();

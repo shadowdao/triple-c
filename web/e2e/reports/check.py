@@ -14,6 +14,7 @@ HERE = Path(__file__).parent
 REPORTS = Path("/dev/shm/triple-c-reports")
 HOOK = (HERE / "hook.sh").read_text()
 LOOK = (HERE / "look.sh").read_text()
+IN_USE = (HERE / "in_use.sh").read_text()
 EVENTS = ("UserPromptSubmit", "Stop", "StopFailure", "Interrupt")
 MOST = 30
 failures = 0
@@ -202,6 +203,10 @@ def main():
     found = look(env=paths)[0]
     is_true("with a slow tmux all are still there", all(found[terminal(n)]["how"] == "stuck" for n in range(2, 13)))
     is_true("and their reports", all((REPORTS / terminal(n)).exists() for n in (2, 3, 7, 9)))
+
+    # What an update takes for Claude Code, whatever that calls itself.
+    panes = [line.split("\t") for line in run("sh", "-c", IN_USE).stdout.splitlines() if line.startswith("T")]
+    is_true(f"Claude Code is in front {panes}", panes and all(pane[4] == "claude" for pane in panes))
 
     # Messages are turned off while it is open.
     look("off")

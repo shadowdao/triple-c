@@ -26,6 +26,8 @@ pub fn quick() -> UpdateTiming {
         again: Duration::from_millis(1),
         answer: Duration::from_secs(60),
         prepare: Duration::from_secs(60),
+        // Of ports: what they did before this is not known, so it would count.
+        lately: Duration::ZERO,
     }
 }
 

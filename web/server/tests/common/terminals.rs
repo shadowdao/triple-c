@@ -59,6 +59,10 @@ pub struct Session {
     pub typed: Vec<u8>,
     /// How many are attached.
     pub clients: usize,
+    /// What is in front in it: "shell", "claude" or "other".
+    pub front: &'static str,
+    /// When it showed something last, in seconds.
+    pub showed_at: i64,
     shown: broadcast::Sender<Shown>,
 }
 
@@ -136,6 +140,10 @@ pub struct Tmux {
     pub is_quiet: bool,
     /// How asking for that ends, if not well, and what it prints instead.
     pub look: Option<(i64, String)>,
+    /// How asking who works ends, and what it prints instead of the truth.
+    pub at_work: Option<(i64, String)>,
+    /// How often that was asked.
+    pub asked_who_works: usize,
     /// What putting a message into a prompt prints, and how it ends, if it does not work.
     pub message: Option<(String, i64)>,
     /// The files that were put there: what was asked for in the address, and what is in it.
@@ -219,6 +227,8 @@ impl Fake {
             env: Vec::new(),
             typed: Vec::new(),
             clients: 0,
+            front: "shell",
+            showed_at: chrono::Utc::now().timestamp() - 3600,
             shown: broadcast::channel(ROOM).0,
         };
         self.tmux().sessions.insert(terminal.to_string(), session);
@@ -287,6 +297,7 @@ impl Fake {
         let mut tmux = self.tmux();
         let session = tmux.sessions.get_mut(&terminal.to_string()).unwrap();
         (session.kind, session.name) = ("claude".into(), name.into());
+        session.front = "claude";
         tmux.agents.insert(terminal.to_string(), says);
     }
 
@@ -336,6 +347,14 @@ impl Fake {
                 return match &tmux.look {
                     Some((code, text)) => (text.clone(), *code),
                     None => (look(&tmux), 0),
+                };
+            }
+            ["timeout", "-k", "2", "25", "sh", "-c", script] => {
+                assert!(script.contains("#{window_activity}"), "{script}");
+                tmux.asked_who_works += 1;
+                return match &tmux.at_work {
+                    Some((code, text)) => (text.clone(), *code),
+                    None => (who_works(&tmux), 0),
                 };
             }
             ["timeout", "-k", "2", "25", "sh", "-c", script, "say", id, how] => {
@@ -436,6 +455,8 @@ impl Fake {
                     env: env.to_vec(),
                     typed: Vec::new(),
                     clients: 0,
+                    front: if *kind == "claude" { "claude" } else { "shell" },
+                    showed_at: chrono::Utc::now().timestamp(),
                     shown: broadcast::channel(ROOM).0,
                 };
                 assert!(tmux.sessions.insert(key, session).is_none());
@@ -466,6 +487,17 @@ fn at_its_time(mut says: Value) -> Value {
         hook.insert("at".into(), json!(at));
     }
     says
+}
+
+/// What `src/updates/in_use.sh` prints of these terminals.
+fn who_works(tmux: &Tmux) -> String {
+    let now = chrono::Utc::now().timestamp();
+    let line = |(key, session): (&String, &Session)| {
+        let (kind, front, name) = (&session.kind, session.front, &session.name);
+        format!("T\t{key}\t{kind}\t{}\t{front}\t{name}\n", session.showed_at)
+    };
+    let lines: String = tmux.sessions.iter().map(line).collect();
+    format!("N\t{now}\n{lines}")
 }
 
 /// What `src/reports/look.sh` prints of these terminals.
@@ -792,6 +824,7 @@ async fn terminal(
                 let mut tmux = fake.tmux();
                 let Some(session) = tmux.sessions.get_mut(key) else { return };
                 session.typed.extend_from_slice(&bytes);
+                session.showed_at = chrono::Utc::now().timestamp();
                 let _ = session.shown.send(Shown::Output(bytes));
             }
         }

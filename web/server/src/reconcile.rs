@@ -517,6 +517,16 @@ async fn stop_blocked(state: &AppState) -> Result<()> {
 /// Who asks for these stops. No user is called that: they have addresses.
 const SERVICE: &str = "the service";
 
+/// Whoever does what nobody asked for.
+pub(crate) fn service() -> Actor {
+    Actor {
+        id: None,
+        label: SERVICE.into(),
+        address: None,
+        token_of: None,
+    }
+}
+
 pub(crate) fn is_service(actor: &Actor) -> bool {
     actor.id.is_none() && actor.label == SERVICE
 }
@@ -529,16 +539,10 @@ async fn stop(state: &AppState, system: &System) -> Result<(), ApiError> {
         return Ok(());
     }
     systems::lock(&mut tx, system.id).await?;
-    let actor = Actor {
-        id: None,
-        label: SERVICE.into(),
-        address: None,
-        token_of: None,
-    };
     request_stop(
         &mut tx,
         system,
-        actor,
+        service(),
         json!({ "reason": "its owner is blocked" }),
     )
     .await?;

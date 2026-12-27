@@ -27,13 +27,14 @@ use super::snapshot::BUSY;
 use super::work::{forget, internal, note, noted, waited, MachineWork, Off, Tried, Unused};
 use super::Machine;
 use crate::auth;
-use crate::jobs::{Job, Phase, Running, StepError, To};
+use crate::jobs::{Job, Next, Phase, Running, StepError, To};
 use crate::proxmox::{Marks, Power};
 use crate::snapshots::CUT_OFF;
 use crate::terminals;
 use crate::updates::facts::{Outcome, Run, Said, Step};
+use crate::updates::in_use::{self, Work};
 use crate::updates::send::{self, NotAsked, Verb};
-use crate::updates::{self, Failure};
+use crate::updates::{self, due, Failure, Why, PUT_OFF};
 
 const LOOK: &str = "look";
 const PREPARE: &str = "prepare";
@@ -52,6 +53,8 @@ const OPEN: &str = "open";
 /// Going back: nothing was changed, or what was is over.
 const END: &str = "end";
 
+/// Why the system is updated: [`Why`].
+const WHY: &str = "why";
 /// Whether the kit was asked to download.
 const DOWNLOADS: &str = "downloads";
 /// How many terminals there were.
@@ -98,6 +101,7 @@ const NOT_CONNECTED: &str = "The system is not connected, so it could not be upd
                              changed.";
 const IS_OFF: &str = "The system is off, so it could not be updated. Nothing was changed.";
 const BLOCKED: &str = "The system's owner is blocked, so it is not updated.";
+const IN_USE: &str = "Somebody works on the system, or nobody can say whether that is so. Nothing                       was changed.";
 const NO_PROXMOX: &str = "The platform did not answer, so the update was not begun. Nothing was \
                           changed. Try again later.";
 
@@ -161,6 +165,19 @@ fn forget_waiting(job: &mut Running, what: &str) {
     forget(job, &format!("waits for {what}"));
 }
 
+fn why(job: &Job) -> Why {
+    noted(job, WHY).unwrap_or(Why::Asked)
+}
+
+/// Whether it goes on whoever works.
+fn is_forced(why: Why) -> bool {
+    match why {
+        Why::Asked => true,
+        Why::Admin { even_if_in_use } => even_if_in_use,
+        Why::Window { last, .. } => last,
+    }
+}
+
 /// What came of a run that has ended.
 fn failure(run: &Run) -> Option<Failure> {
     match (run.result, run.stayed) {
@@ -193,11 +210,11 @@ impl MachineWork {
             WAIT => never_fails(self.wait_for_run(job).await),
             BACK => {
                 let tried = self.switch_off_and_on(job).await;
-                self.never_for_ever(job, tried)
+                self.never_for_ever(job, tried).await
             }
             LEAVE => {
                 let tried = self.leave_off(job).await;
-                self.never_for_ever(job, tried)
+                self.never_for_ever(job, tried).await
             }
             CHECK => never_fails(self.see_what_came(job).await),
             OPEN => self.say_what_came(job).await,
@@ -361,10 +378,71 @@ impl MachineWork {
             }
             return Ok(self.end());
         }
+        // Here nobody notices that it looks.
+        if let Some(left) = self.is_left_alone(job, said.works).await? {
+            return Ok(left);
+        }
         go(job, CLOSE)
     }
 
+    /// Looks who works, if that counts for this update, and ends it if somebody does. `works`
+    /// is whether a `claude` runs without a terminal. `None` if it goes on.
+    async fn is_left_alone(
+        &self,
+        job: &mut Running,
+        works: Option<bool>,
+    ) -> Result<Option<Next>, StepError> {
+        let state = self.state();
+        let why = why(job);
+        if let Why::Window {
+            starts_at, ends_at, ..
+        } = why
+        {
+            let is_late = due::is_too_late(&state.pool, ends_at).await;
+            if is_late.map_err(internal)? {
+                let saved = updates::had_no_turn(&state.pool, job.system, starts_at).await;
+                saved.map_err(internal)?;
+                return Ok(Some(self.end()));
+            }
+        }
+        if is_forced(why) {
+            state.at_work.note(job.system, Vec::new());
+            return Ok(None);
+        }
+        let mut work = in_use::look(state, job.system).await.map_err(internal)?;
+        match works {
+            Some(true) => work.push(Work::Scheduled),
+            Some(false) => {}
+            None => work.push(Work::NoAnswer),
+        }
+        let is_unsure = !work.is_empty() && !work.iter().any(Work::is_sure);
+        if is_unsure && waited(job, "who works") < SOON {
+            return self.asks_again().map(Some);
+        }
+        let is_in_use = !work.is_empty();
+        state.at_work.note(job.system, work);
+        if !is_in_use {
+            return Ok(None);
+        }
+        if let Why::Admin { .. } = why {
+            return Err(StepError::Fail(IN_USE.into()));
+        }
+        let saved = updates::put_off(&state.pool, job.system).await;
+        saved.map_err(internal)?;
+        note(job, PUT_OFF, &true);
+        Ok(Some(self.end()))
+    }
+
     async fn end_terminals(&self, job: &mut Running) -> Tried {
+        // Once more, right before: it may be long after the first time.
+        if !is_forced(why(job)) {
+            let Ok(said) = self.ask_kit(job, Verb::Check).await else {
+                return self.unless_not_ended(job);
+            };
+            if let Some(left) = self.is_left_alone(job, said.works).await? {
+                return Ok(left);
+            }
+        }
         let Ok(agent) = self.state().hub.agent(job.system) else {
             return self.unless_not_ended(job);
         };
@@ -593,16 +671,35 @@ impl MachineWork {
              on, and was left off",
             job.system.0
         );
+        self.is_lost(job).await
+    }
+
+    /// Counts it together with the step, so once.
+    async fn is_lost(&self, job: &mut Running) -> Tried {
         note(job, FAILURE, &Failure::NotBack);
-        go(job, OPEN)
+        let begin = self.state().pool.begin().await;
+        let begin = begin.context("cannot count a system that did not come back");
+        let mut tx = begin.map_err(internal)?;
+        let stopped = updates::is_lost(&mut *tx, job.system).await;
+        if stopped.map_err(internal)?.is_some() {
+            tracing::error!(
+                "too many systems did not come back after an update, so no window is used on \
+                 the platform of system {} until an admin lets them go on",
+                job.system.0
+            );
+        }
+        let next = go(job, OPEN)?;
+        Ok(Next {
+            tx: Some(tx),
+            ..next
+        })
     }
 
     /// Without Proxmox nothing can be done for the VM, and while there is a job the system
     /// can be neither deleted nor forgotten.
-    fn never_for_ever(&self, job: &mut Running, tried: Tried) -> Tried {
+    async fn never_for_ever(&self, job: &mut Running, tried: Tried) -> Tried {
         if tried.is_err() && job.step_age() >= self.state().machine_timing.busy {
-            note(job, FAILURE, &Failure::NotBack);
-            return go(job, OPEN);
+            return self.is_lost(job).await;
         }
         never_fails(tried)
     }
@@ -630,6 +727,15 @@ impl MachineWork {
             ended,
         );
         saved.await.map_err(internal)?;
+        // The others say nothing about that.
+        let has_run = !matches!(
+            failure,
+            Some(Failure::NotBack | Failure::NotBegun | Failure::NoAnswer)
+        );
+        if has_run {
+            let saved = updates::came_back(&self.state().pool, job.system).await;
+            saved.map_err(internal)?;
+        }
         match failure.filter(|failure| !is_only_a_hint(*failure)) {
             Some(failure) => Err(StepError::Fail(failure.with_number(noted(job, STAYED)))),
             None => Ok(self.end()),

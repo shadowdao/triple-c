@@ -37,6 +37,7 @@ use uuid::Uuid;
 use crate::activity::{self, Actor, Entry, Outcome, Target};
 use crate::error::ApiError;
 use crate::systems::SystemId;
+use crate::updates;
 
 /// What a user is told when the reason is in the log only.
 const INTERNAL: &str = "internal error";
@@ -349,7 +350,7 @@ pub(crate) async fn end_early(
     .await
     .context("cannot end a job")?;
     if let Some(label) = label {
-        let mut entry = finished(job, &label, None);
+        let mut entry = finished(job, &job.data, &label, None);
         entry.detail = json!({ "ended_early": reason });
         activity::record(tx, entry).await?;
     }
@@ -1248,7 +1249,9 @@ impl Worker {
         };
         if place.then == Then::End {
             let error = row.error.as_deref();
-            activity::record(&mut tx, finished(job, &job.system_label, error)).await?;
+            // The data that the last step has left, which `job` does not have yet.
+            let entry = finished(job, &row.data, &job.system_label, error);
+            activity::record(&mut tx, entry).await?;
         }
         tx.commit().await.context("cannot save a job")?;
         Ok(self.saved(row, asked))
@@ -1280,14 +1283,18 @@ fn too_long(step: &str, last: Option<&str>) -> String {
 }
 
 /// The activity entry at the end of a job.
-fn finished(job: &Job, label: &str, error: Option<&str>) -> Entry {
+fn finished(job: &Job, data: &Value, label: &str, error: Option<&str>) -> Entry {
     let (result, mut detail) = match job.phase {
         Phase::Forward => (Outcome::Ok, json!({})),
         Phase::Back => (Outcome::Failed, json!({ "error": error })),
     };
     if job.kind.is_for_snapshot() {
         // Which one. What its owner calls it is not in the job.
-        detail["snapshot"] = job.data["snapshot"].clone();
+        detail["snapshot"] = data["snapshot"].clone();
+    }
+    if data[updates::PUT_OFF] == true {
+        // Not who works there, nor on what.
+        detail["put_off"] = true.into();
     }
     Entry {
         actor: job.actor.clone(),
