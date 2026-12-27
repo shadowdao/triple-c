@@ -231,17 +231,20 @@ func changedMeanwhile[T any](err error, from string, s state[T]) error {
 
 // LimitValues are what somebody may have at most. Sizes are nil for all, and empty for none.
 type LimitValues struct {
-	MaxSystems   int32    `json:"max_systems"`
-	MaxCores     int32    `json:"max_cores"`
-	MaxMemoryMiB int32    `json:"max_memory_mib"`
-	MaxDataGiB   int32    `json:"max_data_gib"`
+	MaxSystems   int32 `json:"max_systems"`
+	MaxCores     int32 `json:"max_cores"`
+	MaxMemoryMiB int32 `json:"max_memory_mib"`
+	MaxDataGiB   int32 `json:"max_data_gib"`
+	// Of each system. In a change, nil leaves the number as it is; a service from before snapshots does not say it.
+	MaxSnapshots *int32   `json:"max_snapshots,omitempty"`
 	Sizes        []string `json:"sizes"`
 	Version      string   `json:"version"`
 }
 
 func (l LimitValues) Is(sent LimitValues) bool {
 	return l.MaxSystems == sent.MaxSystems && l.MaxCores == sent.MaxCores && l.MaxMemoryMiB == sent.MaxMemoryMiB &&
-		l.MaxDataGiB == sent.MaxDataGiB && SameSizes(l.Sizes, sent.Sizes)
+		l.MaxDataGiB == sent.MaxDataGiB && SameSizes(l.Sizes, sent.Sizes) &&
+		(sent.MaxSnapshots == nil || l.MaxSnapshots != nil && *l.MaxSnapshots == *sent.MaxSnapshots)
 }
 
 // SameSizes compares IDs as the service does: without order, and each once.
@@ -287,10 +290,24 @@ func (c *Client) Limits(ctx context.Context) (AllLimits, error) {
 	return limits, err
 }
 
+var errNoSnapshots = errors.New("max_snapshots needs a service with migration 21 or later, which is the first that has " +
+	"snapshots. This one is older: update it, or leave max_snapshots out.")
+
+// explained says so if limits were refused because the service does not know `max_snapshots`. Its own answer
+// does not name the field.
+func (c *Client) explained(ctx context.Context, sent LimitValues, version string, err error) (string, error) {
+	if sent.MaxSnapshots != nil && hasStatus(err, http.StatusBadRequest) {
+		if now, failed := c.Limits(ctx); failed == nil && now.Default.MaxSnapshots == nil {
+			err = errNoSnapshots
+		}
+	}
+	return version, err
+}
+
 // SetDefaultLimits, like the next ones, answers the new version. The version in `limits` is the one that
 // is replaced.
 func (c *Client) SetDefaultLimits(ctx context.Context, limits LimitValues) (string, error) {
-	return update(ctx, c, "/api/limits", Limits, limits, limits.Version, state[LimitValues]{
+	version, err := update(ctx, c, "/api/limits", Limits, limits, limits.Version, state[LimitValues]{
 		find: func() (*LimitValues, error) {
 			all, err := c.Limits(ctx)
 			return &all.Default, err
@@ -299,6 +316,7 @@ func (c *Client) SetDefaultLimits(ctx context.Context, limits LimitValues) (stri
 		is:      func(l LimitValues) bool { return l.Is(limits) },
 		isPlain: true,
 	})
+	return c.explained(ctx, limits, version, err)
 }
 
 // GroupLimits are nil if the group has none.
@@ -320,7 +338,8 @@ func (c *Client) groupState(ctx context.Context, group string, sent GroupLimits)
 
 func (c *Client) SetGroupLimits(ctx context.Context, group string, limits GroupLimits) (string, error) {
 	limits.Group = ""
-	return update(ctx, c, ofGroup(group), Limits, limits, limits.Version, c.groupState(ctx, group, limits))
+	version, err := update(ctx, c, ofGroup(group), Limits, limits, limits.Version, c.groupState(ctx, group, limits))
+	return c.explained(ctx, limits.LimitValues, version, err)
 }
 
 func (c *Client) RemoveGroupLimits(ctx context.Context, group, version string) error {
@@ -358,7 +377,8 @@ func (c *Client) userState(ctx context.Context, id string, sent LimitValues) sta
 }
 
 func (c *Client) SetUserLimits(ctx context.Context, id string, limits LimitValues) (string, error) {
-	return update(ctx, c, ofUser(id), Limits, limits, limits.Version, c.userState(ctx, id, limits))
+	version, err := update(ctx, c, ofUser(id), Limits, limits, limits.Version, c.userState(ctx, id, limits))
+	return c.explained(ctx, limits, version, err)
 }
 
 func (c *Client) RemoveUserLimits(ctx context.Context, id, version string) error {

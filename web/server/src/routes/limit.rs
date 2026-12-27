@@ -484,6 +484,14 @@ impl Default for ActivityLimit {
 }
 
 impl ActivityLimit {
+    /// The usual one, but with so many changes in a minute.
+    pub fn with_changes(most: u32) -> ActivityLimit {
+        ActivityLimit {
+            changes: Mutex::new(Counts::new(most, MINUTE)),
+            ..ActivityLimit::default()
+        }
+    }
+
     /// The usual one, but with so many parts of an export in a minute.
     pub fn with_exports(most: u32) -> ActivityLimit {
         ActivityLimit {

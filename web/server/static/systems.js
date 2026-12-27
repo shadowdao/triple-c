@@ -22,10 +22,11 @@ const STATES = new Map([
   ["stopping", "Stopping"],
   ["stopped", "Stopped"],
   ["rebuilding", "Being rebuilt"],
+  ["restoring", "Going back"],
   ["deleting", "Being deleted"],
   ["failed", "Cannot be used"],
 ]);
-const UNDER_WAY = new Set(["creating", "starting", "stopping", "rebuilding", "deleting"]);
+const UNDER_WAY = new Set(["creating", "starting", "stopping", "rebuilding", "restoring", "deleting"]);
 
 // The steps of a creation, in their order.
 const CREATION = new Map([
@@ -52,6 +53,19 @@ const GOING_BACK = new Map([
   ["shut_out", "Going back: the new machine is being shut out"],
   ["restore", "Going back: the machine from before is being put back"],
   ["restart", "Going back: the machine from before is being started again"],
+]);
+// Those of going back to a snapshot.
+const RESTORE = new Map([
+  ["prepare", "Checking the snapshot"],
+  ["off", "Switching it off"],
+  ["roll_back", "Going back"],
+  ["check", "Checking the machine"],
+  ["start", "Starting it"],
+]);
+// What is done with one that goes on running, or stays stopped, meanwhile.
+const AT_SNAPSHOT = new Map([
+  ["snapshot", "Taking a snapshot"],
+  ["drop_snapshot", "Deleting a snapshot"],
 ]);
 const OTHER_STEPS = new Map([
   ["remove", "This did not work. What there is of the machine is being removed"],
@@ -137,8 +151,11 @@ async function lookAtSystem(path) {
 }
 
 function isUnderWay(system) {
-  return UNDER_WAY.has(stateOf(system)) || system.step !== null;
+  return UNDER_WAY.has(stateOf(system)) || system.step !== null || isAtSnapshot(system);
 }
+
+const isAtSnapshot = ({ doing }) => AT_SNAPSHOT.has(doing?.kind);
+const isGoingBack = ({ doing }) => doing?.kind === "restore";
 
 // One that was just started and then shut out does not connect.
 function stateOf({ state, step, is_shut_out }) {
@@ -155,7 +172,7 @@ async function changeAndLook(method, path, body) {
 }
 
 // What an owner can do about the state, or has to know.
-function advice({ state, size, is_shut_out, is_lost }, isInList) {
+function advice({ state, size, is_shut_out, is_lost, is_between, doing }, isInList) {
   const inSettings = isInList ? " in its settings" : " below";
   const isStill = ["stopped", "unreachable", "failed"].includes(state);
   if (is_lost && isStill) return LOST;
@@ -175,9 +192,13 @@ function advice({ state, size, is_shut_out, is_lost }, isInList) {
       return "Its files are kept. Start it to use its terminals.";
     case "rebuilding":
       return "It cannot be used until this is done, which usually takes some minutes. Its files are kept. It goes on if you close this page.";
+    case "restoring":
+      return `It cannot be used until this is done. ${sinceWhen(doing)}`;
     case "deleting":
       return "Its machine and its data are being destroyed. It leaves the list when that is done.";
     case "failed":
+      // The error says what happened, and that both is possible.
+      if (is_between) return isInList ? "What you can do is in its settings." : "";
       return `It never became ready, so nothing of yours is on it. You can delete it${inSettings} and create another. If that does not help, ask an administrator.`;
     case "unreachable":
       return size
@@ -188,8 +209,11 @@ function advice({ state, size, is_shut_out, is_lost }, isInList) {
   }
 }
 
-function describeError({ state, step, error, error_of }) {
+function describeError({ state, step, error, error_of, doing }) {
   if (!error) return "";
+  // These say themselves what was done, and what was not.
+  const isOfSnapshot = AT_SNAPSHOT.has(error_of) || error_of === "restore";
+  if (isOfSnapshot || (isGoingBack({ doing }) && step === "restart")) return sentence(error);
   if (GOING_BACK.has(step)) return `The rebuild did not work: ${sentence(error)}`;
   if (error_of === "rebuild") return `It was not rebuilt, and still has the machine from before: ${sentence(error)}`;
   if (state === "failed") return sentence(error);
@@ -197,15 +221,21 @@ function describeError({ state, step, error, error_of }) {
   return `The last thing done with it failed: ${sentence(error)}`;
 }
 
-function describeStep({ state, step }) {
+function describeStep(system) {
+  const { step, doing } = system;
+  if (isAtSnapshot(system)) return `${AT_SNAPSHOT.get(doing.kind)}. ${sinceWhen(doing)}`;
   if (step === null) return "Waiting for its turn.";
-  const steps = stepsOf(state);
+  if (isGoingBack(system) && step === "restart") {
+    return "This did not work. If its disks are in order, it is started again.";
+  }
+  const steps = stepsOf(system);
   if (steps.has(step)) return `Step ${numberOf(step, steps)} of ${steps.size}: ${steps.get(step)}.`;
   return `${GOING_BACK.get(step) ?? OTHER_STEPS.get(step) ?? "Working on it"}.`;
 }
 
-function stepsOf(state) {
-  return state === "rebuilding" ? REBUILD : CREATION;
+function stepsOf(system) {
+  if (isGoingBack(system)) return RESTORE;
+  return system.state === "rebuilding" ? REBUILD : CREATION;
 }
 
 // Counted from one. Nothing if it is none of these.
@@ -216,9 +246,14 @@ function numberOf(step, steps) {
 function describeTime(created_at) {
   const taken = Date.now() - new Date(created_at);
   if (taken > LONG) return "This takes longer than usual. It goes on if you close this page.";
-  const minutes = Math.floor(taken / 60000);
-  const since = minutes < 1 ? "less than a minute ago" : `${minutes} min ago`;
-  return `This usually takes 2 to 3 minutes. It began ${since}, and goes on if you close this page.`;
+  return `This usually takes 2 to 3 minutes. ${sinceWhen({ since: created_at })}`;
+}
+
+// Something may hang at Proxmox for hours, and is waited for.
+function sinceWhen({ since }) {
+  const minutes = Math.floor((Date.now() - new Date(since)) / 60000);
+  const ago = minutes < 1 ? "less than a minute ago" : `${minutes} min ago`;
+  return `It began ${minutes < 60 ? ago : `on ${moment(since)}`}, and goes on if you close this page.`;
 }
 
 // A system: what it does and what can be done with it, and its terminals. In
@@ -286,14 +321,17 @@ function addSystem(place, first, heading = null, asked = null) {
     setText(error, describeError(system));
 
     const isRebuilding = system.state === "rebuilding";
-    const hasSteps = isCreating || isRebuilding || (isRunning && system.step === "set_up");
+    const isRestoring = isGoingBack(system);
+    const isSeen = isCreating || isRebuilding || isRestoring;
+    const hasSteps = isSeen || isAtSnapshot(system) || (isRunning && system.step === "set_up");
     setText(step, hasSteps ? describeStep(system) : "");
-    const steps = stepsOf(system.state);
+    const steps = stepsOf(system);
     // Not on the way back.
-    progress.hidden = !(isCreating || isRebuilding) || (system.step !== null && !steps.has(system.step));
+    progress.hidden = !isSeen || (system.step !== null && !steps.has(system.step));
     progress.max = steps.size;
     progress.value = Math.max(0, numberOf(system.step, steps) - 1);
-    progress.ariaLabel = `${isRebuilding ? "Rebuilding" : "Creating"} ${system.name}`;
+    const does = isRestoring ? "Going back:" : isRebuilding ? "Rebuilding" : "Creating";
+    progress.ariaLabel = `${does} ${system.name}`;
     setText(hint, isCreating ? describeTime(system.created_at) : advice(system, !heading));
 
     // Also of one that is away, or to remove an address one would have to wait for it.
@@ -301,9 +339,11 @@ function addSystem(place, first, heading = null, asked = null) {
 
     // Before it is hidden, which takes the focus from it at once.
     const focused = [start, stop, finish].find((button) => button === document.activeElement);
-    start.hidden = !system.size || system.state !== "stopped" || system.is_shut_out || system.is_lost;
+    // Refused until that is done.
+    const isBusy = isAtSnapshot(system);
+    start.hidden = isBusy || !system.size || system.state !== "stopped" || system.is_shut_out || system.is_lost;
     stop.hidden =
-      !system.size || !(["running", "unreachable"].includes(system.state) || (system.state === "starting" && !system.step));
+      isBusy || !system.size || !(["running", "unreachable"].includes(system.state) || (system.state === "starting" && !system.step));
     finish.hidden = !system.connected || !isRunning;
     if (focused?.hidden) ([start, stop].find((button) => !button.hidden) ?? settings ?? element("title")).focus();
 
@@ -524,7 +564,8 @@ function attentionOf(platforms, systems) {
       );
     }
   }
-  for (const { id, leftovers, unknown_disks } of systems) {
+  for (const { id, leftovers, unknown_disks, lock, vmid } of systems) {
+    for (const [what, advice] of aboutLock(lock, vmid)) found.push(`${named.get(id)}: ${what} ${advice}`);
     for (const { volume, since, error } of leftovers ?? []) {
       const why = error ? ` The last try failed: ${sentence(error)}` : "";
       found.push(
@@ -688,6 +729,7 @@ const canRun =
   typeof Terminal === "function" &&
   typeof FitAddon === "object" &&
   typeof addSettings === "function" &&
+  typeof addSnapshots === "function" &&
   typeof addBackendChoice === "function" &&
   typeof addModeChoice === "function" &&
   typeof showMyVariables === "function" &&

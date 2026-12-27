@@ -191,6 +191,29 @@ async fn fixture_for(
             add_machine(pool, system).await;
             (path.replace("{id}", &system.0.to_string()), json!({}))
         }
+        "/api/systems/{id}/snapshots"
+        | "/api/systems/{id}/snapshots/{snapshot}"
+        | "/api/systems/{id}/snapshots/{snapshot}/restore"
+        | "/api/admin/systems/{id}/snapshots/{snapshot}" => {
+            let name = Uuid::new_v4().simple().to_string();
+            let system = add_system(pool, owner, &name).await;
+            add_machine(pool, system).await;
+            let snapshot = Uuid::new_v4();
+            sqlx::query("INSERT INTO snapshots (id, system_id, state) VALUES ($1, $2, 'ready')")
+                .bind(snapshot)
+                .bind(system)
+                .execute(pool)
+                .await
+                .unwrap();
+            let url = path
+                .replace("{id}", &system.0.to_string())
+                .replace("{snapshot}", &snapshot.to_string());
+            let body = match path.ends_with("/restore") {
+                true => json!({ "name": name }),
+                false => json!({ "label": "before the upgrade" }),
+            };
+            (url, body)
+        }
         "/api/me/devices/{id}" | "/api/me/devices/{id}/test" => {
             let id = common::push::add(state, owner).await;
             let body = json!({ "needs_you": false, "ended": true });
@@ -433,13 +456,15 @@ async fn every_route_enforces_its_access() {
 #[tokio::test]
 async fn every_object_route_hides_other_peoples_objects() {
     let pool = common::test_db().await;
-    let state = common::state_with(pool.clone(), &[BASE]);
-    let router = router_from(state.clone(), routes());
+    let mut state = common::state_with(pool.clone(), &[BASE]);
     let a = add_user(&pool, "a", false, &[]).await;
     let b = add_user(&pool, "b", false, &[]).await;
     let mut walked = 0;
 
     for route in routes().into_iter().filter(|route| route.object) {
+        // Nobody may change this much in a minute.
+        state.activity_limit = Default::default();
+        let router = router_from(state.clone(), routes());
         let name = format!("{} {}", route.method, route.path);
         let (url, body, _live) = fixture_for(&state, &route.method, route.path, a).await;
         let by_a = Client::signed_in(&router, &pool, a).await;
@@ -741,6 +766,7 @@ async fn exactly_these_routes_are_no_use_of_a_session() {
         "POST /api/me/devices/visit",
         "GET /api/systems",
         "GET /api/systems/{id}",
+        "GET /api/systems/{id}/snapshots",
         "GET /api/systems/{id}/setup",
         "GET /api/systems/{id}/terminals",
         "GET /api/systems/{id}/terminals/{terminal}/attach",

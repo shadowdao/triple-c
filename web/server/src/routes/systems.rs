@@ -30,6 +30,7 @@ use crate::machines::{self, leftover, Machine, Needs, Power, SystemState, Wanted
 use crate::platforms;
 use crate::reconcile::request_stop;
 use crate::secrets::{Scope, SecretView};
+use crate::snapshots;
 use crate::systems::{self, Listed, System, SystemId};
 use crate::AppState;
 
@@ -54,6 +55,7 @@ pub async fn show(
     let mut shown = shown.pop().ok_or(ApiError::NotFound)?;
     // So that a page that follows one system needs no second question.
     shown["setup"] = set_up;
+    shown["snapshots"] = super::snapshots::of(&state, &user, system.id).await?;
     // Only one with a machine can be rebuilt.
     if !shown["platform"].is_null() {
         shown["rebuild_warning"] = machines::rebuild::WARNING.into();
@@ -104,6 +106,12 @@ async fn describe(
             "backend": system.backend_id.map(backend),
             "created_at": system.created_at.to_rfc3339(),
             "step": step.filter(|step| !step.is_empty()),
+            // The state does not say it of a snapshot that is taken or deleted.
+            "doing": job.map(|job| {
+                json!({ "kind": job.kind, "since": job.created_at.to_rfc3339() })
+            }),
+            // Going back was cut off: it can only do that again, or be deleted.
+            "is_between": machine.is_some_and(|machine| machine.restore_unfinished),
             "error": error(machine, job, finished.get(&system.id)),
             "error_of": error_of(machine, job, finished.get(&system.id)),
         });
@@ -174,6 +182,11 @@ fn size(machine: &Machine) -> Value {
     })
 }
 
+/// Of a machine that is between two moments, and of which nothing is under way.
+const BETWEEN: &str = "Going back was cut off, so the system is not started: its disks may be of \
+                       two different moments. An administrator has to look at it first. Then go \
+                       back again, or delete the system.";
+
 /// What went wrong last, if nothing has gone well since.
 fn error(machine: Option<&Machine>, job: Option<&Job>, last: Option<&Finished>) -> Option<String> {
     if let Some(job) = job {
@@ -195,6 +208,18 @@ fn error(machine: Option<&Machine>, job: Option<&Job>, last: Option<&Finished>) 
     let failed = last.filter(|last| last.has_failed);
     let is_missing = machine.is_some_and(|machine| machine.power == Some(Power::Missing));
     let missing = || "its machine is no longer in Proxmox".to_owned();
+    if machine.is_some_and(|machine| machine.restore_unfinished) {
+        if is_missing {
+            return Some(missing());
+        }
+        // Whatever was done last. If that was to go back, why it failed comes after it.
+        let own = failed.filter(|last| last.job.kind == JobKind::Restore);
+        let own = own.and_then(|last| last.job.error.as_deref());
+        return Some(match own {
+            Some(own) => format!("{BETWEEN} The last attempt failed: {own}"),
+            None => BETWEEN.into(),
+        });
+    }
     // Why it was given up is of no use to somebody whose machine is gone.
     if is_missing && failed.is_some_and(|last| last.job.kind == JobKind::Rebuild) {
         return Some(missing());
@@ -691,6 +716,9 @@ pub async fn start(
             "this system cannot be used, so it is not started".into(),
         ));
     }
+    if machine.restore_unfinished {
+        return Err(snapshots::not_whole(&mut tx, system.id).await?);
+    }
     if machine.wanted == Wanted::Stopped {
         let needs = Needs {
             new_system: false,
@@ -779,7 +807,7 @@ pub struct Named {
     name: String,
 }
 
-fn check_name(named: &Named, system: &System) -> Result<(), ApiError> {
+pub(super) fn check_name(named: &Named, system: &System) -> Result<(), ApiError> {
     match named.name == system.name {
         true => Ok(()),
         false => Err(ApiError::Invalid(
@@ -911,6 +939,12 @@ pub async fn list_all(State(state): State<AppState>) -> Result<Json<Value>, ApiE
     let machines = machines::find_all(&state.pool, &ids).await?;
     let gone = deleted_meanwhile(&state, &ids, &jobs, &machines).await?;
     let mut leftovers = leftover::of(&state.pool, &ids).await?;
+    let mut snapshots: HashMap<SystemId, Vec<Value>> = HashMap::new();
+    for one in snapshots::list_of(&state.pool, &ids).await? {
+        // Not what the owner calls it.
+        let shown = json!({ "id": one.id.0, "created_at": one.created_at.to_rfc3339() });
+        snapshots.entry(one.system).or_default().push(shown);
+    }
     let now = Utc::now();
     let there = systems.into_iter().filter(|one| !gone.contains(&one.id));
     let each = there.map(|system| {
@@ -937,6 +971,9 @@ pub async fn list_all(State(state): State<AppState>) -> Result<Json<Value>, ApiE
             "address": machine.and_then(|machine| machine.address),
             "leftovers": left.collect::<Vec<_>>(),
             "unknown_disks": machine.map_or(json!([]), |machine| machine.unknown_disks.clone()),
+            "snapshots": snapshots.remove(&id).unwrap_or_default(),
+            // `null` unless a snapshot has left one.
+            "lock": machine.and_then(|machine| machine.seen_lock.as_ref()),
             "error": error(machine, jobs.get(&id), finished.get(&id)),
         })
     });

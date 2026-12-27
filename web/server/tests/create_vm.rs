@@ -59,7 +59,7 @@ async fn a_user_creates_a_vm_and_types_in_its_terminal() {
     );
     let list = ann.get("/api/systems").await.json();
     // Only for whoever looks at one.
-    for field in ["setup", "rebuild_warning"] {
+    for field in ["setup", "rebuild_warning", "snapshots"] {
         assert!(shown.as_object_mut().unwrap().remove(field).is_some());
     }
     assert_eq!(list, json!([shown]));
@@ -195,7 +195,10 @@ async fn a_vmid_taken_meanwhile_is_not_ours() {
         (CLONES, Some(POOL)),
     ];
     for (call, pool) in cases {
-        let site = Site::new().await;
+        // Proxmox answers with an error of its own, which could also come after it began, and
+        // the copy cannot be seen before it is in the pool.
+        let short = |timing: &mut MachineTiming| timing.clone = Duration::from_millis(50);
+        let site = Site::with(|_| {}, short).await;
         let system = site.create("box").await;
         let disk = format!("{STORAGE}:vm-{FIRST}-disk-0,size=8G");
         let theirs = [("name", "theirs".to_owned()), ("scsi0", disk)];

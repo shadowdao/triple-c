@@ -18,8 +18,9 @@ use zeroize::Zeroizing;
 use super::change::{self, Change, Firewall};
 use super::proof::Owned;
 use super::types::{
-    flag, ApiToken, BridgeName, Listed, NodeName, Permissions, Power, StorageId, StorageState,
-    TagRules, TaskState, Upid, Version, VmConfig, Vmid, VolumeId,
+    flag, is_conflict, number, ApiToken, BridgeName, Listed, NodeName, Permissions, Power,
+    Settings, SnapshotName, Snapshots, StorageId, StorageState, TagRules, TaskState, Upid, Version,
+    VmConfig, Vmid, VolumeId, Why,
 };
 use super::{NotOurs, PveError};
 
@@ -31,6 +32,9 @@ const MAX_ANSWER: usize = 4 * 1024 * 1024;
 const MAX_LOGGED: usize = 500;
 /// The most bytes that the guest agent takes for one file.
 pub const MAX_FILE: usize = 60 * 1024;
+/// What Proxmox shows at each snapshot of ours. The name that somebody gave it stays
+/// here.
+const SNAPSHOT: &str = "Taken by Triple-C. Delete it there and not here.";
 /// The addresses that the first network card may send from.
 const ADDRESSES: &str = "ipfilter-net0";
 
@@ -191,16 +195,27 @@ impl Proxmox {
     /// The VM's configuration as it applies now, with the disks that a pending
     /// change would bring.
     pub async fn config(&self, node: &NodeName, vmid: Vmid) -> Result<VmConfig, PveError> {
+        let (now, later) = self.now_and_later(node, vmid).await?;
+        VmConfig::read(&now, &later).ok_or_else(|| broken("a configuration"))
+    }
+
+    /// The configuration as it applies now, and as it will once pending changes are
+    /// made, both from one moment.
+    async fn now_and_later(
+        &self,
+        node: &NodeName,
+        vmid: Vmid,
+    ) -> Result<(Map<String, Value>, Map<String, Value>), PveError> {
         let vmid = vmid.to_string();
         let path = ["nodes", node.as_str(), "qemu", &vmid, "config"];
         for _ in 0..3 {
             let now = self.get(&path, &[("current", "1")]).await?;
             let later = self.get(&path, &[]).await?;
-            let (Some(now), Some(later)) = (now.as_object(), later.as_object()) else {
+            let (Value::Object(now), Value::Object(later)) = (now, later) else {
                 return Err(broken("a configuration"));
             };
             if now.get("digest") == later.get("digest") {
-                return VmConfig::read(now, later).ok_or_else(|| broken("a configuration"));
+                return Ok((now, later));
             }
         }
         tracing::warn!("Proxmox: the configuration of {vmid} changes all the time");
@@ -211,29 +226,88 @@ impl Proxmox {
     /// one has. The `parent` in the configuration does not tell, since it is gone
     /// once the first of several is deleted.
     pub async fn has_snapshots(&self, owned: &Owned) -> Result<bool, PveError> {
-        let expected = owned.expected();
-        let vmid = expected.vmid.to_string();
-        let path = ["nodes", expected.node.as_str(), "qemu", &vmid, "snapshot"];
-        let answer = self.get(&path, &[]).await?;
-        let listed = answer.as_array().ok_or_else(|| broken("the snapshots"))?;
-        // The VM as it is now is always among them.
-        match listed.iter().any(|one| one["name"] == "current") {
-            true => Ok(listed.len() > 1),
-            false => Err(broken("the snapshots")),
+        Ok(!self.snapshots(owned).await?.all.is_empty())
+    }
+
+    /// Every snapshot of the VM, also those that somebody else has taken.
+    pub async fn snapshots(&self, owned: &Owned) -> Result<Snapshots, PveError> {
+        let answer = self.get_of(owned, &["snapshot"], &[]).await?;
+        Snapshots::read(&answer).ok_or_else(|| broken("the snapshots"))
+    }
+
+    /// Whether every disk of the VM is on a storage that can take snapshots.
+    pub async fn can_snapshot(&self, owned: &Owned) -> Result<bool, PveError> {
+        let query = [("feature", "snapshot")];
+        let answer = self.get_of(owned, &["feature"], &query).await?;
+        match &answer["hasFeature"] {
+            Value::Null => Err(broken("what the storage can do")),
+            has => Ok(flag(has)),
         }
     }
 
-    /// Whether the VM runs at this moment.
+    /// The VM's settings, to compare with those of a snapshot.
+    pub async fn settings(&self, owned: &Owned) -> Result<Settings, PveError> {
+        let expected = owned.expected();
+        let (now, later) = self.now_and_later(&expected.node, expected.vmid).await?;
+        Ok(Settings::read(&now, &later))
+    }
+
+    /// The settings that a snapshot has kept.
+    pub async fn settings_of(
+        &self,
+        owned: &Owned,
+        name: &SnapshotName,
+    ) -> Result<Settings, PveError> {
+        let what = ["snapshot", name.as_str(), "config"];
+        let answer = self.get_of(owned, &what, &[]).await?;
+        let kept = answer.as_object();
+        let kept = kept.ok_or_else(|| broken("a snapshot's configuration"))?;
+        Ok(Settings::read(kept, kept))
+    }
+
+    /// Whether the VM runs at this moment. One that is off is run for a backup without the
+    /// system in it, and is off all the same (`enforce_vm_running_for_backup` in
+    /// `VZDump/QemuServer.pm`).
     pub async fn power(&self, node: &NodeName, vmid: Vmid) -> Result<Power, PveError> {
         let vmid = vmid.to_string();
         let path = ["nodes", node.as_str(), "qemu", &vmid, "status", "current"];
         let answer = self.get(&path, &[]).await?;
-        Ok(Power::read(&answer["status"]))
+        let is_for_backup = answer["qmpstatus"] == "prelaunch" && answer["lock"] == "backup";
+        Ok(match Power::read(&answer["status"]) {
+            Power::Running if is_for_backup => Power::Stopped,
+            power => power,
+        })
     }
 
     pub async fn task(&self, node: &NodeName, task: &Upid) -> Result<TaskState, PveError> {
         let path = ["nodes", node.as_str(), "tasks", task.as_str(), "status"];
         let answer = self.get(&path, &[]).await?;
+        self.task_state(task, &answer)
+    }
+
+    /// The same, or `None` if Proxmox knows no such task: it keeps only so many.
+    pub async fn task_if_known(
+        &self,
+        node: &NodeName,
+        task: &Upid,
+    ) -> Result<Option<TaskState>, PveError> {
+        let path = ["nodes", node.as_str(), "tasks", task.as_str(), "status"];
+        let call = get(&path, &[]);
+        match self.send(&call).await {
+            Ok(answer) => self.task_state(task, &answer).map(Some),
+            // `read_task_status` in `API2/Tasks.pm`. Other words are an error, so
+            // that no task that runs counts as forgotten.
+            Err(failure)
+                if failure.error == PveError::Refused(400)
+                    && failure.is_about(&["no such task"]) =>
+            {
+                Ok(None)
+            }
+            Err(failure) => Err(self.logged(&call, failure)),
+        }
+    }
+
+    fn task_state(&self, task: &Upid, answer: &Value) -> Result<TaskState, PveError> {
         match (answer["status"].as_str(), answer["exitstatus"].as_str()) {
             (Some("running"), _) => Ok(TaskState::Running),
             // Such as that a cache could not be dropped: it was done.
@@ -245,7 +319,7 @@ impl Proxmox {
                 let shown = self.loggable(end);
                 tracing::warn!("Proxmox: the task {task} failed: {shown}");
                 Ok(TaskState::Failed {
-                    transient: is_conflict(end),
+                    why: Why::read(end),
                 })
             }
             _ => Err(broken("a task")),
@@ -283,12 +357,15 @@ impl Proxmox {
         ];
         let answer = self.get(&path, &[]).await?;
         let content = answer["content"].as_str().unwrap_or_default();
+        let bytes = |name: &str| u64::try_from(number(&answer[name])?).ok();
         Ok(StorageState {
             is_active: flag(&answer["active"]) && answer.get("enabled").is_none_or(flag),
             // The second is a part of the first, and may be there without it.
             holds_disks: content
                 .split(',')
                 .any(|kind| ["images", "vm-vol"].contains(&kind.trim())),
+            free: bytes("avail"),
+            total: bytes("total"),
         })
     }
 
@@ -433,6 +510,58 @@ impl Proxmox {
     /// Pulls the plug.
     pub async fn stop(&self, owned: &Owned) -> Result<Upid, NotOurs> {
         let answer = self.act(owned, &["status", "stop"], &[]).await?;
+        Ok(task_named(&answer)?)
+    }
+
+    /// Takes a snapshot of the VM's disks and settings, and never of its memory: that
+    /// has secrets which are written nowhere else.
+    pub async fn take_snapshot(&self, owned: &Owned, name: &SnapshotName) -> Result<Upid, NotOurs> {
+        let parameters = [
+            ("snapname", name.as_str().to_owned()),
+            ("vmstate", "0".into()),
+            ("description", SNAPSHOT.into()),
+        ];
+        let answer = self.act(owned, &["snapshot"], &parameters).await?;
+        Ok(task_named(&answer)?)
+    }
+
+    /// Takes the disks and settings back to what they were, and leaves the VM off.
+    /// What was written since is lost. Cut off, it leaves disks of two moments.
+    pub async fn roll_back(&self, owned: &Owned, name: &SnapshotName) -> Result<Upid, NotOurs> {
+        let what = ["snapshot", name.as_str(), "rollback"];
+        let answer = self.act(owned, &what, &[]).await?;
+        Ok(task_named(&answer)?)
+    }
+
+    pub async fn drop_snapshot(
+        &self,
+        owned: &Owned,
+        name: &SnapshotName,
+        force: Force,
+    ) -> Result<Upid, NotOurs> {
+        owned.check(self)?;
+        let expected = owned.expected();
+        let vmid = expected.vmid.to_string();
+        let answer = self
+            .call(&Call {
+                method: Method::DELETE,
+                path: vec![
+                    "nodes",
+                    expected.node.as_str(),
+                    "qemu",
+                    &vmid,
+                    "snapshot",
+                    name.as_str(),
+                ],
+                // Proxmox refuses a DELETE with a body.
+                query: match force {
+                    Force::No => &[],
+                    Force::NeverComplete => &[("force", "1")],
+                },
+                parameters: &[],
+                is_secret: false,
+            })
+            .await?;
         Ok(task_named(&answer)?)
     }
 
@@ -621,6 +750,19 @@ impl Proxmox {
 
     // Sending.
 
+    /// Asks about a guest that is ours.
+    async fn get_of(
+        &self,
+        owned: &Owned,
+        what: &[&str],
+        query: &[(&str, &str)],
+    ) -> Result<Value, PveError> {
+        let expected = owned.expected();
+        let vmid = expected.vmid.to_string();
+        let path = [&["nodes", expected.node.as_str(), "qemu", &vmid][..], what].concat();
+        self.get(&path, query).await
+    }
+
     async fn get(&self, path: &[&str], query: &[(&str, &str)]) -> Result<Value, PveError> {
         self.call(&get(path, query)).await
     }
@@ -716,6 +858,22 @@ impl Proxmox {
     }
 }
 
+/// Whether a snapshot is deleted though a disk may have none, which is an error
+/// otherwise and leaves the VM locked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Force {
+    No,
+    /// Only for one of ours of which Proxmox says that it is
+    /// [`Unfinished::Taking`](super::Unfinished::Taking), read after the VM was seen
+    /// without a lock and without a task: it says the same while one is being taken. Or
+    /// if that was so before the first such call: from that on it says `Deleting`, also
+    /// if it was cut off. Or if Proxmox had failed to take it, and was cut off while it
+    /// tidied up: the one task that was asked for is known to have failed, and the list
+    /// said `Deleting` right after that. Of any other this could leave something on a storage that
+    /// Proxmox no longer lists.
+    NeverComplete,
+}
+
 /// Whether a VMID can be had.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Number {
@@ -795,23 +953,6 @@ fn refusal(status: StatusCode, said: &str) -> PveError {
         500..=599 if is_conflict(said) || said.contains("got timeout") => PveError::TimedOut,
         status => PveError::Refused(status),
     }
-}
-
-/// Whether what Proxmox says, in an answer or at the end of a task, is that
-/// somebody else is at work on the same. The next try begins with a new look.
-fn is_conflict(said: &str) -> bool {
-    const TEXTS: [&str; 5] = [
-        // The lock file of a guest or a storage.
-        "can't lock file",
-        // One that the whole cluster shares.
-        "got lock request timeout",
-        // `VM is locked (backup)`.
-        "is locked (",
-        // Two ways to say that a digest is an old one.
-        "checksum mismatch",
-        "detected modified configuration",
-    ];
-    TEXTS.iter().any(|text| said.contains(text))
 }
 
 /// An answer of which `what` is not as it should be.

@@ -25,7 +25,7 @@ use crate::AppState;
 mod check;
 mod network;
 
-pub use check::{check, REQUIRED_ON_BRIDGE, REQUIRED_ON_POOL, REQUIRED_ON_STORAGE};
+pub use check::{check, FOR_SNAPSHOTS, REQUIRED_ON_BRIDGE, REQUIRED_ON_POOL, REQUIRED_ON_STORAGE};
 pub use network::{Addressing, Network, NetworkFields, StaticRange};
 
 /// The most sizes a platform may have.
