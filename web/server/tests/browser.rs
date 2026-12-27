@@ -132,6 +132,7 @@ in_a_browser! {
     enter_makes_a_line_and_only_ctrl_enter_sends
     the_box_empties_only_when_a_message_was_sent_or_put
     the_box_is_there_on_the_next_page
+    who_is_faster_than_the_preferences_has_chosen
     what_is_written_is_not_lost_by_leaving
     keys_lead_from_the_terminal_to_the_box_and_back
     spell_check_follows_the_setting

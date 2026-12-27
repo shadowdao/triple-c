@@ -18,6 +18,9 @@ const MOST_OF_PICTURE = 700 * 1024;
 // Claude makes a longer side smaller by itself.
 const LONGEST_SIDE = 2000;
 
+// Blanks, and signs without anything to see: the service sends no message that has only those.
+const UNSEEN = /^[\s\p{Cc}\p{Default_Ignorable_Code_Point}]*$/u;
+
 const NOT_KNOWN =
   "It is not known whether this was sent. Wait half a minute, then look in the terminal before you send it again.";
 // What became of a message, and whether it is out of the box.
@@ -272,8 +275,8 @@ function startWriting(mine, kind) {
       status.textContent = "A picture is not ready yet.";
       return;
     }
-    if (text.trim() === "" && pictures.length === 0) {
-      status.textContent = "There is nothing to send yet.";
+    if (UNSEEN.test(text) && pictures.length === 0) {
+      status.textContent = text.trim() === "" ? "There is nothing to send yet." : "There is nothing in it that can be seen.";
       return field.focus();
     }
     become(true);

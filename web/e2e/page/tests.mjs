@@ -7055,6 +7055,8 @@ const TESTS = {
     await page.keyboard.press("Control+Enter");
     await page.keyboard.press("Control+Enter");
     await page.locator("#writing").getByRole("button", { name: "Sending…" }).dispatchEvent("click");
+    // What is typed now would be deleted when it is sent.
+    check(!(await field.isEditable()), "one can write while it is being sent");
     await answers(page, "Sent.");
     check(messages(way).length === 1, `${messages(way).length} messages`);
     const [{ method, path, body }] = messages(way);
@@ -7075,6 +7077,11 @@ const TESTS = {
     await page.keyboard.press("Control+Enter");
     await answers(page, "There is nothing to send yet.");
     check(messages(way).length === 3, "nothing was sent");
+    // So is what nobody sees. It stays where it is.
+    await field.fill("\u200b\u200e\ufeff");
+    await page.keyboard.press("Control+Enter");
+    await answers(page, "There is nothing in it that can be seen.");
+    check(messages(way).length === 3 && (await field.inputValue()) === "\u200b\u200e\ufeff", "it is gone");
   },
 
   async the_box_empties_only_when_a_message_was_sent_or_put({ way, open, create, api }) {
@@ -7143,6 +7150,22 @@ const TESTS = {
     way.meddle = ({ method, path }) => (method === "PUT" && path === "/api/me/preferences" ? { status: 503, body: { error: "busy" } } : undefined);
     await writeButton(page).click();
     await hasFocus(page, "message");
+  },
+
+  async who_is_faster_than_the_preferences_has_chosen({ way, open, create, api }) {
+    const { part } = await withClaude({ create, api });
+    await api("PUT", "/api/me/preferences", { writing_box: true });
+    let goOn;
+    const isTime = new Promise((go) => (goOn = go));
+    way.meddle = ({ method, path }) =>
+      method === "GET" && path === "/api/me/preferences" ? async () => (await isTime, JSON.stringify({ writing_box: true })) : undefined;
+    const page = await openBox(open, part);
+    await button(page.locator("#writing"), "Close").click();
+    const arrives = page.waitForResponse((answer) => answer.url().endsWith("/preferences") && answer.request().method() === "GET");
+    goOn();
+    await (await arrives).finished();
+    await page.evaluate(() => fetch("/api/me").then((answer) => answer.text()));
+    check(!(await message(page).isVisible()), "it opened again");
   },
 
   async what_is_written_is_not_lost_by_leaving({ open, create, api }) {
