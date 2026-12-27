@@ -7966,6 +7966,29 @@ const TESTS = {
     await button(page, "Forbid dictation for everybody").waitFor();
   },
 
+  async two_admins_do_not_undo_each_other_about_reading_aloud(world) {
+    const { api } = world;
+    const path = "/api/admin/voice/groups?group=qa";
+    const page = await openAsAdmin(world, "#voice");
+    await isAt(page, "Voice");
+    await api("PUT", path, { dictation: false, reading: true });
+    await button(page, "Refresh").click();
+    await button(page, "Forbid reading aloud for qa").waitFor();
+    const now = async () => {
+      const { everybody, groups } = await api("GET", "/api/admin/voice");
+      return [everybody, ...groups].map(({ dictation, reading }) => `${dictation} ${reading}`).join();
+    };
+    // Dictation was changed by somebody else, which this page does not show yet.
+    await api("PUT", path, { dictation: true, reading: true });
+    await button(page, "Forbid reading aloud for qa").click();
+    await sees(page, "This rule was not changed: ");
+    check((await now()).endsWith(",true true"), await now());
+    await api("PUT", "/api/admin/voice/everybody", { dictation: true, reading: true });
+    await button(page, "Forbid reading aloud for everybody").click();
+    await reads(partOf(page, "For everybody"), "This rule was not changed: ");
+    check((await now()) === "true true,true true", await now());
+  },
+
   async dictation_says_in_one_sentence_how_it_is(world) {
     const { way } = world;
     let state = {};
@@ -8505,6 +8528,7 @@ const TESTS = {
     await switchOn(page);
     await reads(partOf(page, "Announcements"), "This device says them.");
     // What there was already is no news.
+    await lookNow(page);
     await pause(200);
     check(announced(way).length === 0, "it announces what is old");
     await becomes(way, page, agent("talk", "needs_you", { change: 3 }));
@@ -8557,6 +8581,8 @@ const TESTS = {
     const second = await open();
     await second.locator("h1").click();
     const both = async () => (await Promise.all([first, second].map(spokenBy))).flat();
+    // So that also the second would know what is new.
+    await Promise.all([lookNow(first), lookNow(second)]);
     way.agents = [agent("talk", "done", { change: 2 })];
     await Promise.all([lookNow(first), lookNow(second)]);
     await isSpoken(first, "talk: done.");
@@ -8686,6 +8712,28 @@ const TESTS = {
     // What another tab says ends as well.
     await dictateButton(page).click();
     await until("the other tab is silent", () => isSilent(speaker));
+  },
+
+  async stopped_before_there_are_voices_it_stays_silent(world) {
+    const { way, open, create, api, context } = world;
+    // They come when the test says so.
+    await withVoices(context, { comeLate: 3_600_000 });
+    const { part } = await withClaude({ create, api });
+    newsIs(way);
+    answerIs(way, "One.");
+    const page = await open(part);
+    await isAttached(page);
+    await button(page, "Read the last answer").click();
+    await until("it was asked", () => way.asked.some(({ path }) => path.endsWith("/reading")));
+    await pause(200);
+    await page.getByRole("button", { name: "Stop reading", exact: true }).click();
+    await page.evaluate(() => {
+      loud.areThere = true;
+      speechSynthesis.dispatchEvent(new Event("voiceschanged"));
+    });
+    await pause(300);
+    check((await spokenBy(page)).length === 0, "it speaks after it was stopped");
+    await saidAloud(page, "Stopped.");
   },
 
   async after_loading_again_it_asks_for_a_press(world) {

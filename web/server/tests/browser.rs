@@ -157,6 +157,7 @@ in_a_browser! {
     without_locks_the_tab_in_front_speaks
     one_device_speaks
     stop_is_at_once
+    stopped_before_there_are_voices_it_stays_silent
     after_loading_again_it_asks_for_a_press
     the_answer_is_read_in_pieces
     a_tab_that_sleeps_loses_the_lock
@@ -250,6 +251,12 @@ async fn variables_of_teams_and_for_everybody_are_kept_by_whom_they_are_for() {
 #[ignore = "needs a browser: run web/e2e/page/run.sh"]
 async fn two_admins_do_not_undo_each_other_about_dictation() {
     browse_in_groups("two_admins_do_not_undo_each_other_about_dictation").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a browser: run web/e2e/page/run.sh"]
+async fn two_admins_do_not_undo_each_other_about_reading_aloud() {
+    browse_in_groups("two_admins_do_not_undo_each_other_about_reading_aloud").await;
 }
 
 /// The same where everybody may dictate, and a container answers that is not real.
