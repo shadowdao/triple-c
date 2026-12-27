@@ -437,6 +437,20 @@ such as `~/.aws` or variables:
 - What AWS refuses is remembered for a minute, unless the backend is changed. So after a change in AWS it can
   take that long until a terminal opens.
 
+What an administrator has to provide for:
+
+- **Ways out.** This service needs `sts.REGION.amazonaws.com` for the region of each backend. Systems need
+  `bedrock-runtime.REGION.amazonaws.com`, `bedrock.REGION.amazonaws.com` and the address of this service. All on
+  port 443.
+- **A certificate that programs trust by themselves** at the address of this service. With one of a private
+  authority a terminal gets no credentials, and says so.
+- **Costs.** Each request is paid by the owner of the AWS account. This service neither counts nor limits them, and a
+  budget in AWS warns without stopping anything. Only administrators can add a backend on Bedrock for a team or for
+  everybody.
+- **The end of access.** Whoever may not use a backend any more, or has not signed in for 7 days if it is a shared
+  one, gets no new credentials. Those that a terminal has work for up to an hour. To end that within minutes, take
+  the rights from the user or role in AWS.
+
 **On the pages.** People manage their own backends, and those of teams that they manage, under
 **Backends** in the menu of their account. Admins find those for everybody and for all teams under
 **Admin > Backends**. As soon as somebody can use one, there is a choice between Claude and the backends
