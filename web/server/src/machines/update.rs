@@ -82,7 +82,7 @@ const OFF: &str = "is_off";
 const SWITCHED: &str = "switched";
 /// What came of it, unless it went well: [`Failure`].
 const FAILURE: &str = "failure";
-/// How long the steps since [`RUN`] took that are over.
+/// How long [`RUN`] and [`WAIT`] took, those that are over.
 const SPENT: &str = "spent";
 /// How many packages stayed old.
 const STAYED: &str = "stayed";
@@ -105,9 +105,13 @@ const SILENT: Duration = minutes(10);
 const REPAIRS: Duration = minutes(40);
 const INSTALLS: Duration = minutes(90);
 const RESTARTS: Duration = minutes(30);
-/// From [`RUN`] on, whatever is answered: a slow update, one that was cut off and repaired
-/// itself, and the second run after that fit in.
+/// How long it may go on, whatever is answered: a slow update, one that was cut off and
+/// repaired itself, and the second run after that fit in. The VM can be switched off and on
+/// only when Proxmox lets it, for instance after a backup, and that has a limit of its own.
 const WHOLE: Duration = minutes(4 * 60);
+/// What is left of that at least once it was switched on again, or it would be switched off
+/// in the middle of its repair.
+const AFTER: Duration = minutes(40 + 90 + 30);
 /// How long after it was asked for a run may begin to install. By the VM's clock.
 const BEGINS_SECONDS: u32 = 5 * 60;
 /// When it is called off, if it says that it still waits.
@@ -174,7 +178,7 @@ pub(crate) fn progress(job: &Job) -> Value {
 /// Goes on with that step. What was waited for in this one is forgotten, or it would count
 /// when the job comes here again.
 fn go(job: &mut Running, step: &'static str) -> Tried {
-    if [RUN, WAIT, BACK].contains(&job.step.as_str()) {
+    if [RUN, WAIT].contains(&job.step.as_str()) {
         let spent = whole(job);
         note(job, SPENT, &spent);
     }
@@ -184,7 +188,7 @@ fn go(job: &mut Running, step: &'static str) -> Tried {
     Ok(To::Step(step).into())
 }
 
-/// How long it has gone on since [`RUN`], without the time that the service was away.
+/// How long it has gone on in [`RUN`] and [`WAIT`], without the time that the service was away.
 fn whole(job: &Running) -> Duration {
     noted::<Duration>(job, SPENT).unwrap_or_default() + job.step_age()
 }
@@ -768,6 +772,8 @@ impl MachineWork {
         let os = os.ok_or_else(|| StepError::Fail("the machine has no OS disk".into()))?;
         self.runs(job, &machine, os, Unused::Any).await?;
         note(job, SWITCHED, &true);
+        let spent: Duration = noted(job, SPENT).unwrap_or_default();
+        note(job, SPENT, &spent.min(WHOLE - AFTER));
         go(job, WAIT)
     }
 

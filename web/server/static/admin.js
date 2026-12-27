@@ -1596,7 +1596,7 @@ function deleteSnapshot(system, { id, created_at }, which) {
 }
 
 // What the service says too, if it began after the page was read.
-const IS_UPDATING = "Updates are being installed in it, and that is cut off then. The system may not start again. Mostly it repairs itself when it starts; if not, only a rebuild helps, which keeps its files. An update ends by itself, after 4 hours at the latest.";
+const IS_UPDATING = "Updates are being installed in it, and that is cut off then. The system may not start again. Mostly it repairs itself when it starts; if not, only a rebuild helps, which keeps its files. An update ends by itself, nearly always within 4 hours.";
 
 function stopSystem(system, which) {
   const isUpdating = system.state === "updating";

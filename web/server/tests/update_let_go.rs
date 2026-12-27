@@ -1,5 +1,6 @@
 //! Whatever a system says of its update, its owner and the admins get it back.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use axum::http::{Method, StatusCode};
@@ -15,11 +16,11 @@ use common::creation::Site;
 use common::jobs::{ended, Worker};
 use common::kit::{Lie, Stage};
 use common::machine::{soon, until};
-use common::managed::{asks, assert_deleted, does, done, is_waiting, Does};
+use common::managed::{asks, assert_deleted, does, done, is_waiting, until_it_waits, Does};
 use common::proxmox::FIRST;
 use common::snapshots::{entries, failed, run};
 use common::updates::{
-    asks_to_update, known, passes, plays, site, stays_a_while, switched, until_waits_for,
+    asks_to_update, goes_to, known, passes, plays, site, stays_a_while, switched, until_waits_for,
 };
 use common::Reply;
 
@@ -120,9 +121,9 @@ async fn a_slow_update_has_the_time_that_it_needs() {
     until_waits_for(&site, system, "wait", "the installation").await;
     passes(&site, system, 85).await;
     stays_a_while(&site, system, "wait").await;
-    common::updates::goes_to(&site, Stage::Restarting);
+    goes_to(&site, Stage::Restarting);
     until_waits_for(&site, system, "wait", "the restart").await;
-    common::updates::goes_to(&site, Stage::Ended("ok", Some(0)));
+    goes_to(&site, Stage::Ended("ok", Some(0)));
     assert_eq!(ended(site.pool(), system).await, done());
     worker.stop().await;
     site.finish().await;
@@ -289,10 +290,116 @@ async fn one_whose_machine_goes_later_can_be_deleted_too() {
     let (site, system, worker) = installing().await;
     site.proxmox.set_pending(FIRST, "scsi1", "local:other");
     passes(&site, system, 91).await;
-    common::managed::until_it_waits(&site, system, "back").await;
+    until_it_waits(&site, system, "back").await;
     site.proxmox.remove(FIRST);
     let reason = failed(ended(site.pool(), system).await);
     worker.stop().await;
     assert_eq!(reason, Failure::Gone.sentence());
+    site.finish().await;
+}
+
+/// And after that, when nothing else is left to try but to wait.
+#[tokio::test]
+async fn one_whose_machine_goes_after_it_was_switched_on_can_be_deleted_too() {
+    let (site, system, worker) = installing().await;
+    passes(&site, system, 91).await;
+    until(|| switched(&site).1 == 1).await;
+    until_waits_for(&site, system, "wait", "the installation").await;
+    site.setup.fake.tmux().kit.is_silent = true;
+    until_waits_for(&site, system, "wait", "the end").await;
+    site.proxmox.remove(FIRST);
+    let reason = failed(ended(site.pool(), system).await);
+    worker.stop().await;
+    assert_eq!(reason, Failure::Gone.sentence());
+    site.finish().await;
+}
+
+/// It installs, and an end of the job would let somebody in.
+#[tokio::test]
+async fn a_machine_that_is_not_seen_for_a_moment_is_not_gone() {
+    let (site, system, worker) = installing().await;
+    site.setup.fake.tmux().kit.is_silent = true;
+    until_waits_for(&site, system, "wait", "the kit").await;
+    for _ in 0..2 {
+        // The job asks for two things in turn, and only one of them is whether it is gone:
+        // so Proxmox says that three times, and then the VM is there again.
+        let asked = AtomicUsize::new(0);
+        site.proxmox.on_first(
+            move |call| {
+                asked.load(Ordering::SeqCst) >= 6
+                    || call.contains("/cluster/nextid") && {
+                        asked.fetch_add(1, Ordering::SeqCst);
+                        false
+                    }
+            },
+            |proxmox, _| proxmox.is_missing(FIRST, false),
+        );
+        site.proxmox.is_missing(FIRST, true);
+        until(|| site.proxmox.is_running(FIRST)).await;
+        let query = "SELECT data ->> 'missing' FROM jobs WHERE kind = 'update'";
+        soon(async {
+            loop {
+                let missing: Option<String> = sqlx::query_scalar(query)
+                    .fetch_one(site.pool())
+                    .await
+                    .unwrap();
+                if missing.is_none() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await;
+        assert!(is_waiting(&site, system).await);
+    }
+    site.setup.fake.tmux().kit.is_silent = false;
+    goes_to(&site, Stage::Ended("ok", Some(0)));
+    assert_eq!(ended(site.pool(), system).await, done());
+    worker.stop().await;
+    assert_eq!(switched(&site), (0, 0));
+    site.finish().await;
+}
+
+/// Proxmox makes a backup of it, for hours. Then it has the time to repair itself.
+#[tokio::test]
+async fn a_long_backup_costs_the_update_no_time() {
+    let (site, system, worker) = installing().await;
+    site.proxmox.hold_lock(FIRST, true);
+    passes(&site, system, 91).await;
+    until_it_waits(&site, system, "back").await;
+    passes(&site, system, 180).await;
+    until_it_waits(&site, system, "back").await;
+    site.proxmox.hold_lock(FIRST, false);
+    until(|| switched(&site).1 == 1).await;
+    ends_well_after(site, system, worker).await;
+}
+
+/// The same for one that has used up its time before.
+#[tokio::test]
+async fn whoever_is_switched_off_and_on_has_time_to_repair_itself() {
+    let (site, system) = site().await;
+    plays(&site, &[INSTALLING, INSTALLING]);
+    asks_to_update(&site, system).await;
+    let worker = site.worker();
+    until_waits_for(&site, system, "wait", "the installation").await;
+    passes(&site, system, 85).await;
+    goes_to(&site, Stage::Ended("cut_off", None));
+    until(|| site.setup.fake.tmux().kit.count("run") == 2).await;
+    until_waits_for(&site, system, "wait", "the installation").await;
+    passes(&site, system, 91).await;
+    until(|| switched(&site).1 == 1).await;
+    ends_well_after(site, system, worker).await;
+}
+
+/// It was switched off and on, and is slow again.
+async fn ends_well_after(site: Site, system: SystemId, worker: Worker) {
+    until_waits_for(&site, system, "wait", "the installation").await;
+    passes(&site, system, 85).await;
+    stays_a_while(&site, system, "wait").await;
+    assert_eq!(switched(&site).1, 1);
+    goes_to(&site, Stage::Ended("ok", Some(0)));
+    assert_eq!(ended(site.pool(), system).await, done());
+    worker.stop().await;
+    assert!(site.proxmox.is_running(FIRST));
     site.finish().await;
 }

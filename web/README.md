@@ -1886,7 +1886,8 @@ and counts again later. Nobody can switch updates off.
 
 ### If an update does not end
 
-It ends by itself, after 4 hours at the latest, whatever the system says. A system that gives no sign for 10 minutes, or is
+It ends by itself, whatever the system says: after 4 hours, or after 7 if it was switched off and on meanwhile. Only a backup
+or something else at Proxmox that holds the VM can make it longer, by 12 hours at most. A system that gives no sign for 10 minutes, or is
 still installing after 90, is switched off and on once at Proxmox. Then it repairs itself and goes on. If that does not
 help either, it is switched off and stays off: its owner can start it again, or [rebuild](#rebuild-a-system) it. If its VM
 is no longer in Proxmox, the update ends at once, and the system can be deleted.
