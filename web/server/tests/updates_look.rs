@@ -311,7 +311,9 @@ async fn after_a_rebuild_or_going_back_nothing_is_known() {
     site.setup.fake.tmux().kit.waits(0);
     look::once(site.state()).await.unwrap();
     assert!(known(&site, system).await.updated_at.is_some());
-    run(&site, "UPDATE system_updates SET put_off_since = now()").await;
+    let set = "UPDATE system_updates SET put_off_since = now(), last_turn_from = now(),
+                   last_turn_until = now() + interval '1 hour'";
+    run(&site, set).await;
 
     assert_eq!(goes_back(&site, system, snapshot).await, done());
     let assert_unknown = async || {
@@ -331,7 +333,11 @@ async fn after_a_rebuild_or_going_back_nothing_is_known() {
     assert!(put_off);
     until(|| site.state().hub.is_connected(system)).await;
     look::once(site.state()).await.unwrap();
-    assert!(known(&site, system).await.updated_at.is_some());
+    let now = known(&site, system).await;
+    assert!(now.updated_at.is_some());
+    // There is nothing to put off any more.
+    let left = (now.put_off_since, now.last_turn_from, now.last_turn_until);
+    assert_eq!(left, (None, None, None));
 
     assert_eq!(
         common::snapshots::drops(&site, system, snapshot).await,

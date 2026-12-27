@@ -320,6 +320,8 @@ async fn after_seven_days_it_happens_anyway() {
     assert_eq!(site.setup.fake.tmux().kit.installed, 1);
     let now = known(&site, system).await;
     assert_eq!((now.put_off_since, now.terminals_ended), (None, Some(1)));
+    // Nor is it told of one any more.
+    assert_eq!((now.last_turn_from, now.last_turn_until), (None, None));
     site.finish().await;
 }
 
@@ -391,6 +393,7 @@ async fn a_last_turn_that_fails() {
         (now.put_off_since, now.failure),
         (None, Some(Failure::Dpkg))
     );
+    assert_eq!((now.last_turn_from, now.last_turn_until), (None, None));
     site.finish().await;
 }
 
@@ -671,6 +674,9 @@ async fn nobody_stops_the_windows_by_what_they_ask_for() {
         does_not_come_back(&site, system, || asks_to_update(&site, system)).await;
         assert_eq!(stopped_for(&site, system).await, Value::Null);
     }
+    let lost = "SELECT count(lost_at) FROM system_updates";
+    let lost = sqlx::query_scalar::<_, i64>(lost).fetch_one(site.pool());
+    assert_eq!(lost.await.unwrap(), 0);
     site.finish().await;
 }
 
@@ -742,6 +748,8 @@ async fn three_systems_of_one_owner_stop_the_windows_for_theirs() {
     belongs_to(&site, systems[4], "bob").await;
     are_lost_in_windows(&site, &systems[..2]).await;
     assert_eq!(stopped_for(&site, first).await, Value::Null);
+    let list = site.admin.get("/api/admin/updates").await.json();
+    assert_eq!(list["platforms"][0]["stopped_for"], 0);
     are_lost_in_windows(&site, &systems[2..3]).await;
     assert_eq!(stopped_for(&site, first).await, "owner");
     let list = site.admin.get("/api/admin/updates").await.json();
@@ -822,6 +830,22 @@ async fn whoever_comes_back_is_told_a_day_before() {
     let found = begun(&site).await;
     assert_eq!((found.len(), &found[0].1["last"]), (1, &json!(true)));
     site.finish().await;
+}
+
+/// It was off for one night, in its last turn. That is no way to have another day each time.
+#[tokio::test]
+async fn whoever_was_told_lately_is_not_told_again() {
+    for (days, last) in [(2, true), (5, false)] {
+        let (site, system) = tonight().await;
+        put_off_for(&site, system, TimeDelta::days(8)).await;
+        let query = "UPDATE system_updates SET last_turn_from = now() - $1 - interval '2 hours',
+                         last_turn_until = now() - $1";
+        let query = sqlx::query(query).bind(TimeDelta::days(days));
+        query.execute(site.pool()).await.unwrap();
+        let found = begun(&site).await;
+        assert_eq!((found.len(), &found[0].1["last"]), (1, &json!(last)));
+        site.finish().await;
+    }
 }
 
 /// It was put off in the turn of today, and the last one, at another hour, is open too.

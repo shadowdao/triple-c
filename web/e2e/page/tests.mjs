@@ -2781,6 +2781,8 @@ const TESTS = {
     await button(page, `Delete ${which}`).click();
     await reads(dialog(page), "Updates are being installed in it. The deletion does not wait for that.");
     await button(dialog(page), "Cancel").click();
+    // It is taken away a moment after it has closed, when a role does not find it any more.
+    await until("the question is gone", async () => (await page.locator("dialog").count()) === 0);
     const stop = button(page, `Stop ${which}`);
     await stop.focus();
     await page.keyboard.press("Enter");
