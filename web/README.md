@@ -890,8 +890,12 @@ what has that NAME:
 |---|---|---|
 | ZFS | `zfs list -t snapshot \| grep vm-VMID-` | `zfs destroy POOL/vm-VMID-disk-N@NAME` |
 | LVM-thin | `lvs \| grep snap_vm-VMID-` | `lvremove VG/snap_vm-VMID-disk-N_NAME` |
-| Ceph RBD | `rbd snap ls POOL/vm-VMID-disk-N` | `rbd snap unprotect`, then `rbd snap rm POOL/vm-VMID-disk-N@NAME` |
+| Ceph RBD | `rbd snap ls POOL/vm-VMID-disk-N` | `rbd snap rm POOL/vm-VMID-disk-N@NAME` |
 | qcow2, with the VM off | `qemu-img snapshot -l FILE` | `qemu-img snapshot -d NAME FILE` |
+
+On Ceph, only if `rbd snap ls` shows the snapshot as protected, first run `rbd snap unprotect` with the same name:
+for others it fails. For a cluster outside of Proxmox both commands also need `-m MONITORS -n client.USER --keyring
+/etc/pve/priv/ceph/STORAGE.keyring`.
 
 On ZFS one that is left keeps the system from going back to an older one.
 
@@ -1757,6 +1761,8 @@ rebuilt. Revoke all secrets that were on it.
 
 - ZFS, LVM-thin, Ceph RBD, and a directory with qcow2 can take them. With a directory, the system may stand still for
   a while and lose its connection, which comes back by itself.
+- **A directory with *Snapshots as Volume-Chain* is not supported.** Leave that off for the storage of systems. Snapshots
+  are other files then, and what is said here of qcow2 does not hold. If going back is cut off, a disk can be missing.
 - **A system can need up to `1 + max_snapshots` times its disks**: with 2 snapshots three times. A snapshot is almost empty at
   first, and grows with everything that is changed or deleted since. Nobody can say how much one has.
 - None is taken if less than 10% of a storage is free. That does not keep the ones that are there from filling it, and **a
@@ -1785,6 +1791,9 @@ now. Such a system is never started: that could destroy its files. It shows as f
    ```sh
    qm unlock VMID
    ```
+
+   **From now on nobody may start the VM in Proxmox**, until the owner has gone back in the next step. The service does
+   not start it, but without the lock nothing in Proxmox keeps an administrator from it.
 
 3. **The owner goes back to the snapshot once more.** That takes back both disks, whatever they are now. Then the owner starts
    the system. If this ends badly too, the reason is in the log of the service and in that of the task.
