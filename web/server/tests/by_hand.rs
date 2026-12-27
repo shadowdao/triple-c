@@ -18,20 +18,23 @@ use common::by_hand::{script, ALL};
 use common::proxmox::vmid;
 
 /// Notes each call that changes something, and is the VM as the files `config`, without the
-/// description, `of` and `status` have it. After as many looks at the configuration as
+/// description, `of` and `status` have it. After as many looks at it as
 /// `until` says, the VM belongs to somebody else.
 const STAND_IN: &str = r##"#!/bin/bash
 cd "$(dirname "$0")/.." || exit 9
 me=$(basename "$0")
+looks() {
+    echo look >> looks
+    if [ -e until ] && [ "$(wc -l < looks)" -gt "$(cat until)" ]; then echo "somebody else's" > of; fi
+}
 case "$me $1" in
     "qm config")
-        echo look >> looks
-        if [ -e until ] && [ "$(wc -l < looks)" -gt "$(cat until)" ]; then echo "somebody else's" > of; fi
+        looks
         [ -e config ] || exit 2
         echo "agent: 1"
         echo "description: $(cat of)%0A"
         cat config ;;
-    "qm status") [ -e config ] && echo "status: $(cat status)" ;;
+    "qm status") looks; [ -e config ] && echo "status: $(cat status)" ;;
     "qm unlock") echo "qm $*" >> calls; sed -i '/^lock/d' config ;;
     "pvesm path") echo "/dev/zvol/rpool/data/${2#*:}" ;;
     "zfs get") cat "written-${*: -1:1}" 2> /dev/null || cat "written-${5##*/}" ;;
