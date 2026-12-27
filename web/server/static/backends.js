@@ -15,6 +15,7 @@ const KINDS_OF_BACKENDS = new Map([
       "Any server that speaks the Anthropic API. One that speaks only OpenAI's does not work.",
     ],
   ],
+  ["bedrock", ["Amazon Bedrock", "Claude from Amazon Web Services (AWS), paid through an account there."]],
 ]);
 // Said where they apply.
 const SHARED_KEY =
@@ -23,24 +24,35 @@ const UNENCRYPTED = "The key and all prompts travel unencrypted to this address.
 const LOOKS_PRIVATE = "This address looks private. Systems reach it only if an admin allows it for the platform.";
 const IS_GONE =
   "It was removed, or you cannot use it at the moment. Claude Code does not open with it: choose another. If you last signed in more than 7 days ago, signing in again may help.";
+const FOR_AN_HOUR = "Terminals that are open lose access within an hour";
+// Said to whoever chooses one on Bedrock, who may never have seen its form.
+const ownLogin = (region) =>
+  `If you have an AWS login of your own on this system: claude that is started in a shell uses that login, in your account and at your cost. So does Claude Code in its own terminal if the program that gets access for it is killed, for example because memory is short. ${otherRegion(region)}`;
+const otherRegion = (region) =>
+  `And aws commands with that login go to ${region}, whatever ~/.aws/config says, unless they name another with --region.`;
 // In a shell or a set-up that went without its backend.
 const ANY_LOGIN = "it uses whatever login is on the system";
 // What the service takes.
 const MOST_IN_A_NAME = 100;
 const MOST_IN_A_MODEL = 200;
 
-function backendInWords({ kind, address, model, small_model }) {
+function backendInWords({ kind, address, region, model, small_model }) {
   const [title] = KINDS_OF_BACKENDS.get(kind) ?? [kind];
-  const where = kind === "ollama_cloud" ? "" : ` at ${address}`;
+  const where = { ollama_cloud: "", bedrock: ` in ${region}` }[kind] ?? ` at ${address}`;
   return `${title}${where}, model ${model}${small_model ? `, smaller model ${small_model}` : ""}.`;
+}
+
+function howItSignsIn({ kind, has_key }) {
+  if (has_key) return "With a key.";
+  return kind === "bedrock" ? "With the AWS role of this service." : "Without a key.";
 }
 
 const warningsOf = ({ is_plain, is_private }) =>
   [is_plain && UNENCRYPTED, is_private && LOOKS_PRIVATE].filter(Boolean).join(" ");
 
 // What can be seen of a backend.
-const seenOf = ({ kind, name, address, model, small_model, has_key }) =>
-  JSON.stringify([kind, name, address, model, small_model, has_key]);
+const seenOf = ({ kind, name, address, model, small_model, role_arn, has_key }) =>
+  JSON.stringify([kind, name, address, model, small_model, role_arn, has_key]);
 
 function putText(place, text) {
   // Or it would be read out again.
@@ -54,8 +66,8 @@ function putText(place, text) {
 async function loadBackends(askFor = ask) {
   const found = await Promise.all(["/api/backends", "/api/teams", "/api/me"].map((path) => askFor(path)));
   if (found.includes(null)) return null;
-  const [backends, teams, { is_admin }] = found;
-  return { backends, teams: teams.filter(({ can_manage }) => can_manage), isAdmin: is_admin };
+  const [backends, teams, { id, is_admin }] = found;
+  return { backends, teams: teams.filter(({ can_manage }) => can_manage), isAdmin: is_admin, me: id };
 }
 
 // For whom there can be backends on this page: the one for admins has all that
@@ -124,11 +136,11 @@ function addBackends(place, isForAdmins, askFor, changeFor) {
 }
 
 function addBackendRow(rows, backend, where, askFor, changeFor) {
-  const { id, name, has_key, can_use, can_manage } = backend;
+  const { id, name, can_use, can_manage } = backend;
   const row = added(rows, "li", "", "row");
   const words = added(row, "div", "");
   added(words, "span", name, "title");
-  added(words, "p", `${backendInWords(backend)} ${has_key ? "With a key." : "Without a key."}`, "seen");
+  added(words, "p", `${backendInWords(backend)} ${howItSignsIn(backend)}`, "seen");
   const warnings = warningsOf(backend);
   if (warnings) added(words, "p", warnings, "why");
   if (!can_use) added(words, "p", "You cannot use it yourself at the moment.", "seen");
@@ -155,13 +167,22 @@ const PERHAPS_THE_KEY = "What is seen of it is the same, so it may be the key";
 // one now, the service does not remove it: that is said first, and only then is
 // it removed.
 function removeBackend(seen, { isShared }, askFor, changeFor) {
-  const { id, name } = seen;
+  const { id, name, kind } = seen;
+  const whatIsLeft =
+    kind === "bedrock"
+      ? [
+          `${FOR_AN_HOUR}. To end it at once, take the rights from the user or role in AWS.`,
+          "The key stays good in AWS until it is deleted there.",
+        ]
+      : [
+          "Terminals that are open keep it, and its key, until they are ended.",
+          isShared && "Whoever used it may have kept its key. If it must not be used any more, withdraw it where it comes from.",
+        ];
   confirmFirst({
     title: `Remove ${name}?`,
     texts: [
       "Systems that have it do not open Claude Code until somebody chooses another. Nothing takes its place by itself.",
-      "Terminals that are open keep it, and its key, until they are ended.",
-      isShared && "Whoever used it may have kept its key. If it must not be used any more, withdraw it where it comes from.",
+      ...whatIsLeft,
     ].filter(Boolean),
     action: "Remove it",
     doing: "Removing",
@@ -205,11 +226,9 @@ function addBackendPage(place, found, { id = null, key = null, isForAdmins }, mi
   const form = added(place, "form", "", "parts");
   const part = addPart(form, `Backend ${where.whom}`, [
     where.about,
-    "Systems talk to it themselves. This service never does, so it cannot say whether what is entered here is right.",
-    backend && "A change reaches only terminals that are opened after it.",
-  ].filter(Boolean));
+  ]);
   part.classList.add("backend");
-  const fields = addBackendFields(part, backend, where);
+  const fields = addBackendFields(part, backend, where, found.me);
 
   const problem = addProblem(part);
   const actions = added(part, "div", "", "actions");
@@ -250,8 +269,7 @@ function addBackendPage(place, found, { id = null, key = null, isForAdmins }, mi
         problem.textContent = `Nothing was saved: ${error.message}. What you have entered is still here. `;
         addedButton(problem, "Load what is saved", "", loadOther);
       } else {
-        // As the field is called here.
-        problem.textContent = problem.textContent.replace("small_model", '"Smaller model"');
+        problem.textContent = asOnThePage(problem.textContent);
       }
     });
     if (isSaved && listing === mine) onSaved();
@@ -259,8 +277,39 @@ function addBackendPage(place, found, { id = null, key = null, isForAdmins }, mi
   return submit;
 }
 
-function addBackendFields(part, backend, { isShared, isCloudOnly }) {
+// What the service calls the fields, as they are called here.
+const NAMES_OF_FIELDS = [
+  ["small_model must", '"Smaller model" must'],
+  ["role_arn must", '"Role" must'],
+  [": region must", ': "Region" must'],
+  [": model must be as Bedrock", ': "Model" must be as Bedrock'],
+  [": key is a", ": the access key is a"],
+  [
+    "key must be an access key of an IAM user, as ACCESS_KEY_ID:SECRET_ACCESS_KEY",
+    "the access key must be one of an IAM user: its ID begins with AKIA, and both parts have to be whole",
+  ],
+];
+const asOnThePage = (text) => NAMES_OF_FIELDS.reduce((now, [theirs, ours]) => now.replace(theirs, ours), text);
+
+function addBackendInput(place, title, value, hint, more) {
+  const input = addField(place, title, "input", hint);
+  return Object.assign(input, { autocomplete: "off", spellcheck: false, required: true, value: value ?? "" }, more);
+}
+
+// Another hint for a field that has one.
+function putHint(input, text) {
+  putText(input.closest("label").nextElementSibling, text);
+  input.ariaDescription = text;
+}
+
+const HINT_OF_MODEL =
+  "As the server calls it. Claude Code may take a model that it does not know for one with room for 1 million tokens, so one with less can fail in long conversations.";
+
+function addBackendFields(part, backend, { isShared, isCloudOnly }, me) {
   let kind = backend?.kind ?? "ollama_cloud";
+  const about = part.previousElementSibling;
+  const talks = added(about, "p", "", "about");
+  const reaches = added(about, "p", "", "about");
   if (isCloudOnly) {
     added(part, "p", "On Ollama Cloud. Only an administrator can add other kinds for a team.");
   } else {
@@ -270,69 +319,82 @@ function addBackendFields(part, backend, { isShared, isCloudOnly }) {
       const input = addChoice(choices, "radio", title, about);
       input.name = "kind";
       input.checked = value === kind;
-      input.addEventListener("change", () => {
-        kind = value;
-        show();
-      });
+      input.addEventListener("change", () => (kind = value));
     }
   }
-  const addText = (place, title, value, hint, more) => {
-    const input = addField(place, title, "input", hint);
-    Object.assign(input, { autocomplete: "off", spellcheck: false, required: true, value: value ?? "" }, more);
-    return input;
-  };
-  const name = addText(part, "Name", backend?.name, "", { maxLength: MOST_IN_A_NAME });
+  // Read before anything is entered.
+  const help = added(part, "div", "", "fields");
+  const name = addBackendInput(part, "Name", backend?.name, "", { maxLength: MOST_IN_A_NAME });
   const where = added(part, "div", "", "fields");
   const isCloudNow = backend?.kind === "ollama_cloud";
-  const address = addText(
+  const isBedrockNow = backend?.kind === "bedrock";
+  const address = addBackendInput(
     where,
     "Address",
-    isCloudNow ? "" : backend?.address,
+    isCloudNow || isBedrockNow ? "" : backend?.address,
     "With http or https at its beginning, and without /v1 at its end, which Claude Code adds. The system has to reach it: localhost is the system itself.",
     { inputMode: "url" },
   );
   const warnings = added(where, "p", "", "why");
   warnings.role = "status";
-  const model = addText(
-    part,
-    "Model",
-    backend?.model,
-    "As the server calls it. Claude Code may take a model that it does not know for one with room for 1 million tokens, so one with less can fail in long conversations.",
-    { maxLength: MOST_IN_A_MODEL },
-  );
-  const small = addText(
+  const placeOfRegion = added(part, "div", "", "fields");
+  const model = addBackendInput(part, "Model", backend?.model, HINT_OF_MODEL, { maxLength: MOST_IN_A_MODEL });
+  const small = addBackendInput(
     part,
     "Smaller model (optional)",
     backend?.small_model,
     "For titles and other small tasks. Without one, the model above does them too.",
     { maxLength: MOST_IN_A_MODEL, required: false },
   );
-  const key = addText(part, "Key", "", "", { required: false });
+  const ofKey = added(part, "div", "", "fields");
+  const key = addBackendInput(ofKey, "Key", "", "", { required: false });
   hideWhatIsIn(key);
-  const hint = added(part, "p", "", "hint");
-  const again = added(part, "p", "", "why");
+  const hint = added(ofKey, "p", "", "hint");
+  const again = added(ofKey, "p", "", "why");
   again.role = "status";
-  const without = addChoice(part, "checkbox", "Without a key", "The one that is saved is removed.");
-  if (isShared) added(part, "p", SHARED_KEY, "why");
+  const without = addChoice(ofKey, "checkbox", "Without a key", "The one that is saved is removed.");
+  if (isShared) added(ofKey, "p", SHARED_KEY, "why");
+  const ofBedrock = added(part, "div", "", "fields");
+  const bedrock = isCloudOnly
+    ? null
+    : addBedrockFields({ help, placeOfRegion, place: ofBedrock }, isBedrockNow ? backend : null, { isShared, me }, () => [
+        model.value.trim(),
+        small.value.trim(),
+      ]);
 
   // As the service would keep it, but for what it alone knows.
   const plainAddress = () => address.value.trim().replace(/\/+$/, "");
   const show = () => {
     const isCloud = kind === "ollama_cloud";
+    const isBedrock = kind === "bedrock";
+    putText(
+      talks,
+      isBedrock
+        ? "This service asks AWS for access when a terminal is opened, and Bedrock itself is asked only by systems. So a wrong key is noticed at the first terminal, and a wrong model at the first question."
+        : "Systems talk to it themselves. This service never does, so it cannot say whether what is entered here is right.",
+    );
+    const onlyNew = "A change reaches only terminals that are opened after it.";
+    reaches.hidden = !backend;
+    putText(reaches, isBedrock && isBedrockNow ? `${FOR_AN_HOUR} if the region or a model changes.` : onlyNew);
+    putHint(model, isBedrock ? HINT_OF_BEDROCK_MODEL : HINT_OF_MODEL);
+    for (const one of [help, placeOfRegion, ofBedrock]) one.hidden = !isBedrock;
+    ofKey.hidden = isBedrock;
+    bedrock?.show(isBedrock);
+
     const isOtherKind = backend && kind !== backend.kind;
-    const isOtherAddress = backend && (isCloud ? !isCloudNow : plainAddress() !== backend.address);
+    const isOtherAddress = backend && !isOtherKind && !isCloud && plainAddress() !== backend.address;
     const hadKey = Boolean(backend?.has_key);
     const isMoved = isOtherKind || isOtherAddress;
-    where.hidden = isCloud;
-    address.disabled = isCloud;
+    where.hidden = isCloud || isBedrock;
+    address.disabled = where.hidden;
     const isPlain = !isCloud && /^http:/i.test(address.value.trim());
     const isPrivate = !isCloud && backend && !isOtherAddress && backend.is_private;
     putText(warnings, warningsOf({ is_plain: isPlain, is_private: isPrivate }));
 
     without.closest("label").hidden = !hadKey || isCloud;
-    if (isCloud) without.checked = false;
-    key.disabled = without.checked;
-    if (without.checked) key.value = "";
+    if (isCloud || isBedrock) without.checked = false;
+    key.disabled = without.checked || isBedrock;
+    if (key.disabled) key.value = "";
     const isNeeded = hadKey && isMoved && !without.checked;
     key.required = isNeeded || (isCloud && !hadKey);
     const what = isOtherAddress ? "address" : "type";
@@ -346,11 +408,13 @@ function addBackendFields(part, backend, { isShared, isCloudOnly }) {
     putText(hint, without.checked || isNeeded ? "" : text);
     key.ariaDescription = `${again.textContent} ${hint.textContent}`.trim();
   };
-  for (const input of [address, without]) input.addEventListener("input", show);
+  // A choice says so only in the second of them.
+  for (const event of ["input", "change"]) part.addEventListener(event, show);
   show();
 
   const value = () => {
     const wanted = { kind, name: name.value, model: model.value.trim(), small_model: small.value.trim() || null };
+    if (kind === "bedrock") return { ...wanted, ...bedrock.value(Boolean(backend?.has_key)) };
     if (kind !== "ollama_cloud") wanted.address = address.value.trim();
     // Without a word about it, the one that is saved stays.
     if (key.value !== "") wanted.key = key.value.trim();
@@ -358,8 +422,260 @@ function addBackendFields(part, backend, { isShared, isCloudOnly }) {
     return wanted;
   };
   // Of a key no more than that there is one.
-  const entered = () => [kind, name.value, address.value, model.value, small.value, key.value !== "", without.checked];
+  const entered = () => [
+    ...[kind, name.value, address.value, model.value, small.value, key.value !== "", without.checked],
+    bedrock?.entered(),
+  ];
   return { value, entered };
+}
+
+// Amazon Bedrock
+
+const HINT_OF_BEDROCK_MODEL =
+  "As Bedrock calls it, such as us.anthropic.claude-haiku-5-5. How it begins says where prompts can go: us. for North America, eu. for Europe, global. for anywhere. An ARN of an inference profile works too.";
+const AT_AWS = [
+  ["The prices of Bedrock", "https://aws.amazon.com/bedrock/pricing/"],
+  ["Which models there are where", "https://docs.aws.amazon.com/bedrock/latest/userguide/inference-profiles-support.html"],
+];
+
+const isGovCloud = (region) => region.startsWith("us-gov-");
+
+// What to know before a key is entered. `me` is the ID of whoever reads it.
+const aboutBedrock = (isShared, me) => [
+  [
+    "What it costs, and whom",
+    `AWS charges for each request, by how much Claude reads and writes. The bill goes to the AWS account that the key belongs to, or the role if there is one${isShared ? ", for everybody who uses this backend" : ""}. Triple-C neither counts nor limits what is used. A budget in AWS can warn you, and does not stop anything.`,
+  ],
+  [
+    "What systems get",
+    "Systems never get the key. A terminal gets access for an hour at a time and only to the models named here, and new access for as long as it is open.",
+  ],
+  [
+    "When access is taken away",
+    `New terminals do not open Claude Code any more. One that is open can go on for up to an hour. To end it within minutes, take the rights from the user or role in AWS.${isShared ? " Claude Code stops for whoever has not signed in here for 7 days." : ""}`,
+  ],
+  [
+    "What AWS sees",
+    `In the logs of AWS a person is only an ID of Triple-C, without a name or an email address. Yours is ${me.replaceAll("-", "")}. Whoever owns the AWS account can also turn on a log of all prompts and answers there.`,
+  ],
+  [
+    isShared ? "Somebody's own AWS login on a system" : "An AWS login of your own on a system",
+    `Claude Code does not use it in a terminal with this backend, with one exception: if the program that gets access for it is killed, for example because memory is short, Claude Code goes on with that login. What is asked then goes to Bedrock ${isShared ? "in that person's account and at their cost" : "in your account and at your cost"}. And claude that is started in a shell uses such a login whenever there is one. If that must not happen, keep no login there that may use Bedrock. ${otherRegion("the region of this backend")}`,
+  ],
+];
+
+const INLINE = "Permissions, Add permissions, Create inline policy, JSON";
+
+// What somebody does in AWS, in the order in which its console lets them.
+function stepsInAws(hasRole, hasOwnRole) {
+  const makesRole = (name, whose) =>
+    `Under Roles choose Create role, then Custom trust policy. Replace what is there by "Who may take on the role" from below, with ${whose} instead of ${name}. Choose nothing on the page for permissions. Give the role the name that ends the ARN which you have entered under "Role".`;
+  const ofRole = `Open the new role and choose ${INLINE}. Replace what is there by "Rights of the role".`;
+  return [
+    "Sign in to AWS as an administrator of the account that is to pay, and choose a region at the top. The 12 digits of the account are in the menu at the top right, under your name.",
+    "Open Amazon Bedrock and its model catalog, choose the model, and ask it something there once. That turns it on for the account. For some models AWS first asks what you want to do.",
+    ...(hasOwnRole
+      ? [
+          `Choose a name for a new role, and enter its ARN under "Role" now: arn:aws:iam::, the 12 digits, :role/ and the name. Open IAM. ${makesRole("ROLE_OF_THIS_SERVICE", "the name of the role that this service has already, which is that of the EC2 instance or the task role in ECS")}`,
+          ofRole,
+          `Under Roles open the one that this service has already, and choose ${INLINE}. Replace what is there by "Rights of the role of this service".`,
+        ]
+      : [
+          "Open IAM, and under Users choose Create user, without access to the console. Finish that first: these rights can only be added afterwards.",
+          `Open the new user and choose ${INLINE}. Replace what is there by "Rights of the user" from below${hasRole ? "" : ", with the 12 digits of the account everywhere instead of ACCOUNT"}.`,
+          ...(hasRole ? [makesRole("USER", "the name of the user"), ofRole] : []),
+          "At the user, open Security credentials and choose Create access key. AWS asks what it is for: Application running outside AWS. It shows the secret part only then. Enter both parts here, and keep them nowhere else.",
+        ]),
+  ];
+}
+
+// Its fields. `backend` is one on Bedrock, or null, and `models` gives what is entered as
+// model and smaller model.
+function addBedrockFields({ help, placeOfRegion, place }, backend, { isShared, me }, models) {
+  for (const [title, text] of aboutBedrock(isShared, me)) {
+    const one = added(help, "div", "");
+    added(one, "h3", title);
+    added(one, "p", text, "hint");
+  }
+  const links = added(help, "div", "", "actions");
+  for (const [text, href] of AT_AWS) Object.assign(added(links, "a", text), { href, target: "_blank", rel: "noopener" });
+  const more = added(help, "details", "", "more");
+  added(more, "summary", "What to do in AWS first");
+  const inside = added(more, "div", "", "fields");
+  const steps = added(inside, "ol", "", "steps");
+  const notRoot = added(inside, "p", "Never use a key of the account's root user.", "why");
+  const rights = added(inside, "div", "", "fields");
+
+  const region = addBackendInput(placeOfRegion, "Region", backend?.region, "Where Bedrock is asked, such as us-west-2 or eu-central-1. It must offer the model.");
+  let hasOwnRole = Boolean(backend && !backend.has_key);
+  if (isShared) {
+    const choices = added(place, "fieldset", "", "choices");
+    added(choices, "legend", "How this service signs in to AWS", "title");
+    for (const [value, title, about] of [
+      [false, "With an access key", "Of a user in AWS that is there only for this."],
+      [true, "With the AWS role of this service", "Only if this service itself runs in AWS, on EC2 or ECS, and has a role there."],
+    ]) {
+      const input = addChoice(choices, "radio", title, about);
+      input.name = "signs-in";
+      input.checked = value === hasOwnRole;
+      input.addEventListener("change", () => (hasOwnRole = value));
+    }
+  }
+  const ofKey = added(place, "div", "", "fields");
+  const parts = ["Access key ID", "Secret access key"].map((title) => {
+    const input = addBackendInput(ofKey, title, "", "", { required: false });
+    hideWhatIsIn(input);
+    return input;
+  });
+  const hint = added(ofKey, "p", "", "hint");
+  const again = added(place, "p", "", "why");
+  again.role = "status";
+  const role = addBackendInput(place, "Role", backend?.role_arn, " ", { required: false });
+  const titleOfRole = role.closest("label").querySelector(".title");
+
+  let written = "";
+  const showRights = () => {
+    const now = rightsForBedrock(region.value.trim(), models(), role.value.trim(), hasOwnRole);
+    const todo = stepsInAws(role.value.trim() !== "", hasOwnRole);
+    if (JSON.stringify([todo, now]) === written) return;
+    written = JSON.stringify([todo, now]);
+    steps.replaceChildren();
+    for (const step of todo) added(steps, "li", step);
+    notRoot.hidden = hasOwnRole;
+    rights.replaceChildren();
+    const needed = hasOwnRole || role.value.trim() ? "the region, the model and the role" : "the region and the model";
+    if (!now) added(rights, "p", `Enter ${needed} below first: the rights to copy are then written here.`, "hint");
+    for (const [title, policy] of now ?? []) addRights(rights, title, policy);
+  };
+
+  // `isShown` is whether Bedrock is the type that is chosen.
+  const show = (isShown) => {
+    const isKeyless = hasOwnRole;
+    const isElsewhere = backend && isGovCloud(region.value.trim()) !== isGovCloud(backend.region);
+    const canKeep = Boolean(backend?.has_key) && !isElsewhere;
+    ofKey.hidden = isKeyless;
+    region.disabled = !isShown;
+    for (const input of parts) {
+      input.disabled = !isShown || isKeyless;
+      if (input.disabled) input.value = "";
+    }
+    const isTyped = parts.some((input) => input.value !== "");
+    for (const input of parts) input.required = isTyped || !canKeep;
+    putText(hint, canKeep ? "One is saved, which nobody can read here. Leave both empty to keep it." : "After it is saved, nobody can read it here.");
+    putText(
+      again,
+      isKeyless
+        ? backend?.has_key
+          ? "The key that is saved is removed."
+          : ""
+        : backend?.has_key && isElsewhere
+          ? "Enter the key again, because GovCloud and the other regions have separate accounts."
+          : "",
+    );
+    for (const input of parts) input.ariaDescription = `${again.textContent} ${hint.textContent}`.trim();
+    role.disabled = !isShown;
+    role.required = isKeyless;
+    putText(titleOfRole, isKeyless ? "Role" : "Role (optional)");
+    putHint(
+      role,
+      isKeyless
+        ? "The role in AWS that may use Bedrock, by its ARN, such as arn:aws:iam::123456789012:role/bedrock. The role of this service has to be allowed to take it on."
+        : "If the user may not use Bedrock itself, but may take on a role that does: its ARN, such as arn:aws:iam::123456789012:role/bedrock.",
+    );
+    showRights();
+  };
+  const value = (hadKey) => {
+    const wanted = { region: region.value.trim(), role_arn: role.value.trim() || null };
+    if (hasOwnRole) return hadKey ? { ...wanted, key: null } : wanted;
+    if (parts.every((input) => input.value === "")) return wanted;
+    return { ...wanted, key: parts.map((input) => input.value.trim()).join(":") };
+  };
+  const entered = () => [region.value, role.value, hasOwnRole, ...parts.map((input) => input.value !== "")];
+  return { show, value, entered };
+}
+
+function addRights(place, title, policy) {
+  added(place, "h3", title);
+  const text = added(place, "pre", JSON.stringify(policy, null, 2), "token rights");
+  text.ariaLabel = title;
+  // It may be longer than its box, which the keys then move.
+  text.role = "region";
+  text.tabIndex = 0;
+  const said = added(place, "p", "", "done");
+  said.role = "status";
+  const copy = addedButton(place, "Copy", "", async () => {
+    putText(said, "");
+    try {
+      await navigator.clipboard.writeText(text.textContent);
+      said.textContent = "Copied.";
+    } catch {
+      getSelection().selectAllChildren(text);
+      said.textContent = "It could not be copied. It is selected now: copy it with the keys or the menu of your browser.";
+    }
+  });
+  copy.ariaLabel = `Copy the ${title.replace(/^[A-Z]/, (letter) => letter.toLowerCase())}`;
+}
+
+const allows = (Action, Resource, more = {}) => ({ Effect: "Allow", Action, Resource, ...more });
+
+// As the service reads them: see `Region`, `Model` and `RoleArn` in aws.rs.
+const REGION_OF_AWS = /^(us-gov|(?!cn-)[a-z]{2})-(?!gov-)[a-z]{1,20}-\d{1,2}$/;
+const MODEL_ITSELF = /^anthropic\.[\w.:-]+$/;
+const PROFILE_OF_MODELS = /^(?!anthropic\.)[A-Za-z\d-]+\.anthropic\.[\w.:-]+$/;
+const ROLE_IN_AWS = /^arn:([a-z-]+):iam::(\d{12}):role(\/[\w+=,.@-]+)+$/;
+const MOST_IN_A_BEDROCK_MODEL = 150;
+
+function isBedrockModel(name, partition, region) {
+  const begin = `arn:${partition}:bedrock:${region}:`;
+  if (!name.startsWith(begin)) return MODEL_ITSELF.test(name) || PROFILE_OF_MODELS.test(name);
+  const [, kind, id] = /^\d{12}:((?:application-)?inference-profile)\/(.+)$/.exec(name.slice(begin.length)) ?? [];
+  return kind === "inference-profile" ? PROFILE_OF_MODELS.test(id) : /^[A-Za-z\d]+$/.test(id ?? "");
+}
+
+// The rights that have to be there in AWS, with what each is for: those that the service gives
+// to terminals (`session_policy` in aws/policy.rs), for one account, and what the service itself
+// needs to ask for them. tests/bedrock-rights.json has cases for both. Null as long as what is
+// entered is nothing that the service takes: it would be put into them.
+function rightsForBedrock(region, models, role, hasOwnRole) {
+  const given = models.filter(Boolean);
+  const names = given.map((model) => model.replace(/\[1m\]$/, ""));
+  const partition = isGovCloud(region) ? "aws-us-gov" : "aws";
+  const isModel = (name) => isBedrockModel(name, partition, region);
+  if (!REGION_OF_AWS.test(region) || !models[0] || !names.every(isModel)) return null;
+  if (given.some((model) => model.length > MOST_IN_A_BEDROCK_MODEL)) return null;
+  const [, ofRole, account = "ACCOUNT"] = ROLE_IN_AWS.exec(role) ?? [];
+  if (role && ofRole !== partition) return null;
+  const at = `arn:${partition}:bedrock:${region}`;
+  const isItself = (name) => name.startsWith("anthropic.");
+  const themselves = [...new Set(names.filter(isItself))].map((name) => `${at}::foundation-model/${name}`);
+  const profiles = [...new Set(names.filter((name) => !isItself(name)))].map((name) =>
+    name.startsWith("arn:") ? name : `${at}:${account}:inference-profile/${name}`,
+  );
+  const invoke = ["bedrock:InvokeModel", "bedrock:InvokeModelWithResponseStream"];
+  const ofModels = [
+    allows("bedrock:ListInferenceProfiles", "*"),
+    allows("bedrock:CountTokens", `${at}::foundation-model/*`),
+    themselves.length > 0 && allows(invoke, themselves),
+    // A profile leads to other regions, and a global one to none that has a name.
+    profiles.length > 0 &&
+      allows(invoke, [`arn:${partition}:bedrock:*::foundation-model/*`, `arn:${partition}:bedrock:::foundation-model/*`], {
+        Condition: { ArnLike: { "bedrock:InferenceProfileArn": profiles } },
+      }),
+    profiles.length > 0 && allows([...invoke, "bedrock:GetInferenceProfile"], profiles),
+  ].filter(Boolean);
+  const policy = (...Statement) => ({ Version: "2012-10-17", Statement });
+  if (!role) {
+    if (hasOwnRole) return null;
+    const temporary = allows("sts:GetFederationToken", `arn:${partition}:sts::${account}:federated-user/*`);
+    return [["Rights of the user", policy(temporary, ...ofModels)]];
+  }
+  const asks = hasOwnRole ? "role/ROLE_OF_THIS_SERVICE" : "user/USER";
+  const Principal = { AWS: `arn:${partition}:iam::${account}:${asks}` };
+  return [
+    [hasOwnRole ? "Rights of the role of this service" : "Rights of the user", policy(allows("sts:AssumeRole", role))],
+    ["Rights of the role", policy(...ofModels)],
+    ["Who may take on the role", policy({ Effect: "Allow", Principal, Action: "sts:AssumeRole" })],
+  ];
 }
 
 // The choice
@@ -388,7 +704,8 @@ function addBackendChoice(place) {
     const backend = chosen();
     const isGone = !backend && select.value !== CLAUDE;
     putText(words, backend ? backendInWords(backend) : "");
-    putText(warning, isGone ? IS_GONE : backend ? warningsOf(backend) : "");
+    const said = backend?.kind === "bedrock" ? ownLogin(backend.region) : backend && warningsOf(backend);
+    putText(warning, isGone ? IS_GONE : (said ?? ""));
   };
   select.addEventListener("input", describe);
   // The ID of what is chosen, or null for Claude.

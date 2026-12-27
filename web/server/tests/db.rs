@@ -84,6 +84,137 @@ async fn the_last_migrations_keep_what_there_is_in_either_order() {
     }
 }
 
+/// On one connection, which may be left in a transaction that has failed.
+async fn run(pool: &sqlx::PgPool, sql: &str) -> Result<(), sqlx::Error> {
+    let mut connection = pool.acquire().await.unwrap().detach();
+    let done = sqlx::raw_sql(sqlx::AssertSqlSafe(sql.to_owned()));
+    done.execute(&mut connection).await.map(drop)
+}
+
+/// A user with a system, and a backend of each older kind.
+const BEFORE_BEDROCK: &str = "
+    INSERT INTO users (id, issuer, subject) VALUES (gen_random_uuid(), 'i', 's');
+    INSERT INTO systems (id, owner_id, name) SELECT gen_random_uuid(), id, 'box' FROM users;
+    INSERT INTO backends (id, scope, user_id, kind, name, address, model, sealed)
+        SELECT gen_random_uuid(), 'user', id, kind, kind,
+            CASE kind WHEN 'ollama_cloud' THEN 'https://ollama.com' ELSE 'http://a' END, 'm', 'x'
+        FROM users, unnest(ARRAY['ollama_cloud', 'ollama', 'compatible']) kind;
+    INSERT INTO terminal_credentials (hash, system_id, terminal, owner_id, made_at)
+        SELECT 'memory', id, id, owner_id, now() FROM systems;";
+
+const FOR_BEDROCK: &str = "
+    INSERT INTO terminal_credentials (hash, system_id, terminal, owner_id, made_at, backend_id)
+        SELECT 'bedrock', id, id, owner_id, now(), id FROM systems;";
+
+#[tokio::test]
+async fn bedrock_can_be_taken_back() {
+    let sql = &common::before_bedrock();
+    assert!(sql.contains("version = 22;"));
+    let pool = common::test_db().await;
+    run(&pool, BEFORE_BEDROCK).await.unwrap();
+    let rows = async || {
+        let rows = "SELECT concat_ws('|',
+            (SELECT string_agg(b::text, ';' ORDER BY b.kind) FROM (SELECT id, scope, team_id,
+                 user_id, kind, name, address, model, small_model, sealed, version, updated_at
+                 FROM backends) b),
+            (SELECT string_agg(c::text, ';') FROM (SELECT hash, system_id, terminal, owner_id,
+                 made_at FROM terminal_credentials) c),
+            (SELECT string_agg(s::text, ';') FROM systems s))";
+        let rows = sqlx::query_scalar::<_, String>(rows);
+        rows.fetch_one(&pool).await.unwrap()
+    };
+    let before = rows().await;
+    run(&pool, FOR_BEDROCK).await.unwrap();
+    let new = "INSERT INTO backends (id, scope, kind, name, address, model, sealed, region)
+        VALUES (gen_random_uuid(), 'global', 'bedrock', 'b', 'a', 'm', 'x', 'eu-central-1')";
+    run(&pool, new).await.unwrap();
+
+    // That of updates came later, and the older version would not know it.
+    let error = run(&pool, sql).await.unwrap_err().to_string();
+    assert!(error.contains("before-updates.sql"), "{error}");
+    run(&pool, &common::before_updates()).await.unwrap();
+    run(&pool, sql).await.unwrap();
+
+    assert_eq!(rows().await, before);
+    let columns = "SELECT count(*) FROM information_schema.columns
+        WHERE table_schema = current_schema() AND (column_name IN ('region', 'role_arn')
+            OR table_name = 'terminal_credentials' AND column_name = 'backend_id')";
+    let left: i64 = sqlx::query_scalar(columns).fetch_one(&pool).await.unwrap();
+    assert_eq!(left, 0);
+    // The older version is as strict as it was.
+    for (wrong, constraint) in [
+        (
+            "UPDATE backends SET kind = 'bedrock' WHERE kind = 'ollama'",
+            "backends_kind_check",
+        ),
+        (
+            "INSERT INTO terminal_credentials SELECT 'second', system_id, terminal, owner_id,
+                 made_at FROM terminal_credentials",
+            "terminal_credentials_one_each",
+        ),
+    ] {
+        let error = run(&pool, wrong).await.unwrap_err().to_string();
+        assert!(error.contains(constraint), "{error}");
+    }
+
+    sqlx::migrate!().run(&pool).await.unwrap();
+    assert_eq!(rows().await, before);
+    run(&pool, new).await.unwrap();
+    common::drop_test_db(pool).await;
+}
+
+/// The shared memory's, and one to ask for access to AWS with.
+#[tokio::test]
+async fn a_terminal_can_have_a_credential_of_each_sort() {
+    let pool = common::test_db().await;
+    run(&pool, BEFORE_BEDROCK).await.unwrap();
+    run(&pool, FOR_BEDROCK).await.unwrap();
+    for first in ["memory", "bedrock"] {
+        let second = format!(
+            "INSERT INTO terminal_credentials (hash, system_id, terminal, owner_id, made_at,
+                 backend_id)
+             SELECT 'second', system_id, terminal, owner_id, made_at, backend_id
+             FROM terminal_credentials WHERE hash = '{first}'"
+        );
+        let error = run(&pool, &second).await.unwrap_err().to_string();
+        assert!(error.contains("terminal_credentials_one_each"), "{error}");
+    }
+    common::drop_test_db(pool).await;
+}
+
+#[tokio::test]
+async fn the_database_refuses_half_a_bedrock_backend() {
+    let pool = common::test_db().await;
+    run(&pool, BEFORE_BEDROCK).await.unwrap();
+    for (scope, kind, sealed, region, role, is_good) in [
+        ("global", "bedrock", "'x'", "'r'", "NULL", true),
+        ("global", "bedrock", "NULL", "'r'", "'a'", true),
+        ("user", "bedrock", "'x'", "'r'", "'a'", true),
+        ("global", "bedrock", "'x'", "NULL", "NULL", false),
+        ("global", "bedrock", "NULL", "'r'", "NULL", false),
+        ("user", "bedrock", "NULL", "'r'", "'a'", false),
+        ("global", "ollama", "'x'", "'r'", "NULL", false),
+        ("global", "ollama", "'x'", "NULL", "'a'", false),
+    ] {
+        let row = format!(
+            "INSERT INTO backends (id, scope, user_id, kind, name, address, model, sealed, region,
+                 role_arn)
+             SELECT gen_random_uuid(), '{scope}', CASE '{scope}' WHEN 'user' THEN id END, '{kind}',
+                 gen_random_uuid()::text, 'a', 'm', {sealed}, {region}, {role} FROM users"
+        );
+        match run(&pool, &row).await {
+            Ok(()) => assert!(is_good, "{row}"),
+            Err(error) => {
+                assert!(
+                    !is_good && error.to_string().contains("backends_bedrock"),
+                    "{error}"
+                );
+            }
+        }
+    }
+    common::drop_test_db(pool).await;
+}
+
 /// The SQL of the README: back to the version before, and forward again.
 #[tokio::test]
 async fn the_way_back_from_snapshots() {
@@ -134,10 +265,12 @@ async fn the_way_back_from_snapshots() {
     };
     let before = rows().await;
 
-    // That of updates came later, and the older version would not know it.
-    let error = run(sql).await.unwrap_err().to_string();
-    assert!(error.contains("before-updates.sql"), "{error}");
-    run(&common::before_updates()).await.unwrap();
+    // Those came later, and the older version would not know them.
+    for later in [common::before_updates(), common::before_bedrock()] {
+        let error = run(sql).await.unwrap_err().to_string();
+        assert!(error.contains("first before-updates.sql"), "{error}");
+        run(&later).await.unwrap();
+    }
 
     // Not while there is something that the older version could not go on with.
     for (add, take_away) in [
@@ -215,7 +348,11 @@ async fn snapshots_come_after_preferences_and_go_without_them() {
     for _ in 0..2 {
         sqlx::migrate!().run(&pool).await.unwrap();
         assert_eq!(there().await, (true, true));
-        for newer in [common::before_updates(), common::before_snapshots()] {
+        for newer in [
+            common::before_updates(),
+            common::before_bedrock(),
+            common::before_snapshots(),
+        ] {
             let newer = sqlx::AssertSqlSafe(newer);
             sqlx::raw_sql(newer).execute(&pool).await.unwrap();
         }
@@ -364,6 +501,82 @@ async fn the_database_knows_exactly_the_kinds_of_jobs_that_there_are() {
     known.sort();
     assert_eq!(there, known);
     common::drop_test_db(pool).await;
+}
+
+/// What a database has, but for what is in it.
+async fn shape(pool: &sqlx::PgPool) -> Vec<String> {
+    let shape = "SELECT concat_ws(' ', table_name, column_name, data_type, is_nullable,
+             column_default) FROM information_schema.columns
+             WHERE table_schema = current_schema()
+         UNION ALL SELECT concat_ws(' ', conrelid::regclass, conname, pg_get_constraintdef(oid))
+             FROM pg_constraint WHERE connamespace = current_schema()::regnamespace
+         UNION ALL SELECT indexdef FROM pg_indexes WHERE schemaname = current_schema()
+         UNION ALL SELECT concat(version, success, encode(checksum, 'hex')) FROM _sqlx_migrations
+         ORDER BY 1";
+    let shape = sqlx::query_scalar::<_, String>(shape);
+    let shape = shape.fetch_all(pool).await.unwrap();
+    let schema = sqlx::query_scalar::<_, String>("SELECT current_schema()::text");
+    let schema = schema.fetch_one(pool).await.unwrap();
+    let without = |line: &String| line.replace(&schema, "");
+    let mut shape: Vec<_> = shape.iter().map(without).collect();
+    shape.sort();
+    shape
+}
+
+/// They come from branches that were merged one after the other. A service that runs already
+/// had preferences first; a new one begins with all four. Updates always came after snapshots.
+#[tokio::test]
+async fn the_newest_migrations_give_the_same_in_each_order() {
+    const NEWEST: [i64; 4] = [21, 22, 23, 24];
+    const ORDERS: &[&[&[i64]]] = &[
+        // A service that runs with preferences, and takes the others one by one, or all at once.
+        &[&[24], &[21], &[22], &[23]],
+        &[&[24], &[21], &[22, 23]],
+        &[&[24], &[21, 22], &[23]],
+        &[&[24], &[21, 22, 23]],
+        // A new one.
+        &[&[21, 22, 23, 24]],
+        // And others.
+        &[&[21], &[22], &[23], &[24]],
+        &[&[21], &[23], &[24], &[22]],
+        &[&[21], &[24], &[23], &[22]],
+        &[&[22], &[21], &[24], &[23]],
+        &[&[22], &[24], &[21], &[23]],
+        &[&[24], &[22], &[21], &[23]],
+        &[&[24], &[21], &[23], &[22]],
+    ];
+    let mut shapes = Vec::new();
+    for steps in ORDERS {
+        let pool = common::test_db().await;
+        empty(&pool).await;
+        let with = |some: &[i64]| {
+            let mut migrator = sqlx::migrate!();
+            let wanted = |version| !NEWEST.contains(&version) || some.contains(&version);
+            let all = migrator.migrations.iter();
+            let some: Vec<_> = all.filter(|one| wanted(one.version)).cloned().collect();
+            migrator.migrations = some.into();
+            migrator
+        };
+        with(&[]).run(&pool).await.unwrap();
+        run(&pool, BEFORE_BEDROCK).await.unwrap();
+        let mut there = Vec::new();
+        for step in *steps {
+            there.extend(*step);
+            with(&there).run(&pool).await.unwrap();
+            let kept = "SELECT (SELECT count(*) FROM backends), (SELECT count(*) FROM systems),
+                 (SELECT count(*) FROM terminal_credentials)";
+            let kept = sqlx::query_as::<_, (i64, i64, i64)>(kept);
+            assert_eq!(kept.fetch_one(&pool).await.unwrap(), (3, 1, 1), "{steps:?}");
+        }
+        // The service starts on it.
+        sqlx::migrate!().run(&pool).await.unwrap();
+        shapes.push((steps, shape(&pool).await));
+        common::drop_test_db(pool).await;
+    }
+    assert!(shapes[0].1.len() > 100);
+    for (steps, shape) in &shapes {
+        assert_eq!(shape, &shapes[0].1, "{steps:?}");
+    }
 }
 
 /// By its name: a number is given when a branch is merged.

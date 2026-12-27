@@ -1576,9 +1576,13 @@ async fn the_way_back_keeps_the_rest() {
         sqlx::raw_sql(sqlx::AssertSqlSafe(command[..end].to_owned()))
     };
     // The later migrations first.
-    for newer in [common::before_updates(), common::before_snapshots()] {
-        let newer = sqlx::AssertSqlSafe(newer);
-        sqlx::raw_sql(newer).execute(&world.pool).await.unwrap();
+    for newer in [
+        common::before_updates(),
+        common::before_bedrock(),
+        common::before_snapshots(),
+    ] {
+        let newer = sqlx::raw_sql(sqlx::AssertSqlSafe(newer));
+        newer.execute(&world.pool).await.unwrap();
     }
     for start in [
         // Of a later one, which goes first.

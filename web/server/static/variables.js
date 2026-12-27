@@ -557,6 +557,12 @@ function addCredentialFields(place, secret, kind) {
   const name = addTextField(place, "Name", secret?.name, "", { maxLength: 128 });
   const plain = seen.map(([field, title, hint]) => [field, addTextField(place, title, secret?.meta[field], hint)]);
   const secrets = hidden.map(([field, title]) => [field, addHiddenField(place, title)]);
+  if (kind === "bedrock") {
+    const instead = added(place, "p", "It is in the terminal as it is, so programs there can read and keep it. ", "why");
+    instead.append("A ");
+    added(instead, "a", "backend on Amazon Bedrock").href = "/terminal#new-backend=own";
+    instead.append(" keeps the key here instead, and gives terminals access for an hour at a time.");
+  }
   const words = added(place, "p", "", "hint");
   words.role = "status";
   const isOther = () => plain.some(([field, input]) => input.value.trim() !== secret?.meta[field]);

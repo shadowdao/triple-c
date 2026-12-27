@@ -111,6 +111,8 @@ pub struct Tmux {
     pub resized: Vec<(String, Value)>,
     /// What to answer to the listing instead of the truth.
     pub listing: Option<String>,
+    /// So many more terminals do not start.
+    pub fails_to_start: usize,
     /// Commands with this word fail.
     pub broken: Option<&'static str>,
     /// Commands with this word are run, but their answer makes no sense.
@@ -439,6 +441,10 @@ impl Fake {
         let key = socket.strip_prefix("triple-c-").unwrap().to_owned();
         match rest {
             ["-f", "/etc/triple-c/tmux.conf", "new-session", "-d", "-s", kind, "--", inner @ ..] => {
+                if tmux.fails_to_start > 0 {
+                    tmux.fails_to_start -= 1;
+                    return ("it is broken".into(), 1);
+                }
                 let end = inner.iter().position(|word| *word == ";").unwrap();
                 let (name, backend) = match inner[end + 1..] {
                     ["set-option", "-q", "@triple_c_name", name] => (name, None),

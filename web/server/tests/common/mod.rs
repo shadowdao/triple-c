@@ -18,6 +18,7 @@ use triple_c_web::config::Config;
 use triple_c_web::AppState;
 use uuid::Uuid;
 
+pub mod aws;
 pub mod browser;
 pub mod by_hand;
 pub mod cases;
@@ -112,20 +113,25 @@ pub async fn drop_test_db(pool: PgPool) {
 
 /// The SQL of the README that takes back migration 21.
 pub fn before_snapshots() -> String {
-    sql_of_the_readme("before-snapshots.sql")
+    from_the_readme("before-snapshots")
 }
 
-/// The same for migration 23.
+/// The one that takes back migration 22.
+pub fn before_bedrock() -> String {
+    from_the_readme("before-bedrock")
+}
+
+/// The one that takes back migration 23.
 pub fn before_updates() -> String {
-    sql_of_the_readme("before-updates.sql")
+    from_the_readme("before-updates")
 }
 
-fn sql_of_the_readme(name: &str) -> String {
+fn from_the_readme(name: &str) -> String {
     let readme = concat!(env!("CARGO_MANIFEST_DIR"), "/../README.md");
     let readme = std::fs::read_to_string(readme).unwrap();
-    let begin = format!("save this as `{name}`:\n\n```sql\n");
+    let begin = &format!("save this as `{name}.sql`:\n\n```sql\n");
     let (_, sql) = readme
-        .split_once(&begin)
+        .split_once(begin)
         .expect("the README has no such SQL");
     sql.split_once("```").unwrap().0.into()
 }
@@ -156,6 +162,8 @@ pub fn state_with(pool: PgPool, settings: &[(&str, &str)]) -> AppState {
     let mut state = AppState::new(pool, config).expect("cannot set up the service");
     // No test sends anything to the push service of a browser's maker.
     state.push = push::to_nobody();
+    // Nor to AWS.
+    state.sts = aws::to_nobody().into();
     state
 }
 

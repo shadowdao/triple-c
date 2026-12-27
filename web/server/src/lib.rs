@@ -16,7 +16,9 @@ use uuid::Uuid;
 pub mod activity;
 pub mod agent;
 pub mod auth;
+pub mod aws;
 pub mod backends;
+pub mod bedrock;
 pub mod client_address;
 pub mod config;
 pub mod crypto;
@@ -134,6 +136,12 @@ pub struct AppState {
     pub seen: Arc<reconcile::Results>,
     /// How the agents in the terminals are doing. Never in the database.
     pub reports: Arc<reports::Reports>,
+    /// Asks AWS for temporary credentials.
+    pub sts: Arc<aws::Sts>,
+    /// Those that terminals got last.
+    pub sessions: Arc<bedrock::Sessions>,
+    /// For terminals that ask for them.
+    pub aws_limit: Arc<routes::AwsLimit>,
     /// Tells people of it on their devices.
     pub push: Arc<push::Push>,
     /// Cancelled when the service stops. Every WebSocket must then close with
@@ -148,6 +156,7 @@ impl AppState {
     pub fn new(pool: PgPool, config: config::Config) -> Result<AppState> {
         let sealer = Arc::new(crypto::Sealer::new(&config.master_key));
         let push = Arc::new(push::Push::new(config.push_hosts.clone())?);
+        let sts = Arc::new(aws::Sts::new(config.ecs_path.clone(), None)?);
         Ok(AppState {
             secrets: secrets::DbSecretStore::new(pool.clone(), sealer.clone()),
             sealer,
@@ -188,6 +197,9 @@ impl AppState {
             wake_leftovers: Arc::default(),
             seen: Arc::default(),
             reports: Arc::default(),
+            sts,
+            sessions: Arc::default(),
+            aws_limit: Arc::default(),
             push,
             stopping: CancellationToken::new(),
             sockets: TaskTracker::new(),

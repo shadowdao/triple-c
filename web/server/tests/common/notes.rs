@@ -39,7 +39,7 @@ impl Agent {
         now: DateTime<Utc>,
     ) -> Agent {
         let terminal = TerminalId(Uuid::new_v4());
-        let credential = terminal::create(pool, owner, system, terminal, now).await;
+        let credential = terminal::create(pool, owner, system, terminal, None, now).await;
         Agent {
             router: router.clone(),
             owner,

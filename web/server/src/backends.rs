@@ -3,7 +3,8 @@
 //!
 //! **A key goes only to the server it was entered for.** It is sealed together
 //! with the kind and the address, so it does not open for another one, and the
-//! row is always read and written in one statement.
+//! row is always read and written in one statement. One for Amazon Bedrock stays in this
+//! service, and is for all regions of its [partition](aws::Partition).
 
 use std::net::Ipv4Addr;
 
@@ -16,6 +17,7 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::auth::Principal;
+use crate::aws::{self, AccessKey, NoKey, Region, RoleArn};
 use crate::crypto::Sealer;
 use crate::error::ApiError;
 use crate::secrets::{self, Scope, SHARED_FOR};
@@ -41,6 +43,8 @@ pub enum Kind {
     Ollama,
     /// LiteLLM, or another server that speaks the Anthropic API.
     Compatible,
+    /// Amazon Bedrock. Its address follows from its region.
+    Bedrock,
 }
 
 impl Kind {
@@ -50,6 +54,7 @@ impl Kind {
             Kind::OllamaCloud => "ollama_cloud",
             Kind::Ollama => "ollama",
             Kind::Compatible => "compatible",
+            Kind::Bedrock => "bedrock",
         }
     }
 
@@ -58,7 +63,7 @@ impl Kind {
     fn placeholder(self) -> &'static str {
         match self {
             Kind::OllamaCloud | Kind::Ollama => "ollama",
-            Kind::Compatible => "none",
+            Kind::Compatible | Kind::Bedrock => "none",
         }
     }
 }
@@ -71,6 +76,10 @@ pub struct Fields {
     pub address: String,
     pub model: String,
     pub small_model: Option<String>,
+    /// Of Bedrock only, and always.
+    pub region: Option<String>,
+    /// The role in AWS that is taken on, also only there.
+    pub role_arn: Option<String>,
 }
 
 impl Fields {
@@ -82,15 +91,38 @@ impl Fields {
         address: Option<&str>,
         model: String,
         small_model: Option<String>,
+        region: Option<String>,
+        role_arn: Option<String>,
     ) -> Result<Fields, ApiError> {
+        let is_bedrock = kind == Kind::Bedrock;
+        for (field, is_given) in [
+            ("region", region.is_some()),
+            ("role_arn", role_arn.is_some()),
+        ] {
+            if is_given && !is_bedrock {
+                return invalid(format!("{field} is only for Amazon Bedrock"));
+            }
+        }
+        let at = match is_bedrock {
+            true => Some(checked_region(region.as_deref().unwrap_or_default())?),
+            false => None,
+        };
         let address = match (kind, address) {
+            (Kind::Bedrock, Some(_)) => {
+                return invalid(
+                    "address is not for Amazon Bedrock, where it follows from the region",
+                )
+            }
             (Kind::OllamaCloud, None) => OLLAMA_CLOUD.into(),
             (Kind::OllamaCloud, Some(_)) => {
                 return invalid(format!(
                     "address is not for Ollama Cloud, which is always at {OLLAMA_CLOUD}"
                 ))
             }
-            (_, address) => checked_address(address.unwrap_or_default())?,
+            (_, address) => match &at {
+                Some(region) => region.bedrock_address(),
+                None => checked_address(address.unwrap_or_default())?,
+            },
         };
         if name.contains(is_unseen) {
             return invalid("name must not have invisible characters");
@@ -99,14 +131,68 @@ impl Fields {
         if let Some(model) = &small_model {
             check_model("small_model", model)?;
         }
+        if let Some(region) = &at {
+            check_bedrock_model("model", &model, region)?;
+            if let Some(model) = &small_model {
+                check_bedrock_model("small_model", model, region)?;
+            }
+            let partition = region.partition();
+            let is_role = |role: &String| RoleArn::parse(role, partition).is_some();
+            if !role_arn.as_ref().is_none_or(is_role) {
+                return invalid(format!(
+                    "role_arn must be the ARN of a role in the AWS of the region, such as \
+                     arn:{}:iam::123456789012:role/bedrock",
+                    partition.as_str()
+                ));
+            }
+        }
         Ok(Fields {
             kind,
             name,
             address,
             model,
             small_model,
+            region,
+            role_arn,
         })
     }
+
+    /// Where the key may go: to the address, or into one of the separate parts of AWS.
+    fn place(&self) -> &str {
+        place(&self.address, self.region.as_deref())
+    }
+}
+
+fn place<'a>(address: &'a str, region: Option<&str>) -> &'a str {
+    match region.and_then(Region::parse) {
+        Some(region) => region.partition().as_str(),
+        None => address,
+    }
+}
+
+fn checked_region(given: &str) -> Result<Region, ApiError> {
+    Region::parse(given).map_or_else(
+        || {
+            invalid(
+                "region must be a region of AWS or of AWS GovCloud, such as eu-central-1; those \
+                 of China, of the European sovereign cloud and isolated ones do not work here",
+            )
+        },
+        Ok,
+    )
+}
+
+fn check_bedrock_model(field: &str, model: &str, region: &Region) -> Result<(), ApiError> {
+    if aws::Model::parse(model, region).is_some() {
+        return Ok(());
+    }
+    invalid(format!(
+        "{field} must be as Bedrock calls it, with at most {} characters: a model of Anthropic, \
+         such as anthropic.claude-…, an inference profile, such as eu.anthropic.claude-…, or the \
+         ARN of an inference profile in the region {}",
+        aws::MAX_MODEL,
+        region.as_str()
+    ))
 }
 
 fn invalid<T>(message: impl Into<String>) -> Result<T, ApiError> {
@@ -145,6 +231,28 @@ pub fn check_key(key: &str) -> Result<(), ApiError> {
     Ok(())
 }
 
+/// The same for a key of this kind of backend.
+fn check_key_of(kind: Kind, key: &str) -> Result<(), ApiError> {
+    check_key(key)?;
+    if kind != Kind::Bedrock {
+        return Ok(());
+    }
+    match AccessKey::parse(key) {
+        Ok(_) => Ok(()),
+        Err(NoKey::Temporary) => invalid(
+            "key is a temporary one, which would end soon: use an access key of an IAM user, \
+             which begins with AKIA",
+        ),
+        Err(NoKey::ForBedrock) => invalid(
+            "key is a Bedrock API key, with which no temporary access can be made: use an access \
+             key of an IAM user, which begins with AKIA",
+        ),
+        Err(NoKey::Malformed) => {
+            invalid("key must be an access key of an IAM user, as ACCESS_KEY_ID:SECRET_ACCESS_KEY")
+        }
+    }
+}
+
 /// The address as Claude Code will read it, which is by the same rules: what is
 /// stored and shown is where the key goes, whatever somebody typed. What the
 /// rules take apart or drop without a word is refused.
@@ -176,6 +284,8 @@ pub struct Backend {
     pub address: String,
     pub model: String,
     pub small_model: Option<String>,
+    pub region: Option<String>,
+    pub role_arn: Option<String>,
     pub has_key: bool,
     /// Another one after each change, also of the key.
     pub version: i32,
@@ -185,7 +295,7 @@ pub struct Backend {
 macro_rules! columns {
     () => {
         "b.id, b.team_id, b.user_id, b.kind, b.name, b.address, b.model, b.small_model, \
-         b.sealed IS NOT NULL AS has_key, b.version"
+         b.region, b.role_arn, b.sealed IS NOT NULL AS has_key, b.version"
     };
 }
 
@@ -220,6 +330,8 @@ impl Backend {
             address: self.address.clone(),
             model: self.model.clone(),
             small_model: self.small_model.clone(),
+            region: self.region.clone(),
+            role_arn: self.role_arn.clone(),
         }
     }
 
@@ -321,48 +433,151 @@ pub struct Usable {
     sealed: Option<Vec<u8>>,
 }
 
+/// What makes a backend work, opened.
+pub enum Opened {
+    /// The variables that make Claude Code use it, with its key.
+    Variables(Vec<(&'static str, Zeroizing<String>)>),
+    /// Amazon Bedrock. **This stays in the service**, which asks AWS with it for what a
+    /// terminal may have: nobody but [`aws`] can read the secret of an [`AccessKey`].
+    Aws(OnAws),
+}
+
+/// What is needed to ask AWS for credentials for a backend.
+#[derive(Debug)]
+pub struct OnAws {
+    pub region: Region,
+    signs: Signs,
+    models: Vec<aws::Model>,
+}
+
+#[derive(Debug)]
+enum Signs {
+    Key(AccessKey),
+    KeyAndRole(AccessKey, RoleArn),
+    Role(RoleArn),
+}
+
+impl OnAws {
+    pub fn way(&self) -> aws::Way<'_> {
+        match &self.signs {
+            Signs::Key(key) => aws::Way::Key(key),
+            Signs::KeyAndRole(key, role) => aws::Way::KeyAndRole(key, role),
+            Signs::Role(role) => aws::Way::OwnAndRole(role),
+        }
+    }
+
+    /// What the credentials may do: use the models of the backend, and nothing else.
+    pub fn policy(&self) -> String {
+        aws::session_policy(&self.region, &self.models)
+    }
+}
+
 impl Usable {
-    /// The variables that make Claude Code use it, as the desktop app sets them
-    /// in `app/src-tauri/src/docker/workspace_env.rs`. An error names the backend
-    /// by its id alone.
-    pub fn variables(&self, sealer: &Sealer) -> Result<Vec<(&'static str, Zeroizing<String>)>> {
+    /// An error names the backend by its id alone.
+    pub fn open(&self, sealer: &Sealer) -> Result<Opened> {
+        match self.backend.kind {
+            Kind::Bedrock => self.on_aws(sealer).map(Opened::Aws),
+            Kind::OllamaCloud | Kind::Ollama | Kind::Compatible => {
+                self.variables(sealer).map(Opened::Variables)
+            }
+        }
+    }
+
+    fn key(&self, sealer: &Sealer) -> Result<Option<Zeroizing<String>>> {
         let Backend {
             id,
             kind,
             address,
-            model,
-            small_model,
+            region,
             ..
         } = &self.backend;
-        let key = match &self.sealed {
-            Some(sealed) => {
-                let opened = sealer.open(&context(*id, *kind, address), sealed);
-                let mut opened = opened.with_context(|| format!("cannot open backend {id}"))?;
-                // Without what it says, which can quote the key.
-                String::from_utf8(std::mem::take(&mut *opened))
-                    .map_err(|_| anyhow::anyhow!("the key of backend {id} is no text"))?
-            }
-            None => kind.placeholder().into(),
+        let Some(sealed) = &self.sealed else {
+            return Ok(None);
         };
-        let plain = |text: &String| Zeroizing::new(text.clone());
-        Ok(vec![
-            ("ANTHROPIC_BASE_URL", plain(address)),
-            ("ANTHROPIC_AUTH_TOKEN", Zeroizing::new(key)),
-            ("ANTHROPIC_MODEL", plain(model)),
-            ("ANTHROPIC_DEFAULT_OPUS_MODEL", plain(model)),
-            ("ANTHROPIC_DEFAULT_SONNET_MODEL", plain(model)),
-            (
-                "ANTHROPIC_DEFAULT_HAIKU_MODEL",
-                plain(small_model.as_ref().unwrap_or(model)),
-            ),
-            ("ANTHROPIC_DEFAULT_FABLE_MODEL", plain(model)),
-        ])
+        let place = place(address, region.as_deref());
+        let opened = sealer.open(&context(*id, *kind, place), sealed);
+        let mut opened = opened.with_context(|| format!("cannot open backend {id}"))?;
+        // Without what it says, which can quote the key.
+        let key = String::from_utf8(std::mem::take(&mut *opened))
+            .map_err(|_| anyhow::anyhow!("the key of backend {id} is no text"))?;
+        Ok(Some(Zeroizing::new(key)))
+    }
+
+    /// The database keeps what is missing here from being there, and [`Fields::checked`]
+    /// what cannot be read.
+    fn on_aws(&self, sealer: &Sealer) -> Result<OnAws> {
+        let Backend {
+            id,
+            model,
+            small_model,
+            region,
+            role_arn,
+            ..
+        } = &self.backend;
+        let odd = |what: &str| format!("the {what} of backend {id} cannot be used");
+        let region = region.as_deref().and_then(Region::parse);
+        let region = region.with_context(|| odd("region"))?;
+        let role = match role_arn {
+            Some(role) => {
+                let role = RoleArn::parse(role, region.partition());
+                Some(role.with_context(|| odd("role"))?)
+            }
+            None => None,
+        };
+        let key = match self.key(sealer)? {
+            Some(key) => Some(AccessKey::parse(&key).ok().with_context(|| odd("key"))?),
+            None => None,
+        };
+        let signs = match (key, role) {
+            (Some(key), None) => Signs::Key(key),
+            (Some(key), Some(role)) => Signs::KeyAndRole(key, role),
+            (None, Some(role)) => Signs::Role(role),
+            (None, None) => anyhow::bail!(odd("key")),
+        };
+        let models = [Some(model), small_model.as_ref()];
+        let models = models.into_iter().flatten();
+        let models = models.map(|model| aws::Model::parse(model, &region));
+        let models: Option<Vec<_>> = models.collect();
+        Ok(OnAws {
+            models: models.with_context(|| odd("model"))?,
+            region,
+            signs,
+        })
+    }
+
+    /// As the desktop app sets them in `app/src-tauri/src/docker/workspace_env.rs`.
+    fn variables(&self, sealer: &Sealer) -> Result<Vec<(&'static str, Zeroizing<String>)>> {
+        let Backend { kind, address, .. } = &self.backend;
+        let key = self.key(sealer)?;
+        let key = key.unwrap_or_else(|| Zeroizing::new(kind.placeholder().into()));
+        let mut variables = vec![
+            ("ANTHROPIC_BASE_URL", Zeroizing::new(address.clone())),
+            ("ANTHROPIC_AUTH_TOKEN", key),
+        ];
+        variables.extend(self.backend.models());
+        Ok(variables)
     }
 }
 
-/// What a key is sealed for.
-fn context(id: Uuid, kind: Kind, address: &str) -> String {
-    format!("backend:{id}:{}:{address}", kind.as_str())
+impl Backend {
+    /// What makes Claude Code ask for the models of the backend, whichever it wants.
+    pub(crate) fn models(&self) -> [(&'static str, Zeroizing<String>); 5] {
+        let plain = |text: &String| Zeroizing::new(text.clone());
+        let model = &self.model;
+        let small = self.small_model.as_ref().unwrap_or(model);
+        [
+            ("ANTHROPIC_MODEL", plain(model)),
+            ("ANTHROPIC_DEFAULT_OPUS_MODEL", plain(model)),
+            ("ANTHROPIC_DEFAULT_SONNET_MODEL", plain(model)),
+            ("ANTHROPIC_DEFAULT_HAIKU_MODEL", plain(small)),
+            ("ANTHROPIC_DEFAULT_FABLE_MODEL", plain(model)),
+        ]
+    }
+}
+
+/// What a key is sealed for: see [`Fields::place`].
+fn context(id: Uuid, kind: Kind, place: &str) -> String {
+    format!("backend:{id}:{}:{place}", kind.as_str())
 }
 
 /// The backends that a system of this user may use at `now`, or `only` one of
@@ -520,9 +735,9 @@ pub async fn insert(
     key: Option<&str>,
 ) -> Result<Backend, ApiError> {
     if let Some(key) = key {
-        check_key(key)?;
+        check_key_of(fields.kind, key)?;
     }
-    need_key(fields.kind, key.is_some())?;
+    need_key(fields, scope, key.is_some())?;
     // For good, also after the backend is gone: systems keep it as their choice.
     let is_new = sqlx::query("INSERT INTO backend_ids VALUES ($1) ON CONFLICT DO NOTHING")
         .bind(id)
@@ -535,12 +750,12 @@ pub async fn insert(
         ));
     }
     require_room(tx, scope).await?;
-    let context = context(id, fields.kind, &fields.address);
+    let context = context(id, fields.kind, fields.place());
     sqlx::query_as(concat!(
         "INSERT INTO backends AS b
              (id, scope, team_id, user_id, kind, name, address, model, small_model, sealed,
-              updated_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, clock_timestamp())
+              region, role_arn, updated_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, clock_timestamp())
          RETURNING ",
         columns!()
     ))
@@ -554,6 +769,8 @@ pub async fn insert(
     .bind(&fields.model)
     .bind(&fields.small_model)
     .bind(key.map(|key| sealer.seal(&context, key.as_bytes())))
+    .bind(&fields.region)
+    .bind(&fields.role_arn)
     .fetch_one(&mut **tx)
     .await
     .map_err(|error| refused(error, "cannot create a backend"))
@@ -576,7 +793,8 @@ pub async fn update(
     fields: &Fields,
     key: &KeyChange<'_>,
 ) -> Result<(), ApiError> {
-    let is_elsewhere = (fields.kind, &fields.address) != (old.kind, &old.address);
+    let was = old.fields();
+    let is_elsewhere = (fields.kind, fields.place()) != (was.kind, was.place());
     let (is_kept, key) = match key {
         KeyChange::Keep if is_elsewhere && old.has_key => {
             return Err(ApiError::Conflict(
@@ -586,15 +804,17 @@ pub async fn update(
         KeyChange::Keep => (true, None),
         KeyChange::Remove => (false, None),
         KeyChange::Set(key) => {
-            check_key(key)?;
+            check_key_of(fields.kind, key)?;
             (false, Some(key))
         }
     };
-    need_key(fields.kind, key.is_some() || is_kept && old.has_key)?;
-    let context = context(old.id, fields.kind, &fields.address);
+    let has_key = key.is_some() || is_kept && old.has_key;
+    need_key(fields, old.scope(), has_key)?;
+    let context = context(old.id, fields.kind, fields.place());
     sqlx::query(
         "UPDATE backends SET kind = $2, name = $3, address = $4, model = $5, small_model = $6,
              sealed = CASE WHEN $7 THEN sealed ELSE $8 END,
+             region = $9, role_arn = $10,
              version = version + 1, updated_at = clock_timestamp()
          WHERE id = $1",
     )
@@ -606,16 +826,30 @@ pub async fn update(
     .bind(&fields.small_model)
     .bind(is_kept)
     .bind(key.map(|key| sealer.seal(&context, key.as_bytes())))
+    .bind(&fields.region)
+    .bind(&fields.role_arn)
     .execute(&mut **tx)
     .await
     .map_err(|error| refused(error, "cannot change a backend"))?;
     Ok(())
 }
 
-fn need_key(kind: Kind, has_key: bool) -> Result<(), ApiError> {
-    match kind == Kind::OllamaCloud && !has_key {
-        true => invalid("key is required for Ollama Cloud"),
-        false => Ok(()),
+/// Without a key the role of a Bedrock backend is taken on with the identity that the service
+/// itself has in AWS. That is for admins to decide, so not for a backend of one's own: it could
+/// name any role that trusts the service.
+fn need_key(fields: &Fields, scope: Scope, has_key: bool) -> Result<(), ApiError> {
+    if has_key {
+        return Ok(());
+    }
+    match (fields.kind, scope) {
+        (Kind::OllamaCloud, _) => invalid("key is required for Ollama Cloud"),
+        (Kind::Bedrock, Scope::User(_)) => {
+            invalid("key is required for a backend of your own on Amazon Bedrock")
+        }
+        (Kind::Bedrock, _) if fields.role_arn.is_none() => {
+            invalid("key or role_arn is required for Amazon Bedrock")
+        }
+        _ => Ok(()),
     }
 }
 
