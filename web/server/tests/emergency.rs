@@ -20,7 +20,7 @@ use common::managed::{asks, does, done, Does};
 use common::proxmox::FIRST;
 use common::snapshots::{entries, run};
 use common::updates::{
-    at_start, known, passes, plays, site, starts_again, until_shut, updated, Doors,
+    at_start, known, page, passes, plays, site, starts_again, until_shut, updated, Doors,
 };
 use common::Reply;
 
@@ -489,6 +489,248 @@ async fn one_with_something_on_hold_that_keeps_others_back_is_not_done() {
     }
     assert_eq!(updated(&site, system).await, done());
     assert_ne!(anns(&site).await[0]["systems"][0]["state"], "done");
+    // Nothing has failed, so this is all that says why it stays closed.
+    begins(&site).await;
+    door::once(site.state()).await.unwrap();
+    assert_eq!(site.state().hub.shut(system), EMERGENCY);
+    let one = admins(&site).await["open"][0]["systems"][0].clone();
+    assert_eq!(
+        (&one["is_held_up"], &one["failure"]),
+        (&json!(true), &Value::Null)
+    );
+    let page = page(&site, system).await;
+    assert_eq!(page["is_held_up"], true);
+    assert_eq!(page["is_up_to_date"], false);
+    let all = site.admin.get("/api/admin/updates").await.json();
+    assert_eq!(all["systems"][0]["is_held_up"], true);
+    assert_eq!(all["sums"]["up_to_date"], 0);
+    assert_eq!(common::snapshots::to_the_end(&site, system).await, done());
+    // Something that is only held is in nobody's way, and is no reason.
+    site.setup.fake.tmux().kit.facts["vm"]["kept_back"] = 0.into();
+    assert_eq!(updated(&site, system).await, done());
+    let page = common::updates::page(&site, system).await;
+    assert_eq!(
+        (&page["is_held_up"], &page["is_up_to_date"]),
+        (&json!(false), &json!(true))
+    );
+    site.finish().await;
+}
+
+/// Compares the doors a few times, as while something goes on. It goes on afterwards.
+async fn stays_open(site: &Site) {
+    for _ in 0..3 {
+        door::once(site.state()).await.unwrap();
+    }
+    let open = admins(site).await["open"].clone();
+    assert_eq!(open.as_array().unwrap().len(), 1, "it is over");
+}
+
+/// It ends once this system has its updates, and nobody was in before.
+async fn ends_with(site: &Site, system: SystemId) {
+    let installed = site.setup.fake.tmux().kit.installed;
+    let doors = Doors::of(site);
+    let worker = site.worker();
+    // One that is about to have another disk is open until then.
+    until(|| site.setup.fake.tmux().kit.installed == installed + 1).await;
+    until_shut(site, system, None).await;
+    until_over(site).await;
+    worker.stop().await;
+    drop(doors);
+    // Nobody has ended it, and that is written down.
+    let ended = entries(site, "end_emergency").await;
+    assert_eq!(ended, [("ok".into(), json!({ "by_itself": true }))]);
+}
+
+#[tokio::test]
+async fn it_goes_on_while_a_system_is_made() {
+    let (site, system) = site().await;
+    declares(&site, None).await;
+    assert_eq!(updated(&site, system).await, done());
+    let second = site.create("second").await;
+    begins(&site).await;
+    stays_open(&site).await;
+    let shown = admins(&site).await["open"][0]["counts"].clone();
+    assert_eq!(shown, json!({ "done": 1, "being_made": 1 }));
+    site.setup.fake.tmux().kit.waits(1);
+    ends_with(&site, second).await;
+    site.finish().await;
+}
+
+#[tokio::test]
+async fn it_goes_on_while_a_system_that_was_done_is_rebuilt() {
+    let (site, system) = site().await;
+    declares(&site, None).await;
+    assert_eq!(updated(&site, system).await, done());
+    let reply = common::rebuild::ask(&site, system).await;
+    assert_eq!(reply.status, StatusCode::ACCEPTED, "{}", reply.text());
+    begins(&site).await;
+    stays_open(&site).await;
+    let shown = admins(&site).await["open"][0]["counts"].clone();
+    assert_eq!(shown, json!({ "being_made": 1 }));
+    site.setup.fake.tmux().kit.waits(1);
+    ends_with(&site, system).await;
+    site.finish().await;
+}
+
+#[tokio::test]
+async fn it_goes_on_while_a_system_that_was_done_goes_back_to_a_snapshot() {
+    let (site, system) = site().await;
+    let snapshot = common::snapshots::taken(&site, system).await;
+    declares(&site, None).await;
+    assert_eq!(updated(&site, system).await, done());
+    common::snapshots::asks_to_go_back(&site, system, snapshot).await;
+    begins(&site).await;
+    stays_open(&site).await;
+    let shown = admins(&site).await["open"][0]["counts"].clone();
+    assert_eq!(shown, json!({ "being_made": 1 }));
+    site.setup.fake.tmux().kit.waits(1);
+    ends_with(&site, system).await;
+    site.finish().await;
+}
+
+/// Its disks may be of two moments, and what it had before says nothing about them.
+#[tokio::test]
+async fn one_that_is_half_way_back_is_not_done() {
+    let (site, system) = site().await;
+    declares(&site, None).await;
+    assert_eq!(updated(&site, system).await, done());
+    run(&site, "UPDATE machines SET restore_unfinished = true").await;
+    begins(&site).await;
+    stays_open(&site).await;
+    assert_ne!(anns(&site).await[0]["systems"][0]["state"], "done");
+    site.finish().await;
+}
+
+/// What came out before an emergency was declared may not have been what it is about. A few
+/// minutes do not count, since the system asks for nothing anew in them.
+#[tokio::test]
+async fn lists_from_before_it_was_declared_are_not_enough() {
+    let (site, system) = site().await;
+    site.setup.fake.tmux().kit.waits(0);
+    look::once(site.state()).await.unwrap();
+    for (minutes, state) in [(6, "waits"), (4, "done")] {
+        let id = declares(&site, None).await;
+        // As if the system had asked so long before, and nothing newer had come since.
+        let later = "UPDATE emergencies SET created_at = created_at + make_interval(mins => $1)
+                     WHERE ended_at IS NULL";
+        let later = sqlx::query(later).bind(minutes).execute(site.pool());
+        assert_eq!(later.await.unwrap().rows_affected(), 1);
+        look::once(site.state()).await.unwrap();
+        let checked = known(&site, system).await;
+        assert_eq!(checked.facts.unwrap().sum(|one| one.waiting), Some(0));
+        let shown = anns(&site).await[0]["systems"][0]["state"].clone();
+        assert_eq!(shown, state, "{minutes} minutes");
+        assert_eq!(tells(&site, id, "/end").await, StatusCode::NO_CONTENT);
+    }
+    site.finish().await;
+}
+
+/// Somebody has started it, perhaps to help.
+#[tokio::test]
+async fn one_that_was_started_since_is_tried_again_at_once() {
+    let (site, system) = site().await;
+    site.setup.fake.tmux().kit.prepare_failed = Some("no_network");
+    declares(&site, None).await;
+    begins(&site).await;
+    door::once(site.state()).await.unwrap();
+    let ended = common::snapshots::to_the_end(&site, system).await;
+    assert_eq!(ended.0, "failed");
+    door::once(site.state()).await.unwrap();
+    assert_eq!(tries(&site, system).await, 1);
+    starts_again(&site, system).await;
+    door::once(site.state()).await.unwrap();
+    assert_eq!(tries(&site, system).await, 2);
+    site.finish().await;
+}
+
+/// What has just failed is not run again at once, whatever it was run for.
+#[tokio::test]
+async fn after_a_start_that_failed_it_waits_as_long() {
+    let (site, system) = site().await;
+    at_start(&site, true).await;
+    declares(&site, None).await;
+    starts_again(&site, system).await;
+    plays(&site, &[&[Stage::Ended("failed", None)]]);
+    door::once(site.state()).await.unwrap();
+    let ended = common::snapshots::to_the_end(&site, system).await;
+    assert_eq!(ended.0, "failed");
+    begins(&site).await;
+    door::once(site.state()).await.unwrap();
+    assert_eq!(site.state().hub.shut(system), EMERGENCY);
+    assert_eq!(tries(&site, system).await, 0);
+    let ago = "UPDATE jobs SET finished_at = clock_timestamp() - interval '10 minutes'";
+    let on = "UPDATE machines SET power_since = now() - interval '1 day'";
+    // An admin need not wait for that.
+    let path = format!("/api/admin/systems/{}/update", system.0);
+    let body = Some(json!({ "even_if_in_use": true }));
+    let reply = site.admin.send(Method::POST, &path, body).await;
+    assert_eq!(reply.status, StatusCode::ACCEPTED, "{}", reply.text());
+    run(&site, "DELETE FROM jobs WHERE state = 'waiting'").await;
+    run(&site, ago).await;
+    run(&site, on).await;
+    door::once(site.state()).await.unwrap();
+    assert_eq!(tries(&site, system).await, 1);
+    site.finish().await;
+}
+
+#[tokio::test]
+async fn after_first_updates_that_failed_it_waits_as_long() {
+    let (site, system) = site().await;
+    declares(&site, None).await;
+    begins(&site).await;
+    plays(&site, &[&[Stage::Ended("failed", None)]]);
+    common::rebuild::asks(&site, system).await;
+    let ended = common::snapshots::to_the_end(&site, system).await;
+    assert_eq!(ended, done());
+    assert_eq!(known(&site, system).await.failure, Some(Failure::Failed));
+    door::once(site.state()).await.unwrap();
+    assert_eq!(site.state().hub.shut(system), EMERGENCY);
+    assert_eq!(tries(&site, system).await, 0);
+    run(
+        &site,
+        "UPDATE system_updates SET failed_at = failed_at - interval '10 minutes'",
+    )
+    .await;
+    run(
+        &site,
+        "UPDATE jobs SET created_at = created_at - interval '20 minutes'",
+    )
+    .await;
+    run(
+        &site,
+        "UPDATE machines SET power_since = now() - interval '1 day'",
+    )
+    .await;
+    door::once(site.state()).await.unwrap();
+    assert_eq!(tries(&site, system).await, 1);
+    site.finish().await;
+}
+
+/// The five minutes of a start do not count for it, so it is not begun as one.
+#[tokio::test]
+async fn a_start_in_an_emergency_has_one_update() {
+    let (site, system) = site().await;
+    at_start(&site, true).await;
+    declares(&site, None).await;
+    begins(&site).await;
+    starts_again(&site, system).await;
+    plays(&site, &[&[Stage::Ended("failed", None)]]);
+    let doors = Doors::of(&site);
+    let worker = site.worker();
+    let (state, _) = until_tried(&site, system, 1).await;
+    assert_eq!(state, "failed");
+    worker.stop().await;
+    drop(doors);
+    run(
+        &site,
+        "UPDATE machines SET power_since = now() - interval '1 day'",
+    )
+    .await;
+    door::once(site.state()).await.unwrap();
+    let all = "SELECT count(*) FROM jobs WHERE kind = 'update'";
+    let all = sqlx::query_scalar::<_, i64>(all).fetch_one(site.pool());
+    assert_eq!(all.await.unwrap(), 1);
+    assert_eq!(site.state().hub.shut(system), EMERGENCY);
     site.finish().await;
 }
 

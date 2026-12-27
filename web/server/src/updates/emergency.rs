@@ -10,12 +10,14 @@ use std::collections::HashMap;
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, TimeDelta, Utc};
+use serde_json::json;
 use sqlx::{PgExecutor, PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
 use super::facts::Facts;
 use super::{due, Why};
-use crate::activity::Actor;
+use crate::activity::{self, Actor, Entry, Outcome, Target};
+use crate::reconcile;
 use crate::systems::SystemId;
 use crate::AppState;
 
@@ -102,7 +104,8 @@ struct Locked {
     system: SystemId,
     owner: Uuid,
     platform: Uuid,
-    /// How often it was tried since the first of them began, and when that ended last.
+    /// How often it was tried since the first of them began, and when that ended last. What
+    /// has failed at a start is no try, but not repeated at once either.
     tries: i64,
     tried_at: Option<DateTime<Utc>>,
     /// Since when its machine is on.
@@ -137,9 +140,19 @@ pub(super) async fn begin(state: &AppState, connected: &[SystemId]) -> Result<()
                GROUP BY system_id) e
              JOIN systems s ON s.id = e.system_id JOIN machines m ON m.system_id = s.id
              CROSS JOIN LATERAL (
-                 SELECT count(*) AS tries, max(j.finished_at) AS tried_at FROM jobs j
-                 WHERE j.system_id = s.id AND j.kind = 'update' AND j.created_at >= e.starts_at
-                     AND j.data -> 'why' ->> 'of' = 'emergency') t
+                 SELECT count(*) FILTER (WHERE is_try) AS tries, max(ended_at) AS tried_at FROM (
+                     SELECT j.finished_at AS ended_at, j.data -> 'why' ->> 'of' = 'emergency'
+                                AND j.created_at >= e.starts_at AS is_try,
+                            j.data -> 'why' ->> 'of' = 'start' AND j.state = 'failed' AS is_start
+                     FROM jobs j WHERE j.system_id = s.id AND j.kind = 'update'
+                     UNION ALL
+                     -- The first updates are a part of the job that makes the system.
+                     SELECT u.failed_at, false, true FROM system_updates u
+                     WHERE u.system_id = s.id AND EXISTS (
+                         SELECT FROM jobs j WHERE j.system_id = s.id
+                             AND j.kind IN ('create', 'rebuild') AND j.data ? 'why'
+                             AND u.failed_at BETWEEN j.created_at AND j.finished_at)) j
+                 WHERE is_try OR is_start) t
          WHERE NOT EXISTS (SELECT FROM jobs j WHERE j.system_id = s.id AND j.state = 'waiting')
          ORDER BY t.tries, random()",
     )
@@ -161,18 +174,40 @@ pub(super) async fn begin(state: &AppState, connected: &[SystemId]) -> Result<()
 }
 
 /// One that is done in each system that it concerns is over. While one of them was only let
-/// in, an admin has to say so.
+/// in, or one is being made or gets another disk, it goes on.
 pub(super) async fn end_those_done(db: &PgPool) -> Result<()> {
-    sqlx::query(
+    let context = "cannot end emergencies";
+    let mut tx = db.begin().await.context(context)?;
+    let ended: Vec<(Uuid, String)> = sqlx::query_as(
         "UPDATE emergencies e SET ended_at = clock_timestamp()
          WHERE ended_at IS NULL AND starts_at <= clock_timestamp()
              AND NOT EXISTS (SELECT FROM open_emergencies o
-                             WHERE o.emergency_id = e.id AND o.done_at IS NULL)",
+                             WHERE o.emergency_id = e.id AND o.done_at IS NULL)
+         RETURNING id, reason",
     )
-    .execute(db)
+    .fetch_all(&mut *tx)
     .await
-    .context("cannot end emergencies")?;
-    Ok(())
+    .context(context)?;
+    for (id, reason) in ended {
+        let entry = Entry {
+            actor: reconcile::service(),
+            action: "end_emergency",
+            target: Some(target(id, &reason)),
+            result: Outcome::Ok,
+            detail: json!({ "by_itself": true }),
+        };
+        activity::record(&mut tx, entry).await?;
+    }
+    tx.commit().await.context(context)
+}
+
+/// For the activity log.
+pub fn target(id: Uuid, reason: &str) -> Target {
+    Target {
+        kind: "emergency",
+        id: Some(id),
+        label: reason.chars().take(80).collect(),
+    }
 }
 
 /// For everybody if `systems` is none. The caller has seen that all of these exist.

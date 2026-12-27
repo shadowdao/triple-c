@@ -431,3 +431,72 @@ async fn one_that_is_stopped_while_people_wait_begins_anew() {
     assert_eq!(notes(&site, system).await, (true, false, false));
     site.finish().await;
 }
+
+/// Before its new machine counts as the system's, or people would be in for a moment.
+#[tokio::test]
+async fn a_rebuilt_system_is_never_open_before_its_updates() {
+    let (site, system) = on().await;
+    common::rebuild::asks(&site, system).await;
+    site.setup.fake.tmux().kit.prepare_takes = 1_000_000;
+    let worker = site.worker();
+    until_waits_for(&site, system, "prepare", "the download").await;
+    // Nothing compares the doors here.
+    until(|| site.state().hub.is_connected(system)).await;
+    assert_eq!(site.state().hub.shut(system), START);
+    worker.stop().await;
+    site.finish().await;
+}
+
+/// So many of a platform are looked at together. The others wait, and are let in in time.
+#[tokio::test]
+async fn at_most_five_of_a_platform_start_with_their_updates_together() {
+    let (site, system) = on().await;
+    starts_again(&site, system).await;
+    let begun = |count: i32| {
+        let others = "WITH others AS (
+                INSERT INTO systems (id, owner_id, name)
+                    SELECT gen_random_uuid(), s.owner_id, 'x' || n
+                    FROM systems s, generate_series(1, $1) n WHERE s.id = $2 RETURNING id
+            ), theirs AS (
+                INSERT INTO machines (system_id, platform_id, cores, memory_mib, data_gib, image,
+                                      data_ready, wanted)
+                    SELECT o.id, m.platform_id, 1, 1024, 10, 'x', true, 'running'
+                    FROM others o, machines m WHERE m.system_id = $2 RETURNING system_id
+            ) INSERT INTO jobs (id, system_id, kind, step, data, system_label, actor_label)
+              SELECT gen_random_uuid(), system_id, 'update', 'look',
+                     '{\"why\": {\"of\": \"start\"}}', 'x', 'x' FROM theirs";
+        let others = sqlx::query(others).bind(count).bind(system);
+        others.execute(site.pool())
+    };
+    begun(5).await.unwrap();
+    door::once(site.state()).await.unwrap();
+    assert_eq!(updates_of(&site, system).await, []);
+    assert_eq!(site.state().hub.shut(system), START);
+    let over = "UPDATE jobs SET state = 'done', finished_at = now() WHERE id =
+                (SELECT id FROM jobs WHERE state = 'waiting' LIMIT 1)";
+    run(&site, over).await;
+    door::once(site.state()).await.unwrap();
+    assert_eq!(updates_of(&site, system).await.len(), 1);
+    site.finish().await;
+}
+
+/// Its door is decided on before anybody else may move it.
+#[tokio::test]
+async fn a_start_is_never_open_right_after_it_has_connected() {
+    let (site, system) = on().await;
+    assert_eq!(does(&site, Does::Stop, system).await, done());
+    let mut hold = site.pool().begin().await.unwrap();
+    let holder = common::process_id(&mut hold).await;
+    let lock = sqlx::query("LOCK TABLE update_windows IN ACCESS EXCLUSIVE MODE");
+    lock.execute(&mut *hold).await.unwrap();
+    asks(&site, Does::Start, system).await;
+    let worker = site.worker();
+    // It is asked whether systems wait at a start.
+    common::wait_for_blocked(site.pool(), holder, 1).await;
+    door::once(site.state()).await.unwrap();
+    assert_eq!(site.state().hub.shut(system), Some(Shut::Unknown));
+    hold.commit().await.unwrap();
+    until_shut(&site, system, START).await;
+    worker.stop().await;
+    site.finish().await;
+}

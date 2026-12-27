@@ -170,6 +170,7 @@ fn sums(systems: &[Value]) -> Value {
         "all": systems.len(),
         "up_to_date": count(|one| one["is_up_to_date"] == true),
         "waiting": count(|one| one["waiting"].as_u64() > Some(0)),
+        "held_up": count(|one| one["is_held_up"] == true),
         "needs_restart": count(|one| one["needs_restart"] == true),
         "needs_rebuild": count(|one| one["is_image_old"] == true || one["is_template_old"] == true),
         "not_known": count(|one| one["is_up_to_date"].is_null()),

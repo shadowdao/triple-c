@@ -38,12 +38,20 @@ CREATE TABLE emergency_systems (
 );
 CREATE INDEX emergency_systems_of_system ON emergency_systems (system_id);
 
--- Whom an emergency that goes on concerns, and what is so of it there.
+-- Whom an emergency that goes on concerns, and what is so of it there. A system that is about
+-- to have another disk is not done, whatever was so of the old one: `done_at` is null then.
+-- Until it has the new one, nothing more is to do in the old one, and people may use that.
 CREATE VIEW open_emergencies AS
-    SELECT e.id AS emergency_id, s.id AS system_id, e.created_at, e.starts_at,
-           x.done_at, x.let_in_at, x.done_at IS NULL AND x.let_in_at IS NULL AS is_to_do
+    SELECT e.id AS emergency_id, s.id AS system_id, e.created_at, e.starts_at, x.let_in_at,
+           CASE WHEN NOT (b.is_being_made OR m.restore_unfinished) THEN x.done_at END AS done_at,
+           (x.done_at IS NULL OR m.restore_unfinished) AND x.let_in_at IS NULL AS is_to_do,
+           b.is_being_made
     FROM emergencies e CROSS JOIN systems s
         JOIN machines m ON m.system_id = s.id JOIN users o ON o.id = s.owner_id
         LEFT JOIN emergency_systems x ON x.emergency_id = e.id AND x.system_id = s.id
-    WHERE e.ended_at IS NULL AND (e.for_all OR x.system_id IS NOT NULL)
-        AND m.data_ready AND m.failure IS NULL AND NOT o.blocked;
+        CROSS JOIN LATERAL (SELECT EXISTS (
+            SELECT FROM jobs j WHERE j.system_id = s.id AND j.state = 'waiting'
+                AND (j.kind IN ('create', 'rebuild') AND NOT j.for_good
+                     OR j.kind = 'restore' AND NOT j.data ? 'went_back')) AS is_being_made) b
+    WHERE e.ended_at IS NULL AND (e.for_all OR x.system_id IS NOT NULL) AND NOT o.blocked
+        AND (b.is_being_made OR m.data_ready AND m.failure IS NULL);

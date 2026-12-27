@@ -111,7 +111,12 @@ async fn describe(
             "step": step.filter(|step| !step.is_empty()),
             // The state does not say it of a snapshot that is taken or deleted.
             "doing": job.map(|job| {
-                json!({ "kind": job.kind, "since": job.created_at.to_rfc3339() })
+                let mut doing = json!({ "kind": job.kind, "since": job.created_at.to_rfc3339() });
+                // Its machine is there, and it can be deleted.
+                if update::comes_before_set_up(job) {
+                    doing["first_updates"] = update::progress(job);
+                }
+                doing
             }),
             // Going back was cut off: it can only do that again, or be deleted.
             "is_between": machine.is_some_and(|machine| machine.restore_unfinished),
@@ -806,6 +811,11 @@ pub async fn stop_any(
 enum IfUpdating {
     /// Its owner waits: it ends by itself, at the latest after some hours.
     Refuse,
+    /// The same, but its first updates do not keep an owner who `knows` of them from
+    /// deleting it.
+    RefuseUnlessFirst {
+        knows: bool,
+    },
     /// An admin is told that they need not wait, and what that may break.
     Warn,
     Interrupt,
@@ -836,7 +846,7 @@ async fn stop_system(
     if if_updating == IfUpdating::Warn {
         update::may_break(&mut tx, system.id).await?;
     }
-    let even_if_updating = if_updating != IfUpdating::Refuse;
+    let even_if_updating = matches!(if_updating, IfUpdating::Warn | IfUpdating::Interrupt);
     request_stop(&mut tx, &system, user.into(), json!({}), even_if_updating).await?;
     let wake = state.wake_jobs.clone();
     commit_then(tx, move || wake.notify_one())
@@ -850,6 +860,16 @@ async fn stop_system(
 #[serde(deny_unknown_fields)]
 pub struct Named {
     name: String,
+}
+
+/// As [`Named`], and whether an update that goes on is ended. For the owner that is so only
+/// of the first updates of a new or rebuilt system.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NamedToDelete {
+    name: String,
+    #[serde(default)]
+    even_if_updating: bool,
 }
 
 pub(super) fn check_name(named: &Named, system: &System) -> Result<(), ApiError> {
@@ -866,22 +886,16 @@ pub async fn delete(
     State(state): State<AppState>,
     user: CurrentUser,
     Id(id): Id,
-    ApiJson(named): ApiJson<Named>,
+    ApiJson(said): ApiJson<NamedToDelete>,
 ) -> Result<StatusCode, ApiError> {
     let begin = state.pool.begin().await;
     let mut tx = begin.context("cannot delete a system")?;
     let user = authorize_change(&mut tx, &user, Access::SignedIn, None).await?;
     let system = systems::find(&mut *tx, &user, SystemId(id)).await?;
-    delete_system(&state, tx, user, system, named, IfUpdating::Refuse).await
-}
-
-/// As [`Named`], and as [`Interrupts`].
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct NamedByAdmin {
-    name: String,
-    #[serde(default)]
-    even_if_updating: bool,
+    let knows = said.even_if_updating;
+    let named = Named { name: said.name };
+    let if_updating = IfUpdating::RefuseUnlessFirst { knows };
+    delete_system(&state, tx, user, system, named, if_updating).await
 }
 
 /// As [`delete`], for an admin and anybody's system.
@@ -889,7 +903,7 @@ pub async fn delete_any(
     State(state): State<AppState>,
     admin: CurrentUser,
     Id(id): Id,
-    ApiJson(said): ApiJson<NamedByAdmin>,
+    ApiJson(said): ApiJson<NamedToDelete>,
 ) -> Result<StatusCode, ApiError> {
     let begin = state.pool.begin().await;
     let mut tx = begin.context("cannot delete a system")?;
@@ -918,9 +932,16 @@ async fn delete_system(
     if if_updating == IfUpdating::Warn {
         update::may_break(&mut tx, system.id).await?;
     }
-    let wait = match if_updating {
-        IfUpdating::Refuse => None,
-        _ => update::interrupt(&mut tx, system.id, "the system is deleted").await?,
+    let is_waited_for = match if_updating {
+        IfUpdating::Refuse => true,
+        IfUpdating::RefuseUnlessFirst { knows } => {
+            !update::first_goes_on(&mut tx, system.id, knows).await?
+        }
+        IfUpdating::Warn | IfUpdating::Interrupt => false,
+    };
+    let wait = match is_waited_for {
+        true => None,
+        false => update::interrupt(&mut tx, system.id, "the system is deleted").await?,
     };
     let job = jobs::enqueue(&mut tx, system.id, kind, json!({}), actor.clone()).await?;
     let mut detail = json!({ "revoked": revoked });
@@ -1034,6 +1055,8 @@ pub async fn list_all(State(state): State<AppState>) -> Result<Json<Value>, ApiE
             "name": system.name.clone(),
             "owner": { "id": system.owner_id, "label": system.owner_label() },
             "state": does.as_str(),
+            // Before the set-up of one that is new or was rebuilt.
+            "first_updates": jobs.get(&id).is_some_and(update::comes_before_set_up),
             "size": machine.map(size),
             "platform": machine.map(|machine| &machine.platform_name),
             "vmid": machine.and_then(|machine| machine.vmid).map(|vmid| vmid.get()),

@@ -173,7 +173,7 @@ async fn an_admin_deletes_a_system_in_the_middle_of_an_update() {
     let ann = site.setup.ann().await;
     let path = format!("/api/systems/{}", system.0);
     let hers = ann.send(Method::DELETE, &path, Some(body.clone())).await;
-    assert_eq!(hers.status, StatusCode::BAD_REQUEST);
+    assert_eq!(hers.status, StatusCode::CONFLICT);
     assert!(is_waiting(&site, system).await);
     let reply = admin_asks(&site, Method::DELETE, system, Some(body)).await;
     assert_eq!(reply.status, StatusCode::ACCEPTED, "{}", reply.text());
@@ -402,4 +402,111 @@ async fn ends_well_after(site: Site, system: SystemId, worker: Worker) {
     worker.stop().await;
     assert!(site.proxmox.is_running(FIRST));
     site.finish().await;
+}
+
+/// How Ann's only system got to its first updates.
+#[derive(Debug, Clone, Copy)]
+enum New {
+    Made,
+    Rebuilt,
+}
+
+const NEW: [New; 2] = [New::Made, New::Rebuilt];
+
+/// It installs its first updates, before its owner's repositories and script.
+async fn first_updates(how: New, waits_for: (&str, &str)) -> (Site, SystemId, Worker) {
+    let mut site = Site::with(|_| {}, |_| {}).await;
+    site.setup.state.update_timing = common::updates::quick();
+    common::updates::window_in(&site, chrono::TimeDelta::hours(12)).await;
+    let system = match how {
+        New::Made => {
+            common::updates::at_start(&site, true).await;
+            site.create("box").await
+        }
+        New::Rebuilt => {
+            let system = site.created("box").await;
+            until(|| site.state().hub.is_connected(system)).await;
+            common::updates::at_start(&site, true).await;
+            let reply = common::rebuild::ask(&site, system).await;
+            assert_eq!(reply.status, StatusCode::ACCEPTED, "{}", reply.text());
+            system
+        }
+    };
+    {
+        let kit = &mut site.setup.fake.tmux().kit;
+        kit.waits(1);
+        if waits_for.0 == "prepare" {
+            kit.prepare_takes = 1_000_000;
+        }
+    }
+    plays(&site, &[INSTALLING]);
+    let worker = site.worker();
+    until_waits_for(&site, system, waits_for.0, waits_for.1).await;
+    (site, system, worker)
+}
+
+const FIRST_INSTALLS: (&str, &str) = ("wait", "the installation");
+const FIRST_DOWNLOADS: (&str, &str) = ("prepare", "the download");
+
+#[tokio::test]
+async fn a_new_or_rebuilt_system_is_deleted_during_its_first_updates() {
+    for how in NEW {
+        for at in [FIRST_DOWNLOADS, FIRST_INSTALLS] {
+            let (site, system, worker) = first_updates(how, at).await;
+            let ann = site.setup.ann().await;
+            let path = format!("/api/systems/{}", system.0);
+            let shown = ann.get(&path).await.json();
+            let first = &shown["doing"]["first_updates"];
+            assert!(first["step"].is_string(), "{how:?}: {shown}");
+            let all = site.admin.get("/api/admin/systems").await.json();
+            assert_eq!(all[0]["first_updates"], true, "{how:?}");
+            let delete = async |body| ann.send(Method::DELETE, &path, Some(body)).await;
+            let refused = delete(json!({ "name": "box" })).await;
+            assert_eq!(refused.status, StatusCode::CONFLICT);
+            let text = refused.text();
+            assert!(text.contains("its first updates"), "{text}");
+            assert!(text.contains("even_if_updating"), "{text}");
+            assert!(is_waiting(&site, system).await);
+            let reply = delete(json!({ "name": "box", "even_if_updating": true })).await;
+            assert_eq!(reply.status, StatusCode::ACCEPTED, "{}", reply.text());
+            assert_eq!(ended(site.pool(), system).await, done());
+            worker.stop().await;
+            assert_deleted(&site, system, &format!("{how:?} {at:?}")).await;
+            for table in ["system_updates", "leftovers", "credentials"] {
+                let count = format!("SELECT count(*) FROM {table}");
+                let count = sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(count));
+                assert_eq!(count.fetch_one(site.pool()).await.unwrap(), 0, "{table}");
+            }
+            site.finish().await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_admin_stops_a_new_or_rebuilt_system_during_its_first_updates() {
+    for how in NEW {
+        let (site, system, worker) = first_updates(how, FIRST_INSTALLS).await;
+        // Its owner waits, as with any update.
+        let path = format!("/api/systems/{}/stop", system.0);
+        let hers = site.setup.ann().await.send(Method::POST, &path, None).await;
+        assert_eq!(hers.status, StatusCode::CONFLICT);
+        assert!(hers.text().contains("its first updates"), "{}", hers.text());
+        let refused = admin_asks(&site, Method::POST, system, None).await;
+        assert_eq!(refused.status, StatusCode::CONFLICT);
+        let text = refused.text();
+        assert!(text.contains("may not start again"), "{text}");
+        let body = json!({ "even_if_updating": true });
+        let reply = admin_asks(&site, Method::POST, system, Some(body)).await;
+        assert_eq!(reply.status, StatusCode::ACCEPTED, "{}", reply.text());
+        assert_eq!(ended(site.pool(), system).await, done());
+        worker.stop().await;
+        assert!(!site.proxmox.is_running(FIRST));
+        assert_eq!(known(&site, system).await.failure, Some(Failure::Stopped));
+        // It is the owner's as any other that was stopped.
+        assert_eq!(does(&site, Does::Start, system).await, done());
+        assert_eq!(does(&site, Does::Stop, system).await, done());
+        assert_eq!(does(&site, Does::Delete, system).await, done());
+        assert_deleted(&site, system, "it was stopped").await;
+        site.finish().await;
+    }
 }

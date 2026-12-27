@@ -254,8 +254,9 @@ const MAY_BREAK: &str = "If it is not waited for, what is being installed is cut
                          files. With \"even_if_updating\" it is done all the same";
 
 /// For a stop or a deletion that does not wait. Ends the update of this system if there is
-/// one, and gives how long to wait before anything else is done, since a call to Proxmox may
-/// still come through. `None` if there is none. The caller has locked the system.
+/// one, also one before its set-up, and gives how long to wait before anything else is done,
+/// since a call to Proxmox may still come through. `None` if there is none. The caller has
+/// locked the system.
 pub(crate) async fn interrupt(
     tx: &mut Transaction<'_, Postgres>,
     system: SystemId,
@@ -277,17 +278,40 @@ pub(crate) async fn interrupt(
 }
 
 /// Refuses once the terminals are ended for an update, and says what would come of it.
-/// Before that nothing can break.
+/// Before that nothing can break, but whoever makes the system may still be waiting for it.
 pub(crate) async fn may_break(
     tx: &mut Transaction<'_, Postgres>,
     system: SystemId,
 ) -> Result<(), ApiError> {
     let job = jobs::unfinished(&mut **tx, system).await?;
-    if !job.is_some_and(|job| job.kind == JobKind::Update && is_in_the_way(&job)) {
+    let is_so =
+        |job: &Job| job.kind == JobKind::Update && is_in_the_way(job) || comes_before_set_up(job);
+    if !job.as_ref().is_some_and(is_so) {
         return Ok(());
     }
     let what = jobs::in_the_way(tx, system).await?;
     Err(ApiError::Conflict(format!("{what}. {MAY_BREAK}")))
+}
+
+/// Whether the system gets its first updates. If so, its owner may delete it if they know
+/// that, and are told so otherwise: they could do so if there were no first updates. The caller
+/// has locked the system.
+pub(crate) async fn first_goes_on(
+    tx: &mut Transaction<'_, Postgres>,
+    system: SystemId,
+    knows: bool,
+) -> Result<bool, ApiError> {
+    let job = jobs::unfinished(&mut **tx, system).await?;
+    if !job.is_some_and(|job| comes_before_set_up(&job)) {
+        return Ok(false);
+    }
+    if knows {
+        return Ok(true);
+    }
+    let what = jobs::in_the_way(tx, system).await?;
+    Err(ApiError::Conflict(format!(
+        "{what}. With \"even_if_updating\" it is deleted all the same"
+    )))
 }
 
 impl MachineWork {

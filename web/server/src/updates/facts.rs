@@ -300,6 +300,14 @@ impl Facts {
         let is_all = self.is_up_to_date(now) == Some(true) && self.prepare_failed.is_none();
         (is_all && is_free).then(|| self.lists_at()).flatten()
     }
+
+    /// Whether nothing can be installed only because somebody holds something, which others
+    /// may need: nobody but them can change that.
+    pub fn is_held_up(&self, now: DateTime<Utc>) -> bool {
+        let has_some = |of: fn(&Packages) -> Option<u32>| self.sum(of) > Some(0);
+        let is_so = has_some(|place| place.held) && has_some(|place| place.kept_back);
+        is_so && self.is_up_to_date(now) == Some(true)
+    }
 }
 
 /// Reads the one line that the kit has printed.

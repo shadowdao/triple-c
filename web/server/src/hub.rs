@@ -579,11 +579,12 @@ impl Hub {
         found.and_then(|one| one.door.shut)
     }
 
-    /// The doors of all connections that count.
+    /// The doors of all connections that count. Of one that has just come, whoever has
+    /// registered it decides first: only they know whether it is a new start.
     pub fn doors(&self) -> Vec<SeenDoor> {
         let connections = self.lock();
         let active = connections.live.iter();
-        let active = active.filter(|one| one.caller.state == State::Active);
+        let active = active.filter(|one| one.counts());
         active.map(Connection::seen).collect()
     }
 

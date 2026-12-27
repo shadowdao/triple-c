@@ -2045,6 +2045,7 @@ off before anybody gets in*. It is off until somebody ticks it, also after an up
   says that the system is not up to date. All is downloaded again each hour then, so that the next update is short. **Once
   installing has begun, it is finished first**, however long that takes.
 - A new or rebuilt system is updated before its repositories are cloned and its script runs. If that fails, it is ready all the same.
+  Its owner need not wait to delete it: the page asks first, and with `tcw` it takes `"even_if_updating": true` next to the name.
 - Switched off and on within a minute, outside this service, it is not noticed that it was off.
 
 ### Emergencies
@@ -2057,10 +2058,14 @@ or for some, and in how many minutes it begins, from 5 to 1440. **Nothing else e
 - **Then nobody gets into these systems before they are updated, and all terminals end, whoever works.** Up to 8 systems of a platform are
   updated at once, and people get into each one as soon as it is done.
 - One that is off is not started. It is updated when somebody starts it, before anybody gets in, however long that takes.
-- **One that fails or does not answer stays closed**, and is tried again after 10 minutes, and then each hour. The page for admins
-  says why. *Let people in* there opens a single system as it is, for this emergency only, and is in the activity log.
+- **One that fails or does not answer stays closed**, and is tried again after 10 minutes, and then each hour, also if it has just
+  failed at a start. Whoever starts it anew or presses *Update now* need not wait for that. The page for admins says why. *Let people in* there opens a single system as it is, for this emergency only, and is in the activity log.
+- **One where somebody has set that some packages stay as they are** (`apt-mark hold`), while others are kept back, is not done:
+  they may be waiting for each other. Nothing fails then, so its page and the page for admins say that this is the reason. Let people
+  in, so that whoever has set it can undo it.
 - It ends by itself once every system has asked Ubuntu for updates since it was declared, or up to 5 minutes before, and has
-  installed all. Or an admin ends it, and then all are open again. What is being installed is finished first.
+  installed all. While a system that it concerns is being made, rebuilt or taken back to a snapshot, it goes on, and what was done
+  before does not count for the new disk. That it has ended is in the activity log. Or an admin ends it, and then all are open again. What is being installed is finished first.
 - Systems that were made or rebuilt meanwhile are concerned too, if it is for all. Those of blocked people, and those that somebody
   enrolled by hand, are not.
 
@@ -2083,7 +2088,8 @@ help either, it is switched off and stays off: its owner can start it again, or 
 is no longer in Proxmox, the update ends at once, and the system can be deleted.
 
 An admin need not wait. *Stop* and *Delete* under **Admin > All systems** ask first and then go through, and so does
-[blocking its owner](#block-a-user), **which asks nothing**. What is being installed is cut off then. Mostly the system repairs
+[blocking its owner](#block-a-user), **which asks nothing**. That is also so of the first updates of a new or rebuilt system; its
+repositories are not cloned then and its script does not run, until its owner starts that again. What is being installed is cut off then. Mostly the system repairs
 itself when it starts. If it does not start, only a rebuild helps, which keeps its files. With `tcw`, a stop says that you
 know:
 

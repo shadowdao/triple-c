@@ -12,15 +12,19 @@ use axum::Json;
 use chrono::{DateTime, TimeDelta, Utc};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use sqlx::types::Json as Stored;
 use uuid::Uuid;
 
 use super::extract::{ApiJson, Id};
-use crate::activity::{self, Entry, Outcome, Target};
+use crate::activity::{self, Entry, Outcome};
 use crate::auth::{authorize_change, Access, CurrentUser};
 use crate::error::ApiError;
 use crate::jobs::{self, JobKind};
+use crate::machines::update;
 use crate::systems::{self, SystemId};
-use crate::updates::{emergency, Failure};
+use crate::updates::emergency::{self, target};
+use crate::updates::facts::Facts;
+use crate::updates::Failure;
 use crate::users;
 use crate::AppState;
 
@@ -56,16 +60,21 @@ struct Concerned {
     email: Option<String>,
     display_name: Option<String>,
     is_off: bool,
+    /// It has no disk yet, or gets another one.
+    is_being_made: bool,
     done_at: Option<DateTime<Utc>>,
     let_in_at: Option<DateTime<Utc>>,
     /// Of its last update, since this was declared.
     failure: Option<Failure>,
+    facts: Option<Stored<Facts>>,
 }
 
 impl Concerned {
     fn state(&self, state: &AppState, has_begun: bool, is_updating: bool) -> &'static str {
         if self.done_at.is_some() {
             "done"
+        } else if self.is_being_made {
+            "being_made"
         } else if is_updating {
             "updating"
         } else if self.let_in_at.is_some() {
@@ -104,6 +113,7 @@ async fn open(
         "SELECT e.emergency_id AS emergency, s.id AS system, s.name, s.owner_id,
                 o.subject, o.email, o.display_name,
                 m.power IS NOT DISTINCT FROM 'stopped' AS is_off, e.done_at, e.let_in_at,
+                e.is_being_made, u.facts,
                 CASE WHEN u.failed_at >= e.created_at THEN u.failure END AS failure
          FROM open_emergencies e JOIN systems s ON s.id = e.system_id
              JOIN machines m ON m.system_id = s.id JOIN users o ON o.id = s.owner_id
@@ -124,7 +134,8 @@ async fn open(
         let systems = of.remove(&one.id).unwrap_or_default();
         let systems = systems.into_iter().map(|system| {
             let job = jobs.get(&system.system);
-            let is_updating = job.is_some_and(|job| job.kind == JobKind::Update);
+            let is_updating = job
+                .is_some_and(|job| job.kind == JobKind::Update || update::comes_before_set_up(job));
             let now = system.state(state, one.has_begun, is_updating);
             (system, now)
         });
@@ -170,18 +181,22 @@ pub async fn list(State(state): State<AppState>) -> Result<Json<Value>, ApiError
             "ended_at": one.ended_at.map(|at| at.to_rfc3339()),
         })
     };
+    let now = Utc::now();
     let mut shown = Vec::new();
     for (one, systems) in open(&state, None).await? {
         let mut counts: HashMap<&str, u32> = HashMap::new();
-        let each = systems.into_iter().map(|(system, now)| {
-            *counts.entry(now).or_default() += 1;
+        let each = systems.into_iter().map(|(system, is)| {
+            *counts.entry(is).or_default() += 1;
             let owner = users::label(system.email, system.display_name, system.subject);
             json!({
                 "id": system.system.0,
                 "name": system.name,
                 "owner": { "id": system.owner_id, "label": owner },
-                "state": now,
+                "state": is,
                 "failure": system.failure.map(Failure::sentence),
+                // Then nothing fails, and it is not done all the same.
+                "is_held_up": !system.is_being_made
+                    && system.facts.is_some_and(|facts| facts.is_held_up(now)),
             })
         });
         let each: Vec<Value> = each.collect();
@@ -280,14 +295,6 @@ pub async fn declare(
     tx.commit().await.context(context)?;
     state.wake_doors.notify_one();
     Ok((StatusCode::CREATED, Json(json!({ "id": id }))))
-}
-
-fn target(id: Uuid, reason: &str) -> Target {
-    Target {
-        kind: "emergency",
-        id: Some(id),
-        label: reason.chars().take(80).collect(),
-    }
 }
 
 /// People get in again everywhere. What is being installed is finished first.

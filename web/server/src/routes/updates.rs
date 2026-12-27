@@ -91,8 +91,12 @@ pub(super) fn described(known: Option<&Known>, now: DateTime<Utc>) -> Value {
     let facts = known.and_then(|known| known.facts.as_deref());
     let sum = |of: fn(&Packages) -> Option<u32>| facts.and_then(|facts| facts.sum(of));
     let stayed = facts.and_then(|facts| facts.stayed);
+    let is_held_up = facts.is_some_and(|facts| facts.is_held_up(now));
+    let is_up_to_date = facts.and_then(|facts| facts.is_up_to_date(now));
     json!({
-        "is_up_to_date": facts.and_then(|facts| facts.is_up_to_date(now)),
+        "is_up_to_date": is_up_to_date.map(|is_so| is_so && !is_held_up),
+        // Nothing can be installed, and yet it has not all.
+        "is_held_up": is_held_up,
         "waiting": sum(|place| place.waiting),
         "security": sum(|place| place.security),
         "kept_back": sum(|place| place.kept_back),

@@ -326,7 +326,11 @@ async fn begin_starts(state: &AppState, connected: &[SystemId]) -> Result<()> {
         "SELECT s.id AS system, s.owner_id AS owner, m.platform_id AS platform
          FROM system_updates u JOIN systems s ON s.id = u.system_id
              JOIN machines m ON m.system_id = s.id
-         WHERE s.id = ANY($1) AND u.waits_since IS NOT NULL ORDER BY u.waits_since",
+         WHERE s.id = ANY($1) AND u.waits_since IS NOT NULL
+             -- An emergency begins its own update, and nobody is let in after five minutes.
+             AND NOT EXISTS (SELECT FROM open_emergencies e WHERE e.system_id = s.id
+                                 AND e.is_to_do AND e.starts_at <= clock_timestamp())
+         ORDER BY u.waits_since",
     )
     .bind(ids)
     .fetch_all(&state.pool)
