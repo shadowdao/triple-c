@@ -62,6 +62,12 @@ pub enum JobKind {
     /// Runs the owner's repositories and script again.
     #[sqlx(rename = "setup")]
     SetUp,
+    /// Takes a snapshot of the system.
+    Snapshot,
+    /// Goes back to one.
+    Restore,
+    #[sqlx(rename = "drop_snapshot")]
+    DropSnapshot,
 }
 
 impl JobKind {
@@ -74,7 +80,18 @@ impl JobKind {
             JobKind::Rebuild => "rebuild_finished",
             JobKind::Delete => "delete_finished",
             JobKind::SetUp => "set_up_finished",
+            JobKind::Snapshot => "snapshot_finished",
+            JobKind::Restore => "restore_finished",
+            JobKind::DropSnapshot => "drop_snapshot_finished",
         }
+    }
+
+    /// Whether it takes a snapshot, deletes one or goes back to one.
+    pub(crate) fn is_for_snapshot(self) -> bool {
+        matches!(
+            self,
+            JobKind::Snapshot | JobKind::Restore | JobKind::DropSnapshot
+        )
     }
 }
 
@@ -100,6 +117,8 @@ pub struct Job {
     /// this step did, if it did: that will be tried again.
     pub error: Option<String>,
     pub actor: Actor,
+    /// When it was asked for, by the database's clock.
+    pub created_at: DateTime<Utc>,
 }
 
 /// What a job can do, step by step.
@@ -247,11 +266,47 @@ pub async fn enqueue(
     .fetch_optional(&mut **tx)
     .await
     .context("cannot add a job")?;
-    id.ok_or_else(|| {
-        ApiError::Conflict(
-            "something else is being done with this system; wait until it is finished".into(),
-        )
+    match id {
+        Some(id) => Ok(id),
+        None => Err(ApiError::Conflict(in_the_way(tx, system).await?)),
+    }
+}
+
+/// Why nothing else can be done with this system now. What is done with a snapshot may wait
+/// for hours for a backup, so that is named, and since when.
+pub(crate) async fn in_the_way(
+    tx: &mut Transaction<'_, Postgres>,
+    system: SystemId,
+) -> Result<String, ApiError> {
+    let job = unfinished(&mut **tx, system).await?;
+    let what = job.as_ref().and_then(|job| match job.kind {
+        JobKind::Snapshot => Some("a snapshot of this system is being taken"),
+        JobKind::Restore => Some("this system is being taken back to a snapshot"),
+        JobKind::DropSnapshot => Some("a snapshot of this system is being deleted"),
+        _ => None,
+    });
+    Ok(match (what, job) {
+        (Some(what), Some(job)) => {
+            let since = job.created_at.format("%Y-%m-%d %H:%M UTC");
+            let waits = match waits_for_backup(tx, system).await? {
+                true => ", which waits for a backup of the machine",
+                false => "",
+            };
+            format!("{what} (since {since}){waits}; wait until that is finished")
+        }
+        _ => "something else is being done with this system; wait until it is finished".into(),
     })
+}
+
+async fn waits_for_backup(
+    tx: &mut Transaction<'_, Postgres>,
+    system: SystemId,
+) -> Result<bool, ApiError> {
+    let sql = "SELECT EXISTS (SELECT FROM machines
+                              WHERE system_id = $1 AND seen_lock ->> 'name' = 'backup')";
+    let waits = sqlx::query_scalar(sql).bind(system).fetch_one(&mut **tx);
+    let waits = waits.await;
+    Ok(waits.context("cannot look up what a machine is locked for")?)
 }
 
 /// Ends a job that somebody may be running, as if it had just finished. Whoever
@@ -400,6 +455,7 @@ struct Row {
     lease: Option<Uuid>,
     for_good: bool,
     state: String,
+    created_at: DateTime<Utc>,
     finished_at: Option<DateTime<Utc>>,
     actor_id: Option<Uuid>,
     actor_label: String,
@@ -432,6 +488,7 @@ impl Row {
                 address: self.address.and_then(|text| text.parse::<IpAddr>().ok()),
                 token_of: None,
             },
+            created_at: self.created_at,
         }
     }
 }
@@ -1206,10 +1263,14 @@ fn too_long(step: &str, last: Option<&str>) -> String {
 
 /// The activity entry at the end of a job.
 fn finished(job: &Job, label: &str, error: Option<&str>) -> Entry {
-    let (result, detail) = match job.phase {
+    let (result, mut detail) = match job.phase {
         Phase::Forward => (Outcome::Ok, json!({})),
         Phase::Back => (Outcome::Failed, json!({ "error": error })),
     };
+    if job.kind.is_for_snapshot() {
+        // Which one. What its owner calls it is not in the job.
+        detail["snapshot"] = job.data["snapshot"].clone();
+    }
     Entry {
         actor: job.actor.clone(),
         action: job.kind.finished(),

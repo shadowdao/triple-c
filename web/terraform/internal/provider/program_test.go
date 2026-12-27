@@ -4,8 +4,10 @@ import (
 	"archive/zip"
 	"bytes"
 	"encoding/base64"
+	"encoding/json"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -109,10 +111,15 @@ func TestAccTheFirstLimitsForEverybodyAreNotReplacedInSilence(t *testing.T) {
 	token := acceptanceToken(t)
 	p := newPage(t)
 	p.do("PUT", "/api/limits", fields{
-		"max_systems": 7, "max_cores": 8, "max_memory_mib": 9, "max_data_gib": 10, "sizes": nil,
+		"max_systems": 7, "max_cores": 8, "max_memory_mib": 9, "max_data_gib": 10, "max_snapshots": 4, "sizes": nil,
 	})
-	f := newFolder(t, fromFile+at(serviceURL)+limits(`default_limits" "it" {`, 3, ""), token)
-	if output := f.mustRun("plan", "-no-color", "-out", "first.plan"); !strings.Contains(output, "They are: max_systems 7, max_cores 8") {
+	f := newFolder(t, fromFile+at(serviceURL)+limits(`default_limits" "it" {`, 3, "max_snapshots = 3"), token)
+	if output := f.mustRun("plan", "-no-color", "-out", "first.plan"); !strings.Contains(output, "They are: max_systems 7, max_cores 8, max_memory_mib 9, max_data_gib 10, max_snapshots 4, sizes all") {
+		t.Error(output)
+	}
+	// The number stays without this, so it is not replaced.
+	without := newFolder(t, fromFile+at(serviceURL)+limits(`default_limits" "it" {`, 3, ""), token)
+	if output := without.mustRun("plan", "-no-color"); !strings.Contains(output, "max_data_gib 10, sizes all") {
 		t.Error(output)
 	}
 	// As the README says of a change after the plan.
@@ -120,6 +127,116 @@ func TestAccTheFirstLimitsForEverybodyAreNotReplacedInSilence(t *testing.T) {
 	if output := f.mustRun("apply", "-no-color", "first.plan"); !strings.Contains(output, "They are: max_systems 6, max_cores 5") {
 		t.Error(output)
 	}
+}
+
+// limitsOfAll are those of everybody, a group and a user, each with one more line.
+func limitsOfAll(address, user string, systems int, line string) string {
+	return fromFile + at(address) + limits(`default_limits" "it" {`, systems, line) +
+		limits("group_limits\" \"it\" {\n  group = \"snapshots\"", systems, line) +
+		limits(fmt.Sprintf("user_limits\" \"it\" {\n  user_id = %q", user), systems, line)
+}
+
+func TestAccHowManySnapshotsStaysAsItIsUnlessItIsSaid(t *testing.T) {
+	token := acceptanceToken(t)
+	p := newPage(t)
+	user := addUser("snapshots-"+random(), "{}", false)
+	paths := []string{"/api/limits", "/api/limits/groups?group=snapshots", "/api/users/" + user + "/limits"}
+	saved := func(want string) {
+		t.Helper()
+		if now := here("SELECT max_snapshots FROM limits WHERE user_id IS NULL OR user_id = '" + user +
+			"' UNION ALL SELECT max_snapshots FROM group_limits WHERE oidc_group = 'snapshots'"); now != want+"\n"+want+"\n"+want {
+			t.Errorf("it is %q", now)
+		}
+	}
+	var sent sync.Map
+	look := func(_ http.ResponseWriter, r *http.Request) bool {
+		if r.Method == http.MethodPut {
+			content, err := io.ReadAll(r.Body)
+			must(err)
+			r.Body = io.NopCloser(bytes.NewReader(content))
+			var body fields
+			must(json.Unmarshal(content, &body))
+			sent.Store(r.URL.RequestURI(), body["max_snapshots"])
+		}
+		return false
+	}
+	between.instead.Store(&look)
+	defer between.instead.Store(nil)
+	apply := func(f folder, want any) {
+		t.Helper()
+		sent.Clear()
+		f.mustRun("apply", "-no-color", "-auto-approve")
+		for _, path := range paths {
+			if number, isThere := sent.Load(path); !isThere || number != want {
+				t.Errorf("%s: sent %v, %t", path, number, isThere)
+			}
+		}
+		f.isDone()
+	}
+
+	// Which holds for the group and the user too, as long as they have no limits.
+	p.do("PUT", "/api/limits", fields{
+		"max_systems": 1, "max_cores": 1, "max_memory_mib": 1, "max_data_gib": 1, "max_snapshots": 3, "sizes": nil,
+	})
+	f := newFolder(t, limitsOfAll(between.url, user, 1, ""), token)
+	apply(f, nil)
+	saved("3")
+	for n, path := range paths {
+		theirs := fields{"max_systems": 1, "max_cores": 8, "max_memory_mib": 0, "max_data_gib": 100, "max_snapshots": 5, "sizes": nil}
+		if n == 1 {
+			theirs["name"] = nil
+		}
+		p.do("PUT", path, theirs)
+	}
+	f.isDone()
+	f.write(limitsOfAll(between.url, user, 2, ""))
+	apply(f, nil)
+	saved("5")
+
+	f.write(limitsOfAll(between.url, user, 2, "max_snapshots = 0"))
+	apply(f, 0.0)
+	saved("0")
+	for _, number := range []string{"11", "-1"} {
+		f.write(limitsOfAll(between.url, user, 2, "max_snapshots = "+number))
+		if output, err := f.run("plan", "-no-color"); err == nil || !strings.Contains(output, "It must be from 0 to 10") {
+			t.Error(number, err, output)
+		}
+	}
+	// Without it again, the number stays.
+	f.write(limitsOfAll(between.url, user, 2, ""))
+	f.isDone()
+
+	// The state as the provider before this attribute wrote it.
+	path := filepath.Join(f.path, "terraform.tfstate")
+	content, err := os.ReadFile(path)
+	must(err)
+	older := regexp.MustCompile(`\s*"max_snapshots": \d+,`).ReplaceAll(content, nil)
+	if strings.Count(string(content), `"max_snapshots"`) != 3 || strings.Contains(string(older), "max_snapshots") {
+		t.Fatal("the state looks otherwise now")
+	}
+	must(os.WriteFile(path, older, 0o600))
+	f.mustRun("plan", "-no-color", "-detailed-exitcode", "-refresh=false")
+	f.isDone()
+	f.mustRun("destroy", "-no-color", "-auto-approve")
+}
+
+func TestAccAServiceFromBeforeSnapshotsSaysWhichIsNeeded(t *testing.T) {
+	token := acceptanceToken(t)
+	between.isBeforeSnapshots.Store(true)
+	defer between.isBeforeSnapshots.Store(false)
+	user := addUser("before-"+random(), "{}", false)
+	f := newFolder(t, limitsOfAll(between.url, user, 1, ""), token)
+	f.mustRun("apply", "-no-color", "-auto-approve")
+	f.isDone()
+	f.write(limitsOfAll(between.url, user, 1, "max_snapshots = 1"))
+	output, err := f.run("apply", "-no-color", "-auto-approve")
+	if err == nil || strings.Count(output, "max_snapshots needs a service with migration 21") != 3 {
+		t.Error(err, output)
+	}
+	f.write(limitsOfAll(between.url, user, 2, ""))
+	f.mustRun("apply", "-no-color", "-auto-approve")
+	f.isDone()
+	f.mustRun("destroy", "-no-color", "-auto-approve")
 }
 
 func someTeams(address, prefix string, count int) string {

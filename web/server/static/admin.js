@@ -25,10 +25,11 @@ const STATES = new Map([
   ["stopping", "Stopping"],
   ["stopped", "Stopped"],
   ["rebuilding", "Being rebuilt"],
+  ["restoring", "Going back"],
   ["deleting", "Being deleted"],
   ["failed", "Cannot be used"],
 ]);
-const UNDER_WAY = new Set(["creating", "starting", "stopping", "rebuilding", "deleting"]);
+const UNDER_WAY = new Set(["creating", "starting", "stopping", "rebuilding", "restoring", "deleting"]);
 
 // What the API says of a platform besides its settings. All else is sent back
 // when it is changed, also what this page does not know: the service refuses
@@ -53,6 +54,7 @@ const NO_SETTINGS = new Set([
 const BLOCKED = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "169.254.0.0/16"];
 const IMAGE = "ghcr.io/shadowdao/triple-c-sandbox:latest";
 const MOST_SYSTEMS = 50;
+const MOST_SNAPSHOTS = 10;
 const LARGEST = 2 ** 31 - 1;
 
 const BYTE = "(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])";
@@ -72,6 +74,7 @@ const FIELDS = new Map([
   ["max_cores", "Processor cores"],
   ["max_memory_mib", "Memory in MiB"],
   ["max_data_gib", "Disks in GB"],
+  ["max_snapshots", "Snapshots for each system"],
   ["memory_mib", "Memory in MiB"],
   ["data_gib", "Disk in GB"],
 ]);
@@ -1106,13 +1109,14 @@ function deleteSize({ id, name }) {
 
 // Limits
 
-function limitsOf({ max_systems, max_cores, max_memory_mib, max_data_gib, sizes }) {
-  return { max_systems, max_cores, max_memory_mib, max_data_gib, sizes };
+function limitsOf({ max_systems, max_cores, max_memory_mib, max_data_gib, max_snapshots, sizes }) {
+  return { max_systems, max_cores, max_memory_mib, max_data_gib, max_snapshots, sizes };
 }
 
-function limitsInWords({ max_systems, max_cores, max_memory_mib, max_data_gib, sizes }, chosenInWords = ({ length }) => count(length, "size")) {
+function limitsInWords({ max_systems, max_cores, max_memory_mib, max_data_gib, max_snapshots, sizes }, chosenInWords = ({ length }) => count(length, "size")) {
   const chosen = sizes === null ? "all sizes" : sizes.length === 0 ? "no size" : chosenInWords(sizes);
-  return `${count(max_systems, "system")}, ${coresInWords(max_cores)}, ${gigabytes(max_memory_mib)} memory, ${max_data_gib} GB disks, ${chosen}.`;
+  const snapshots = max_snapshots === 0 ? "no snapshots" : `${count(max_snapshots, "snapshot")} for each system`;
+  return `${count(max_systems, "system")}, ${coresInWords(max_cores)}, ${gigabytes(max_memory_mib)} memory, ${max_data_gib} GB disks, ${snapshots}, ${chosen}.`;
 }
 
 // `path` is where they are saved. `was` is what `find` made of the answer at
@@ -1128,6 +1132,14 @@ function addLimitsForm(place, limits, platforms, { path, from = path, find, was,
   const cores = addNumber(pair, "Processor cores", limits.max_cores, "Of systems that run, or are to.", 0);
   const memory = addNumber(pair, "Memory in MiB", limits.max_memory_mib, "The same. 1024 are 1 GB.", 0);
   const data = addNumber(pair, "Disks in GB", limits.max_data_gib, "Of all, also stopped and failed ones.", 0);
+  const snapshots = addNumber(
+    form,
+    "Snapshots for each system",
+    limits.max_snapshots,
+    "0 switches them off. Each can grow to the size of the system's disks: with 2, a system may take three times its space.",
+    0,
+    { max: MOST_SNAPSHOTS },
+  );
   const choices = added(form, "fieldset", "", "choices");
   added(choices, "legend", "Sizes for new systems", "title");
   const way = (title, about) => {
@@ -1165,6 +1177,7 @@ function addLimitsForm(place, limits, platforms, { path, from = path, find, was,
       max_cores: Number(cores.value),
       max_memory_mib: Number(memory.value),
       max_data_gib: Number(data.value),
+      max_snapshots: Number(snapshots.value),
       sizes: isAll.checked ? null : chosen.filter(([, input]) => input.checked).map(([id]) => id),
     });
   };
@@ -1507,8 +1520,8 @@ function showSharedSettings() {
 // What the service says of one that it has forgotten, until the page is left.
 let forgotten = [];
 
-function noticesOf({ leftovers, unknown_disks }) {
-  const found = [];
+function noticesOf({ leftovers, unknown_disks, lock, vmid }) {
+  const found = aboutLock(lock, vmid);
   for (const { volume, since, error } of leftovers) {
     const why = error ? ` The last try failed: ${sentence(error)}` : "";
     found.push([`Since ${moment(since)} the disk ${volume} is left of a rebuild.${why}`, "The service destroys it by itself, and the system can be used meanwhile."]);
@@ -1524,7 +1537,7 @@ function noticesOf({ leftovers, unknown_disks }) {
 }
 
 function addAnySystem(place, system) {
-  const { id, name, owner, state, size, platform, vmid, address, error } = system;
+  const { id, name, owner, state, size, platform, vmid, address, error, snapshots } = system;
   const section = added(place, "section", "", "system");
   const about = added(section, "div", "", "about");
   added(about, "h2", name);
@@ -1551,10 +1564,35 @@ function addAnySystem(place, system) {
     ["Address", address ?? (size ? "From DHCP" : "Not known")],
   ]);
   if (error) added(side, "p", sentence(error), "problem");
+  if (snapshots.length > 0) added(side, "h3", `It has ${count(snapshots.length, "snapshot")}`);
+  const rows = added(side, "ul", "", "rows");
+  for (const one of snapshots) {
+    const row = added(rows, "li", "", "row");
+    const words = added(row, "div", "");
+    added(words, "span", moment(one.created_at), "title");
+    words.append(" ");
+    added(words, "span", `Taken ${ageOf(one.created_at)}.`, "seen");
+    const remove = addKeyed(row, "Delete", "", `snapshot:${one.id}`, () => deleteSnapshot(system, one, which));
+    remove.ariaLabel = `Delete the snapshot of ${moment(one.created_at)} of ${which}`;
+  }
   addAttention(side, "This needs a look", noticesOf(system));
 }
 
 const adminPathOf = ({ id }) => `/api/admin/systems/${encodeURIComponent(id)}`;
+
+function deleteSnapshot(system, { id, created_at }, which) {
+  confirmFirst({
+    title: `Delete a snapshot of ${which}?`,
+    texts: [
+      `It was taken on ${moment(created_at)}, ${ageOf(created_at)}. Its owner cannot go back to it any more.`,
+      "The system stays as it is, and the room that the snapshot takes on the storage is free again.",
+    ],
+    action: "Delete",
+    doing: "Deleting",
+    isDanger: true,
+    run: () => changeAsAdmin("DELETE", `${adminPathOf(system)}/snapshots/${encodeURIComponent(id)}`),
+  });
+}
 
 function stopSystem(system, which) {
   confirmFirst({
@@ -1572,6 +1610,7 @@ function deleteSystem(system, which) {
     texts: system.size
       ? [
           "Its VM is destroyed with both disks, at once and for good, also the owner's files. Nobody can bring them back, unless Proxmox has a backup.",
+          snapshotsAreLost(system.snapshots.length),
           system.state === "failed" && "If its VM is only missing, bring it back from a backup with the same VMID instead.",
         ].filter(Boolean)
       : ["It is removed from this service. The service did not make its machine: that goes on running, and keeps its files."],
@@ -1616,13 +1655,14 @@ function showAllSystems() {
   forgotten = [];
   const draw = (place) => {
     const showForgotten = addArea(place, (area, found) => addAttention(area, "Forgotten: a VM may be left", found));
+    // With the ages, which change while nothing else does.
     const show = addArea(place, (area, systems) => {
       if (systems.length === 0) added(area, "p", "Nobody has a system.", "gone");
       for (const system of systems) addAnySystem(area, system);
     });
     return ([systems]) => {
       showForgotten(forgotten);
-      show(systems);
+      show(systems, systems.map(({ snapshots }) => snapshots.map(({ created_at }) => ageOf(created_at))));
     };
   };
   const isBusy = ([systems]) => systems.some(({ state }) => UNDER_WAY.has(state));

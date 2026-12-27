@@ -4,7 +4,7 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::body::Body;
 use axum::http::{Response, StatusCode};
@@ -20,7 +20,7 @@ use uuid::Uuid;
 
 mod common;
 
-use common::gate::{Behind, Gate, Rules, MOST_VMS};
+use common::gate::{is_rollback_of, Behind, Gate, Meddle, Rules, MOST_VMS};
 use common::https::Https;
 use common::journal::{Journal, MADE};
 use common::machine::until;
@@ -170,16 +170,41 @@ async fn what_is_not_on_the_list_is_refused() {
     let with = |more: &str| format!("{good}&{more}");
     for (method, path, form) in [
         ("GET", "/nodes/node1/qemu/7110/config", ""),
-        // Snapshots are only listed, and only those of VMs for tests.
+        // Snapshots only of VMs for tests, and what one has kept only of the service's.
         ("GET", "/nodes/node1/qemu/7110/snapshot", ""),
         ("GET", "/nodes/node1/qemu/9000/snapshot", ""),
         ("GET", "/nodes/other/qemu/7200/snapshot", ""),
         ("GET", "/nodes/node1/qemu/7200/snapshot?a=b", ""),
         ("GET", "/nodes/node1/qemu/7200/snapshot/nightly/config", ""),
         (
+            "GET",
+            "/nodes/node1/qemu/7110/snapshot/tcw00000000000000000000000000000abc/config",
+            "",
+        ),
+        (
+            "GET",
+            "/nodes/node1/qemu/9000/snapshot/tcw00000000000000000000000000000abc/config",
+            "",
+        ),
+        (
             "POST",
             "/nodes/node1/qemu/7250/snapshot",
             "snapname=nightly",
+        ),
+        (
+            "POST",
+            "/nodes/node1/qemu/7250/snapshot",
+            "snapname=tcw00000000000000000000000000000abc&vmstate=0&description=x",
+        ),
+        (
+            "POST",
+            "/nodes/node1/qemu/7250/snapshot/tcw00000000000000000000000000000abc/rollback",
+            "",
+        ),
+        (
+            "DELETE",
+            "/nodes/node1/qemu/7250/snapshot/tcw00000000000000000000000000000abc",
+            "",
         ),
         (
             "GET",
@@ -482,6 +507,256 @@ async fn a_vm_of_ours_gets_only_what_it_may() {
     assert_eq!(call(&gate, "POST", &start, "").await, 200);
 }
 
+/// What the storage can do is asked of a VM for tests only, and only that.
+#[tokio::test]
+async fn whether_there_can_be_snapshots_may_be_asked() {
+    let (fake, gate, _directory) = before_a_fake().await;
+    clones(&fake, &gate, 7200).await;
+    let of = |vmid: u32, query: &str| format!("/nodes/node1/qemu/{vmid}/feature{query}");
+    let asks = of(7200, "?feature=snapshot");
+    assert_eq!(call(&gate, "GET", &asks, "").await, 200);
+    for path in [
+        of(7200, ""),
+        of(7200, "?feature=clone"),
+        of(7200, "?feature=snapshot&snapname=nightly"),
+        of(9000, "?feature=snapshot"),
+        of(7110, "?feature=snapshot"),
+    ] {
+        refused(&fake, &gate, "GET", &path, "").await;
+    }
+}
+
+#[test]
+fn only_the_task_of_ones_own_rollback_is_stopped() {
+    let is_ours = |task: &str| is_rollback_of(task, "node1", 7200, "tcw@pve!web=not-a-real-secret");
+    let task = "UPID:node1:000ABCDE:00000001:6B2A0000:qmrollback:7200:tcw@pve!web:";
+    assert!(is_ours(task));
+    for (from, to) in [
+        ("node1", "node2"),
+        ("qmrollback", "qmsnapshot"),
+        ("7200", "7201"),
+        ("tcw@pve!web", "tcw@pve!other"),
+        ("tcw@pve!web", "root@pam"),
+        ("tcw@pve!web:", "tcw@pve!web"),
+        ("UPID", "PID"),
+        ("7200", "7200:7200"),
+    ] {
+        assert!(!is_ours(&task.replace(from, to)), "{to}");
+    }
+    assert!(!is_rollback_of(
+        &task.replace("tcw@pve!web", ""),
+        "node1",
+        7200,
+        ""
+    ));
+}
+
+/// The task of a rollback is stopped by the gate itself, if the test wants that. Nobody can ask for it, of whatever task.
+#[tokio::test]
+async fn a_rollback_can_be_cut_off() {
+    let (fake, gate, _directory) = before_a_fake().await;
+    clones(&fake, &gate, 7200).await;
+    let ours = "tcw00000000000000000000000000000abc";
+    let snapshots = "/nodes/node1/qemu/7200/snapshot";
+    let taken = format!("snapname={ours}&vmstate=0&description=Taken+by+Triple-C.");
+    assert_eq!(call(&gate, "POST", snapshots, &taken).await, 200);
+    until(|| fake.is_idle()).await;
+    fake.set(7200, "vmgenid", "11111111-2222-4333-8444-555555555555");
+    let generation = || fake.config(7200)["vmgenid"].clone();
+    let before = generation();
+    let back = format!("{snapshots}/{ours}/rollback");
+    let has_ended = |count: usize| {
+        let all = gate.rollbacks();
+        all.len() == count && all.iter().all(|one| one.ended.is_some())
+    };
+
+    // One that nobody meddles with, whose lock may be gone before the gate looks.
+    assert_eq!(call(&gate, "POST", &back, "").await, 200);
+    until(|| has_ended(1)).await;
+    let first = gate.rollbacks()[0].clone();
+    assert_eq!((first.stopped, &*first.ended.unwrap().1), (None, "OK"));
+    let changed = generation();
+    assert_ne!(changed, before);
+
+    gate.meddle(Meddle::Stop(Duration::from_millis(50)));
+    fake.next_task_waits_to_be_stopped();
+    assert_eq!(call(&gate, "POST", &back, "").await, 200);
+    until(|| has_ended(2)).await;
+    let second = gate.rollbacks()[1].clone();
+    assert!(second.stopped.unwrap() >= Duration::from_millis(50));
+    assert_eq!(second.ended.unwrap().1, "received interrupt");
+    assert_eq!(fake.config(7200)["lock"], "rollback");
+    assert_eq!(generation(), changed);
+    fake.unlock(7200);
+
+    // Only the next one. The answer to the third is lost, and Proxmox does it all the same.
+    gate.meddle(Meddle::LoseAnswer);
+    assert_eq!(call(&gate, "POST", &back, "").await, 0);
+    until(|| has_ended(3)).await;
+    assert_eq!(gate.rollbacks()[2].stopped, None);
+    assert_eq!(call(&gate, "POST", &back, "").await, 200);
+    until(|| has_ended(4)).await;
+    assert_eq!(gate.rollbacks()[3].stopped, None);
+    assert_eq!(gate.starts(), 0);
+
+    let calls = fake.calls();
+    let stops = calls
+        .iter()
+        .filter(|call| call.starts_with("DELETE /nodes/node1/tasks/"));
+    let stops: Vec<_> = stops.collect();
+    assert_eq!(stops.len(), 1);
+    assert!(stops[0].contains(":qmrollback:7200:"), "{stops:?}");
+    // The service has no such call, also not for its own.
+    let task = stops[0].strip_prefix("DELETE ").unwrap().trim();
+    refused(&fake, &gate, "DELETE", task, "").await;
+    refused(&fake, &gate, "DELETE", &task.replace(':', "%3A"), "").await;
+    // Nor does the gate stop one of another VM, if Proxmox should name that.
+    let task = task.rsplit('/').next().unwrap().replace(":7200:", ":7201:");
+    let before = fake.calls().len();
+    let stop = gate.clone();
+    stop.stop(3, 7200, task, Instant::now(), Duration::ZERO)
+        .await;
+    assert_eq!(fake.calls().len(), before);
+}
+
+/// Only the service's own, never with memory, and `force` only for one that Proxmox
+/// says was never complete.
+#[tokio::test]
+async fn only_snapshots_of_the_service_are_let_through() {
+    let (fake, gate, _directory) = before_a_fake().await;
+    clones(&fake, &gate, 7200).await;
+    let snapshots = "/nodes/node1/qemu/7200/snapshot";
+    let ours = "tcw00000000000000000000000000000abc";
+    let (one, taken) = (
+        format!("{snapshots}/{ours}"),
+        format!("snapname={ours}&vmstate=0&description=Taken+by+Triple-C."),
+    );
+    let has = |name: &str| fake.snapshots(7200).contains_key(name);
+    for form in [
+        taken.replace("vmstate=0", "vmstate=1"),
+        taken.replace("&vmstate=0", ""),
+        taken.replace("&description=Taken+by+Triple-C.", ""),
+        taken.replace(ours, "nightly"),
+        taken.replace(ours, &ours[..34]),
+        taken.replace(ours, &format!("{ours}0")),
+        taken.replace("abc", "ABC"),
+        taken.replace("abc", "xyz"),
+        taken.replace("tcw", "abc"),
+        format!("{taken}&start=1"),
+    ] {
+        refused(&fake, &gate, "POST", snapshots, &form).await;
+    }
+    assert_eq!(call(&gate, "POST", snapshots, &taken).await, 200);
+    until(|| has(ours) && fake.is_idle()).await;
+    fake.take_snapshot(7200, "nightly");
+
+    let kept = format!("{one}/config");
+    assert_eq!(call(&gate, "GET", &kept, "").await, 200);
+    refused(&fake, &gate, "GET", &format!("{kept}?a=b"), "").await;
+    refused(&fake, &gate, "PUT", &kept, "description=x").await;
+    refused(&fake, &gate, "GET", &one, "").await;
+    let nightly = format!("{snapshots}/nightly");
+    let back = format!("{one}/rollback");
+    refused(&fake, &gate, "POST", &format!("{nightly}/rollback"), "").await;
+    refused(&fake, &gate, "POST", &back, "start=1").await;
+    refused(&fake, &gate, "DELETE", &nightly, "").await;
+    refused(&fake, &gate, "DELETE", &format!("{one}?force=0"), "").await;
+    // One that is complete, one that is not listed, and one that was complete.
+    let forced = format!("{one}?force=1");
+    refused(&fake, &gate, "DELETE", &forced, "").await;
+    refused(&fake, &gate, "DELETE", &forced.replace("abc", "abd"), "").await;
+    fake.remove_snapshot(7200, "nightly");
+    assert_eq!(call(&gate, "POST", &back, "").await, 200);
+    until(|| fake.is_idle()).await;
+    fake.cut_next_task_after(0);
+    assert_eq!(call(&gate, "DELETE", &one, "").await, 200);
+    until(|| fake.is_idle()).await;
+    fake.unlock(7200);
+    refused(&fake, &gate, "DELETE", &forced, "").await;
+    assert_eq!(call(&gate, "DELETE", &one, "").await, 200);
+    until(|| !has(ours) && fake.is_idle()).await;
+
+    fake.cut_next_task_after(0);
+    assert_eq!(call(&gate, "POST", snapshots, &taken).await, 200);
+    until(|| has(ours) && fake.is_idle()).await;
+    // Locked, it may still be at work, and become complete. That is not remembered.
+    assert_eq!(fake.snapshots(7200)[ours]["snapstate"], "prepare");
+    refused(&fake, &gate, "DELETE", &forced, "").await;
+    fake.unlock(7200);
+    fake.cut_next_task_after(0);
+    assert_eq!(call(&gate, "DELETE", &one, "").await, 200);
+    until(|| fake.is_idle()).await;
+    fake.unlock(7200);
+    refused(&fake, &gate, "DELETE", &forced, "").await;
+    // By hand, as an administrator would.
+    fake.remove_snapshot(7200, ours);
+
+    fake.cut_next_task_after(0);
+    assert_eq!(call(&gate, "POST", snapshots, &taken).await, 200);
+    until(|| has(ours) && fake.is_idle()).await;
+    fake.unlock(7200);
+    // That one is not complete says nothing of another.
+    refused(&fake, &gate, "DELETE", &forced.replace("abc", "abd"), "").await;
+    // If that is cut off, Proxmox says only that it is being deleted. The gate knows
+    // more, but not of another.
+    fake.cut_next_task_after(0);
+    assert_eq!(call(&gate, "DELETE", &forced, "").await, 200);
+    until(|| fake.is_idle()).await;
+    fake.unlock(7200);
+    assert_eq!(fake.snapshots(7200)[ours]["snapstate"], "delete");
+    refused(&fake, &gate, "DELETE", &forced.replace("abc", "abd"), "").await;
+    assert_eq!(call(&gate, "DELETE", &forced, "").await, 200);
+    until(|| !has(ours) && fake.is_idle()).await;
+    // One that Proxmox failed to take, and was cut off while it tidied up. Only the one
+    // task that was asked for says so.
+    let space = "out of space";
+    fake.set(7200, "scsi1", "local-zfs:vm-7200-disk-1,size=1G");
+    for (abc, is_known) in [
+        ("abe", true),
+        ("abf", false),
+        ("ab0", false),
+        ("ab1", false),
+    ] {
+        let [ours, taken, one] = [ours, &taken, &one].map(|text| text.replace("abc", abc));
+        fake.fail_and_cut_next_snapshot(1, space, 1);
+        assert_eq!(call(&gate, "POST", snapshots, &taken).await, 200);
+        until(|| has(&ours) && fake.is_idle()).await;
+        assert_eq!(fake.snapshots(7200)[&ours]["snapstate"], "delete");
+        fake.unlock(7200);
+        match abc {
+            // It was asked for twice.
+            "abf" => {
+                call(&gate, "POST", snapshots, &taken).await;
+                until(|| fake.is_idle()).await;
+            }
+            // Somebody has begun to delete it.
+            "ab0" => {
+                fake.cut_next_task_after(0);
+                assert_eq!(call(&gate, "DELETE", &one, "").await, 200);
+                until(|| fake.is_idle()).await;
+                fake.unlock(7200);
+            }
+            "ab1" => fake.forget_tasks(),
+            _ => {}
+        }
+        let forced = format!("{one}?force=1");
+        match is_known {
+            true => {
+                assert_eq!(call(&gate, "DELETE", &forced, "").await, 200);
+                until(|| !has(&ours) && fake.is_idle()).await;
+            }
+            false => {
+                refused(&fake, &gate, "DELETE", &forced, "").await;
+                fake.remove_snapshot(7200, &ours);
+            }
+        }
+    }
+    fake.unset(7200, "scsi1");
+    // Nor of a complete one, whatever it has seen of the name.
+    fake.take_snapshot(7200, ours);
+    refused(&fake, &gate, "DELETE", &forced, "").await;
+}
+
 /// On, a VM takes whatever it has, also what nobody asked for.
 #[tokio::test]
 async fn a_vm_starts_only_with_what_a_system_has() {
@@ -517,6 +792,7 @@ async fn a_vm_starts_only_with_what_a_system_has() {
         ("hookscript", "local:snippets/x"),
         ("cicustom", "network=local:snippets/x"),
         ("onboot", "1"),
+        ("parent", "nightly"),
         ("serial0", "/dev/ttyS0"),
         ("nameserver", "192.0.2.9"),
         ("scsi0", theirs),
@@ -548,6 +824,7 @@ async fn a_vm_starts_only_with_what_a_system_has() {
     fake.set(7200, "unused0", "local-zfs:base-9000-disk-0/vm-7200-disk-0");
     fake.unset(7200, "scsi1");
     fake.set_pending(7200, "scsi1", &good["scsi1"]);
+    fake.set(7200, "parent", "tcw00000000000000000000000000000abc");
     assert_eq!(call(&gate, "POST", start, "").await, 200);
 }
 

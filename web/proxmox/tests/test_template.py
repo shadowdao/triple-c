@@ -436,7 +436,9 @@ class TemplateTest(unittest.TestCase):
             for option, who in (("--users", "triple-c@pve"), ("--tokens", "triple-c@pve!web"))))
         roles = {call[3]: call[5].split() for call in calls if call[:3] == ["pveum", "role", "add"]}
         self.assertEqual({name: len(privileges) for name, privileges in roles.items()},
-                         {"TripleCVMs": 13, "TripleCStorage": 2, "TripleCNetwork": 1})
+                         {"TripleCVMs": 14, "TripleCStorage": 2, "TripleCNetwork": 1})
+        # The service goes on without it, so nothing else would say that it is missing.
+        self.assertIn("VM.Snapshot", roles["TripleCVMs"])
         # What is copied to the node is all that the script wants.
         copied = re.search(r"^tar -cf - (.*?) \|$", (HERE / "README.md").read_text(), re.M | re.S)[1]
         copied = copied.replace("\\\n", " ").split()

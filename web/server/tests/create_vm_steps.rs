@@ -308,19 +308,19 @@ async fn whoever_lost_the_job_gives_the_vm_no_token() {
     site.finish().await;
 }
 
-/// How long it takes from the clone to the next call.
-async fn next_call_after(how: Option<How>, call: Duration) -> Duration {
+/// How long it takes from the first call of this kind to the next call.
+async fn next_call_after(kind: &'static str, how: Option<How>, call: Duration) -> Duration {
     let site = Site::new().await;
     let _system = site.create("box").await;
     let before = site.proxmox.calls().len();
-    let clone = At::First(FORWARD[0]);
+    let first = At::First(kind);
     if let Some(how) = how {
-        clone.when(&site, before, move |proxmox, n| proxmox.fail(n, how));
+        first.when(&site, before, move |proxmox, n| proxmox.fail(n, how));
     }
     let worker = site.worker_with(JobTiming { call, ..quick() });
     let number = soon(async {
         loop {
-            match clone.number(&site, before) {
+            match first.number(&site, before) {
                 Some(number) => return number,
                 None => tokio::time::sleep(Duration::from_millis(1)).await,
             }
@@ -340,16 +340,28 @@ async fn next_call_after(how: Option<How>, call: Duration) -> Duration {
 #[tokio::test]
 async fn only_a_clear_answer_settles_a_call() {
     const CALL: Duration = Duration::from_secs(3);
-    let (lost, garbled, refused, fine) = tokio::join!(
-        next_call_after(Some(How::LoseAnswer), CALL),
-        next_call_after(Some(How::Garble), CALL),
-        next_call_after(Some(How::Refuse(500)), CALL),
-        next_call_after(None, CALL),
+    const CLONE: &str = FORWARD[0];
+    let (failed, lost, garbled, refused, fine) = tokio::join!(
+        // `fork_worker` can fail after it has let the task go.
+        next_call_after(CLONE, Some(How::Refuse(500)), CALL),
+        next_call_after(CLONE, Some(How::LoseAnswer), CALL),
+        next_call_after(CLONE, Some(How::Garble), CALL),
+        next_call_after(CLONE, Some(How::Refuse(403)), CALL),
+        next_call_after(CLONE, None, CALL),
     );
     // A little of it was over when the test noticed the call.
     let nearly = CALL - Duration::from_millis(300);
+    assert!(failed > nearly, "{failed:?}");
     assert!(lost > nearly && garbled > nearly, "{lost:?} {garbled:?}");
     assert!(refused < nearly && fine < nearly, "{refused:?} {fine:?}");
+
+    // One that begins no task has ended with any answer of Proxmox. A proxy may give these.
+    const WRITE: &str = FORWARD[10];
+    let (failed, proxys) = tokio::join!(
+        next_call_after(WRITE, Some(How::Refuse(500)), CALL),
+        next_call_after(WRITE, Some(How::Refuse(502)), CALL),
+    );
+    assert!(failed < nearly && proxys > nearly, "{failed:?} {proxys:?}");
 }
 
 /// Destroying is refused a few times, and then one look goes wrong. That is no

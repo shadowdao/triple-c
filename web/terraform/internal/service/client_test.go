@@ -491,3 +491,54 @@ func TestLimitsWithoutTheVersionOfNoneAreRefused(t *testing.T) {
 		t.Error(err)
 	}
 }
+
+func TestHowManySnapshotsIsComparedOnlyIfItWasSent(t *testing.T) {
+	two, three := int32(2), int32(3)
+	now := LimitValues{MaxSystems: 1, MaxSnapshots: &two}
+	for want, sent := range map[bool][]*int32{true: {nil, new(int32(2))}, false: {&three, new(int32(0))}} {
+		for _, number := range sent {
+			if now.Is(LimitValues{MaxSystems: 1, MaxSnapshots: number}) != want {
+				t.Error(want, number)
+			}
+		}
+	}
+	if (LimitValues{}).Is(LimitValues{MaxSnapshots: &two}) {
+		t.Error("a service that does not say it does not have it")
+	}
+}
+
+func TestOnlyAServiceWithoutSnapshotsIsCalledTooOld(t *testing.T) {
+	zero := int32(0)
+	for _, one := range []struct {
+		shown  string
+		status int
+		sent   *int32
+		isOld  bool
+	}{
+		{"", 400, &zero, true},
+		{"", 400, nil, false},
+		{"", 403, &zero, false},
+		{`"max_snapshots":0,`, 400, &zero, false},
+	} {
+		c, _ := fake(t, func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodGet {
+				fmt.Fprintf(w, `{"default":{%s"version":"1"},"groups":[],"version_of_none":"0"}`, one.shown)
+				return
+			}
+			refuse(w, one.status, `{"error":"the reason"}`)
+		})
+		values := LimitValues{MaxSnapshots: one.sent, Version: "1"}
+		_, err1 := c.SetDefaultLimits(t.Context(), values)
+		_, err2 := c.SetGroupLimits(t.Context(), "g", GroupLimits{LimitValues: values})
+		_, err3 := c.SetUserLimits(t.Context(), "7", values)
+		for n, err := range []error{err1, err2, err3} {
+			said := "the reason"
+			if one.isOld {
+				said = "migration 21"
+			}
+			if err == nil || !strings.Contains(err.Error(), said) {
+				t.Errorf("%+v, %d: %v", one, n, err)
+			}
+		}
+	}
+}

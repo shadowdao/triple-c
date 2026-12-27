@@ -770,7 +770,7 @@ async fn an_admin_stops_and_deletes_but_sees_no_terminal() {
         reply.json(),
         json!([{ "id": system.0, "name": "box", "owner": owner, "state": "running",
                  "size": size, "platform": "Home", "vmid": FIRST, "address": null,
-                 "leftovers": [], "unknown_disks": [], "error": null }])
+                 "leftovers": [], "snapshots": [], "lock": null, "unknown_disks": [], "error": null }])
     );
     // Everything else about it is its owner's.
     for (method, path) in [
