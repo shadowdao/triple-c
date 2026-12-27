@@ -60,9 +60,9 @@ pub(super) fn limit(_: &Job) -> Option<Duration> {
 /// Whether an admin may have the system forgotten, with whatever VM it has, or
 /// why not: if its deletion has failed and only stops, set-ups and work on snapshots came
 /// after it, none of which makes the VM any more this system's.
-/// Or if one is unfinished, in any step, while Proxmox `is_away`: it may be gone
-/// for good. **That deletion is given up here**, and so is a stop that nobody
-/// but the service asked for. Whoever runs it finds that it is not theirs any
+/// Or if a deletion or work on a snapshot is unfinished, in any step, while Proxmox
+/// `is_away`: it may be gone for good. **That job is given up here**, and so is a stop
+/// that nobody but the service asked for. Whoever runs it finds that it is not theirs any
 /// more, and changes nothing after that; but a call that was made before may
 /// still take effect. The caller has locked the system.
 pub(crate) async fn may_be_forgotten(
@@ -77,8 +77,16 @@ pub(crate) async fn may_be_forgotten(
         return Ok(Err(why.into()));
     }
     let job = jobs::unfinished(&mut **tx, system).await?;
-    let is_being_deleted = job.as_ref().is_some_and(|job| job.kind == JobKind::Delete);
-    if !is_being_deleted {
+    let kind = job.as_ref().map(|job| job.kind);
+    let is_being_deleted = kind == Some(JobKind::Delete);
+    let is_for_snapshot = kind.is_some_and(JobKind::is_for_snapshot);
+    if is_for_snapshot && !is_away {
+        let why = "a snapshot of the system is being worked on: wait until that has ended. If \
+                   Proxmox or the platform's node does not answer for 10 minutes, the system can \
+                   be forgotten all the same";
+        return Ok(Err(why.into()));
+    }
+    if !is_being_deleted && !is_for_snapshot {
         let may: Option<bool> = sqlx::query_scalar(
             "SELECT kind = 'delete' AND state = 'failed'
              FROM jobs WHERE system_id = $1 AND finished_at IS NOT NULL
@@ -105,7 +113,8 @@ pub(crate) async fn may_be_forgotten(
             waits.unwrap_or("nothing has gone wrong")
         )));
     }
-    if !is_being_deleted && !(job.kind == JobKind::Stop && reconcile::is_service(&job.actor)) {
+    let is_given_up = is_being_deleted || is_for_snapshot;
+    if !is_given_up && !(job.kind == JobKind::Stop && reconcile::is_service(&job.actor)) {
         let why = "something else is being done with the system: wait until that has ended";
         return Ok(Err(why.into()));
     }

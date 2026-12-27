@@ -85,6 +85,14 @@ impl JobKind {
             JobKind::DropSnapshot => "drop_snapshot_finished",
         }
     }
+
+    /// Whether it takes a snapshot, deletes one or goes back to one.
+    pub(crate) fn is_for_snapshot(self) -> bool {
+        matches!(
+            self,
+            JobKind::Snapshot | JobKind::Restore | JobKind::DropSnapshot
+        )
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, sqlx::Type)]
@@ -1219,8 +1227,7 @@ fn finished(job: &Job, label: &str, error: Option<&str>) -> Entry {
         Phase::Forward => (Outcome::Ok, json!({})),
         Phase::Back => (Outcome::Failed, json!({ "error": error })),
     };
-    let kinds = [JobKind::Snapshot, JobKind::Restore, JobKind::DropSnapshot];
-    if kinds.contains(&job.kind) {
+    if job.kind.is_for_snapshot() {
         // Which one. What its owner calls it is not in the job.
         detail["snapshot"] = job.data["snapshot"].clone();
     }
