@@ -31,6 +31,8 @@ const SHELL: &str = include_str!("../../static/shell.js");
 const PAGE: &str = include_str!("../../static/terminal.html");
 const TERMINALS: &str = include_str!("../../static/terminal.js");
 const WRITE: &str = include_str!("../../static/write.js");
+const DICTATE: &str = include_str!("../../static/dictate.js");
+const CAPTURE: &str = include_str!("../../static/capture.js");
 const MANAGE: &str = include_str!("../../static/manage.js");
 const UPDATES: &str = include_str!("../../static/updates.js");
 const BACKENDS: &str = include_str!("../../static/backends.js");
@@ -55,6 +57,7 @@ const PORT: &str = include_str!("../../static/port.js");
 const EXTENSION_PRIVACY: &str = include_str!("../../static/extension-privacy.html");
 const ADMIN_PAGE: &str = include_str!("../../static/admin.html");
 const ADMIN: &str = include_str!("../../static/admin.js");
+const VOICE_ADMIN: &str = include_str!("../../static/voice-admin.js");
 const XTERM: &str = include_str!("../../static/vendor/xterm/xterm.js");
 const XTERM_LOOK: &str = include_str!("../../static/vendor/xterm/xterm.css");
 const XTERM_FIT: &str = include_str!("../../static/vendor/addon-fit/addon-fit.js");
@@ -89,6 +92,8 @@ pub fn version() -> &'static str {
             PAGE,
             TERMINALS,
             WRITE,
+            DICTATE,
+            CAPTURE,
             MANAGE,
             BACKENDS,
             SETTINGS,
@@ -101,6 +106,7 @@ pub fn version() -> &'static str {
             SYSTEMS,
             ADMIN_PAGE,
             ADMIN,
+            VOICE_ADMIN,
             XTERM,
             XTERM_LOOK,
             XTERM_FIT,
@@ -183,6 +189,21 @@ pub async fn terminal_script(headers: HeaderMap) -> Response {
 /// The box under a terminal of Claude.
 pub async fn write_script(headers: HeaderMap) -> Response {
     file(&headers, SCRIPT, WRITE)
+}
+
+/// Speaking into that box.
+pub async fn dictate_script(headers: HeaderMap) -> Response {
+    file(&headers, SCRIPT, DICTATE)
+}
+
+/// The part of it that runs where the sound is.
+pub async fn capture_script(headers: HeaderMap) -> Response {
+    file(&headers, SCRIPT, CAPTURE)
+}
+
+/// The part of the page for admins that is about dictation.
+pub async fn voice_admin_script(headers: HeaderMap) -> Response {
+    file(&headers, SCRIPT, VOICE_ADMIN)
 }
 
 /// Creating a system, and the settings of one.

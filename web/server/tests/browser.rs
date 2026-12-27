@@ -21,6 +21,7 @@ use common::proxmox::{FIRST, STORAGE};
 use common::rebuild::{in_use, set_image, WORK};
 use common::restore::{both, bytes, write, DISKS, SINCE, THEN};
 use common::snapshots::{failed, goes_back, taken};
+use common::stt::Stt;
 use common::updates::{plays, quick};
 use triple_c_web::updates::look;
 
@@ -165,6 +166,7 @@ in_a_browser! {
     a_large_picture_gets_small_and_a_photo_loses_where_it_was_taken
     what_is_no_picture_or_one_too_many_is_refused
     a_picture_that_did_not_arrive_is_tried_again_or_removed
+    without_dictation_there_is_no_button
 }
 
 /// The same with a user who is in groups.
@@ -243,6 +245,74 @@ async fn a_backend_that_is_gone_says_so_and_another_can_be_chosen() {
 #[ignore = "needs a browser: run web/e2e/page/run.sh"]
 async fn variables_of_teams_and_for_everybody_are_kept_by_whom_they_are_for() {
     browse_in_groups("variables_of_teams_and_for_everybody_are_kept_by_whom_they_are_for").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a browser: run web/e2e/page/run.sh"]
+async fn two_admins_do_not_undo_each_other_about_dictation() {
+    browse_in_groups("two_admins_do_not_undo_each_other_about_dictation").await;
+}
+
+/// The same where everybody may dictate, and a container answers that is not real.
+async fn browse_dictating(name: &'static str) -> Stt {
+    let stt = Stt::start().await;
+    stt.says(" Send. Enter.\n");
+    let settings = [("TCW_DICTATION_URL", stt.url.as_str())];
+    let look = Duration::from_millis(20);
+    let site = Site::with_settings(|_| {}, |timing| timing.look = look, &settings).await;
+    sqlx::query("UPDATE voice_rules SET dictation = true WHERE oidc_group IS NULL")
+        .execute(site.pool())
+        .await
+        .unwrap();
+    sqlx::query("UPDATE users SET groups = '{qa,developers}' WHERE id = $1")
+        .bind(site.setup.ann)
+        .execute(site.pool())
+        .await
+        .unwrap();
+    browse_on(&site, name).await;
+    site.finish().await;
+    stt
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a browser: run web/e2e/page/run.sh"]
+async fn what_is_said_stands_in_the_box_and_is_not_sent() {
+    let stt = browse_dictating("what_is_said_stands_in_the_box_and_is_not_sent").await;
+    let [heard] = &stt.heard()[..] else {
+        panic!("it was not asked once");
+    };
+    assert!(heard.sound.len() > 64_000, "{} bytes", heard.sound.len());
+}
+
+macro_rules! dictating {
+    ($($name:ident)*) => {$(
+        #[tokio::test(flavor = "multi_thread")]
+        #[ignore = "needs a browser: run web/e2e/page/run.sh"]
+        async fn $name() {
+            browse_dictating(stringify!($name)).await;
+        }
+    )*};
+}
+
+dictating! {
+    dictation_is_switched_on_and_off_for_a_group
+    dictation_says_in_one_sentence_how_it_is
+    a_recording_is_sent_as_it_was_heard
+    what_may_be_noise_stands_in_the_box_too
+    what_was_said_lands_at_the_cursor
+    what_was_said_is_not_lost_while_a_message_is_sent
+    the_microphone_goes_off_on_every_way_out
+    what_is_being_written_down_ends_with_the_terminal
+    a_permission_that_comes_late_records_nothing
+    no_microphone_is_on_before_the_page_can_use_it
+    an_answer_for_a_recording_that_was_given_up_is_not_used
+    a_recording_survives_a_failure
+    a_refusal_has_its_words_while_much_is_sent
+    silence_is_not_sent
+    without_the_microphone_it_says_what_to_do
+    keys_begin_and_end_a_recording
+    the_language_is_remembered
+    dictation_has_room_on_a_small_screen
 }
 
 /// The same with programs on the systems that wait for a sign-in to be finished.

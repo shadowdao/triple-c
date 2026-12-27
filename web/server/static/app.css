@@ -2019,8 +2019,12 @@ main:has(#terminal:not([hidden])) #notice:is([data-tone="ok"], [data-tone="busy"
   }
 
   /* Two lines on the smallest, one on the others, if the letters are not large. */
+  #parts {
+    column-gap: 0;
+  }
+
   #parts a {
-    padding: var(--space-2) var(--space-1);
+    padding: var(--space-2) 0.1875rem;
   }
 
   .bar {
@@ -2171,6 +2175,34 @@ main:has(#terminal:not([hidden])) #write:not([hidden]) + #finish {
   flex-wrap: wrap;
   align-items: center;
   gap: var(--space-2);
+}
+
+#writing .dictation:not([hidden]) {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+#writing .dictation select {
+  max-width: 9rem;
+  min-height: 2.25rem;
+  padding: 0 var(--space-2);
+  border: 1px solid var(--border-control);
+  border-radius: var(--radius-control);
+  background: var(--bg-overlay);
+  color: inherit;
+  /* iOS zooms in on anything smaller. */
+  font: var(--text-body) var(--font);
+}
+
+#writing .dictation .time {
+  min-width: 2.5rem;
+  font-variant-numeric: tabular-nums;
+}
+
+#writing .dictation meter {
+  width: 5rem;
 }
 
 #writing .actions p {

@@ -1431,6 +1431,7 @@ async fn revoking_waits_for_a_change_that_is_under_way() {
         area: Some(Area::Teams),
         object: false,
         body_limit: NO_BODY,
+        is_streamed: false,
         sign_in_limit: false,
         is_use: true,
         handler: post(handler),
