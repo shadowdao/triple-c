@@ -449,7 +449,11 @@ async fn below_the_base_only_machines_are_served() {
     let out = admin.send(Method::POST, "/api/sign-out", None).await;
     assert_eq!(out.status, StatusCode::NOT_FOUND);
 
-    for (method, path) in [(Method::GET, "/connect"), (Method::POST, "/mcp")] {
+    for (method, path) in [
+        (Method::GET, "/connect"),
+        (Method::POST, "/mcp"),
+        (Method::GET, "/aws-credentials"),
+    ] {
         for credential in [None, Some("Bearer garbage")] {
             let ask = async |host: &str| {
                 let mut request = Request::builder().method(method.clone()).uri(path);

@@ -1,0 +1,68 @@
+{
+  "environment": [
+    "CLAUDE_CODE_USE_BEDROCK=1",
+    "AWS_REGION=eu-central-1",
+    "ANTHROPIC_MODEL=eu.anthropic.claude-fake-v1",
+    "ANTHROPIC_DEFAULT_OPUS_MODEL=eu.anthropic.claude-fake-v1",
+    "ANTHROPIC_DEFAULT_SONNET_MODEL=eu.anthropic.claude-fake-v1",
+    "ANTHROPIC_DEFAULT_HAIKU_MODEL=eu.anthropic.small-fake-v1",
+    "ANTHROPIC_DEFAULT_FABLE_MODEL=eu.anthropic.claude-fake-v1",
+    "AWS_CONTAINER_CREDENTIALS_FULL_URI=https://tcw.example.com/aws-credentials",
+    "AWS_CONTAINER_AUTHORIZATION_TOKEN=Bearer tcwb_PROOF"
+  ],
+  "mcp_config": {
+    "mcpServers": {
+      "triple-c-memory": {
+        "headers": {
+          "Authorization": "Bearer ${TRIPLE_C_MEMORY_TOKEN}"
+        },
+        "type": "http",
+        "url": "https://tcw.example.com/mcp"
+      }
+    }
+  },
+  "settings": {
+    "awsAuthRefresh": "",
+    "awsCredentialExport": "for t in 0 1 2 4 8; do sleep $t; c=$(printf 'Authorization: %s' \"$AWS_CONTAINER_AUTHORIZATION_TOKEN\" | curl -qsf --max-time 20 -w ' %{http_code}' -H @- \"$AWS_CONTAINER_CREDENTIALS_FULL_URI\"); case $?$c in '0{'*'{'*) ;; '0{\"AccessKeyId\":\"'*'\"} 200') printf %s \"${c% 200}\"; exit;; '22 40'[13]) break;; 28*) [ $t = 0 ] || break;; esac; done; printf '{\"AccessKeyId\":\"NOACCESSNOACCESS\",\"SecretAccessKey\":\"none\",\"SessionToken\":\"none\"}'",
+    "env": {
+      "ANTHROPIC_API_KEY": "",
+      "ANTHROPIC_AUTH_TOKEN": "",
+      "ANTHROPIC_BASE_URL": "",
+      "ANTHROPIC_BEDROCK_BASE_URL": "",
+      "ANTHROPIC_BEDROCK_MANTLE_BASE_URL": "",
+      "ANTHROPIC_BEDROCK_REGION_PREFIX": "",
+      "ANTHROPIC_CUSTOM_HEADERS": "",
+      "ANTHROPIC_DEFAULT_FABLE_MODEL": "eu.anthropic.claude-fake-v1",
+      "ANTHROPIC_DEFAULT_HAIKU_MODEL": "eu.anthropic.small-fake-v1",
+      "ANTHROPIC_DEFAULT_OPUS_MODEL": "eu.anthropic.claude-fake-v1",
+      "ANTHROPIC_DEFAULT_SONNET_MODEL": "eu.anthropic.claude-fake-v1",
+      "ANTHROPIC_MODEL": "eu.anthropic.claude-fake-v1",
+      "ANTHROPIC_SMALL_FAST_MODEL": "",
+      "ANTHROPIC_SMALL_FAST_MODEL_AWS_REGION": "",
+      "ANTHROPIC_UNIX_SOCKET": "",
+      "AWS_BEARER_TOKEN_BEDROCK": "",
+      "AWS_CONTAINER_CREDENTIALS_FULL_URI": "https://tcw.example.com/aws-credentials",
+      "AWS_ENDPOINT_URL": "",
+      "AWS_ENDPOINT_URL_BEDROCK": "https://bedrock.eu-central-1.amazonaws.com",
+      "AWS_ENDPOINT_URL_BEDROCK_RUNTIME": "https://bedrock-runtime.eu-central-1.amazonaws.com",
+      "AWS_REGION": "eu-central-1",
+      "CLAUDE_CODE_API_BASE_URL": "",
+      "CLAUDE_CODE_OAUTH_TOKEN": "",
+      "CLAUDE_CODE_SKIP_BEDROCK_AUTH": "",
+      "CLAUDE_CODE_USE_ANTHROPIC_AWS": "",
+      "CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD": "",
+      "CLAUDE_CODE_USE_BEDROCK": "1",
+      "CLAUDE_CODE_USE_FOUNDRY": "",
+      "CLAUDE_CODE_USE_GATEWAY": "",
+      "CLAUDE_CODE_USE_GATEWAY_AUTH": "",
+      "CLAUDE_CODE_USE_MANTLE": "",
+      "CLAUDE_CODE_USE_VERTEX": ""
+    },
+    "permissions": {
+      "allow": [
+        "mcp__triple-c-memory__search_notes",
+        "mcp__triple-c-memory__read_note"
+      ]
+    }
+  }
+}

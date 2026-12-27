@@ -62,7 +62,7 @@ pub(super) async fn enter(
     notes::to_the_end(&running, work).await
 }
 
-/// What every answer at [`PATH`] has, refusals too.
+/// What every answer to an agent has, refusals too.
 pub(super) fn finish(response: &mut Response) {
     let is_busy = response.status() == StatusCode::SERVICE_UNAVAILABLE;
     let headers = response.headers_mut();

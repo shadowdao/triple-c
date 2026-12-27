@@ -1,0 +1,755 @@
+[
+  {
+    "what": "a profile of a part of the world",
+    "region": "us-west-2",
+    "models": [
+      "us.anthropic.claude-haiku-5-5"
+    ],
+    "statements": [
+      {
+        "Effect": "Allow",
+        "Action": "bedrock:ListInferenceProfiles",
+        "Resource": "*"
+      },
+      {
+        "Effect": "Allow",
+        "Action": "bedrock:CountTokens",
+        "Resource": "arn:aws:bedrock:us-west-2::foundation-model/*"
+      },
+      {
+        "Effect": "Allow",
+        "Action": [
+          "bedrock:InvokeModel",
+          "bedrock:InvokeModelWithResponseStream"
+        ],
+        "Resource": [
+          "arn:aws:bedrock:*::foundation-model/*",
+          "arn:aws:bedrock:::foundation-model/*"
+        ],
+        "Condition": {
+          "ArnLike": {
+            "bedrock:InferenceProfileArn": [
+              "arn:aws:bedrock:us-west-2:ACCOUNT:inference-profile/us.anthropic.claude-haiku-5-5"
+            ]
+          }
+        }
+      },
+      {
+        "Effect": "Allow",
+        "Action": [
+          "bedrock:InvokeModel",
+          "bedrock:InvokeModelWithResponseStream",
+          "bedrock:GetInferenceProfile"
+        ],
+        "Resource": [
+          "arn:aws:bedrock:us-west-2:ACCOUNT:inference-profile/us.anthropic.claude-haiku-5-5"
+        ]
+      }
+    ]
+  },
+  {
+    "what": "a global profile",
+    "region": "us-west-2",
+    "models": [
+      "global.anthropic.claude-haiku-5-5"
+    ],
+    "statements": [
+      {
+        "Effect": "Allow",
+        "Action": "bedrock:ListInferenceProfiles",
+        "Resource": "*"
+      },
+      {
+        "Effect": "Allow",
+        "Action": "bedrock:CountTokens",
+        "Resource": "arn:aws:bedrock:us-west-2::foundation-model/*"
+      },
+      {
+        "Effect": "Allow",
+        "Action": [
+          "bedrock:InvokeModel",
+          "bedrock:InvokeModelWithResponseStream"
+        ],
+        "Resource": [
+          "arn:aws:bedrock:*::foundation-model/*",
+          "arn:aws:bedrock:::foundation-model/*"
+        ],
+        "Condition": {
+          "ArnLike": {
+            "bedrock:InferenceProfileArn": [
+              "arn:aws:bedrock:us-west-2:ACCOUNT:inference-profile/global.anthropic.claude-haiku-5-5"
+            ]
+          }
+        }
+      },
+      {
+        "Effect": "Allow",
+        "Action": [
+          "bedrock:InvokeModel",
+          "bedrock:InvokeModelWithResponseStream",
+          "bedrock:GetInferenceProfile"
+        ],
+        "Resource": [
+          "arn:aws:bedrock:us-west-2:ACCOUNT:inference-profile/global.anthropic.claude-haiku-5-5"
+        ]
+      }
+    ]
+  },
+  {
+    "what": "two profiles",
+    "region": "eu-central-1",
+    "models": [
+      "eu.anthropic.claude-haiku-5-5",
+      "eu.anthropic.claude-haiku-4-5-20251001-v1:0"
+    ],
+    "statements": [
+      {
+        "Effect": "Allow",
+        "Action": "bedrock:ListInferenceProfiles",
+        "Resource": "*"
+      },
+      {
+        "Effect": "Allow",
+        "Action": "bedrock:CountTokens",
+        "Resource": "arn:aws:bedrock:eu-central-1::foundation-model/*"
+      },
+      {
+        "Effect": "Allow",
+        "Action": [
+          "bedrock:InvokeModel",
+          "bedrock:InvokeModelWithResponseStream"
+        ],
+        "Resource": [
+          "arn:aws:bedrock:*::foundation-model/*",
+          "arn:aws:bedrock:::foundation-model/*"
+        ],
+        "Condition": {
+          "ArnLike": {
+            "bedrock:InferenceProfileArn": [
+              "arn:aws:bedrock:eu-central-1:ACCOUNT:inference-profile/eu.anthropic.claude-haiku-5-5",
+              "arn:aws:bedrock:eu-central-1:ACCOUNT:inference-profile/eu.anthropic.claude-haiku-4-5-20251001-v1:0"
+            ]
+          }
+        }
+      },
+      {
+        "Effect": "Allow",
+        "Action": [
+          "bedrock:InvokeModel",
+          "bedrock:InvokeModelWithResponseStream",
+          "bedrock:GetInferenceProfile"
+        ],
+        "Resource": [
+          "arn:aws:bedrock:eu-central-1:ACCOUNT:inference-profile/eu.anthropic.claude-haiku-5-5",
+          "arn:aws:bedrock:eu-central-1:ACCOUNT:inference-profile/eu.anthropic.claude-haiku-4-5-20251001-v1:0"
+        ]
+      }
+    ]
+  },
+  {
+    "what": "a model itself",
+    "region": "us-west-2",
+    "models": [
+      "anthropic.claude-haiku-5-5"
+    ],
+    "statements": [
+      {
+        "Effect": "Allow",
+        "Action": "bedrock:ListInferenceProfiles",
+        "Resource": "*"
+      },
+      {
+        "Effect": "Allow",
+        "Action": "bedrock:CountTokens",
+        "Resource": "arn:aws:bedrock:us-west-2::foundation-model/*"
+      },
+      {
+        "Effect": "Allow",
+        "Action": [
+          "bedrock:InvokeModel",
+          "bedrock:InvokeModelWithResponseStream"
+        ],
+        "Resource": [
+          "arn:aws:bedrock:us-west-2::foundation-model/anthropic.claude-haiku-5-5"
+        ]
+      }
+    ]
+  },
+  {
+    "what": "two models themselves",
+    "region": "us-west-2",
+    "models": [
+      "anthropic.claude-haiku-5-5",
+      "anthropic.claude-haiku-4-5-20251001-v1:0"
+    ],
+    "statements": [
+      {
+        "Effect": "Allow",
+        "Action": "bedrock:ListInferenceProfiles",
+        "Resource": "*"
+      },
+      {
+        "Effect": "Allow",
+        "Action": "bedrock:CountTokens",
+        "Resource": "arn:aws:bedrock:us-west-2::foundation-model/*"
+      },
+      {
+        "Effect": "Allow",
+        "Action": [
+          "bedrock:InvokeModel",
+          "bedrock:InvokeModelWithResponseStream"
+        ],
+        "Resource": [
+          "arn:aws:bedrock:us-west-2::foundation-model/anthropic.claude-haiku-5-5",
+          "arn:aws:bedrock:us-west-2::foundation-model/anthropic.claude-haiku-4-5-20251001-v1:0"
+        ]
+      }
+    ]
+  },
+  {
+    "what": "a profile and a model",
+    "region": "us-west-2",
+    "models": [
+      "us.anthropic.claude-haiku-5-5",
+      "anthropic.claude-haiku-4-5-20251001-v1:0"
+    ],
+    "statements": [
+      {
+        "Effect": "Allow",
+        "Action": "bedrock:ListInferenceProfiles",
+        "Resource": "*"
+      },
+      {
+        "Effect": "Allow",
+        "Action": "bedrock:CountTokens",
+        "Resource": "arn:aws:bedrock:us-west-2::foundation-model/*"
+      },
+      {
+        "Effect": "Allow",
+        "Action": [
+          "bedrock:InvokeModel",
+          "bedrock:InvokeModelWithResponseStream"
+        ],
+        "Resource": [
+          "arn:aws:bedrock:us-west-2::foundation-model/anthropic.claude-haiku-4-5-20251001-v1:0"
+        ]
+      },
+      {
+        "Effect": "Allow",
+        "Action": [
+          "bedrock:InvokeModel",
+          "bedrock:InvokeModelWithResponseStream"
+        ],
+        "Resource": [
+          "arn:aws:bedrock:*::foundation-model/*",
+          "arn:aws:bedrock:::foundation-model/*"
+        ],
+        "Condition": {
+          "ArnLike": {
+            "bedrock:InferenceProfileArn": [
+              "arn:aws:bedrock:us-west-2:ACCOUNT:inference-profile/us.anthropic.claude-haiku-5-5"
+            ]
+          }
+        }
+      },
+      {
+        "Effect": "Allow",
+        "Action": [
+          "bedrock:InvokeModel",
+          "bedrock:InvokeModelWithResponseStream",
+          "bedrock:GetInferenceProfile"
+        ],
+        "Resource": [
+          "arn:aws:bedrock:us-west-2:ACCOUNT:inference-profile/us.anthropic.claude-haiku-5-5"
+        ]
+      }
+    ]
+  },
+  {
+    "what": "the same twice, once with a sign for Claude Code",
+    "region": "us-west-2",
+    "models": [
+      "us.anthropic.claude-haiku-5-5[1m]",
+      "us.anthropic.claude-haiku-5-5"
+    ],
+    "statements": [
+      {
+        "Effect": "Allow",
+        "Action": "bedrock:ListInferenceProfiles",
+        "Resource": "*"
+      },
+      {
+        "Effect": "Allow",
+        "Action": "bedrock:CountTokens",
+        "Resource": "arn:aws:bedrock:us-west-2::foundation-model/*"
+      },
+      {
+        "Effect": "Allow",
+        "Action": [
+          "bedrock:InvokeModel",
+          "bedrock:InvokeModelWithResponseStream"
+        ],
+        "Resource": [
+          "arn:aws:bedrock:*::foundation-model/*",
+          "arn:aws:bedrock:::foundation-model/*"
+        ],
+        "Condition": {
+          "ArnLike": {
+            "bedrock:InferenceProfileArn": [
+              "arn:aws:bedrock:us-west-2:ACCOUNT:inference-profile/us.anthropic.claude-haiku-5-5"
+            ]
+          }
+        }
+      },
+      {
+        "Effect": "Allow",
+        "Action": [
+          "bedrock:InvokeModel",
+          "bedrock:InvokeModelWithResponseStream",
+          "bedrock:GetInferenceProfile"
+        ],
+        "Resource": [
+          "arn:aws:bedrock:us-west-2:ACCOUNT:inference-profile/us.anthropic.claude-haiku-5-5"
+        ]
+      }
+    ]
+  },
+  {
+    "what": "a model itself with that sign",
+    "region": "us-west-2",
+    "models": [
+      "anthropic.claude-haiku-5-5[1m]"
+    ],
+    "statements": [
+      {
+        "Effect": "Allow",
+        "Action": "bedrock:ListInferenceProfiles",
+        "Resource": "*"
+      },
+      {
+        "Effect": "Allow",
+        "Action": "bedrock:CountTokens",
+        "Resource": "arn:aws:bedrock:us-west-2::foundation-model/*"
+      },
+      {
+        "Effect": "Allow",
+        "Action": [
+          "bedrock:InvokeModel",
+          "bedrock:InvokeModelWithResponseStream"
+        ],
+        "Resource": [
+          "arn:aws:bedrock:us-west-2::foundation-model/anthropic.claude-haiku-5-5"
+        ]
+      }
+    ]
+  },
+  {
+    "what": "the ARN of a profile",
+    "region": "us-west-2",
+    "models": [
+      "arn:aws:bedrock:us-west-2:123456789012:inference-profile/us.anthropic.claude-haiku-5-5"
+    ],
+    "statements": [
+      {
+        "Effect": "Allow",
+        "Action": "bedrock:ListInferenceProfiles",
+        "Resource": "*"
+      },
+      {
+        "Effect": "Allow",
+        "Action": "bedrock:CountTokens",
+        "Resource": "arn:aws:bedrock:us-west-2::foundation-model/*"
+      },
+      {
+        "Effect": "Allow",
+        "Action": [
+          "bedrock:InvokeModel",
+          "bedrock:InvokeModelWithResponseStream"
+        ],
+        "Resource": [
+          "arn:aws:bedrock:*::foundation-model/*",
+          "arn:aws:bedrock:::foundation-model/*"
+        ],
+        "Condition": {
+          "ArnLike": {
+            "bedrock:InferenceProfileArn": [
+              "arn:aws:bedrock:us-west-2:123456789012:inference-profile/us.anthropic.claude-haiku-5-5"
+            ]
+          }
+        }
+      },
+      {
+        "Effect": "Allow",
+        "Action": [
+          "bedrock:InvokeModel",
+          "bedrock:InvokeModelWithResponseStream",
+          "bedrock:GetInferenceProfile"
+        ],
+        "Resource": [
+          "arn:aws:bedrock:us-west-2:123456789012:inference-profile/us.anthropic.claude-haiku-5-5"
+        ]
+      }
+    ]
+  },
+  {
+    "what": "the ARN of an application's profile, with that sign",
+    "region": "us-west-2",
+    "models": [
+      "arn:aws:bedrock:us-west-2:123456789012:application-inference-profile/fake1234[1m]",
+      "us.anthropic.claude-haiku-5-5"
+    ],
+    "statements": [
+      {
+        "Effect": "Allow",
+        "Action": "bedrock:ListInferenceProfiles",
+        "Resource": "*"
+      },
+      {
+        "Effect": "Allow",
+        "Action": "bedrock:CountTokens",
+        "Resource": "arn:aws:bedrock:us-west-2::foundation-model/*"
+      },
+      {
+        "Effect": "Allow",
+        "Action": [
+          "bedrock:InvokeModel",
+          "bedrock:InvokeModelWithResponseStream"
+        ],
+        "Resource": [
+          "arn:aws:bedrock:*::foundation-model/*",
+          "arn:aws:bedrock:::foundation-model/*"
+        ],
+        "Condition": {
+          "ArnLike": {
+            "bedrock:InferenceProfileArn": [
+              "arn:aws:bedrock:us-west-2:123456789012:application-inference-profile/fake1234",
+              "arn:aws:bedrock:us-west-2:ACCOUNT:inference-profile/us.anthropic.claude-haiku-5-5"
+            ]
+          }
+        }
+      },
+      {
+        "Effect": "Allow",
+        "Action": [
+          "bedrock:InvokeModel",
+          "bedrock:InvokeModelWithResponseStream",
+          "bedrock:GetInferenceProfile"
+        ],
+        "Resource": [
+          "arn:aws:bedrock:us-west-2:123456789012:application-inference-profile/fake1234",
+          "arn:aws:bedrock:us-west-2:ACCOUNT:inference-profile/us.anthropic.claude-haiku-5-5"
+        ]
+      }
+    ]
+  },
+  {
+    "what": "a profile in GovCloud",
+    "region": "us-gov-west-1",
+    "models": [
+      "us-gov.anthropic.claude-haiku-5-5"
+    ],
+    "statements": [
+      {
+        "Effect": "Allow",
+        "Action": "bedrock:ListInferenceProfiles",
+        "Resource": "*"
+      },
+      {
+        "Effect": "Allow",
+        "Action": "bedrock:CountTokens",
+        "Resource": "arn:aws-us-gov:bedrock:us-gov-west-1::foundation-model/*"
+      },
+      {
+        "Effect": "Allow",
+        "Action": [
+          "bedrock:InvokeModel",
+          "bedrock:InvokeModelWithResponseStream"
+        ],
+        "Resource": [
+          "arn:aws-us-gov:bedrock:*::foundation-model/*",
+          "arn:aws-us-gov:bedrock:::foundation-model/*"
+        ],
+        "Condition": {
+          "ArnLike": {
+            "bedrock:InferenceProfileArn": [
+              "arn:aws-us-gov:bedrock:us-gov-west-1:ACCOUNT:inference-profile/us-gov.anthropic.claude-haiku-5-5"
+            ]
+          }
+        }
+      },
+      {
+        "Effect": "Allow",
+        "Action": [
+          "bedrock:InvokeModel",
+          "bedrock:InvokeModelWithResponseStream",
+          "bedrock:GetInferenceProfile"
+        ],
+        "Resource": [
+          "arn:aws-us-gov:bedrock:us-gov-west-1:ACCOUNT:inference-profile/us-gov.anthropic.claude-haiku-5-5"
+        ]
+      }
+    ]
+  },
+  {
+    "what": "a model itself in GovCloud",
+    "region": "us-gov-west-1",
+    "models": [
+      "anthropic.claude-haiku-5-5"
+    ],
+    "statements": [
+      {
+        "Effect": "Allow",
+        "Action": "bedrock:ListInferenceProfiles",
+        "Resource": "*"
+      },
+      {
+        "Effect": "Allow",
+        "Action": "bedrock:CountTokens",
+        "Resource": "arn:aws-us-gov:bedrock:us-gov-west-1::foundation-model/*"
+      },
+      {
+        "Effect": "Allow",
+        "Action": [
+          "bedrock:InvokeModel",
+          "bedrock:InvokeModelWithResponseStream"
+        ],
+        "Resource": [
+          "arn:aws-us-gov:bedrock:us-gov-west-1::foundation-model/anthropic.claude-haiku-5-5"
+        ]
+      }
+    ]
+  },
+  {
+    "what": "the ARN of a profile in GovCloud",
+    "region": "us-gov-west-1",
+    "models": [
+      "arn:aws-us-gov:bedrock:us-gov-west-1:123456789012:inference-profile/us-gov.anthropic.claude-haiku-5-5"
+    ],
+    "statements": [
+      {
+        "Effect": "Allow",
+        "Action": "bedrock:ListInferenceProfiles",
+        "Resource": "*"
+      },
+      {
+        "Effect": "Allow",
+        "Action": "bedrock:CountTokens",
+        "Resource": "arn:aws-us-gov:bedrock:us-gov-west-1::foundation-model/*"
+      },
+      {
+        "Effect": "Allow",
+        "Action": [
+          "bedrock:InvokeModel",
+          "bedrock:InvokeModelWithResponseStream"
+        ],
+        "Resource": [
+          "arn:aws-us-gov:bedrock:*::foundation-model/*",
+          "arn:aws-us-gov:bedrock:::foundation-model/*"
+        ],
+        "Condition": {
+          "ArnLike": {
+            "bedrock:InferenceProfileArn": [
+              "arn:aws-us-gov:bedrock:us-gov-west-1:123456789012:inference-profile/us-gov.anthropic.claude-haiku-5-5"
+            ]
+          }
+        }
+      },
+      {
+        "Effect": "Allow",
+        "Action": [
+          "bedrock:InvokeModel",
+          "bedrock:InvokeModelWithResponseStream",
+          "bedrock:GetInferenceProfile"
+        ],
+        "Resource": [
+          "arn:aws-us-gov:bedrock:us-gov-west-1:123456789012:inference-profile/us-gov.anthropic.claude-haiku-5-5"
+        ]
+      }
+    ]
+  },
+  {
+    "what": "a new region",
+    "region": "mx-northwest-10",
+    "models": [
+      "global.anthropic.claude-haiku-5-5"
+    ],
+    "statements": [
+      {
+        "Effect": "Allow",
+        "Action": "bedrock:ListInferenceProfiles",
+        "Resource": "*"
+      },
+      {
+        "Effect": "Allow",
+        "Action": "bedrock:CountTokens",
+        "Resource": "arn:aws:bedrock:mx-northwest-10::foundation-model/*"
+      },
+      {
+        "Effect": "Allow",
+        "Action": [
+          "bedrock:InvokeModel",
+          "bedrock:InvokeModelWithResponseStream"
+        ],
+        "Resource": [
+          "arn:aws:bedrock:*::foundation-model/*",
+          "arn:aws:bedrock:::foundation-model/*"
+        ],
+        "Condition": {
+          "ArnLike": {
+            "bedrock:InferenceProfileArn": [
+              "arn:aws:bedrock:mx-northwest-10:ACCOUNT:inference-profile/global.anthropic.claude-haiku-5-5"
+            ]
+          }
+        }
+      },
+      {
+        "Effect": "Allow",
+        "Action": [
+          "bedrock:InvokeModel",
+          "bedrock:InvokeModelWithResponseStream",
+          "bedrock:GetInferenceProfile"
+        ],
+        "Resource": [
+          "arn:aws:bedrock:mx-northwest-10:ACCOUNT:inference-profile/global.anthropic.claude-haiku-5-5"
+        ]
+      }
+    ]
+  },
+  {
+    "what": "no region",
+    "region": "Oregon",
+    "models": [
+      "us.anthropic.claude-haiku-5-5"
+    ],
+    "statements": null
+  },
+  {
+    "what": "a region in China",
+    "region": "cn-north-1",
+    "models": [
+      "us.anthropic.claude-haiku-5-5"
+    ],
+    "statements": null
+  },
+  {
+    "what": "half a region of GovCloud",
+    "region": "us-gov-1",
+    "models": [
+      "us.anthropic.claude-haiku-5-5"
+    ],
+    "statements": null
+  },
+  {
+    "what": "a name without its maker",
+    "region": "us-west-2",
+    "models": [
+      "claude-haiku-5-5"
+    ],
+    "statements": null
+  },
+  {
+    "what": "a profile of another maker",
+    "region": "us-west-2",
+    "models": [
+      "us.fake.model-1"
+    ],
+    "statements": null
+  },
+  {
+    "what": "signs that mean something in a policy",
+    "region": "us-west-2",
+    "models": [
+      "us.anthropic.claude-haiku-5-5*"
+    ],
+    "statements": null
+  },
+  {
+    "what": "the ARN of a profile in another region",
+    "region": "eu-central-1",
+    "models": [
+      "arn:aws:bedrock:us-west-2:123456789012:inference-profile/us.anthropic.claude-haiku-5-5"
+    ],
+    "statements": null
+  },
+  {
+    "what": "the ARN of a profile in another AWS",
+    "region": "us-gov-west-1",
+    "models": [
+      "arn:aws:bedrock:us-west-2:123456789012:inference-profile/us.anthropic.claude-haiku-5-5"
+    ],
+    "statements": null
+  },
+  {
+    "what": "the ARN of a model",
+    "region": "us-west-2",
+    "models": [
+      "arn:aws:bedrock:us-west-2::foundation-model/anthropic.claude-haiku-5-5"
+    ],
+    "statements": null
+  },
+  {
+    "what": "a second model that is none",
+    "region": "us-west-2",
+    "models": [
+      "us.anthropic.claude-haiku-5-5",
+      "small"
+    ],
+    "statements": null
+  },
+  {
+    "what": "a name that is too long",
+    "region": "us-west-2",
+    "models": [
+      "us.anthropic.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    ],
+    "statements": null
+  },
+  {
+    "what": "the longest name",
+    "region": "us-west-2",
+    "models": [
+      "us.anthropic.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    ],
+    "statements": [
+      {
+        "Effect": "Allow",
+        "Action": "bedrock:ListInferenceProfiles",
+        "Resource": "*"
+      },
+      {
+        "Effect": "Allow",
+        "Action": "bedrock:CountTokens",
+        "Resource": "arn:aws:bedrock:us-west-2::foundation-model/*"
+      },
+      {
+        "Effect": "Allow",
+        "Action": [
+          "bedrock:InvokeModel",
+          "bedrock:InvokeModelWithResponseStream"
+        ],
+        "Resource": [
+          "arn:aws:bedrock:*::foundation-model/*",
+          "arn:aws:bedrock:::foundation-model/*"
+        ],
+        "Condition": {
+          "ArnLike": {
+            "bedrock:InferenceProfileArn": [
+              "arn:aws:bedrock:us-west-2:ACCOUNT:inference-profile/us.anthropic.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            ]
+          }
+        }
+      },
+      {
+        "Effect": "Allow",
+        "Action": [
+          "bedrock:InvokeModel",
+          "bedrock:InvokeModelWithResponseStream",
+          "bedrock:GetInferenceProfile"
+        ],
+        "Resource": [
+          "arn:aws:bedrock:us-west-2:ACCOUNT:inference-profile/us.anthropic.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        ]
+      }
+    ]
+  }
+]
