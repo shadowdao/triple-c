@@ -345,6 +345,7 @@ async fn after_a_rebuild_or_going_back_nothing_is_known() {
         common::snapshots::drops(&site, system, snapshot).await,
         done()
     );
+    common::updates::at_start(&site, true).await;
     let reply = common::rebuild::ask(&site, system).await;
     assert_eq!(
         reply.status,
