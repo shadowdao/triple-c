@@ -6,7 +6,8 @@ import { readFileSync } from "node:fs";
 
 import { button, check, dialog, elsewhere, focused, isRead, pause, sees, setHidden, start, state, until } from "./browser.mjs";
 
-const MOST = 60_000;
+// Late answers take their time: see browser.mjs.
+const MOST = 60_000 + 100 * Number(process.env.SLOW ?? 0);
 
 const settingsOf = (id) => `#system=${id}`;
 const nameField = (page) => page.getByLabel("Name", { exact: true });
@@ -17,6 +18,29 @@ const hasFocus = (page, ...wanted) =>
   until(`the focus is on "${wanted.join('" or "')}"`, async () => wanted.includes(await focused(page)));
 // How often something was asked.
 const count = (way, method, path) => way.asked.filter((asked) => asked.method === method && asked.path === path).length;
+
+// In the page, before its scripts: how many of its questions it has not worked through yet.
+const noteAnswers = () => {
+  const { fetch } = window;
+  globalThis.unanswered = 0;
+  window.fetch = async (...asked) => {
+    globalThis.unanswered += 1;
+    try {
+      const answer = await fetch(...asked);
+      // The page reads it too, and goes on before a message to itself arrives.
+      await answer.clone().arrayBuffer();
+      return answer;
+    } finally {
+      const { port1, port2 } = new MessageChannel();
+      port1.onmessage = () => {
+        globalThis.unanswered -= 1;
+        port1.close();
+      };
+      port2.postMessage("");
+    }
+  };
+};
+const isThrough = (page) => until("the page has worked through its answers", () => page.evaluate(() => globalThis.unanswered === 0));
 
 const bring = async ({ context, way }, address, hasClock = false) => {
   const page = await context.newPage();
@@ -4611,7 +4635,9 @@ const TESTS = {
     await isAt(page, "Backends");
     check(bodies(way, "PUT", path).at(-1).key === null && !(await all())[0].has_key, "the key is there still");
 
-    // Whoever uses it reads what it costs whom, and of an own login.
+    // Whoever uses it reads what it costs whom, and of an own login. The admin's page has
+    // its list by then.
+    await button(page, "Remove House").waitFor();
     way.session = own;
     const theirs = await world.open("#new");
     await backendField(theirs).selectOption("House, for everybody");
@@ -6704,6 +6730,7 @@ const TESTS = {
     await reads(page.locator(".changed"), "In: The third.");
     await reads(page.locator(".note-text").first(), "The third.");
     await button(page, "Version 1").click();
+    await button(page, "Bring this version back").waitFor();
     await pause(600);
     await button(page, "Bring this version back").click();
     await until("it is back", async () => (await api("GET", path)).text === "It needs the second tray.");
@@ -7016,6 +7043,8 @@ const TESTS = {
     await sees(page, "There are none.");
     await linkTo(page, "Change").click();
     await isAt(page, "Change a note");
+    // It has what is there now.
+    await field(page, "Text").waitFor();
     const { id } = await noteCalled(api, "Printer");
     await api("PUT", `/api/notes/${id}`, { version: 1, title: "Printer", text: "The third tray." });
     await field(page, "Text").fill("The first tray.");
@@ -7044,12 +7073,14 @@ const TESTS = {
     // Somebody deletes it, while another writes.
     await linkTo(page, "Change").click();
     await isAt(page, "Change a note");
+    await field(page, "Text").waitFor();
     await api("DELETE", `/api/notes/${id}`, { version: 4 });
     await field(page, "Text").fill("The fourth tray.");
     await button(page, "Save note").click();
     await button(page, "Load what is saved").click();
     await button(dialog(page), "Load it").click();
     await isAt(page, "Printer");
+    await button(page, "Bring it back").waitFor();
     await pause(600);
     await button(page, "Bring it back").click();
     await linkTo(page, "Change").waitFor();
@@ -7880,6 +7911,64 @@ const TESTS = {
     await isAt(page, "Systems");
   },
 
+  async an_answer_from_before_the_sign_in_does_not_leave_the_page_signed_out({ way, open, create, api }) {
+    const id = await create("box");
+    const { id: shell } = await api("POST", `/api/systems/${id}/terminals`, { kind: "bash", name: "logs" });
+    const { session } = way;
+    const comesToIt = (page) => page.evaluate(() => window.dispatchEvent(new Event("focus")));
+    // The page asks for `path`, and nobody is signed in. By the time that it hears of it
+    // somebody has signed in in another window and come back, and does not come again.
+    const hearsLate = async (page, path, asks) => {
+      let release;
+      const held = new Promise((resolve) => (release = resolve));
+      const before = way.asked.length;
+      way.session = "over";
+      way.meddle = (asked) => {
+        if (asked.path !== path || way.asked.indexOf(asked) < before) return undefined;
+        way.meddle = () => undefined;
+        return async (whole) => {
+          await held;
+          return whole;
+        };
+      };
+      await page.evaluate(asks);
+      await until("it has asked", () => way.asked.slice(before).some((asked) => asked.path === path && asked.status === 401));
+      way.session = session;
+      await comesToIt(page);
+      release();
+    };
+    const list = await open();
+    await sees(list, "logs");
+    await list.evaluate(() => {
+      globalThis.wasSignedOut = false;
+      const link = document.getElementById("sign-in");
+      new MutationObserver(() => (globalThis.wasSignedOut ||= !link.hidden)).observe(link, { attributes: true });
+    });
+    await hearsLate(list, "/api/systems", () => void lookAgain());
+    await until("it has heard of it", () => list.evaluate(() => globalThis.wasSignedOut));
+    await until("the list goes on", async () => !(await list.locator("#sign-in").isVisible()));
+    await sees(list, "logs");
+
+    const page = await open(`#terminal=${id}/${shell}`);
+    await isAttached(page);
+    await hearsLate(page, "/api/me", () => shown.socket.close());
+    await isAttached(page);
+    check(!(await page.locator("#sign-in").isVisible()), "the terminal still says that nobody is signed in");
+
+    // Whoever is signed out all the same is told so, and asked for no more.
+    way.session = "over";
+    await comesToIt(list);
+    await list.evaluate(() => void lookAgain());
+    await sees(list, "You are not signed in.");
+    const before = count(way, "GET", "/api/systems");
+    await comesToIt(list);
+    await until("it has looked", () => count(way, "GET", "/api/systems") > before);
+    await pause(1000);
+    check(count(way, "GET", "/api/systems") === before + 1, "it asks again and again");
+    check(await list.locator("#sign-in").isVisible(), "it does not say that nobody is signed in");
+    way.session = session;
+  },
+
   // With the browser's own cookies, and a provider on another site.
   async a_sign_in_leads_to_the_provider_and_back(world) {
     const { way, context } = world;
@@ -8007,7 +8096,7 @@ const TESTS = {
     await sees(page, "Shell on box");
   },
 
-  async a_system_that_is_starting_is_asked_seldom_and_not_for_ever({ way, open, create }) {
+  async a_system_that_is_starting_is_asked_seldom_and_not_for_ever({ way, context, open, create }) {
     const id = await create("box");
     const path = `/api/systems/${id}/terminals`;
     const STARTING = { status: 503, body: { error: "it is still starting", code: "starting" } };
@@ -8019,7 +8108,16 @@ const TESTS = {
       return method === "GET" && asked === path ? instead : undefined;
     };
     const looks = () => count(way, "GET", path);
+    await context.addInitScript(noteAnswers);
     const page = await open("", true);
+    // Its time goes on only here, and only once the page has worked through its answers.
+    await page.clock.pauseAt(await page.evaluate(() => Date.now() + 1000));
+    const passes = async (ms) => {
+      await isThrough(page);
+      await page.clock.runFor(ms);
+      await isThrough(page);
+    };
+    const comes = () => page.evaluate(() => window.dispatchEvent(new Event("focus")));
     const waits = "The workspace of this system is still starting.";
     const problem = page.getByRole("alert").getByText("The terminals cannot be listed: its workspace does not answer.");
     await sees(page, waits);
@@ -8027,9 +8125,7 @@ const TESTS = {
     const at = [];
     for (let second = 0; second < 100; second += 1) {
       const before = looks();
-      await page.clock.runFor(1000);
-      // Whatever it has asked for has been answered, and so has this.
-      await page.evaluate(() => fetch("/api/me").then((answer) => answer.text()));
+      await passes(1000);
       if (looks() > before) at.push(second);
     }
     check(at.length >= 7 && at.length <= 13, `it asked at ${at}`);
@@ -8043,16 +8139,16 @@ const TESTS = {
     await sees(page, waits);
     isOut = true;
     await until("it is signed out", async () => {
-      await page.clock.runFor(5000);
+      await passes(5000);
       return page.locator("#sign-in").isVisible();
     });
     const out = looks();
-    await page.clock.runFor(60_000);
+    await passes(60_000);
     check(looks() <= out + 1, "it asks for nobody");
     isOut = false;
-    await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+    await comes();
     await until("it goes on", async () => {
-      await page.clock.runFor(1000);
+      await passes(1000);
       return looks() > out + 1;
     });
 
@@ -8061,9 +8157,9 @@ const TESTS = {
     for (const now of [instead, STARTING]) {
       instead = now;
       const so = looks();
-      await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+      await comes();
       await until("it asks", async () => {
-        await page.clock.runFor(1000);
+        await passes(1000);
         return looks() > so;
       });
     }
@@ -8072,22 +8168,24 @@ const TESTS = {
     await page.reload();
     await sees(page, waits);
     await setHidden(page, true);
-    await page.clock.runFor(30_000);
+    await passes(30_000);
     const before = looks();
-    await page.clock.runFor(60_000);
+    await passes(60_000);
     check(looks() === before, "it asked in the background");
     instead = ABSENT;
     await setHidden(page, false);
     await problem.waitFor();
     check((await page.getByText(waits).count()) === 0, "it still says that it is starting");
     const after = looks();
-    await page.clock.runFor(60_000);
+    await passes(60_000);
     check(looks() === after, "it goes on asking");
+    await passes(1000);
     await button(page, "Try again").click();
     await until("it is tried", () => looks() === after + 1);
     await problem.waitFor();
     check((await focused(page)) === "Try again", `the focus is on ${await focused(page)}`);
     instead = undefined;
+    await passes(1000);
     await button(page, "Try again").click();
     await sees(page, "No terminals.");
     await hasFocus(page, "New terminal");
@@ -9382,6 +9480,8 @@ const TESTS = {
     const page = await openBox(open, part);
     // Straight on to the service, which answers before it has all.
     way.pipes = ({ url }) => url === TRANSCRIPTIONS;
+    // The page has heard that it may.
+    await dictateButton(page).waitFor();
     way.session = process.env.ADMIN_SESSION;
     await api("PUT", "/api/admin/voice/everybody", { dictation: false });
     way.session = process.env.SESSION;

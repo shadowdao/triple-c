@@ -146,6 +146,7 @@ in_a_browser! {
     a_new_terminal_gets_the_tab_that_was_opened_for_it
     without_tabs_a_terminal_is_shown_in_the_page
     a_tab_comes_back_to_its_terminal_after_signing_in
+    an_answer_from_before_the_sign_in_does_not_leave_the_page_signed_out
     a_terminal_of_a_system_that_is_away_gets_its_name_later
     a_system_that_is_starting_is_asked_seldom_and_not_for_ever
     a_passing_failure_does_not_end_the_wait_for_a_start

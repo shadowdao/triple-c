@@ -721,9 +721,11 @@ for (const kind of ["pagehide", "signedout"]) {
 }
 
 // Signed in again in another window, and this one was seen all the time.
-window.addEventListener("focus", () => {
-  if (isSignedOut()) isAtTerminal() ? comeBack() : lookAgain();
-});
+for (const kind of ["focus", "cameback"]) {
+  window.addEventListener(kind, () => {
+    if (isSignedOut()) isAtTerminal() ? comeBack() : lookAgain();
+  });
+}
 
 // Whether each of the other scripts is there: terminal.js is, or nothing of this
 // one would have run up to here. If one is missing, the sentence in the page

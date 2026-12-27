@@ -261,11 +261,12 @@ async function sayAll(texts, voice, mine, begins = () => {}) {
 // The sound of a piece. Whoever gets none knows why by the error's `code`.
 async function askForSound(id, at, signal) {
   const options = { method: "POST", cache: "no-store", signal: AbortSignal.any([signal, AbortSignal.timeout(LONGEST_SOUND)]) };
+  const before = arrivals;
   const send = () => fetch(`/api/voice/readings/${id}/${at}`, options);
   // Once more if it did not arrive. The service lets nobody ask for one more often.
   const response = await send().catch((error) => (error.name === "TypeError" ? send() : Promise.reject(error)));
   if (response.ok) return response.arrayBuffer();
-  if (response.status === 401) signedOut();
+  if (response.status === 401) signedOut(before);
   const { code } = await response.json().catch(() => ({}));
   throw Object.assign(new Error(), { code, status: response.status });
 }
