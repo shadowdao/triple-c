@@ -52,6 +52,8 @@ export async function startProxy(session) {
         answer.pipe(response);
       });
       onward.on("error", () => response.destroy());
+      // Whoever leaves here leaves there too.
+      response.on("close", () => onward.destroy());
       return request.pipe(onward);
     }
     const chunks = [];

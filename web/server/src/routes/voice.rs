@@ -218,7 +218,13 @@ fn in_words(dictation: &Dictation, text: Text) -> Value {
     match text {
         Ok(text) => {
             let text = message::plain(&text);
-            json!({ "text": text.trim() })
+            // The container puts one more between its pieces, which begin with one.
+            let words: Vec<&str> = text
+                .trim()
+                .split(' ')
+                .filter(|one| !one.is_empty())
+                .collect();
+            json!({ "text": words.join(" ") })
         }
         Err(trouble) => {
             dictation.note(trouble);

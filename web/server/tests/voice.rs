@@ -189,7 +189,7 @@ fn slowly(
 async fn what_was_said_comes_back() {
     let world = World::new().await;
     let ann = world.person("ann").await;
-    world.stt.says("  Run\u{7} the tests.\r\nThen commit. ");
+    world.stt.says("  Run\u{7}  the tests.\r\nThen commit. ");
     let sound = sound(3 * SECOND);
     let reply = ann.dictates(sound.clone()).await;
     assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
