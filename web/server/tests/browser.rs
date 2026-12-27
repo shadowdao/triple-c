@@ -145,6 +145,7 @@ in_a_browser! {
     systems_say_what_they_are_given_and_lead_to_the_variables
     variables_fit_a_small_screen_and_are_only_text
     notifications_are_turned_on_tried_changed_and_turned_off
+    the_menu_of_the_account_says_nothing_of_ones_rights
     signing_out_ends_the_notifications_of_a_browser
     a_browser_that_cannot_be_told_is_said_why
     a_browser_that_the_service_does_not_know_gives_up_its_address
