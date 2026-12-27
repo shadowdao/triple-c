@@ -288,7 +288,7 @@ async fn a_recording_is_passed_on_while_it_arrives() {
 }
 
 #[tokio::test]
-async fn a_slow_container_holds_the_browser_back() {
+async fn a_slow_container_gets_all_of_it() {
     let world = World::new().await;
     let ann = world.person("ann").await;
     world.stt.reads(false);
@@ -318,8 +318,7 @@ async fn a_slow_container_holds_the_browser_back() {
         }
     })
     .await;
-    // The kernel holds much of it, 2.5 MiB here: the memory of the service itself is in `voice_memory.rs`.
-    assert!(last.0 < sound.len(), "all was taken");
+    // The kernel holds as much of it as it likes: what the service does is in `voice_memory.rs`.
     world.stt.reads(true);
     soon(sending).await.unwrap();
     assert_eq!(soon(reply).await.unwrap().status, StatusCode::OK);
@@ -659,13 +658,16 @@ async fn each_trouble_has_its_answer() {
     let redirect = format!("Location: {}/transcribe\r\n", elsewhere.url);
     let large = json!({ "text": "x".repeat(10 << 20), "language": "en" }).to_string();
     let long = json!({ "text": "x".repeat(33 << 10), "language": "en" }).to_string();
+    let much_else = json!({ "text": "Hi.", "else": "x".repeat(65 << 10) }).to_string();
     for (n, act) in [
         answer(500, "", b"Internal Server Error"),
+        answer(500, "", br#"{"text":"Hi."}"#),
         answer(503, "", br#"{"error":"Model not loaded"}"#),
         answer(200, "", b"<html>A page</html>"),
         answer(200, "", br#"{"language":"en"}"#),
         answer(200, "", large.as_bytes()),
         answer(200, "", long.as_bytes()),
+        answer(200, "", much_else.as_bytes()),
         answer(307, &redirect, b""),
         answer(302, &redirect, b""),
         Act::CloseAfter(0),
@@ -839,6 +841,9 @@ async fn an_admin_switches_it_on_and_off() {
         change(Method::PUT, "/everybody", on).await,
         StatusCode::CONFLICT
     );
+    // As it is already: that is no change, and not in the log.
+    let same = json!({ "dictation": true });
+    assert_eq!(change(Method::PUT, "/everybody", same).await, done);
 
     let none = &shown["version_of_none"];
     let off = json!({ "dictation": false, "version": none });

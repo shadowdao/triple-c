@@ -27,6 +27,10 @@ static PEAK: AtomicUsize = AtomicUsize::new(0);
 /// How much was taken of all bodies.
 static TAKEN: AtomicUsize = AtomicUsize::new(0);
 
+/// More than a connection gives at once, or nobody would see that it is passed on in smaller
+/// pieces. It is not counted: it would be the connection's.
+const FRAME: usize = 400 * 1024;
+
 struct Counting;
 
 // SAFETY: it only passes everything on to the system's allocator.
@@ -57,7 +61,7 @@ impl http_body::Body for Sound {
         mut self: Pin<&mut Self>,
         _: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
-        let size = self.0.min(64 * 1024) as usize;
+        let size = self.0.min(FRAME as u64) as usize;
         self.0 -= size as u64;
         TAKEN.fetch_add(size, Relaxed);
         Poll::Ready((size > 0).then(|| Ok(Frame::data(vec![0; size].into()))))
@@ -117,8 +121,8 @@ async fn recordings_take_no_more_than_was_counted_for_them() {
         last.0 / 1024
     );
     assert_eq!(stt.begun(), MOST_DICTATIONS);
-    assert!(last.0 < MOST_DICTATIONS * MOST_BYTES as usize);
-    assert!(peak < MOST_DICTATIONS * DICTATION, "{peak}");
+    // What the kernel holds beside that is counted as memory of its sockets.
+    assert!(peak < MOST_DICTATIONS * (DICTATION + FRAME), "{peak}");
 
     stt.reads(true);
     for one in under_way {

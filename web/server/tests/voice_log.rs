@@ -49,7 +49,9 @@ async fn what_was_said_is_nowhere() {
 
     let log = log.take();
     // It does say that something went wrong, and there is much else.
-    assert!(log.contains("a recording was not written down"), "{log}");
+    // Once in a minute is enough.
+    let said = log.matches("a recording was not written down").count();
+    assert_eq!(said, 1, "{log}");
     assert!(log.contains("TRACE"));
     let sound = std::str::from_utf8(&SOUND[..8]).unwrap();
     let samples = format!("{:?}", &SOUND[..4]);
