@@ -9,10 +9,13 @@ use sqlx::PgPool;
 use tokio::task::JoinHandle;
 use triple_c_web::reports::{self, ReportTiming};
 use triple_c_web::settings::Values;
+use triple_c_web::voice::speak::SpeakTiming;
+use triple_c_web::AppState;
 use uuid::Uuid;
 
 mod common;
 
+use common::elevenlabs::{ElevenLabs, ANNA, KEY};
 use common::machine::soon;
 use common::terminals::Setup;
 use common::{add_user, Client, ALL_AREAS};
@@ -32,6 +35,11 @@ struct World {
 
 impl World {
     async fn new() -> World {
+        World::with(|_| {}).await
+    }
+
+    /// `change` has the last word on the service's state.
+    async fn with(change: impl FnOnce(&mut AppState)) -> World {
         let timing = ReportTiming {
             often: Duration::from_millis(50),
             seldom: Duration::from_millis(50),
@@ -39,7 +47,11 @@ impl World {
             tick: Duration::from_millis(20),
             ..ReportTiming::default()
         };
-        let mut setup = Setup::empty(|state| state.report_timing = timing).await;
+        let mut setup = Setup::empty(|state| {
+            state.report_timing = timing;
+            change(state);
+        })
+        .await;
         let (system, machine) = setup.system(setup.ann, "box", &setup.fake).await;
         (setup.system, setup.machine) = (system, Some(machine));
         let looks = reports::run(setup.state.clone(), setup.state.stopping.clone());
@@ -251,7 +263,15 @@ async fn no_answer_is_read_where_messages_are_off() {
     );
     set(json!(false)).await;
     let off = json!({ "texts": [], "why": "off" });
+    let asked = || {
+        let commands = &world.setup.fake.tmux().commands;
+        let is_so =
+            |(_, command): &&(String, Vec<String>)| command.contains(&"triple-c-said".into());
+        commands.iter().filter(is_so).count()
+    };
+    let before = asked();
     assert_eq!(world.reads(terminal).await, off);
+    assert_eq!(asked(), before, "the system was asked");
     set(json!(true)).await;
 
     // Turned off while the system is being asked.
@@ -289,6 +309,50 @@ async fn each_state_is_said_and_never_a_word_of_claude() {
     let all = [told[0].clone(), asking[0].clone(), failed[0].clone()];
     let said = world.is_told(&all).await;
     assert_eq!(said, ["tests 0, on box: Claude asks for permission."]);
+    world.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_voice_service_says_announcements_once_somebody_has_agreed() {
+    let eleven = ElevenLabs::start().await;
+    let voices = eleven.clients(SpeakTiming::default());
+    let world = World::with(|state| state.voices = voices).await;
+    let root = add_user(&world.setup.pool, "root", true, &[]).await;
+    let root = world.setup.client(root).await;
+    let service = json!({ "kind": "elevenlabs", "name": "Office", "region": "global",
+                          "model": "any", "no_logging": false, "key": KEY });
+    let path = "/api/admin/voice/services";
+    let made = root.send(Method::POST, path, Some(service)).await.json();
+    let rule = json!({ "dictation": false, "service_voices": true });
+    let path = "/api/admin/voice/everybody";
+    root.send(Method::PUT, path, Some(rule)).await;
+    let service = json!({ "service": made["id"], "voice": ANNA });
+    let speak = json!({ "voice": null, "states": ["done"], "service": service });
+    let chosen = world
+        .ann
+        .send(Method::PUT, MINE, Some(json!({ "speak": speak })));
+    assert_eq!(chosen.await.status, StatusCode::OK);
+    let of = world.agents(1, done(5)).await;
+    let texts = json!({ "texts": ["tests 0, on box: done."], "why": null });
+    // Nobody is asked anything by an announcement.
+    assert_eq!(world.announces(world.desk, &of).await.json(), texts);
+
+    let told = world.ann.get(MINE).await.json()["services"][0]["told"].clone();
+    let told = json!({ "service": made["id"], "told": told });
+    let path = "/api/me/voice/told";
+    world.ann.send(Method::PUT, path, Some(told)).await;
+    let read = world.announces(world.desk, &of).await.json();
+    assert_eq!((&read["pieces"], &read["texts"]), (&json!(1), &json!([])));
+    let path = format!("/api/voice/readings/{}/0", read["id"].as_str().unwrap());
+    let sound = world.ann.send(Method::POST, &path, None).await;
+    assert_eq!(sound.status, StatusCode::OK);
+    assert_eq!(eleven.texts(), ["tests 0, on box: done."]);
+    // Also here the device can do it instead.
+    let body = json!({ "device": world.desk, "on_device": true, "of": [
+        { "system": of[0]["system"], "terminal": of[0]["terminal"], "change": of[0]["change"] },
+    ] });
+    let reply = world.ann.send(Method::POST, NEWS, Some(body)).await;
+    assert_eq!(reply.json(), texts);
     world.finish().await;
 }
 

@@ -431,6 +431,56 @@ async fn the_same_reading_goes_on_with_the_device() {
     world.rule(json!({ "reading": false })).await;
     assert_eq!(world.texts(&id, 0).await.status, StatusCode::FORBIDDEN);
     assert_eq!(world.piece(&id, 0).await.status, StatusCode::FORBIDDEN);
+    let voice = json!({ "service": world.service, "voice": ANNA });
+    assert_eq!(world.posts(TRY, voice).await.status, StatusCode::FORBIDDEN);
+    world.finish().await;
+}
+
+/// Each has a limit of its own for that, which all of these spend.
+#[tokio::test]
+async fn nobody_asks_without_an_end() {
+    let world = World::confirmed().await;
+    let id = world.reading(1).await;
+    let before = world.eleven.lists();
+    // Of what is not there: each is one, and costs nothing.
+    let none = format!("/api/voice/readings/{}/0", Uuid::new_v4());
+    let mut asked = 0;
+    while world.posts(&none, json!({})).await.status == StatusCode::NOT_FOUND {
+        asked += 1;
+        assert!(asked < 100, "there is no limit");
+    }
+    assert!(asked > 30, "{asked}");
+    let voice = json!({ "service": world.service, "voice": ANNA });
+    let test = format!("{SERVICES}/{}/test", world.service);
+    for (method, path, body) in [
+        (Method::POST, format!("/api/voice/readings/{id}/0"), None),
+        (
+            Method::POST,
+            format!("/api/voice/readings/{id}/0/texts"),
+            None,
+        ),
+        (Method::POST, TRY.into(), Some(voice)),
+        (
+            Method::GET,
+            format!("/api/voice/services/{}/voices", world.service),
+            None,
+        ),
+    ] {
+        let reply = world.ann.send(method, &path, body).await;
+        assert_eq!(reply.status, StatusCode::TOO_MANY_REQUESTS, "{path}");
+    }
+    // Others go on, and are limited as well.
+    let test = async || world.admin.send(Method::POST, &test, None).await.status;
+    let mut tested = 0;
+    while test().await == StatusCode::OK {
+        tested += 1;
+        assert!(tested < 100, "there is no limit");
+    }
+    assert!(tested > 30, "{tested}");
+    assert_eq!(
+        (world.eleven.spoken().len(), world.eleven.lists()),
+        (tested, before)
+    );
     world.finish().await;
 }
 
@@ -440,17 +490,23 @@ async fn on_the_device_nothing_leaves() {
     world.answers(MARKER);
     let device = json!({ "texts": [format!("{MARKER}.")], "why": null });
     assert_eq!(world.reads(json!({ "on_device": true })).await, device);
-    // A service that is not for them any more, or a voice that is none.
-    world.rule(json!({ "service_voices": false })).await;
+    // One that is not for them any more: with all others, or because it is not named.
     let mut instead = device.clone();
     instead["instead"] = "gone".into();
-    assert_eq!(world.reads(json!({})).await, instead);
     let path = format!("/api/voice/services/{}/voices", world.service);
-    assert_eq!(world.ann.get(&path).await.status, StatusCode::NOT_FOUND);
     let voice = json!({ "service": world.service, "voice": ANNA });
-    assert_eq!(world.posts(TRY, voice).await.status, StatusCode::NOT_FOUND);
-    let mine = world.ann.get(MINE).await.json();
-    assert_eq!(mine["services"], json!([]));
+    for rule in [
+        json!({ "service_voices": false }),
+        json!({ "service_voices": true, "services": [Uuid::new_v4()] }),
+    ] {
+        world.rule(rule).await;
+        assert_eq!(world.reads(json!({})).await, instead);
+        assert_eq!(world.ann.get(&path).await.status, StatusCode::NOT_FOUND);
+        let reply = world.posts(TRY, voice.clone()).await;
+        assert_eq!(reply.status, StatusCode::NOT_FOUND);
+        let mine = world.ann.get(MINE).await.json();
+        assert_eq!(mine["services"], json!([]));
+    }
     assert_eq!(world.eleven.spoken(), []);
     world.finish().await;
 }
