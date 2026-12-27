@@ -209,8 +209,17 @@ impl Service {
     /// Removes the schema. A failed test leaves it behind to be looked at.
     pub async fn remove(self) {
         self.stop().await;
-        let drop = sqlx::AssertSqlSafe(format!("DROP SCHEMA {} CASCADE", self.schema));
-        sqlx::query(drop).execute(&self.pool).await.unwrap();
+        // What the service still reads may stand in the way (40P01, a deadlock); it is over
+        // a moment later.
+        for tries_left in (0..10).rev() {
+            let drop = sqlx::AssertSqlSafe(format!("DROP SCHEMA {} CASCADE", self.schema));
+            match sqlx::query(drop).execute(&self.pool).await {
+                Ok(_) => break,
+                Err(sqlx::Error::Database(error))
+                    if tries_left > 0 && error.code().as_deref() == Some("40P01") => {}
+                Err(error) => panic!("cannot drop the test schema: {error:?}"),
+            }
+        }
         self.pool.close().await;
     }
 }
