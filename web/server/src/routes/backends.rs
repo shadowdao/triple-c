@@ -31,7 +31,7 @@ pub async fn list(State(state): State<AppState>, user: Principal) -> Result<Json
     let listed = backends::for_user(&state.pool, &user, &teams, Utc::now()).await?;
     let each = listed
         .iter()
-        .map(|one| shown(&one.backend, one.can_use, one.can_manage));
+        .map(|one| shown(&one.backend, one.can_use, one.is_allowed, one.can_manage));
     Ok(Json(each.collect()))
 }
 
@@ -77,17 +77,19 @@ pub async fn create(
     let id = new.id.unwrap_or_else(Uuid::new_v4);
     let backend = backends::insert(&mut tx, &state.sealer, id, scope, &fields, key).await?;
     // Who may add one for a team need not be in it.
-    let can_use = match actor.user_id() {
+    let (can_use, is_allowed) = match actor.user_id() {
         Some(user) => {
-            let usable = backends::usable_by(&mut *tx, user, Utc::now(), Some(backend.id)).await?;
-            !usable.is_empty()
+            let (now, id) = (Utc::now(), backend.id);
+            let usable = backends::usable_by(&mut *tx, user, now, Some(id)).await?;
+            let is_not_allowed = backends::is_only_disallowed(&mut *tx, user, now, id).await?;
+            (!usable.is_empty(), !is_not_allowed)
         }
-        None => false,
+        None => (false, true),
     };
     let detail = values(scope, &fields);
     activity::record(&mut tx, entry(actor, "create_backend", &backend, detail)).await?;
     tx.commit().await.context(context)?;
-    let shown = shown(&backend, can_use, true);
+    let shown = shown(&backend, can_use, is_allowed, true);
     Ok((StatusCode::CREATED, Json(shown)))
 }
 
@@ -198,7 +200,7 @@ pub async fn delete(
     Ok(StatusCode::NO_CONTENT)
 }
 
-fn shown(backend: &Backend, can_use: bool, can_manage: bool) -> Value {
+fn shown(backend: &Backend, can_use: bool, is_allowed: bool, can_manage: bool) -> Value {
     json!({
         "id": backend.id,
         "scope": backend.scope().name(),
@@ -213,6 +215,7 @@ fn shown(backend: &Backend, can_use: bool, can_manage: bool) -> Value {
         "has_key": backend.has_key,
         "version": backend.version.to_string(),
         "can_use": can_use,
+        "is_allowed": is_allowed,
         "can_manage": can_manage,
         "is_private": backend.is_private(),
         "is_plain": backend.is_plain(),

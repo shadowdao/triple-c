@@ -41,6 +41,7 @@ async fn the_page_and_its_script_are_served_with_their_types() {
         ("/write.js", "text/javascript; charset=utf-8"),
         ("/manage.js", "text/javascript; charset=utf-8"),
         ("/backends.js", "text/javascript; charset=utf-8"),
+        ("/backend-rules.js", "text/javascript; charset=utf-8"),
         ("/settings.js", "text/javascript; charset=utf-8"),
         ("/memory.js", "text/javascript; charset=utf-8"),
         ("/agents.js", "text/javascript; charset=utf-8"),
@@ -182,6 +183,7 @@ async fn the_pages_need_nothing_from_elsewhere() {
         "/port.js",
         "/extension/privacy",
         "/admin",
+        "/backend-rules.js",
         "/admin.js",
         "/auth/callback",
     ] {
@@ -221,6 +223,7 @@ async fn the_scripts_make_no_html() {
         "/finish.js",
         "/ports.js",
         "/port.js",
+        "/backend-rules.js",
         "/admin.js",
     ] {
         let script = get(path).await;
@@ -415,6 +418,7 @@ async fn only_the_terminal_page_allows_inline_styles_and_none_inline_scripts() {
         "/port.js",
         "/extension/privacy",
         "/admin",
+        "/backend-rules.js",
         "/admin.js",
         "/terminal/",
         "/x",
@@ -585,6 +589,7 @@ async fn the_admin_page_has_its_scripts_and_nothing_inline() {
         "/settings.js",
         "/variables.js",
         "/memory.js",
+        "/backend-rules.js",
         "/admin.js",
     ];
     assert_eq!(page.matches("<script").count(), scripts.len());

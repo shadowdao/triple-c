@@ -156,7 +156,7 @@ fn changes(
     team: Uuid,
     (secret, backend): (Uuid, Uuid),
     (platform, size): (Uuid, Uuid),
-) -> [(Method, String, &'static str); 28] {
+) -> [(Method, String, &'static str); 30] {
     let blocked = |id| format!("/api/users/{id}/blocked");
     let end = |id| format!("/api/users/{id}/end-sessions");
     [
@@ -211,6 +211,12 @@ fn changes(
             GROUP_LIMITS,
         ),
         (Method::DELETE, "/api/limits/groups?group=old".into(), ""),
+        (
+            Method::PUT,
+            "/api/backend-rules?group=old".into(),
+            BACKEND_RULE,
+        ),
+        (Method::DELETE, "/api/backend-rules?group=old".into(), ""),
         // The rest is for no token.
         (
             Method::POST,
@@ -226,6 +232,8 @@ fn changes(
     ]
 }
 
+const BACKEND_RULE: &str = r#"{"name": "New", "backends": [], "own_backends": true,
+    "own_keys": true, "claude_login": true}"#;
 const SETTINGS: &str = r#"{"max_permission_mode": "plan", "settings": {"permission_mode": null,
     "instructions": null, "tui": null, "effort": null, "auto_scroll": null, "focus_view": null,
     "thinking_summaries": null, "recap": null, "prompt_caching_1h": null, "git_name": null,
@@ -302,9 +310,9 @@ async fn changes_need_authority(losses: &[(&str, StatusCode)], with_token: bool)
     for (n, &(lose, status)) in losses.iter().enumerate() {
         // Every change asks the same function: that each does shows with one loss.
         let indexes = match (with_token, n) {
-            (true, 0) => 0..25,
+            (true, 0) => 0..27,
             (true, _) => 5..6,
-            (false, _) => 0..28,
+            (false, _) => 0..30,
         };
         for index in indexes {
             let pool = common::test_db().await;
@@ -334,6 +342,13 @@ async fn changes_need_authority(losses: &[(&str, StatusCode)], with_token: bool)
                 .execute(&pool)
                 .await
                 .unwrap();
+            sqlx::query(
+                "INSERT INTO backend_rules (oidc_group, own_backends, own_keys, claude_login)
+                 VALUES ('old', false, false, false)",
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
             let (method, path, body) =
                 changes(admin, user, team, (secret, backend), platform)[index].clone();
             let what = format!("{lose}: {method} {path} {body}");
@@ -373,6 +388,11 @@ async fn changes_need_authority(losses: &[(&str, StatusCode)], with_token: bool)
                 .await
                 .unwrap();
             assert_eq!(of_groups, [1], "{what}");
+            let rules: Vec<bool> = sqlx::query_scalar("SELECT own_keys FROM backend_rules")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+            assert_eq!(rules, [false], "{what}");
 
             common::drop_test_db(pool).await;
         }

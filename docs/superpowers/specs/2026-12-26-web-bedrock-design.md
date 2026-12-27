@@ -306,7 +306,7 @@ Tests use a fake STS that checks the signature with the invented secret, reads t
 
 For work an admin has to be able to say what may be used. This is a task of its own, for all kinds of backends, and may be a pull request of its own. **Without a rule everything is as today.**
 
-**A rule** is for everybody or for one group of the sign-in, and says:
+**A rule** is for everybody, for one group of the sign-in, or for one user (added when it was built, as the option was asked for users too), and says:
 
 | Setting | Meaning |
 | --- | --- |
@@ -315,7 +315,7 @@ For work an admin has to be able to say what may be used. This is a task of its 
 | Own keys | Whether a person's own Anthropic key, Bedrock secret or variable that leads Claude Code elsewhere reaches their terminals |
 | Own login at Claude | Whether Claude Code may be opened with "Claude" and no shared key |
 
-**More than one rule** (mine): a person may use each backend that any of their rules names, so whoever is in two teams has both; but each of the three permissions has to be given by all of their rules. Whom no rule applies to is free.
+**More than one rule** (mine): a person may use each backend that any of their rules names, so whoever is in two teams has both; but each of the three permissions has to be given by all of their rules. A user's own rule takes the place of all others, as with limits. Whom no rule applies to is free.
 
 **Where it counts:** at choosing a backend, at each start of a terminal, and at each request for AWS credentials. What a person has stored stays and is shown as not allowed. A system whose backend is not allowed any more opens no Claude Code and says why; it does not go to another one by itself. The list of a rule that has become empty allows no backend, not every one.
 

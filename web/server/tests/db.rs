@@ -452,6 +452,54 @@ async fn the_way_back_from_preferences() {
     common::drop_test_db(pool).await;
 }
 
+/// First of all of them, with the words of the README.
+#[tokio::test]
+async fn the_way_back_from_rules_for_backends() {
+    let readme = include_str!("../../README.md");
+    let back = readme
+        .split('`')
+        .find(|code| code.starts_with("DROP TABLE backend_rule_backends"))
+        .expect("the README says how to go back");
+    let pool = common::test_db().await;
+    run(&pool, BEFORE_BEDROCK).await.unwrap();
+    run(
+        &pool,
+        "INSERT INTO backends (id, scope, kind, name, address, model)
+             VALUES (gen_random_uuid(), 'global', 'ollama', 'shared', 'http://a', 'm');
+         INSERT INTO backend_rules (own_backends, own_keys, claude_login)
+             VALUES (false, false, false);
+         INSERT INTO backend_rule_backends
+             SELECT r.id, b.id FROM backend_rules r, backends b WHERE b.scope = 'global';",
+    )
+    .await
+    .unwrap();
+    // One for everybody, one for each group and one for each user.
+    for (wrong, constraint) in [
+        ("SELECT NULL::uuid, NULL", "backend_rules_one_each"),
+        ("SELECT id, 'dev' FROM users", "backend_rules_check"),
+    ] {
+        let wrong = format!(
+            "INSERT INTO backend_rules (user_id, oidc_group, own_backends, own_keys, claude_login)
+             SELECT w.*, true, true, true FROM ({wrong}) w"
+        );
+        let error = run(&pool, &wrong).await.unwrap_err().to_string();
+        assert!(error.contains(constraint), "{error}");
+    }
+
+    run(&pool, back).await.unwrap();
+    // The version before starts, and the next one has the tables again.
+    let mut before = sqlx::migrate!();
+    let others = before.migrations.iter();
+    let others = others.filter(|one| one.description != "backend rules");
+    before.migrations = others.cloned().collect::<Vec<_>>().into();
+    before.run(&pool).await.unwrap();
+    run(&pool, &common::before_bedrock()).await.unwrap();
+    sqlx::migrate!().run(&pool).await.unwrap();
+    let rules = sqlx::query_scalar::<_, i64>("SELECT count(*) FROM backend_rules");
+    assert_eq!(rules.fetch_one(&pool).await.unwrap(), 0);
+    common::drop_test_db(pool).await;
+}
+
 /// Whoever finds none ready has to open one, which takes seconds on a busy machine.
 #[tokio::test]
 async fn all_connections_are_open_before_somebody_needs_them() {

@@ -3132,7 +3132,7 @@ const TESTS = {
       return way.asked.slice(from);
     };
     // Each question counts as use of the session, which has to end some time.
-    for (const part of ["", "#limits", "#limits-group=qa", "#backends", "#new-backend=everybody", "#all-systems"]) {
+    for (const part of ["", "#limits", "#limits-group=qa", "#backends", "#new-backend=everybody", "#backend-rules", "#backend-rule=everybody", "#all-systems"]) {
       const page = await openAsAdmin(world, part, true);
       await isThere(page);
       const asked = await asks(page, 12);
@@ -3152,7 +3152,7 @@ const TESTS = {
     check((await asks(page, 5)).length === 5, "it does not go on for somebody who is there");
 
     // Each of its scripts can be missing.
-    for (const name of ["/shell.js", "/terminal.js", "/manage.js", "/backends.js", "/memory.js", "/admin.js"]) {
+    for (const name of ["/shell.js", "/terminal.js", "/manage.js", "/backends.js", "/backend-rules.js", "/memory.js", "/admin.js"]) {
       way.meddle = ({ path }) => (path === name ? { status: 503 } : undefined);
       const broken = await openAsAdmin(world);
       await broken.waitForLoadState();
@@ -3644,6 +3644,169 @@ const TESTS = {
     await save.click();
     await until("it is saved", async () => (await now()).max_running_cores === 9);
   },
+  async only_these_backends_are_allowed(world) {
+    const { way, api } = world;
+    const page = await openAsAdmin(world, "#backends");
+    await isAt(page, "Backends");
+    await sees(page, "This is off: nobody is limited.");
+    await page.getByRole("link", { name: "Show the rules" }).click();
+    await isAt(page, "Only these backends");
+    await sees(page, "There is no rule, so nobody is limited.");
+    // Honest about what it is.
+    await sees(page, "It does not stop somebody who wants to get around it.");
+    await sees(page, "they can start claude in a shell with a login or key of their own");
+    await sees(page, "limit the network of the systems");
+    await isWithin(page, "the list of rules");
+
+    const add = (name) => api("POST", "/api/backends", { scope: "global", kind: "ollama", name, address: "http://192.0.2.1", model: "m" });
+    const [house, other] = [await add("House"), await add("Other")];
+    await button(page, "Make a rule for everybody").click();
+    await isAt(page, "Rule for Everybody");
+    await hasFocus(page, "title");
+    await sees(page, "It is for administrators too, so also for you.");
+    await sees(page, "It does not stop somebody who wants to get around it.");
+    // It begins with nothing allowed, and says what that means.
+    const nothing = "With this they open Claude Code only with Claude and a key that is shared with them.";
+    await sees(page, nothing);
+    const box = (name) => page.getByRole("checkbox", { name });
+    const boxes = [/^House/, /^Other/, /^Backends of their own/, /^Keys of their own/, /^Claude with a login of their own/];
+    const areChecked = async (...wanted) => {
+      const now = await Promise.all(boxes.map((name) => box(name).isChecked()));
+      check(JSON.stringify(now) === JSON.stringify(wanted), `chosen are ${now}`);
+    };
+    await areChecked(false, false, false, false, false);
+    await box(/^House/).check();
+    check(!(await page.getByText(nothing).isVisible()), "it still says that nothing is allowed");
+    await isWithin(page, "the form of a rule");
+    await page.getByRole("link", { name: "Limits", exact: true }).click();
+    await sees(page, "Leave without saving?");
+    await button(dialog(page), "Cancel").click();
+    await button(page, "Save rule").click();
+    await isAt(page, "Only these backends");
+    await sees(page, "Allows House. Not their own backends, their own keys and their own login at Claude.");
+    const rules = async () => (await api("GET", "/api/backend-rules")).rules.map(({ version, label, ...rule }) => rule);
+    const everybody = { name: null, backends: [house.id], own_backends: false, own_keys: false, claude_login: false, group: null, user: null };
+    const isNow = async (...wanted) => {
+      const now = inOrder(await rules());
+      check(JSON.stringify(now) === JSON.stringify(inOrder(wanted)), JSON.stringify(now));
+    };
+    await isNow(everybody);
+    check(!(await button(page, "Make a rule for everybody").isVisible()), "there can be two for everybody");
+
+    // Somebody else changes it meanwhile: nothing of theirs is undone unseen.
+    await page.getByRole("link", { name: "Change the rule for Everybody" }).click();
+    await isAt(page, "Rule for Everybody");
+    await areChecked(true, false, false, false, false);
+    const { group, user, ...body } = everybody;
+    await api("PUT", "/api/backend-rules?everybody", { ...body, backends: [house.id, other.id] });
+    await box(/^Keys of their own/).check();
+    await button(page, "Save rule").click();
+    await sees(page, "Nothing was saved: it was changed meanwhile, in another window or by somebody else.");
+    await isNow({ ...everybody, backends: [house.id, other.id].sort() });
+    await button(page, "Load what is saved").click();
+    await until("it is loaded", () => box(/^Other/).isChecked());
+    await areChecked(true, true, false, false, false);
+    await box(/^Other/).uncheck();
+    await button(page, "Save rule").click();
+    await isAt(page, "Only these backends");
+    await isNow(everybody);
+
+    // For a group, whose name can hold anything.
+    const odd = "a=b & c/ü%20";
+    await field(page, "Group").fill(odd);
+    await button(page, "Make a rule for this group").click();
+    await isAt(page, `Rule for Group ${odd}`);
+    await sees(page, "Nobody had this group when they last signed in.");
+    await field(page, "Name of the group (optional)").fill("Odd ones");
+    await box(/^Claude with a login/).check();
+    await button(page, "Save rule").click();
+    await isAt(page, "Only these backends");
+    await sees(page, `Group Odd ones (${odd})`);
+    const ofGroup = { ...everybody, name: "Odd ones", backends: [], claude_login: true, group: odd };
+    await isNow(everybody, ofGroup);
+    await page.reload();
+    await page.getByRole("link", { name: `Change the rule for Group Odd ones (${odd})` }).click();
+    await isAt(page, `Rule for Group Odd ones (${odd})`);
+    await areChecked(false, false, false, false, true);
+    check((await field(page, "Name of the group (optional)").inputValue()) === "Odd ones", "the name is gone");
+
+    // For one user.
+    await page.goto(`${way.origin}/admin#backend-rules`);
+    await isAt(page, "Only these backends");
+    await page.getByRole("combobox", { name: "User", exact: true }).selectOption("ann@example.com");
+    await button(page, "Make a rule for this user").click();
+    await isAt(page, "Rule for ann@example.com");
+    for (const name of boxes.slice(2)) await box(name).check();
+    await button(page, "Save rule").click();
+    await isAt(page, "Only these backends");
+    await sees(page, "Allows their own backends, their own keys and their own login at Claude.");
+    const ofAnn = (await rules()).find((rule) => rule.user !== null);
+    check(ofAnn.own_backends && ofAnn.own_keys && ofAnn.claude_login && ofAnn.backends.length === 0, JSON.stringify(ofAnn));
+
+    // Asked first. What was changed since is said before it goes.
+    await button(page, "Remove the rule for Everybody").click();
+    await api("PUT", "/api/backend-rules?everybody", { ...body, own_keys: true });
+    await button(dialog(page), "Remove it").click();
+    await sees(page, "It now says: Allows House and their own keys. Not their own backends and their own login at Claude.");
+    await isNow({ ...everybody, own_keys: true }, ofGroup, ofAnn);
+    // It has to be read first.
+    await pause(600);
+    await button(dialog(page), "Remove it").click();
+    await button(page, "Make a rule for everybody").waitFor();
+    await isNow(ofGroup, ofAnn);
+    await page.goto(`${way.origin}/admin#backends`);
+    await sees(page, "This is on: there are 2 rules.");
+    for (const part of ["#backend-rule=nobody", "#backend-rule=group", "#backend-rule=%"]) {
+      await page.goto(`${way.origin}/admin${part}`);
+      await isAt(page, "Only these backends");
+    }
+  },
+
+  async who_may_not_use_a_backend_is_told(world) {
+    const { way, api, create } = world;
+    const more = { kind: "ollama", address: "http://192.0.2.1", model: "m" };
+    const mine = await api("POST", "/api/backends", { ...more, scope: "user", name: "Mine" });
+    const id = await create("box", { backend_id: mine.id });
+    const session = way.session;
+    way.session = process.env.ADMIN_SESSION;
+    const house = await api("POST", "/api/backends", { ...more, scope: "global", name: "House" });
+    const nothing = { backends: [house.id], own_backends: false, own_keys: false, claude_login: false };
+    await api("PUT", "/api/backend-rules?everybody", nothing);
+    way.session = session;
+
+    const page = await world.open("#backends");
+    await sees(page, "An administrator does not allow backends of your own at the moment.");
+    await sees(page, "An administrator does not allow it at the moment, so no terminal opens Claude Code with it.");
+    await page.getByRole("link", { name: "Change Mine" }).waitFor();
+    check(!(await page.getByText("You cannot use it yourself").isVisible()), "it says both");
+
+    await page.goto(`${way.origin}/terminal`);
+    await button(page, "New terminal").click();
+    const choice = backendField(page);
+    await until("it is marked", async () => (await chosenIn(choice)) === "One that is gone");
+    await sees(page, "It was removed, an administrator does not allow it, or you cannot use it at the moment.");
+    await nameField(page).fill("agent");
+    await button(page, "Create terminal").click();
+    await sees(page, "The terminal was not created: an admin does not allow you the backend that was chosen: choose another.");
+    await choice.selectOption("Claude");
+    await sees(page, "An administrator does not allow Claude with a login of your own.");
+    await button(page, "Create terminal").click();
+    await sees(page, "The terminal was not created: an admin does not allow Claude with a login of your own: choose a backend.");
+    await choice.selectOption("House, for everybody");
+    check(!(await page.getByText("An administrator does not allow Claude").isVisible()), "it is still said of House");
+    await button(page, "Create terminal").click();
+    await isAt(page, "agent");
+
+    // Also where there is nothing else to choose: whoever sees no field would not know why.
+    way.session = process.env.ADMIN_SESSION;
+    await api("PUT", "/api/backend-rules?everybody", { ...nothing, backends: [] });
+    way.session = session;
+    await api("PUT", `/api/systems/${id}/backend`, { backend_id: null });
+    const settings = await world.open(settingsOf(id));
+    await isAt(settings, "box");
+    await settings.locator("#systems p:visible", { hasText: "An administrator does not allow Claude with a login" }).waitFor();
+  },
+
   async limits_of_a_group_are_set_changed_and_removed(world) {
     const { way, api } = world;
     const page = await openAsAdmin(world, "#limits");
@@ -4034,7 +4197,7 @@ const TESTS = {
     await sees(page, "at http://llm.example.com, model big:cloud, smaller model small. Without a key.");
 
     // Somebody else changes it meanwhile.
-    const { id: _, scope, team_id, has_key, version, can_use, can_manage, is_private, is_plain, ...now } = (await all())[0];
+    const { id: _, scope, team_id, has_key, version, can_use, is_allowed, can_manage, is_private, is_plain, ...now } = (await all())[0];
     await page.getByRole("link", { name: "Change Home" }).click();
     await field(page, "Model").fill("mine");
     await api("PUT", path, { ...now, model: "theirs", key: KEY });
@@ -5518,7 +5681,7 @@ const TESTS = {
     await sees(page, "The terminal was not created: the backend that was chosen was removed, or you cannot use it at the moment; choose another.");
     check((await nameField(page).inputValue()) === "agent", "the name is gone");
     await until("it is marked", async () => (await chosenIn(choice)) === "One that is gone");
-    await sees(page, "It was removed, or you cannot use it at the moment.");
+    await sees(page, "It was removed, an administrator does not allow it, or you cannot use it at the moment.");
     await choice.selectOption("Next, yours");
     await button(page, "Create terminal").click();
     await isAt(page, "agent");
@@ -5538,7 +5701,7 @@ const TESTS = {
     await api("PUT", `${path}/setup`, { repos: [], script: "make", version: (await api("GET", `${path}/setup`)).version });
     await page.goto(`${way.origin}/terminal${settingsOf(id)}`);
     await isAt(page, "box");
-    await sees(page, "It was removed, or you cannot use it at the moment.");
+    await sees(page, "It was removed, an administrator does not allow it, or you cannot use it at the moment.");
     check((await chosenIn(choice)) === "One that is gone", "it is not said which is chosen");
     await button(page, "Run set-up again").click();
     await sees(page, "It went without its backend: the backend that was chosen was removed");
@@ -5547,7 +5710,7 @@ const TESTS = {
     await button(page, "Save backend").click();
     await sees(page, "Saved.");
     check((await api("GET", path)).backend.id === next.id, "it was not saved");
-    check(!(await page.getByText("It was removed, or you cannot").isVisible()), "it is still said to be gone");
+    check(!(await page.getByText("It was removed, an administrator").isVisible()), "it is still said to be gone");
     // Also if there is no other left: Claude can be chosen.
     await api("DELETE", `/api/backends/${next.id}`);
     await page.reload();

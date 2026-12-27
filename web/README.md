@@ -481,6 +481,56 @@ tcw -X DELETE "$TCW_URL/api/backends/$TCW_BACKEND"
 is, and `null` removes it. To keep a new key out of the shell's history and the list of processes, write
 the body to a file that only you can read and send it with `-d @file`.
 
+#### Only these backends
+
+An admin can say with what Claude Code may be opened, for example only with the company's backend on Amazon
+Bedrock. **This is off as long as there is no rule:** everybody can use what there is for them and what they
+add themselves. Rules are made under **Admin > Backends > Show the rules**, for everybody, for a group of the
+sign-in, or for one user. A rule says four things:
+
+| In a rule | Meaning |
+| --- | --- |
+| Allowed backends | Which of those for everybody and of teams may be used. If none is chosen, none may. A team's is still only for its members |
+| Backends of their own | Whether people may use those that they have added themselves |
+| Keys of their own | Whether an Anthropic key, an AWS credential for Bedrock or a variable that leads Claude Code elsewhere reaches their terminals, if they have saved it themselves. Other secrets always do, also `AWS_ACCESS_KEY_ID` for other work |
+| Claude with a login of their own | Whether Claude Code opens with "Claude" although no key is shared with them |
+
+**If more than one applies:** the rules for everybody and for a person's groups count together. One of them
+is enough to allow a backend, and all of them have to allow the other three. So whoever is in two teams has
+the backends of both. A rule for one user takes the place of all others, for an exception. Whom no rule
+applies to is not limited. Rules are for admins too. The groups are those of a person's last sign-in.
+
+The service looks at the rules when a backend is chosen, at each start of a terminal, and each time a
+terminal gets new access to AWS. What people have saved stays, and the pages say that it is not allowed. A system
+whose backend is not allowed any more opens no Claude Code and says why. It does not take another backend by
+itself. Shells still open, without what is not allowed. Terminals that are open keep what they have until
+they are ended; access to Amazon Bedrock ends within the hour.
+
+**What this does not prevent.** It decides what Triple-C gives to terminals. Everybody is root in their own
+system: they can start `claude` in a shell with a login or key of their own, use `/login` inside Claude Code,
+or use another program. To stop that too, limit the network:
+
+- Let systems reach only this service, the addresses of the allowed backends (for Amazon Bedrock those under
+  "Ways out" [above](#backends-ollama-litellm-and-amazon-bedrock)) and what the work needs. Leave out
+  `api.anthropic.com`, `claude.ai`, `platform.claude.com`, `ollama.com` and other providers.
+- A firewall that goes by names cannot tell one AWS account from another. If it must be only the company's,
+  use a private endpoint for Bedrock whose policy allows only principals of that account, and leave no
+  way to the public address.
+
+Through the API, a rule is named by `?everybody`, `?group=` or `?user=`. `PUT` replaces it as a whole, so all
+fields are needed, and for a group also `name`, which can be `null`:
+
+```sh
+tcw "$TCW_URL/api/backend-rules"
+tcw -X PUT -H 'Content-Type: application/json' "$TCW_URL/api/backend-rules?everybody" -d \
+    "{\"backends\": [\"$TCW_BACKEND\"], \"own_backends\": false, \"own_keys\": false, \"claude_login\": false}"
+tcw -X DELETE "$TCW_URL/api/backend-rules?everybody"
+```
+
+`version` works as for [limits](#what-each-user-may-have), with `version_of_none` for a rule that is not there
+yet. `GET /api/me/backend-rule` says what is left to the user who asks. With Terraform it is
+`triplec_backend_rule`.
+
 ### Settings for Claude Code
 
 How Claude Code works in terminals can be set at three levels: for everybody (an admin), for a user and
@@ -737,7 +787,7 @@ all, without showing them. Ask the team first: its members can export them.
 rest, stop the service, and in the database run
 `DROP TABLE note_versions, notes, terminal_credentials; DELETE FROM _sqlx_migrations WHERE version = 19;`. Then
 all notes are lost, so let people export them first. That works only while no later migration was applied: take
-back those of [Bedrock and snapshots](#backups), 22 and 21, and then that of [web ports](#web-ports), 20, first.
+back those of ["only these backends", Bedrock and snapshots](#backups), 28, 22 and 21, and then that of [web ports](#web-ports), 20, first.
 
 ### Block a user
 
@@ -816,7 +866,7 @@ session. An admin gives the token areas, each to read only or to change too:
 | --- | --- |
 | `teams` | Teams: name, group and manager group |
 | `limits` | Limits for everybody, groups and users |
-| `backends` | Backends for everybody and of teams |
+| `backends` | Backends for everybody and of teams, and [who may use only some](#only-these-backends) |
 | `secrets` | Secrets for everybody and of teams. Values can be set and never read, also visible ones |
 | `platforms` | Platforms and sizes, and so what new and rebuilt systems run |
 | `users` | List users. Block them and end their sessions, but never an admin's, and unblock nobody |
@@ -1440,7 +1490,7 @@ as "a message was not sent to a terminal", without their text.
 the service, and in the database run
 `DROP TABLE preferences; DELETE FROM _sqlx_migrations WHERE description = 'preferences';`. Then it is lost who
 had the box open, and nothing else. That works only while no later migration was applied, and no version without
-the box knows [Bedrock and snapshots](#backups): take back their migrations too, in that order.
+the box knows ["only these backends", Bedrock and snapshots](#backups): take back their migrations too, in that order.
 
 ### How the Claude terminals are doing
 
@@ -1693,7 +1743,7 @@ why. `POST` there with `{"port": 3000}` gives one, and
 rest, stop the service, and in the database run
 `DROP TABLE port_sessions, port_codes, ports; DELETE FROM _sqlx_migrations WHERE version = 20;`. Then all
 addresses are lost, and nothing else. That works only while no later migration was applied: take back those of
-[Bedrock and snapshots](#backups) and of the [writing box](#write-to-claude-in-a-box) first.
+["only these backends", Bedrock and snapshots](#backups) and of the [writing box](#write-to-claude-in-a-box) first.
 
 ## Rebuild a system
 
@@ -2587,8 +2637,14 @@ line get the older source and run `docker compose up -d --build`. The older imag
 it does not start on a database that the newer version has changed. What was saved since the backup is
 lost. The newer version can be started on the restored database at any time, and changes it again.
 
-**To go back to the version from before Bedrock**, no backup is needed, as long as no later version has changed the
-database. Backends on Amazon Bedrock are lost with their keys, and systems that had one say that it is gone. Stop the
+**To go back to the version from before "only these backends"**, no backup is needed, as long as no later version has
+changed the database. Stop the service (`docker compose stop web`), and in the database run
+`DROP TABLE backend_rule_backends, backend_rules; DELETE FROM _sqlx_migrations WHERE description = 'backend rules';`.
+Then get the older source and run `docker compose up -d --build`. All rules are lost, and **from then on everybody can use
+again whatever is there for them**, also a login of their own.
+
+**To go back to the version from before Bedrock**, no backup is needed, as long as no later version than the one with
+"only these backends" has changed the database. If that is there, do the step above first. Backends on Amazon Bedrock are lost with their keys, and systems that had one say that it is gone. Stop the
 service (`docker compose stop web`), and save this as `before-bedrock.sql`:
 
 ```sql
@@ -2612,8 +2668,8 @@ docker compose exec -T db psql -v ON_ERROR_STOP=1 -U tcw -d tcw < before-bedrock
 Then get the older source and run `docker compose up -d --build`.
 
 **To go back to the version from before snapshots**, no backup is needed, as long as no later version than
-the one with Bedrock has changed the database. If Bedrock is there, do the steps above first, up to the
-start of that version. Then delete all snapshots on the page, and wait until that is done: the older version
+those with Bedrock and "only these backends" has changed the database. If they are there, do the steps above first, up to
+the start of that version. Then delete all snapshots on the page, and wait until that is done: the older version
 cannot, and does not rebuild systems that have some. Then stop the service (`docker compose stop web`), and
 save this as `before-snapshots.sql`:
 

@@ -24,6 +24,7 @@ use crate::AppState;
 mod activity;
 mod agents;
 mod aws;
+mod backend_rules;
 mod backends;
 pub(crate) mod connect;
 mod devices;
@@ -175,6 +176,12 @@ pub fn table() -> Vec<Route> {
             "/backends.js",
             Access::Public,
             get(page::backends_script),
+        ),
+        route(
+            Method::GET,
+            "/backend-rules.js",
+            Access::Public,
+            get(page::backend_rules_script),
         ),
         route(
             Method::GET,
@@ -1122,6 +1129,41 @@ pub fn table() -> Vec<Route> {
                 "/api/sizes/{id}",
                 Access::Admin,
                 delete(platforms::delete_size),
+            )
+        },
+        route(
+            Method::GET,
+            "/api/me/backend-rule",
+            Access::SignedIn,
+            get(backend_rules::mine),
+        ),
+        Route {
+            area: Some(Area::Backends),
+            ..route(
+                Method::GET,
+                "/api/backend-rules",
+                Access::Admin,
+                get(backend_rules::list),
+            )
+        },
+        Route {
+            area: Some(Area::Backends),
+            body_limit: JSON_BODY,
+            ..route(
+                Method::PUT,
+                "/api/backend-rules",
+                Access::Admin,
+                put(backend_rules::set),
+            )
+        },
+        Route {
+            area: Some(Area::Backends),
+            body_limit: JSON_BODY,
+            ..route(
+                Method::DELETE,
+                "/api/backend-rules",
+                Access::Admin,
+                delete(backend_rules::remove),
             )
         },
         route(

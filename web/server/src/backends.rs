@@ -23,6 +23,8 @@ use crate::error::ApiError;
 use crate::secrets::{self, Scope, SHARED_FOR};
 use crate::teams::TeamView;
 
+pub mod rules;
+
 /// The most backends a user may have of their own.
 pub const MAX_OWN: i64 = 50;
 /// The most a team may have, and the most for everybody.
@@ -372,6 +374,8 @@ impl Backend {
 pub struct Listed {
     pub backend: Backend,
     pub can_use: bool,
+    /// Whether an admin lets them: see [`rules`]. Without that they cannot use it.
+    pub is_allowed: bool,
     pub can_manage: bool,
 }
 
@@ -389,6 +393,7 @@ pub async fn for_user(
         #[sqlx(flatten)]
         backend: Backend,
         can_use: bool,
+        is_allowed: bool,
     }
     let ids: Vec<Uuid> = teams.iter().map(|view| view.team.id).collect();
     let rows: Vec<Row> = sqlx::query_as(concat!(
@@ -396,7 +401,9 @@ pub async fn for_user(
         columns!(),
         ", ",
         usable!(),
-        " AS can_use
+        " AS can_use, ",
+        rules::allowed!(),
+        " AS is_allowed
          FROM backends b LEFT JOIN users u ON u.id = $1 LEFT JOIN teams t ON t.id = b.team_id
          WHERE b.scope = 'global' OR b.team_id = ANY($3) OR b.user_id = $1
          ORDER BY b.name, b.id"
@@ -418,7 +425,8 @@ pub async fn for_user(
     };
     let each = rows.into_iter().map(|row| Listed {
         can_manage: manages(&row.backend),
-        can_use: row.can_use,
+        can_use: row.can_use && row.is_allowed,
+        is_allowed: row.is_allowed,
         backend: row.backend,
     });
     let is_seen = |one: &Listed| one.can_use || one.can_manage || user.sees_all();
@@ -581,7 +589,8 @@ fn context(id: Uuid, kind: Kind, place: &str) -> String {
 }
 
 /// The backends that a system of this user may use at `now`, or `only` one of
-/// them, as the database says at this moment. That is not what they may manage.
+/// them, as the database says at this moment, also of what admins allow: see [`rules`].
+/// That is not what they may manage.
 pub async fn usable_by(
     db: impl PgExecutor<'_>,
     user: Uuid,
@@ -595,6 +604,8 @@ pub async fn usable_by(
          FROM users u CROSS JOIN backends b LEFT JOIN teams t ON t.id = b.team_id
          WHERE u.id = $1 AND ($3::uuid IS NULL OR b.id = $3) AND ",
         usable!(),
+        " AND ",
+        rules::allowed!(),
         " ORDER BY b.name, b.id"
     ))
     .bind(user)
@@ -614,6 +625,29 @@ pub async fn is_only_late(pool: &PgPool, user: Uuid, id: Uuid) -> Result<bool> {
         .await
         .context("cannot look up a user's last sign-in")?;
     Ok(!usable_by(pool, user, last, Some(id)).await?.is_empty())
+}
+
+/// Whether only what admins allow keeps `user` from this backend at `now`.
+pub async fn is_only_disallowed(
+    db: impl PgExecutor<'_>,
+    user: Uuid,
+    now: DateTime<Utc>,
+    id: Uuid,
+) -> Result<bool> {
+    let found: Option<bool> = sqlx::query_scalar(concat!(
+        "SELECT NOT ",
+        rules::allowed!(),
+        " FROM users u CROSS JOIN backends b LEFT JOIN teams t ON t.id = b.team_id
+         WHERE u.id = $1 AND b.id = $3 AND ",
+        usable!()
+    ))
+    .bind(user)
+    .bind(now - SHARED_FOR)
+    .bind(id)
+    .fetch_optional(db)
+    .await
+    .context("cannot look up whether a backend is allowed")?;
+    Ok(found == Some(true))
 }
 
 /// The backend, if `owner` may choose it for a system at `now`. One that is not

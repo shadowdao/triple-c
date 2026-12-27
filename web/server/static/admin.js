@@ -1488,8 +1488,19 @@ async function loadSharedBackends() {
 }
 
 function showBackends() {
-  const draw = (place) => addBackends(place, true, askAdmin, changeAsAdmin);
-  return showView("Backends", "#backends", loadSharedBackends, draw);
+  const load = async () => {
+    const [found, asked] = await Promise.all([loadSharedBackends(), askAll("/api/backend-rules")]);
+    return found && asked && { ...found, rules: asked[0].rules };
+  };
+  const draw = (place) => {
+    const show = addBackends(place, true, askAdmin, changeAsAdmin);
+    const showRules = addWayToRules(place);
+    return (found) => {
+      show(found);
+      showRules(found);
+    };
+  };
+  return showView("Backends", "#backends", load, draw);
 }
 
 function showBackend(which) {
@@ -1668,7 +1679,7 @@ function showAllSystems() {
 const AREAS = new Map([
   ["teams", ["Teams", "Which group each team is for and who manages it, and so who gets its secrets and backends."]],
   ["limits", ["Limits", "How much everybody, each group and each user may have."]],
-  ["backends", ["Backends", "The backends for everybody and for teams, and so where other people's prompts go."]],
+  ["backends", ["Backends", "The backends for everybody and for teams, and so where other people's prompts go, and who may use only some of them."]],
   ["secrets", ["Secrets", "The secrets for everybody and for teams: their values cannot be read, but new ones can make programs on other people's systems run something."]],
   ["platforms", ["Platforms", "What runs on new and rebuilt systems and where they connect to, and so also their owners' files and own secrets."]],
   ["users", ["Users", "Everybody's email address and groups, and with change also to block and sign out whoever is no administrator, but to unblock nobody."]],
@@ -1858,6 +1869,8 @@ function showPart() {
   if (part === "limits-group" && id) return showLimitsOfGroup(id);
   if (part === "limits") return id ? showLimitsOf(id) : showLimits();
   if (part === "backends") return showBackends();
+  if (part === "backend-rules") return showBackendRules();
+  if (part === "backend-rule" && id) return showBackendRule(id);
   if (part === "backend" && id) return showBackend({ id });
   if (part === "new-backend" && id) return showBackend({ key: id });
   if (part === "settings") return showSharedSettings();
@@ -1923,6 +1936,6 @@ document.addEventListener("visibilitychange", () => {
 const canRun =
   typeof element === "function" && typeof confirmFirst === "function" && typeof addBackends === "function" &&
   typeof addSharedSettings === "function" && typeof showSharedVariables === "function" &&
-  typeof showAllNumbers === "function";
+  typeof showAllNumbers === "function" && typeof showBackendRules === "function";
 if (canRun) showPart();
 if (canRun && element("account").dataset.isReady) element("broken").remove();

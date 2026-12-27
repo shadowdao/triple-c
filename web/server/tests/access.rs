@@ -322,6 +322,9 @@ fn any_url(path: &str) -> String {
     if path == "/api/limits/groups" {
         return format!("{path}?group=any");
     }
+    if path == "/api/backend-rules" {
+        return format!("{path}?group=any");
+    }
     path.split('/')
         .map(|part| match part.starts_with('{') {
             true => Uuid::new_v4().to_string(),
@@ -508,6 +511,10 @@ fn body_for(method: &Method, path: &str) -> Value {
                 .subscription(),
             "needs_you": true, "ended": true,
         }),
+        ("PUT", "/api/backend-rules") => json!({
+            "name": Uuid::new_v4().to_string(), "backends": [], "own_backends": true,
+            "own_keys": true, "claude_login": true,
+        }),
         ("PUT", "/api/limits/groups") => json!({
             "max_systems": 1, "max_cores": 1, "max_memory_mib": 1, "max_data_gib": 1,
             "sizes": null, "name": null,
@@ -610,6 +617,16 @@ async fn every_change_is_limited() {
                         sqlx::query(
                             "INSERT INTO group_limits VALUES ('any', NULL, 1, 1, 1, 1, NULL)
                              ON CONFLICT DO NOTHING",
+                        )
+                        .execute(&pool)
+                        .await
+                        .unwrap();
+                    }
+                    if name == "DELETE /api/backend-rules" {
+                        sqlx::query(
+                            "INSERT INTO backend_rules
+                                 (oidc_group, own_backends, own_keys, claude_login)
+                             VALUES ('any', true, true, true) ON CONFLICT DO NOTHING",
                         )
                         .execute(&pool)
                         .await

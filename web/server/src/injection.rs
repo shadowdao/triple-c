@@ -21,7 +21,7 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::agent::AgentError;
-use crate::backends;
+use crate::backends::{self, rules};
 use crate::bedrock;
 use crate::error::ApiError;
 use crate::git_access::{self, GitLogin};
@@ -179,6 +179,9 @@ const NO_BACKEND: &str = "the backend that was chosen was removed, or you cannot
                           moment; choose another";
 const LATE_FOR_BACKEND: &str = "you signed in too long ago to use the backend that was chosen: \
                                 sign in again, or choose another";
+const NOT_ALLOWED: &str = "an admin does not allow you the backend that was chosen: choose another";
+const NO_LOGIN: &str = "an admin does not allow Claude with a login of your own: choose a backend";
+const NO_OWN_KEYS: &str = "an admin does not allow keys of your own for Claude Code";
 pub(crate) const UNREADABLE_BACKEND: &str =
     "the key of the backend cannot be read: save it again, or choose another backend";
 const NOT_CLAUDE: &str = "another backend than Claude is chosen";
@@ -218,6 +221,28 @@ fn signs_in(secret: &SecretView) -> bool {
     matches!(&*secret.kind, "anthropic_api_key" | "bedrock")
 }
 
+/// What signs Claude Code in without anything that its user does.
+const SIGN_IN: [&str; 6] = [
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "CLAUDE_CODE_OAUTH_TOKEN",
+    "CLAUDE_CODE_USE_BEDROCK",
+    "CLAUDE_CODE_USE_FOUNDRY",
+    "CLAUDE_CODE_USE_VERTEX",
+];
+
+/// Whether a secret that sets these variables, in capitals, signs Claude Code in or sends
+/// what it is told elsewhere. A model or a region does neither.
+fn leads_elsewhere(names: &[String]) -> bool {
+    let is_only_which = |name: &String| name.contains("MODEL") || name == "AWS_REGION";
+    let is_reserved = |name: &String| {
+        RESERVED_BY_BACKEND.contains(&&**name) || RESERVED_BY_BEDROCK.contains(&&**name)
+    };
+    names
+        .iter()
+        .any(|name| is_reserved(name) && !is_only_which(name))
+}
+
 /// Why no system may have this secret, whatever else there is.
 fn never(secret: &SecretView) -> Option<&'static str> {
     if secret.kind == "bedrock" && !matches!(secret.scope, Scope::User(_)) {
@@ -245,6 +270,8 @@ struct Beside<'a> {
     backend: &'a Backend,
     /// The variables that its settings decide about, in capitals.
     reserved: &'a [&'static str],
+    /// Whether an admin lets keys of the owner's own reach Claude Code.
+    own_keys: bool,
 }
 
 /// How often everything is looked at again because a secret changed meanwhile.
@@ -328,7 +355,12 @@ async fn judge_once(
         let names = variables(&secret.kind, &secret.meta);
         let names: Vec<String> = names.iter().map(|n| n.to_ascii_uppercase()).collect();
         let login = git_login(&secret);
+        let is_own = matches!(secret.scope, Scope::User(_));
         let mut withheld = never(&secret)
+            .or_else(|| {
+                let is_kept_out = is_own && !beside.own_keys && leads_elsewhere(&names);
+                is_kept_out.then_some(NO_OWN_KEYS)
+            })
             .or_else(|| beside.backend.keeps_out(&names).then_some(NOT_CLAUDE))
             .or_else(|| {
                 let is_set = |name: &String| beside.reserved.contains(&&**name);
@@ -475,6 +507,7 @@ pub async fn listed(
     let beside = Beside {
         backend: &backend,
         reserved: &levels.effective().reserved(),
+        own_keys: rules::of(&state.pool, owner).await?.own_keys,
     };
     judge(state, owner, system, now, beside, None).await
 }
@@ -539,6 +572,9 @@ pub(crate) async fn why_not_usable(
     owner: Uuid,
     id: Uuid,
 ) -> Result<&'static str> {
+    if backends::is_only_disallowed(&state.pool, owner, Utc::now(), id).await? {
+        return Ok(NOT_ALLOWED);
+    }
     let is_late = backends::is_only_late(&state.pool, owner, id).await?;
     Ok(match is_late {
         true => LATE_FOR_BACKEND,
@@ -580,7 +616,7 @@ impl Backend {
 /// [`crate::bedrock::give`] does the rest right before the start.
 ///
 /// It fails with a reason if an admin does not allow `mode`, the permission mode
-/// for this terminal alone.
+/// for this terminal alone, or Claude with nothing but a login of the owner's own.
 pub async fn for_terminal(
     state: &AppState,
     owner: Uuid,
@@ -605,12 +641,18 @@ pub async fn for_terminal(
     }
     let levels = settings::find(&state.pool, Some(owner), Some(system)).await?;
     let effective = levels.for_terminal(mode)?;
+    let allowed = rules::of(&state.pool, owner).await?;
     let beside = Beside {
         backend: &backend,
         reserved: &effective.reserved(),
+        own_keys: allowed.own_keys,
     };
     let mut injected = Injected::default();
     judge(state, owner, system, now, beside, Some(&mut injected)).await?;
+    let is_for_login = matches!((&backend, kind), (Backend::Claude, Kind::Claude));
+    if is_for_login && !allowed.claude_login && !injected.signs_in() {
+        return Err(ApiError::BackendUnavailable(NO_LOGIN));
+    }
     injected.set(levels.everybody.set, &effective);
     if injected.settings.size() > SMALL && injected._room.is_none() {
         injected._room = Some(room(state, owner)?);
@@ -639,6 +681,17 @@ fn room(state: &AppState, owner: Uuid) -> Result<Taken, ApiError> {
 }
 
 impl Injected {
+    /// Whether Claude Code has what it signs in with.
+    fn signs_in(&self) -> bool {
+        let is_set = |pair: &Zeroizing<String>| match pair.split_once('=') {
+            Some((name, value)) => {
+                !value.is_empty() && SIGN_IN.iter().any(|one| one.eq_ignore_ascii_case(name))
+            }
+            None => false,
+        };
+        self.env.iter().any(is_set)
+    }
+
     fn set(&mut self, everybody: settings::Everybody, effective: &Effective) {
         let variables = effective.variables().into_iter();
         let pairs = variables.map(|(name, value, _)| pair(name, value));

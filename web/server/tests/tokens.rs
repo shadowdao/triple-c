@@ -58,6 +58,9 @@ const OF_AREAS: [(&str, &[&str]); 7] = [
             "POST /api/backends",
             "PUT /api/backends/{id}",
             "DELETE /api/backends/{id}",
+            "GET /api/backend-rules",
+            "PUT /api/backend-rules",
+            "DELETE /api/backend-rules",
         ],
     ),
     (
@@ -879,6 +882,11 @@ async fn the_same_again_changes_nothing_and_is_not_recorded() {
         ("/api/limits/groups?group=dev".into(), of_group),
         (format!("/api/users/{ann}/limits"), limits),
         (
+            "/api/backend-rules?group=dev".into(),
+            json!({ "name": "Developers", "backends": [], "own_backends": true,
+                "own_keys": false, "claude_login": true }),
+        ),
+        (
             format!("/api/users/{ann}/blocked"),
             json!({ "blocked": true }),
         ),
@@ -901,6 +909,7 @@ async fn the_same_again_changes_nothing_and_is_not_recorded() {
             "platforms",
             "limits",
             "users",
+            "backend-rules",
         ] {
             all.push(program.get(&format!("/api/{path}")).await.json());
         }
