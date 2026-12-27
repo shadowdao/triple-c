@@ -173,13 +173,15 @@ function newMembersInWords(group, next, has, people) {
   ].filter(Boolean);
 }
 
+// Administrators can manage each team, whatever their groups, and are not counted.
 function newManagersInWords(group, next, people) {
-  const [gain, whoGains] = onlyIn(next, group, people);
-  const [lose, whoLoses] = onlyIn(group, next, people);
+  const others = people.filter(({ is_admin }) => !is_admin);
+  const [gain, whoGains] = onlyIn(next, group, others);
+  const [lose, whoLoses] = onlyIn(group, next, others);
   const later = `Nobody can manage the team by it now. Whoever has the group ${next} and signs in later can.`;
   return [
-    next !== null && `${gain === 0 ? later : `${inPeople(gain)} can then manage the team: ${whoGains}.`} ${MANAGERS_DO}`,
-    lose > 0 && `${inPeople(lose)} can no longer manage it: ${whoLoses}.`,
+    next !== null && `${gain === 0 ? later : `${inPeople(gain)} can then manage the team: ${whoGains}, besides administrators.`} ${MANAGERS_DO}`,
+    lose > 0 && `${inPeople(lose)} can no longer manage it: ${whoLoses}, besides administrators.`,
   ].filter(Boolean);
 }
 
@@ -280,8 +282,10 @@ function removeTeam(seen) {
 }
 
 function showTeam(id) {
+  const FAILED = "The team was not saved";
   const draw = (place, first, mine) => {
     const holder = added(place, "div", "");
+    let follow = () => {};
     const addForm = (found) => {
       holder.replaceChildren();
       const was = found.teams.find((team) => team.id === id);
@@ -316,23 +320,48 @@ function showTeam(id) {
         choice.show(found.groups);
         choice.choose(group);
       }
+      // What it has and who is in which group, which others change while the form is open.
+      let latest = found;
+      const isAsSeen = ({ teams }) => teams.find((team) => team.id === id)?.version === was.version;
       // What a change of the groups means, for the form and for the question before it.
       const changes = () => {
         const [group, manager] = [was?.oidc_group ?? null, was?.manager_group ?? null];
+        const has = latest.teams.find((team) => team.id === id)?.has;
         return {
-          members: ["", group].includes(members.value()) ? [] : newMembersInWords(group, members.value(), was?.has, found.people),
-          managers: ["", manager].includes(managers.value()) ? [] : newManagersInWords(manager, managers.value(), found.people),
+          members: ["", group].includes(members.value()) ? [] : newMembersInWords(group, members.value(), has, latest.people),
+          managers: ["", manager].includes(managers.value()) ? [] : newManagersInWords(manager, managers.value(), latest.people),
         };
       };
-      form.addEventListener("input", () => {
+      const sayChanges = () => {
         const now = changes();
         putText(ofMembers, now.members.join(" "));
         putText(ofManagers, now.managers.join(" "));
-      });
-      const askFirst = (submit) => {
+      };
+      form.addEventListener("input", sayChanges);
+      follow = (now) => {
+        // Of a team that somebody else has changed, saving says so.
+        if (was && !isAsSeen(now)) return;
+        latest = now;
+        sayChanges();
+      };
+      const askFirst = async (submit) => {
+        const isAsked = () => Object.values(changes()).flat().length > 0;
+        if (!was || !isAsked()) return submit();
+        const read = async () => {
+          const now = await loadTeams();
+          if (now && !isAsSeen(now)) throw isOther();
+          if (now) follow(now);
+          return now;
+        };
+        // The button is busy meanwhile, so nothing is saved or asked twice.
+        const isRead = await once(button, "Looking", problem, FAILED, read, (error) => offerSaved(error, problem, onOther));
+        if (!isRead || listing !== mine || !form.isConnected) return;
+        // What was entered may be another thing by now.
+        if (!isAsked()) return submit();
         const now = changes();
         const texts = [...now.members, ...now.managers];
-        if (!was || texts.length === 0) return submit();
+        // Refresh may have the focus, and is busy too.
+        if (document.activeElement.ariaDisabled === "true") button.focus();
         confirmFirst({
           title: now.members.length > 0 ? `Give ${was.name} another group?` : `Change who manages ${was.name}?`,
           texts,
@@ -365,13 +394,13 @@ function showTeam(id) {
       };
       const title = was ? "Save team" : "Make the team";
       const end = added(form, "div", "", "end");
-      const { button, done, problem } = addSave(form, title, save, "The team was not saved", () => go("#teams", true), (error, problem) => offerSaved(error, problem, onOther), askFirst);
+      const { button, done, problem } = addSave(form, title, save, FAILED, () => go("#teams", true), (error, problem) => offerSaved(error, problem, onOther), askFirst);
       end.append(problem, done, button);
       watch(form, entered(form));
       return button;
     };
     addForm(first);
-    return () => {};
+    return (found) => follow(found);
   };
   return showView(id === "new" ? "New team" : "Team", "#teams", loadTeams, draw);
 }

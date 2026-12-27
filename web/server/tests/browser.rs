@@ -232,10 +232,20 @@ async fn a_team_that_somebody_else_changed_is_not_overwritten() {
 /// The same with more people: some in one group, some in two, one who is blocked and one who
 /// has not signed in for long.
 async fn browse_among_people(name: &'static str) {
+    browse_among_people_and(name, &[]).await;
+}
+
+/// The same, with an admin who has these groups.
+async fn browse_among_people_and(name: &'static str, of_admin: &[&str]) {
     let site = Site::with(|_| {}, |timing| timing.look = Duration::from_millis(20)).await;
     let pool = site.pool();
     sqlx::query("UPDATE users SET groups = '{qa,developers}' WHERE id = $1")
         .bind(site.setup.ann)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE users SET groups = $1 WHERE is_admin")
+        .bind(of_admin)
         .execute(pool)
         .await
         .unwrap();
@@ -270,6 +280,16 @@ async fn who_can_use_a_backend_are_those_who_really_can() {
 #[ignore = "needs a browser: run web/e2e/page/run.sh"]
 async fn a_team_gets_another_group_only_after_it_was_said_who_gains() {
     browse_among_people("a_team_gets_another_group_only_after_it_was_said_who_gains").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a browser: run web/e2e/page/run.sh"]
+async fn the_question_about_a_teams_group_is_about_what_it_has_now() {
+    browse_among_people_and(
+        "the_question_about_a_teams_group_is_about_what_it_has_now",
+        &["qa"],
+    )
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

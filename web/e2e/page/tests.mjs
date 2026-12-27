@@ -4508,7 +4508,7 @@ const TESTS = {
     await chooseGroup(page, "developers", members);
     await sees(page, "4 people get whatever the team has later: whoever has the group developers. 1 of them has to sign in again first: the last time was more than 7 days ago.");
     await chooseGroup(page, "qa", managers);
-    await sees(page, `1 person can then manage the team: whoever has the group qa. ${DO}`);
+    await sees(page, `1 person can then manage the team: whoever has the group qa, besides administrators. ${DO}`);
     await button(page, "Make the team").click();
     await isAt(page, "Teams");
     const [{ id: team_id }] = await api("GET", "/api/teams");
@@ -4543,8 +4543,8 @@ const TESTS = {
     check(!(await page.getByText("whoever has the group everyone").isVisible()), "it is still said");
     await chooseGroup(page, "everyone", managers);
     await button(page, "Save team").click();
-    await asked.getByText(`2 people can then manage the team: whoever has the group everyone and not qa. ${DO}`).waitFor();
-    await asked.getByText("1 person can no longer manage it: whoever has the group qa and not everyone.").waitFor();
+    await asked.getByText(`2 people can then manage the team: whoever has the group everyone and not qa, besides administrators. ${DO}`).waitFor();
+    await asked.getByText("1 person can no longer manage it: whoever has the group qa and not everyone, besides administrators.").waitFor();
     await isRead(page);
     await button(asked, "Save it").click();
     await isAt(page, "Teams");
@@ -4553,7 +4553,7 @@ const TESTS = {
     await isAt(page, "Dev");
     await listOf(page, managers).selectOption("Nobody, only administrators");
     await button(page, "Save team").click();
-    await asked.getByText("2 people can no longer manage it: whoever has the group everyone.").waitFor();
+    await asked.getByText("2 people can no longer manage it: whoever has the group everyone, besides administrators.").waitFor();
     await button(asked, "Cancel").click();
     // Nobody is asked about a name, nor told of a group that nobody has.
     await chooseGroup(page, "everyone", managers);
@@ -4572,6 +4572,95 @@ const TESTS = {
     await button(page, "Save team").click();
     await isAt(page, "Teams");
     await sees(page, "Devs");
+  },
+
+  async the_question_about_a_teams_group_is_about_what_it_has_now(world) {
+    const { way, api } = world;
+    const page = await openAsAdmin(world, "#teams");
+    await isAt(page, "Teams");
+    const { id: team_id } = await api("POST", "/api/teams", { name: "Dev", oidc_group: "developers" });
+    await page.goto(`${way.origin}/admin#team=${team_id}`);
+    await isAt(page, "Dev");
+    const members = "Group of its members";
+    const managers = "Group of its managers";
+    const asked = dialog(page);
+    const chosen = () => listOf(page, members).evaluate((list) => list.selectedOptions[0].textContent);
+    const now = async () => (await api("GET", "/api/teams"))[0];
+    let saves = 0;
+    page.on("request", (request) => (saves += request.method() === "PUT" ? 1 : 0));
+
+    // Somebody else adds these while the form is open.
+    const addBackend = (name) => api("POST", "/api/backends", { scope: "team", team_id, kind: "ollama", name, address: "http://192.0.2.1", model: "m" });
+    await addBackend("One");
+    await api("POST", "/api/secrets", { scope: "team", team_id, name: "A", value: { env: { variable: "SOME_NAME", value: "x" } } });
+    await chooseGroup(page, "everyone", members);
+    await sees(page, "1 person gets whatever the team has later");
+    await button(page, "Save team").click();
+    await asked.getByText("1 person gets 1 backend and 1 variable for new terminals: whoever has the group everyone and not developers.").waitFor();
+    await button(asked, "Cancel").click();
+    // The form says the same then, and after Refresh.
+    await sees(page, "1 person gets 1 backend and 1 variable for new terminals");
+    await addBackend("Two");
+    await button(page, "Refresh").click();
+    await sees(page, "1 person gets 2 backends and 1 variable for new terminals");
+    check((await chosen()).startsWith("everyone "), "the choice is lost");
+
+    // Without what it has now nobody is asked, and nothing is saved.
+    const users = "**/api/users";
+    await page.route(users, (route) => route.fulfill({ status: 503, json: { error: "the database does not answer" } }));
+    await button(page, "Save team").click();
+    await sees(page, "The team was not saved: the database does not answer.");
+    check(!(await asked.isVisible()), "it asks without knowing");
+    await page.unroute(users);
+
+    // A second press while it reads does nothing.
+    let reads = 0;
+    let goOn;
+    const held = new Promise((resolve) => (goOn = resolve));
+    await page.route(users, async (route) => {
+      reads += 1;
+      await held;
+      await route.continue();
+    });
+    await pause(600);
+    const save = page.locator("#systems form button.primary");
+    await save.focus();
+    await page.keyboard.press("Enter");
+    await until("it reads", async () => reads === 1);
+    // As long as a press after another one is not taken for the same.
+    await pause(600);
+    await page.keyboard.press("Enter");
+    await save.click({ force: true });
+    await pause(300);
+    check(reads === 1, `it reads ${reads} times`);
+    goOn();
+    await asked.waitFor();
+    check((await asked.count()) === 1, "it asks twice");
+    check(saves === 0, "it saved before it was told to");
+    await page.unroute(users);
+    await button(asked, "Cancel").click();
+
+    // Nobody is asked about a team that somebody else has changed.
+    await api("PUT", `/api/teams/${team_id}`, { name: "Dev", oidc_group: "left", manager_group: "everyone" });
+    await button(page, "Save team").click();
+    await sees(page, "What you have entered is still here.");
+    check(!(await asked.isVisible()), "it asks about the group from before");
+    await button(page, "Load what is saved").click();
+    await until("the saved group is shown", async () => (await chosen()).startsWith("left "));
+
+    // Whoever is an admin manages every team, whatever their group: one of two with qa is.
+    await chooseGroup(page, "qa", managers);
+    await button(page, "Save team").click();
+    await asked.getByText("1 person can then manage the team: whoever has the group qa and not everyone, besides administrators.").waitFor();
+    await isRead(page);
+    await button(asked, "Save it").click();
+    await isAt(page, "Teams");
+    check((await now()).manager_group === "qa" && saves === 1, `${saves} saves`);
+    await page.goto(`${way.origin}/admin#team=${team_id}`);
+    await isAt(page, "Dev");
+    await listOf(page, managers).selectOption("Nobody, only administrators");
+    await button(page, "Save team").click();
+    await asked.getByText("1 person can no longer manage it: whoever has the group qa, besides administrators.").waitFor();
   },
 
   async limits_of_a_group_are_set_changed_and_removed(world) {
