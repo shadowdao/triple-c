@@ -249,7 +249,7 @@ async function sayLater(mine, most = NAME_TRIES) {
 async function comeBack() {
   const [mine, was] = [shown, listing];
   const signal = AbortSignal.timeout(LONGEST_CHECK);
-  const response = await fetch("/api/me", { cache: "no-store", signal }).catch(() => null);
+  const response = await fetch("/api/me", { cache: "no-store", signal, headers: asMyself() }).catch(() => null);
   if (!response?.ok || shown !== mine || listing !== was || element("sign-in").hidden) return;
   element("sign-in").hidden = true;
   if (!mine) return showPart();
@@ -302,7 +302,7 @@ async function checkSession(mine) {
   const before = arrivals;
   try {
     const signal = AbortSignal.timeout(LONGEST_CHECK);
-    const response = await fetch("/api/me", { cache: "no-store", signal });
+    const response = await fetch("/api/me", { cache: "no-store", signal, headers: asMyself() });
     if (shown !== mine) return;
     if (response.status === 401) return signedOut(before);
     if (response.ok) mine.failures += 1;
@@ -363,10 +363,13 @@ function leave() {
 let arrivals = 0;
 window.addEventListener("focus", () => (arrivals += 1));
 
+const ANOTHER =
+  "Somebody else is signed in now, in another tab. This page is still of the account from before, and nothing of it goes to the other.";
+
 // `before` is what `arrivals` was when this was asked. Whoever came since may have signed in
 // in another window meanwhile, and does not come again: what looks then has to look now.
-function signedOut(before = arrivals) {
-  say("You are not signed in.", "stop");
+function signedOut(before = arrivals, isAnother = false) {
+  say(isAnother ? ANOTHER : "You are not signed in.", "stop");
   element("sign-in").hidden = false;
   if (arrivals !== before) window.dispatchEvent(new Event("cameback"));
 }
@@ -571,15 +574,28 @@ function checkVersion(response) {
   if (now && now !== document.querySelector("meta[name=version]").content) element("old").hidden = false;
 }
 
+// Whose this page is, by the first answer that says so. All tabs have the same session, and in
+// another one somebody else can sign in. So each question says whom it is for: the service
+// neither does nor shows anything of it for another.
+let pageOf = null;
+const asMyself = () => (pageOf ? { "x-account": pageOf } : {});
+function isForAnother(response) {
+  const whose = response.headers.get("x-account");
+  pageOf ??= whose;
+  return whose !== null && whose !== pageOf;
+}
+
 async function ask(path, options = {}) {
   const signal = AbortSignal.timeout(options.method ? LONGEST_CHANGE : LONGEST_LOOK);
   const before = arrivals;
-  const response = await fetch(path, { cache: "no-store", signal, ...options }).catch(() => {
+  const headers = { ...options.headers, ...asMyself() };
+  const response = await fetch(path, { cache: "no-store", signal, ...options, headers }).catch(() => {
     throw failure("the service cannot be reached", 0, true);
   });
   checkVersion(response);
-  if (response.status === 401) {
-    signedOut(before);
+  if (isForAnother(response) || response.status === 401) {
+    const { code } = response.status === 401 ? await response.json().catch(() => ({})) : { code: "other_account" };
+    signedOut(before, code === "other_account");
     return null;
   }
   // Signed in again, in another tab.
@@ -929,6 +945,13 @@ function addCreation(place, path, system, load, latest) {
     submit.textContent = "Creating";
     let tab = openEmptyTab(name);
     try {
+      // It gets what is set when it is made.
+      const why = await whyNotAllIsSaved();
+      if (listing !== mine) return;
+      if (why) {
+        problem.textContent = `The terminal was not created: ${why}`;
+        return;
+      }
       const created = await change("POST", path, wanted);
       const { git_problem, backend_problem, settings_problem, memory_problem } = created ?? {};
       const isFine = created && !git_problem && !backend_problem && !settings_problem;

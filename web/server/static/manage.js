@@ -189,18 +189,43 @@ function addKeyed(place, text, className, key, onClick) {
 const LONGEST_SENDING = 3000;
 let leaving = null;
 // Goes on to something else, once what can be saved by itself is, or the user agrees to
-// lose what they have typed.
-function mayLeave(go) {
+// lose what they have typed. `stay` is called before that question, and if something else is
+// asked by then: what is shown stays.
+function mayLeave(go, stay = () => globalThis.stayHere?.()) {
   if (!hasDraft()) return go();
   const sent = sendDrafts();
-  if (!sent) return askToLeave(go);
+  const askFirst = () => {
+    stay();
+    askToLeave(go);
+    return document.querySelector("dialog[open]");
+  };
+  if (!sent) return void askFirst();
   // The last way that somebody wanted to go is the one.
   const [mine, was] = [(leaving = {}), listing];
-  const isLate = new Promise((resolve) => setTimeout(resolve, LONGEST_SENDING));
-  return Promise.race([sent, isLate]).then(() => {
-    if (leaving !== mine || listing !== was || document.querySelector("dialog[open]")) return undefined;
-    return hasDraft() ? askToLeave(go) : go();
+  return Promise.race([sent, sendingIsLate()]).then(async () => {
+    if (leaving !== mine || listing !== was) return;
+    if (document.querySelector("dialog[open]")) return stay();
+    if (!hasDraft()) return go();
+    const question = askFirst();
+    // It may be saved after all. Then there is nothing left to ask.
+    await sent;
+    if (!question?.open || hasDraft()) return;
+    question.close();
+    go();
   });
+}
+
+const sendingIsLate = () => new Promise((resolve) => setTimeout(resolve, LONGEST_SENDING));
+
+// Saves what is saved by itself, for something that depends on it. Returns why that cannot be
+// done now, or "".
+async function whyNotAllIsSaved() {
+  const all = drafts.filter((isTyped) => isTyped.follow).map(({ follow }) => follow());
+  await Promise.race([sendDrafts(), sendingIsLate()]);
+  const how = all.map((look) => look());
+  if (how.includes("late")) return "a setting on this page is still being saved. Try again in a moment.";
+  if (!how.includes("failed")) return "";
+  return "a setting on this page could not be saved. Look what is said there. If you create the terminal again, it goes without that change.";
 }
 
 // Sends what is saved by itself and is not yet. Null if there is nothing like it.

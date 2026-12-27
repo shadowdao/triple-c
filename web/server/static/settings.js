@@ -580,6 +580,7 @@ function saveOnChange(form, path, first, { mine, read, onSaved = () => {} }) {
 
   const keepMine = (own) => {
     own.theirs = false;
+    own.refused = null;
     own.control.focus();
     saveNow(own);
   };
@@ -649,6 +650,7 @@ function saveOnChange(form, path, first, { mine, read, onSaved = () => {} }) {
       ways: [own.isText ? ["Try again", () => tryAgain(own)] : ["Look again", () => lookAt(own)]],
     });
   const tryAgain = (own) => {
+    own.refused = null;
     own.control.focus();
     saveNow(own);
   };
@@ -812,12 +814,23 @@ function saveOnChange(form, path, first, { mine, read, onSaved = () => {} }) {
     isHurried = true;
     wake();
     try {
-      await saveNow(...fields.filter(isOpen));
-      // Something may have been added at the very end.
-      if (fields.some((own) => own.isDue)) await save();
+      // What is on its way already is not sent once more.
+      const isSent = (own) => sending.has(own) && isAlike(sending.get(own), own.value());
+      await saveNow(...fields.filter((own) => isOpen(own) && !isSent(own)));
     } finally {
       isHurried = false;
     }
+  };
+  // Returns what says later how it went with all that is to be saved now: "failed", "late", or
+  // "" if it is saved. What has failed before does not count, for that was said.
+  isTyped.follow = () => {
+    const isToSave = (own) => isOpen(own) && (own.isNew || own.isDue || !own.isWrong());
+    const some = fields.filter(isToSave).map((own) => [own, own.value()]);
+    return () => {
+      const left = some.filter(([own, value]) => !isAlike(found.settings[own.name], value)).map(([own]) => own);
+      if (left.length === 0) return "";
+      return left.some(isToSave) ? "late" : "failed";
+    };
   };
   drafts.push(isTyped);
 
@@ -828,6 +841,8 @@ function saveOnChange(form, path, first, { mine, read, onSaved = () => {} }) {
       own.show();
       clearTimeout(own.timer);
       own.isNew = true;
+      // Whoever enters the same once more means it, and an admin may allow it by now.
+      own.refused = null;
       own.timer = setTimeout(leave, own.isText ? AFTER_TYPING : AFTER_CHOICE);
       if (!own.theirs) {
         if (!isOpen(own)) own.say();

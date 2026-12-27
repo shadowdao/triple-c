@@ -7290,19 +7290,39 @@ const TESTS = {
 
   async keys_in_a_list_save_only_the_last_one(world) {
     const { way, api, open } = world;
-    const page = await open("#settings");
+    // The page's time goes on when it is told to. A pause begins anew with each key.
+    const page = await openStill(world, "/terminal#settings");
     const mode = listOf(page, "Permission mode");
+    const text = field(page, "Instructions");
     await mode.focus();
-    await holdPauses(page);
-    for (let at = 0; at < 6; at += 1) await page.keyboard.press("ArrowDown", { delay: 30 });
-    await endPauses(page);
+    const seen = new Set();
+    for (let at = 0; at < 6; at += 1) {
+      await page.keyboard.press("ArrowDown");
+      seen.add(await chosenIn(mode));
+      await page.clock.runFor(350);
+    }
+    check(seen.size === 6, `it went through ${[...seen]}`);
+    await pause(300);
+    check(count(way, "PUT", MINE) === 0, "a choice on the way was saved");
+    await page.clock.runFor(100);
     await isSaved(page, "permission_mode");
     check((await mineNow(api)).permission_mode === "bypassPermissions", "the last one does not count");
     check(count(way, "PUT", MINE) === 1, `it was saved ${count(way, "PUT", MINE)} times`);
+    // The same in typing.
+    await until("all is through", () => page.evaluate(() => !hasDraft()));
+    await text.focus();
+    for (const key of "Brief") {
+      await page.keyboard.press(key);
+      await page.clock.runFor(1400);
+    }
+    await pause(300);
+    check(count(way, "PUT", MINE) === 1, "it was saved in the middle of typing");
+    await page.clock.runFor(200);
+    await isSaved(page, "instructions");
+    check((await mineNow(api)).instructions === "Brief" && count(way, "PUT", MINE) === 2, "it was not saved once");
     await page.close();
 
     // Whoever changes something all the time does not get to the limit of 30 in a minute.
-    // The page's time goes on when it is told to.
     const still = await openStill(world, "/terminal#settings");
     const effort = listOf(still, "Effort");
     await effort.waitFor();
@@ -7423,6 +7443,457 @@ const TESTS = {
     await endPauses(page);
     await until("the other is seen", async () => (await name.inputValue()) === "Anna");
     check((await name.evaluate((one) => one.selectionStart)) === 0, "the caret has moved");
+  },
+
+  async what_was_refused_once_can_be_tried_again(world) {
+    const { api, open } = world;
+    const page = await open("#settings");
+    const [effort, mode, text] = [listOf(page, "Effort"), listOf(page, "Permission mode"), field(page, "Instructions")];
+    // An admin enforces it, and lets go again. Somebody is in the field all the time.
+    await effort.focus();
+    await setForAll(world, { effort: ruled("high") });
+    await effort.selectOption("Low");
+    await saysAt(page, "effort", "This was not saved");
+    await setForAll(world, {});
+    await effort.selectOption("Low");
+    await isSaved(page, "effort");
+    check((await mineNow(api)).effort === "low", "it is not saved");
+    // The same twice, and it is refused twice.
+    await mode.focus();
+    await setForAll(world, {}, "plan");
+    await mode.selectOption("Manual");
+    await saysAt(page, "permission_mode", "This was not saved");
+    await listenAt(page, "permission_mode");
+    await mode.selectOption("Manual");
+    await until("it is said again", async () => (await told(page)).includes("This was not saved"));
+    check((await chosenIn(mode)) === "Not set here", `it shows ${await chosenIn(mode)}`);
+    await until("nothing is on its way", async () => !(await howOf(page, "permission_mode").innerText()).includes("Saving…"));
+    // Text, with something else saved in between.
+    await text.fill("a\u200bb");
+    await saysAt(page, "instructions", "This was not saved");
+    await text.fill("ab");
+    await isSaved(page, "instructions");
+    await text.fill("a\u200bb");
+    await effort.focus();
+    await saysAt(page, "instructions", "This was not saved: instructions have an invisible or control character");
+    check((await text.getAttribute("aria-invalid")) === "true", "it is not marked");
+    check((await mineNow(api)).instructions === "ab", "it was saved");
+  },
+
+  async what_is_entered_goes_only_to_the_account_it_was_entered_in(world) {
+    const { way, api, open, context } = world;
+    await withVoices(context);
+    const mine = way.session;
+    const his = process.env.ADMIN_SESSION;
+    const page = await open("#settings");
+    const [effort, text] = [listOf(page, "Effort"), field(page, "Instructions")];
+    await effort.selectOption("High");
+    await isSaved(page, "effort");
+    const variable = await open("#new-variable=own");
+    await field(variable, "Name of the variable").fill("OF_ANN");
+    await field(variable, "Value").fill(HIDDEN);
+    const aloud = await open("#aloud");
+    const announced = aloud.getByRole("checkbox").first();
+    await announced.waitFor();
+    const terminal = await open((await withClaude(world)).part);
+    await isAttached(terminal);
+
+    // The session ends, something is typed, and somebody else signs in in another tab.
+    way.session = "";
+    await text.fill("Of Ann.");
+    await effort.focus();
+    await saysAt(page, "instructions", "What you have entered stays here.");
+    way.session = his;
+    const all = async () => JSON.stringify([await api("GET", MINE), await api("GET", "/api/secrets"), await api("GET", "/api/me/voice")]);
+    const before = await all();
+    const tries = count(way, "PUT", MINE);
+    await setHidden(page, true);
+    await until("it was sent", () => count(way, "PUT", MINE) > tries && way.asked.filter(({ method, path }) => method === "PUT" && path === MINE).at(-1).status);
+    await setHidden(page, false);
+    await sees(page, "Somebody else is signed in now, in another tab.");
+    await until("it is over", async () => !(await howOf(page, "instructions").innerText()).includes("Saving…"));
+    await button(howOf(page, "instructions"), "Try again").click();
+    await until("it is said again", async () => (await saidAt(page, "instructions")).includes("not signed in any more"));
+    await effort.selectOption("Low");
+    await saysAt(page, "effort", "This was not saved: you are not signed in any more.");
+    check((await chosenIn(effort)) === "High", "what the other one has is shown");
+    // Other forms of the page.
+    await button(variable, "Add").click();
+    await sees(variable, "This was not done: you are not signed in any more.");
+    await announced.click();
+    await sees(aloud, "This was not done: you are not signed in any more.");
+    check((await all()) === before, `the other account has ${await all()}`);
+    // A terminal does not go on for somebody else.
+    await terminal.evaluate(() => {
+      signedOut();
+      const notice = document.getElementById("sign-in");
+      globalThis.wentOn = false;
+      new MutationObserver(() => (globalThis.wentOn ||= notice.hidden)).observe(notice, { attributes: true });
+    });
+    const asked = count(way, "GET", "/api/me");
+    await terminal.evaluate(() => window.dispatchEvent(new Event("focus")));
+    await until("it looks", () => way.asked.filter(({ method, path }) => method === "GET" && path === "/api/me").slice(asked).some(({ status }) => status));
+    await pause(300);
+    check(!(await terminal.evaluate(() => wentOn)), "it goes on");
+
+    // The same person signs in again: it is saved where it belongs, beside what was there.
+    way.session = process.env.NEXT_SESSION;
+    await button(howOf(page, "instructions"), "Try again").click();
+    await isSaved(page, "instructions");
+    const now = await mineNow(api);
+    check(now.instructions === "Of Ann." && now.effort === "high", JSON.stringify(now));
+    await until("nobody else is spoken of", async () => !(await page.locator("#status").textContent()).includes("Somebody else"));
+    way.session = mine;
+  },
+
+  async a_new_terminal_waits_for_a_setting_that_is_being_saved({ way, api, open, create }) {
+    const id = await create("box");
+    const [path, terminals] = [`/api/systems/${id}/settings`, `/api/systems/${id}/terminals`];
+    const page = await open(settingsOf(id));
+    await sees(page, ALL_MINE);
+    const mode = listOf(page.locator("[data-setting=permission_mode]"), "Permission mode");
+    const effort = listOf(page, "Effort");
+    await mode.selectOption("Bypass");
+    await isSaved(page, "permission_mode");
+    await button(page, "New terminal").click();
+    await nameField(page).fill("one");
+    await isRead(page);
+    const make = () => page.evaluate(() => document.querySelector(".new-terminal").requestSubmit());
+    const made = () => count(way, "POST", terminals);
+    // It cannot be saved: then no terminal, and it is said. A second try goes without it.
+    refusing(way, { status: 503, body: { error: "it is busy" } });
+    await mode.selectOption("Plan");
+    await make();
+    await sees(page, "The terminal was not created: a setting on this page could not be saved. Look what is said there. If you create the terminal again, it goes without that change.");
+    check(made() === 0, "it was created");
+    check((await chosenIn(mode)) === "Bypass", "the list shows what is not saved");
+    // It takes too long.
+    way.meddle = (one) => (one.method === "PUT" ? new Promise((go) => (way.later = go)) : undefined);
+    await mode.selectOption("Plan");
+    const start = Date.now();
+    await make();
+    await sees(page, "The terminal was not created: a setting on this page is still being saved. Try again in a moment.");
+    check(made() === 0 && Date.now() - start < 9000, "it was not in time");
+    way.meddle = () => undefined;
+    way.later(undefined);
+    await isSaved(page, "permission_mode");
+    // What is not whole is no reason to wait, and there was a word about it already.
+    await page.evaluate(() => {
+      for (const one of document.querySelectorAll("details.more:has([data-setting])")) one.open = true;
+    });
+    await field(page, "Git email").fill("ann@");
+    await effort.focus();
+    await saysAt(page, "git_email", "This is not saved");
+    // After many saves the page waits between two. The terminal comes after the last.
+    await page.evaluate(() => (savedAt = Array(10).fill(performance.now())));
+    await mode.selectOption("Manual");
+    await effort.selectOption("High");
+    await make();
+    await until("it was created", () => made() === 1);
+    const changed = way.asked.filter(({ method }) => ["PUT", "POST"].includes(method)).map(({ method, body }) => [method, body]);
+    const last = changed.findLastIndex(([method]) => method === "PUT");
+    check(last < changed.findLastIndex(([method]) => method === "POST"), "the terminal was asked for first");
+    const now = await mineNow(api, path);
+    check(now.permission_mode === "default" && now.effort === "high", JSON.stringify(now));
+  },
+
+  async the_way_back_is_no_longer_after_settings_were_saved({ way, api, open }) {
+    const page = await open("");
+    await isAt(page, "Systems");
+    for (const [part, title] of [["#aloud", "Reading aloud"], ["#settings", "Settings"]]) {
+      await page.evaluate((part) => (location.hash = part), part);
+      await isAt(page, title);
+    }
+    const text = field(page, "Instructions");
+    const length = () => page.evaluate(() => history.length);
+    const before = await length();
+    await text.fill("One.");
+    await page.goBack();
+    await isAt(page, "Reading aloud");
+    check((await mineNow(api)).instructions === "One.", "it is not saved");
+    check((await length()) === before, "the history has grown");
+    await page.goBack();
+    await isAt(page, "Systems");
+    // To a part that is new.
+    await page.evaluate(() => (location.hash = "#settings"));
+    await text.fill("Two.");
+    await page.evaluate(() => (location.hash = "#aloud"));
+    await isAt(page, "Reading aloud");
+    await page.goBack();
+    await isAt(page, "Settings");
+    await page.goBack();
+    await isAt(page, "Systems");
+    // With a question the address is that of what is shown.
+    await page.evaluate(() => (location.hash = "#settings"));
+    await text.waitFor();
+    refusing(way, { status: 503, body: { error: "it is busy" } });
+    await text.fill("Three.");
+    await page.goBack();
+    await sees(page, "Leave without saving?");
+    check(page.url().endsWith("#settings"), "the address is of what is not shown");
+    await button(dialog(page), "Cancel").click();
+    check((await text.inputValue()) === "Three." && page.url().endsWith("#settings"), "it was left");
+    await page.goBack();
+    await button(dialog(page), "Leave").click();
+    await isAt(page, "Systems");
+    check(!page.url().includes("#"), "the address is of what is not shown");
+  },
+
+  async somebody_who_leaves_goes_where_they_wanted_last({ way, open, create }) {
+    const id = await create("box");
+    const page = await open(settingsOf(id));
+    await sees(page, ALL_MINE);
+    const path = `/api/systems/${id}/settings`;
+    const text = field(page, "Instructions");
+    let changesOf = heldChanges(way, path);
+    // Another part, before the first is reached.
+    await text.fill("One.");
+    await page.locator("#list").evaluate((one) => one.click());
+    await until("one is on its way", () => changesOf.waiting.length === 1);
+    await page.evaluate(() => (location.hash = "#aloud"));
+    changesOf.go();
+    await isAt(page, "Reading aloud");
+    await pause(500);
+    check((await page.locator("#title").textContent()) === "Reading aloud", "it went on to the first");
+    check(page.url().endsWith("#aloud"), page.url());
+    // Back again before it was left: nothing happens, and nothing is asked.
+    await page.evaluate((part) => (location.hash = part), settingsOf(id));
+    await sees(page, ALL_MINE);
+    await text.evaluate((one) => (one.isTheSame = true));
+    const fails = { status: 503, body: { error: "it is busy" } };
+    way.meddle = (one) => (one.method === "PUT" ? new Promise((go) => (way.later = () => go(fails))) : undefined);
+    way.later = null;
+    const sent = count(way, "PUT", path);
+    const puts = () => count(way, "PUT", path) - sent;
+    await text.fill("Two.");
+    await page.evaluate(() => (location.hash = "#aloud"));
+    await until("one is on its way", () => way.later !== null);
+    await page.goBack();
+    way.later();
+    await saysAt(page, "instructions", "This was not saved");
+    await pause(300);
+    check(puts() === 1, `it was sent ${puts()} times`);
+    check((await dialog(page).count()) === 0 && page.url().endsWith(settingsOf(id)), "somebody who stays is asked");
+    check(await text.evaluate((one) => one.isTheSame), "it was drawn anew");
+    way.meddle = () => undefined;
+    await button(howOf(page, "instructions"), "Try again").click();
+    await isSaved(page, "instructions");
+    // Two ways, and neither can be gone: the address is that of what is still shown.
+    refusing(way, fails);
+    await text.fill("Two and more.");
+    await page.evaluate(() => {
+      location.hash = "#aloud";
+      window.addEventListener("hashchange", () => document.getElementById("list").click(), { once: true });
+    });
+    await sees(page, "Leave without saving?");
+    await button(dialog(page), "Cancel").click();
+    check(page.url().endsWith(settingsOf(id)), `the address is ${page.url()}`);
+    changesOf = heldChanges(way, path);
+    // Something is asked meanwhile. That is not taken away from somebody.
+    await text.fill("Two and a half.");
+    await page.evaluate(() => (location.hash = "#aloud"));
+    await until("one is on its way", () => changesOf.waiting.length === 1);
+    await page.getByRole("button", { name: /^Delete / }).first().evaluate((one) => one.click());
+    await dialog(page).waitFor();
+    changesOf.go();
+    await until("it is saved", () => page.evaluate(() => !hasDraft()));
+    await pause(500);
+    check(await dialog(page).isVisible(), "the question is gone");
+    await until("the address is of what is shown", () => page.url().endsWith(settingsOf(id)));
+    await button(dialog(page), "Cancel").click();
+    // What is shown is another by then.
+    await text.fill("Three.");
+    await page.evaluate(() => (location.hash = "#aloud"));
+    await until("one is on its way", () => changesOf.waiting.length === 1);
+    await page.evaluate(() => {
+      go("#backends");
+      globalThis.shownThen = listing;
+    });
+    changesOf.go();
+    await pause(500);
+    check(await page.evaluate(() => listing === globalThis.shownThen), "it was drawn anew");
+    check(page.url().endsWith("#backends"), page.url());
+    check((await dialog(page).count()) === 0, "it was asked");
+  },
+
+  async the_question_about_leaving_is_over_once_all_is_saved({ way, api, open }) {
+    const page = await open("#settings");
+    const text = field(page, "Instructions");
+    const changesOf = heldChanges(way, MINE);
+    await text.fill("One.");
+    await page.evaluate(() => (location.hash = "#aloud"));
+    await sees(page, "Leave without saving?");
+    changesOf.go();
+    await isAt(page, "Reading aloud");
+    check((await dialog(page).count()) === 0 && page.url().endsWith("#aloud"), "the question is still there");
+    check((await mineNow(api)).instructions === "One.", "it is not saved");
+    // Not if somebody wants to stay.
+    await page.evaluate(() => (location.hash = "#settings"));
+    await text.fill("Two.");
+    await page.evaluate(() => (location.hash = "#aloud"));
+    await sees(page, "Leave without saving?");
+    await button(dialog(page), "Cancel").click();
+    changesOf.go();
+    await isSaved(page, "instructions");
+    await pause(500);
+    await isAt(page, "Settings");
+    check(page.url().endsWith("#settings"), page.url());
+  },
+
+  async nobody_waits_long_to_leave_after_many_changes({ way, api, open }) {
+    const page = await open("#settings");
+    const [effort, text] = [listOf(page, "Effort"), field(page, "Instructions")];
+    await text.waitFor();
+    await page.evaluate(() => {
+      const { showModal } = HTMLDialogElement.prototype;
+      globalThis.questions = 0;
+      HTMLDialogElement.prototype.showModal = function () {
+        globalThis.questions += 1;
+        return showModal.call(this);
+      };
+      const { fetch } = window;
+      globalThis.kept = [];
+      window.fetch = (path, options) => {
+        if (options?.method === "PUT") globalThis.kept.push(options.keepalive);
+        return fetch(path, options);
+      };
+    });
+    // The page waits between two saves by then, and here while it does.
+    for (const isWaiting of [false, true]) {
+      await page.evaluate(() => (savedAt = Array(10).fill(performance.now())));
+      await text.fill(`Waiting: ${isWaiting}`);
+      if (isWaiting) {
+        await effort.focus();
+        await until("it is about to be saved", async () => (await howOf(page, "instructions").innerText()).includes("Saving…"));
+      }
+      await page.evaluate(() => (location.hash = "#aloud"));
+      await isAt(page, "Reading aloud");
+      check((await page.evaluate(() => questions)) === 0, "it was asked");
+      check((await mineNow(api)).instructions === `Waiting: ${isWaiting}`, "it is not saved");
+      await page.evaluate(() => (location.hash = "#settings"));
+      await text.waitFor();
+    }
+    // It goes on when the tab is closed. A browser refuses that for more than 64 KiB, and
+    // such a one is sent all the same.
+    check(String(await page.evaluate(() => kept)) === "true,true", `kept: ${await page.evaluate(() => kept)}`);
+    await page.evaluate(() => (savedAt = []));
+    const long = "\u20ac".repeat(22_000);
+    await text.fill(long);
+    await effort.focus();
+    await until("it is sent", () => way.asked.filter(({ method, status }) => method === "PUT" && status).length === 3);
+    check((await page.evaluate(() => kept.at(-1))) === false, "a browser would refuse it");
+  },
+
+  async what_is_not_saved_yet_stays_whatever_else_happens(world) {
+    const { way, api, open } = world;
+    const page = await open("#settings");
+    const [effort, recap, text] = [listOf(page, "Effort"), listOf(page, "Recap"), field(page, "Instructions")];
+    const fails = { status: 503, body: { error: "it is busy" } };
+    // One choice fails after the next was made: that one counts.
+    let answer = null;
+    const isHeld = () => {
+      answer = null;
+      way.meddle = ({ method }) => (method === "PUT" ? new Promise((go) => (answer = go)) : undefined);
+    };
+    const failsNow = () => {
+      way.meddle = () => undefined;
+      answer(fails);
+    };
+    await effort.waitFor();
+    isHeld();
+    await effort.selectOption("High");
+    await until("it is on its way", () => answer !== null);
+    await effort.selectOption("Low");
+    failsNow();
+    await isSaved(page, "effort");
+    check((await chosenIn(effort)) === "Low" && (await mineNow(api)).effort === "low", "the last one does not count");
+    // One goes back to what is saved while the other is on its way: nothing is left to do.
+    isHeld();
+    await effort.selectOption("High");
+    await until("it is on its way", () => answer !== null);
+    await effort.selectOption("Low");
+    failsNow();
+    await until("nothing is on its way", async () => !(await howOf(page, "effort").innerText()).includes("Saving…"));
+    check((await chosenIn(effort)) === "Low" && !(await page.evaluate(() => hasDraft())), "something is left");
+
+    // What was refused stays, also when what is above the field changes meanwhile.
+    await text.fill("a\u200bb");
+    await effort.focus();
+    await saysAt(page, "instructions", "This was not saved");
+    await setForAll(world, { instructions: ruled("Of the house.") });
+    await recap.selectOption("On");
+    await isSaved(page, "recap");
+    // It has asked for what applies now by then, and drawn it.
+    await pause(500);
+    check((await text.inputValue()) === "a\u200bb", "what was typed is gone");
+    await text.fill("ab");
+    await effort.focus();
+    await isSaved(page, "instructions");
+    await sees(page, "Of the house.");
+
+    // Neither answer arrives, and the change did. What is typed next is no other window's.
+    way.meddle = ({ path }) => (path === MINE ? "lose" : undefined);
+    await text.fill("One.");
+    await effort.focus();
+    await saysAt(page, "instructions", "It is not known whether this was saved");
+    way.meddle = () => undefined;
+    await text.fill("Two.");
+    await effort.focus();
+    await isSaved(page, "instructions");
+    check((await mineNow(api)).instructions === "Two.", "it is not saved");
+
+    // After a save the page does not know the new version: it asks, and does not guess.
+    let looks = 0;
+    way.meddle = ({ method, path }) => (method === "GET" && path === MINE ? ((looks += 1), fails) : undefined);
+    const from = way.asked.length;
+    await effort.selectOption("Medium");
+    await isSaved(page, "effort");
+    await until("it has looked", () => looks === 1);
+    way.meddle = () => undefined;
+    await recap.selectOption("Off");
+    await until("it is saved", async () => (await mineNow(api)).recap === false);
+    check(!way.asked.slice(from).some(({ method, status }) => method === "PUT" && status === 409), "it was sent with an old version");
+
+    // Two are offered, and one chooses by hand what is saved.
+    await until("nothing is left", () => page.evaluate(() => !hasDraft()));
+    await api("PUT", MINE, { settings: { ...(await mineNow(api)), effort: "high" } });
+    await effort.selectOption("Low");
+    await saysAt(page, "effort", "This was changed meanwhile");
+    await effort.selectOption("High");
+    await until("nothing is offered", async () => (await howOf(page, "effort").getByRole("button").count()) === 0);
+    check((await saidAt(page, "effort")) === "", `it says ${await saidAt(page, "effort")}`);
+    check(!(await page.evaluate(() => hasDraft())), "something is left");
+  },
+
+  async the_secrets_of_a_system_are_shown_anew_after_its_settings_were_saved({ way, api, open, create }) {
+    await api("POST", "/api/secrets", { scope: "user", name: "Go on", value: { env: { variable: "GO_ON", value: "x" } } });
+    const id = await create("box");
+    const path = `/api/systems/${id}`;
+    const page = await open(settingsOf(id));
+    await sees(page, ALL_MINE);
+    for (const one of await page.locator("details.more:has([data-setting]) summary").all()) await one.click();
+    const looks = () => way.asked.filter((one) => one.method === "GET" && one.path === `${path}/secrets` && one.status).length;
+    const [effort, text, save] = [listOf(page, "Effort"), field(page, "Instructions"), button(page, "Save secrets")];
+    await save.waitFor();
+    let before = looks();
+    await effort.selectOption("High");
+    await until("they are asked for", () => looks() === before + 1);
+    await until("all is through", () => page.evaluate(() => !hasDraft()));
+    await save.waitFor();
+    // Not while somebody is there: it would go away under them.
+    before = looks();
+    await text.fill("Mine.");
+    await save.evaluate((one) => {
+      one.isTheSame = true;
+      one.focus();
+    });
+    await isSaved(page, "instructions");
+    await until("the page has looked", () => way.asked.filter((one) => one.method === "GET" && one.path === `${path}/settings` && one.status).length >= 3);
+    await pause(500);
+    check(looks() === before, "they were asked for");
+    check(await save.evaluate((one) => one.isTheSame && one === document.activeElement), "the focus is lost");
+    await effort.focus();
+    await until("they are asked for", () => looks() === before + 1);
   },
 
   async a_permission_mode_is_chosen_for_one_terminal(world) {
