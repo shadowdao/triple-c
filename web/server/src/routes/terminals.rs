@@ -59,6 +59,7 @@ use crate::injection::Choice;
 use crate::jobs::{self, JobKind};
 use crate::machines;
 use crate::notes;
+use crate::pictures;
 use crate::serve::Place;
 use crate::settings::Mode;
 use crate::systems::{self, System, SystemId};
@@ -128,7 +129,7 @@ impl Default for TerminalTiming {
 
 /// The `{id}` and `{terminal}` of the path. One that is not an id names
 /// nothing.
-pub struct Named(SystemId, TerminalId);
+pub struct Named(pub(super) SystemId, pub(super) TerminalId);
 
 impl<S: Send + Sync> FromRequestParts<S> for Named {
     type Rejection = ApiError;
@@ -313,6 +314,8 @@ pub async fn end(
             return Err(error);
         }
         ended?;
+        // It is ended, whatever becomes of its pictures.
+        tokio::spawn(async move { pictures::forget(&agent, terminal).await });
         Ok(StatusCode::NO_CONTENT)
     })
     .await
@@ -499,7 +502,7 @@ impl Wanted<'_> {
             count(room.clone());
             match self.open(&agent, room.clone()).await {
                 Ok(attached) => self.join(agent, attached, sink, stream, &used).await,
-                Err(ApiError::Unavailable(_)) => Some(self.lost().await),
+                Err(ApiError::Unavailable(_) | ApiError::Absent(_)) => Some(self.lost().await),
                 Err(ApiError::Starting(_)) => Some(match self.lost().await {
                     LOST => NOT_YET,
                     close => close,
@@ -666,7 +669,7 @@ fn close_for(error: ApiError) -> Close {
     match error {
         ApiError::Unauthenticated => OVER,
         ApiError::NotFound => GONE,
-        ApiError::Unavailable(_) => LOST,
+        ApiError::Unavailable(_) | ApiError::Absent(_) => LOST,
         ApiError::Starting(_) => NOT_YET,
         ApiError::TooMany(_) => BUSY,
         ApiError::Busy(_) => TOO_MUCH,

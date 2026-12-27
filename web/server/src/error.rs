@@ -8,9 +8,6 @@ use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 
-/// The code of [`ApiError::Starting`].
-pub(crate) const STARTING: &str = "starting";
-
 #[derive(Debug)]
 pub enum ApiError {
     NotFound,
@@ -35,11 +32,17 @@ pub enum ApiError {
     /// The same, and only because it was just started. With a code, so that a page can
     /// wait for it.
     Starting(&'static str),
+    /// The same, for longer than a start takes. With a code, so that a page waits no more.
+    Absent(&'static str),
     /// A system was given its part, and nobody knows what came of it, for this
     /// reason. A page must not say that nothing was done.
     Unknown(&'static str),
     /// The same, because it took too long.
     TooSlow(&'static str),
+    /// The disk of a system has no room for this.
+    DiskFull(&'static str),
+    /// A body of another kind than the route takes.
+    OtherKind(&'static str),
     /// The user has too much going on on their systems, for this reason.
     Busy(&'static str),
     /// The service has no room for more, whoever asks.
@@ -48,6 +51,17 @@ pub enum ApiError {
 }
 
 impl ApiError {
+    /// By which a program can tell it from others with the same status.
+    pub(crate) fn code(&self) -> Option<&'static str> {
+        match self {
+            ApiError::BackendUnavailable(_) => Some("backend_unavailable"),
+            ApiError::NotInArea => Some("not_in_area"),
+            ApiError::Starting(_) => Some("starting"),
+            ApiError::Absent(_) => Some("absent"),
+            _ => None,
+        }
+    }
+
     /// Somebody else was faster, and what the change was made from is no more.
     pub(crate) fn changed() -> ApiError {
         ApiError::Conflict(
@@ -84,12 +98,7 @@ impl IntoResponse for ApiError {
             ApiError::TooMany(wait) => Some(wait.as_secs_f64().ceil().max(1.0) as u64),
             _ => None,
         };
-        let code = match self {
-            ApiError::BackendUnavailable(_) => Some("backend_unavailable"),
-            ApiError::NotInArea => Some("not_in_area"),
-            ApiError::Starting(_) => Some(STARTING),
-            _ => None,
-        };
+        let code = self.code();
         let (status, message) = match self {
             ApiError::NotFound => (StatusCode::NOT_FOUND, "not found".into()),
             ApiError::Forbidden => (StatusCode::FORBIDDEN, "forbidden".into()),
@@ -116,9 +125,12 @@ impl IntoResponse for ApiError {
             ),
             ApiError::Unavailable(message)
             | ApiError::Starting(message)
+            | ApiError::Absent(message)
             | ApiError::Busy(message) => (StatusCode::SERVICE_UNAVAILABLE, message.into()),
             ApiError::Unknown(message) => (StatusCode::BAD_GATEWAY, message.into()),
             ApiError::TooSlow(message) => (StatusCode::GATEWAY_TIMEOUT, message.into()),
+            ApiError::DiskFull(message) => (StatusCode::INSUFFICIENT_STORAGE, message.into()),
+            ApiError::OtherKind(message) => (StatusCode::UNSUPPORTED_MEDIA_TYPE, message.into()),
             ApiError::Full => (
                 StatusCode::SERVICE_UNAVAILABLE,
                 "the service is full; try again later".into(),

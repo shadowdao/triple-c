@@ -8,9 +8,10 @@ use std::time::Duration;
 
 use axum::body::Body;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::RawQuery;
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::IntoResponse;
-use axum::routing::{any, get};
+use axum::routing::{any, get, put};
 use axum::{Json, Router};
 use bytes::Bytes;
 use serde_json::{json, Value};
@@ -509,4 +510,29 @@ async fn a_way_to_ipv6_lasts() {
         let expected = json!(["timeout", "-k", "5", seconds, "socat", "-", to]);
         assert_eq!(commands.recv().await.unwrap(), expected);
     }
+}
+
+#[tokio::test]
+async fn a_file_goes_as_it_is() {
+    let (asked, mut comes) = tokio::sync::mpsc::unbounded_channel();
+    let take = put(move |RawQuery(query): RawQuery, body: Bytes| async move {
+        asked.send((query.unwrap(), body)).unwrap();
+        Json(json!({ "path": "/a" }))
+    });
+    let take = take.layer(axum::extract::DefaultBodyLimit::disable());
+    let (client, _live) = client(serving(Router::new().route("/v1/files", take)));
+    // Longer than a stream takes at once, and with each byte that there is.
+    let bytes: Bytes = (0..700 * 1024).map(|at| at as u8).collect();
+    let owner = (1000, 1001);
+    let done = client.put_file("/tmp/a b&c", "ü.png", 0o600, owner, bytes.clone());
+    done.await.unwrap();
+    let (query, body) = comes.recv().await.unwrap();
+    let expected = "dir=%2Ftmp%2Fa+b%26c&name=%C3%BC.png&mode=600&uid=1000&gid=1001";
+    assert_eq!(query, expected);
+    assert!(body == bytes);
+
+    // One from before there were files.
+    let (client, _live) = self::client(serving(Router::new()));
+    let done = client.put_file("/tmp", "a.png", 0o600, owner, bytes).await;
+    assert_eq!(done.unwrap_err(), AgentError::Refused(404));
 }

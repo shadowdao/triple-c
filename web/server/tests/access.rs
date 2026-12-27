@@ -96,6 +96,8 @@ async fn fixture_for(
         | "/api/systems/{id}/setup/run"
         | "/api/systems/{id}/ports"
         | "/api/systems/{id}/sign-in"
+        | "/api/systems/{id}/terminals/{terminal}/message"
+        | "/api/systems/{id}/terminals/{terminal}/pictures"
         | ATTACH => {
             let name = Uuid::new_v4().to_string();
             let system = add_system(pool, owner, &name).await;
@@ -132,6 +134,9 @@ async fn fixture_for(
                     json!({ "address": "http://localhost:8250/oidc/callback?code=fake" })
                 }
                 "/api/systems/{id}/ports" => json!({ "port": 3000 }),
+                "/api/systems/{id}/terminals/{terminal}/message" => {
+                    json!({ "text": "hello", "send": true })
+                }
                 _ => json!({ "kind": "bash", "name": "work" }),
             };
             return (url, body, live.ok());
@@ -450,6 +455,10 @@ async fn every_object_route_hides_other_peoples_objects() {
             ATTACH => reply.status == ADMITTED,
             // Nothing is sent from a test.
             "/api/me/devices/{id}/test" => reply.text().contains("could not be reached"),
+            // It takes no JSON.
+            "/api/systems/{id}/terminals/{terminal}/pictures" => {
+                reply.status == StatusCode::UNSUPPORTED_MEDIA_TYPE
+            }
             _ => reply.status.is_success(),
         };
         assert!(is_reached, "{name}: {}", reply.status);

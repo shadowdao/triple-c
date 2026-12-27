@@ -30,6 +30,7 @@ const LOGO: &str = include_str!("../../static/logo.svg");
 const SHELL: &str = include_str!("../../static/shell.js");
 const PAGE: &str = include_str!("../../static/terminal.html");
 const TERMINALS: &str = include_str!("../../static/terminal.js");
+const WRITE: &str = include_str!("../../static/write.js");
 const MANAGE: &str = include_str!("../../static/manage.js");
 const BACKENDS: &str = include_str!("../../static/backends.js");
 const SETTINGS: &str = include_str!("../../static/settings.js");
@@ -86,6 +87,7 @@ pub fn version() -> &'static str {
             SHELL,
             PAGE,
             TERMINALS,
+            WRITE,
             MANAGE,
             BACKENDS,
             SETTINGS,
@@ -174,6 +176,11 @@ pub async fn terminal(headers: HeaderMap) -> Response {
 
 pub async fn terminal_script(headers: HeaderMap) -> Response {
     file(&headers, SCRIPT, TERMINALS)
+}
+
+/// The box under a terminal of Claude.
+pub async fn write_script(headers: HeaderMap) -> Response {
+    file(&headers, SCRIPT, WRITE)
 }
 
 /// Creating a system, and the settings of one.
