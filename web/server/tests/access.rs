@@ -761,6 +761,7 @@ async fn exactly_these_routes_are_no_use_of_a_session() {
         "GET /api/me",
         "GET /api/agents",
         "POST /api/me/devices/visit",
+        "POST /api/voice/announcements",
         "GET /api/systems",
         "GET /api/systems/{id}",
         "GET /api/systems/{id}/setup",

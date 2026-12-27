@@ -613,6 +613,7 @@ function showPart() {
   if (part === "settings") return showMySettings();
   if (isPartWithVariables(part)) return showMyVariables(part);
   if (isPartWithNotes(part)) return showMyNotes(part);
+  if (part === "aloud") return showAloud();
   if (part.startsWith("terminal=")) return showTerminal(part);
   if (part === "new") return showCreation();
   if (part.startsWith("system=")) return showSettings(part.slice("system=".length));
@@ -698,6 +699,7 @@ const canRun =
   typeof addDevice === "function" &&
   typeof startWriting === "function" &&
   typeof startDictating === "function" &&
+  typeof showAloud === "function" &&
   typeof setTitle === "function";
 // Whatever a tab leads to later must not get at the page that opened it.
 window.opener = null;
@@ -706,5 +708,6 @@ if (canRun) {
   showPart();
   // For the title, on the other parts too.
   if (!agentLook) needsAgents() ? askForAgents() : planAgents();
+  listen();
 }
 if (canRun && element("account").dataset.isReady) element("broken").remove();

@@ -1577,6 +1577,7 @@ async fn the_way_back_keeps_the_rest() {
     };
     for start in [
         // Of later ones, which go first.
+        "ALTER TABLE voice_rules DROP COLUMN reading;",
         "DROP TABLE voice_rules;",
         "DROP TABLE preferences;",
         "UPDATE settings SET chosen = chosen",

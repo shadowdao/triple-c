@@ -256,7 +256,7 @@ fn is_comma(word: &str, sign: char) -> bool {
 /// Whether a word, without the signs around it, may be a secret by how it looks.
 pub(super) fn looks_like_one(word: &str) -> bool {
     let has_long = |begins: &&str| word.len() >= begins.len() + 8 && word.starts_with(*begins);
-    if VENDORS.iter().any(|begins| has_long(&begins)) || has_odd_signs(word) || is_pair(word) {
+    if VENDORS.iter().any(has_long) || has_odd_signs(word) || is_pair(word) {
         return true;
     }
     let is_mixed = word.chars().count() >= 8

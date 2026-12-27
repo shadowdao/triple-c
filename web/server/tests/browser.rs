@@ -146,6 +146,20 @@ in_a_browser! {
     what_is_no_picture_or_one_too_many_is_refused
     a_picture_that_did_not_arrive_is_tried_again_or_removed
     without_dictation_there_is_no_button
+    it_is_off_until_somebody_switches_it_on
+    done_needs_you_and_failed_are_said_once
+    one_tab_speaks
+    one_device_speaks
+    stop_is_at_once
+    after_loading_again_it_asks_for_a_press
+    the_answer_is_read_in_pieces
+    a_tab_that_sleeps_loses_the_lock
+    there_is_no_speed_and_no_voice_for_a_terminal
+    voices_that_are_not_of_the_device_are_not_offered
+    without_voices_the_page_says_so
+    reading_aloud_works_by_keys_and_says_how_it_is
+    the_part_about_reading_aloud_fits
+    switching_it_off_for_everybody_makes_it_silent
 }
 
 /// The same with a user who is in groups.
@@ -603,4 +617,16 @@ at_ports! {
 #[ignore = "needs a browser: run web/e2e/page/run.sh"]
 async fn without_the_setting_nothing_is_said_of_ports() {
     at_ports("without_the_setting_nothing_is_said_of_ports", false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a browser: run web/e2e/page/run.sh"]
+async fn reading_aloud_is_switched_off_and_on_for_a_group() {
+    browse_in_groups("reading_aloud_is_switched_off_and_on_for_a_group").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a browser: run web/e2e/page/run.sh"]
+async fn dictating_makes_it_silent() {
+    browse_dictating("dictating_makes_it_silent").await;
 }

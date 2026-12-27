@@ -132,6 +132,7 @@ async function startDictating(place, box) {
     if (!was) return null;
     clearInterval(was.timer);
     was.over.abort();
+    was.endQuiet();
     if (was.node) was.node.port.onmessage = null;
     for (const track of was.stream?.getTracks() ?? []) track.stop();
     was.context.close().catch(() => {});
@@ -144,7 +145,7 @@ async function startDictating(place, box) {
     const over = new AbortController();
     // Made while the press counts: later a phone would not let it run.
     const context = new AudioContext();
-    const one = { context, over, stream: null, node: null, timer: 0, pieces: [], length: 0, loudest: 0, isNear: false };
+    const one = { context, over, endQuiet: keepQuiet(), stream: null, node: null, timer: 0, pieces: [], length: 0, loudest: 0, isNear: false };
     running = one;
     become("asking");
     box.say("Allow the microphone, if the browser asks.");

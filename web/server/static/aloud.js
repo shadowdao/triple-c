@@ -46,7 +46,7 @@ const aloudTabs = new BroadcastChannel("aloud");
 
 // What the person has chosen, once it is known.
 let chosenVoice = null;
-let chosenStates = [];
+let chosenStates = null;
 // Raised by whatever makes it silent. What belongs to an older one is thrown away.
 let turn = 0;
 // Ends the sentence that is being said, and the request that is on its way.
@@ -54,13 +54,15 @@ let endSaying = null;
 let aloudRequest = null;
 // What this tab does now: nothing, "news", or "answer".
 let speaks = null;
+// The turn in which it says what is new, or waits to.
+let newsTurn = null;
 // The terminal whose answers can be read here: its path, and what is being shown.
 let answerOf = null;
 // Whether this tab says announcements, and how it gives that up.
 let giveUpSpeaking = null;
 let isWaitingToSpeak = false;
 // The last change of each terminal when this tab began to listen, and since.
-let heard = null;
+let knownChanges = null;
 // What is to be said, by terminal.
 const pending = new Map();
 
@@ -188,7 +190,8 @@ function sayOne(text, voice) {
       else end(error === "not-allowed" ? "blocked" : "broken");
     };
     within(LONGEST_BEGINNING);
-    // It may have been left paused.
+    // It may have been left paused, or with something that never ended.
+    if (speechSynthesis.speaking || speechSynthesis.pending) speechSynthesis.cancel();
     speechSynthesis.resume();
     speechSynthesis.speak(utterance);
   });
@@ -225,18 +228,23 @@ function keepQuiet() {
   return end;
 }
 
-// One tab speaks at a time.
-const withMouth = (run) => (navigator.locks ? navigator.locks.request(MOUTH, run) : run());
-
-// Runs `say` with a voice. It gives back how that ended.
-function speakNow(mine, say) {
-  return withMouth(async () => {
+// Runs `say` with a voice, while no other tab speaks. It gives back how that ended. What
+// somebody asked for does not wait for others, which were told to be silent: one of them
+// can be asleep.
+async function speakNow(mine, say, isAskedFor) {
+  const run = async () => {
     if (mine !== turn) return "stopped";
     const voice = pickVoice(await voicesOfDevice(), chosenVoice);
     if (mine !== turn) return "stopped";
-    if (!voice) return "voiceless";
-    return say(voice);
-  });
+    return voice ? say(voice) : "voiceless";
+  };
+  if (!navigator.locks) return run();
+  try {
+    return await navigator.locks.request(MOUTH, isAskedFor ? { steal: true } : {}, run);
+  } catch (error) {
+    if (error.name === "AbortError") return "stopped";
+    throw error;
+  }
 }
 
 function sayHowItEnded(how) {
@@ -267,7 +275,7 @@ async function readAnswer() {
     if (answer.texts.length === 0) return void tellAloud(WHY_NOTHING.get(answer.why) ?? WHY_NOTHING.get("none"));
     const count = answer.texts.length;
     const begins = (index) => become("answer", count > 1 ? `${index + 1} of ${count}` : "");
-    const how = await speakNow(mine, (voice) => sayAll(answer.texts, voice, mine, begins));
+    const how = await speakNow(mine, (voice) => sayAll(answer.texts, voice, mine, begins), true);
     if (mine !== turn) return;
     if (how === "said") tellAloud("That was all.", false);
     else sayHowItEnded(how);
@@ -347,7 +355,7 @@ function switchedOff() {
 
 function stopListening() {
   giveUpSpeaking?.();
-  heard = null;
+  knownChanges = null;
   pending.clear();
   if (speaks === "news") hush();
   if (aloudSays.textContent === PRESS_FIRST) tellAloud("");
@@ -383,10 +391,11 @@ function beginToListen(end) {
     giveUpSpeaking = null;
     end();
   };
-  heard = null;
-  knowChoices();
+  knownChanges = null;
+  // The others need not ask for a press any more.
+  aloudTabs.postMessage({ type: "here" });
   // What there is now is known, and is no news.
-  askForAgents();
+  knowChoices().then(askForAgents);
 }
 
 // Only if no other tab says them: then nothing is missed here.
@@ -412,7 +421,10 @@ function askWhoSpeaks() {
 aloudTabs.onmessage = ({ data }) => {
   if (data.type === "hush") hush();
   if (data.type === "is-anybody-there" && speaksHere()) aloudTabs.postMessage({ type: "here" });
-  if (data.type === "here") clearTimeout(silence);
+  if (data.type === "here") {
+    clearTimeout(silence);
+    if (aloudSays.textContent === PRESS_FIRST) tellAloud("");
+  }
   if (data.type !== "changed") return;
   if (!isOn()) return stopListening();
   if (speaksHere()) knowChoices();
@@ -424,8 +436,10 @@ aloudTabs.onmessage = ({ data }) => {
 // Looks for what is new in what the service said of the agents.
 function hearOfAgents(found) {
   if (!speaksHere() || !found) return;
-  const before = heard;
-  heard = new Map(found.agents.map((agent) => [keyOfAgent(agent), agent.change]));
+  // It could not be asked before. Nothing is lost by that.
+  if (!chosenStates) return void knowChoices();
+  const before = knownChanges;
+  knownChanges = new Map(found.agents.map((agent) => [keyOfAgent(agent), agent.change]));
   if (!before) return;
   if (!navigator.locks && document.hidden) return;
   for (const agent of found.agents) {
@@ -442,9 +456,8 @@ function hearOfAgents(found) {
 // Says what waits, unless something is being said: then it comes after that. The service
 // makes the sentences, and leaves out what is over by then or before somebody's eyes.
 async function sayNews() {
-  if (speaks || pending.size === 0) return;
-  const mine = turn;
-  become("news");
+  if (speaks || newsTurn === turn || pending.size === 0) return;
+  const mine = (newsTurn = turn);
   let how = "stopped";
   try {
     how = await speakNow(mine, async (voice) => {
@@ -459,6 +472,7 @@ async function sayNews() {
         tellAloud(ELSEWHERE);
         return "stopped";
       }
+      if (answer.texts.length > 0) become("news");
       return sayAll(answer.texts, voice, mine);
     });
   } catch (error) {
@@ -466,8 +480,10 @@ async function sayNews() {
     if (error.status === 403 && mine === turn) switchedOff();
   }
   if (mine !== turn) return;
+  newsTurn = null;
   sayHowItEnded(how);
   become(null);
+  // What came meanwhile.
   sayNews();
 }
 
@@ -515,7 +531,7 @@ async function trySaying(text) {
   hushAll();
   const mine = turn;
   become("answer");
-  const how = await speakNow(mine, (voice) => sayAll([text], voice, mine));
+  const how = await speakNow(mine, (voice) => sayAll([text], voice, mine), true);
   if (mine !== turn) return;
   sayHowItEnded(how);
   become(null);

@@ -1417,7 +1417,7 @@ does both.
 top, **Reading aloud**, where the voice is chosen too, and which of the three you want to hear.
 
 - **An announcement never says what Claude said**, only the names of the terminal and the system: others may be in the room.
-- One device of yours says them at a time, the one where it was switched on last. Triple-C has to be open there, in any tab. Nothing is said of what somebody has
+- One device of yours says them at a time, the one where it was switched on last. Its list of systems or a terminal has to be open there, in any tab. Nothing is said of what somebody has
   before them on any device, of what is more than two minutes old, or while you dictate. More than three at once are one sentence.
 - A device that sleeps says nothing: for that there are [notifications](#an-app-and-notifications). In a tab that nobody sees, browsers can make it a minute late.
 - After the page was loaded again it may speak only once somebody has clicked or pressed a key on it. It says so.
