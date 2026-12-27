@@ -6,7 +6,6 @@
 use std::time::Duration;
 
 use axum::http::Method;
-use axum::http::Method;
 use triple_c_web::jobs::JobTiming;
 use triple_c_web::machines::MachineTiming;
 use triple_c_web::reconcile;
@@ -252,12 +251,6 @@ async fn a_rollback_that_runs_after_the_first_is_waited_for() {
     site.proxmox.set(FIRST, "lock", "rollback");
     let worker = site.worker();
     until_it_waits(&site, system, "check").await;
-    let ann = site.setup.ann().await;
-    let path = format!("/api/systems/{}/start", system.0);
-    let reply = ann.send(Method::POST, &path, None).await;
-    let said = reply.text();
-    assert!(said.contains("is being taken back"), "{said}");
-    assert!(!said.contains("backup"), "{said}");
     let ann = site.setup.ann().await;
     let path = format!("/api/systems/{}/start", system.0);
     let reply = ann.send(Method::POST, &path, None).await;
